@@ -267,10 +267,10 @@ def _worker(
         destroy_distributed_env()
 
 
-@hardware_test(res={"cuda": "L4"}, num_cards=2)
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=2)
 def test_boogu_sp_matches_single_gpu() -> None:
-    if not current_omni_platform.is_cuda() or current_omni_platform.get_device_count() < 2:
-        pytest.skip("BOOGU SP test requires two CUDA GPUs.")
+    if current_omni_platform.get_device_count() < 2:
+        pytest.skip("BOOGU SP test requires two GPUs.")
 
     output_files = []
     try:

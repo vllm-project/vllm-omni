@@ -346,14 +346,11 @@ caching and external KV transfer. See the [YuE2 recipe](gh-file:recipes/m-a-p/Yu
 
 The default Drama 3 / Fish-Omni profile resolves both the AR and DAC stages
 to Model Runner V2. End-to-end speech generation on this profile is unvalidated.
+Its retired serving E2E tests covered speech generation, voice cloning,
+streaming, concurrency and request validation. Retained Fish AR component tests
+are not complete V2 serving replacements.
 
-LFM3-Omni and LFM3-Audio share a temporal stage whose
-per-request state cannot be initialized during V2 warmup. Configuration
-resolution rejects their speech and text profiles before loading weights.
-The retired Fish-Omni and LFM3-Omni serving E2E tests covered speech generation,
-voice cloning, streaming, concurrency and request validation across those
-workflows. Retained Fish AR and LFM3-Omni component tests are not complete V2
-serving replacements; LFM3-Audio uses a different checkpoint and profile.
+The LFM3-Omni and LFM3-Audio serving E2E tests run in the CUDA Merge matrix.
 Drama jobs are removed from CUDA Weekly and AMD CI. The Merge matrix also
 excludes VibeVoice, whose offline decoder depends on V1 post-sampling hooks.
 These exclusions do not count as passing V2 model tests.
@@ -447,14 +444,14 @@ Each entry under `stages:` accepts any `StageDeployConfig` field directly (no ne
 | ------- | ------ | ---------- | --------- | ------------- |
 | `stage_id` | int | required | — | Stage identity; matched against `PipelineConfig.stages[*].stage_id`. |
 | `max_num_seqs` | int \| null | optional | `null` | Max concurrent sequences per stage. |
-| `gpu_memory_utilization` | float \| null | optional | `null` | Per-stage total memory target; used for automatic KV-cache sizing. |
+| `gpu_memory_utilization` | float \| mapping \| null | optional | `null` | Per-stage total memory target for automatic KV-cache sizing. A mapping selects a budget by platform, with a fallback under `default`. |
 | `kv_cache_memory_bytes` | int \| null | optional | `null` | Explicit per-rank KV-cache budget in bytes; overrides automatic sizing. |
 | `tensor_parallel_size` | int \| null | optional | `null` | TP degree for this stage. |
 | `enforce_eager` | bool \| null | optional | `null` | Disable CUDA graphs. |
 | `max_num_batched_tokens` | int \| null | optional | `null` | Per-stage prefill/token budget; also contributes to the native maximum in-flight token limit. |
 | `max_model_len` | int \| null | optional | `null` | Per-sequence context or KV length; `-1` enables native cache-capacity auto-fitting, while values above the HF default auto-set `VLLM_ALLOW_LONG_MAX_MODEL_LEN=1`. |
 | `async_scheduling` | bool \| null | optional | `null` | Per-stage async scheduling toggle. |
-| `devices` | str \| null | optional | `null` | Device list assigned to this stage. The number of device ids must equal this stage's local world size (`tensor_parallel_size` × local data-parallel size × `pipeline_parallel_size`, or `num_replicas` × that product for a replica pool); a mismatch fails early — see the note below. |
+| `devices` | str \| dict \| null | optional | `null` | Device list assigned to this stage. The number of device ids must equal this stage's local world size (`tensor_parallel_size` × local data-parallel size × `pipeline_parallel_size`, or `num_replicas` × that product for a replica pool); a mismatch fails early — see the note below. |
 | `output_connectors` | dict \| null | optional | `null` | Keyed by `to_stage_<n>`; values are names registered under top-level `connectors:`. |
 | `input_connectors` | dict \| null | optional | `null` | Keyed by `from_stage_<n>`; values are names registered under top-level `connectors:`. |
 | `default_sampling_params` | dict \| null | optional | `null` | Baseline sampling params. Merged with pipeline `sampling_constraints`; scalar constraints win, while required `stop_token_ids` are appended and deduplicated. |
@@ -628,7 +625,7 @@ Starting from the bundled `vllm_omni/deploy/qwen3_omni_moe.yaml`:
 async_chunk: true
 stages:
   - stage_id: 0
-    gpu_memory_utilization: 0.9
+    gpu_memory_utilization: {default: 0.9, cuda: 0.92}
     max_num_seqs: 32
   - stage_id: 1
     gpu_memory_utilization: 0.7
@@ -668,13 +665,30 @@ Effective config per stage after the merge:
 
 | Stage | Field | Final value | Source |
 | ------- | ------- | ------------- | -------- |
-| 0 | `gpu_memory_utilization` | `0.9` | base YAML (overlay didn't touch stage 0) |
+| 0 | `gpu_memory_utilization` | `0.92` | base YAML on CUDA (overlay didn't touch stage 0) |
 | 0 | `max_num_seqs` | `8` | per-stage CLI (`--stage-overrides`) — wins over base `32` |
 | 0 | `max_model_len` | `16384` | per-stage CLI |
 | 1 | `gpu_memory_utilization` | `0.5` | overlay YAML — wins over base `0.7` |
 | 1 | `max_num_seqs` | `16` | base YAML (overlay didn't touch this field) |
 | 1 | `max_model_len` | `16384` | per-stage CLI |
 | 2 | (all defaults) | — | base YAML (no overrides apply) |
+
+The default CUDA deployment places the Thinker (0.92) and Code2Wav (0.06)
+on GPU 0. Budget for both stages when adjusting either fraction. The
+single-H200 profile sets its Thinker budget to `0.60`.
+
+Like memory fractions, stage `devices` and `compilation_config` can select
+platform defaults. A device map such as `{default: "1", cuda: "0"}` selects a
+device string. A compilation map such as
+`{default: null, cuda: {prefill_cudagraph_capture_token_sizes: [1, 2]}}`
+selects a complete compilation config. Both maps require a `default` key.
+A child stage's device string or ordinary compilation block replaces the
+corresponding map. Explicit platform overrides still win.
+
+A child stage can replace the inherited budget mapping with a scalar.
+An explicit `platforms.<platform>.stages` budget still takes precedence.
+If a mapping has neither a matching platform nor a `default` key, the engine
+chooses its normal default.
 
 Therefore, as a core part of vLLM-Omni, a model's pipeline and deployment configurations have several main functions:
 
@@ -728,7 +742,7 @@ chunk). They keep async scheduling enabled and disable the six CUDA optimization
 NPU, XPU, ROCm and MUSA hardware validation remains separate.
 
 The `_high_throughput.yaml` and `_low_latency.yaml` names are retained for
-compatibility, but both files are V2 profiles on vLLM 0.34. The former keeps
+compatibility, but both files are V2 profiles on vLLM 0.34+. The former keeps
 the eager local MLP graph; the latter uses the external `FULL_DECODE_ONLY`
 graph. Use the default or H200 profile above.
 
@@ -741,7 +755,7 @@ there is no V1 fallback.
 ## Qwen3-TTS deployment
 
 Qwen3-TTS selects Model Runner V2 by default on CUDA, ROCm, NPU and XPU. With
-vLLM 0.34.0, V2 is the only supported model runner. MRV2 remains experimental for this model.
+vLLM 0.34+, V2 is the only supported model runner. MRV2 remains experimental for this model.
 ROCm keeps Code2Wav eager because its decoder convolutions are not safe inside
 the outer graph capture.
 On NPU, the V2 Talker uses `FULL_AND_PIECEWISE`; Code2Wav retains
@@ -1002,7 +1016,7 @@ for the execution path and configuration overrides.
 
 ## MiniMax-Music3 deployment
 
-`minimax_music3.yaml` and `minimax_music3_2gpu.yaml` inherit the vLLM 0.34 MRV2
+`minimax_music3.yaml` and `minimax_music3_2gpu.yaml` inherit the vLLM 0.34+ MRV2
 default for both stages. The serving validation for these profiles used CUDA. The MRV2 model state passes the batch rows, counts and per-request
 arguments to the talker for CFG pairing, frame feedback and seeded sampling.
 Stage 0 uses `async_scheduling: false` so the two members of a CFG pair

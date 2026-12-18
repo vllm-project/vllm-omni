@@ -292,7 +292,10 @@ class TestEnableGuards:
         assert hits == [] and len(remaining) == 1
         shutdown = Mock(wraps=b.shutdown)
         monkeypatch.setattr(b, "shutdown", shutdown)
-        DiffusionModelRunner.shutdown(SimpleNamespace(cache_backend=b))
+        runner = object.__new__(DiffusionModelRunner)
+        runner.cache_backend = b
+        runner.shutdown()
+        runner.shutdown()
         shutdown.assert_called_once_with()
 
     def test_tiled_vae_preserves_composite_refresh(self, tiled_pipeline, monkeypatch):

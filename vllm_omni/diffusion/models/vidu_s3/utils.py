@@ -17,9 +17,12 @@ Contents
 
 from __future__ import annotations
 
+import functools
 import json
 import math
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Literal
 
@@ -28,6 +31,84 @@ import torch
 import torch.distributed as dist
 from PIL import Image, ImageDraw, ImageFont
 from torch import Tensor
+
+from vllm_omni.platforms import current_omni_platform
+
+_GPU_DEVICE_TYPES = frozenset({"cuda", "musa"})
+_ASCEND_AVATAR_ACCELERATION = ContextVar("vidu_ascend_avatar_acceleration", default=False)
+
+
+def resolve_gpu_device(
+    device: str | int | torch.device | None = None,
+    *,
+    default: str | None = None,
+) -> torch.device:
+    """Resolve *device* to a ``torch.device``, honoring the active Omni platform."""
+    if isinstance(device, torch.device):
+        return device
+    if isinstance(device, int):
+        if current_omni_platform is not None:
+            return current_omni_platform.get_torch_device(device)
+        return torch.device("cuda", device)
+    if device is None:
+        if default is not None:
+            return torch.device(default)
+        if current_omni_platform is not None:
+            return current_omni_platform.get_torch_device()
+        return torch.device("cuda")
+    return torch.device(device)
+
+
+@contextmanager
+def ascend_avatar_acceleration() -> Iterator[None]:
+    """Select the accelerated Ascend kernels for the current Avatar request."""
+    token = _ASCEND_AVATAR_ACCELERATION.set(True)
+    try:
+        yield
+    finally:
+        _ASCEND_AVATAR_ACCELERATION.reset(token)
+
+
+def ascend_fast_mode(device: torch.device) -> bool:
+    return device.type == "npu" and _ASCEND_AVATAR_ACCELERATION.get()
+
+
+def is_gpu_device(device: torch.device) -> bool:
+    """Return True for supported Triton GPU accelerator devices (CUDA/ROCm and MUSA)."""
+    return device.type in _GPU_DEVICE_TYPES
+
+
+def same_device(left: torch.device, right: torch.device) -> bool:
+    """Return True when *left* and *right* refer to the same runtime device."""
+    if left.type != right.type:
+        return False
+    if left.index == right.index or left.type == "cpu":
+        return True
+    current_index = 0
+    if torch.accelerator.is_available():
+        accel = torch.accelerator.current_accelerator()
+        if accel is not None and accel.type == left.type:
+            current_index = torch.accelerator.current_device_index()
+    left_index = current_index if left.index is None else left.index
+    right_index = current_index if right.index is None else right.index
+    return left_index == right_index
+
+
+def is_gpu_tensor(tensor: Tensor) -> bool:
+    """Return True when *tensor* resides on a supported Triton GPU accelerator."""
+    return tensor.is_cuda or is_gpu_device(tensor.device)
+
+
+def is_gpu_collective_backend(backend: str) -> bool:
+    """Return True for supported GPU distributed collective backends (NCCL/RCCL and MCCL)."""
+    allowed = {str(dist.Backend.NCCL)}
+    mccl = getattr(dist.Backend, "MCCL", None)
+    if mccl is not None:
+        allowed.add(str(mccl))
+    else:
+        allowed.add("mccl")
+    return str(backend).lower() in {b.lower() for b in allowed}
+
 
 # ===========================================================================
 # Collectives
@@ -295,6 +376,24 @@ def validate_prompt_segments(segments: list[PromptSegment], duration: float | No
 _WATERMARK_TEXT = "AI-generated"
 
 
+@functools.lru_cache(maxsize=16)
+def _watermark_alpha_cpu(size: int) -> torch.Tensor:
+    try:
+        font = ImageFont.truetype("DejaVuSans.ttf", size=size)
+    except OSError:
+        font = ImageFont.load_default(size=size)
+    left, top, right, bottom = font.getbbox(_WATERMARK_TEXT)
+    mask = Image.new("L", (right - left + 1, bottom - top + 1))
+    draw = ImageDraw.Draw(mask)
+    draw.text((-left, -top), _WATERMARK_TEXT, font=font, fill=255)
+    return torch.from_numpy(np.array(mask)).to(dtype=torch.float32).div_(255)
+
+
+@functools.lru_cache(maxsize=32)
+def _watermark_alpha(size: int, device: torch.device, dtype: torch.dtype) -> torch.Tensor:
+    return _watermark_alpha_cpu(size).to(device=device, dtype=dtype)
+
+
 def watermark_frames(frames: torch.Tensor) -> torch.Tensor:
     """Stamp the mandatory "AI-generated" watermark on every frame.
 
@@ -311,26 +410,16 @@ def watermark_frames(frames: torch.Tensor) -> torch.Tensor:
     if frames.ndim == 4:
         frames = frames.unsqueeze(0)
     width, height = frames.size(-1), frames.size(-2)
-    size = max(18, width // 32)
-    try:
-        font = ImageFont.truetype("DejaVuSans.ttf", size=size)
-    except OSError:
-        font = ImageFont.load_default(size=size)
-    left, top, right, bottom = font.getbbox(_WATERMARK_TEXT)
-    mask = Image.new("L", (right - left + 1, bottom - top + 1))
-    draw = ImageDraw.Draw(mask)
-    draw.text((-left, -top), _WATERMARK_TEXT, font=font, fill=255)
-    alpha = torch.from_numpy(np.array(mask)).to(device=frames.device, dtype=torch.float32).div_(255)
+    alpha = _watermark_alpha(max(18, width // 32), frames.device, frames.dtype)
     # Blend in [0, 1] space, then return to [-1, 1].  The first step is
     # out-of-place: ``frames`` is an inference tensor from the decoder, and
     # in-place updates on those are forbidden outside inference mode.
-    pixels = frames.mul(0.5).add(0.5).clamp(0, 1)
+    out = frames.clamp(-1.0, 1.0)
     h, w = min(alpha.shape[0], height - 1), min(alpha.shape[1], width - 1)
-    alpha = alpha[:h, :w]
     y, x = max(0, height - h - 10), max(0, width - w - 10)
-    region = pixels[..., y : y + h, x : x + w]
-    shadow = pixels[..., y + 1 : y + h + 1, x + 1 : x + w + 1]
-    blend = alpha.to(pixels.dtype)
-    shadow.mul_(1 - blend * 0.10)
-    region.lerp_(torch.ones_like(alpha, dtype=pixels.dtype), blend * 0.15)
-    return pixels.mul_(2.0).sub_(1.0)
+    patch = out[..., y : y + h + 1, x : x + w + 1].mul(0.5).add_(0.5)
+    blend = alpha[:h, :w]
+    patch[..., 1 : h + 1, 1 : w + 1].mul_(1 - blend * 0.10)
+    patch[..., :h, :w].add_((1 - patch[..., :h, :w]) * (blend * 0.15))
+    out[..., y : y + h + 1, x : x + w + 1] = patch.mul_(2.0).sub_(1.0)
+    return out

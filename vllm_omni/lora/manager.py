@@ -826,6 +826,9 @@ class LoRAManager:
         self,
         lora_request: LoRARequest,
     ) -> tuple[LoRAModel, PEFTHelper]:
+        load_validator = getattr(self.pipeline, "_validate_diffusion_lora_load", None)
+        if callable(load_validator):
+            load_validator()
         if not self._expected_lora_modules:
             raise ValueError("No supported LoRA modules found in the pipeline.")
 
@@ -1143,9 +1146,9 @@ class LoRAManager:
     def _ensure_moe_lora_context(self) -> None:
         """Wrap MoE runners and publish mapping before the first forward.
 
-        ``configure_diffusion_vllm_config`` sets ``lora_config`` for MoE + PEFT
-        even when no adapter is loaded. TRTLLM LoRA experts then require a
-        context on every apply(), including HunyuanImage3 baseline generate().
+        ``configure_diffusion_vllm_config`` sets ``lora_config`` when MoE PEFT
+        has a startup adapter or ``enable_moe_lora``. TRTLLM LoRA experts then
+        require a context on every apply(), including baseline generate().
 
         Skipped when the pipeline sets ``diffusion_lora_defer_moe_wrap``; its
         runners are then wrapped only when a loaded adapter targets them.
