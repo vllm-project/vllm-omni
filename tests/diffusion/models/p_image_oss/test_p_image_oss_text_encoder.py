@@ -40,11 +40,6 @@ def _init_distributed():
         destroy_distributed_environment()
 
 
-class _SingleRankGroup:
-    rank_in_group = 0
-    world_size = 1
-
-
 def _tiny_config() -> Qwen3VLConfig:
     text_config = Qwen3VLTextConfig(
         vocab_size=64,
@@ -78,7 +73,6 @@ def _build_encoder(monkeypatch: pytest.MonkeyPatch, config: Qwen3VLConfig) -> PI
         device=torch.device("cpu"),
         load_model=True,
         hidden_state_indices=_INDICES,
-        encoder_group=_SingleRankGroup(),
     )
 
 
@@ -139,5 +133,4 @@ def test_rejects_indices_outside_the_layer_stack(monkeypatch, indices):
             device=torch.device("cpu"),
             load_model=True,
             hidden_state_indices=indices,
-            encoder_group=_SingleRankGroup(),
         )

@@ -25,6 +25,7 @@ from vllm_omni.diffusion.models.minimax_h3.encoder import (
     MiniMaxH3Qwen3VLRMSNorm,
     MiniMaxH3Qwen3VLTextModel,
 )
+from vllm_omni.diffusion.models.minimax_h3.pipeline_minimax_h3 import _SingleRankEncoderGroup
 
 
 class PImageOSSQwen3VLTextModel(MiniMaxH3Qwen3VLTextModel):
@@ -89,6 +90,8 @@ class PImageOSSQwen3VLEncoder(MiniMaxH3Qwen3VLEncoder):
         hidden_state_indices: Sequence[int],
         encoder_group: Any | None = None,
     ) -> None:
+        # Without text-encoder TP every rank holds the whole encoder.
+        encoder_group = encoder_group or _SingleRankEncoderGroup(rank=0)
         super().__init__(model_path, device=device, load_model=False, encoder_group=encoder_group)
         if not load_model:
             return
@@ -100,7 +103,7 @@ class PImageOSSQwen3VLEncoder(MiniMaxH3Qwen3VLEncoder):
             raise ValueError("P-Image-OSS does not support a quantized text encoder")
         self.image_token_id = int(config.image_token_id)
         self.video_token_id = int(config.video_token_id)
-        self._tp_size = int(encoder_group.world_size) if encoder_group is not None else 1
+        self._tp_size = int(encoder_group.world_size)
         self.text_model = PImageOSSQwen3VLTextModel(
             encoder_group, config.text_config, hidden_state_indices, torch.bfloat16
         )
