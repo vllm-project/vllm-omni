@@ -62,7 +62,11 @@ def latent_cache_dir(additional_config: Mapping[str, Any] | None) -> Path | None
 def persisted_clip_path(directory: Path | None, key: object, suffix: str = ".pt") -> Path | None:
     if directory is None or not isinstance(key, str) or not _PERSISTED_KEY.fullmatch(key):
         return None
-    return directory / f"{key}{suffix}"
+    root = os.path.realpath(directory)
+    path = os.path.realpath(os.path.join(root, key + suffix))
+    if not path.startswith(os.path.join(root, "")):
+        return None
+    return Path(path)
 
 
 def continuation_output_frames(requested_frames: int) -> int:

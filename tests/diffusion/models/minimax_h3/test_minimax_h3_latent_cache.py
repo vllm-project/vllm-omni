@@ -121,6 +121,17 @@ def test_keys_that_cannot_name_a_file_are_never_persisted(tmp_path, key):
     assert LatentClipCache(capacity=4, directory=directory).get(key) is None
 
 
+def test_persisted_paths_resolve_inside_the_directory(tmp_path):
+    directory = tmp_path / "latents"
+    LatentClipCache(capacity=4, directory=tmp_path).put("outside", _clip(22))
+    directory.mkdir()
+    (directory / "escape.pt").symlink_to(tmp_path / "outside.pt")
+    (tmp_path / "link").symlink_to(directory)
+    assert LatentClipCache(capacity=4, directory=directory).get("escape") is None
+    assert persisted_clip_path(directory, "escape") is None
+    assert persisted_clip_path(tmp_path / "link", "a", ".done") == directory.resolve() / "a.done"
+
+
 def test_unreadable_or_inconsistent_persisted_clips_are_misses(tmp_path):
     clip = _clip(277, start=255, overlap=22)
     state = {

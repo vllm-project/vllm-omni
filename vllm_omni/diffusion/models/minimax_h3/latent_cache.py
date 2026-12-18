@@ -139,7 +139,7 @@ class LatentClipCache:
 
     @staticmethod
     def _write(path: Path, key: str, clip: CachedClip) -> None:
-        tmp = path.with_name(f".{key}.{os.getpid()}.tmp")
+        tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
         state = {
             "format": _FORMAT,
             "video": clip.video,
