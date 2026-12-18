@@ -339,7 +339,7 @@ async def test_visual_note_merge_ignores_dialogue_input_target():
 
 
 @pytest.mark.asyncio
-async def test_visual_batch_still_fits_context_and_preserves_the_remaining_frames():
+async def test_visual_batch_still_fits_context_and_preserves_the_remaining_frames(monkeypatch):
     owner = runtime(compression_trigger_tokens=1, dialogue_input_tokens_per_summary=64)
     state = owner.create_state()
     sync_history(state, [image_message() for _ in range(3)] + [{"role": "assistant", "content": "seen"}])
@@ -350,7 +350,17 @@ async def test_visual_batch_still_fits_context_and_preserves_the_remaining_frame
     _, count, _, _ = owner._render_visual(request.model_source, small)
     owner.max_model_len = count + owner.limits.max_visual_summary_tokens
     group = PromptGroup.from_visual(entries, request.model_source.inputs, state.history)
+    image_type = type(entries[0].encoded_image)
+    decode = image_type.decode
+    decoded = []
+
+    def track_decode(image):
+        decoded.append(id(image))
+        return decode(image)
+
+    monkeypatch.setattr(image_type, "decode", track_decode)
     prompt, actual, _, work = owner._render_visual(request.model_source, group)
+    assert decoded == [id(entry.encoded_image) for entry in entries]
     assert actual + owner.limits.max_visual_summary_tokens <= owner.max_model_len
     assert len(prompt["multi_modal_data"]["image"]) == len(work.source.covered_ids) == 2
     assert owner.apply(state, replace(request, prompt=prompt, model_source=work), completion("Two events."))

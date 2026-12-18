@@ -203,3 +203,79 @@ async def test_foreground_refreshes_ledger_before_reading_summary():
         assert not summaries(h.session) and not state.summary
     finally:
         await h.manager.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mutation", ["edit", "delete"])
+@pytest.mark.parametrize("merged", [False, True])
+async def test_visual_edit_only_rebuilds_dependent_frames(mutation, merged):
+    owner = runtime(recent_messages=1, max_images_per_summary=2, visual_summaries_per_merge=2 if merged else 5)
+    width = 4 if merged else 2
+    frames = [image_message() for _ in range(width * 3)]
+    state, session = setup_history([*frames, *text_history(2)], owner=owner)
+    for index in range(3):
+        for _ in range(width // 2):
+            request = await owner.prepare(state)
+            assert owner.apply(state, request, completion(f"observations {index}"))
+        if merged:
+            request = await owner.prepare(state)
+            assert request.model_source.source.kind == "long"
+            assert owner.apply(state, request, completion(f"observations {index}"))
+    left, middle, right = summaries(session)
+    if mutation == "edit":
+        session.register_history_item(str(width), image_message("green"))
+    else:
+        session.delete_history_item(str(width))
+    refresh(state, session)
+    assert summaries(session) == (left, right)
+    assert not session.context_ledger.valid(middle.node_id)
+    context = owner.foreground(state, {})
+    assert "observations 0" in context.visual_summaries[0]
+    assert "observations 2" in context.visual_summaries[1]
+    missing = width - int(mutation == "delete")
+    assert sum(len(group.images) for group in context.groups) == missing
+    assert (
+        f"{2 * width + 1 - int(mutation == 'delete')}–{3 * width - int(mutation == 'delete')}"
+        in context.visual_summaries[1]
+    )
+    while missing:
+        repair = await owner.prepare(state)
+        size = len(repair.prompt["multi_modal_data"]["image"])
+        assert 0 < size <= missing
+        assert owner.apply(state, repair, completion("repaired observations"))
+        missing -= size
+    if merged:
+        merge = await owner.prepare(state)
+        assert merge.model_source.source.kind == "long"
+        assert "observations 2" not in merge.prompt["prompt"]
+        assert owner.apply(state, merge, completion("repaired observations"))
+    context = owner.foreground(state, {})
+    assert not any(group.images for group in context.groups)
+    assert "repaired observations" in context.visual_summaries[1]
+    assert "observations 2" in context.visual_summaries[2]
+
+
+@pytest.mark.asyncio
+async def test_edit_during_merge_preserves_surviving_labels_and_rejects_stale_work():
+    owner = runtime(recent_messages=1, max_images_per_summary=1, visual_summaries_per_merge=2)
+    state, session = setup_history(
+        [*text_history(2), image_message(), image_message("blue"), *text_history(2)], owner=owner
+    )
+    for note in ("red cup", "blue cup"):
+        request = await owner.prepare(state)
+        assert owner.apply(state, request, completion(note))
+    stale = await owner.prepare(state)
+    assert stale.model_source.source.kind == "long"
+    session.register_history_item("0", image_message("green"))
+    refresh(state, session)
+    assert not owner.apply(state, stale, completion("stale merge"))
+    merge = await owner.prepare(state)
+    assert "red cup" in merge.prompt["prompt"] and "blue cup" in merge.prompt["prompt"]
+    assert owner.apply(state, merge, completion("Red then blue."))
+    assert state.visual.covered == 0
+    repair = await owner.prepare(state)
+    assert repair.prompt["multi_modal_data"]["image"][0].getpixel((0, 0)) == (0, 128, 0)
+    assert owner.apply(state, repair, completion("Green cup."))
+    assert state.visual.covered == 3
+    earlier, later = owner.foreground(state, {}).visual_summaries
+    assert "Green cup" in earlier and "Red then blue" in later

@@ -7,7 +7,7 @@ from __future__ import annotations
 import asyncio
 from binascii import Error as Base64DecodeError
 from collections.abc import Callable, Hashable, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import replace
 from typing import TYPE_CHECKING, ParamSpec, TypeVar
 
 import numpy as np
@@ -42,6 +42,7 @@ from vllm_omni.model_executor.models.qwen3_omni.duplex.history_prompt import (
 from vllm_omni.model_executor.models.qwen3_omni.duplex.history_state import (
     AudioEntry,
     CompressionRetry,
+    HistoryPlan,
     HistoryWork,
     Message,
     QwenHistoryState,
@@ -50,7 +51,6 @@ from vllm_omni.model_executor.models.qwen3_omni.duplex.history_state import (
     has_audio,
     has_unanswered_user_input,
     is_camera_observation,
-    turn_ranges,
 )
 from vllm_omni.model_executor.models.qwen3_omni.duplex.input import decode_image
 
@@ -66,16 +66,6 @@ MAX_COMPRESSION_ATTEMPTS = 8
 MAX_LOCAL_ADVANCES = 8
 WorkerArgs = ParamSpec("WorkerArgs")
 WorkerResult = TypeVar("WorkerResult")
-
-
-@dataclass(frozen=True)
-class _Proposal:
-    """One scheduler identity, retained even if fitting narrows the actual batch."""
-
-    key: Hashable
-    selected: HistoryWork | VisualWork
-    dialogue: HistoryWork | None
-    fitted: bool = False
 
 
 class QwenHistoryRuntime:
@@ -183,7 +173,7 @@ class QwenHistoryRuntime:
         groups = []
         last = 0
         encoded = payload.get("audio")
-        turns = turn_ranges(state.history)
+        turns = state.turns
         unanswered = has_unanswered_user_input(state.history)
         current_contents = []
         unbound_contents = []
@@ -235,8 +225,17 @@ class QwenHistoryRuntime:
             raise DuplexRuntimeConfigError("No usable current input for Qwen history policy")
         return HistoryPrompt.from_state(state, groups)
 
+    @staticmethod
+    def _decode_image(value: str | EncodedVisualImage | Image.Image) -> Image.Image:
+        if isinstance(value, Image.Image):
+            return value
+        return decode_image(value) if isinstance(value, str) else value.decode()
+
     def _render(
-        self, messages: list[dict], encoded: Sequence[str], images: Sequence[str | EncodedVisualImage] = ()
+        self,
+        messages: list[dict],
+        encoded: Sequence[str],
+        images: Sequence[str | EncodedVisualImage | Image.Image] = (),
     ) -> tuple[dict, int]:
         """Expand media tokens in a worker and return the exact input length."""
         assert self.processor is not None
@@ -251,7 +250,7 @@ class QwenHistoryRuntime:
         prompt = self.processor.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
         # Use the model processor's expanded audio tokens, not the single
         # placeholder token. Run in a worker: feature extraction is CPU work.
-        decoded_images = [decode_image(value) if isinstance(value, str) else value.decode() for value in images]
+        decoded_images = [self._decode_image(value) for value in images]
         count = self._input_tokens(prompt, audios, decoded_images)
         mm = {}
         if audios:
@@ -388,7 +387,7 @@ class QwenHistoryRuntime:
         start, end = batch
         if state.partial is not None:
             end = state.partial.end
-        boundaries = {b for _, b in turn_ranges(state.history)}
+        boundaries = {b for _, b in state.turns}
         if start != state.processed or not start < end <= len(state.history) or end not in boundaries:
             raise ValueError("History policy selected an invalid compression range")
         return HistoryWork(
@@ -396,7 +395,12 @@ class QwenHistoryRuntime:
         )
 
     def _render_compression(
-        self, group: PromptGroup, previous_memory: str, *, visual_notes: bool = False
+        self,
+        group: PromptGroup,
+        previous_memory: str,
+        *,
+        visual_notes: bool = False,
+        decoded: Sequence[Image.Image] = (),
     ) -> tuple[dict, int, float]:
         """Run the policy on detached sources, preserving media binding order.
 
@@ -406,7 +410,7 @@ class QwenHistoryRuntime:
         batch = group.compression_sources(visual_notes=visual_notes)
         compression = self.policy.build_compression(batch, previous_memory, self.limits)
         messages = group.bind_compression(compression)
-        prompt, count = self._render(messages, group.audio, group.images)
+        prompt, count = self._render(messages, group.audio, decoded or group.images)
         return prompt, count, compression.temperature
 
     def _source_tokens(self, group: PromptGroup) -> int:
@@ -455,7 +459,7 @@ class QwenHistoryRuntime:
                 state.media_revision += 1
 
     @staticmethod
-    def _cost_view(state: QwenHistoryState, start: int, end: int, group: PromptGroup) -> Hashable | None:
+    def _cost_view(state: QwenHistoryState, start: int, end: int, audio_values: Sequence[str]) -> Hashable | None:
         """Identify the rendered media without retaining its encoded payloads.
 
         Public revisions cover text/URL changes. Retained audio keys cover PCM
@@ -463,7 +467,7 @@ class QwenHistoryRuntime:
         fallback without a retained key is counted afresh rather than cached.
         """
         audio = []
-        for value in group.audio:
+        for value in audio_values:
             keys = tuple(
                 item.key
                 for item in state.audio
@@ -472,16 +476,16 @@ class QwenHistoryRuntime:
             if not keys:
                 return None
             audio.append(keys)
-        images = tuple(
-            (item.source, item.part_index, "omitted", item.message_index)
-            if index in state.visual.omitted
-            else (item.source, item.part_index, "covered", item.message_index)
-            if index < state.visual.covered
-            else (item.source, item.part_index, "original")
-            for index, item in enumerate(state.visual.inputs)
-            if start <= item.message_index < end
-        )
-        return tuple(audio), images
+        images = []
+        for index in state.visual.indices(start, end):
+            item = state.visual.inputs[index]
+            if index in state.visual.omitted:
+                images.append((item.source, item.part_index, "omitted", item.message_index))
+            elif state.visual.is_covered(index):
+                images.append((item.source, item.part_index, "covered", item.message_index))
+            else:
+                images.append((item.source, item.part_index, "original", None))
+        return tuple(audio), tuple(images)
 
     async def _turn_cost(self, state: QwenHistoryState, start: int, end: int, group: PromptGroup) -> int:
         """Estimate without evicting live audio or caching a changed source."""
@@ -491,11 +495,15 @@ class QwenHistoryRuntime:
             return self.max_model_len + 1
         del held  # Do not pin other pool entries across the await.
         refs = state.sources[start:end]
-        view = self._cost_view(state, start, end, group)
+        view = self._cost_view(state, start, end, group.audio)
         if view is not None and (cached := state.source_costs.get(refs, view)) is not None:
             return cached
         count = await self._with_audio(state, group, self._source_tokens, group)
-        if view is not None and state.sources[start:end] == refs and self._cost_view(state, start, end, group) == view:
+        if (
+            view is not None
+            and state.sources[start:end] == refs
+            and self._cost_view(state, start, end, group.audio) == view
+        ):
             state.source_costs.put(refs, view, count)
         return count
 
@@ -505,13 +513,13 @@ class QwenHistoryRuntime:
         """Measure original turns off-loop. Discard the decision on source changes."""
         sources = state.sources
         window = TokenWindow(self.limits, work)
-        for start, end in turn_ranges(state.history):
-            if end <= work.start:
-                continue
+        for start, end in state.remaining_turns():
             if self.limits.compression_trigger_tokens is None and end > work.end:
                 break
-            # A later reply can extend an already summarized turn.
-            start = max(start, work.start)
+            if end == start + 1 and state.covered_camera(start):
+                if window.add(start, end, 0):
+                    break
+                continue
             group = PromptGroup.from_history(state, start, end, audio_provider() if audio_provider else ())
             count = await self._turn_cost(state, start, end, group) if group is not None and group.messages else 0
             if state.sources[: len(sources)] != sources or not state.matches(work, state.history):
@@ -586,18 +594,18 @@ class QwenHistoryRuntime:
         (prompt, count, temperature, _), stop = fitted
         return prompt, count, temperature, replace(work, end_offset=stop, complete=stop == len(transcript))
 
-    async def _recent_visual_end(self, state: QwenHistoryState, work: HistoryWork) -> int | None:
+    async def _recent_visual_end(self, state: QwenHistoryState, work: HistoryWork, end: int) -> int | None:
         """Keep a suffix of original images instead of compressing the entire trigger.
 
         The dialogue chunk target does not define visual eligibility. Count the
         original visual suffix independently, including images beyond a fitted
         dialogue batch. Cache only source references and numeric costs.
         """
-        remaining = self.limits.keep_recent_image_tokens or self.limits.compression_trigger_tokens
+        remaining = self.limits.image_retention_tokens
         if remaining is None:
-            return work.end
-        end, seen = work.end, set()
-        for item in reversed(state.visual.inputs[state.visual.covered :]):
+            return end
+        seen = set()
+        for item in reversed(state.visual.uncovered_inputs()):
             index = item.message_index
             if index in seen:
                 continue
@@ -606,8 +614,8 @@ class QwenHistoryRuntime:
             if group is None:
                 break
             refs = state.sources[index : index + 1]
-            view = self._cost_view(state, index, index + 1, group)
-            if state.visual.covered and state.visual.inputs[state.visual.covered - 1].message_index == index:
+            view = self._cost_view(state, index, index + 1, group.audio)
+            if any(state.visual.is_covered(i) for i in state.visual.indices(index, index + 1)):
                 view = ("original_visual_tail", view)
             count = state.source_costs.get(refs, view)
             if count is None:
@@ -628,7 +636,7 @@ class QwenHistoryRuntime:
             return None
         completed_end = completed_history_end(state.history)
         if recent_end is not None:
-            uncovered = state.visual.inputs[state.visual.covered :]
+            uncovered = state.visual.uncovered_inputs()
             pressure_end = (
                 uncovered[len(uncovered) - self.max_images].message_index + 1
                 if len(uncovered) >= self.max_images
@@ -677,52 +685,96 @@ class QwenHistoryRuntime:
         state.token_plan = None
         return None
 
-    def _propose(self, state: QwenHistoryState) -> _Proposal | None:
+    def _below_trigger(self, state: QwenHistoryState, dialogue: HistoryWork) -> bool:
+        """Avoid a worker when the remaining originals already have exact costs.
+
+        Check newest first so a new observation usually needs one lookup.
+        Live audio can be rebound outside the retained pool. Leave that decision
+        and all uncached rendering to the joined worker.
+        """
+        limit = self.limits.compression_trigger_tokens
+        if limit is None or dialogue.previous_partial is not None or not state.source_costs:
+            return False
+        has_original = False
+        for start, end in reversed(state.turns):
+            if end <= dialogue.start:
+                break
+            start = max(start, dialogue.start)
+            if end == start + 1 and state.covered_camera(start):
+                continue
+            if any(has_audio(message) for message in state.history[start:end]):
+                return False
+            view = self._cost_view(state, start, end, ())
+            count = state.source_costs.get(state.sources[start:end], view)
+            if count is None or count > limit:
+                return False
+            limit -= count
+            has_original = True
+        # An empty window still needs to retire the covered camera prefix.
+        return has_original
+
+    def _propose(self, state: QwenHistoryState) -> HistoryPlan | None:
         """Use the same pre-measurement decision for scheduling and preparation."""
         fitted = self._token_plan(state)
         if fitted is not None:
             key, selected = fitted
-            return _Proposal(key, selected, selected if isinstance(selected, HistoryWork) else None, fitted=True)
+            return HistoryPlan(key, selected, selected if isinstance(selected, HistoryWork) else None, fitted=True)
         dialogue = self.work(state)
-        # Before measuring the trigger only media pressure or pending visual
-        # evidence may independently request a visual summary.
         required_end = 0
         if self.limits.compression_trigger_tokens is None:
             required_end = dialogue.end if dialogue else self.limits.message_cutoff(len(state.history))
-        selected = self._visual_work(state, required_end) or dialogue
+        visual = self._visual_work(state, required_end)
+        if visual is None and dialogue is not None and self._below_trigger(state, dialogue):
+            return None
+        if dialogue is not None and self._retry_exhausted(state, dialogue):
+            # Unrelated appends never reset a stalled retry budget. A token
+            # trigger can still release older frames below the image limit.
+            if visual is not None:
+                return HistoryPlan(self._source_key(visual), visual, None)
+            if self.limits.compression_trigger_tokens is None:
+                return None
+            end = len(state.history) - int(is_camera_observation(state.history[-1]))
+            visual = self._visual_work(state, end)
+            if visual is None:
+                return None
+            return HistoryPlan(self._planning_key(state, dialogue), visual, dialogue)
+        selected = visual or dialogue
         if selected is None:
             return None
-        return _Proposal(self._planning_key(state, selected), selected, dialogue)
+        return HistoryPlan(self._planning_key(state, selected), selected, dialogue)
 
-    def _scheduled_source(self, state: QwenHistoryState) -> Hashable | None:
-        proposal = self._propose(state)
-        if proposal is None:
+    def _plan_key(self, state: QwenHistoryState, revision: int) -> tuple[object, int, int, int, bool]:
+        return self, revision, state.generation, state.media_revision, bool(state.preparing)
+
+    def _plan(self, state: QwenHistoryState) -> HistoryPlan | None:
+        """Share selection between the scheduler and preparation for one snapshot."""
+        key = state.policy_cache_key
+        if key is not None and key == self._plan_key(state, key[1]):
+            return state.cached_plan
+        plan = self._propose(state)
+        if plan is None or self._retry_exhausted(state, plan.selected):
             return None
-        retry = self._retry_for(state, proposal.selected)
-        if retry is None:
-            return proposal.key
-        if retry.attempts >= MAX_COMPRESSION_ATTEMPTS:
-            return None
-        return (proposal.key, "compression_retry", retry.attempts, retry.visual_items)
+        return plan
 
     def policy_for(
         self, state: QwenHistoryState, history: Sequence[Message], history_revision: int | None = None
     ) -> DuplexAuxiliaryPolicy | None:
         """Cache an unchanged scheduling decision, including a decision to wait."""
-        key = (self, history_revision, state.generation, state.media_revision, bool(state.preparing))
-        if history_revision is None or state.policy_cache_key != key:
+        if history_revision is None or state.policy_cache_key != self._plan_key(state, history_revision):
             self.validate_history(history)
             state.reconcile(history)
-            state.cached_source_key = self._scheduled_source(state)
-            state.policy_cache_key = (
-                (self, history_revision, state.generation, state.media_revision, bool(state.preparing))
-                if history_revision is not None
-                else None
-            )
-        if state.cached_source_key is None:
+            state.cached_plan = self._plan(state)
+            if history_revision is not None:
+                state.policy_cache_key = self._plan_key(state, history_revision)
+        plan = state.cached_plan
+        if plan is None:
             return None
+        source = plan.key
+        retry = self._retry_for(state, plan.selected)
+        if retry is not None:
+            source = (source, "compression_retry", retry.attempts, retry.visual_items)
         return DuplexAuxiliaryPolicy(
-            source_key=state.cached_source_key,
+            source_key=source,
             allow_during_response=self.summary_during_audio,
             after_interaction_stage=0 if self.summary_during_audio else None,
         )
@@ -770,8 +822,13 @@ class QwenHistoryRuntime:
     def _render_visual(self, work: VisualWork, group: PromptGroup) -> tuple[dict, int, float, VisualWork] | None:
         """Fit a detached batch without rebuilding labels or touching Session history."""
         assert work.source is not None
+        # Fitting only shortens this prefix. Keep decoded pixels local to this
+        # joined worker, never in the Session, retry plan or source token cache.
+        decoded = [self._decode_image(image) for image in group.images]
         while group.messages:
-            prompt, count, temperature = self._render_compression(group, "", visual_notes=work.source.kind == "long")
+            prompt, count, temperature = self._render_compression(
+                group, "", visual_notes=work.source.kind == "long", decoded=decoded[: len(group.images)]
+            )
             if count + self.limits.max_visual_summary_tokens <= self.max_model_len:
                 source = replace(work.source, covered_ids=work.source.covered_ids[: len(group.messages)])
                 return prompt, count, temperature, replace(work, source=source)
@@ -797,6 +854,7 @@ class QwenHistoryRuntime:
             visual.admitted += len(images)
             state.media_revision += 1
             if not visual.memory.pending:
+                visual.advance_retained()
                 return None  # The next wake can select later images or dialogue.
             work = VisualWork(
                 visual.memory.generation,
@@ -897,19 +955,26 @@ class QwenHistoryRuntime:
             )
 
     async def _resolve(
-        self, state: QwenHistoryState, proposal: _Proposal, audio_provider: Callable[[], Sequence[AudioEntry]] | None
+        self, state: QwenHistoryState, proposal: HistoryPlan, audio_provider: Callable[[], Sequence[AudioEntry]] | None
     ) -> HistoryWork | VisualWork | None:
         """Select visual evidence first, preserving audio pressure and partial folds."""
         candidate = proposal.dialogue
         if candidate is None:
             return proposal.selected
+        if isinstance(proposal.selected, VisualWork) and proposal.selected.source is not None:
+            return proposal.selected
+        stalled = self._retry_exhausted(state, candidate)
         dialogue: HistoryWork | None = candidate
         visual_end = candidate.end
-        if self.limits.uses_token_targets and not proposal.fitted and candidate.previous_partial is None:
+        if stalled or (self.limits.uses_token_targets and not proposal.fitted and candidate.previous_partial is None):
             revision = state.media_revision
             window = await self._measure_window(state, candidate, audio_provider)
             if window is None:
                 return None
+            if stalled:
+                if not window.triggered:
+                    return None
+                return await self._fit_visual(state, candidate, len(state.history), None)
             audio_end = audio_pressure_cutoff(state, self.limits, self.max_audio)
             end, tokens = window.select(state.history, audio_end)
             # A completed camera prefix needs no dialogue summary. Its cost is
@@ -940,12 +1005,18 @@ class QwenHistoryRuntime:
                 else None
             )
 
+        return await self._fit_visual(state, candidate, visual_end, dialogue)
+
+    async def _fit_visual(
+        self, state: QwenHistoryState, candidate: HistoryWork, visual_end: int, dialogue: HistoryWork | None
+    ) -> HistoryWork | VisualWork | None:
+        """Apply image retention without parking a ready dialogue behind an old frame."""
         visual = self._visual_work(state, visual_end)
         if visual is None:
             return dialogue
         if visual.source is not None:
             return visual  # Pending images and note merges already own their evidence.
-        recent_end = await self._recent_visual_end(state, candidate)
+        recent_end = await self._recent_visual_end(state, candidate, max(candidate.end, visual_end))
         if recent_end is None:
             return None
         oldest = visual.inputs[visual.start].message_index
@@ -961,11 +1032,16 @@ class QwenHistoryRuntime:
     ) -> DuplexAuxiliaryRequest | None:
         """Prepare at most one private request. Retry locally only on actual progress."""
         for _ in range(MAX_LOCAL_ADVANCES):
-            proposal = self._propose(state)
-            if proposal is None or self._retry_exhausted(state, proposal.selected):
+            proposal = self._plan(state)
+            if proposal is None:
                 return None
             work = await self._resolve(state, proposal, audio_provider)
-            if work is None or (work is not proposal.selected and self._retry_exhausted(state, work)):
+            if work is None:
+                # An unchanged snapshot below the trigger needs no new worker.
+                if state.cached_plan is proposal:
+                    state.cached_plan = None
+                return None
+            if work is not proposal.selected and self._retry_exhausted(state, work):
                 return None
             if isinstance(work, VisualWork):
                 request = await self._prepare_visual(state, work)
@@ -987,7 +1063,7 @@ class QwenHistoryRuntime:
         Re-read live audio before each attempt so an await cannot pin an entire
         evicted cache. Only an irrecoverable omission advances without a summary.
         """
-        boundaries = [end for _, end in turn_ranges(state.history) if work.start < end <= work.end]
+        boundaries = [end for _, end in state.turns if work.start < end <= work.end]
         for end in reversed(boundaries):
             single = end == boundaries[0]
             if not single and self.limits.exceeds_message_batch(end - work.start):

@@ -235,6 +235,16 @@ class HistoryWork:
 
 
 @dataclass(frozen=True)
+class HistoryPlan:
+    """One scheduler identity, retained even if fitting narrows the actual batch."""
+
+    key: Hashable
+    selected: HistoryWork | VisualWork
+    dialogue: HistoryWork | None
+    fitted: bool = False
+
+
+@dataclass(frozen=True)
 class CompressionRetry:
     """Failure feedback without retaining image URLs, audio, or old messages."""
 
@@ -257,18 +267,18 @@ class QwenHistoryState:
     snapshot: DuplexHistorySnapshot | None = None
     ledger: DuplexContextLedger | None = None
     sources: tuple[DuplexSourceRef, ...] = ()
-    processed: int = 0
     processed_sources: tuple[DuplexSourceRef, ...] = ()
     generation: int = 0
     audio: list[RetainedAudio] = field(default_factory=list)
     # A borrowed Session view, not another accumulated transcript.
     history: tuple[Message, ...] = ()
+    turns: tuple[tuple[int, int], ...] = field(default=(), init=False)
     omissions: deque[tuple[int, int, str]] = field(default_factory=lambda: deque(maxlen=64))
     counts: Counter[str] = field(default_factory=Counter)
     preparing: dict[int, RetainedAudio] = field(default_factory=dict)
     media_revision: int = 0
     policy_cache_key: tuple[object, int, int, int, bool] | None = None
-    cached_source_key: Hashable | None = None
+    cached_plan: HistoryPlan | None = None
     # Keep scheduling identity stable when token fitting narrows the proposal.
     token_plan: tuple[Hashable, HistoryWork | VisualWork] | None = None
     partial: HistoryFold | None = None
@@ -293,6 +303,16 @@ class QwenHistoryState:
                 long_max_tokens=limits.max_visual_summary_tokens,
             )
         )
+
+    @property
+    def processed(self) -> int:
+        """Dialogue progress in Session positions, independent of image admission."""
+        return len(self.processed_sources)
+
+    def remaining_turns(self) -> list[tuple[int, int]]:
+        """A late reply can extend the last processed camera turn."""
+        start = self.processed
+        return [(max(begin, start), end) for begin, end in self.turns if end > start]
 
     @property
     def summary(self) -> str:
@@ -344,7 +364,7 @@ class QwenHistoryState:
         if self.snapshot is None or self.ledger is None or len(history) != len(self.sources):
             raise RuntimeError("Bind the current Session history context before Qwen history hooks")
         self.policy_cache_key = None
-        self.cached_source_key = None
+        self.cached_plan = None
         retry = self.compression_retry
         if retry is not None and retry.sources and self.sources[: len(retry.sources)] != retry.sources:
             self.compression_retry = None
@@ -354,7 +374,6 @@ class QwenHistoryState:
             if self.summary_node_id is not None:
                 self.ledger.remove(self.summary_node_id)
             self.summary_node_id = None
-            self.processed = 0
             self.processed_sources = ()
             self.generation += 1
             self.omissions.clear()
@@ -365,6 +384,7 @@ class QwenHistoryState:
             self.generation += 1
             self.counts["partial_invalidations"] += 1
         self.history = self.timed_history(history)
+        self.turns = tuple(turn_ranges(self.history))
         self.visual.reconcile(self.history, self.snapshot, self.ledger)
         self.prune_source_costs()
         previous = {id(audio.payload): audio for audio in self.audio}
@@ -385,11 +405,7 @@ class QwenHistoryState:
     def prune_source_costs(self) -> None:
         """Drop costs for processed, revised or regrouped turns."""
         if self.source_costs:
-            self.source_costs.retain(
-                self.sources[max(start, self.processed) : end]
-                for start, end in turn_ranges(self.history)
-                if end > self.processed
-            )
+            self.source_costs.retain(self.sources[start:end] for start, end in self.remaining_turns())
 
     def retain(self, entries: Sequence[AudioEntry], limits: HistoryLimits) -> None:
         """Retain eligible sources, evicting the oldest by Session order.
@@ -477,7 +493,9 @@ class QwenHistoryState:
             assert self.ledger is not None and self.snapshot is not None
             node = self.ledger.replace_summary(
                 self.snapshot,
-                sources=work.sources[work.start : work.end],
+                # A fully represented camera observation supplied no dialogue
+                # text. Its visual note owns that dependency independently.
+                sources=tuple(work.sources[i] for i in range(work.start, work.end) if not self.covered_camera(i)),
                 replaces=() if work.previous_node_id is None else (work.previous_node_id,),
                 message={"role": "system", "content": summary},
             )
@@ -486,13 +504,12 @@ class QwenHistoryState:
         if omission is not None:
             self.omissions.append((work.start, work.end, omission))
             self.counts["omissions"] += 1
-        self.processed = work.end
         self.partial = None
         self.processed_sources = work.sources
         self.prune_source_costs()
         self.generation += 1
         self.policy_cache_key = None
-        self.cached_source_key = None
+        self.cached_plan = None
         needed = {id(m.get("content")) for m in self.history[self.processed :] if has_audio(m)}
         self.audio = [a for a in self.audio if id(a) in self.preparing or any(id(c) in needed for c in a.contents)]
         # This releases only the strategy's references, never Session records

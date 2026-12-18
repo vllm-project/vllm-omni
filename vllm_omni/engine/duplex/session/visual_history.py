@@ -51,6 +51,9 @@ class SessionVisualHistory:
     admitted: int = 0
     covered: int = 0
     omitted: set[int] = field(default_factory=set)
+    # Outside an edit, coverage is a contiguous prefix. Keep only the positions
+    # of surviving notes beyond a gap until the prefix catches up with them.
+    retained: set[int] = field(default_factory=set)
     # VisualMemory holds frame/batch metadata. Text is read
     # exclusively from these Session ledger nodes, keyed by last frame ID.
     nodes: dict[int, int] = field(default_factory=dict)
@@ -78,12 +81,72 @@ class SessionVisualHistory:
             for old, new in zip(self.inputs, inputs)
         )
         if sources_changed or any(not ledger.valid(node) for node in self.nodes.values()):
-            ledger.remove(*self.nodes.values())
-            self.nodes.clear()
-            self.omitted.clear()
-            self.memory.clear()
-            self.admitted = self.covered = 0
+            self._rebase(inputs, ledger)
         self.inputs = inputs
+
+    def _rebase(self, inputs: tuple[VisualInput, ...], ledger: DuplexContextLedger) -> None:
+        """Drop stale work and remap surviving notes by source revision and image part."""
+        positions = {(item.source, item.part_index): i for i, item in enumerate(inputs)}
+
+        def remap(note: VisualSummary) -> list[int]:
+            node = ledger.get(self.nodes[note.last_id])
+            if node is None:
+                return []
+            # Consolidated notes inherit the sources of the replaced notes.
+            # A message with several image parts can span multiple notes.
+            refs = set(node.sources)
+            result = []
+            for i in range(int(note.first_source_id), int(note.last_source_id) + 1):
+                item = self.inputs[i]
+                if item.source not in refs or not self.is_covered(i):
+                    continue
+                position = positions.get((item.source, item.part_index))
+                if position is None or inputs[position].url != item.url:
+                    return []
+                result.append(position)
+            return result
+
+        retained = set()
+        for tier in (self.memory.long_term, self.memory.mid_term):
+            kept = []
+            for note in tier:
+                indices = remap(note)
+                if not indices:
+                    ledger.remove(self.nodes.pop(note.last_id))
+                    continue
+                kept.append(replace(note, first_source_id=str(indices[0]), last_source_id=str(indices[-1])))
+                retained.update(indices)
+            tier[:] = kept
+        self.memory.generation += 1
+        self.memory.pending.clear()
+        self.retained = retained
+        self.omitted.clear()
+        self.covered = self.admitted = 0
+        self.advance_retained()
+
+    def advance_retained(self) -> None:
+        """Rejoin an already published span without decoding it or submitting a request."""
+        if self.memory.pending:
+            return
+        while self.admitted in self.retained:
+            self.retained.remove(self.admitted)
+            self.admitted += 1
+            self.covered = self.admitted
+
+    def uncovered_inputs(self) -> tuple[VisualInput, ...]:
+        if not self.retained:
+            return self.inputs[self.covered :]
+        return tuple(item for i, item in enumerate(self.inputs) if i >= self.covered and i not in self.retained)
+
+    def indices(self, start: int, end: int) -> range:
+        """Image indices in the half-open message range."""
+        return range(
+            bisect_left(self.inputs, (start, 0), key=_IMAGE_POSITION),
+            bisect_left(self.inputs, (end, 0), key=_IMAGE_POSITION),
+        )
+
+    def is_covered(self, index: int) -> bool:
+        return (index < self.covered or index in self.retained) and index not in self.omitted
 
     def omitted_image(self, message_index: int, part_index: int) -> bool:
         return any(
@@ -93,8 +156,8 @@ class SessionVisualHistory:
 
     def covered_image(self, message_index: int, part_index: int) -> bool:
         position = (message_index, part_index)
-        index = bisect_left(self.inputs, position, hi=self.covered, key=_IMAGE_POSITION)
-        return index < self.covered and index not in self.omitted and _IMAGE_POSITION(self.inputs[index]) == position
+        index = bisect_left(self.inputs, position, key=_IMAGE_POSITION)
+        return self.is_covered(index) and _IMAGE_POSITION(self.inputs[index]) == position
 
     def plan(self, *, required_end: int, completed_end: int, max_images: int) -> VisualWork | None:
         memory = self.memory
@@ -104,10 +167,16 @@ class SessionVisualHistory:
         elif memory.pending:
             source = memory.frame_source(min(max_images, memory.chunk_frames))
         if source is not None:
-            return VisualWork(memory.generation, self.inputs[: self.admitted], source)
+            end = self.admitted
+            if source.kind == "long":
+                # Surviving notes may lie beyond an earlier unfilled gap.
+                end = max(end, *(int(note.last_source_id) + 1 for note in memory.mid_term[: memory.mid_group]))
+            return VisualWork(memory.generation, self.inputs[:end], source)
         eligible = self.admitted
-        pressure = len(self.inputs) - self.covered >= max_images
+        pressure = len(self.inputs) - self.covered - len(self.retained) >= max_images
         for index in range(self.admitted, len(self.inputs)):
+            if index in self.retained:
+                break
             item = self.inputs[index]
             if item.message_index >= completed_end or (item.message_index >= required_end and not pressure):
                 break
@@ -140,7 +209,8 @@ class SessionVisualHistory:
 
     def summaries(self) -> tuple[VisualSummary, ...]:
         """Resolve current evidence; models decide how it appears in a prompt."""
-        return self.resolved([*self.memory.long_term, *self.memory.mid_term]) if self.nodes else ()
+        notes = [*self.memory.long_term, *self.memory.mid_term]
+        return self.resolved(sorted(notes, key=lambda note: int(note.first_source_id)))
 
     def apply(self, work: VisualWork, *, text: str, token_count: int) -> bool:
         if work.source is None or not self.matches(work):
@@ -178,6 +248,7 @@ class SessionVisualHistory:
         target = self.memory.mid_term if work.source.kind == "frames" else self.memory.long_term
         published = target[-1]
         target[-1] = replace(published, text="")
+        target.sort(key=lambda note: int(note.first_source_id))
         # Long-memory caps and merges retire only this model's old nodes.
         live = {item.last_id for item in [*self.memory.mid_term, *self.memory.long_term]}
         retired = [node_id for last_id, node_id in self.nodes.items() if last_id not in live or node_id in replaces]
@@ -185,4 +256,5 @@ class SessionVisualHistory:
         self.nodes = {last_id: node_id for last_id, node_id in self.nodes.items() if node_id not in retired}
         self.nodes[published.last_id] = node.node_id
         self.covered = covered
+        self.advance_retained()
         return True

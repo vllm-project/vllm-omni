@@ -232,6 +232,12 @@ async def test_stalled_dialogue_allows_independent_visual_work(tokens):
     remaining = await owner.prepare(state)
     assert owner.apply(state, remaining, completion("More red frames."))
     assert state.visual.covered == admitted
+    if tokens:
+        # Once pressure subsides the remaining originals still exceed the
+        # token trigger. Only the current camera input is protected here.
+        followup = await owner.prepare(state)
+        assert owner.apply(state, followup, completion("Last red frames."))
+        assert state.visual.covered == len(state.visual.inputs) - 1
     assert state.processed == 0
     assert owner.policy_for(state, history) is None
     assert await owner.prepare(state) is None
@@ -268,3 +274,20 @@ async def test_reply_after_processed_camera_can_be_rendered_and_summarized():
     assert dialogue is not None and "It is red." in dialogue.prompt["prompt"]
     assert owner.apply(state, dialogue, completion("The assistant identified red."))
     assert state.processed == 2
+
+
+@pytest.mark.asyncio
+async def test_stalled_dialogue_does_not_block_visual_token_trigger():
+    owner, state, history = await stalled_dialogue(tokens=True)
+    retry = state.compression_retry
+    history.extend(camera_frames(3))
+    assert 3 < owner.max_images
+    sync_history(state, history)
+    assert owner.policy_for(state, history) is not None
+    request = await owner.prepare(state)
+    assert request.model_source.source.kind == "frames"
+    assert len(request.prompt["multi_modal_data"]["image"]) == 2
+    assert owner.apply(state, request, completion("A red cup."))
+    assert state.compression_retry == retry
+    assert state.processed == 0
+    assert owner.policy_for(state, history) is None

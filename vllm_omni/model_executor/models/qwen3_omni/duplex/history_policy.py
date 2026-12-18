@@ -110,6 +110,11 @@ class HistoryLimits:
     def uses_token_targets(self) -> bool:
         return self.compression_trigger_tokens is not None or self.dialogue_input_tokens_per_summary is not None
 
+    @property
+    def image_retention_tokens(self) -> int | None:
+        """Image retention only applies after the shared trigger fires."""
+        return self.keep_recent_image_tokens or self.compression_trigger_tokens
+
     def exceeds_message_batch(self, size: int) -> bool:
         return (
             self.dialogue_input_tokens_per_summary is None
@@ -494,10 +499,9 @@ class IncrementalHistoryPolicy(QwenHistoryPolicy):
 
     def select(self, state: QwenHistoryState, limits: HistoryLimits) -> list[tuple[int, int]]:
         """Offer the unsummarized suffix or the latest camera input for a response."""
-        turns = turn_ranges(state.history)
-        if turns and state.processed == len(state.history) and is_camera_observation(state.history[-1]):
-            return [turns[-1]]
-        return [(max(a, state.processed), b) for a, b in turns if b > state.processed]
+        if state.turns and state.processed == len(state.history) and is_camera_observation(state.history[-1]):
+            return [state.turns[-1]]
+        return state.remaining_turns()
 
     def next_batch(self, state: QwenHistoryState, limits: HistoryLimits, *, max_audio: int) -> tuple[int, int] | None:
         """Prioritize completed media turns at the request limit or byte trigger."""
@@ -510,7 +514,7 @@ class IncrementalHistoryPolicy(QwenHistoryPolicy):
         cutoff = max(limits.message_cutoff(len(history)), audio_pressure_cutoff(state, limits, max_audio))
         completed_end = completed_history_end(history)
         end = state.processed
-        for start, stop in turn_ranges(history):
+        for start, stop in state.turns:
             if stop <= state.processed:
                 continue
             if start >= cutoff or stop > completed_end:

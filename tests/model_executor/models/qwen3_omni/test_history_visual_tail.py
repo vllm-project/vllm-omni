@@ -52,6 +52,7 @@ async def test_camera_burst_retains_short_qa_across_dialogue_chunk_boundary():
     assert len(request.prompt["multi_modal_data"]["image"]) == 8
     assert not state.processed
     assert owner.apply(state, request, completion("Two players are on the court."))
+    assert owner.policy_for(state, state.history, state.snapshot.history_revision) is None
     sync_history(state, [*qa, *frames, camera(10)])
     assert await owner.prepare(state) is None
     assert not state.summary

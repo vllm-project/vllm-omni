@@ -416,7 +416,13 @@ The summary lifecycle is:
 
 Replacing summaries flattens their source dependencies, so obsolete summary
 nodes do not accumulate into a parent chain. Qwen rewinds its dialogue selection
-progress after invalidation; an invalidated visual batch resets its visual plan.
+progress after invalidation. A visual edit cancels the pending batch and
+keeps the notes whose source revisions and image parts still match. For example,
+deleting one frame in the middle of three summarized batches restores the
+remaining images of that batch to the foreground. The first and third notes
+stay visible. Later compression skips the images those notes already cover.
+If the deleted frame contributed to a consolidated note, that note's remaining
+frames become eligible for compression again.
 Evicting a long-term visual summary also removes its ledger node. Visual writeback
 first stages batch/cursor changes using copies of the small metadata lists, sharing
 immutable encoded payloads. Only successful ledger publication adopts that state;
@@ -624,8 +630,9 @@ Dialogue failure feedback records the full public source references of the
 failed batch. Editing or deleting any captured source clears that feedback at
 history reconciliation; an unrelated append after the captured prefix does not
 reset the failed batch or its attempt limit. Dialogue and visual work have
-independent retry budgets. A stalled dialogue batch does not prevent image
-pressure from scheduling a visual summary.
+independent retry budgets. When a dialogue batch stalls, older images can
+still be summarized under image pressure or when original tokens exceed the
+shared trigger. The current input remains protected.
 
 For experimental deployments, the server option
 `duplex_session.model_custom_options.history_summary_during_audio: true` lets

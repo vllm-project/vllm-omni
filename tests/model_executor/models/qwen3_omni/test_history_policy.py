@@ -253,6 +253,7 @@ async def test_unchanged_revision_skips_history_work_but_edits_and_progress_reco
         assert plugin.auxiliary_policy(state=state, history_revision=1, history=history) == initial
     assert reconcile.call_count == validate.call_count == work.call_count == 0
     request = await owner.prepare(state.history_policy_state)
+    assert work.call_count == 0
     assert owner.apply(state.history_policy_state, request, completion())
     bind_history(state.history_policy_state, history)
     following = plugin.auxiliary_policy(state=state, history_revision=1, history=history)
