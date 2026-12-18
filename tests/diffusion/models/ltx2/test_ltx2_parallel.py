@@ -533,7 +533,7 @@ class TestCFGParallelForwardPath:
                 audio_latents=audio_latents,
                 output_type="latent",
             ),
-            request_id="ltx23-cfg-parallel-forward-test",
+            request_id="dummy_req_id/ltx23-cfg-parallel-forward-test",
         )
 
         output = pipe.forward(DiffusionRequestBatch(requests=[req]), sigmas=[0.25, 0.25])[0]
