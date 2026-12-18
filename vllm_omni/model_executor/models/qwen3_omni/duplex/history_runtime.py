@@ -182,10 +182,9 @@ class QwenHistoryRuntime:
         last = 0
         encoded = payload.get("audio")
         turns = state.turns
-        unanswered = has_unanswered_user_input(state.history)
         current_contents = []
         unbound_contents = []
-        current_start = turns[-1][0] if unanswered else len(state.history)
+        current_start = state.foreground_start
         for message in state.history[current_start:]:
             if has_audio(message):
                 content = message.get("content")
@@ -201,18 +200,20 @@ class QwenHistoryRuntime:
             # Preserve known bindings; this fallback only fills missing sources.
             sources.append((tuple(unbound_contents), payload))
         valid = set(turns)
+        if current_start < len(state.history):
+            valid.add((current_start, len(state.history)))
         valid.update((state.processed, end) for start, end in turns if start < state.processed < end)
         for start, end in self.policy.select(state, self.limits):
             if (start, end) not in valid or start < last:
                 raise ValueError("History policy selected invalid or unordered turn ranges")
             last = end
-            is_current = end == len(state.history) and unanswered
+            is_current = end == len(state.history) and start >= current_start
             group = PromptGroup.from_history(
                 state,
                 start,
                 end,
                 sources,
-                preserve_images=is_current or (end == len(state.history) and is_camera_observation(state.history[-1])),
+                preserve_images=is_current,
             )
             if group is None and is_current:
                 raise DuplexRuntimeConfigError("Current input contains unavailable audio without a transcript")
@@ -222,7 +223,7 @@ class QwenHistoryRuntime:
             raise ValueError("History policy must preserve the current turn")
         if submitted and not current_contents:
             audio_message = {"role": "user", "content": [{"type": "audio"}]}
-            if groups and unanswered:
+            if groups and current_start < len(state.history):
                 current = groups.pop()
                 groups.append(
                     PromptGroup(
@@ -866,11 +867,22 @@ class QwenHistoryRuntime:
             prompt, count, temperature = self._render_compression(
                 group, "", visual_notes=work.source.kind == "long", decoded=decoded[: len(group.images)]
             )
-            if count + self.limits.max_visual_summary_tokens <= self.max_model_len:
+            remaining = self.max_model_len - count
+            single_note = work.source.kind == "long" and len(group.messages) == 1
+            if remaining >= self.limits.max_visual_summary_tokens or (single_note and remaining > 0):
                 source = replace(work.source, covered_ids=work.source.covered_ids[: len(group.messages)])
                 return prompt, count, temperature, replace(work, source=source)
             group = replace(group, messages=group.messages[:-1], images=group.images[:-1])
         return None
+
+    @staticmethod
+    def _promote_visual_note(state: QwenHistoryState, work: VisualWork) -> bool:
+        """Retain the oldest complete note when even a singleton merge cannot finish."""
+        if work.source is None or work.source.kind != "long" or not state.visual.matches(work):
+            return False
+        source = replace(work.source, covered_ids=work.source.covered_ids[:1])
+        (note,) = state.visual.resolved(state.visual.memory.mid_term[:1])
+        return state.publish(replace(work, source=source), note.text, note.token_count)
 
     async def _prepare_visual(self, state: QwenHistoryState, work: VisualWork) -> DuplexAuxiliaryRequest | None:
         visual = state.visual
@@ -911,6 +923,7 @@ class QwenHistoryRuntime:
         group = PromptGroup.from_visual(entries, work.inputs, state.history)
         result = await self._joined_worker(self._render_visual, work, group)
         if result is None:
+            self._promote_visual_note(state, work)
             return None
         prompt, count, temperature, work = result
         if not visual.matches(work):
@@ -925,12 +938,13 @@ class QwenHistoryRuntime:
         state.counts["planned_visual_requests" if visual else "planned_requests"] += 1
         state.counts["planned_input_tokens"] += count
         penalty = self.limits.visual_summary_repetition_penalty if visual else 1.0
+        output_limit = self.limits.max_visual_summary_tokens if visual else self.limits.max_dialogue_summary_tokens
         return DuplexAuxiliaryRequest(
             stage_id=0,
             prompt=prompt,
             sampling_params=SamplingParams(
                 temperature=temperature,
-                max_tokens=self.limits.max_visual_summary_tokens if visual else self.limits.max_dialogue_summary_tokens,
+                max_tokens=min(output_limit, self.max_model_len - count),
                 repetition_penalty=self._retry_penalty(state, work, penalty),
                 output_kind=RequestOutputKind.FINAL_ONLY,
                 detokenize=True,
@@ -971,7 +985,9 @@ class QwenHistoryRuntime:
         retry = self._retry_for(state, work)
         return retry is not None and retry.attempts >= MAX_COMPRESSION_ATTEMPTS
 
-    def _reject_truncated(self, state: QwenHistoryState, work: HistoryWork | VisualWork) -> None:
+    def _reject_truncated(
+        self, state: QwenHistoryState, work: HistoryWork | VisualWork, output_limit: int | None
+    ) -> None:
         key = self._retry_key(work)
         previous = self._retry_for(state, work)
         attempts = previous.attempts + 1 if previous is not None else 1
@@ -984,6 +1000,13 @@ class QwenHistoryRuntime:
             state.compression_retry = CompressionRetry(key, attempts, sources=work.sources)
         if attempts == MAX_COMPRESSION_ATTEMPTS:
             state.token_plan = None
+            if (
+                isinstance(work, VisualWork)
+                and output_limit is not None
+                and output_limit < self.limits.max_visual_summary_tokens
+                and self._promote_visual_note(state, work)
+            ):
+                return
             state.counts["stalled_summaries"] += 1
             logger.warning(
                 "Qwen history summary stalled after %d length rejections; "
@@ -1079,7 +1102,10 @@ class QwenHistoryRuntime:
             if work is not proposal.selected and self._retry_exhausted(state, work):
                 return None
             if isinstance(work, VisualWork):
+                before = len(state.visual.memory.mid_term)
                 request = await self._prepare_visual(state, work)
+                if request is None and len(state.visual.memory.mid_term) < before:
+                    continue
             else:
                 request = await self._prepare_dialogue(state, work, audio_provider)
                 if request is None and state.processed > work.start:
@@ -1177,7 +1203,7 @@ class QwenHistoryRuntime:
             return False
         completion = next(iter(getattr(output, "outputs", ()) or ()), None)
         if getattr(completion, "finish_reason", None) == "length":
-            self._reject_truncated(state, work)
+            self._reject_truncated(state, work, getattr(request.sampling_params, "max_tokens", None))
         else:
             result = self._validated_summary((getattr(completion, "text", "") or "").strip(), work)
             if result is not None:

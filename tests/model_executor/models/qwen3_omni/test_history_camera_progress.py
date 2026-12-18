@@ -247,7 +247,8 @@ async def test_camera_traffic_does_not_clear_a_pending_question(history_session,
 
 
 @pytest.mark.asyncio
-async def test_response_after_camera_only_history_is_fully_processed(history_session):
+@pytest.mark.parametrize("system,question", [(False, False), (True, False), (False, True), (True, True)])
+async def test_response_after_camera_only_history_is_fully_processed(history_session, system, question):
     h = history_session
     owner = runtime(compression_trigger_tokens=32)
     owner.max_images = 1
@@ -257,7 +258,23 @@ async def test_response_after_camera_only_history_is_fully_processed(history_ses
     await deliver_summary(h, auxiliary_submissions(h)[0], "A red square.")
     state = h.runner.model_state.history_policy_state
     await wait_until(lambda: state.processed == 1)
+    instruction = " ".join(["Describe the score."] * 8)
+    if system:
+        content = [{"type": "input_text", "text": instruction}]
+        await h.run(CreateItem(item={"id": "rules", "type": "message", "role": "system", "content": content}))
+        await wait_until(lambda: len(auxiliary_submissions(h)) == 2)
+        await deliver_summary(h, auxiliary_submissions(h)[1], "The user requested a description.")
+        await wait_until(lambda: state.processed == 2)
+    if question:
+        content = [{"type": "input_text", "text": "What is visible?"}]
+        await h.run(CreateItem(item={"id": "ask", "type": "message", "role": "user", "content": content}))
     await h.run(CreateResponse())
     foreground = [item for item in h.port.submissions if item not in auxiliary_submissions(h)]
     assert len(foreground) == 1
-    assert len(foreground[0].prompt["multi_modal_data"]["image"]) == 1
+    prompt = foreground[0].prompt
+    (frame,) = prompt["multi_modal_data"]["image"]
+    assert frame.getpixel((0, 0)) == (255, 0, 0)
+    if system:
+        assert instruction in prompt["prompt"]
+    if question:
+        assert "What is visible?" in prompt["prompt"]

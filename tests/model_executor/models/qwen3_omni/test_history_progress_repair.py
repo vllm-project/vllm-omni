@@ -2,11 +2,15 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Observed summary failures must change the next attempt without losing sources."""
 
+from dataclasses import replace
+
 import pytest
 
 from tests.model_executor.models.qwen3_omni.test_history_multimodal import image_message
 from tests.model_executor.models.qwen3_omni.test_history_policy import completion, runtime, sync_history, text_history
 from tests.model_executor.models.qwen3_omni.test_history_visual_failures import state_for
+from vllm_omni.engine.duplex.plugin import DuplexInputCapacityError
+from vllm_omni.model_executor.models.qwen3_omni.duplex.history_runtime import MAX_COMPRESSION_ATTEMPTS
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -268,6 +272,7 @@ async def test_reply_after_processed_camera_can_be_rendered_and_summarized():
     sync_history(state, history)
     prompt = owner.build_foreground(owner.foreground(state, {}), {}, 64)
     assert "It is red." in prompt["prompt"]
+    assert not prompt.get("multi_modal_data", {}).get("image")
     dialogue = await owner.prepare(state)
     assert dialogue is not None and "It is red." in dialogue.prompt["prompt"]
     assert owner.apply(state, dialogue, completion("The assistant identified red."))
@@ -290,3 +295,87 @@ async def test_stalled_dialogue_does_not_block_visual_token_trigger(frames):
     assert state.compression_retry == retry
     assert state.processed == 0
     assert owner.policy_for(state, history) is None
+
+
+@pytest.mark.asyncio
+async def test_latest_frame_and_separate_question_take_priority_over_visual_notes():
+    owner = runtime(max_model_len=1024, recent_messages=1, max_images_per_summary=1)
+    state = state_for(owner)
+    frames = camera_frames(3)
+    frames[-1]["content"][-1] = image_message("blue")["content"][0]
+    sync_history(state, frames)
+    for label in ("first", "second"):
+        request = await owner.prepare(state)
+        assert owner.apply(state, request, completion(label + "R" * 1600))
+    sync_history(state, [*frames, {"role": "user", "content": "What is the score?"}])
+    context = owner.foreground(state, {})
+    prompt = owner.build_foreground(context, {}, 64)
+    (frame,) = prompt["multi_modal_data"]["image"]
+    assert frame.getpixel((0, 0)) == (0, 0, 255)
+    assert "What is the score?" in prompt["prompt"]
+    assert "firstRR" not in prompt["prompt"] and "secondRR" in prompt["prompt"]
+    with pytest.raises(DuplexInputCapacityError):
+        owner.build_foreground(context, {}, 920)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["complete", "truncated", "no_space"])
+async def test_oversized_visual_note_does_not_block_new_frames(outcome, monkeypatch):
+    owner = runtime(
+        max_model_len=6144,
+        recent_messages=1,
+        max_images_per_summary=1,
+        max_visual_summary_tokens=4096,
+        visual_summaries_per_merge=2,
+    )
+    state = state_for(owner)
+    frames = camera_frames(4)
+    sync_history(state, frames)
+    first = "R" * 12000
+    for note in (first, "Next scene."):
+        request = await owner.prepare(state)
+        assert owner.apply(state, request, completion(note))
+    expected = first
+    if outcome == "no_space":
+        original = owner.policy.build_compression
+
+        def large_merge_prompt(batch, previous, limits):
+            prompt = original(batch, previous, limits)
+            return replace(prompt, instructions="P" * 13000) if batch[0].is_visual_note else prompt
+
+        monkeypatch.setattr(owner.policy, "build_compression", large_merge_prompt)
+    else:
+        for _ in range(MAX_COMPRESSION_ATTEMPTS):
+            request = await owner.prepare(state)
+            assert request.model_source.source.kind == "long"
+            assert len(request.model_source.source.covered_ids) == 1
+            assert first in request.prompt["prompt"] and "Next scene." not in request.prompt["prompt"]
+            tokens = len(owner.processor.tokenizer(text=[request.prompt["prompt"]])["input_ids"][0])
+            assert request.sampling_params.max_tokens == owner.max_model_len - tokens
+            if outcome == "complete":
+                expected = "Short scene."
+                assert owner.apply(state, request, completion(expected))
+                break
+            assert not owner.apply(state, request, completion("cut off", "length"))
+    request = await owner.prepare(state)
+    assert [note.text for note in state.visual.summaries()] == [expected, "Next scene."]
+    assert len(state.visual.memory.long_term) == 1
+    assert len(state.visual.memory.mid_term) == 1
+    assert request.model_source.source.kind == "frames"
+    assert request.sampling_params.max_tokens == 4096
+    assert owner.apply(state, request, completion("Third scene."))
+    assert state.visual.covered == 3
+    sync_history(state, [*frames, {"role": "user", "content": "Which frame?"}])
+    prompt = owner.build_foreground(owner.foreground(state, {}), {}, 3200)
+    assert "Which frame?" in prompt["prompt"] and "cut off" not in prompt["prompt"]
+    images = prompt["multi_modal_data"]["image"]
+    assert len(images) == 1
+    assert owner._input_tokens(prompt["prompt"], [], images) + 3200 <= owner.max_model_len
+    if outcome != "complete":
+        assert first not in prompt["prompt"]
+        assert state.visual.summaries()[0].text == first
+
+    session = state._test_session
+    session.delete_history_item("source-0")
+    sync_history(state, list(session.history), session=session)
+    assert [note.text for note in state.visual.summaries()] == ["Next scene.", "Third scene."]

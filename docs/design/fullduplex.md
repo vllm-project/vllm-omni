@@ -388,13 +388,19 @@ clients can retry the remaining input without submitting a new user item.
 Background dialogue and visual compression preserve a question until its
 assistant reply. Standalone camera observations are independently complete
 groups while no question is pending. When a question follows a camera frame,
-background compression protects the latest frame along with the question. The foreground builder tries the complete
-selected suffix once, then bisects its length if it exceeds token or media
-limits. Each check uses the exact Qwen template and expanded media tokens;
-images are not preprocessed once per intermediate prefix. For image-only
-counts, the runtime uses the image processor's native patch-geometry method,
-expands the same image markers and tokenizes the resulting text. It does not
-compute pixel features that would be discarded after counting. Mixed audio,
+background compression protects the latest frame along with the question.
+For a response, Qwen keeps the latest standalone frame, any intervening
+system instructions and the pending question together. This also covers a
+bare response request after the frame and instructions have been summarized.
+An assistant reply ends this protection. Older summaries can be omitted from
+the request to make room for the original frame and reserved output.
+The foreground builder tries the complete selected suffix once, then bisects
+its length if it exceeds token or media limits. Each check uses the exact Qwen
+template and expanded media tokens. For image-only counts, the runtime avoids
+preprocessing images for each intermediate prefix. It uses the image
+processor's native patch-geometry method, expands the same image markers and
+tokenizes the resulting text. It does not compute pixel features that would
+be discarded after counting. Mixed audio,
 unsupported image processors and unusual media markers retain the complete
 processor path. The engine still extracts the image features used for inference.
 `chunk_messages` is a batch target:
@@ -539,7 +545,7 @@ overriding compression.
 
 For each foreground answer or background summary, the input and reserved
 output must fit within stage 0's `max_model_len`. For example, with `max_model_len`
-set to 65536 and `max_visual_summary_tokens` set to 4096, a visual summary
+set to 65536 and `max_visual_summary_tokens` set to 4096, a frame summary
 request can use up to 61440 input tokens, including instructions and frame labels.
 
 When the combined cost of remaining originals crosses 15360 tokens, Qwen
@@ -642,10 +648,11 @@ A length rejection feeds back into the next compression attempt. Visual retries
 use a smaller source prefix, retaining the other frames for later work. Both
 visual and dialogue retries increase repetition penalty by 0.05 per rejection,
 starting from at least 1.0. The changed attempt gets a fresh scheduling identity.
-Eight consecutive length rejections for the same source mark compression as
-stalled and stop that source's retries until it changes. Original evidence and
-previous valid memory remain retained; this failure state does not establish
-successful compression or free history capacity.
+Eight consecutive length rejections stop retries for the same source.
+If a single visual note needed a reduced output reservation, Qwen retains
+the previously validated note in long-term memory and continues with later
+sources. Other exhausted sources remain stalled until they change. Their
+original evidence and previous valid memory remain available.
 Dialogue failure feedback records the full public source references of the
 failed batch. Editing or deleting any captured source clears that feedback at
 history reconciliation; an unrelated append after the captured prefix does not
@@ -682,8 +689,8 @@ can be summarized earlier. The hard request limits still apply.
 Fully summarized standalone camera observations add no per-frame placeholders
 to the foreground prompt or the source count. Mixed questions, decoding
 failures and partially covered observations retain their text and markers.
-If a deletion makes an earlier frame current again, Qwen uses the original
-image for that response.
+A current frame is always rendered from its original image, including when
+deleting a newer message makes an earlier frame current again.
 
 Counting runs in joined CPU workers. Dialogue targets sum the rendered token
 costs of complete original turns, including their chat templates and expanded
@@ -702,9 +709,16 @@ observations arrive without repeatedly invalidating older eligible material.
 Visual frame batches and visual-note merges ignore
 `dialogue_input_tokens_per_summary`. Qwen selects eligible visual sources
 before fitting the dialogue batch. The image count or summary group size
-limits the candidate batch. The full visual prompt plus
-`max_visual_summary_tokens` must fit within `max_model_len`. Remaining sources
-stay pending. `compression_trigger_tokens` still counts visual inputs when deciding
+limits the candidate batch. Qwen shrinks each batch until its rendered prompt
+and `max_visual_summary_tokens` fit within `max_model_len`. Remaining sources
+stay pending. If even the oldest visual note alone cannot fit with that output
+reservation, Qwen limits its consolidation output to the remaining tokens.
+If the prompt leaves no space for output, Qwen moves that complete note into
+long-term memory unchanged. The same retention limit and foreground fitting
+rules apply to these notes. Later frames can still be summarized with the full
+output reservation.
+
+`compression_trigger_tokens` still counts visual inputs when deciding
 whether retained history needs compression. Visual planning also counts original
 images independently to retain a recent suffix within that token target rather
 than summarizing the entire eligible range. Image-count pressure can trigger

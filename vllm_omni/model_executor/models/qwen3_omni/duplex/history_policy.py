@@ -26,7 +26,6 @@ from vllm_omni.model_executor.models.qwen3_omni.duplex.history_state import (
     completed_history_end,
     has_audio,
     is_camera_observation,
-    turn_ranges,
 )
 
 FULL_HISTORY_POLICY = "full_history"
@@ -405,7 +404,7 @@ class BoundedRecentPolicy(NonCompressingHistoryPolicy):
         """Offer all turns; the renderer fits the most recent ones to context."""
         # The equal-budget control uses the available context rather than the
         # legacy 16-message cap. Rendering removes oldest complete turns.
-        return turn_ranges(state.history)
+        return state.foreground_turns()
 
 
 class FullHistoryPolicy(NonCompressingHistoryPolicy):
@@ -495,9 +494,7 @@ class IncrementalHistoryPolicy(QwenHistoryPolicy):
 
     def select(self, state: QwenHistoryState, limits: HistoryLimits) -> list[tuple[int, int]]:
         """Offer the unsummarized suffix or the latest camera input for a response."""
-        if state.turns and state.processed == len(state.history) and is_camera_observation(state.history[-1]):
-            return [state.turns[-1]]
-        return state.remaining_turns()
+        return state.foreground_turns(state.processed)
 
     def next_batch(self, state: QwenHistoryState, limits: HistoryLimits, *, max_audio: int) -> tuple[int, int] | None:
         """Prioritize completed media turns at the request limit or byte trigger."""

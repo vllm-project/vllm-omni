@@ -176,7 +176,11 @@ def completed_history_end(history: Sequence[Message]) -> int:
     """
     if not has_unanswered_user_input(history):
         return len(history)
-    start = turn_ranges(history)[-1][0]
+    return _include_preceding_camera(history, turn_ranges(history)[-1][0])
+
+
+def _include_preceding_camera(history: Sequence[Message], start: int) -> int:
+    """Extend a question or a bare response request back to its latest frame."""
     for index in range(start - 1, -1, -1):
         if history[index].get("role") != "system":
             return index if is_camera_observation(history[index]) else start
@@ -308,6 +312,22 @@ class QwenHistoryState:
     def processed(self) -> int:
         """Dialogue progress in Session positions, independent of image admission."""
         return len(self.processed_sources)
+
+    @property
+    def foreground_start(self) -> int:
+        """First mandatory message, including a camera-only request awaiting a reply."""
+        start = self.turns[-1][0] if self.turns else 0
+        if not has_unanswered_user_input(self.history[start:]):
+            start = len(self.history)
+        return _include_preceding_camera(self.history, start)
+
+    def foreground_turns(self, processed: int = 0) -> list[tuple[int, int]]:
+        """Keep the pending input together even if compression already passed it."""
+        start, end = self.foreground_start, len(self.history)
+        groups = [(max(begin, processed), stop) for begin, stop in self.turns if processed < stop <= start]
+        if start < end:
+            groups.append((start, end))
+        return groups
 
     def remaining_turns(self) -> list[tuple[int, int]]:
         """A late reply can extend the last processed camera turn."""
