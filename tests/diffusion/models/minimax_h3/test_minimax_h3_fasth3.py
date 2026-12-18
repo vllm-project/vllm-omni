@@ -530,13 +530,16 @@ def test_tile64_admission_admits_a_device_whose_soc_version_cannot_be_read(tmp_p
 @pytest.mark.parametrize(
     "kwargs,message",
     [
-        ({"present": None}, "NPU VSA requires torch_npu"),
+        # Anchored: the unanchored form is a prefix of the absent-symbol
+        # message below, so pytest.raises(match=...), which is re.search,
+        # would accept either and the two cases could not be told apart.
+        ({"present": None}, r"requires torch_npu$"),
         ({"present": False}, "requires torch_npu.npu_block_sparse_attention"),
         ({"soc": "A5"}, "Atlas A3 only"),
     ],
 )
 def test_tile64_admission_enforces_the_operator_and_soc_checks(tmp_path, monkeypatch, kwargs, message):
-    """``require_npu_tile64_sparse``'s two refusals, driven through the path that reaches them.
+    """``require_npu_tile64_sparse``'s three refusals, driven through the path that reaches them.
 
     Both are already tested by calling the function and through the resolver's
     parametrization.  Neither of those is the path a deployment takes, and this
