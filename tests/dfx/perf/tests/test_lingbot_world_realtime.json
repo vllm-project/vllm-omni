@@ -236,7 +236,7 @@
   },
   {
     "test_name": "test_lingbot_world_realtime_cuda_usp4_fast_clean_kv",
-    "description": "4x H100 SM90 fast path with three latents per block, full clean KV and no last-step reuse. The H100 baseline uses Buildkite build 22406 at 757fb6855, one 8-chunk warmup followed by three 40-chunk sessions. Values are direct measurements rounded to six decimals. The runner applies its 10% tolerance once.",
+    "description": "4x H100 SM90 fast path with three latents per block, full clean KV and no last-step reuse. Five metrics use build 22406 at 757fb6855. Across three runs at 3461b2463, build 22881 had the highest steady P95 and build 22913 attempt 2 had the lowest FPS. DFX applies 10% tolerance once to the measurements rounded to six decimals.",
     "mark": [
       {
         "hardware_marks": {
@@ -311,10 +311,10 @@
             "request_throughput": 0.045952,
             "mean_e2el_ms": 21761.556699,
             "mean_video_ttfc_ms": 1526.973085,
-            "min_video_fps": 21.835784,
+            "min_video_fps": 18.794632,
             "mean_video_rtf": 0.547404,
             "mean_video_steady_interval_ms": 521.035477,
-            "p95_video_steady_interval_ms": 528.214587
+            "p95_video_steady_interval_ms": 692.404436
           }
         }
       }

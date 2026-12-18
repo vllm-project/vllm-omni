@@ -406,9 +406,12 @@ The H100 scaling comparison uses two cases from
 Both H100 cases use the SM90 fast path with selective FP8, SageAttention,
 grouped width-sharded VAE decoding and 160-token pages. Each three-latent
 block runs four probes and a full clean KV update with last-step reuse off.
-Each case checks seven metrics against its own H100 measurement from
-[build 22405](https://buildkite.com/vllm/vllm-omni/builds/22405) on two cards and
-[build 22406](https://buildkite.com/vllm/vllm-omni/builds/22406) on four cards.
+The two-card case uses all seven metrics from
+[build 22405](https://buildkite.com/vllm/vllm-omni/builds/22405). The four-card
+case keeps five metrics from [build 22406](https://buildkite.com/vllm/vllm-omni/builds/22406).
+To account for variability across three four-card runs at `3461b2463`, it uses
+the highest steady P95 (692.404436 ms) from [build 22881](https://buildkite.com/vllm/vllm-omni/builds/22881)
+and the lowest FPS (18.794632) from [build 22913, attempt 2](https://buildkite.com/vllm/vllm-omni/builds/22913/list?jid=01a28453-0e0a-4abd-9b6b-0adbc2345b52).
 The runner applies the 10% tolerance once and fails if the matching baseline is missing.
 
 The existing 2x H100 control `test_lingbot_world_realtime_cuda` keeps its
