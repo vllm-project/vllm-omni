@@ -4840,6 +4840,50 @@ def test_delete_removes_the_latents_of_ids_the_video_store_no_longer_holds(
     assert test_client.delete(f"/v1/videos/{orphan}").status_code == 404
 
 
+def test_ttl_expiration_removes_the_latents_of_expired_videos(
+    test_client, monkeypatch, mocker: MockerFixture, tmp_path
+):
+    _mock_encode_video_bytes(mocker)
+    handler = test_client.app.state.openai_serving_video
+    latents = tmp_path / "latents"
+    latents.mkdir()
+    _serve_latent_directory(handler._engine_client, latents)
+    storage = LocalStorageTTLManager(storage_path=str(tmp_path / "ttl"), ttl_seconds=60, sweep_interval_seconds=3600)
+    monkeypatch.setattr(api_server, "STORAGE_MANAGER", storage)
+    monkeypatch.setattr(video_generation_helpers, "STORAGE_MANAGER", storage)
+
+    async def start_storage():
+        await storage.start(on_expire=video_generation_helpers._video_expiry(handler))
+        await asyncio.sleep(0)
+
+    def continue_from(source):
+        data = {"prompt": "Continue.", "extra_params": json.dumps({"continue_from": source})}
+        return test_client.post("/v1/videos", data=data)
+
+    test_client.portal.call(start_storage)
+    try:
+        jobs = []
+        for _ in range(2):
+            job = test_client.post("/v1/videos", data={"prompt": "A lighthouse at dusk."}).json()["id"]
+            _wait_for_status(test_client, job, VideoGenerationStatus.COMPLETED.value)
+            (latents / f"{job}.pt").write_bytes(b"latents")
+            jobs.append(job)
+        expired, retained = jobs
+        old_mtime = time.time() - 70
+        os.utime(storage.get_full_file_path(expired), (old_mtime, old_mtime))
+        assert test_client.portal.call(storage._sweep_once, time.time() - 60) == 1
+
+        assert sorted(path.name for path in latents.iterdir()) == [f"{retained}.done", f"{retained}.pt"]
+        response = continue_from(expired)
+        assert response.status_code == 400 and "is unknown or has not completed" in response.text
+        assert test_client.delete(f"/v1/videos/{expired}").status_code == 404
+        response = continue_from(retained)
+        assert response.status_code == 200
+        _wait_for_status(test_client, response.json()["id"], VideoGenerationStatus.COMPLETED.value)
+    finally:
+        test_client.portal.call(storage.stop)
+
+
 @pytest.mark.parametrize("outcome", ["failed", "in_flight"])
 def test_failed_and_deleted_jobs_remove_the_latents_they_wrote(test_client, mocker: MockerFixture, tmp_path, outcome):
     engine = test_client.app.state.openai_serving_video._engine_client

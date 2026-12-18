@@ -568,7 +568,9 @@ curl -s http://localhost:8091/v1/videos \
   longer holds, such as one from before a restart, it removes them only when
   `<id>.done` exists and returns 404 otherwise. After a restart, an id is
   accepted as `continue_from` only when both files exist. The API server and
-  every DiT rank must see the same directory. Nothing prunes it.
+  every DiT rank must see the same directory. When storage expiration
+  (`VLLM_OMNI_SERVER_STORAGE__FILE_TTL`) deletes a video, both files go with
+  it; nothing else prunes the directory.
 
 ### MiniMax H3 Early-Only Video Conditioning (`keep_steps`)
 

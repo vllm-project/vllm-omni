@@ -29,7 +29,7 @@ import math
 import os
 import tempfile
 import time
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from contextlib import suppress
 from http import HTTPStatus
 from numbers import Integral
@@ -672,6 +672,18 @@ def _forget_latent_source(handler: OmniOpenAIServingVideo | None, video_id: str,
     except (OSError, ValueError) as exc:
         logger.warning("Could not remove the persisted latents of video %s: %s", video_id, exc)
     return removed
+
+
+def _video_expiry(handler: OmniOpenAIServingVideo | None) -> Callable[[list[str]], Awaitable[None]]:
+    if not getattr(handler, "supports_latent_continuation", False) or not getattr(handler, "latent_cache_dir", None):
+        return VIDEO_STORE.remove_many
+
+    async def expire(video_ids: list[str]) -> None:
+        for video_id in video_ids:
+            _forget_latent_source(handler, video_id)
+        await VIDEO_STORE.remove_many(video_ids)
+
+    return expire
 
 
 def _validate_latent_edit_inputs(
