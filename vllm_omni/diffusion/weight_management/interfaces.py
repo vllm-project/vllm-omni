@@ -18,7 +18,7 @@ import enum
 from collections.abc import Mapping
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING, Literal, Protocol
 
 import torch
 from torch import nn
@@ -29,17 +29,24 @@ if TYPE_CHECKING:
 
     from vllm_omni.diffusion.data import OmniDiffusionConfig
     from vllm_omni.diffusion.weight_management.components import ComponentCatalog
-    from vllm_omni.diffusion.weight_management.host import (
-        Election,
-        ElectionRecord,
-        HostLayout,
-        LocalRecord,
-        MemoryRange,
-        SharePlan,
-    )
-    from vllm_omni.diffusion.weight_management.loader import ExpectedManifest, FinalManifest, Preflight
+    from vllm_omni.diffusion.weight_management.host import HostLayout, LocalRecord, MemoryRange
+    from vllm_omni.diffusion.weight_management.host.election import Election, ElectionRecord
+    from vllm_omni.diffusion.weight_management.host.share import SharePlan
+    from vllm_omni.diffusion.weight_management.loader.manifest import ExpectedManifest, WriteGroup
+    from vllm_omni.diffusion.weight_management.loader.manifest import FinalManifest as FinalManifest
+    from vllm_omni.diffusion.weight_management.loader.reader import Preflight
     from vllm_omni.diffusion.weight_management.offload import PlacementPlan, Unit
     from vllm_omni.diffusion.weight_management.policy import OffloadPolicy
+
+
+def valid_layout(shape: tuple[int, ...], stride: tuple[int, ...]) -> bool:
+    """Check the rank and nonnegative dimensions required by strided storage."""
+    return len(shape) == len(stride) and all(value >= 0 for value in (*shape, *stride))
+
+
+def storage_span(shape: tuple[int, ...], dtype: torch.dtype, stride: tuple[int, ...]) -> int:
+    """Calculate a nonnegative-strided tensor's storage span without allocating."""
+    return 0 if 0 in shape else (1 + sum((size - 1) * step for size, step in zip(shape, stride))) * dtype.itemsize
 
 
 class WeightBackend(str, enum.Enum):
@@ -107,6 +114,7 @@ class Topology:
     world_size: int
     records: tuple[LocalRecord, ...]  # ordered by rank, length == world_size
     coordinates: tuple[RankCoordinates, ...]  # ordered by rank, length == world_size
+    replica_startup_id: str = ""
 
 
 @dataclass(frozen=True)
@@ -119,6 +127,8 @@ class RankFingerprints:
     # component name -> digest of this component's AllGather Units, their layout and Transport (RFC 04 section 2);
     # only components that have allgather Units; content identity is grouped by content_identities above
     collective: Mapping[str, str]
+    write_groups: tuple[WriteGroup, ...] = ()
+    local_host_tensors: tuple[str, ...] = ()
 
 
 Fingerprints = tuple[RankFingerprints, ...]  # ordered by rank
@@ -212,11 +222,23 @@ class Offloader(Protocol):
         """Configure compilation targets after commit (step 12)."""
 
 
+@dataclass(frozen=True)
+class WritePartition:
+    """A thin tensor's owned physical byte interval and confirmed shard group."""
+
+    start: int
+    stop: int
+    group: ProcessGroup
+
+
 class LoadTransaction(Protocol):
     """Owner of the host storage and of every runtime resource until commit."""
 
     def target(self, tensor_key: str) -> torch.Tensor | None:
         """Write target for a host-resident tensor; None for device-resident or HSDP-managed tensors."""
+
+    def write_partition(self, tensor_key: str) -> WritePartition | None:
+        """Return thin shard ownership, including empty ownership; None means complete writes."""
 
     def commit(self, final_manifest: FinalManifest) -> OffloadRuntime:
         """Hand every resource over to the returned runtime; on failure resources stay here."""
@@ -242,6 +264,37 @@ class OffloadRuntime(Protocol):
 
     def after_wake(self) -> None:
         """Called after the worker wakes up."""
+
+
+@dataclass(frozen=True)
+class HostUnitRequest:
+    """Canonical component tensors assigned to one private host Unit."""
+
+    unit_id: str
+    component: str
+    backend: Literal["local", "sharded"]
+    tensors: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class ShardedComponentRequest:
+    """Estimated component coordinates and cold path for host preflight."""
+
+    component: str
+    group_size: int
+    group_index: int
+    cold_start: Literal["thin", "full_then_trim"]
+
+
+@dataclass(frozen=True)
+class HostRequest:
+    """Host allocations and bounded transient demand from the placement plan."""
+
+    units: tuple[HostUnitRequest, ...]
+    sharded: Mapping[str, ShardedComponentRequest]
+    staging_bytes: int
+    transient_bytes: int
+    shapes_final: bool
 
 
 class HostWeightManager(Protocol):
@@ -274,6 +327,9 @@ class HostStorage(Protocol):
 
     def view(self, tensor_key: str) -> torch.Tensor:
         """Write target (or read-only view) for a tensor key."""
+
+    def owned_interval(self, tensor_key: str) -> tuple[int, int] | None:
+        """Return the thin tensor-relative byte interval, or None for complete writes."""
 
     def ranges(self, unit: Unit) -> list[MemoryRange]:
         """Byte ranges of one Unit in this process."""
