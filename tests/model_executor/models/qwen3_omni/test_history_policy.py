@@ -93,6 +93,46 @@ def seed_summary(state, text):
 
 
 @pytest.mark.parametrize("policy", ["incremental", "bounded_recent"])
+@pytest.mark.parametrize("deleted", ["earlier", "question"])
+@pytest.mark.parametrize("owned", [False, True])
+def test_tool_source_survives_history_renumbering(policy, deleted, owned):
+    plugin = Qwen3OmniDuplexPlugin(lambda *args: "")
+    owner = plugin._history_runtime = runtime(policy)
+    config = DuplexSessionConfig(model="test")
+    session = DuplexEngineSession(session_id="tool-source", config=config)
+    session.register_history_item("earlier", {"role": "user", "content": "Earlier"})
+    session.register_history_item("question", {"role": "user", "content": "Taipei"})
+    length, source = session.tool_history_anchor()
+    pending = plugin.note_published_function_call({}, call_id="a", history_len=length, source_id=source)
+    session.register_history_item("next", {"role": "user", "content": "Tokyo"})
+    session.delete_history_item(deleted)
+    session.register_history_item(deleted, {"role": "user", "content": "Paris"})
+    active = plugin.runtime_config_for_function_output(
+        config,
+        pending,
+        {"call_id": "a", "name": "weather", "arguments": "{}", "output": "sun"},
+        history_len=len(session.history),
+    )
+    if owned:
+        turn = active.pop("qwen_tool_turns")[0]
+        active["qwen_tool_turns_inflight"] = [dict(turn, response_id="old")]
+    state = plugin.create_session_state().history_policy_state
+    sync_history(state, list(session.history), session=session)
+    prompt = owner.build_foreground(owner.foreground(state, {}), active, 32)
+    messages = json.loads(prompt["prompt"])
+    inflight = prompt["_qwen_tool_turns_inflight"]
+    if deleted == "earlier":
+        assert messages[0]["content"][0]["text"] == "Taipei"
+        assert messages[1]["tool_calls"][0]["id"] == "a"
+        assert messages[2]["content"] == "sun"
+        assert messages[3]["content"][0]["text"] == "Tokyo"
+        assert len(inflight) == 1
+    else:
+        assert [m["content"][0]["text"] for m in messages] == ["Earlier", "Tokyo", "Paris"]
+        assert [turn.get("response_id") for turn in inflight] == (["old"] if owned else [])
+
+
+@pytest.mark.parametrize("policy", ["incremental", "bounded_recent"])
 @pytest.mark.parametrize("clipped,late", [(False, False), (True, False), (True, True)])
 def test_active_tool_history_order(policy, clipped, late):
     from vllm_omni.model_executor.models.qwen3_omni.duplex.plugin import _tool_turn

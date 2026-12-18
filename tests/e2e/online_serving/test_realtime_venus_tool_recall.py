@@ -156,6 +156,7 @@ async def _run_recall(
             "realtime_tools": [TOOL],
             "listen_prob_scale": 0.93,
             "sliding_window_mode": mode,
+            **({"basic_dual_span": True} if mode == "basic" and media_seconds else {}),
             "basic_window_high_tokens": 4096,
             "basic_window_low_tokens": 3072,
         },

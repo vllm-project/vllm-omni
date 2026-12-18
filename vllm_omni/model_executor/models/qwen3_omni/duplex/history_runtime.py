@@ -74,6 +74,7 @@ class HistoryPrompt:
     groups: tuple[PromptGroup, ...]
     summary: str
     visual_summaries: tuple[str, ...] = ()
+    source_ids: tuple[int, ...] = ()
 
 
 def text_of(message: Message) -> str:
@@ -315,7 +316,12 @@ class QwenHistoryRuntime:
                 groups.append(PromptGroup((audio_message,), (encoded,), source_start=len(state.history)))
         if not groups:
             raise DuplexRuntimeConfigError("No usable current input for Qwen history policy")
-        return HistoryPrompt(tuple(groups), state.summary, visual_summary_text(state.visual))
+        return HistoryPrompt(
+            tuple(groups),
+            state.summary,
+            visual_summary_text(state.visual),
+            state.snapshot.source_ids if state.snapshot else (),
+        )
 
     def _render(
         self,
@@ -389,6 +395,13 @@ class QwenHistoryRuntime:
 
         tools = chat_template_tools(runtime.get("qwen_tools"))
         active = [turn for key in ("qwen_tool_turns_inflight", "qwen_tool_turns") for turn in runtime.get(key, ())]
+
+        if active:
+            positions = {source: i for i, source in enumerate(context.source_ids, 1)}
+            active = [
+                dict(turn, history_len=positions.get(turn["source_id"], 0)) if "source_id" in turn else turn
+                for turn in active
+            ]
 
         def render(groups: Sequence[PromptGroup], summary: str, visual: Sequence[str]) -> tuple[dict, int]:
             """Compose system instructions, memory and selected whole turns."""

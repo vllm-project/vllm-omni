@@ -624,6 +624,8 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
         anchors = current.get("qwen_call_anchors")
         if isinstance(anchors, Mapping):
             updated["qwen_call_anchors"] = dict(anchors)
+        if "qwen_call_sources" in current:
+            updated["qwen_call_sources"] = current["qwen_call_sources"]
         expired = current.get("qwen_expired_call_ids")
         if isinstance(expired, list) and expired:
             updated["qwen_expired_call_ids"] = [item for item in expired if isinstance(item, str)]
@@ -635,11 +637,15 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
         *,
         call_id: str,
         history_len: int,
+        source_id: int | None = None,
     ) -> dict[str, object]:
         """Remember the history length at ``function_call.done`` for this call."""
         updated = dict(runtime_config)
         anchors = updated.get("qwen_call_anchors")
         copied = dict(anchors) if isinstance(anchors, Mapping) else {}
+        if source_id is not None and self.uses_history_context:
+            sources = updated.get("qwen_call_sources")
+            updated["qwen_call_sources"] = {**(sources if isinstance(sources, Mapping) else {}), call_id: source_id}
         copied[call_id] = history_len
         kept, expired = _split_call_anchors(copied, history_len=history_len, window=self._tool_anchor_window)
         updated["qwen_call_anchors"] = kept
@@ -969,7 +975,13 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
         history_len = _anchored_history_len(current, item, history_len)
         updated = dict(current)
         turns = [turn for turn in updated.get("qwen_tool_turns", []) if isinstance(turn, dict)]
-        turns.append(_tool_turn(history_len, call_id, name, arguments, output))
+        turn = _tool_turn(history_len, call_id, name, arguments, output)
+        sources = updated.get("qwen_call_sources")
+        if isinstance(sources, Mapping) and call_id in sources:
+            remaining = dict(sources)
+            turn["source_id"] = remaining.pop(call_id)
+            updated["qwen_call_sources"] = remaining
+        turns.append(turn)
         updated["qwen_tool_turns"] = turns
         anchors = updated.get("qwen_call_anchors")
         if isinstance(anchors, Mapping):
