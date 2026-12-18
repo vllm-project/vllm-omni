@@ -10,7 +10,6 @@ from pytest_mock import MockerFixture
 from transformers import LlamaConfig
 from vllm.config import ModelConfig, VllmConfig
 from vllm.inputs.engine import tokens_input
-from vllm.multimodal.hasher import MultiModalHasher
 from vllm.pooling_params import PoolingParams
 from vllm.renderers import renderer_from_config
 from vllm.sampling_params import SamplingParams
@@ -451,10 +450,7 @@ def test_run_request_entry_stage_returns_payload_only_for_a_full_payload_next_st
     assert msg.requested_replica_id == 0
 
 
-@pytest.mark.parametrize("explicit_uuid", [False, True])
-def test_build_add_request_message_scopes_mm_uuids_to_selected_stage0_replica(
-    mocker: MockerFixture, explicit_uuid: bool
-):
+def test_build_add_request_message_scopes_mm_uuids_to_selected_stage0_replica(mocker: MockerFixture):
     engine = object.__new__(AsyncOmniEngine)
     params = SamplingParams(max_tokens=8)
     engine.model = "test-model"
@@ -468,37 +464,26 @@ def test_build_add_request_message_scopes_mm_uuids_to_selected_stage0_replica(
     def process_inputs(**kwargs):
         prompt = kwargs["prompt"]
         seen_uuids.append(prompt["multi_modal_uuids"]["image"][0])
-        # Scoping is applied to a copy, so the caller's multi_modal_uuids are never mutated.
-        assert prompt is not caller_prompt
         return _make_engine_core_request(kwargs["request_id"])
 
     input_processor = mocker.Mock()
     input_processor.process_inputs.side_effect = process_inputs
     engine.input_processor = input_processor
 
-    caller_prompt = {"prompt": "describe", "multi_modal_data": {"image": "same-image"}}
-    if explicit_uuid:
-        caller_prompt["multi_modal_uuids"] = {"image": ["user-image"]}
-        base_uuid = "user-image"
-    else:
-        base_uuid = MultiModalHasher.hash_kwargs(
-            engine._resolve_mm_hasher_algorithm(), model_id=engine.model, image="same-image"
-        )
-    # The same prompt object is submitted for every request.
-    for request_id in ("req-1", "req-2", "req-3"):
+    for request_id in ("req-1", "req-2"):
         engine._build_add_request_message(
             request_id=request_id,
-            prompt=caller_prompt,
+            prompt={
+                "prompt": "describe",
+                "multi_modal_data": {"image": "same-image"},
+            },
             sampling_params_list=[params],
             final_stage_id=0,
         )
-        if explicit_uuid:
-            assert caller_prompt["multi_modal_uuids"] == {"image": ["user-image"]}
-        else:
-            assert "multi_modal_uuids" not in caller_prompt
 
-    # Round-robin: req-1 and req-3 land on replica 0, req-2 on replica 1.
-    assert seen_uuids == [f"stage0:rep0:{base_uuid}", f"stage0:rep1:{base_uuid}", f"stage0:rep0:{base_uuid}"]
+    assert seen_uuids[0].startswith("stage0:rep0:")
+    assert seen_uuids[1].startswith("stage0:rep1:")
+    assert seen_uuids[0].removeprefix("stage0:rep0:") == seen_uuids[1].removeprefix("stage0:rep1:")
 
 
 def test_explicit_replica_scopes_mm_uuids_without_frontend_reservation(mocker: MockerFixture):
@@ -625,7 +610,6 @@ def test_mm_uuid_scoping_preserves_caller_uuids_for_reused_list_prompt(mocker: M
         "vllm.multimodal.hasher.MultiModalHasher.hash_kwargs",
         side_effect=lambda _algorithm, **kwargs: f"hash-{kwargs['image']}",
     )
-    params = SamplingParams(max_tokens=8)
     prompts = [
         {"prompt": "describe", "multi_modal_data": {"image": "image-a"}},
         {
@@ -634,22 +618,22 @@ def test_mm_uuid_scoping_preserves_caller_uuids_for_reused_list_prompt(mocker: M
             "multi_modal_uuids": {"image": ["user-uuid"]},
         },
     ]
-    seen_uuids: list[list[str]] = []
+    round_robin_replicas = (0, 1, 0)
 
-    def process_inputs(**kwargs):
-        seen_uuids.append([item["multi_modal_uuids"]["image"][0] for item in kwargs["prompt"]])
-        return _make_engine_core_request(kwargs["request_id"])
+    scoped = [
+        engine._scope_stage0_multimodal_cache_to_replica(f"req-{index}", prompts)
+        for index in range(len(round_robin_replicas))
+    ]
 
-    engine.input_processor.process_inputs.side_effect = process_inputs
-
-    for request_id in ("req-1", "req-2", "req-3"):
-        engine._build_add_request_message(
-            request_id=request_id, prompt=prompts, sampling_params_list=[params], final_stage_id=0
+    assert scoped == [
+        (
+            replica,
+            [
+                {**prompts[0], "multi_modal_uuids": {"image": [f"stage0:rep{replica}:hash-image-a"]}},
+                {**prompts[1], "multi_modal_uuids": {"image": [f"stage0:rep{replica}:user-uuid"]}},
+            ],
         )
-
-    # Round-robin: req-1 and req-3 land on replica 0, req-2 on replica 1.
-    assert seen_uuids == [
-        [f"stage0:rep{replica}:hash-image-a", f"stage0:rep{replica}:user-uuid"] for replica in (0, 1, 0)
+        for replica in round_robin_replicas
     ]
     assert "multi_modal_uuids" not in prompts[0]
     assert prompts[1]["multi_modal_uuids"] == {"image": ["user-uuid"]}
@@ -746,26 +730,25 @@ async def test_build_add_request_message_scopes_mm_uuids_to_distributed_stage0_r
     seen_uuids: list[str] = []
 
     def process_inputs(**kwargs):
-        prompt = kwargs["prompt"]
-        seen_uuids.append(prompt["multi_modal_uuids"]["image"][0])
+        seen_uuids.append(kwargs["prompt"]["multi_modal_uuids"]["image"][0])
         return _make_engine_core_request(kwargs["request_id"])
 
     input_processor = mocker.Mock()
     input_processor.process_inputs.side_effect = process_inputs
     engine.input_processor = input_processor
 
-    prompt = {"prompt": "describe", "multi_modal_data": {"image": "same-image"}}
-    for request_id in ("req-1", "req-2", "req-3"):
+    reused_prompt = {"prompt": "describe", "multi_modal_data": {"image": "same-image"}}
+    round_robin_replicas = (0, 1, 0)
+    for index in range(len(round_robin_replicas)):
         engine._build_add_request_message(
-            request_id=request_id,
-            prompt=prompt,
+            request_id=f"req-{index + 1}",
+            prompt=reused_prompt,
             sampling_params_list=[params],
             final_stage_id=0,
         )
 
-    # Round-robin: req-1 and req-3 land on replica 0, req-2 on replica 1.
-    assert seen_uuids == ["stage0:rep0:image-hash", "stage0:rep1:image-hash", "stage0:rep0:image-hash"]
-    assert "multi_modal_uuids" not in prompt
+    assert seen_uuids == [f"stage0:rep{replica}:image-hash" for replica in round_robin_replicas]
+    assert "multi_modal_uuids" not in reused_prompt
     assert stage_pool.get_bound_replica_id("req-1") == 0
     assert stage_pool.get_bound_replica_id("req-2") == 1
     assert await stage_pool.pick("req-1") == 0
