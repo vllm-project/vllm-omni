@@ -1026,7 +1026,10 @@ class Qwen3TTSPromptEmbedsBuilder:
             fmin=0,
             fmax=12000,
         ).transpose(1, 2)
-        spk = self._speaker_encoder(mels.to(device=dev, dtype=dtype))[0]
+        mels_dev = mels.to(device=dev, dtype=dtype)
+        runner = getattr(self, "speaker_graph_runner", None)
+        spk_out = runner.maybe_encode(mels_dev) if runner is not None else None
+        spk = spk_out[0] if spk_out is not None else self._speaker_encoder(mels_dev)[0]
         return spk.to(dtype=dtype)
 
     def encode_ref_audio_batch(

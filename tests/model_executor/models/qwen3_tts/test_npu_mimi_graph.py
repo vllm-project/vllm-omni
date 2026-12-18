@@ -1,0 +1,132 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+from vllm_omni.platforms.npu.layers.mimi_graph import MimiGraphs
+
+pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
+
+
+class Replay:
+    def __init__(self, x, y):
+        self.x = x
+        self.y = y
+        self.calls = 0
+
+    def replay(self):
+        self.calls += 1
+        self.y.copy_(self.x.cumsum(1))
+
+
+def setup():
+    def causal(x, **kw):
+        assert kw == dict(past_key_values=None, use_cache=False, return_dict=True)
+        return (x.cumsum(1),)
+
+    def front(x, padding_cache):
+        assert padding_cache is None
+        return x.expand(-1, 8, -1)
+
+    def down(x, padding_cache):
+        assert padding_cache is None
+        return x[..., -1:]
+
+    def quantize(x, count):
+        return x[:, :count].transpose(0, 1)
+
+    g = object.__new__(MimiGraphs)
+    g.model = SimpleNamespace(quantizer=SimpleNamespace(encode=quantize))
+    g.stages = front, causal, down
+    g.buffers = {}
+    for n in [1, 4]:
+        x = torch.full((n, 192, 8), float("nan"))
+        y = torch.empty_like(x)
+        g.buffers[n] = Replay(x, y), x, y
+    return g
+
+
+@pytest.mark.parametrize("n,t", [(1, 1), (2, 95), (3, 190), (4, 192), (5, 100), (1, 193)])
+def test_trim_before_downsample(n, t):
+    runner = setup()
+    values = torch.arange(n * t, dtype=torch.float).reshape(n, 1, t)
+    expected = values.cumsum(-1)[..., -1:].expand(-1, 3, -1)
+    torch.testing.assert_close(runner.encode(values, 3), expected)
+    assert sum(b[0].calls for b in runner.buffers.values()) == int(n <= 4 and t <= 192)
+
+
+def test_replay_clears_unused_rows_and_time():
+    g = setup()
+    g.encode(torch.ones(4, 1, 192), 3)
+    actual = g.encode(torch.full((2, 1, 79), 2.0), 3)
+    torch.testing.assert_close(actual, torch.full((2, 3, 1), 158.0))
+    replay, x, _ = g.buffers[4]
+    assert replay.calls == 2 and not x[2:].any() and not x[:, 79:].any()
+
+
+@pytest.mark.parametrize("tuple_output", [False, True])
+def test_transformer_prefix(tuple_output):
+    from vllm_omni.platforms.npu.layers.mimi_graph import layers
+
+    def layer(x, *, attention_mask, position_ids, past_key_values, position_embeddings):
+        assert past_key_values is None and position_ids is pos and position_embeddings is pos
+        y = torch.nn.functional.scaled_dot_product_attention(x, x, x, attn_mask=attention_mask)
+        return (y,) if tuple_output else y
+
+    tr = SimpleNamespace(rotary_emb=lambda x, p: p, layers=[layer, layer])
+    data = torch.randn(4, 192, 4)
+    outs = []
+    for n, t in [(2, 87), (4, 192)]:
+        pos = torch.arange(t)[None]
+        relative = pos.T - pos
+        mask = (relative >= 0) & (relative < 40)
+        outs.append(layers(tr, data[:n, :t], pos, mask))
+    torch.testing.assert_close(outs[0], outs[1][:2, :87], atol=2e-5, rtol=1e-5)
+
+
+@torch.inference_mode()
+def test_reject_after_rebind(monkeypatch):
+    runner = setup()
+    monkeypatch.setattr(
+        torch,
+        "npu",
+        SimpleNamespace(current_stream=lambda device: 1, is_current_stream_capturing=lambda: False),
+        raising=False,
+    )
+    runner.stream = 1
+    runner.device = torch.device("cpu")
+    tr = torch.nn.Linear(8, 8).bfloat16().eval()
+    tr.register_buffer("buffer", torch.ones(2))
+    runner.stages = None, tr, None
+    model = runner.model
+    model.training = False
+    model.encoder_stages = lambda: runner.stages
+    runner.saved = tuple((p, p.data_ptr(), p.dtype, p.device) for p in runner.bindings())
+    values = torch.zeros(1, 1, 8, dtype=torch.bfloat16)
+    assert runner.usable(model, values)
+    runner.stream = 2
+    assert not runner.usable(model, values)
+    runner.stream = 1
+    assert not runner.usable(model, values.float())
+    original = tr.buffer
+    tr.buffer = original.clone()
+    assert not runner.usable(model, values)
+    tr.buffer = original
+    tr.weight = torch.nn.Parameter(tr.weight.detach())
+    assert not runner.usable(model, values)
+
+
+@pytest.mark.parametrize("mode", ["training", "stream", "attention", "rope", "causal", "cpu"])
+def test_unsupported_encoder_falls_back(mode):
+    cfg = SimpleNamespace(
+        use_streaming=mode == "stream",
+        _attn_implementation="eager" if mode == "attention" else "sdpa",
+        rope_parameters={"rope_type": "dynamic" if mode == "rope" else "default"},
+    )
+    tr = torch.nn.Linear(2, 2).eval().bfloat16()
+    tr.config = cfg
+    tr.layers = [SimpleNamespace(self_attn=SimpleNamespace(is_causal=mode != "causal"))]
+    model = SimpleNamespace(training=mode == "training", encoder_stages=lambda: (None, tr, object()))
+    assert MimiGraphs.capture(model) is None
