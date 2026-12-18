@@ -44,6 +44,61 @@ For the internal selector, registry, and platform contract, see
 | `FASTVIDEO_VSA` | Block sparse | FastVideo variable sparse self-attention for FastWan2.2-TI2V-5B and FastH3 MiniMax-H3 on CUDA | [FastVideo VSA](attention_backends/fastvideo_vsa.md) |
 | `VDNH3_ATTN` | Hybrid window | Frame-window softmax of VDN-H3 hybrid attention; the model adds the linear branch. CUDA uses FlashAttention; Ascend NPU uses `npu_fusion_attention` | [VDN-H3 Hybrid Attention](attention_backends/vdnh3_attn.md) |
 | `SLA_ATTN` | Sparse + linear | MindIE-SD BF16/FP8 sparse branch and a learned linear correction on MiniMax-H3, Ascend NPU | [MiniMax-H3 SLA](attention_backends/sla_attn.md) |
+| `HIF8_ATTN` | Quantized | HiFloat8 Q/K/V attention through CANN `quant_flash_attn` for MiniMax-H3, Ascend NPU | [HiF8 Attention](#hif8_attn) |
+
+### HIF8_ATTN
+
+`HIF8_ATTN` encodes Q, K and V as HiFloat8 (per-tensor dynamic scale, anchor 15)
+and runs attention in CANN's `quant_flash_attn`. It implements dense,
+non-causal, multi-head attention over one packed document, which is what
+MiniMax-H3 produces outside ring sequence parallelism. On a non-NPU platform the
+backend is rejected when it is resolved. On NPU, any other layout, an explicit
+mask or a head size the operator rejects falls back to the parent `FLASH_ATTN`
+bf16 path with one warning per reason; set `HIF8_ATTN_STRICT=1` to turn every
+fallback into an error while validating.
+
+The path is lossy. One operator call matches a bf16 reference at cosine
+similarity 0.9985, but a generated MiniMax-H3 clip differs from its BF16
+counterpart at the same seed by 16.9 dB PSNR over the RGB frames, below the
+20 dB heuristic minimum in
+`vllm_omni.quantization.tools.compare_diffusion_trajectory_similarity`.
+Validate against bf16 for your workload.
+
+The operator must be warmed once per process before MindIE-SD loads, because
+MindIE-SD's vendor library exports the same aclnn entry points with a different
+ABI. Spawned workers call
+`vllm_omni.platforms.npu.attention.hif8_quant_fa.warm_up()` from a
+`sitecustomize`; without it the backend is rejected with a clear error while the
+model is being built, instead of crashing on the first attention call.
+
+```python
+# sitecustomize.py, on PYTHONPATH for the serve process
+import ctypes
+import os
+import sys
+
+
+def _is_spawn_child():
+    argv = " ".join(sys.argv)
+    return "spawn_main" in argv or "--multiprocessing-fork" in argv
+
+
+if _is_spawn_child():
+    saved = os.environ.pop("ASCEND_CUSTOM_OPP_PATH", None)
+    try:
+        import torch
+        import torch_npu  # noqa: F401
+
+        torch.npu.set_device(0)
+        from vllm_omni.platforms.npu.attention.hif8_quant_fa import warm_up
+
+        warm_up()
+        torch.npu.synchronize()
+    finally:
+        if saved is not None:
+            os.environ["ASCEND_CUSTOM_OPP_PATH"] = saved
+        ctypes.CDLL("libascendcl.so").aclrtResetDevice(ctypes.c_int(0))
+```
 
 ## Configuration
 
