@@ -42,7 +42,8 @@ class AudioPlan:
 def _fork(processor):
     result = copy.copy(processor)
     mel = copy.copy(processor._streaming_mel_processor)
-    mel.feature_extractor = copy.copy(mel.feature_extractor)
+    mel.buffer = mel.buffer.copy()
+    mel.feature_extractor = copy.deepcopy(mel.feature_extractor)
     result.audio_processor = mel.feature_extractor
     result._streaming_mel_processor = mel
     return result
@@ -59,7 +60,7 @@ def prepare(runtime, processor, payload, snapshot):
     if len(snapshot.audio_tail) + len(waveform) < snapshot.unit_samples:
         return None
     wave = np.concatenate((snapshot.audio_tail, waveform))[: snapshot.unit_samples]
-    if not (np.any(wave) or np.any(snapshot.feature_buffer)):
+    if not (np.any(wave) or np.any(processor._streaming_mel_processor.buffer)):
         return None
     with torch.device("cpu"):
         features = runtime._process_streaming_audio(wave, snapshot.chunk_index, processor=processor)
@@ -99,7 +100,7 @@ class IngressFbankPrefetch:
             _fork(processor),
             mel.buffer,
             mel.get_state(),
-            state.audio_buffer,
+            state.audio_buffer.copy(),
             runtime._streaming_chunk_size(processor),
             state.audio_encoder_chunk_idx,
         )

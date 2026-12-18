@@ -1903,7 +1903,7 @@ export LD_LIBRARY_PATH="$PWD/build:${LD_LIBRARY_PATH:-}"
 
 The stock Thinker profile on this 910B1 placement uses FULL graphs and prefill
 buckets of 80, 96, 160, 240, 320 and 400 tokens. It clears the stock seven-token
-ngram configuration. Explicit compilation overrides, eager execution, custom
+ngram configuration unless Stage 0 explicitly overrides `speculative_config` on the CLI. Explicit compilation overrides, eager execution, custom
 prefill buckets and turn deployments keep their resolved graph settings.
 
 The Thinker keeps BF16 by default. To opt in to online W8A8, set

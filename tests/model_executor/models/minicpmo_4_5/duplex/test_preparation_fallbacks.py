@@ -337,3 +337,19 @@ def test_grouped_vision_failure_retries_without_cached_graph():
     with pytest.raises(NPUGraphCaptureError):
         Thinker.get_vision_hidden_states(model, {})
     ordinary.assert_called_once()
+
+
+def test_ingress_fbank_worker_cannot_mutate_live_audio():
+    from vllm_omni.model_executor.models.minicpmo_4_5.duplex.duplex_ingress_fbank_prefetch import _fork
+
+    extractor = SimpleNamespace(filters=np.ones(2))
+    mel = SimpleNamespace(buffer=np.ones(8), feature_extractor=extractor)
+    processor = SimpleNamespace(_streaming_mel_processor=mel, audio_processor=extractor)
+    snapshot = _fork(processor)
+    worker = _fork(snapshot)
+    assert worker.audio_processor is worker._streaming_mel_processor.feature_extractor
+    assert not np.shares_memory(worker._streaming_mel_processor.buffer, mel.buffer)
+    worker._streaming_mel_processor.buffer.fill(0)
+    worker.audio_processor.filters.fill(0)
+    assert mel.buffer.all() and extractor.filters.all()
+    assert snapshot._streaming_mel_processor.buffer.all()

@@ -1123,7 +1123,7 @@ class MiniCPMO45DuplexPlugin(DuplexModelPlugin):
         compilation.cudagraph_mode = CUDAGraphMode.FULL
         compilation.prefill_cudagraph_capture_token_sizes = [80, 96, 160, 240, 320, 400]
         thinker.compilation_config = compilation
-        if getattr(thinker, "speculative_config", None) == {
+        if not thinker.speculative_config_overridden and thinker.speculative_config == {
             "method": "ngram",
             "num_speculative_tokens": 7,
             "prompt_lookup_min": 1,

@@ -706,6 +706,20 @@ def test_platform_connector_overlay_preserves_inherited_options(tmp_path, monkey
     ("platform", "deploy_name", "cli_overrides", "deployment", "prepared"),
     [
         ("npu", _DEPLOY, {}, "default", True),
+        (
+            "npu",
+            _DEPLOY,
+            {
+                "stage_0_speculative_config": {
+                    "method": "ngram",
+                    "num_speculative_tokens": 7,
+                    "prompt_lookup_min": 1,
+                    "prompt_lookup_max": 1,
+                }
+            },
+            "default",
+            True,
+        ),
         ("npu", _DEPLOY, {}, "unsupported", True),
         ("npu", _DEPLOY, {}, "yaml_cap", True),
         ("npu", _DEPLOY, {"stage_0_enforce_eager": True}, "explicit", True),
@@ -778,7 +792,10 @@ def test_duplex_preparation_defaults_follow_resolved_placement(
         assert compilation.cudagraph_mode is CUDAGraphMode.FULL_DECODE_ONLY
         assert compilation.prefill_cudagraph_capture_token_sizes is None
     use_full_profile = prepared and deployment == "default"
-    assert engine_args.get("speculative_config") == (None if use_full_profile else original_spec)
+    if "stage_0_speculative_config" in cli_overrides:
+        assert engine_args["speculative_config"] == cli_overrides["stage_0_speculative_config"]
+    else:
+        assert engine_args.get("speculative_config") == (None if use_full_profile else original_spec)
     if use_full_profile:
         assert engine_args["compilation_config"].cudagraph_mode is CUDAGraphMode.FULL
         assert engine_args["compilation_config"].prefill_cudagraph_capture_token_sizes == [80, 96, 160, 240, 320, 400]
