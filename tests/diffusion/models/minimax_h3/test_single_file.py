@@ -456,14 +456,23 @@ def test_single_file_rejects_incompatible_options_before_resolving_components(
         pipeline_module.MiniMaxH3Pipeline(od_config=config)
 
 
-def test_single_file_ignores_dit_metadata_in_base_tree(tmp_path, checkpoint_tensors, monkeypatch):
+def test_single_file_ignores_dit_metadata_and_decoder_variants_in_base_tree(tmp_path, checkpoint_tensors, monkeypatch):
     root, config = _single_file_pipeline_inputs(
         tmp_path, checkpoint_tensors, monkeypatch, quantization_config={"text_encoder": {"method": "fp8"}}
     )
     (root / "transformer").mkdir()
     for name in ("nvfp4_weights.safetensors", "config.json"):
         (root / "transformer" / name).write_bytes(b"not read in single-file mode")
+    (root / "vae_decoder_nvfp4").mkdir()
+    (root / "vae_decoder_nvfp4" / "decoder-nvfp4.safetensors").write_bytes(b"not selected in single-file mode")
+    video_vae_options = {}
+    monkeypatch.setattr(
+        pipeline_module,
+        "MiniMaxH3VideoVAE",
+        lambda *args, **kwargs: video_vae_options.update(kwargs) or torch.nn.Module(),
+    )
     pipeline = pipeline_module.MiniMaxH3Pipeline(od_config=config)
+    assert video_vae_options["decoder_source"] is None
     assert [source.prefix for source in pipeline.weights_sources] == ["transformer."]
     assert pipeline.weights_sources[0].model_or_path == str(tmp_path)
     assert pipeline._base_schedule_for_task("fl2va") is None
