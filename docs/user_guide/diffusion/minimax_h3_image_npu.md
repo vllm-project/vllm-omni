@@ -34,39 +34,19 @@ To keep AdaLN weights resident, pass
 does not disable the projection cache. Explicitly enabling it with quantization,
 DiT offload or HSDP remains an error.
 
-## Four-device optimizations
+On Ascend 910B, automatic refined-text reuse requires Triton-Ascend,
+resident unquantized BF16 DiT weights, strict Ulysses with sequence parallel size 4,
+and DiT TP, DP and PP sizes of 1. Leave sleep mode and component or layer
+offload disabled. The default AdaLN staging is supported.
 
-On Ascend 910B with Triton-Ascend, the resident, unquantized BF16 strict
-Ulysses4/TP1/DP1 configuration automatically keeps eligible text states on
-the device and uses Ascend kernels for selected DiT projections, tile
-assembly, and image resizing. It reuses refined text within a denoise
-invocation with fixed attention unless `minimax_h3_reuse_refined_text` is
-set to `false`. Both generation and editing broadcast rank 0's encoder
-output on device. A step or sigma attention schedule or a nonempty
-`--diffusion-kv-cache-skip-steps` selection disables reuse even if explicitly
-requested. Sleep mode, offload, or setting `npu_disable_internal_format=true`
-keeps the standard paths.
-
-The specialized BSND attention kernel requires the PyTorch SDPA backend,
-a single BF16 sample and 4096–8192 packed query rows. The pipeline respects
-the selected attention backend. Other shapes use the usual SDPA implementation.
-
-The DiT runs eagerly even with VAE tile graph replay enabled. This meets
-the copy engine's eager attention requirement without disabling VAE graphs.
-The following example selects the existing symmetric-memory transport.
-
-```bash
-HCCL_DETERMINISTIC=true TASK_QUEUE_ENABLE=1 NPU_SHMEM_SYMMETRIC_SIZE=335544320 \
-  vllm serve "${MODEL_PATH:?Set the model directory}" \
-  --omni --served-model-name MiniMaxAI/MiniMax-H3-Image \
-  --num-gpus 4 --tensor-parallel-size 1 --usp 4 --text-encoder-tp-size 4 \
-  --ulysses-a2a-backend copy_engine --diffusion-attention-backend TORCH_SDPA \
-  --additional-config '{"npu_vae_tile_streams":8}'
-```
-
-The [symmetric-memory transport](../../design/feature/sequence_parallel.md#npu-symmetric-memory-ulysses)
-requires the native SHMEM runtime and four peers in one HCCS domain.
-Size its heap and the VAE stream count for the deployment workload.
+- Under these conditions, `minimax_h3_reuse_refined_text` defaults to `true`.
+  Set it to `false` in `--additional-config` to disable reuse. A step or sigma
+  attention schedule or a nonempty `--diffusion-kv-cache-skip-steps` selection
+  disables reuse automatically.
+- To use `--ulysses-a2a-backend copy_engine` with VAE graph replay, install
+  the native SHMEM runtime and place all four ranks in one HCCS domain.
+  Leave `--enforce-eager` unset. See the
+  [transport requirements](../../design/feature/sequence_parallel.md#npu-symmetric-memory-ulysses).
 
 ## VAE options
 
@@ -145,13 +125,12 @@ values on return or exception, including when determinism is opted out. Adapter
 setup does not change these process-wide settings, so failed initialization and
 inline engine teardown leave no adapter-owned global setting behind.
 
-To isolate VAE graph replay, set `npu_disable_internal_format=true` and
-`npu_disable_jit_compile=true` in **both** runs and change only
-`npu_vae_tile_graph`. This excludes the four-device optimizations above
-from both sides because the explicit internal-format setting also affects
-model setup. Keep parallelism, AdaLN offload and determinism fixed. Measure complete
-HTTP response receipt, with the same warmup and repetition policy, separately
-from profiling. No cross-hardware performance or quality guarantee is implied.
+Setting `npu_disable_internal_format=true` explicitly at startup also
+disables automatic refined-text reuse on Ascend 910B. To compare VAE graph
+replay in isolation, set `npu_disable_internal_format=true` and
+`npu_disable_jit_compile=true` in both runs and vary only `npu_vae_tile_graph`.
+Measure complete HTTP response receipt, with the same warmup and repetition
+policy, separately from profiling.
 
 ## DiT modulation kernel
 
