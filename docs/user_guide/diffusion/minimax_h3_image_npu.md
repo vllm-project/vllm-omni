@@ -39,11 +39,6 @@ unquantized BF16 DiT. Set it to `false` in `--additional-config` to disable
 reuse. A step or sigma attention schedule or a nonempty
 `--diffusion-kv-cache-skip-steps` selection disables reuse automatically.
 
-To use `--ulysses-a2a-backend copy_engine` with VAE graph replay, install
-the native SHMEM runtime and place all four ranks in one HCCS domain.
-Leave `--enforce-eager` unset. See the
-[transport requirements](../../design/feature/sequence_parallel.md#npu-symmetric-memory-ulysses).
-
 ## VAE options
 
 Pass these options through `--additional-config`:

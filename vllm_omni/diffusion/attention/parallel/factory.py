@@ -62,11 +62,9 @@ def build_parallel_attention_strategy(
     ulysses_a2a_permute = ulysses_a2a_backend == COPY_ENGINE
     if ulysses_a2a_permute:
         from vllm_omni.diffusion.distributed.a2a_permute import validate_a2a_permute_config
-        from vllm_omni.diffusion.model_metadata import get_diffusion_model_metadata
 
         validate_a2a_permute_config(
-            enforce_eager=getattr(cfg, "enforce_eager", False)
-            or get_diffusion_model_metadata(getattr(cfg, "model_class_name", None)).always_eager_dit,
+            enforce_eager=getattr(cfg, "enforce_eager", False),
             ulysses_mode=getattr(p, "ulysses_mode", "strict"),
             ulysses_degree=ulysses_degree,
             ring_degree=ring_degree,

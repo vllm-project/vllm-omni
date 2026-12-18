@@ -17,7 +17,6 @@ class DiffusionModelMetadata:
     # persisted upload through ``extra_args[control_type]["control_path"]``.
     supported_control_upload_types: tuple[str, ...] = ()
     attention_mask_free: bool = False
-    always_eager_dit: bool = False
     default_attention_backends: tuple[tuple[int | None, str], ...] = ()
     final_output_type: str | None = None
     # Additional generation outputs for the default topology (e.g. Cosmos3
@@ -173,7 +172,6 @@ _DIFFUSION_MODEL_METADATA: dict[str, DiffusionModelMetadata] = {
         # MINIMAX_H3_IMAGE_MAX_REFERENCES in pipeline_minimax_h3_image.py.
         max_multimodal_image_inputs=16,
         final_output_type="image",
-        always_eager_dit=True,
         attention_mask_free=True,
     ),
     # TaoMate-H3 is a text-prompted streaming model on the MiniMax-H3 packed
