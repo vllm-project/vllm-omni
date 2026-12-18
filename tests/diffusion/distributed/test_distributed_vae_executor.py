@@ -365,12 +365,16 @@ def test_execute_dispatches_single_tail_through_exec_many(monkeypatch):
     monkeypatch.setattr(executor, "gather_tensors", lambda tensor: [tensor.clone()])
     calls = []
 
+    def forward(packed):
+        calls.append(("many", tuple(packed.shape)))
+        return packed + 1
+
     class BatchOperator(E2EOperator):
-        planner = VaeTileRunner(
+        runner = VaeTileRunner(
             runner_id="dispatch",
             backend=ControlledBackend(),
             device=torch.device("cpu"),
-            execute_fn=lambda x: x,
+            execute_fn=forward,
             contract=VaeTileContract("decode", True, False, "none", True, 0),
             limits=VaeTileLimits(batch_size=5),
         )
@@ -386,10 +390,6 @@ def test_execute_dispatches_single_tail_through_exec_many(monkeypatch):
             calls.append(("single", task.tile_id))
             return task.tensor + 1
 
-        def exec_many(self, packed):
-            calls.append(("many", tuple(packed.shape)))
-            return packed + 1
-
         def merge(self, outputs, grid):
             return (
                 super().merge({key: value.reshape(2, 2) for key, value in outputs.items()}, grid).reshape(1, 1, 1, 4, 6)
@@ -397,7 +397,8 @@ def test_execute_dispatches_single_tail_through_exec_many(monkeypatch):
 
     inputs = torch.arange(24, dtype=torch.float32).reshape(1, 1, 1, 4, 6)
     op = BatchOperator()
-    prepare_tiles(op.planner, op.split(inputs)[0])
+    prepare_tiles(op.runner, op.split(inputs)[0])
+    calls.clear()
     result = executor.execute(inputs, op, broadcast_result=False)
     assert calls == [("many", (5, 1, 1, 2, 2)), ("many", (1, 1, 1, 2, 2))]
     torch.testing.assert_close(result, inputs + 1)

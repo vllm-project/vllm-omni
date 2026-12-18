@@ -191,11 +191,10 @@ def test_exec_many_hook_matches_per_tile_loop():
         split=lambda z: ([], None),
         exec=lambda task: task.tensor * 2 + 1,
         merge=lambda *_: None,
-        exec_many=runner.exec_many,
-        planner=runner,
+        runner=runner,
     )
     prepare_tiles(runner, tasks)
-    via_hook = dispatch_tiles(tasks, operator.exec, operator.exec_many, operator.planner)
+    via_hook = dispatch_tiles(tasks, operator.exec, operator.runner)
     via_loop = [(task.tile_id, operator.exec(task)) for task in tasks]
     assert [tile_id for tile_id, _ in via_hook] == [tile_id for tile_id, _ in via_loop]
     for (_, left), (_, right) in zip(via_hook, via_loop):
@@ -223,3 +222,19 @@ def test_run_completes_owned_copies_before_return(monkeypatch):
     assert events.count("copy") == 2
     for _, tile in outputs:
         assert not tile.is_inference()
+
+
+@pytest.mark.core_model
+@pytest.mark.cpu
+def test_profile_miss_falls_back_before_any_batch(monkeypatch):
+    runner = _runner(batch_size=2)
+    runner.native_fallback = True
+    tasks = _tiles(3)
+    prepare_tiles(runner, tasks)
+    tasks[-1].tensor = tasks[-1].tensor[..., :1]
+    monkeypatch.setattr(runner, "exec_many", lambda _: pytest.fail("partial execution"))
+    outputs = runner.run(tasks)
+    assert runner.last_run["fallback_reason"] == "profile_miss"
+    for task, (idx, output) in zip(tasks, outputs, strict=True):
+        assert idx == task.tile_id
+        torch.testing.assert_close(output, task.tensor * 2 + 1)

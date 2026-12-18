@@ -22,7 +22,8 @@ from vllm_omni.diffusion.distributed.autoencoders.distributed_vae_executor impor
     TileTask,
     dispatch_tiles,
 )
-from vllm_omni.diffusion.vae_tile_runner import EagerTileBackend, VaeTileContract, VaeTileLimits, VaeTileRunner
+from vllm_omni.diffusion.vae_tile_backend import EagerTileBackend
+from vllm_omni.diffusion.vae_tile_runner import VaeTileContract, VaeTileLimits, VaeTileRunner
 from vllm_omni.diffusion.vae_tile_serving import (
     _profile_hw,
     build_image_example_tiles,

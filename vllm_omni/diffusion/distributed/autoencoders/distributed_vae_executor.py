@@ -43,8 +43,7 @@ class DistributedOperator:
     split: Callable[[torch.Tensor], tuple[list[TileTask], GridSpec]]
     exec: Callable[[TileTask], torch.Tensor]
     merge: Callable[[dict[tuple[int, ...], torch.Tensor], GridSpec], torch.Tensor]
-    exec_many: Callable[[torch.Tensor], torch.Tensor] | None = None
-    planner: VaeTileRunner | None = None
+    runner: VaeTileRunner | None = None
 
 
 def is_image_tile(tensor: torch.Tensor) -> bool:
@@ -53,29 +52,12 @@ def is_image_tile(tensor: torch.Tensor) -> bool:
 
 def dispatch_tiles(
     tasks: list[TileTask],
-    exec_one: Callable[[TileTask], torch.Tensor] | None,
-    exec_many: Callable[[torch.Tensor], torch.Tensor] | None = None,
-    planner: VaeTileRunner | None = None,
+    exec_one: Callable[[TileTask], torch.Tensor],
+    runner: VaeTileRunner | None = None,
 ) -> list[tuple[int, torch.Tensor]]:
-    if planner is None and exec_many is None and exec_one is not None:
-        return [(task.tile_id, exec_one(task)) for task in tasks]
-    if planner is None or exec_many is None:
-        raise ValueError("Tile batching requires both planner and exec_many")
-
-    outputs = {}
-    with planner.plan_batches(tasks) as batches:
-        if batches is None:
-            return [(task.tile_id, planner.exec_native(task)) for task in tasks]
-        for group in batches:
-            packed = planner.pack(group)
-            with torch.inference_mode():
-                raw = exec_many(packed)
-            with torch.inference_mode(False):
-                parts = planner.unpack(raw, group)
-            for task, value in zip(group, parts, strict=True):
-                outputs[task.tile_id] = value
-            del raw, packed
-    return [(task.tile_id, outputs[task.tile_id]) for task in tasks]
+    if runner is not None:
+        return runner.run(tasks)
+    return [(task.tile_id, exec_one(task)) for task in tasks]
 
 
 class DistributedVaeExecutor:
@@ -202,9 +184,7 @@ class DistributedVaeExecutor:
             tiletask_list, grid_spec = operator.split(z)
             tid_coord_map = {task.tile_id: task.grid_coord for task in tiletask_list}
             local_tasks = self.local_tasks(tiletask_list)
-            local_results = dispatch_tiles(
-                local_tasks, operator.exec, getattr(operator, "exec_many", None), getattr(operator, "planner", None)
-            )
+            local_results = dispatch_tiles(local_tasks, operator.exec, getattr(operator, "runner", None))
 
         # 3. compute shape per rank
         global_padding_shape = self._compute_global_padding_shape(local_results, z.ndim, z.device)
@@ -306,13 +286,12 @@ class DistributedVaeMixin:
             split=getattr(self, f"{prefix}_split"),
             exec=exec_one,
             merge=getattr(self, f"{prefix}_merge"),
-            exec_many=runner.exec_many if runner else None,
-            planner=runner,
+            runner=runner,
         )
         if distributed:
             return self.distributed_executor.execute(tensor, op, broadcast_result=True)
         tasks, grid = op.split(tensor)
-        outputs = dict(dispatch_tiles(tasks, op.exec, op.exec_many, runner))
+        outputs = dict(dispatch_tiles(tasks, op.exec, runner))
         return op.merge({task.grid_coord: outputs[task.tile_id] for task in tasks}, grid)
 
     def init_distributed(self):

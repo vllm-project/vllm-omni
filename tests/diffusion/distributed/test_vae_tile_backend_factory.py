@@ -4,8 +4,7 @@
 
 import pytest
 
-from vllm_omni.diffusion.vae_tile_backend import create_vae_tile_backend
-from vllm_omni.diffusion.vae_tile_runner import EagerTileBackend
+from vllm_omni.diffusion.vae_tile_backend import EagerTileBackend, create_vae_tile_backend
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 

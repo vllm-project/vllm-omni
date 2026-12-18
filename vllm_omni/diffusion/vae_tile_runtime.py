@@ -88,11 +88,6 @@ class DeviceSubmissionGate:
         with self._cond:
             return None if self._closure is None else self._closure.reason
 
-    @property
-    def active_leases(self) -> int:
-        with self._cond:
-            return self._leases
-
     def _depth(self) -> int:
         return getattr(self._tls, "depth", 0)
 
