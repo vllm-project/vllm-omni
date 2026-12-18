@@ -92,9 +92,7 @@ async def test_recovered_call_and_terminal_pcm_share_one_response(deferred: bool
         await h.deliver_and_settle(_thinker(request_id, _UNCLOSED_CALL), stage_id=0)
         await h.deliver_and_settle(_thinker(request_id, "", finished=True), stage_id=0)
         await h.deliver_and_settle(_codec(request_id, finished=True), stage_id=2)
-        turn = [
-            event for event in h.events[start:] if getattr(event, "response_id", None) != previous_response
-        ]
+        turn = [event for event in h.events[start:] if getattr(event, "response_id", None) != previous_response]
 
         assert error_codes(turn) == []
         created = _response_ids(turn, "response.created")
