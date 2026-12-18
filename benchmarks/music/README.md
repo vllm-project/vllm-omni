@@ -39,7 +39,9 @@ vllm bench serve --omni \
 
 `--num-prompts` counts source prompts before candidate expansion. Both entry points use the same dataset, request backend, timing, WAV output, and optional PER evaluation. Both accept `--candidates-per-prompt`, `--per-eval`, and `--asr-repeats`.
 
-Omit `--num-prompts` to run all rows. Use `--dataset-revision` to pin the Hub revision or `--dataset-path` to supply a local JSON/JSONL file with the same `prompt` field. Prompts are taken in dataset order. By default generation requests omit the seed, so YuE2 chooses a random seed for each candidate. Set `--request-seed 831001` to send that exact seed for every candidate and warmup. An explicit seed enables seeded-request isolation on the server and can change the measured concurrency. Use `--candidates-per-prompt` to set the number of candidates (default 1). `--num-prompts` counts prompts before candidate expansion, and `--max-concurrency` limits in-flight generation requests across all candidates.
+Omit `--num-prompts` to run all rows. Use `--dataset-revision` to pin the Hub revision or `--dataset-path` to supply a local JSON/JSONL file with the same `prompt` field. Prompts are taken in dataset order. By default generation requests omit the seed, so YuE2 chooses a random seed for each candidate. Set `--request-seed 831001` to send that exact seed for every candidate and warmup.
+
+Use `--candidates-per-prompt` to set the number of candidates (default 1). `--num-prompts` counts prompts before candidate expansion, and `--max-concurrency` limits in-flight generation requests across all candidates.
 
 Add `--per-eval` for lyric scoring after generation. Start a Qwen3-ASR service accessible from the benchmark client.
 
@@ -81,4 +83,4 @@ The benchmark measures the music-generation model's current semantic output cont
 
 RTF is end-to-end response latency divided by returned WAV duration. For YuE2, this latency includes request handling, ABC planning when enabled, AR generation, NAR/VAE decoding, and response handling. When `cot` is set to `melody` or `full`, ABC planning can add latency without increasing the returned audio duration. In addition, the same seed can produce different ABC token lengths, so RTF comparisons should keep the checkpoint, prompt, ABC settings, and workload fixed.
 
-PER depends on the evaluator rather than only on the generated audio. English uses the default `openai/whisper-large-v3` checkpoint and English phonemes; Chinese uses FunASR `paraformer-zh` and tone-marked pinyin. Keep evaluator checkpoints and dependencies fixed across comparisons. The benchmark was integrated against vLLM-Omni `main` at `67cf3b9a494d7d40ab424b36f79b09d168dcc235`.
+Both English and Chinese PER use `Qwen/Qwen3-ASR-1.7B` by default. The ASR server detects the language from the audio. Keep the ASR checkpoint, decoding settings, and scoring dependencies fixed across comparisons.
