@@ -117,7 +117,7 @@ def sp_gather(
     if local_size < max_size:
         pad_shape = list(tensor.shape)
         pad_shape[dim] = max_size - local_size
-        padding = torch.zeros(pad_shape, dtype=tensor.dtype, device=tensor.device)
+        padding = tensor.new_zeros(pad_shape)
         tensor = torch.cat((tensor, padding), dim=dim)
 
     gathered = sp_group.all_gather(tensor, dim=dim)
