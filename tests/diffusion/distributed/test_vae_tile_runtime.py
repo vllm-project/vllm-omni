@@ -513,3 +513,14 @@ def test_failed_retirement_preserves_reservation_and_allows_retry(monkeypatch, c
     runtime.unregister("failed")
     assert backend.releases[-1] == "close"
     assert not runtime.has_runners
+
+
+def test_exhausted_budget_skips_next_example_and_probe():
+    runtime = VaeTileRuntime(margin_ratio=0, margin_bytes=0)
+    second = ControlledBackend()
+    runtime.register(_runner(ControlledBackend(), identity="first"), lambda: [_tiles(1)])
+    runtime.register(_runner(second, identity="second"), lambda: pytest.fail("allocated calibration input"))
+    runtime.set_budget(VaeTileBudget(100))
+    report = runtime.prepare()
+    assert report["failed"]["second"]["report"]["limit_bytes"] == 0
+    assert second.measure_calls == 0

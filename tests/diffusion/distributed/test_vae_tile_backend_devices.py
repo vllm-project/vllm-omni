@@ -7,7 +7,7 @@ import torch
 
 from tests.helpers.mark import hardware_test
 from vllm_omni.diffusion.distributed.autoencoders.distributed_vae_executor import TileTask
-from vllm_omni.diffusion.vae_tile_admission import VaeTileBudget
+from vllm_omni.diffusion.vae_tile_admission import VaeTileAdmissionError, VaeTileBudget
 from vllm_omni.diffusion.vae_tile_backend import create_vae_tile_backend
 from vllm_omni.diffusion.vae_tile_runner import VaeTileContract, VaeTileLimits, VaeTileRunner
 from vllm_omni.diffusion.vae_tile_runtime import DeviceSubmissionGate
@@ -21,8 +21,6 @@ pytestmark = [pytest.mark.core_model, pytest.mark.diffusion]
 def test_single_stream_replay_and_ownership(graph, k):
     device = current_omni_platform.get_torch_device(0)
     backend = create_vae_tile_backend(device, enable_graph=graph)
-    if graph and not backend.enable_graph:
-        pytest.skip("Graph APIs unavailable")
     tasks = [TileTask(i, (i,), torch.randn(1, 2, 1, 4, 4, device=device)) for i in range(7)]
     runner = VaeTileRunner(
         runner_id="single",
@@ -38,12 +36,16 @@ def test_single_stream_replay_and_ownership(graph, k):
         if k == "auto":
             assert list(report.batch_sizes.values()) == [7]
         first = runner.run(tasks)
-        assert runner.last_run["graph_batches"] == (runner.last_run["units"] if graph else 0)
+        assert runner.last_run["graph_batches"] == (runner.last_run["units"] if runner.contract.capture_safe else 0)
         runner.run(list(reversed(tasks)))
         for i, out in first:
             torch.testing.assert_close(out, tasks[i].tensor * 2 + 1)
         runner.invalidate()
-        runner.run(tasks)
-        assert runner.last_run["graph_batches"] == 0
+        if k == 1:
+            runner.run(tasks)
+            assert runner.last_run["graph_batches"] == 0
+        else:
+            with pytest.raises(VaeTileAdmissionError):
+                runner.run(tasks)
     finally:
         runner.close()

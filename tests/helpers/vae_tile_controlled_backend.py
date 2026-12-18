@@ -38,3 +38,11 @@ class ControlledBackend(EagerTileBackend):
 
     def replay(self, tensor):
         return self.graphs[packed_signature(tensor)](tensor)
+
+
+def prepare_tiles(runner, tasks):
+    from vllm_omni.diffusion.vae_tile_admission import VaeTileBudget
+    from vllm_omni.diffusion.vae_tile_runtime import DeviceSubmissionGate
+
+    with DeviceSubmissionGate().authorize_capture("test") as auth:
+        runner.prepare([tasks], VaeTileBudget(2**30), auth)

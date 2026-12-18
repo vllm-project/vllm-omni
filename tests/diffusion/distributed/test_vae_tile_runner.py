@@ -7,7 +7,9 @@ from __future__ import annotations
 import pytest
 import torch
 
+from tests.helpers.vae_tile_controlled_backend import ControlledBackend, prepare_tiles
 from vllm_omni.diffusion.distributed.autoencoders.distributed_vae_executor import TileTask
+from vllm_omni.diffusion.vae_tile_admission import VaeTileAdmissionError
 from vllm_omni.diffusion.vae_tile_runner import VaeTileContract, VaeTileLimits, VaeTileRunner
 
 
@@ -27,6 +29,7 @@ def _contract(**kwargs) -> VaeTileContract:
 def _runner(*, batch_size: int = 1, device: str = "cpu", execute_fn=None, **contract_kwargs) -> VaeTileRunner:
     return VaeTileRunner(
         runner_id="unit-test",
+        backend=ControlledBackend(),
         device=torch.device(device),
         execute_fn=execute_fn or (lambda x: x * 2 + 1),
         contract=_contract(**contract_kwargs),
@@ -70,6 +73,7 @@ def test_pack_only_on_dispatch(monkeypatch):
         return x
 
     runner = _runner(batch_size=2, execute_fn=decode)
+    prepare_tiles(runner, _tiles(5))
     pack = runner.pack
 
     def track(tasks):
@@ -92,6 +96,7 @@ def test_full_and_tail_batches_preserve_order_and_extents():
 
     runner = _runner(batch_size=4, execute_fn=execute_fn)
     tasks = _tiles(10)
+    prepare_tiles(runner, tasks)
     outputs = runner.run(tasks)
     assert seen == [(4, 2, 1, 4, 4), (4, 2, 1, 4, 4), (2, 2, 1, 4, 4)]
     assert [tile_id for tile_id, _ in outputs] == list(range(10))
@@ -113,6 +118,7 @@ def test_mixed_shapes_group_independently():
 
     runner = _runner(batch_size=4, execute_fn=execute_fn)
     tasks = _tiles(3, shape=(1, 2, 1, 4, 4)) + _tiles(2, shape=(1, 2, 1, 3, 5), start=100)
+    prepare_tiles(runner, tasks)
     outputs = dict(runner.run(tasks))
     assert seen == [(3, 2, 1, 4, 4), (2, 2, 1, 3, 5)]
     assert set(outputs) == {0, 1, 2, 100, 101}
@@ -137,11 +143,12 @@ def test_duplicate_ids_reentry_invalidation_and_close():
     with runner._exclusive():
         with pytest.raises(RuntimeError, match="already executing"):
             runner.run(tasks)
+    prepare_tiles(runner, tasks)
     assert len(runner.run(tasks)) == 2
     runner.invalidate("test")
     assert runner.generation == 1
-    assert len(runner.run(tasks)) == 2
-    assert runner.last_run["fallback_reason"] == "unprepared"
+    with pytest.raises(VaeTileAdmissionError):
+        runner.run(tasks)
     runner.close()
     with pytest.raises(RuntimeError, match="closed"):
         runner.run(tasks)
@@ -164,6 +171,7 @@ def test_exec_many_hook_matches_per_tile_loop():
         exec_many=runner.exec_many,
         planner=runner,
     )
+    prepare_tiles(runner, tasks)
     via_hook = dispatch_tiles(tasks, operator.exec, operator.exec_many, operator.planner)
     via_loop = [(task.tile_id, operator.exec(task)) for task in tasks]
     assert [tile_id for tile_id, _ in via_hook] == [tile_id for tile_id, _ in via_loop]
@@ -176,6 +184,7 @@ def test_exec_many_hook_matches_per_tile_loop():
 def test_run_completes_owned_copies_before_return(monkeypatch):
     runner = _runner(batch_size=2)
     events = []
+    prepare_tiles(runner, _tiles(3))
     unpack = runner.unpack
 
     def unpack_and_record(raw, packed):
