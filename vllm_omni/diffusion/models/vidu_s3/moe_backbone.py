@@ -33,6 +33,7 @@ from .layers import (
     W4A8Linear,
     move_adaln_to_device,
 )
+from .pro_offload import OfflineStageCache, upload
 from .utils import (
     ViduS3AvatarBackboneRequest,
     ViduS3EditingBackboneRequest,
@@ -69,6 +70,8 @@ class ViduS3MoEBackbone(nn.Module):
         sink_frame_num: int | None = None,
         kv_cache_max_frames: int | None = None,
         tp_group: dist.ProcessGroup | None = None,
+        stage_cache: OfflineStageCache | None = None,
+        defer_upload: bool = False,
     ) -> None:
         super().__init__()
         if task not in ("avatar", "editing"):
@@ -168,7 +171,11 @@ class ViduS3MoEBackbone(nn.Module):
             )
             self.final_layer = FinalLayer(hidden, config["video_channels"])
         tp_rank = dist.get_rank(tp_group) if tp_group is not None else 0
-        load_weights(self, self.path, tp_rank=tp_rank, tp_size=tp_size)
+        if stage_cache is None:
+            load_weights(self, self.path, tp_rank=tp_rank, tp_size=tp_size)
+        else:
+            stage_cache.bind(self.path, tp_rank, self.device)
+            load_weights(self, self.path, tp_rank=tp_rank, tp_size=tp_size, resident_buffers=stage_cache.experts)
         if ascend_fast_mode(self.device):
             from vllm_omni.platforms.npu.models.vidu_s3 import load_native_w4_cache
 
@@ -183,12 +190,26 @@ class ViduS3MoEBackbone(nn.Module):
             embeddings = tuple(
                 self.timestep_embed(time.reshape(1).to(device=precompute_device, dtype=self.dtype)) for time in times
             )
-            for block in self.vidu_blocks:
-                block.precompute_adaln(embeddings)
-            self.final_layer.precompute_adaln(embeddings)
+            if stage_cache is None:
+                for block in self.vidu_blocks:
+                    block.precompute_adaln(embeddings)
+                self.final_layer.precompute_adaln(embeddings)
+            else:
+                stage_cache.precompute((*self.vidu_blocks, self.final_layer), embeddings)
         self.timestep_embed = None
-        self.to(self.device, non_blocking=precompute_device.type == "npu").eval().requires_grad_(False)
-        if backend == "w4a8" and current_omni_platform.is_cuda():
+        self._expand_projections = backend == "w4a8" and current_omni_platform.is_cuda()
+        if defer_upload:
+            return
+        if stage_cache is not None:
+            upload(self, self.device)
+        else:
+            self.to(self.device, non_blocking=precompute_device.type == "npu")
+        self.finish_loading()
+
+    def finish_loading(self) -> None:
+        """Expand dense projections only after their packed buffers have reached the device."""
+        self.eval().requires_grad_(False)
+        if self._expand_projections:
             # The video-stream projections are the large dense products; a
             # cuBLAS INT8 product on the expanded weight gives the same bits.
             for block in self.vidu_blocks:
