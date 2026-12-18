@@ -390,8 +390,8 @@ def test_hunyuan_image_roundtrip_and_owned_outputs(image_vae, mocker, distribute
 
         def execute(tensor, operator, broadcast_result):
             tasks, grid = operator.split(tensor)
-            calls.append(operator.exec_many)
-            outputs = dict(dispatch_tiles(tasks, operator.exec, operator.exec_many, operator.planner))
+            calls.append(operator.runner)
+            outputs = dict(dispatch_tiles(tasks, operator.exec, operator.runner))
             return operator.merge({t.grid_coord: outputs[t.tile_id] for t in tasks}, grid)
 
         mocker.patch.object(vae, "is_distributed_enabled", return_value=True)
@@ -399,7 +399,7 @@ def test_hunyuan_image_roundtrip_and_owned_outputs(image_vae, mocker, distribute
 
     posterior = vae.encode(image).latent_dist
     actual = vae.decode(latent).sample
-    assert calls == ([enc.exec_many, dec.exec_many] if distributed else [])
+    assert calls == ([enc, dec] if distributed else [])
     for runner in (enc, dec):
         assert runner.last_run["tiles"] == 9
         assert runner.last_run["full_batches"] == 4

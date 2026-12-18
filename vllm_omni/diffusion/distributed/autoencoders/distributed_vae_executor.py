@@ -41,7 +41,7 @@ class TileTask:
 @dataclass
 class DistributedOperator:
     split: Callable[[torch.Tensor], tuple[list[TileTask], GridSpec]]
-    exec: Callable[[TileTask], torch.Tensor]
+    exec: Callable[[TileTask], torch.Tensor] | None
     merge: Callable[[dict[tuple[int, ...], torch.Tensor], GridSpec], torch.Tensor]
     runner: VaeTileRunner | None = None
 
@@ -52,11 +52,13 @@ def is_image_tile(tensor: torch.Tensor) -> bool:
 
 def dispatch_tiles(
     tasks: list[TileTask],
-    exec_one: Callable[[TileTask], torch.Tensor],
+    exec_one: Callable[[TileTask], torch.Tensor] | None,
     runner: VaeTileRunner | None = None,
 ) -> list[tuple[int, torch.Tensor]]:
     if runner is not None:
         return runner.run(tasks)
+    if exec_one is None:
+        raise ValueError("Native tiling requires a tile callback")
     return [(task.tile_id, exec_one(task)) for task in tasks]
 
 
@@ -278,10 +280,8 @@ class DistributedVaeMixin:
 
         prefix = "encode_tile" if encode else "tile"
         exec_one = getattr(self, f"{prefix}_exec", None)
-        if exec_one is None:
-            if runner is None:
-                raise ValueError(f"Native tiling requires {prefix}_exec")
-            exec_one = runner.exec_native
+        if exec_one is None and runner is None:
+            raise ValueError(f"Native tiling requires {prefix}_exec")
         op = DistributedOperator(
             split=getattr(self, f"{prefix}_split"),
             exec=exec_one,
