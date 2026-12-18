@@ -147,6 +147,10 @@ class PcmAppendReservation(ABC):
 
 
 class PcmAppendBuffer(ABC):
+    def joint_frame_bytes(self, frames: object) -> int:
+        """Bytes retained alongside PCM that must not advance the audio clock."""
+        return 0
+
     @property
     @abstractmethod
     def pending_byte_count(self) -> int: ...
@@ -580,15 +584,6 @@ class DuplexModelPlugin(ABC):
     #: client input; a plugin that relies on those paths does not opt in yet.
     supports_input_clock: bool = False
     input_audio_channels: int = 1
-    #: Input modalities an input-clocked session of this model accepts, or
-    #: ``None`` for the model's usual ones. A model whose committed turn can
-    #: split into several Stage-0 submissions for some modality (vision units
-    #: it replays separately, ``PcmAppendBuffer.prepare_commit_prefix``) is
-    #: not accounted for by the clock when that commit is deferred behind a
-    #: response, so it names the other modalities here: the session is created
-    #: without the rest (``apply_input_clock_capabilities``) and an append
-    #: carrying one of them is refused (``invalid_input_modality``) and
-    #: acknowledged as rejected.
     input_clock_input_modalities: frozenset[str] | None = None
     plugin_id: str = ""
     private_runtime_config_keys: frozenset[str] = frozenset()

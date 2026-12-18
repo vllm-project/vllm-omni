@@ -1,10 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
-"""MiniCPM-o 4.5 support for input-clocked sessions: where a speaking unit's audio ends, and audio-only input."""
+"""MiniCPM-o 4.5 support for input-clocked sessions: where a speaking unit's audio ends, and joint audiovisual input."""
 
 from __future__ import annotations
 
+import asyncio
 import base64
 from dataclasses import replace
 from types import SimpleNamespace
@@ -17,10 +18,13 @@ from tests.engine.duplex.test_session_runner import (
     _fake_encode_audio,
     append_audio,
     close_harness,
+    listen_output,
     open_harness,
     tts_output,
     types,
 )
+from vllm_omni.config.stage_config import DuplexSessionRuntimeConfig
+from vllm_omni.engine.duplex import commands
 from vllm_omni.engine.duplex.config import apply_input_clock_capabilities
 from vllm_omni.engine.duplex.plugin import DuplexUnitOutputs
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.capabilities import minicpmo45_native_capabilities
@@ -60,9 +64,9 @@ def _complete(
     )
 
 
-def test_minicpmo_opts_into_the_input_clock_for_audio() -> None:
+def test_minicpmo_opts_into_the_input_clock_for_joint_audiovisual_input() -> None:
     assert MiniCPMO45DuplexPlugin.supports_input_clock is True
-    assert MiniCPMO45DuplexPlugin.input_clock_input_modalities == {"audio"}
+    assert MiniCPMO45DuplexPlugin.input_clock_input_modalities == {"audio", "video"}
 
 
 # --------------------------------------------------------------------------- #
@@ -140,11 +144,14 @@ def _speak_segment_end(request_id: str) -> SimpleNamespace:
     )
 
 
+@pytest.mark.parametrize("with_video", [False, True])
 @pytest.mark.parametrize("talker_first", [True, False], ids=["talker-then-code2wav", "code2wav-then-talker"])
-async def test_a_speaking_unit_is_acknowledged_after_code2wav_flushes_it(talker_first: bool) -> None:
+async def test_a_speaking_unit_is_acknowledged_after_code2wav_flushes_it(talker_first: bool, with_video: bool) -> None:
     h = await open_harness(extra_body=INPUT_CLOCK, stage_count=3)
     try:
-        await h.run(append_audio())
+        await h.run(replace(append_audio(), video_frames=("ZnJhbWU=",) if with_video else ()))
+        payload = h.port.submissions[0].prompt["model_intermediate_buffer"]["duplex"]["payload"]
+        assert payload.get("video_frames", []) == (["ZnJhbWU="] if with_video else [])
         request_id = h.stage0_request_id()
         h.deliver(_speak_segment_end(request_id), stage_id=0, segment_finished=True)
         talker = SimpleNamespace(request_id=request_id, finished=False, outputs=[], multimodal_output={})
@@ -291,11 +298,6 @@ async def test_a_unit_that_opens_with_the_chunk_terminator_is_acknowledged_befor
         await close_harness(h)
 
 
-# --------------------------------------------------------------------------- #
-# Backlog, and audio-only input                                                #
-# --------------------------------------------------------------------------- #
-
-
 def test_the_input_buffer_hands_out_every_whole_chunk_an_append_completed() -> None:
     buffer = MiniCPMO45PcmAppendBuffer()
     payload = {
@@ -327,19 +329,90 @@ def test_an_input_clocked_session_keeps_only_the_models_clocked_input_modalities
     }
 
 
-async def test_an_input_clocked_session_refuses_video_frames_and_acknowledges_the_append() -> None:
-    """A committed turn with video frames would split into Stage-0 submissions the clock cannot account for."""
+async def test_thinker_only_drain_reports_listen_after_speech() -> None:
+    h = await open_harness(extra_body=INPUT_CLOCK, stage_count=1)
+    try:
+        await h.run(append_audio())
+        rid = h.stage0_request_id()
+        await h.deliver_and_settle(_speak_segment_end(rid), stage_id=0, segment_finished=True)
+        await h.run(append_audio(value=0.0, is_speech=False))
+        listen = listen_output(h.stage0_request_id())
+        listen.outputs[0].token_ids = [SPEAK, 9, CHUNK_EOS, LISTEN_TOKEN_ID]
+        events = await h.deliver_and_settle(listen, stage_id=0, segment_finished=True)
+        assert [e.units for e in events if isinstance(e, InputProcessed)] == [({"end_ms": 2000, "decision": "listen"},)]
+    finally:
+        await close_harness(h)
+
+
+async def test_manual_input_clock_rejects_joint_frames_before_buffering() -> None:
+    h = await open_harness(extra_body=INPUT_CLOCK, auto_response=False)
+    try:
+        for frame in ("YQ==", "Yg=="):
+            events = await h.run(replace(append_audio(), video_frames=(frame,)))
+            assert types(events) == ["error", "input_audio_buffer.processed"]
+            assert events[0].code == "invalid_input_modality"
+            assert events[1].decision == "rejected"
+        await h.run(append_audio())
+        await h.run(commands.Commit(create_response=True))
+        payload = h.port.submissions[0].prompt["model_intermediate_buffer"]["duplex"]["payload"]
+        assert "video_frames" not in payload
+    finally:
+        await close_harness(h)
+
+
+async def test_joint_frame_budget_follows_buffered_pcm_until_clear() -> None:
+    h = await open_harness(
+        extra_body=INPUT_CLOCK,
+        runtime_config=DuplexSessionRuntimeConfig(max_pending_input_bytes_per_session=64_000),
+    )
+    try:
+        await h.run(replace(append_audio(samples=8000), video_frames=("ZnJhbWU=",)))
+        assert h.session.pending_input_bytes == 32_008
+        events = await h.run(append_audio(samples=8000))
+        assert events[0].code == "input_backpressure"
+        assert not h.port.submissions
+        await h.run(commands.ClearInput())
+        assert h.session.pending_input_bytes == 0
+        await h.run(append_audio())
+        events = await h.deliver_and_settle(listen_output(h.stage0_request_id()), stage_id=0, segment_finished=True)
+        assert [e.units for e in events if isinstance(e, InputProcessed)] == [({"end_ms": 1000, "decision": "listen"},)]
+    finally:
+        await close_harness(h)
+
+
+async def test_joint_frames_stay_charged_in_flight_without_advancing_the_clock() -> None:
+    h = await open_harness(extra_body=INPUT_CLOCK)
+    gate = h.port.submit_gate = asyncio.Event()
+    try:
+        frame = "YWJj" * 32
+        h.submit(replace(append_audio(), video_frames=(frame,)))
+        await asyncio.wait_for(h.port.submit_started.wait(), timeout=3)
+        assert h.session.pending_input_bytes == 64_000 + len(frame)
+        gate.set()
+        await h.settle()
+        assert h.session.pending_input_bytes == 0
+        events = await h.deliver_and_settle(listen_output(h.stage0_request_id()), stage_id=0, segment_finished=True)
+        assert [e.unit_end_ms for e in events if isinstance(e, InputProcessed)] == [1000]
+    finally:
+        gate.set()
+        await close_harness(h)
+
+
+async def test_an_input_clocked_session_accepts_joint_frames_and_refuses_standalone_vision() -> None:
     h = await open_harness(extra_body=INPUT_CLOCK)
     try:
-        assert h.session.capabilities.optional_input_modalities == {"audio"}
+        assert h.session.capabilities.required_input_modalities == {"audio"}
+        assert h.session.capabilities.optional_input_modalities == {"video"}
         events = await h.run(replace(append_audio(event_id="evt-video"), video_frames=("ZnJhbWU=",)))
-
+        assert "error" not in types(events)
+        await h.deliver_and_settle(listen_output(h.stage0_request_id()), stage_id=0, segment_finished=True)
+        standalone = replace(append_audio(event_id="evt-vision"), audio=b"", video_frames=("ZnJhbWU=",))
+        events = await h.run(standalone)
         assert types(events) == ["error", "input_audio_buffer.processed"]
-        assert (events[0].code, events[0].related_event_id) == ("invalid_input_modality", "evt-video")
-        assert (events[1].input_index, events[1].units) == (1, ())
+        assert (events[0].code, events[0].related_event_id) == ("invalid_input_modality", "evt-vision")
+        assert (events[1].input_index, events[1].units) == (2, ())
         assert (events[1].decision, events[1].reason) == ("rejected", "invalid_input_modality")
-
-        events = await h.run(append_audio())  # audio is unaffected
+        events = await h.run(append_audio())
         assert "error" not in types(events)
     finally:
         await close_harness(h)

@@ -215,6 +215,40 @@ def apply_session_stats_to_request_metrics(
         )
 
 
+def _reply_audio_metrics(collector: EventCollector, *, stream_start: float) -> dict[str, dict[str, float | None]]:
+    from vllm_omni.clients.duplex import AUDIO_DELTA_TYPES, PCM16_BYTES_PER_SAMPLE, AudioFormat
+
+    pcm = AudioFormat("pcm16", collector.output_sample_rate_hz)
+    chunks: dict[str, list[tuple[float, int]]] = {}
+    for event, arrived in zip(collector.events, collector.event_received_at_s, strict=True):
+        if event.get("type") not in AUDIO_DELTA_TYPES:
+            continue
+        size = event.get("_client_pcm_bytes")
+        if not isinstance(size, int) or size <= 0 or size % PCM16_BYTES_PER_SAMPLE:
+            continue
+        received = event.get("_client_packet_received_at_s", arrived)
+        if isinstance(received, float) and received >= stream_start and (response_id := collector.response_id(event)):
+            chunks.setdefault(response_id, []).append((received, size))
+
+    metrics: dict[str, dict[str, float | None]] = {}
+    for response_id in collector.response_ids:
+        packets = chunks.get(response_id, [])
+        metrics[response_id] = {"audio_packet_count": len(packets), "real_time_factor": None}
+        if len(packets) < 2:
+            continue
+        first, last = packets[0][0], packets[-1][0]
+        streamed_s = pcm.duration_ms(sum(size for _, size in packets[:-1])) / 1000
+        metrics[response_id].update(
+            {
+                "first_audio_from_stream_start_s": first - stream_start,
+                "last_audio_from_stream_start_s": last - stream_start,
+                "audio_before_last_packet_s": streamed_s,
+                "real_time_factor": (last - first) / streamed_s,
+            }
+        )
+    return metrics
+
+
 def collect_duplex_session_metrics(
     collector: EventCollector,
     *,
@@ -223,6 +257,8 @@ def collect_duplex_session_metrics(
     session_stats: Mapping[str, object] | None = None,
     stream_response_ids: Sequence[str] | None = None,
     input_duration_s: float | None = None,
+    measure_real_time_factor: bool = False,
+    real_time_factor_success: bool = True,
 ) -> DuplexSessionMetricBundle:
     """Build per-response and session/stream metrics for one duplex session.
 
@@ -239,6 +275,7 @@ def collect_duplex_session_metrics(
 
     request_metrics: list[dict[str, object]] = []
     output_tokens = 0
+    reply_audio = _reply_audio_metrics(collector, stream_start=stream_start) if measure_real_time_factor else {}
     for request_index, response_id in enumerate(collector.response_ids):
         timing = collector.timing_summary(
             after_s=stream_start,
@@ -269,6 +306,10 @@ def collect_duplex_session_metrics(
             )
             if client_rtf is not None:
                 metric["client_rtf"] = client_rtf
+        if measure_real_time_factor:
+            metric.update(reply_audio[response_id])
+            if not real_time_factor_success:
+                metric["real_time_factor"] = None
         copied_stages: dict[str, dict[str, object]] = {}
         if isinstance(stages, dict):
             for stage_id, stage_snapshot in stages.items():
@@ -292,6 +333,24 @@ def collect_duplex_session_metrics(
         request_metrics,
         session_id=session_id,
     )
+    if measure_real_time_factor:
+        statuses = {
+            collector.response_id(event): response.get("status", "completed")
+            for event in collector.events
+            if event.get("type") == "response.done" and isinstance(response := event.get("response"), dict)
+        }
+        counts = [int(row["audio_packet_count"] or 0) for row in reply_audio.values()]
+        session_metrics["real_time_factor_coverage"] = {
+            "sessions_attempted": 1,
+            "sessions_successful": int(real_time_factor_success),
+            "replies": len(counts),
+            "zero_pcm": counts.count(0),
+            "one_packet": counts.count(1),
+            "measured": len(_finite_nonnegative(request_metrics, "real_time_factor")),
+            "excluded_failed_session": sum(count >= 2 for count in counts) if not real_time_factor_success else 0,
+            "interrupted": sum(statuses.get(rid) == "cancelled" for rid in reply_audio),
+            "unfinished": sum(rid not in statuses for rid in reply_audio),
+        }
     from vllm_omni.clients.duplex import distribution_summary
 
     if (summary := distribution_summary(_finite_nonnegative(request_metrics, "client_ttfp_ms"))) is not None:
@@ -342,11 +401,11 @@ def _finite_nonnegative(rows: Sequence[Mapping[str, object]], field: str) -> lis
     ]
 
 
-def duplex_response_latency_metrics(request_metrics: Sequence[Mapping[str, object]]) -> dict[str, float | int]:
+def duplex_response_latency_metrics(request_metrics: Sequence[Mapping[str, object]]) -> dict[str, object]:
     """Flatten per-response latencies into ``num_/mean_/median_/p99_<name>`` keys."""
     from vllm_omni.clients.duplex import distribution_summary
 
-    result: dict[str, float | int] = {}
+    result: dict[str, object] = {}
     for field, name, _label, digits, _unit in DUPLEX_RESPONSE_LATENCY_FIELDS:
         summary = distribution_summary(_finite_nonnegative(request_metrics, field), digits=digits)
         if summary is None:
@@ -355,10 +414,37 @@ def duplex_response_latency_metrics(request_metrics: Sequence[Mapping[str, objec
         result[f"mean_{name}"] = summary["mean"]
         result[f"median_{name}"] = summary["p50"]
         result[f"p99_{name}"] = summary["p99"]
+    if any("real_time_factor" in row for row in request_metrics):
+        import numpy as np
+
+        values = _finite_nonnegative(request_metrics, "real_time_factor")
+        percentiles = np.percentile(values, [50, 90, 99]).tolist() if values else [None, None, None]
+        result["real_time_factor"] = {
+            "count": len(values),
+            "p50": percentiles[0],
+            "p90": percentiles[1],
+            "p99": percentiles[2],
+            "max": max(values, default=None),
+        }
     return result
 
 
-def print_duplex_response_latency_metrics(metrics: Mapping[str, float | int]) -> None:
+def _real_time_factor_coverage(session_metrics: Sequence[Mapping[str, object]]) -> dict[str, object]:
+    counts: dict[str, int] = {}
+    for session in session_metrics:
+        coverage = session.get("real_time_factor_coverage")
+        if isinstance(coverage, dict):
+            for key, value in coverage.items():
+                counts[key] = counts.get(key, 0) + value
+    if not counts:
+        return {}
+    result: dict[str, object] = {"real_time_factor_coverage": counts}
+    if not counts["measured"]:
+        result["real_time_factor"] = {"count": 0, "p50": None, "p90": None, "p99": None, "max": None}
+    return result
+
+
+def print_duplex_response_latency_metrics(metrics: Mapping[str, object]) -> None:
     """Print the per-response latency block of a benchmark summary."""
     if not metrics:
         return
@@ -370,7 +456,76 @@ def print_duplex_response_latency_metrics(metrics: Mapping[str, float | int]) ->
             heading = f"{title} {label} ({unit}):" if unit else f"{title} {label}:"
             printed_digits = 2 if unit == "ms" else digits
             print(f"{{:<40}} {{:<10.{printed_digits}f}}".format(heading, metrics[f"{stat}_{name}"]))
+    factor = metrics.get("real_time_factor")
+    if isinstance(factor, dict) and factor["p90"] is not None:
+        print(f"Audio Delivery RTF P90: {factor['p90']:.4f} ({factor['count']} replies)")
     print("=" * 50)
+
+
+def failed_unit_metrics(expected: int) -> dict[str, object]:
+    return {
+        "unit_lags_s": [],
+        "units_expected": expected,
+        "units_completed": 0,
+        "units_on_time": 0,
+        "units_missed": expected,
+        "sessions_failed": 1,
+    }
+
+
+def collect_unit_metrics(
+    collector: EventCollector, *, expected: int, period_ms: int, success: bool
+) -> dict[str, object]:
+    """Pair one full model unit per append with its completion on the same client clock."""
+    if not success:
+        return failed_unit_metrics(expected)
+    lags: dict[int, float] = {}
+    for event, arrived in zip(collector.events, collector.event_received_at_s, strict=True):
+        if event.get("type") != "input_audio_buffer.processed":
+            continue
+        units = event.get("units")
+        if not isinstance(units, list):
+            continue
+        for unit in units:
+            if unit.get("decision") not in {"listen", "speak"}:
+                continue
+            number, remainder = divmod(unit["end_ms"], period_ms)
+            if remainder or not 1 <= number <= expected or number in lags:
+                continue
+            if number <= len(collector.client_appends):
+                lag = arrived - collector.client_appends[number - 1]["sent_at_s"]
+                if lag >= 0:
+                    lags[number] = lag
+    missed = expected - len(lags) + sum(lag > period_ms / 1000 for lag in lags.values())
+    return {
+        "unit_lags_s": list(lags.values()),
+        "units_expected": expected,
+        "units_completed": len(lags),
+        "units_on_time": expected - missed,
+        "units_missed": missed,
+        "sessions_failed": 0,
+    }
+
+
+def _unit_summary(rows: Sequence[Mapping[str, object]]) -> dict[str, object]:
+    import numpy as np
+
+    values = [lag for row in rows if isinstance(lags := row.get("unit_lags_s"), list) for lag in lags]
+    expected = sum(n for row in rows if isinstance(n := row.get("units_expected"), int))
+    missed = sum(n for row in rows if isinstance(n := row.get("units_missed"), int))
+    return {
+        "unit_lag_s": {
+            "count": len(values),
+            **{f"p{p}": float(np.percentile(values, p)) if values else None for p in (50, 90, 99)},
+            "max": max(values, default=None),
+        },
+        "units_expected": expected,
+        "units_completed": len(values),
+        "units_on_time": expected - missed,
+        "units_missed": missed,
+        "sessions_failed": sum(row.get("sessions_failed") == 1 for row in rows),
+        "unit_miss_rate": missed / expected if expected else None,
+    }
 
 
 def duplex_stream_metrics(session_metrics: Sequence[Mapping[str, object]]) -> dict[str, object]:
@@ -378,6 +533,8 @@ def duplex_stream_metrics(session_metrics: Sequence[Mapping[str, object]]) -> di
     from vllm_omni.clients.duplex import distribution_summary
 
     result: dict[str, object] = {}
+    if any("units_expected" in row for row in session_metrics):
+        result.update(_unit_summary(session_metrics))
     for session_key, result_key, digits in (
         ("stream_ttft_ms", "duplex_stream_ttft_ms", 3),
         ("stream_ttfp_ms", "duplex_stream_ttfp_ms", 3),
@@ -395,6 +552,7 @@ def duplex_stream_metrics(session_metrics: Sequence[Mapping[str, object]]) -> di
         summary = distribution_summary(values, digits=digits)
         if summary is not None:
             result[result_key] = summary
+    result.update(_real_time_factor_coverage(session_metrics))
     return result
 
 
@@ -425,13 +583,18 @@ def sample_metric_key(metric: Mapping[str, object]) -> tuple[str, str] | None:
 def merge_metric_rows(
     existing: Sequence[Mapping[str, object]],
     incoming: Sequence[Mapping[str, object]],
+    *,
+    replaced_sessions: Sequence[Mapping[str, object]] = (),
 ) -> list[dict[str, object]]:
     """Replace existing rows that share an incoming ``(split, sample_id)``.
 
     Incoming rows without a key are appended. Existing rows without a key are
     kept because they cannot be matched.
     """
-    incoming_keys = {key for metric in incoming if (key := sample_metric_key(metric)) is not None}
+    # A rerun may be silent and have a session row but no replacement replies.
+    incoming_keys = {
+        key for rows in (incoming, replaced_sessions) for row in rows if (key := sample_metric_key(row)) is not None
+    }
     merged = [dict(metric) for metric in existing if (key := sample_metric_key(metric)) not in incoming_keys]
     merged.extend(dict(metric) for metric in incoming)
     return merged
@@ -476,6 +639,6 @@ def merge_duplex_metrics_report(
         field_name="duplex_session_metrics",
     )
     return build_duplex_metrics_report(
-        request_metrics=merge_metric_rows(previous_requests, request_metrics),
+        request_metrics=merge_metric_rows(previous_requests, request_metrics, replaced_sessions=session_metrics),
         session_metrics=merge_metric_rows(previous_sessions, session_metrics),
     )

@@ -542,10 +542,19 @@ def apply_input_clock_capabilities(
     if capabilities.supports_concurrent_turn_requests:
         capabilities = replace(capabilities, supports_concurrent_turn_requests=False)
     if input_modalities is not None:
+        required = capabilities.required_input_modalities & input_modalities
+        optional = capabilities.optional_input_modalities & input_modalities
+        if "video" in optional and "audio" in optional:
+            if isinstance(extra_body, Mapping) and extra_body.get("auto_response") is True:
+                required = required | {"audio"}
+                optional = optional - {"audio"}
+            else:
+                # A manual commit can flush several units in one submission.
+                optional = optional - {"video"}
         capabilities = replace(
             capabilities,
-            required_input_modalities=capabilities.required_input_modalities & input_modalities,
-            optional_input_modalities=capabilities.optional_input_modalities & input_modalities,
+            required_input_modalities=required,
+            optional_input_modalities=optional,
         )
     return capabilities
 
