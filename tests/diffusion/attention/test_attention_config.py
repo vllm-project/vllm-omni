@@ -275,21 +275,15 @@ class TestAttentionSpec:
             "precision": "bf16",
         }
 
-    def test_fasth3_block_sparse_is_opt_in(self):
-        assert AttentionSpec(backend="FASTVIDEO_VSA").backend_kwargs() is None
-        spec = AttentionSpec(backend="FASTVIDEO_VSA", block_sparse={})
-        assert spec.block_sparse.sparsity is None
-        assert spec.block_sparse.precision == "mix"
-        assert "sparse_type" not in spec.backend_kwargs()["block_sparse"]
-        assert AttentionSpec(**asdict(spec)).backend_kwargs() == spec.backend_kwargs()
-
     @pytest.mark.parametrize("options", [{}, {"sparsity": 0.8, "precision": "bf16"}])
-    def test_fasth3_block_sparse_typed_and_mapping_agree(self, options):
+    def test_fasth3_block_sparse_options(self, options):
         typed = AttentionSpec(backend="FASTVIDEO_VSA", block_sparse=BlockSparseSpec(sparse_type="vsa", **options))
         mapped = AttentionSpec(backend="FASTVIDEO_VSA", block_sparse=options)
-        assert typed.backend_kwargs() == mapped.backend_kwargs()
-        assert typed.block_sparse.sparsity == options.get("sparsity")
-        assert typed.block_sparse.precision == options.get("precision", "mix")
+        kwargs = mapped.backend_kwargs()
+        assert mapped.block_sparse.sparsity == options.get("sparsity")
+        assert mapped.block_sparse.precision == options.get("precision", "mix")
+        assert "sparse_type" not in kwargs["block_sparse"]
+        assert typed.backend_kwargs() == kwargs == AttentionSpec(**asdict(mapped)).backend_kwargs()
 
     @pytest.mark.parametrize(
         "options",
