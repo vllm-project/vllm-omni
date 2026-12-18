@@ -15,6 +15,9 @@ class that plays each role in one implementation, plus the few places where impl
   (diffusers' ``F.normalize(x.float(), dim=1)``). ``False`` for a norm whose own forward already reads the
   low-precision tensor through ``vae_rms_norm``, so the bound forward must read it the same way to stay bitwise
   ``off`` on backends where the two reductions differ.
+* ``xpu_channels_first_tail``: at the channels_last level on XPU, keep the activations of the last up block and the
+  output head channels-first, where oneDNN's few-channel full-resolution convolutions are slower on channels-last
+  input (see the VAE fast path user guide).
 
 A new Wan-style VAE gets the fast path by registering a family (:func:`register_family`) rather than by copying the
 forwards. Module types are matched exactly (``type(m) is cls``), so subclasses with their own forwards (for example
@@ -62,6 +65,7 @@ class WanVaeFamily:
     rms_norm_upcasts: bool = True
     # channels_last level only: single-head attention as chunked low-precision matmuls (see forwards).
     chunked_attention: bool = False
+    xpu_channels_first_tail: bool = False
 
     def __post_init__(self) -> None:
         if self.causal_conv_kind not in CAUSAL_CONV_KINDS:
@@ -151,6 +155,7 @@ def _qwen_image_21(q: ModuleType) -> WanVaeFamily:
         attention_block=q.QwenImage21AttentionBlock,
         causal_conv_kind="conv2d_single_frame",
         chunked_attention=True,
+        xpu_channels_first_tail=True,
         # QwenImage21RMS_norm.forward calls vae_rms_norm.rms_norm_fastpath itself, so ``off`` reads the
         # reduction from the low-precision tensor; the bound forward must not switch to the fp32 copy.
         rms_norm_upcasts=False,

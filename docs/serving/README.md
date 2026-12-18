@@ -97,7 +97,8 @@ the default wrapper for every generation task.
 | Image editing | `POST /v1/images/edits` | Multipart form | Base64 JSON or SSE | [Image Edit](image_edit_api.md) |
 | Promptable image segmentation | `POST /v1/images/segmentations` | Multipart form | Instance masks, boxes, scores (JSON) | [Image Segmentation](image_segmentation_api.md) |
 | Video concept segmentation and tracking | `POST /v1/videos/segmentations` | Multipart form | Per-frame tracked instance masks, boxes, scores (JSON); optional mask videos | [Video Segmentation](video_segmentation_api.md) |
-| Video depth estimation | `POST /v1/videos/depth` | Multipart form | Per-frame depth as a rendered MP4; optional raw float16 depth (NPZ) | [Video Depth](video_depth_api.md) |
+| Video depth estimation | `POST /v1/videos/depth` | Multipart form | Per-frame depth as a rendered MP4; optional raw float16 depth (NPZ); camera intrinsics and extrinsics from multi-view models | [Video Depth](video_depth_api.md) |
+| 3D human body estimation | `POST /v1/videos/bodies` | Multipart form | Per person and frame: 3D keypoints, camera-frame position, body rig parameters (JSON); optional meshes (NPZ) | [Video Bodies](video_bodies_api.md) |
 | Video generation (recommended) | `POST /v1/videos` | Multipart form | Asynchronous job JSON | [Videos](videos_api.md) |
 | Video generation (blocking) | `POST /v1/videos/sync` | Multipart form | Video bytes | [Videos](videos_api.md#synchronous-response) |
 
@@ -226,12 +227,12 @@ the other protocol.
 | Release and restore stage memory | `POST /v1/omni/sleep`, `POST /v1/omni/wakeup` | [Sleep Mode](../features/sleep_mode.md) |
 | Run one stage per call (experimental) | `POST /v1/run` | [Independent Stage Execution](../features/independent_stage_execution.md) |
 
-## Standalone Experimental Servers
+## Standalone Servers
 
-JoyVL provides a stateful interaction orchestrator in front of another model
-server. It is a separate process with its own routes; they are not additional
-paths on every `vllm serve --omni` instance. See [Standalone Experimental
-Servers](standalone_servers.md) before deploying it.
+JoyVL provides a stateful HTTP interaction orchestrator in front of another
+model server. Mage-VL provides a WebSocket service backed by Transformers.
+Both run as separate processes with their own routes. See
+[Standalone Servers](standalone_servers.md) for deployment and module locations.
 
 ## Compatibility Notes
 
