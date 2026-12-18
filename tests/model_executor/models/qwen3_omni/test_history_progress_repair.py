@@ -277,16 +277,17 @@ async def test_reply_after_processed_camera_can_be_rendered_and_summarized():
 
 
 @pytest.mark.asyncio
-async def test_stalled_dialogue_does_not_block_visual_token_trigger():
+@pytest.mark.parametrize("frames", [3, 8])
+async def test_stalled_dialogue_does_not_block_visual_token_trigger(frames):
     owner, state, history = await stalled_dialogue(tokens=True)
     retry = state.compression_retry
-    history.extend(camera_frames(3))
-    assert 3 < owner.max_images
+    history.extend(camera_frames(frames))
+    assert frames <= owner.max_images
     sync_history(state, history)
     assert owner.policy_for(state, history) is not None
     request = await owner.prepare(state)
     assert request.model_source.source.kind == "frames"
-    assert len(request.prompt["multi_modal_data"]["image"]) == 2
+    assert len(request.prompt["multi_modal_data"]["image"]) == frames - 1
     assert owner.apply(state, request, completion("A red cup."))
     assert state.compression_retry == retry
     assert state.processed == 0

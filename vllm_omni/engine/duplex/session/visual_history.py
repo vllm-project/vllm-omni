@@ -232,7 +232,9 @@ class SessionVisualHistory:
             self.memory,
             pending=list(self.memory.pending),
             mid_term=list(self.memory.mid_term),
-            long_term=list(self.memory.long_term),
+            # An older repair can arrive after newer long-term notes.
+            # Apply the cap only once the staged note is in source order.
+            long_term=[] if replaces else list(self.memory.long_term),
         )
         if not candidate.apply(work.source, text=text, token_count=token_count):
             return False
@@ -244,17 +246,18 @@ class SessionVisualHistory:
             return False
         # No yield between successful ledger publication and adopting the staged
         # visual state. The original store remains intact on either rejection.
-        self.memory = candidate
-        target = self.memory.mid_term if work.source.kind == "frames" else self.memory.long_term
+        target = candidate.long_term if replaces else candidate.mid_term
         published = target[-1]
         target[-1] = replace(published, text="")
+        if replaces:
+            target.extend(self.memory.long_term)
         target.sort(key=lambda note: int(note.first_source_id))
-        # Long-memory caps and merges retire only this model's old nodes.
-        live = {item.last_id for item in [*self.memory.mid_term, *self.memory.long_term]}
-        retired = [node_id for last_id, node_id in self.nodes.items() if last_id not in live or node_id in replaces]
-        self.ledger.remove(*retired)
-        self.nodes = {last_id: node_id for last_id, node_id in self.nodes.items() if node_id not in retired}
+        del candidate.long_term[: max(0, len(candidate.long_term) - candidate.max_long)]
+        self.memory = candidate
         self.nodes[published.last_id] = node.node_id
+        # A repaired note may itself fall outside the retained window.
+        live = {item.last_id for item in [*candidate.mid_term, *candidate.long_term]}
+        self.ledger.remove(*(self.nodes.pop(last_id) for last_id in self.nodes.keys() - live))
         self.covered = covered
         self.advance_retained()
         return True

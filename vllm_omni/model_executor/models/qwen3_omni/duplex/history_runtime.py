@@ -726,11 +726,9 @@ class QwenHistoryRuntime:
         visual = self._visual_work(state, required_end)
         if visual is None and dialogue is not None and self._below_trigger(state, dialogue):
             return None
-        if dialogue is not None and self._retry_exhausted(state, dialogue):
+        if visual is None and dialogue is not None and self._retry_exhausted(state, dialogue):
             # Unrelated appends never reset a stalled retry budget. A token
             # trigger can still release older frames below the image limit.
-            if visual is not None:
-                return HistoryPlan(self._source_key(visual), visual, None)
             if self.limits.compression_trigger_tokens is None:
                 return None
             end = len(state.history) - int(is_camera_observation(state.history[-1]))
@@ -964,17 +962,18 @@ class QwenHistoryRuntime:
         if isinstance(proposal.selected, VisualWork) and proposal.selected.source is not None:
             return proposal.selected
         stalled = self._retry_exhausted(state, candidate)
-        dialogue: HistoryWork | None = candidate
+        dialogue: HistoryWork | None = None if stalled else candidate
         visual_end = candidate.end
-        if stalled or (self.limits.uses_token_targets and not proposal.fitted and candidate.previous_partial is None):
+        if self.limits.uses_token_targets and not proposal.fitted and (stalled or candidate.previous_partial is None):
             revision = state.media_revision
             window = await self._measure_window(state, candidate, audio_provider)
             if window is None:
                 return None
             if stalled:
-                if not window.triggered:
-                    return None
-                return await self._fit_visual(state, candidate, len(state.history), None)
+                # Image pressure is independent of the token trigger. Both
+                # paths must still fit a batch and protect the latest camera.
+                visual_end = len(state.history) if window.triggered else 0
+                return await self._fit_visual(state, candidate, visual_end, None)
             audio_end = audio_pressure_cutoff(state, self.limits, self.max_audio)
             end, tokens = window.select(state.history, audio_end)
             # A completed camera prefix needs no dialogue summary. Its cost is

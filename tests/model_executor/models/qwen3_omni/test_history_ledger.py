@@ -279,3 +279,22 @@ async def test_edit_during_merge_preserves_surviving_labels_and_rejects_stale_wo
     assert state.visual.covered == 3
     earlier, later = owner.foreground(state, {}).visual_summaries
     assert "Green cup" in earlier and "Red then blue" in later
+
+
+@pytest.mark.asyncio
+async def test_repair_earlier_than_long_memory_limit_keeps_newer_note():
+    owner = runtime(
+        recent_messages=1, max_images_per_summary=1, visual_summaries_per_merge=1, max_long_term_visual_summaries=1
+    )
+    state, session = setup_history([*text_history(2), image_message("blue"), *text_history(2)], owner=owner)
+    for text in ("blue cup", "later blue cup"):
+        assert owner.apply(state, await owner.prepare(state), completion(text))
+    (newer,) = summaries(session)
+    session.register_history_item("0", image_message("green"))
+    refresh(state, session)
+    for text in ("green cup", "earlier green cup"):
+        assert owner.apply(state, await owner.prepare(state), completion(text))
+    assert summaries(session) == (newer,)
+    (note,) = state.visual.summaries()
+    assert note.text == "later blue cup"
+    assert state.visual.covered == 2
