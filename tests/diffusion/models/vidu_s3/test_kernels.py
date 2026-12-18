@@ -654,7 +654,7 @@ def test_int8_linear_dynamic_m_odd_groups_and_swizzle_bit_exact(device: torch.de
         ws = (torch.rand((n, groups), generator=generator) * 0.02 + 1e-4).to(device, torch.float32)
 
         with monkeypatch.context() as mp:
-            mp.setattr(gemm, "cuda_capability", lambda dev: (8, 0))
+            mp.setattr(gemm, "cuda_capability", lambda dev: (8, 6))
             baseline = gemm.int8_linear(x, w, ws)
 
         with monkeypatch.context() as mp:
@@ -668,7 +668,7 @@ def test_int8_linear_dynamic_m_odd_groups_and_swizzle_bit_exact(device: torch.de
         gate_up = torch.randn((m, 2 * k), generator=generator).to(device, dtype)
         for cast_intermediate in (True, False):
             with monkeypatch.context() as mp:
-                mp.setattr(gemm, "cuda_capability", lambda dev: (8, 0))
+                mp.setattr(gemm, "cuda_capability", lambda dev: (8, 6))
                 sw_baseline = gemm.swiglu_int8_linear(gate_up, w, ws, cast_intermediate=cast_intermediate)
 
             with monkeypatch.context() as mp:
@@ -725,6 +725,47 @@ def test_int8_linear_dynamic_m_odd_groups_and_swizzle_bit_exact(device: torch.de
         gemm.swiglu_int8_linear(torch.randn((m, 512), generator=generator).to(device, torch.bfloat16), w_dyn, ws_dyn)
     after = _cache_size(gemm._grouped_matmul)
     assert after == before
+
+
+@pytest.mark.parametrize("device", [_NVIDIA_CUDA], indirect=True)
+def test_int8_linear_sm80_production_shapes_bit_exact(device: torch.device, monkeypatch) -> None:
+    from vllm_omni.diffusion.models.vidu_s3.kernels import gemm
+    from vllm_omni.platforms import current_omni_platform
+
+    if not current_omni_platform.is_cuda():
+        pytest.skip("Requires NVIDIA CUDA GPU")
+
+    m = 3456
+    generator = torch.Generator().manual_seed(23)
+    for n, k, group_size in [(12288, 4096, 64), (4096, 4096, 64), (21760, 4096, 128), (4096, 10880, 64)]:
+        groups = k // group_size
+        x = torch.randn((m, k), generator=generator).to(device, torch.bfloat16)
+        w = torch.randint(-127, 128, (n, k), generator=generator, dtype=torch.int8).to(device)
+        ws = (torch.rand((n, groups), generator=generator) * 0.02 + 1e-4).to(device, torch.float32)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(gemm, "cuda_capability", lambda dev: (8, 6))
+            baseline = gemm.int8_linear(x, w, ws)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(gemm, "cuda_capability", lambda dev: (8, 0))
+            candidate = gemm.int8_linear(x, w, ws)
+
+        assert torch.equal(candidate.contiguous().view(torch.uint8), baseline.contiguous().view(torch.uint8))
+
+        gate_up = torch.randn((m, 2 * k), generator=generator).to(device, torch.bfloat16)
+        with monkeypatch.context() as mp:
+            mp.setattr(gemm, "cuda_capability", lambda dev: (8, 6))
+            sw_baseline = gemm.swiglu_int8_linear(gate_up, w, ws)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(gemm, "cuda_capability", lambda dev: (8, 0))
+            sw_candidate = gemm.swiglu_int8_linear(gate_up, w, ws)
+
+        assert torch.equal(
+            sw_candidate.contiguous().view(torch.uint8),
+            sw_baseline.contiguous().view(torch.uint8),
+        )
 
 
 @pytest.mark.parametrize("device", [_NVIDIA_CUDA], indirect=True)
