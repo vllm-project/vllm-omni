@@ -38,6 +38,12 @@ COPY . .
 RUN python3 -m pip install -v --no-cache-dir -e . \
     --no-deps --no-build-isolation --default-timeout=60
 
+# Fail the image build if the installed stack cannot import its real entry chain.
+RUN source /usr/local/Ascend/ascend-toolkit/set_env.sh && \
+    source /usr/local/Ascend/nnal/atb/set_env.sh && \
+    export LD_LIBRARY_PATH=$LD_LIBRARY_PATH:/usr/local/Ascend/ascend-toolkit/latest/`uname -i`-linux/devlib && \
+    python3 -c "import vllm, vllm_ascend, torch_npu"
+
 ENV VLLM_TARGET_DEVICE=npu
 ENV VLLM_WORKER_MULTIPROC_METHOD=spawn
 
