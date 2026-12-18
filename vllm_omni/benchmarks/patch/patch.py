@@ -30,6 +30,7 @@ import numpy as np
 import pybase64 as base64
 from PIL import Image
 from tqdm.asyncio import tqdm
+from typing_extensions import NotRequired
 from vllm.benchmarks import datasets
 from vllm.benchmarks.datasets import SampleRequest
 from vllm.benchmarks.lib.endpoint_request_func import (
@@ -1162,6 +1163,7 @@ class AudioStreamDetails(TypedDict):
     chunk_arrival_times_s: list[float]
     chunk_sizes_bytes: list[int]
     response_end_s: float | None
+    first_pcm_frame_s: NotRequired[float | None]
 
 
 @dataclass
@@ -3127,6 +3129,13 @@ async def async_request_openai_audio_speech(
         logger.error(f"ERROR: send request failed, reason is: {output.error}")
     finally:
         if CAPTURE_AUDIO_STREAM_DETAILS.get():
+            first_pcm_frame_s = None
+            bytes_to_first_frame = sample_width * channels
+            for arrival, size in zip(chunk_arrival_times_s, chunk_sizes, strict=True):
+                bytes_to_first_frame -= size
+                if bytes_to_first_frame <= 0:
+                    first_pcm_frame_s = arrival
+                    break
             output.audio_stream_details = AudioStreamDetails(
                 sample_rate=sample_rate,
                 channels=channels,
@@ -3134,6 +3143,7 @@ async def async_request_openai_audio_speech(
                 chunk_arrival_times_s=chunk_arrival_times_s,
                 chunk_sizes_bytes=chunk_sizes,
                 response_end_s=response_end_s,
+                first_pcm_frame_s=first_pcm_frame_s,
             )
 
     if pbar:

@@ -57,8 +57,8 @@ async def test_audio_details_preserve_transport_reads_and_pcm_format(
     mocker: MockerFixture, speech_request, response_session, enabled: bool
 ) -> None:
     response, session = response_session
-    response.content.iter_any.return_value = _chunks([b"\x01", b"", b"\x00" * 7])
-    mocker.patch.object(patch.time, "perf_counter", side_effect=[10.0, 10.1, 10.3, 10.8])
+    response.content.iter_any.return_value = _chunks([b"\x01", b"", b"\x00", b"\x00" * 6])
+    mocker.patch.object(patch.time, "perf_counter", side_effect=[10.0, 10.1, 10.2, 10.3, 10.8])
     token = patch.CAPTURE_AUDIO_STREAM_DETAILS.set(enabled)
     try:
         output = await patch.async_request_openai_audio_speech(speech_request, session)
@@ -67,7 +67,7 @@ async def test_audio_details_preserve_transport_reads_and_pcm_format(
 
     assert output.success
     assert output.audio_ttfp == pytest.approx(0.1)
-    assert output.audio_chunk_intervals_s == pytest.approx([0.2])
+    assert output.audio_chunk_intervals_s == pytest.approx([0.1, 0.1])
     assert output.latency == pytest.approx(0.8)
     assert output.audio_duration == pytest.approx(8 / (48_000 * 2 * 2))
     if not enabled:
@@ -77,9 +77,10 @@ async def test_audio_details_preserve_transport_reads_and_pcm_format(
     assert saved["sample_rate"] == 48_000
     assert saved["channels"] == 2
     assert saved["sample_width"] == 2
-    assert saved["chunk_sizes_bytes"] == [1, 7]
-    assert saved["chunk_arrival_times_s"] == pytest.approx([0.1, 0.3])
+    assert saved["chunk_sizes_bytes"] == [1, 1, 6]
+    assert saved["chunk_arrival_times_s"] == pytest.approx([0.1, 0.2, 0.3])
     assert saved["response_end_s"] == pytest.approx(0.8)
+    assert saved["first_pcm_frame_s"] == pytest.approx(0.3)
 
 
 @pytest.mark.asyncio
@@ -117,6 +118,9 @@ async def test_invalid_pcm_is_not_a_successful_stream(
         patch.CAPTURE_AUDIO_STREAM_DETAILS.reset(token)
     assert not output.success
     assert output.audio_chunk_intervals_s is None
+    if enabled:
+        assert output.audio_stream_details is not None
+        assert output.audio_stream_details["first_pcm_frame_s"] is None
     assert error in output.error
     assert f"Content-Type={content_type!r}" in output.error
 
@@ -137,6 +141,7 @@ async def test_failed_stream_keeps_partial_arrivals(speech_request, response_ses
     assert output.audio_stream_details["chunk_sizes_bytes"] == [8, 4]
     assert len(output.audio_stream_details["chunk_arrival_times_s"]) == 2
     assert output.audio_stream_details["response_end_s"] is None
+    assert output.audio_stream_details["first_pcm_frame_s"] == output.audio_stream_details["chunk_arrival_times_s"][0]
 
 
 @pytest.mark.parametrize("enabled", [False, True])
