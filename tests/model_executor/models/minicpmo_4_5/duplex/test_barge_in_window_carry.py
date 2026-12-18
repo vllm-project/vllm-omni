@@ -2065,6 +2065,20 @@ def _interrupt_and_admit(sched, old, request_id, mode, *, budget):
     return new, first
 
 
+def _replay_admission(policy, old, new, ids, lengths, archive, *, unpacked=False):
+    ops = policy.on_schedule(
+        {new.request_id: new}, SimpleNamespace(finished_req_ids={old.request_id}, scheduled_new_reqs=[])
+    )
+    helper = _worker()
+    helper._replay_windows = {}
+    helper._replay_sources = {}
+    source = _state(context_prefix_embeds=_unit(1, 3).embeds, context_prefix_token_ids=[1, 2, 3])
+    tensor = torch.cat(_unit_of(ids).embeds)
+    source.replay_inputs[1] = ([], 3, ids, tensor.double() if unpacked else tensor, lengths, archive)
+    helper.apply_carry_ops(ops, lambda _: source, lambda _: None)
+    return helper
+
+
 @pytest.mark.parametrize("mode", ["basic", "context"])
 @pytest.mark.parametrize("unpacked", [False, True])
 def test_admission_eviction_replays_complete_result_from_cut(mode, unpacked):
@@ -2081,17 +2095,8 @@ def test_admission_eviction_replays_complete_result_from_cut(mode, unpacked):
     assert plan["evicted_at_cut"] == 1 and plan["carried_units"] == 0
     assert new._duplex_archived_tool_lengths == [2]
     assert new.num_prompt_tokens == 11 and first["open_input_start"] == 5
-    ops = policy.on_schedule(
-        {new.request_id: new}, SimpleNamespace(finished_req_ids={old.request_id}, scheduled_new_reqs=[])
-    )
-    helper = _worker()
-    helper._replay_windows = {}
-    helper._replay_sources = {}
-    source = _state(context_prefix_embeds=_unit(1, 3).embeds, context_prefix_token_ids=[1, 2, 3])
     ids = [7, 8, 9, 10, 21, 22]
-    tensor = torch.cat(_unit_of(ids).embeds)
-    source.replay_inputs[1] = ([], 3, ids, tensor.double() if unpacked else tensor, (2,), [])
-    helper.apply_carry_ops(ops, lambda _: source, lambda _: None)
+    helper = _replay_admission(policy, old, new, ids, (2,), [], unpacked=unpacked)
     assert (helper._replay_windows[old.request_id].units is not None) == unpacked
     state = _state(pending_window_unit=_unit(40, 6))
     _, rebuilt = helper._window_replacement_parts(state, plan)
@@ -2126,16 +2131,8 @@ def test_admission_bounds_batched_results_individually(mode):
     new, first = _interrupt_and_admit(sched, old, _stage0_id("batch", 1), mode, budget=18)
     assert new._duplex_archived_tool_lengths == [1] * 7 + [2]
     assert new.num_prompt_tokens == 18 and first["open_input_start"] == 12
-    ops = policy.on_schedule(
-        {new.request_id: new}, SimpleNamespace(finished_req_ids={old.request_id}, scheduled_new_reqs=[])
-    )
-    helper = _worker()
-    helper._replay_windows = {}
-    helper._replay_sources = {}
-    source = _state(context_prefix_embeds=_unit(1, 3).embeds, context_prefix_token_ids=[1, 2, 3])
     ids = [7, 8, 9, 21, 22, 23]
-    source.replay_inputs[1] = ([], 3, ids, torch.cat(_unit_of(ids).embeds), (1, 2), [[i] for i in range(10, 17)])
-    helper.apply_carry_ops(ops, lambda _: source, lambda _: None)
+    helper = _replay_admission(policy, old, new, ids, (1, 2), [[i] for i in range(10, 17)])
     state = _state(pending_window_unit=_unit(40, 6))
     _, rebuilt = helper._window_replacement_parts(state, first["stage0_window"])
     assert state.archived_tools == [[i] for i in range(11, 17)] + [[21], [22, 23]]

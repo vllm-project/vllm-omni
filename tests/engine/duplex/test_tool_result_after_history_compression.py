@@ -31,6 +31,7 @@ pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 FIRST = "First gadget inventory: 73 units, audit code 327061."
 SECOND = "Second gadget inventory: 46 units, audit code 495853."
+LOOKUPS = ((FIRST, 73), (SECOND, 46))
 QUESTION = "What was the audit code on the first gadget inventory lookup?"
 SUMMARY = "Two gadget inventory lookups were completed."
 
@@ -53,12 +54,41 @@ def append_filler(session):
             session.append_history_message({"role": role, "content": content})
 
 
-def complete_summary(h, submission):
-    source = submission.prompt["prompt"]
-    assert "Lookup 1: gadget inventory." in source
-    summary = SUMMARY
-    h.deliver(summary_output(submission.context.request_id, summary), stage_id=0, segment_finished=True)
-    return summary
+async def accept_result(h, call_id, output):
+    assert not joy_tools.error_codes(await h.run(joy_tools.result_item(call_id, output)))
+    assert h.runner.tool_calls.record(call_id).state is ToolCallState.ACCEPTED
+
+
+async def finish_answer(h, output, text, *, samples=0, segment_finished=False):
+    submitted = h.port.submissions[-1]
+    prompt = submitted.prompt["prompt"]
+    assert output in prompt
+    response_id = h.session.active_response_id
+    request_id = submitted.context.request_id
+    await h.deliver_and_settle(
+        tts_output(request_id, samples=samples, text=text, finished=True), stage_id=0, segment_finished=segment_finished
+    )
+    await h.deliver_and_settle(
+        tts_output(request_id, samples=24000, finished=True), stage_id=2, segment_finished=segment_finished
+    )
+    await h.run(AckPlayback(response_id=response_id, played_ms=1000))
+    return prompt
+
+
+async def compress_history(h):
+    h.port.submissions.clear()
+    submission = await start_summary(h)
+    assert "Lookup 1: gadget inventory." in submission.prompt["prompt"]
+    h.deliver(summary_output(submission.context.request_id, SUMMARY), stage_id=0, segment_finished=True)
+    await h.settle()
+    return submission
+
+
+def summary_observation(h, before):
+    after = h.port.submissions[-1].prompt["prompt"]
+    assert QUESTION in after and SUMMARY in after
+    assert "Lookup 1: gadget inventory." not in after
+    return Observation("\n".join(before), after)
 
 
 async def qwen_observation(monkeypatch):
@@ -75,42 +105,25 @@ async def qwen_observation(monkeypatch):
     h.runner.plugin._history_runtime = runtime("incremental", recent_messages=32)
     try:
         before = []
-        for i, (output, count) in enumerate(((FIRST, 73), (SECOND, 46))):
+        for i, (output, count) in enumerate(LOOKUPS):
             h.session.append_history_message({"role": "user", "content": f"Lookup {i + 1}: gadget inventory."})
             call_id = f"inventory-{i}"
             await _publish_call(h, call_id, name="lookup_inventory", arguments='{"item":"gadget"}')
-            events = await h.run(joy_tools.result_item(call_id, output))
-            assert not joy_tools.error_codes(events)
-            assert h.runner.tool_calls.record(call_id).state is ToolCallState.ACCEPTED
+            await accept_result(h, call_id, output)
             await h.run(CreateResponse())
-            submitted = h.port.submissions[-1]
-            assert output in submitted.prompt["prompt"]
-            before.append(submitted.prompt["prompt"])
-            response_id = h.session.active_response_id
-            request_id = submitted.context.request_id
-            await h.deliver_and_settle(
-                tts_output(request_id, samples=0, text=f"Inventory is {count}.", finished=True), stage_id=0
-            )
-            await h.deliver_and_settle(tts_output(request_id, samples=24000, finished=True), stage_id=2)
-            await h.run(AckPlayback(response_id=response_id, played_ms=1000))
+            before.append(await finish_answer(h, output, f"Inventory is {count}."))
         append_filler(h.session)
         h.runner.plugin._history_runtime = runtime("incremental", recent_messages=2)
         assert h.runner.plugin.supports_auxiliary_requests
-        h.port.submissions.clear()
-        submission = await start_summary(h)
+        submission = await compress_history(h)
         assert not submission.resumable
-        summary = complete_summary(h, submission)
-        await h.settle()
         state = h.runner.model_state.history_policy_state
-        assert state.summary == summary and state.processed >= 4
+        assert state.summary == SUMMARY and state.processed >= 4
         await h.run(user_message(QUESTION))
         await h.run(CreateResponse())
         foreground = h.port.submissions[-1]
         assert foreground.context.request_id != submission.context.request_id
-        after = foreground.prompt["prompt"]
-        assert QUESTION in after and SUMMARY in after
-        assert "Lookup 1: gadget inventory." not in after
-        return Observation("\n".join(before), after)
+        return summary_observation(h, before)
     finally:
         await h.manager.shutdown()
 
@@ -120,7 +133,7 @@ async def joyai_observation(monkeypatch):
     try:
         monkeypatch.setattr(h.runner.plugin, "_visual_source", lambda state: None)
         before = []
-        for i, (output, count) in enumerate(((FIRST, 73), (SECOND, 46))):
+        for i, (output, count) in enumerate(LOOKUPS):
             await h.run(user_message(f"Lookup {i + 1}: gadget inventory."))
             request_id = await observe(h)
             events = await h.deliver_and_settle(
@@ -129,36 +142,20 @@ async def joyai_observation(monkeypatch):
                 segment_finished=True,
             )
             [call] = joy_tools.function_calls(h, events)
-            call_id = call["call_id"]
-            assert not joy_tools.error_codes(await h.run(joy_tools.result_item(call_id, output)))
-            assert h.runner.tool_calls.record(call_id).state is ToolCallState.ACCEPTED
-            request_id = await observe(h)
-            prompt = h.port.submissions[-1].prompt["prompt"]
-            assert output in prompt
-            before.append(prompt)
-            response_id = h.session.active_response_id
-            await h.deliver_and_settle(
-                tts_output(request_id, text=f"</response> Inventory is {count}.", finished=True),
-                stage_id=0,
-                segment_finished=True,
+            await accept_result(h, call["call_id"], output)
+            await observe(h)
+            before.append(
+                await finish_answer(
+                    h, output, f"</response> Inventory is {count}.", samples=24000, segment_finished=True
+                )
             )
-            await h.deliver_and_settle(
-                tts_output(request_id, samples=24000, finished=True), stage_id=2, segment_finished=True
-            )
-            await h.run(AckPlayback(response_id=response_id, played_ms=1000))
         append_filler(h.session)
-        h.port.submissions.clear()
-        submission = await start_summary(h)
-        summary = complete_summary(h, submission)
-        await h.settle()
+        await compress_history(h)
         memory = h.runner.model_state.memory
-        assert memory.text == summary and memory.covered_messages >= 4
+        assert memory.text == SUMMARY and memory.covered_messages >= 4
         await h.run(user_message(QUESTION))
         await observe(h)
-        after = h.port.submissions[-1].prompt["prompt"]
-        assert QUESTION in after and SUMMARY in after
-        assert "Lookup 1: gadget inventory." not in after
-        return Observation("\n".join(before), after)
+        return summary_observation(h, before)
     finally:
         await h.manager.shutdown()
 
@@ -173,7 +170,7 @@ async def venus_observation(_monkeypatch):
     call_ids = []
     try:
         request_id = h.stage0_request_id()
-        for seq, (output, count) in enumerate(((FIRST, 73), (SECOND, 46)), start=1):
+        for seq, (output, count) in enumerate(LOOKUPS, start=1):
             call_id = await delegate(h, "Look up gadget inventory.")
             call_ids.append(call_id)
             await h.deliver_and_settle(
