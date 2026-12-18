@@ -1264,10 +1264,10 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         state = states[0]
         rollout: _ViduS3Rollout = state.extra["vidu_s3"]
         if self._backbone_lane is not None:
-            window, self._next_window = self._next_window, None
-            if window is None:
-                window = self._launch_window(state, state.chunk_index)
-            rollout.pending_window = self._backbone_lane.take(window)
+            if self._next_window is None:
+                self._next_window = self._launch_window(state, state.chunk_index)
+            rollout.pending_window = self._backbone_lane.take(self._next_window)
+            self._next_window = None
         else:
             if self.stage_residency == "cpu_offload":
                 self.refiner.to("cpu")

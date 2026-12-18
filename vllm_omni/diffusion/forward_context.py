@@ -28,7 +28,16 @@ from vllm_omni.diffusion.attention.schedule import (
 from vllm_omni.diffusion.data import OmniDiffusionConfig
 
 if TYPE_CHECKING:
+    from typing import Protocol
+
     from vllm_omni.diffusion.diffusion_kv.paged_attention_adapter import DiffusionPagedAttentionRuntime
+
+    class _SchedulerConfig(Protocol):
+        num_train_timesteps: int
+
+    class _DenoiseScheduler(Protocol):
+        sigmas: torch.Tensor
+        config: _SchedulerConfig
 
 
 @dataclass
@@ -662,6 +671,8 @@ def set_forward_context_attention_layout(attention_layout: int | None) -> None:
 
 
 class DenoiseProgressMixin:
+    scheduler: _DenoiseScheduler
+
     def record_denoise_step(
         self,
         step_idx: int | None,

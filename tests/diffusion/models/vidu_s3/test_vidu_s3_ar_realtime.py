@@ -54,9 +54,16 @@ class _Codec:
         self.started = False
 
 
-@pytest.mark.parametrize("overlap", [False, True])
-@pytest.mark.parametrize(("task", "abort"), [("avatar", False), ("avatar", True), ("editing", False)])
-def test_vidu_realtime_runner_owns_pages_and_causal_state(tmp_path, monkeypatch, task, abort, overlap):
+@pytest.mark.parametrize(
+    ("task", "abort", "overlap", "fail_window"),
+    [
+        (task, abort, overlap, None)
+        for overlap in (False, True)
+        for task, abort in (("avatar", False), ("avatar", True), ("editing", False))
+    ]
+    + [("avatar", False, True, index) for index in (0, 1)],
+)
+def test_vidu_realtime_runner_owns_pages_and_causal_state(tmp_path, monkeypatch, task, abort, overlap, fail_window):
     monkeypatch.setattr(vidu, "get_local_device", lambda: torch.device("cpu"))
     monkeypatch.setattr(vidu.current_omni_platform, "synchronize", lambda: None)
     config = _config_for(tmp_path, f"{task}-mini")
@@ -148,6 +155,35 @@ def test_vidu_realtime_runner_owns_pages_and_causal_state(tmp_path, monkeypatch,
         )
 
     monkeypatch.setattr(DiffusionModelRunner, "execute_stepwise", execute)
+    if fail_window is not None:
+        lane = pipe._backbone_lane
+        denoise = pipe._denoise_window
+
+        def fail_after_append(rollout, index, live_prompt, *, ar_kv):
+            result = denoise(rollout, index, live_prompt, ar_kv=ar_kv)
+            if index == fail_window:
+                raise RuntimeError("backbone failed after KV append")
+            return result
+
+        monkeypatch.setattr(pipe, "_denoise_window", fail_after_append)
+        drain = lane.drain
+        pages_at_drain: list[int] = []
+
+        def observe_drain(window):
+            drain(window)
+            pages_at_drain.append(runner.kv_cache.manager.block_pool.get_num_free_blocks())
+
+        monkeypatch.setattr(lane, "drain", observe_drain)
+        if fail_window == 1:
+            runner.execute_stepwise(scheduler_output())
+        with pytest.raises(RuntimeError, match="backbone failed after KV append"):
+            runner.execute_stepwise(scheduler_output())
+        assert len(pages_at_drain) == 1 and pages_at_drain[0] < free_pages
+        assert runner.kv_cache.manager.block_pool.get_num_free_blocks() == free_pages
+        assert pipe._next_window is None
+        assert pipe._active_session is None
+        return
+
     first = runner.execute_stepwise(scheduler_output()).get_request_output(state.request_id).result
     assert pipe._bound_ar_kv is None
     assert runner.kv_cache.manager.block_pool.get_num_free_blocks() < free_pages
