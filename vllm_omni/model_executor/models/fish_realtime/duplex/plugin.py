@@ -155,6 +155,41 @@ def _render_fish_system_prompt(instructions: str, tools: list[dict[str, Any]]) -
     return f"<|im_start|>system\n{body}<|im_end|>\n"
 
 
+def _render_fish_tool_response(entry: Mapping[str, Any]) -> str:
+    """Frame one queued tool result for the Thinker, echoing the call identity.
+
+    ``FISH_REALTIME_THINKER_CHAT_TEMPLATE`` renders tool responses as user
+    content wrapped in ``<tool_response>``/``</tool_response>`` markers. With parallel calls of
+    the same tool the bare result text cannot say which call it answers, so
+    the block repeats the ledger-authoritative name/arguments in the model's
+    own ``<function=...>``/``<parameter=...>`` format before the verbatim
+    output. Parameter values serialize exactly like the template renders call
+    arguments: mappings and sequences as JSON, scalars as strings. Entries
+    without a name keep the plain anonymous block."""
+    name = entry.get("name")
+    arguments = entry.get("arguments")
+    parsed: Any = arguments
+    if isinstance(arguments, str) and arguments.strip():
+        try:
+            parsed = json.loads(arguments)
+        except ValueError:
+            parsed = None
+    echo_lines: list[str] = []
+    if isinstance(parsed, Mapping) and parsed and isinstance(name, str) and name.strip():
+        echo_lines.append(f"<function={name.strip()}>")
+        for arg_name, arg_value in parsed.items():
+            serialized = (
+                json.dumps(arg_value, ensure_ascii=False) if isinstance(arg_value, dict | list) else str(arg_value)
+            )
+            echo_lines.append(f"<parameter={arg_name}>\n{serialized}\n</parameter>")
+        echo_lines.append("</function>")
+    output = str(entry.get("output", ""))
+    if echo_lines:
+        echo = "\n".join(echo_lines)
+        return f"\n<tool_response>\n{echo}\n{output}\n</tool_response>\n"
+    return f"\n<tool_response>\n{output}\n</tool_response>\n"
+
+
 THINKER_BLOCK_SAMPLES = 16000  # 1.0 s @ 16 kHz -> 100 mel frames -> 13 audio tokens
 
 DuplexActionKind = Literal[
@@ -1923,7 +1958,9 @@ class FishRealtimeDuplexPlugin(DuplexModelPlugin):
         updated = dict(current)
         prev = current.get("fish_tool_pending")
         pending = list(prev) if isinstance(prev, list) else []
-        pending.append({"call_id": call_id, "name": item.get("name"), "output": output})
+        pending.append(
+            {"call_id": call_id, "name": item.get("name"), "arguments": item.get("arguments"), "output": output}
+        )
         updated["fish_tool_pending"] = pending
         return updated
 
@@ -2240,9 +2277,7 @@ class FishRealtimeDuplexPlugin(DuplexModelPlugin):
             ):
                 pending_items = runtime_config["fish_tool_pending"]
                 tool_blocks = "".join(
-                    f"\n<tool_response>\n{entry.get('output', '')}\n</tool_response>"
-                    for entry in pending_items
-                    if isinstance(entry, Mapping)
+                    _render_fish_tool_response(entry) for entry in pending_items if isinstance(entry, Mapping)
                 )
                 # Append after Thinker's prior <|im_end|> matching FISH_REALTIME_THINKER_CHAT_TEMPLATE.
                 prompt_text += f"\n<|im_start|>user{tool_blocks}<|im_end|>\n<|im_start|>assistant\n<think>\n"

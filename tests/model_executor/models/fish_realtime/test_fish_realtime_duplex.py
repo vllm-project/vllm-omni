@@ -3037,3 +3037,88 @@ async def test_fish_realtime_eager_draft_discard_drops_buffered_tool_calls():
     promoted = cp_promote.get("promoted_model_events")
     assert isinstance(promoted, list)
     assert [ev.get("tool_call") for ev in promoted] == [xml_keep]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("first_returned", ["call_tokyo", "call_paris"])
+async def test_fish_realtime_parallel_tool_results_keep_call_identity(first_returned):
+    """Each queued tool response must identify its own call while the other stays pending.
+
+    Two calls of the same tool with distinct arguments and identical primitive
+    outputs are published through the session ledger. The later call may
+    complete first; the follow-up prompt must tie the result to the right call
+    using the ledger-authoritative name/arguments, never the client's word.
+    """
+    from tests.engine.duplex.test_session_runner import close_harness, open_harness
+    from vllm_omni.engine.duplex.commands import CancelResponse, CreateItem, CreateResponse
+    from vllm_omni.model_executor.models.fish_realtime.duplex.plugin import FishRealtimeDuplexPlugin
+    from vllm_omni.protocol.realtime.items import normalize_conversation_item
+
+    tool = {
+        "type": "function",
+        "name": "get_weather",
+        "description": "Weather",
+        "parameters": {
+            "type": "object",
+            "properties": {"location": {"type": "string"}},
+            "required": ["location"],
+        },
+    }
+    cities = {"call_tokyo": "Tokyo", "call_paris": "Paris"}
+    other = "call_paris" if first_returned == "call_tokyo" else "call_tokyo"
+
+    plugin = FishRealtimeDuplexPlugin(lambda *_a, **_kw: "B64")
+    h = await open_harness(
+        plugin=plugin,
+        model="fishaudio/realtime1-mini-thinker",
+        modalities=("text", "audio"),
+        stage_count=4,
+        extra_body={"realtime_tools": [tool]},
+    )
+    try:
+        # Publish both calls through the session's real exposure path so the
+        # ledger owns the authoritative name/arguments.
+        for call_id, city in cities.items():
+            await h.runner.model._expose_function_call(
+                {"call_id": call_id, "name": "get_weather", "arguments": '{"location": "' + city + '"}'}
+            )
+            await h.settle()
+
+        def result_item(call_id: str) -> CreateItem:
+            return CreateItem(
+                item=normalize_conversation_item({"type": "function_call_output", "call_id": call_id, "output": "18 C"})
+            )
+
+        # Only one call completes; the other stays pending in the ledger.
+        accepted = await h.run(result_item(first_returned))
+        assert not [event for event in accepted if event.type == "error"], accepted
+        assert h.runner.tool_calls.record(other) is not None
+        assert h.runner.tool_calls.record(other).is_pending
+
+        started = await h.run(CreateResponse())
+        assert not [event for event in started if event.type == "error"], started
+        assert len(h.port.submissions) == 1
+        prompt = str(h.port.submissions[-1].prompt["prompt"])
+        # The block names the answered call via its ledger arguments and keeps
+        # the <tool_response>/</tool_response> framing around the verbatim result text.
+        assert "<function=get_weather>" in prompt
+        assert "<parameter=location>" in prompt
+        assert cities[first_returned] in prompt
+        assert "18 C" in prompt
+        assert cities[other] not in prompt
+        assert "<tool_response>" in prompt and "</tool_response>" in prompt
+        # Cancel the active follow-up response, then complete the pending
+        # call: its own identity must reach the next follow-up prompt, so
+        # results stay associated across cancellation and multiple results.
+        cancelled = await h.run(CancelResponse())
+        assert not [event for event in cancelled if event.type == "error"], cancelled
+        settled = await h.run(result_item(other))
+        assert not [event for event in settled if event.type == "error"], settled
+        resumed = await h.run(CreateResponse())
+        assert not [event for event in resumed if event.type == "error"], resumed
+        followup = str(h.port.submissions[-1].prompt["prompt"])
+        assert cities[other] in followup
+        assert cities[first_returned] not in followup
+        assert "<parameter=location>" in followup
+    finally:
+        await close_harness(h)
