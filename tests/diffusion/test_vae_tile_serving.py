@@ -24,7 +24,7 @@ from vllm_omni.diffusion.distributed.autoencoders.distributed_vae_executor impor
 )
 from vllm_omni.diffusion.vae_tile_runner import EagerTileBackend, VaeTileContract, VaeTileLimits, VaeTileRunner
 from vllm_omni.diffusion.vae_tile_serving import (
-    _example_latent_hw,
+    _profile_hw,
     build_image_example_tiles,
     derive_vae_tile_budget,
     setup_vae_tile_runners,
@@ -59,9 +59,6 @@ class _HunyuanLike(DistributedAutoencoderKLHunyuan):  # type: ignore[misc]
     @property
     def config(self):
         return self._tile_cfg
-
-    def attach_vae_tile_runner(self, runner):
-        self.vae_tile_runner = runner
 
     def tile_split(self, z):
         return [TileTask(i, (i,), torch.zeros(1, 4, 1, 4, 4)) for i in range(4)], None
@@ -150,7 +147,7 @@ def test_wire_register_prepare_contract(mocker: MockerFixture):
 def test_http_pixel_limit_is_not_a_tile_profile_dimension(mocker: MockerFixture):
     config = OmniDiffusionConfig(model="x", vae_use_tiling=True)
     mocker.patch.object(config, "max_generated_image_size", 1024**2, create=True)
-    assert _example_latent_hw(config, _HunyuanLike()) == (64, 64)
+    assert _profile_hw(config) == (1024, 1024)
 
 
 def test_build_examples_uses_tile_split():
@@ -584,29 +581,72 @@ def test_encoder_receives_only_budget_left_after_decoder_capture(image_vae, mock
     assert getattr(image_vae, "vae_tile_encode_runner", None) is None
 
 
-def test_generic_vae_auto_batch_without_model_registration(mocker):
+@pytest.mark.parametrize("ndim", [4, 5])
+def test_generic_vae_auto_batch_without_model_registration(mocker, ndim):
+    conv = torch.nn.Conv2d if ndim == 4 else torch.nn.Conv3d
+
     class ImageVae(DistributedVaeMixin):
         supports_tile_batch_decode = True
         supports_tile_batch_encode = True
-        config = SimpleNamespace(ffactor_spatial=1, in_channels=3, latent_channels=3)
-        encoder = torch.nn.Conv3d(3, 3, 1)
-        decoder = torch.nn.Conv3d(3, 3, 1)
+        tile_input_ndim = ndim
+        config = SimpleNamespace(block_out_channels=(8, 16), in_channels=3, latent_channels=2, scaling_factor=0.5)
+        encoder = conv(3, 2, 1)
+        decoder = conv(2, 3, 1)
 
         def tile_split(self, x):
             return [TileTask(i, (i,), part) for i, part in enumerate(x.chunk(4, dim=-1))], None
 
+        def tile_merge(self, tiles, grid):
+            return torch.cat([tiles[(i,)] for i in range(4)], dim=-1)
+
         encode_tile_split = tile_split
+        encode_tile_merge = tile_merge
 
     vae = ImageVae()
     worker = _image_worker(vae, mocker)
     report = setup_vae_tile_runners(worker)
     assert report and not report["failed"]
-    tasks, _ = vae.tile_split(torch.randn(1, 3, 1, 16, 16))
-    for runner, module in ((vae.vae_tile_runner, vae.decoder), (vae.vae_tile_encode_runner, vae.encoder)):
+    for op, channels, side, runner in (
+        ("encode", 3, 16, vae.vae_tile_encode_runner),
+        ("decode", 2, 8, vae.vae_tile_runner),
+    ):
+        x = torch.randn(1, channels, *((1,) if ndim == 5 else ()), side, side)
+        forward = vae.encoder if op == "encode" else vae.decoder
         assert list(runner.prepared_report.batch_sizes.values()) == [4]
-        for tile_id, output in runner.run(tasks):
-            torch.testing.assert_close(output, module(tasks[tile_id].tensor))
+        torch.testing.assert_close(getattr(vae, f"execute_tiled_{op}")(x), forward(x))
         assert runner.last_run["units"] == 1
+
+
+def test_custom_image_example_and_forward(mocker):
+    class ImageVae(DistributedVaeMixin):
+        supports_tile_batch_decode = True
+        tile_input_ndim = 4
+        decoder = torch.nn.Conv2d(2, 3, 1)
+        post_quant_conv = torch.nn.Conv2d(2, 2, 1)
+
+        def build_tile_example(self, operation, h, w, *, device, dtype):
+            assert operation == "decode"
+            return torch.zeros(1, 2, h // 2, w // 2, device=device, dtype=dtype)
+
+        def tile_split(self, x):
+            return [TileTask(i, (i,), part) for i, part in enumerate(x.split(3, dim=-1))], None
+
+        def tile_merge(self, tiles, grid):
+            return torch.cat([tiles[(i,)] for i in range(len(tiles))], dim=-1)
+
+        def decode_tile_batch(self, x):
+            return self.decoder(self.post_quant_conv(x))
+
+    vae = ImageVae()
+    worker = _image_worker(vae, mocker)
+    x = torch.randn(1, 2, 8, 8)
+    native = mocker.Mock(return_value=x)
+    assert vae.execute_tiled_decode(x, native) is x
+    assert setup_vae_tile_runners(worker)["prepared"]
+    torch.testing.assert_close(vae.execute_tiled_decode(x, native), vae.decode_tile_batch(x))
+    assert vae.vae_tile_runner.last_run["units"] == 2
+    native.assert_called_once_with(x)
+    assert vae.execute_tiled_encode(x, native) is x
 
 
 def test_off_profile_requests_bypass_packing_and_return_to_prepared_shape(image_vae, mocker):

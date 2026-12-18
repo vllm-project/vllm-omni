@@ -5,7 +5,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 import torch
 import torch.distributed as dist
@@ -254,33 +254,61 @@ class DistributedVaeExecutor:
         return sync_result
 
 
+ImageForward = Callable[[torch.Tensor], torch.Tensor]
+
+
 class DistributedVaeMixin:
     supports_tile_batch_decode = False
     supports_tile_batch_encode = False
+    tile_input_ndim = 5
+    vae_tile_runner: VaeTileRunner | None = None
+    vae_tile_encode_runner: VaeTileRunner | None = None
 
     def tile_input_dtype(self, direction, config, autocast_dtype):
         return None
 
-    def attach_vae_tile_runner(self, runner) -> None:
-        self.vae_tile_runner = runner
+    def attach_vae_tile_runner(self, runner: VaeTileRunner) -> None:
+        if runner.contract.operation == "encode":
+            self.vae_tile_encode_runner = runner
+        else:
+            self.vae_tile_runner = runner
 
-    def attach_vae_tile_encoder(self, runner) -> None:
-        self.vae_tile_encode_runner = runner
+    def tile_batch_input(self, tensor: torch.Tensor, operation: str) -> torch.Tensor | None:
+        return tensor if is_image_tile(tensor) else None
 
-    def _execute_image_tiles(self, tensor, split, execute, merge, runner):
-        """Share splitting, local planning and result assembly for both directions."""
+    def execute_tiled_encode(self, x: torch.Tensor, native: ImageForward | None = None) -> torch.Tensor:
+        return self._execute_image_tiles(x, "encode", native)
+
+    def execute_tiled_decode(self, z: torch.Tensor, native: ImageForward | None = None) -> torch.Tensor:
+        return self._execute_image_tiles(z, "decode", native)
+
+    def _execute_image_tiles(
+        self, tensor: torch.Tensor, operation: Literal["encode", "decode"], native: ImageForward | None
+    ) -> torch.Tensor:
+        encode = operation == "encode"
+        runner = self.vae_tile_encode_runner if encode else self.vae_tile_runner
+        image = self.tile_batch_input(tensor, operation) if runner else None
+        distributed = self.is_distributed_enabled()
+        if image is None:
+            if not distributed and native is not None:
+                return native(tensor)
+            runner = None
+        else:
+            tensor = image
+
+        prefix = "encode_tile" if encode else "tile"
         op = DistributedOperator(
-            split=split,
-            exec=runner.exec if runner is not None else execute,
-            merge=merge,
-            exec_many=runner.exec_many if runner is not None else None,
+            split=getattr(self, f"{prefix}_split"),
+            exec=runner.exec if runner else getattr(self, f"{prefix}_exec"),
+            merge=getattr(self, f"{prefix}_merge"),
+            exec_many=runner.exec_many if runner else None,
             planner=runner,
         )
-        if self.is_distributed_enabled():
+        if distributed:
             return self.distributed_executor.execute(tensor, op, broadcast_result=True)
-        tasks, grid = split(tensor)
-        outputs = dict(dispatch_tiles(tasks, op.exec, op.exec_many, op.planner))
-        return merge({task.grid_coord: outputs[task.tile_id] for task in tasks}, grid)
+        tasks, grid = op.split(tensor)
+        outputs = dict(dispatch_tiles(tasks, op.exec, op.exec_many, runner))
+        return op.merge({task.grid_coord: outputs[task.tile_id] for task in tasks}, grid)
 
     def init_distributed(self):
         self.distributed_executor = DistributedVaeExecutor()
@@ -295,7 +323,8 @@ class DistributedVaeMixin:
         assigned image chunk keep the native tiling/slicing settings.
         """
         if (
-            self.distributed_executor.parallel_size <= 1
+            getattr(self, "distributed_executor", None) is None
+            or self.distributed_executor.parallel_size <= 1
             or self.distributed_executor.parallel_mode == "batch"
             or not dist.is_initialized()
         ):

@@ -4,7 +4,6 @@
 from typing import Any
 
 import torch
-from vllm.logger import init_logger
 
 from vllm_omni.diffusion.distributed.autoencoders.distributed_vae_executor import (
     DistributedVaeMixin,
@@ -12,8 +11,6 @@ from vllm_omni.diffusion.distributed.autoencoders.distributed_vae_executor impor
     TileTask,
 )
 from vllm_omni.diffusion.models.hunyuan_image3.autoencoder import AutoencoderKLConv3D
-
-logger = init_logger(__name__)
 
 
 class DistributedAutoencoderKLHunyuan(AutoencoderKLConv3D, DistributedVaeMixin):
@@ -131,22 +128,17 @@ class DistributedAutoencoderKLHunyuan(AutoencoderKLConv3D, DistributedVaeMixin):
             return torch.bfloat16
         return torch.float32
 
+    def tile_batch_input(self, tensor: torch.Tensor, operation: str) -> torch.Tensor | None:
+        if tensor.ndim != 5:
+            return None
+        if operation == "decode":
+            return super().tile_batch_input(tensor, operation)
+        if tensor.shape[2] != self.ffactor_temporal or (tensor.shape[2] > 1 and tensor.stride(2) != 0):
+            return None
+        return tensor[:, :, :1]
+
     def spatial_tiled_encode(self, x: torch.Tensor):
-        runner = getattr(self, "vae_tile_encode_runner", None)
-        if x.shape[2] != self.ffactor_temporal or (x.shape[2] > 1 and x.stride(2) != 0):
-            runner = None
-        if runner is None and not self.is_distributed_enabled():
-            return super().spatial_tiled_encode(x)
-        return self._execute_image_tiles(
-            x[:, :, :1] if runner is not None else x,
-            self.encode_tile_split,
-            self.encode_tile_exec,
-            self.encode_tile_merge,
-            runner,
-        )
+        return self.execute_tiled_encode(x, super().spatial_tiled_encode)
 
     def spatial_tiled_decode(self, z: torch.Tensor):
-        runner = getattr(self, "vae_tile_runner", None) if z.shape[2] == 1 else None
-        if runner is None and not self.is_distributed_enabled():
-            return super().spatial_tiled_decode(z)
-        return self._execute_image_tiles(z, self.tile_split, self.tile_exec, self.tile_merge, runner)
+        return self.execute_tiled_decode(z, super().spatial_tiled_decode)

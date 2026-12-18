@@ -27,9 +27,11 @@ def _contract(**kwargs) -> VaeTileContract:
 
 
 def _runner(*, batch_size: int = 1, device: str = "cpu", execute_fn=None, **contract_kwargs) -> VaeTileRunner:
+    backend = ControlledBackend()
+    backend.enable_graph = contract_kwargs.get("capture_safe", False)
     return VaeTileRunner(
         runner_id="unit-test",
-        backend=ControlledBackend(),
+        backend=backend,
         device=torch.device(device),
         execute_fn=execute_fn or (lambda x: x * 2 + 1),
         contract=_contract(**contract_kwargs),

@@ -435,6 +435,9 @@ def test_image_tiles_share_dispatch(monkeypatch, distributed):
         return torch.cat([outputs[(i,)] for i in range(grid.grid_shape[0])], dim=4)
 
     prepare_tiles(runner, split(inputs)[0])
-    result = vae._execute_image_tiles(inputs, split, lambda _: pytest.fail("native fallback"), merge, runner)
+    vae.attach_vae_tile_runner(runner)
+    vae.tile_split = split
+    vae.tile_merge = merge
+    result = vae.execute_tiled_decode(inputs, lambda _: pytest.fail("native fallback"))
     assert calls == [2, 1]
     torch.testing.assert_close(result, inputs + 1)

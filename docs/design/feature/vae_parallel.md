@@ -450,12 +450,25 @@ platform lacks graph support, batching continues in eager mode. VAEs that
 have not declared support keep their native tiling path.
 
 For a VAE using `DistributedVaeMixin`, enable `supports_tile_batch_decode` or
-`supports_tile_batch_encode` only for independent, stateless image tiles shaped
-`[B, C, 1, H, W]`. The framework uses the VAE configuration, split methods,
-encoder and decoder to prepare local examples and attach admitted runners.
-Override `encode_tile_batch`, `decode_tile_batch` or `tile_input_dtype` for
-model-specific computation or input types. Route eligible inputs through
-`_execute_image_tiles` and retain the native path for other inputs.
+`supports_tile_batch_encode` only for independent, stateless image tiles with
+resident weights. The default layout is `[B, C, 1, H, W]`. Set
+`tile_input_ndim = 4` for `[B, C, H, W]`. Both keep their layout through replay.
+
+Call `execute_tiled_decode(z, native)` or `execute_tiled_encode(x, native)`
+from the tiled path. Pass the original bound method as `native` for local
+fallback. The mixin reuses `tile_split`, `tile_exec`, `tile_merge` and their
+`encode_tile_*` counterparts. When a runner is attached, single and packed
+forwards use the decoder or encoder. Override `decode_tile_batch` or
+`encode_tile_batch` for extra steps such as a post-quantization convolution.
+Override `tile_batch_input` to normalize image views or return `None` to
+preserve native processing for ineligible requests.
+
+The Worker builds calibration inputs lazily. Decode derives the spatial factor
+from `ffactor_spatial` or one downsampling per transition in `block_out_channels`.
+For other compression rules, supply
+`build_tile_example(operation, h, w, *, device, dtype)` returning one tensor
+for the standard split and rank assignment. The profile supplies height and width
+in pixels. Override `tile_input_dtype` for nonstandard input types.
 
 Hunyuan prepares decode before conditioning-image encode under a shared budget.
 Its encoder restores the expanded temporal view after packing.
