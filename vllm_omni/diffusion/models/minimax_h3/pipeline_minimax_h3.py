@@ -328,7 +328,7 @@ def _resolve_minimax_h3_model_root(
 ) -> Path:
     path = Path(model)
     if path.is_dir():
-        if path.name in {"FL2VA", "Ref2VA"}:
+        if path.name in {"FL2VA", "Ref2VA"} and load_transformer:
             return path.parent
         return path
     if not load_transformer:
@@ -1434,6 +1434,7 @@ class MiniMaxH3Pipeline(
         checkpoint_path = None
         if single_file:
             incompatible = {
+                f"{type(self).__name__}": type(self) is not MiniMaxH3Pipeline,
                 "the combined partition (pass --task-type t2va, fl2va or ref2va)": self.partition == "combined",
                 "--controlnet-model-path": od_config.controlnet_model_path is not None,
                 "--revision (pass base_revision in --custom-pipeline-args)": od_config.revision is not None,

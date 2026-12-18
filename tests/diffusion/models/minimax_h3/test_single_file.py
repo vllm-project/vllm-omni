@@ -30,6 +30,7 @@ from vllm_omni.diffusion.models.minimax_h3.single_file import (
     resolve_minimax_h3_base_source,
     single_file_transformer_config,
 )
+from vllm_omni.diffusion.models.taomate_h3.pipeline import TaoMateH3Pipeline
 from vllm_omni.diffusion.offloader.distributed_layerwise_backend import DistributedLayerwiseOffloadBackend
 from vllm_omni.diffusion.offloader.plan_resolver import ResolvedComponent
 from vllm_omni.engine.async_omni_engine import AsyncOmniEngine
@@ -521,6 +522,23 @@ def test_base_source_rejects_revision_for_local_tree(tmp_path):
 def test_base_source_rejects_invalid_base_model(base_model):
     with pytest.raises(ValueError, match="base_model must be a Hub ID or a local directory"):
         resolve_minimax_h3_base_source({"base_model": base_model})
+
+
+def test_single_file_base_is_the_named_directory_even_when_called_like_a_partition(tmp_path):
+    base = tmp_path / "Ref2VA"
+    (base / "FL2VA").mkdir(parents=True)
+    (tmp_path / "FL2VA").mkdir()
+    root = pipeline_module._resolve_minimax_h3_model_root(
+        str(base), None, "fl2va", load_text_encoder=False, load_transformer=False
+    )
+    assert root == base
+
+
+def test_single_file_rejects_h3_pipeline_subclasses(tmp_path, checkpoint_tensors, monkeypatch):
+    _, config = _single_file_pipeline_inputs(tmp_path, checkpoint_tensors, monkeypatch)
+    monkeypatch.setattr(pipeline_module, "_resolve_minimax_h3_model_root", pytest.fail)
+    with pytest.raises(ValueError, match="does not support TaoMateH3Pipeline"):
+        TaoMateH3Pipeline(od_config=config)
 
 
 def test_single_file_rejects_custom_dispatch_from_another_pipeline_class(tmp_path, checkpoint_tensors, monkeypatch):
