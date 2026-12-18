@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Exact projection reuse without model-specific schedules or artifacts."""
 
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
 import pytest
@@ -270,83 +272,195 @@ def test_inference_weights_without_versions_use_safe_runtime_path(mocker):
         assert compute.call_count == 2 and not cache._entries
 
 
-def test_prepare_batch_vote_coalesces_warm_tp_collectives(monkeypatch, mocker):
+class _TwoRankTPCollective:
+    """Lockstep two-rank TP simulator that fails immediately on collective divergence."""
+
+    def __init__(self) -> None:
+        self._barrier = threading.Barrier(2, timeout=2.0)
+        self._lock = threading.Lock()
+        self._pending: dict[int, torch.Tensor] = {}
+        self.traces: dict[int, list[tuple[str, object]]] = {0: [], 1: []}
+
+    def make_group(self, rank: int) -> SimpleNamespace:
+        def all_reduce(tensor: torch.Tensor) -> torch.Tensor:
+            self.traces[rank].append(("all_reduce", tuple(tensor.shape)))
+            with self._lock:
+                self._pending[rank] = tensor.detach().clone()
+            self._barrier.wait()
+            with self._lock:
+                if self._pending[0].shape != self._pending[1].shape:
+                    raise AssertionError(
+                        f"TP collective shape mismatch: {self._pending[0].shape} vs {self._pending[1].shape}"
+                    )
+                total = self._pending[0] + self._pending[1]
+            self._barrier.wait()
+            return total
+
+        return SimpleNamespace(all_reduce=all_reduce)
+
+    def record_compute(self, rank: int, name: str, result: torch.Tensor) -> torch.Tensor:
+        self.traces[rank].append(("compute", name))
+        with self._lock:
+            self._pending[rank] = result.detach().clone()
+        self._barrier.wait()
+        with self._lock:
+            gathered = self._pending[0] + self._pending[1]
+        self._barrier.wait()
+        return gathered
+
+
+def _run_two_ranks(monkeypatch, fn):
     import vllm.distributed
 
-    cache = ExactProjectionCache()
-    linears = [(f"block.{i}", torch.nn.Linear(2, 4)) for i in range(4)]
+    tp = _TwoRankTPCollective()
+    local = threading.local()
+    groups = {0: tp.make_group(0), 1: tp.make_group(1)}
+    monkeypatch.setattr(vllm.distributed, "get_tensor_model_parallel_world_size", lambda: 2)
+    monkeypatch.setattr(vllm.distributed, "get_tp_group", lambda: groups[local.rank])
+
+    def worker(rank: int):
+        local.rank = rank
+        return fn(rank, tp)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f0 = pool.submit(worker, 0)
+        f1 = pool.submit(worker, 1)
+        out0, out1 = f0.result(), f1.result()
+    return out0, out1, tp
+
+
+def test_prepare_batch_vote_coalesces_warm_tp_collectives(monkeypatch):
     x = torch.randn(2, 2)
-    with torch.no_grad():
-        # Warm cache under TP1.
-        cache.prepare(x)
-        expected = {}
-        for name, linear in linears:
-            expected[name] = cache.project(name, linear, x, lambda lin=linear: lin(x)).clone()
+    caches = {r: ExactProjectionCache() for r in (0, 1)}
+    models = {r: [(f"block.{i}", torch.nn.Linear(2, 4)) for i in range(4)] for r in (0, 1)}
 
-        # Switch to TP2 and run a batched vote: 4 layers -> 1 all_reduce total.
-        votes = mocker.Mock(side_effect=lambda tensor: tensor * 2)
-        monkeypatch.setattr(vllm.distributed, "get_tensor_model_parallel_world_size", lambda: 2)
-        monkeypatch.setattr(vllm.distributed, "get_tp_group", lambda: SimpleNamespace(all_reduce=votes))
+    def run_step(rank: int, tp: _TwoRankTPCollective):
+        cache = caches[rank]
+        linears = models[rank]
+        with torch.no_grad():
+            # Step 1: cold warmup populates cache on both ranks via collective compute.
+            cache.prepare(x)
+            first = {
+                name: cache.project(name, lin, x, lambda n=name, m=lin: tp.record_compute(rank, n, m(x)))
+                for name, lin in linears
+            }
+            tp.traces[rank].clear()
+            # Step 2: warm step coalesces all 4 TP votes into 1 collective.
+            cache.prepare(x)
+            cache.prepare_batch_vote(linears, x)
+            second = {
+                name: cache.project(name, lin, x, lambda n=name, m=lin: tp.record_compute(rank, n, m(x)))
+                for name, lin in linears
+            }
+            return first, second
 
-        cache.prepare(x)
-        cache.prepare_batch_vote(linears, x)
-        assert votes.call_count == 1
-        for name, linear in linears:
-            compute = mocker.Mock(side_effect=AssertionError("must hit warm batched cache"))
-            actual = cache.project(name, linear, x, compute)
-            assert torch.equal(actual, expected[name])
-        assert votes.call_count == 1
-        assert cache.hits == len(linears)
+    (first0, second0), (first1, second1), tp = _run_two_ranks(monkeypatch, run_step)
+    assert tp.traces[0] == tp.traces[1] == [("all_reduce", (4,))]
+    for name in first0:
+        assert torch.equal(second0[name], first0[name])
+        assert torch.equal(second1[name], first1[name])
+        assert torch.equal(second0[name], second1[name])
+    assert caches[0].hits == 4 and caches[1].hits == 4
 
 
-def test_prepare_batch_vote_handles_partial_tp_miss_and_mid_step_invalidation(monkeypatch, mocker):
-    import vllm.distributed
-
-    cache = ExactProjectionCache()
-    lin_a = torch.nn.Linear(2, 4)
-    lin_b = torch.nn.Linear(2, 4)
-    lin_c = torch.nn.Linear(2, 4)
+@pytest.mark.parametrize("loss_mode", ["weight_mutation", "cache_eviction"])
+def test_two_rank_single_rank_cache_loss_keeps_identical_collective_order_and_parity(monkeypatch, loss_mode):
     x = torch.randn(2, 2)
-    with torch.no_grad():
-        cache.prepare(x)
-        for name, lin in (("a", lin_a), ("b", lin_b), ("c", lin_c)):
-            cache.project(name, lin, x, lambda m=lin: m(x))
+    caches = {r: ExactProjectionCache() for r in (0, 1)}
+    models = {
+        r: [("a", torch.nn.Linear(2, 4)), ("b", torch.nn.Linear(2, 4)), ("c", torch.nn.Linear(2, 4))] for r in (0, 1)
+    }
 
-        # Simulate TP2 where rank 1 misses "b" (sum=1 < 2), while "a" and "c" hit (sum=2).
-        vote_responses = [
-            torch.tensor([2, 1, 2], dtype=torch.int32),  # prepare_batch_vote
-            torch.tensor([1], dtype=torch.int32),  # fallback per-call vote for "b"
-            torch.tensor([0], dtype=torch.int32),  # fallback per-call vote for mutated "c"
+    def run(rank: int, tp: _TwoRankTPCollective):
+        cache = caches[rank]
+        linears = models[rank]
+        with torch.no_grad():
+            cache.prepare(x)
+            for name, lin in linears:
+                cache.project(name, lin, x, lambda n=name, m=lin: tp.record_compute(rank, n, m(x)))
+            tp.traces[rank].clear()
+
+            # Only rank 0 loses the cached entry for "b" before the next step.
+            if rank == 0:
+                if loss_mode == "weight_mutation":
+                    linears[1][1].weight.add_(0.5)
+                else:
+                    for key in [k for k in cache._entries if k[1] == "b"]:
+                        del cache._entries[key]
+
+            cache.prepare(x)
+            cache.prepare_batch_vote(linears, x)
+            outputs = {
+                name: cache.project(name, lin, x, lambda n=name, m=lin: tp.record_compute(rank, n, m(x)))
+                for name, lin in linears
+            }
+            return outputs
+
+    out0, out1, tp = _run_two_ranks(monkeypatch, run)
+    # "a" and "c" skip per-layer votes on both ranks; "b" falls back symmetrically on both ranks.
+    assert (
+        tp.traces[0]
+        == tp.traces[1]
+        == [
+            ("all_reduce", (3,)),
+            ("all_reduce", (1,)),
+            ("compute", "b"),
         ]
-        votes = mocker.Mock(side_effect=vote_responses)
-        monkeypatch.setattr(vllm.distributed, "get_tensor_model_parallel_world_size", lambda: 2)
-        monkeypatch.setattr(vllm.distributed, "get_tp_group", lambda: SimpleNamespace(all_reduce=votes))
-
-        cache.prepare(x)
-        cache.prepare_batch_vote([("a", lin_a), ("b", lin_b), ("c", lin_c)], x)
-
-        comp_a = mocker.Mock(side_effect=lambda: lin_a(x))
-        comp_b = mocker.Mock(side_effect=lambda: lin_b(x))
-        comp_c = mocker.Mock(side_effect=lambda: lin_c(x))
-
-        # "a" uses batched hit without an extra collective.
-        assert torch.equal(cache.project("a", lin_a, x, comp_a), lin_a(x))
-        assert comp_a.call_count == 0
-        assert votes.call_count == 1
-
-        # "b" disagreed during batch vote -> falls back to per-call vote & recompute.
-        assert torch.equal(cache.project("b", lin_b, x, comp_b), lin_b(x))
-        assert comp_b.call_count == 1
-        assert votes.call_count == 2
-
-        # Mutate "c" after batch vote -> signature mismatch invalidates pre-voted hit.
-        lin_c.weight.add_(0.5)
-        assert torch.equal(cache.project("c", lin_c, x, comp_c), lin_c(x))
-        assert comp_c.call_count == 1
-        assert votes.call_count == 3
+    )
+    expected_b = models[0][1][1](x) + models[1][1][1](x)
+    for name in ("a", "b", "c"):
+        assert torch.equal(out0[name], out1[name])
+    assert torch.equal(out0["b"], expected_b)
 
 
-def test_prepare_batch_vote_respects_autocast_and_tp1_noop(monkeypatch, mocker):
+def test_two_rank_scoped_hook_keeps_per_layer_vote_when_one_rank_invalidates_mid_step(monkeypatch):
+    x = torch.randn(2, 2)
+    caches = {r: ExactProjectionCache() for r in (0, 1)}
+    scopes = {r: torch.nn.Sequential(torch.nn.Linear(2, 4), torch.nn.Linear(2, 4)) for r in (0, 1)}
+    # Attach a hook only on rank 0's enclosing scope to simulate rank-local offload/mutation risk.
+    hook_handle = scopes[0].register_forward_pre_hook(lambda _m, args: args)
+
+    def run(rank: int, tp: _TwoRankTPCollective):
+        cache = caches[rank]
+        named = [("a", scopes[rank][0]), ("b", scopes[rank][1])]
+        with torch.no_grad():
+            cache.prepare(x)
+            for name, lin in named:
+                cache.project(name, lin, x, lambda n=name, m=lin: tp.record_compute(rank, n, m(x)))
+            tp.traces[rank].clear()
+
+            cache.prepare(x)
+            cache.prepare_batch_vote(named, x, scope=scopes[rank])
+            out_a = cache.project("a", named[0][1], x, lambda: tp.record_compute(rank, "a", named[0][1](x)))
+            # Mutate "b" mid-step on rank 0 only.
+            if rank == 0:
+                named[1][1].weight.add_(0.25)
+            out_b = cache.project("b", named[1][1], x, lambda: tp.record_compute(rank, "b", named[1][1](x)))
+            return out_a, out_b
+
+    try:
+        (a0, b0), (a1, b1), tp = _run_two_ranks(monkeypatch, run)
+    finally:
+        hook_handle.remove()
+
+    # Scoped hook kept per-layer voting active on both ranks so mid-step invalidation stayed aligned.
+    assert (
+        tp.traces[0]
+        == tp.traces[1]
+        == [
+            ("all_reduce", (2,)),
+            ("all_reduce", (1,)),
+            ("all_reduce", (1,)),
+            ("compute", "b"),
+        ]
+    )
+    assert torch.equal(a0, a1)
+    assert torch.equal(b0, b1)
+    assert torch.equal(b0, scopes[0][1](x) + scopes[1][1](x))
+
+
+@pytest.mark.parametrize("invalidation", ["weight_mutation", "autocast_toggle"])
+def test_batch_vote_mid_step_invalidation_raises_without_unmatched_collective(monkeypatch, mocker, invalidation):
     import vllm.distributed
 
     cache = ExactProjectionCache()
@@ -361,16 +475,21 @@ def test_prepare_batch_vote_respects_autocast_and_tp1_noop(monkeypatch, mocker):
         monkeypatch.setattr(vllm.distributed, "get_tp_group", get_tp)
         cache.prepare_batch_vote([("a", linear)], x)
 
-        # TP2: vote outside autocast, then project inside autocast -> must not reuse FP32 entry.
-        votes = mocker.Mock(side_effect=[torch.tensor([2], dtype=torch.int32), torch.tensor([0], dtype=torch.int32)])
+        # TP2 unanimous batch hit followed by illegal mid-step invalidation must raise
+        # immediately rather than issuing an unmatched per-layer all_reduce.
+        votes = mocker.Mock(return_value=torch.tensor([2], dtype=torch.int32))
         monkeypatch.setattr(vllm.distributed, "get_tensor_model_parallel_world_size", lambda: 2)
         monkeypatch.setattr(vllm.distributed, "get_tp_group", lambda: SimpleNamespace(all_reduce=votes))
         cache.prepare(x)
         cache.prepare_batch_vote([("a", linear)], x)
-        with torch.autocast("cpu", dtype=torch.bfloat16, enabled=True):
-            compute = mocker.Mock(side_effect=lambda: linear(x))
-            actual = cache.project("a", linear, x, compute)
-            assert actual.dtype == linear(x).dtype
-            assert torch.equal(actual, linear(x))
-            assert compute.call_count == 1
-        assert votes.call_count == 2
+        assert votes.call_count == 1
+
+        if invalidation == "weight_mutation":
+            linear.weight.add_(0.5)
+            with pytest.raises(RuntimeError, match="invalidated mid-step"):
+                cache.project("a", linear, x, lambda: linear(x))
+        else:
+            with torch.autocast("cpu", dtype=torch.bfloat16, enabled=True):
+                with pytest.raises(RuntimeError, match="invalidated mid-step"):
+                    cache.project("a", linear, x, lambda: linear(x))
+        assert votes.call_count == 1

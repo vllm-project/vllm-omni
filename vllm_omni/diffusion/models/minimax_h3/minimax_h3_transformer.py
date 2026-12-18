@@ -2074,7 +2074,7 @@ class MiniMaxH3DiTModel(nn.Module):
             key = adaln_step.digest if adaln_step is not None else self._adaln_cache_key(unique_timesteps, t_emb)
             self.adaln_cache.prepare(t_emb, key=key)
             if not self.adaln_cache.online_checkpoint and get_tensor_model_parallel_world_size() > 1:
-                self.adaln_cache.prepare_batch_vote(self._adaln_vote_modules(), t_emb)
+                self.adaln_cache.prepare_batch_vote(self._adaln_vote_modules(), t_emb, scope=self)
 
         last_block = len(self.blocks) - 1
         handover = {}
