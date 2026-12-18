@@ -692,6 +692,7 @@ class NemotronVoiceChatThinkerForConditionalGeneration(nn.Module, HasInnerState,
             outstanding = session.get("nvc_outstanding_tool_calls")
             queue_valid = isinstance(queues, dict) and isinstance(order, list)
             outstanding_valid = isinstance(outstanding, list)
+            spoken_ack = False
             if forced:
                 # A queued tool result is authoritative.  A fast tool may
                 # return while the fixed on-hold token tail is still draining.
@@ -705,7 +706,6 @@ class NemotronVoiceChatThinkerForConditionalGeneration(nn.Module, HasInnerState,
                 # Preserve the ack queue so its unconsumed token is not lost.
                 sampled[row_idx] = pad_id
             else:
-                spoken_ack = False
                 if queue_valid:
                     for call_id in order:
                         queue = queues.get(call_id)
@@ -719,6 +719,11 @@ class NemotronVoiceChatThinkerForConditionalGeneration(nn.Module, HasInnerState,
                 if not spoken_ack and outstanding_valid and outstanding:
                     # Keep the text channel silent after an ack clip drains while
                     # a published call is still waiting for its client result.
+                    sampled[row_idx] = pad_id
+                if ends_function_call and not spoken_ack and "nvc_function_publication_generation" in session:
+                    # The first EOTC precedes publication, so the worker cannot
+                    # yet know whether this call has an ACK. Do not let an
+                    # ordinary text token leak before that decision arrives.
                     sampled[row_idx] = pad_id
             if ends_function_call:
                 # Frame N can speak its ACK token while EOTC is being sampled.

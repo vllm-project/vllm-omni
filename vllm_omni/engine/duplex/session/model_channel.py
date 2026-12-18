@@ -1681,7 +1681,10 @@ class ModelChannel:
             session.clear_request()
         model_turn_id = coerce_int(model_result.get("model_turn_id"))
         await self._expose_function_call(
-            function_call, response_id=response_id, model_turn_id=model_turn_id, request_id=data_plane_request_id
+            function_call,
+            response_id=response_id,
+            model_turn_id=model_turn_id,
+            request_id=data_plane_request_id,
         )
         if response_id is not None:
             self._out.emit(
@@ -1781,6 +1784,29 @@ class ModelChannel:
             return
         if updated_runtime is not None:
             session.replace_runtime_config(updated_runtime)
+            batches = updated_runtime.get("nvc_tool_ack_batches")
+            batch = updated_runtime.get("nvc_tool_ack_batch")
+            has_ack = (isinstance(batches, list) and any(isinstance(item, dict) for item in batches)) or isinstance(
+                batch, dict
+            )
+            if (
+                has_ack
+                and request_id is not None
+                and session.active_request_id == request_id
+                and self._silence_continuation_enabled()
+                and not self._ctx.run.ack_path_active
+            ):
+                self._ctx.run.ack_path_active = True
+                self._ctx.run.ack_path_config_generation = session.config_generation
+                turn_id = model_turn_id if model_turn_id is not None else session.turn_id
+                self._ctx.services.spawn(
+                    self._continue_ack_path(
+                        request_id=request_id,
+                        expected_epoch=session.epoch,
+                        model_turn_id=turn_id,
+                    ),
+                    name="duplex-ack-path",
+                )
         event: dict[str, object] = {
             "type": "function_call.done",
             "session_id": session.session_id,
