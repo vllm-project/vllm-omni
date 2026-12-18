@@ -64,6 +64,7 @@ class SequentialOffloadHook(ModelHook):
         offload_after_context: bool = True,
         persistent_staging: bool = False,
         stager: PinnedModuleStager | None = None,
+        force_blocking_d2h: bool = False,
     ):
         # Modules to offload to CPU before this module runs
         self.offload_targets = offload_targets
@@ -73,6 +74,7 @@ class SequentialOffloadHook(ModelHook):
         self.offload_after_context = offload_after_context
         self.persistent_staging = persistent_staging
         self._stager = stager
+        self.force_blocking_d2h = force_blocking_d2h
 
     def initialize_hook(self, module: nn.Module) -> nn.Module:
         """Snapshot immutable modules, retaining device storage only for graph replay."""
@@ -104,8 +106,6 @@ class SequentialOffloadHook(ModelHook):
         https://github.com/vipshop/cache-dit/blob/v1.2.3/src/cache_dit/caching/cache_blocks/__init__.py#L83
         """
         pin = pin_memory and target_device.type == "cpu" and is_pin_memory_available()
-        if target_device.type == "cpu" and not pin:
-            non_blocking = False
         if pin and current_omni_platform.is_rocm():
             moved = _move_module_to_packed_pinned_cpu(module, non_blocking=non_blocking)
             if moved is not None:
@@ -144,7 +144,7 @@ class SequentialOffloadHook(ModelHook):
         # XPU's allocator doesn't respect stream dependencies in empty_cache,
         # so non-blocking copies can race with cache eviction. Use blocking
         # copies on XPU to avoid NULL pointer errors during DMA.
-        non_blocking = not self.use_hsdp and not current_omni_platform.is_xpu()
+        non_blocking = not (self.force_blocking_d2h or self.use_hsdp or current_omni_platform.is_xpu())
         moved = self._move_params(
             module,
             torch.device("cpu"),
@@ -233,6 +233,7 @@ def apply_sequential_offload(
     initial_devices = _capture_tensor_devices(dit_modules) if offload_initial_dits else []
     try:
         stagers: dict[int, PinnedModuleStager] = {}
+        force_blocking_d2h = False
         if (
             immutable_modules
             and pin_memory
@@ -246,6 +247,7 @@ def apply_sequential_offload(
             )
             if prepared is None:
                 pin_memory = False
+                force_blocking_d2h = True
             else:
                 stagers = prepared
         selected_encoders = [encoder for encoder in encoder_modules if id(encoder) in selected_encoder_ids]
@@ -261,6 +263,7 @@ def apply_sequential_offload(
                 offload_after_context=id(dit_mod) in selected_dit_ids,
                 persistent_staging=persistent_dit_staging,
                 stager=stagers.get(id(dit_mod)),
+                force_blocking_d2h=force_blocking_d2h,
             )
             registry.register_hook(SequentialOffloadHook._HOOK_NAME, hook)
             logger.debug("Registered offload hook for %s", dit_mod.__class__.__name__)
@@ -277,6 +280,7 @@ def apply_sequential_offload(
                 use_hsdp=use_hsdp,
                 offload_after_context=id(enc) in selected_encoder_ids,
                 stager=stagers.get(id(enc)),
+                force_blocking_d2h=force_blocking_d2h,
             )
             registry.register_hook(SequentialOffloadHook._HOOK_NAME, hook)
             logger.debug("Registered offload hook for %s", enc.__class__.__name__)

@@ -368,6 +368,36 @@ def test_immutable_offload_falls_back_without_pinning_or_with_hsdp(monkeypatch, 
 
 
 @pytest.mark.parametrize(
+    ("pin_memory", "pin_available", "hsdp", "xpu", "non_blocking"),
+    [
+        (False, True, False, False, True),
+        (True, False, False, False, True),
+        (False, True, True, False, False),
+        (False, True, False, True, False),
+    ],
+    ids=["pin-disabled", "pin-unavailable", "hsdp", "xpu"],
+)
+def test_unpinned_swaps_preserve_transfer_policy(
+    monkeypatch, mocker, pin_memory, pin_available, hsdp, xpu, non_blocking
+):
+    from vllm_omni.diffusion.offloader import sequential_backend
+
+    dit = nn.Linear(4, 4, bias=False, device="meta")
+    encoder = nn.Linear(4, 4)
+    monkeypatch.setattr(sequential_backend, "is_pin_memory_available", lambda: pin_available)
+    monkeypatch.setattr(current_omni_platform, "is_xpu", lambda: xpu)
+    monkeypatch.setattr(current_omni_platform, "empty_cache", lambda: None)
+    transfer = mocker.patch.object(torch.Tensor, "to", return_value=dit.weight.data)
+    apply_sequential_offload(
+        [dit], [encoder], torch.device("cpu"), pin_memory=pin_memory, use_hsdp=hsdp, offload_initial_dits=True
+    )
+    try:
+        transfer.assert_called_once_with(torch.device("cpu"), non_blocking=non_blocking)
+    finally:
+        remove_sequential_offload([dit, encoder])
+
+
+@pytest.mark.parametrize(
     ("fail_at", "error"),
     [(1, torch.OutOfMemoryError("out of memory")), (2, RuntimeError("aclrtMallocHost failed"))],
 )
@@ -403,6 +433,7 @@ def test_immutable_pin_failure_falls_back_for_all_swaps(monkeypatch, accelerator
         for module in modules:
             hook = module._hook_registry.get_hook(SequentialOffloadHook._HOOK_NAME)
             assert hook._stager is None and not hook.pin_memory
+            assert hook.force_blocking_d2h
         for _ in range(2):
             torch.testing.assert_close(pipeline.transformer(x), expected[0])
             assert pipeline.text_encoder.weight.device.type == "cpu"
