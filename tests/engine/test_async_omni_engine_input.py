@@ -10,6 +10,7 @@ from pytest_mock import MockerFixture
 from transformers import LlamaConfig
 from vllm.config import ModelConfig, VllmConfig
 from vllm.inputs.engine import tokens_input
+from vllm.multimodal.hasher import MultiModalHasher
 from vllm.pooling_params import PoolingParams
 from vllm.renderers import renderer_from_config
 from vllm.sampling_params import SamplingParams
@@ -462,7 +463,6 @@ def test_build_add_request_message_scopes_mm_uuids_to_selected_stage0_replica(
     engine.supported_tasks = ("generate",)
     engine.stage_pools = [StagePool(0, [_FakeStageClient(), _FakeStageClient()])]
 
-    mocker.patch("vllm.multimodal.hasher.MultiModalHasher.hash_kwargs", return_value="image-hash")
     seen_uuids: list[str] = []
 
     def process_inputs(**kwargs):
@@ -479,6 +479,11 @@ def test_build_add_request_message_scopes_mm_uuids_to_selected_stage0_replica(
     caller_prompt = {"prompt": "describe", "multi_modal_data": {"image": "same-image"}}
     if explicit_uuid:
         caller_prompt["multi_modal_uuids"] = {"image": ["user-image"]}
+        base_uuid = "user-image"
+    else:
+        base_uuid = MultiModalHasher.hash_kwargs(
+            engine._resolve_mm_hasher_algorithm(), model_id=engine.model, image="same-image"
+        )
     # The same prompt object is submitted for every request.
     for request_id in ("req-1", "req-2", "req-3"):
         engine._build_add_request_message(
@@ -487,14 +492,13 @@ def test_build_add_request_message_scopes_mm_uuids_to_selected_stage0_replica(
             sampling_params_list=[params],
             final_stage_id=0,
         )
+        if explicit_uuid:
+            assert caller_prompt["multi_modal_uuids"] == {"image": ["user-image"]}
+        else:
+            assert "multi_modal_uuids" not in caller_prompt
 
-    base_uuid = "user-image" if explicit_uuid else "image-hash"
     # Round-robin: req-1 and req-3 land on replica 0, req-2 on replica 1.
     assert seen_uuids == [f"stage0:rep0:{base_uuid}", f"stage0:rep1:{base_uuid}", f"stage0:rep0:{base_uuid}"]
-    if explicit_uuid:
-        assert caller_prompt["multi_modal_uuids"] == {"image": ["user-image"]}
-    else:
-        assert "multi_modal_uuids" not in caller_prompt
 
 
 def test_explicit_replica_scopes_mm_uuids_without_frontend_reservation(mocker: MockerFixture):
