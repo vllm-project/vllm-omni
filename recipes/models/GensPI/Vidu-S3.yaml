@@ -9,7 +9,7 @@ meta:
     Pro variant: MoE W4A8 (Editing 125B total / 15.8B active,
     Avatar 133B total / 23.6B active; TP4).
   date_added: "2026-12-06"
-  date_updated: "2026-12-07"
+  date_updated: "2026-12-18"
   tasks:
     - omni
   related_recipes: []
@@ -180,3 +180,4 @@ guide: |
   - [Technical report](https://arxiv.org/abs/2612.05429)
   - [RTX 5090 offline recipe](https://github.com/vllm-project/vllm-omni/blob/main/recipes/GensPI/Vidu-S3-RTX-5090.md)
   - [H200 realtime WebSocket recipe](https://github.com/vllm-project/vllm-omni/blob/main/recipes/GensPI/Vidu-S3-H200.md)
+  - [A800 realtime WebSocket recipe](https://github.com/vllm-project/vllm-omni/blob/main/recipes/GensPI/Vidu-S3-A800.md)
