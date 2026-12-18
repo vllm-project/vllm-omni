@@ -79,7 +79,7 @@ uv pip install -e '.[fa4]'
 
 On AMD ROCm, install without the `[fa4]` extra (FA4 is CUDA-only) and use
 `--diffusion-attention-backend FLASH_ATTN`; see
-[AMD ROCm (gfx942 / gfx950)](#amd-rocm-gfx942--gfx950).
+[AMD ROCm](#amd-rocm).
 
 `ffmpeg` and `ffprobe` must be available on `PATH`. They are used for
 reference-video preparation and MP4 output.
@@ -608,15 +608,16 @@ them across ranks. DiT `rank-local` instead retains complete loader-produced
 tensors and avoids the synchronized request-wave contract. H3's TP-sharded
 text encoder uses `rank-local`.
 
-## AMD ROCm (gfx942 / gfx950)
+## AMD ROCm
 
 The sections above describe the NVIDIA CUDA path. This section covers the AMD
 ROCm path; use it instead of the CUDA commands when running on AMD Instinct
 GPUs.
 
-MiniMax H3 runs on AMD Instinct GPUs (gfx942 / gfx950) in BF16. Use
+MiniMax H3 runs on AMD Instinct GPUs (gfx942 / gfx950) and Radeon AI PRO R9700
+(gfx1201) in BF16. Use
 `--diffusion-attention-backend FLASH_ATTN`, which resolves to AITER packed varlen
-attention on both architectures.
+attention on these architectures.
 
 Select the device with `HIP_VISIBLE_DEVICES` (not `CUDA_VISIBLE_DEVICES`), drop the
 CUDA-only `FLASHINFER_DISABLE_VERSION_CHECK`, and install without the `[fa4]` extra
@@ -660,6 +661,43 @@ compact API in this release selects only `dit` and `text_encoder`, so replacing
 the flag would change residency rather than perform a mechanical migration.
 No removal deadline is assigned until the compact API offers equivalent
 component coverage.
+
+### ROCm two 32 GB GPUs (R9700)
+
+Two R9700 GPUs require TP2 and blockwise offload for the DiT and text encoder.
+The rank-local transfer policy streams each TP shard without an AllGather. The
+video VAE uses tiled patch parallelism across both ranks.
+
+```bash
+export MODEL="${MODEL_ROOT}/FL2VA"
+export PORT=8091
+
+HIP_VISIBLE_DEVICES=0,1 \
+VLLM_WORKER_MULTIPROC_METHOD=spawn \
+VLLM_OMNI_VIDEO_SYNC_TIMEOUT=14400 \
+vllm serve "${MODEL}" \
+  --omni \
+  --host 0.0.0.0 \
+  --port "${PORT}" \
+  --trust-remote-code \
+  --num-gpus 2 \
+  --tensor-parallel-size 2 \
+  --usp 1 \
+  --ring 1 \
+  --text-encoder-tp-size 2 \
+  --vae-patch-parallel-size 2 \
+  --vae-parallel-mode tile \
+  --vae-use-tiling \
+  --diffusion-offload-config \
+  '{"mode":"layer","components":["dit","text_encoder"],"layer_options":{"dit":{"weight_transfer":"rank-local"},"text_encoder":{"weight_transfer":"rank-local"}}}' \
+  --enforce-eager \
+  --diffusion-attention-backend FLASH_ATTN
+```
+
+A correctness smoke on 2 x 32 GB R9700 generated a 448x256 T2VA clip with 107
+H.264 frames and 32 kHz stereo AAC audio using two denoise steps. The first
+request took 76.19 seconds end to end. This reduced-step run validates the
+execution and output paths; it is not a quality or steady-state benchmark.
 
 ### ROCm four GPUs
 
