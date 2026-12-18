@@ -9,6 +9,7 @@ import types
 import weakref
 from contextlib import contextmanager
 from dataclasses import dataclass
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import Mock
@@ -801,8 +802,8 @@ def test_multiview_preprocess_checks_shared_prompt_and_camera_captions(fake_cosm
         get_cosmos3_multiview_pre_process_func,
     )
 
-    initialized = []
-    checked = []
+    initialized: list[SimpleNamespace] = []
+    checked: list[str] = []
     fake_cosmos3_guardrails.is_guardrails_enabled = _server_and_request_guardrail_gate
     fake_cosmos3_guardrails.ensure_initialized = initialized.append
     fake_cosmos3_guardrails.check_text_safety = checked.append
@@ -911,7 +912,7 @@ def test_multiview_postprocess_preserves_camera_order_lidar_and_metadata(output_
 def test_multiview_postprocess_releases_converted_view_before_next_camera(monkeypatch, output_type: str) -> None:
     from vllm_omni.diffusion.models.cosmos3 import pipeline_cosmos3_multiview as pipeline_module
 
-    converted_views = []
+    converted_views: list[weakref.ReferenceType[np.ndarray | torch.Tensor]] = []
 
     class TrackingVideoProcessor(pipeline_module.VideoProcessor):
         def postprocess_video(self, video, output_type="np"):
@@ -986,14 +987,17 @@ def stub_real_pipeline_init(monkeypatch: pytest.MonkeyPatch):
     class _StubAutoTokenizer:
         @classmethod
         def from_pretrained(cls, *args, **kwargs):
-            return SimpleNamespace()
+            return SimpleNamespace(revision=kwargs.get("revision"))
 
     class _StubDiffusersVAE:
+        revision: str | None
         config = SimpleNamespace(scale_factor_temporal=4, scale_factor_spatial=8)
 
         @classmethod
         def from_pretrained(cls, *args, **kwargs):
-            return cls()
+            vae = cls()
+            vae.revision = kwargs.get("revision")
+            return vae
 
         def to(self, _device):
             return self
@@ -1076,6 +1080,19 @@ def test_pipeline_init_skips_tokenizer_when_sound_disabled(stub_real_pipeline_in
     assert pipeline.transformer.sound_gen is False
     assert not hasattr(pipeline.transformer, "audio_proj_in")
     assert not hasattr(pipeline.transformer, "audio_proj_out")
+
+
+def test_pipeline_init_uses_same_revision_for_components(stub_real_pipeline_init) -> None:
+    from vllm_omni.diffusion.models.cosmos3.pipeline_cosmos3 import Cosmos3OmniDiffusersPipeline
+
+    od_config = _make_od_config(sound_gen=False)
+    od_config.revision = "video-checkpoint"
+    pipeline = Cosmos3OmniDiffusersPipeline(od_config=od_config)
+
+    assert stub_real_pipeline_init.load_config_calls[0]["kwargs"]["revision"] == od_config.revision
+    assert pipeline.tokenizer.revision == od_config.revision
+    assert pipeline.vae.revision == od_config.revision
+    assert pipeline.weights_sources[0].revision == od_config.revision
 
 
 def test_pipeline_init_uses_flow_unipc_with_cosmos3_defaults(stub_real_pipeline_init) -> None:
@@ -2395,6 +2412,99 @@ def test_sync_transfer_overlap_allocates_receive_buffer_on_non_output_rank() -> 
     assert torch.equal(overlap, torch.ones_like(overlap))
 
 
+@pytest.mark.parametrize("mode", ["bicubic", "bilinear", "nearest"])
+def test_transfer_direct_resize_preserves_border_and_matching_geometry(mode: str) -> None:
+    from vllm_omni.diffusion.models.cosmos3 import transfer
+
+    frames = torch.zeros(3, 2, 4, 8, dtype=torch.uint8)
+    frames[..., :2] = 255
+    resized = transfer.media_to_uint8_cthw(frames, height=4, width=4, max_frames=1, direct_resize_mode=mode)
+    cropped = transfer.media_to_uint8_cthw(frames, height=4, width=4, max_frames=1)
+
+    assert resized.shape == (3, 1, 4, 4)
+    assert resized[..., 0].min() > 200
+    assert cropped.count_nonzero() == 0
+    unchanged = transfer.media_to_uint8_cthw(frames, height=4, width=8, direct_resize_mode=mode)
+    assert torch.equal(unchanged, frames)
+
+
+def test_transfer_direct_segmentation_resize_preserves_labels(tmp_path: Path) -> None:
+    from vllm_omni.diffusion.models.cosmos3 import transfer
+
+    frame = np.zeros((4, 8, 3), dtype=np.uint8)
+    frame[:, :3] = [31, 127, 241]
+    path = tmp_path / "seg.png"
+    Image.fromarray(frame).save(path)
+    for hint in (
+        transfer.Cosmos3TransferHint(key="seg", control_path=str(path)),
+        transfer.Cosmos3TransferHint(key="seg", control=[Image.fromarray(frame)]),
+    ):
+        resized = transfer.load_or_compute_control_frames(
+            hint, height=2, width=4, max_frames=1, input_frames=None, direct_resize=True
+        )
+        colors = {tuple(pixel) for pixel in resized.permute(1, 2, 3, 0).reshape(-1, 3).tolist()}
+        assert colors == {(0, 0, 0), (31, 127, 241)}
+
+
+def test_transfer_source_direct_resize_precedes_control_generation() -> None:
+    from vllm_omni.diffusion.models.cosmos3 import transfer
+    from vllm_omni.diffusion.models.cosmos3.pipeline_cosmos3 import get_cosmos3_pre_process_func
+
+    frame = np.zeros((32, 64, 3), dtype=np.uint8)
+    frame[:, :16] = 255
+    preprocess = get_cosmos3_pre_process_func(
+        SimpleNamespace(model_config={"guardrails": False}, tf_model_config=None),
+        transfer_target_size=(16, 32),
+        transfer_direct_resize=True,
+    )
+    request = OmniDiffusionRequest(
+        request_id="transfer-direct-resize",
+        prompt={"prompt": "transfer", "multi_modal_data": {"video": [Image.fromarray(frame)]}},
+        sampling_params=OmniDiffusionSamplingParams(height=16, width=32, extra_args={"edge": True, "max_frames": 1}),
+    )
+    additional = preprocess(request).prompt["additional_information"]
+    actual = transfer.normalized_video_to_uint8_cthw(additional["preprocessed_transfer_video"])
+    expected = transfer.media_to_uint8_cthw([frame], height=16, width=32, direct_resize_mode="bicubic")
+    assert torch.equal(actual, expected)
+    assert actual[..., 0].min() == 255
+
+
+def test_transfer_direct_depth_preserves_fractional_values() -> None:
+    from vllm_omni.diffusion.models.cosmos3 import transfer
+
+    frames = torch.arange(64, dtype=torch.uint8).reshape(1, 1, 8, 8).expand(3, -1, -1, -1)
+    hint = transfer.Cosmos3TransferHint(key="depth", control=frames)
+    resized = transfer.load_or_compute_control_frames(
+        hint, height=3, width=3, max_frames=1, input_frames=None, direct_resize=True
+    )
+    assert resized.dtype == torch.float32
+    assert (resized != resized.round()).any()
+
+
+def test_transfer_control_downsample_suppresses_aliasing() -> None:
+    from vllm_omni.diffusion.models.cosmos3 import transfer
+
+    rows, cols = torch.meshgrid(torch.arange(8), torch.arange(8), indexing="ij")
+    checkerboard = ((rows + cols) % 2 * 255).to(torch.uint8)
+    frames = torch.stack([checkerboard, 255 - checkerboard]).unsqueeze(0).expand(3, -1, -1, -1)
+    resized = transfer.resize_center_crop_uint8_cthw(frames, 3, 3)
+
+    assert resized.shape == (3, 2, 3, 3)
+    assert resized.dtype == torch.uint8
+    # A subpixel checkerboard should average to grey, not produce a new pattern.
+    torch.testing.assert_close(resized.float(), torch.full((3, 2, 3, 3), 127.5), rtol=0, atol=4)
+
+
+def test_transfer_control_center_crop_rounds_odd_margin() -> None:
+    from vllm_omni.diffusion.models.cosmos3 import transfer
+
+    frames = torch.arange(7, dtype=torch.uint8).view(1, 1, 7, 1).expand(3, 1, 7, 4)
+    cropped = transfer.resize_center_crop_uint8_cthw(frames, 4, 4)
+
+    assert cropped.shape == (3, 1, 4, 4)
+    assert cropped[0, 0, :, 0].tolist() == [2, 3, 4, 5]
+
+
 def test_transfer_edge_uses_rgb_canny(monkeypatch: pytest.MonkeyPatch) -> None:
     from vllm_omni.diffusion.models.cosmos3 import transfer
 
@@ -2986,6 +3096,14 @@ def test_checkpoint_key_remap() -> None:
         ),
     }
     assert {key: Cosmos3OmniDiffusersPipeline._remap_ckpt_key(key) for key in remaps} == remaps
+    for prefix in ("", "transformer.", "transformer.model."):
+        checkpoint_name = f"{prefix}layers.3.self_attn.add_k_proj"
+        for suffix in ("input_quantizer._amax", "weight_quantizer._amax", "weight_quantizer._scale"):
+            assert Cosmos3OmniDiffusersPipeline.remap_checkpoint_key(f"{checkpoint_name}.{suffix}") is None
+        for suffix in ("weight", "input_scale", "weight_scale"):
+            assert Cosmos3OmniDiffusersPipeline.remap_checkpoint_key(f"{checkpoint_name}.{suffix}") == (
+                f"transformer.gen_layers.3.cross_attention.to_k.{suffix}"
+            )
 
 
 def test_prepare_latents_for_video_image_sound_and_action(make_cosmos3_pipeline) -> None:
@@ -3395,6 +3513,54 @@ def test_transfer_control_increment_is_independent_of_text_guidance(
         cfg_normalize=cfg_normalize,
     )
     torch.testing.assert_close(actual, expected)
+
+
+def test_recipe_selects_attention_during_transfer_then_generation(make_cosmos3_pipeline, sequential_cfg_parallel):
+    from vllm_omni.diffusion.attention.strategy import ForwardStrategyPlan
+    from vllm_omni.diffusion.data import parse_attention_config
+    from vllm_omni.diffusion.forward_context import ForwardContext, override_forward_context
+    from vllm_omni.diffusion.models.cosmos3.pipeline_cosmos3 import _cosmos3_transfer_schedule
+
+    path = Path(__file__).resolve().parents[4] / "recipes/attention/cosmos3-nano-mixed60.json"
+    raw = json.loads(path.read_text())
+    raw["layouts"]["transfer_only"] = raw["layouts"]["dense"]
+    raw["additional_schedules"]["transfer"] = {
+        "coordinate": "step_fraction",
+        "phases": [{"until": 0.5, "layout": "transfer_only"}, {"until": 1, "layout": "mixed60"}],
+    }
+    pipeline = make_cosmos3_pipeline()
+    recipe = parse_attention_config(raw)
+    pipeline.od_config.diffusion_attention_config = recipe
+    pipeline._transfer_schedule = _cosmos3_transfer_schedule(pipeline.od_config)
+    plan = ForwardStrategyPlan.from_strategy(recipe.strategy)
+    pipeline.transformer._attention_strategy_runner = SimpleNamespace(plan=plan)
+    pipeline.transformer.latent_patch_size = 1
+    observed = []
+    pipeline.transformer.register_forward_pre_hook(lambda *_: observed.append(plan.layout_names[plan.current_layout()]))
+    latents = torch.zeros(1, 2, 1, 1, 1)
+    common = dict(
+        latents=latents,
+        timesteps=torch.tensor([9, 5, 1]),
+        cond_ids=_ids(2),
+        cond_mask=_mask(),
+        uncond_ids=_ids(1),
+        uncond_mask=_mask(),
+        guidance_scale=1.0,
+        shared_kwargs={"video_shape": (1, 1, 1), "fps": 24.0},
+    )
+    with override_forward_context(ForwardContext()):
+        pipeline.diffuse_transfer(
+            **common,
+            control_guidance=1.0,
+            control_guidance_interval=None,
+            control_latents=[torch.zeros_like(latents)],
+            velocity_mask=torch.ones_like(latents[:, :1]),
+            condition_latents=torch.zeros_like(latents),
+        )
+        assert observed == ["transfer_only", "transfer_only", "mixed60"]
+        observed.clear()
+        pipeline.diffuse(**common)
+        assert observed == ["dense"] * 3
 
 
 @pytest.mark.parametrize("guidance_scale", [0.0, 1e-40, 0.5])
