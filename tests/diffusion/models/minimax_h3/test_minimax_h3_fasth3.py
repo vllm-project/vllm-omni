@@ -417,6 +417,12 @@ def _ascend_tile64_contract(tmp_path, monkeypatch, spec, *, scheduled=False):
     device = Mock(spec=torch.device, type="npu", index=0)
     monkeypatch.setattr(fasth3_checkpoint, "get_local_device", lambda: device)
     monkeypatch.delenv("VLLM_OMNI_FASTH3_ASCEND_EXPERIMENT", raising=False)
+    # Both variables, not just the mode.  Clearing the mode alone leaves a
+    # developer's valid `bsa` + sparsity shell configuration as a sparsity
+    # override with no mode, which resolve_fasth3_ascend_attention refuses
+    # before any provider check, so every case below would fail on an
+    # unrelated configuration error rather than on what it asserts.
+    monkeypatch.delenv("VLLM_OMNI_FASTH3_ASCEND_SPARSITY", raising=False)
     # The VSA admission block is behind ``requires_vsa``, so the adapter has to
     # carry a compression gate.  A dense one skips the whole block and every
     # assertion below it would pass for the wrong reason.

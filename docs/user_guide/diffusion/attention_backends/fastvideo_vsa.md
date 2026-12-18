@@ -245,7 +245,9 @@ deployment that does not ask for this operator keeps the MindIE SD route or
 dense SDPA and is never refused for lacking it. A deployment that does name
 `npu` has its tile size and dtype resolved while the pipeline is built, so a
 tile this operator cannot run is refused before the server accepts a request.
-Every CUDA provider a request can name is still refused on Ascend. The operator takes query blocks of any size but
+When the experiment is unset, every CUDA provider a request can name is
+refused on Ascend. With it set, admission returns before any provider check,
+so the MindIE SD route takes the request whatever provider was named. The operator takes query blocks of any size but
 key blocks only in multiples of 128, so queries keep their 64-token tiles and
 keys are paired: a query tile attends every tile it selected plus the neighbour
 each one shares a 128-token key block with. The selection is therefore a
@@ -278,8 +280,9 @@ which configurations work depends on what the deployment asks for:
 - `fastvideo_vsa_provider: auto` leaves the routing alone. A 128-token layout
   is admitted and runs on dense SDPA.
 - With `VLLM_OMNI_FASTH3_ASCEND_EXPERIMENT` set, the MindIE SD route takes the
-  request and serves tile128 sparsely. It wins over a named `npu` provider,
-  both at startup and on the first forward.
+  request and serves tile128 in the mode that variable selects: `vsa` and
+  `bsa` are sparse, while `dense` clears the sparsity and runs it dense. It
+  wins over a named `npu` provider, both at startup and on the first forward.
 
 So FastH3 Omni is supported on Ascend through the MindIE SD route; what the
 in-tree 64-token operator cannot do is run its tile128 layout.

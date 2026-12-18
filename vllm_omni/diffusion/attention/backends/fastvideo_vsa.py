@@ -269,8 +269,8 @@ class FastVideoVSAImpl(AttentionImpl):
         the structural pad rows as real keys. Slice to the valid prefix instead
         and leave the pad rows zeroed, exactly as the VSA path does.
 
-        ``dense`` is the SDPA entry point to run; it defaults to the platform
-        dispatch.
+        ``forward_sdpa`` is the SDPA entry point to run; it defaults to the
+        platform dispatch.
         """
         logger.warning_once("FASTVIDEO_VSA falling back to SDPA: %s", reason)
         forward_sdpa = self.sdpa_fallback.forward if forward_sdpa is None else forward_sdpa

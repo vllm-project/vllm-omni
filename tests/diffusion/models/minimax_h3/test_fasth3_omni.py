@@ -231,6 +231,12 @@ def test_omni_serving_rejects_tile128_on_ascend(monkeypatch, mocker):
     # Since #11859 this route is an opt-in: an Ascend deployment that does not
     # name it gets the MindIE SD route or dense SDPA, and tile128 is theirs to
     # accept, so the refusal applies to the provider that cannot run it.
+    #
+    # The experiment has to be cleared for that reason: with a mode exported it
+    # wins over the named provider and admission refuses for a different cause,
+    # which would make this assert the wrong refusal.
+    monkeypatch.delenv("VLLM_OMNI_FASTH3_ASCEND_EXPERIMENT", raising=False)
+    monkeypatch.delenv("VLLM_OMNI_FASTH3_ASCEND_SPARSITY", raising=False)
     device = mocker.Mock(spec=torch.device, type="npu")
     monkeypatch.setattr("vllm_omni.diffusion.models.minimax_h3.fasth3_checkpoint.get_local_device", lambda: device)
     config = OmniDiffusionConfig(
@@ -258,6 +264,7 @@ def test_omni_serving_refuses_a_cuda_only_provider_on_ascend(monkeypatch, mocker
     device = mocker.Mock(spec=torch.device, type="npu")
     monkeypatch.setattr("vllm_omni.diffusion.models.minimax_h3.fasth3_checkpoint.get_local_device", lambda: device)
     monkeypatch.delenv("VLLM_OMNI_FASTH3_ASCEND_EXPERIMENT", raising=False)
+    monkeypatch.delenv("VLLM_OMNI_FASTH3_ASCEND_SPARSITY", raising=False)
     spec = AttentionSpec(backend="FASTVIDEO_VSA", fastvideo_vsa_provider=provider)
     if where == "base":
         config = OmniDiffusionConfig(diffusion_attention_config=AttentionConfig(default=spec))
@@ -287,6 +294,7 @@ def test_omni_serving_admits_auto_on_ascend(monkeypatch, mocker, where):
     device = mocker.Mock(spec=torch.device, type="npu")
     monkeypatch.setattr("vllm_omni.diffusion.models.minimax_h3.fasth3_checkpoint.get_local_device", lambda: device)
     monkeypatch.delenv("VLLM_OMNI_FASTH3_ASCEND_EXPERIMENT", raising=False)
+    monkeypatch.delenv("VLLM_OMNI_FASTH3_ASCEND_SPARSITY", raising=False)
     spec = AttentionSpec(backend="FASTVIDEO_VSA")
     if where == "base":
         config = OmniDiffusionConfig(diffusion_attention_config=AttentionConfig(default=spec))
