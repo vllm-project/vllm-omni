@@ -814,8 +814,9 @@ When the server falls more than one input period behind, the appends that arrive
 speak move that start forward, so all of these read short by whole periods (a 2.3 s reply on 1 s units reads 0.3 s).
 `duplex_stats_ttfp_ms` starts at the append that made the model speak (RFC #8283, origin 2): the one whose stage-0
 output first went to the next stage in the response's model turn. `session.stats` records it per turn as
-`speak_open_ns`, so the key needs `collect_stats` but not a final turn. It needs a stage 0 that reports its model turn,
-which today is MiniCPM-o 4.5; other pipelines get no key. Unlike the server key it also counts the plugin's prompt
+`speak_open_ns`, so the key needs `collect_stats` but not a final turn. Only models whose plugin declares
+`supports_speak_open_stats` record it (MiniCPM-o 4.5 today: its stage 0 forwards only spoken units and it advances its
+own model turn); other pipelines get no key. Unlike the server key it also counts the plugin's prompt
 preparation for that append. OmniInteract, Omni-DuplexEval and the
 long-video runner report it; the Seed-TTS per-turn stats do not.
 Qwen3-Omni duplex reports no per-token timing, so TPOT and ITL are unavailable. A turn-based model acknowledges a proactive request right away but does not speak again when the

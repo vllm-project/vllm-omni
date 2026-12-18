@@ -438,31 +438,35 @@ async def test_an_output_without_spans_still_marks_its_chunk_handled() -> None:
         await close_harness(h)
 
 
+class _NoSpeakOpenStatsPlugin(AbortOnCancelPlugin):
+    def capabilities(self, *, max_sessions: int):
+        return replace(super().capabilities(max_sessions=max_sessions), supports_speak_open_stats=False)
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize("model_turn_id", [0, None], ids=["model_turn", "no_model_turn"])
-async def test_session_stats_open_a_turn_at_its_first_forwarded_stage0_output(model_turn_id) -> None:
+@pytest.mark.parametrize("declared", [True, False], ids=["declared", "not_declared"])
+async def test_session_stats_open_a_turn_at_its_first_forwarded_stage0_output(declared) -> None:
     """Chunk 1 listens; chunk 2's speech yields too few codec frames for audio, so chunk 3's step emits it.
 
-    A pipeline whose stage 0 reports no model turn gets no speak-open time.
+    Only a plugin that declares ``supports_speak_open_stats`` gets a speak-open time.
     """
-    h = await open_harness(runtime_config=DuplexSessionRuntimeConfig(collect_stats=True))
+    plugin = (AbortOnCancelPlugin if declared else _NoSpeakOpenStatsPlugin)(_fake_encode_audio)
+    h = await open_harness(runtime_config=DuplexSessionRuntimeConfig(collect_stats=True), plugin=plugin)
     try:
         ledger = h.session.perf
         assert ledger is not None
         for _ in range(3):
             await h.run(append_audio())
         request_id = h.stage0_request_id()
-        assert h.deliver(listen_output(request_id), stage_id=0, model_turn_id=model_turn_id, output_chunk=(0, 1))
+        assert h.deliver(listen_output(request_id), stage_id=0, model_turn_id=0, output_chunk=(0, 1))
         for seq in (2, 3):
-            forwarded = not h.deliver(
-                stage0_speech(request_id), stage_id=0, model_turn_id=model_turn_id, output_chunk=(0, seq)
-            )
+            forwarded = not h.deliver(stage0_speech(request_id), stage_id=0, model_turn_id=0, output_chunk=(0, seq))
             assert forwarded
         await h.deliver_and_settle(tts_output(request_id, samples=24000, text="hi"), output_chunk=(0, 3))
         turns = ledger.snapshot()["turns"]
         submitted = {chunk["seq"]: chunk["submitted_ns"] for turn in turns for chunk in turn["chunks"]}
         (spoken,) = [turn for turn in turns if turn["response_ids"]]
-        assert spoken["speak_open_ns"] == (submitted[2] if model_turn_id is not None else None)
+        assert spoken["speak_open_ns"] == (submitted[2] if declared else None)
     finally:
         await close_harness(h)
 

@@ -132,7 +132,6 @@ class SessionPerfLedger:
         self._dropped_chunks: set[tuple[int, int]] = set()
         self._next_retry_id = -1
         self._response_turns: dict[str, tuple[int, int]] = {}
-        # (epoch, model turn) -> submission time of the chunk whose stage-0 output first went to the next stage.
         self._speak_open: dict[tuple[int, int], int | None] = {}
 
     def now_ns(self) -> int:

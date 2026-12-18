@@ -2174,8 +2174,10 @@ and spans that arrive after a turn is final are counted in `late_spans` instead 
 changing it. A chunk's `done_ns` is the end of its last stage span: the wait for
 the next input is not engine time. A turn's `speak_open_ns` is the `submitted_ns`
 of the chunk whose stage-0 output first went to the next stage in that model turn,
-the append that made the model speak. It is null when stage 0 reports no model
-turn (only MiniCPM-o 4.5 does) or that chunk was dropped. Given the snapshot's `stages`, the helper also
+the append that made the model speak. Only a model that advertises
+`capabilities.supports_speak_open_stats` records it (MiniCPM-o 4.5): its stage 0
+forwards only the units it speaks and it advances its own model turn. Elsewhere,
+and when that chunk was dropped, it is null. Given the snapshot's `stages`, the helper also
 withholds numbers for a turn that emitted audio but has no spans from some stage
 (`missing_stage_ids`). The server still answers while the session closes. Times are
 comparable only when every stage runs on the API server's
