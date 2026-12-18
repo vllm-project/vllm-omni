@@ -91,6 +91,7 @@ class VaeTileRunner:
         self._lock = Lock()
         self._closed = False
         self._cleanup_failed = False
+        self._admission_failed = False
         self._gate: DeviceSubmissionGate | None = None
         self._prepared: _Prepared | None = None
         self.last_run: dict[str, Any] = {}
@@ -198,6 +199,7 @@ class VaeTileRunner:
         authorization.require_active()
         with self._exclusive():
             self._check_live()
+            self._admission_failed = True
             self._release("prepare")
             try:
                 check_probe_budget(budget, margin_bytes)
@@ -205,7 +207,9 @@ class VaeTileRunner:
                     examples = examples()
                 if not examples:
                     raise ValueError("prepare() needs at least one bounded example")
-                return self._prepare(examples, budget, authorization, margin_ratio, margin_bytes)
+                report = self._prepare(examples, budget, authorization, margin_ratio, margin_bytes)
+                self._admission_failed = False
+                return report
             except BaseException:
                 self._release("prepare_failed")
                 raise
@@ -281,6 +285,8 @@ class VaeTileRunner:
         lease = self._gate.lease() if self._gate is not None else nullcontext()
         with lease, self._exclusive():
             self._check_live()
+            if self._admission_failed:
+                raise VaeTileAdmissionError("Tile preparation failed; successful admission is required")
             if len({t.tile_id for t in tasks}) != len(tasks):
                 raise ValueError("Duplicate tile IDs")
             try:
@@ -296,19 +302,18 @@ class VaeTileRunner:
             return output.detach().clone()
 
     def _run_local(self, tasks: list[TileTask]) -> list[tuple[int, torch.Tensor]]:
-        # Validate every group before executing any tile. Never retry a failed forward.
         prepared = self._prepared
         try:
             plan = self._plan(tasks)
         except VaeTileAdmissionError:
-            if not self.native_fallback:
+            if prepared is not None or self._gate is not None or not self.native_fallback:
                 raise
             self.last_run = dict(
                 tiles=len(tasks),
                 units=len(tasks),
                 mode="native",
                 graph_batches=0,
-                fallback_reason="profile_miss" if prepared else "unprepared",
+                fallback_reason="unprepared",
             )
             return [(task.tile_id, self._exec_native(task)) for task in tasks]
 

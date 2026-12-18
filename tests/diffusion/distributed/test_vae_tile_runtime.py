@@ -17,7 +17,7 @@ import torch
 
 from tests.helpers.vae_tile_controlled_backend import ControlledBackend
 from vllm_omni.diffusion.distributed.autoencoders.distributed_vae_executor import TileTask
-from vllm_omni.diffusion.vae_tile_admission import SignatureCost, VaeTileBudget
+from vllm_omni.diffusion.vae_tile_admission import SignatureCost, VaeTileAdmissionError, VaeTileBudget
 from vllm_omni.diffusion.vae_tile_runner import VaeTileContract, VaeTileLimits, VaeTileRunner
 from vllm_omni.diffusion.vae_tile_runtime import (
     DeviceSubmissionGate,
@@ -236,7 +236,7 @@ def test_prepare_measures_only_inside_the_exclusive_authorized_window():
     assert backend.measure_calls == 1
 
 
-def test_prepare_reports_unadmittable_runner_without_blocking_others():
+def test_prepare_reports_unadmittable_runner_without_blocking_others(mocker):
     runtime = VaeTileRuntime(margin_ratio=0.0, margin_bytes=0)
     ok = _runner(ControlledBackend(), identity="ok")
     tight = _runner(ControlledBackend(cost=lambda x: SignatureCost(1400, 0)), identity="tight")
@@ -248,6 +248,13 @@ def test_prepare_reports_unadmittable_runner_without_blocking_others():
     assert set(report["failed"]) == {"tight"}
     assert report["failed"]["tight"]["report"]["limited_by"] == "memory"
     assert tight.prepared_report is None
+    forward = mocker.spy(tight, "execute_fn")
+    with pytest.raises(VaeTileAdmissionError, match="successful admission"):
+        tight.run(_tiles(2))
+    forward.assert_not_called()
+    runtime.set_budget(VaeTileBudget(10000))
+    runtime.prepare()
+    assert len(tight.run(_tiles(2))) == 2
     assert runtime.gate.closed_reason is None
 
 
@@ -395,7 +402,7 @@ def test_unregister_closes_the_runner():
     backend = ControlledBackend()
     runner = _runner(backend)
     runtime.register(runner, lambda: [_tiles(1)])
-    runtime.unregister("rt")
+    runtime.unregister_many({"rt"})
     assert not runtime.has_runners
     assert backend.releases[-1] == "close"
     with pytest.raises(RuntimeError, match="closed"):
@@ -459,7 +466,7 @@ def test_retirement_drains_decode_and_prevents_new_submissions(close_all):
         active = pool.submit(runner.run, _tiles(1))
         try:
             assert started.wait(5)
-            retire = pool.submit(runtime.close) if close_all else pool.submit(runtime.unregister, "rt")
+            retire = pool.submit(runtime.close) if close_all else pool.submit(runtime.unregister_many, {"rt"})
             assert _wait_until(lambda: runtime.gate.closed_reason is not None)
             assert runtime.has_runners
             assert not retire.done()
@@ -497,7 +504,7 @@ def test_failed_retirement_preserves_reservation_and_allows_retry(monkeypatch, c
             if close_all:
                 runtime.close()
             else:
-                runtime.unregister("failed")
+                runtime.unregister_many({"failed"})
 
     assert runtime.has_runners
     assert failed.prepared_report is reservation
@@ -509,8 +516,8 @@ def test_failed_retirement_preserves_reservation_and_allows_retry(monkeypatch, c
             other.run(_tiles(1))
     else:
         assert len(other.run(_tiles(1))) == 1
-        runtime.unregister("other")
-    runtime.unregister("failed")
+        runtime.unregister_many({"other"})
+    runtime.unregister_many({"failed"})
     assert backend.releases[-1] == "close"
     assert not runtime.has_runners
 
@@ -524,3 +531,40 @@ def test_exhausted_budget_skips_next_example_and_probe():
     report = runtime.prepare()
     assert report["failed"]["second"]["report"]["limit_bytes"] == 0
     assert second.measure_calls == 0
+
+
+def test_stale_closure_cannot_end_same_reason_mutation():
+    runtime = VaeTileRuntime()
+    stale = runtime.begin_weight_mutation("reload")
+    runtime.end_weight_mutation(stale)
+    current = runtime.begin_weight_mutation("reload")
+    runtime.gate.reopen(stale)
+    with pytest.raises(RuntimeError, match="does not match"):
+        runtime.end_weight_mutation(stale)
+    with pytest.raises(VaeTileGateClosedError), runtime.submission():
+        pytest.fail("stale handle reopened the gate")
+    assert runtime.end_weight_mutation(current) == 2
+
+
+def test_close_inside_nested_submission_does_not_wait_for_itself():
+    gate = DeviceSubmissionGate()
+    with gate.lease(), gate.lease():
+        with gate.closed("reload", timeout=0):
+            assert gate.closed_reason == "reload"
+    with gate.closed("next", timeout=0):
+        with pytest.raises(VaeTileGateClosedError), gate.lease():
+            pytest.fail("outer lease leaked")
+
+
+def test_nested_submission_cannot_run_during_mutation(mocker):
+    runtime = VaeTileRuntime()
+    runner = _runner(ControlledBackend())
+    runtime.register(runner, lambda: [_tiles()])
+    runtime.set_budget(VaeTileBudget(10**9))
+    runtime.prepare()
+    forward = mocker.spy(runner, "execute_fn")
+    replay = mocker.spy(runner.backend, "replay")
+    with runtime.submission(), runtime.weight_mutation("reload"), pytest.raises(VaeTileGateClosedError):
+        runner.run(_tiles())
+    forward.assert_not_called()
+    replay.assert_not_called()

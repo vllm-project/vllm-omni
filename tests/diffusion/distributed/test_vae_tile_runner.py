@@ -226,15 +226,28 @@ def test_run_completes_owned_copies_before_return(monkeypatch):
 
 @pytest.mark.core_model
 @pytest.mark.cpu
-def test_profile_miss_falls_back_before_any_batch(monkeypatch):
+@pytest.mark.parametrize("oversized", [False, True])
+def test_profile_miss_rejects_unbudgeted_fallback(monkeypatch, oversized):
+    from vllm_omni.diffusion.vae_tile_admission import VaeTileAdmissionError
+
     runner = _runner(batch_size=2)
     runner.native_fallback = True
     tasks = _tiles(3)
     prepare_tiles(runner, tasks)
-    tasks[-1].tensor = tasks[-1].tensor[..., :1]
-    monkeypatch.setattr(runner, "exec_many", lambda _: pytest.fail("partial execution"))
-    outputs = runner.run(tasks)
-    assert runner.last_run["fallback_reason"] == "profile_miss"
-    for task, (idx, output) in zip(tasks, outputs, strict=True):
-        assert idx == task.tile_id
-        torch.testing.assert_close(output, task.tensor * 2 + 1)
+    if oversized:
+        tasks = _tiles(4)
+    else:
+        tasks[-1].tensor = tasks[-1].tensor[..., :1]
+    monkeypatch.setattr(runner, "execute_fn", lambda _: pytest.fail("unbudgeted execution"))
+    with pytest.raises(VaeTileAdmissionError):
+        runner.run(tasks)
+
+
+@pytest.mark.core_model
+@pytest.mark.cpu
+def test_idle_rank_skips_unprepared_runner(monkeypatch):
+    from vllm_omni.diffusion.distributed.autoencoders.distributed_vae_executor import dispatch_tiles
+
+    runner = _runner(batch_size=4)
+    monkeypatch.setattr(runner, "run", lambda _: pytest.fail("idle runner invoked"))
+    assert dispatch_tiles([], lambda _: pytest.fail("unexpected tile"), runner) == []

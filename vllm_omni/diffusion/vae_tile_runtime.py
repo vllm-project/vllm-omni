@@ -59,12 +59,11 @@ class CaptureAuthorization:
         self._active = False
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, eq=False)
 class GateClosure:
     """Handle for an explicitly opened closure (used across RPC boundaries)."""
 
     reason: str
-    token: object
 
 
 class DeviceSubmissionGate:
@@ -80,6 +79,7 @@ class DeviceSubmissionGate:
     def __init__(self) -> None:
         self._cond = threading.Condition()
         self._leases = 0
+        self._exclusive = False
         self._closure: GateClosure | None = None
         self._tls = threading.local()
 
@@ -88,24 +88,27 @@ class DeviceSubmissionGate:
         with self._cond:
             return None if self._closure is None else self._closure.reason
 
-    def _depth(self) -> int:
-        return getattr(self._tls, "depth", 0)
-
     @contextmanager
     def lease(self) -> Iterator[None]:
-        depth = self._depth()
+        """Only the outermost submission on each thread participates in draining."""
+        if getattr(self._tls, "leased", False):
+            if self._exclusive:
+                raise VaeTileGateClosedError("Cannot nest a submission inside an exclusive window")
+            yield
+            return
         with self._cond:
-            if depth == 0 and self._closure is not None:
+            if self._closure is not None:
                 raise VaeTileGateClosedError(f"Device submissions are closed for '{self._closure.reason}'")
             self._leases += 1
-        self._tls.depth = depth + 1
+        self._tls.leased = True
         try:
             yield
         finally:
-            self._tls.depth = depth
+            self._tls.leased = False
             with self._cond:
                 self._leases -= 1
-                self._cond.notify_all()
+                if self._closure is not None:
+                    self._cond.notify_all()
 
     def close(
         self,
@@ -119,23 +122,22 @@ class DeviceSubmissionGate:
         ``drain_hooks`` cover work that does not hold a lease (for example the
         Worker's asynchronous output / D2H copies). On failure the gate reopens.
         """
-        own = self._depth()
+        own = int(getattr(self._tls, "leased", False))
         with self._cond:
             if self._closure is not None:
                 raise RuntimeError(f"Gate already closed for '{self._closure.reason}'; cannot close for '{reason}'")
-            closure = GateClosure(reason, object())
+            closure = GateClosure(reason)
             self._closure = closure
         try:
             deadline = None if timeout is None else time.monotonic() + timeout
             with self._cond:
-                while self._leases - own > 0:
-                    remaining = None if deadline is None else deadline - time.monotonic()
-                    if remaining is not None and remaining <= 0:
-                        raise VaeTileDrainTimeoutError(
-                            f"{self._leases - own} submission lease(s) still active after {timeout}s "
-                            f"while closing for '{reason}'"
-                        )
-                    self._cond.wait(remaining)
+                remaining = None if deadline is None else deadline - time.monotonic()
+                if not self._cond.wait_for(lambda: self._leases <= own, remaining):
+                    raise VaeTileDrainTimeoutError(
+                        f"{self._leases - own} submission lease(s) still active after {timeout}s "
+                        f"while closing for '{reason}'"
+                    )
+                self._exclusive = True
             for hook in drain_hooks:
                 remaining = None if deadline is None else max(0.0, deadline - time.monotonic())
                 hook(remaining)
@@ -146,10 +148,9 @@ class DeviceSubmissionGate:
 
     def reopen(self, closure: GateClosure) -> None:
         with self._cond:
-            if self._closure is None or self._closure.token is not closure.token:
-                return
-            self._closure = None
-            self._cond.notify_all()
+            if self._closure is closure:
+                self._exclusive = False
+                self._closure = None
 
     @contextmanager
     def closed(
@@ -207,7 +208,7 @@ class VaeTileRuntime:
         self._entries: dict[str, _Entry] = {}
         self._drain_hooks: list[Callable[[float | None], None]] = []
         self._lock = threading.Lock()
-        self._mutation: tuple[GateClosure, str] | None = None
+        self._mutation: GateClosure | None = None
         self.last_prepare: dict[str, Any] = {}
 
     def set_budget(self, budget: VaeTileBudget) -> None:
@@ -229,9 +230,6 @@ class VaeTileRuntime:
                 )
             runner.attach_gate(self.gate)
             self._entries[runner.runner_id] = _Entry(runner, examples)
-
-    def unregister(self, runner_id: str) -> None:
-        self.unregister_many({runner_id})
 
     def unregister_many(self, identities: set[str]) -> None:
         self._retire(identities)
@@ -311,10 +309,10 @@ class VaeTileRuntime:
         """
         with self._lock:
             if self._mutation is not None:
-                raise RuntimeError(f"A weight mutation for '{self._mutation[1]}' is already open")
+                raise RuntimeError(f"A weight mutation for '{self._mutation.reason}' is already open")
         closure = self.gate.close(reason, timeout=timeout, drain_hooks=self._drain_hooks)
         with self._lock:
-            self._mutation = (closure, reason)
+            self._mutation = closure
         return closure
 
     def end_weight_mutation(self, closure: GateClosure | None = None) -> int:
@@ -326,8 +324,8 @@ class VaeTileRuntime:
         with self._lock:
             if self._mutation is None:
                 raise RuntimeError("No weight mutation is open")
-            open_closure, reason = self._mutation
-            if closure is not None and closure.token is not open_closure.token:
+            open_closure = self._mutation
+            if closure is not None and closure is not open_closure:
                 raise RuntimeError("Closure does not match the open weight mutation")
             self._mutation = None
             entries = list(self._entries.values())
@@ -336,7 +334,7 @@ class VaeTileRuntime:
             errors: list[BaseException] = []
             for entry in entries:
                 try:
-                    entry.runner.invalidate(reason, self.generation)
+                    entry.runner.invalidate(open_closure.reason, self.generation)
                 except BaseException as exc:
                     errors.append(exc)
             if errors:
