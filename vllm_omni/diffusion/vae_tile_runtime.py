@@ -1,22 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Worker/runtime side of ``VaeTileRunner`` (RFC #10537 PR2).
-
-Owns three things the runner must not own itself:
-
-* a process-scope :class:`DeviceSubmissionGate` that every GPU submitter
-  (inference and the runner) enters through a lease. Async output copies
-  drain through a process-owned hook, so that
-  a preparation window or a weight mutation can *block new submissions first*
-  and then drain in-flight ones. Draining without blocking is not enough.
-* :class:`CaptureAuthorization`, a revocable token only the gate can issue.
-  Backends require it for anything that captures, warms up or measures.
-* the weight lifecycle: before weights are relocated, replaced, written or
-  released the owner closes the gate (drain), mutates, and on exit the runtime
-  advances the generation and invalidates every registered runner.
-
-A runner's own lock protects its cache, not process-wide GPU access.
-"""
+"""Gate device submissions, authorize calibration and invalidate runners on weight changes."""
 
 from __future__ import annotations
 
