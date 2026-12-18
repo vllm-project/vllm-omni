@@ -599,7 +599,6 @@ source_file_dependencies:
     - *perf_tests
     - *serving_benchmark
     - .buildkite/cuda/scripts/install_lingbot_sage.sh
-    - tests/dfx/perf/tests/test_lingbot_world_realtime_sp2_fast.json
     - tests/dfx/perf/tests/test_lingbot_world_realtime.json
     - tests/e2e/accuracy/lingbot_world/configs/
     - vllm_omni/deploy/lingbot_world_v2_stepwise.yaml

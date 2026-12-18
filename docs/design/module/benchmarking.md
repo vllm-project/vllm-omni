@@ -210,7 +210,11 @@ eight-chunk warmup; six attention-window chunks and the terminal chunk are
 excluded from steady cadence. Readiness does not inject an unrecorded full
 rollout. The 12 FPS playback target is a measurement basis, not an absolute
 acceptance gate. The H100 and A2 baselines come from recorded CI runs (latency
-x 1.10, throughput and FPS x 0.90).
+x 1.10, throughput and FPS x 0.90). The A2 eight-card case stores limits that
+already include their margin and sets `baseline_tolerance` to 0, so the runner
+does not add its default 10% to them. The comparison is inclusive at the limit.
+The eight-card nightly job is measurement-only for now and runs without
+`--assert-baseline`, while execution failures still fail it.
 
 `tests/e2e/accuracy/lingbot_world` contains three independent numerical, WBench
 and VBench tests. Each CI run captures one candidate server
