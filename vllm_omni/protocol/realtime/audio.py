@@ -16,7 +16,7 @@ from vllm_omni.utils.audio_resample import StreamingAudioResampler
 try:
     from audioop import alaw2lin, lin2alaw, lin2ulaw, ulaw2lin
 except ImportError:  # pragma: no cover - audioop is removed in newer Python.
-    alaw2lin = lin2alaw = lin2ulaw = ulaw2lin = None
+    alaw2lin = lin2alaw = lin2ulaw = ulaw2lin = None  # type: ignore[assignment]
 
 
 MIN_INPUT_SAMPLE_RATE_HZ = 8_000
