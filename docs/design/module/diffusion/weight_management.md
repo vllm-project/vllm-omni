@@ -152,3 +152,24 @@ versioned loading rules for HF components, including UMT5. The Diffusers
 structure adapter reads the model index and constructs weight-bearing
 components from configuration. `loader/test_context.py` and
 `loader/test_manifest.py` cover the construction and manifest boundaries.
+
+## Local host observations and storage
+
+`host/record.py` reads Linux namespace and cgroup identities, probes memfd
+sealing and samples available memory. Missing information limits eligibility
+for sharing. The local record keeps the reasons for that decision.
+
+`host/layout.py` maps a host request and expected manifest to local files and
+sharded tensor ranges. `flatten_shard_unit` accounts for padding across ranks.
+`PrivateHostStorage` and `ShardHostStorage` expose writable tensor views,
+seal against the final manifest and release mappings on close. The storage
+owner must outlive the views.
+
+`host/test_layout.py` checks layout calculations. `host/test_local_storage.py`
+covers the private mapping lifecycle and failures.
+
+## Storage lifetime and allocation
+
+Private storage releases each temporary mapping reference after creating its
+views. Otherwise a traceback from a later allocation failure can retain an
+earlier mapping after cleanup.

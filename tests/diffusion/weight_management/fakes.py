@@ -4,14 +4,16 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from types import SimpleNamespace
+from typing import TYPE_CHECKING
 
 import torch
 from torch import nn
 
+from vllm_omni.diffusion.weight_management.host.layout import LocalFileLayout
 from vllm_omni.diffusion.weight_management.interfaces import (
     AllGatherGroups,
     Elections,
@@ -19,7 +21,11 @@ from vllm_omni.diffusion.weight_management.interfaces import (
     StartupContext,
     Topology,
 )
+from vllm_omni.diffusion.weight_management.loader.manifest import ExpectedManifest, ManifestEntry
 from vllm_omni.diffusion.weight_management.startup import ResourceKind, ResourceLedger
+
+if TYPE_CHECKING:
+    from vllm_omni.diffusion.weight_management.host.cohort import CohortClaim
 
 
 class FakeMemoryPools:
@@ -69,13 +75,14 @@ class FakePlacementPlan:
 @dataclass
 class FakePreflight:
     content_identities: dict[str, str]
-    expected_manifest: dict[str, tuple[tuple[int, ...], torch.dtype]]
+    expected_manifest: ExpectedManifest
 
 
 @dataclass
 class FakeHostLayout:
     plan_fingerprint: str = "fake-plan-fp"
     bound_groups: AllGatherGroups | None = None
+    local_files: tuple[LocalFileLayout, ...] = ()
 
     def bind_groups(self, groups: AllGatherGroups) -> None:
         self.bound_groups = groups
@@ -90,6 +97,14 @@ class FakeElection:
     def __init__(self, rank: int = 0) -> None:
         self.rank = rank
         self.close_count = 0
+
+    def cohort_record(self) -> tuple[CohortClaim, ...]:
+        """No fake host files need a coupled anchor."""
+        return ()
+
+    def complete(self, claims: Sequence[tuple[CohortClaim, ...]]) -> None:
+        """Accept the driver's optional cohort round without acquiring resources."""
+        pass
 
     def record(self) -> dict[str, int]:
         return {"rank": self.rank}
@@ -196,7 +211,9 @@ class FakeLoader:
         self.events.append("loader.preflight")
         return FakePreflight(
             content_identities={"dit": "fake-dit-id"},
-            expected_manifest={"0.weight": ((4, 4), torch.float32)},
+            expected_manifest=ExpectedManifest(
+                1, (ManifestEntry("0.weight", "dit", "parameter", (4, 4), torch.float32, (4, 1), 64, (), False),)
+            ),
         )
 
     def write(self, model: nn.Module, storage: FakeHostStorage, transaction: FakeLoadTransaction) -> None:
@@ -317,7 +334,12 @@ def make_startup_context(
     pools: FakeMemoryPools | None = None,
 ) -> StartupContext:
     return StartupContext(
-        od_config=SimpleNamespace(stage_id=stage_id, dist_timeout=5),  # type: ignore[arg-type]
+        od_config=SimpleNamespace(
+            stage_id=stage_id,
+            dist_timeout=5,
+            parallel_config=SimpleNamespace(data_parallel_size=1),
+            enable_prompt_embed_cache=False,
+        ),  # type: ignore[arg-type]
         vllm_config=object(),  # type: ignore[arg-type]
         device=torch.device("cpu"),
         rank=rank,
