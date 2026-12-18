@@ -47,6 +47,7 @@ from vllm_omni.diffusion.request import OmniDiffusionRequest
 from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
 from vllm_omni.inputs.data import OmniTextPrompt
 from vllm_omni.model_executor.models.hunyuan_image3.siglip2 import Siglip2VisionTransformer
+from vllm_omni.outputs.output_metadata import DiffusionMetadata
 from vllm_omni.platforms import current_omni_platform
 
 from . import request_layout as request_layout_utils
@@ -67,6 +68,11 @@ from .hunyuan_image3_transformer import (
     real_batched_index_select,
     retrieve_timesteps,
 )
+from .prompt_utils import (
+    HUNYUAN_AR_GENERATED_LOGPROBS_KEY,
+    HUNYUAN_AR_GENERATED_TOKEN_IDS_KEY,
+    HUNYUAN_AR_PROMPT_TOKEN_IDS_KEY,
+)
 from .request_layout import HunyuanPreparedLayout
 
 if TYPE_CHECKING:
@@ -85,7 +91,6 @@ _STEP_GENERATOR = "hunyuan_generator"
 _STEP_GUIDANCE_SCALE = "hunyuan_guidance_scale"
 _STEP_CFG_FACTOR = "hunyuan_cfg_factor"
 _STEP_OUTPUT_SIZE = "hunyuan_output_size"
-_STEP_COT_TEXT_LIST = "hunyuan_cot_text_list"
 _STEP_AR_KV = "hunyuan_ar_kv"
 _STEP_PROMPT_KV = "hunyuan_prompt_kv"
 _HUNYUAN_DEFAULT_OUTPUT_TYPE = "pil"
@@ -342,6 +347,18 @@ def get_hunyuan_image_3_pre_process_func(od_config: OmniDiffusionConfig):
         return request
 
     return pre_process_func
+
+
+def _ar_output_metadata(prompt: object) -> DiffusionMetadata:
+    """Select only public rollout fields from this request's AR-to-DiT payload."""
+    extra = prompt.get("extra", {}) if isinstance(prompt, dict) else {}
+    text: DiffusionMetadata = {}
+    if extra.get("ar_generated_text"):
+        text["ar_generated_text"] = extra["ar_generated_text"]
+    for key in (HUNYUAN_AR_PROMPT_TOKEN_IDS_KEY, HUNYUAN_AR_GENERATED_TOKEN_IDS_KEY, HUNYUAN_AR_GENERATED_LOGPROBS_KEY):
+        if key in extra:
+            text[key] = extra[key]
+    return {"text": text} if text else {}
 
 
 def get_hunyuan_image3_post_process_func(od_config: OmniDiffusionConfig):
@@ -2250,7 +2267,6 @@ class HunyuanImage3Pipeline(
             _STEP_GUIDANCE_SCALE: guidance_scale,
             _STEP_CFG_FACTOR: cfg_factor,
             _STEP_OUTPUT_SIZE: (target_height, target_width),
-            _STEP_COT_TEXT_LIST: cot_text_list,
             _STEP_AR_KV: self._snapshot_injected_ar_kv(),
         }
         return state
@@ -2582,14 +2598,10 @@ class HunyuanImage3Pipeline(
             image = image.squeeze(2)
         # Postprocess deferred to engine post_process_func for overlap with next request.
 
-        cot_text_list = state.extra.get(_STEP_COT_TEXT_LIST) or []
-        metadata = {}
-        if any(text is not None for text in cot_text_list):
-            metadata["text"] = {"ar_generated_text": cot_text_list[0]}
         return DiffusionOutput(
             output={
                 "payload": {"image": image[0]},
-                "metadata": metadata,
+                "metadata": _ar_output_metadata(state.prompt),
             },
             stage_durations=getattr(self, "stage_durations", None),
         )
@@ -2663,14 +2675,11 @@ class HunyuanImage3Pipeline(
 
         outputs = self._generate(**model_inputs, **kwargs)
         image = outputs[0]
-        metadata = {}
-        if any(t is not None for t in cot_text_list):
-            metadata["text"] = {"ar_generated_text": cot_text_list[0] if len(cot_text_list) == 1 else cot_text_list}
         stage_durations = self.stage_durations if hasattr(self, "stage_durations") else None
         return DiffusionOutput(
             output={
                 "payload": {"image": image},
-                "metadata": metadata,
+                "metadata": _ar_output_metadata(req.requests[0].prompt),
             },
             stage_durations=stage_durations,
         )
