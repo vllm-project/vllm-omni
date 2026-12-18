@@ -268,3 +268,109 @@ def test_inference_weights_without_versions_use_safe_runtime_path(mocker):
         linear.weight.add_(1)
         assert torch.equal(cache.project("a", linear, x, compute), linear(x))
         assert compute.call_count == 2 and not cache._entries
+
+
+def test_prepare_batch_vote_coalesces_warm_tp_collectives(monkeypatch, mocker):
+    import vllm.distributed
+
+    cache = ExactProjectionCache()
+    linears = [(f"block.{i}", torch.nn.Linear(2, 4)) for i in range(4)]
+    x = torch.randn(2, 2)
+    with torch.no_grad():
+        # Warm cache under TP1.
+        cache.prepare(x)
+        expected = {}
+        for name, linear in linears:
+            expected[name] = cache.project(name, linear, x, lambda lin=linear: lin(x)).clone()
+
+        # Switch to TP2 and run a batched vote: 4 layers -> 1 all_reduce total.
+        votes = mocker.Mock(side_effect=lambda tensor: tensor * 2)
+        monkeypatch.setattr(vllm.distributed, "get_tensor_model_parallel_world_size", lambda: 2)
+        monkeypatch.setattr(vllm.distributed, "get_tp_group", lambda: SimpleNamespace(all_reduce=votes))
+
+        cache.prepare(x)
+        cache.prepare_batch_vote(linears, x)
+        assert votes.call_count == 1
+        for name, linear in linears:
+            compute = mocker.Mock(side_effect=AssertionError("must hit warm batched cache"))
+            actual = cache.project(name, linear, x, compute)
+            assert torch.equal(actual, expected[name])
+        assert votes.call_count == 1
+        assert cache.hits == len(linears)
+
+
+def test_prepare_batch_vote_handles_partial_tp_miss_and_mid_step_invalidation(monkeypatch, mocker):
+    import vllm.distributed
+
+    cache = ExactProjectionCache()
+    lin_a = torch.nn.Linear(2, 4)
+    lin_b = torch.nn.Linear(2, 4)
+    lin_c = torch.nn.Linear(2, 4)
+    x = torch.randn(2, 2)
+    with torch.no_grad():
+        cache.prepare(x)
+        for name, lin in (("a", lin_a), ("b", lin_b), ("c", lin_c)):
+            cache.project(name, lin, x, lambda m=lin: m(x))
+
+        # Simulate TP2 where rank 1 misses "b" (sum=1 < 2), while "a" and "c" hit (sum=2).
+        vote_responses = [
+            torch.tensor([2, 1, 2], dtype=torch.int32),  # prepare_batch_vote
+            torch.tensor([1], dtype=torch.int32),  # fallback per-call vote for "b"
+            torch.tensor([0], dtype=torch.int32),  # fallback per-call vote for mutated "c"
+        ]
+        votes = mocker.Mock(side_effect=vote_responses)
+        monkeypatch.setattr(vllm.distributed, "get_tensor_model_parallel_world_size", lambda: 2)
+        monkeypatch.setattr(vllm.distributed, "get_tp_group", lambda: SimpleNamespace(all_reduce=votes))
+
+        cache.prepare(x)
+        cache.prepare_batch_vote([("a", lin_a), ("b", lin_b), ("c", lin_c)], x)
+
+        comp_a = mocker.Mock(side_effect=lambda: lin_a(x))
+        comp_b = mocker.Mock(side_effect=lambda: lin_b(x))
+        comp_c = mocker.Mock(side_effect=lambda: lin_c(x))
+
+        # "a" uses batched hit without an extra collective.
+        assert torch.equal(cache.project("a", lin_a, x, comp_a), lin_a(x))
+        assert comp_a.call_count == 0
+        assert votes.call_count == 1
+
+        # "b" disagreed during batch vote -> falls back to per-call vote & recompute.
+        assert torch.equal(cache.project("b", lin_b, x, comp_b), lin_b(x))
+        assert comp_b.call_count == 1
+        assert votes.call_count == 2
+
+        # Mutate "c" after batch vote -> signature mismatch invalidates pre-voted hit.
+        lin_c.weight.add_(0.5)
+        assert torch.equal(cache.project("c", lin_c, x, comp_c), lin_c(x))
+        assert comp_c.call_count == 1
+        assert votes.call_count == 3
+
+
+def test_prepare_batch_vote_respects_autocast_and_tp1_noop(monkeypatch, mocker):
+    import vllm.distributed
+
+    cache = ExactProjectionCache()
+    linear = torch.nn.Linear(4, 4)
+    x = torch.randn(2, 4)
+    with torch.no_grad():
+        cache.prepare(x)
+        cache.project("a", linear, x, lambda: linear(x))
+
+        # TP1 must be a no-op without calling get_tp_group().
+        get_tp = mocker.Mock(side_effect=AssertionError("must not query tp_group at TP1"))
+        monkeypatch.setattr(vllm.distributed, "get_tp_group", get_tp)
+        cache.prepare_batch_vote([("a", linear)], x)
+
+        # TP2: vote outside autocast, then project inside autocast -> must not reuse FP32 entry.
+        votes = mocker.Mock(side_effect=[torch.tensor([2], dtype=torch.int32), torch.tensor([0], dtype=torch.int32)])
+        monkeypatch.setattr(vllm.distributed, "get_tensor_model_parallel_world_size", lambda: 2)
+        monkeypatch.setattr(vllm.distributed, "get_tp_group", lambda: SimpleNamespace(all_reduce=votes))
+        cache.prepare(x)
+        cache.prepare_batch_vote([("a", linear)], x)
+        with torch.autocast("cpu", dtype=torch.bfloat16, enabled=True):
+            compute = mocker.Mock(side_effect=lambda: linear(x))
+            actual = cache.project("a", linear, x, compute)
+            assert actual.dtype == linear(x).dtype
+            assert torch.equal(actual, linear(x))
+            assert compute.call_count == 1
+        assert votes.call_count == 2
