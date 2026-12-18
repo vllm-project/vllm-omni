@@ -1826,3 +1826,61 @@ async def test_input_clock_replays_whole_units_and_excludes_drain_silence(tmp_pa
         assert base64.b64decode(appends[1]["audio"]) == bytes(32000)
         assert result.success and not result.error
         assert metrics["units_completed"] == 1
+
+
+@pytest.mark.asyncio
+async def test_unit_receipts_leave_realtime_input_and_commit_unchanged(tmp_path, monkeypatch):
+    import websockets
+
+    monkeypatch.setattr(runner, "_COMPLETION_SETTLE_S", 0.01)
+    sample = DuplexSample("sample", "PR_correction", "pr", "correction", tmp_path / "v", tmp_path / "a")
+    pcm = b"\1\0" * 1200
+    prepared = runner.PreparedSample(pcm, ((0.0, b"jpeg"),), 0.075, None, None)
+    streams = []
+
+    async def handler(ws):
+        sent = []
+        streams.append(sent)
+        async for raw in ws:
+            event = json.loads(raw)
+            if event["type"] == "session.update":
+                options = event["session"]["extra_body"]
+                assert "clock" not in options
+                await ws.send(json.dumps({"type": "session.created", "session": {}}))
+            elif event["type"] == "input_audio_buffer.append":
+                sent.append((event["audio"], event.get("video_frames")))
+            elif event["type"] == "input_audio_buffer.commit":
+                sent.append("commit")
+                await ws.send(json.dumps({"type": "input_audio_buffer.committed"}))
+                await ws.send(json.dumps({"type": "response.listen", "response": {"metadata": {"model_listen": True}}}))
+                if options.get("unit_receipts"):
+                    await ws.send(
+                        json.dumps(
+                            {"type": "input_audio_buffer.unit_done", "audio_end_us": 75000, "decision": "listen"}
+                        )
+                    )
+            elif event["type"] == "session.close":
+                await ws.send(json.dumps({"type": "session.closed"}))
+                return
+
+    async with websockets.serve(handler, "127.0.0.1", 0) as server:
+        port = server.sockets[0].getsockname()[1]
+        for enabled in (False, True):
+            result = await runner.generate_sample(
+                sample,
+                prepared=prepared,
+                url=f"ws://127.0.0.1:{port}/v1/realtime",
+                model="mock",
+                ref_audio=None,
+                output_root=tmp_path / str(enabled),
+                extra_body={"unit_receipts": True} if enabled else {},
+            )
+            assert not result.error
+            if enabled:
+                assert result.session_metrics["units_completed"] == result.session_metrics["units_expected"] == 1
+            else:
+                assert "units_expected" not in result.session_metrics
+    assert streams[0] == streams[1]
+    assert base64.b64decode(streams[0][0][0]) == pcm
+    assert streams[0][1] == "commit"
+    assert base64.b64decode(streams[0][2][0]) == bytes(32000)

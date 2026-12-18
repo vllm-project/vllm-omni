@@ -207,6 +207,8 @@ class RealtimeDuplexClient:
 
     async def send(self, event: dict[str, object]) -> None:
         await self._ws.send(json.dumps(event))
+        if event.get("type") == "input_audio_buffer.commit":
+            self.events.commit_sent_at_s = time.monotonic()
         if event.get("type") != "input_audio_buffer.append":
             return
         event_id = event.get("event_id")

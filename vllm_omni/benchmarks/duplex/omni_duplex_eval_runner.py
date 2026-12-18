@@ -1045,6 +1045,9 @@ async def generate_sample(
         raise ValueError("voice is only supported by the Live backend")
     server_turns = turn_detection == TURN_DETECTION_SERVER_VAD
     input_clock = bool(extra_body and extra_body.get("clock") == "input")
+    unit_receipts = bool(extra_body and extra_body.get("unit_receipts") is True)
+    if unit_receipts and (input_clock or server_turns or pace != "realtime" or backend == BACKEND_LIVE):
+        raise ValueError("unit_receipts requires native Realtime duplex with realtime pacing and the default clock")
     if input_clock and (server_turns or pace != "realtime" or backend == BACKEND_LIVE):
         raise ValueError("clock=input requires native Realtime duplex with realtime pacing")
     if server_turns and pace != "realtime":
@@ -1155,6 +1158,11 @@ async def generate_sample(
             # Keep a residual model unit for the commit to flush, so the
             # model's decision on the end of the clip arrives after the commit.
             period_ms = chunk_period_ms(client.events.events)
+            if unit_receipts:
+                # Count the original clip before reserving the commit residual or sending drain padding.
+                unit_bytes = PCM16_SAMPLE_RATE * PCM16_BYTES_PER_SAMPLE * period_ms // 1000
+                expected_units = math.ceil(len(pcm) / unit_bytes)
+                admission.units_expected = expected_units
             if len(pcm) >= PCM16_BYTES_PER_SAMPLE and not has_residual_model_unit(pcm, chunk_period_ms=period_ms):
                 trimmed_end_s = (len(pcm) // PCM16_BYTES_PER_SAMPLE - 1) / PCM16_SAMPLE_RATE
                 if prepared.frames and prepared.frames[-1][0] >= trimmed_end_s:
@@ -1417,15 +1425,19 @@ async def generate_sample(
         real_time_factor_success=response_done and not errors,
     )
     session_metrics = _with_sample_identity(bundle.session_metrics, sample)
-    if input_clock:
+    if input_clock or unit_receipts:
         from vllm_omni.benchmarks.duplex_session_metrics import collect_unit_metrics
 
         session_metrics.update(
             collect_unit_metrics(
-                collector, expected=expected_units, period_ms=period_ms, success=response_done and not errors
+                collector,
+                expected=expected_units,
+                period_ms=period_ms,
+                success=response_done and not errors,
+                packet_ms=unit_ms if unit_receipts else None,
             )
         )
-        meta["input_clock"] = True
+        meta["input_clock" if input_clock else "unit_receipts"] = True
     if server_stats := _session_stats_diagnostics(session_stats):
         session_metrics["server_stats"] = server_stats
     result = GenerateSampleResult(
