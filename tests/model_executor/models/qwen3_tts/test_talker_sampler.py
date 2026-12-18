@@ -12,10 +12,22 @@ from tests.helpers.mark import hardware_marks
 
 pytestmark = [
     pytest.mark.core_model,
-    *hardware_marks(res={"cuda": ["L4", "H100", "H200"]}),
     pytest.mark.skipif(not torch.cuda.is_available() or torch.version.hip is not None, reason="requires NVIDIA CUDA"),
     pytest.mark.nvidia_only,
 ]
+
+
+@pytest.fixture(
+    autouse=True,
+    params=[
+        pytest.param("L4", marks=hardware_marks(res={"cuda": ["L4"]})),
+        pytest.param("H100_H200", marks=hardware_marks(res={"cuda": ["H100", "H200"]})),
+    ],
+)
+def _hardware_sku(request):
+    """Keep L4 and H100 on separate pytest items for the CUDA CI jobs."""
+    return request.param
+
 
 VOCAB, MAX_REQS, EOS = 3072, 16, 2150
 
