@@ -101,6 +101,8 @@ from vllm_omni.model_executor.models.minimax_h3.conditioning import (
     MiniMaxH3TextConditioning,
 )
 from vllm_omni.model_executor.models.minimax_h3.continuation_request import (
+    CONTINUE_INTO,
+    ContinuationRequest,
     latent_cache_dir,
     resolve_continuation_request,
     window_frame_index,
@@ -147,6 +149,7 @@ from .condition_noise import (
 from .continuation import (
     ContinuationWindow,
     LatentPrefix,
+    LatentSuffix,
     _audio_t,
     continuation_uses_timeline_guides,
     diffuse_continuation,
@@ -173,6 +176,7 @@ from .latent_cache import (
     LatentContinuation,
     latent_cache_clips,
     plan_latent_continuation,
+    plan_latent_suffix,
     trim_decoded_overlap,
 )
 from .latent_mask import (
@@ -549,6 +553,10 @@ def _register_dlo_component_cache(cache: BoundedAllocatorCache, *components: Any
 def _device_prefix(continuation: LatentContinuation, device: torch.device) -> LatentPrefix:
     prefix = continuation.prefix
     return replace(prefix, video=prefix.video.to(device=device), audio=prefix.audio.to(device=device))
+
+
+def _device_suffix(suffix: LatentSuffix, device: torch.device) -> LatentSuffix:
+    return replace(suffix, video=suffix.video.to(device=device), audio=suffix.audio.to(device=device))
 
 
 def _continuation_trim(continuation: LatentContinuation | None, return_overlap: bool = False) -> dict[str, Any] | None:
@@ -4119,6 +4127,7 @@ class MiniMaxH3Pipeline(
                     and not refine_source_video
                     and continuation is None
                     and resolve_continuation_request(sampling.extra_args or {}) is None
+                    and (sampling.extra_args or {}).get(CONTINUE_INTO) is None
                 ):
                     initial_noise_params = {
                         "seed": int(sampling.seed if sampling.seed is not None else 42),
@@ -4324,6 +4333,7 @@ class MiniMaxH3Pipeline(
         )
         continuation_pin = resolve_continuation_pin(extra, continuation=continuation)
         continue_return_overlap = resolve_continue_return_overlap(extra)
+        continue_into = resolve_continuation_request(extra, CONTINUE_INTO)
         validate_encoded_frame_limit(extra, conditioning.task, conditioning.num_frames)
         if continuation is not None and (
             conditioning.video_edit_clean_rows is not None or conditioning.audio_edit_clean_rows is not None
@@ -4331,11 +4341,28 @@ class MiniMaxH3Pipeline(
             raise OmniClientError(
                 "MiniMax H3 continuation does not support latent-mask editing; use long_video_mode=full"
             )
-        if continuation_pin != "none":
+        if continuation_pin != "none" or continue_into is not None:
             if conditioning.video_edit_clean_rows is not None or conditioning.audio_edit_clean_rows is not None:
-                raise OmniClientError("MiniMax H3 continuation_pin cannot be combined with latent-mask editing")
+                raise OmniClientError(
+                    "MiniMax H3 continuation_pin and continue_into cannot be combined with latent-mask editing"
+                )
             if reference_isolation_enabled(self.od_config):
-                raise OmniClientError("MiniMax H3 continuation_pin does not support --kv-isolate")
+                raise OmniClientError("MiniMax H3 continuation_pin and continue_into do not support --kv-isolate")
+        if continue_into is not None and (
+            continuation is not None
+            or control is not None
+            or self.od_config.step_execution
+            or extra.get("audio_mode") == "lock_source"
+            or extra.get("keep_steps") is not None
+            or extra.get("regenerate", False)
+            or self._regenerate is not None
+            or self._resolve_latent_refine(extra) is not None
+        ):
+            raise OmniClientError(
+                "MiniMax H3 continue_into regenerates a single window in request execution; it cannot be "
+                "combined with long_video_mode=continuation, control, step execution, audio_mode=lock_source, "
+                "keep_steps, latent_refine or regenerate"
+            )
         if continuation is not None:
             check_continuation_conditions(conditioning.task, conditioning.keyframe_frame_indices)
         if extra.get("audio_mode") == "lock_source" and conditioning.audio_edit_clean_rows is not None:
@@ -4354,6 +4381,11 @@ class MiniMaxH3Pipeline(
         turbo_spec = self._active_turbo_spec(sampling)
         native_spec = self._active_native_spec(sampling)
         variant = self._request_variant(turbo_spec, native_spec)
+        if continue_into is not None and variant.guides_unsupported is not None:
+            raise OmniClientError(
+                f"MiniMax H3 continue_into adds a timeline guide at the window's tail, which {variant.name} "
+                "weights do not take; use base H3 weights or FastH3 Omni"
+            )
         task = self._resolve_task(
             conditioning.task,
             turbo_spec=turbo_spec,
@@ -4430,6 +4462,7 @@ class MiniMaxH3Pipeline(
         conditioning, latent_continuation = self._resolve_latent_continuation(
             extra, conditioning, inherit_canvas=continuation_inherits_source_canvas(conditioning.task, sampling)
         )
+        latent_suffix = self._resolve_latent_suffix(continue_into, conditioning, latent_continuation)
         # A continuation samples audio on the chain's global timeline, which may
         # differ by a rounding step from the encoder's standalone length.
         audio_t = latent_continuation.audio_t if latent_continuation is not None else conditioning.audio_t
@@ -4701,7 +4734,7 @@ class MiniMaxH3Pipeline(
         ref_blocks = list(conditioning.ref_blocks) or None
         keyframe_frame_indices = list(conditioning.keyframe_frame_indices) or None
         guide_blocks = None
-        if conditioning.guide_blocks or latent_continuation is not None:
+        if conditioning.guide_blocks or latent_continuation is not None or latent_suffix is not None:
             # Continuation, latent-mask editing and audio_mode=lock_source are
             # rejected by prepare_encoder_inputs before any guide is decoded;
             # guides are only produced there, from this request's extra_args.
@@ -4735,6 +4768,7 @@ class MiniMaxH3Pipeline(
             "continuation_pin": continuation_pin,
             "continue_return_overlap": continue_return_overlap,
             "latent_continuation": latent_continuation,
+            "latent_suffix": latent_suffix,
             "latent_cache_key": cache_key if isinstance(cache_key, str) else None,
             "task": task,
             "control_rows": control_rows,
@@ -5039,6 +5073,31 @@ class MiniMaxH3Pipeline(
             latent_w=conditioning.width // 16,
         )
 
+    def _resolve_latent_suffix(
+        self,
+        request: ContinuationRequest | None,
+        conditioning: MiniMaxH3EncoderConditioning,
+        latent_continuation: LatentContinuation | None,
+    ) -> LatentSuffix | None:
+        if request is None:
+            return None
+        clip = self._shared_cached_clip(request.source)
+        if clip is None:
+            raise OmniClientError(
+                f"MiniMax H3 has no cached latents for continue_into={request.source!r}; "
+                "the video is unknown, was not generated by this server, or was evicted"
+            )
+        prefix = None if latent_continuation is None else latent_continuation.prefix
+        return plan_latent_suffix(
+            clip,
+            request,
+            start_frame=0 if prefix is None else prefix.start_frame,
+            num_frames=conditioning.num_frames,
+            head_frames=0 if prefix is None else prefix.overlap_frames,
+            latent_h=conditioning.height // 16,
+            latent_w=conditioning.width // 16,
+        )
+
     def _validate_timeline_guide_sampling(
         self,
         sampling: Any,
@@ -5181,6 +5240,8 @@ class MiniMaxH3Pipeline(
         crop_top = context.get("crop_top", 0)
         latent_continuation = context.get("latent_continuation")
         prefix = None if latent_continuation is None else _device_prefix(latent_continuation, self.device)
+        latent_suffix = context.get("latent_suffix")
+        suffix = None if latent_suffix is None else _device_suffix(latent_suffix, self.device)
         trim = _continuation_trim(latent_continuation, context.get("continue_return_overlap", False))
         videos = []
         audios = []
@@ -5198,7 +5259,7 @@ class MiniMaxH3Pipeline(
             if regenerate_source is not None:
                 # Open-H3-Regenerate starts from the encoded draft, not noise.
                 video_latent, audio_latent = regenerate_source
-            elif context.get("continuation") is None and prefix is None:
+            elif context.get("continuation") is None and prefix is None and suffix is None:
                 video_latent, audio_latent = self.diffuse(
                     **output_kwargs,
                     request_context=context,
@@ -5208,7 +5269,7 @@ class MiniMaxH3Pipeline(
                 # or long-video windows whose first one starts behind it.
                 window_frames, overlap_frames = context.get("continuation") or (
                     context["num_frames"],
-                    prefix.overlap_frames,
+                    prefix.overlap_frames if prefix is not None else suffix.overlap_frames,
                 )
                 video_latent, audio_latent = diffuse_continuation(
                     self.diffuse,
@@ -5220,6 +5281,7 @@ class MiniMaxH3Pipeline(
                     # Ref2VA appends each tail as a latent_guide reference.
                     timeline_guides=continuation_uses_timeline_guides(context["task"]),
                     pin=context.get("continuation_pin", "none"),
+                    suffix=suffix,
                 )
             check_request_cancellation()
             # Continuations stay on the base canvas, so an upscaled clip is cached

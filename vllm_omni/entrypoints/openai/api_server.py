@@ -3466,6 +3466,7 @@ async def create_video(
     ref = None
     try:
         continue_from = await validate_latent_continuation_source(handler, request)
+        await validate_latent_continuation_source(handler, request, "continue_into")
         ref = video_response_from_request(effective_model_name, request, handler.resolve_video_params(request))
         ref.remixed_from_video_id = continue_from
         await VIDEO_STORE.upsert(ref.id, ref)
@@ -3544,6 +3545,7 @@ async def create_video_sync(
     try:
         handler.reject_async_only_outputs(request)
         await validate_latent_continuation_source(handler, request)
+        await validate_latent_continuation_source(handler, request, "continue_into")
         result = await asyncio.wait_for(
             handler.generate_video_bytes(
                 request,

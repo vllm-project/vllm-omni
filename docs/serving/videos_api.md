@@ -550,7 +550,7 @@ curl -s http://localhost:8091/v1/videos \
   prediction is replaced by the cached latents. `video` holds the video rows and
   leaves the overlap audio to the guide; `all` holds the audio rows too, except
   a last overlap audio latent that runs past the overlap's final frame, which
-  the window regenerates. It requires `continue_from` or
+  the window regenerates. It requires `continue_from`, `continue_into` or
   `long_video_mode=continuation`, cannot be combined with latent-mask editing
   or `--kv-isolate`, and `all` cannot be combined with `audio_mode=lock_source`.
 - `continue_return_overlap: true` returns the hidden overlap instead of
@@ -571,6 +571,29 @@ curl -s http://localhost:8091/v1/videos \
     -F "extra_params={\"continue_from\":\"$first\",\"continuation_pin\":\"video\",\"continue_return_overlap\":true}"
   ```
 
+- `continue_into` regenerates one clip of a chain in place. Repeat the replaced
+  clip's request (its `continue_from`, or none for a chain's first clip, its
+  length and `continue_overlap_frames`) with `continue_into` set to the id of
+  the job that continued it. The last `continue_overlap_frames` frames of the
+  sampled window then reproduce that job's hidden overlap: its cached latents
+  ride as a second AV timeline guide at that frame, the window's video rows
+  there are held to them at every step as with `continuation_pin` (the audio
+  rows too with `continuation_pin=all`), and the clip ends with exactly those
+  latents, so the next job can be continued from the new clip unchanged. The
+  returned clip keeps those last frames. The next job must be a completed job
+  of this server on the same canvas, continued with the same
+  `continue_overlap_frames`, that starts where the window's last overlap starts
+  on the chain's timeline.
+  The window minus the overlap must be a multiple of 3 frames and longer than
+  any hidden overlap, so that new frames separate the two overlaps (with the
+  default overlap and up to 15 seconds: a first clip of 124, 175, 226, 277 or
+  328 frames, or a `continue_from` clip of 102, 153, 204, 255 or 306 frames). It
+  samples one window in request execution and cannot be combined with
+  `long_video_mode=continuation`, step execution, control, `keep_steps`,
+  `latent_refine`, regenerate, latent-mask editing, `audio_mode=lock_source` or
+  `--kv-isolate`, and FastH3 V2 and Preview weights refuse it, as they refuse
+  timeline guides. With `continue_return_overlap`, the clip also starts with its
+  hidden overlap, so it returns both overlaps.
 - The returned length is the requested length rounded to whole 17-frame groups
   (`124` requests return 119 frames), because the hidden overlap occupies the
   first `17n+5` frames of the sampled window.
@@ -593,13 +616,13 @@ curl -s http://localhost:8091/v1/videos \
   `DELETE` removes both files. For an id the server no
   longer holds, such as one from before a restart, it removes them only when
   `<id>.done` exists and returns 404 otherwise. After a restart, an id is
-  accepted as `continue_from` only when both files exist. The API server and
-  every DiT rank must see the same directory. When storage expiration
-  (`VLLM_OMNI_SERVER_STORAGE__FILE_TTL`) deletes a video, both files go with
-  it; nothing else prunes the directory. The server refuses to start with
-  `latent_cache_dir` under rank-local data parallelism (`data_parallel_size > 1`
-  with `hsdp_data_parallel` or an allgather layerwise offload), where each DP
-  rank runs its own request.
+  accepted as `continue_from` or `continue_into` only when both files exist.
+  The API server and every DiT rank must see the same directory. When storage
+  expiration (`VLLM_OMNI_SERVER_STORAGE__FILE_TTL`) deletes a video, both files
+  go with it; nothing else prunes the directory. The server refuses to start
+  with `latent_cache_dir` under rank-local data parallelism
+  (`data_parallel_size > 1` with `hsdp_data_parallel` or an allgather layerwise
+  offload), where each DP rank runs its own request.
 
 ### MiniMax H3 Early-Only Video Conditioning (`keep_steps`)
 

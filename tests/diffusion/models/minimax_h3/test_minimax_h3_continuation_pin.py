@@ -63,7 +63,7 @@ def test_continuation_pin_options(extra, continuation, expected):
         ({"continuation_pin": "chunk", "continue_from": "a"}, "must be one of"),
         ({"continuation_pin": None, "continue_from": "a"}, "must be one of"),
         ({"continuation_pin": True, "continue_from": "a"}, "must be one of"),
-        ({"continuation_pin": "video"}, "requires long_video_mode=continuation or continue_from"),
+        ({"continuation_pin": "video"}, "requires long_video_mode=continuation, continue_from or continue_into"),
         ({"continuation_pin": "all", "continue_from": "a", "audio_mode": "lock_source"}, "lock_source"),
     ],
 )

@@ -4740,18 +4740,31 @@ def test_h3_latent_continuation_chains_completed_jobs(test_client, mocker: Mocke
     assert extra_args["continue_from"] == source_id
     assert extra_args["latent_cache_key"] == continued_id
 
+    regenerated = test_client.post(
+        "/v1/videos",
+        data={
+            "prompt": "The keeper climbs again.",
+            "extra_params": json.dumps({"continue_into": continued_id}),
+        },
+    )
+    assert regenerated.status_code == 200
+    assert regenerated.json()["remixed_from_video_id"] is None
+    _wait_for_status(test_client, regenerated.json()["id"], VideoGenerationStatus.COMPLETED.value)
+    assert engine.captured_sampling_params_list[0].extra_args["continue_into"] == continued_id
 
+
+@pytest.mark.parametrize("key", ["continue_from", "continue_into"])
 @pytest.mark.parametrize("endpoint", ["/v1/videos", "/v1/videos/sync"])
 @pytest.mark.parametrize(
-    "model_class_name,continue_from,detail",
+    "model_class_name,source,detail",
     [
-        ("MiniMaxH3Pipeline", "video_gen_missing", "unknown or has not completed"),
+        ("MiniMaxH3Pipeline", "video_gen_missing", "video 'video_gen_missing' is unknown or has not completed"),
         ("MiniMaxH3Pipeline", 7, "must be a video id"),
-        ("WanPipeline", "video_gen_missing", "not supported by this model"),
+        ("WanPipeline", "video_gen_missing", "is not supported by this model"),
     ],
 )
 def test_latent_continuation_rejects_invalid_sources(
-    endpoint, model_class_name, continue_from, detail, test_client, mocker: MockerFixture
+    key, endpoint, model_class_name, source, detail, test_client, mocker: MockerFixture
 ):
     mocker.patch(
         "vllm_omni.entrypoints.openai.serving_video._encode_video_bytes",
@@ -4761,10 +4774,10 @@ def test_latent_continuation_rejects_invalid_sources(
     engine.model_class_name = model_class_name
     response = test_client.post(
         endpoint,
-        data={"prompt": "Continue.", "extra_params": json.dumps({"continue_from": continue_from})},
+        data={"prompt": "Continue.", "extra_params": json.dumps({key: source})},
     )
     assert response.status_code == 400
-    assert detail in response.text
+    assert f"{key} {detail}" in response.text
     assert engine.captured_prompt is None
 
 
@@ -4774,8 +4787,9 @@ def _serve_latent_directory(engine, directory):
     )
 
 
+@pytest.mark.parametrize("key", ["continue_from", "continue_into"])
 def test_latent_sources_outlive_the_video_store_through_the_latent_directory(
-    test_client, mocker: MockerFixture, tmp_path
+    key, test_client, mocker: MockerFixture, tmp_path
 ):
     _mock_encode_video_bytes(mocker)
     engine = test_client.app.state.openai_serving_video._engine_client
@@ -4801,16 +4815,17 @@ def test_latent_sources_outlive_the_video_store_through_the_latent_directory(
         asyncio.run(api_server.VIDEO_STORE.pop(job))
 
     def continue_from(source):
-        data = {"prompt": "Continue.", "extra_params": json.dumps({"continue_from": source})}
+        data = {"prompt": "Continue.", "extra_params": json.dumps({key: source})}
         return test_client.post("/v1/videos", data=data)
 
     for source in (deleted, unpersisted, sync):
         response = continue_from(source)
-        assert response.status_code == 400 and "is unknown or has not completed" in response.text
+        assert response.status_code == 400 and f"{key} video {source!r} is unknown" in response.text
     response = continue_from(restarted)
-    assert response.status_code == 200 and response.json()["remixed_from_video_id"] == restarted
+    remixed = restarted if key == "continue_from" else None
+    assert response.status_code == 200 and response.json()["remixed_from_video_id"] == remixed
     _wait_for_status(test_client, response.json()["id"], VideoGenerationStatus.COMPLETED.value)
-    assert engine.captured_sampling_params_list[0].extra_args["continue_from"] == restarted
+    assert engine.captured_sampling_params_list[0].extra_args[key] == restarted
 
 
 def test_delete_removes_the_latents_of_ids_the_video_store_no_longer_holds(

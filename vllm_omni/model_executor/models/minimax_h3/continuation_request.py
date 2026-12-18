@@ -23,6 +23,7 @@ import regex as re
 from vllm_omni.errors import OmniClientError
 
 CONTINUE_FROM = "continue_from"
+CONTINUE_INTO = "continue_into"
 CONTINUE_OVERLAP_FRAMES = "continue_overlap_frames"
 DEFAULT_CONTINUE_OVERLAP_FRAMES = 22
 LATENT_CACHE_DIR_CONFIG = "latent_cache_dir"
@@ -38,12 +39,12 @@ class ContinuationRequest:
     overlap_frames: int
 
 
-def resolve_continuation_request(extra: Mapping[str, Any]) -> ContinuationRequest | None:
-    source = extra.get(CONTINUE_FROM)
+def resolve_continuation_request(extra: Mapping[str, Any], key: str = CONTINUE_FROM) -> ContinuationRequest | None:
+    source = extra.get(key)
     if source is None:
         return None
     if not isinstance(source, str) or not source:
-        raise OmniClientError("MiniMax H3 continue_from must be a non-empty video id")
+        raise OmniClientError(f"MiniMax H3 {key} must be a non-empty video id")
     overlap = extra.get(CONTINUE_OVERLAP_FRAMES, DEFAULT_CONTINUE_OVERLAP_FRAMES)
     if isinstance(overlap, bool) or not isinstance(overlap, int) or overlap < 5 or overlap % 17 != 5:
         raise OmniClientError("MiniMax H3 continue_overlap_frames must be an integer on the 17n+5 frame grid")

@@ -615,25 +615,26 @@ async def _persist_latent_edit_source(
 async def validate_latent_continuation_source(
     handler: OmniOpenAIServingVideo,
     request: VideoGenerationRequest,
+    key: str = "continue_from",
 ) -> str | None:
-    """Return ``extra_params["continue_from"]`` once it names a completed job of this server."""
-    source = (request.extra_params or {}).get("continue_from")
+    """Return ``extra_params[key]`` once it names a completed job of this server."""
+    source = (request.extra_params or {}).get(key)
     if source is None:
         return None
     if not handler.supports_latent_continuation:
         raise HTTPException(
             status_code=HTTPStatus.BAD_REQUEST.value,
-            detail="continue_from is not supported by this model.",
+            detail=f"{key} is not supported by this model.",
         )
     if not isinstance(source, str) or not source:
         raise HTTPException(
             status_code=HTTPStatus.BAD_REQUEST.value,
-            detail="continue_from must be a video id returned by POST /v1/videos.",
+            detail=f"{key} must be a video id returned by POST /v1/videos.",
         )
     if not await _latent_source_completed(handler, source):
         raise HTTPException(
             status_code=HTTPStatus.BAD_REQUEST.value,
-            detail=f"continue_from video {source!r} is unknown or has not completed.",
+            detail=f"{key} video {source!r} is unknown or has not completed.",
         )
     return source
 
