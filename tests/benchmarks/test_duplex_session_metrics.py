@@ -497,7 +497,6 @@ def test_wall_clock_unit_deadlines(clip_us, arrivals, expected_lags, missed):
     from vllm_omni.benchmarks.duplex_session_metrics import collect_unit_metrics, duplex_stream_metrics
 
     collector = EventCollector()
-    # 80 ms packets. Packets 13 and 25 finish the first two whole units.
     for index, offset in enumerate(range(0, clip_us, 80_000)):
         collector.note_client_append({"event_id": str(index), "sent_at_s": 100 + offset / 1e6})
     collector.commit_sent_at_s = 100 + clip_us / 1e6

@@ -973,8 +973,6 @@ class InputClock:
             self._units_completed += 1
             self._unit_end += head.input_us
             if self._receipts_only:
-                # Synthetic submissions still participate in stage ordering, but
-                # consume no client audio. Missing decisions remain misses.
                 if head.input_us and head.decision in ("listen", "speak"):
                     self._emit([InputUnitDone(audio_end_us=self.unit_end_us, decision=head.decision)])
                 continue

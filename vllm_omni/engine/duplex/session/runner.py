@@ -401,8 +401,6 @@ class DuplexSessionRunner:
         )
         self._resident_stage0_segments = 0
         self._resident_tts_drained_at_turn: int | None = 0
-        # Only the input clock controls submission, continuation and acknowledgements.
-        # The wall-clock observer shares stage accounting without driving the session.
         clocked = input_clocked(session.config.extra_body)
         self._unit_tracker: InputClock | None = None
         if clocked or unit_receipts_enabled(session.config.extra_body):
@@ -819,8 +817,6 @@ class DuplexSessionRunner:
         if clock is None:
             return
         if self._input_clock is None:
-            # A wall-clock continuation may sleep until the next model tick.
-            # Never wait for it to measure the unit that just finished.
             clock.on_stage_progress(progress)
             return
         # The output's handler may have spawned the response continuation,

@@ -478,8 +478,6 @@ async def test_wall_clock_receipts_keep_continuation_out_of_client_time():
         assert len(h.port.submissions) == 2
         assert h.runner.model_state.continuation_units == 1
         await h.run(append_audio())
-        # The runner can enqueue more than one continuation before the
-        # next microphone packet. Deliver one decision per submission.
         for submission in h.port.submissions[1:]:
             events = await h.deliver_and_settle(listen_output(request_id), stage_id=0, segment_finished=True)
             if _is_silence_unit(submission):

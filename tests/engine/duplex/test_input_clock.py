@@ -1217,7 +1217,7 @@ def test_passive_receipts_never_report_an_unfinished_speaking_unit():
     clock = InputClock(emit=events.extend, plugin=_plugin(), runtime_config=dict, clock=lambda: now, receipts_only=True)
     for _ in range(2):
         clock.unit_submitted(clock.new_unit(input_us=1_000_000, epoch=0))
-        _progress(clock, stage_id=0)  # SPEAK without the final-stage output.
+        _progress(clock, stage_id=0)
     now = DEFAULT_UNIT_TIMEOUT_S
     assert clock.expire()
     assert clock.has_open_units()

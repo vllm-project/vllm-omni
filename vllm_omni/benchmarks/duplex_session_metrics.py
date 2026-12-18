@@ -487,7 +487,6 @@ def _wall_clock_lags(
         if not isinstance(end_us, int) or end_us <= 0:
             errors += 1
             continue
-        # iter_av_units sends fixed-size packets except for the final partial packet.
         number = (end_us - 1) // (period_ms * 1000)
         if number >= expected or number in seen:
             continue
@@ -498,7 +497,6 @@ def _wall_clock_lags(
             continue
         ready = collector.client_appends[packet]["sent_at_s"]
         if end_us % (period_ms * 1000):
-            # The server pads a residual unit only when the final commit arrives.
             if number != expected - 1 or collector.commit_sent_at_s is None:
                 errors += 1
                 continue

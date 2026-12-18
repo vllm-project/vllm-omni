@@ -1159,7 +1159,6 @@ async def generate_sample(
             # model's decision on the end of the clip arrives after the commit.
             period_ms = chunk_period_ms(client.events.events)
             if unit_receipts:
-                # Count the original clip before reserving the commit residual or sending drain padding.
                 unit_bytes = PCM16_SAMPLE_RATE * PCM16_BYTES_PER_SAMPLE * period_ms // 1000
                 expected_units = math.ceil(len(pcm) / unit_bytes)
                 admission.units_expected = expected_units
