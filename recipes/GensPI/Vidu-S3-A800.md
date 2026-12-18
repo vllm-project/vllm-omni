@@ -209,10 +209,11 @@ verbatim.
 
 `tokens/frame=1152` with `frames/block=3` is what sets the INT8 GEMM row count:
 one AR block commits three latent frames, so the backbone's quantized projections
-run at M=3456. A streamed chunk carries three latent frames, except chunk zero,
-which carries four (`pipeline_vidu_s3.py:1170`:
-`latent_frames = BODY_FRAMES + int(first)`, with `BODY_FRAMES = 3` in
-`kv_history.py:10`); the causal VAE expands them to
+run at M=3456. On `avatar-mini`, a streamed chunk carries three latent frames, except chunk
+zero, which carries four (`pipeline_vidu_s3.py:1170`:
+`latent_frames = BODY_FRAMES + int(first) if self.task == "avatar" else 1`, with
+`BODY_FRAMES = 3` in `kv_history.py:10`; `editing-mini` takes the `else` branch
+and carries one latent frame per chunk); the causal VAE expands them to
 `4 * latent_frames - (3 if first else 0)` pixel frames, so 13 for chunk zero and
 12 for every chunk after it.
 
@@ -281,17 +282,20 @@ only comparable between arms that share a revision. The `editing-mini` `base` le
 carries the same first-request cost inside its own spread, 17.05-21.35 s against
 a 17.06 s median.
 
-**The `base` arm at `81a9097` is not in that cluster, and that matters for how the
-table reads.** It ran 16.52-16.89 s warm in two separate windows
-(`run_final.log:42-44` 18.95 / 16.56 / 16.52 and `run_arms_gpu4.log:838-840`
-16.89 / 16.73 / 15.31) — about 3.2 s above the four variant arms at the same
-revision, at identical peak memory and byte-identical output. The closing `base`
-leg at `9697ddd0b` does sit in the cluster, at 13.23 s. So either the
-`81a9097..9697ddd0b` delta is worth about 3 s on this path, or position within a
-window matters in a way this harness does not control; the retained evidence does
-not separate the two, and this recipe does not claim to. What it does mean is that
-the table's `base` row is a `9697ddd0b` reading and cannot be used to say what the
-ablation arms did to latency at `81a9097`.
+**The `base` arm at `81a9097` is not in that cluster, and nothing retained
+explains why.** Both sides of the gap are at `81a9097`, so the
+`81a9097..9697ddd0b` delta cannot be the explanation. The `run_arms` window
+reproduces the gap inside one window at one revision: `no-cond-cache` settled at
+13.30 s (`run_arms_gpu4.log:42-44` 14.97 / 13.60 / 13.30), `no-resident` at 13.22
+(`:246-248` 14.39 / 13.19 / 13.22) and `refiner-graph` at 13.09 (`:450-452`
+23.56 / 13.13 / 13.09), while the `base` control that closed that same window ran
+16.89 / 16.73 / 15.31 (`:838-840`, tree clean — `patch reverted` at `:798` with
+empty `git status`). The `base` arm was slow both as the first arm of `run_final`
+and as the last arm of `run_arms`, so position within a window does not explain it
+either. Against the variant arms' settled 13.09-13.31 s the gap is 2.0-3.7 s. It
+is unexplained by anything retained, and this recipe does not speculate further.
+What it does mean is that the table's `base` row is a `9697ddd0b` reading and
+cannot be used to say what the ablation arms did to latency at `81a9097`.
 
 Peak memory shows no such drift. The harness reports `idle_mib=30` and
 `peak_mib=68938` for every `avatar-mini` leg of `base`, and `peak_mib=47344` for
@@ -312,8 +316,9 @@ The two results worth acting on, scoped to what same-revision data supports:
 - `conditioning_cache_size: 0` and `keep_models_resident: false` change no peak
   memory (68938 MiB on every `avatar-mini` leg, 47344 MiB on every `editing-mini`
   leg), and on `editing-mini` — where the comparison is same-revision — they move
-  the median by at most 0.35 s (16.71 to 17.06 s) against run-to-run spreads of
-  1.1-4.3 s. The first of those is not a surprise once you read the pipeline:
+  the median by at most 0.25 s (16.81 to 17.06 s against the 17.06 s base) inside
+  run-to-run spreads of 1.1-4.3 s. The `refiner_cuda_graph` arm, a different knob,
+  lands at 16.71 s. The first of those is not a surprise once you read the pipeline:
   under `step_execution`, which the realtime deploy config sets, the cache is
   constructed as `ConditioningCache(0 if od_config.step_execution else capacity)`,
   so the configured `conditioning_cache_size` is already discarded on this path.
@@ -410,7 +415,8 @@ unavailable on A800 80GB rather than tuning around it.
 This arm is not from the window the results table comes from. `run_final.sh`
 deliberately omits it, so the retained `avatar-graph-server.log` is from the
 earlier `run_arms_gpu4.log` window. That window entered at the `81a9097` the one
-before it had restored to, and `avatar-graph` was its fourth arm — ahead of the
+before it had restored to, and `avatar-graph` was its seventh arm (the fourth
+avatar-only one) — ahead of the
 only checkout-affecting arm it ran, `sm80-tile`, which applies a patch rather than
 checking anything out. So this evidence is an `81a9097` reading. The raise site is
 `ar_diffusion/kv_cache/manager.py`, one of the three files `9697ddd0b` changes,
