@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """AR-Diffusion engine-level KV cache helpers.
 
 Thin glue over vLLM's paged KV stack (``KVCacheManager`` / ``BlockPool`` /
 ``SlidingWindowManager``), used by the AR-Diffusion Engine to manage KV for
-AR-diffusion models. See ``BDE_doc/dreamzero_kv_phase1_plan.md``.
+AR-diffusion models.
 
 Layout: ``config`` (public knob) · ``paged`` (engine-generic paging mechanics +
 chunk-window eviction spec) · ``manager`` (the ARDiffusionKVCache orchestrator + its
@@ -11,6 +12,7 @@ request adapter / pool builders) · ``state`` (the model-facing ARDiffusionKVSta
 """
 
 from vllm_omni.experimental.ar_diffusion.kv_cache.config import ARDiffusionKVConfig
+from vllm_omni.experimental.ar_diffusion.kv_cache.lifecycle import KVBackend, KVCacheLifecycle
 from vllm_omni.experimental.ar_diffusion.kv_cache.manager import (
     ARDiffusionKVCache,
     ARDiffusionRequestAdapter,
@@ -32,7 +34,6 @@ from vllm_omni.experimental.ar_diffusion.kv_cache.paged_attention import (
     ARDiffusionPagedLayerInputs,
     ar_diffusion_paged_attention,
     paged_write_attn,
-    set_current_paged_kv_cache,
 )
 
 __all__ = [
@@ -44,6 +45,8 @@ __all__ = [
     "ARDiffusionRequestAdapter",
     "ChunkWindowManager",
     "ChunkWindowSpec",
+    "KVBackend",
+    "KVCacheLifecycle",
     "allocate_kv_pool_with_views",
     "ar_diffusion_paged_attention",
     "build_kv_manager",
@@ -53,5 +56,4 @@ __all__ = [
     "paged_write_attn",
     "pool_write_chunk",
     "resident_block_ids",
-    "set_current_paged_kv_cache",
 ]

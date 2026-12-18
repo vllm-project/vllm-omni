@@ -1,9 +1,14 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+
 """Unit tests for AsyncOmniEngine single-stage mode and OmniMasterServer."""
 
 from __future__ import annotations
 
 import os
+import socket
 from contextlib import contextmanager
+from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any
 
@@ -11,6 +16,16 @@ import pytest
 from pytest_mock import MockerFixture
 from vllm.v1.engine.utils import EngineZmqAddresses
 
+from vllm_omni.config.config_factory import StageConfigFactory
+from vllm_omni.config.omni_config import OmniStageParallelConfig, VllmOmniARStageConfig, VllmOmniDiffusionStageConfig
+from vllm_omni.config.stage_config import (
+    DeployConfig,
+    DuplexSessionRuntimeConfig,
+    PipelineConfig,
+    StageExecutionType,
+    StagePipelineConfig,
+)
+from vllm_omni.engine.arg_utils import FRONTEND_ONLY_ID_FILTER
 from vllm_omni.engine.async_omni_engine import AsyncOmniEngine
 from vllm_omni.engine.stage_engine_core_client import StageEngineCoreClientBase
 from vllm_omni.engine.stage_engine_startup import (
@@ -51,6 +66,10 @@ def _make_llm_plan(
     vllm_config: Any | None = None,
 ) -> LogicalStageInitPlan:
     stage_cfg = _make_stage_cfg(stage_id)
+    if launch_mode == "remote":
+        stage_cfg = VllmOmniARStageConfig(
+            stage_pipeline_config=StagePipelineConfig(stage_id=stage_id, model_stage="thinker"),
+        )
     metadata = SimpleNamespace(
         stage_id=stage_id,
         stage_type="llm",
@@ -92,6 +111,16 @@ def _make_diffusion_plan(
     launch_mode: str,
 ) -> LogicalStageInitPlan:
     stage_cfg = _make_stage_cfg(stage_id, stage_type="diffusion")
+    if launch_mode == "remote":
+        stage_cfg = VllmOmniDiffusionStageConfig(
+            stage_pipeline_config=StagePipelineConfig(
+                stage_id=stage_id,
+                model_stage="diffusion",
+                execution_type=StageExecutionType.DIFFUSION,
+                final_output=True,
+                final_output_type="image",
+            ),
+        )
     metadata = SimpleNamespace(
         stage_id=stage_id,
         stage_type="diffusion",
@@ -188,6 +217,34 @@ class TestOmniMasterServerAllocation:
         input_port = int(alloc.input_bind_address.split(":")[-1])
         output_port = int(alloc.output_bind_address.split(":")[-1])
         assert len({handshake_port, input_port, output_port}) == 3
+
+    def test_route_ports_remain_os_reserved_until_master_releases_them(self):
+        server = OmniMasterServer(master_address="127.0.0.1", master_port=15005, stage_ids=[0])
+        alloc = server.get_allocation(0)
+        ports = [
+            int(alloc.handshake_bind_address.rsplit(":", 1)[-1]),
+            int(alloc.input_bind_address.rsplit(":", 1)[-1]),
+            int(alloc.output_bind_address.rsplit(":", 1)[-1]),
+        ]
+
+        for port in ports:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+                with pytest.raises(OSError):
+                    probe.bind(("127.0.0.1", port))
+
+        server.release_route_port_reservations(0, handshake=True, data=False)
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+            probe.bind(("127.0.0.1", ports[0]))
+        for port in ports[1:]:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+                with pytest.raises(OSError):
+                    probe.bind(("127.0.0.1", port))
+
+        server.stop()
+
+        for port in ports[1:]:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+                probe.bind(("127.0.0.1", port))
 
     def test_get_zmq_addresses_returns_bind_addresses(self):
         server = OmniMasterServer(master_address="127.0.0.1", master_port=15002, stage_ids=[0])
@@ -342,14 +399,36 @@ class TestSingleStageModeDetection:
         mocker: MockerFixture,
         *,
         stage_cfgs: list[Any] | None = None,
+        resolved_config_path: str = "/fake/path",
+        patch_deploy_config: bool = True,
+        resolved_pipeline: PipelineConfig | None = None,
         **kwargs: Any,
     ) -> AsyncOmniEngine:
         mock_stage_configs = stage_cfgs or [_make_stage_cfg(0)]
 
+        if patch_deploy_config:
+            mocker.patch.object(
+                StageConfigFactory,
+                "get_pipeline_config",
+                return_value=None,
+            )
+            mocker.patch(
+                "vllm_omni.engine.omni_engine_base.load_deploy_config",
+                return_value=DeployConfig(),
+            )
+
+        def resolve_stage_configs(engine, *args, **kwargs):
+            if resolved_pipeline is not None:
+                engine._config_resolution = SimpleNamespace(
+                    pipeline_config=resolved_pipeline, config_path=resolved_config_path
+                )
+            return resolved_config_path, mock_stage_configs
+
         mocker.patch.object(
             AsyncOmniEngine,
             "_resolve_stage_configs",
-            return_value=("/fake/path", mock_stage_configs),
+            autospec=True,
+            side_effect=resolve_stage_configs,
         )
         mocker.patch.object(AsyncOmniEngine, "_bootstrap_orchestrator")
         mock_thread_cls = mocker.patch("threading.Thread")
@@ -383,19 +462,156 @@ class TestSingleStageModeDetection:
         )
         assert engine.single_stage_mode is True
 
-    def test_stage_id_kwarg_sets_filter(self, mocker: MockerFixture):
+    @pytest.mark.parametrize("stage_id", [1, FRONTEND_ONLY_ID_FILTER])
+    def test_stage_id_kwarg_sets_filter(self, mocker: MockerFixture, stage_id):
         engine = self._make_engine_no_thread(
             mocker,
-            stage_id=1,
+            stage_cfgs=[_make_stage_cfg(0), _make_stage_cfg(1)],
+            stage_id=stage_id,
             omni_master_address="127.0.0.1",
             omni_master_port=20002,
         )
-        assert engine._single_stage_id_filter == 1
+        assert engine._single_stage_id_filter == stage_id
+
+    def test_stage_id_not_in_resolved_stages_raises(self, mocker: MockerFixture):
+        """Ensure a stage_id outside the resolved stages fails before launch."""
+        with pytest.raises(ValueError, match=r"Available stage ids: \[0, 1\]"):
+            self._make_engine_no_thread(
+                mocker,
+                stage_cfgs=[_make_stage_cfg(0), _make_stage_cfg(1)],
+                stage_id=999,
+            )
+
+    def test_frontend_only_head_plans_every_replica_remote(self, mocker: MockerFixture):
+        """Ensure that launching with the frontend placeholder makes every replica run as remote."""
+        stage_plans = []
+
+        def capture_plans_and_stop(runtime, plans):
+            stage_plans.extend(plans)
+            raise RuntimeError("stage plans captured")
+
+        mocker.patch.object(
+            DistStageRuntime, "_start_omni_master_server", autospec=True, side_effect=capture_plans_and_stop
+        )
+        with pytest.raises(RuntimeError, match="stage plans captured"):
+            AsyncOmniEngine(
+                model="Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice",
+                stage_id=FRONTEND_ONLY_ID_FILTER,
+                omni_master_address="127.0.0.1",
+                omni_master_port=26000,
+            )
+
+        assert {replica.launch_mode for plan in stage_plans for replica in plan.replicas} == {"remote"}
+
+    def test_stage_id_without_master_plans_only_that_stage(self, mocker: MockerFixture):
+        """Ensure that launching one stage without a master plans no replicas for the other stages."""
+        stage_plans = []
+
+        def capture_plans_and_stop(runtime, plans):
+            stage_plans.extend(plans)
+            raise RuntimeError("stage plans captured")
+
+        mocker.patch.object(
+            StageRuntime, "_before_initialize_stage_replicas", autospec=True, side_effect=capture_plans_and_stop
+        )
+        with pytest.raises(RuntimeError, match="stage plans captured"):
+            AsyncOmniEngine(model="Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice", stage_id=1, async_chunk=False)
+
+        # Since we have no master, we should only have plans for the selected stage id.
+        assert [[replica.launch_mode for replica in plan.replicas] for plan in stage_plans] == [[], ["local"]]
+
+    def test_stage_id_without_master_rejects_async_chunk(self, mocker: MockerFixture):
+        """Ensure a stage served without a master rejects async_chunk, since /v1/run does not support it."""
+        mocker.patch.object(
+            StageRuntime, "_before_initialize_stage_replicas", side_effect=RuntimeError("stages should not start")
+        )
+        with pytest.raises(ValueError, match="does not support async_chunk"):
+            AsyncOmniEngine(model="Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice", stage_id=1, async_chunk=True)
+
+    def test_stage_id_without_master_ignores_inactive_stage_device_layout(self, mocker: MockerFixture):
+        """Ensure an inactive replicated stage's device layout does not block starting the selected stage."""
+        stage_plans = []
+
+        def capture_plans_and_stop(runtime, plans):
+            stage_plans.extend(plans)
+            raise RuntimeError("stage plans captured")
+
+        mocker.patch.object(
+            StageRuntime, "_before_initialize_stage_replicas", autospec=True, side_effect=capture_plans_and_stop
+        )
+        with pytest.raises(RuntimeError, match="stage plans captured"):
+            AsyncOmniEngine(
+                model="Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice",
+                stage_id=0,
+                async_chunk=False,
+                # The replicas / devices here are forced to 0 since we are only running stage 0
+                stage_overrides={"1": {"num_replicas": 2, "devices": "0,0"}},
+            )
+
+        assert [[replica.launch_mode for replica in plan.replicas] for plan in stage_plans] == [["local"], []]
+        # Stage 1 runs nowhere on this server, so it keeps no placement.
+        stage1_runtime = stage_plans[1].metadata.runtime_cfg
+        assert stage1_runtime.num_replicas == 0
+        assert stage1_runtime.devices is None
+        assert stage_plans[1].stage_vllm_config is not None
 
     def test_no_stage_id_no_single_stage_mode(self, mocker: MockerFixture):
         engine = self._make_engine_no_thread(mocker)
         assert engine.single_stage_mode is False
         assert engine._single_stage_id_filter is None
+
+    def test_deploy_config_loads_duplex_runtime_config(self, mocker: MockerFixture):
+        duplex_session = DuplexSessionRuntimeConfig(max_sessions=2)
+        get_pipeline_config = mocker.patch(
+            "vllm_omni.engine.omni_engine_base.StageConfigFactory.get_pipeline_config",
+            return_value=None,
+        )
+        load_deploy_config = mocker.patch(
+            "vllm_omni.engine.omni_engine_base.load_deploy_config",
+            return_value=DeployConfig(duplex_session=duplex_session),
+        )
+
+        engine = self._make_engine_no_thread(
+            mocker,
+            deploy_config="/fake/duplex.yaml",
+            resolved_config_path="/fake/duplex.yaml",
+            patch_deploy_config=False,
+            revision="pinned",
+        )
+
+        get_pipeline_config.assert_called_once_with(
+            model="fake-model",
+            trust_remote_code=False,
+            deploy_config_path="/fake/duplex.yaml",
+            revision="pinned",
+        )
+        load_deploy_config.assert_called_once_with("/fake/duplex.yaml")
+        # The turn-based engine only keeps the resolved deploy profile for introspection.
+        assert engine.deploy_config.duplex_session is duplex_session
+
+    def test_auto_discovered_deploy_loads_duplex_runtime_config(
+        self,
+        mocker: MockerFixture,
+    ) -> None:
+        deploy_path = "/resolved/qwen3_omni_moe.yaml"
+        duplex_session = DuplexSessionRuntimeConfig(server_vad_model_path="/models/silero_vad.onnx")
+        mocker.patch(
+            "vllm_omni.engine.omni_engine_base.StageConfigFactory.get_pipeline_config",
+            return_value=None,
+        )
+        load_deploy_config = mocker.patch(
+            "vllm_omni.engine.omni_engine_base.load_deploy_config",
+            return_value=DeployConfig(duplex_session=duplex_session),
+        )
+
+        engine = self._make_engine_no_thread(
+            mocker,
+            resolved_config_path=deploy_path,
+            patch_deploy_config=False,
+        )
+
+        load_deploy_config.assert_called_once_with(deploy_path)
+        assert engine.duplex_session_config is duplex_session
 
     def test_single_stage_mode_without_stage_id_has_no_filter(self, mocker: MockerFixture):
         engine = self._make_engine_no_thread(
@@ -423,6 +639,93 @@ class TestSingleStageModeDetection:
 
 
 # ---------------------------------------------------------------------------
+# Endpoint-restriction resolution vs. tri-state trust_remote_code (#5495)
+# ---------------------------------------------------------------------------
+
+
+class TestEndpointRestrictionsTrustRemoteCode:
+    """Regression tests for issue #5495.
+
+    ``AsyncOmniEngine.__init__`` takes ``trust_remote_code: bool | None`` where
+    ``None`` means "not specified" (the CLI default, since ``--trust-remote-code``
+    is ``store_true`` and its absence is mapped to ``None``). Endpoint-restriction
+    resolution eagerly loads the HF config via vLLM's ``get_config``, which does
+    ``trust_remote_code |= ...`` internally and raises ``TypeError`` on ``None``.
+    That used to be swallowed, leaving ``endpoint_restrictions`` empty so
+    ``/v1/completions`` was never shut down and the request crashed stage-1.
+
+    ``__init__`` must collapse the ``None`` "not specified" case to ``False`` at
+    the ``get_pipeline_config`` call site so the restriction is still computed.
+    """
+
+    @pytest.fixture(autouse=True)
+    def clear_config_factory_caches(self):
+        """Isolate the process-wide ``functools.cache`` on StageConfigFactory.
+
+        ``get_hf_config`` / ``try_infer_model_type`` cache per-model results for
+        the whole process. These tests patch ``get_config`` with a synthetic
+        Qwen3-Omni config for ``"fake-model"``; without clearing on teardown the
+        synthetic entry would leak to later tests in the same worker (after the
+        mock is restored), making the suite order-dependent. Clear both before
+        and after.
+        """
+        StageConfigFactory.get_hf_config.cache_clear()
+        StageConfigFactory.try_infer_model_type.cache_clear()
+        yield
+        StageConfigFactory.get_hf_config.cache_clear()
+        StageConfigFactory.try_infer_model_type.cache_clear()
+
+    def _make_engine_no_thread(self, mocker: MockerFixture, **kwargs: Any) -> AsyncOmniEngine:
+        mocker.patch(
+            "vllm_omni.engine.omni_engine_base.load_deploy_config",
+            return_value=DeployConfig(),
+        )
+        mocker.patch.object(
+            AsyncOmniEngine,
+            "_resolve_stage_configs",
+            return_value=("/fake/path", [_make_stage_cfg(0)]),
+        )
+        mocker.patch.object(AsyncOmniEngine, "_bootstrap_orchestrator")
+        mocker.patch("threading.Thread")
+        mocker.patch("concurrent.futures.Future")
+        return AsyncOmniEngine(model="fake-model", **kwargs)
+
+    @staticmethod
+    def _install_qwen3_omni_config(mocker: MockerFixture) -> None:
+        """Patch get_config to a thinker+talker config, mirroring vLLM's
+        ``trust_remote_code |= ...`` (raises TypeError on None)."""
+        from transformers import Qwen3OmniMoeConfig
+
+        def fake_get_config(model, trust_remote_code, **_):
+            trust_remote_code |= False  # TypeError if None reaches here
+            return Qwen3OmniMoeConfig(enable_audio_output=True)
+
+        mocker.patch("vllm_omni.config.config_factory.get_config", side_effect=fake_get_config)
+
+    @pytest.mark.parametrize("trc_kwargs", [{}, {"trust_remote_code": False}, {"trust_remote_code": True}])
+    def test_completions_restriction_survives(self, mocker: MockerFixture, trc_kwargs: dict):
+        """COMPLETIONS restriction is computed regardless of how (or whether)
+        trust_remote_code is passed — including the unset case that resolves to
+        the engine's ``None`` default."""
+        from vllm_omni.config.endpoint_policy import OmniServingCapability
+
+        self._install_qwen3_omni_config(mocker)
+        engine = self._make_engine_no_thread(mocker, **trc_kwargs)
+        assert any(r.capability is OmniServingCapability.COMPLETIONS for r in engine.endpoint_restrictions), (
+            f"COMPLETIONS restriction dropped for {trc_kwargs or 'unset (None default)'}"
+        )
+
+    def test_unset_trust_remote_code_defaults_to_none(self, mocker: MockerFixture):
+        """Guard the tri-state premise: the engine keeps ``None`` (not ``False``)
+        when trust_remote_code is not passed, so the call-site coercion is what
+        prevents the crash."""
+        import inspect
+
+        default = inspect.signature(AsyncOmniEngine.__init__).parameters["trust_remote_code"].default
+        assert default is None
+
+
+# ---------------------------------------------------------------------------
 # AsyncOmniEngine single-stage initialization paths
 # ---------------------------------------------------------------------------
 
@@ -434,12 +737,16 @@ class TestSingleStageInitialization:
             model="fake-model",
             config_path="/fake/stages.yaml",
             stage_init_timeout=60,
-            diffusion_batch_size=2,
             async_chunk=False,
             single_stage_id_filter=stage_id_filter,
             omni_master_address="127.0.0.1",
             omni_master_port=26000,
         )
+
+    def test_frontend_only_filter_launches_every_stage_remotely(self):
+        """Ensure the frontend-only filter launches no stage locally."""
+        runtime = self._build_runtime([_make_stage_cfg(0), _make_stage_cfg(1)], stage_id_filter=FRONTEND_ONLY_ID_FILTER)
+        assert [runtime._get_launch_mode(stage_id) for stage_id in (0, 1)] == ["remote", "remote"]
 
     def test_build_logical_stage_init_plans_marks_non_matching_stage_remote(self, mocker: MockerFixture):
         import vllm_omni.engine.stage_runtime as runtime_mod
@@ -450,7 +757,7 @@ class TestSingleStageInitialization:
         monkeypatch = pytest.MonkeyPatch()
         monkeypatch.setattr(
             runtime_mod,
-            "extract_stage_metadata",
+            "extract_legacy_stage_metadata",
             lambda cfg: SimpleNamespace(
                 stage_id=cfg.stage_id,
                 stage_type=getattr(cfg, "stage_type", "llm"),
@@ -469,6 +776,99 @@ class TestSingleStageInitialization:
 
         assert [plan.replicas[0].launch_mode for plan in stage_plans] == ["local", "remote"]
 
+    @pytest.mark.parametrize(
+        ("devices", "tp_size", "expected_devices"),
+        [("0,1", 1, ["0", "1", None]), ("0,1,2,3", 2, ["0,1", "2,3", None]), ("0", 1, ["0", "1", None])],
+    )
+    def test_prepare_stage_plans_splits_only_local_device_pool(
+        self, mocker: MockerFixture, tmp_path, devices, tp_size, expected_devices
+    ):
+        import vllm_omni.engine.stage_runtime as runtime_mod
+
+        stage_cfgs = [
+            VllmOmniARStageConfig(
+                stage_pipeline_config=StagePipelineConfig(stage_id=i, model_stage="thinker"),
+                parallel_config=OmniStageParallelConfig(tensor_parallel_size=tp_size if i == 0 else 1),
+            )
+            for i in range(2)
+        ]
+        stage_cfgs[0].runtime_config.num_replicas = 3
+        stage_cfgs[0].runtime_config.devices = devices
+        stage_cfgs[1].runtime_config.num_replicas = 3
+        stage_cfgs[1].runtime_config.devices = "4,5,6"
+        runtime = DistStageRuntime(
+            stage_configs=stage_cfgs,
+            model=str(tmp_path),
+            config_path="/fake/stages.yaml",
+            stage_init_timeout=60,
+            async_chunk=False,
+            single_stage_id_filter=0,
+            omni_master_address="127.0.0.1",
+            omni_master_port=26000,
+            omni_dp_size_local=2,
+        )
+        mocker.patch.object(runtime_mod, "prepare_engine_environment")
+        mocker.patch.object(runtime_mod, "load_omni_transfer_config_for_model", return_value=None)
+        mocker.patch.object(runtime_mod, "get_stage_connector_spec", return_value={})
+        mocker.patch.object(runtime_mod, "resolve_omni_kv_config_for_stage", return_value=(None, None, None))
+        vllm_config = mocker.Mock()
+        vllm_config.quant_config = None
+        mocker.patch("vllm_omni.engine.stage_init_utils.OmniEngineArgs.create_engine_config", return_value=vllm_config)
+        mocker.patch("vllm_omni.engine.stage_init_utils.Executor.get_class", return_value=object)
+
+        plans = runtime._prepare_stage_plans()
+
+        assert [len(plan.replicas) for plan in plans] == [3, 3]
+        assert [replica.launch_mode for replica in plans[0].replicas] == ["local", "local", "remote"]
+        assert [replica.stage_cfg.runtime_config.devices for replica in plans[0].replicas] == expected_devices
+        assert all(replica.launch_mode == "remote" for replica in plans[1].replicas)
+        assert all(replica.metadata.runtime_cfg is None for replica in plans[1].replicas)
+        assert stage_cfgs[0].runtime_config.devices == devices
+        assert [cfg.runtime_config.num_replicas for cfg in stage_cfgs] == [3, 3]
+
+    def test_build_logical_stage_init_plans_keeps_total_and_launches_only_local_share(self, mocker: MockerFixture):
+        import vllm_omni.engine.stage_runtime as runtime_mod
+
+        stage_cfgs = [_make_stage_cfg(0), _make_stage_cfg(1)]
+        stage_cfgs[0].runtime.num_replicas = 3
+        stage_cfgs[1].runtime.num_replicas = 1
+        runtime = DistStageRuntime(
+            stage_configs=stage_cfgs,
+            model="fake-model",
+            config_path="/fake/stages.yaml",
+            stage_init_timeout=60,
+            async_chunk=False,
+            single_stage_id_filter=0,
+            omni_master_address="127.0.0.1",
+            omni_master_port=26000,
+            omni_dp_size_local=2,
+        )
+        runtime._validate_single_stage_mode_replica_constraints()
+
+        monkeypatch = pytest.MonkeyPatch()
+        monkeypatch.setattr(
+            runtime_mod,
+            "extract_legacy_stage_metadata",
+            lambda cfg: SimpleNamespace(
+                stage_id=cfg.stage_id,
+                stage_type=getattr(cfg, "stage_type", "llm"),
+                prompt_expand_func=None,
+                runtime_cfg={},
+            ),
+        )
+        monkeypatch.setattr(runtime_mod, "get_stage_connector_spec", lambda **_: {})
+        monkeypatch.setattr(runtime_mod, "resolve_omni_kv_config_for_stage", lambda *_: (None, None, None))
+        monkeypatch.setattr(runtime_mod, "build_engine_args_dict", lambda *_, **__: {})
+        monkeypatch.setattr(runtime_mod, "build_vllm_config", lambda *_, **__: (SimpleNamespace(), object))
+        try:
+            stage_plans = runtime._build_logical_stage_init_plans(None, [3, 1], {})
+        finally:
+            monkeypatch.undo()
+
+        assert [plan.replicas[0].num_replicas for plan in stage_plans] == [3, 1]
+        assert [replica.launch_mode for replica in stage_plans[0].replicas] == ["local", "local", "remote"]
+        assert [replica.launch_mode for replica in stage_plans[1].replicas] == ["remote"]
+
     def test_build_logical_stage_init_plans_rejects_non_contiguous_stage_ids(self, mocker: MockerFixture):
         import vllm_omni.engine.stage_runtime as runtime_mod
 
@@ -477,7 +877,7 @@ class TestSingleStageInitialization:
         monkeypatch = pytest.MonkeyPatch()
         monkeypatch.setattr(
             runtime_mod,
-            "extract_stage_metadata",
+            "extract_legacy_stage_metadata",
             lambda cfg: SimpleNamespace(
                 stage_id=cfg.stage_id,
                 stage_type=getattr(cfg, "stage_type", "llm"),
@@ -523,6 +923,38 @@ class TestSingleStageInitialization:
         assert call_kwargs["head_local_replicas"] == {0: [0]}
         mock_oms.start.assert_called_once()
 
+    def test_start_omni_master_server_preallocates_total_and_head_local_subset(self, mocker: MockerFixture):
+        import vllm_omni.engine.stage_runtime as runtime_mod
+        from vllm_omni.distributed import omni_coordinator as omni_coord_mod
+
+        runtime = self._build_runtime([], stage_id_filter=0)
+        runtime._omni_dp_size_local = 2
+        mock_oms = mocker.Mock(spec=OmniMasterServer)
+        mocker.patch.object(runtime_mod, "OmniMasterServer", return_value=mock_oms)
+        mocker.patch.object(
+            omni_coord_mod,
+            "OmniCoordinatorRuntime",
+            return_value=mocker.Mock(router_address="tcp://127.0.0.1:9999"),
+        )
+
+        template = _make_llm_plan(0, stage_id=0, launch_mode="local").replicas[0]
+        replicas = [
+            replace(
+                template,
+                replica_id=replica_id,
+                num_replicas=3,
+                launch_mode="local" if replica_id < 2 else "remote",
+            )
+            for replica_id in range(3)
+        ]
+        stage_plans = [LogicalStageInitPlan(stage_idx=0, stage_id=0, replicas=replicas)]
+
+        runtime._start_omni_master_server(stage_plans)
+
+        call_kwargs = runtime_mod.OmniMasterServer.call_args.kwargs
+        assert call_kwargs["stage_replica_counts"] == {0: 3}
+        assert call_kwargs["head_local_replicas"] == {0: [0, 1]}
+
     def test_start_omni_master_server_duplicate_stage_ids_raise(self):
         runtime = self._build_runtime([], stage_id_filter=0)
         stage_plans = [
@@ -550,7 +982,7 @@ class TestSingleStageInitialization:
         monkeypatch = pytest.MonkeyPatch()
         monkeypatch.setattr(
             runtime_mod,
-            "extract_stage_metadata",
+            "extract_legacy_stage_metadata",
             lambda cfg: SimpleNamespace(
                 stage_id=cfg.stage_id,
                 stage_type="llm",
@@ -573,28 +1005,53 @@ class TestSingleStageInitialization:
 
         assert stage_plans[0].replicas[0].metadata.runtime_cfg == {"devices": "0"}
 
-    def test_validate_single_stage_mode_allows_diffusion_replicas(self):
+    def test_validate_single_stage_mode_preserves_diffusion_total(self):
         stage_cfg = _make_stage_cfg(0, stage_type="diffusion")
         stage_cfg.runtime.num_replicas = 2
         runtime = self._build_runtime([stage_cfg], stage_id_filter=0)
 
         runtime._validate_single_stage_mode_replica_constraints()
 
-    def test_validate_single_stage_mode_does_not_swallow_num_replica_validation_errors(self):
-        class RuntimeConfig:
-            @property
-            def num_replicas(self):
-                return 1
+        assert stage_cfg.runtime.num_replicas == 2
+        assert runtime._get_replica_launch_mode(0, 0) == "local"
+        assert runtime._get_replica_launch_mode(0, 1) == "remote"
 
-            @num_replicas.setter
-            def num_replicas(self, value):
-                raise ValueError("invalid num_replicas")
+    @pytest.mark.parametrize("total, local", [(1, 2), (2, 3), (3, 2)])
+    @pytest.mark.parametrize("stage_type", ["llm", "diffusion"])
+    def test_validate_single_stage_mode_local_count_is_minimum_total(self, total, local, stage_type):
+        stage_cfg = _make_stage_cfg(0, stage_type=stage_type)
+        stage_cfg.runtime.num_replicas = total
+        runtime = DistStageRuntime(
+            stage_configs=[stage_cfg],
+            model="fake-model",
+            config_path="/fake/stages.yaml",
+            stage_init_timeout=60,
+            async_chunk=False,
+            single_stage_id_filter=0,
+            omni_master_address="127.0.0.1",
+            omni_master_port=26000,
+            omni_dp_size_local=local,
+        )
 
-        stage_cfg = _make_stage_cfg(0, stage_type="llm")
-        stage_cfg.runtime = RuntimeConfig()
-        runtime = self._build_runtime([stage_cfg], stage_id_filter=0)
+        runtime._validate_single_stage_mode_replica_constraints()
 
-        with pytest.raises(ValueError, match="invalid num_replicas"):
+        assert stage_cfg.runtime.num_replicas == max(total, local)
+        assert [runtime._get_replica_launch_mode(0, i) for i in range(max(total, local))] == [
+            "local" if i < local else "remote" for i in range(max(total, local))
+        ]
+
+    def test_single_stage_mode_without_stage_filter_keeps_all_replicas_local(self):
+        stage_cfgs = [_make_stage_cfg(0), _make_stage_cfg(1)]
+        runtime = self._build_runtime(stage_cfgs, stage_id_filter=None)
+        runtime._validate_single_stage_mode_replica_constraints()
+        assert [runtime._get_replica_launch_mode(stage, replica) for stage in range(2) for replica in range(3)] == [
+            "local"
+        ] * 6
+
+    def test_validate_single_stage_mode_rejects_missing_target_stage(self):
+        runtime = self._build_runtime([_make_stage_cfg(0)], stage_id_filter=1)
+
+        with pytest.raises(ValueError, match="not present in the resolved stage configs"):
             runtime._validate_single_stage_mode_replica_constraints()
 
     def test_build_logical_stage_init_plans_preserves_diffusion_runtime_cfg_in_single_stage_mode(
@@ -609,7 +1066,7 @@ class TestSingleStageInitialization:
         monkeypatch = pytest.MonkeyPatch()
         monkeypatch.setattr(
             runtime_mod,
-            "extract_stage_metadata",
+            "extract_legacy_stage_metadata",
             lambda cfg: SimpleNamespace(
                 stage_id=cfg.stage_id,
                 stage_type="diffusion",
@@ -666,7 +1123,6 @@ class TestSingleStageInitialization:
             model="fake-model",
             config_path="/fake/stages.yaml",
             stage_init_timeout=60,
-            diffusion_batch_size=2,
             async_chunk=False,
         )
         mocker.patch.object(runtime_mod, "prepare_engine_environment")
@@ -719,11 +1175,11 @@ class TestSingleStageReplicaInitialization:
             model="fake-model",
             config_path="/fake/stages.yaml",
             stage_init_timeout=60,
-            diffusion_batch_size=2,
             async_chunk=False,
             single_stage_id_filter=None,
             omni_master_address="127.0.0.1",
             omni_master_port=26000,
+            log_stats=True,
         )
         runtime._omni_master_server = mocker.Mock(spec=OmniMasterServer)
         runtime._omni_master_server.get_stage_config.return_value = {"stage_id": 1, "stage_type": "llm"}
@@ -757,10 +1213,17 @@ class TestSingleStageReplicaInitialization:
         sentinel_client = SimpleNamespace()
 
         mock_connect = mocker.patch.object(runtime_mod, "connect_remote_engine_cores", side_effect=_fake_connect)
+        client_kwargs: dict[str, Any] = {}
+
+        def _capture_make_async_mp_client(**kwargs):
+            client_kwargs.update(kwargs)
+            events.append("attach")
+            return sentinel_client
+
         mocker.patch.object(
             StageEngineCoreClientBase,
             "make_async_mp_client",
-            side_effect=lambda **_: (events.append("attach"), sentinel_client)[1],
+            side_effect=_capture_make_async_mp_client,
         )
 
         result = runtime._initialize_remote_replica(plan, stage_init_timeout=60)
@@ -770,6 +1233,8 @@ class TestSingleStageReplicaInitialization:
         assert mock_connect.call_args.kwargs["vllm_config"].parallel_config.data_parallel_size_local == 0
         assert mock_connect.call_args.kwargs["stage_id"] == 1
         assert mock_connect.call_args.kwargs["replica_id"] == 0
+        assert client_kwargs["log_stats"] is True
+        assert client_kwargs["metadata"].model_stage == "thinker"
         assert events == ["enter", "exit", "attach"]
 
     def test_initialize_llm_replica_remote_missing_registered_stage_config_raises(self, mocker: MockerFixture):
@@ -778,7 +1243,6 @@ class TestSingleStageReplicaInitialization:
             model="fake-model",
             config_path="/fake/stages.yaml",
             stage_init_timeout=60,
-            diffusion_batch_size=2,
             async_chunk=False,
             single_stage_id_filter=None,
             omni_master_address="127.0.0.1",
@@ -800,7 +1264,6 @@ class TestSingleStageReplicaInitialization:
             model="fake-model",
             config_path="/fake/stages.yaml",
             stage_init_timeout=60,
-            diffusion_batch_size=2,
             async_chunk=False,
             single_stage_id_filter=None,
             omni_master_address="127.0.0.1",
@@ -852,7 +1315,6 @@ class TestSingleStageReplicaInitialization:
             model="fake-model",
             config_path="/fake/stages.yaml",
             stage_init_timeout=60,
-            diffusion_batch_size=2,
             async_chunk=False,
             single_stage_id_filter=None,
             omni_master_address="127.0.0.1",
@@ -918,7 +1380,6 @@ class TestSingleStageReplicaInitialization:
             model="fake-model",
             config_path="/fake/stages.yaml",
             stage_init_timeout=60,
-            diffusion_batch_size=4,
             async_chunk=False,
             single_stage_id_filter=None,
             omni_master_address="127.0.0.1",
@@ -939,11 +1400,9 @@ class TestSingleStageReplicaInitialization:
 
             return _ctx()
 
-        remote_metadata = _make_diffusion_plan(1, stage_id=1, launch_mode="remote").replicas[0].metadata
         plan = _make_diffusion_plan(1, stage_id=1, launch_mode="remote").replicas[0]
         sentinel_client = SimpleNamespace()
 
-        mocker.patch.object(runtime_mod, "extract_stage_metadata", return_value=remote_metadata)
         mock_connect = mocker.patch.object(runtime_mod, "connect_remote_diffusion_proc", side_effect=_fake_connect)
         mock_from_addresses = mocker.patch(
             "vllm_omni.diffusion.stage_diffusion_client.StageDiffusionClient.from_addresses",
@@ -960,6 +1419,7 @@ class TestSingleStageReplicaInitialization:
             replica_id=0,
         )
         mock_from_addresses.assert_called_once()
+        assert mock_from_addresses.call_args.args[0].final_output_type == "image"
 
     def test_initialize_local_diffusion_replica_registers_with_master(self, mocker: MockerFixture):
         import vllm_omni.engine.stage_runtime as runtime_mod
@@ -970,7 +1430,6 @@ class TestSingleStageReplicaInitialization:
             model="fake-model",
             config_path="/fake/stages.yaml",
             stage_init_timeout=60,
-            diffusion_batch_size=4,
             async_chunk=False,
             single_stage_id_filter=None,
             omni_master_address="127.0.0.1",
@@ -991,7 +1450,12 @@ class TestSingleStageReplicaInitialization:
         runtime._init_visible_devices_baseline = "0"
 
         mocker.patch.object(runtime_mod, "inject_kv_stage_info")
-        mocker.patch("vllm_omni.engine.stage_engine_startup.build_diffusion_config", return_value="diffusion-config")
+        od_config = SimpleNamespace(
+            max_num_seqs=4,
+            parallel_config=SimpleNamespace(world_size=1),
+            distributed_executor_backend="mp",
+        )
+        mocker.patch("vllm_omni.engine.stage_engine_startup.build_diffusion_config", return_value=od_config)
         mock_register = mocker.patch(
             "vllm_omni.engine.stage_engine_startup.register_stage_with_omni_master",
             return_value=StageRegistrationResponse(
@@ -1027,6 +1491,7 @@ class TestSingleStageReplicaInitialization:
                 os.environ[device_env_var] = prev_device_env
 
         assert result is sentinel_client
+        assert od_config.max_num_seqs == 4
         mock_register.assert_called_once_with(
             omni_master_address="127.0.0.1",
             omni_master_port=25000,
@@ -1036,7 +1501,7 @@ class TestSingleStageReplicaInitialization:
         )
         mock_manager.assert_called_once_with(
             model="fake-model",
-            od_config="diffusion-config",
+            od_config=od_config,
             stage_init_timeout=60,
             handshake_address="tcp://127.0.0.1:26001",
             addresses=mocker.ANY,
@@ -1051,9 +1516,49 @@ class TestSingleStageReplicaInitialization:
             request_address="tcp://127.0.0.1:26002",
             response_address="tcp://127.0.0.1:26003",
             proc_manager=mocker.ANY,
-            batch_size=4,
         )
         assert mock_from_addresses.call_args.kwargs["proc_manager"].proc is proc
+
+    def test_initialize_local_custom_diffusion_replica_uses_inline_client(self, mocker: MockerFixture):
+        import vllm_omni.engine.stage_runtime as runtime_mod
+        from vllm_omni.platforms import current_omni_platform
+
+        runtime = DistStageRuntime(
+            stage_configs=[],
+            model="fake-model",
+            config_path="/fake/stages.yaml",
+            stage_init_timeout=60,
+            async_chunk=False,
+            single_stage_id_filter=None,
+            omni_master_address="127.0.0.1",
+            omni_master_port=26000,
+        )
+        runtime._omni_master_server = mocker.Mock(spec=OmniMasterServer)
+        runtime._coordinator_runtime = None
+        plan = _make_diffusion_plan(0, stage_id=0, launch_mode="local").replicas[0]
+        plan.stage_cfg.engine_args = {"custom_pipeline_args": {"pipeline_class": "test.CustomPipeline"}}
+        sentinel_client = SimpleNamespace()
+        mock_launch = mocker.patch.object(
+            runtime_mod,
+            "launch_diffusion_stage_replica",
+            return_value=(sentinel_client, StageReplicaResources()),
+        )
+        mocker.patch.object(runtime_mod, "inject_kv_stage_info")
+
+        device_env_var = current_omni_platform.device_control_env_var
+        prev_device_env = os.environ.get(device_env_var)
+        os.environ[device_env_var] = "0"
+        runtime._init_visible_devices_baseline = "0"
+        try:
+            result = runtime._initialize_local_diffusion_replica(plan, stage_init_timeout=60)
+        finally:
+            if prev_device_env is None:
+                os.environ.pop(device_env_var, None)
+            else:
+                os.environ[device_env_var] = prev_device_env
+
+        assert result is sentinel_client
+        assert mock_launch.call_args.kwargs["use_inline"] is True
 
     def test_initialize_local_diffusion_replica_failure_terminates_proc(self, mocker: MockerFixture):
         import vllm_omni.engine.stage_runtime as runtime_mod
@@ -1064,7 +1569,6 @@ class TestSingleStageReplicaInitialization:
             model="fake-model",
             config_path="/fake/stages.yaml",
             stage_init_timeout=60,
-            diffusion_batch_size=4,
             async_chunk=False,
             single_stage_id_filter=None,
             omni_master_address="127.0.0.1",
@@ -1083,7 +1587,12 @@ class TestSingleStageReplicaInitialization:
         runtime._init_visible_devices_baseline = "0"
 
         mocker.patch.object(runtime_mod, "inject_kv_stage_info")
-        mocker.patch("vllm_omni.engine.stage_engine_startup.build_diffusion_config", return_value="diffusion-config")
+        od_config = SimpleNamespace(
+            max_num_seqs=None,
+            parallel_config=SimpleNamespace(world_size=1),
+            distributed_executor_backend="mp",
+        )
+        mocker.patch("vllm_omni.engine.stage_engine_startup.build_diffusion_config", return_value=od_config)
         mocker.patch(
             "vllm_omni.engine.stage_engine_startup.register_stage_with_omni_master",
             return_value=StageRegistrationResponse(
@@ -1151,7 +1660,7 @@ class TestConnectRemoteEngineCoresCoordinator:
             yield mocker.Mock()
 
         mocker.patch("vllm_omni.engine.stage_engine_startup.zmq_socket_ctx", return_value=fake_socket_ctx())
-        mock_wait = mocker.patch("vllm_omni.engine.stage_engine_startup.wait_for_engine_startup")
+        mock_wait = mocker.patch("vllm_omni.engine.stage_engine_startup.wait_for_engine_startup", autospec=True)
         with connect_remote_engine_cores(
             vllm_config=vllm_config,
             omni_master_server=omni_master_server,
@@ -1186,7 +1695,7 @@ class TestConnectRemoteEngineCoresCoordinator:
             yield mocker.Mock()
 
         mocker.patch("vllm_omni.engine.stage_engine_startup.zmq_socket_ctx", return_value=fake_socket_ctx())
-        mocker.patch("vllm_omni.engine.stage_engine_startup.wait_for_engine_startup")
+        mocker.patch("vllm_omni.engine.stage_engine_startup.wait_for_engine_startup", autospec=True)
         with connect_remote_engine_cores(
             vllm_config=vllm_config,
             omni_master_server=omni_master_server,
@@ -1212,7 +1721,7 @@ class TestConnectRemoteEngineCoresCoordinator:
             yield mocker.Mock()
 
         mocker.patch("vllm_omni.engine.stage_engine_startup.zmq_socket_ctx", return_value=fake_socket_ctx())
-        mock_wait = mocker.patch("vllm_omni.engine.stage_engine_startup.wait_for_engine_startup")
+        mock_wait = mocker.patch("vllm_omni.engine.stage_engine_startup.wait_for_engine_startup", autospec=True)
 
         with connect_remote_diffusion_proc(
             omni_master_server=omni_master_server,
@@ -1224,7 +1733,8 @@ class TestConnectRemoteEngineCoresCoordinator:
         omni_master_server.get_zmq_addresses.assert_called_once_with(7, replica_id=2)
         omni_master_server.get_allocation.assert_called_once_with(7, replica_id=2)
         mock_wait.assert_called_once()
-        _, _, core_engines, parallel_config, *_ = mock_wait.call_args.args
+        _, core_engines, parallel_config, _, _, launch = mock_wait.call_args.args
+        assert launch.addresses is omni_master_server.get_zmq_addresses.return_value
         assert core_engines[0].local is False
         assert parallel_config.data_parallel_size_local == 0
 
@@ -1265,7 +1775,7 @@ class TestLaunchOmniCoreEngines:
             "vllm_omni.engine.stage_engine_startup.CoreEngineProcManager",
             return_value=local_engine_manager,
         )
-        mocker.patch("vllm_omni.engine.stage_engine_startup.wait_for_engine_startup")
+        mocker.patch("vllm_omni.engine.stage_engine_startup.wait_for_engine_startup_with_deadline", autospec=True)
         with _launch_omni_core_engines(
             vllm_config=vllm_config,
             executor_class=mocker.Mock(),
@@ -1294,6 +1804,9 @@ class TestLaunchOmniCoreEngines:
         assert manager_kwargs["start_index"] == 3
         assert manager_kwargs["local_start_index"] == 0
         assert manager_kwargs["handshake_address"] == "tcp://127.0.0.1:26001"
+        # Upstream CoreEngineProcManager takes collect_stats since vLLM v0.35.
+        assert manager_kwargs["collect_stats"] is False
+        assert "log_stats" not in manager_kwargs
 
     def test_registers_stage_with_coordinator_when_started(self, mocker: MockerFixture):
         parallel_config = mocker.Mock(
@@ -1338,11 +1851,14 @@ class TestLaunchOmniCoreEngines:
             ),
         )
         mocker.patch("vllm_omni.engine.stage_engine_startup.zmq_socket_ctx", return_value=fake_socket_ctx())
+        local_engine_manager = mocker.Mock()
         mocker.patch(
             "vllm_omni.engine.stage_engine_startup.CoreEngineProcManager",
-            return_value=mocker.Mock(),
+            return_value=local_engine_manager,
         )
-        mock_wait = mocker.patch("vllm_omni.engine.stage_engine_startup.wait_for_engine_startup")
+        mock_wait = mocker.patch(
+            "vllm_omni.engine.stage_engine_startup.wait_for_engine_startup_with_deadline", autospec=True
+        )
         with _launch_omni_core_engines(
             vllm_config=vllm_config,
             executor_class=mocker.Mock(),
@@ -1351,6 +1867,7 @@ class TestLaunchOmniCoreEngines:
             stage_id=7,
             stage_config={"stage_id": 7},
             replica_id=3,
+            stage_init_timeout=42,
         ) as (_, yielded_coordinator, yielded_addresses):
             assert yielded_coordinator is coordinator
             assert yielded_addresses.coordinator_input == "tcp://coord-in"
@@ -1366,3 +1883,6 @@ class TestLaunchOmniCoreEngines:
             replica_id=3,
         )
         mock_wait.assert_called_once()
+        # stage_init_timeout must bound the distributed local launch as well.
+        assert mock_wait.call_args.kwargs["timeout"] == 42
+        assert mock_wait.call_args.kwargs["kill_processes"] == local_engine_manager.shutdown

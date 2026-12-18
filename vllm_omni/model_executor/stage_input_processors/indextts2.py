@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Stage input processor for IndexTTS2: Talker (GPT AR) → S2Mel decoder."""
 
 from typing import Any
@@ -10,6 +10,19 @@ from vllm.logger import init_logger
 logger = init_logger(__name__)
 
 STOP_MEL_TOKEN = 8193
+
+# Reference conditioning tensors and per-request scalar policy are request-
+# level state rather than appendable per-step deltas, so declare REPLACE
+# semantics in the full-payload accumulator.
+_FULL_PAYLOAD_REPLACE_KEYS: frozenset[str] = frozenset(
+    {
+        "meta.use_gpt_latent",
+        "meta.duration_factor",
+        "meta.S_ref",
+        "meta.ref_mel",
+        "meta.style",
+    }
+)
 
 
 def _cpu_view(tensor: torch.Tensor) -> torch.Tensor:
@@ -26,32 +39,27 @@ def _cpu_view(tensor: torch.Tensor) -> torch.Tensor:
 
 def _strip_stop_token(
     codes: torch.Tensor,
-    latent: torch.Tensor,
+    latent: torch.Tensor | None,
     stop_mel_token: int = STOP_MEL_TOKEN,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor]:
     """Strip at the first stop token, matching official IndexTTS2 v2.
 
-    Returns: (codes [B, T'], latent [B, T', D], code_lens [B]).
+    Returns codes, optional aligned latent, and code lengths.
     """
     if codes.ndim == 1:
         codes = codes.unsqueeze(0)
-    if latent.ndim == 2:
+    if latent is not None and latent.ndim == 2:
         latent = latent.unsqueeze(0)
 
     if codes.device.type != "cpu":
         codes = codes.detach().cpu()
-    if latent.device.type != "cpu":
-        latent = latent.detach().cpu()
 
     device = codes.device
     code_lens = []
     codes_out = []
-    latent_out = []
 
     for i in range(codes.shape[0]):
         code = codes[i]
-        lat = latent[i]
-
         stop_mask = (code == stop_mel_token).nonzero(as_tuple=False)
         if stop_mask.numel() > 0:
             valid_len = int(stop_mask[0].item())
@@ -59,27 +67,60 @@ def _strip_stop_token(
             valid_len = int(code.shape[0])
         code_lens.append(valid_len)
         codes_out.append(code[:valid_len])
-        latent_out.append(lat[:valid_len])
 
     max_len = max(code_lens) if code_lens else 0
+    if latent is not None:
+        # Trim to max_len on the source device before moving to CPU so trailing
+        # stop/padding rows never cross the PCIe bus.
+        latent = latent[:, :max_len].detach()
+        if latent.device.type != "cpu":
+            latent = latent.cpu()
+
     if max_len == 0:
+        empty_codes = torch.zeros(codes.shape[0], 0, dtype=torch.long, device=device)
+        empty_latent = (
+            torch.zeros(
+                codes.shape[0],
+                0,
+                latent.shape[-1],
+                device=device,
+                dtype=latent.dtype,
+            )
+            if latent is not None
+            else None
+        )
         return (
-            torch.zeros(codes.shape[0], 0, dtype=torch.long, device=device),
-            torch.zeros(codes.shape[0], 0, latent.shape[-1], device=device, dtype=latent.dtype),
-            torch.zeros(codes.shape[0], dtype=torch.long, device=device),
+            empty_codes,
+            empty_latent,
+            torch.zeros(
+                codes.shape[0],
+                dtype=torch.long,
+                device=device,
+            ),
         )
 
+    if len(codes_out) == 1:
+        single_codes = codes_out[0].unsqueeze(0).clone().contiguous()
+        single_latent = latent[:, : code_lens[0]].clone().contiguous() if latent is not None else None
+        return single_codes, single_latent, torch.tensor(code_lens, dtype=torch.long, device=device)
+
     padded_codes = torch.zeros((len(codes_out), max_len), dtype=torch.long, device=device)
-    padded_latent = torch.zeros(
-        len(latent_out),
-        max_len,
-        latent_out[0].shape[-1],
-        device=device,
-        dtype=latent_out[0].dtype,
+    padded_latent = (
+        torch.zeros(
+            len(codes_out),
+            max_len,
+            latent.shape[-1],
+            device=device,
+            dtype=latent.dtype,
+        )
+        if latent is not None
+        else None
     )
-    for i, (c, lat) in enumerate(zip(codes_out, latent_out)):
+    for i, c in enumerate(codes_out):
         padded_codes[i, : c.shape[0]] = c
-        padded_latent[i, : lat.shape[0]] = lat
+        if padded_latent is not None and latent is not None:
+            valid_len = code_lens[i]
+            padded_latent[i, :valid_len] = latent[i, :valid_len]
 
     return padded_codes, padded_latent, torch.tensor(code_lens, dtype=torch.long, device=device)
 
@@ -105,26 +146,35 @@ def _normalize_latent_sequence(latent: torch.Tensor) -> torch.Tensor:
 
 def _build_s2mel_additional_information(
     mel_codes: torch.Tensor,
-    latent: torch.Tensor,
+    latent: torch.Tensor | None,
     meta: dict[str, Any],
     *,
+    use_gpt_latent: bool,
     context: str,
 ) -> dict[str, Any]:
     """Build the Stage-1 S2Mel tensor contract shared by legacy and connector paths."""
     mel_codes_clean, latent_clean, code_lens = _strip_stop_token(mel_codes, latent)
+    if mel_codes_clean.numel() == 0 or not torch.any(code_lens > 0):
+        raise ValueError(f"{context} produced zero non-stop mel codes")
 
     additional_information = {
-        "latent": _cpu_view(latent_clean),
-        "mel_codes": _cpu_view(mel_codes_clean),
-        "code_lens": _cpu_view(code_lens),
+        "mel_codes": mel_codes_clean,
+        "code_lens": code_lens,
+        "use_gpt_latent": use_gpt_latent,
     }
+    if use_gpt_latent:
+        if latent_clean is None:
+            raise ValueError(f"{context} requires GPT latent but none was provided")
+        additional_information["latent"] = latent_clean
+
+    duration_factor = meta.get("duration_factor", 1.0)
+    additional_information["duration_factor"] = 1.0 if duration_factor is None else float(duration_factor)
 
     for key in ("S_ref", "ref_mel", "style"):
         val = meta.get(key)
-        if isinstance(val, torch.Tensor):
-            additional_information[key] = _cpu_view(val)
-        else:
-            logger.warning("[%s] %s MISSING — Stage 1 will use fallback", context, key)
+        if not isinstance(val, torch.Tensor) or val.numel() == 0:
+            raise ValueError(f"{context} requires non-empty IndexTTS conditioning field {key}")
+        additional_information[key] = _cpu_view(val)
 
     return additional_information
 
@@ -143,6 +193,21 @@ def _request_id(request: Any) -> str:
     return str(getattr(request, "external_req_id", None) or getattr(request, "request_id", "?"))
 
 
+def _request_seed(request: Any) -> int | None:
+    sampling_params = getattr(request, "sampling_params", None)
+    seed = getattr(sampling_params, "seed", None)
+    return int(seed) if seed is not None else None
+
+
+def _is_aborted(request: Any) -> bool:
+    # Intentionally treat ERROR statuses like ABORT/CANCEL so Stage 1 never
+    # attempts partial audio synthesis from a failed Stage-0 request.
+    if getattr(request, "aborted", False) is True:
+        return True
+    status_name = getattr(getattr(request, "status", None), "name", "")
+    return any(marker in status_name for marker in ("ABORT", "CANCEL", "IGNORED", "ERROR"))
+
+
 def talker2s2mel_token_only(
     source_outputs: list[Any],
     prompt: Any = None,
@@ -154,7 +219,7 @@ def talker2s2mel_token_only(
     del prompt
     s2mel_inputs: list[OmniTokensPrompt] = []
     for talker_output in source_outputs:
-        if not talker_output.finished:
+        if not talker_output.finished or _is_aborted(talker_output):
             continue
         s2mel_inputs.append(
             OmniTokensPrompt(
@@ -169,44 +234,91 @@ def talker2s2mel_token_only(
 
 def talker2s2mel_full_payload(
     transfer_manager: Any,
-    pooling_output: dict[str, Any],
+    pooling_output: dict[str, Any] | None,
     request: Any,
     **_: Any,
 ) -> dict[str, Any] | None:
     """Build the complete S2Mel input from accumulated per-step talker deltas."""
     del transfer_manager
+    if _is_aborted(request):
+        return None
     rid = _request_id(request)
     if not isinstance(pooling_output, dict):
-        logger.warning("talker2s2mel_full_payload: pooling_output not a dict for req=%s", rid)
-        return None
+        raise ValueError(f"IndexTTS Stage 0 payload must be a dict for req={rid}")
 
-    mel_codes = _get_payload_value(pooling_output, "codes.mel", "codes", "mel")
+    use_gpt_latent_value = _get_payload_value(
+        pooling_output,
+        "meta.use_gpt_latent",
+        "meta",
+        "use_gpt_latent",
+    )
+    if use_gpt_latent_value is None:
+        raise ValueError(f"IndexTTS payload is missing meta.use_gpt_latent for req={rid}")
+    use_gpt_latent = bool(use_gpt_latent_value)
+    payload_latent = _get_payload_value(
+        pooling_output,
+        "hidden_states.latent",
+        "hidden_states",
+        "latent",
+    )
+    payload_mel_codes = _get_payload_value(
+        pooling_output,
+        "codes.mel",
+        "codes",
+        "mel",
+    )
+    if use_gpt_latent:
+        mel_codes = payload_mel_codes
+        latent = payload_latent
+    else:
+        output_token_ids = list(getattr(request, "output_token_ids", None) or [])
+        if not output_token_ids:
+            raise ValueError(f"IndexTTS code-only payload has no completed output_token_ids for req={rid}")
+        mel_codes = torch.tensor(output_token_ids, dtype=torch.long)
+        latent = None
+
     if not isinstance(mel_codes, torch.Tensor) or mel_codes.numel() == 0:
-        logger.warning("talker2s2mel_full_payload: missing codes.mel for req=%s", rid)
-        return None
-
-    latent = _get_payload_value(pooling_output, "hidden_states.latent", "hidden_states", "latent")
-    if not isinstance(latent, torch.Tensor) or latent.numel() == 0:
-        logger.warning("talker2s2mel_full_payload: missing hidden_states.latent for req=%s", rid)
-        return None
+        raise ValueError(f"IndexTTS payload is missing mel codes for req={rid} (use_gpt_latent={use_gpt_latent})")
 
     mel_seq = _normalize_mel_sequence(mel_codes)
-    latent_seq = _normalize_latent_sequence(latent)
-    if mel_seq.numel() == 0 or latent_seq.numel() == 0:
-        logger.warning("talker2s2mel_full_payload: empty normalized mel/latent for req=%s", rid)
-        return None
+    if mel_seq.numel() == 0:
+        raise ValueError(f"IndexTTS payload has an empty mel sequence for req={rid}")
 
-    common_len = min(int(mel_seq.shape[0]), int(latent_seq.shape[0]))
-    if common_len <= 0:
-        logger.warning("talker2s2mel_full_payload: no common mel/latent length for req=%s", rid)
-        return None
-
-    mel_seq = mel_seq[:common_len]
-    latent_seq = latent_seq[:common_len]
+    latent_seq: torch.Tensor | None = None
+    if use_gpt_latent:
+        if not isinstance(latent, torch.Tensor) or latent.numel() == 0:
+            raise ValueError(f"IndexTTS latent payload is missing hidden_states.latent for req={rid}")
+        latent_seq = _normalize_latent_sequence(latent)
+        if latent_seq.numel() == 0:
+            raise ValueError(f"IndexTTS payload has an empty latent sequence for req={rid}")
+        if mel_seq.shape[0] != latent_seq.shape[0]:
+            raise ValueError(
+                f"IndexTTS mel/latent length mismatch for req={rid}: "
+                f"mel={mel_seq.shape[0]} latent={latent_seq.shape[0]}"
+            )
 
     meta = {
         "S_ref": _get_payload_value(pooling_output, "meta.S_ref", "meta", "S_ref"),
         "ref_mel": _get_payload_value(pooling_output, "meta.ref_mel", "meta", "ref_mel"),
         "style": _get_payload_value(pooling_output, "meta.style", "meta", "style"),
+        "duration_factor": _get_payload_value(
+            pooling_output,
+            "meta.duration_factor",
+            "meta",
+            "duration_factor",
+        ),
     }
-    return _build_s2mel_additional_information(mel_seq, latent_seq, meta, context="full_payload")
+    additional_information = _build_s2mel_additional_information(
+        mel_seq,
+        latent_seq,
+        meta,
+        use_gpt_latent=use_gpt_latent,
+        context="full_payload",
+    )
+    seed = _request_seed(request)
+    if seed is not None:
+        additional_information["seed"] = seed
+    return additional_information
+
+
+setattr(talker2s2mel_full_payload, "_suppress_client_multimodal_outputs", True)

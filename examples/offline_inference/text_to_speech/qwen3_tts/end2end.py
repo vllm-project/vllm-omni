@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+
 """Offline inference demo for Qwen3 TTS via vLLM Omni.
 
 Provides single and batch sample inputs for CustomVoice, VoiceDesign, and Base
@@ -16,6 +19,7 @@ import torch
 os.environ["VLLM_WORKER_MULTIPROC_METHOD"] = "spawn"
 
 from vllm_omni import AsyncOmni, Omni
+from vllm_omni.model_executor.models.qwen3_tts.text_lead import TextLeadError, text_lead
 from vllm_omni.utils.tracking_parser import TrackingArgumentParser
 
 logger = logging.getLogger(__name__)
@@ -130,7 +134,17 @@ def _estimate_prompt_len(
             spk_is_dialect=getattr(tcfg, "spk_is_dialect", None),
             estimate_ref_code_len=_estimate_ref_code_len,
         )
+    except TextLeadError:
+        raise  # the request's text_lead does not fit its prompt: a client error, not a reason for the fallback
     except Exception as exc:
+        # The fallback length fits no lead layout, and the lead went unchecked: refuse any lead, a malformed one too.
+        try:
+            lead = text_lead(additional_information)
+        except ValueError as lead_exc:
+            raise TextLeadError(str(lead_exc)) from lead_exc
+        if lead:
+            # The lead itself may be valid: the estimate failed, not the request.
+            raise RuntimeError(f"'text_lead' needs the prompt length estimate, which failed: {exc}") from exc
         logger.warning("Failed to estimate prompt length, using fallback 2048: %s", exc)
         return 2048
 
@@ -166,6 +180,9 @@ def get_custom_voice_query(use_batch_sample: bool = False) -> QueryResult:
                 "language": [language],
                 "speaker": [speaker],
                 "max_new_tokens": [2048],
+                # Optional Code2Wav emit opt-in under deploy.async_chunk.
+                # Independent of prompt-mode non_streaming_mode (#4198 / #6898).
+                "full_utterance_decode": [True],
             }
             inputs.append(
                 {
@@ -185,6 +202,7 @@ def get_custom_voice_query(use_batch_sample: bool = False) -> QueryResult:
             "speaker": [speaker],
             "instruct": [instruct],
             "max_new_tokens": [2048],
+            "full_utterance_decode": [True],
         }
         inputs = {
             "prompt_token_ids": [0] * _estimate_prompt_len(additional_information, model_name),
@@ -226,6 +244,7 @@ def get_voice_design_query(use_batch_sample: bool = False) -> QueryResult:
                 "instruct": [instruct],
                 "max_new_tokens": [2048],
                 "non_streaming_mode": [True],
+                "full_utterance_decode": [True],
             }
             inputs.append(
                 {
@@ -244,6 +263,7 @@ def get_voice_design_query(use_batch_sample: bool = False) -> QueryResult:
             "instruct": [instruct],
             "max_new_tokens": [2048],
             "non_streaming_mode": [True],
+            "full_utterance_decode": [True],
         }
         inputs = {
             "prompt_token_ids": [0] * _estimate_prompt_len(additional_information, model_name),
@@ -291,6 +311,7 @@ def get_base_query(use_batch_sample: bool = False, mode_tag: str = "icl") -> Que
                 "language": [language],
                 "x_vector_only_mode": [x_vector_only_mode],
                 "max_new_tokens": [2048],
+                "full_utterance_decode": [True],
             }
             inputs.append(
                 {
@@ -307,6 +328,7 @@ def get_base_query(use_batch_sample: bool = False, mode_tag: str = "icl") -> Que
             "language": [syn_lang_single],
             "x_vector_only_mode": [x_vector_only_mode],
             "max_new_tokens": [2048],
+            "full_utterance_decode": [True],
         }
         inputs = {
             "prompt_token_ids": [0] * _estimate_prompt_len(additional_information, model_name),
@@ -391,7 +413,7 @@ def main(args):
     for batch_start in range(0, len(inputs), batch_size):
         batch = inputs[batch_start : batch_start + batch_size]
         for stage_outputs in omni.generate(batch):
-            output = stage_outputs.request_output
+            output = stage_outputs
             _save_wav(output_dir, output.request_id, output.outputs[0].multimodal_output)
 
 
@@ -412,7 +434,7 @@ async def main_streaming(args):
         t_prev = t_start
         chunk_idx = 0
         async for stage_output in omni.generate(prompt, request_id=request_id):
-            mm = stage_output.request_output.outputs[0].multimodal_output
+            mm = stage_output.outputs[0].multimodal_output
             if not stage_output.finished:
                 t_now = time.perf_counter()
                 audio = mm.get("audio")
@@ -467,12 +489,6 @@ def parse_args():
         help="Timeout for initializing stages in seconds (default: 300)",
     )
     parser.add_argument(
-        "--shm-threshold-bytes",
-        type=int,
-        default=65536,
-        help="Threshold for using shared memory in bytes (default: 65536)",
-    )
-    parser.add_argument(
         "--output-dir",
         default="output_audio",
         help="Output directory for generated wav files (default: output_audio).",
@@ -490,10 +506,10 @@ def parse_args():
         help="Path to a .txt file with one prompt per line (preferred).",
     )
     parser.add_argument(
-        "--stage-configs-path",
+        "--deploy-config",
         type=str,
         default=None,
-        help="Path to a stage configs file.",
+        help="Path to a deploy config YAML.",
     )
     parser.add_argument(
         "--audio-path",

@@ -7,29 +7,37 @@ This directory contains examples for running offline inference with Step-Audio2 
 Step-Audio2 is a two-stage audio model:
 
 - **Stage 0 (Thinker)**: Audio understanding → Text + Audio tokens
-  - Input: Audio (16kHz)
-  - Output: Text transcription + Audio tokens for synthesis
+    - Input: Audio (16kHz)
+    - Output: Text transcription + Audio tokens for synthesis
 
 - **Stage 1 (Token2Wav)**: Audio synthesis
-  - Input: Audio tokens + Speaker prompt wav
-  - Output: Synthesized audio waveform (24kHz)
+    - Input: Audio tokens + Speaker prompt wav
+    - Output: Synthesized audio waveform (24kHz)
+
+Long audio inputs are automatically split into chunks of up to 25 seconds before encoding,
+following the [official implementation](https://github.com/stepfun-ai/Step-Audio2/issues/65#issuecomment-3349733269).
+Pass the full audio as a single input item; no caller-side splitting is needed.
+Each audio item is limited to 60 seconds, based on the upstream guidance about quality
+beyond one minute. Longer inputs raise `ValueError` instead of being truncated.
 
 ## Hardware Requirements
 
 | Mode | GPU Configuration | VRAM Required |
-|------|-------------------|---------------|
+| ------ | ------------------- | --------------- |
 | ASR (S2T) | 1x GPU | ~20-25GB |
 | TTS/S2ST (single GPU) | 1x GPU | ~40-50GB |
 | TTS/S2ST (multi GPU) | 2x GPU | GPU0: ~28GB, GPU1: ~22GB |
 
 **Tested on:**
+
 - 1x NVIDIA H100 80GB (single-card S2ST)
 - 2x NVIDIA A10 40GB (multi-card S2ST)
 
 **Notes:**
+
 - Single GPU mode requires high VRAM due to both stages sharing memory
 - Multi GPU mode separates Stage 0 (Thinker) and Stage 1 (Token2Wav) across GPUs
-- VRAM usage can be adjusted via `gpu_memory_utilization` in stage config
+- VRAM usage can be adjusted via `gpu_memory_utilization` in the deploy config
 
 ## Performance Benchmark
 
@@ -38,18 +46,20 @@ Step-Audio2 is a two-stage audio model:
 Single request latency comparison between vLLM-Omni and official Step-Audio2 implementation.
 
 | Task | Tokens | vllm-omni | Step-Audio2 | Speedup |
-|------|--------|-----------|-------------|---------|
+| ------ | -------- | ----------- | ------------- | --------- |
 | S2ST | ~85 | 5.45s | 7.36s | **1.35x** |
 | S2ST | ~160 | 6.67s | 13.92s | **2.09x** |
 | S2ST | ~315 | 9.42s | 31.50s | **3.34x** |
 | TTS | ~1024 | 16.65s | ~87s | **~5.2x** |
 
 **Key observations:**
+
 - Speedup increases with sequence length due to vLLM's efficient KV cache management
 - TTS (pure generation) shows the largest speedup (~5x)
 - S2ST benefits from optimized multi-stage pipeline
 
 **Benchmark environment:**
+
 - GPU: NVIDIA H100 80GB (single card)
 - Model: Step-Audio-2-mini
 - Warmup: 1 run, Measured: 3 runs (averaged)
@@ -59,12 +69,13 @@ Single request latency comparison between vLLM-Omni and official Step-Audio2 imp
 Comparison between sequential (non-async) and async chunk modes via `/v1/audio/speech` TTS endpoint.
 
 | Mode | Mean TTFP | Mean E2E | Mean RTF | Audio Throughput |
-|------|-----------|----------|----------|-----------------|
+| ------ | ----------- | ---------- | ---------- | ----------------- |
 | Sequential | 4316ms | 4316ms | 0.938 | 1.07x realtime |
 | **Async Chunk** | **1437ms** | 4362ms | 0.949 | 1.06x realtime |
 | **Improvement** | **-67% (3x faster)** | ~same | ~same | ~same |
 
 **Key observations:**
+
 - Async chunk reduces **time-to-first-audio (TTFP) by 67%** (4.3s → 1.4s)
 - E2E latency remains comparable — async chunk overlaps Thinker decode with Token2Wav synthesis
 - RTF < 1 in both modes (real-time capable)
@@ -72,6 +83,7 @@ Comparison between sequential (non-async) and async chunk modes via `/v1/audio/s
 - Async chunk mode: Token2Wav starts after first 28 tokens (chunk_size=25 + lookahead=3)
 
 **Benchmark environment:**
+
 - GPU: 4x NVIDIA RTX 3090 24GB (TP=2 for Thinker, 1 GPU for Token2Wav)
 - Model: Step-Audio-2-mini
 - Endpoint: `/v1/audio/speech` (10 prompts, concurrency=1)
@@ -105,8 +117,13 @@ python end2end.py --query-type audio_to_text --model stepfun-ai/Step-Audio-2-min
 
 Models will be cached in `~/.cache/huggingface/hub/` for future use.
 
-**Supported model**:
-- `stepfun-ai/Step-Audio-2-mini`
+**Supported models and recommended task mapping** (matching upstream Step-Audio2):
+
+| Task | Recommended Checkpoint | `--query-type` | Default Deploy Config |
+| --- | --- | --- | --- |
+| **ASR / S2ST** | `stepfun-ai/Step-Audio-2-mini` | `audio_to_text`, `audio_to_audio` | `step_audio_2_asr.yaml` / `step_audio_2.yaml` |
+| **Verbatim TTS** | `stepfun-ai/Step-Audio-2-mini-Base` | `text_to_audio` | `step_audio_2_base.yaml` |
+| **Deep-Thinking Speech (2-pass)** | `stepfun-ai/Step-Audio-2-mini-Think` | `think` | `step_audio_2_think.yaml` |
 
 ### Option 2: Manual Download (for offline use)
 
@@ -121,7 +138,8 @@ python end2end.py --query-type audio_to_text --model ./models/Step-Audio-2-mini
 ```
 
 Ensure the model directory contains:
-```
+
+```text
 Step-Audio-2-mini/
 ├── config.json
 ├── model.safetensors (or pytorch_model.bin)
@@ -160,48 +178,54 @@ python end2end.py --query-type audio_to_text \
 
 **Output**: Text transcription saved to `output_step_audio2/00000_text.txt`
 
-### 2. Text to Audio (TTS - Speech Synthesis)
+### 2. Text to Audio (TTS - Speech Synthesis, Recommended: `Step-Audio-2-mini-Base`)
 
-Convert text to speech:
+Convert text to speech using upstream `examples-base.py`'s two-segment `prompt_token_ids` encoding. Offline `--query-type text_to_audio` requires `Step-Audio-2-mini-Base` (or an explicit `--deploy-config` setting `step_audio2_variant: base`) and raises an error for non-Base checkpoints (for `Step-Audio-2-mini`, use online `/v1/audio/speech` or `/v1/chat/completions`):
 
 ```bash
-# Basic TTS (model auto-downloads)
+# Step-Audio-2-mini-Base (default for --query-type text_to_audio)
 python end2end.py --query-type text_to_audio \
-    --text "Hello, this is a test of Step Audio 2 synthesis." \
-    --model stepfun-ai/Step-Audio-2-mini
+    --text "你好呀，我是你的AI助手，很高兴认识你！" \
+    --model stepfun-ai/Step-Audio-2-mini-Base
 ```
 
 **Note**: Speaker voice is controlled by the `STEP_AUDIO2_DEFAULT_PROMPT_WAV` environment variable or the default prompt wav bundled with the model.
 
 **Output**:
+
 - Text: `output_step_audio2/00000_text.txt`
 - Audio: `output_step_audio2/00000_output.wav` (24kHz)
 
-### 3. Audio to Audio (Voice Conversion)
+### 3. Audio to Audio (S2ST)
 
 Process input audio and generate output audio:
 
 ```bash
-# Basic voice conversion (model auto-downloads)
+# Speech-to-speech (Step-Audio-2-mini)
 python end2end.py --query-type audio_to_audio \
     --audio-path /path/to/source_audio.wav \
     --model stepfun-ai/Step-Audio-2-mini
 ```
 
-This mode:
-1. Understands the content in `--audio-path` (source)
-2. Generates audio output with the default voice
+### 4. Deep-Thinking Speech Dialogue (2-pass, `Step-Audio-2-mini-Think`)
 
-**Note**: To use a custom speaker voice, set the `STEP_AUDIO2_DEFAULT_PROMPT_WAV` environment variable.
+Matches upstream `examples-think.py`: Pass 1 generates `<think>...</think>` reasoning text and Pass 2 appends `</think>\n\n<tts_start>` to generate the spoken response stopping at `<|EOT|>` (`151665`):
+
+```bash
+python end2end.py --query-type think \
+    --audio-path /path/to/question.wav \
+    --model stepfun-ai/Step-Audio-2-mini-Think
+```
+
+**Output**:
+
+- Reasoning trace: `output_step_audio2/00000_think.txt`
+- Final text: `output_step_audio2/00000_text.txt`
+- Final audio: `output_step_audio2/00000_output.wav` (24kHz)
 
 ### Advanced Options
 
 ```bash
-# Use custom stage configuration
-python end2end.py --query-type audio_to_text \
-    --model stepfun-ai/Step-Audio-2-mini \
-    --stage-configs-path /path/to/custom_config.yaml
-
 # Use custom deploy configuration
 python end2end.py --query-type audio_to_text \
     --model stepfun-ai/Step-Audio-2-mini \
@@ -243,29 +267,34 @@ python end2end.py --query-type text_to_audio \
 
 ### Deploy Configuration
 
-The default configuration (`vllm_omni/deploy/step_audio_2.yaml`) uses:
+`end2end.py` automatically selects the matching deploy config in `vllm_omni/deploy/` unless `--deploy-config` is provided:
 
-- **Stage 0 (Thinker)**: GPUs 0-1 with tensor parallel size 2, 70% memory
-- **Stage 1 (Token2Wav)**: GPU 1, 20% memory
+- `step_audio_2.yaml`: Default 2-stage config for `Step-Audio-2-mini` (`Stage 0` Thinker on GPUs 0-1 with `tensor_parallel_size: 2` and 70% memory; `Stage 1` Token2Wav on GPU 1 with 20% memory)
+- `step_audio_2_asr.yaml`: Single-stage Thinker-only config used for `--query-type audio_to_text`
+- `step_audio_2_base.yaml`: Inherits `step_audio_2.yaml` and sets `step_audio2_variant: base` for `Step-Audio-2-mini-Base`
+- `step_audio_2_think.yaml`: Inherits `step_audio_2.yaml`, selects the `step_audio_2_think` pipeline (enforcing `<|EOT|>` / `151665` stopping), sets `step_audio2_variant: think`, and raises default `max_tokens` to `2048`
 
-For **single GPU** setup, edit a deploy config copy to use `devices: "0"` for both stages.
+For **single GPU** setup, edit a deploy config copy to use `devices: "0"` and `tensor_parallel_size: 1`.
 
 ### Sampling Parameters
 
 - **Thinker (Stage 0)**:
-  - Temperature: 0.7 (balanced creativity)
-  - Top-p: 0.9
-  - Max tokens: 1024 (configurable)
+    - Temperature: 0.7 (balanced creativity)
+    - Top-p: 0.9
+    - Max tokens: 2048 for `think`, 1024 otherwise (configurable via `--max-tokens`)
+    - Repetition penalty: `1.0` for TTS (`Step-Audio-2-mini-Base`), `1.05` for ASR / Think, `1.1` for S2ST
+    - Stop tokens: `step_audio_2_think` enforces `<|EOT|>` (`151665`); Think Pass 1 also sets `stop=["</think>"]`
 
 - **Token2Wav (Stage 1)**:
-  - Temperature: 0.0 (deterministic)
-  - Operates in generation mode (not sampling)
+    - Temperature: 0.0 (deterministic)
+    - Operates in generation mode (not sampling)
 
 ## Common Issues
 
 ### 1. ImportError: No module named 's3tokenizer'
 
 **Solution**: Install Step-Audio2 package:
+
 ```bash
 pip install step-audio2
 ```
@@ -273,10 +302,12 @@ pip install step-audio2
 ### 2. FileNotFoundError: prompt_wav file not found
 
 **Solution**: Set the `STEP_AUDIO2_DEFAULT_PROMPT_WAV` environment variable to a valid audio file:
+
 ```bash
 export STEP_AUDIO2_DEFAULT_PROMPT_WAV=/path/to/speaker.wav
 python end2end.py --query-type text_to_audio --text "Hello"
 ```
+
 Or ensure the default prompt wav (`default_female.wav`) exists in your model directory.
 
 ### 3. FileNotFoundError: token2wav models not found
@@ -286,6 +317,7 @@ Or ensure the default prompt wav (`default_female.wav`) exists in your model dir
 ### 4. CUDA Out of Memory
 
 **Solutions**:
+
 - Use single GPU mode (set both stages to `devices: "0"`)
 - Reduce `gpu_memory_utilization` in config
 - Reduce `max_num_batched_tokens`
@@ -294,6 +326,7 @@ Or ensure the default prompt wav (`default_female.wav`) exists in your model dir
 ### 5. Model not found in registry
 
 **Solution**: Ensure you're using vLLM-Omni's entry point with `--omni` flag or install vllm-omni properly:
+
 ```bash
 pip install vllm-omni
 ```
@@ -302,8 +335,9 @@ pip install vllm-omni
 
 The script generates files in the output directory (default: `output_step_audio2/`):
 
-```
+```text
 output_step_audio2/
+├── 00000_think.txt       # Reasoning trace from Thinker Pass 1 (--query-type think only)
 ├── 00000_text.txt        # Text output from Thinker stage
 ├── 00000_output.wav      # Audio output from Token2Wav stage (24kHz)
 ├── 00001_text.txt        # (if multiple prompts)
@@ -327,6 +361,7 @@ The Token2Wav stage requires a speaker prompt wav for voice conditioning. It is 
 3. `{model_dir}/default_female.wav`
 
 If none are found, set the environment variable explicitly:
+
 ```bash
 export STEP_AUDIO2_DEFAULT_PROMPT_WAV=/path/to/speaker.wav
 ```
@@ -352,11 +387,11 @@ python end2end.py --query-type audio_to_text \
 # 2. Check the transcription
 cat ./outputs/00000_text.txt
 
-# 3. TTS: Synthesize new speech (with custom voice)
+# 3. TTS: Synthesize new speech (with custom voice using Step-Audio-2-mini-Base)
 STEP_AUDIO2_DEFAULT_PROMPT_WAV=./speaker_samples/female_voice.wav \
 python end2end.py --query-type text_to_audio \
     --text "The quick brown fox jumps over the lazy dog" \
-    --model ./models/Step-Audio-2-mini \
+    --model ./models/Step-Audio-2-mini-Base \
     --output-dir ./outputs
 
 # 4. Listen to the result
@@ -365,6 +400,10 @@ python end2end.py --query-type text_to_audio \
 
 ## References
 
+- [Step-Audio-2-mini-Base Guide](../../../docs/models/step_audio2_base.md)
+- [Step-Audio-2-mini-Think Guide](../../../docs/models/step_audio2_think.md)
 - [Step-Audio2 Paper](https://arxiv.org/abs/2507.16632)
 - [vLLM-Omni Documentation](https://vllm-omni.readthedocs.io)
-- [Model on HuggingFace](https://huggingface.co/stepfun-ai/Step-Audio-2-mini)
+- [Step-Audio-2-mini on HuggingFace](https://huggingface.co/stepfun-ai/Step-Audio-2-mini)
+- [Step-Audio-2-mini-Base on HuggingFace](https://huggingface.co/stepfun-ai/Step-Audio-2-mini-Base)
+- [Step-Audio-2-mini-Think on HuggingFace](https://huggingface.co/stepfun-ai/Step-Audio-2-mini-Think)

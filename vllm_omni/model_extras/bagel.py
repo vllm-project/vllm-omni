@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 from __future__ import annotations
 
@@ -48,6 +48,25 @@ def build_image_to_image_prompt(
     if negative_prompt is not None:
         img_prompt["negative_prompt"] = negative_prompt
     return img_prompt
+
+
+def build_x_to_text_prompt(
+    model: str,
+    prompt: str,
+    has_image: bool,
+) -> tuple[dict[str, Any], list[int] | None]:
+    """Build BAGEL's chat prompt for text-output tasks."""
+    del model
+    image_token = "<|image_pad|>" if has_image else ""
+    text = prompt.removeprefix("<|im_start|>").removesuffix("<|im_end|>")
+    framed_text = f"<|im_start|>{text}<|im_end|>" if text else ""
+    return (
+        {
+            "prompt": f"{image_token}{framed_text}<|im_start|>",
+            "modalities": ["text"],
+        },
+        None,
+    )
 
 
 BAGEL_EXTRA_BODY_PARAMS = frozenset(

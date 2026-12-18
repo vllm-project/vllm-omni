@@ -1,14 +1,49 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
+from copy import deepcopy
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 # Use the new import path for initialization utilities
+from vllm_omni.distributed.omni_connectors.utils.config import (
+    stage_receives_chunks,
+    stage_sends_async_output,
+)
 from vllm_omni.distributed.omni_connectors.utils.initialization import load_omni_transfer_config
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
+
+
+@pytest.mark.parametrize("platform", ["cuda", "npu", None])
+@pytest.mark.parametrize("legacy", [False, True])
+def test_platform_connector_overrides_merge_without_mutating_input(monkeypatch, platform, legacy):
+    from vllm_omni.platforms import current_omni_platform
+
+    monkeypatch.setattr(current_omni_platform, "device_name", platform)
+    connectors = {"shm": {"name": "SharedMemoryConnector", "extra": {"common": 1, "tuned": False}}}
+    stages = [
+        {"stage_id": 0, "output_connectors": {"to_stage_1": "shm"}},
+        {"stage_id": 1, "input_connectors": {"from_stage_0": "shm"}},
+    ]
+    config = (
+        {"runtime": {"connectors": connectors}, "stage_args": stages}
+        if legacy
+        else {
+            "connectors": connectors,
+            "stages": stages,
+        }
+    )
+    config["platforms"] = {"cuda": {"connectors": {"shm": {"extra": {"tuned": True}}}}}
+    original = deepcopy(config)
+    transfer = load_omni_transfer_config(config_dict=config)
+    spec = transfer.connectors[("0", "1")]
+    assert spec.name == "SharedMemoryConnector"
+    assert spec.extra["common"] == 1
+    assert spec.extra["tuned"] is (platform == "cuda")
+    assert config == original
 
 
 def get_config_files():
@@ -38,6 +73,27 @@ def get_config_files():
 config_files = get_config_files()
 
 
+@pytest.mark.parametrize(
+    ("role", "stage_id", "receives", "sends"),
+    [
+        ("sender", 0, False, True),
+        ("receiver", 1, True, False),
+        ("none", 1, False, False),
+        (None, 0, True, False),
+        (None, None, True, True),
+    ],
+)
+def test_stage_chunk_direction_helpers(role, stage_id, receives, sends):
+    extra = {} if role is None else {"role": role}
+    model_config = SimpleNamespace(
+        stage_id=stage_id,
+        stage_connector_config={"extra": extra},
+    )
+
+    assert stage_receives_chunks(model_config) is receives
+    assert stage_sends_async_output(model_config) is sends
+
+
 @pytest.mark.skipif(len(config_files) == 0, reason="No config files found or directory missing")
 @pytest.mark.parametrize("yaml_file", config_files, ids=lambda p: p.name)
 def test_load_qwen_yaml_configs(yaml_file):
@@ -48,7 +104,6 @@ def test_load_qwen_yaml_configs(yaml_file):
     print(f"Testing config load: {yaml_file.name}")
     try:
         # Attempt to load the config
-        # default_shm_threshold doesn't matter much for loading correctness, using default
         config = load_omni_transfer_config(yaml_file)
 
         assert config is not None, "Config should not be None"

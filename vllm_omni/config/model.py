@@ -1,13 +1,18 @@
-from dataclasses import MISSING, field
-from typing import Any
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
+import copy
+from dataclasses import MISSING, field
+from typing import Any, Literal
+
+from huggingface_hub.errors import LocalEntryNotFoundError
 from pydantic import ConfigDict, TypeAdapter
+from transformers import AutoConfig, PretrainedConfig
 from vllm.config import ModelConfig
-from vllm.config.utils import config
+from vllm.config.utils import CompileFactors, config
 from vllm.logger import init_logger
 from vllm.transformers_utils.config import (
     get_hf_text_config,
-    thinker_uses_mrope,
 )
 from vllm.transformers_utils.model_arch_config_convertor import (
     ModelArchConfigConvertorBase,
@@ -15,7 +20,48 @@ from vllm.transformers_utils.model_arch_config_convertor import (
 
 import vllm_omni.model_executor.models as me_models
 
+_HANDOFF_LOAD_ERRORS: tuple[type[Exception], ...] = (OSError, ValueError, ImportError)
+try:
+    from huggingface_hub.errors import StrictDataclassError
+except ImportError:
+    pass
+else:
+    _HANDOFF_LOAD_ERRORS += (StrictDataclassError,)
+
 logger = init_logger(__name__)
+
+_QWEN3_TTS_TASK_TYPES = frozenset({"CustomVoice", "VoiceDesign", "Base"})
+_QWEN3_OMNI_TALKER_PRODUCERS = frozenset(
+    {
+        "vllm_omni.model_executor.stage_input_processors.qwen3_omni.thinker2talker_async_chunk",
+        "vllm_omni.model_executor.stage_input_processors.qwen3_omni.thinker2talker_full_payload",
+    }
+)
+
+
+def load_outer_hf_config(model_config: ModelConfig) -> PretrainedConfig:
+    """Load the checkpoint config at startup, including fields upstream unwrapped."""
+    source = (
+        getattr(model_config, "hf_config_path", None)
+        or getattr(model_config.hf_config, "name_or_path", None)
+        or model_config.model
+    )
+    kwargs = {
+        "revision": getattr(model_config, "_hf_config_revision", None) or model_config.revision,
+        "trust_remote_code": bool(model_config.trust_remote_code),
+        "code_revision": getattr(model_config, "code_revision", None),
+    }
+    token = getattr(model_config, "hf_token", None)
+    if token is not None:
+        kwargs["token"] = token
+    try:
+        return AutoConfig.from_pretrained(source, local_files_only=True, **kwargs)
+    except OSError as exc:
+        # Transformers wraps a cache miss in OSError. Other I/O errors, such
+        # as malformed cached JSON, cannot be fixed by retrying online.
+        if not isinstance(exc, LocalEntryNotFoundError) and not isinstance(exc.__cause__, LocalEntryNotFoundError):
+            raise
+    return AutoConfig.from_pretrained(source, **kwargs)
 
 
 class OmniModelArchConfigConvertor(ModelArchConfigConvertorBase):
@@ -91,6 +137,7 @@ class OmniModelConfig(ModelConfig):
          hf_text_config: The sub text_config of the model's hf_config (default: None)
          stage_id: Identifier for the stage in a multi-stage pipeline (default: 0)
          async_chunk: If set to True, perform async chunk
+         session_mode: Request lifecycle mode, either turn-based or duplex
          model_stage: Stage type identifier, e.g., "thinker" or "talker"
              (default: "thinker")
          model_arch: Model architecture name
@@ -98,11 +145,11 @@ class OmniModelConfig(ModelConfig):
          worker_type: Model Type, e.g., "ar" or "generation"
          engine_output_type: Optional output type specification for the engine.
              Used to route outputs to appropriate processors (e.g., "image",
-             "audio", "latents"). If None, output type is inferred.
+             "audio", "latent", "token_ids"). If None, output type is inferred.
          stage_connector_config: Stage connector configuration dictionary.
              Contains "name" (connector name), "extra" (extra connector config).
-         task_type: Default task type for TTS models (CustomVoice, VoiceDesign, or Base).
-             If not specified, will be inferred from model path.
+         task_type: Model-defined startup task type. Each model validates its
+             supported values and applies the corresponding behavior.
 
 
     The correct way to initialize this class is via vLLM config, as most
@@ -118,13 +165,33 @@ class OmniModelConfig(ModelConfig):
     """
 
     stage_id: int = 0
+    # Match the upstream derived field while its value is replaced per stage.
+    hf_text_config: PretrainedConfig = field(init=False)
     async_chunk: bool = False
+    session_mode: str = "turn"
+    retains_state_across_chunks: bool = False
+    supports_pending_generation: bool = False
+    supports_running_prefix_cache_reset: bool = True
+    recompute_preemption: Literal["allow", "fail"] = "allow"
+    use_v2_model_runner: bool = True
+    supports_native_mrv2_data_plane: bool = False
+    supports_duplex_mrv2: bool = False
+    supports_live_sessions: bool = False
     # Stage-1 active stream slots; 0 keeps legacy chunk-level round-robin.
     active_stream_window: int = 0
+    duplex_max_sessions: int = 1
     model_stage: str = "thinker"
     model_arch: str | None = None
     worker_type: str | None = None
     engine_output_type: str | None = None
+    # Optional dotted path of a per-stage pooling-output decoder applied
+    # worker-side before IPC. Read by the AR scheduler.
+    pooling_output_decoder: str | None = None
+    final_output: bool = False
+    # True when at least one downstream stage consumes this stage's outputs.
+    # Single-stage / terminal deployments (e.g. Thinker-only) set this to False
+    # so models can skip building and copying inter-stage-only latent tensors.
+    has_downstream_stages: bool = True
     hf_config_name: str | None = None
     custom_process_next_stage_input_func: str | None = None
     stage_connector_config: dict[str, Any] = field(
@@ -134,11 +201,49 @@ class OmniModelConfig(ModelConfig):
         }
     )
     subtalker_sampling_params: dict[str, Any] | None = None
+    silence_ban_frames: int = 0
     omni_kv_config: dict | None = None
+    dit_load_aware_config: dict[str, Any] | None = None
     codec_frame_rate_hz: float | None = None
     task_type: str | None = None
     enable_sleep_mode: bool = False
     has_sampling_extra_args: bool = False
+    # Key names (not values) of the stage's default sampling ``extra_args``.
+    # Engine-core code runs before any request arrives, so this is the only
+    # place it can learn which request-shaping conventions a stage uses (e.g.
+    # ``cfg_role`` for classifier-free-guidance request pairs).
+    sampling_extra_args_keys: tuple[str, ...] = ()
+    requires_full_payload_input: bool = False
+    scheduling_metadata_adapter: str | None = None
+    #: Dotted class path for this stage's optional scheduler window policy.
+    scheduler_window_policy: str | None = None
+
+    def compile_factors(self) -> CompileFactors:
+        """Compile factors for the Omni Model config, used for the compile cache.
+
+        v0.34 replaced ``ModelConfig.compute_hash``/``VllmConfig.compute_hash``
+        with ``compile_factors()`` + ``vllm.config.utils.hash_config``; this
+        ports the connector normalization that used to live in the removed
+        ``compute_hash`` override.
+        """
+        from vllm_omni.distributed.omni_connectors.utils.config import connector_hash_factors
+
+        # Remove hash factors on a copy of the object, then use the mutated copy to get the factors.
+        # This is a workaround to vLLM's ModelConfig not having a clean way of changing its config
+        # factors.
+        hashed = copy.copy(self)
+
+        # connector config are handled here to ensure UUIDs don't cause compile cache misses
+        hashed.stage_connector_config = connector_hash_factors(self.stage_connector_config)
+        if self.omni_kv_config and self.omni_kv_config.get("connector_config"):
+            # Create a copy of the omni kv config dict, since the hashed object is a shallow copy
+            hashed.omni_kv_config = dict(self.omni_kv_config)
+            hashed.omni_kv_config["connector_config"] = connector_hash_factors(self.omni_kv_config["connector_config"])
+
+        factors = super(OmniModelConfig, hashed).compile_factors()
+        # Window policies run in the scheduler and do not change the model graph.
+        factors.pop("scheduler_window_policy", None)
+        return factors
 
     @property
     def registry(self):
@@ -146,7 +251,10 @@ class OmniModelConfig(ModelConfig):
 
     @property
     def architectures(self) -> list[str]:
-        if self.model_arch is not None:
+        # Falsy (None or "") means "no stage override": fall back to the
+        # checkpoint config's own architectures. The stage-config builder
+        # emits None; "" is tolerated for legacy callers.
+        if self.model_arch:
             return [self.model_arch]
         return super().architectures
 
@@ -156,10 +264,9 @@ class OmniModelConfig(ModelConfig):
             # talker_config/thinker_config/etc
             stage_config = getattr(self.hf_config, self.hf_config_name, None)
             if stage_config is None:
-                # Check the named sub-config's text_config directly.
-                # Handles mrope resolution of stage-specific cls
-                # (e.g., talker runs as a standalone cls)
-                return thinker_uses_mrope(self.hf_config)
+                # The config itself is the stage (a standalone stage cls, or a checkpoint
+                # upstream unwrapped to the bare thinker config): use its own text config.
+                return super().uses_mrope
         return super().uses_mrope
 
     @property
@@ -170,6 +277,14 @@ class OmniModelConfig(ModelConfig):
             if override is not None:
                 return override
         return super().embedding_size
+
+    def get_inputs_embeds_size(self) -> int:
+        if self.hf_config_name is not None:
+            stage_config = getattr(self.hf_config, self.hf_config_name, None)
+            override = getattr(stage_config, "embedding_size", None)
+            if override is not None:
+                return override
+        return super().get_inputs_embeds_size()
 
     def get_model_arch_config(self):
         # For multi-stage omni models, use a stage-aware convertor so that
@@ -185,7 +300,7 @@ class OmniModelConfig(ModelConfig):
             return convertor.convert()
         return super().get_model_arch_config()
 
-    def draw_hf_text_config(self):
+    def draw_hf_text_config(self) -> PretrainedConfig:
         # transformers' get_text_config method is used to get the text config from thinker_config.
         # to handle the case that each model stage has their own text config,
         # we need to draw the text config from the corresponding model stage.
@@ -196,12 +311,71 @@ class OmniModelConfig(ModelConfig):
             stage_config = getattr(self.hf_config, self.hf_config_name)
             return stage_config.get_text_config()
         except AttributeError:
-            # Fallback: if the attribute doesn't exist, use the default get_hf_text_config
-            logger.warning(
-                f"Config attribute '{self.hf_config_name}' not found in hf_config, "
-                "falling back to default get_hf_text_config"
+            pass
+        # Upstream get_config unwraps thinker checkpoints to the bare thinker config;
+        # draw the stage text config from the checkpoint's top-level config.
+        top_config = getattr(self, "_qwen3_omni_handoff_config", None)
+        if top_config is None and getattr(self.hf_config, "name_or_path", None):
+            try:
+                top_config = load_outer_hf_config(self)
+            except Exception as e:
+                logger.debug("Failed to reload top-level config: %s", e)
+        stage_config = getattr(top_config, self.hf_config_name, None)
+        if stage_config is not None:
+            return stage_config.get_text_config()
+        logger.warning(
+            f"Config attribute '{self.hf_config_name}' not found in hf_config, "
+            "falling back to default get_hf_text_config"
+        )
+        return get_hf_text_config(self.hf_config)
+
+    def _init_qwen3_omni_handoff_config(self) -> None:
+        if self.custom_process_next_stage_input_func not in _QWEN3_OMNI_TALKER_PRODUCERS:
+            return
+
+        config = self.hf_config
+        if getattr(config, "talker_config", None) is None:
+            try:
+                config = load_outer_hf_config(self)
+            except _HANDOFF_LOAD_ERRORS as exc:
+                raise ValueError("Could not load the Qwen3-Omni Talker handoff config") from exc
+
+        talker = getattr(config, "talker_config", None)
+        accept_layer = getattr(talker, "accept_hidden_layer", None)
+        if not isinstance(accept_layer, int) or isinstance(accept_layer, bool):
+            raise ValueError("Qwen3-Omni Talker handoff config requires talker_config.accept_hidden_layer")
+        thinker = getattr(config, "thinker_config", None)
+        thinker_text_config = thinker.get_text_config() if thinker is not None else self.hf_text_config
+        num_hidden_layers = getattr(thinker_text_config, "num_hidden_layers", None)
+        if not isinstance(num_hidden_layers, int) or isinstance(num_hidden_layers, bool) or num_hidden_layers <= 0:
+            raise ValueError("Qwen3-Omni Talker handoff config requires a positive Thinker num_hidden_layers")
+        if not 0 <= accept_layer < num_hidden_layers:
+            raise ValueError(
+                f"Qwen3-Omni Talker handoff config has accept_hidden_layer={accept_layer}; "
+                f"valid Thinker layer range is [0, {num_hidden_layers})"
             )
-            return get_hf_text_config(self.hf_config)
+        for section, name in (
+            (config, "im_start_token_id"),
+            (config, "user_token_id"),
+            (thinker, "audio_token_id"),
+            (thinker, "image_token_id"),
+            (thinker, "video_token_id"),
+        ):
+            token_id = getattr(section, name, None)
+            if not isinstance(token_id, int) or isinstance(token_id, bool):
+                raise ValueError(f"Qwen3-Omni Talker handoff config requires {name}")
+
+        # Startup state carried with the model config when spawning a worker.
+        # Keep it out of dataclass fields, engine kwargs and compile factors.
+        self._qwen3_omni_handoff_config = config
+
+    def _validate_startup_task_type(self) -> None:
+        """Validate startup-only task selectors owned by an AR model."""
+        if self.model_arch != "Qwen3TTSTalkerForConditionalGenerationARVLLM" or self.task_type is None:
+            return
+        if self.task_type not in _QWEN3_TTS_TASK_TYPES:
+            supported = ", ".join(sorted(_QWEN3_TTS_TASK_TYPES))
+            raise ValueError(f"Qwen3-TTS --task-type must be one of {supported}; got {self.task_type!r}")
 
     def _patch_qwen3_tts(self):
         """Patches the value of `position_id_per_seconds` in Qwen3's
@@ -241,6 +415,22 @@ class OmniModelConfig(ModelConfig):
             if self.disable_sliding_window and self.hf_text_config is not None:
                 self.hf_text_config.sliding_window = None
 
+    def __post_init__(self, *args: Any) -> None:
+        super().__post_init__(*args)
+        self._initialize_omni_config()
+
+    def _initialize_omni_config(self) -> None:
+        if self.codec_frame_rate_hz is None and self.model_arch == "Qwen3TTSTalkerForConditionalGenerationARVLLM":
+            self._patch_qwen3_tts()
+
+        self._init_qwen3_omni_handoff_config()
+        self._maybe_override_text_config()
+        self._validate_startup_task_type()
+        self._validate_response_judge_config()
+
+        if self.hf_config is not None:
+            self.hf_config.architectures = self.architectures
+
     @classmethod
     def from_vllm_model_config(cls, model_config: ModelConfig, **omni_kwargs):
         """Create OmniModelConfig from an existing vLLM ModelConfig
@@ -261,20 +451,18 @@ class OmniModelConfig(ModelConfig):
         omni_cfg = object.__new__(cls)
         omni_cfg.__dict__.update(model_config.__dict__)
         omni_cfg.__dict__.update(omni_kwargs)
+        omni_cfg.__dict__.pop("_qwen3_omni_handoff_config", None)
 
-        # Apply any model specific patches or necessary overrides
-        if (
-            omni_cfg.codec_frame_rate_hz is None
-            and omni_cfg.model_arch == "Qwen3TTSTalkerForConditionalGenerationARVLLM"
-        ):
-            omni_cfg._patch_qwen3_tts()
-
-        omni_cfg._maybe_override_text_config()
-
-        if omni_cfg.hf_config is not None:
-            omni_cfg.hf_config.architectures = omni_cfg.architectures
-
+        omni_cfg._initialize_omni_config()
         return omni_cfg
+
+    def _validate_response_judge_config(self) -> None:
+        if self.model_stage != "response_judge":
+            return
+        # Reject a bad judge configuration at startup, not on the first turn.
+        from vllm_omni.engine.duplex.response_judge import JudgeSpec
+
+        JudgeSpec.for_model_config(self)
 
     @classmethod
     def _validate_omni_fields(cls, **omni_kwargs):

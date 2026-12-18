@@ -17,7 +17,6 @@ connectors:
   connector_of_shared_memory:
     name: SharedMemoryConnector
     extra:
-      shm_threshold_bytes: 65536
       codec_streaming: false
       connector_get_sleep_s: 0.01
       connector_get_max_wait_first_chunk: 5000
@@ -28,7 +27,6 @@ stages:
     gpu_memory_utilization: 0.6
     enable_prefix_caching: false
     skip_tokenizer_init: true
-    tokenizer: gpt2
     enforce_eager: false
     attention_backend: FLASHINFER
     async_scheduling: false
@@ -54,7 +52,6 @@ stages:
     gpu_memory_utilization: 0.4
     enable_prefix_caching: false
     skip_tokenizer_init: true
-    tokenizer: gpt2
     enforce_eager: true
     async_scheduling: true
     max_num_batched_tokens: 8192

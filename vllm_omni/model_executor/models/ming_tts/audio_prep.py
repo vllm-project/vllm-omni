@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 from __future__ import annotations
 
 import math
@@ -16,6 +16,7 @@ from .config_ming_tts import (
     VAE_PATCH_SIZE,
     MingTTSConfig,
 )
+from .constants import SPEAKER_EMBEDDING_DIM
 
 
 def pad_prompt_waveform(
@@ -23,15 +24,17 @@ def pad_prompt_waveform(
     *,
     patch_size: int = PATCH_SIZE,
     sample_rate: int = SAMPLE_RATE,
+    model_variant: str | None = None,
 ) -> torch.Tensor:
     tensor = coerce_prompt_waveform(waveform)
     pad_align = int((float(sample_rate) / 12.5) * int(patch_size))
     new_len = ((int(tensor.shape[-1]) + pad_align - 1) // pad_align) * pad_align
     if new_len == int(tensor.shape[-1]):
         return tensor
-    padded = torch.zeros((1, new_len), dtype=tensor.dtype, device=tensor.device)
-    padded[:, : tensor.shape[-1]] = tensor
-    return padded
+    pad_len = new_len - tensor.shape[-1]
+    if model_variant == "dense" and patch_size == 1:
+        return torch.nn.functional.pad(tensor, (pad_len, 0))
+    return torch.nn.functional.pad(tensor, (0, pad_len))
 
 
 def coerce_prompt_waveform(value: Any) -> torch.Tensor:
@@ -56,7 +59,7 @@ def coerce_prompt_waveform(value: Any) -> torch.Tensor:
 
 def coerce_speaker_embeddings(value: Any, *, use_zero_spk_emb: bool = False) -> list[torch.Tensor] | None:
     if value is None:
-        return [torch.zeros((192,), dtype=torch.float32)] if use_zero_spk_emb else None
+        return [torch.zeros((SPEAKER_EMBEDDING_DIM,), dtype=torch.float32)] if use_zero_spk_emb else None
     if isinstance(value, torch.Tensor):
         tensor = value.detach()
         if tensor.ndim == 1:
@@ -78,10 +81,10 @@ def coerce_speaker_embeddings(value: Any, *, use_zero_spk_emb: bool = False) -> 
     else:
         return coerce_speaker_embeddings(torch.as_tensor(value), use_zero_spk_emb=use_zero_spk_emb)
     if not items:
-        return [torch.zeros((192,), dtype=torch.float32)] if use_zero_spk_emb else None
+        return [torch.zeros((SPEAKER_EMBEDDING_DIM,), dtype=torch.float32)] if use_zero_spk_emb else None
     for item in items:
-        if int(item.numel()) != 192:
-            raise ValueError(f"Ming speaker embedding must have 192 dims, got {int(item.numel())}")
+        if int(item.numel()) != SPEAKER_EMBEDDING_DIM:
+            raise ValueError(f"Ming speaker embedding must have {SPEAKER_EMBEDDING_DIM} dims, got {int(item.numel())}")
     return items
 
 

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 import copy
 import inspect
@@ -24,7 +24,10 @@ from vllm.model_executor.models.utils import AutoWeightsLoader
 
 from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
 from vllm_omni.diffusion.distributed.autoencoders.autoencoder_kl_qwenimage import DistributedAutoencoderKLQwenImage
+from vllm_omni.diffusion.distributed.text_encoder_tp import maybe_shard_text_encoder
 from vllm_omni.diffusion.distributed.utils import get_local_device
+from vllm_omni.diffusion.lora.loader import QwenImageLoraLoaderMixin
+from vllm_omni.diffusion.mixfusion.request import image_token_grid
 from vllm_omni.diffusion.model_loader.diffusers_loader import DiffusersPipelineLoader
 from vllm_omni.diffusion.model_loader.hub_prefetch import from_pretrained_with_prefetch, prefetch_subfolders
 from vllm_omni.diffusion.models.dmd2 import DMD2PipelineMixin
@@ -36,6 +39,8 @@ from vllm_omni.diffusion.models.qwen_image.qwen_image_transformer import (
     QwenImageTransformer2DModel,
 )
 from vllm_omni.diffusion.models.qwen_image.rope_utils import txt_seq_lens_from_embeds
+from vllm_omni.diffusion.models.utils import calculate_shift
+from vllm_omni.diffusion.offloader.config import OffloadStrategy, resolve_offload_strategy
 from vllm_omni.diffusion.profiler.diffusion_pipeline_profiler import DiffusionPipelineProfilerMixin
 from vllm_omni.diffusion.utils.prompt_utils import (
     validate_prompt_sequence_lengths,
@@ -48,7 +53,7 @@ from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch, spli
 
 if TYPE_CHECKING:
     from vllm_omni.diffusion.worker.input_batch import InputBatch
-    from vllm_omni.diffusion.worker.utils import DiffusionRequestState
+    from vllm_omni.diffusion.worker.utils import StepRequestState
 
 from vllm_omni.model_executor.model_loader.weight_utils import (
     download_weights_from_hf_specific,
@@ -89,19 +94,6 @@ def get_qwen_image_post_process_func(
         return image_processor.postprocess(images)
 
     return post_process_func
-
-
-def calculate_shift(
-    image_seq_len,
-    base_seq_len: int = 256,
-    max_seq_len: int = 4096,
-    base_shift: float = 0.5,
-    max_shift: float = 1.15,
-):
-    m = (max_shift - base_shift) / (max_seq_len - base_seq_len)
-    b = base_shift - m * base_seq_len
-    mu = image_seq_len * m + b
-    return mu
 
 
 def retrieve_timesteps(
@@ -264,7 +256,11 @@ def apply_rotary_emb_qwen(
 
 
 class QwenImagePipeline(
-    nn.Module, QwenImageCFGParallelMixin, DiffusionPipelineProfilerMixin, SupportsComponentDiscovery
+    nn.Module,
+    QwenImageCFGParallelMixin,
+    DiffusionPipelineProfilerMixin,
+    SupportsComponentDiscovery,
+    QwenImageLoraLoaderMixin,
 ):
     supports_request_batch = True
     _dit_modules: ClassVar[list[str]] = ["transformer"]
@@ -272,6 +268,48 @@ class QwenImagePipeline(
     _vae_modules: ClassVar[list[str]] = ["vae"]
 
     supports_step_execution: ClassVar[bool] = True
+    # Opt-in: this pipeline packs mixed-resolution requests into one denoise
+    # step via ragged latents, so the scheduler may relax height/width out of
+    # the batch key when MixFusion is enabled.
+    supports_mixfusion: ClassVar[bool] = True
+
+    supports_weight_reload: ClassVar[bool] = True
+
+    def _get_diffusion_lora_name_aliases(self, full_module_name: str) -> list[str]:
+        """Map Qwen-Image engine module names to Diffusers PEFT adapter keys.
+
+        Diffusers exports attention output projections as ``*.to_out.0`` (and
+        may omit the leading ``transformer.`` component prefix), whereas the
+        engine registers ``QwenImageAttention.to_out`` directly.
+        """
+        aliases: list[str] = []
+        if full_module_name.endswith(".to_out") or full_module_name == "to_out":
+            aliases.append(f"{full_module_name}.0")
+        if full_module_name.startswith("transformer."):
+            stripped = full_module_name.removeprefix("transformer.")
+            aliases.append(stripped)
+            if stripped.endswith(".to_out") or stripped == "to_out":
+                aliases.append(f"{stripped}.0")
+        return list(dict.fromkeys(aliases))
+
+    def merged_lora_spec(self):
+        """Return the validated merged-LoRA capability contract for Qwen-Image."""
+        from vllm_omni.lora.capability import (
+            MergedLoRASpec,
+            derive_packed_modules_mapping_from_stacked,
+        )
+
+        stacked = getattr(
+            getattr(self, "transformer", None),
+            "stacked_params_mapping",
+            QwenImageTransformer2DModel.stacked_params_mapping,
+        )
+        return MergedLoRASpec(
+            components=tuple(self._dit_modules),
+            packed_modules_mapping=derive_packed_modules_mapping_from_stacked(stacked),
+            name_aliases=self._get_diffusion_lora_name_aliases,
+            unquantized_linear_only=True,
+        )
 
     def __init__(
         self,
@@ -309,9 +347,8 @@ class QwenImagePipeline(
             model, subfolder="scheduler", local_files_only=local_files_only
         )
         # ``from_pretrained_with_prefetch`` re-prefetches and retries on a
-        # half-written cache (missing-shard ``OSError`` *and* the default
-        # -config size-mismatch ``RuntimeError`` that ``retry_on_missing_shard``
-        # could not recover) instead of crashing the worker.
+        # half-written cache (missing-shard ``OSError`` and the default
+        # -config size-mismatch ``RuntimeError``) instead of crashing the worker.
         self.text_encoder = from_pretrained_with_prefetch(
             Qwen2_5_VLForConditionalGeneration.from_pretrained,
             model,
@@ -333,14 +370,21 @@ class QwenImagePipeline(
             del visual_owner.visual
         else:
             logger.warning("Qwen-Image: vision tower not found on text encoder; skipping drop")
-        self.text_encoder = self.text_encoder.to(self.device)
+        # Under model-level CPU offload, keep the BF16 encoder/VAE on CPU so they
+        # do not share VRAM with DiT construction (#7555). The DiT follows the
+        # loader's default-device context (CUDA for online / AutoRound INT under
+        # offload, CPU for layerwise / unquantized HSDP defer).
+        cpu_offload = resolve_offload_strategy(self.od_config) is OffloadStrategy.MODEL_LEVEL
+        enc_vae_device = torch.device("cpu") if cpu_offload else self.device
+        # Shard on CPU (no-op unless text_encoder_tp_size > 1) before moving to device.
+        self.text_encoder = maybe_shard_text_encoder(self.text_encoder, od_config).to(enc_vae_device)
         self.vae = from_pretrained_with_prefetch(
             DistributedAutoencoderKLQwenImage.from_pretrained,
             model,
             subfolder="vae",
             prefetch_list=qwen_subfolders,
             local_files_only=local_files_only,
-        ).to(self.device)
+        ).to(enc_vae_device)
         transformer_kwargs = get_transformer_config_kwargs(od_config.tf_model_config, QwenImageTransformer2DModel)
         self.transformer = QwenImageTransformer2DModel(
             od_config=od_config,
@@ -577,8 +621,8 @@ class QwenImagePipeline(
         # generator=torch.Generator(device="cuda").manual_seed(42)
         # VAE applies 8x compression on images but we must also account for packing which requires
         # latent height and width to be divisible by 2.
-        height = 2 * (int(height) // (self.vae_scale_factor * 2))
-        width = 2 * (int(width) // (self.vae_scale_factor * 2))
+        token_height, token_width = image_token_grid(height, width, self.vae_scale_factor, patch_size=2)
+        height, width = 2 * token_height, 2 * token_width
 
         shape = (batch_size, 1, num_channels_latents, height, width)
 
@@ -609,6 +653,7 @@ class QwenImagePipeline(
         timesteps, num_inference_steps = retrieve_timesteps(
             self.scheduler,
             num_inference_steps,
+            device=self.device,
             sigmas=sigmas,
             mu=mu,
         )
@@ -771,9 +816,9 @@ class QwenImagePipeline(
 
     def prepare_encode(
         self,
-        state: "DiffusionRequestState",
+        state: "StepRequestState",
         **kwargs: Any,
-    ) -> "DiffusionRequestState":
+    ) -> "StepRequestState":
         """Populate *state* with encoded prompts, latents, timesteps, and CFG config."""
         sampling = state.sampling
         prompt, negative_prompt = self._extract_prompts([state.prompt] if state.prompt is not None else [])
@@ -821,7 +866,7 @@ class QwenImagePipeline(
 
     def _build_denoise_kwargs(
         self,
-        latents: torch.Tensor,
+        latents: torch.Tensor | list[torch.Tensor],
         timestep: torch.Tensor,
         guidance: torch.Tensor | None,
         prompt_embeds: torch.Tensor,
@@ -837,16 +882,22 @@ class QwenImagePipeline(
     ) -> tuple[dict[str, Any], dict[str, Any] | None, int | None]:
         """Build positive/negative kwargs and output_slice for one denoise step.
 
+        ``latents`` may be one tensor per request (a packed MixFusion step);
+        the list is forwarded unchanged and the transformer's root hook packs
+        it. The adapter declines image-conditioned batches.
+
         Returns:
             (positive_kwargs, negative_kwargs, output_slice)
         """
         extra_transformer_kwargs = extra_transformer_kwargs or {}
 
         # Broadcast timestep to match batch size
-        t_for_model = timestep.expand(latents.shape[0]).to(
-            device=latents.device,
-            dtype=latents.dtype,
+        rows = latents if isinstance(latents, list) else [latents]
+        t_for_model = timestep.expand(sum(row.shape[0] for row in rows)).to(
+            device=rows[0].device,
+            dtype=rows[0].dtype,
         )
+        model_timestep = t_for_model / 1000
 
         # Concatenate image latents if available (editing pipelines)
         latent_model_input = latents
@@ -855,7 +906,7 @@ class QwenImagePipeline(
 
         positive_kwargs = {
             "hidden_states": latent_model_input,
-            "timestep": t_for_model / 1000,
+            "timestep": model_timestep,
             "guidance": guidance,
             "encoder_hidden_states_mask": prompt_embeds_mask,
             "encoder_hidden_states": prompt_embeds,
@@ -866,7 +917,7 @@ class QwenImagePipeline(
         if do_true_cfg:
             negative_kwargs = {
                 "hidden_states": latent_model_input,
-                "timestep": t_for_model / 1000,
+                "timestep": model_timestep,
                 "guidance": guidance,
                 "encoder_hidden_states_mask": negative_prompt_embeds_mask,
                 "encoder_hidden_states": negative_prompt_embeds,
@@ -915,7 +966,7 @@ class QwenImagePipeline(
         self,
         input_batch: "InputBatch",
         **kwargs: Any,
-    ) -> torch.Tensor | None:
+    ) -> torch.Tensor | list[torch.Tensor] | None:
         """One denoise step: read from *input_batch*, delegate to CFGParallelMixin.
 
         Reuses ``predict_noise_maybe_with_cfg`` so that CFG-parallel,
@@ -928,7 +979,6 @@ class QwenImagePipeline(
 
         t = input_batch.timesteps
         self._current_timestep = t
-        self.transformer.do_true_cfg = input_batch.do_true_cfg
 
         positive_kwargs, negative_kwargs, output_slice = self._build_denoise_kwargs(
             latents=input_batch.latents,
@@ -960,7 +1010,7 @@ class QwenImagePipeline(
 
     def step_scheduler(
         self,
-        state: "DiffusionRequestState",
+        state: "StepRequestState",
         noise_pred: torch.Tensor,
         **kwargs: Any,
     ) -> None:
@@ -981,7 +1031,7 @@ class QwenImagePipeline(
 
     def post_decode(
         self,
-        state: "DiffusionRequestState",
+        state: "StepRequestState",
         **kwargs: Any,
     ) -> DiffusionOutput:
         """Decode final latents from *state*."""

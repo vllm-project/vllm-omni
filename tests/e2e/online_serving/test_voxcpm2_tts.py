@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """
 E2E Online tests for VoxCPM2 with text input and audio output.
 
@@ -14,16 +14,20 @@ os.environ["VLLM_WORKER_MULTIPROC_METHOD"] = "spawn"
 
 import pytest
 
+from tests.helpers.assertions import assert_wav_sample_rate
 from tests.helpers.mark import hardware_test
 from tests.helpers.runtime import OmniServerParams
 from tests.helpers.stage_config import get_deploy_config_path
 
-MODEL = "openbmb/VoxCPM2"
+MODEL = os.environ.get("VOXCPM2_MODEL", "openbmb/VoxCPM2")
 DEFAULT_AUDIO_SPEECH_TIMEOUT_S = 300.0
 MAX_CONCURRENT = 4
 
+OUTPUT_SAMPLE_RATE = 48_000
 # ~0.5 s of 48 kHz mono PCM_16 in WAV (~48k payload + header).
 _MIN_AUDIO_BYTES = 40_000
+
+TRANSCRIPT_MODEL = os.environ.get("VOXCPM2_TRANSCRIPT_MODEL", "small")
 
 
 def get_prompt(prompt_type="text"):
@@ -38,7 +42,7 @@ tts_server_params = [
     pytest.param(
         OmniServerParams(
             model=MODEL,
-            stage_config_path=get_deploy_config_path("voxcpm2.yaml"),
+            stage_config_path=get_deploy_config_path("ci/voxcpm2.yaml"),
             server_args=["--trust-remote-code", "--disable-log-stats"],
         ),
         id="voxcpm2",
@@ -46,12 +50,11 @@ tts_server_params = [
 ]
 
 
-@pytest.mark.advanced_model
-@pytest.mark.core_model
+@pytest.mark.slow
 @pytest.mark.tts
-@hardware_test(res={"cuda": "L4"}, num_cards=1)
+@hardware_test(res={"cuda": "L4", "rocm": "MI325", "npu": "A3"}, num_cards=1)
 @pytest.mark.parametrize("omni_server", tts_server_params, indirect=True)
-def test_text_to_audio_001(omni_server, openai_client) -> None:
+def test_text_to_audio_001(omni_server, online_client) -> None:
     """
     Test zero-shot text-to-audio via OpenAI API.
     Deploy Setting: voxcpm2.yaml
@@ -68,15 +71,18 @@ def test_text_to_audio_001(omni_server, openai_client) -> None:
         "response_format": "wav",
         "voice": "default",
         "min_audio_bytes": _MIN_AUDIO_BYTES,
+        "transcript_model": TRANSCRIPT_MODEL,
     }
-    openai_client.send_audio_speech_request(request_config, request_num=MAX_CONCURRENT)
+    responses = online_client.send_audio_speech_request(request_config, request_num=MAX_CONCURRENT)
+    for response in responses:
+        assert_wav_sample_rate(response.audio_bytes, OUTPUT_SAMPLE_RATE)
 
 
-@pytest.mark.advanced_model
+@pytest.mark.slow
 @pytest.mark.tts
-@hardware_test(res={"cuda": "L4"}, num_cards=1)
+@hardware_test(res={"cuda": "L4", "rocm": "MI325", "npu": "A3"}, num_cards=1)
 @pytest.mark.parametrize("omni_server", tts_server_params, indirect=True)
-def test_text_to_audio_002(omni_server, openai_client) -> None:
+def test_text_to_audio_002(omni_server, online_client) -> None:
     """
     Test zero-shot streaming text-to-audio via OpenAI API.
     Deploy Setting: voxcpm2.yaml
@@ -94,5 +100,8 @@ def test_text_to_audio_002(omni_server, openai_client) -> None:
         "response_format": "wav",
         "voice": "default",
         "min_audio_bytes": _MIN_AUDIO_BYTES,
+        "transcript_model": TRANSCRIPT_MODEL,
     }
-    openai_client.send_audio_speech_request(request_config)
+    responses = online_client.send_audio_speech_request(request_config)
+    for response in responses:
+        assert_wav_sample_rate(response.audio_bytes, OUTPUT_SAMPLE_RATE)

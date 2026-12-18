@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 #
 # Extract steps from .buildkite/cuda/test-nightly.yml that contain pytest, synthesize
 # small bash wrappers (exports + pytest), run them, and tee output to logs named
@@ -19,10 +19,13 @@
 #   perf     — label contains "Perf Test" (throughput / benchmark jobs)
 #   acc      — label contains "Accuracy Test" (incl. GEBench / GEdit-Bench style)
 #   function — label has neither "Perf Test" nor "Accuracy Test" (incl. Doc, Multi-Replica, etc.)
-#   stability— fixed dfx stability scripts under tests/dfx/stability/scripts/ (see below)
+#   stability— fixed dfx stability JSON configs under tests/dfx/stability/tests/ driven by
+#              tests/dfx/stability/scripts/run_stability_benchmark.py (see below)
+#              Uses --pytest-mark / PYTEST_MARK for pytest -m (hardware via JSON marks).
+#              When unset, -m defaults to H800 (CUDA stability fleet; use --pytest-mark A3 on NPU).
 #   local    — pytest -sv -m "<MODEL_TYPE markers> and local_model" from repo root (no YAML step extract)
 #              When LABEL_SUBSTR is set, also runs matching tests/**/test_*.py and perf JSON configs under
-#              tests/dfx/perf/tests/*.json via run_benchmark.py / run_diffusion_benchmark.py.
+#              tests/dfx/perf/tests/*.json via run_benchmark.py.
 #   all      — no test-kind filter for YAML steps (any leaf step with pytest in test-nightly.yml)
 #
 # Model area (--model-type / MODEL_TYPE), multiple allowed (OR semantics):
@@ -39,12 +42,18 @@
 #     From repo root: pytest -sv -m "<markers> and local_model" (markers from MODEL_TYPE: omni, tts,
 #     diffusion; all → "(omni or tts or diffusion) and local_model"). Not filtered by nightly YAML.
 #     LABEL_SUBSTR: if set, restrict to tests/**/test_*.py basenames and tests/dfx/perf/tests/*.json
-#                   whose filename contains the substring (benchmark runner chosen by JSON family).
+#                   whose filename contains the substring (run via run_benchmark.py).
 #
 #   stability (when included in TEST_TYPE):
-#     From repo root: pytest -s -v --run-level full_model tests/dfx/stability/scripts/test_stability_*.py
-#     model_type: omni → qwen3_omni; tts → qwen3_tts + voxcpm2; diffusion → qwen_image + wan22 + hunyuan_image; all → all six
-#     LABEL_SUBSTR: if set, script path / job key / filename must contain it
+#     From repo root: pytest -s -v --run-level=full_model \
+#       tests/dfx/stability/scripts/run_stability_benchmark.py --test-config-file tests/dfx/stability/tests/<model>.json -m "<mark>"
+#     -m comes from --pytest-mark / PYTEST_MARK when set (e.g. H800 or A3).
+#     Otherwise -m defaults to H800. PYTEST_MARK is rejected unless stability is enabled.
+#     model_type: omni → qwen3_omni + minicpmo_4_5; tts → qwen3_tts;
+#                 diffusion → qwen_image + wan22 + hunyuan_image + minimax_h3 + minimax_image_h3 + hunyuanvideo15 + cosmos3 + lingbot_video + lingbot_world
+#     stability_minimax_h3: download FastH3 LoRA only when VLLM_TEST_MINIMAX_H3_FASTH3_LORA is unset,
+#     then export before pytest (collection skipif needs the path).
+#     LABEL_SUBSTR: if set, config path / job key / filename must contain it
 #
 # Requirements: bash, python3, PyYAML (pip install pyyaml)
 #
@@ -71,8 +80,9 @@
 #                   perf JSON from tests/dfx/perf/results/ (produced this run) -> $LOG_DIR/perf_results/
 #   TEST_TYPE     - comma-separated and/or repeated flags (default: all); see above
 #   MODEL_TYPE    - comma-separated and/or repeated flags (default: all); see above
-#   LABEL_SUBSTR  - YAML mode: substring of Buildkite step label; stability: substring of path/key/filename;
+#   LABEL_SUBSTR  - YAML mode: substring of Buildkite step label; stability: substring of config path/key/filename;
 #                   local: substring of test_*.py basename or tests/dfx/perf/tests/*.json filename
+#   PYTEST_MARK   - pytest -m expression for stability jobs only (also --pytest-mark)
 #   DRY_RUN=1     - print extracted commands only; do not write scripts or run pytest
 #   RUN_JOB_TIMEOUT_KILL_AFTER - seconds after SIGTERM before SIGKILL on inline pytest
 #                              timeout (default: 60; baked into generated job scripts)
@@ -82,6 +92,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 LABEL_SUBSTR="${LABEL_SUBSTR:-}"
+PYTEST_MARK="${PYTEST_MARK:-}"
 TEST_TYPE_ENV="${TEST_TYPE:-all}"
 MODEL_TYPE_ENV="${MODEL_TYPE:-all}"
 TEST_TYPE_CLI_PARTS=()
@@ -204,6 +215,10 @@ while [[ $# -gt 0 ]]; do
       LABEL_SUBSTR="$2"
       shift 2
       ;;
+    --pytest-mark)
+      PYTEST_MARK="$2"
+      shift 2
+      ;;
     --model-type)
       MODEL_TYPE_FROM_CLI=1
       _split_append_csv_array MODEL_TYPE_CLI_PARTS "$2"
@@ -249,7 +264,7 @@ _nightly_log_dir_basename() {
 
 BUILDKITE_REL=".buildkite/cuda/test-nightly.yml"
 
-_find_repo_containing_nightly() {
+_find_repo_containing_yml() {
   local dir="${1:-}"
   [[ -n "$dir" ]] || return 1
   dir="$(cd "$dir" && pwd)" || return 1
@@ -297,10 +312,10 @@ else
     REPO_ROOT="$(git -C "${PWD}" rev-parse --show-toplevel 2>/dev/null || true)"
   fi
   if [[ -z "${REPO_ROOT}" ]]; then
-    REPO_ROOT="$(_find_repo_containing_nightly "${PWD}" || true)"
+    REPO_ROOT="$(_find_repo_containing_yml "${PWD}" || true)"
   fi
   if [[ -z "${REPO_ROOT}" ]]; then
-    REPO_ROOT="$(_find_repo_containing_nightly "${SCRIPT_DIR}" || true)"
+    REPO_ROOT="$(_find_repo_containing_yml "${SCRIPT_DIR}" || true)"
   fi
   if [[ -z "${REPO_ROOT}" ]]; then
     echo "Could not locate ${BUILDKITE_REL}. Set REPO_ROOT or YML, run from inside the vllm-omni clone," >&2
@@ -316,7 +331,7 @@ fi
 
 echo "Log directory: ${LOG_DIR}" >&2
 
-# Require nightly YAML only when at least one non-stability test kind needs it (validated in Python too).
+# Require test-nightly.yml only when at least one non-stability test kind needs it (validated in Python too).
 _needs_nightly_yml=0
 IFS=',' read -ra _TTOK <<< "${TEST_TYPE}"
 for _t in "${_TTOK[@]}"; do
@@ -339,7 +354,7 @@ fi
 
 mkdir -p "${LOG_DIR}/jobs"
 LOG_DIR="$(cd "${LOG_DIR}" && pwd)"
-export REPO_ROOT LOG_DIR YML LABEL_SUBSTR TEST_TYPE MODEL_TYPE DRY_RUN
+export REPO_ROOT LOG_DIR YML LABEL_SUBSTR TEST_TYPE MODEL_TYPE DRY_RUN PYTEST_MARK
 
 # Drop stale wrapper scripts, old tee logs, and perf manifest so a filtered run does not
 # mix with the previous outputs.
@@ -584,14 +599,21 @@ def _write_job_timeouts_manifest(jobs_dir: Path, job_timeouts: dict[str, int]) -
         manifest_path.unlink()
 
 
-# Fixed stability scripts (when stability is selected); MODEL_TYPES narrows which run.
+# Fixed stability cases (when stability is selected); MODEL_TYPES narrows which run.
+STABILITY_RUNNER = "tests/dfx/stability/scripts/run_stability_benchmark.py"
 STABILITY_CASES: list[tuple[str, str, tuple[str, ...]]] = [
-    ("stability_qwen3_omni", "tests/dfx/stability/scripts/test_stability_qwen3_omni.py", ("omni",)),
-    ("stability_qwen3_tts", "tests/dfx/stability/scripts/test_stability_qwen3_tts.py", ("tts",)),
-    ("stability_voxcpm2", "tests/dfx/stability/scripts/test_stability_voxcpm2.py", ("tts",)),
-    ("stability_qwen_image", "tests/dfx/stability/scripts/test_stability_qwen_image.py", ("diffusion",)),
-    ("stability_wan22", "tests/dfx/stability/scripts/test_stability_wan22.py", ("diffusion",)),
-    ("stability_hunyuan_image", "tests/dfx/stability/scripts/test_stability_hunyuan_image.py", ("diffusion",)),
+    ("stability_qwen3_omni", "tests/dfx/stability/tests/test_qwen3_omni.json", ("omni",)),
+    ("stability_qwen3_tts", "tests/dfx/stability/tests/test_qwen3_tts.json", ("tts",)),
+    ("stability_minicpmo_4_5", "tests/dfx/stability/tests/test_minicpmo_4_5.json", ("omni",)),
+    ("stability_qwen_image", "tests/dfx/stability/tests/test_qwen_image.json", ("diffusion",)),
+    ("stability_wan22", "tests/dfx/stability/tests/test_wan22.json", ("diffusion",)),
+    ("stability_hunyuan_image", "tests/dfx/stability/tests/test_hunyuan_image.json", ("diffusion",)),
+    ("stability_minimax_h3", "tests/dfx/stability/tests/test_minimax_h3.json", ("diffusion",)),
+    ("stability_minimax_image_h3", "tests/dfx/stability/tests/test_minimax_image_h3.json", ("diffusion",)),
+    ("stability_hunyuanvideo15", "tests/dfx/stability/tests/test_hunyuanvideo15.json", ("diffusion",)),
+    ("stability_cosmos3", "tests/dfx/stability/tests/test_cosmos3.json", ("diffusion",)),
+    ("stability_lingbot_video", "tests/dfx/stability/tests/test_lingbot_video.json", ("diffusion",)),
+    ("stability_lingbot_world", "tests/dfx/stability/tests/test_lingbot_world.json", ("diffusion",)),
 ]
 
 
@@ -599,6 +621,45 @@ def _stability_model_matches(model_types: list[str], families: tuple[str, ...]) 
     if "all" in model_types:
         return True
     return bool(set(model_types) & set(families))
+
+
+STABILITY_DEFAULT_PYTEST_MARK = "H800"
+
+# Extra shell lines before pytest. MiniMax-H3 FastH3 skipif reads
+# VLLM_TEST_MINIMAX_H3_FASTH3_LORA at collection; merge CI downloads the same way.
+_FASTH3_LORA_DOWNLOAD = (
+    'VLLM_TEST_MINIMAX_H3_FASTH3_LORA="$(python3 -c '
+    "'from huggingface_hub import hf_hub_download; "
+    "print(hf_hub_download(repo_id=\"FastVideo/FastVideo-FastH3-4-step-Preview-v1-LoRA\", "
+    "filename=\"dense-datafree/adapter_model.safetensors\"))')\""
+)
+STABILITY_JOB_PRELUDE: dict[str, list[str]] = {
+    "stability_minimax_h3": [
+        "if [ -f vllm_omni/diffusion/models/minimax_h3/fasth3.py ]; then",
+        '  if [ -z "${VLLM_TEST_MINIMAX_H3_FASTH3_LORA:-}" ]; then',
+        f"    {_FASTH3_LORA_DOWNLOAD}",
+        "  fi",
+        "  export VLLM_TEST_MINIMAX_H3_FASTH3_LORA",
+        "fi",
+    ],
+}
+
+
+def _shell_quote_pytest_mark(marker_expr: str) -> str:
+    """Shell-safe pytest ``-m`` value for generated bash job scripts."""
+    expr = (marker_expr or "").strip()
+    if not expr:
+        raise ValueError("pytest -m expression must not be empty")
+    return shlex.quote(expr)
+
+
+def _stability_pytest_mark(model_types: list[str]) -> str:
+    """Return explicit --pytest-mark or the default CUDA stability hardware marker."""
+    del model_types  # MODEL_TYPE filters scripts; default -m is hardware-specific.
+    override = (os.environ.get("PYTEST_MARK") or "").strip()
+    if override:
+        return override
+    return STABILITY_DEFAULT_PYTEST_MARK
 
 
 def _write_job_script(key: str, script_lines: list[str], jobs_dir: Path) -> None:
@@ -642,14 +703,13 @@ def local_test_files_by_filename(substr: str) -> list[str]:
 
 PERF_TESTS_REL = Path("tests/dfx/perf/tests")
 RUN_BENCHMARK_REL = Path("tests/dfx/perf/scripts/run_benchmark.py")
-RUN_DIFFUSION_BENCHMARK_REL = Path("tests/dfx/perf/scripts/run_diffusion_benchmark.py")
 TTS_PERF_JSON_HINTS = ("test_tts", "voxcpm", "higgs_audio")
 
 
 def perf_json_model_family(json_basename: str) -> str:
     """Classify a perf JSON config as omni, tts, or diffusion (mirrors nightly YAML runners)."""
     name = json_basename.lower()
-    if name.startswith("test_qwen3_omni"):
+    if name.startswith(("test_qwen3_omni", "test_minicpmo_")):
         return "omni"
     if any(hint in name for hint in TTS_PERF_JSON_HINTS):
         return "tts"
@@ -657,9 +717,13 @@ def perf_json_model_family(json_basename: str) -> str:
 
 
 def perf_json_runner(json_basename: str) -> Path:
-    if perf_json_model_family(json_basename) in ("omni", "tts"):
-        return RUN_BENCHMARK_REL
-    return RUN_DIFFUSION_BENCHMARK_REL
+    """Return ``run_benchmark.py`` for a committed perf JSON config.
+
+    Every remaining file under ``tests/dfx/perf/tests/`` uses ``dataset_name``.
+    ``json_basename`` is the config the caller already selected.
+    """
+    del json_basename
+    return RUN_BENCHMARK_REL
 
 
 def perf_json_matches_model_type(json_basename: str, model_types: list[str]) -> bool:
@@ -680,8 +744,9 @@ def local_perf_json_configs(substr: str, model_types: list[str]) -> list[tuple[s
         if not perf_json_matches_model_type(path.name, model_types):
             continue
         runner = perf_json_runner(path.name)
-        if not (REPO_ROOT / runner).is_file():
-            print(f"# skip (missing runner): {runner}", file=sys.stderr)
+        if runner is None or not (REPO_ROOT / runner).is_file():
+            if runner is not None:
+                print(f"# skip (missing runner): {runner}", file=sys.stderr)
             continue
         matches.append(
             (
@@ -713,7 +778,7 @@ def run_local_mode(
 
         if rel_paths:
             paths_arg = " ".join(shlex.quote(p) for p in rel_paths)
-            pytest_line = f'pytest -sv -m "{marker_expr}" {paths_arg}'
+            pytest_line = f"pytest -sv -m {_shell_quote_pytest_mark(marker_expr)} {paths_arg}"
             slug = _local_job_slug(LABEL_SUBSTR)
             key = f"local_pytest_{slug}"
             header = (
@@ -733,7 +798,7 @@ def run_local_mode(
         for json_rel, runner_rel in perf_pairs:
             json_name = Path(json_rel).name
             pytest_line = (
-                f'pytest -s -v -m "{marker_expr}" '
+                f"pytest -s -v -m {_shell_quote_pytest_mark(marker_expr)} "
                 f"{shlex.quote(runner_rel)} "
                 f"--test-config-file {shlex.quote(json_rel)}"
             )
@@ -764,7 +829,7 @@ def run_local_mode(
             )
         return matched
 
-    pytest_line = f'pytest -sv -m "{marker_expr}"'
+    pytest_line = f"pytest -sv -m {_shell_quote_pytest_mark(marker_expr)}"
     key = "local_pytest"
     header = f"# Local marker tests — MODEL_TYPE={','.join(model_types)}"
     script_lines = [
@@ -780,6 +845,8 @@ def run_local_mode(
 
 def run_stability_mode(jobs_dir: Path, model_types: list[str]) -> int:
     matched = 0
+    marker_expr = _stability_pytest_mark(model_types)
+    mark_from_cli = bool((os.environ.get("PYTEST_MARK") or "").strip())
     for key, rel_posix, families in STABILITY_CASES:
         if not _stability_model_matches(model_types, families):
             continue
@@ -795,13 +862,21 @@ def run_stability_mode(jobs_dir: Path, model_types: list[str]) -> int:
         if not rel_path.is_file():
             print(f"# skip (missing file): {rel_path}", file=sys.stderr)
             continue
-        pytest_line = f"pytest -s -v --run-level full_model {rel_posix}"
+        pytest_line = (
+            f"pytest -s -v --run-level=full_model "
+            f"{shlex.quote(STABILITY_RUNNER)} "
+            f"--test-config-file {shlex.quote(rel_posix)} "
+            f"-m {_shell_quote_pytest_mark(marker_expr)}"
+        )
         matched += 1
         script_lines = [
             "#!/usr/bin/env bash",
             f"# Stability: {key} — {rel_posix}",
+            f"# pytest -m {marker_expr!r}"
+            + (" (--pytest-mark)" if mark_from_cli else f" (default {STABILITY_DEFAULT_PYTEST_MARK})"),
             "set -euo pipefail",
             f'cd "{REPO_ROOT}"',
+            *STABILITY_JOB_PRELUDE.get(key, []),
             pytest_line,
         ]
         _write_job_script(key, script_lines, jobs_dir)
@@ -816,6 +891,14 @@ def main() -> None:
     want_local = "local" in test_types
     yaml_test_types = [t for t in test_types if t not in ("stability", "local")]
     needs_yaml = bool(yaml_test_types)
+
+    pytest_mark = (os.environ.get("PYTEST_MARK") or "").strip()
+    if pytest_mark and not want_stability:
+        print(
+            "PYTEST_MARK / --pytest-mark is only supported when --test-type includes stability",
+            file=sys.stderr,
+        )
+        sys.exit(2)
 
     jobs_dir = LOG_DIR / "jobs"
     if not DRY_RUN:
@@ -926,7 +1009,6 @@ PERF_RESULTS_SRC="${REPO_ROOT}/tests/dfx/perf/results"
 # Copy perf benchmark JSON written under tests/dfx/perf/results/ during this run into LOG_DIR.
 _collect_perf_result_jsons() {
   local since_epoch="${1:?}"
-  local dest="${LOG_DIR}/perf_results"
 
   if [[ ! -d "${PERF_RESULTS_SRC}" ]]; then
     return 0

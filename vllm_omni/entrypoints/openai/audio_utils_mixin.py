@@ -1,3 +1,26 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+"""Audio serving utility mixin.
+
+PUT HERE:
+  - AudioMixin helpers that convert audio tensors/bytes/formats for speech
+    and audio serving classes (shared by multiple serving paths).
+
+DO NOT PUT HERE:
+  - FastAPI route / form / job orchestration peeled from ``api_server.py``.
+    Put those under an audio package ``helpers.py`` (or audio serving modules)
+    when extracted.
+
+LONGEVITY:
+  - This root mixin is a **temporary shared home**.
+  - TODO(#5227, P1.1): tidy up / move with the audio/speech family split
+    in the Phase 1 audio PR; do not treat this file as the long-term owner.
+  - Endpoint-family helpers under an audio package are the longer home for
+    route-adjacent logic.
+
+See ``openai/README.md`` (utils vs helpers, no overlap).
+"""
+
 from io import BytesIO
 
 import numpy as np
@@ -5,7 +28,22 @@ import torch
 import torchaudio
 from vllm.logger import init_logger
 
-from vllm_omni.entrypoints.openai.protocol.audio import DEFAULT_AUDIO_FORMAT, AudioResponse, CreateAudio
+try:
+    import pybase64 as base64
+except ImportError:
+    import base64
+
+from vllm_omni.entrypoints.openai.protocol.audio import (
+    DEFAULT_AUDIO_FORMAT,
+    AudioChunkMetadata,
+    AudioResponse,
+    CreateAudio,
+)
+from vllm_omni.utils.audio import float32_to_pcm16_bytes as _float32_to_pcm16_bytes
+
+# Re-exported: serving_speech and the audio tests import it from here.
+from vllm_omni.utils.audio_resample import StreamingAudioResampler  # noqa: F401
+from vllm_omni.utils.pcm_wave import mono_pcm16_header
 
 try:
     import soundfile
@@ -42,7 +80,11 @@ class AudioMixin:
             # Convert from [channels, samples] to [samples, channels]
             audio_tensor = audio_tensor.T
 
-        audio_tensor, sample_rate = self._apply_speed_adjustment(audio_tensor, speed, sample_rate)
+        audio_tensor = self.apply_speed_adjustment(audio_tensor, speed)
+
+        if audio_obj.output_sample_rate is not None and audio_obj.output_sample_rate != sample_rate:
+            audio_tensor = self._resample_audio(audio_tensor, sample_rate, audio_obj.output_sample_rate)
+            sample_rate = audio_obj.output_sample_rate
 
         supported_formats = {
             "wav": ("WAV", "audio/wav", {}),
@@ -58,18 +100,56 @@ class AudioMixin:
 
         soundfile_format, media_type, kwargs = supported_formats[response_format]
 
-        with BytesIO() as buffer:
-            soundfile.write(buffer, audio_tensor, sample_rate, format=soundfile_format, **kwargs)
-            audio_data = buffer.getvalue()
+        audio_data: bytes | str
+        if (
+            response_format == "wav"
+            and isinstance(audio_tensor, np.ndarray)
+            and audio_tensor.dtype == np.float32
+            and audio_tensor.ndim == 1
+            and 0 < audio_tensor.size * 2 <= 0xFFFFFFFF - 36
+            and isinstance(sample_rate, int)
+            and 0 < sample_rate <= 0x7FFFFFFF
+        ):
+            pcm = _float32_to_pcm16_bytes(audio_tensor)
+            audio_data = mono_pcm16_header(sample_rate, len(pcm)) + pcm
+        elif response_format == "pcm" and isinstance(audio_tensor, np.ndarray) and audio_tensor.dtype == np.float32:
+            # Through BytesIO, soundfile makes a Python callback per block;
+            # streamed chunks made that the API workers' largest cost.
+            audio_data = _float32_to_pcm16_bytes(audio_tensor)
+        else:
+            with BytesIO() as buffer:
+                soundfile.write(buffer, audio_tensor, sample_rate, format=soundfile_format, **kwargs)
+                audio_data = buffer.getvalue()
 
         if base64_encode:
-            import base64
+            audio_data = base64.b64encode(audio_data).decode("ascii")
 
-            audio_data = base64.b64encode(audio_data).decode("utf-8")
+        return AudioResponse(
+            audio_data=audio_data,
+            media_type=media_type,
+            audio_metadata=AudioChunkMetadata(
+                format=response_format,
+                sample_rate_hz=int(sample_rate),
+                frame_count=int(audio_tensor.shape[0]),
+                channels=1 if audio_tensor.ndim == 1 else int(audio_tensor.shape[1]),
+            ),
+        )
 
-        return AudioResponse(audio_data=audio_data, media_type=media_type)
+    @staticmethod
+    def _resample_audio(audio_tensor: np.ndarray, source_rate: int, target_rate: int) -> np.ndarray:
+        """Resample complete audio while preserving soundfile's channels-last layout."""
+        if source_rate == target_rate:
+            return audio_tensor
 
-    def _apply_speed_adjustment(self, audio_tensor: np.ndarray, speed: float, sample_rate: int):
+        audio_array = np.asarray(audio_tensor)
+        if not np.issubdtype(audio_array.dtype, np.floating):
+            audio_array = audio_array.astype(np.float32)
+        waveform = torch.from_numpy(audio_array.T.copy() if audio_array.ndim == 2 else audio_array.copy())
+        resampled = torchaudio.functional.resample(waveform, source_rate, target_rate).cpu().numpy()
+        return resampled.T if audio_array.ndim == 2 else resampled
+
+    @staticmethod
+    def apply_speed_adjustment(audio_tensor: np.ndarray, speed: float) -> np.ndarray:
         """Apply speed adjustment to the audio tensor while preserving pitch.
 
         Uses torchaudio's phase vocoder (Spectrogram → TimeStretch →
@@ -77,7 +157,7 @@ class AudioMixin:
         changing pitch.
         """
         if speed == 1.0:
-            return audio_tensor, sample_rate
+            return audio_tensor
 
         try:
             if not np.issubdtype(audio_tensor.dtype, np.floating):
@@ -121,7 +201,7 @@ class AudioMixin:
             result = result.squeeze(0).numpy()
             if channels_last:
                 result = result.T
-            return result, sample_rate
+            return result
         except Exception as e:
             logger.error(f"An error occurred during speed adjustment: {e}")
             raise ValueError("Failed to apply speed adjustment.") from e

@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+
 # Copyright 2024 xDiT team.
 # Adapted from
 # https://github.com/vllm-project/vllm/blob/main/vllm/distributed/parallel_state.py
@@ -5,7 +8,8 @@
 # Copyright (c) 2022, NVIDIA CORPORATION. All rights reserved.
 import pickle
 from collections import namedtuple
-from typing import Any
+from collections.abc import Callable
+from typing import Any, Protocol, TypeVar, cast
 
 import torch
 import torch.distributed
@@ -199,9 +203,15 @@ class GroupCoordinator:
         return input_
 
     def all_gather(
-        self, input_: torch.Tensor, dim: int = 0, separate_tensors: bool = False
+        self,
+        input_: torch.Tensor,
+        dim: int = 0,
+        separate_tensors: bool = False,
+        group: ProcessGroup | None = None,
     ) -> torch.Tensor | list[torch.Tensor]:
-        world_size = self.world_size
+        if group is None:
+            group = self.device_group
+        world_size = torch.distributed.get_world_size(group)
         # Bypass the function if we are using only 1 GPU.
         if world_size == 1:
             return input_
@@ -214,7 +224,7 @@ class GroupCoordinator:
         input_size[0] *= world_size
         output_tensor = torch.empty(input_size, dtype=input_.dtype, device=input_.device)
         # All-gather.
-        torch.distributed.all_gather_into_tensor(output_tensor, input_.contiguous(), group=self.device_group)
+        torch.distributed.all_gather_into_tensor(output_tensor, input_.contiguous(), group=group)
         if dim != 0:
             input_size[0] //= world_size
             output_tensor = output_tensor.reshape(
@@ -280,7 +290,9 @@ class GroupCoordinator:
 
     def broadcast_object(self, obj: Any | None = None, src: int = 0):
         """Broadcast the input object.
-        NOTE: `src` is the local rank of the source rank.
+
+        NOTE: `src` is the group-local rank of the source rank; the global rank
+        passed to PyTorch is `self.ranks[src]`.
         """
         assert src < self.world_size, f"Invalid src rank ({src})"
 
@@ -298,22 +310,49 @@ class GroupCoordinator:
             torch.distributed.broadcast_object_list(recv, src=self.ranks[src], group=self.cpu_group)
             return recv[0]
 
+    def _validate_group_membership(self, group: ProcessGroup, name: str) -> None:
+        """Reject an explicit group that differs from the coordinator's ranks.
+
+        ``broadcast_object_list``/``broadcast_tensor_dict`` send metadata over
+        the coordinator's CPU group and payloads over the caller-supplied
+        group. A group with different members would leave some coordinator
+        ranks outside the payload collective (or add ranks that never enter
+        it), so the mismatch must fail before the first collective instead of
+        hanging.
+        """
+        group_ranks = sorted(torch.distributed.get_process_group_ranks(group))
+        coordinator_ranks = sorted(self.ranks)
+        if group_ranks != coordinator_ranks:
+            raise ValueError(f"{name} ranks {group_ranks} must match coordinator ranks {coordinator_ranks}")
+
     def broadcast_object_list(self, obj_list: list[Any], src: int = 0, group: ProcessGroup | None = None):
         """Broadcast the input object list.
-        NOTE: `src` is the local rank of the source rank.
+
+        NOTE: `src` is the group-local rank of the source rank; the global rank
+        passed to PyTorch is `self.ranks[src]`. Object payloads are serialized
+        on the host, so the collective defaults to `self.cpu_group` when
+        `group` is omitted, matching `broadcast_object`. An explicit `group`
+        must contain exactly the coordinator's global ranks.
         """
-        assert src < self.world_size, f"Invalid src rank ({src})"
+        assert 0 <= src < self.world_size, f"Invalid src rank ({src})"
 
         # Bypass the function if we are using only 1 GPU.
         if self.world_size == 1:
             return obj_list
         # Broadcast.
-        torch.distributed.broadcast_object_list(obj_list, src=self.ranks[src], group=self.device_group)
+        if group is None:
+            group = self.cpu_group
+        else:
+            self._validate_group_membership(group, "group")
+        torch.distributed.broadcast_object_list(obj_list, src=self.ranks[src], group=group)
         return obj_list
 
     def send_object(self, obj: Any, dst: int) -> None:
-        """Send the input object list to the destination rank."""
-        """NOTE: `dst` is the local rank of the destination rank."""
+        """Send the input object list to the destination rank.
+
+        NOTE: `dst` is the group-local rank of the destination rank; the global
+        rank passed to PyTorch is `self.ranks[dst]`.
+        """
 
         assert dst < self.world_size, f"Invalid dst rank ({dst})"
 
@@ -334,8 +373,11 @@ class GroupCoordinator:
         return None
 
     def recv_object(self, src: int) -> Any:
-        """Receive the input object list from the source rank."""
-        """NOTE: `src` is the local rank of the source rank."""
+        """Receive the input object list from the source rank.
+
+        NOTE: `src` is the group-local rank of the source rank; the global rank
+        passed to PyTorch is `self.ranks[src]`.
+        """
 
         assert src < self.world_size, f"Invalid src rank ({src})"
 
@@ -369,15 +411,31 @@ class GroupCoordinator:
         metadata_group: ProcessGroup | None = None,
     ) -> dict[str, torch.Tensor | Any] | None:
         """Broadcast the input tensor dictionary.
-        NOTE: `src` is the local rank of the source rank.
+
+        NOTE: `src` is the group-local rank of the source rank. CPU tensor
+        payloads use `metadata_group` (defaults to `self.cpu_group`); device
+        tensors use `group` (defaults to `self.device_group`). The serialized
+        metadata list is broadcast through `broadcast_object`, i.e. the shared
+        memory broadcaster when available and `self.cpu_group` otherwise;
+        `metadata_group` does not change that host-side path. Explicit
+        `group`/`metadata_group` values must contain exactly the coordinator's
+        global ranks.
         """
+        assert 0 <= src < self.world_size, f"Invalid src rank ({src})"
+
         # Bypass the function if we are using only 1 GPU.
         if not torch.distributed.is_initialized() or self.world_size == 1:
             return tensor_dict
 
-        group = self.device_group
-        metadata_group = self.cpu_group
-        assert src < self.world_size, f"Invalid src rank ({src})"
+        if group is None:
+            group = self.device_group
+        else:
+            self._validate_group_membership(group, "group")
+        if metadata_group is None:
+            metadata_group = self.cpu_group
+        else:
+            self._validate_group_membership(metadata_group, "metadata_group")
+        source_rank_in_group = src
         src = self.ranks[src]
 
         rank = self.rank
@@ -388,7 +446,7 @@ class GroupCoordinator:
             # `metadata_list` lives in CPU memory.
             # `broadcast_object_list` has serialization & deserialization,
             # all happening on CPU. Therefore, we can use the CPU group.
-            self.broadcast_object(metadata_list, src=src)
+            self.broadcast_object(metadata_list, src=source_rank_in_group)
             async_handles = []
             for tensor in tensor_list:
                 if tensor.numel() == 0:
@@ -405,7 +463,7 @@ class GroupCoordinator:
                 async_handle.wait()
 
         else:
-            metadata_list = self.broadcast_object(None, src=src)
+            metadata_list = self.broadcast_object(None, src=source_rank_in_group)
             tensor_dict = {}
             async_handles = []
             for key, value in metadata_list:
@@ -689,12 +747,16 @@ class PipelineGroupCoordinator(GroupCoordinator):
 
         self.recv_shape: dict[str, dict[int, torch.Size]] = {}
         self.send_shape: dict[str, dict[int, torch.Size]] = {}
-        self.recv_buffer: dict[str, dict[int, torch.Size]] = {}
+        # The generic path keys by tensor name and segment, while the PipeFusion
+        # path stores a flat list of patch buffers.
+        self.recv_buffer: Any = {}
+        self.extra_tensors_recv_buffer: dict[str, list[torch.Tensor]] = {}
 
         self.skip_tensor_recv_buffer_set: bool = False
-        self.recv_skip_tasks_queue: list[int | tuple[str, int]] = []
-        self.receiving_skip_tasks: list[tuple[torch.distributed.Work, str, int]] = []
-        self.skip_tensor_recv_buffer: list[torch.Tensor] | torch.Tensor | None = None
+        self.recv_skip_tasks_queue: list[int] = []
+        self.receiving_skip_tasks: list[tuple[torch.distributed.Work, str | None, int]] = []
+        # A flat list once set_skip_tensor_recv_buffer runs; reset_buffer clears it.
+        self.skip_tensor_recv_buffer: Any = None
         self.skip_device_group = None
         for ranks in group_ranks:
             skip_device_group = torch.distributed.new_group(ranks, backend=torch_distributed_backend)
@@ -803,7 +865,7 @@ class PipelineGroupCoordinator(GroupCoordinator):
                 }
             else:
                 if self.recv_buffer[name].get(segment_idx, None) is not None:
-                    logger.warning(f"Recv buffer [name: {name}, segment_idx: {segment_idx}] already exist. updating...")
+                    logger.warning("Receive buffer already exists.", extra={"buffer": name, "segment": segment_idx})
                 self.recv_buffer[name][segment_idx] = torch.zeros(recv_prev_shape, device=self.device, dtype=self.dtype)
 
     def _communicate_shapes(self, tensor_send_to_next=None, recv_prev=False):
@@ -985,6 +1047,47 @@ class PipelineGroupCoordinator(GroupCoordinator):
     def _pipeline_isend_skip(self, tensor: torch.tensor):
         return torch.distributed.isend(tensor, dst=self.skip_rank, group=self.skip_device_group)
 
+    def destroy(self):
+        groups = [*self.device_groups, *self.cpu_groups, self.skip_device_group]
+        seen = {id(self.device_group), id(self.cpu_group)}
+        for group in groups:
+            if group is not None and id(group) not in seen:
+                torch.distributed.destroy_process_group(group)
+                seen.add(id(group))
+        self.device_groups = []
+        self.cpu_groups = []
+        self.skip_device_group = None
+        super().destroy()
+
+
+class ParallelResource(Protocol):
+    def close(self) -> None:
+        """Drain work before process-group teardown."""
+
+
+R = TypeVar("R", bound=ParallelResource)
+
+
+class SequenceParallelResources:
+    """Coordinator-owned state; ordered teardown retains failed resources for retry."""
+
+    def __init__(self) -> None:
+        self._resources: dict[tuple, ParallelResource] = {}
+        self._closed = False
+
+    def get_or_create(self, key: tuple, factory: Callable[[], R]) -> R:
+        if self._closed:
+            raise RuntimeError("sequence-parallel resources are closed")
+        if key not in self._resources:
+            self._resources[key] = factory()
+        return cast(R, self._resources[key])
+
+    def close(self) -> None:
+        for key in tuple(self._resources):
+            self._resources[key].close()
+            del self._resources[key]
+        self._closed = True
+
 
 class SequenceParallelGroupCoordinator(GroupCoordinator):
     def __init__(
@@ -1002,6 +1105,7 @@ class SequenceParallelGroupCoordinator(GroupCoordinator):
 
         ulysses_group = kwargs.get("ulysses_group", None)
         ring_group = kwargs.get("ring_group", None)
+        allgather_group = kwargs.get("allgather_group", None)
         if ulysses_group is None:
             raise RuntimeError(
                 "Please pass argument 'ulysses_group' when calling init func of SequenceParallelGroupCoordinator"
@@ -1010,10 +1114,31 @@ class SequenceParallelGroupCoordinator(GroupCoordinator):
             raise RuntimeError(
                 "Please pass argument 'ring_group' when calling init func of SequenceParallelGroupCoordinator"
             )
+        if allgather_group is None:
+            raise RuntimeError(
+                "Please pass argument 'allgather_group' when calling init func of SequenceParallelGroupCoordinator"
+            )
         self.ulysses_group = ulysses_group
         self.ring_group = ring_group
+        self.allgather_group = allgather_group
 
         self.ulysses_world_size = torch.distributed.get_world_size(self.ulysses_group)
         self.ulysses_rank = torch.distributed.get_rank(self.ulysses_group)
         self.ring_world_size = torch.distributed.get_world_size(self.ring_group)
         self.ring_rank = torch.distributed.get_rank(self.ring_group)
+        self.allgather_world_size = torch.distributed.get_world_size(self.allgather_group)
+        self.allgather_rank = torch.distributed.get_rank(self.allgather_group)
+        self.resources = SequenceParallelResources()
+
+    def destroy(self):
+        self.resources.close()
+        groups = [self.ulysses_group, self.ring_group, self.allgather_group]
+        seen = {id(self.device_group), id(self.cpu_group)}
+        for group in groups:
+            if group is not None and id(group) not in seen:
+                torch.distributed.destroy_process_group(group)
+                seen.add(id(group))
+        self.ulysses_group = None
+        self.ring_group = None
+        self.allgather_group = None
+        super().destroy()

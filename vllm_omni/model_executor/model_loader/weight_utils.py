@@ -1,3 +1,7 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+
+import os
 import time
 from pathlib import Path
 
@@ -9,7 +13,11 @@ from vllm.model_executor.model_loader.weight_utils import DisabledTqdm, get_lock
 if envs.VLLM_USE_MODELSCOPE:
     from modelscope.hub.snapshot_download import snapshot_download
 else:
-    from huggingface_hub import snapshot_download
+    from vllm_omni.transformers_utils.repo_utils import hf_api
+
+    def snapshot_download(*args, **kwargs):
+        return hf_api().snapshot_download(*args, **kwargs)
+
 
 logger = init_logger(__name__)
 
@@ -47,10 +55,16 @@ def download_weights_from_hf_specific(
     local_only = huggingface_hub.constants.HF_HUB_OFFLINE
     download_kwargs = {"tqdm_class": DisabledTqdm} if not envs.VLLM_USE_MODELSCOPE else {}
 
-    logger.info("Using model weights format %s", allow_patterns)
+    logger.info("Waiting for the weight download lock for %s (patterns %s)", model_name_or_path, allow_patterns)
     # Use file lock to prevent multiple processes from
     # downloading the same model weights at the same time.
+    lock_start = time.perf_counter()
     with get_lock(model_name_or_path, cache_dir):
+        logger.info(
+            "Acquired weight download lock for %s after %.3f seconds, starting snapshot download",
+            model_name_or_path,
+            time.perf_counter() - lock_start,
+        )
         start_time = time.perf_counter()
         if require_all:
             hf_folder = snapshot_download(
@@ -78,10 +92,48 @@ def download_weights_from_hf_specific(
                 if any(Path(hf_folder).glob(allow_pattern)):
                     break
         time_taken = time.perf_counter() - start_time
-        if time_taken > 0.5:
-            logger.info(
-                "Time spent downloading weights for %s: %.6f seconds",
-                model_name_or_path,
-                time_taken,
-            )
+        logger.info("Time spent downloading weights for %s: %.6f seconds", model_name_or_path, time_taken)
     return hf_folder
+
+
+def resolve_model_to_local_path(
+    model: str,
+    *,
+    allow_download: bool = False,
+    allow_patterns: list[str] | None = None,
+    cache_dir: str | None = None,
+) -> str:
+    """Resolve a model reference to a local directory.
+    Failure is always raised: whether a failure is fatal is the caller's decision.
+
+    Args:
+        model: A local directory or an HF Hub repo ID.
+        allow_download: Fetch missing files instead of requiring a warm cache.
+            Downloads go through :func:`download_weights_from_hf_specific`
+        allow_patterns: Restrict the fetch to these glob patterns.
+            Defaults to the whole repository. Ignored when model is already a directory.
+        cache_dir: Download cache location; None uses the HF default.
+
+    Returns:
+        Path to a local directory containing the model files.
+    """
+    if os.path.isdir(model):
+        return model
+
+    if allow_download:
+        return download_weights_from_hf_specific(
+            model_name_or_path=model,
+            cache_dir=cache_dir,
+            allow_patterns=allow_patterns or ["*"],
+            require_all=True,
+        )
+
+    # Cache-only lookups stay on huggingface_hub even under VLLM_USE_MODELSCOPE:
+    # ModelScope's snapshot_download has no local_files_only equivalent,
+    # so a ModelScope deployment that needs resolution here must pass allow_download.
+    return huggingface_hub.snapshot_download(
+        model,
+        cache_dir=cache_dir,
+        allow_patterns=allow_patterns,
+        local_files_only=True,
+    )

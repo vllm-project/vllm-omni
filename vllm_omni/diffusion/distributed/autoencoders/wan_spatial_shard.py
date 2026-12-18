@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 #
 # The halo-exchange spatial-parallel decode here is adapted from SGLang's
 # spatial-parallel VAE decode
@@ -21,10 +21,9 @@ from __future__ import annotations
 
 import math
 from contextlib import nullcontext
-from contextvars import ContextVar
-from dataclasses import dataclass
+from itertools import chain
 from types import MethodType
-from typing import Any
+from typing import Any, cast
 
 import torch
 import torch.distributed as dist
@@ -34,22 +33,12 @@ from diffusers.models.autoencoders.autoencoder_kl_wan import unpatchify
 from diffusers.models.autoencoders.vae import DecoderOutput
 from vllm.logger import init_logger
 
+from vllm_omni.diffusion.distributed.autoencoders.wan_decoder_utils import _persistent_input_buffer
+from vllm_omni.diffusion.distributed.autoencoders.wan_spatial_context import _SPATIAL_SHARD_CONTEXT, SpatialShardContext
+from vllm_omni.diffusion.distributed.autoencoders.wan_vae_fastpath.families import is_role
+from vllm_omni.diffusion.models.interface import DecodedChunkConsumer
+
 logger = init_logger(__name__)
-
-
-@dataclass(frozen=True)
-class SpatialShardContext:
-    input_extent: int
-    local_input_extent: int
-    split_dim: str
-    rank: int
-    world_size: int
-
-
-_SPATIAL_SHARD_CONTEXT: ContextVar[SpatialShardContext | None] = ContextVar(
-    "wan_vae_spatial_shard_context",
-    default=None,
-)
 
 
 def _spatial_dim(split_dim: str) -> int:
@@ -128,13 +117,14 @@ def _local_valid_extent(local_extent: int) -> int:
     return max(0, min(local_extent, full_extent - start))
 
 
-def _zero_invalid_extent(x: torch.Tensor, *, split_dim: str) -> torch.Tensor:
+def _zero_invalid_extent(x: torch.Tensor, *, split_dim: str, inplace: bool = False) -> torch.Tensor:
     dim = _spatial_dim(split_dim)
     dim_size = x.shape[dim]
     valid_extent = _local_valid_extent(dim_size)
     if valid_extent >= dim_size:
         return x
-    x = x.clone()
+    if not inplace:
+        x = x.clone()
     invalid = _narrow_along_dim(x, dim, valid_extent, dim_size - valid_extent)
     invalid.zero_()
     return x
@@ -203,8 +193,17 @@ def reshard_from_trimmed_extent(
         return x
 
     dim = _spatial_dim(split_dim)
+    ctx = _SPATIAL_SHARD_CONTEXT.get()
+    if ctx is not None and ctx.rank != rank:
+        raise RuntimeError(
+            "Wan VAE spatial-shard rank mismatch while resharding: "
+            f"group_rank={rank}, context_rank={ctx.rank}, split_dim={split_dim!r}."
+        )
+
     valid_extent = _local_valid_extent(local_extent)
-    start = rank * local_extent
+    actual_extent = x.shape[dim]
+    start = min(rank * local_extent, actual_extent)
+    valid_extent = min(valid_extent, actual_extent - start)
     local = _narrow_along_dim(x, dim, start, valid_extent).contiguous()
     if valid_extent < local_extent:
         local = _pad_along_dim(local, local_extent - valid_extent, dim=dim)
@@ -229,8 +228,14 @@ def gather_and_trim_extent(
     return out
 
 
-def _ensure_recv_buf(recv_buf: torch.Tensor | None, reference: torch.Tensor) -> torch.Tensor:
-    memory_format = _halo_memory_format(reference)
+def _ensure_recv_buf(
+    recv_buf: torch.Tensor | None,
+    reference: torch.Tensor,
+    *,
+    memory_format: torch.memory_format = torch.contiguous_format,
+) -> torch.Tensor:
+    # CPU/Gloo and the reference path use ordinary contiguous buffers. The
+    # optimized CUDA path can retain the activation's channels-last ordering.
     if (
         recv_buf is None
         or recv_buf.shape != reference.shape
@@ -257,10 +262,11 @@ def _halo_exchange_p2p(
     recv_top_buf: torch.Tensor,
     recv_bottom_buf: torch.Tensor,
 ) -> None:
+    memory_format = _halo_memory_format(recv_top_buf)
     p2p_ops = []
     if rank > 0:
         prev_rank = _global_rank(group, rank - 1)
-        top_row = top_row_ref.contiguous(memory_format=_halo_memory_format(top_row_ref))
+        top_row = top_row_ref.contiguous(memory_format=memory_format)
         p2p_ops.append(dist.P2POp(dist.irecv, recv_top_buf, prev_rank, group))
         p2p_ops.append(dist.P2POp(dist.isend, top_row, prev_rank, group))
     else:
@@ -268,7 +274,7 @@ def _halo_exchange_p2p(
 
     if rank < world_size - 1:
         next_rank = _global_rank(group, rank + 1)
-        bottom_row = bottom_row_ref.contiguous(memory_format=_halo_memory_format(bottom_row_ref))
+        bottom_row = bottom_row_ref.contiguous(memory_format=memory_format)
         p2p_ops.append(dist.P2POp(dist.isend, bottom_row, next_rank, group))
         p2p_ops.append(dist.P2POp(dist.irecv, recv_bottom_buf, next_rank, group))
     else:
@@ -278,6 +284,69 @@ def _halo_exchange_p2p(
         reqs = dist.batch_isend_irecv(p2p_ops)
         for req in reqs:
             req.wait()
+
+
+def _exchange_input_halos(module: nn.Module, buf: torch.Tensor, halo: int, rank: int, world_size: int) -> None:
+    """Exchange the padded interior's boundaries into its reserved halo slots."""
+    dim = module.split_tensor_dim
+    top = _narrow_along_dim(buf, dim, halo, halo)
+    bottom = _narrow_along_dim(buf, dim, buf.shape[dim] - 2 * halo, halo)
+    memory_format = _halo_memory_format(buf) if buf.is_cuda and module._backend == "nccl" else torch.contiguous_format
+    module._halo_recv_top_buf = _ensure_recv_buf(module._halo_recv_top_buf, top, memory_format=memory_format)
+    module._halo_recv_bottom_buf = _ensure_recv_buf(module._halo_recv_bottom_buf, bottom, memory_format=memory_format)
+    _halo_exchange_p2p(
+        rank=rank,
+        world_size=world_size,
+        group=module.group,
+        top_row_ref=top,
+        bottom_row_ref=bottom,
+        recv_top_buf=module._halo_recv_top_buf,
+        recv_bottom_buf=module._halo_recv_bottom_buf,
+    )
+    _narrow_along_dim(buf, dim, 0, halo).copy_(module._halo_recv_top_buf)
+    _narrow_along_dim(buf, dim, buf.shape[dim] - halo, halo).copy_(module._halo_recv_bottom_buf)
+
+
+def _spatial_conv_forward(
+    module: nn.Module, x: torch.Tensor, local_extent: int, *, return_bias: bool
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor | None]:
+    """Convolve an assembled shard, trim boundaries, and apply its bias contract."""
+    trim = module._trim_cache.get(local_extent)
+    if trim is None:
+        rank, world_size = _rank_world(module.group)
+        trim = _compute_conv_trim_params(
+            local_extent=local_extent,
+            rank=rank,
+            world_size=world_size,
+            halo_size=module.halo_size,
+            pad_before=module.split_pad_left,
+            pad_after=module.split_pad_right,
+            kernel_extent=module.kernel_extent,
+            stride_extent=module.stride_extent,
+        )
+        module._trim_cache[local_extent] = trim
+    shift, start, upper_bound = trim
+    if shift:
+        dim = module.split_tensor_dim
+        x = _narrow_along_dim(x, dim, shift, x.shape[dim] - shift)
+    defer_bias = (
+        return_bias
+        and module.input_memory_format != torch.contiguous_format
+        and module.bias is not None
+        and x.is_cuda
+        and not torch.is_grad_enabled()
+    )
+    out = module._conv_forward(x, module.weight, None if defer_bias else module.bias)
+    out = _trim_local_conv_output(out, module.halo_size, start, upper_bound, split_dim=module.split_dim)
+    bias = module.bias.to(dtype=out.dtype) if defer_bias else None
+    extent = out.shape[module.split_tensor_dim]
+    if bias is not None and _local_valid_extent(extent) < extent:
+        # Invalid positions must stay zero, including after the next epilogue.
+        out = out + bias.view(1, -1, *((1,) * (out.ndim - 2)))
+        bias = None
+    # Fresh convolution outputs do not alias a caller or temporal cache.
+    out = _zero_invalid_extent(out, split_dim=module.split_dim, inplace=not torch.is_grad_enabled())
+    return (out, bias) if return_bias else out
 
 
 def halo_exchange(
@@ -391,45 +460,85 @@ class WanDistConv2d(nn.Conv2d):
         self._halo_recv_top_buf: torch.Tensor | None = None
         self._halo_recv_bottom_buf: torch.Tensor | None = None
         self._trim_cache: dict[int, tuple[int, int, int]] = {}
+        self._backend = dist.get_backend(group) if dist.is_initialized() else None
+        self.input_memory_format = torch.contiguous_format
+        self.reuse_input_buffer = False
+        self._input_buf: torch.Tensor | None = None
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        x = F.pad(x, self._non_split_padding)
-        x_padded, self._halo_recv_top_buf, self._halo_recv_bottom_buf = halo_exchange(
-            x,
-            group=self.group,
-            halo_size=self.halo_size,
-            split_dim=self.split_dim,
-            recv_top_buf=self._halo_recv_top_buf,
-            recv_bottom_buf=self._halo_recv_bottom_buf,
-        )
-        shift, start, upper_bound = self._get_trim_params(x.shape[self.split_tensor_dim])
-        if shift:
-            x_padded = _narrow_along_dim(
-                x_padded,
-                self.split_tensor_dim,
-                shift,
-                x_padded.shape[self.split_tensor_dim] - shift,
-            )
-        out = super().forward(x_padded)
-        out = _trim_local_conv_output(out, self.halo_size, start, upper_bound, split_dim=self.split_dim)
-        return _zero_invalid_extent(out, split_dim=self.split_dim)
+    def forward(
+        self, x: torch.Tensor, *, return_bias: bool = False
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor | None]:
+        from .wan_vae_fastpath.forwards import CFG_ATTR
 
-    def _get_trim_params(self, local_extent: int) -> tuple[int, int, int]:
-        trim_params = self._trim_cache.get(local_extent)
-        if trim_params is None:
-            rank, world_size = _rank_world(self.group)
-            trim_params = _compute_conv_trim_params(
-                local_extent=local_extent,
-                rank=rank,
-                world_size=world_size,
+        if (self.reuse_input_buffer or hasattr(self, CFG_ATTR)) and not torch.is_grad_enabled():
+            x_padded, local_extent = self._assemble_input(x)
+        else:
+            x = F.pad(x, self._non_split_padding)
+            x_padded, self._halo_recv_top_buf, self._halo_recv_bottom_buf = halo_exchange(
+                x,
+                group=self.group,
                 halo_size=self.halo_size,
-                pad_before=self.split_pad_left,
-                pad_after=self.split_pad_right,
-                kernel_extent=self.kernel_extent,
-                stride_extent=self.stride_extent,
+                split_dim=self.split_dim,
+                recv_top_buf=self._halo_recv_top_buf,
+                recv_bottom_buf=self._halo_recv_bottom_buf,
             )
-            self._trim_cache[local_extent] = trim_params
-        return trim_params
+            if self.halo_size and _rank_world(self.group)[1] == 1:
+                halo = self.halo_size
+                padding = (halo, halo, 0, 0) if self.split_dim == "width" else (0, 0, halo, halo)
+                x_padded = F.pad(x_padded, padding)
+            local_extent = x.shape[self.split_tensor_dim]
+        return _spatial_conv_forward(self, x_padded, local_extent, return_bias=return_bias)
+
+    def forward_upsampled(
+        self, x: torch.Tensor, *, return_bias: bool = False
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor | None] | None:
+        """Fuse nearest-2x input assembly, or decline without running convolution."""
+        if (
+            torch.is_grad_enabled()
+            or torch.compiler.is_compiling()
+            or not x.is_cuda
+            or x.ndim != 4
+            or x.dtype != torch.bfloat16
+            or x.numel() == 0
+            or not x.is_contiguous(memory_format=torch.channels_last)
+            or self.input_memory_format != torch.channels_last
+            or self.kernel_size != (3, 3)
+            or self.stride != (1, 1)
+            or self.dilation != (1, 1)
+            or (self.split_pad_left, self.split_pad_right) != (1, 1)
+            or self._non_split_padding != ((0, 0, 1, 1) if self.split_dim == "width" else (1, 1, 0, 0))
+        ):
+            return None
+        rank, world_size = _rank_world(self.group)
+        if world_size < 2:
+            return None
+        from .wan_vae_fastpath.triton_upsample import upsample_nearest_2x_padded
+
+        batch, channels, height, width = x.shape
+        buf = _persistent_input_buffer(self, (batch, channels, 2 * height + 2, 2 * width + 2), x)
+        if not upsample_nearest_2x_padded(x, buf):
+            return None
+        _exchange_input_halos(self, buf, 1, rank, world_size)
+        local_extent = 2 * (width if self.split_dim == "width" else height)
+        return _spatial_conv_forward(self, buf, local_extent, return_bias=return_bias)
+
+    def _assemble_input(self, x: torch.Tensor) -> tuple[torch.Tensor, int]:
+        """Copy the activation and received halos into one reusable padded input."""
+        left, right, top, bottom = self._non_split_padding
+        rank, world_size = _rank_world(self.group)
+        halo = self.halo_size
+        dim = self.split_tensor_dim
+        halo_h = halo if self.split_dim == "height" else 0
+        halo_w = halo if self.split_dim == "width" else 0
+        batch, channels, height, width = x.shape
+        total_height = halo_h + top + height + bottom + halo_h
+        total_width = halo_w + left + width + right + halo_w
+        buf = _persistent_input_buffer(self, (batch, channels, total_height, total_width), x)
+        buf[:, :, halo_h + top : halo_h + top + height, halo_w + left : halo_w + left + width].copy_(x)
+        local_extent = buf.shape[dim] - 2 * halo
+        if halo and world_size > 1:
+            _exchange_input_halos(self, buf, halo, rank, world_size)
+        return buf, local_extent
 
 
 class WanDistCausalConv3d(nn.Conv3d):
@@ -492,51 +601,89 @@ class WanDistCausalConv3d(nn.Conv3d):
         self._halo_recv_top_buf: torch.Tensor | None = None
         self._halo_recv_bottom_buf: torch.Tensor | None = None
         self._trim_cache: dict[int, tuple[int, int, int]] = {}
+        self._backend = dist.get_backend(group) if dist.is_initialized() else None
+        self.reuse_input_buffer = False
+        self._input_buf: torch.Tensor | None = None
+        self.input_memory_format = torch.contiguous_format
 
-    def forward(self, x: torch.Tensor, cache_x: torch.Tensor | None = None) -> torch.Tensor:
-        padding = list(self._padding)
-        if cache_x is not None and padding[4] > 0:
+    def forward(
+        self, x: torch.Tensor, cache_x: torch.Tensor | None = None, *, return_bias: bool = False
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor | None]:
+        x_padded, local_extent = self._assemble_input(x, cache_x)
+        return _spatial_conv_forward(self, x_padded, local_extent, return_bias=return_bias)
+
+    def _assemble_input(self, x: torch.Tensor, cache_x: torch.Tensor | None) -> tuple[torch.Tensor, int]:
+        """Assemble history, padding, and halo slots in the convolution layout.
+
+        Reuse the shared causal-input kernel when supported, otherwise copy
+        into the same slots with PyTorch. Only the LingBot streaming fast path
+        requests a persistent input buffer.
+        """
+        from .wan_vae_fastpath.forwards import CFG_ATTR
+
+        pad_w0, pad_w1, pad_h0, pad_h1, pad_t0, pad_t1 = self._padding
+        cache_frames = 0
+        if cache_x is not None and pad_t0 > 0:
             cache_x = cache_x.to(x.device)
-            x = torch.cat([cache_x, x], dim=2)
-            padding[4] -= cache_x.shape[2]
+            cache_frames = int(cache_x.shape[2])
+            pad_t0 -= cache_frames
+        assert pad_t0 >= 0, "Wan temporal cache exceeds the causal padding"
+        rank, world_size = _rank_world(self.group)
+        halo = self.halo_size if world_size > 1 else 0
+        halo_h = halo if self.split_dim == "height" else 0
+        halo_w = halo if self.split_dim == "width" else 0
 
-        x = F.pad(x, padding)
-        x_padded, self._halo_recv_top_buf, self._halo_recv_bottom_buf = halo_exchange(
-            x,
-            group=self.group,
-            halo_size=self.halo_size,
-            split_dim=self.split_dim,
-            recv_top_buf=self._halo_recv_top_buf,
-            recv_bottom_buf=self._halo_recv_bottom_buf,
-        )
-        shift, start, upper_bound = self._get_trim_params(x.shape[self.split_tensor_dim])
-        if shift:
-            x_padded = _narrow_along_dim(
-                x_padded,
-                self.split_tensor_dim,
-                shift,
-                x_padded.shape[self.split_tensor_dim] - shift,
-            )
-        out = super().forward(x_padded)
-        out = _trim_local_conv_output(out, self.halo_size, start, upper_bound, split_dim=self.split_dim)
-        return _zero_invalid_extent(out, split_dim=self.split_dim)
+        batch, channels, frames, height, width = x.shape
+        top, left = pad_h0 + halo_h, pad_w0 + halo_w
+        total_frames = pad_t0 + cache_frames + frames + pad_t1
+        total_height = top + height + pad_h1 + halo_h
+        total_width = left + width + pad_w1 + halo_w
+        shape = (batch, channels, total_frames, total_height, total_width)
+        reuse = self.reuse_input_buffer and not torch.is_grad_enabled()
+        if reuse:
+            buf = _persistent_input_buffer(self, shape, x)
+        else:
+            buf = torch.empty(shape, dtype=x.dtype, device=x.device, memory_format=self.input_memory_format)
+        fused = False
+        if (
+            getattr(self, CFG_ATTR, None) is not None
+            and x.is_cuda
+            and not torch.is_grad_enabled()
+            and not torch.compiler.is_compiling()
+        ):
+            from .wan_vae_fastpath.triton_data_movement import cat_pad_5d
 
-    def _get_trim_params(self, local_extent: int) -> tuple[int, int, int]:
-        trim_params = self._trim_cache.get(local_extent)
-        if trim_params is None:
-            rank, world_size = _rank_world(self.group)
-            trim_params = _compute_conv_trim_params(
-                local_extent=local_extent,
-                rank=rank,
-                world_size=world_size,
-                halo_size=self.halo_size,
-                pad_before=self.split_pad_left,
-                pad_after=self.split_pad_right,
-                kernel_extent=self.kernel_extent,
-                stride_extent=self.stride_extent,
-            )
-            self._trim_cache[local_extent] = trim_params
-        return trim_params
+            # The kernel writes every element, including zero padding.
+            padding = (left, pad_w1 + halo_w, top, pad_h1 + halo_h, pad_t0 + cache_frames, pad_t1)
+            fused = cat_pad_5d(x, cache_x if cache_frames else None, padding, out=buf) is not None
+        if not fused:
+            # The CUDA assembly kernel is optional; these copies implement the
+            # same layout for CPU, autograd, and unsupported kernel inputs.
+            if pad_t0:
+                buf[:, :, :pad_t0].zero_()
+            if pad_t1:
+                buf[:, :, total_frames - pad_t1 :].zero_()
+            # A persistent buffer's spatial padding stays zero across streaming blocks.
+            if not reuse:
+                if pad_h0:
+                    buf[:, :, :, halo_h:top].zero_()
+                if pad_h1:
+                    buf[:, :, :, total_height - halo_h - pad_h1 : total_height - halo_h].zero_()
+                if pad_w0:
+                    buf[:, :, :, :, halo_w:left].zero_()
+                if pad_w1:
+                    buf[:, :, :, :, total_width - halo_w - pad_w1 : total_width - halo_w].zero_()
+            interior = buf[:, :, pad_t0 : pad_t0 + cache_frames + frames, top : top + height, left : left + width]
+            if cache_frames:
+                interior[:, :, :cache_frames].copy_(cache_x)
+                interior[:, :, cache_frames:].copy_(x)
+            else:
+                interior.copy_(x)
+        dim = self.split_tensor_dim
+        local_extent = buf.shape[dim] - 2 * halo
+        if halo:
+            _exchange_input_halos(self, buf, halo, rank, world_size)
+        return buf, local_extent
 
 
 def _compute_conv_trim_params(
@@ -582,22 +729,95 @@ def _trim_local_conv_output(
     return out
 
 
+def _attention_local_queries(
+    module: nn.Module, local: torch.Tensor, gathered: torch.Tensor, *, split_dim: str, rank: int
+) -> torch.Tensor:
+    """Use global keys/values, but compute attention outputs only for this shard.
+
+    QKV projection keeps its full-frame shape. The shorter query sequence can
+    change SDPA's reduction schedule, so this belongs to the tolerance-based
+    channels-last level rather than the bit-exact level.
+    """
+    dim = _spatial_dim(split_dim)
+    local_extent = local.shape[dim]
+    valid = min(local_extent, gathered.shape[dim] - rank * local_extent)
+    if valid <= 0:
+        return torch.zeros_like(local)
+    batch, channels, frames, height, width = gathered.shape
+    x = gathered.permute(0, 2, 1, 3, 4).reshape(batch * frames, channels, height, width)
+    qkv = module.to_qkv(module.norm(x))
+    qkv = qkv.reshape(batch * frames, 1, channels * 3, -1).permute(0, 1, 3, 2).contiguous()
+    query, key, value = qkv.chunk(3, dim=-1)
+    query = query.reshape(batch * frames, 1, height, width, channels)
+    query = query.narrow(2 if split_dim == "height" else 3, rank * local_extent, valid)
+    query = query.reshape(batch * frames, 1, -1, channels).contiguous()
+    out = F.scaled_dot_product_attention(query, key, value)
+    local_height, local_width = (valid, width) if split_dim == "height" else (height, valid)
+    out = out.squeeze(1).permute(0, 2, 1).reshape(batch * frames, channels, local_height, local_width)
+    out = module.proj(out).view(batch, frames, channels, local_height, local_width).permute(0, 2, 1, 3, 4)
+    out = out + local.narrow(dim, 0, valid)
+    if valid < local_extent:
+        padding = (0, local_extent - valid, 0, 0) if split_dim == "width" else (0, 0, 0, local_extent - valid)
+        out = F.pad(out, padding)
+    return out
+
+
 def _patch_attention_block(module: nn.Module, group: dist.ProcessGroup, split_dim: str) -> None:
     if getattr(module, "_vllm_omni_spatial_shard_attention", False):
         return
+    from .wan_sdpa_alignment import aligned_wan_attention_forward
+
     orig_forward = module.forward
+    # The SDPA alignment forward has the same arithmetic as the diffusers one,
+    # so either may come first without disabling local queries.
+    local_queries_supported = (
+        isinstance(orig_forward, MethodType)
+        and orig_forward.__func__ in (type(module).forward, aligned_wan_attention_forward)
+        and type(getattr(module, "to_qkv", None)) is nn.Conv2d
+        and type(getattr(module, "proj", None)) is nn.Conv2d
+        and all(
+            conv.kernel_size == (1, 1) and conv.stride == (1, 1) and conv.padding == (0, 0)
+            for conv in (module.to_qkv, module.proj)
+        )
+    )
 
     def _forward(self: nn.Module, x: torch.Tensor, *args: Any, **kwargs: Any) -> torch.Tensor:
+        from .wan_vae_fastpath.forwards import CFG_ATTR
+
+        cfg = getattr(self, CFG_ATTR, None)
         _, world_size = _rank_world(group)
         if world_size <= 1:
             return orig_forward(x, *args, **kwargs)
         dim = _spatial_dim(split_dim)
         local_extent = x.shape[dim]
         gathered = all_gather_along_dim(x, group=group, dim=dim).contiguous()
+        gathered_extent = gathered.shape[dim]
         full_extent = _current_full_extent(local_extent)
         if full_extent is not None:
-            gathered = _narrow_along_dim(gathered, dim, 0, full_extent).contiguous()
+            trim_extent = min(full_extent, gathered_extent)
+            gathered = _narrow_along_dim(gathered, dim, 0, trim_extent).contiguous()
+        else:
+            trim_extent = gathered_extent
+        if (
+            local_queries_supported
+            and cfg is not None
+            and cfg.channels_last
+            and x.is_cuda
+            and not torch.is_grad_enabled()
+            and not torch.compiler.is_compiling()
+            and not args
+            and not kwargs
+        ):
+            return _attention_local_queries(self, x, gathered, split_dim=split_dim, rank=_rank_world(group)[0])
         out = orig_forward(gathered, *args, **kwargs)
+        if out.shape[dim] != trim_extent:
+            raise RuntimeError(
+                "Wan VAE attention changed the spatial extent during global gather: "
+                f"rank={_rank_world(group)[0]}, split_dim={split_dim!r}, "
+                f"local_extent={local_extent}, gathered_extent={gathered_extent}, "
+                f"trimmed_extent={trim_extent}, output_extent={out.shape[dim]}, "
+                f"context={_SPATIAL_SHARD_CONTEXT.get()!r}."
+            )
         return reshard_from_trimmed_extent(out, local_extent=local_extent, split_dim=split_dim, group=group)
 
     module.forward = MethodType(_forward, module)
@@ -611,7 +831,7 @@ def _replace_child(
     group: dist.ProcessGroup,
     split_dim: str,
 ) -> None:
-    if child.__class__.__name__ == "WanCausalConv3d":
+    if is_role(child, "causal_conv3d"):
         setattr(
             parent,
             name,
@@ -623,7 +843,7 @@ def _replace_child(
         )
         return
     if isinstance(child, nn.ZeroPad2d):
-        padding = tuple(int(p) for p in child.padding)
+        padding = cast(tuple[int, int, int, int], tuple(int(p) for p in child.padding))
         module_padding = padding
         if parent.__class__.__name__ == "Sequential":
             # Let the following WanDistConv2d account for global after-edge
@@ -673,12 +893,12 @@ def _patch_decoder_modules(
     split_dim: str,
     inside_attention: bool = False,
 ) -> None:
-    if module.__class__.__name__ == "WanAttentionBlock":
+    if is_role(module, "attention_block"):
         _patch_attention_block(module, group, split_dim)
         inside_attention = True
 
     for name, child in list(module.named_children()):
-        if child.__class__.__name__ == "WanCausalConv3d":
+        if is_role(child, "causal_conv3d"):
             _replace_child(module, name, child, group, split_dim)
             continue
         if isinstance(child, nn.Conv2d) and not inside_attention:
@@ -695,22 +915,43 @@ def _decoder_upsample_count(decoder: nn.Module) -> int:
     return count
 
 
-def install_wan_spatial_shard_decode(vae: Any, group: dist.ProcessGroup, split_dim: str = "height") -> None:
+def _bind_pending_spatial_fast_path(vae: Any) -> None:
+    from .wan_vae_fastpath.install import SPATIAL_LEVEL_ATTR, install_wan_vae_fastpath
+
+    level = getattr(vae, SPATIAL_LEVEL_ATTR, None)
+    if level is not None:
+        install_wan_vae_fastpath(vae, level=level)
+        delattr(vae, SPATIAL_LEVEL_ATTR)
+
+
+def install_wan_spatial_shard_decode(
+    vae: Any,
+    group: dist.ProcessGroup,
+    split_dim: str = "height",
+    *,
+    dst: int | None = 0,
+) -> None:
     """Patch ``vae.decoder`` once for spatially-sharded decode.
 
     This mutates the already-loaded decoder in place by swapping its spatial
     convolutions/padding for halo-exchanging variants and wrapping
     ``decoder.forward``. The patch is permanent for the lifetime of the VAE
     instance and is applied only once (subsequent calls are no-ops). A given
-    instance is bound to a single ``split_dim``; switching between
-    ``"height"`` and ``"width"`` requires a fresh VAE instance and raises here
-    otherwise.
+    instance is bound to a single ``group``, ``split_dim`` and ``dst``; switching any
+    requires a fresh VAE instance and raises here otherwise.
 
-    Only group-relative rank 0 assembles the final decoded frame, mirroring the
-    distributed tiled-decode ``broadcast_result=False`` contract; the other ranks
-    take part in the collectives but return an empty placeholder.
+    With ``dst=0`` (the default) only group-relative rank 0 assembles the
+    final decoded frame, mirroring the distributed tiled-decode
+    ``broadcast_result=False`` contract; the other ranks take part in the
+    collectives but return an empty placeholder. ``dst=None`` lets every rank
+    keep the assembled frame, for a caller whose every rank goes on to
+    consume the decoded pixels; the gather is an all-gather either way, so
+    this costs no extra communication.
     """
     _spatial_dim(split_dim)
+    _, world_size = _rank_world(group)
+    if dst is not None and (not isinstance(dst, int) or not 0 <= dst < world_size):
+        raise ValueError(f"Wan spatial-shard dst must be None or an integer in [0, {world_size}), got {dst!r}.")
     if getattr(vae, "_vllm_omni_wan_spatial_shard_installed", False):
         installed_split_dim = getattr(vae, "_vllm_omni_wan_spatial_shard_split_dim", "height")
         if installed_split_dim != split_dim:
@@ -718,10 +959,36 @@ def install_wan_spatial_shard_decode(vae: Any, group: dist.ProcessGroup, split_d
                 "Wan spatial-shard VAE decoder was already patched for "
                 f"{installed_split_dim!r} split; create a fresh VAE instance to use {split_dim!r} split."
             )
+        installed_dst = getattr(vae, "_vllm_omni_wan_spatial_shard_dst", 0)
+        if installed_dst != dst:
+            raise ValueError(
+                "Wan spatial-shard VAE decoder was already patched to assemble on "
+                f"{installed_dst!r}; create a fresh VAE instance to assemble on {dst!r}."
+            )
+        if getattr(vae, "_vllm_omni_wan_spatial_shard_group", None) is not group:
+            raise ValueError(
+                "Wan spatial-shard VAE decoder was already patched for a different process group; "
+                "create a fresh VAE instance to change groups."
+            )
+        _bind_pending_spatial_fast_path(vae)
         return
     decoder = getattr(vae, "decoder", None)
     if decoder is None:
         raise ValueError("Wan spatial-shard VAE decode requires a decoder module.")
+
+    # Restore any direct/tile fast path before replacing convolution modules:
+    # its undo callbacks refer to those original modules. Reinstall only after
+    # the spatial wrapper exists, so it cannot be bypassed by a decoder forward.
+    from .wan_vae_fastpath.install import (
+        REPORT_ATTR,
+        SPATIAL_LEVEL_ATTR,
+        uninstall_wan_vae_fastpath,
+    )
+
+    report = getattr(vae, REPORT_ATTR, None)
+    if report is not None and report.installed:
+        uninstall_wan_vae_fastpath(vae)
+        setattr(vae, SPATIAL_LEVEL_ATTR, report.level)
 
     _patch_decoder_modules(decoder, group, split_dim)
     upsample_count = _decoder_upsample_count(decoder)
@@ -758,11 +1025,28 @@ def install_wan_spatial_shard_decode(vae: Any, group: dist.ProcessGroup, split_d
             out = orig_forward(x, feat_cache=feat_cache, feat_idx=feat_idx, first_chunk=first_chunk)
         finally:
             _SPATIAL_SHARD_CONTEXT.reset(token)
-        return gather_and_trim_extent(out, expected_extent=expected_extent, split_dim=split_dim, group=group, dst=0)
+        from vllm_omni.diffusion.models.lingbot_world.pixel_output import (
+            current_pixel_output_policy,
+            gather_final_pixels,
+        )
+
+        pixel_policy = current_pixel_output_policy()
+        if pixel_policy is not None:
+            if pixel_policy.group is not group or (pixel_policy.rank, pixel_policy.world_size) != (rank, world_size):
+                raise RuntimeError("Pixel output policy owner/group changed during VAE execution")
+            if pixel_policy.planar_uint8:
+                return gather_final_pixels(
+                    out, policy=pixel_policy, split_dim=split_dim, expected_extent=expected_extent
+                )
+            return gather_and_trim_extent(out, expected_extent=expected_extent, split_dim=split_dim, group=group, dst=0)
+        return gather_and_trim_extent(out, expected_extent=expected_extent, split_dim=split_dim, group=group, dst=dst)
 
     decoder.forward = MethodType(_forward, decoder)
     vae._vllm_omni_wan_spatial_shard_installed = True
     vae._vllm_omni_wan_spatial_shard_split_dim = split_dim
+    vae._vllm_omni_wan_spatial_shard_dst = dst
+    vae._vllm_omni_wan_spatial_shard_group = group
+    _bind_pending_spatial_fast_path(vae)
     logger.info("Installed Wan VAE %s-sharded decode.", split_dim)
 
 
@@ -773,7 +1057,21 @@ def spatial_shard_decode(
     group: dist.ProcessGroup,
     return_dict: bool = True,
     split_dim: str = "height",
-) -> DecoderOutput | tuple[torch.Tensor]:
+    on_chunk: DecodedChunkConsumer | None = None,
+    temporal_chunk_size: int | None = None,
+) -> DecoderOutput | tuple[torch.Tensor] | None:
+    """Decode spatial shards, optionally batching subsequent latent frames.
+
+    The first latent frame remains separate to initialize the temporal
+    upsamplers. Larger chunks amortize halo exchanges and kernel launches but
+    increase memory and may change convolution rounding, even with lossless
+    local kernels. None selects min(4, group size) for an installed channels-last
+    path and 1 otherwise. All ranks must use the same setting.
+    """
+    if temporal_chunk_size is not None and (
+        isinstance(temporal_chunk_size, bool) or not isinstance(temporal_chunk_size, int) or temporal_chunk_size < 1
+    ):
+        raise ValueError("temporal_chunk_size must be a positive integer")
     install_wan_spatial_shard_decode(vae, group, split_dim=split_dim)
 
     if z.shape[2] == 0:
@@ -782,35 +1080,77 @@ def spatial_shard_decode(
     # Non-rank-0 ranks must still run the decoder every chunk to stay in lockstep with
     # the halo/all-gather collectives; they just skip keeping/assembling the output.
     rank, world_size = _rank_world(group)
+    if temporal_chunk_size is None:
+        from .wan_vae_fastpath import REPORT_ATTR
+
+        report = getattr(vae, REPORT_ATTR, None)
+        channels_last = report is not None and report.installed and report.level == "channels_last"
+        temporal_chunk_size = min(4, world_size) if channels_last else 1
     produce_output = world_size <= 1 or rank == 0
 
     vae.clear_cache()
+    callback_error: BaseException | None = None
     try:
         context = vae._execution_context() if hasattr(vae, "_execution_context") else nullcontext()
         with context:
             x = vae.post_quant_conv(z)
+            preallocate = on_chunk is None and not torch.is_grad_enabled()
             decoded_chunks = []
-            for i in range(z.shape[2]):
+            out = None
+            offset = 0
+            frames_per_chunk = 2 ** sum(bool(flag) for flag in vae.decoder.temperal_upsample) if preallocate else 0
+            for i in chain((0,), range(1, z.shape[2], temporal_chunk_size)):
                 vae._conv_idx = [0]
                 chunk = vae.decoder(
-                    x[:, :, i : i + 1, :, :],
+                    x[:, :, i : i + (1 if i == 0 else temporal_chunk_size), :, :],
                     feat_cache=vae._feat_map,
                     feat_idx=vae._conv_idx,
                     first_chunk=(i == 0),
                 )
                 if produce_output:
-                    decoded_chunks.append(chunk)
+                    if on_chunk is not None and callback_error is None:
+                        try:
+                            if vae.config.patch_size is not None:
+                                chunk = unpatchify(chunk, patch_size=vae.config.patch_size)
+                            on_chunk(torch.clamp(chunk, min=-1.0, max=1.0))
+                        except BaseException as exc:
+                            # Keep all ranks in the temporal collective loop;
+                            # surface the callback failure only after decode.
+                            callback_error = exc
+                    elif on_chunk is None:
+                        if preallocate:
+                            if vae.config.patch_size is not None:
+                                chunk = unpatchify(chunk, patch_size=vae.config.patch_size)
+                            if out is None:
+                                total_frames = chunk.shape[2] + (z.shape[2] - 1) * frames_per_chunk
+                                out = chunk.new_empty((*chunk.shape[:2], total_frames, *chunk.shape[3:]))
+                            end = offset + chunk.shape[2]
+                            torch.clamp(chunk, min=-1.0, max=1.0, out=out[:, :, offset:end])
+                            offset = end
+                        else:
+                            decoded_chunks.append(chunk)
+                del chunk
 
-            if produce_output:
+            if produce_output and on_chunk is None and preallocate:
+                if out is None or offset != out.shape[2]:
+                    raise RuntimeError("Wan spatial decoder produced an unexpected number of frames")
+            if produce_output and on_chunk is None and not preallocate:
                 out = torch.cat(decoded_chunks, dim=2)
                 if vae.config.patch_size is not None:
                     out = unpatchify(out, patch_size=vae.config.patch_size)
                 out = torch.clamp(out, min=-1.0, max=1.0)
-            else:
-                out = z.new_zeros(0)
     finally:
+        for module in vae.decoder.modules():
+            if isinstance(module, WanDistConv2d):
+                module._input_buf = None
         vae.clear_cache()
 
+    if callback_error is not None:
+        raise callback_error
+    if on_chunk is not None:
+        return None
+    if not produce_output:
+        out = z.new_zeros(0)
     if not return_dict:
         return (out,)
     return DecoderOutput(sample=out)

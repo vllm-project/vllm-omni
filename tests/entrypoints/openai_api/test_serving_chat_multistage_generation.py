@@ -1,11 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Regression tests for multistage generation input construction."""
 
 from __future__ import annotations
 
 import asyncio
+from io import BytesIO
 from types import SimpleNamespace
 
+import pybase64 as base64
 import pytest
 from PIL import Image
 from vllm.sampling_params import SamplingParams
@@ -20,6 +23,61 @@ def serving_chat():
     from vllm_omni.entrypoints.openai.serving_chat import OmniOpenAIServingChat
 
     return object.__new__(OmniOpenAIServingChat)
+
+
+def test_edit_references_accept_pil_and_base64_in_order(serving_chat):
+    serving_chat._diffusion_engine = SimpleNamespace(stage_configs=[None, None])
+    source = Image.new("RGB", (3, 2), color="red")
+    source.info["dpi"] = (72, 72)
+    encoded = BytesIO()
+    Image.new("L", (2, 1), 123).save(encoded, format="PNG")
+    _, prompt, _, images = serving_chat._prepare_diffusion_image_request(
+        prompt="edit",
+        reference_images=[source, "invalid base64", base64.b64encode(encoded.getvalue()).decode()],
+    )
+    source.close()
+    assert prompt["multi_modal_data"]["image"] == images
+    assert [(im.mode, im.size, im.getpixel((0, 0))) for im in images] == [
+        ("RGB", (3, 2), (255, 0, 0)),
+        ("L", (2, 1), 123),
+    ]
+    assert images[0].format == "PNG" and images[0].info == {}
+
+
+def test_static_webp_edit_reference_skips_png_save(serving_chat, monkeypatch):
+    pytest.importorskip("PIL._webp")
+    with BytesIO() as upload:
+        Image.new("RGB", (3, 2), (34, 56, 78)).save(upload, format="WEBP", lossless=True)
+        upload.seek(0)
+        with Image.open(upload) as source:
+            with BytesIO() as expected_png:
+                source.save(expected_png, format="PNG")
+                expected_png.seek(0)
+                with Image.open(expected_png) as expected:
+                    expected_pixels = expected.tobytes()
+                    expected_info = expected.info.copy()
+
+            def unexpected_save(*args, **kwargs):
+                pytest.fail("A plain WebP edit reference should pass directly to the engine")
+
+            monkeypatch.setattr(Image.Image, "save", unexpected_save)
+            frame = serving_chat._snapshot_edit_reference(source)
+
+    assert frame.format == "PNG"
+    assert frame.info == expected_info
+    assert frame.tobytes() == expected_pixels
+
+
+def test_edit_reference_preserves_palette_transparency(serving_chat):
+    source = Image.new("P", (2, 1))
+    source.putpalette([255, 0, 0, 0, 0, 255])
+    source.putdata([0, 1])
+    source.info["transparency"] = 0
+    frame = serving_chat._snapshot_edit_reference(source)
+    source.close()
+    assert frame.mode == "P"
+    assert frame.info["transparency"] == 0
+    assert frame.convert("RGBA").tobytes() == bytes((255, 0, 0, 0, 0, 0, 255, 255))
 
 
 def test_build_multistage_generation_inputs_applies_stage_specific_overrides(serving_chat):
@@ -40,6 +98,7 @@ def test_build_multistage_generation_inputs_applies_stage_specific_overrides(ser
     reference_image = Image.new("RGB", (24, 24), color="green")
     extra_body = {
         "negative_prompt": "blurry",
+        "num_outputs_per_prompt": 2,
         "num_inference_steps": 28,
         "guidance_scale": 7.5,
         "true_cfg_scale": 5.0,
@@ -62,7 +121,12 @@ def test_build_multistage_generation_inputs_applies_stage_specific_overrides(ser
     assert engine_prompt["prompt"] == "draw a robot"
     assert engine_prompt["modalities"] == ["img2img"]
     assert engine_prompt["negative_prompt"] == "blurry"
-    assert engine_prompt["mm_processor_kwargs"] == {"target_h": 768, "target_w": 1024, "vae_generator_seed": 0}
+    assert engine_prompt["mm_processor_kwargs"] == {
+        "target_h": 768,
+        "target_w": 1024,
+        "vae_generator_seed": 0,
+        "modalities": ["img2img"],
+    }
     assert engine_prompt["multi_modal_data"]["img2img"].size == (24, 24)
 
     assert len(sampling_params_list) == 3
@@ -92,6 +156,101 @@ def test_build_multistage_generation_inputs_applies_stage_specific_overrides(ser
     assert engine.default_sampling_params_list[1].lora_request is None
     assert engine.default_sampling_params_list[2].resolution == 640
     assert engine.default_sampling_params_list[2].lora_request is None
+
+
+@pytest.mark.parametrize(
+    ("gen_params", "expected"),
+    [
+        (
+            OmniDiffusionSamplingParams(height=1024, width=1024),
+            {"target_h": 1024, "target_w": 1024, "modalities": ["image"]},
+        ),
+        # /v1/images/generations without ``size``: no height/width/seed.
+        (OmniDiffusionSamplingParams(), {"modalities": ["image"]}),
+    ],
+)
+def test_build_multistage_generation_inputs_forwards_modalities_to_mm_processor(serving_chat, gen_params, expected):
+    """MM processors such as Ming-Image read ``modalities`` from mm_processor_kwargs.
+
+    The chat image-generation path already forwards them; /v1/images/generations
+    must too, with or without ``size``, or Ming-Image skips its image-generation
+    template and the thinker2image bridge rejects the prompt.
+    """
+    from vllm_omni.entrypoints.openai.serving_chat import OmniOpenAIServingChat
+
+    engine = SimpleNamespace(
+        stage_configs=[
+            SimpleNamespace(stage_type="llm", is_comprehension=True),
+            SimpleNamespace(stage_type="diffusion", is_comprehension=False),
+        ],
+        default_sampling_params_list=[SamplingParams(temperature=0.0), OmniDiffusionSamplingParams()],
+    )
+
+    engine_prompt, _ = OmniOpenAIServingChat._build_multistage_generation_inputs(
+        serving_chat,
+        engine=engine,
+        prompt="a red apple",
+        extra_body={},
+        reference_images=[],
+        gen_params=gen_params,
+    )
+
+    assert engine_prompt["modalities"] == ["image"]
+    assert engine_prompt["mm_processor_kwargs"] == expected
+
+
+def test_build_multistage_generation_inputs_forwards_img2img_modalities_without_size(serving_chat):
+    """/v1/images/edits with the default ``size=auto`` and no seed sends no height/width/seed."""
+    from vllm_omni.entrypoints.openai.serving_chat import OmniOpenAIServingChat
+
+    engine = SimpleNamespace(
+        stage_configs=[
+            SimpleNamespace(stage_type="llm", is_comprehension=True),
+            SimpleNamespace(stage_type="diffusion", is_comprehension=False),
+        ],
+        default_sampling_params_list=[SamplingParams(temperature=0.0), OmniDiffusionSamplingParams()],
+    )
+    reference = Image.new("RGB", (24, 24))
+
+    engine_prompt, _ = OmniOpenAIServingChat._build_multistage_generation_inputs(
+        serving_chat,
+        engine=engine,
+        prompt="make the apple green",
+        extra_body={},
+        reference_images=[reference],
+        gen_params=OmniDiffusionSamplingParams(),
+    )
+
+    assert engine_prompt["mm_processor_kwargs"] == {"modalities": ["img2img"]}
+    assert engine_prompt["multi_modal_data"] == {"img2img": reference}
+
+
+@pytest.mark.parametrize("extra_body", [{}, {"bot_task": "think"}])
+def test_build_multistage_generation_inputs_leaves_mm_uuids_to_content_hash(serving_chat, extra_body):
+    """Fixed image UUIDs collide across requests with the same processor kwargs.
+
+    Leave UUID generation to vLLM so cache keys depend on image content.
+    """
+    from vllm_omni.entrypoints.openai.serving_chat import OmniOpenAIServingChat
+
+    engine = SimpleNamespace(
+        stage_configs=[
+            SimpleNamespace(stage_type="llm", is_comprehension=True),
+            SimpleNamespace(stage_type="diffusion", is_comprehension=False),
+        ],
+        default_sampling_params_list=[SamplingParams(temperature=0.0), OmniDiffusionSamplingParams()],
+    )
+    for images in ([Image.new("RGB", (32, 32), color="red")], [Image.new("RGB", (32, 32), c) for c in ("red", "blue")]):
+        engine_prompt, _ = OmniOpenAIServingChat._build_multistage_generation_inputs(
+            serving_chat,
+            engine=engine,
+            prompt="edit me",
+            extra_body=dict(extra_body),
+            reference_images=images,
+            gen_params=OmniDiffusionSamplingParams(seed=0),
+        )
+        assert engine_prompt["multi_modal_data"]
+        assert "multi_modal_uuids" not in engine_prompt
 
 
 def test_prepare_multistage_multimodal_inputs_defers_downstream_modalities(serving_chat):
@@ -165,6 +324,28 @@ def test_needs_multistage_multimodal_split_detects_aura_handoff(serving_chat):
     )
 
     assert serving_chat._needs_multistage_multimodal_split() is True
+
+
+def test_joyai_asr_profile_bypasses_asr_without_audio(serving_chat):
+    from vllm_omni.entrypoints.async_omni import AsyncOmni
+    from vllm_omni.model_executor.models.joyai_vl_interaction.pipeline import JOYAI_VL_INTERACTION_ASR_PIPELINE
+
+    engine_client = object.__new__(AsyncOmni)
+    engine_client.engine = SimpleNamespace(stage_configs=list(JOYAI_VL_INTERACTION_ASR_PIPELINE.stages))
+    serving_chat.engine_client = engine_client
+    image = {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,abc"}}
+    audio = {"type": "input_audio", "input_audio": {"data": "abc", "format": "wav"}}
+
+    def entry_stage_id(content):
+        modalities = serving_chat._input_modalities([{"role": "user", "content": content}])
+        return engine_client.resolve_entry_stage_id(modalities)
+
+    # Audio enters at Qwen3-ASR, which defers the image/video parts to JoyAI.
+    assert entry_stage_id([audio, image]) == 0
+    assert serving_chat._deferred_multimodal_modalities() == {"image", "video"}
+    # Without audio the request enters at JoyAI directly.
+    assert entry_stage_id([image]) == 1
+    assert entry_stage_id("What happened?") == 1
 
 
 def test_build_multistage_generation_inputs_multi_image_emits_n_img_placeholders(serving_chat):
@@ -537,4 +718,85 @@ def test_build_multistage_generation_inputs_no_stop_token_ids_without_size(servi
     # so it stays as the SamplingParams default (empty list).
     assert sampling_params_list[0].stop_token_ids == [], (
         "Without bot_task, AR stage stop_token_ids must be the default empty list"
+    )
+
+
+def test_build_multistage_generation_inputs_omitted_bot_task_matches_prompt_default(serving_chat):
+    """Regression: an omitted bot_task must resolve identically for the AR
+    prompt and for its stop_token_ids.
+
+    ``build_prompt_tokens``/``build_prompt`` default an omitted bot_task
+    per-task via the ``_DEFAULT_BOT_TASK`` sentinel (``"think"`` for the base
+    ``it2i`` task, which isn't itself a key in ``_TASK_PRESETS``).
+    ``resolve_stop_token_ids`` must normalize from that same omitted-or-not
+    starting point. Passing the raw -- still ``None`` -- outer ``bot_task``
+    variable instead of mirroring ``build_kwargs``'s own omitted-or-not
+    ``"bot_task"`` entry made it normalize ``bot_task=None`` (plain mode), so
+    it fell through to the full ``<img_ratio_*>`` range instead of the
+    think/recaption terminator pair.
+
+    An explicit (non-"auto") size is required to observe this: with
+    ``need_ratio=True`` the ratio range is returned regardless of bot_task, so
+    the two paths only visibly disagree once a concrete size selects the
+    narrower stop set.
+    """
+    from vllm_omni.diffusion.models.hunyuan_image3.prompt_utils import (
+        HUNYUAN_IMAGE3_SPECIAL_TOKEN_IDS,
+    )
+    from vllm_omni.entrypoints.openai.serving_chat import OmniOpenAIServingChat
+
+    class FakeTokenizer:
+        SPECIAL = {
+            "<|startoftext|>": 1,
+            "<img>": 2,
+            "<recaption>": 4,
+        }
+
+        def convert_tokens_to_ids(self, tok: str) -> int:
+            return self.SPECIAL.get(tok, 0)
+
+        def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+            return list(range(100, 100 + len(text)))
+
+    def _build(extra_body):
+        engine = SimpleNamespace(
+            stage_configs=[
+                SimpleNamespace(stage_type="llm", is_comprehension=True),
+                SimpleNamespace(stage_type="diffusion", is_comprehension=False),
+            ],
+            default_sampling_params_list=[
+                SamplingParams(temperature=0.0),
+                OmniDiffusionSamplingParams(),
+            ],
+        )
+        _, sampling_params_list = OmniOpenAIServingChat._build_multistage_generation_inputs(
+            serving_chat,
+            engine=engine,
+            prompt="draw a cat",
+            extra_body=extra_body,
+            reference_images=[Image.new("RGB", (32, 32), color="red")],
+            gen_params=OmniDiffusionSamplingParams(height=768, width=1024),
+            tokenizer=FakeTokenizer(),
+        )
+        return sampling_params_list[0].stop_token_ids
+
+    # bot_task omitted entirely; use_system_prompt is what carries the request
+    # into the AR-prompt path.
+    omitted = _build({"use_system_prompt": "en_recaption"})
+    # Same request with the default spelled out explicitly.
+    explicit = _build({"bot_task": "think", "use_system_prompt": "en_recaption"})
+
+    expected = [
+        HUNYUAN_IMAGE3_SPECIAL_TOKEN_IDS["</think>"],
+        HUNYUAN_IMAGE3_SPECIAL_TOKEN_IDS["</recaption>"],
+    ]
+    assert omitted == expected, (
+        f"omitted bot_task with an explicit size must resolve stop_token_ids for the "
+        f"default 'think' bot_task ({expected}); got {omitted}. A long list here is the "
+        f"full <img_ratio_*> range, meaning resolve_stop_token_ids normalized bot_task=None "
+        f"(plain mode) instead of agreeing with build_prompt_tokens's default."
+    )
+    assert omitted == explicit, (
+        "omitting bot_task must resolve the same stop_token_ids as passing the default "
+        f"explicitly; omitted={omitted} explicit={explicit}"
     )

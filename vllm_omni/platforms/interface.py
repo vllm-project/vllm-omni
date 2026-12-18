@@ -1,9 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
-from contextlib import nullcontext
+import gc
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager, nullcontext
 from enum import Enum
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 import torch.nn as nn
@@ -12,8 +14,40 @@ from vllm.forward_context import BatchDescriptor
 from vllm.logger import init_logger
 from vllm.platforms import Platform
 from vllm.platforms.interface import PlatformEnum
+from vllm.utils.torch_utils import is_torch_equal_or_newer
 
 logger = init_logger(__name__)
+
+
+@contextmanager
+def pause_gc_during_capture() -> Iterator[None]:
+    """Keep automatic garbage collection out of a device-graph capture.
+
+    torch no longer collects before capture by default, so a dead reference
+    cycle can still own captured graphs. If an automatic collection frees one
+    mid-capture, destroying it invalidates the capture. The garbage is
+    collected after capture instead.
+    """
+    was_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        yield
+    finally:
+        if was_enabled:
+            gc.enable()
+
+
+if TYPE_CHECKING:
+    from vllm_omni.diffusion.data import OmniDiffusionConfig
+    from vllm_omni.distributed.omni_connectors.connectors.shm_connector import SharedMemoryConnector
+
+
+def supports_xpu_graph() -> bool:
+    """Whether the installed torch ships ``torch.xpu`` graph capture.
+
+    Local copy of ``vllm.utils.torch_utils.supports_xpu_graph``, removed in vLLM 0.35.
+    """
+    return is_torch_equal_or_newer("2.11.0.dev")
 
 
 class OmniPlatformEnum(Enum):
@@ -48,6 +82,10 @@ class OmniPlatform(Platform):
     def is_cuda(self) -> bool:
         return self._omni_enum == OmniPlatformEnum.CUDA
 
+    @classmethod
+    def is_ppu(cls) -> bool:
+        return False
+
     def is_rocm(self) -> bool:
         return self._omni_enum == OmniPlatformEnum.ROCM
 
@@ -56,6 +94,20 @@ class OmniPlatform(Platform):
 
     def is_out_of_tree(self) -> bool:
         return self._omni_enum == OmniPlatformEnum.OOT
+
+    @classmethod
+    def prepare_model_quant_config(cls, quant_config, *, model_config=None):
+        """Adapt the stage quantization configuration before constructing its layers."""
+        return quant_config
+
+    @classmethod
+    def resolve_expert_quant_config(cls, quant_config, prefix: str):
+        return quant_config
+
+    @classmethod
+    def prepare_stage_engine(cls) -> None:
+        """Install platform runtime compatibility before constructing a stage engine."""
+        return None
 
     @classmethod
     def get_omni_ar_worker_cls(cls) -> str:
@@ -70,13 +122,48 @@ class OmniPlatform(Platform):
         raise NotImplementedError
 
     @classmethod
-    def get_diffusion_model_impl_qualname(cls, op_name: str) -> str:
-        if op_name == "hunyuan_fused_moe":
-            return "vllm_omni.diffusion.models.hunyuan_image3.hunyuan_fused_moe.HunyuanFusedMoEDefault"
-        raise NotImplementedError(f"Unsupported diffusion model op: {op_name}")
+    def get_shared_memory_connector_cls(cls) -> "type[SharedMemoryConnector]":
+        """Select OS storage adaptation while retaining the SHM lifecycle."""
+        from vllm_omni.distributed.omni_connectors.connectors.shm_connector import SharedMemoryConnector
+
+        return SharedMemoryConnector
+
+    @classmethod
+    def create_diffusion_fused_moe(cls, **kwargs: Any) -> nn.Module | None:
+        """Return a platform runner, or use the upstream diffusion adapter."""
+        return None
 
     @classmethod
     def prepare_diffusion_op_runtime(cls, op_name: str, **kwargs: Any) -> None:
+        return None
+
+    @classmethod
+    def apply_diffusion_model_patches(cls, model: nn.Module, od_config: "OmniDiffusionConfig") -> None:
+        """Apply platform-specific rewrites after common model initialization."""
+        return None
+
+    @classmethod
+    def register_additional_diffusion_fused_moe_hooks(cls, moe_runner: Any) -> None:
+        # One-shot lazy kernel initialisation on the first forward (no-op unless
+        # the runner exposes an uninitialised quant_method). Mirrors the prior
+        # wrapper behaviour exactly, just bound to the runner module.
+        init_handle: Any = None
+
+        def _kernel_init_pre_hook(module: Any, args: Any, kwargs: Any) -> None:
+            nonlocal init_handle
+            quant_method = getattr(module, "quant_method", None)
+            if quant_method is not None and getattr(quant_method, "moe_kernel", None) is None:
+                quant_method.process_weights_after_loading(module)
+            if init_handle is not None:
+                init_handle.remove()
+
+        init_handle = moe_runner.register_forward_pre_hook(
+            _kernel_init_pre_hook,
+            with_kwargs=True,
+        )
+
+    @classmethod
+    def reset_diffusion_fused_moe_forward_context(cls) -> None:
         return None
 
     @classmethod
@@ -91,6 +178,7 @@ class OmniPlatform(Platform):
         cls,
         selected_backend: str | None,
         head_size: int,
+        allow_trtllm_default: bool = False,
     ) -> str:
         """Get the diffusion attention backend class path for this platform.
 
@@ -101,6 +189,7 @@ class OmniPlatform(Platform):
             selected_backend: User-selected backend name (e.g., "FLASH_ATTN",
                 "TORCH_SDPA", "SAGE_ATTN"). If None, uses platform default.
             head_size: Attention head size.
+            allow_trtllm_default: Whether TRTLLM may be chosen as the default.
 
         Returns:
             Fully qualified class path of the selected backend.
@@ -108,9 +197,96 @@ class OmniPlatform(Platform):
         raise NotImplementedError
 
     @classmethod
+    def resolve_diffusion_attn_backend(
+        cls,
+        selected_backend: str | None,
+        head_size: int,
+        allow_trtllm_default: bool = True,
+        *,
+        method: str = "dense",
+        implementation: str = "auto",
+    ) -> str:
+        """Resolve a provider for the requested execution method.
+
+        Dense requests retain each platform's existing selection policy. Sparse
+        requests use the adapter's selection checks, never dense-kernel support
+        checks. Actual sparse tensor support remains request-preparation work.
+        Platforms may override this entry point for method-specific policy.
+        """
+        if method == "dense":
+            return cls.get_diffusion_attn_backend_cls(
+                selected_backend=selected_backend,
+                head_size=head_size,
+                allow_trtllm_default=allow_trtllm_default,
+            )
+        if method != "block_sparse":
+            raise ValueError(f"Unknown diffusion attention method: {method}")
+        if selected_backend is None:
+            raise ValueError("block_sparse requires an explicit backend")
+        # The current shared selector/orchestration requires CUDA, independently
+        # of which provider executes its selected blocks.
+        if cls._omni_enum != OmniPlatformEnum.CUDA:
+            raise ValueError(f"block_sparse requires CUDA; current platform is {cls._omni_enum.value}")
+
+        from vllm_omni.diffusion.attention.backends.registry import DiffusionAttentionBackendEnum
+
+        backend = DiffusionAttentionBackendEnum[selected_backend.upper()]
+        adapter_cls = backend.get_class().get_block_sparse_adapter()
+        if adapter_cls is None:
+            raise ValueError(f"{backend.name}: no adapter for the shared block selection")
+        adapter_cls.validate_selection(implementation, head_size)
+        return backend.get_path()
+
+    @classmethod
+    def validate_diffusion_attn_backend(cls, selected_backend: str) -> None:
+        """Reject an explicitly selected backend this platform cannot run.
+
+        Platforms call this from ``get_diffusion_attn_backend_cls`` so that a
+        backend restricted to other hardware, or one whose kernel package is
+        missing, fails during resolution rather than at the first forward.
+        """
+        from vllm_omni.diffusion.attention.backends.registry import DiffusionAttentionBackendEnum
+
+        backend_upper = selected_backend.upper()
+        backend_cls = DiffusionAttentionBackendEnum[backend_upper].get_class()
+
+        supported = backend_cls.supported_platforms
+        platform = cls._omni_enum.value
+        out_of_tree = cls._omni_enum == OmniPlatformEnum.OOT
+        if supported is not None and platform not in supported:
+            suggestion = "TORCH_SDPA" if out_of_tree else "FLASH_ATTN or TORCH_SDPA"
+            raise ValueError(
+                f"The {backend_upper} diffusion attention backend runs on {', '.join(supported)} only, "
+                f"but the current platform is {platform}. Select a backend supported here, "
+                f"such as {suggestion}."
+            )
+        if out_of_tree:
+            from vllm_omni.diffusion.attention.backends.abstract import AttentionImpl
+
+            # Out-of-tree platforms dispatch to forward_oot, which only some
+            # implementations provide; reject the others before the first forward.
+            if backend_cls.get_impl_cls().forward_oot is AttentionImpl.forward_oot:
+                raise ValueError(
+                    f"The {backend_upper} diffusion attention backend does not implement forward_oot, "
+                    "so it cannot run on out-of-tree platforms. Select a backend that does, such as TORCH_SDPA."
+                )
+        backend_cls.validate_available()
+
+    @classmethod
+    def supports_diffusion_dense_flash_attention(cls) -> bool:
+        """Whether the platform's dense ``FLASH_ATTN`` dependencies exist."""
+
+        return True
+
+    @classmethod
     def supports_torch_inductor(cls) -> bool:
         """Check if the platform supports torch.compile with inductor backend."""
         raise NotImplementedError
+
+    @classmethod
+    def supports_talker_mtp_graph_capture(cls) -> bool:
+        """Whether a model may capture its dedicated talker MTP graph."""
+        return True
 
     @classmethod
     def has_flash_attn_package(cls) -> bool:
@@ -137,8 +313,71 @@ class OmniPlatform(Platform):
         return "vllm_omni.diffusion.worker.diffusion_model_runner.DiffusionModelRunner"
 
     @classmethod
-    def init_diffusion_worker_vllm_config(cls, vllm_config: Any) -> None:
+    def get_diffusion_kv_block_tables_cls(cls) -> type:
+        """Return the platform's native paged-KV BlockTables implementation."""
+        from vllm.v1.worker.gpu.block_table import BlockTables
+
+        return BlockTables
+
+    @classmethod
+    def build_diffusion_kv_attn_metadata(cls, **kwargs: Any) -> dict[str, Any]:
+        """Build native attention metadata for the diffusion paged path.
+
+        This default is the GPU/common path and uses vLLM's builder. NPU
+        overrides it to build Ascend attention metadata without making the
+        shared diffusion adapter import ``vllm_ascend``. ``seq_lens_cpu`` is an
+        adapter-only convenience value and is removed before calling the
+        upstream builder.
+        """
+        from vllm.v1.worker.gpu.attn_utils import build_attn_metadata
+
+        kwargs.pop("seq_lens_cpu", None)
+        return build_attn_metadata(**kwargs)
+
+    @classmethod
+    def get_diffusion_paged_kv_attn_backend(cls, attn_backend: type, *, ulysses_degree: int) -> type:
+        """Specialize a native paged backend for diffusion execution."""
+
+        del ulysses_degree
+        return attn_backend
+
+    @classmethod
+    def requires_diffusion_paged_kv_prewrite(cls) -> bool:
+        """Whether paged attention must write K/V before native execution.
+
+        The default GPU path keeps cache-update ownership in its native
+        attention call. Ascend overrides this because piecewise FIA should
+        write the complete K/V span once, then read it from cache for every
+        segment.
+        """
+
+        return False
+
+    @classmethod
+    def init_diffusion_worker_vllm_config(
+        cls,
+        vllm_config: Any,
+    ) -> None:
         """Initialize platform-specific state for diffusion worker VllmConfig."""
+        return None
+
+    @classmethod
+    def configure_diffusion_vllm_config(
+        cls,
+        vllm_config: Any,
+        od_config: Any,
+    ) -> None:
+        """Apply platform-specific native cache geometry for diffusion."""
+        return None
+
+    @classmethod
+    def init_diffusion_model_runner_runtime(
+        cls,
+        vllm_config: Any,
+        od_config: Any,
+        device: torch.device,
+    ) -> None:
+        """Initialize platform-specific runtime state for diffusion model runners."""
         return None
 
     @classmethod
@@ -157,6 +396,46 @@ class OmniPlatform(Platform):
     def synchronize(cls) -> None:
         raise NotImplementedError
 
+    # ── Async diffusion output: cross-stream sync ──
+
+    @classmethod
+    def record_device_event(cls) -> torch.Event | None:
+        """Record a device event on the default stream to mark tensor readiness.
+
+        The async diffusion output consumer waits on this event with
+        ``torch.Stream.wait_event`` before its side-stream D2H copies, so the
+        event must be recorded on the compute stream *after* the forward has
+        enqueued its work -- not preceded by a host-side synchronize, which
+        blocks the worker's event loop for the whole device tail without
+        ordering any other stream.
+
+        Deliberately a device-agnostic ``torch.Event`` rather than a
+        backend-native one: ``wait_event`` silently drops the dependency for a
+        native event (``torch.xpu.Event``, ``torch.npu.Event``) instead of
+        enqueuing it, leaving the D2H copy racing the still-running forward.
+        ``torch.Event`` dispatches through the accelerator hooks and stays
+        cross-stream compatible, so this one implementation serves CUDA, ROCm,
+        XPU, MUSA and NPU.
+
+        Returns ``None`` when no accelerator is available or the record fails,
+        which is the safe no-op the callers already handle.
+        """
+        if not torch.accelerator.is_available():
+            return None
+        try:
+            event = torch.Event()
+            event.record()
+            return event
+        except Exception:
+            # vLLM's Platform subclasses carry a class-level ``device_name``
+            # ("cuda", "rocm", "xpu", ...); the base class has only the
+            # annotation, hence the fallback to the class name.
+            logger.warning(
+                "Failed to record device event for cross-stream sync on %s",
+                getattr(cls, "device_name", None) or cls.__name__,
+            )
+            return None
+
     @classmethod
     def get_free_memory(cls, device: torch.device | None = None) -> int:
         raise NotImplementedError
@@ -164,6 +443,15 @@ class OmniPlatform(Platform):
     @classmethod
     def get_device_memory(cls, device: torch.device | None = None) -> tuple[int, int]:
         raise NotImplementedError
+
+    @classmethod
+    def memory_reserved(cls, device: torch.device | int | None = None) -> int:
+        """Bytes reserved by this process's caching allocator on ``device``.
+
+        Device-wide ``get_device_memory`` counts every process; this is the
+        portable equivalent of ``torch.cuda.memory_reserved``.
+        """
+        return 0
 
     @classmethod
     def create_autocast_context(
@@ -191,10 +479,17 @@ class OmniPlatform(Platform):
         return True
 
     @classmethod
+    def supports_device_tensor_ipc(cls) -> bool:
+        """Whether small device tensors may be pickled inline across the diffusion
+        IPC queue with their device intact. Platforms that return False have them
+        moved to CPU before pickling."""
+        return True
+
+    @classmethod
     def set_device_control_env_var(cls, devices: str | int | None) -> None:
         import os
 
-        os.environ[cls.device_control_env_var] = devices
+        os.environ[cls.device_control_env_var] = "" if devices is None else str(devices)
 
     @classmethod
     def unset_device_control_env_var(cls) -> None:
@@ -221,6 +516,55 @@ class OmniPlatform(Platform):
         from vllm.compilation.cuda_graph import CUDAGraphWrapper
 
         return CUDAGraphWrapper
+
+    @classmethod
+    def get_graphed_forward_cls(cls) -> type:
+        """Return the capture-and-replay class for keyword-only module forwards.
+
+        Defaults to the CUDA ``GraphedForward``, which stays eager off CUDA; XPU
+        overrides with ``XPUGraphedForward``.
+        """
+        from vllm_omni.diffusion.cuda_graph import GraphedForward
+
+        return GraphedForward
+
+    def capture_graph(
+        self, capture: Callable[[], None], generators: Sequence[torch.Generator] = ()
+    ) -> torch.cuda.CUDAGraph | None:
+        """Capture ``capture`` into a model-owned device graph.
+
+        Returns ``None`` when the platform cannot capture; ``replay_graph`` then
+        runs the eager callable on the same static buffers instead.
+        """
+        from vllm.platforms import current_platform
+
+        if not self.is_cuda_alike():
+            return None
+        graph = torch.cuda.CUDAGraph()
+        for generator in generators:
+            graph.register_generator_state(generator)
+        # Share vLLM's pool, which is cached per platform class, with the runner's graphs.
+        with (
+            pause_gc_during_capture(),
+            torch.cuda.graph(graph, pool=current_platform.get_global_graph_pool(), capture_error_mode="thread_local"),
+        ):
+            capture()
+        return graph
+
+    @classmethod
+    def replay_graph(cls, graph: torch.cuda.CUDAGraph | None, eager: Callable[[], None]) -> None:
+        if graph is None:
+            eager()
+            return
+        graph.replay()
+
+    def is_graph_capturing(self) -> bool:
+        """Whether a device graph is recording on the current stream.
+
+        Host synchronization (``synchronize()``, ``.item()``) is illegal while
+        capturing, so callers that would otherwise sync check this first.
+        """
+        return self.is_cuda_alike() and torch.cuda.is_current_stream_capturing()
 
     @classmethod
     def set_forward_context(
@@ -251,6 +595,10 @@ class UnspecifiedOmniPlatform(OmniPlatform):
     _omni_enum = OmniPlatformEnum.UNSPECIFIED
     _enum = PlatformEnum.UNSPECIFIED
     device_type = "cpu"
+
+    @classmethod
+    def empty_cache(cls) -> None:
+        """CPU execution has no accelerator allocator cache to release."""
 
     @classmethod
     def get_torch_device(cls, local_rank: int | None = None) -> torch.device:

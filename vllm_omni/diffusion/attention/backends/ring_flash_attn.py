@@ -1,12 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 # Copyright (c) 2024, Jiarui Fang.
 # Adapted from https://github.com/feifeibear/long-context-attention
 
 
+import os
+
 import torch
 
 from vllm_omni.diffusion.attention.backends.ring.ring_selector import AttnType, select_flash_attn_impl
-from vllm_omni.diffusion.attention.backends.ring.ring_utils import update_out_and_lse
+from vllm_omni.diffusion.attention.backends.ring.ring_utils import (
+    ring_kv_block_valid_length,
+    update_out_and_lse,
+)
 from vllm_omni.diffusion.distributed.comm import RingComm
 
 
@@ -27,6 +33,7 @@ def ring_flash_attn_forward(
     joint_tensor_key=None,
     joint_tensor_value=None,
     joint_strategy="front",
+    valid_kv_length: int | None = None,
 ):
     # Validate causal + joint_strategy combination
     # When causal=True and joint_strategy="rear", the causal mask would incorrectly
@@ -42,12 +49,27 @@ def ring_flash_attn_forward(
             "from seeing the joint tokens."
         )
 
-    comm = RingComm(process_group)
+    # Trimming the circulated K/V blocks changes their length while the query
+    # block keeps the full padded length. Flash-Attention aligns a causal mask
+    # to the bottom-right of a rectangular (seqlen_q, seqlen_k) tile, so a
+    # trimmed block would shift the diagonal and let queries attend to the
+    # wrong key positions -- silently, with no shape error. The two are
+    # therefore an unsupported combination rather than a slow path: the caller
+    # must either drop the padding before the ring or run non-causal.
+    if causal and valid_kv_length is not None:
+        raise ValueError(
+            "valid_kv_length is not supported with causal=True in Ring Attention. "
+            "Trimming a circulated K/V block shortens seqlen_k while seqlen_q keeps "
+            "the padded length, and the causal diagonal is bottom-right aligned, so "
+            "the mask would silently shift. Unpad before the ring, or use causal=False."
+        )
 
     out = None
     lse = None
 
     next_k, next_v = None, None
+    # The merge helper handles platform, device, autograd and tracing fallbacks.
+    use_fused_merge = attn_type in (AttnType.FA, AttnType.FA3)
 
     # Check and adjust q, k, v to be contiguous
     if not q.is_contiguous():
@@ -57,55 +79,89 @@ def ring_flash_attn_forward(
     if not v.is_contiguous():
         v = v.contiguous()
 
-    for step in range(comm.world_size):
-        if step + 1 != comm.world_size:
-            next_k: torch.Tensor
-            next_v: torch.Tensor
-            next_k = comm.send_recv(k)
-            next_v = comm.send_recv(v)
-            comm.commit()
+    if os.environ.get("VLLM_OMNI_RING_CE_TRANSPORT") == "1":
+        from vllm_omni.diffusion.attention.backends.ring.ce_transport import maybe_ce_ring_comm
 
-        if not causal or step <= comm.rank:
-            step_k = k
-            step_v = v
-            if step == 0 and joint_tensor_key is not None:
-                if joint_strategy == "front":
-                    step_k = torch.cat([joint_tensor_key, step_k], dim=1)
-                    step_v = torch.cat([joint_tensor_value, step_v], dim=1)
-                else:
-                    step_k = torch.cat([step_k, joint_tensor_key], dim=1)
-                    step_v = torch.cat([step_v, joint_tensor_value], dim=1)
+        # Opt-in copy-engine K/V transport; it returns None where it cannot run. It relies on the
+        # loop below calling send_recv(k), send_recv(v), commit(), attention, wait() each step.
+        comm = maybe_ce_ring_comm(process_group, k, v) or RingComm(process_group)
+    else:
+        comm = RingComm(process_group)
 
-            fn = select_flash_attn_impl(attn_type, stage="fwd-only", attn_processor=attn_processor)
-            block_out, block_lse = fn(
-                q,
-                step_k,
-                step_v,
-                dropout_p=dropout_p,
-                softmax_scale=softmax_scale,
-                causal=causal and step == 0,
-                window_size=window_size,
-                softcap=softcap,
-                alibi_slopes=alibi_slopes,
-                return_softmax=True and dropout_p > 0,
-            )
+    try:
+        for step in range(comm.world_size):
+            if step + 1 != comm.world_size:
+                next_k = comm.send_recv(k)
+                next_v = comm.send_recv(v)
+                comm.commit()
 
-            # Ensure block_out is contiguous if needed, though usually it is from FA
+            if not causal or step <= comm.rank:
+                block_rank = (comm.rank - step) % comm.world_size
+                block_valid_length = ring_kv_block_valid_length(
+                    valid_kv_length,
+                    k.shape[1],
+                    block_rank,
+                    comm.world_size,
+                )
+                # Avoid alias-only views of inference tensors used by native P2P.
+                # Keep actual padding trims; full blocks need no slice.
+                step_k = k if block_valid_length == k.shape[1] else k[:, :block_valid_length]
+                step_v = v if block_valid_length == v.shape[1] else v[:, :block_valid_length]
+                if step == 0 and joint_tensor_key is not None:
+                    if joint_strategy == "front":
+                        step_k = torch.cat([joint_tensor_key, step_k], dim=1)
+                        step_v = torch.cat([joint_tensor_value, step_v], dim=1)
+                    else:
+                        step_k = torch.cat([step_k, joint_tensor_key], dim=1)
+                        step_v = torch.cat([step_v, joint_tensor_value], dim=1)
 
-            if attn_type == AttnType.SPARSE_SAGE:
-                out, lse = block_out, block_lse
-            else:
-                out, lse = update_out_and_lse(out, lse, block_out, block_lse)
+                if step_k.shape[1] > 0:
+                    fn = select_flash_attn_impl(attn_type, stage="fwd-only", attn_processor=attn_processor)
+                    block_out, block_lse = fn(
+                        q,
+                        step_k,
+                        step_v,
+                        dropout_p=dropout_p,
+                        softmax_scale=softmax_scale,
+                        causal=causal and step == 0,
+                        window_size=window_size,
+                        softcap=softcap,
+                        alibi_slopes=alibi_slopes,
+                        return_softmax=True and dropout_p > 0,
+                    )
 
-        if step + 1 != comm.world_size:
-            comm.wait()
-            k = next_k
-            v = next_v
+                    # Ensure block_out is contiguous if needed, though usually it is from FA
 
-    out = out.to(q.dtype)
-    if attn_type != AttnType.SPARSE_SAGE:
-        lse = lse.squeeze(dim=-1).transpose(1, 2)
-    return out, lse
+                    if attn_type == AttnType.SPARSE_SAGE:
+                        out, lse = block_out, block_lse
+                    else:
+                        # Ring kernel wrappers canonicalize LSE to (B, H, S).
+                        out, lse = update_out_and_lse(
+                            out, lse, block_out, block_lse, lse_layout="bhs", use_fused_merge=use_fused_merge
+                        )
+
+            if step + 1 != comm.world_size:
+                comm.wait()
+                k = next_k
+                v = next_v
+
+        # CeRingComm hands back its last two FREE credits so the next call starts clean.
+        if hasattr(comm, "finish"):
+            comm.finish()
+
+        assert out is not None
+        out = out.to(q.dtype)
+        if attn_type != AttnType.SPARSE_SAGE:
+            assert lse is not None
+            lse = lse.squeeze(dim=-1).transpose(1, 2)
+        return out, lse
+    except BaseException:
+        # A rank-local failure can leave peers at different ring steps. Returning
+        # this worker to the request loop would reuse an inconsistent signal pad.
+        # CE aborts the process; the executor monitor tears down the worker group.
+        if hasattr(comm, "abort"):
+            comm.abort()
+        raise
 
 
 class RingFlashAttnFunc(torch.autograd.Function):
@@ -131,6 +187,7 @@ class RingFlashAttnFunc(torch.autograd.Function):
         joint_tensor_key=None,
         joint_tensor_value=None,
         joint_strategy="front",
+        valid_kv_length: int | None = None,
     ):
         if softmax_scale is None:
             softmax_scale = q.shape[-1] ** (-0.5)
@@ -157,6 +214,7 @@ class RingFlashAttnFunc(torch.autograd.Function):
             joint_tensor_key=joint_tensor_key,
             joint_tensor_value=joint_tensor_value,
             joint_strategy=joint_strategy,
+            valid_kv_length=valid_kv_length,
         )
         return out if not return_softmax else (out, softmax_lse, None)
 
@@ -192,6 +250,7 @@ def ring_flash_attn_qkvpacked_func(
         None,  # joint_tensor_key
         None,  # joint_tensor_value
         "front",  # joint_strategy
+        None,  # valid_kv_length
     )
 
 
@@ -227,6 +286,7 @@ def ring_flash_attn_kvpacked_func(
         None,  # joint_tensor_key
         None,  # joint_tensor_value
         "front",  # joint_strategy
+        None,  # valid_kv_length
     )
 
 
@@ -248,6 +308,7 @@ def ring_flash_attn_func(
     joint_tensor_key=None,
     joint_tensor_value=None,
     joint_strategy="front",
+    valid_kv_length: int | None = None,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, None]:
     """Ring Attention forward pass using Flash Attention backend.
 
@@ -289,6 +350,8 @@ def ring_flash_attn_func(
             Defaults to None.
         joint_strategy (str): Concatenation strategy ("front" or "back").
             Defaults to "front".
+        valid_kv_length (int | None): Length of the contiguous valid prefix in
+            the global ring K/V sequence. Defaults to the full sequence.
 
     Returns:
         Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor, None]]:
@@ -313,4 +376,5 @@ def ring_flash_attn_func(
         joint_tensor_key,
         joint_tensor_value,
         joint_strategy,
+        valid_kv_length,
     )

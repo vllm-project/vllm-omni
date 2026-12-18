@@ -1,14 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from typing import TypeGuard
+from typing import Any, TypeGuard, cast
 
 from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
-from vllm_omni.diffusion.io_support import supports_audio_output
+from vllm_omni.diffusion.io_support import get_diffusion_output_type, supports_audio_output
 from vllm_omni.diffusion.registry import DiffusionModelRegistry
 from vllm_omni.diffusion.request import OmniDiffusionRequest
 from vllm_omni.inputs.data import OmniPromptType
@@ -25,14 +25,6 @@ from vllm_omni.outputs.output_metadata import (
     validate_diffusion_metadata,
     validate_public_diffusion_metadata,
 )
-
-
-@dataclass(frozen=True)
-class DiffusionStepTimings:
-    preprocess_time_s: float
-    exec_time_s: float
-    postprocess_time_s: float
-    total_time_ms: float
 
 
 @dataclass(frozen=True)
@@ -71,7 +63,7 @@ def normalize_diffusion_postprocess_output(
 
     if isinstance(outputs, dict):
         payload = {key: value for key, value in outputs.items() if key not in {"audio_sample_rate", "fps"}}
-        metadata = _metadata_from_legacy_payload(outputs)
+        metadata = _metadata_from_legacy_payload(cast(DiffusionPayload, outputs))
         if "text" in payload and "text" not in metadata:
             metadata["text"] = {}
         if metadata:
@@ -99,11 +91,17 @@ def _metadata_from_legacy_payload(payload: dict[str, DiffusionPayloadValue]) -> 
     return metadata
 
 
+# Structured (non-media) payloads travel in ``multimodal_output`` under their own key.
+STRUCTURED_PAYLOAD_KEYS = frozenset(
+    {"actions", "trajectory", "segmentation", "video_segmentation", "video_depth", "video_bodies"}
+)
+
+
 def _infer_primary_payload_key(payload: DiffusionPayload) -> str | None:
     for key in ("video", "image", "text", "audio", "output"):
         if key in payload:
             return key
-    if set(payload).issubset({"actions", "trajectory"}):
+    if set(payload).issubset(STRUCTURED_PAYLOAD_KEYS):
         return None
     if "actions" in payload:
         return None
@@ -114,6 +112,7 @@ def format_empty_diffusion_outputs(
     request: OmniDiffusionRequest,
     *,
     finished: bool = True,
+    custom_output: dict[str, Any] | None = None,
 ) -> list[OmniRequestOutput]:
     return [
         OmniRequestOutput.from_diffusion(
@@ -122,6 +121,7 @@ def format_empty_diffusion_outputs(
             prompt=request.prompt,
             metrics={},
             latents=None,
+            custom_output=custom_output,
             finished=finished,
         )
     ]
@@ -134,31 +134,42 @@ def format_diffusion_outputs(
     diffusion_output: DiffusionOutput,
     output_data: DiffusionPostprocessRawOutput,
     postprocess_output: DiffusionPostprocessOutput,
-    timings: DiffusionStepTimings,
 ) -> list[OmniRequestOutput]:
     """Convert a finished diffusion model output into API-facing outputs."""
 
     primary_payload = _primary_payload(postprocess_output)
     outputs = _ensure_list(primary_payload)
-    metrics = {
-        "preprocess_time_ms": timings.preprocess_time_s * 1000,
-        "diffusion_engine_exec_time_ms": timings.exec_time_s * 1000,
-        "diffusion_engine_total_time_ms": timings.total_time_ms,
+    metrics: dict[str, object] = {
         "image_num": int(request.sampling_params.num_outputs_per_prompt),
-        "resolution": int(request.sampling_params.resolution),
-        "postprocess_time_ms": timings.postprocess_time_s * 1000,
+        "resolution": (
+            int(request.sampling_params.resolution) if request.sampling_params.resolution is not None else None
+        ),
+        "width": request.sampling_params.width,
+        "height": request.sampling_params.height,
+        "num_inference_steps": request.sampling_params.num_inference_steps,
     }
 
-    # Detect text output: when the pipeline returns a string (e.g.,
-    # SenseNova-U1 / BAGEL single-stage img2text / text2text), wrap it
-    # as a text-type response instead of an image.
-    is_text_output = postprocess_output.primary_key == "text" or "text" in postprocess_output.metadata
+    # Only the primary payload determines the response type. Some image models
+    # include reasoning text in metadata, but their final output is still an image.
+    is_text_output = postprocess_output.primary_key == "text"
 
-    is_audio_output = supports_audio_output(od_config.model_class_name)
+    is_audio_output = od_config.model_class_name is not None and supports_audio_output(od_config.model_class_name)
+    final_output_type = (
+        postprocess_output.primary_key
+        if postprocess_output.primary_key in {"image", "video"}
+        else get_diffusion_output_type(od_config.model_class_name)
+    )
     audio_sample_rate = _metadata_audio_sample_rate(postprocess_output.metadata)
     if is_audio_output and audio_sample_rate is None:
         model_cls = DiffusionModelRegistry._try_load_model_cls(od_config.model_class_name)
         audio_sample_rate = getattr(model_cls, "audio_sample_rate", None)
+
+    stream_metadata = _stream_metadata_from_diffusion_output(diffusion_output)
+    if stream_metadata:
+        existing_stream = postprocess_output.metadata.get("stream")
+        merged_stream = dict(existing_stream) if isinstance(existing_stream, Mapping) else {}
+        merged_stream.update(stream_metadata)
+        postprocess_output.metadata["stream"] = merged_stream
 
     return _format_single_prompt_output(
         request=request,
@@ -169,8 +180,43 @@ def format_diffusion_outputs(
         postprocess_output=postprocess_output,
         is_text_output=is_text_output,
         is_audio_output=is_audio_output,
+        final_output_type=final_output_type,
         audio_sample_rate=audio_sample_rate,
         finished=diffusion_output.finished,
+    )
+
+
+def _stream_metadata_from_diffusion_output(diffusion_output: DiffusionOutput) -> DiffusionMetadata | None:
+    has_stream_data = (
+        diffusion_output.total_chunks is None
+        or diffusion_output.total_chunks > 1
+        or not diffusion_output.finished
+        or bool(diffusion_output.started_event_ids)
+        or bool(diffusion_output.active_event_ids)
+        or bool(diffusion_output.completed_event_ids)
+        or bool(diffusion_output.coalesced_event_ids)
+        or bool(diffusion_output.streaming_metrics)
+    )
+    if not has_stream_data:
+        return None
+    return cast(
+        DiffusionMetadata,
+        {
+            "generation_chunk_index": diffusion_output.chunk_index,
+            **(
+                {"output_chunk_index": diffusion_output.chunk_index, "pacing": diffusion_output.streaming_metrics}
+                if diffusion_output.streaming_metrics
+                else {}
+            ),
+            "started_event_ids": diffusion_output.started_event_ids,
+            "active_event_ids": diffusion_output.active_event_ids,
+            "completed_event_ids": diffusion_output.completed_event_ids,
+            **(
+                {"coalesced_event_ids": diffusion_output.coalesced_event_ids}
+                if diffusion_output.coalesced_event_ids
+                else {}
+            ),
+        },
     )
 
 
@@ -220,8 +266,7 @@ def _has_non_audio_postprocess_payload(postprocess_output: DiffusionPostprocessO
         "video" in postprocess_output.outputs
         or "image" in postprocess_output.outputs
         or "text" in postprocess_output.metadata
-        or "actions" in postprocess_output.outputs
-        or "trajectory" in postprocess_output.outputs
+        or any(key in postprocess_output.outputs for key in STRUCTURED_PAYLOAD_KEYS)
         or _metadata_video_fps(postprocess_output.metadata) is not None
     )
 
@@ -234,7 +279,7 @@ def _build_multimodal_output(
     if postprocess_output.metadata:
         mm_output["metadata"] = postprocess_output.metadata
     for key, value in postprocess_output.outputs.items():
-        if key in {"audio", "actions", "trajectory"}:
+        if key in {"audio", "lidar"} or key in STRUCTURED_PAYLOAD_KEYS:
             mm_output[key] = value
     if audio_sample_rate is not None:
         mm_output["audio_sample_rate"] = audio_sample_rate
@@ -253,6 +298,7 @@ def _format_single_prompt_output(
     postprocess_output: DiffusionPostprocessOutput,
     is_text_output: bool,
     is_audio_output: bool,
+    final_output_type: str,
     audio_sample_rate: int | None,
     finished: bool = True,
 ) -> list[OmniRequestOutput]:
@@ -320,6 +366,7 @@ def _format_single_prompt_output(
             trajectory_log_probs=trajectory_log_probs,
             trajectory_decoded=trajectory_decoded,
             multimodal_output=mm_output,
+            final_output_type=final_output_type,
             stage_durations=diffusion_output.stage_durations,
             peak_memory_mb=diffusion_output.peak_memory_mb,
             finished=finished,
@@ -331,7 +378,7 @@ def _trajectory_payload(
     postprocess_output: DiffusionPostprocessOutput,
     diffusion_output: DiffusionOutput,
 ) -> DiffusionTrajectoryPayload:
-    trajectory: DiffusionTrajectoryPayload = {}
+    trajectory: dict[str, object] = {}
     payload = postprocess_output.outputs.get("trajectory")
     if isinstance(payload, Mapping):
         for source_key, target_key in (
@@ -353,4 +400,4 @@ def _trajectory_payload(
     for key, value in fallback_fields:
         if key not in trajectory and value is not None:
             trajectory[key] = value
-    return trajectory
+    return cast(DiffusionTrajectoryPayload, trajectory)

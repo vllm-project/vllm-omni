@@ -1,6 +1,9 @@
 # Text-To-Image
 
-This example demonstrates how to deploy Qwen-Image model for online image generation service using vLLM-Omni.
+This example demonstrates online text-to-image generation with vLLM-Omni. The
+startup script and Python clients default to Qwen-Image, but `MODEL` can select
+any supported text-to-image model. The existing curl helper remains a concrete
+Qwen-Image request through the standard Images API.
 
 ## Start Server
 
@@ -9,6 +12,13 @@ This example demonstrates how to deploy Qwen-Image model for online image genera
 ```bash
 vllm serve Qwen/Qwen-Image --omni --port 8091
 ```
+
+The same clients also support Qwen-Image 2.1. To use that checkpoint instead:
+
+```bash
+vllm serve Qwen/Qwen-Image-2.1 --omni --port 8091
+```
+
 !!! note
     If you encounter Out-of-Memory (OOM) issues or have limited GPU memory, you can enable VAE slicing and tiling to reduce memory usage, --vae-use-slicing --vae-use-tiling
 
@@ -41,7 +51,7 @@ vllm serve Qwen/Qwen-Image --omni --port 8091 --ring 2
 vllm serve Qwen/Qwen-Image --omni --port 8091 --usp 2 --ring 2
 ```
 
-For more details on parallelism acceleration, see the [Parallelism Acceleration Guide](../../diffusion/parallelism_acceleration.md).
+For more details on parallelism acceleration, see the [Parallelism Acceleration Guide](../../../docs/user_guide/diffusion/parallelism/overview.md).
 
 ## API Calls
 
@@ -115,7 +125,23 @@ python gradio_demo.py
 
 ## LoRA
 
-This example supports Peft-compatible LoRA (Low-Rank Adaptation) adapters for diffusion models. The LoRA adapter path must be readable on the **server** machine (usually a local path or a mounted directory).
+This example supports both startup-time distilled LoRAs and request-time
+PEFT-compatible adapters. The LoRA path must be readable on the **server**
+machine (usually a local path or a mounted directory).
+
+### Start Server with a Distilled LoRA
+
+```bash
+vllm serve Qwen/Qwen-Image-2512 \
+  --omni \
+  --port 8091 \
+  --lora-backend distill \
+  --lora-path /path/to/Qwen-Image-2512-Lightning-4steps.safetensors
+```
+
+The distilled LoRA is fused once during server initialization and applies to
+every request. Use the checkpoint's few-step sampling settings, for example
+`num_inference_steps=4` and `true_cfg_scale=1.0`.
 
 ### Using Python Client with LoRA
 
@@ -160,7 +186,7 @@ curl -X POST http://localhost:8091/v1/images/generations \
 
 LoRA adapters must be in PEFT (Parameter-Efficient Fine-Tuning) format. A typical LoRA adapter directory structure:
 
-```
+```text
 lora_adapter/
 ├── adapter_config.json
 └── adapter_model.safetensors
@@ -221,18 +247,18 @@ generation controls as top-level JSON fields directly. For image dimensions and
 count, use `size` and `n` rather than `height`, `width`, or
 `num_outputs_per_prompt`.
 
-| Parameter                | Type  | Default | Description                    |
-| ------------------------ | ----- | ------- | ------------------------------ |
-| `height`                 | int   | None    | Image height in pixels         |
-| `width`                  | int   | None    | Image width in pixels          |
-| `size`                   | str   | None    | Image size (e.g., "1024x1024") |
-| `num_inference_steps`    | int   | 50      | Number of denoising steps      |
-| `true_cfg_scale`         | float | 4.0     | Qwen-Image CFG scale           |
-| `seed`                   | int   | None    | Random seed (reproducible)     |
-| `negative_prompt`        | str   | None    | Negative prompt                |
-| `num_outputs_per_prompt` | int   | 1       | Number of images to generate   |
-| `use_system_prompt` | str | None | System prompt preset: `en_unified`, `en_vanilla`, `en_recaption`, `en_think_recaption`, `dynamic`, `None`, or custom text string. Only for HunyuanImage-3.0. |
-| `system_prompt` | str | None | Custom system prompt text. Only used when `use_system_prompt` is set to `custom`. Only for HunyuanImage-3.0. |
+| Parameter                | Type  | Default | Description                                                                                                                                                  |
+| ------------------------ | ----- | ------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `height`                 | int   | None    | Image height in pixels                                                                                                                                       |
+| `width`                  | int   | None    | Image width in pixels                                                                                                                                        |
+| `size`                   | str   | None    | Image size (e.g., "1024x1024")                                                                                                                               |
+| `num_inference_steps`    | int   | model   | Number of denoising steps                                                                                                                                    |
+| `true_cfg_scale`         | float | model   | True CFG scale when supported                                                                                                                                |
+| `seed`                   | int   | None    | Random seed (reproducible)                                                                                                                                   |
+| `negative_prompt`        | str   | None    | Negative prompt                                                                                                                                              |
+| `num_outputs_per_prompt` | int   | 1       | Number of images to generate                                                                                                                                 |
+| `use_system_prompt`      | str   | None    | System prompt preset: `en_unified`, `en_vanilla`, `en_recaption`, `en_think_recaption`, `dynamic`, `None`, or custom text string. Only for HunyuanImage-3.0. |
+| `system_prompt`          | str   | None    | Custom system prompt text. Only used when `use_system_prompt` is set to `custom`. Only for HunyuanImage-3.0.                                                 |
 
 ## Response Format
 

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 """
 Unit tests for WorkerWrapperBase class.
@@ -12,9 +12,13 @@ This module tests the WorkerWrapperBase implementation:
 - Dynamic worker class extension
 """
 
+import gc
+import weakref
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
+import torch
 from pytest_mock import MockerFixture
 
 from vllm_omni.diffusion.worker.diffusion_worker import (
@@ -75,6 +79,33 @@ class MockCustomPipeline:
 class TestWorkerWrapperBaseInitialization:
     """Test WorkerWrapperBase initialization behavior."""
 
+    def test_worker_init_failure_after_device_setup_shuts_down(self, mocker: MockerFixture):
+        """A post-device constructor failure must unwind distributed state."""
+
+        class FakeRunner:
+            def __init__(self, **kwargs):
+                self.kwargs = kwargs
+
+        config = SimpleNamespace(
+            stage_id=0,
+            diffusion_model_runner_cls="tests.FakeRunner",
+            diffusion_load_format="default",
+        )
+        init_device = mocker.patch.object(DiffusionWorker, "init_device")
+        mocker.patch(
+            "vllm_omni.diffusion.diffusion_engine.resolve_obj_by_qualname",
+            return_value=FakeRunner,
+        )
+        mocker.patch.object(DiffusionWorker, "_create_profiler", return_value=None)
+        mocker.patch.object(DiffusionWorker, "load_model", side_effect=RuntimeError("load failed"))
+        shutdown = mocker.patch.object(DiffusionWorker, "shutdown")
+
+        with pytest.raises(RuntimeError, match="load failed"):
+            DiffusionWorker(local_rank=0, rank=0, od_config=config)
+
+        init_device.assert_called_once_with()
+        shutdown.assert_called_once_with()
+
     def test_basic_initialization(self, mocker: MockerFixture, mock_od_config):
         """Test basic initialization without extensions."""
         mock_worker_init = mocker.patch.object(DiffusionWorker, "__init__", return_value=None)
@@ -98,6 +129,76 @@ class TestWorkerWrapperBaseInitialization:
             od_config=mock_od_config,
             skip_load_model=False,
         )
+
+    def test_set_proc_title_false_is_forwarded(self, mocker: MockerFixture, mock_od_config):
+        """``set_proc_title=False`` (UniProc inline worker) must reach the worker."""
+        mock_worker_init = mocker.patch.object(DiffusionWorker, "__init__", return_value=None)
+
+        WorkerWrapperBase(
+            gpu_id=0,
+            od_config=mock_od_config,
+            base_worker_class=DiffusionWorker,
+            set_proc_title=False,
+        )
+
+        mock_worker_init.assert_called_once_with(
+            local_rank=0,
+            rank=0,
+            od_config=mock_od_config,
+            skip_load_model=False,
+            set_proc_title=False,
+        )
+
+    def test_custom_pipeline_args_without_pipeline_class_loads_normally(self, mocker: MockerFixture, mock_od_config):
+        """Test native pipeline args do not trigger custom pipeline re-initialization."""
+        custom_args = {"components_path": "/tmp/anima-components"}
+        mock_worker_init = mocker.patch.object(DiffusionWorker, "__init__", return_value=None)
+
+        wrapper = WorkerWrapperBase(
+            gpu_id=0,
+            od_config=mock_od_config,
+            base_worker_class=DiffusionWorker,
+            custom_pipeline_args=custom_args,
+        )
+
+        assert wrapper.worker_extension_cls is None
+        assert CustomPipelineWorkerExtension not in wrapper.worker.__class__.__bases__
+        assert not hasattr(wrapper.worker, "re_init_pipeline")
+        mock_worker_init.assert_called_once_with(
+            local_rank=0,
+            rank=0,
+            od_config=mock_od_config,
+            skip_load_model=False,
+        )
+
+    def test_custom_pipeline_init_failure_shuts_down_worker(self, mocker: MockerFixture, mock_od_config):
+        """A failed custom reload must not abandon an initialized worker."""
+        instances = []
+
+        class FailingWorker:
+            def __init__(self, **kwargs):
+                self.kwargs = kwargs
+                self.shutdown_calls = 0
+                instances.append(self)
+
+            def re_init_pipeline(self, custom_pipeline_args):
+                raise RuntimeError(f"failed to load {custom_pipeline_args['pipeline_class']}")
+
+            def shutdown(self):
+                self.shutdown_calls += 1
+
+        mocker.patch.object(WorkerWrapperBase, "_prepare_worker_class", return_value=FailingWorker)
+
+        with pytest.raises(RuntimeError, match="failed to load test.Pipeline"):
+            WorkerWrapperBase(
+                gpu_id=0,
+                od_config=mock_od_config,
+                base_worker_class=DiffusionWorker,
+                custom_pipeline_args={"pipeline_class": "test.Pipeline"},
+            )
+
+        assert len(instances) == 1
+        assert instances[0].shutdown_calls == 1
 
 
 # -------------------------------------------------------------------------
@@ -161,19 +262,6 @@ class TestWorkerWrapperBaseExtension:
 class TestWorkerWrapperBaseDelegation:
     """Test WorkerWrapperBase delegation to wrapped worker."""
 
-    def test_generate_delegation(self, mocker: MockerFixture, mock_od_config):
-        """Test that generate() delegates to worker.generate()."""
-        mocker.patch.object(DiffusionWorker, "__init__", return_value=None)
-        wrapper = WorkerWrapperBase(gpu_id=0, od_config=mock_od_config, base_worker_class=DiffusionWorker)
-        mock_output = mocker.Mock()
-        wrapper.worker.generate = mocker.Mock(return_value=mock_output)
-
-        mock_requests = [mocker.Mock()]
-        result = wrapper.generate(mock_requests)
-
-        wrapper.worker.generate.assert_called_once_with(mock_requests)
-        assert result == mock_output
-
     def test_execute_model_delegation(self, mocker: MockerFixture, mock_od_config):
         """Test that execute_model() delegates to worker.execute_model()."""
         mocker.patch.object(DiffusionWorker, "__init__", return_value=None)
@@ -181,24 +269,11 @@ class TestWorkerWrapperBaseDelegation:
         mock_output = mocker.Mock()
         wrapper.worker.execute_model = mocker.Mock(return_value=mock_output)
 
-        mock_reqs = [mocker.Mock()]
-        result = wrapper.execute_model(mock_reqs, mock_od_config)
+        mock_req = mocker.Mock()
+        result = wrapper.execute_model(mock_req, mock_od_config)
 
-        wrapper.worker.execute_model.assert_called_once_with(mock_reqs, mock_od_config, kv_prefetch_jobs=None)
+        wrapper.worker.execute_model.assert_called_once_with(mock_req, mock_od_config, kv_prefetch_job=None)
         assert result == mock_output
-
-    def test_load_weights_delegation(self, mocker: MockerFixture, mock_od_config):
-        """Test that load_weights() delegates to worker.load_weights()."""
-        mocker.patch.object(DiffusionWorker, "__init__", return_value=None)
-        wrapper = WorkerWrapperBase(gpu_id=0, od_config=mock_od_config, base_worker_class=DiffusionWorker)
-        expected_result = {"weight1", "weight2"}
-        wrapper.worker.load_weights = mocker.Mock(return_value=expected_result)
-
-        mock_weights = [("weight1", mocker.Mock()), ("weight2", mocker.Mock())]
-        result = wrapper.load_weights(mock_weights)
-
-        wrapper.worker.load_weights.assert_called_once_with(mock_weights)
-        assert result == expected_result
 
     def test_sleep_delegation(self, mocker: MockerFixture, mock_od_config):
         """Test that sleep() delegates to worker.sleep()."""
@@ -229,6 +304,249 @@ class TestWorkerWrapperBaseDelegation:
         result = wrapper.shutdown()
         wrapper.worker.shutdown.assert_called_once()
         assert result is None
+
+    @pytest.mark.parametrize("native_kv", [False, True])
+    def test_worker_shutdown_releases_model_before_cumem_pools(self, mocker: MockerFixture, native_kv):
+        events: list[str] = []
+        offload_backend = mocker.Mock()
+        offload_backend.shutdown.side_effect = lambda: events.append("offload")
+        kv_manager = mocker.Mock()
+        kv_manager.close.side_effect = lambda: events.append("kv")
+        worker = DiffusionWorker.__new__(DiffusionWorker)
+        worker.od_config = SimpleNamespace(enable_sleep_mode=True)
+        worker.model_runner = SimpleNamespace(
+            offload_backend=offload_backend,
+            kv_transfer_manager=None if native_kv else kv_manager,
+            _kv_transfer_manager=kv_manager,
+        )
+        lora_close = mocker.Mock(side_effect=lambda: events.append("lora"))
+        lora_weights = torch.ones(1)
+        lora_weights_ref = weakref.ref(lora_weights)
+        worker.lora_manager = SimpleNamespace(close=lora_close, pipeline=SimpleNamespace(weights=lora_weights))
+        del lora_weights
+        worker.profiler = object()
+        worker._sleep_saved_buffers = {"buffer": object()}
+        worker._step_lora_state = {"request": (None, 1.0)}
+        worker._shutdown_complete = False
+        worker._owns_sleep_pool = True
+
+        class FakeAllocator:
+            def __init__(self):
+                self.pointer_to_data = {1: SimpleNamespace(handle=(0, 1024, 1, []))}
+                self.allocator_and_pools = {"weights": object()}
+                self.release_calls = 0
+
+            def get_current_usage(self):
+                return sum(data.handle[1] for data in self.pointer_to_data.values())
+
+            def release_pools(self):
+                assert worker.model_runner is None
+                assert worker.lora_manager is None
+                assert lora_weights_ref() is None
+                assert worker.profiler is None
+                assert worker._sleep_saved_buffers == {}
+                assert worker._step_lora_state == {}
+                assert self.get_current_usage() == 0
+                self.allocator_and_pools.clear()
+                self.release_calls += 1
+                events.append("pools")
+
+        allocator = FakeAllocator()
+        mocker.patch(
+            "vllm_omni.diffusion.worker.diffusion_worker._get_mem_allocator_instance",
+            return_value=allocator,
+        )
+        mocker.patch(
+            "vllm_omni.diffusion.worker.diffusion_worker.shutdown_kv_connector",
+            side_effect=lambda: events.append("connector"),
+        )
+        mocker.patch(
+            "vllm_omni.diffusion.worker.diffusion_worker.destroy_distributed_env",
+            side_effect=lambda: events.append("distributed"),
+        )
+        synchronize = mocker.patch(
+            "vllm_omni.diffusion.worker.diffusion_worker.current_omni_platform.synchronize",
+        )
+        device_synchronized = False
+
+        def synchronize_device():
+            nonlocal device_synchronized
+            device_synchronized = True
+            events.append("synchronize")
+
+        synchronize.side_effect = synchronize_device
+
+        def collect_garbage():
+            events.append("gc")
+            if device_synchronized and worker.model_runner is None:
+                allocator.pointer_to_data.clear()
+
+        collect = mocker.patch(
+            "vllm_omni.diffusion.worker.diffusion_worker.gc.collect",
+            side_effect=collect_garbage,
+        )
+
+        worker.shutdown()
+        worker.shutdown()
+
+        assert events == [
+            "lora",
+            "offload",
+            "kv",
+            "connector",
+            "distributed",
+            "synchronize",
+            "gc",
+            "pools",
+            "gc",
+        ]
+        assert allocator.release_calls == 1
+        assert allocator.get_current_usage() == 0
+        assert allocator.allocator_and_pools == {}
+        assert not worker._owns_sleep_pool
+        kv_manager.close.assert_called_once_with()
+        lora_close.assert_called_once_with()
+        synchronize.assert_called_once_with()
+        assert collect.call_count == 2
+
+    def test_sequential_worker_shutdown_releases_upstream_wte(self, mocker: MockerFixture):
+        """Retained inline workers must release WTE-owned models before pools."""
+        from vllm.config.weight_transfer import WeightTransferConfig
+        from vllm.distributed.weight_transfer.ipc_engine import IPCWeightTransferEngine
+
+        events: list[str] = []
+        original_shutdown = IPCWeightTransferEngine.shutdown
+
+        def shutdown_engine(engine):
+            original_shutdown(engine)
+            events.append("wte")
+
+        mocker.patch.object(IPCWeightTransferEngine, "shutdown", new=shutdown_engine)
+        mocker.patch("vllm_omni.diffusion.worker.diffusion_worker.shutdown_kv_connector")
+        mocker.patch(
+            "vllm_omni.diffusion.worker.diffusion_worker.destroy_distributed_env",
+            side_effect=lambda: events.append("distributed"),
+        )
+        mocker.patch("vllm_omni.diffusion.worker.diffusion_worker.current_omni_platform.synchronize")
+
+        def release_pools():
+            assert model_ref() is None
+            assert engine_ref() is None
+            events.append("pools")
+
+        allocator = SimpleNamespace(
+            pointer_to_data={},
+            get_current_usage=lambda: 0,
+            release_pools=release_pools,
+        )
+        mocker.patch(
+            "vllm_omni.diffusion.worker.diffusion_worker._get_mem_allocator_instance",
+            return_value=allocator,
+        )
+        workers = []
+        for _ in range(2):
+            worker = DiffusionWorker.__new__(DiffusionWorker)
+            model = torch.nn.Linear(2, 2)
+            worker.model_runner = SimpleNamespace(pipeline=model)
+            worker.weight_transfer_engine = IPCWeightTransferEngine(
+                WeightTransferConfig(backend="ipc"),
+                SimpleNamespace(parallel_config=None, model_config=None),
+                torch.device("cpu"),
+                model,
+            )
+            worker._owns_sleep_pool = True
+            model_ref = weakref.ref(model)
+            engine_ref = weakref.ref(worker.weight_transfer_engine)
+            del model
+            workers.append(worker)
+
+            worker.shutdown()
+            worker.shutdown()
+
+            assert worker.weight_transfer_engine is None
+            assert model_ref() is None
+            assert engine_ref() is None
+            assert not worker._owns_sleep_pool
+
+        assert events == ["wte", "distributed", "pools"] * 2
+
+    def test_worker_shutdown_continues_after_wte_cleanup_failure(self, mocker: MockerFixture):
+        destroy = mocker.patch("vllm_omni.diffusion.worker.diffusion_worker.destroy_distributed_env")
+        connector = mocker.patch("vllm_omni.diffusion.worker.diffusion_worker.shutdown_kv_connector")
+        worker = DiffusionWorker.__new__(DiffusionWorker)
+        engine = mocker.Mock()
+        engine.shutdown.side_effect = RuntimeError("WTE cleanup failed")
+        worker.weight_transfer_engine = engine
+
+        worker.shutdown()
+        worker.shutdown()
+
+        assert worker.weight_transfer_engine is None
+        engine.shutdown.assert_called_once_with()
+        destroy.assert_called_once_with()
+        connector.assert_called_once_with()
+
+    @pytest.mark.parametrize("cleanup_fails", [False, True])
+    def test_worker_shutdown_releases_model_references(self, mocker: MockerFixture, cleanup_fails):
+        mocker.patch("vllm_omni.diffusion.worker.diffusion_worker.destroy_distributed_env")
+        mocker.patch("vllm_omni.diffusion.worker.diffusion_worker.shutdown_kv_connector")
+        offload_backend = mocker.Mock()
+        if cleanup_fails:
+            offload_backend.shutdown.side_effect = RuntimeError("offload cleanup failed")
+        worker = DiffusionWorker.__new__(DiffusionWorker)
+        weights = torch.ones(1)
+        weights_ref = weakref.ref(weights)
+        pipeline = SimpleNamespace(weights=weights)
+        worker.model_runner = SimpleNamespace(
+            pipeline=pipeline, offload_backend=offload_backend, kv_transfer_manager=None
+        )
+        lora_close = mocker.Mock()
+        worker.lora_manager = SimpleNamespace(pipeline=pipeline, close=lora_close)
+        worker._sleep_saved_buffers = {"buffer": weights}
+        del weights, pipeline
+
+        worker.shutdown()
+        gc.collect()
+
+        assert worker.model_runner is None
+        assert worker.lora_manager is None
+        assert worker._sleep_saved_buffers == {}
+        assert weights_ref() is None
+        lora_close.assert_called_once_with()
+
+    @pytest.mark.parametrize("owns_pool", [False, True])
+    @pytest.mark.parametrize("cleanup_fails", [False, True])
+    @pytest.mark.parametrize("platform", ["cuda", "rocm", "xpu"])
+    def test_worker_shutdown_releases_only_owned_sleep_pool(
+        self, mocker: MockerFixture, owns_pool, cleanup_fails, platform
+    ):
+        destroy = mocker.patch("vllm_omni.diffusion.worker.diffusion_worker.destroy_distributed_env")
+        shutdown_connector = mocker.patch("vllm_omni.diffusion.worker.diffusion_worker.shutdown_kv_connector")
+        allocator = mocker.patch("vllm_omni.diffusion.worker.diffusion_worker._get_mem_allocator_instance").return_value
+        release = allocator.release_pools
+        mocker.patch(
+            "vllm_omni.diffusion.worker.diffusion_worker.current_omni_platform.is_cuda",
+            return_value=platform == "cuda",
+        )
+        mocker.patch(
+            "vllm_omni.diffusion.worker.diffusion_worker.current_omni_platform.is_rocm",
+            return_value=platform == "rocm",
+        )
+        retire = mocker.patch("vllm_omni.patch.release_cumem_allocations_for_shutdown", return_value=0)
+        if cleanup_fails:
+            release.side_effect = RuntimeError("pool release failed")
+        worker = DiffusionWorker.__new__(DiffusionWorker)
+        worker.model_runner = None
+        worker._owns_sleep_pool = owns_pool
+
+        worker.shutdown()
+
+        assert release.call_count == int(owns_pool)
+        assert retire.call_count == int(owns_pool and platform in ("cuda", "rocm"))
+        shutdown_connector.assert_called_once_with()
+        destroy.assert_called_once_with()
+        if not cleanup_fails:
+            assert not worker._owns_sleep_pool
 
 
 # -------------------------------------------------------------------------
@@ -369,96 +687,61 @@ class TestWorkerWrapperBaseEdgeCases:
 class TestCustomPipelineWorkerExtension:
     """Test CustomPipelineWorkerExtension functionality."""
 
-    def test_re_init_pipeline_basic(self, mocker: MockerFixture, mock_od_config):
-        """Test basic re_init_pipeline functionality."""
-        mocker.patch("torch.accelerator.empty_cache")
-        mocker.patch("gc.collect")
-        mocker.patch.object(DiffusionWorker, "__init__", return_value=None)
+    @pytest.fixture
+    def pipeline_cleanup(self, mocker: MockerFixture):
+        return mocker.patch("gc.collect"), mocker.patch("torch.accelerator.empty_cache")
 
+    @pytest.fixture
+    def pipeline_worker(self, mocker: MockerFixture, mock_od_config, pipeline_cleanup):
+        mocker.patch.object(DiffusionWorker, "__init__", return_value=None)
+        mock_od_config.weight_backend = "legacy"
         wrapper = WorkerWrapperBase(
             gpu_id=0,
             od_config=mock_od_config,
             base_worker_class=DiffusionWorker,
             worker_extension_cls=CustomPipelineWorkerExtension,
         )
+        worker = wrapper.worker
+        worker.od_config = mock_od_config
+        worker.model_runner = mocker.Mock(pipeline=mocker.Mock())
+        worker._weight_update_active = False
+        worker.weight_transfer_engine = None
+        worker.vllm_config = None
+        worker.init_lora_manager = mocker.Mock()
+        worker.load_model = mocker.Mock()
+        return worker
 
-        # Setup mock model_runner and pipeline
-        mock_model_runner = mocker.Mock()
-        mock_pipeline = mocker.Mock()
-        mock_model_runner.pipeline = mock_pipeline
-        wrapper.worker.model_runner = mock_model_runner
-        wrapper.worker.init_lora_manager = mocker.Mock()
-        wrapper.worker.load_model = mocker.Mock()
+    def test_re_init_pipeline_basic(self, pipeline_worker):
+        pipeline = "tests.diffusion.test_worker_wrapper_base.MockCustomPipeline"
+        pipeline_worker.re_init_pipeline({"pipeline_class": pipeline})
+        pipeline_worker.load_model.assert_called_once_with(load_format="custom_pipeline", custom_pipeline_name=pipeline)
+        pipeline_worker.init_lora_manager.assert_called_once()
 
-        custom_args = {"pipeline_class": "tests.diffusion.test_worker_wrapper_base.MockCustomPipeline"}
-
-        # Call re_init_pipeline
-        wrapper.worker.re_init_pipeline(custom_args)
-
-        # Verify load_model was called with correct arguments
-        wrapper.worker.load_model.assert_called_once_with(
-            load_format="custom_pipeline",
-            custom_pipeline_name="tests.diffusion.test_worker_wrapper_base.MockCustomPipeline",
+    def test_re_init_pipeline_cleanup(self, pipeline_worker, pipeline_cleanup):
+        collect, empty_cache = pipeline_cleanup
+        pipeline_worker.re_init_pipeline(
+            {"pipeline_class": "tests.diffusion.test_worker_wrapper_base.MockCustomPipeline"}
         )
-        wrapper.worker.init_lora_manager.assert_called_once()
+        collect.assert_called_once()
+        empty_cache.assert_called_once()
 
-    def test_re_init_pipeline_cleanup(self, mocker: MockerFixture, mock_od_config):
-        """Test that re_init_pipeline properly cleans up old pipeline."""
-        mock_gc_collect = mocker.patch("gc.collect")
-        mock_empty_cache = mocker.patch("torch.accelerator.empty_cache")
-        mocker.patch.object(DiffusionWorker, "__init__", return_value=None)
-
-        wrapper = WorkerWrapperBase(
-            gpu_id=0,
-            od_config=mock_od_config,
-            base_worker_class=DiffusionWorker,
-            worker_extension_cls=CustomPipelineWorkerExtension,
+    def test_re_init_pipeline_none_pipeline(self, pipeline_worker, pipeline_cleanup):
+        collect, empty_cache = pipeline_cleanup
+        pipeline_worker.model_runner.pipeline = None
+        pipeline_worker.re_init_pipeline(
+            {"pipeline_class": "tests.diffusion.test_worker_wrapper_base.MockCustomPipeline"}
         )
+        pipeline_worker.load_model.assert_called_once()
+        collect.assert_not_called()
+        empty_cache.assert_not_called()
 
-        # Setup mock model_runner with pipeline
-        mock_model_runner = mocker.Mock()
-        mock_pipeline = mocker.Mock()
-        mock_model_runner.pipeline = mock_pipeline
-        wrapper.worker.model_runner = mock_model_runner
-        wrapper.worker.init_lora_manager = mocker.Mock()
-        wrapper.worker.load_model = mocker.Mock()
-
+    def test_re_init_pipeline_multiple_calls(self, mocker: MockerFixture, pipeline_worker):
         custom_args = {"pipeline_class": "tests.diffusion.test_worker_wrapper_base.MockCustomPipeline"}
-
-        # Call re_init_pipeline
-        wrapper.worker.re_init_pipeline(custom_args)
-
-        # Verify cleanup was performed
-        mock_gc_collect.assert_called_once()
-        mock_empty_cache.assert_called_once()
-
-    def test_re_init_pipeline_none_pipeline(self, mocker: MockerFixture, mock_od_config):
-        """Test re_init_pipeline when pipeline is None."""
-        mocker.patch("torch.accelerator.empty_cache")
-        mocker.patch("gc.collect")
-        mocker.patch.object(DiffusionWorker, "__init__", return_value=None)
-
-        wrapper = WorkerWrapperBase(
-            gpu_id=0,
-            od_config=mock_od_config,
-            base_worker_class=DiffusionWorker,
-            worker_extension_cls=CustomPipelineWorkerExtension,
-        )
-
-        # Setup mock model_runner with None pipeline
-        mock_model_runner = mocker.Mock()
-        mock_model_runner.pipeline = None
-        wrapper.worker.model_runner = mock_model_runner
-        wrapper.worker.init_lora_manager = mocker.Mock()
-        wrapper.worker.load_model = mocker.Mock()
-
-        custom_args = {"pipeline_class": "tests.diffusion.test_worker_wrapper_base.MockCustomPipeline"}
-
-        # Should not raise an error
-        wrapper.worker.re_init_pipeline(custom_args)
-
-        # Verify load_model was still called
-        wrapper.worker.load_model.assert_called_once()
+        pipeline_worker.re_init_pipeline(custom_args)
+        pipeline_worker.model_runner.pipeline = mocker.Mock()
+        pipeline_worker.re_init_pipeline(custom_args)
+        assert pipeline_worker.load_model.call_count == 2
+        assert pipeline_worker.init_lora_manager.call_count == 2
 
     def test_custom_pipeline_args_initialization(self, mocker: MockerFixture, mock_od_config):
         """Test initialization with custom_pipeline_args calls re_init_pipeline."""
@@ -480,8 +763,34 @@ class TestCustomPipelineWorkerExtension:
             custom_pipeline_args=custom_args,
         )
 
+        mock_worker_class.assert_called_once_with(
+            local_rank=0,
+            rank=0,
+            od_config=mock_od_config,
+            skip_load_model=True,
+        )
         # Verify re_init_pipeline was called with custom_pipeline_args
         mock_worker_instance.re_init_pipeline.assert_called_once_with(custom_args)
+
+    @pytest.mark.parametrize("cleanup_fails", [False, True])
+    def test_custom_pipeline_initialization_failure_cleans_worker(
+        self, mocker: MockerFixture, mock_od_config, cleanup_fails
+    ):
+        worker = mocker.Mock()
+        worker.re_init_pipeline.side_effect = RuntimeError("custom pipeline load failed")
+        if cleanup_fails:
+            worker.shutdown.side_effect = RuntimeError("cleanup failed")
+        worker_class = mocker.Mock(return_value=worker)
+        mocker.patch.object(WorkerWrapperBase, "_prepare_worker_class", return_value=worker_class)
+
+        with pytest.raises(RuntimeError, match="custom pipeline load failed"):
+            WorkerWrapperBase(
+                gpu_id=0,
+                od_config=mock_od_config,
+                custom_pipeline_args={"pipeline_class": "unused"},
+            )
+
+        worker.shutdown.assert_called_once_with()
 
     def test_custom_pipeline_with_explicit_extension(self, mocker: MockerFixture, mock_od_config):
         """Test that explicit worker_extension_cls is preserved when custom_pipeline_args is provided."""
@@ -508,39 +817,93 @@ class TestCustomPipelineWorkerExtension:
         assert CustomExtension in wrapper.worker.__class__.__bases__
         assert hasattr(wrapper.worker, "custom_extension_method")
 
-    def test_re_init_pipeline_multiple_calls(self, mocker: MockerFixture, mock_od_config):
-        """Test calling re_init_pipeline multiple times."""
-        mocker.patch("torch.accelerator.empty_cache")
-        mocker.patch("gc.collect")
-        mocker.patch.object(DiffusionWorker, "__init__", return_value=None)
 
-        wrapper = WorkerWrapperBase(
-            gpu_id=0,
-            od_config=mock_od_config,
-            base_worker_class=DiffusionWorker,
-            worker_extension_cls=CustomPipelineWorkerExtension,
-        )
+@pytest.mark.parametrize("supports_dynamic_lora", [None, True, False])
+def test_init_lora_manager_respects_pipeline_opt_out(mocker: MockerFixture, supports_dynamic_lora: bool | None) -> None:
+    from vllm_omni.diffusion.worker import diffusion_worker as worker_module
 
-        # Setup mock model_runner
-        mock_model_runner = mocker.Mock()
-        mock_pipeline1 = mocker.Mock()
-        mock_pipeline2 = mocker.Mock()
-        mock_model_runner.pipeline = mock_pipeline1
-        wrapper.worker.model_runner = mock_model_runner
-        wrapper.worker.init_lora_manager = mocker.Mock()
-        wrapper.worker.load_model = mocker.Mock()
+    pipeline = SimpleNamespace()
+    if supports_dynamic_lora is not None:
+        pipeline.supports_dynamic_lora = supports_dynamic_lora
+    previous = mocker.Mock(pipeline=pipeline if supports_dynamic_lora is False else object())
+    manager = mocker.patch.object(worker_module, "DiffusionLoRAManager")
+    worker = object.__new__(DiffusionWorker)
+    worker.model_runner = SimpleNamespace(pipeline=pipeline)
+    worker.lora_manager = previous
+    worker.device = torch.device("cpu")
+    worker.od_config = SimpleNamespace(
+        lora_backend=worker_module.LoRABackend.PEFT,
+        lora_path=None,
+        lora_scale=1.0,
+        max_cpu_loras=1,
+        dtype=torch.float32,
+        lora_application=None,
+    )
 
-        # First call
-        custom_args1 = {"pipeline_class": "tests.diffusion.test_worker_wrapper_base.MockCustomPipeline"}
-        wrapper.worker.re_init_pipeline(custom_args1)
+    worker.init_lora_manager()
 
-        # Update pipeline for second call
-        mock_model_runner.pipeline = mock_pipeline2
+    previous.close.assert_called_once_with()
+    if supports_dynamic_lora is False:
+        manager.assert_not_called()
+        assert worker.lora_manager is None
+    else:
+        manager.assert_called_once()
+        assert manager.call_args.kwargs["pipeline"] is pipeline
+        assert worker.lora_manager is manager.return_value
 
-        # Second call
-        custom_args2 = {"pipeline_class": "tests.diffusion.test_worker_wrapper_base.MockCustomPipeline"}
-        wrapper.worker.re_init_pipeline(custom_args2)
 
-        # Verify load_model was called twice with different pipelines
-        assert wrapper.worker.load_model.call_count == 2
-        assert wrapper.worker.init_lora_manager.call_count == 2
+@pytest.mark.parametrize(
+    ("init_method", "rank", "local_rank", "expected_addr", "expected_port"),
+    [
+        (None, 1, 1, "localhost", "12345"),
+        ("tcp://10.0.0.2:23456", 7, 0, "unrelated-host", "9999"),
+    ],
+)
+def test_worker_rendezvous_preserves_local_device_rank(
+    monkeypatch, init_method, rank, local_rank, expected_addr, expected_port
+):
+    """TCP rendezvous must not confuse a global rank with the actor's GPU index."""
+    import os
+    from contextlib import nullcontext
+    from unittest.mock import Mock
+
+    from vllm_omni.diffusion.worker import diffusion_worker as worker_module
+
+    class ReachedRendezvousError(Exception):
+        pass
+
+    worker = object.__new__(DiffusionWorker)
+    worker.rank = rank
+    worker.local_rank = local_rank
+    worker.distributed_init_method = init_method
+    worker.od_config = SimpleNamespace(num_gpus=8, master_port=12345, moe_backend="auto")
+    config = SimpleNamespace(kernel_config=SimpleNamespace(ir_op_priority=None))
+    platform = Mock()
+    platform.get_torch_device.return_value = "cuda:0"
+    rendezvous = Mock(side_effect=ReachedRendezvousError)
+    monkeypatch.setenv("MASTER_ADDR", "unrelated-host")
+    monkeypatch.setenv("MASTER_PORT", "9999")
+    # Restore these variables after init_device publishes the worker identity.
+    for key in ("LOCAL_RANK", "RANK", "WORLD_SIZE"):
+        monkeypatch.setenv(key, "stale")
+    monkeypatch.setattr(worker_module, "current_omni_platform", platform)
+    monkeypatch.setattr(worker_module, "create_diffusion_vllm_config", Mock(return_value=config))
+    monkeypatch.setattr(worker_module, "_resolve_ir_op_priority", Mock(return_value=[]))
+    monkeypatch.setattr(worker_module, "set_forward_context", lambda **kwargs: nullcontext())
+    monkeypatch.setattr(worker_module, "set_current_vllm_config", lambda config: nullcontext())
+    monkeypatch.setattr(worker_module, "init_distributed_environment", rendezvous)
+
+    with pytest.raises(ReachedRendezvousError):
+        worker.init_device()
+
+    rendezvous.assert_called_once_with(
+        world_size=8,
+        rank=rank,
+        distributed_init_method=init_method or "env://",
+        local_rank=local_rank,
+    )
+    platform.get_torch_device.assert_called_once_with(local_rank)
+    assert os.environ["MASTER_ADDR"] == expected_addr
+    assert os.environ["MASTER_PORT"] == expected_port
+    assert os.environ["LOCAL_RANK"] == str(local_rank)
+    assert os.environ["RANK"] == str(rank)

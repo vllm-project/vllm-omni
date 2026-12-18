@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 import pytest
 from pytest_mock import MockerFixture
@@ -33,6 +33,56 @@ def test_tensor_serialization():
     assert torch.equal(tensor, deserialized)
 
 
+def test_serialize_into_matches_serialize():
+    """The caller-owned buffer path produces the same wire bytes."""
+    data = {"key": "value", "nested": [1, 2, {"x": True}]}
+    expected = OmniSerializer.serialize(data)
+
+    buffer = bytearray(b"stale" * 8)
+    size = OmniSerializer.serialize_into(data, buffer)
+
+    assert size == len(expected)
+    assert bytes(buffer) == expected
+    assert OmniSerializer.deserialize(buffer) == data
+
+
+def test_tensor_serialize_into_round_trip():
+    """The tensor fast path preserves dtype, shape, and values."""
+    import torch
+
+    tensor = torch.tensor([[1.0, -2.5], [3.25, 4.5]], dtype=torch.bfloat16)
+    expected = OmniSerializer.serialize({"embeds": tensor})
+    buffer = bytearray()
+
+    size = OmniSerializer.serialize_into({"embeds": tensor}, buffer)
+    deserialized = OmniSerializer.deserialize(buffer[:size])
+
+    assert bytes(buffer) == expected
+    assert deserialized["embeds"].dtype == torch.bfloat16
+    assert torch.equal(deserialized["embeds"], tensor)
+
+
+def test_shared_memory_connector_owns_serde():
+    """The connector must not share the module-level encoder/decoder state."""
+    connector = SharedMemoryConnector({})
+    try:
+        assert connector._serde is not OmniSerializer
+    finally:
+        connector.close()
+
+
+def test_bfloat16_tensor_serialization():
+    """The raw tensor serializer preserves the Mammoth BF16 wire dtype."""
+    import torch
+
+    tensor = torch.tensor([[1.0, -2.5], [3.25, 4.5]], dtype=torch.bfloat16)
+    serialized = OmniSerializer.serialize({"text_prompt_embeds": tensor})
+    deserialized = OmniSerializer.deserialize(serialized)
+
+    assert deserialized["text_prompt_embeds"].dtype == torch.bfloat16
+    assert torch.equal(deserialized["text_prompt_embeds"], tensor)
+
+
 def test_noncontiguous_tensor_serialization():
     """Test torch.Tensor serialization for strided views."""
     import torch
@@ -43,6 +93,18 @@ def test_noncontiguous_tensor_serialization():
 
     serialized = OmniSerializer.serialize({"codes": tensor})
     deserialized = OmniSerializer.deserialize(serialized)
+
+    assert torch.equal(tensor, deserialized["codes"])
+
+
+def test_contiguous_tensor_with_unit_dim_stride_serialization():
+    """A single-frame [codebooks, frames] transpose is contiguous yet has a non-unit last stride."""
+    import torch
+
+    tensor = torch.arange(12, dtype=torch.long).reshape(1, 12).transpose(0, 1).contiguous()
+    assert tensor.is_contiguous() and tensor.stride(-1) != 1
+
+    deserialized = OmniSerializer.deserialize(OmniSerializer.serialize({"codes": tensor}))
 
     assert torch.equal(tensor, deserialized["codes"])
 
@@ -60,10 +122,9 @@ def test_ndarray_serialization():
 
 def test_create_shm_connector():
     """Test creating SharedMemoryConnector via Factory."""
-    spec = ConnectorSpec(name="SharedMemoryConnector", extra={"shm_threshold_bytes": 1024})
+    spec = ConnectorSpec(name="SharedMemoryConnector")
     connector = OmniConnectorFactory.create_connector(spec)
     assert isinstance(connector, SharedMemoryConnector)
-    assert connector.threshold == 1024
 
 
 def test_create_unknown_connector():
@@ -75,21 +136,20 @@ def test_create_unknown_connector():
 
 @pytest.fixture
 def shm_connector():
-    config = {"shm_threshold_bytes": 100, "inline_small_payloads": True}
-    return SharedMemoryConnector(config)
+    connector = SharedMemoryConnector({})
+    yield connector
+    connector.close()
 
 
-def test_put_get_inline(shm_connector):
-    """Test inline transfer for small data."""
+def test_put_get_small_payload_uses_shm(shm_connector):
+    """Small payloads use key-addressed SHM; inline metadata is retired."""
     data = {"small": "data"}
 
     success, size, metadata = shm_connector.put("stage_0", "stage_1", "req_1", data)
     assert success is True
-    assert "inline_bytes" in metadata
-    assert "shm" not in metadata
+    assert "shm" in metadata
+    assert "inline_bytes" not in metadata
     assert "size" in metadata
-    assert shm_connector._metrics["inline_writes"] == 1
-    assert shm_connector._metrics["shm_writes"] == 0
 
     # Retrieve
     retrieved_data, ret_size = shm_connector.get("stage_0", "stage_1", "req_1", metadata)
@@ -195,3 +255,62 @@ def test_mooncake_connector_defaults_missing_host_to_detected_ip(monkeypatch: py
         assert connector.get_connection_info()["host"] == "10.20.30.40"
     finally:
         connector.close()
+
+
+def test_mooncake_get_counts_zmq_timeout_separately(mocker: MockerFixture):
+    import vllm_omni.distributed.omni_connectors.connectors.mooncake_transfer_engine_connector as mooncake_module
+
+    connector = object.__new__(mooncake_module.MooncakeTransferEngineConnector)
+    connector._closed = False
+    connector._metrics = {"errors": 0, "timeouts": 0}
+    connector._resolve_metadata = mocker.Mock(
+        return_value={"source_host": "127.0.0.1", "source_port": 1234, "data_size": 8}
+    )
+    recv_buffer = mocker.Mock()
+    connector._alloc_recv_buffer = mocker.Mock(return_value=(recv_buffer, 1000))
+    connector._request_transfer = mocker.Mock(side_effect=mooncake_module.zmq.Again())
+
+    assert connector.get("s0", "s1", "req") is None
+    assert connector._metrics == {"errors": 0, "timeouts": 1}
+    recv_buffer.release.assert_called_once()
+    connector._closed = True
+
+
+def test_mooncake_get_counts_cuda_sync_failure_as_error(mocker: MockerFixture):
+    import vllm_omni.distributed.omni_connectors.connectors.mooncake_transfer_engine_connector as mooncake_module
+
+    connector = object.__new__(mooncake_module.MooncakeTransferEngineConnector)
+    connector._closed = False
+    connector._metrics = {"errors": 0, "timeouts": 0}
+    connector._resolve_metadata = mocker.Mock(
+        return_value={"source_host": "127.0.0.1", "source_port": 1234, "data_size": 8}
+    )
+    recv_buffer = mocker.Mock()
+    connector._alloc_recv_buffer = mocker.Mock(return_value=(recv_buffer, 1000))
+    connector._request_transfer = mocker.Mock(return_value=mooncake_module.TRANS_DONE)
+    connector._sync_receive_buffer_if_needed = mocker.Mock(side_effect=RuntimeError("CUDA sync failed"))
+
+    assert connector.get("s0", "s1", "req") is None
+    assert connector._metrics == {"errors": 1, "timeouts": 0}
+    recv_buffer.release.assert_called_once()
+    connector._closed = True
+
+
+def test_tensor_serialize_into_edge_shapes():
+    """0-dim, empty, and non-contiguous tensors keep their wire bytes and shape."""
+    import torch
+
+    cases = [
+        torch.tensor(1.5, dtype=torch.bfloat16),
+        torch.empty((0, 3), dtype=torch.bfloat16),
+        torch.arange(12, dtype=torch.bfloat16).reshape(3, 4).t(),
+    ]
+    for tensor in cases:
+        expected = OmniSerializer.serialize(tensor)
+        buffer = bytearray()
+        size = OmniSerializer.serialize_into(tensor, buffer)
+        assert bytes(buffer) == expected
+        decoded = OmniSerializer.deserialize(buffer[:size])
+        assert decoded.dtype == tensor.dtype
+        assert decoded.shape == tensor.shape
+        assert torch.equal(decoded, tensor)

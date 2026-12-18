@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+
+from collections.abc import Callable, Sequence
 
 import torch
 from vllm.config import VllmConfig
@@ -8,7 +10,9 @@ from vllm.logger import init_logger
 from vllm.platforms.xpu import XPUPlatform
 
 from vllm_omni.diffusion.attention.backends.registry import DiffusionAttentionBackendEnum
-from vllm_omni.platforms.interface import OmniPlatform, OmniPlatformEnum
+from vllm_omni.platforms.interface import OmniPlatform, OmniPlatformEnum, pause_gc_during_capture
+from vllm_omni.platforms.xpu.patch import apply_patches
+from vllm_omni.platforms.xpu.utils import supports_xpu_graph
 
 logger = init_logger(__name__)
 
@@ -21,6 +25,10 @@ class XPUOmniPlatform(OmniPlatform, XPUPlatform):
     """
 
     _omni_enum = OmniPlatformEnum.XPU
+
+    def __init__(self):
+        super().__init__()
+        apply_patches()
 
     @classmethod
     def get_omni_ar_worker_cls(cls) -> str:
@@ -35,13 +43,16 @@ class XPUOmniPlatform(OmniPlatform, XPUPlatform):
         cls,
         selected_backend: str | None,
         head_size: int,
+        allow_trtllm_default: bool = False,
     ) -> str:
+        # XPU has no TRTLLM backend; arg accepted for signature parity but unused.
         compute_capability = torch.xpu.get_device_capability()
         # Intel Max 1100 and 1550 will not support flash_attn currently
         flash_attn_supported = compute_capability["architecture"] not in [13136561920]
 
         if selected_backend is not None:
             backend_upper = selected_backend.upper()
+            cls.validate_diffusion_attn_backend(backend_upper)
             if backend_upper in ("FLASH_ATTN_HUB", "FLASH_ATTN_3_HUB"):
                 logger.warning(
                     "HuggingFace kernels-backed FlashAttention is "
@@ -88,6 +99,31 @@ class XPUOmniPlatform(OmniPlatform, XPUPlatform):
     def synchronize(cls) -> None:
         torch.xpu.synchronize()
 
+    def capture_graph(
+        self, capture: Callable[[], None], generators: Sequence[torch.Generator] = ()
+    ) -> torch.xpu.XPUGraph | None:
+        # torch.xpu.graph has no capture_error_mode. Each graph also gets a
+        # private pool: on torch 2.14+xpu, capturing into a shared pool after
+        # another graph in it was freed hits an XPUCachingAllocator assert.
+        if not supports_xpu_graph():
+            return None
+        graph = torch.xpu.XPUGraph()
+        for generator in generators:
+            graph.register_generator_state(generator)
+        with pause_gc_during_capture(), torch.xpu.graph(graph):
+            capture()
+        return graph
+
+    @classmethod
+    def is_graph_capturing(cls) -> bool:
+        return supports_xpu_graph() and torch.xpu.is_current_stream_capturing()
+
+    @classmethod
+    def get_graphed_forward_cls(cls) -> type:
+        from vllm_omni.diffusion.xpu_graph import XPUGraphedForward
+
+        return XPUGraphedForward
+
     @classmethod
     def get_free_memory(cls, device: torch.device | None = None) -> int:
         free, _ = torch.xpu.mem_get_info(device)
@@ -99,6 +135,10 @@ class XPUOmniPlatform(OmniPlatform, XPUPlatform):
         return free, total
 
     @classmethod
+    def memory_reserved(cls, device: torch.device | int | None = None) -> int:
+        return int(torch.xpu.memory_reserved(device))
+
+    @classmethod
     def get_profiler_cls(cls) -> str:
         """Return XPU-specific profiler that handles XPU events."""
         return "vllm_omni.platforms.xpu.profiler.XPUTorchProfilerWrapper"
@@ -108,12 +148,15 @@ class XPUOmniPlatform(OmniPlatform, XPUPlatform):
         """Copied from upstream XPUPlatform with inductor-aware logic.
 
         When inductor is active (compiling) use native as the default;
-        otherwise prefer xpu_kernels where available.
+        otherwise prefer vllm_c where available.
         """
         from vllm.config.compilation import CompilationMode
 
         cc = vllm_config.compilation_config
         using_inductor = cc.backend == "inductor" and cc.mode != CompilationMode.NONE
-        default = ["native"] if using_inductor else ["xpu_kernels", "native"]
+        default = ["native"] if using_inductor else ["vllm_c", "native"]
 
-        return IrOpPriorityConfig.with_default(default)
+        # Mirrors upstream XPUPlatform defaults: `gelu_and_mul_sparse` has no XPU
+        # provider, so it must not fall back to `default` (which contains
+        # `vllm_c`) via IrOpPriorityConfig.with_default.
+        return IrOpPriorityConfig.with_default(default, gelu_and_mul_sparse=["native"])
