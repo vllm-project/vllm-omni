@@ -289,6 +289,9 @@ class TestAttentionSpec:
         "options",
         [
             {"sparsity": 1.0},
+            {"start_step": 1.5},
+            {"end_step": 1.5},
+            {"start_step": True},
             {"sparse_type": "bsa", "sparsity": 0.8},
             {"sparse_type": "dense"},
             {"sparse_type": "rf_v2"},

@@ -2803,10 +2803,9 @@ class BlockSparseSpec:
                 MindIEParallelConfig(**self.parallel)
         else:
             raise ValueError(f"Unknown block_sparse.sparse_type: {self.sparse_type!r}")
-        if self.start_step < 0:
-            raise ValueError(f"block_sparse.start_step must be >= 0; got {self.start_step!r}.")
-        if self.end_step < 0:
-            raise ValueError(f"block_sparse.end_step must be >= 0; got {self.end_step!r}.")
+        for name, value in (("start_step", self.start_step), ("end_step", self.end_step)):
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                raise ValueError(f"block_sparse.{name} must be a non-negative integer; got {value!r}.")
         precision = self.precision.value if isinstance(self.precision, RainFusionPrecision) else self.precision
         if precision not in valid:
             raise ValueError(f"block_sparse.precision must be one of {sorted(valid)}; got {self.precision!r}.")
