@@ -130,12 +130,11 @@ class BackboneLane:
                 return window, self.stream.record_event()
 
     def take(self, future: Future) -> Tensor:
-        """Return the window, ordered after the lane on the caller's stream."""
+        """Surface device errors before handing the completed window to the refiner."""
         window, done = future.result()
         if done is not None:
-            stream = torch.cuda.current_stream(self.device)
-            stream.wait_event(done)
-            window.record_stream(stream)
+            done.synchronize()
+            window.record_stream(torch.cuda.current_stream(self.device))
         return window
 
     def drain(self, future: Future) -> None:

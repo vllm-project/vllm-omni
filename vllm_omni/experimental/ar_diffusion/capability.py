@@ -293,7 +293,7 @@ class SupportsARDiffusionOverlap(Protocol):
         ...
 
     def synchronize_ar_diffusion_chunk(self) -> None:
-        """Surface errors from the emitted chunk and any prefetch before committing KV."""
+        """Surface errors for the emitted chunk. Check prefetched work before use."""
         ...
 
 

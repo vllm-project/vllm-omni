@@ -75,22 +75,51 @@ def test_a_failing_side_releases_the_other(failing):
             lane.take(window)
 
 
-def test_chunk_barrier_waits_for_backbone_launch_before_device_sync(monkeypatch):
-    calls: list[str] = []
+@pytest.mark.parametrize("launched", [False, True])
+def test_chunk_barrier_does_not_wait_for_prefetch(monkeypatch, launched):
     window = Mock()
-    window.result.side_effect = lambda: calls.append("launch")
+    window.done.return_value = launched
+    event = Mock()
+    window.result.return_value = (Mock(), event)
+    pipe = SimpleNamespace(device=torch.device("cuda"), _next_window=window)
+    stream = Mock()
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda device: stream)
+    device_sync = Mock()
+    monkeypatch.setattr(vidu.current_omni_platform, "synchronize", device_sync)
+
+    vidu.ViduS3Pipeline.synchronize_ar_diffusion_chunk(pipe)
+
+    stream.synchronize.assert_called_once_with()
+    device_sync.assert_not_called()
+    event.synchronize.assert_not_called()
+    if not launched:
+        window.result.assert_not_called()
+    assert pipe._next_window is window
+
+
+def test_chunk_barrier_surfaces_completed_launch_failure(monkeypatch):
+    window = Mock()
+    window.done.return_value = True
+    window.result.side_effect = RuntimeError("backbone launch failed")
     pipe = SimpleNamespace(device=torch.device("cuda"), _next_window=window)
     monkeypatch.setattr(torch.cuda, "current_stream", Mock())
-
-    def fail_sync():
-        calls.append("sync")
-        raise RuntimeError("asynchronous device error")
-
-    monkeypatch.setattr(vidu.current_omni_platform, "synchronize", fail_sync)
-    with pytest.raises(RuntimeError, match="asynchronous device error"):
+    with pytest.raises(RuntimeError, match="backbone launch failed"):
         vidu.ViduS3Pipeline.synchronize_ar_diffusion_chunk(pipe)
-    assert calls == ["launch", "sync"]
     assert pipe._next_window is window
+
+
+def test_take_waits_for_only_the_consumed_event(monkeypatch):
+    lane = BackboneLane(torch.device("cpu"))
+    lane.stream = Mock()
+    window, done, stream = Mock(), Mock(), Mock()
+    future = Mock()
+    future.result.return_value = (window, done)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda device: stream)
+    assert lane.take(future) is window
+    done.synchronize.assert_called_once_with()
+    window.record_stream.assert_called_once_with(stream)
+    lane.stream.synchronize.assert_not_called()
+    stream.synchronize.assert_not_called()
 
 
 def test_lane_records_only_cuda_inputs_for_live_prompt(monkeypatch):

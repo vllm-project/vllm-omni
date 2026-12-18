@@ -799,10 +799,14 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
             self._backbone_lane.drain(window)
 
     def synchronize_ar_diffusion_chunk(self) -> None:
-        """Join the host launch before checking both streams at the chunk boundary."""
-        if self._next_window is not None:
-            self._next_window.result()
-        current_omni_platform.synchronize()
+        """Finish the current chunk without waiting for the next backbone window."""
+        prefetch = self._next_window
+        if prefetch is None or self.device.type != "cuda":
+            current_omni_platform.synchronize()
+            return
+        torch.cuda.current_stream(self.device).synchronize()
+        if prefetch.done():
+            prefetch.result()
 
     def close_ar_diffusion_session(self, session_id: str) -> None:
         if self._active_session != session_id:

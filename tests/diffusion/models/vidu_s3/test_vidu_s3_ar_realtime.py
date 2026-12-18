@@ -3,6 +3,7 @@
 
 import json
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -175,20 +176,20 @@ def test_vidu_realtime_runner_owns_pages_and_causal_state(tmp_path, monkeypatch,
 
         monkeypatch.setattr(lane, "drain", observe_drain)
         error = "backbone failed after KV append"
+        if fail_window in (1, "device"):
+            runner.execute_stepwise(scheduler_output())
         if fail_window == "device":
             error = "asynchronous backbone kernel failed"
-
-            def fail_device_sync():
-                assert pipe._next_window.done()
-                raise RuntimeError(error)
-
-            monkeypatch.setattr(vidu.current_omni_platform, "synchronize", fail_device_sync)
+            completion_event = Mock()
+            completion_event.synchronize.side_effect = RuntimeError(error)
+            window, _ = pipe._next_window.result()
+            monkeypatch.setattr(pipe._next_window, "result", lambda: (window, completion_event))
         with pytest.raises(RuntimeError, match=error):
             runner.execute_stepwise(scheduler_output())
         assert state.request_id not in runner.state_cache
         assert state.request_id not in runner._sessions
         assert state.request_id not in runner._stepwise_chunk_started
-        assert not runner._perf_e2e_times
+        assert len(runner._perf_e2e_times) == int(fail_window != 0)
         assert len(pages_at_drain) == 1 and pages_at_drain[0] < free_pages
         assert runner.kv_cache.manager.block_pool.get_num_free_blocks() == free_pages
         assert pipe._next_window is None
