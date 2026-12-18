@@ -459,7 +459,7 @@ def test_retirement_drains_decode_and_prevents_new_submissions(close_all):
         active = pool.submit(runner.run, _tiles(1))
         try:
             assert started.wait(5)
-            retire = pool.submit(runtime.close) if close_all else pool.submit(runtime.unregister, "rt")
+            retire = pool.submit(runtime.close) if close_all else pool.submit(runtime.unregister_many, {"rt"})
             assert _wait_until(lambda: runtime.gate.closed_reason is not None)
             assert runtime.has_runners
             assert not retire.done()
