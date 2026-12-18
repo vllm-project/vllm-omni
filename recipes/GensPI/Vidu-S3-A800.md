@@ -185,13 +185,14 @@ CUDA_VISIBLE_DEVICES=$GPU vllm serve "$VIDU_S3_ROOT" --omni \
 `editing-mini`. Startup takes 45-48 s: across the 12 server starts in
 `run_final.log`, the window every row of the results table comes from, the
 harness records `ready after` as 45 s three times, 46 s once, 47 s twice and 48 s
-six times. Across all 25 starts in the three harness logs, which add the earlier
-`run_all` and `run_arms` windows and with them the `avatar-graph` start discussed
-at the end, the range is 45-49 s with a 48 s median. Readiness does not split by
-variant, and neither range is a cold-start figure: the first request of a window
-pays the on-disk Triton JIT cache, not the server start. Startup also logs the
-attention backend resolution and the AR-Diffusion KV cache geometry this card
-gets:
+six times. Across all 25 successful starts in the three harness logs — 12 in
+`run_final`, 8 in `run_arms`, 5 in `run_all` — the range is 45-49 s with a 48 s
+median. The failed `avatar-graph` start discussed at the end is not among those
+25: it never reached readiness, so it contributes no `ready after` line.
+Readiness does not split by variant, and neither range is a cold-start figure:
+the first request of a window pays the on-disk Triton JIT cache, not the server
+start. Startup also logs the attention backend resolution and the AR-Diffusion KV
+cache geometry this card gets:
 
 ```text
 Resolved diffusion attention backend 'SDPA' for role='vidu_s3.backbone'
@@ -208,8 +209,12 @@ verbatim.
 
 `tokens/frame=1152` with `frames/block=3` is what sets the INT8 GEMM row count:
 one AR block commits three latent frames, so the backbone's quantized projections
-run at M=3456. A streamed chunk carries three latent frames, which the causal VAE
-expands to 13 pixel frames for chunk zero and 12 for every chunk after it.
+run at M=3456. A streamed chunk carries three latent frames, except chunk zero,
+which carries four (`pipeline_vidu_s3.py:1170`:
+`latent_frames = BODY_FRAMES + int(first)`, with `BODY_FRAMES = 3` in
+`kv_history.py:10`); the causal VAE expands them to
+`4 * latent_frames - (3 if first else 0)` pixel frames, so 13 for chunk zero and
+12 for every chunk after it.
 
 Each request then runs through the streaming client:
 
@@ -258,7 +263,9 @@ startup, as described below.
 The two `base` legs do not agree, for two disclosed reasons rather than one. The
 opening leg ran 18.95 / 16.56 / 16.52 s (median 16.56) and the closing control
 leg ran 14.29 / 13.18 / 13.23 s (median 13.23). The first reason is the cold
-on-disk Triton JIT cache that the first request of a window pays. The second is
+on-disk Triton JIT cache that the first request of a window pays — though that
+does not account for the `run_arms` control, which ran 16.89 / 16.73 / 15.31 s in
+a later arm of a later window at the same revision. The second is
 that the two legs are not on the same revision: the opening leg ran at `81a9097`
 and the closing one at `9697ddd0b`, and the AR-Diffusion KV cache and the
 streaming client differ between them. Neither leg is a clean baseline for the
@@ -274,6 +281,18 @@ only comparable between arms that share a revision. The `editing-mini` `base` le
 carries the same first-request cost inside its own spread, 17.05-21.35 s against
 a 17.06 s median.
 
+**The `base` arm at `81a9097` is not in that cluster, and that matters for how the
+table reads.** It ran 16.52-16.89 s warm in two separate windows
+(`run_final.log:42-44` 18.95 / 16.56 / 16.52 and `run_arms_gpu4.log:838-840`
+16.89 / 16.73 / 15.31) — about 3.2 s above the four variant arms at the same
+revision, at identical peak memory and byte-identical output. The closing `base`
+leg at `9697ddd0b` does sit in the cluster, at 13.23 s. So either the
+`81a9097..9697ddd0b` delta is worth about 3 s on this path, or position within a
+window matters in a way this harness does not control; the retained evidence does
+not separate the two, and this recipe does not claim to. What it does mean is that
+the table's `base` row is a `9697ddd0b` reading and cannot be used to say what the
+ablation arms did to latency at `81a9097`.
+
 Peak memory shows no such drift. The harness reports `idle_mib=30` and
 `peak_mib=68938` for every `avatar-mini` leg of `base`, and `peak_mib=47344` for
 every `editing-mini` one, which is the 67.29 GiB and 46.21 GiB the table reports
@@ -284,18 +303,32 @@ Every arm except `pre-int8-kernels` produced a video **bit-identical** to
 knobs only and carry no quality trade. `avatar-graph` is absent because it fails
 at startup; see below.
 
-The two results worth acting on:
+The two results worth acting on, scoped to what same-revision data supports:
 
 - `refiner_cuda_graph: true` costs 5.06 GiB of peak memory on `avatar-mini`
-  (72.35 against 67.29) and 3.35 GiB on `editing-mini`, and buys no measurable
-  latency: the medians move by less than the run-to-run spread. Leave it off on
-  an 80 GB card.
-- `conditioning_cache_size: 0` and `keep_models_resident: false` are both free.
-  Neither changes peak memory or median latency at 37 frames. The first of those
-  is not a surprise once you read the pipeline: under `step_execution`, which the
-  realtime deploy config sets, the cache is constructed as
-  `ConditioningCache(0 if od_config.step_execution else capacity)`, so the
-  configured `conditioning_cache_size` is already discarded on this path.
+  (72.35 against 67.29 GiB) and 3.35 GiB on `editing-mini` (49.56 against
+  46.21 GiB). Peak memory shows no revision drift, so that cost is a
+  same-revision fact. Leave it off on an 80 GB card unless you need the graph.
+- `conditioning_cache_size: 0` and `keep_models_resident: false` change no peak
+  memory (68938 MiB on every `avatar-mini` leg, 47344 MiB on every `editing-mini`
+  leg), and on `editing-mini` — where the comparison is same-revision — they move
+  the median by at most 0.35 s (16.71 to 17.06 s) against run-to-run spreads of
+  1.1-4.3 s. The first of those is not a surprise once you read the pipeline:
+  under `step_execution`, which the realtime deploy config sets, the cache is
+  constructed as `ConditioningCache(0 if od_config.step_execution else capacity)`,
+  so the configured `conditioning_cache_size` is already discarded on this path.
+
+**What these arms do not show.** Their latency effect on `avatar-mini` at the
+table's base revision was not measured, and the same-revision `avatar-mini` data
+points the other way: at `81a9097` the untouched `base` arm ran 16.52-16.89 s warm
+while all four variant arms at that revision ran 13.19-13.31 s, at identical peak
+memory and byte-identical output. A 3.2 s gap that no ablation explains, on a
+pipeline whose `ConditioningCache` construction predicts none, is an open question
+rather than a null result. An earlier draft of this recipe read the table as
+"neither knob changes median latency, both are free" — that was a cross-revision
+comparison against the `9697ddd0b` base row, and it is withdrawn here. Read the
+two knobs as memory-neutral and latency-unmeasured on `avatar-mini`, not as
+latency-free.
 
 ## Verification
 
@@ -317,16 +350,26 @@ a44ff52eeaee46ee7a8f16d3b77545cd2fa41dd194fca274b0e34c917a931271  21 editing-min
 20b3f44618c6700fe0ab79a61d2a0992853209f6681f3da99d32cea425b188eb   6 pre-int8-kernels renders
 ```
 
-The 27 avatar renders are `base`, `no-cond-cache`, `no-resident`,
-`no-stream-mp4`, `refiner-graph` and `sm80-tile`; the 21 editing renders are
-`base`, `no-cond-cache`, `no-resident` and `refiner-graph`. Only
-`pre-int8-kernels` differs, which is the point of that arm.
+The 18 directories holding those 54 files are the eleven `*-<variant>` directories
+`run_final` wrote plus seven bare-arm directories left by the earlier `run_all`
+and `run_arms` windows (`run_final.log:1258-1279` lists all 19, `avatar-graph`
+included, which holds no render). The 27 avatar renders therefore come from nine
+directories — the six `*-avatar-mini` ones plus three bare-arm ones — and the 21
+editing renders from seven. The per-file hash list was not retained, so which bare
+directories are avatar and which are editing follows from the digest counts and
+the harness `ls`, not from a retained per-file listing. Only `pre-int8-kernels`
+differs, which is the point of that arm.
 
-The 27 avatar renders also span the revision straddle, because both `base` legs
-sit inside that group: one at `81a9097` and one at `9697ddd0b`. The AR-Diffusion
-KV cache and streaming client changes between those revisions therefore moved no
-output byte at 37 frames, which is the only reason the two legs can appear in one
-table at all.
+The revision straddle is narrower than an earlier draft of this recipe claimed.
+`bench_v2.sh:21` writes every arm to `OUT=/work/out/$ARM-$VARIANT`, so `run_final`'s
+opening and closing `base` legs wrote to the same `base-avatar-mini` path and the
+closing leg overwrote the opening one — that directory holds one revision's files,
+not two. What the group does contain is the bare `base` directory (mtime 04:20,
+inside the `run_arms` window, whose config dump records `model_variant:
+avatar-mini`), which is an `81a9097` render, alongside `base-avatar-mini` at
+`9697ddd0b` — and both hash to `8435be35`. On that basis the AR-Diffusion KV cache
+and streaming client changes between those revisions moved no output byte at 37
+frames, which is what lets the two legs appear in one table.
 
 ## Deployment parameters
 
@@ -338,7 +381,7 @@ recipe actually ran.
 | Parameter | Mini default | This recipe | Why |
 | --- | --- | --- | --- |
 | `stage_residency` | `auto` | `auto` | Compares **total** device memory against 64 GiB, so an 80 GB card always resolves to `resident` |
-| `keep_models_resident` | unset (`None`) | unset, measured against `false` | Measured free at 37 frames; nothing rejects `false`, the graph arms key only on `stage_residency: cpu_offload` |
+| `keep_models_resident` | unset (`None`) | unset, measured against `false` | Measured memory-neutral at 37 frames and latency-neutral on `editing-mini`; latency unmeasured on `avatar-mini`. Nothing rejects `false`, the graph arms key only on `stage_residency: cpu_offload` |
 | `conditioning_cache_size` | `4` | `4`, measured against `0` | Holds text/image conditioning between chunks; forced to `0` anyway under `step_execution` |
 | `enforce_eager` | `true` | `true` | Required by the realtime deploy config |
 | `max_num_seqs` | `1` | `1` | One in-flight session per stage |
