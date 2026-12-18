@@ -4330,7 +4330,6 @@ def _mp_worker_non_hsdp_broadcast_mixed_te_tp(rank: int, world_size: int, rendez
                 super().__init__()
                 self.transformer = nn.Linear(4, 4, bias=False)
                 self.text_encoder = nn.Linear(4, 2, bias=False)
-                # Simulates an encoder loaded & TP-sharded in __init__ (outside weights_sources).
                 self.pre_sharded_encoder = nn.Linear(2, 2, bias=False)
                 with torch.no_grad():
                     self.transformer.weight.zero_()
@@ -4384,11 +4383,8 @@ def _mp_worker_non_hsdp_broadcast_mixed_te_tp(rank: int, world_size: int, rendez
 
         loader.load_model(load_device="cpu", device=torch.device("cpu"))
 
-        # Replicated DiT is loaded only on rank 0 and broadcast to rank 1.
         assert torch.allclose(model.transformer.weight, torch.full((4, 4), 5.5))
-        # TP-sharded text_encoder retains each rank's own shard without corruption.
         assert torch.allclose(model.text_encoder.weight, torch.full((2, 4), 10.0 * (rank + 1)))
-        # Pre-sharded __init__ encoder outside weights_sources is untouched.
         assert torch.allclose(model.pre_sharded_encoder.weight, torch.full((2, 2), 100.0 * (rank + 1)))
         if rank == 0:
             assert loaded_prefixes == ["transformer.", "text_encoder."]
@@ -4600,7 +4596,6 @@ def _mp_worker_non_hsdp_broadcast_dlo_plan(rank: int, world_size: int, rendezvou
         with patch.object(loader_mod, "build_checkpoint_mmap_plan", fake_plan):
             loader.load_model(load_device="cpu", device=torch.device("cpu"))
 
-        # Meta DiT remains untouched on meta; ordinary VAE source is broadcast from rank 0.
         plan = loader.take_host_weight_plan()
         assert plan is not None and plan.planned_source_prefixes == frozenset({"transformer."})
         assert model.transformer.weight.device.type == "meta"
@@ -4626,6 +4621,516 @@ def test_non_hsdp_broadcast_weight_load_with_dlo_host_weight_plan_multiprocess(t
     mp.spawn(
         _mp_worker_non_hsdp_broadcast_dlo_plan,
         args=(2, rendezvous, str(tmp_path)),
+        nprocs=2,
+        join=True,
+    )
+    assert (tmp_path / "rank_0_ok").exists()
+    assert (tmp_path / "rank_1_ok").exists()
+
+
+def _mp_worker_non_hsdp_broadcast_asymmetric_online_quant(
+    rank: int, world_size: int, rendezvous: str, temp_dir: str
+) -> None:
+    torch.set_num_threads(1)
+    import torch.distributed as dist
+
+    dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=world_size)
+    try:
+
+        class _AsymmetricOnlineQuantPipeline(nn.Module):
+            _dit_modules: ClassVar[list[str]] = ["transformer"]
+            _encoder_modules: ClassVar[list[str]] = ["text_encoder"] if rank == 0 else []
+            _vae_modules: ClassVar[list[str]] = []
+            _resident_modules: ClassVar[list[str]] = []
+
+            def __init__(self):
+                super().__init__()
+                self.transformer = nn.Linear(4, 4, bias=False)
+                with torch.no_grad():
+                    self.transformer.weight.zero_()
+                sources = [
+                    DiffusersPipelineLoader.ComponentSource(
+                        os.path.join(temp_dir, "transformer"), None, None, prefix="transformer."
+                    )
+                ]
+                if rank == 0:
+                    self.text_encoder = nn.Linear(2, 2, bias=False)
+                    self.text_encoder.quant_method = SimpleNamespace(uses_meta_device=True)
+                    sources.append(
+                        DiffusersPipelineLoader.ComponentSource(
+                            os.path.join(temp_dir, "text_encoder"), None, None, prefix="text_encoder."
+                        )
+                    )
+                self.weights_sources = tuple(sources)
+
+        od_config = _loader_config(
+            dtype=torch.float32,
+            parallel_config=SimpleNamespace(
+                use_hsdp=False,
+                data_parallel_size=1,
+                sequence_parallel_size=world_size,
+                tensor_parallel_size=1,
+                pipeline_parallel_size=1,
+                text_encoder_tp_size=1,
+                enable_expert_parallel=False,
+            ),
+            enable_broadcast_weight_load=True,
+            quantization_config=None,
+            diffusion_attention_schedule=None,
+            model="unused",
+        )
+        loader = DiffusersPipelineLoader(LoadConfig(), od_config)
+        model = _AsymmetricOnlineQuantPipeline()
+        load_calls: list[int] = []
+
+        def fake_load_weights(_model, **_kwargs):
+            load_calls.append(rank)
+            with torch.no_grad():
+                _model.transformer.weight.fill_(2.0)
+
+        loader._init_from_load_format = lambda *_a, **_kw: model  # type: ignore[method-assign]
+        loader.load_weights = fake_load_weights  # type: ignore[method-assign]
+        loader._process_weights_after_loading = lambda *_a, **_kw: None  # type: ignore[method-assign]
+        loader._apply_skip_softmax_calibration = lambda *_a, **_kw: None  # type: ignore[method-assign]
+
+        loader.load_model(load_device="cpu", device=torch.device("cpu"))
+
+        assert load_calls == [rank]
+        assert torch.allclose(model.transformer.weight, torch.full((4, 4), 2.0))
+        with open(os.path.join(temp_dir, f"rank_{rank}_ok"), "w") as f:
+            f.write("ok")
+        dist.barrier()
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.skipif(
+    not torch.distributed.is_available() or not torch.distributed.is_gloo_available(),
+    reason="requires torch.distributed gloo",
+)
+def test_non_hsdp_broadcast_asymmetric_online_quant_no_deadlock_multiprocess(tmp_path):
+    """Rank-asymmetric online quantization must agree via all-gather without deadlocking peers."""
+    import torch.multiprocessing as mp
+
+    rendezvous = f"file://{tmp_path / 'rendezvous'}"
+    mp.spawn(
+        _mp_worker_non_hsdp_broadcast_asymmetric_online_quant,
+        args=(2, rendezvous, str(tmp_path)),
+        nprocs=2,
+        join=True,
+    )
+    assert (tmp_path / "rank_0_ok").exists()
+    assert (tmp_path / "rank_1_ok").exists()
+
+
+def _mp_worker_non_hsdp_broadcast_ulysses_moe_shards(
+    rank: int, world_size: int, rendezvous: str, temp_dir: str
+) -> None:
+    torch.set_num_threads(1)
+    import torch.distributed as dist
+
+    dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=world_size)
+    try:
+
+        class _ShardedMoEBlock(nn.Module):
+            _EP_SHARDED_SUFFIXES: ClassVar[tuple[str, ...]] = ("weight",)
+
+            def __init__(self):
+                super().__init__()
+                self.ep_group = SimpleNamespace(world_size=world_size)
+                self.weight = nn.Parameter(torch.zeros(4, 4))
+                self.sinks = nn.Parameter(torch.zeros(2, 2))
+                self.sinks.checkpoint_weight_transform = lambda t: t
+
+        class _Magi2LikePipeline(nn.Module):
+            _dit_modules: ClassVar[list[str]] = ["transformer"]
+            _vae_modules: ClassVar[list[str]] = ["vae"]
+            _encoder_modules: ClassVar[list[str]] = []
+            _resident_modules: ClassVar[list[str]] = []
+
+            def __init__(self):
+                super().__init__()
+                self.transformer = _ShardedMoEBlock()
+                self.vae = nn.Linear(2, 2, bias=False)
+                with torch.no_grad():
+                    self.vae.weight.zero_()
+                self.weights_sources = (
+                    DiffusersPipelineLoader.ComponentSource(
+                        os.path.join(temp_dir, "transformer"), None, None, prefix="transformer."
+                    ),
+                    DiffusersPipelineLoader.ComponentSource(os.path.join(temp_dir, "vae"), None, None, prefix="vae."),
+                )
+
+        od_config = _loader_config(
+            dtype=torch.float32,
+            parallel_config=SimpleNamespace(
+                use_hsdp=False,
+                data_parallel_size=1,
+                sequence_parallel_size=world_size,
+                ulysses_degree=world_size,
+                tensor_parallel_size=1,
+                pipeline_parallel_size=1,
+                text_encoder_tp_size=1,
+                enable_expert_parallel=False,
+            ),
+            enable_broadcast_weight_load=True,
+            quantization_config=None,
+            diffusion_attention_schedule=None,
+            model="unused",
+        )
+        loader = DiffusersPipelineLoader(LoadConfig(), od_config)
+        model = _Magi2LikePipeline()
+        loaded_prefixes: list[str] = []
+
+        def fake_load_weights(_model, *, sources=None, **_kwargs):
+            active = _model.weights_sources if sources is None else sources
+            for src in active:
+                loaded_prefixes.append(src.prefix)
+                with torch.no_grad():
+                    if src.prefix == "transformer.":
+                        _model.transformer.weight.fill_(10.0 * (rank + 1))
+                        _model.transformer.sinks.fill_(20.0 * (rank + 1))
+                    elif src.prefix == "vae.":
+                        _model.vae.weight.fill_(3.5)
+
+        loader._init_from_load_format = lambda *_a, **_kw: model  # type: ignore[method-assign]
+        loader.load_weights = fake_load_weights  # type: ignore[method-assign]
+        loader._process_weights_after_loading = lambda *_a, **_kw: None  # type: ignore[method-assign]
+        loader._apply_skip_softmax_calibration = lambda *_a, **_kw: None  # type: ignore[method-assign]
+
+        loader.load_model(load_device="cpu", device=torch.device("cpu"))
+
+        assert torch.allclose(model.vae.weight, torch.full((2, 2), 3.5))
+        assert torch.allclose(model.transformer.weight, torch.full((4, 4), 10.0 * (rank + 1)))
+        assert torch.allclose(model.transformer.sinks, torch.full((2, 2), 20.0 * (rank + 1)))
+        assert loaded_prefixes == (["transformer.", "vae."] if rank == 0 else ["transformer."])
+        with open(os.path.join(temp_dir, f"rank_{rank}_ok"), "w") as f:
+            f.write("ok")
+        dist.barrier()
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.skipif(
+    not torch.distributed.is_available() or not torch.distributed.is_gloo_available(),
+    reason="requires torch.distributed gloo",
+)
+def test_non_hsdp_broadcast_skips_equal_shaped_ulysses_moe_shards_multiprocess(tmp_path):
+    """Equal-shaped MoE shards under TP1 + Ulysses (MAGI-2 pattern) must not be overwritten by broadcast."""
+    import torch.multiprocessing as mp
+
+    rendezvous = f"file://{tmp_path / 'rendezvous'}"
+    mp.spawn(
+        _mp_worker_non_hsdp_broadcast_ulysses_moe_shards,
+        args=(2, rendezvous, str(tmp_path)),
+        nprocs=2,
+        join=True,
+    )
+    assert (tmp_path / "rank_0_ok").exists()
+    assert (tmp_path / "rank_1_ok").exists()
+
+
+def _mp_worker_non_hsdp_broadcast_rank0_error(
+    rank: int, world_size: int, rendezvous: str, temp_dir: str, use_dlo: bool
+) -> None:
+    torch.set_num_threads(1)
+    import torch.distributed as dist
+
+    import vllm_omni.diffusion.model_loader.diffusers_loader as loader_mod
+
+    dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=world_size)
+    try:
+
+        class _ErrPipeline(nn.Module):
+            _dit_modules: ClassVar[list[str]] = ["transformer"]
+            _vae_modules: ClassVar[list[str]] = ["vae"]
+            _encoder_modules: ClassVar[list[str]] = []
+            _resident_modules: ClassVar[list[str]] = []
+
+            def __init__(self):
+                super().__init__()
+                self.transformer = nn.Linear(2, 2, bias=False, device="meta" if use_dlo else "cpu")
+                self.vae = nn.Linear(2, 2, bias=False)
+                self.weights_sources = (
+                    DiffusersPipelineLoader.ComponentSource(
+                        os.path.join(temp_dir, "transformer"), None, None, prefix="transformer."
+                    ),
+                    DiffusersPipelineLoader.ComponentSource(os.path.join(temp_dir, "vae"), None, None, prefix="vae."),
+                )
+
+        od_config = _loader_config(
+            dtype=torch.float32,
+            parallel_config=SimpleNamespace(
+                use_hsdp=False,
+                data_parallel_size=1,
+                sequence_parallel_size=world_size,
+                tensor_parallel_size=1,
+                pipeline_parallel_size=1,
+                text_encoder_tp_size=1,
+                enable_expert_parallel=False,
+            ),
+            enable_broadcast_weight_load=True,
+            enable_distributed_layerwise_offload=use_dlo,
+            dlo_use_allgather=False,
+            quantization_config=None,
+            diffusion_attention_schedule=None,
+            model="unused",
+        )
+        loader = DiffusersPipelineLoader(LoadConfig(), od_config)
+        model = _ErrPipeline()
+
+        def fake_plan(*_args, **_kwargs):
+            return HostWeightPlanResult(
+                HostWeightPlan(
+                    backing_kind="checkpoint_mmap",
+                    bindings={"transformer.weight": SimpleNamespace(file_path=os.path.join(temp_dir, "t.safetensors"))},
+                    planned_source_prefixes=frozenset({"transformer."}),
+                )
+            )
+
+        def fail_load_weights(*_args, **_kwargs):
+            raise ValueError("simulated rank-0 checkpoint error")
+
+        loader._init_from_load_format = lambda *_a, **_kw: model  # type: ignore[method-assign]
+        loader.load_weights = fail_load_weights  # type: ignore[method-assign]
+        loader._process_weights_after_loading = lambda *_a, **_kw: None  # type: ignore[method-assign]
+        loader._apply_skip_softmax_calibration = lambda *_a, **_kw: None  # type: ignore[method-assign]
+
+        expected_exc = ValueError if rank == 0 else RuntimeError
+        with patch.object(loader_mod, "build_checkpoint_mmap_plan", fake_plan):
+            with pytest.raises(expected_exc, match="simulated rank-0 checkpoint error"):
+                loader.load_model(load_device="cpu", device=torch.device("cpu"))
+
+        with open(os.path.join(temp_dir, f"rank_{rank}_ok"), "w") as f:
+            f.write("ok")
+        dist.barrier()
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.parametrize("use_dlo", [False, True])
+@pytest.mark.skipif(
+    not torch.distributed.is_available() or not torch.distributed.is_gloo_available(),
+    reason="requires torch.distributed gloo",
+)
+def test_non_hsdp_broadcast_rank0_load_error_propagates_to_peers_multiprocess(tmp_path, use_dlo: bool):
+    """Rank-0 load failures on both non-DLO and DLO branches must fail peers cleanly instead of hanging."""
+    import torch.multiprocessing as mp
+
+    rendezvous = f"file://{tmp_path / f'rendezvous_{int(use_dlo)}'}"
+    mp.spawn(
+        _mp_worker_non_hsdp_broadcast_rank0_error,
+        args=(2, rendezvous, str(tmp_path), use_dlo),
+        nprocs=2,
+        join=True,
+    )
+    assert (tmp_path / "rank_0_ok").exists()
+    assert (tmp_path / "rank_1_ok").exists()
+
+
+def _mp_worker_non_hsdp_broadcast_post_load_dtype_cast(
+    rank: int, world_size: int, rendezvous: str, temp_dir: str
+) -> None:
+    torch.set_num_threads(1)
+    import torch.distributed as dist
+
+    dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=world_size)
+    try:
+
+        class _Cosmos3LikeTransformer(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.time_embedder = nn.Linear(4, 4, bias=False, dtype=torch.bfloat16)
+                with torch.no_grad():
+                    self.time_embedder.weight.zero_()
+
+            def validate_loaded_weights(self, loaded: set[str]) -> None:
+                assert "transformer.time_embedder.weight" in loaded
+
+            def post_load_weights(self) -> None:
+                self.time_embedder.to(torch.float32)
+
+        class _Cosmos3LikePipeline(nn.Module):
+            _dit_modules: ClassVar[list[str]] = ["transformer"]
+            _vae_modules: ClassVar[list[str]] = ["vae"]
+            _encoder_modules: ClassVar[list[str]] = []
+            _resident_modules: ClassVar[list[str]] = []
+
+            def __init__(self):
+                super().__init__()
+                self.transformer = _Cosmos3LikeTransformer()
+                self.vae = nn.Linear(2, 2, bias=False, dtype=torch.bfloat16)
+                with torch.no_grad():
+                    self.vae.weight.zero_()
+                self.weights_sources = (
+                    DiffusersPipelineLoader.ComponentSource(
+                        os.path.join(temp_dir, "transformer"), None, None, prefix="transformer."
+                    ),
+                    DiffusersPipelineLoader.ComponentSource(os.path.join(temp_dir, "vae"), None, None, prefix="vae."),
+                )
+
+        od_config = _loader_config(
+            dtype=torch.bfloat16,
+            parallel_config=SimpleNamespace(
+                use_hsdp=False,
+                data_parallel_size=1,
+                sequence_parallel_size=world_size,
+                tensor_parallel_size=1,
+                pipeline_parallel_size=1,
+                text_encoder_tp_size=1,
+                enable_expert_parallel=False,
+            ),
+            enable_broadcast_weight_load=True,
+            quantization_config=None,
+            diffusion_attention_schedule=None,
+            model="unused",
+        )
+        loader = DiffusersPipelineLoader(LoadConfig(), od_config)
+        model = _Cosmos3LikePipeline()
+        load_calls: list[int] = []
+
+        def fake_load_weights(_model, **_kwargs):
+            load_calls.append(rank)
+            with torch.no_grad():
+                _model.transformer.time_embedder.weight.fill_(1.25)
+                _model.vae.weight.fill_(2.5)
+            _model.transformer.validate_loaded_weights({"transformer.time_embedder.weight"})
+            _model.transformer.post_load_weights()
+
+        loader._init_from_load_format = lambda *_a, **_kw: model  # type: ignore[method-assign]
+        loader.load_weights = fake_load_weights  # type: ignore[method-assign]
+        loader._process_weights_after_loading = lambda *_a, **_kw: None  # type: ignore[method-assign]
+        loader._apply_skip_softmax_calibration = lambda *_a, **_kw: None  # type: ignore[method-assign]
+
+        loader.load_model(load_device="cpu", device=torch.device("cpu"))
+
+        assert model.transformer.time_embedder.weight.dtype == torch.float32
+        assert torch.allclose(model.transformer.time_embedder.weight, torch.full((4, 4), 1.25, dtype=torch.float32))
+        assert torch.allclose(model.vae.weight, torch.full((2, 2), 2.5, dtype=torch.bfloat16))
+        assert load_calls == [rank]
+        with open(os.path.join(temp_dir, f"rank_{rank}_ok"), "w") as f:
+            f.write("ok")
+        dist.barrier()
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.skipif(
+    not torch.distributed.is_available() or not torch.distributed.is_gloo_available(),
+    reason="requires torch.distributed gloo",
+)
+def test_non_hsdp_broadcast_post_load_dtype_cast_falls_back_multiprocess(tmp_path):
+    """Post-load dtype changes on rank 0 (Cosmos3 time_embedder FP32 cast) must fall back without mismatch."""
+    import torch.multiprocessing as mp
+
+    rendezvous = f"file://{tmp_path / 'rendezvous'}"
+    mp.spawn(
+        _mp_worker_non_hsdp_broadcast_post_load_dtype_cast,
+        args=(2, rendezvous, str(tmp_path)),
+        nprocs=2,
+        join=True,
+    )
+    assert (tmp_path / "rank_0_ok").exists()
+    assert (tmp_path / "rank_1_ok").exists()
+
+
+def _mp_worker_non_hsdp_broadcast_whole_load_contract(
+    rank: int, world_size: int, rendezvous: str, temp_dir: str, mode: str
+) -> None:
+    torch.set_num_threads(1)
+    import torch.distributed as dist
+
+    dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=world_size)
+    try:
+
+        class _ValidatedTransformer(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.weight = nn.Parameter(torch.zeros(4, 4))
+
+            def validate_loaded_weights(self, loaded: set[str]) -> None:
+                assert "transformer.weight" in loaded
+
+        class _WholeLoadPipeline(nn.Module):
+            _dit_modules: ClassVar[list[str]] = ["transformer"]
+            _encoder_modules: ClassVar[list[str]] = ["text_encoder"]
+            _vae_modules: ClassVar[list[str]] = []
+            _resident_modules: ClassVar[list[str]] = []
+
+            def __init__(self):
+                super().__init__()
+                if mode == "validator":
+                    self.transformer: nn.Module = _ValidatedTransformer()
+                else:
+                    self.transformer = nn.Linear(4, 4, bias=False)
+                    self._fasth3 = SimpleNamespace()
+                self.text_encoder = nn.Linear(4, 2, bias=False)
+                self.weights_sources = (
+                    DiffusersPipelineLoader.ComponentSource(
+                        os.path.join(temp_dir, "transformer"), None, None, prefix="transformer."
+                    ),
+                    DiffusersPipelineLoader.ComponentSource(
+                        os.path.join(temp_dir, "text_encoder"), None, None, prefix="text_encoder."
+                    ),
+                )
+
+        od_config = _loader_config(
+            dtype=torch.float32,
+            parallel_config=SimpleNamespace(
+                use_hsdp=False,
+                data_parallel_size=1,
+                sequence_parallel_size=world_size,
+                tensor_parallel_size=1,
+                pipeline_parallel_size=1,
+                text_encoder_tp_size=world_size,
+                enable_expert_parallel=False,
+            ),
+            enable_broadcast_weight_load=True,
+            quantization_config=None,
+            diffusion_attention_schedule=None,
+            model="unused",
+        )
+        loader = DiffusersPipelineLoader(LoadConfig(), od_config)
+        model = _WholeLoadPipeline()
+        load_sources: list[object] = []
+
+        def fake_load_weights(_model, *, sources=None, **_kwargs):
+            load_sources.append(sources)
+            assert sources is None
+            with torch.no_grad():
+                _model.transformer.weight.fill_(7.5)
+                _model.text_encoder.weight.fill_(10.0 * (rank + 1))
+
+        loader._init_from_load_format = lambda *_a, **_kw: model  # type: ignore[method-assign]
+        loader.load_weights = fake_load_weights  # type: ignore[method-assign]
+        loader._process_weights_after_loading = lambda *_a, **_kw: None  # type: ignore[method-assign]
+        loader._apply_skip_softmax_calibration = lambda *_a, **_kw: None  # type: ignore[method-assign]
+
+        loader.load_model(load_device="cpu", device=torch.device("cpu"))
+
+        assert load_sources == [None]
+        assert torch.allclose(model.transformer.weight, torch.full((4, 4), 7.5))
+        assert torch.allclose(model.text_encoder.weight, torch.full((2, 4), 10.0 * (rank + 1)))
+        with open(os.path.join(temp_dir, f"rank_{rank}_ok"), "w") as f:
+            f.write("ok")
+        dist.barrier()
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.parametrize("mode", ["fasth3", "validator"])
+@pytest.mark.skipif(
+    not torch.distributed.is_available() or not torch.distributed.is_gloo_available(),
+    reason="requires torch.distributed gloo",
+)
+def test_non_hsdp_broadcast_skips_whole_load_contract_pipelines_multiprocess(tmp_path, mode: str):
+    """Stream-fused whole-load adapters (MiniMax-H3) and partial validators (Cosmos3) must stay on per-rank load."""
+    import torch.multiprocessing as mp
+
+    rendezvous = f"file://{tmp_path / f'rendezvous_{mode}'}"
+    mp.spawn(
+        _mp_worker_non_hsdp_broadcast_whole_load_contract,
+        args=(2, rendezvous, str(tmp_path), mode),
         nprocs=2,
         join=True,
     )
