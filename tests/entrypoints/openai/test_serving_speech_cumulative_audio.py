@@ -4,6 +4,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
+import pytest
 
 
 def _load_generate_audio_chunks():
@@ -64,13 +65,23 @@ def _load_generate_audio_chunks():
     return ns["_generate_audio_chunks"]
 
 
-def test_cumulative_audio_skips_sparse_empty_steps_without_resetting_emitted_samples():
+@pytest.mark.parametrize(
+    ("middle_audio", "middle_sr"),
+    [
+        pytest.param(np.array([], dtype=np.float32), np.array([]), id="empty-chunk"),
+        pytest.param(np.array([1.0, 2.0], dtype=np.float32), 24000, id="shorter-nonempty-snapshot"),
+    ],
+)
+def test_cumulative_audio_skips_sparse_empty_steps_without_resetting_emitted_samples(
+    middle_audio,
+    middle_sr,
+):
     _generate_audio_chunks = _load_generate_audio_chunks()
 
     async def _run():
         async def fake_gen():
             yield SimpleNamespace(audio=np.array([1.0, 2.0, 3.0, 4.0], dtype=np.float32), sr=24000)
-            yield SimpleNamespace(audio=np.array([], dtype=np.float32), sr=np.array([]))
+            yield SimpleNamespace(audio=middle_audio, sr=middle_sr)
             yield SimpleNamespace(
                 audio=np.array([1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0], dtype=np.float32),
                 sr=24000,
