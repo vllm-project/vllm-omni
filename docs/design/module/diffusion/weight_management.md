@@ -168,8 +168,42 @@ owner must outlive the views.
 `host/test_layout.py` checks layout calculations. `host/test_local_storage.py`
 covers the private mapping lifecycle and failures.
 
+## Offload policy and placement
+
+`policy.py` parses presets and explicit policies. Name selectors override role
+selectors, and a null entry excludes a component. `policy/test_policy_parse.py`
+and `policy/test_resolve_selection.py` cover parsing and selector precedence.
+
+## Repeated-block discovery
+
+Planning validates explicit repeated containers and discovers automatic containers
+for every present non-HSDP component, including unselected and no-policy entries.
+Discovery uses the live pipeline's registered module graph and catalog ownership.
+It excludes carved subtrees and uses final strided tensor extents, including quant
+outputs and fixed overlays. Canonical tensor membership counts aliases once even
+when a binding outside a candidate is tied to a binding inside it.
+
+Automatic candidates are ModuleLists, including subclasses, with at least two
+positive-sized registered elements of one Python class with an executable forward.
+The component-wide largest candidate element defines the inclusive quarter-size
+threshold. Output follows root and child registration order. Qualified containers
+suppress nested output; other registered containers remain traversable.
+
+## Pure placement planning
+
+`offload/planner.py` checks catalog completeness before selecting transferable
+units. It combines policy, repeated blocks and topology into a placement plan
+and host requests. Tied tensors share ownership. Planning allocates no device
+buffers and installs no hooks. `offload/test_discovery.py` exercises block
+discovery and aliases.
+
 ## Storage lifetime and allocation
 
 Private storage releases each temporary mapping reference after creating its
 views. Otherwise a traceback from a later allocation failure can retain an
 earlier mapping after cleanup.
+
+The planner rounds module allocations of at least 10 MiB to 2 MiB boundaries.
+This keeps a live activation in a split allocator segment from retaining the
+module after its weights are released. `offload/test_planner.py` covers
+placement, ties, layout and capacity checks.
