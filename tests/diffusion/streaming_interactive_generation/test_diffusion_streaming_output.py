@@ -379,6 +379,9 @@ class TestPipelineStreamingOutputToEntrypoint:
             self.supported_tasks = ("generate",)
             self._alive = True
 
+        def get_frontend_diffusion_od_config(self) -> None:
+            return None
+
         async def add_request_async(
             self,
             *,

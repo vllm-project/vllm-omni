@@ -99,6 +99,7 @@ from vllm_omni.benchmarks.duplex.omni_duplex_eval_serving import (
     finalize_duplex_eval,
     get_duplex_eval_samples,
     prepare_duplex_eval_sample,
+    update_delivery_rtf_coverage,
 )
 from vllm_omni.benchmarks.duplex_session_inputs import TURN_DETECTION_NONE
 from vllm_omni.benchmarks.omniinteract import (
@@ -3912,6 +3913,10 @@ async def _async_request_duplex_eval(
     except Exception:
         output.error = traceback.format_exc()
         logger.error("Omni-DuplexEval %s request failed: %s", backend, output.error)
+    if not output.success and admission.units_expected and output.duplex_session_metrics is None:
+        from vllm_omni.benchmarks.duplex_session_metrics import failed_unit_metrics
+
+        output.duplex_session_metrics = failed_unit_metrics(admission.units_expected)
     output.duplex_admission_retries = admission.retry_count
     output.duplex_admission_wait_ms = admission.wait_ms
     output.latency = time.perf_counter() - output.start_time
@@ -5139,6 +5144,8 @@ async def benchmark(
         from vllm_omni.benchmarks.duplex_session_metrics import duplex_stream_metrics
 
         result.update(duplex_stream_metrics(duplex_session_metrics))
+    if duplex_eval_summary is not None:
+        update_delivery_rtf_coverage(result, input_requests, outputs)
     if long_video_summary is not None:
         from vllm_omni.clients.duplex import distribution_summary
 
@@ -5161,6 +5168,13 @@ async def benchmark(
         result["omniinteract"] = omniinteract_summary
     if duplex_eval_summary is not None:
         result["omni_duplex_eval"] = duplex_eval_summary
+        if "unit_lag_s" in result:
+            print(f"unit_lag_s.p90: {result['unit_lag_s']['p90']} ({result['units_completed']} measured units)")
+            print(
+                f"unit_miss_rate: {result['unit_miss_rate']} "
+                f"({result['units_on_time']}/{result['units_expected']} on time, "
+                f"{result['sessions_failed']} failed sessions)"
+            )
         if (accuracy := duplex_eval_summary.get("accuracy")) is not None:
             print("\nOmni-DuplexEval accuracy:")
             print(json.dumps(accuracy, indent=2))
