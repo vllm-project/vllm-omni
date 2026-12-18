@@ -43,6 +43,7 @@ def _codes_for_step(step: int) -> torch.Tensor:
 
 def _make_talker(step: int, rows_through_step: int):
     talker = object.__new__(NemotronVoiceChatTalkerForConditionalGeneration)
+    torch.nn.Module.__init__(talker)
     talker._dtype = torch.float32
     talker._use_native_backbone = True
     talker.tts = SimpleNamespace(tts_model=object())
@@ -135,7 +136,7 @@ def test_position_past_session_step_is_rejected():
 
 
 @pytest.mark.parametrize("payload_identity", [False, True])
-def test_v2_payload_identity_commits_codes_before_the_next_timeline_step(monkeypatch, payload_identity):
+def test_v2_payload_identity_commits_codes_before_the_next_timeline_step(monkeypatch, payload_identity, mocker):
     import numpy as np
 
     from vllm_omni.worker_v2.model_states.intermediate_buffer import OmniIntermediateBuffer
@@ -143,7 +144,10 @@ def test_v2_payload_identity_commits_codes_before_the_next_timeline_step(monkeyp
 
     talker, session = _make_talker(step=1, rows_through_step=0)
     talker._hidden, talker._vocab = HID, 8
-    talker._mog_graph = SimpleNamespace(run=lambda hidden: torch.full((1, 1, Q), float(hidden.sum())))
+    talker._native_guidance = False
+    talker._mog_graphs = {
+        1: mocker.Mock(spec=talker_native.MoGStepGraph, run=lambda hidden: torch.full((1, 1, Q), float(hidden.sum())))
+    }
     session.update(prompt_len=0, generation_config={}, codec_request_id="req")
     monkeypatch.setattr(talker, "_refresh_native_timeline", lambda *_: None)
     buffer = OmniIntermediateBuffer(2)
