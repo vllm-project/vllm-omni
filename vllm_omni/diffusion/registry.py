@@ -211,6 +211,11 @@ _DIFFUSION_MODELS = {
         "pipeline",
         "TaoMateH3Pipeline",
     ),
+    "SparkStreamerH3Pipeline": (
+        "sparkstreamer_h3",
+        "pipeline",
+        "SparkStreamerH3Pipeline",
+    ),
     "TaoMateR1Pipeline": (
         "taomate_r1",
         "pipeline",
@@ -630,6 +635,7 @@ _NO_CACHE_ACCELERATION = {
     "Cosmos3NanoSimBimanualPipeline",
     "Cosmos3NanoSimTransferPipeline",
     "TaoMateH3Pipeline",
+    "SparkStreamerH3Pipeline",
     "TaoMateR1Pipeline",
     # PDD release: one fused output head per step, nothing to cache or skip.
     "MiniMaxH3ImagePipeline",

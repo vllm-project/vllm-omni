@@ -106,6 +106,9 @@ EXCLUDED_MODELS = [
     # Requires full MiniMax-H3 FL2VA weights, the TaoMate LoRA, and AR sessions;
     # covered by tests/diffusion/models/taomate_h3 and manual real-checkpoint E2E.
     "TaoMateH3Pipeline",
+    # Requires converted MiniMax-H3 base weights plus a SparkStreamer adapter or
+    # packed merged transformer; covered by tests/diffusion/models/sparkstreamer_h3.
+    "SparkStreamerH3Pipeline",
     # Ref2VA needs two LoRA banks and AR sessions. The dedicated CPU suite in
     # tests/diffusion/models/taomate_r1 covers bank switching and chunk history.
     "TaoMateR1Pipeline",
