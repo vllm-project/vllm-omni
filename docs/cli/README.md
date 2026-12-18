@@ -54,3 +54,12 @@ vllm bench startup --omni --model Qwen/Qwen2.5-Omni-7B
 ```
 
 See [vllm bench startup](./bench/startup.md) for details.
+
+Measure offline Vidu S3 Avatar and Editing generation:
+
+```bash
+vllm-omni bench vidu-s3 --omni --help=all
+```
+
+See the [Vidu S3 benchmark guide](https://github.com/vllm-project/vllm-omni/tree/main/benchmarks/vidu_s3)
+for runnable commands, result fields, and optional worker traces.
