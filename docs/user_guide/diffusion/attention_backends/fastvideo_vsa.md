@@ -189,16 +189,18 @@ selecting VSA does not turn a native checkpoint into a distilled model.
 
 ## Verify routing and fallback
 
-VSA is a CUDA-only, explicitly selected backend. The FastVideo provider requires
-the `fastvideo-kernel` package and currently supports non-causal self-attention
-with equal query and key/value sequence lengths. Unsupported shapes, masks,
-dtypes, sequence-parallel execution, or kernel failures fall back to
-`TORCH_SDPA` and emit a warning with the reason. On the Wan route, an active
-sequence-parallel context is one of those fallbacks; the H3 route supports pure
-Ulysses and rejects ring or all-gather sequence parallelism at startup.
-H3 accelerator faults propagate instead of attempting dense recovery.
-FastH3 V2 and Omni also propagate layout and kernel errors: these checkpoints
-require their trained sparse policy and do not fall back to dense attention.
+Select `FASTVIDEO_VSA` explicitly. On [Ascend](#fasth3-on-ascend), FastH3 V2
+and Omni use MindIE SD for VSA. With `block_sparse`, FlashAttention handles
+steps and layers excluded by the schedule.
+
+The FastVideo CUDA kernel requires the `fastvideo-kernel` package and supports
+non-causal self-attention with equal query and key/value sequence lengths.
+On the Wan route, unsupported shapes, masks, dtypes, active sequence parallelism
+or kernel failures trigger a warning and a fallback to `TORCH_SDPA`.
+
+The H3 route supports pure Ulysses and rejects ring or all-gather sequence
+parallelism at startup. H3 propagates accelerator faults. FastH3 V2 and Omni
+also propagate layout and kernel errors without retrying with dense attention.
 
 On the Wan route, check the startup and first-forward logs:
 
