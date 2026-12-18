@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Contract tests for the weight-stack data types and protocols (RFC 9536 01-1)."""
+"""Contract tests for the weight management data types and protocols (RFC 9536 01-1)."""
 
 from __future__ import annotations
 
