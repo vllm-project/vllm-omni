@@ -185,8 +185,14 @@ Notes:
   CPU weights so unloading the encoder avoids a device-to-host copy.
   Layerwise offload applies the cache to non-block weights and leaves block
   hooks unchanged. Distributed layerwise offload already shares this cache.
-  Resident encoders are unchanged.
-  With model-level offload, each encoder rank prepares its CPU weights once
+  The flag has no effect on resident encoder weights.
+- The NPU pipeline broadcasts hidden states directly from the device with
+  either flag setting. Setting `encoder_weight_transfer` to `false` disables
+  the weight optimization only. When comparing the two settings, time the
+  full request so both measurements include encoder offload. Keep the prompt,
+  seed, parallelism and offload mode fixed, and disable prompt embedding
+  caching to ensure every request runs the encoder.
+- With model-level offload, each encoder rank prepares its CPU weights once
   during offload setup, after the initial DiT offload when selected. Budget
   host RAM for one copy of that rank's encoder weights throughout the
   pipeline lifetime, including while the encoder is on the NPU. With CPU
