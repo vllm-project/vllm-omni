@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import copy
 import math
+import os
 import weakref
 from collections.abc import Iterable
 from typing import TYPE_CHECKING, Any
@@ -589,12 +590,22 @@ class QwenImage21Attention(nn.Module):
             prefix=f"{prefix}.to_out.0",
         )
 
+        from vllm_omni.platforms import current_omni_platform
+
+        self._npu_qk_fusion = quant_config is None and current_omni_platform.is_npu()
+        qkv_layout = None
+        if self._npu_qk_fusion and os.environ.get("MINDIE_SD_FA_TYPE", "fused_attn_score") == "fused_attn_score":
+            from vllm_omni.diffusion.models.qwen_image_21.npu_fused_ops import is_atlas_a2
+
+            if is_atlas_a2():
+                qkv_layout = "BSND"
         self.attn = Attention(
             num_heads=self.num_heads,
             head_size=dim_head,
             softmax_scale=1.0 / (dim_head**0.5),
             causal=False,
             num_kv_heads=self.num_kv_heads,
+            qkv_layout=qkv_layout,
             impl_overrides={"SDPA": QwenImage21SDPAImpl} if quant_config is None else None,
         )
         # Ring SP prefill (_ring_prefill) attends the replicated prefix rows locally: the same backend
@@ -708,27 +719,54 @@ class QwenImage21Attention(nn.Module):
         batch_size, seq_len, _ = hidden_states.shape
 
         qkv, _ = self.to_qkv(hidden_states)
-        q_size = self.num_heads * self.head_dim
-        kv_size = self.num_kv_heads * self.head_dim
-        query, key, value = qkv.split([q_size, kv_size, kv_size], dim=-1)
+        fused = None
+        norm_eligible = (
+            self.norm_q.weight is not None
+            and self.norm_k.weight is not None
+            and self.norm_q.bias is None
+            and self.norm_k.bias is None
+            and self.norm_q.eps == self.norm_k.eps
+        )
+        if qkv.device.type == "npu" and self._npu_qk_fusion and norm_eligible:
+            from vllm_omni.diffusion.models.qwen_image_21.npu_fused_ops import fused_qk_norm_rope
 
-        query = query.unflatten(-1, (self.num_heads, self.head_dim))
-        key = key.unflatten(-1, (self.num_kv_heads, self.head_dim))
-        value = value.unflatten(-1, (self.num_kv_heads, self.head_dim))
-
-        fused_qk = None
-        if self.norm_q.bias is None and self.norm_k.bias is None and self.norm_q.eps == self.norm_k.eps:
-            if query.device.type == "musa":
-                fused_qk = musa_qk_rotary(query, key, self.norm_q.weight, self.norm_k.weight, freqs, self.norm_q.eps)
-            else:
-                fused_qk = qk_rotary(query, key, self.norm_q.weight, self.norm_k.weight, freqs, self.norm_q.eps)
-        if fused_qk is not None:
-            query, key = fused_qk
+            fused = fused_qk_norm_rope(
+                qkv,
+                self.norm_q.weight,
+                self.norm_k.weight,
+                freqs,
+                self.num_heads,
+                self.num_kv_heads,
+                self.head_dim,
+                self.norm_q.eps,
+            )
+        if fused is not None:
+            query, key, value = fused
+            del qkv, fused
         else:
-            query = self.norm_q(query).to(value.dtype)
-            key = self.norm_k(key).to(value.dtype)
-            query = self._apply_rotary_emb(query, freqs)
-            key = self._apply_rotary_emb(key, freqs)
+            q_size = self.num_heads * self.head_dim
+            kv_size = self.num_kv_heads * self.head_dim
+            query, key, value = qkv.split([q_size, kv_size, kv_size], dim=-1)
+
+            query = query.unflatten(-1, (self.num_heads, self.head_dim))
+            key = key.unflatten(-1, (self.num_kv_heads, self.head_dim))
+            value = value.unflatten(-1, (self.num_kv_heads, self.head_dim))
+
+            fused_qk = None
+            if norm_eligible:
+                if query.device.type == "musa":
+                    fused_qk = musa_qk_rotary(
+                        query, key, self.norm_q.weight, self.norm_k.weight, freqs, self.norm_q.eps
+                    )
+                else:
+                    fused_qk = qk_rotary(query, key, self.norm_q.weight, self.norm_k.weight, freqs, self.norm_q.eps)
+            if fused_qk is not None:
+                query, key = fused_qk
+            else:
+                query = self.norm_q(query).to(value.dtype)
+                key = self.norm_k(key).to(value.dtype)
+                query = self._apply_rotary_emb(query, freqs)
+                key = self._apply_rotary_emb(key, freqs)
 
         cached_key = cached_value = None
         if kv_cache is not None:

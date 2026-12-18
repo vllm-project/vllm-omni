@@ -633,7 +633,7 @@ These optimizations are selected automatically, without environment switches:
 - Residual buffer reuse during eligible BF16 eager inference.
 - NZ storage for eligible BF16 NPU linear weights.
 - Model-local fusion attention for eligible calls with SDPA selected.
-- Triton Ascend SwiGLU fusion on eligible Ascend910B1 BF16 inputs.
+- Triton Ascend SwiGLU and Q/K normalization with interleaved RoPE on eligible Atlas A2 BF16 inputs.
 
 `QWEN21_FUSION_PRECISE` still controls fusion attention precision (default `0`).
 
@@ -674,14 +674,23 @@ other dtypes retain the original path. VAE normalization skips its fixed Python
 zero bias, while trainable tensor biases are still applied. These changes need
 no additional environment flags and were validated with the 1024×1024 workload.
 
-### Triton Ascend SwiGLU fusion
+### Atlas A2 attention and SwiGLU fusion
 
-This path is enabled automatically when its eligibility checks pass.
-Earlier default-configuration measurements excluded this fusion and must not
-be treated as measurements of the new default. With Triton Ascend
-installed, unquantized eager BF16 inference on Ascend910B1 fuses the
+The following defaults apply to unquantized models on Atlas A2 (`Ascend910B*`).
+Earlier latency measurements predate these changes. The main attention layer
+requests BSND for the default MindIE-SD fused attention score path independently
+of Triton availability. Other MindIE-SD operator overrides and the separate
+Ring prefix attention layer retain their previous layouts.
+
+With Triton Ascend installed, eager BF16 inference can fuse Q/K RMSNorm and
+interleaved RoPE directly from packed QKV. This requires at least 256 local
+tokens across the batch, head dimension 128, equal power-of-two Q/K/V head
+counts up to 32, aligned contiguous ND inputs and contiguous complex64
+frequencies. Unsupported inputs use the existing normalization and RoPE path.
+
+Triton Ascend also fuses the
 two-input SiLU/multiply path for batch 1, hidden width
-4096 and sequence length at least 4096. Both projected tensors must have width
+4096 and local sequence length at least 2048. Both projected tensors must have width
 12288 and contiguous ND storage. Other cases use the existing implementation.
 The kernel reuses the fresh gate projection, preserves BF16 rounding after
 SiLU, and does not concatenate gate/up tensors. Sequence lengths share a single
