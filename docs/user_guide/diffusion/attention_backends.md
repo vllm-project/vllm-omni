@@ -259,3 +259,24 @@ See [SageAttention](attention_backends/sage.md#sageattention3-installation).
 ## HuggingFace Kernels Hub Backends
 
 See [Hugging Face Hub Backends](attention_backends/huggingface_hub.md).
+
+## Experimental MiniMax-H3 INT8 QK on Ascend A2
+
+This requires a custom MindIE-SD build exporting
+`mindiesd.layers.flash_attn.laser_pack.forward(q, k, v, valid_q)` and
+the LaserPack and LaserTuned operators. Stock builds without this
+extension can still use the default path. Enabling it without the extension
+raises an import error on the first eligible call.
+
+For a single request with `FLASH_ATTN`, USP 8 and ring size 1, set both
+`MINDIE_SD_FA_TYPE=ascend_laser_attention` and
+`VLLM_OMNI_MINIMAX_H3_LASER_QK8=1` before starting the server.
+The 50-layer DiT keeps zero-based blocks 45 and 49 on the original path.
+The other blocks use per-head INT8 Q/K in groups of 128 tokens, with
+floating-point PV. The operator handles the ignored query suffix, V scaling
+and output restoration internally.
+
+Only the packed BF16 Laser path with seven local heads, head size 128
+and at most 131072 rows per input is eligible. Leave the option unset
+for ordinary Laser attention. Validate generated media on your workload
+before enabling this experimental precision policy.
