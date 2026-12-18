@@ -148,10 +148,10 @@ class VaeTileRunner:
         self.runner_id = runner_id
         self.device = torch.device(device)
         self.execute_fn = execute_fn
-        self.contract = contract
         self.limits = limits or VaeTileLimits()
         self.batch_axis = batch_axis
         self.backend: VaeTileBackend = backend or EagerTileBackend(self.device)
+        self.contract = replace(contract, capture_safe=contract.capture_safe and self.backend.enable_graph)
         self.generation = contract.weight_generation
 
         self._lock = Lock()
@@ -164,8 +164,6 @@ class VaeTileRunner:
 
         if self.limits.batch_size != 1 and not contract.batching_safe:
             raise ValueError("K>1 requires contract.batching_safe=True")
-        if contract.capture_safe and not self.backend.enable_graph:
-            raise ValueError("capture_safe requires backend.enable_graph=True")
 
     def attach_gate(self, gate: DeviceSubmissionGate) -> None:
         """Route ``run()`` through the Worker's submission gate (see ``VaeTileRuntime``)."""

@@ -70,8 +70,6 @@ class TorchVaeTileBackend(EagerTileBackend):
             )
 
     def replay(self, tensor: torch.Tensor) -> torch.Tensor:
-        # The caller immediately splits/clones the borrowed output on this same
-        # stream, before another replay can overwrite the static allocation.
         with self._device_context():
             entry = self._graphs[packed_signature(tensor)]
             entry.static_input.copy_(tensor)
@@ -80,11 +78,19 @@ class TorchVaeTileBackend(EagerTileBackend):
 
     def release(self, reason: str) -> None:
         with self._device_context():
+            first_error = None
             for key in list(self._graphs):
-                reset = getattr(self._graphs[key].graph, "reset", None)
-                if callable(reset):
-                    reset()
-                del self._graphs[key]
+                try:
+                    reset = getattr(self._graphs[key].graph, "reset", None)
+                    if callable(reset):
+                        reset()
+                except Exception as error:
+                    if first_error is None:
+                        first_error = error
+                else:
+                    del self._graphs[key]
+            if first_error is not None:
+                raise first_error
             self._baseline = None
 
     @property
