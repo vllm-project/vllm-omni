@@ -160,10 +160,12 @@ def test_inspect_rejects_incomplete_or_unsupported_files(tmp_path, checkpoint_te
 def test_single_file_config_preserves_h3_architecture_and_reference_inputs(tmp_path, checkpoint_tensors):
     path = tmp_path / "hybrid.safetensors"
     save_file(checkpoint_tensors, path)
-    with pytest.raises(ValueError, match="uses the default load format, got 'dummy'"):
-        OmniDiffusionConfig(
-            model=str(path), model_class_name="MiniMaxH3Pipeline", diffusion_load_format="dummy"
-        ).enrich_config()
+    for option in (
+        {"diffusion_load_format": "dummy"},
+        {"custom_pipeline_args": {"pipeline_class": "vllm_omni.diffusion.models.anima.pipeline_anima.AnimaPipeline"}},
+    ):
+        with pytest.raises(ValueError, match="needs the default load format and no pipeline_class override"):
+            OmniDiffusionConfig(model=str(path), model_class_name="MiniMaxH3Pipeline", **option).enrich_config()
     config = OmniDiffusionConfig(model=str(path), model_class_name="MiniMaxH3ModularPipeline")
     config.enrich_config()
     assert config.model_class_name == "MiniMaxH3Pipeline"
@@ -201,7 +203,7 @@ def test_single_file_resolves_serving_stage_without_hub_discovery(
     )
     assert len(resolved.stage_configs) == 1
     engine = object.__new__(AsyncOmniEngine)
-    engine.model = str(path)
+    engine.model = str(tmp_path)
     engine.pipeline_config = StageConfigFactory.get_pipeline_config(
         model=str(path), trust_remote_code=False, deploy_config_path=None, revision=None
     )
@@ -419,7 +421,7 @@ def _single_file_pipeline_inputs(tmp_path, checkpoint_tensors, monkeypatch, **op
         model_class_name="MiniMaxH3Pipeline",
         task_type="fl2va",
         model_loaded={"text_encoder": False, "vae_encoder": True},
-        custom_pipeline_args={"base_model": str(base)} | options.pop("custom_pipeline_args", {}),
+        custom_pipeline_args={"base_model": str(base)},
         **options,
     )
     config.enrich_config()
@@ -430,12 +432,12 @@ def _single_file_pipeline_inputs(tmp_path, checkpoint_tensors, monkeypatch, **op
     ("option", "value", "name"),
     [
         ("controlnet_model_path", "control.safetensors", "--controlnet-model-path"),
-        ("lora_path", "adapter.safetensors", "--lora-path"),
+        ("revision", "release-v2", "--revision"),
+        ("lora_path", [], "--lora-path"),
         ("lora_backend", "distill", "--lora-backend distill"),
         ("quantization_config", "fp8", "DiT quantization"),
         ("hsdp_weight_load_strategy", "pre_sharded", "hsdp_weight_load_strategy=pre_sharded"),
         ("additional_config", {"transformer_checkpoint": ""}, "transformer_checkpoint"),
-        ("custom_pipeline_args", {"pipeline_class": "pkg.MiniMaxH3Pipeline"}, "custom_pipeline_args.pipeline_class"),
         ("additional_config", {"minimax_h3_file_backed_offload": True}, "minimax_h3_file_backed_offload"),
         ("additional_config", {"minimax_h3_adaln_online": 0}, "minimax_h3_adaln_online"),
     ],

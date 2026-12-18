@@ -2036,10 +2036,12 @@ class OmniDiffusionConfig:
         native_single_file_model = resolve_native_single_file(self.model_class_name)
         if self.is_single_file and native_single_file_model is not None:
             tf_config = native_single_file_transformer_config(native_single_file_model, self.model)
-            if tf_config is not None and self.diffusion_load_format != "default":
+            if tf_config is not None and (
+                self.diffusion_load_format != "default" or "pipeline_class" in (self.custom_pipeline_args or {})
+            ):
                 raise ValueError(
-                    f"a {native_single_file_model} single file uses the default load format, "
-                    f"got {self.diffusion_load_format!r}"
+                    f"a {native_single_file_model} single file needs the default load format "
+                    "and no pipeline_class override"
                 )
             self.diffusion_load_format = "default"
             self.model_class_name = native_single_file_model

@@ -656,7 +656,8 @@ vllm-omni serve /models/10eros-max/10Eros_Max_h3_TURBO-hybrid_beta5.safetensors 
   store the AdaLN projections in FP16). INT8 and W4A8 single files are
   rejected at load time. The exact AdaLN sidecar cache (below) is disabled for
   single files; the runtime AdaLN cache still applies.
-- These options are rejected at startup with a single file: `--lora-path`,
+- These options are rejected at startup with a single file: `--revision` (use
+  `base_revision`), `--lora-path`,
   `--lora-backend distill`, `--controlnet-model-path`, DiT quantization,
   `transformer_checkpoint`, file-backed DiT offload,
   `minimax_h3_adaln_online`, pre-sharded HSDP weights, a `pipeline_class` in
