@@ -272,7 +272,7 @@ class OmniDiffusionSamplingParams:
     # Latent dimensions
     height_latents: list[int] | int | None = None
     width_latents: list[int] | int | None = None
-    num_frames: int = 1  # Default for image models
+    num_frames: int | None = None  # None defers to the pipeline default (image models use 1)
     num_frames_round_down: bool = False  # Whether to round down num_frames if it's not divisible by num_gpus
 
     # Original dimensions (before VAE scaling)

@@ -121,6 +121,7 @@ _MAX_PIXEL_AREA = 480 * 832
 _MAX_INITIAL_NOISE_BYTES = 512 * 1024 * 1024
 _MAX_SOURCE_IMAGE_PIXELS = 4096 * 4096
 _MAX_SEQUENCE_LENGTH = 512
+_DEFAULT_NUM_FRAMES = 81
 # Distinct prompts whose text encodes are kept. One entry is a single padded
 # sequence -- a few MiB at 512 tokens -- so a handful covers a session's prompt
 # plus the switches it makes, at no meaningful cost next to its KV.
@@ -1200,6 +1201,8 @@ class LingBotWorldCausalDMDPipeline(
             )
 
         num_frames = getattr(sampling, "num_frames", None)
+        if num_frames is None:
+            num_frames = _DEFAULT_NUM_FRAMES
         if isinstance(num_frames, bool) or not isinstance(num_frames, int) or num_frames <= 0:
             raise ValueError(f"num_frames must be a positive integer, got {num_frames!r}.")
         temporal_factor = self.vae_scale_factor_temporal

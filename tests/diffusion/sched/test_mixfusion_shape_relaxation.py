@@ -152,7 +152,7 @@ def test_batch_key_shape(monkeypatch, scheduler_cls, pipeline_cls, prompt, overr
     else:
         assert (key.height, key.width, key.resolution) == expected
         # Only resolution is relaxed; other shape fields keep splitting.
-        assert key.num_frames == 1
+        assert key.num_frames is None
 
 
 @pytest.mark.parametrize(

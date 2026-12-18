@@ -640,7 +640,7 @@ class OmniOpenAIServingVideo:
             seconds = float(request.seconds)
             if vp.num_frames is None and vp.fps is None:
                 # Reset the stage's frame count so the pipeline can use its own FPS.
-                gen_params.num_frames = 1
+                gen_params.num_frames = None
                 gen_params.extra_args["duration"] = seconds
             else:
                 gen_params.extra_args.setdefault("duration", seconds)

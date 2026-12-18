@@ -181,7 +181,7 @@ def test_avatar_payload_valid(tmp_path):
 def test_avatar_framework_default_frames_becomes_25(tmp_path):
     batch = _batch(tmp_path, task="avatar")
     batch.sampling_params.num_frames = OmniDiffusionSamplingParams().num_frames
-    assert batch.sampling_params.num_frames == 1  # the framework default, not a pinned value
+    assert batch.sampling_params.num_frames is None  # the framework default, not a pinned value
     assert build_payload(batch, "avatar")["num_frames"] == 25
 
 
@@ -212,7 +212,7 @@ def test_editing_payload_valid(tmp_path):
 def test_editing_default_frames_cover_the_whole_source(tmp_path):
     batch = _batch(tmp_path, task="editing")
     batch.sampling_params.num_frames = OmniDiffusionSamplingParams().num_frames
-    assert batch.sampling_params.num_frames == 1  # the framework default, not a pinned value
+    assert batch.sampling_params.num_frames is None  # the framework default, not a pinned value
     payload = build_payload(batch, "editing")
     assert payload["num_frames"] == 10
 
