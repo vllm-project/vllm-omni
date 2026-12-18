@@ -2,15 +2,90 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from pathlib import Path
+from unittest.mock import Mock
 
+import pytest
+import torch
 import yaml
 
 from vllm_omni.config.pipeline_registry import OMNI_PIPELINES
+from vllm_omni.model_executor.models.indextts2 import indextts2_s2mel_decoder
 from vllm_omni.model_executor.models.indextts2.configuration_indextts2 import (
     IndexTTS2Config,
     IndexTTS25Config,
 )
+from vllm_omni.model_executor.models.indextts2.indextts2_s2mel_decoder import (
+    IndexTTS2S2MelDecoder,
+    _prepare_npu_s2mel_runtime,
+)
 from vllm_omni.model_executor.models.indextts2.pipeline import INDEXTTS25_PIPELINE
+
+pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
+
+
+def test_indextts2_s2mel_disables_npu_internal_format(monkeypatch):
+    from vllm_omni.platforms import current_omni_platform
+
+    fake_npu = Mock()
+    fake_npu.config.allow_internal_format = True
+    monkeypatch.setattr(torch, "npu", fake_npu, raising=False)
+    monkeypatch.setattr(current_omni_platform, "is_npu", lambda: True)
+
+    _prepare_npu_s2mel_runtime()
+
+    assert fake_npu.config.allow_internal_format is False
+
+
+def test_indextts2_s2mel_keeps_non_npu_internal_format_untouched(monkeypatch):
+    from vllm_omni.platforms import current_omni_platform
+
+    fake_npu = Mock()
+    fake_npu.config.allow_internal_format = True
+    monkeypatch.setattr(torch, "npu", fake_npu, raising=False)
+    monkeypatch.setattr(current_omni_platform, "is_npu", lambda: False)
+
+    _prepare_npu_s2mel_runtime()
+
+    assert fake_npu.config.allow_internal_format is True
+
+
+def test_indextts2_s2mel_prepares_npu_runtime_before_model_setup(monkeypatch):
+    class _StopAfterRuntimeSetupError(Exception):
+        pass
+
+    events = []
+
+    def stop_after_runtime_setup():
+        events.append("runtime")
+        raise _StopAfterRuntimeSetupError
+
+    class _ModelConfig:
+        @property
+        def model(self):
+            events.append("model")
+            return None
+
+        @property
+        def hf_config(self):
+            events.append("hf_config")
+            return None
+
+    class _VllmConfig:
+        model_config = _ModelConfig()
+
+    monkeypatch.setattr(
+        indextts2_s2mel_decoder,
+        "_prepare_npu_s2mel_runtime",
+        stop_after_runtime_setup,
+    )
+
+    try:
+        IndexTTS2S2MelDecoder(vllm_config=_VllmConfig())
+    except _StopAfterRuntimeSetupError:
+        assert events == ["runtime"]
+        return
+
+    raise AssertionError("S2Mel runtime setup should run during decoder initialization")
 
 
 def test_indextts25_defaults_are_distinct_from_v2():
