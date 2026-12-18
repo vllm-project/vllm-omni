@@ -69,7 +69,7 @@ def read_video(path: Path, filters: str, limit: int | None, output_args: list[st
     ]
     if limit is not None:
         args.extend(["-frames:v", str(limit)])
-    return subprocess.check_output([*args, *output_args, "pipe:1"])
+    return subprocess.check_output([*args, *output_args, "pipe:1"], stdin=subprocess.DEVNULL)
 
 
 def check_frames(count: int, limit: int | None) -> None:
@@ -292,7 +292,7 @@ def load_video(
     ]
     frames = torch.empty((limit, 3, height, width), dtype=torch.float32)
     count = 0
-    with subprocess.Popen(command, stdout=subprocess.PIPE) as decoder:
+    with subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE) as decoder:
         while data := decoder.stdout.read(VIDEO_BATCH * frame_bytes):
             if len(data) % frame_bytes:
                 raise ValueError("Editing source did not produce complete frames at 24 fps")

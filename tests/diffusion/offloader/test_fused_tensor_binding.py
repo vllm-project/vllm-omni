@@ -276,6 +276,41 @@ def test_plan_fails_closed_on_fused_shape_mismatch(tmp_path, monkeypatch) -> Non
     assert "shape mismatch for fused tensor" in mismatch.fallback_reason
 
 
+def test_plan_requires_all_fused_projections(tmp_path, monkeypatch) -> None:
+    import vllm_omni.diffusion.model_loader.host_weight_plan as plan_module
+
+    encoder = _FusedEncoder()
+    pipeline = nn.Module()
+    pipeline.text_encoder = encoder
+    adapter = _MiniMaxH3DirectMmapAdapter(pipeline)
+    monkeypatch.setattr(plan_module, "get_direct_mmap_adapter", lambda _pipeline: adapter)
+    checkpoint_dir = tmp_path / "text_encoder"
+    checkpoint_dir.mkdir(exist_ok=True)
+    save_file(
+        {
+            "model.language_model.layers.0.self_attn.q_proj.weight": torch.randn(_Q_ROWS + 2 * _KV_ROWS, _HIDDEN),
+            "model.language_model.layers.0.mlp.gate_proj.weight": torch.randn(_UP_ROWS, _HIDDEN),
+            "model.language_model.layers.0.mlp.up_proj.weight": torch.randn(_UP_ROWS, _HIDDEN),
+        },
+        str(checkpoint_dir / "model.safetensors"),
+    )
+    source = SimpleNamespace(model_or_path=str(tmp_path), subfolder="text_encoder", prefix="text_encoder.")
+
+    result = build_checkpoint_mmap_plan(
+        pipeline,
+        dit_modules=(),
+        encoder_modules=(("text_encoder", encoder),),
+        sources=(source,),
+        model_path=None,
+        tensor_parallel_size=1,
+        use_hsdp=False,
+        online_quantization=False,
+    )
+
+    assert result.plan is None
+    assert "needs exactly one checkpoint entry for 'k_proj'" in result.fallback_reason
+
+
 def test_staged_fused_values_match_row_concatenation(tmp_path, monkeypatch) -> None:
     result, slices = _build_plan(tmp_path, monkeypatch)
     assert result.plan is not None

@@ -119,6 +119,9 @@ steps:
           # The standalone realtime reference codec is about 7 GiB. Keep only
           # this 24 GiB L4 qualification lane on CPU so both serving stages fit.
           VLLM_OMNI_MOSS_REALTIME_REF_ENCODER_DEVICE: "cpu"
+          VLLM_OMNI_FAILED_SPEECH_AUDIO_DIR: .
+        artifact_paths:
+          - failed_speech_*
         commands:
           - export VLLM_ALLOW_LONG_MAX_MODEL_LEN="1"
           - export VLLM_USE_DEEP_GEMM="0"
