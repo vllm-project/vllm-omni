@@ -135,7 +135,7 @@ steps:
             -m 'core_model and npu and A3'
             --run-level 'core_model'
 
-      - label: "Diffusion online MoE and Vidu S3 - A5"
+      - label: "Diffusion NPU layer tests - A5"
         key: ready-diffusion-online-moe-a5
         depends_on: image-build-a5
         mirror_hardwares: a5_npu_2
@@ -146,6 +146,7 @@ steps:
             exec pytest -s -v
             tests/diffusion/quantization/test_ascend_online_moe.py
             tests/diffusion/models/vidu_s3/test_kernels.py
+            tests/diffusion/models/cosmos3/test_qkv_npu.py
             tests/diffusion/ar_diffusion/test_segmented_kv_npu.py
             tests/diffusion/models/minimax_h3/test_minimax_h3_modulation.py
             -m "core_model and npu and A5"
