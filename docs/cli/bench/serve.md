@@ -810,8 +810,10 @@ flatten keys are omitted. Compare them only on a single-host deployment that col
 `duplex_response_ttfp_ms` and `duplex_client_ttfp_ms` start at the last append before the first output or
 `response.created`, and so do the standard `audio TTFP` rows, which pool the server key per session or per response
 (`--duplex-metric-aggregation response`), and an `audio_ttfp` goodput objective, which uses its per-session mean.
-When the server falls more than one input period behind, the appends that arrive after the one that made the model
-speak move that start forward, so all of these read short by whole periods (a 2.3 s reply on 1 s units reads 0.3 s).
+When the first audio comes more than one input period after the append that made the model speak, the appends that
+arrive in between move that start forward, so all of these read short by whole periods (a 2.3 s reply on 1 s units
+reads 0.3 s). That happens when the server falls behind, and also at low load when the speaking step yields too few
+codec frames for audio and the next unit's step emits the first piece.
 `duplex_stats_ttfp_ms` starts at the append that made the model speak (RFC #8283, origin 2): the one whose stage-0
 output first went to the next stage in the response's model turn. `session.stats` records it per turn as
 `speak_open_ns`, so the key needs `collect_stats` but not a final turn. Only models whose plugin declares
