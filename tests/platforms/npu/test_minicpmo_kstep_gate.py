@@ -95,6 +95,23 @@ def test_decode_width_outside_k_window_declines():
     assert _run(ns, input_batch, model_inputs) is None
 
 
+def test_mixed_spec_warmup_declines_kstep():
+    req_ids = ["_warmup_0_", "_warmup_1_"]
+    ns, batch, inputs = _make_runner([(0, 8), (8, 9)], [{"req_id": rid} for rid in req_ids])
+    batch.req_ids = req_ids
+    ns._kstep_ran_last = True
+    assert _run(ns, batch, inputs) is None
+    assert ns._kstep_ran_last is False
+
+
+def test_mixed_spec_decode_with_live_request_raises():
+    req_ids = ["_warmup_0_", "live"]
+    ns, batch, inputs = _make_runner([(0, 8), (8, 9)], [{"req_id": rid} for rid in req_ids])
+    batch.req_ids = req_ids
+    with pytest.raises(RuntimeError, match="multi-token decode step"):
+        _run(ns, batch, inputs)
+
+
 def test_non_uniform_decode_spans_raise():
     # K-step-armed decode with mixed span widths: a single forward would
     # sample one frame from the last row of each span and corrupt the codec
