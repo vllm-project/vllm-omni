@@ -8,19 +8,13 @@ steps:
   - group: ":mag: L4 image VAE order bisect (DO NOT MERGE)"
     depends_on: upload-ready-pipeline
     steps:
-      - label: "L4 bisect G1: A[0:4] + B + VAE"
+      - label: "L4 bisect H1: ernie+flux2 with B2 + VAE"
         timeout_in_minutes: 25
         commands:
           - |
             cat > /tmp/shard.txt <<'SHARD'
-            tests/diffusion/models/boogu_image/test_boogu_image_transformer.py
-            tests/diffusion/models/cosmos3/test_cosmos3_embedding.py
-            tests/diffusion/models/cosmos3_nano_sim_bimanual/test_batched_clean_commit.py
-            tests/diffusion/models/cosmos3_nano_sim_bimanual/test_dense_attention.py
-            tests/diffusion/models/ltx2/test_ltx2_diffvae_attention.py
-            tests/diffusion/models/ltx2/test_ltx2_diffvae_ops.py
-            tests/diffusion/models/magi2/test_mh_moe_kernel.py
-            tests/diffusion/models/magi2/test_mh_moe_routing.py
+            tests/diffusion/models/ernie_image/test_ernie_image_fused_rope.py
+            tests/diffusion/models/flux2/test_flux2_transformer_tp.py
             tests/diffusion/models/magi2/test_owned_weights.py
             tests/diffusion/models/mammoth_moda2/test_dit_attention_cuda.py
             tests/diffusion/models/mammoth_moda2/test_dit_rmsnorm_cuda.py
@@ -33,20 +27,14 @@ steps:
             pytest -p pytest_file_timings -sv tests/diffusion/models/ -m 'core_model and cuda and L4' --run-level core_model
         mirror_hardwares: l4_1
 
-      - label: "L4 bisect G2: A[4:9] + B + VAE"
+      - label: "L4 bisect H2: flux3+glm+hy_nomas with B2 + VAE"
         timeout_in_minutes: 25
         commands:
           - |
             cat > /tmp/shard.txt <<'SHARD'
-            tests/diffusion/models/ernie_image/test_ernie_image_fused_rope.py
-            tests/diffusion/models/flux2/test_flux2_transformer_tp.py
             tests/diffusion/models/flux3/test_flux3_transformer.py
             tests/diffusion/models/glm_image/test_glm_image_sp.py
             tests/diffusion/models/hy_nomas/test_attention_cuda.py
-            tests/diffusion/models/ltx2/test_ltx2_diffvae_attention.py
-            tests/diffusion/models/ltx2/test_ltx2_diffvae_ops.py
-            tests/diffusion/models/magi2/test_mh_moe_kernel.py
-            tests/diffusion/models/magi2/test_mh_moe_routing.py
             tests/diffusion/models/magi2/test_owned_weights.py
             tests/diffusion/models/mammoth_moda2/test_dit_attention_cuda.py
             tests/diffusion/models/mammoth_moda2/test_dit_rmsnorm_cuda.py
@@ -59,40 +47,11 @@ steps:
             pytest -p pytest_file_timings -sv tests/diffusion/models/ -m 'core_model and cuda and L4' --run-level core_model
         mirror_hardwares: l4_1
 
-      - label: "L4 bisect G3: A + B[0:4] + VAE"
+      - label: "L4 bisect H3: A2 with owned+mammoth(2) + VAE"
         timeout_in_minutes: 25
         commands:
           - |
             cat > /tmp/shard.txt <<'SHARD'
-            tests/diffusion/models/boogu_image/test_boogu_image_transformer.py
-            tests/diffusion/models/cosmos3/test_cosmos3_embedding.py
-            tests/diffusion/models/cosmos3_nano_sim_bimanual/test_batched_clean_commit.py
-            tests/diffusion/models/cosmos3_nano_sim_bimanual/test_dense_attention.py
-            tests/diffusion/models/ernie_image/test_ernie_image_fused_rope.py
-            tests/diffusion/models/flux2/test_flux2_transformer_tp.py
-            tests/diffusion/models/flux3/test_flux3_transformer.py
-            tests/diffusion/models/glm_image/test_glm_image_sp.py
-            tests/diffusion/models/hy_nomas/test_attention_cuda.py
-            tests/diffusion/models/ltx2/test_ltx2_diffvae_attention.py
-            tests/diffusion/models/ltx2/test_ltx2_diffvae_ops.py
-            tests/diffusion/models/magi2/test_mh_moe_kernel.py
-            tests/diffusion/models/magi2/test_mh_moe_routing.py
-            tests/diffusion/models/minimax_h3/test_minimax_h3_image_vae_cuda.py
-            SHARD
-            export VLLM_OMNI_FILE_SHARD_LIST=/tmp/shard.txt
-            export PYTHONPATH="$$PWD/.buildkite/common/scripts:$${PYTHONPATH:-}"
-            pytest -p pytest_file_timings -sv tests/diffusion/models/ -m 'core_model and cuda and L4' --run-level core_model
-        mirror_hardwares: l4_1
-
-      - label: "L4 bisect G4: A + B[4:9] + VAE"
-        timeout_in_minutes: 25
-        commands:
-          - |
-            cat > /tmp/shard.txt <<'SHARD'
-            tests/diffusion/models/boogu_image/test_boogu_image_transformer.py
-            tests/diffusion/models/cosmos3/test_cosmos3_embedding.py
-            tests/diffusion/models/cosmos3_nano_sim_bimanual/test_batched_clean_commit.py
-            tests/diffusion/models/cosmos3_nano_sim_bimanual/test_dense_attention.py
             tests/diffusion/models/ernie_image/test_ernie_image_fused_rope.py
             tests/diffusion/models/flux2/test_flux2_transformer_tp.py
             tests/diffusion/models/flux3/test_flux3_transformer.py
@@ -101,6 +60,23 @@ steps:
             tests/diffusion/models/magi2/test_owned_weights.py
             tests/diffusion/models/mammoth_moda2/test_dit_attention_cuda.py
             tests/diffusion/models/mammoth_moda2/test_dit_rmsnorm_cuda.py
+            tests/diffusion/models/minimax_h3/test_minimax_h3_image_vae_cuda.py
+            SHARD
+            export VLLM_OMNI_FILE_SHARD_LIST=/tmp/shard.txt
+            export PYTHONPATH="$$PWD/.buildkite/common/scripts:$${PYTHONPATH:-}"
+            pytest -p pytest_file_timings -sv tests/diffusion/models/ -m 'core_model and cuda and L4' --run-level core_model
+        mirror_hardwares: l4_1
+
+      - label: "L4 bisect H4: A2 with file_backed+encode_failure + VAE"
+        timeout_in_minutes: 25
+        commands:
+          - |
+            cat > /tmp/shard.txt <<'SHARD'
+            tests/diffusion/models/ernie_image/test_ernie_image_fused_rope.py
+            tests/diffusion/models/flux2/test_flux2_transformer_tp.py
+            tests/diffusion/models/flux3/test_flux3_transformer.py
+            tests/diffusion/models/glm_image/test_glm_image_sp.py
+            tests/diffusion/models/hy_nomas/test_attention_cuda.py
             tests/diffusion/models/minimax_h3/test_file_backed_offload.py
             tests/diffusion/models/minimax_h3/test_minimax_h3_encode_prompt_failure.py
             tests/diffusion/models/minimax_h3/test_minimax_h3_image_vae_cuda.py
