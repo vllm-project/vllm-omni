@@ -79,6 +79,7 @@ class DeviceSubmissionGate:
     def __init__(self) -> None:
         self._cond = threading.Condition()
         self._leases = 0
+        self._exclusive = False
         self._closure: GateClosure | None = None
         self._tls = threading.local()
 
@@ -91,6 +92,8 @@ class DeviceSubmissionGate:
     def lease(self) -> Iterator[None]:
         """Only the outermost submission on each thread participates in draining."""
         if getattr(self._tls, "leased", False):
+            if self._exclusive:
+                raise VaeTileGateClosedError("Cannot nest a submission inside an exclusive window")
             yield
             return
         with self._cond:
@@ -134,6 +137,7 @@ class DeviceSubmissionGate:
                         f"{self._leases - own} submission lease(s) still active after {timeout}s "
                         f"while closing for '{reason}'"
                     )
+                self._exclusive = True
             for hook in drain_hooks:
                 remaining = None if deadline is None else max(0.0, deadline - time.monotonic())
                 hook(remaining)
@@ -145,6 +149,7 @@ class DeviceSubmissionGate:
     def reopen(self, closure: GateClosure) -> None:
         with self._cond:
             if self._closure is closure:
+                self._exclusive = False
                 self._closure = None
 
     @contextmanager

@@ -55,6 +55,8 @@ def dispatch_tiles(
     exec_one: Callable[[TileTask], torch.Tensor],
     runner: VaeTileRunner | None = None,
 ) -> list[tuple[int, torch.Tensor]]:
+    if not tasks:
+        return []
     if runner is not None:
         return runner.run(tasks)
     return [(task.tile_id, exec_one(task)) for task in tasks]
