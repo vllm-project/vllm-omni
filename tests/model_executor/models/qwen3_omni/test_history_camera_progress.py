@@ -3,15 +3,18 @@
 """Exercise camera admission and private summaries through the Qwen runner."""
 
 import asyncio
+import json
 
 import pytest
 import pytest_asyncio
 
 from tests.engine.duplex.test_session_auxiliary import auxiliary_submissions, wait_until
-from tests.model_executor.models.qwen3_omni.test_duplex_plugin import open_qwen
+from tests.model_executor.models.qwen3_omni.test_duplex_plugin import _publish_call, open_qwen
 from tests.model_executor.models.qwen3_omni.test_history_multimodal import image_message
 from tests.model_executor.models.qwen3_omni.test_history_policy import completion, runtime, sync_history
 from vllm_omni.engine.duplex.commands import CreateItem, CreateResponse, Heartbeat
+from vllm_omni.engine.duplex.session.tool_calls import ToolCallState
+from vllm_omni.protocol.realtime.items import normalize_conversation_item
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -278,3 +281,47 @@ async def test_response_after_camera_only_history_is_fully_processed(history_ses
         assert instruction in prompt["prompt"]
     if question:
         assert "What is visible?" in prompt["prompt"]
+
+
+@pytest.mark.asyncio
+async def test_pending_tool_result_survives_camera_compression(monkeypatch):
+    h = await open_qwen(extra_body={"function_call_interrupt_policy": "keep"})
+    try:
+        owner = h.runner.plugin._history_runtime = runtime(max_model_len=8192)
+        owner.max_images = 32
+        h.runner.plugin.supports_auxiliary_requests = True
+        await append_camera(h, 0)
+        await _publish_call(h, "call-red", name="lookup", arguments='{"key":"red"}')
+        for i in range(1, 9):
+            await append_camera(h, i, color="blue")
+        await wait_until(lambda: bool(auxiliary_submissions(h)))
+        await deliver_summary(h, auxiliary_submissions(h)[0], "The first frame was red.")
+        state = h.runner.model_state.history_policy_state
+        assert state.visual.covered == 1
+
+        item = normalize_conversation_item({"type": "function_call_output", "call_id": "call-red", "output": "code-73"})
+        await h.run(CreateItem(item=item))
+        assert h.runner.tool_calls.record("call-red").state is ToolCallState.ACCEPTED
+        assert not h.session.runtime_config.get("qwen_tool_turns_inflight")
+        (waiting,) = h.session.runtime_config["qwen_tool_turns"]
+        with monkeypatch.context() as patch:
+            patch.setattr(owner, "max_model_len", 128)
+            events = await h.run(CreateResponse())
+            assert any(event.type == "error" and event.code == "input_capacity_exceeded" for event in events)
+            assert h.session.runtime_config["qwen_tool_turns"] == [waiting]
+            assert not h.session.runtime_config.get("qwen_tool_turns_inflight")
+
+        await h.run(CreateResponse())
+        prompt = h.port.submissions[-1].prompt
+        messages = json.loads(prompt["prompt"])
+        assert prompt["prompt"].count("code-73") == 1
+        assert "The first frame was red." in messages[0]["content"]
+        assert messages[1:3] == waiting["messages"]
+        assert {"type": "text", "text": "<1.000 seconds>"} in messages[3]["content"]
+        assert len(prompt["multi_modal_data"]["image"]) == 8
+        assert not h.session.runtime_config.get("qwen_tool_turns")
+        (inflight,) = h.session.runtime_config["qwen_tool_turns_inflight"]
+        assert inflight["response_id"] == h.session.active_response_id
+        assert inflight["source_id"] == waiting["source_id"]
+    finally:
+        await h.manager.shutdown()

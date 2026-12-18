@@ -370,14 +370,24 @@ class QwenHistoryRuntime:
             visible = None
             if active:
                 sources = {position for group in groups for position in group.positions}
-                visible = [turn for turn in active if turn["history_len"] - 1 in sources]
+                visible = []
+                inflight = []
+                for turn in active:
+                    # Compression can hide a message while its Session source
+                    # remains valid. Legacy calls have only a message position.
+                    if "source_id" in turn:
+                        present = turn["source_id"] in positions
+                    else:
+                        present = turn["history_len"] - 1 in sources
+                    if present:
+                        visible.append(turn)
+                    if present or turn.get("response_id"):
+                        inflight.append(turn)
             prompt, count = self._render(
                 *compose_foreground(runtime, groups, summary, visual, evidence=evidence, visible=visible), tools=tools
             )
             if active:
-                prompt["_qwen_tool_turns_inflight"] = [
-                    turn for turn in active if turn.get("response_id") or turn["history_len"] - 1 in sources
-                ]
+                prompt["_qwen_tool_turns_inflight"] = inflight
             return prompt, count
 
         groups = [context.groups[-1]]

@@ -2579,6 +2579,14 @@ or emit another result event. History stays local to one session.
 | JoyAI delegation | The existing ledger has recorded an answer | On a query with dialogue memory, include the last eight answered records as reference data. Keep pending delivery and chunk reuse independent. |
 | Venus native window | The source unit leaves the window | Rebuild after the preserved prefix with at most eight whole result frames and 1024 tokens total. The scheduler accounts for the change in archive length. Stage 0 reconstructs embeddings from session-local token IDs. |
 
+For Qwen incremental and bounded recent, an active tool result stays tied to
+the Session source ID recorded when the call was published. A summarized or
+clipped frame can still be a valid source. Qwen inserts the call and result
+before any later original messages, even when the frame itself is absent.
+Deleting the source prevents replay against a different message at the same
+position. A capacity rejection leaves the result waiting for a successful
+foreground submission.
+
 Venus uses explicit replacement instead of page reanchoring to retain noncontiguous
 evidence. This trades additional prefill for exact replay. The low watermark
 is evaluated before adding newly archived frames. No cross-session storage or
