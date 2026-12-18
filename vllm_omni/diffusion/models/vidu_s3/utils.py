@@ -73,6 +73,19 @@ def ascend_fast_mode(device: torch.device) -> bool:
     return device.type == "npu" and _ASCEND_AVATAR_ACCELERATION.get()
 
 
+def out_of_memory(error: BaseException) -> bool:
+    """Whether *error* reports an exhausted device, as its own type or in a backend's message."""
+    return isinstance(error, torch.OutOfMemoryError) or "out of memory" in str(error).lower()
+
+
+def is_a5_dac_oom(device: torch.device, error: RuntimeError) -> bool:
+    if device.type != "npu" or not out_of_memory(error):
+        return False
+    from vllm_omni.platforms.npu import is_a5
+
+    return is_a5(device)
+
+
 def is_gpu_device(device: torch.device) -> bool:
     """Return True for supported Triton GPU accelerator devices (CUDA/ROCm and MUSA)."""
     return device.type in _GPU_DEVICE_TYPES

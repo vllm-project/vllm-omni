@@ -10,7 +10,6 @@ import math
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
-from threading import RLock
 from typing import TYPE_CHECKING
 
 import torch
@@ -25,7 +24,6 @@ if TYPE_CHECKING:
 
 
 logger = init_logger(__name__)
-_dac_conv_lock = RLock()
 
 
 def supports_avatar_acceleration(device: torch.device) -> bool:
@@ -33,22 +31,6 @@ def supports_avatar_acceleration(device: torch.device) -> bool:
     import torch_npu
 
     return torch_npu.npu.get_device_name(device).startswith("Ascend910B4")
-
-
-@contextmanager
-def dac_conv_precision(device: torch.device) -> Iterator[None]:
-    """Keep A5 DAC convolutions in FP32 without changing the rest of the pipeline."""
-    if not is_a5(device):
-        yield
-        return
-
-    with _dac_conv_lock:
-        previous = torch.npu.conv.allow_hf32
-        try:
-            torch.npu.conv.allow_hf32 = False
-            yield
-        finally:
-            torch.npu.conv.allow_hf32 = previous
 
 
 @contextmanager
