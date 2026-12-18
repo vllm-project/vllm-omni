@@ -421,7 +421,7 @@ def _single_file_pipeline_inputs(tmp_path, checkpoint_tensors, monkeypatch, **op
         model=str(path),
         model_class_name="MiniMaxH3Pipeline",
         task_type=options.pop("task_type", "fl2va"),
-        model_loaded={"text_encoder": False, "vae_encoder": True},
+        model_loaded=options.pop("model_loaded", {"text_encoder": False, "vae_encoder": True}),
         custom_pipeline_args={"base_model": str(base)},
         **options,
     )
@@ -550,6 +550,26 @@ def test_single_file_ref2va_needs_shared_components_before_building_the_dit(tmp_
     monkeypatch.setattr(pipeline_module.MiniMaxH3Pipeline, "_transformer_cls", pytest.fail)
     with pytest.raises(ValueError, match="takes its shared components from"):
         pipeline_module.MiniMaxH3Pipeline(od_config=config)
+
+
+def test_single_file_ref2va_loads_encoder_components_from_fl2va(tmp_path, checkpoint_tensors, monkeypatch):
+    root, config = _single_file_pipeline_inputs(
+        tmp_path, checkpoint_tensors, monkeypatch, task_type="ref2va", model_loaded={"text_encoder": True}
+    )
+    ref2va = root.with_name("Ref2VA")
+    ref2va.mkdir()
+    (ref2va / "model_index.json").write_text(json.dumps({"_minimax_h3": {"partition": "ref2va"}}))
+    loaded = []
+
+    def record(path, *args, **kwargs):
+        loaded.append(path)
+        return torch.nn.Module()
+
+    monkeypatch.setattr(pipeline_module, "MiniMaxH3Qwen3VLEncoder", record)
+    monkeypatch.setattr(pipeline_module.Qwen2TokenizerFast, "from_pretrained", record)
+    monkeypatch.setattr(pipeline_module.Qwen3VLProcessor, "from_pretrained", record)
+    pipeline_module.MiniMaxH3Pipeline(od_config=config)
+    assert [str(path) for path in loaded] == [str(root), str(root), str(root / "text_encoder")]
 
 
 def test_single_file_rejects_h3_pipeline_subclasses(tmp_path, checkpoint_tensors, monkeypatch):
