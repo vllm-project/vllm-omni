@@ -334,12 +334,8 @@ def test_vae_stack_tiles_roundtrip():
 
 
 def test_vae_tile_runner_flags_roundtrip():
-    assert _roundtrip_diffusion_config(model="x").vae_tile_batch_size == 1
     assert _roundtrip_diffusion_config(model="x").vae_tile_graph is False
-    od = _roundtrip_diffusion_config(model="x", vae_use_tiling=True, vae_tile_batch_size=4, vae_tile_graph=True)
-    auto = _roundtrip_diffusion_config(model="x", vae_use_tiling=True, vae_tile_batch_size="auto")
-    assert auto.vae_tile_batch_size == "auto"
-    assert od.vae_tile_batch_size == 4
+    od = _roundtrip_diffusion_config(model="x", vae_use_tiling=True, vae_tile_graph=True)
     assert od.vae_tile_graph is True
 
 

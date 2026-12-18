@@ -29,11 +29,7 @@ DEFAULT_PEAK_HEADROOM_BYTES = 1 * 1024 * 1024 * 1024
 
 def vae_tile_runner_requested(od_config: OmniDiffusionConfig) -> bool:
     """True when the shared runner should be attached for this stage."""
-    if not bool(getattr(od_config, "vae_use_tiling", False)):
-        return False
-    batch_size = getattr(od_config, "vae_tile_batch_size", 1)
-    graph = bool(getattr(od_config, "vae_tile_graph", False))
-    return batch_size != 1 or graph
+    return bool(getattr(od_config, "vae_use_tiling", False))
 
 
 def _latent_channels(vae: Any) -> int:
@@ -69,7 +65,7 @@ def build_image_example_tiles(
     """One bounded example: local tiles after the same rank assignment as serving."""
     h, w = _example_latent_hw(od_config, vae)
     if operation == "encode":
-        factor = vae.ffactor_spatial
+        factor = vae.config.ffactor_spatial
         channels = vae.config.in_channels
         dtype = input_dtype or next(vae.encoder.parameters()).dtype
         sample = torch.zeros(1, channels, 1, h * factor, w * factor, device=device, dtype=dtype)
@@ -103,20 +99,8 @@ class _TileBinding:
     attach: Callable[[VaeTileRunner], None]
 
 
-@dataclass(frozen=True)
-class TileOperation:
-    """An opted-in independent image forward and its lazy calibration input."""
-
-    name: str
-    direction: Literal["encode", "decode"]
-    module: torch.nn.Module
-    forward: Callable[[torch.Tensor], torch.Tensor]
-    examples: Callable[..., list[list[TileTask]]]
-    attach: Callable[[VaeTileRunner], None]
-
-
 def _bindings(
-    operations: list[TileOperation],
+    vae: Any,
     config: OmniDiffusionConfig,
     rank: int,
     device: torch.device | None,
@@ -124,10 +108,15 @@ def _bindings(
 ) -> list[_TileBinding]:
     """Resolve model callbacks and example dtypes before registering any work."""
     bindings = []
-    batch_size = config.vae_tile_batch_size
-    for op in operations:
-        operation = op.direction
-        param = next(op.module.parameters(), None)
+    name = getattr(vae, "tile_runner_name", type(vae).__name__)
+    operation: Literal["decode", "encode"]
+    for operation in ("decode", "encode"):
+        if not getattr(vae, f"supports_tile_batch_{operation}", False):
+            continue
+        module = getattr(vae, "decoder" if operation == "decode" else "encoder", None)
+        if module is None:
+            continue
+        param = next(module.parameters(), None)
         if param is None:
             continue
         if param.device.type == "meta" or (device is not None and param.device != device):
@@ -137,13 +126,11 @@ def _bindings(
         graph = config.vae_tile_graph and backend.enable_graph
         if config.vae_tile_graph and not graph:
             logger.warning("VAE tile graphs unavailable for %s on %s", operation, device)
-            if batch_size == 1:
-                continue
 
         runner = VaeTileRunner(
-            runner_id=f"{op.name}-rank{rank}",
+            runner_id=f"{name}-rank{rank}" if operation == "decode" else f"{name}-encode-rank{rank}",
             device=device,
-            execute_fn=op.forward,
+            execute_fn=getattr(vae, f"{operation}_tile_batch", module),
             contract=VaeTileContract(
                 operation=operation,
                 batching_safe=True,
@@ -153,11 +140,19 @@ def _bindings(
                 weight_generation=0,
                 autocast_dtype=autocast_dtype,
             ),
-            limits=VaeTileLimits(batch_size=batch_size),
+            limits=VaeTileLimits(batch_size="auto"),
             backend=backend,
         )
-        examples = partial(op.examples, device=device)
-        bindings.append(_TileBinding(runner, examples, op.attach))
+        examples = partial(
+            build_image_example_tiles,
+            vae,
+            config,
+            device=device,
+            operation=operation,
+            input_dtype=vae.tile_input_dtype(operation, config, autocast_dtype),
+        )
+        attach = vae.attach_vae_tile_runner if operation == "decode" else vae.attach_vae_tile_encoder
+        bindings.append(_TileBinding(runner, examples, attach))
     return bindings
 
 
@@ -179,6 +174,10 @@ def _prepare_and_attach(worker: DiffusionWorker, bindings: list[_TileBinding]) -
         limit_bytes, peak_headroom = derive_vae_tile_budget(device)
     except NotImplementedError:
         logger.warning("No device memory budget available on %s, keeping native VAE tiling", device)
+        return None
+
+    if limit_bytes <= peak_headroom:
+        logger.warning("Insufficient VAE tile budget on %s, keeping native tiling", device)
         return None
 
     registered: set[str] = set()
@@ -218,14 +217,12 @@ def setup_vae_tile_runners(worker: DiffusionWorker) -> dict[str, Any] | None:
 
     pipeline = getattr(getattr(worker, "model_runner", None), "pipeline", None)
     vae = getattr(pipeline, "vae", None)
-    get_ops = getattr(vae, "get_tile_operations", None)
-    if not callable(get_ops):
+    if vae is None or not getattr(vae, "use_spatial_tiling", True):
         return None
     if config.vae_tile_graph and getattr(config, "enforce_eager", False):
         logger.info("Honoring explicit vae_tile_graph for VAE tiles while the stage runs eager")
 
     rank = getattr(getattr(vae, "distributed_executor", None), "rank", getattr(worker, "rank", 0))
     autocast_dtype = getattr(pipeline, "vae_autocast_dtype", None)
-    operations = get_ops(config, autocast_dtype)
-    bindings = _bindings(operations, config, int(rank), getattr(worker, "device", None), autocast_dtype)
+    bindings = _bindings(vae, config, int(rank), getattr(worker, "device", None), autocast_dtype)
     return _prepare_and_attach(worker, bindings)

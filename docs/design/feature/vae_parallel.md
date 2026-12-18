@@ -10,7 +10,7 @@ We use **Qwen-Image** as the reference implementation for decode parallel, and *
 - [Overview](#overview)
 - [Step-by-Step Implementation (Decode)](#step-by-step-implementation-decode)
 - [Encode Parallel Implementation](#encode-parallel-implementation)
-- [Hunyuan image tile execution](#hunyuan-image-tile-execution)
+- [Automatic image tile batching](#automatic-image-tile-batching)
 - [Testing](#testing)
 - [Reference Implementations](#reference-implementations)
 - [Summary](#summary)
@@ -441,18 +441,24 @@ def tiled_encode(self, x: torch.Tensor) -> torch.Tensor:
 | Patchify | Applied in merge (unpatchify) | Handled by parent `_encode()` before `tiled_encode()` |
 | Temporal chunking | Frame-by-frame | Chunk-based (e.g., 1 + 4n frames) |
 
-## Hunyuan image tile execution
+## Automatic image tile batching
 
-Enable spatial tiling with `--vae-use-tiling`. The default K=1 with graphs off
-keeps the native loop. Set `--vae-tile-batch-size auto` to estimate a limit per
-compatible group, or supply a positive integer for a fixed maximum. Add
-`--vae-tile-graph` to request graph replay independently. A single tile, including
-a tail of one, is eligible for replay.
+With `--vae-use-tiling`, compatible VAEs automatically batch independent image tiles
+on a single stream. The Worker selects a batch size for each compatible group.
+Graph replay is off by default. Use `--vae-tile-graph` to request it. If the
+platform lacks graph support, batching continues in eager mode. VAEs that
+have not declared support keep their native tiling path.
 
-The Worker asks opted-in VAEs for `get_tile_operations`. Each operation supplies
-an independent image forward, lazy local examples and an attachment callback.
-Hunyuan registers decode first, then conditioning-image encode under the same
-device budget. The encoder restores its expanded temporal view after packing.
+For a VAE using `DistributedVaeMixin`, enable `supports_tile_batch_decode` or
+`supports_tile_batch_encode` only for independent, stateless image tiles shaped
+`[B, C, 1, H, W]`. The framework uses the VAE configuration, split methods,
+encoder and decoder to prepare local examples and attach admitted runners.
+Override `encode_tile_batch`, `decode_tile_batch` or `tile_input_dtype` for
+model-specific computation or input types. Route eligible inputs through
+`_execute_image_tiles` and retain the native path for other inputs.
+
+Hunyuan prepares decode before conditioning-image encode under a shared budget.
+Its encoder restores the expanded temporal view after packing.
 Temporal sequences, posterior sampling, blending and collectives stay outside
 the graph. Models with mutable caches must qualify their own adapter.
 

@@ -47,25 +47,17 @@ def _tiny_hunyuan_vae(device: torch.device) -> _ComponentHunyuanVAE:
 
 @hardware_test(res={"cuda": "L4", "npu": "A2", "xpu": "B60"}, num_cards=1)
 @pytest.mark.parametrize(
-    "batch_size,graph,step_execution",
-    [
-        (2, False, False),
-        (1, True, False),
-        (2, True, False),
-        (2, True, True),
-        ("auto", True, False),
-        ("auto", False, False),
-    ],
+    "graph,mixed,step_execution",
+    [(False, False, False), (True, False, False), (True, True, False), (True, True, True)],
 )
 @torch.inference_mode()
-def test_image_tile_serving(batch_size: int | str, graph: bool, step_execution: bool):
+def test_image_tile_serving(graph: bool, mixed: bool, step_execution: bool):
     device = current_omni_platform.get_torch_device(0)
     backend_cls = current_omni_platform.get_vae_tile_backend_cls()
     if graph and not getattr(backend_cls, "graph_supported", lambda: True)():
         pytest.skip("Graph API unavailable")
     torch.manual_seed(7)
     vae = _tiny_hunyuan_vae(device)
-    mixed = graph and batch_size != 1
     if mixed:
         vae.to(dtype=torch.bfloat16)
     worker = DiffusionWorker.__new__(DiffusionWorker)
@@ -73,7 +65,6 @@ def test_image_tile_serving(batch_size: int | str, graph: bool, step_execution: 
     worker.device = device
     worker.od_config = SimpleNamespace(
         vae_use_tiling=True,
-        vae_tile_batch_size=batch_size,
         vae_tile_graph=graph,
         step_execution=step_execution,
         additional_config={"diffusion_kv_profile_height": 16, "diffusion_kv_profile_width": 16},
@@ -106,10 +97,7 @@ def test_image_tile_serving(batch_size: int | str, graph: bool, step_execution: 
             if graph:
                 assert runner.last_run["fallback_reason"] is None
                 assert runner.last_run["graph_batches"] == runner.last_run["units"]
-            if batch_size == "auto":
-                # Four compatible groups of 4, 2, 2 and 1 tiles.
-                assert runner.last_run["units"] == 4
-            if batch_size != 1:
-                assert runner.last_run["full_batches"] > 0
+            assert runner.last_run["units"] == 4
+            assert runner.last_run["full_batches"] > 0
     finally:
         _vae_tile_runtime_of(worker).close()

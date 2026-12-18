@@ -48,8 +48,8 @@ def _tiny_hunyuan_vae(device: torch.device) -> _ComponentHunyuanVAE:
 
 
 @hardware_test(res={"cuda": "L4"}, num_cards=1)
-@pytest.mark.parametrize("batch_size,graph", [(2, False), (1, True)])
-def test_setup_vae_tile_runners_cuda(batch_size: int, graph: bool, mocker: MockerFixture):
+@pytest.mark.parametrize("graph", [False, True])
+def test_setup_vae_tile_runners_cuda(graph: bool, mocker: MockerFixture):
     if not torch.cuda.is_available():
         pytest.skip("CUDA required")
     device = torch.device("cuda", torch.accelerator.current_device_index())
@@ -61,7 +61,6 @@ def test_setup_vae_tile_runners_cuda(batch_size: int, graph: bool, mocker: Mocke
     worker.od_config = OmniDiffusionConfig(
         model="x",
         vae_use_tiling=True,
-        vae_tile_batch_size=batch_size,
         vae_tile_graph=graph,
         additional_config={"diffusion_kv_profile_height": 16, "diffusion_kv_profile_width": 16},
     )

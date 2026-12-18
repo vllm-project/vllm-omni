@@ -42,15 +42,13 @@ FP8/NVFP4 configuration:
   [#3055](https://github.com/vllm-project/vllm-omni/pull/3055) for GEBench accuracy CI,
   and [#3104](https://github.com/vllm-project/vllm-omni/pull/3104) for the T2I L3 dummy guard.
 
-## Optional VAE tile batching
+## Automatic VAE tile batching
 
-For automatic single-stream batch sizing, use `--vae-use-tiling --vae-tile-batch-size auto`.
-For image editing, `--vae-use-tiling --vae-tile-batch-size 2` batches compatible
-tiles during both input encoding and output decoding. Text-to-image requests use
-the decoder. Small images that do not trigger tiling follow the usual path.
-Add `--vae-tile-graph` to request replay on supported backends. These options
-increase startup work and can increase peak memory. Compare warm requests at
-your target resolution. Defaults keep the original execution path.
+`--vae-use-tiling` automatically batches compatible tiles for image encoding
+and decoding. Text-to-image requests use only the decoder. Small images that
+do not trigger tiling follow the usual path. Add `--vae-tile-graph` for replay
+on supported backends. Preparation adds startup work and graph replay can
+increase peak memory. Compare warm requests at your target resolution.
 
 The default tile profile covers 1024×1024 images. For a different target size,
 set both `diffusion_kv_profile_height` and `diffusion_kv_profile_width` in the

@@ -1730,7 +1730,7 @@ def test_serve_parser_accepts_vae_tile_runner_flags() -> None:
     subparsers = parser.add_subparsers(dest="subcommand")
     OmniServeCommand().subparser_init(subparsers)
     args = parser.parse_args(["serve", "fake-model", "--omni"])
-    assert args.vae_tile_batch_size == 1
+    assert not hasattr(args, "vae_tile_batch_size")
     assert args.vae_tile_graph is False
     args = parser.parse_args(
         [
@@ -1738,15 +1738,10 @@ def test_serve_parser_accepts_vae_tile_runner_flags() -> None:
             "fake-model",
             "--omni",
             "--vae-use-tiling",
-            "--vae-tile-batch-size",
-            "4",
             "--vae-tile-graph",
         ]
     )
     explicit = args.get_explicit_kwargs_dict()
-    auto = parser.parse_args(["serve", "fake-model", "--omni", "--vae-use-tiling", "--vae-tile-batch-size", "auto"])
-    assert auto.get_explicit_kwargs_dict()["vae_tile_batch_size"] == "auto"
-    assert explicit["vae_tile_batch_size"] == 4
     assert explicit["vae_tile_graph"] is True
 
 

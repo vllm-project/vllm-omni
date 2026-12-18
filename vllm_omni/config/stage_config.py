@@ -819,7 +819,6 @@ class StageDeployConfig:
     vae_use_slicing: bool | None = None
     vae_use_tiling: bool | None = None
     vae_stack_tiles: bool | None = None
-    vae_tile_batch_size: int | Literal["auto"] | None = None
     vae_tile_graph: bool | None = None
     vae_fast_path: str | None = None
     vae_encode_fast_path: str | None = None

@@ -1122,22 +1122,12 @@ class OmniServeCommand(CLISubcommand):
             action="store_true",
             help="Enable VAE tiling for memory optimization (useful for mitigating OOM issues).",
         )
-        from vllm_omni.diffusion.vae_tile_admission import parse_batch_size
-
-        omni_config_group.add_argument(
-            "--vae-tile-batch-size",
-            type=parse_batch_size,
-            default=1,
-            metavar="K|auto",
-            help="Maximum compatible tiles per forward or 'auto' for a memory-based per-shape limit. "
-            "Requires --vae-use-tiling. Default 1 keeps the native path unless graphs are enabled.",
-        )
         omni_config_group.add_argument(
             "--vae-tile-graph",
             action=argparse.BooleanOptionalAction,
             default=False,
             help=(
-                "Capture/replay Hunyuan image encode and decode tile graphs on supported backends. "
+                "Replay graphs for automatically batched image tiles on supported backends. "
                 "Requires --vae-use-tiling. Off by default. --no-vae-tile-graph forces eager."
             ),
         )

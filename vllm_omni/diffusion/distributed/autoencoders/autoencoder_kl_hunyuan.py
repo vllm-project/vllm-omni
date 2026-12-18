@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
-from functools import partial
 from typing import Any
 
 import torch
@@ -118,41 +117,19 @@ class DistributedAutoencoderKLHunyuan(AutoencoderKLConv3D, DistributedVaeMixin):
     ) -> torch.Tensor:
         return self.tile_merge(coord_tensor_map, grid_spec)
 
-    def encode_image_tile(self, tile: torch.Tensor) -> torch.Tensor:
+    def encode_tile_batch(self, tile: torch.Tensor) -> torch.Tensor:
         return self.encoder(tile.expand(-1, -1, self.ffactor_temporal, -1, -1))
 
-    def get_tile_operations(self, config, autocast_dtype):
-        from vllm_omni.diffusion.vae_tile_serving import TileOperation, build_image_example_tiles
+    tile_runner_name = "hunyuan-image3"
+    supports_tile_batch_decode = True
+    supports_tile_batch_encode = True
 
-        if not self.use_spatial_tiling:
-            return []
-        ops = []
-        examples = partial(build_image_example_tiles, self, config)
-        dtype = torch.float32 if autocast_dtype is not None else None
-        if getattr(self, "decoder", None) is not None:
-            latent_dtype = torch.bfloat16 if dtype is not None and getattr(config, "step_execution", False) else dtype
-            ops.append(
-                TileOperation(
-                    "hunyuan-image3",
-                    "decode",
-                    self.decoder,
-                    self.decoder,
-                    partial(examples, operation="decode", input_dtype=latent_dtype),
-                    self.attach_vae_tile_runner,
-                )
-            )
-        if getattr(self, "encoder", None) is not None:
-            ops.append(
-                TileOperation(
-                    "hunyuan-image3-encode",
-                    "encode",
-                    self.encoder,
-                    self.encode_image_tile,
-                    partial(examples, operation="encode", input_dtype=dtype),
-                    self.attach_vae_tile_encoder,
-                )
-            )
-        return ops
+    def tile_input_dtype(self, direction, config, autocast_dtype):
+        if autocast_dtype is None:
+            return None
+        if direction == "decode" and getattr(config, "step_execution", False):
+            return torch.bfloat16
+        return torch.float32
 
     def spatial_tiled_encode(self, x: torch.Tensor):
         runner = getattr(self, "vae_tile_encode_runner", None)

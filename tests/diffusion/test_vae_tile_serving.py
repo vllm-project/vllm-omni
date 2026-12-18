@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Serving wiring for Hunyuan VaeTileRunner (RFC #10537 PR4)."""
+"""Serving wiring for Hunyuan VaeTileRunner (RFC #10537 PR3)."""
 
 from __future__ import annotations
 
@@ -17,7 +17,11 @@ from vllm_omni.diffusion.data import OmniDiffusionConfig
 from vllm_omni.diffusion.distributed.autoencoders.autoencoder_kl_hunyuan import (
     DistributedAutoencoderKLHunyuan,
 )
-from vllm_omni.diffusion.distributed.autoencoders.distributed_vae_executor import TileTask
+from vllm_omni.diffusion.distributed.autoencoders.distributed_vae_executor import (
+    DistributedVaeMixin,
+    TileTask,
+    dispatch_tiles,
+)
 from vllm_omni.diffusion.vae_tile_runner import EagerTileBackend, VaeTileContract, VaeTileLimits, VaeTileRunner
 from vllm_omni.diffusion.vae_tile_serving import (
     _example_latent_hw,
@@ -63,31 +67,15 @@ class _HunyuanLike(DistributedAutoencoderKLHunyuan):  # type: ignore[misc]
         return [TileTask(i, (i,), torch.zeros(1, 4, 1, 4, 4)) for i in range(4)], None
 
 
-def test_vae_tile_runner_requested_defaults_off():
-    od = OmniDiffusionConfig(model="x", vae_use_tiling=True)
-    assert od.vae_tile_batch_size == 1
-    assert od.vae_tile_graph is False
-    assert not vae_tile_runner_requested(od)
-
-
-def test_vae_tile_runner_requested_when_k_or_graph():
-    assert vae_tile_runner_requested(OmniDiffusionConfig(model="x", vae_use_tiling=True, vae_tile_batch_size=4))
-    assert vae_tile_runner_requested(OmniDiffusionConfig(model="x", vae_use_tiling=True, vae_tile_graph=True))
-    assert not vae_tile_runner_requested(
-        SimpleNamespace(vae_use_tiling=False, vae_tile_batch_size=4, vae_tile_graph=False)
-    )
-    with pytest.raises(ValueError, match="vae_use_tiling"):
-        OmniDiffusionConfig(model="x", vae_use_tiling=False, vae_tile_batch_size=4)
+@pytest.mark.parametrize("graph", [False, True])
+def test_tiling_always_requests_auto_batch(graph):
+    assert vae_tile_runner_requested(OmniDiffusionConfig(model="x", vae_use_tiling=True, vae_tile_graph=graph))
+    assert not vae_tile_runner_requested(OmniDiffusionConfig(model="x", vae_use_tiling=False))
 
 
 def test_od_config_rejects_graph_without_tiling():
     with pytest.raises(ValueError, match="vae_use_tiling"):
         OmniDiffusionConfig(model="x", vae_tile_graph=True)
-
-
-def test_od_config_rejects_invalid_batch_size():
-    with pytest.raises(ValueError, match="vae_tile_batch_size"):
-        OmniDiffusionConfig(model="x", vae_use_tiling=True, vae_tile_batch_size=0)
 
 
 def test_derive_budget_subtracts_reserve(mocker: MockerFixture):
@@ -102,14 +90,14 @@ def test_derive_budget_subtracts_reserve(mocker: MockerFixture):
 
 def test_setup_skips_when_not_requested(mocker: MockerFixture):
     worker = DiffusionWorker.__new__(DiffusionWorker)
-    worker.od_config = OmniDiffusionConfig(model="x", vae_use_tiling=True, vae_tile_batch_size=1)
+    worker.od_config = OmniDiffusionConfig(model="x", vae_use_tiling=False)
     worker.model_runner = mocker.Mock(pipeline=SimpleNamespace(vae=object()))
     assert setup_vae_tile_runners(worker) is None
 
 
-def test_setup_skips_non_hunyuan_vae(mocker: MockerFixture):
+def test_setup_skips_unsupported_vae(mocker: MockerFixture):
     worker = DiffusionWorker.__new__(DiffusionWorker)
-    worker.od_config = OmniDiffusionConfig(model="x", vae_use_tiling=True, vae_tile_batch_size=4)
+    worker.od_config = OmniDiffusionConfig(model="x", vae_use_tiling=True)
     worker.model_runner = mocker.Mock(pipeline=SimpleNamespace(vae=object()))
     assert setup_vae_tile_runners(worker) is None
 
@@ -118,7 +106,7 @@ def test_wire_register_prepare_contract(mocker: MockerFixture):
     """CPU stand-in for the load_model wiring: attach → register → prepare."""
     worker = DiffusionWorker.__new__(DiffusionWorker)
     worker.rank = 0
-    worker.od_config = OmniDiffusionConfig(model="x", vae_use_tiling=True, vae_tile_batch_size=2)
+    worker.od_config = OmniDiffusionConfig(model="x", vae_use_tiling=True)
     vae = _HunyuanLike()
     worker.model_runner = mocker.Mock(pipeline=SimpleNamespace(vae=vae))
     mocker.patch(
@@ -160,14 +148,14 @@ def test_wire_register_prepare_contract(mocker: MockerFixture):
 
 
 def test_http_pixel_limit_is_not_a_tile_profile_dimension(mocker: MockerFixture):
-    config = OmniDiffusionConfig(model="x", vae_use_tiling=True, vae_tile_batch_size=2)
+    config = OmniDiffusionConfig(model="x", vae_use_tiling=True)
     mocker.patch.object(config, "max_generated_image_size", 1024**2, create=True)
     assert _example_latent_hw(config, _HunyuanLike()) == (64, 64)
 
 
 def test_build_examples_uses_tile_split():
     vae = _HunyuanLike()
-    od = OmniDiffusionConfig(model="x", vae_use_tiling=True, vae_tile_batch_size=2)
+    od = OmniDiffusionConfig(model="x", vae_use_tiling=True)
     examples = build_image_example_tiles(vae, od, device=torch.device("cpu"))
     assert len(examples) == 1
     assert len(examples[0]) == 4
@@ -183,7 +171,7 @@ def test_build_examples_use_executor_local_assignment(mocker: MockerFixture):
     vae.distributed_executor = executor
     mocker.patch.object(vae, "is_distributed_enabled", return_value=True)
     assign = mocker.spy(executor, "local_tasks")
-    od = OmniDiffusionConfig(model="x", vae_use_tiling=True, vae_tile_batch_size=2)
+    od = OmniDiffusionConfig(model="x", vae_use_tiling=True)
     for rank, expected in enumerate(([0, 2], [1, 3], [0])):
         executor.rank = rank
         local = build_image_example_tiles(vae, od, device=torch.device("cpu"))[0]
@@ -209,7 +197,7 @@ def _setup_worker_with_fake_cuda_vae(mocker: MockerFixture, od_config: OmniDiffu
     return worker, vae
 
 
-def test_setup_rocm_serial_backend_k4_succeeds_and_graph_k1_skips(mocker: MockerFixture):
+def test_setup_rocm_auto_batch_with_or_without_graph(mocker: MockerFixture):
     """ROCm returns EagerTileBackend; setup must not crash."""
     mocker.patch.object(EagerTileBackend, "synchronize")
     api = mocker.Mock()
@@ -221,40 +209,41 @@ def test_setup_rocm_serial_backend_k4_succeeds_and_graph_k1_skips(mocker: Mocker
         side_effect=lambda device, **kw: EagerTileBackend(device),
     )
 
-    worker_k4, vae_k4 = _setup_worker_with_fake_cuda_vae(
-        mocker, OmniDiffusionConfig(model="x", vae_use_tiling=True, vae_tile_batch_size=4)
+    worker_eager, vae_eager = _setup_worker_with_fake_cuda_vae(
+        mocker, OmniDiffusionConfig(model="x", vae_use_tiling=True)
     )
-    mocker.patch.object(vae_k4.decoder, "forward", side_effect=lambda x: x)
-    report = setup_vae_tile_runners(worker_k4)
+    mocker.patch.object(vae_eager.decoder, "forward", side_effect=lambda x: x)
+    report = setup_vae_tile_runners(worker_eager)
     api.reset_peak_memory_stats.assert_called_with(torch.device("cuda", 0))
     assert report is not None and not report.get("failed")
-    assert vae_k4.vae_tile_runner is not None
-    assert vae_k4.vae_tile_runner.prepared_report is not None
+    assert vae_eager.vae_tile_runner is not None
+    assert vae_eager.vae_tile_runner.prepared_report is not None
 
-    worker_g1, vae_g1 = _setup_worker_with_fake_cuda_vae(
+    worker_graph, vae_graph = _setup_worker_with_fake_cuda_vae(
         mocker, OmniDiffusionConfig(model="x", vae_use_tiling=True, vae_tile_graph=True)
     )
-    assert setup_vae_tile_runners(worker_g1) is None
-    assert vae_g1.vae_tile_runner is None
+    mocker.patch.object(vae_graph.decoder, "forward", side_effect=lambda x: x)
+    assert setup_vae_tile_runners(worker_graph)["prepared"]
+    assert vae_graph.vae_tile_runner.limits.batch_size == "auto"
+    assert not vae_graph.vae_tile_runner.contract.capture_safe
 
 
-def test_setup_detaches_and_unregisters_on_admission_failure(mocker: MockerFixture):
+@pytest.mark.parametrize("free", [0, 2 * 1024**3])
+def test_setup_skips_calibration_without_budget(mocker: MockerFixture, free):
     mocker.patch(
         "vllm_omni.diffusion.vae_tile_serving.create_vae_tile_backend",
         return_value=ControlledBackend(),
     )
-    worker, vae = _setup_worker_with_fake_cuda_vae(
-        mocker, OmniDiffusionConfig(model="x", vae_use_tiling=True, vae_tile_batch_size=2)
-    )
+    worker, vae = _setup_worker_with_fake_cuda_vae(mocker, OmniDiffusionConfig(model="x", vae_use_tiling=True))
     mocker.patch(
         "vllm_omni.diffusion.vae_tile_serving.current_omni_platform.get_free_memory",
-        return_value=0,
+        return_value=free,
     )
-    retire = mocker.spy(worker, "unregister_vae_tile_runners")
-    report = setup_vae_tile_runners(worker)
-    retire.assert_called_once_with({"hunyuan-image3-rank0"})
-    assert report is not None and report.get("failed")
-    assert report["failed"]["hunyuan-image3-rank0"]["report"]["limited_by"] == "memory"
+    register = mocker.spy(worker, "register_vae_tile_runner")
+    examples = mocker.patch("vllm_omni.diffusion.vae_tile_serving.build_image_example_tiles")
+    assert setup_vae_tile_runners(worker) is None
+    register.assert_not_called()
+    examples.assert_not_called()
     assert vae.vae_tile_runner is None
     assert not _vae_tile_runtime_of(worker).has_runners
 
@@ -264,9 +253,7 @@ def test_setup_detaches_and_unregisters_on_prepare_exception(mocker: MockerFixtu
         "vllm_omni.diffusion.vae_tile_serving.create_vae_tile_backend",
         return_value=ControlledBackend(),
     )
-    worker, vae = _setup_worker_with_fake_cuda_vae(
-        mocker, OmniDiffusionConfig(model="x", vae_use_tiling=True, vae_tile_batch_size=2)
-    )
+    worker, vae = _setup_worker_with_fake_cuda_vae(mocker, OmniDiffusionConfig(model="x", vae_use_tiling=True))
     mocker.patch.object(worker, "prepare_vae_tile_runners", side_effect=RuntimeError("capture OOM"))
     retire = mocker.spy(worker, "unregister_vae_tile_runners")
     report = setup_vae_tile_runners(worker)
@@ -320,7 +307,7 @@ def image_vae(mocker: MockerFixture):
     return vae
 
 
-def _image_worker(vae, mocker, k=3):
+def _image_worker(vae, mocker):
     mocker.patch(
         "vllm_omni.diffusion.vae_tile_serving.create_vae_tile_backend",
         side_effect=lambda *args, **kwargs: ControlledBackend(),
@@ -330,7 +317,6 @@ def _image_worker(vae, mocker, k=3):
     worker.od_config = OmniDiffusionConfig(
         model="x",
         vae_use_tiling=True,
-        vae_tile_batch_size=k,
         additional_config={"diffusion_kv_profile_height": 16, "diffusion_kv_profile_width": 16},
     )
     worker.model_runner = SimpleNamespace(pipeline=SimpleNamespace(vae=vae))
@@ -405,8 +391,8 @@ def test_hunyuan_image_roundtrip_and_owned_outputs(image_vae, mocker, distribute
 
         def execute(tensor, operator, broadcast_result):
             tasks, grid = operator.split(tensor)
-            calls.append(operator.execute_local)
-            outputs = dict(operator.execute_local(tasks))
+            calls.append(operator.exec_many)
+            outputs = dict(dispatch_tiles(tasks, operator.exec, operator.exec_many, operator.planner))
             return operator.merge({t.grid_coord: outputs[t.tile_id] for t in tasks}, grid)
 
         mocker.patch.object(vae, "is_distributed_enabled", return_value=True)
@@ -414,11 +400,11 @@ def test_hunyuan_image_roundtrip_and_owned_outputs(image_vae, mocker, distribute
 
     posterior = vae.encode(image).latent_dist
     actual = vae.decode(latent).sample
-    assert calls == ([enc.run, dec.run] if distributed else [])
+    assert calls == ([enc.exec_many, dec.exec_many] if distributed else [])
     for runner in (enc, dec):
         assert runner.last_run["tiles"] == 9
-        assert runner.last_run["full_batches"] == 1
-        assert runner.last_run["tail_batches"] == 4
+        assert runner.last_run["full_batches"] == 4
+        assert runner.last_run["tail_batches"] == 0
     vae.encode(image + 1)
     vae.decode(latent + 1)
     torch.testing.assert_close(posterior.parameters, native.parameters, atol=1e-4, rtol=1e-4)
@@ -473,7 +459,7 @@ def test_setup_preserves_batching_on_platform_without_graph(image_vae, mocker):
     assert report and len(report["prepared"]) == 2
     for runner in (image_vae.vae_tile_encode_runner, image_vae.vae_tile_runner):
         assert not runner.contract.capture_safe and runner.prepared_report is not None
-        assert runner.limits.batch_size == 3
+        assert runner.limits.batch_size == "auto"
 
 
 def test_worker_shutdown_retires_both_runners_before_teardown(image_vae, mocker):
@@ -598,10 +584,26 @@ def test_encoder_receives_only_budget_left_after_decoder_capture(image_vae, mock
     assert getattr(image_vae, "vae_tile_encode_runner", None) is None
 
 
-def test_auto_works_without_hunyuan_type_check(image_vae, mocker):
-    worker = _image_worker(image_vae, mocker, k="auto")
-    worker.model_runner.pipeline.vae = SimpleNamespace(get_tile_operations=image_vae.get_tile_operations)
+def test_generic_vae_auto_batch_without_model_registration(mocker):
+    class ImageVae(DistributedVaeMixin):
+        supports_tile_batch_decode = True
+        supports_tile_batch_encode = True
+        config = SimpleNamespace(ffactor_spatial=1, in_channels=3, latent_channels=3)
+        encoder = torch.nn.Conv3d(3, 3, 1)
+        decoder = torch.nn.Conv3d(3, 3, 1)
+
+        def tile_split(self, x):
+            return [TileTask(i, (i,), part) for i, part in enumerate(x.chunk(4, dim=-1))], None
+
+        encode_tile_split = tile_split
+
+    vae = ImageVae()
+    worker = _image_worker(vae, mocker)
     report = setup_vae_tile_runners(worker)
     assert report and not report["failed"]
-    for runner in (image_vae.vae_tile_runner, image_vae.vae_tile_encode_runner):
-        assert sorted(runner.prepared_report.batch_sizes.values()) == [1, 2, 2, 4]
+    tasks, _ = vae.tile_split(torch.randn(1, 3, 1, 16, 16))
+    for runner, module in ((vae.vae_tile_runner, vae.decoder), (vae.vae_tile_encode_runner, vae.encoder)):
+        assert list(runner.prepared_report.batch_sizes.values()) == [4]
+        for tile_id, output in runner.run(tasks):
+            torch.testing.assert_close(output, module(tasks[tile_id].tensor))
+        assert runner.last_run["units"] == 1

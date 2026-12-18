@@ -249,6 +249,12 @@ class DistributedVaeExecutor:
 
 
 class DistributedVaeMixin:
+    supports_tile_batch_decode = False
+    supports_tile_batch_encode = False
+
+    def tile_input_dtype(self, direction, config, autocast_dtype):
+        return None
+
     def attach_vae_tile_runner(self, runner) -> None:
         self.vae_tile_runner = runner
 
