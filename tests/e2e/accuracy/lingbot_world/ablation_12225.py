@@ -15,7 +15,11 @@ four-card allocation:
      replaying the recorded noise, with the temporary head probe gathering the
      hidden states before the head. Generation output `gather/` and trace
      `trace_gather/`.
-  3. `sp1` -- a derived explicit `a2_sp1` profile on one card, replaying that
+  3. `pad` -- the same `a2_sp4` profile again, on the same four cards, replaying
+     the same recorded noise, with the stock phase 4 and gather left in place and
+     only the head's own GEMM padded from this rank's 1170 tokens to the global
+     4680. Generation output `pad/` and trace `trace_pad/`.
+  4. `sp1` -- a derived explicit `a2_sp1` profile on one card, replaying that
      recorded noise. Generation output `sp1/` and trace `trace_sp1/`.
 
 Each stage runs the unchanged capture entrypoint inside its own hash-checked
@@ -24,16 +28,20 @@ untouched. `install_trace.install` wraps the denoising loop inside that copy,
 dumping per-chunk tensors into the stage's trace directory;
 `sp1_stage.install_staging` additionally stages the SP1 copy, and
 `head_probe.install_head` instruments the head in every copy -- only the
-`gather` copy additionally gathers before it. All three stages keep all four
-cards visible: only the deploy profile narrows the engine to one rank, so the
-hardware contract, the allocation and the cleanup gate are unchanged.
+`gather` copy additionally gathers before it, and only the `pad` copy pads the
+head's GEMM. `timed.install_timing` is installed in the three SP4-topology
+stages, which also run with `LB_TIMED=1`; the SP1 stage runs with `LB_TIMED=0`
+and no timing patch. All four stages keep all four cards visible: only the
+deploy profile narrows the engine to one rank, so the hardware contract, the
+allocation and the cleanup gate are unchanged.
 
-Captures one boardwalk-42 video per stage plus all three traces: no score gate
+Captures one boardwalk-42 video per stage plus all four traces: no score gate
 is applied here. The run fails unless every generation is complete and clean,
 the expected trace file sets are exact, every rank wrote one head record per
-measured probe, the allocation is identical across stages, and all nine rank
-manifests (four SP4 ranks, four gather ranks and the single SP1 rank) agree on
-every normalized noise hash. Remove this helper with the diagnostic PR.
+measured probe, the allocation is identical across stages, and all thirteen rank
+manifests (four SP4 ranks, four gather ranks, four pad ranks and the single SP1
+rank) agree on every normalized noise hash. Remove this helper with the
+diagnostic PR.
 """
 
 from __future__ import annotations
@@ -64,9 +72,12 @@ SP1_DEPLOY_NAME = "lingbot_world_v2_stepwise_a2_sp1_12225.yaml"
 SP4_TOPOLOGY = {"devices": "0,1,2,3", "sequence_parallel_size": 4, "ulysses_degree": 4}
 SP1_TOPOLOGY = {"devices": "0", "sequence_parallel_size": 1, "ulysses_degree": 1}
 MODES = ("post", "pre")
-# The capture first, then both replays of it; `gather` must not run before the
+# The capture first, then the three replays of it; no replay may run before the
 # noise it replays exists.
-STAGES = ("sp4", "gather", "sp1")
+STAGES = ("sp4", "gather", "pad", "sp1")
+# The stages that keep the SP4 topology. They carry the timing patch and run
+# with LB_TIMED=1; the SP1 stage takes neither.
+TIMED_STAGES = ("sp4", "gather", "pad")
 # PR #12116 HEAD; `post` is this source unchanged, `pre` is the #10621 inverse.
 SOURCE_URL = "https://github.com/vllm-project/vllm-omni.git"
 SOURCE_REVISION = "7177262ad8d75b5d793c2492bd2f0c370285f708"
@@ -85,6 +96,36 @@ TRACE_DRAWS = 120
 # One head-probe record per measured probe, per rank: the head probe is inert
 # outside the traced begin()/finish() windows.
 HEAD_ROWS = TRACE_CHUNKS * TRACE_STEPS
+# The outer Buildkite build's own provenance, snapshotted here -- before any
+# stage environment is pointed at the source revision under test -- and handed
+# to every stage under the LB_ names. The capture overwrites BUILDKITE_COMMIT
+# with the pinned revision it attests, so the real outer commit would otherwise
+# be unavailable to the stage; the branch, build number, PR and pipeline are
+# read from the standard Buildkite settings and forwarded verbatim.
+BUILD_ENVIRONMENT = {
+    "LB_BUILD_SHA": "BUILDKITE_COMMIT",
+    "LB_BUILD_BRANCH": "BUILDKITE_BRANCH",
+    "LB_BUILD_NUMBER": "BUILDKITE_BUILD_NUMBER",
+    "LB_PR": "BUILDKITE_PULL_REQUEST",
+    "LB_PIPELINE": "BUILDKITE_PIPELINE_SLUG",
+}
+
+
+def _build_metadata() -> dict[str, str]:
+    """The outer build's provenance under the LB_ names.
+
+    Unset or empty settings are dropped rather than forwarded as "", so a local
+    run outside Buildkite passes none of these instead of passing blanks.
+    """
+    metadata: dict[str, str] = {}
+    for name, source in BUILD_ENVIRONMENT.items():
+        value = os.environ.get(source)
+        if value:
+            metadata[name] = value
+    return metadata
+
+
+BUILD_METADATA = _build_metadata()
 # The outer image tag, recorded before the capture environment is pointed at the
 # source revision under test.
 BUILD_COMMIT = os.environ.get("BUILDKITE_COMMIT")
@@ -369,12 +410,12 @@ def verify_trace(trace: Path, *, ranks: int, noise: bool) -> dict:
 
 
 def compare_hashes(plans: dict[str, dict]) -> dict:
-    """Compare the normalized noise hashes of all nine traced ranks.
+    """Compare the normalized noise hashes of all thirteen traced ranks.
 
-    The four SP4 capture ranks, the four gather replay ranks and the single SP1
-    replay rank must record the same initial draw and the same 120 re-noise
-    draws; the manifests are also checked for the rank, world size and mode each
-    stage must report.
+    The four SP4 capture ranks, the four gather replay ranks, the four pad
+    replay ranks and the single SP1 replay rank must record the same initial
+    draw and the same 120 re-noise draws; the manifests are also checked for the
+    rank, world size and mode each stage must report.
     """
     records = {
         f"{name}:rank{rank}": read_json(plans[name]["trace"] / f"rank{rank}.json")
@@ -466,8 +507,8 @@ def stage_plans(mode: str, output: Path, profiles: dict[str, dict]) -> dict[str,
     """Per-stage output, trace root, replay source and expected topology.
 
     The SP4 stage keeps this helper's original layout -- `<mode>/` beside
-    `trace/` -- so only the gather and SP1 stages add paths. Both replays read
-    their pinned noise from the capture's trace root.
+    `trace/` -- so only the gather, pad and SP1 stages add paths. All three
+    replays read their pinned noise from the capture's trace root.
     """
     output = output.resolve()
     capture_trace = output / "trace"
@@ -490,6 +531,20 @@ def stage_plans(mode: str, output: Path, profiles: dict[str, dict]) -> dict[str,
             "profile": profiles["gather"],
             "output": output / "gather",
             "trace": output / "trace_gather",
+            "replay": capture_trace,
+            "world_size": TRACE_RANKS,
+            "ranks": TRACE_RANKS,
+            "noise": False,
+        },
+        # Also byte-identical to the SP4 stage apart from the pinned noise and
+        # the paths -- the same `a2_sp4` profile, deploy config and four-card
+        # topology, and the product's own phase 4 and gather -- so only the
+        # head probe's padded GEMM distinguishes the two.
+        "pad": {
+            "stage": "pad",
+            "profile": profiles["pad"],
+            "output": output / "pad",
+            "trace": output / "trace_pad",
             "replay": capture_trace,
             "world_size": TRACE_RANKS,
             "ranks": TRACE_RANKS,
@@ -544,14 +599,28 @@ def run_stage(plan: dict, mode: str, checkout: Path, args: argparse.Namespace) -
             from .sp1_stage import install_staging
 
             install_staging(source)
-        # Last, so both anchors are matched against the fully patched copy. Only
-        # the gather stage moves the SP output gather ahead of the head; every
-        # stage records the head's exact input, conditioning and output bytes.
+        # After the trace and staging patches, so every anchor is matched
+        # against the fully patched copy. Only the gather stage moves the SP
+        # output gather ahead of the head and only the pad stage pads the head's
+        # own GEMM -- the two are mutually exclusive and no stage takes both;
+        # every stage records the head's exact input, conditioning and output
+        # bytes.
         from .head_probe import install_head
 
         gather_first = stage == "gather"
-        install_head(source, gather_first=gather_first)
+        pad = stage == "pad"
+        install_head(source, gather_first=gather_first, pad=pad)
         record["gather_first"] = gather_first
+        record["pad"] = pad
+        # Last, and only for the three stages that keep the SP4 topology. The
+        # timing patch is owned by its own assignment; this helper only installs
+        # it and arms it through LB_TIMED.
+        timed = stage in TIMED_STAGES
+        if timed:
+            from .timed import install_timing
+
+            install_timing(source)
+        record["timed"] = timed
         trace = plan["trace"]
         record["trace"] = trace.as_posix()
         profile_path = source / PROFILE
@@ -572,7 +641,8 @@ def run_stage(plan: dict, mode: str, checkout: Path, args: argparse.Namespace) -
         record["expect_sp"] = plan["world_size"]
         if args.dry_run:
             print(
-                f"[{label}] dry run: deltas verified, trace and head probe installed, profile written, capture skipped",
+                f"[{label}] dry run: deltas verified, trace and head probe"
+                f"{' and timing' if timed else ''} installed, profile written, capture skipped",
                 flush=True,
             )
             return {**record, "dry_run": True}
@@ -583,11 +653,15 @@ def run_stage(plan: dict, mode: str, checkout: Path, args: argparse.Namespace) -
         # revision rather than the outer image tag.
         environment = {
             **os.environ,
+            **BUILD_METADATA,
             "PYTHONPATH": os.pathsep.join(paths),
             "BUILDKITE_COMMIT": SOURCE_REVISION,
             "LB_TRACE": str(trace),
             "LB_CHUNKS": str(TRACE_CHUNKS),
             "LB_EXPECT_SP": str(plan["world_size"]),
+            # Armed for the three SP4-topology stages, explicitly disarmed for
+            # SP1, so no stage falls back to an inherited setting.
+            "LB_TIMED": "1" if timed else "0",
         }
         if plan["replay"] is None:
             # A capture must draw its own noise, even if the job inherited a pin.
@@ -595,6 +669,8 @@ def run_stage(plan: dict, mode: str, checkout: Path, args: argparse.Namespace) -
         else:
             environment["LB_REPLAY"] = str(plan["replay"])
         result = subprocess.run(command, cwd=source, env=environment, check=False)
+        if timed:
+            record["timing"] = read_json(output / "candidate" / "boardwalk-42" / "timing-status.json")
         return {**record, **summarize(output, result.returncode, profile["cases"])}
     finally:
         if args.keep_work:
@@ -639,6 +715,9 @@ def main() -> int:
         "issue": 12225,
         "source_revision": SOURCE_REVISION,
         "build_commit": BUILD_COMMIT,
+        # The outer Buildkite provenance each stage is handed, so an uploaded
+        # capture can be traced back to the build that produced it.
+        "build": BUILD_METADATA,
         "dry_run": args.dry_run,
         "mode": mode,
         "stages": {},
@@ -647,8 +726,8 @@ def main() -> int:
     write_json(summary_path, summary)
     checkout = verified_source(args.source.resolve()) if args.source else fetch_source(args.work_dir)
     profile = ablation_profile(checkout)
-    # `gather` is the SP4 profile itself, not a copy of it.
-    profiles = {"sp4": profile, "gather": profile, "sp1": sp1_profile(profile)}
+    # `gather` and `pad` are the SP4 profile itself, not copies of it.
+    profiles = {"sp4": profile, "gather": profile, "pad": profile, "sp1": sp1_profile(profile)}
     summary["cases"] = [case["id"] for case in profile["cases"]]
     summary["lingbot_profiles"] = {name: profiles[name]["lingbot_profile"] for name in STAGES}
     # Both profiles are saved so the uploaded captures can be scored later with
@@ -696,6 +775,7 @@ def main() -> int:
             failures.append(f"{name}: {arm['error']}")
         elif not args.dry_run:
             for reason, satisfied in (
+                ("timing failed", name not in TIMED_STAGES or (arm.get("timing") or {}).get("passed")),
                 ("generation incomplete", arm.get("complete")),
                 ("device cleanup did not pass", arm.get("cleanup_passed")),
                 ("case output incomplete", arm.get("cases_complete")),

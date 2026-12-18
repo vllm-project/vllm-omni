@@ -2,15 +2,18 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Temporary #12358 head probe: exact-byte digests around ``_LingBotHead``.
 
-``install_head(root, gather_first=...)`` patches ``lingbot_world/transformer.py``
-*in an isolated checkout only* and appends the recording helper to the
-``lingbot_trace.py`` copy ``install_trace.install`` already placed at that
-checkout's root. Call it after ``install_trace.install`` and after the optional
-``sp1_stage.install_staging``: both anchors here are untouched by those patches,
-but the ``lingbot_trace`` module alias and the trace state they install are what
-this probe records through.
+``install_head(root, gather_first=..., pad=...)`` patches
+``lingbot_world/transformer.py`` *in an isolated checkout only* and appends the
+recording helper to the ``lingbot_trace.py`` copy ``install_trace.install``
+already placed at that checkout's root. Call it after ``install_trace.install``
+and after the optional ``sp1_stage.install_staging``: all anchors here are
+untouched by those patches, but the ``lingbot_trace`` module alias and the trace
+state they install are what this probe records through.
 
-Two independent edits, each an exactly-once replacement that fails closed:
+Each edit is an exactly-once replacement that fails closed. The ``head`` edit
+lands in every stage; ``gather_first`` and ``pad`` are mutually exclusive stage
+options layered on top of it, and the stages that take neither keep the
+product's own phase 4 and head.
 
 ``head`` (every stage)
     Digest the four tensors of one head evaluation -- the full ``hidden_states``
@@ -24,10 +27,22 @@ Two independent edits, each an exactly-once replacement that fails closed:
     runs on all ranks (``tokens_per_frame=None``, ``token_offset=0``), there is
     no second gather, and the original projected-shape check is left in place.
 
+``pad`` (the ``pad`` stage only)
+    Leave phase 4, its stock head call and its stock gather exactly as the
+    product has them, and change only what the head does between the local
+    normalization and ``_linear_fp32``: zero rows are appended along M to this
+    rank's ``[1, 1170, 5120]`` FP32 shard to make ``[1, 4680, 5120]``, the full
+    projection runs over all of those rows with the same weight and bias, and
+    the leading 1170 rows -- the rank's own tokens -- are sliced back out
+    contiguously. This is unconditional, so every call takes it: the warmups and
+    the clean-x0 KV commits included. The probe keeps hashing the original local
+    ``normalized`` and the sliced output, so its rows stay directly comparable
+    with the other stages', and the geometry of every step is asserted.
+
 No collective and no private data is added: the probe writes hashes plus the AR
 chunk and denoise step of the measured probe it belongs to.
 
-Usage: ``python head_probe.py /path/to/isolated/checkout [--gather-first]``
+Usage: ``python head_probe.py /path/to/isolated/checkout [--gather-first | --pad]``
 
 Verified against vllm-omni #12116 (7177262ad).
 """
@@ -47,12 +62,52 @@ TRACE_SENTINEL = "_TRACE = _Trace()"
 
 TRANSFORMER = ("vllm_omni", "diffusion", "models", "lingbot_world", "transformer.py")
 
+# One SP4 rank's token shard, the global token count of one forward, and the
+# model width -- the geometry the pad edit asserts on every call.
+SHARD_TOKENS = 1170
+GLOBAL_TOKENS = 4680
+HIDDEN_DIM = 5120
+
 # --- _LingBotHead.forward tail: the four tensors of one head evaluation. ----
 _HEAD_OLD = """            normalized = normalized * (1 + scale) + shift
         return _linear_fp32(self.head, normalized)"""
 
 _HEAD_NEW = """            normalized = normalized * (1 + scale) + shift
         projected = _linear_fp32(self.head, normalized)
+        lingbot_trace.head_probe(hidden_states, timestep_embedding, normalized, projected, self.head)
+        return projected"""
+
+# --- pad stage only: widen the head's own GEMM, keep the stock gather. ------
+# Replaces the same tail as ``_HEAD_NEW``, so exactly one of the two is applied.
+_PAD_NEW = f"""            normalized = normalized * (1 + scale) + shift
+        # #12358 pad arm: this rank's own [1, {SHARD_TOKENS}, {HIDDEN_DIM}] FP32 token shard is
+        # padded with zero rows along M to the global {GLOBAL_TOKENS}-token count, one projection
+        # runs over all of those rows with the same weight and bias, and the
+        # leading {SHARD_TOKENS} rows are sliced back out and made contiguous. Phase 4 and
+        # its gather are the product's own. Unconditional, so every call takes
+        # this path: the warmups and the clean-x0 KV commits included.
+        if normalized.shape != (1, {SHARD_TOKENS}, {HIDDEN_DIM}) or normalized.dtype != torch.float32:
+            raise RuntimeError(
+                "LingBot #12358 pad arm needs a [1, {SHARD_TOKENS}, {HIDDEN_DIM}] FP32 normalized shard, got "
+                f"{{tuple(normalized.shape)}} {{normalized.dtype}}."
+            )
+        padded = torch.cat(
+            (normalized, normalized.new_zeros((1, {GLOBAL_TOKENS} - {SHARD_TOKENS}, {HIDDEN_DIM}))),
+            dim=1,
+        )
+        if padded.shape != (1, {GLOBAL_TOKENS}, {HIDDEN_DIM}) or padded.dtype != normalized.dtype:
+            raise RuntimeError(
+                "LingBot #12358 pad arm built "
+                f"{{tuple(padded.shape)}} {{padded.dtype}}, expected [1, {GLOBAL_TOKENS}, {HIDDEN_DIM}] FP32."
+            )
+        projected = _linear_fp32(self.head, padded)[:, :{SHARD_TOKENS}].contiguous()
+        if projected.shape[:2] != (1, {SHARD_TOKENS}) or not projected.is_contiguous():
+            raise RuntimeError(
+                "LingBot #12358 pad arm sliced "
+                f"{{tuple(projected.shape)}}, expected the leading {SHARD_TOKENS} rows contiguously."
+            )
+        # The original local ``normalized`` and the sliced output, so these rows
+        # stay comparable with the stages that do not pad.
         lingbot_trace.head_probe(hidden_states, timestep_embedding, normalized, projected, self.head)
         return projected"""
 
@@ -170,13 +225,19 @@ def _replace_once(path: Path, text: str, old: str, new: str) -> str:
     return text.replace(old, new)
 
 
-def install_head(root: Path, *, gather_first: bool = False) -> None:
+def install_head(root: Path, *, gather_first: bool = False, pad: bool = False) -> None:
     """Patch the isolated checkout at ``root`` in place.
 
     ``gather_first`` additionally rewrites phase 4 to gather before the head; it
-    belongs to the ``gather`` stage alone, and the ``sp4`` and ``sp1`` stages
-    must keep the product's own phase 4 for the comparison to mean anything.
+    belongs to the ``gather`` stage alone. ``pad`` instead leaves phase 4 and its
+    gather untouched and pads the head's own GEMM to the global token count; it
+    belongs to the ``pad`` stage alone. The two change the same arrangement in
+    two different ways, so they are mutually exclusive, and the ``sp4`` and
+    ``sp1`` stages must take neither -- they keep the product's own phase 4 and
+    head for the comparison to mean anything.
     """
+    if gather_first and pad:
+        raise ValueError("gather_first and pad are mutually exclusive; each belongs to a single stage")
     root = root.resolve()
     trace_module = root / TRACE_MODULE
     if not trace_module.is_file():
@@ -193,7 +254,7 @@ def install_head(root: Path, *, gather_first: bool = False) -> None:
         raise RuntimeError(f"{path} already carries the head probe; start from a clean checkout")
     if TRACE_MARKER not in text:
         raise RuntimeError(f"{path} is not instrumented; run install_trace.install() before install_head()")
-    text = _replace_once(path, text, _HEAD_OLD, _HEAD_NEW)
+    text = _replace_once(path, text, _HEAD_OLD, _PAD_NEW if pad else _HEAD_NEW)
     if gather_first:
         text = _replace_once(path, text, _GATHER_OLD, _GATHER_NEW)
     # The transformer already imports ``lingbot_trace`` through install_trace's
@@ -203,7 +264,7 @@ def install_head(root: Path, *, gather_first: bool = False) -> None:
     trace_module.write_text(trace_text + _TRACE_HELPER)
     path.write_text(text)
     print(
-        f"head probe installed in {path} (gather_first={gather_first}) and appended to {trace_module}",
+        f"head probe installed in {path} (gather_first={gather_first}, pad={pad}) and appended to {trace_module}",
         flush=True,
     )
 
@@ -211,9 +272,11 @@ def install_head(root: Path, *, gather_first: bool = False) -> None:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Install the temporary #12358 head probe.")
     parser.add_argument("root", type=Path, help="checkout root of the isolated copy")
-    parser.add_argument("--gather-first", action="store_true", help="also gather before the head (gather stage only)")
+    arrangement = parser.add_mutually_exclusive_group()
+    arrangement.add_argument("--gather-first", action="store_true", help="also gather before the head (gather stage)")
+    arrangement.add_argument("--pad", action="store_true", help="pad the head's GEMM to 4680 tokens (pad stage)")
     args = parser.parse_args(argv)
-    install_head(args.root, gather_first=args.gather_first)
+    install_head(args.root, gather_first=args.gather_first, pad=args.pad)
     return 0
 
 

@@ -648,10 +648,9 @@ steps:
           - buildkite-agent artifact download "tests/e2e/accuracy/results/lingbot_world/npu-capture/**" . --step lingbot-npu-nightly-accuracy-data || echo "Accuracy data download failed; each test will validate its required inputs"
           - pytest -sv tests/e2e/accuracy/lingbot_world/test_precision.py tests/e2e/accuracy/lingbot_world/test_wbench.py tests/e2e/accuracy/lingbot_world/test_vbench.py --lingbot-profile=tests/e2e/accuracy/lingbot_world/configs/npu.json --lingbot-generation=tests/e2e/accuracy/results/lingbot_world/npu-capture --lingbot-output=tests/e2e/accuracy/results/lingbot_world/npu --run-level full_model
       # Temporary diagnostic for https://github.com/vllm-project/vllm-omni/issues/12225:
-      # Same 910B3 allocation and pinned #12116 source for all three arms.
-      # Replay the stock SP4 draws on SP4 with gather before the head and
-      # on SP1 with CPU-backed weights. Compare exact head tensor digests.
-      - label: ":microscope: LingBot World · #12225 SP4 gather before output head · 910B3"
+      # Same allocation, snapshot and boardwalk noise for four head variants.
+      # Separate exact traces from three untraced serving measurements per SP4 arm.
+      - label: ":microscope: LingBot World · #12225 SP4 padded head correctness and performance · 910B3"
         key: lingbot-12225-ablation
         source_file_dependencies: [lingbot_world_accuracy, ci_npu]
         timeout_in_minutes: 180

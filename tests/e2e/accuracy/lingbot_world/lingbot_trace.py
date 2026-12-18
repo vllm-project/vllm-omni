@@ -16,6 +16,17 @@ Environment
                latent frames, so pipeline warmups are skipped entirely.
                ``LB_CHUNKS=2`` replays the first six latent frames of a 120
                frame capture (the saved arrays are sliced down).
+``LB_TIMED``   ``1`` => timed mode, for the SP4 arms only. The first full
+               session is traced exactly as before and, while it runs, the
+               initial draw and all ``3*CHUNKS`` re-noise draws are cached as
+               immutable on-device clones. Every later full session replays
+               that cache: no hashing, no tracing, no writing, no host copy and
+               no synchronization, so the session carries only the engine's own
+               work. Shape, dtype and device of each replayed draw must match
+               the draw it replaces, and every full session must consume
+               exactly ``3*CHUNKS`` draws. Warmups stay inert and never disturb
+               the cache. Unset (or ``0``) => the module behaves exactly as it
+               did before, which is what the SP1 replay uses.
 ``LB_EXPECT_SP``  expected sequence-parallel world size of the traced run (for
                example ``4`` for the SP4 capture, ``1`` for the SP1 replay). The
                armed run fails unless ``torch.distributed.get_world_size()``
@@ -58,6 +69,16 @@ def _env_dir(name: str) -> Path | None:
     return Path(value) if value else None
 
 
+def _env_flag(name: str) -> bool:
+    """Strict on/off setting: ``1`` enables, unset/empty/``0`` disables."""
+    value = os.environ.get(name, "")
+    if value in ("", "0"):
+        return False
+    if value == "1":
+        return True
+    raise RuntimeError(f"lingbot_trace: {name} must be 0 or 1, got {value!r}")
+
+
 def _env_size(name: str) -> int | None:
     """Positive integer environment setting, or None when unset/empty."""
     value = os.environ.get(name)
@@ -81,6 +102,7 @@ class _Trace:
         self.chunks = int(os.environ.get("LB_CHUNKS", "40"))
         self.expect_sp = _env_size("LB_EXPECT_SP")
         self.enabled = self.out is not None
+        self.timed = _env_flag("LB_TIMED")
         self.rank = 0
         self.world_size = 1  # actual traced world size, resolved per armed run
         self.armed = False  # a matching (non-warmup) initial draw was seen
@@ -96,6 +118,15 @@ class _Trace:
         self.pending: dict[str, np.ndarray] = {}
         self._index_cache: dict[tuple[torch.device, str], torch.Tensor] = {}
         self._initial_npy: np.ndarray | None = None
+        # Timed mode: on-device clones of the traced session's draws, plus the
+        # bookkeeping that keeps replayed sessions honest. Never cleared, so a
+        # warmup between two measured sessions cannot lose the cache.
+        self.replaying = False  # inside a session served from the cache
+        self._cached_initial: torch.Tensor | None = None
+        self._cached_renoise: list[torch.Tensor] = []
+        self._cache_ready = False
+        self._session_kind = "none"  # last full session: none | trace | replay
+        self._session_draws = 0  # re-noise draws that session consumed
         if self.enabled:
             assert self.out is not None
             self.out.mkdir(parents=True, exist_ok=True)
@@ -203,6 +234,57 @@ class _Trace:
         if self.expect_sp is not None and self.world_size != self.expect_sp:
             raise RuntimeError(f"lingbot_trace: traced world size {self.world_size}, expected {self.expect_sp}")
 
+    # ── timed replay cache ───────────────────────────────────────────────
+
+    @property
+    def draws(self) -> int:
+        """Re-noise draws one full session must consume."""
+        return FRAMES_PER_CHUNK * self.chunks
+
+    def _check_session(self) -> None:
+        """Every full session must have consumed exactly ``draws`` draws."""
+        if self._session_kind != "none" and self._session_draws != self.draws:
+            raise RuntimeError(
+                f"lingbot_trace: the previous {self._session_kind} session used {self._session_draws} "
+                f"re-noise draws, expected {self.draws}"
+            )
+
+    def _cache(self, x: torch.Tensor) -> torch.Tensor:
+        """Immutable on-device clone of a draw exactly as the traced run used it."""
+        return self._canonical(x).detach().clone().requires_grad_(False)
+
+    def _match(self, cached: torch.Tensor, like: torch.Tensor, name: str) -> torch.Tensor:
+        """Hand back a cached draw in ``like``'s layout; shape/dtype/device gated.
+
+        ``reshape`` only restores an optional leading singleton batch, so it is
+        a view of the cached storage: no copy, no host traffic, no sync.
+        """
+        target = self._canonical(like)
+        if tuple(cached.shape) != tuple(target.shape) or cached.dtype != like.dtype or cached.device != like.device:
+            raise RuntimeError(
+                f"lingbot_trace: cached {name} is {tuple(cached.shape)} {cached.dtype} on {cached.device}, "
+                f"replacing {tuple(like.shape)} {like.dtype} on {like.device}"
+            )
+        return cached if tuple(cached.shape) == tuple(like.shape) else cached.reshape(like.shape)
+
+    def _replay_initial(self, x: torch.Tensor) -> torch.Tensor:
+        """Open a cached session: inert trace, no topology resolve, no I/O."""
+        assert self._cached_initial is not None
+        self.armed = False  # no head/layer sampling and no dumping while timed
+        self.active = False
+        self.replaying = True
+        self._session_kind = "replay"
+        self._session_draws = 0
+        return self._match(self._cached_initial, x, "initial")
+
+    def _replay_renoise(self, x: torch.Tensor) -> torch.Tensor:
+        index = self._session_draws
+        if index >= len(self._cached_renoise):
+            raise RuntimeError(f"lingbot_trace: a replayed session asked for draw {index}, only {self.draws} cached")
+        cached = self._cached_renoise[index]
+        self._session_draws = index + 1
+        return self._match(cached, x, f"r{index:03d}")
+
     # ── noise ────────────────────────────────────────────────────────────
 
     def initial(self, x: torch.Tensor) -> torch.Tensor:
@@ -210,13 +292,20 @@ class _Trace:
             return x
         target = self._canonical(x)
         if target.ndim != 4 or int(target.shape[1]) != FRAMES_PER_CHUNK * self.chunks:
-            # Warmup (or a differently sized rollout): stay inert for the whole run.
+            # Warmup (or a differently sized rollout): stay inert for the whole
+            # run. The timed cache and the last full session's count survive.
             self.armed = False
             self.active = False
+            self.replaying = False
             return x
+        if self.timed:
+            self._check_session()
+            if self._cache_ready:
+                return self._replay_initial(x)
         self._resolve_topology(x)
         self.armed = True
         self.active = False
+        self.replaying = False
         self.renoise_index = 0
         self.renoise_hashes = []
         self.hashes_written = False
@@ -224,10 +313,19 @@ class _Trace:
         self.initial_hash = self._sha256(self._canonical(used))
         if self.replay is None and self.writer:
             np.save(self._path("initial.npy"), np.ascontiguousarray(self._canonical(used).detach().to("cpu").numpy()))
+        if self.timed:
+            self._cached_initial = self._cache(used)
+            self._cached_renoise = []
+            self._session_kind = "trace"
+            self._session_draws = 0
         return used
 
     def renoise(self, x: torch.Tensor) -> torch.Tensor:
-        if not self.enabled or not self.armed:
+        if not self.enabled:
+            return x
+        if self.replaying:
+            return self._replay_renoise(x)
+        if not self.armed:
             return x
         name = f"r{self.renoise_index:03d}.npy"
         used = self._load(name, x) if self.replay is not None else x
@@ -236,6 +334,10 @@ class _Trace:
             np.save(self._path(name), np.ascontiguousarray(self._canonical(used).detach().to("cpu").numpy()))
         self.renoise_index += 1
         self._write_hashes()
+        if self.timed and self._session_kind == "trace":
+            self._cached_renoise.append(self._cache(used))
+            self._session_draws = len(self._cached_renoise)
+            self._cache_ready = self._session_draws == self.draws
         return used
 
     # ── activation trace ─────────────────────────────────────────────────
