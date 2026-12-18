@@ -8,6 +8,7 @@ from abc import ABC, abstractmethod
 from collections import deque
 from collections.abc import Iterable
 from dataclasses import fields
+from typing import Any
 
 from vllm.config import VllmConfig
 from vllm.logger import init_logger
@@ -92,7 +93,7 @@ class BaseScheduler(ABC):
         self.max_num_running_reqs: int = 1
         self._prefetch_enabled: bool = False
         self._diffusion_kv_manager: DiffusionKVCacheManager | None = None
-        self._kv_connector = None
+        self._kv_connector: Any = None
         self._kv_transfer_request_ids: set[str] = set()
         self._kv_finished_request_ids: set[str] = set()
         self._kv_loading_request_ids: set[str] = set()
@@ -196,9 +197,10 @@ class BaseScheduler(ABC):
             if not self._runs_denoising:
                 request.sampling_params.attention_schedule = None
                 request.sampling_params.attention_sigma_schedule = None
+            default_schedule = self.od_config.diffusion_attention_schedule if self.od_config is not None else None
             validate_request_attention_schedules(
                 request.sampling_params,
-                self.od_config.diffusion_attention_schedule,
+                default_schedule,
             )
         except (TypeError, ValueError) as exc:
             raise InvalidAttentionScheduleError(str(exc)) from exc
@@ -366,7 +368,7 @@ class BaseScheduler(ABC):
             # combining A+B would make A's completion depend on B's bytes.
             self._try_native_prefetch()
             prefetch_finished_ids = self._kv_finished_request_ids - scheduler_output.kv_finished_request_ids
-            if self._kv_transfer_request_ids or prefetch_finished_ids:
+            if (self._kv_transfer_request_ids or prefetch_finished_ids) and self._kv_connector is not None:
                 scheduler_output.kv_prefetch_connector_metadata = self._kv_connector.build_connector_meta(
                     scheduler_output
                 )
@@ -395,7 +397,7 @@ class BaseScheduler(ABC):
         if state is None or state.is_finished() or not state.diffusion_kv_requests:
             return
         manager = self._diffusion_kv_manager
-        if manager.has_request(request_id):
+        if manager is None or self._kv_connector is None or manager.has_request(request_id):
             return
         matched_tokens = []
         for request in state.diffusion_kv_requests:
@@ -707,7 +709,7 @@ class BaseScheduler(ABC):
                 if request.kv_transfer_params:
                     self._kv_finished_request_ids.add(request.request_id)
                 block_ids = []
-                if self._diffusion_kv_manager.has_request(request_id):
+                if self._diffusion_kv_manager is not None and self._diffusion_kv_manager.has_request(request_id):
                     blocks = self._diffusion_kv_manager.native_manager.get_blocks(request.request_id)
                     block_ids = blocks.get_block_ids()[0]
                 delay_free, _ = self._kv_connector.request_finished(request, block_ids)
@@ -835,14 +837,11 @@ class BaseScheduler(ABC):
         relaxed_key = relax_step_batch_key(request, key_kwargs, self.od_config, supported=self._mixfusion_supported)
         if relaxed_key is None:
             return None
+        default_schedule = self.od_config.diffusion_attention_schedule if self.od_config is not None else None
         return StepBatchSamplingParamsKey(
-            attention_schedule=resolve_request_attention_schedule(
-                sampling, self.od_config.diffusion_attention_schedule
-            ),
+            attention_schedule=resolve_request_attention_schedule(sampling, default_schedule),
             attention_schedule_explicit=sampling.attention_schedule is not None,
-            attention_sigma_schedule=resolve_request_attention_sigma_schedule(
-                sampling, self.od_config.diffusion_attention_schedule
-            ),
+            attention_sigma_schedule=resolve_request_attention_sigma_schedule(sampling, default_schedule),
             condition_key=getattr(request, "batch_compatibility_key", None),
             lora_key=build_lora_batch_key(lora_request, getattr(sampling, "lora_scale", None)),
             use_step_execution=getattr(request, "use_step_execution", True),
