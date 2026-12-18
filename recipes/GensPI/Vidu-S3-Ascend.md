@@ -269,6 +269,11 @@ to `model_config["text_encoder_device"] = "npu:1"` and `parallelism = {}`.
 Expose two 910B4 devices. One runs video generation and the other runs
 T5Gemma and DAC audio conditioning.
 
+When DAC and Wav2Vec2 share an NPU, the pipeline loads Wav2Vec2 first.
+If DAC runs out of NPU memory while loading or encoding, it retries once
+on CPU and stays there for subsequent requests. Wav2Vec2 stays on its
+configured device and its errors propagate.
+
 For Pro, expose four 910B4 devices and keep TP4. To enable the native G16
 backbone, prepare its cache once from the local, indexed Avatar Pro
 checkpoint. Run from the repository root with Python and NumPy.
