@@ -8,7 +8,7 @@ helpers, and exercise the 3 MiB per-peer boundary, the graph-capture fallback, a
 the runner's buffer reuse across repeated calls with changing shapes.
 """
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
 from unittest.mock import ANY, Mock
 
@@ -74,8 +74,14 @@ def test_npu_gate_three_mib_boundary(seq, expected):
     assert _gate(attention, strategy, tensor, metadata) == expected
 
 
-def test_npu_gate_falls_back_during_graph_capture(monkeypatch):
+@pytest.mark.parametrize("grouped", [False, True])
+def test_npu_gate_falls_back_during_graph_capture(monkeypatch, grouped):
     attention, strategy, tensor, metadata = _case(12288)
+    if grouped:
+        strategy.qkv_head_partitions = 4
+        metadata.extra["qkv_head_partitions"] = 4
+        tensor = _NpuTensor(torch.empty(4, 12288, 2, 64, dtype=torch.bfloat16))
+    assert _gate(attention, strategy, tensor, metadata) == 2
     monkeypatch.setattr(layer, "_stream_capture_active", lambda device_type: True)
     assert _gate(attention, strategy, tensor, metadata) == 0
 
@@ -187,8 +193,8 @@ def test_runner_cache_reuses_one_instance_across_shape_changes(monkeypatch):
     assert npu_overlap.run_ulysses_overlap_npu(pg, q64, q64, q64, attn, chunks=2) is q64
     assert npu_overlap.run_ulysses_overlap_npu(pg, q128, q128, q128, attn, chunks=2) is q128
     assert configured == [
-        (64, 8, 64, 2, torch.bfloat16, None),
-        (128, 8, 64, 2, torch.bfloat16, None),
+        (64, 8, 64, 2, torch.bfloat16, 1, None),
+        (128, 8, 64, 2, torch.bfloat16, 1, None),
     ]
     assert npu_overlap._RUNNERS[(pg.group_name, torch.device("cpu"))] is fake
 
@@ -211,9 +217,9 @@ def test_ordered_chunk_sizes_control_buffers_and_wire_offsets(monkeypatch):
     torch.npu.stream = stream_context
     runner = npu_overlap.NPUOverlapUlysses(SimpleNamespace(group_name="g"), device=torch.device("cpu"))
     runner.stream.wait_event = lambda ev: None
-    runner._configure(3, 12, 2, 3, torch.float32, (1, 3, 2))
+    runner._configure(3, 12, 2, 3, torch.float32, chunk_sizes=(1, 3, 2))
     first = runner.fwd_in[0]
-    runner._configure(3, 12, 2, 3, torch.float32, (2, 3, 1))
+    runner._configure(3, 12, 2, 3, torch.float32, chunk_sizes=(2, 3, 1))
     assert first is not runner.fwd_in[0]
     assert [buf.shape[-2] for buf in runner.rev_staging] == [2, 3, 1]
     q, k, v = torch.arange(3 * 36 * 2, dtype=torch.float32).view(1, 3, 36, 2).chunk(3, dim=2)
@@ -253,5 +259,52 @@ def test_invalid_layout_never_launches_an_exchange(monkeypatch, chunk_sizes):
     _stub_npu(monkeypatch)
     runner = npu_overlap.NPUOverlapUlysses(SimpleNamespace(group_name="g"), device=torch.device("cpu"))
     with pytest.raises(ValueError, match="positive chunk sizes"):
-        runner._configure(3, 12, 2, 3, torch.float32, chunk_sizes)
+        runner._configure(3, 12, 2, 3, torch.float32, chunk_sizes=chunk_sizes)
     assert runner.layout is None
+
+
+@pytest.mark.parametrize(("seq", "expected"), [(12287, 0), (12288, 2)])
+def test_grouped_overlap_requires_metadata_and_uses_actual_peer_size(seq, expected):
+    attention, strategy, _, metadata = _case(seq)
+    strategy.qkv_head_partitions = 4
+    x = _NpuTensor(torch.empty(4, seq, 2, 64, dtype=torch.bfloat16))
+    assert _gate(attention, strategy, x, metadata) == 0
+    metadata.extra["qkv_head_partitions"] = 4
+    assert _gate(attention, strategy, x, metadata) == expected
+    strategy.ce_overlap_chunk_sizes = (1, 3)
+    assert _gate(attention, strategy, x, metadata) == 0
+
+
+@pytest.mark.parametrize("grouped", [False, True])
+def test_chunk_exchange_preserves_head_order(monkeypatch, grouped):
+    _stub_npu(monkeypatch)
+    stream = SimpleNamespace(wait_stream=lambda _: None, wait_event=lambda _: None)
+    monkeypatch.setattr(torch.npu, "Stream", lambda **kwargs: stream)
+    monkeypatch.setattr(torch.npu, "current_stream", lambda _: stream, raising=False)
+    monkeypatch.setattr(torch.npu, "stream", lambda _: nullcontext(), raising=False)
+    monkeypatch.setattr(npu_overlap.dist, "get_world_size", lambda _: 4)
+    runner = npu_overlap.NPUOverlapUlysses(object(), device=torch.device("cpu"))
+    runner._configure(5, 56, 8, 2, torch.float32, 8 if grouped else 1)
+    assert len(runner.fwd_in) == (0 if grouped else 2)
+    dense = torch.arange(3 * 5 * 56 * 8, dtype=torch.float32).view(3, 1, 5, 56, 8)
+    inputs = [x.view(5, 8, 7, 8).transpose(0, 1).contiguous() if grouped else x for x in dense]
+    calls: list[torch.Size] = []
+
+    def exchange(output, send, *, group, async_op):
+        assert async_op and send.is_contiguous()
+        if len(calls) < 6:
+            chunk, t = divmod(len(calls), 3)
+            if grouped:
+                expected = inputs[t][chunk * 4 : (chunk + 1) * 4]
+                assert send.data_ptr() == expected.data_ptr()
+            else:
+                expected = dense[t].view(5, 4, 2, 7, 8)[:, :, chunk].transpose(0, 1)
+            assert torch.equal(send.squeeze(2), expected)
+        calls.append(send.shape)
+        output.copy_(send)
+        return SimpleNamespace(wait=lambda: None)
+
+    monkeypatch.setattr(npu_overlap.dist, "all_to_all_single", exchange)
+    out = runner.run(*inputs, lambda q, k, v: q + 2 * k + 3 * v)
+    assert len(calls) == 8
+    assert torch.equal(out, dense[0] + 2 * dense[1] + 3 * dense[2])

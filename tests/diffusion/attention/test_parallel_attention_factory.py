@@ -86,6 +86,15 @@ def test_ce_overlap_chunks_are_forwarded_on_npu_over_the_default_transport(monke
     assert kwargs["ce_overlap_chunk_sizes"] is None
 
 
+@pytest.mark.parametrize("sizes,expected", [(None, 4), ([5, 9], 1)])
+def test_npu_chunk_sizes_select_qkv_layout(monkeypatch, parallel_context, sizes, expected):
+    monkeypatch.setattr(factory.current_omni_platform, "is_npu", lambda: True)
+    parallel_context.ulysses_overlap_chunks = 2
+    factory.get_forward_context().omni_diffusion_config.additional_config = {"ulysses_overlap_chunk_sizes": sizes}
+    strategy = factory.build_parallel_attention_strategy(scatter_idx=2, gather_idx=1, use_sync=False)
+    assert strategy.qkv_head_partitions == expected
+
+
 def test_explicit_npu_chunk_sizes_are_immutable(monkeypatch, parallel_context):
     monkeypatch.setattr(factory.current_omni_platform, "is_npu", lambda: True)
     parallel_context.ulysses_overlap_chunks = 3

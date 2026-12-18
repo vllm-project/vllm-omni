@@ -54,7 +54,7 @@ class NPUOverlapUlysses:
         self.fwd_in: list[torch.Tensor] = []
         self.fwd_out: list[torch.Tensor] = []
         self.rev_staging: list[torch.Tensor] = []
-        self.output: torch.Tensor | None = None
+        self.output: torch.Tensor
 
     def _configure(
         self,
@@ -63,6 +63,7 @@ class NPUOverlapUlysses:
         head_dim: int,
         chunks: int,
         dtype: torch.dtype,
+        partitions: int = 1,
         chunk_sizes: tuple[int, ...] | None = None,
     ) -> None:
         """Rebuild the workspace when the QKV shape, dtype or ordered chunk layout changes.
@@ -70,10 +71,12 @@ class NPUOverlapUlysses:
         Raise ValueError if the chunks cannot partition each rank's heads.
         Drain queued work before replacing the buffers for a valid new layout.
         """
-        layout = (seq_local, heads, head_dim, chunks, dtype, chunk_sizes)
+        layout = (seq_local, heads, head_dim, chunks, dtype, partitions, chunk_sizes)
         if layout == self.layout:
             return
         n = self.n
+        if partitions > 1 and (partitions != n * chunks or chunk_sizes is not None):
+            raise ValueError("Pre-partitioned QKV requires one equal partition per rank and chunk")
         if chunk_sizes is None:
             if chunks <= 0 or heads % (n * chunks):
                 raise ValueError(f"heads {heads} not divisible by world size {n} x chunks {chunks}")
@@ -90,11 +93,12 @@ class NPUOverlapUlysses:
         self.hpr = heads // n
         self.ranges = tuple(zip(accumulate(chunk_sizes, initial=0), chunk_sizes))
         self.dtype = dtype
+        self.grouped = partitions > 1
         # Forward wire layout: [chunk] x {q,k,v}, each [dest rank, local seq, batch, chunk heads, D].
-        self.fwd_in = [
+        self.fwd_out = [
             torch.empty((3, n, seq_local, 1, w, head_dim), dtype=dtype, device=self.device) for w in chunk_sizes
         ]
-        self.fwd_out = [torch.empty_like(x) for x in self.fwd_in]
+        self.fwd_in = [] if self.grouped else [torch.empty_like(x) for x in self.fwd_out]
         # Reverse wire layout: [chunk] [source rank, local seq, batch, chunk heads, D].
         self.rev_staging = [
             torch.empty((n, seq_local, 1, w, head_dim), dtype=dtype, device=self.device) for w in chunk_sizes
@@ -112,10 +116,10 @@ class NPUOverlapUlysses:
         value: torch.Tensor,
         attn_fn: Callable[[torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor],
     ) -> torch.Tensor:
-        """(1, s, H, D) local Q/K/V -> (1, s, H, D) attention output (a view into the workspace)."""
-        s, h, d = self.s, self.h, self.d
-        n, hpr = self.n, self.hpr
-        expected = (1, s, h, d)
+        """Accept BSND or contiguous [chunks * ranks, S, chunk_heads, D] and restore BSND."""
+        s, h, d, k = self.s, self.h, self.d, len(self.ranges)
+        n, hpr, hc = self.n, self.hpr, self.ranges[0][1]
+        expected = (k * n, s, hc, d) if self.grouped else (1, s, h, d)
         for x in (query, key, value):
             if tuple(x.shape) != expected or x.dtype != self.dtype or x.stride(-1) != 1 or x.stride(-2) != d:
                 raise ValueError(
@@ -133,20 +137,23 @@ class NPUOverlapUlysses:
         with torch.npu.stream(side):
             for c, (start, hc) in enumerate(self.ranges):
                 works = []
-                for t, src in enumerate((query, key, value)):
-                    # [1, s, H, D] -> this chunk's [dest rank, s, 1, hc, D] block.
-                    self.fwd_in[c][t].copy_(
-                        src.view(1, s, n, hpr, d)[:, :, :, start : start + hc, :].permute(2, 1, 0, 3, 4)
-                    )
-                    works.append(
-                        dist.all_to_all_single(self.fwd_out[c][t], self.fwd_in[c][t], group=self.group, async_op=True)
-                    )
+                for t, tensor in enumerate((query, key, value)):
+                    if self.grouped:
+                        send = tensor.view(k, n, s, 1, hc, d)[c]
+                    else:
+                        send = self.fwd_in[c][t]
+                        heads = tensor.view(1, s, n, hpr, d)
+                        send.copy_(heads[:, :, :, start : start + hc, :].permute(2, 1, 0, 3, 4))
+                    works.append(dist.all_to_all_single(self.fwd_out[c][t], send, group=self.group, async_op=True))
                 fwd_works.append(works)
 
         # Attention chunk c waits only for its own exchange; its output exchange is submitted right after.
         rev_works: list = []
-        assert self.output is not None
-        head_blocks = self.output.view(1, s, n, hpr, d)
+        if self.grouped:
+            head_blocks = self.output.view(s, k, n, hc, d).unbind(1)
+        else:
+            blocks = self.output.view(s, n, hpr, d)
+            head_blocks = tuple(blocks[:, :, start : start + width] for start, width in self.ranges)
         for c, (_, hc) in enumerate(self.ranges):
             for work in fwd_works[c]:
                 work.wait()
@@ -167,9 +174,9 @@ class NPUOverlapUlysses:
                 )
 
         # Chunk c gathers the same head slice from every rank into this rank's rows.
-        for c, (start, hc) in enumerate(self.ranges):
+        for c, (_, hc) in enumerate(self.ranges):
             rev_works[c].wait()
-            head_blocks[0, :, :, start : start + hc, :].copy_(self.rev_staging[c].view(n, s, hc, d).permute(1, 0, 2, 3))
+            head_blocks[c].copy_(self.rev_staging[c].view(n, s, hc, d).permute(1, 0, 2, 3))
         return self.output
 
 
@@ -191,12 +198,12 @@ def run_ulysses_overlap_npu(
     All ranks in pg must use the same chunks and ordered chunk_sizes.
     Invalid partitions raise ValueError before the first exchange.
     """
-    _, s, h, d = query.shape
+    partitions, s, heads_per_partition, d = query.shape
     cache_key = (pg.group_name, query.device)
     runner = _RUNNERS.get(cache_key)
     if runner is None:
         runner = _RUNNERS[cache_key] = NPUOverlapUlysses(pg, device=query.device)
-    runner._configure(s, h, d, chunks, query.dtype, chunk_sizes)
+    runner._configure(s, heads_per_partition * partitions, d, chunks, query.dtype, partitions, chunk_sizes)
     return runner.run(query, key, value, attn_fn)
 
 
