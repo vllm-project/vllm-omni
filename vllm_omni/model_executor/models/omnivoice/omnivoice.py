@@ -270,6 +270,8 @@ class OmniVoiceModel(
         if self.model_stage == "omnivoice_generator":
             self.generator.load_weights(model_dir, device)
         elif self.model_stage == "omnivoice_decoder":
-            self.decoder.load_weights(model_dir, device)
+            from vllm_omni.model_executor.models.omnivoice.omnivoice_decoder import resolve_audio_tokenizer_path
+
+            self.decoder.load_weights(resolve_audio_tokenizer_path(self.config, model_dir), device)
         else:
             raise ValueError(f"{self.model_stage} not supported!")

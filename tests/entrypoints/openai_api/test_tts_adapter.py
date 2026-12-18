@@ -19,6 +19,8 @@ from tokenizers import AddedToken, Regex, Tokenizer, decoders, normalizers, pre_
 from tokenizers.models import BPE
 from transformers import PreTrainedTokenizerFast
 from transformers.models.qwen2.tokenization_qwen2 import PRETOKENIZE_REGEX
+from vllm.config import ModelConfig
+from vllm.engine.arg_utils import EngineArgs
 from vllm.sampling_params import SamplingParams
 
 from tests.helpers.stage_metadata import make_stage_metadata
@@ -29,6 +31,7 @@ from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
 from vllm_omni.engine.cfg_companion_tracker import CfgCompanionTracker
 from vllm_omni.engine.orchestrator import Orchestrator, OrchestratorRequestState
 from vllm_omni.engine.stage_pool import StagePool
+from vllm_omni.entrypoints.async_omni import AsyncOmni
 from vllm_omni.entrypoints.openai.protocol.audio import OpenAICreateSpeechRequest
 from vllm_omni.entrypoints.openai.serving_speech import OmniOpenAIServingSpeech
 from vllm_omni.entrypoints.openai.tts_adapters import (
@@ -47,6 +50,7 @@ from vllm_omni.entrypoints.openai.tts_adapters.base import (
     IncrementalInputNotReadyError,
     TTSCapabilities,
     resolve_stage_model_path,
+    resolve_stage_model_revision,
 )
 from vllm_omni.entrypoints.openai.tts_adapters.covo_audio import CovoAudioAdapter
 from vllm_omni.entrypoints.openai.tts_adapters.higgs_audio_v2 import HiggsAudioV2Adapter
@@ -99,6 +103,7 @@ EXPECTED_MODEL_TYPES = {
     "fish_tts",
     "cosyvoice3",
     "omnivoice",
+    "reverb_tts",
     "covo_audio",
     "ming_tts",
     "ming3_tts",
@@ -482,6 +487,21 @@ def test_stage_model_path_falls_back_to_legacy_then_served_model():
 
     assert resolve_stage_model_path(legacy_client) == "legacy-stage-model"
     assert resolve_stage_model_path(served_client) == "served-model"
+
+
+def test_stage_model_revision_comes_from_the_config_that_names_the_model():
+    """The revision is read beside the model that resolve_stage_model_path returns, not from another config."""
+    legacy_stage = Mock(spec=["engine_args"], engine_args=Mock(spec=EngineArgs, model="legacy", revision="legacy-tag"))
+    typed_stage = Mock(spec=["model_config"], model_config=Mock(spec=ModelConfig, model="typed", revision=None))
+    served = Mock(spec=ModelConfig, model="served", revision="served-tag")
+
+    typed = Mock(spec=AsyncOmni, stage_configs=[legacy_stage, typed_stage], model_config=served)
+    legacy = Mock(spec=AsyncOmni, stage_configs=[legacy_stage], model_config=served)
+    unstaged = Mock(spec=AsyncOmni, stage_configs=[], model_config=served)
+
+    assert (resolve_stage_model_path(typed), resolve_stage_model_revision(typed)) == ("typed", None)
+    assert (resolve_stage_model_path(legacy), resolve_stage_model_revision(legacy)) == ("legacy", "legacy-tag")
+    assert resolve_stage_model_revision(unstaged) == "served-tag"
 
 
 def test_voxcpm2_resolves():

@@ -10,7 +10,7 @@ import torch
 
 from vllm_omni.diffusion.data import DiffusionOutput
 from vllm_omni.diffusion.diffusion_kv.config import DiffusionKVCacheMode
-from vllm_omni.diffusion.models.interface import SupportsSamplingStep, supports_step_execution
+from vllm_omni.diffusion.models.interface import SupportsSamplingStep, SupportsStepExecution, supports_step_execution
 from vllm_omni.diffusion.worker import diffusion_model_runner as runner_module
 from vllm_omni.diffusion.worker.utils import StepRequestState
 
@@ -155,6 +155,24 @@ def test_sampling_only_pipeline_requires_state_update_flag(updates_state):
     )
     assert supports_step_execution(pipeline) is updates_state
     assert isinstance(pipeline, SupportsSamplingStep)
+
+
+@pytest.mark.parametrize("sampler_owned", [False, True])
+def test_pipeline_can_opt_out_of_step_execution(sampler_owned):
+    """A pipeline that inherits the step methods but sets the flag to False runs whole requests."""
+    base = _SamplingPipeline if sampler_owned else _LegacyPipeline
+    opted_out = type("OptedOut", (base,), {"supports_step_execution": False})()
+    assert supports_step_execution(base()) is True
+    assert supports_step_execution(opted_out) is False
+
+
+def test_diffusers_adapter_opts_out_of_step_execution():
+    """The adapter's step methods only reject step mode, so its flag keeps the runner on whole requests."""
+    from vllm_omni.diffusion.models.diffusers_adapter.pipeline_diffusers_adapter import DiffusersAdapterPipeline
+
+    adapter = object.__new__(DiffusersAdapterPipeline)
+    assert isinstance(adapter, SupportsStepExecution)
+    assert supports_step_execution(adapter) is False
 
 
 def test_profiler_reports_denoise_step_as_diffuse(monkeypatch):

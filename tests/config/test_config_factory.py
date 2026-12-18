@@ -2085,6 +2085,7 @@ stages:
             ("mammoth_moda2.yaml", "mammoth_moda2", 2, "image", "mammoth_moda2"),
             ("mammoth_moda2_ar.yaml", "mammoth_moda2_ar", 1, "text", "mammoth_moda2_ar"),
             ("omnivoice.yaml", "omnivoice", 1, "audio", "omnivoice"),
+            ("reverb_tts.yaml", "reverb_tts", 1, "audio", "reverb_tts"),
             ("mimo_audio.yaml", "mimo_audio", 2, "audio", None),
             ("step_audio_2.yaml", "step_audio_2", 2, "audio", None),
             ("step_audio_2_asr.yaml", "step_audio_2_asr", 1, "text", "step_audio_2_asr"),
@@ -2115,7 +2116,7 @@ stages:
 
         with patch("vllm_omni.platforms.current_omni_platform") as platform:
             platform.device_name = "cuda"
-            stages = merge_pipeline_deploy(OMNI_PIPELINES[pipeline_name], deploy)
+            stages = merge_pipeline_deploy(resolve_pipeline_config(pipeline_name), deploy)
         assert len(stages) == stage_count
         assert stages[-1].final_output is True
         assert stages[-1].final_output_type == final_output_type

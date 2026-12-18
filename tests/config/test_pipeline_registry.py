@@ -2,10 +2,15 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Tests for out of tree registration to OMNI_PIPELINES."""
 
+import json
+from unittest.mock import patch
+
 import pytest
 from transformers import PretrainedConfig
 
-from vllm_omni.config.pipeline_registry import OMNI_PIPELINES, register_pipeline
+from tests.helpers.stage_config import get_deploy_config_path
+from vllm_omni.config.config_factory import StageConfigFactory, _match_pipeline_key
+from vllm_omni.config.pipeline_registry import OMNI_PIPELINES, register_pipeline, resolve_pipeline_config
 from vllm_omni.config.stage_config import (
     DiffusionStageRole,
     PipelineConfig,
@@ -16,6 +21,7 @@ from vllm_omni.config.stage_config import (
     resolve_diffusion_stage_role,
 )
 from vllm_omni.diffusion.models.interface import stage_component_groups
+from vllm_omni.transformers_utils.configs.omnivoice import OmniVoiceConfig
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -215,3 +221,36 @@ def test_wan_egd_topology_and_deploy_wiring():
 def test_omni_pipelines_sorted_alphabetically():
     """OMNI_PIPELINES keys must stay sorted (case-insensitive) by model_type."""
     assert list(OMNI_PIPELINES) == sorted(OMNI_PIPELINES, key=str.lower)
+
+
+@pytest.mark.parametrize(
+    ("architectures", "expected"),
+    [(["ReverbModel"], "ReverbPipeline"), (["OmniVoice"], "OmniVoicePipeline"), (None, "OmniVoicePipeline")],
+)
+def test_omnivoice_checkpoints_route_by_architecture(tmp_path, architectures, expected):
+    """Reverb-TTS keeps model_type omnivoice; its architecture selects the Reverb pipeline."""
+    config = {"model_type": "omnivoice", **({"architectures": architectures} if architectures else {})}
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    with patch.object(StageConfigFactory, "get_hf_config", return_value=OmniVoiceConfig(**config)):
+        pipeline = StageConfigFactory.get_pipeline_config(str(tmp_path), False)
+    assert pipeline.model_arch == expected
+
+
+def test_reverb_hub_repository_matches_its_pipeline_by_name():
+    """The hub repository keeps its config.json below model/, so its name selects the pipeline."""
+    assert _match_pipeline_key("software-mansion/Reverb-TTS", OMNI_PIPELINES) == "reverb_tts"
+    reverb = resolve_pipeline_config("reverb_tts")
+    assert (reverb.model_arch, reverb.default_deploy_config_name) == ("ReverbPipeline", "reverb_tts.yaml")
+
+
+def test_a_local_release_takes_the_pipeline_from_its_name_or_the_deploy_config(tmp_path):
+    """A local copy of the release keeps config.json below model/, as on the hub."""
+    release = tmp_path / "voices-v1"
+    weights = release / "model" / "safetensors" / "fp16"
+    weights.mkdir(parents=True)
+    (weights / "config.json").write_text(json.dumps({"model_type": "omnivoice", "architectures": ["ReverbModel"]}))
+    assert StageConfigFactory.get_pipeline_config(str(release), False) is None
+    deploy = get_deploy_config_path("reverb_tts.yaml")
+    assert StageConfigFactory.get_pipeline_config(str(release), False, deploy).model_arch == "ReverbPipeline"
+    named = release.rename(tmp_path / "Reverb-TTS")
+    assert StageConfigFactory.get_pipeline_config(str(named), False).model_arch == "ReverbPipeline"

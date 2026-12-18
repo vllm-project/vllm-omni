@@ -1,0 +1,18 @@
+async_chunk: false
+pipeline: reverb_tts
+
+stages:
+  - stage_id: 0
+    devices: "0"
+    enforce_eager: true
+    distributed_executor_backend: "mp"
+    dtype: "bfloat16"
+    step_execution: false
+    additional_config:
+      omnivoice_asr:
+        load_asr_on_startup: false
+        asr_model_name: "openai/whisper-large-v3-turbo"
+        asr_device: null
+    max_num_seqs: 8
+    default_sampling_params:
+      num_inference_steps: 8

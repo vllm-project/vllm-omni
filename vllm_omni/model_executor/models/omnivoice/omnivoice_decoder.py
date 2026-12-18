@@ -29,6 +29,27 @@ from vllm_omni.transformers_utils.configs.omnivoice import OmniVoiceConfig
 logger = init_logger(__name__)
 
 
+def resolve_audio_tokenizer_path(config: OmniVoiceConfig, model_dir: str) -> str:
+    """Return the local folder holding the HiggsAudioV2 codec's config and weights.
+
+    ``config.audio_tokenizer_id`` (a local path or a Hugging Face repo id,
+    pinned by ``audio_tokenizer_revision``) wins over the codec bundled under
+    ``<model_dir>/audio_tokenizer``, as in HiggsAudioV2Config.
+    """
+    repo_id = getattr(config, "audio_tokenizer_id", None)
+    if not repo_id:
+        return os.path.join(model_dir, "audio_tokenizer")
+    if os.path.isdir(repo_id):
+        return repo_id
+    from vllm_omni.transformers_utils.repo_utils import hf_api
+
+    return hf_api().snapshot_download(
+        repo_id,
+        revision=getattr(config, "audio_tokenizer_revision", None),
+        allow_patterns=["config.json", "preprocessor_config.json", "model.safetensors"],
+    )
+
+
 class OmniVoiceDecoder(nn.Module):
     """OmniVoice Stage 1: Token-to-audio decoder.
 
@@ -90,14 +111,13 @@ class OmniVoiceDecoder(nn.Module):
                 stride = module.stride[0] if isinstance(module.stride, tuple) else module.stride
                 module.output_padding = (stride % 2,)
 
-    def load_weights(self, model_dir: str, device: torch.device) -> None:
-        """Load decoder components from audio_tokenizer/model.safetensors."""
+    def load_weights(self, codec_dir: str, device: torch.device) -> None:
+        """Load decoder components from the codec folder's config.json and model.safetensors."""
         from safetensors.torch import load_file
         from transformers import DacConfig, DacModel
 
-        audio_tokenizer_path = os.path.join(model_dir, "audio_tokenizer")
-        config_path = os.path.join(audio_tokenizer_path, "config.json")
-        weights_path = os.path.join(audio_tokenizer_path, "model.safetensors")
+        config_path = os.path.join(codec_dir, "config.json")
+        weights_path = os.path.join(codec_dir, "model.safetensors")
 
         if not os.path.exists(weights_path):
             raise FileNotFoundError(f"Audio tokenizer weights not found at {weights_path}")

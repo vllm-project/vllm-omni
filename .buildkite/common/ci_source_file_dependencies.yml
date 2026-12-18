@@ -295,6 +295,7 @@ x-omnivoice: &omnivoice
   - tests/helpers/stage_config.py
   - vllm_omni/config/
   - vllm_omni/deploy/omnivoice.yaml
+  - vllm_omni/diffusion/models/interface.py
   - vllm_omni/diffusion/models/omnivoice/
   - vllm_omni/engine/
   - vllm_omni/entrypoints/omni_base.py

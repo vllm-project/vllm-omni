@@ -120,6 +120,10 @@ indextts2 = [
     "WeTextProcessing; sys_platform == 'linux'",
 ]
 
+reverb = [
+    "verbalis>=0.1.1,<0.2",
+]
+
 # Local-test-only extras
 local = [
     "FlagEmbedding",

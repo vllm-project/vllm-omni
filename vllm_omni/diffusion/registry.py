@@ -463,6 +463,16 @@ _DIFFUSION_MODELS = {
         "pipeline_omnivoice",
         "OmniVoicePipeline",
     ),
+    "ReverbPipeline": (
+        "omnivoice",
+        "pipeline_reverb",
+        "ReverbPipeline",
+    ),
+    "ReverbModel": (
+        "omnivoice",
+        "pipeline_reverb",
+        "ReverbPipeline",
+    ),
     "LongCatAudioDiT": (
         "longcat_audiodit2",
         "pipeline_longcat_audiodit2",
@@ -939,6 +949,7 @@ _DIFFUSION_POST_PROCESS_FUNCS = {
     "KyutaiAuraPipeline": "get_kyutai_aura_post_process_func",
     "SeedVR2Pipeline": "get_seedvr2_post_process_func",
     "OmniVoicePipeline": "get_omnivoice_post_process_func",
+    "ReverbPipeline": "get_omnivoice_post_process_func",
     "SenseNovaU1Pipeline": "get_sensenova_u1_post_process_func",
     "Cosmos3OmniDiffusersPipeline": "get_cosmos3_post_process_func",
     "Cosmos3OmniPipeline": "get_cosmos3_post_process_func",

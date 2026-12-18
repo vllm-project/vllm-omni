@@ -12,7 +12,12 @@ class OmniVoiceConfig(PretrainedConfig):
     """Configuration for OmniVoice model in vLLM-Omni.
 
     This mirrors the HuggingFace OmniVoiceConfig but adds fields needed
-    for the two-stage serving pipeline.
+    for the two-stage serving pipeline. ``rope_theta`` is read from
+    ``llm_config`` or, as transformers 5 nests it, from its ``rope_parameters``.
+    The HiggsAudioV2 codec is bundled under ``<model>/audio_tokenizer``
+    (k2-fsa/OmniVoice) unless ``audio_tokenizer_id`` names a standalone codec
+    repo (at ``audio_tokenizer_revision``) or a local path, which then wins, as
+    in HiggsAudioV2Config.
     """
 
     model_type = "omnivoice"
@@ -54,7 +59,8 @@ class OmniVoiceConfig(PretrainedConfig):
         self.llm_intermediate_size = llm_config.get("intermediate_size", 3072)
         self.llm_vocab_size = llm_config.get("vocab_size", 151676)
         self.llm_max_position_embeddings = llm_config.get("max_position_embeddings", 40960)
-        self.llm_rope_theta = llm_config.get("rope_theta", 1000000.0)
+        rope_parameters = llm_config.get("rope_parameters") or {}
+        self.llm_rope_theta = llm_config.get("rope_theta", rope_parameters.get("rope_theta", 1000000.0))
         self.llm_rms_norm_eps = llm_config.get("rms_norm_eps", 1e-6)
         self.llm_head_dim = llm_config.get("head_dim", self.llm_hidden_size // self.llm_num_attention_heads)
 
@@ -82,6 +88,9 @@ class OmniVoiceConfig(PretrainedConfig):
         self.sample_rate = getattr(self, "sample_rate", 24000)
         self.frame_rate = getattr(self, "frame_rate", 25)
 
+        self.audio_tokenizer_id = getattr(self, "audio_tokenizer_id", None)
+        self.audio_tokenizer_revision = getattr(self, "audio_tokenizer_revision", None)
+
         # Serving
         self.speculative_config = None
         # Precedence: config.json > OMNIVOICE_CUDA_GRAPH env var > default (enabled).
@@ -96,6 +105,57 @@ class OmniVoiceConfig(PretrainedConfig):
         self.enable_tf32 = getattr(self, "enable_tf32", os.environ.get("OMNIVOICE_TF32", "0") != "0")
 
 
+def _config_section(section: object, name: str) -> dict:
+    """Return a checkpoint config section, empty when absent, or reject one that is not a mapping."""
+    section = section or {}
+    if not isinstance(section, dict):
+        raise ValueError(f"Reverb config section {name} must be a mapping, got {type(section).__name__}")
+    return section
+
+
+class ReverbConfig(OmniVoiceConfig):
+    """Configuration for Reverb-TTS (software-mansion/Reverb-TTS).
+
+    Reverb is a pruned, CFG-distilled OmniVoice: its checkpoint config keeps
+    ``model_type: omnivoice`` and adds a ``reverb`` section. This class checks
+    that section and sets what differs from OmniVoice; the sampler's own
+    settings live in ``ReverbSamplerConfig``. It is not registered with
+    AutoConfig, because the ``omnivoice`` model type already is; the Reverb
+    pipeline constructs it directly.
+
+    Defaults it sets, unless the checkpoint config gives them:
+
+    - ``text_embedding_rank``: ``reverb.architecture.embedding_rank``, required;
+      the text embedding is a ``[vocab, rank]`` table then a ``rank -> hidden``
+      projection.
+    - ``audio_tokenizer_id`` and ``audio_tokenizer_revision``: the codec is not
+      bundled, so it comes from a pinned standalone repo.
+    - ``num_step``: 8 main sampler passes, as ``reverb_tts.sampler.SamplerConfig``
+      (OmniVoice's default is 32).
+    - ``end_cut``: 0.2 seconds cut from every take's end, where the codec can
+      leave a burst of noise.
+    """
+
+    def __init__(self, reverb: dict | None = None, quantization: dict | None = None, **kwargs):
+        reverb = _config_section(reverb, "reverb")
+        if quantization:
+            raise ValueError("Quantized Reverb-TTS checkpoints (int8, int4) are not supported; use the fp16 weights.")
+        if not _config_section(reverb.get("prefix_blocking"), "reverb.prefix_blocking").get("enabled", False):
+            raise ValueError(
+                "Reverb-TTS checkpoints must be trained with prefix blocking (reverb.prefix_blocking.enabled), "
+                "since the sampler runs the prompt prefix once and caches its keys and values."
+            )
+        architecture = _config_section(reverb.get("architecture"), "reverb.architecture")
+        rank = kwargs.setdefault("text_embedding_rank", architecture.get("embedding_rank"))
+        if isinstance(rank, bool) or not isinstance(rank, int) or rank <= 0:
+            raise ValueError(f"Reverb-TTS checkpoints need a positive reverb.architecture.embedding_rank, got {rank!r}")
+        kwargs.setdefault("audio_tokenizer_id", "eustlb/higgs-audio-v2-tokenizer")
+        kwargs.setdefault("audio_tokenizer_revision", "0e3a9177c2991016b8e5e17d23aa474ee665bef2")
+        kwargs.setdefault("num_step", 8)
+        kwargs.setdefault("end_cut", 0.2)
+        super().__init__(reverb=reverb, quantization=quantization, **kwargs)
+
+
 AutoConfig.register("omnivoice", OmniVoiceConfig)
 
-__all__ = ["OmniVoiceConfig"]
+__all__ = ["OmniVoiceConfig", "ReverbConfig"]

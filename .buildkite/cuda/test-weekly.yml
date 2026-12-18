@@ -137,18 +137,24 @@ steps:
     if: build.env("NON_CRITICAL") == "1"
     steps:
 
-      - label: "TTS · OmniVoice · Step-Audio · L4"
+      - label: "TTS · OmniVoice · Reverb · Step-Audio · L4"
         timeout_in_minutes: 90
         commands:
           - export VLLM_ALLOW_LONG_MAX_MODEL_LEN="1"
           - export VLLM_USE_DEEP_GEMM="0"
           - export VLLM_MOE_USE_DEEP_GEMM="0"
+          - "python -c \"from importlib.metadata import version; print(chr(10).join(f'{p}=={version(p)}' for p in ('torch', 'triton', 'vllm')))\" > /tmp/reverb-ci-constraints.txt"
+          - "uv pip install --system --constraint /tmp/reverb-ci-constraints.txt -e '.[reverb]'"
+          - python -c 'import verbalis'
+          - "python .buildkite/cuda/scripts/check_vllm_runtime.py"
           - |
             failed=0
             for f in \
               tests/e2e/offline_inference/test_omnivoice_expansion.py \
               tests/e2e/online_serving/test_omnivoice_expansion.py \
               tests/e2e/online_serving/test_omnivoice_parity.py \
+              tests/e2e/offline_inference/test_reverb_tts_expansion.py \
+              tests/e2e/online_serving/test_reverb_tts_expansion.py \
               tests/e2e/offline_inference/test_step_audio2_expansion.py
             do
               pytest -s -v "$$f" -m "slow and L4 and tts" --run-level "full_model" || failed=1

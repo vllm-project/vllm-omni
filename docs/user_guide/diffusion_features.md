@@ -307,9 +307,15 @@ The following tables show which models support each feature:
 | Model                 | ⚡TeaCache | ⚡Cache-DiT | 🔀SP (Ulysses & Ring) | 🔀CFG-Parallel | 🔀Tensor-Parallel | 🔀Pipeline-Parallel | 🔀HSDP | 💾CPU Offload (Layerwise) | 💾VAE-Patch-Parallel | 💾Quantization | 🔄Step Execution |
 |-----------------------|:---------:|:----------:|:---------------------:|:--------------:|:-----------------:|:-------------------:|:------:|:-------------------------:|:--------------------:|:--------------:|:----------------:|
 | **LongCat-AudioDiT2-AR-2.5B** | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❓ | ❌ | ❌ | ❌ |
+| **Reverb-TTS** | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
 | **Stable-Audio-Open** |     ✅     |     ❌      |           ❓           |       ❓        |         ❌         |          ❌          |   ✅    |             ✅             |          ❌           |       ✅        |        ❌         |
 
 LongCat-AudioDiT2 uses eager FP32 on A3 for non-streaming speech synthesis and voice cloning. [A3 recipe](https://github.com/vllm-project/vllm-omni/blob/main/recipes/meituan-longcat/LongCat-AudioDiT2-AR-2.5B-Ascend-A3.md)
+
+Reverb-TTS runs whole requests on one GPU, eagerly and without CUDA graphs. It has no step execution or
+diffusion streaming output, but concurrent requests share a request batch up to `max_num_seqs` (8 in
+`reverb_tts.yaml`). It has no classifier-free guidance, no LoRA support, and accepts only the fp16 release
+weights (no int8 or int4 checkpoints). [Recipe](https://github.com/vllm-project/vllm-omni/blob/main/recipes/software-mansion/Reverb-TTS-L4.md)
 
 ## Feature Compatibility
 

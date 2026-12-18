@@ -44,19 +44,31 @@ DEFAULT_TTS_LANGUAGES = frozenset(
 )
 
 
+def _stage_model_source(engine_client: object) -> object | None:
+    """The first stage config naming a model: typed stage overrides, then legacy engine args."""
+    stages = getattr(engine_client, "stage_configs", ()) or ()
+    for attr in ("model_config", "engine_args"):
+        for stage in stages:
+            source = getattr(stage, attr, None)
+            if getattr(source, "model", None):
+                return source
+    return None
+
+
 def resolve_stage_model_path(engine_client: Any) -> str | None:
     """Prefer typed stage model overrides, then legacy and served-model values."""
-    stages = getattr(engine_client, "stage_configs", ()) or ()
-    for stage in stages:
-        model_path = getattr(getattr(stage, "model_config", None), "model", None)
-        if model_path:
-            return str(model_path)
-    for stage in stages:
-        model_path = getattr(getattr(stage, "engine_args", None), "model", None)
-        if model_path:
-            return str(model_path)
-    model_path = getattr(engine_client, "model", None)
+    source = _stage_model_source(engine_client)
+    model_path = getattr(source if source is not None else engine_client, "model", None)
     return str(model_path) if model_path else None
+
+
+def resolve_stage_model_revision(engine_client: object) -> str | None:
+    """The revision set beside the model that ``resolve_stage_model_path`` returns."""
+    source = _stage_model_source(engine_client)
+    if source is None:
+        source = getattr(engine_client, "model_config", None)
+    revision = getattr(source, "revision", None)
+    return str(revision) if revision else None
 
 
 def conditioning_cache_salt(

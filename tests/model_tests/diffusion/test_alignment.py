@@ -121,6 +121,8 @@ EXCLUDED_MODELS = [
     "Kandinsky6TI2VAPipeline",
     "OmniVoicePipeline",
     "OmniVoice",
+    "ReverbPipeline",
+    "ReverbModel",
     "Cosmos3OmniDiffusersPipeline",
     "Cosmos3OmniPipeline",
     # Multi-camera AV variant of Cosmos3; covered by the dedicated

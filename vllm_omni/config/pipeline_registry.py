@@ -157,7 +157,7 @@ from vllm_omni.model_executor.models.moss_tts_nano.pipeline import MOSS_TTS_NANO
 from vllm_omni.model_executor.models.nemotron_voicechat.pipeline import (
     NEMOTRON_VOICECHAT_PIPELINE,
 )
-from vllm_omni.model_executor.models.omnivoice.pipeline import OMNIVOICE_PIPELINE
+from vllm_omni.model_executor.models.omnivoice.pipeline import REVERB_PIPELINE, resolve_omnivoice_pipeline
 from vllm_omni.model_executor.models.personaplex.pipeline import PERSONAPLEX_PIPELINE
 from vllm_omni.model_executor.models.phonon.pipeline import resolve_phonon_pipeline
 from vllm_omni.model_executor.models.qwen2_5_omni.pipeline import (
@@ -301,7 +301,7 @@ OMNI_PIPELINES: dict[str, PipelineConfig | PipelineResolverFunc] = {
     # has no model_type key).
     "nemotron_labs_voicechat": NEMOTRON_VOICECHAT_PIPELINE,
     "nemotron_voicechat": NEMOTRON_VOICECHAT_PIPELINE,
-    "omnivoice": OMNIVOICE_PIPELINE,
+    "omnivoice": resolve_omnivoice_pipeline,
     "personaplex": PERSONAPLEX_PIPELINE,
     "physis_h3": PHYSIS_H3_PIPELINE,
     "physis_ltx": PHYSIS_LTX_PIPELINE,
@@ -321,6 +321,7 @@ OMNI_PIPELINES: dict[str, PipelineConfig | PipelineResolverFunc] = {
     "qwen3_tts": QWEN3_TTS_PIPELINE,
     "qwen3_tts_fused": QWEN3_TTS_FUSED_PIPELINE,
     "realtime_venus_omni": REALTIME_VENUS_OMNI_PIPELINE,
+    "reverb_tts": REVERB_PIPELINE,
     "sage_interaction": SAGE_INTERACTION_PIPELINE,
     "step_audio_2": STEP_AUDIO2_PIPELINE,
     "step_audio_2_asr": STEP_AUDIO2_ASR_PIPELINE,
