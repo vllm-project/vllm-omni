@@ -28,15 +28,15 @@ pytestmark = [pytest.mark.cpu, pytest.mark.core_model, pytest.mark.diffusion]
 def test_resample_cache_index_lifetime(forward):
     layer = SimpleNamespace(mode="upsample3d", resample=torch.nn.Identity())
     x = torch.ones(1, 2, 1, 2, 2)
-    for _ in range(2):
+    other = SimpleNamespace(mode="upsample3d", resample=torch.nn.Identity())
+    for current in (layer, other, layer):
         cache = [None]
-        forward(layer, x, feat_cache=cache)
+        forward(current, x, feat_cache=cache)
         assert cache[0] is not None
 
-    # Nested calls within one forward must advance the caller's shared cursor.
     cache = [None, None]
     cursor = [0]
     forward(layer, x, feat_cache=cache, feat_idx=cursor)
-    forward(layer, x, feat_cache=cache, feat_idx=cursor)
+    forward(other, x, feat_cache=cache, feat_idx=cursor)
     assert cursor == [2]
     assert all(entry is not None for entry in cache)
