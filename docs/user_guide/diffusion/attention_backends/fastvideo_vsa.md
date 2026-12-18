@@ -142,8 +142,9 @@ the four-step adapter's 64-token blocks and `fastvideo_vsa_topk: 64`:
 | 1344x768, 15 s | 1782 | 3.6% | 96.4% |
 
 Set `fastvideo_vsa_sparsity` to keep a fraction of the video blocks instead,
-so one deployment behaves the same across request shapes. The kept count is
-`ceil((1 - sparsity) * video_blocks)`; prefix blocks stay dense, as with top-k:
+so one deployment behaves the same across request shapes. On the in-tree block
+map the kept count is `ceil((1 - sparsity) * video_blocks)`; prefix blocks stay
+dense, as with top-k:
 
 ```bash
 --diffusion-attention-config.default.backend FASTVIDEO_VSA \
@@ -154,6 +155,14 @@ The option is opt-in and mutually exclusive with `fastvideo_vsa_topk`; without
 it the fixed top-k behavior is unchanged. It applies to the MiniMax-H3 route
 only. V2 and Omni already pin a ratio in the checkpoint and reject this
 override, like a fixed top-k.
+
+That kept-count formula is the in-tree route's. On Ascend with
+`VLLM_OMNI_FASTH3_ASCEND_EXPERIMENT` set, the experiment takes precedence: MindIE
+SD selects the tiles, so this field is not the effective setting. Use `vsa` to
+serve this ratio, `bsa` with `VLLM_OMNI_FASTH3_ASCEND_SPARSITY` to serve that
+variable's sparsity instead of this one, or `dense` for dense attention, which
+ignores the ratio entirely. Read the effective setting from the Ascend section
+below rather than from this formula.
 
 ### Wan top-k behavior
 
