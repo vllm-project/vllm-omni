@@ -2,6 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Collect Sinkhorn failures for one MAGI-2 transformer forward."""
 
+import logging
+import os
+import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -11,6 +14,8 @@ import torch.distributed as dist
 
 from .parallel import Magi2ParallelGroup
 
+logger = logging.getLogger(__name__)
+_EXIT_TIMEOUT_S = 60.0
 _invalid: ContextVar[torch.Tensor | None] = ContextVar("magi2_sinkhorn_invalid", default=None)
 
 
@@ -27,15 +32,27 @@ def sinkhorn_result_usable(result: torch.Tensor) -> bool:
 @contextmanager
 def check_sinkhorn_step(device: torch.device, group: Magi2ParallelGroup) -> Iterator[None]:
     """Reject the entire prediction before CFG or scheduler state can consume it."""
-    flag = torch.zeros((), device=device, dtype=torch.bool)
-    token = _invalid.set(flag)
+    distributed = group.world_size > 1
     try:
-        yield
-    finally:
-        _invalid.reset(token)
+        flag = torch.zeros((), device=device, dtype=torch.bool)
+        token = _invalid.set(flag)
+        try:
+            yield
+        finally:
+            _invalid.reset(token)
 
-    if group.world_size > 1:
-        flag = flag.to(torch.int32)
-        dist.all_reduce(flag, op=dist.ReduceOp.MAX, group=group.group)
-    if flag.item():
+        if distributed:
+            flag = flag.to(torch.int32)
+            dist.all_reduce(flag, op=dist.ReduceOp.MAX, group=group.group)
+        invalid = flag.item()
+    except Exception as exc:
+        if not distributed:
+            raise
+        watchdog = threading.Timer(_EXIT_TIMEOUT_S, os._exit, args=(124,))
+        watchdog.daemon = True
+        watchdog.start()
+        logger.exception("MAGI-2 forward or Sinkhorn vote failed on rank %d", group.rank)
+        raise SystemExit(70) from exc
+
+    if invalid:
         raise FloatingPointError("MAGI-2 Sinkhorn produced non-finite values; discarding the denoising step")

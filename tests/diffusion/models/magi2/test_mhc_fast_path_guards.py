@@ -10,7 +10,7 @@ import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 
-from vllm_omni.diffusion.models.magi2 import attention
+from vllm_omni.diffusion.models.magi2 import attention, sinkhorn_check
 from vllm_omni.diffusion.models.magi2.common_layers import SINKHORN_OP_MAX_EPSILON, sinkhorn_epsilon_supported
 from vllm_omni.diffusion.models.magi2.configuration_magi2 import Magi2PreviewConfig
 from vllm_omni.diffusion.models.magi2.modeling_magi2 import Magi2TransformerLayer
@@ -226,3 +226,83 @@ def _sinkhorn_failure_worker(rank, rendezvous):
 @pytest.mark.skipif(not dist.is_available() or not dist.is_gloo_available(), reason="requires Gloo")
 def test_one_invalid_sinkhorn_rank_rejects_step_on_both_ranks(tmp_path):
     mp.spawn(_sinkhorn_failure_worker, args=((tmp_path / "sinkhorn").as_uri(),), nprocs=2)
+
+
+def _sinkhorn_early_exit_worker(rank, rendezvous, voting, calls):
+    from datetime import timedelta
+
+    dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2, timeout=timedelta(seconds=60))
+    group = Magi2ParallelGroup(dist.group.WORLD, 2, rank)
+    reduce = dist.all_reduce
+
+    def record_vote(*args, **kwargs):
+        calls[rank] += 1
+        voting.set()
+        return reduce(*args, **kwargs)
+
+    with patch.object(dist, "all_reduce", record_vote):
+        with check_sinkhorn_step(torch.device("cpu"), group):
+            if rank == 1:
+                if not voting.wait(10):
+                    raise SystemExit(2)
+                raise torch.OutOfMemoryError("output projection failed")
+
+
+@pytest.mark.skipif(not dist.is_available() or not dist.is_gloo_available(), reason="requires Gloo")
+def test_sinkhorn_early_exit_retires_workers_without_recovery_vote(tmp_path):
+    context = mp.get_context("spawn")
+    voting = context.Event()
+    calls = context.Array("i", 2)
+    workers = [
+        context.Process(target=_sinkhorn_early_exit_worker, args=(rank, (tmp_path / "early").as_uri(), voting, calls))
+        for rank in range(2)
+    ]
+    for worker in workers:
+        worker.start()
+    try:
+        for worker in workers:
+            worker.join(timeout=45)
+        assert [worker.exitcode for worker in workers] == [70, 70]
+        assert list(calls) == [1, 0]
+    finally:
+        for worker in workers:
+            if worker.is_alive():
+                worker.kill()
+                worker.join()
+
+
+@pytest.mark.parametrize("failure", ["setup", "forward", "vote"])
+def test_sinkhorn_distributed_error_is_fatal(monkeypatch, failure):
+    group = Magi2ParallelGroup(None, 2, 0)
+    error = RuntimeError(failure)
+    vote = Mock(side_effect=error if failure == "vote" else None)
+    timer = Mock()
+    monkeypatch.setattr(dist, "all_reduce", vote)
+    monkeypatch.setattr(sinkhorn_check.threading, "Timer", timer)
+    if failure == "setup":
+        monkeypatch.setattr(torch, "zeros", Mock(side_effect=error))
+    with pytest.raises(SystemExit) as exc:
+        with check_sinkhorn_step(torch.device("cpu"), group):
+            if failure == "forward":
+                raise error
+    assert exc.value.code == 70
+    assert exc.value.__cause__ is error
+    assert vote.call_count == int(failure == "vote")
+    timer.return_value.start.assert_called_once()
+    assert not sinkhorn_result_usable(torch.tensor([float("nan")]))
+
+
+def test_sinkhorn_completed_vote_does_not_retire_worker(monkeypatch):
+    group = Magi2ParallelGroup(None, 2, 0)
+    vote = Mock()
+    timer = Mock()
+    monkeypatch.setattr(dist, "all_reduce", vote)
+    monkeypatch.setattr(sinkhorn_check.threading, "Timer", timer)
+    with pytest.raises(FloatingPointError, match="non-finite"):
+        with check_sinkhorn_step(torch.device("cpu"), group):
+            assert sinkhorn_result_usable(torch.tensor([float("nan")]))
+    with check_sinkhorn_step(torch.device("cpu"), group):
+        for _ in range(80):
+            assert sinkhorn_result_usable(torch.ones(1))
+    assert vote.call_count == 2
+    timer.assert_not_called()
