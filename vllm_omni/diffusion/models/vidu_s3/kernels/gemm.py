@@ -1006,20 +1006,19 @@ def int8_weight_linear(x: Tensor, weight: Tensor, channel_scale: Tensor, inv_smo
             if m <= 16:
                 # cuBLASLt INT8 needs more than 16 rows; zero rows leave the others unchanged.
                 quantized = torch.cat((quantized, quantized.new_zeros((32 - m, quantized.shape[1]))))
-            accumulator = torch._int_mm(quantized, weight.t())
-            _scale_accumulator[(triton.cdiv(m, 64), triton.cdiv(n, 128))](
-                accumulator,
-                row_scale,
-                channel_scale,
-                output,
-                m,
-                n,
-                64,
-                128,
-                num_warps=8,
-                enable_fp_fusion=False,
-            )
+            int8_weight_product(quantized, row_scale, weight, channel_scale, output)
     return output.reshape(*x.shape[:-1], n)
+
+
+def int8_weight_product(
+    quantized: Tensor, row_scale: Tensor, weight: Tensor, channel_scale: Tensor, output: Tensor
+) -> None:
+    """The same product and epilogue for locally quantized or already gathered rows."""
+    m, n = output.shape
+    accumulator = torch._int_mm(quantized, weight.t())
+    _scale_accumulator[(triton.cdiv(m, 64), triton.cdiv(n, 128))](
+        accumulator, row_scale, channel_scale, output, m, n, 64, 128, num_warps=8, enable_fp_fusion=False
+    )
 
 
 def w4a8_linear(

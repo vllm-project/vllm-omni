@@ -164,3 +164,21 @@ def test_grouped_int8_weight_matches_the_packed_kernel(tokens, k, n):
     linear.use_int8_weight()
     assert linear.weight.dtype == torch.int8
     assert torch.equal(linear(x, routing, gather=gather), packed)
+
+
+def test_tp4_quantize_before_exchange_preserves_products():
+    """Do the rank-local quantizations on one GPU, then emulate the wire permutations."""
+    from vllm_omni.diffusion.models.vidu_s3.kernels import gemm
+
+    generator = torch.Generator().manual_seed(7)
+    rows, width, out = 512, 512, 256
+    x = torch.randn((rows, width), generator=generator).to("cuda", torch.bfloat16)
+    weight = torch.randint(-64, 64, (out, width), generator=generator, dtype=torch.int8).to("cuda")
+    smooth = (torch.rand(width, generator=generator) + 0.5).to("cuda")
+    channel = (torch.rand(out, generator=generator) * 0.01).to("cuda")
+    parts = [gemm._w4a8_quantize_rows(piece, smooth) for piece in x.split((129, 129, 127, 127))]
+    codes = torch.cat([q for q, _ in parts])
+    scales = torch.cat([s for _, s in parts])
+    actual = x.new_empty((rows, out))
+    gemm.int8_weight_product(codes, scales, weight, channel, actual)
+    assert torch.equal(actual, gemm.int8_weight_linear(x, weight, channel, smooth))
