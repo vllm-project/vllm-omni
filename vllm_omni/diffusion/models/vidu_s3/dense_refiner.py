@@ -24,6 +24,7 @@ from .kernels.rope import (
     video_rotary,
 )
 from .layers import GatedMLP, Int8Linear, RMSNorm, TimestepEmbedding, move_adaln_to_device, vidu_attention
+from .overlap import yield_launch_turn
 from .utils import (
     ViduS3AvatarRefinerRequest,
     ViduS3EditingRefinerRequest,
@@ -283,6 +284,7 @@ class ViduS3DenseRefiner(nn.Module):
         """Run all refiner transformer blocks followed by the final projection."""
         for block in self.vidu_blocks:
             video, audio = block(video, audio, selector, video_rope, audio_rope)
+            yield_launch_turn()
         return self.final_layer(video, selector)
 
     def forward_with_positions(self, state: Tensor, audio_ref: Tensor | None, positions: Positions) -> Tensor:

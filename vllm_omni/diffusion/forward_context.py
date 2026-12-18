@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import threading
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
@@ -165,18 +166,39 @@ class ForwardContext:
 
 
 _forward_context: ForwardContext | None = None
+_thread_context = threading.local()
+
+
+def _current_forward_context() -> ForwardContext | None:
+    return getattr(_thread_context, "forward_context", _forward_context)
 
 
 def get_forward_context() -> ForwardContext:
     """Get the current forward context."""
-    assert _forward_context is not None, (
+    forward_context = _current_forward_context()
+    assert forward_context is not None, (
         "Forward context is not set. Please use `set_forward_context` to set the forward context."
     )
-    return _forward_context
+    return forward_context
 
 
 def is_forward_context_available() -> bool:
-    return _forward_context is not None
+    return _current_forward_context() is not None
+
+
+@contextmanager
+def thread_forward_context(forward_context: ForwardContext | None):
+    """Pin the forward context this thread sees.
+
+    The process-wide context follows the runner's step. Work a pipeline keeps
+    launching from its own thread after that step returns needs the context it
+    started with.
+    """
+    _thread_context.forward_context = forward_context
+    try:
+        yield
+    finally:
+        del _thread_context.forward_context
 
 
 def get_sp_shard_original_seq_len(shard_group: str) -> int | None:
