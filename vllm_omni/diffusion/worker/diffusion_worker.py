@@ -471,35 +471,26 @@ def _close_vae_tile_runtime(worker: Any) -> None:
         worker.abort_weight_update()
     runtime.close()
     del vars(worker)["_vae_tile_runtime"]
+    vars(worker).pop("_vae_tile_restore_pending", None)
+
+
+def _vae_tile_submission(worker: Any) -> AbstractContextManager:
+    runtime = vars(worker).get("_vae_tile_runtime")
+    return runtime.submission() if runtime is not None else nullcontext()
 
 
 def _leases_vae_tile_submission(fn: Callable[..., Any]) -> Callable[..., Any]:
     @functools.wraps(fn)
     def wrapper(self: Any, *args: Any, **kwargs: Any) -> Any:
-        with _vae_tile_runtime_of(self).submission():
+        with _vae_tile_submission(self):
             return fn(self, *args, **kwargs)
 
     return wrapper
 
 
-def _guards_vae_tile_generation(reason: str) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
-    """Run a weight-relocating method behind the VAE tile weight-lifecycle boundary.
-
-    Only active when tile runners are registered; otherwise a no-op.
-    """
-
-    def decorator(fn: Callable[..., Any]) -> Callable[..., Any]:
-        @functools.wraps(fn)
-        def wrapper(self: Any, *args: Any, **kwargs: Any) -> Any:
-            runtime = _vae_tile_runtime_of(self)
-            if not runtime.has_runners:
-                return fn(self, *args, **kwargs)
-            with runtime.weight_mutation(reason):
-                return fn(self, *args, **kwargs)
-
-        return wrapper
-
-    return decorator
+def _vae_tile_mutation(worker: Any, reason: str) -> AbstractContextManager:
+    runtime = vars(worker).get("_vae_tile_runtime")
+    return runtime.weight_mutation(reason) if runtime is not None and runtime.has_runners else nullcontext()
 
 
 def _resolve_ir_op_priority(od_config: OmniDiffusionConfig, vllm_config: VllmConfig) -> Any:
@@ -1104,7 +1095,7 @@ class DiffusionWorker:
 
     def prepare_kv_for_forward(self, scheduler_output: DiffusionSchedulerOutput):
         def prepare_local():
-            with _vae_tile_runtime_of(self).submission():
+            with _vae_tile_submission(self):
                 assert self.model_runner is not None, "Model runner not initialized"
                 return self.model_runner.prepare_kv_for_forward(scheduler_output)
 
@@ -1290,17 +1281,24 @@ class DiffusionWorker:
         return runtime.prepare(timeout=timeout)
 
     def _begin_vae_tile_weight_mutation(self, reason: str) -> None:
-        runtime = _vae_tile_runtime_of(self)
-        if runtime.has_runners and not runtime.mutation_open:
+        runtime = vars(self).get("_vae_tile_runtime")
+        if runtime is not None and runtime.has_runners and not runtime.mutation_open:
             runtime.begin_weight_mutation(reason)
+            self._vae_tile_restore_pending = False
 
-    def _end_vae_tile_weight_mutation(self) -> None:
-        runtime = _vae_tile_runtime_of(self)
-        if runtime.mutation_open:
-            try:
-                runtime.end_weight_mutation()
-            except Exception:
-                logger.exception("Failed to invalidate VAE tile runners after weight transfer")
+    def _end_vae_tile_weight_mutation(self, *, committed: bool = False) -> None:
+        runtime = vars(self).get("_vae_tile_runtime")
+        if runtime is None or not runtime.mutation_open:
+            return
+        try:
+            runtime.end_weight_mutation()
+        except Exception:
+            logger.exception("Failed to invalidate VAE tile runners after weight transfer")
+            return
+        if committed:
+            from vllm_omni.diffusion.vae_tile_serving import reprepare_vae_tile_runners
+
+            reprepare_vae_tile_runners(self)
 
     def start_weight_update(self, update_id: str | None = None) -> None:
         """Start a new weight update session for diffusion model."""
@@ -1376,8 +1374,10 @@ class DiffusionWorker:
         engine = self._get_weight_transfer_engine()
         if not self._weight_update_active:
             raise RuntimeError("finish_weight_update called without a matching start_weight_update.")
+        committed = False
         try:
             engine.finish_weight_update()
+            committed = True
         finally:
             self._weight_update_active = False
             self._weight_update_id = None
@@ -1391,7 +1391,7 @@ class DiffusionWorker:
                     exc_info=True,
                 )
             finally:
-                self._end_vae_tile_weight_mutation()
+                self._end_vae_tile_weight_mutation(committed=committed)
 
     def abort_weight_update(self, update_id: str | None = None) -> bool:
         """Abort an active weight update session without committing staged tensors."""
@@ -1639,8 +1639,13 @@ class DiffusionWorker:
             return False
         return self.lora_manager.pin_adapter(adapter_id)
 
-    @_guards_vae_tile_generation("sleep")
     def sleep(self, level: int = 1) -> int:
+        with _vae_tile_mutation(self, "sleep") as mutation:
+            freed = self._sleep(level)
+            self._vae_tile_restore_pending = mutation is not None and level == 1
+            return freed
+
+    def _sleep(self, level: int) -> int:
         """
         Put the worker to sleep, offloading model weights.
 
@@ -1705,8 +1710,21 @@ class DiffusionWorker:
         logger.info(f"[Worker {self.rank}] Memory usage before sleep: {usage_before / GiB_bytes:.2f} GiB.")
         return usage_before
 
-    @_guards_vae_tile_generation("wake_up")
     def wake_up(self, tags: list[str] | None = None) -> bool:
+        with _vae_tile_mutation(self, "wake_up") as mutation:
+            restored = self._wake_up(tags)
+        if (
+            mutation is not None
+            and getattr(self, "_vae_tile_restore_pending", False)
+            and (tags is None or "weights" in tags)
+        ):
+            from vllm_omni.diffusion.vae_tile_serving import reprepare_vae_tile_runners
+
+            self._vae_tile_restore_pending = False
+            reprepare_vae_tile_runners(self)
+        return restored
+
+    def _wake_up(self, tags: list[str] | None) -> bool:
         """
         Wake up the worker from sleep mode.
 

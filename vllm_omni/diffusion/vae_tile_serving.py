@@ -62,6 +62,9 @@ def build_image_example_tiles(
     input_dtype: torch.dtype | None = None,
 ) -> list[list[TileTask]]:
     """One bounded example: local tiles after the same rank assignment as serving."""
+    distributed = vae.is_distributed_enabled()
+    if distributed and vae.distributed_executor.rank >= vae.distributed_executor.parallel_size:
+        return [[]]
     h, w = _profile_hw(od_config)
     if input_dtype is None:
         module = vae.encoder if operation == "encode" else vae.decoder
@@ -73,8 +76,8 @@ def build_image_example_tiles(
         sample = build(operation, h, w, device=device, dtype=input_dtype)
     split = vae.encode_tile_split if operation == "encode" else vae.tile_split
     tasks, _ = split(sample)
-    if vae.is_distributed_enabled():
-        tasks = vae.distributed_executor.local_tasks(tasks) or tasks[:1]
+    if distributed:
+        tasks = vae.distributed_executor.local_tasks(tasks)
     return [tasks]
 
 
@@ -106,6 +109,13 @@ def setup_vae_tile_runners(worker: DiffusionWorker) -> dict[str, Any] | None:
     if config.vae_tile_graph and getattr(config, "enforce_eager", False):
         logger.info("Honoring explicit vae_tile_graph for VAE tiles while the stage runs eager")
 
+    bindings = _build_tile_bindings(worker, vae, pipeline)
+    return _prepare_and_attach(worker, vae, bindings)
+
+
+def _build_tile_bindings(worker: DiffusionWorker, vae: Any, pipeline: Any) -> dict[VaeTileRunner, _TileExamples]:
+    config = worker.od_config
+    generation = getattr(vars(worker).get("_vae_tile_runtime"), "generation", 0)
     rank = getattr(getattr(vae, "distributed_executor", None), "rank", getattr(worker, "rank", 0))
     autocast_dtype = getattr(pipeline, "vae_autocast_dtype", None)
     device = getattr(worker, "device", None)
@@ -136,7 +146,7 @@ def setup_vae_tile_runners(worker: DiffusionWorker) -> dict[str, Any] | None:
                 capture_safe=config.vae_tile_graph,
                 mutable_state="none",
                 resident_weights=True,
-                weight_generation=0,
+                weight_generation=generation,
                 autocast_dtype=autocast_dtype,
             ),
             limits=VaeTileLimits(batch_size="auto"),
@@ -151,7 +161,7 @@ def setup_vae_tile_runners(worker: DiffusionWorker) -> dict[str, Any] | None:
             operation=operation,
             input_dtype=vae.tile_input_dtype(operation, config, autocast_dtype) or param.dtype,
         )
-    return _prepare_and_attach(worker, vae, bindings)
+    return bindings
 
 
 def _retire_before_fallback(worker: DiffusionWorker, runner_ids: set[str]) -> None:
@@ -163,6 +173,30 @@ def _retire_before_fallback(worker: DiffusionWorker, runner_ids: set[str]) -> No
         raise RuntimeError("Cannot safely fall back to native VAE tiling: runner cleanup failed") from exc
 
 
+def _tile_budget(device: torch.device) -> tuple[int, int] | None:
+    try:
+        limit, headroom = derive_vae_tile_budget(device)
+    except NotImplementedError:
+        logger.warning("No VAE tile budget available on %s", device)
+        return None
+    if limit <= headroom:
+        logger.warning("Insufficient VAE tile budget on %s", device)
+        return None
+    return limit, headroom
+
+
+def reprepare_vae_tile_runners(worker: DiffusionWorker) -> None:
+    """Refresh existing registrations only after a successful weight restore."""
+    try:
+        budget = _tile_budget(worker.device)
+        if budget is not None:
+            report = worker.prepare_vae_tile_runners(*budget)
+            if report["failed"]:
+                logger.warning("VAE tile re-preparation declined: %s", report["failed"])
+    except Exception:
+        logger.exception("VAE tile re-preparation failed after weight restore")
+
+
 def _prepare_and_attach(
     worker: DiffusionWorker, vae: DistributedVaeMixin, bindings: dict[VaeTileRunner, _TileExamples]
 ) -> dict[str, Any] | None:
@@ -170,15 +204,10 @@ def _prepare_and_attach(
     if not bindings:
         return None
     device = next(iter(bindings)).device
-    try:
-        limit_bytes, peak_headroom = derive_vae_tile_budget(device)
-    except NotImplementedError:
-        logger.warning("No device memory budget available on %s, keeping native VAE tiling", device)
+    budget = _tile_budget(device)
+    if budget is None:
         return None
-
-    if limit_bytes <= peak_headroom:
-        logger.warning("Insufficient VAE tile budget on %s, keeping native tiling", device)
-        return None
+    limit_bytes, peak_headroom = budget
 
     registered: set[str] = set()
     try:

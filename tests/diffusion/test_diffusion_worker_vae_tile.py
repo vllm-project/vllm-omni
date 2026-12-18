@@ -102,11 +102,14 @@ def test_weight_update_session_blocks_admission_then_advances_generation(mocker:
     with pytest.raises(VaeTileGateClosedError):
         runner.run(_tiles(4))
 
+    worker.device = torch.device("cpu")
+    mocker.patch("vllm_omni.diffusion.vae_tile_serving.derive_vae_tile_budget", return_value=(2 * 10**9, 0))
     worker.finish_weight_update()
     assert not runtime.mutation_open
     assert runtime.generation == 1
     assert runner.generation == 1
-    assert runner.prepared_report is None
+    assert runner.prepared_report is not None
+    assert runtime.budget.limit_bytes == 2 * 10**9
     assert len(runner.run(_tiles(4))) == 4
 
 
@@ -133,7 +136,8 @@ def test_failed_start_and_abort_close_the_mutation(mocker: MockerFixture):
     assert len(runner.run(_tiles(2))) == 2
 
 
-def test_sleep_and_wake_up_invalidate_registered_runners(mocker: MockerFixture):
+@pytest.mark.parametrize("level", [1, 2])
+def test_sleep_and_wake_up_invalidate_registered_runners(mocker: MockerFixture, level):
     worker = _worker(mocker)
     mocker.patch(
         "vllm_omni.diffusion.worker.diffusion_worker._get_mem_allocator_instance",
@@ -150,11 +154,16 @@ def test_sleep_and_wake_up_invalidate_registered_runners(mocker: MockerFixture):
     worker.register_vae_tile_runner(runner, lambda: [_tiles(2)])
     runtime = _vae_tile_runtime_of(worker)
 
-    worker.sleep(level=1)
+    worker.model_runner.pipeline.named_buffers.return_value = []
+    mocker.patch("vllm_omni.diffusion.vae_tile_serving.derive_vae_tile_budget", return_value=(10**9, 0))
+    worker.sleep(level=level)
     assert runtime.generation == 1
-    worker.wake_up()
-    assert runtime.generation == 2
-    assert runner.generation == 2
+    worker.wake_up(tags=["kv_cache"])
+    assert runner.prepared_report is None
+    worker.wake_up(tags=["weights"])
+    assert runtime.generation == 3
+    assert runner.generation == 3
+    assert (runner.prepared_report is not None) == (level == 1)
     assert runtime.gate.closed_reason is None
 
 
@@ -316,3 +325,34 @@ def test_shutdown_preserves_weights_and_retries_retirement(mocker):
     model.offload_backend.shutdown.assert_called_once()
     kv.close.assert_called_once()
     connector.assert_called_once()
+
+
+@pytest.mark.parametrize("failure", ["commit", "budget", "probe"])
+def test_weight_refresh_failure_leaves_runner_unprepared(mocker, failure):
+    worker = _worker(mocker)
+    worker.device = torch.device("cpu")
+    engine = mocker.Mock()
+    mocker.patch.object(DiffusionWorker, "_get_weight_transfer_engine", return_value=engine)
+    runner = _runner()
+    worker.register_vae_tile_runner(runner, lambda: [_tiles(2)])
+    worker.prepare_vae_tile_runners(limit_bytes=10**9)
+    worker.start_weight_update()
+    budget = mocker.patch("vllm_omni.diffusion.vae_tile_serving.derive_vae_tile_budget", return_value=(0, 0))
+    if failure == "commit":
+        engine.finish_weight_update.side_effect = RuntimeError("commit failed")
+        with pytest.raises(RuntimeError, match="commit failed"):
+            worker.finish_weight_update()
+        budget.assert_not_called()
+    else:
+        if failure == "probe":
+            budget.return_value = (10**9, 0)
+            mocker.patch.object(runner, "prepare", side_effect=RuntimeError("probe failed"))
+        worker.finish_weight_update()
+    assert runner.prepared_report is None
+    assert _vae_tile_runtime_of(worker).gate.closed_reason is None
+
+
+def test_no_tile_runtime_for_native_submission(mocker):
+    worker = _worker(mocker)
+    with worker_module._vae_tile_submission(worker):
+        assert "_vae_tile_runtime" not in vars(worker)

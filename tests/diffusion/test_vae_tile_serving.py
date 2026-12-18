@@ -171,11 +171,11 @@ def test_build_examples_use_executor_local_assignment(mocker: MockerFixture):
     mocker.patch.object(vae, "is_distributed_enabled", return_value=True)
     assign = mocker.spy(executor, "local_tasks")
     od = OmniDiffusionConfig(model="x", vae_use_tiling=True)
-    for rank, expected in enumerate(([0, 2], [1, 3], [0])):
+    for rank, expected in enumerate(([0, 2], [1, 3], [])):
         executor.rank = rank
         local = build_image_example_tiles(vae, od, device=torch.device("cpu"))[0]
         assert [task.tile_id for task in local] == expected
-    assert assign.call_count == 3
+    assert assign.call_count == 2
 
 
 def _setup_worker_with_fake_cuda_vae(mocker: MockerFixture, od_config: OmniDiffusionConfig):
@@ -663,3 +663,23 @@ def test_off_profile_requests_bypass_packing_and_return_to_prepared_shape(image_
     assert runner.last_run["mode"] == "native"
     vae.decode(torch.randn(1, 16, 1, 8, 8))
     assert runner.last_run["units"] == 4
+
+
+def test_setup_uses_current_generation(image_vae, mocker):
+    worker = _image_worker(image_vae, mocker)
+    runtime = _vae_tile_runtime_of(worker)
+    with runtime.weight_mutation("reload"):
+        pass
+    setup_vae_tile_runners(worker)
+    assert image_vae.vae_tile_runner.generation == image_vae.vae_tile_encode_runner.generation == 1
+
+
+def test_idle_rank_skips_device_probe(image_vae, mocker):
+    worker = _image_worker(image_vae, mocker)
+    image_vae.distributed_executor = SimpleNamespace(rank=1, parallel_size=2, local_tasks=lambda tasks: [])
+    mocker.patch.object(image_vae, "is_distributed_enabled", return_value=True)
+    measure = mocker.spy(ControlledBackend, "measure")
+    report = setup_vae_tile_runners(worker)
+    assert not report["prepared"]
+    measure.assert_not_called()
+    assert not _vae_tile_runtime_of(worker).has_runners
