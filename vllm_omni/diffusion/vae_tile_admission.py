@@ -11,16 +11,6 @@ from typing import Any, Literal
 BatchSize = int | Literal["auto"]
 
 
-def parse_batch_size(value: object) -> BatchSize:
-    if value == "auto":
-        return "auto"
-    if isinstance(value, str) and value.isdecimal():
-        value = int(value)
-    if type(value) is not int or value < 1:
-        raise ValueError("Expected a positive integer or 'auto' for VAE tile batch size")
-    return value
-
-
 @dataclass(frozen=True)
 class VaeTileBudget:
     limit_bytes: int
@@ -75,15 +65,32 @@ def check_probe_budget(budget: VaeTileBudget, margin: int) -> None:
         )
 
 
-def select_k(count: int, *, budget: int, estimate: Callable[[int], int], requested: BatchSize) -> int:
-    """Search only feasible candidates. Include non-power-of-two groups and actual tails."""
-    upper = count if requested == "auto" else min(requested, count)
-    for k in range(upper, 0, -1):
-        if estimate(k) <= budget:
-            return k
-        if requested != "auto":
-            break
-    return 0
+def select_vae_tile_batch_size(
+    count: int, requested: BatchSize, *, estimate: Callable[[int], bool], probe: Callable[[int], bool | None]
+) -> int:
+    """Only a full-batch OOM (None) bounds larger probes. Tail costs can be non-monotonic."""
+    if requested != "auto":
+        size = min(requested, count)
+        return size if estimate(size) and probe(size) else 0
+
+    best = 0
+    start = upper = count
+    while best < upper:
+        # Try the largest first. After OOM, look above the midpoint before discarding that interval.
+        for size in range(start, upper + 1):
+            fits = estimate(size) and probe(size)
+            if fits is None:
+                upper = start - 1
+                break
+            if fits:
+                best = size
+                break
+        else:
+            upper = start - 1
+            start = upper
+            continue
+        start = (best + upper + 1) // 2
+    return best
 
 
 def batch_extents(lengths: set[int], k: int) -> set[int]:
@@ -93,55 +100,68 @@ def batch_extents(lengths: set[int], k: int) -> set[int]:
 
 def plan_batches(
     counts: Mapping[Hashable, set[int]],
-    measure: Callable[[Hashable, int], SignatureCost],
+    measure: Callable[[Hashable, int], SignatureCost | None],
     requested: BatchSize,
     budget: VaeTileBudget,
     graph: bool,
     ratio: float,
     margin: int,
 ) -> AdmissionReport:
-    """Reserve remaining groups at K=1. Validate proposals using measured costs.
-
-    A singleton estimate screens large allocations before any larger probe.
-    A nonlinear measured peak can reduce auto K further. No OOM-driven search.
-    """
+    """Reserve later groups at one tile. A recovered probe OOM returns None."""
     check_probe_budget(budget, margin)
-    costs = {(key, 1): measure(key, 1) for key in counts}
+    costs: dict[tuple[Hashable, int], SignatureCost] = {}
+    for key in counts:
+        cost = measure(key, 1)
+        if cost is None:
+            raise VaeTileAdmissionError("Out of memory profiling a single VAE tile")
+        costs[key, 1] = cost
     sizes = dict.fromkeys(counts, 1)
     fixed = budget.peak_headroom_bytes + sum(max(ns) * costs[key, 1].output_bytes for key, ns in counts.items())
 
     def bound() -> tuple[int, int]:
-        peaks = []
-        staging = 0
+        resident = staging = eager = 0
         for key, lengths in counts.items():
             for n in batch_extents(lengths, sizes[key]):
                 cost = costs.get((key, n))
                 scale = 1 if cost is not None else n
                 cost = cost or costs[key, 1]
-                peaks.append(int(cost.peak_bytes * scale * (1 + ratio)) + margin)
-                staging = max(staging, cost.staging_bytes * scale)
-        return fixed + (sum(peaks) + staging if graph else max(peaks)), fixed + staging
+                peak = int(cost.peak_bytes * scale * (1 + ratio)) + margin
+                if graph and n == sizes[key]:
+                    resident += peak
+                    staging = max(staging, cost.staging_bytes * scale)
+                else:
+                    eager = max(eager, peak)
+        # Full graphs stay resident while eager tails execute one at a time.
+        headroom = fixed + max(staging, eager)
+        return resident + headroom, headroom
 
     limited = False
     for key, lengths in counts.items():
 
-        def candidate(k: int, key=key, lengths=lengths) -> int:
+        def estimate(k: int, key=key) -> bool:
             sizes[key] = k
-            peak, _ = bound()
-            if peak <= budget.limit_bytes:
-                for n in batch_extents(lengths, k):
-                    if (key, n) not in costs:
-                        costs[key, n] = measure(key, n)
-                peak, _ = bound()
-            return peak
+            return bound()[0] <= budget.limit_bytes
 
-        selected = select_k(max(lengths), budget=budget.limit_bytes, estimate=candidate, requested=requested)
+        def probe(k: int, key=key, lengths=lengths) -> bool | None:
+            for n in sorted(batch_extents(lengths, k), reverse=True):
+                if (key, n) in costs:
+                    continue
+                measured = measure(key, n)
+                if measured is None:
+                    return None if n == k else False
+                costs[key, n] = measured
+                if bound()[0] > budget.limit_bytes:
+                    return False
+            return True
+
+        selected = select_vae_tile_batch_size(max(lengths), requested, estimate=estimate, probe=probe)
         if selected == 0:
             peak, _ = bound()
             raise VaeTileAdmissionError(
-                f"Tile peak {peak} exceeds budget {budget.limit_bytes}",
+                f"No admissible tile batch within budget {budget.limit_bytes}",
                 AdmissionReport({}, budget.limit_bytes, budget.peak_headroom_bytes, peak, limited_by="memory"),
             )
+        sizes[key] = selected
         limited |= requested == "auto" and selected < max(lengths)
     peak, headroom = bound()
     return AdmissionReport(
