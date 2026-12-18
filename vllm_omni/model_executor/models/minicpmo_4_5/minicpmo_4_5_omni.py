@@ -2533,9 +2533,17 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
         return torch.softmax(logits, dim=-1)[:, chunk_eos_id]
 
     def process_weights_after_loading(self) -> None:
+        if not self._colocated_npu_duplex:
+            return
+        if getattr(self, "_duplex_weights_loaded", False):
+            if self.thinker.vpm is not None:
+                self.thinker._disable_grouped_vision()
+            helper = getattr(self, "_minicpmo45_duplex_data_plane_helper", None)
+            if helper is not None:
+                helper._batched_audio_encoder_fn = None
+        self._duplex_weights_loaded = True
         if (
-            self._colocated_npu_duplex
-            and self.vllm_config.lora_config is None
+            self.vllm_config.lora_config is None
             and (self.vllm_config.additional_config or {}).get("enable_prefill_w8a8") is True
         ):
             from vllm_omni.platforms.npu.worker.thinker_prefill_w8a8 import enable_thinker_prefill_w8a8

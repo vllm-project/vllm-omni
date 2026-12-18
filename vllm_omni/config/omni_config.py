@@ -1989,7 +1989,12 @@ def _stage_engine_values(
         diffusion=_DiffusionEngineOverrides(_select_engine_overrides(diffusion_kwargs, _DIFFUSION_STAGE_ENGINE_FIELDS)),
         compilation_config=_copy_value(engine.get("compilation_config")),
         compilation_config_overridden=bool(stage_cli_overrides and "compilation_config" in stage_cli_overrides),
-        speculative_config_overridden=bool(stage_cli_overrides and "speculative_config" in stage_cli_overrides),
+        speculative_config_overridden=bool(stage_cli_overrides and "speculative_config" in stage_cli_overrides)
+        or (
+            deploy is not None
+            and pipeline is not None
+            and deploy.has_explicit_speculation(topology.stage_id, pipeline.default_deploy_config_name)
+        ),
         kernel_config=_copy_value(engine.get("kernel_config")),
         profiler_config=_copy_value(engine.get("profiler_config")),
         # Same category as the other vLLM config objects above: pass it through

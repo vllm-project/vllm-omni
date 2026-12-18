@@ -1884,6 +1884,9 @@ The frame path qualifies BF16 preprocessing per layout against the checkpoint pr
 A separate pool of up to four workers prepares audio features from a private
 snapshot. The runner accepts a ready result only for matching stream state and
 PCM. Whisper encodes one or two ready units without waiting for another session.
+After a weight reload, the worker uses ordinary vision and per-session audio
+instead of replaying graphs that captured projections from the previous weights.
+Restart the worker to restore those optimizations.
 Each session owns distinct KV pages. Steady 50-position units use captured
 attention graphs. On fallback the encoder materializes only committed history.
 
@@ -1903,7 +1906,7 @@ export LD_LIBRARY_PATH="$PWD/build:${LD_LIBRARY_PATH:-}"
 
 The stock Thinker profile on this 910B1 placement uses FULL graphs and prefill
 buckets of 80, 96, 160, 240, 320 and 400 tokens. It clears the stock seven-token
-ngram configuration unless Stage 0 explicitly overrides `speculative_config` on the CLI. Explicit compilation overrides, eager execution, custom
+ngram configuration unless Stage 0 explicitly overrides `speculative_config` in a custom deploy YAML or on the CLI. Explicit compilation overrides, eager execution, custom
 prefill buckets and turn deployments keep their resolved graph settings.
 
 The Thinker keeps BF16 by default. To opt in to online W8A8, set

@@ -3685,11 +3685,14 @@ class MiniCPMO45OmniLLMForConditionalGeneration(nn.Module, SupportsMultiModal, S
         except NPUGraphCaptureError:
             raise
         except (RuntimeError, ValueError, AttributeError, TypeError):
-            self._fixed_grid_runner = None
-            self.vpm._encoder_graph = None
-            self.vpm._grouped_vision_weights = None
+            self._disable_grouped_vision()
             logger.warning_once("Grouped vision unavailable, using the ordinary encoder")
             return self._vision_reference(data)
+
+    def _disable_grouped_vision(self) -> None:
+        self._fixed_grid_runner = None
+        self.vpm._encoder_graph = None
+        self.vpm._grouped_vision_weights = None
 
     def _fixed_grid_vision(self, data):
         pixels = data["pixel_values"]
