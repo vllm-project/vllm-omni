@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import NamedTuple, TypedDict
 
@@ -19,11 +19,12 @@ from vllm_omni.diffusion.attention.layer import Attention
 from vllm_omni.experimental.ar_diffusion.kv_cache.segmented import ARDiffusionSegmentedKVState
 from vllm_omni.platforms import current_omni_platform
 
+from .kernels import gemm
 from .kernels.gemm import dense_bucket_splits
 from .kernels.moe_gemm import ExpertRouting, dispatch, expert_tuning_rows
 from .kernels.rope import RotaryPhases, apply_rotary, temporal_rotary, video_rotary
 from .kernels.shuffle_weighted_sum import shuffle_weighted_sum
-from .kv_history import BODY_FRAMES, CACHE_FRAME_LIMITS, ViduS3PagedHistory
+from .kv_history import BODY_AUDIO, BODY_FRAMES, CACHE_FRAME_LIMITS, ViduS3PagedHistory
 from .layers import (
     AdaLN,
     CaptionEmbedding,
@@ -34,6 +35,7 @@ from .layers import (
     move_adaln_to_device,
 )
 from .pro_offload import OfflineStageCache
+from .pro_tp4 import gather_rows, split_experts
 from .pro_transfer import upload
 from .utils import (
     ViduS3AvatarBackboneRequest,
@@ -175,6 +177,10 @@ class ViduS3MoEBackbone(nn.Module):
         if stage_cache is None:
             load_weights(self, self.path, tp_rank=tp_rank, tp_size=tp_size)
         else:
+            for block in self.vidu_blocks:
+                block.self_attention.tp4_exchange = True
+                if avatar and isinstance(block.x_mlp, MoE):
+                    block.x_mlp.split_video = True
             stage_cache.bind(self.path, tp_rank, self.device)
             load_weights(self, self.path, tp_rank=tp_rank, tp_size=tp_size, resident_buffers=stage_cache.experts)
         if ascend_fast_mode(self.device):
@@ -850,6 +856,20 @@ def _local_ffn_width(width: int, size: int, quantized: bool) -> int:
 
 
 class MoE(nn.Module):
+    split_video = False
+
+    def can_split(self, x: Tensor, counts: tuple[int, ...] | None) -> bool:
+        """Limit the two-way split to the profiled Avatar body with 1,032 tokens per frame."""
+        rows = BODY_FRAMES * 1032 // 4
+        return (
+            self.split_video
+            and self.tp_group is not None
+            and counts == (rows,) * 4
+            and self.router.top_k == 8
+            and x.is_cuda
+            and x.dtype == torch.bfloat16
+        )
+
     def __init__(
         self,
         hidden: int,
@@ -884,6 +904,8 @@ class MoE(nn.Module):
         if len(x) == 0:
             return x
         weights, indices = self.router(x)
+        if self.can_split(x, counts):
+            return split_experts(self.run_experts, self.tp_group, x, weights, indices)[0]
         partial = self.run_experts(x, weights, indices)
         if counts is not None:
             return reduce_scatter_sequence(partial, counts, self.tp_group)
@@ -978,12 +1000,15 @@ class MLP(nn.Module):
         if tp_group is not None:
             self.linear_fc1.tp_partition, self.linear_fc2.tp_partition = "column", "row"
 
+    def project(self, x: Tensor) -> Tensor:
+        hidden = self.linear_fc1(x)
+        fc2 = self.linear_fc2
+        return fc2.forward_gelu(hidden) if isinstance(fc2, W4A8Linear) else fc2(F.gelu(hidden))
+
     def forward(self, x: Tensor, counts: tuple[int, ...] | None = None) -> Tensor:
         if counts is not None:
             x = gather_sequence(x, counts, self.tp_group)
-        hidden = self.linear_fc1(x)
-        fc2 = self.linear_fc2
-        out = fc2.forward_gelu(hidden) if isinstance(fc2, W4A8Linear) else fc2(F.gelu(hidden))
+        out = self.project(x)
         if self.tp_group is not None:
             if counts is not None:
                 return reduce_scatter_sequence(out, counts, self.tp_group)
@@ -993,6 +1018,32 @@ class MLP(nn.Module):
 
 
 class MoEAttention(nn.Module):
+    tp4_exchange = False
+
+    def _video_qkv(self, video: Tensor, counts: tuple[int, ...]) -> Tensor:
+        proj = self.x_qkv
+        if not (
+            self.tp4_exchange
+            and self.tp_group is not None
+            and len(counts) == 4
+            and min(counts) >= 128
+            and video.is_cuda
+            and video.dtype == torch.bfloat16
+            and isinstance(proj, W4A8Linear)
+            and proj.tp_partition == "column"
+            and proj.bias is None
+            and proj.weight.dtype == torch.int8
+            and video.size(1) == proj.inv_smooth.numel() == proj.weight.size(1)
+        ):
+            return proj(gather_sequence(video, counts, self.tp_group))
+
+        with current_omni_platform.device(video.device):
+            q, scale = gemm._w4a8_quantize_rows(video.contiguous(), proj.inv_smooth)
+            q, scale, _ = gather_rows(q, scale, counts, self.tp_group)
+            out = video.new_empty((sum(counts), proj.weight.size(0)))
+            gemm.int8_weight_product(q, scale.flatten(), proj.weight, proj.channel_scale, out)
+        return out
+
     def __init__(
         self,
         hidden: int,
@@ -1079,16 +1130,21 @@ class MoEAttention(nn.Module):
         caption_pending: list[AvatarCaptionKV] | None = None,
         reference_kv: AvatarReferenceKV | None = None,
         reference_pending: list[AvatarReferenceKV] | None = None,
+        start_video: Callable[[Tensor], Tensor] | None = None,
     ):
         shape = (self.heads, 3, self.head_dim)
         video_counts = sequence_counts(pos.video.cos.shape[0], self.tp_group)
         audio_counts = sequence_counts(pos.audio.cos.shape[0], self.tp_group)
-        video = gather_sequence(video, video_counts, self.tp_group)
+        if self.tp4_exchange:
+            qkv = self._video_qkv(video, video_counts)
+        else:
+            video = gather_sequence(video, video_counts, self.tp_group)
         audio = gather_sequence(audio, audio_counts, self.tp_group)
         if caption_kv is None:
             caption_counts = sequence_counts(pos.caption_tokens, self.tp_group)
             caption = gather_sequence(caption, caption_counts, self.tp_group)
-        qkv = self.x_qkv(video)
+        if not self.tp4_exchange:
+            qkv = self.x_qkv(video)
         q, raw_k, v = (x.contiguous() for x in qkv.unflatten(-1, shape).unbind(-2))
         del qkv
         aq, raw_ak, av = (x.contiguous() for x in self.a_qkv(audio).unflatten(-1, shape).unbind(-2))
@@ -1166,6 +1222,8 @@ class MoEAttention(nn.Module):
         audio_values.extend((av, cv))
         out = self.attend(q[None], torch.cat(video_keys)[None], torch.cat(video_values)[None])
         video_out = self.x_proj(heads_to_sequence(out[0], video_counts, self.tp_group).flatten(1))
+        if start_video is not None:
+            video_out = start_video(video_out)
         out = self.attend(aq[None], torch.cat(audio_keys)[None], torch.cat(audio_values)[None])
         audio_out = reduce_scatter_sequence(self.a_proj(out[0].flatten(1)), audio_counts, self.tp_group)
         caption_out = None
@@ -1238,7 +1296,7 @@ class MoEAttention(nn.Module):
     ):
         shape = (self.heads, 3, self.head_dim)
         counts = sequence_counts(pos.video.cos.shape[0], self.tp_group)
-        qkv = self.x_qkv(gather_sequence(video, counts, self.tp_group))
+        qkv = self._video_qkv(video, counts)
         q, k, v = (x.contiguous() for x in qkv.unflatten(-1, shape).unbind(-2))
         del qkv
         normalized_k = self.k_layernorm(k)
@@ -1247,7 +1305,7 @@ class MoEAttention(nn.Module):
         )
         k = apply_rotary(normalized_k, pos.video, fused=True)
         if source is not None:
-            qkv = self.x_qkv(gather_sequence(source, counts, self.tp_group))
+            qkv = self._video_qkv(source, counts)
             sq, sk, sv = (x.contiguous() for x in qkv.unflatten(-1, shape).unbind(-2))
             del qkv
             sq = apply_rotary(
@@ -1370,6 +1428,58 @@ class MoEBlock(ViduS3BackboneBlock):
         if pos.references is not None:
             rs, rg, rms, rmg = self.x_modulation[0].unbind(0)
             ref_input = self.norm(refs) * rs
+        video_counts = sequence_counts(pos.video.cos.shape[0], self.tp_group)
+        if (
+            caption_kv is not None
+            and pos.references is None
+            and isinstance(self.x_mlp, MoE)
+            and self.x_mlp.can_split(video, video_counts)
+            and pos.audio.cos.shape[0] == BODY_AUDIO
+        ):
+            work = None
+            gathered = video.new_empty((sum(video_counts), video.size(1)))
+
+            def start_video(vx: Tensor) -> Tensor:
+                nonlocal work
+                updated = video + self.norm(vx) * xg
+                local = (self.norm(updated) * xms).contiguous()
+                work = dist.all_gather_into_tensor(gathered, local, group=self.tp_group, async_op=True)
+                return updated
+
+            try:
+                updated, ax, _, _, current = self.self_attention.avatar(
+                    self.norm(video) * xs,
+                    self.norm(audio) * audio_attn_scale,
+                    ref_input,
+                    None,
+                    pos,
+                    history,
+                    caption_kv=caption_kv,
+                    caption_pending=caption_pending,
+                    reference_kv=reference_kv,
+                    reference_pending=reference_pending,
+                    start_video=start_video,
+                )
+                audio = audio + self.norm(ax) * ag
+                audio_in = self.norm(audio) * ams
+            finally:
+                if work is not None:
+                    work.wait()
+            weights, indices = self.x_mlp.router(gathered)
+            audio_counts = sequence_counts(BODY_AUDIO, self.tp_group)
+            out, partial = split_experts(
+                self.x_mlp.run_experts,
+                self.tp_group,
+                gathered,
+                weights,
+                indices,
+                audio=(audio_in, audio_counts, self.a_mlp.project),
+            )
+            assert partial is not None
+            video = updated + self.norm(out) * xmg
+            audio = audio + self.norm(reduce_scatter_sequence(partial, audio_counts, self.tp_group)) * amg
+            return video, audio, refs, caption, current
+
         vx, ax, rx, cx, current = self.self_attention.avatar(
             self.norm(video) * xs,
             self.norm(audio) * audio_attn_scale,
@@ -1387,8 +1497,7 @@ class MoEBlock(ViduS3BackboneBlock):
             counts = sequence_counts(sum(pos.reference_sizes), self.tp_group)
             refs = refs + self.norm(self.x_mlp(self.norm(refs) * rms, counts)) * rmg
         video = video + self.norm(vx) * xg
-        counts = sequence_counts(pos.video.cos.shape[0], self.tp_group)
-        video = video + self.norm(self.x_mlp(self.norm(video) * xms, counts)) * xmg
+        video = video + self.norm(self.x_mlp(self.norm(video) * xms, video_counts)) * xmg
         audio = audio + self.norm(ax) * ag
         counts = sequence_counts(pos.audio.cos.shape[0], self.tp_group)
         audio = audio + self.norm(self.a_mlp(self.norm(audio) * ams, counts)) * amg
