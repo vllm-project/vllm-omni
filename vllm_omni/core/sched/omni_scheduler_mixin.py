@@ -253,7 +253,7 @@ class OmniSchedulerMixin(_SchedulerMixinBase):
                 spec = getattr(vllm_cfg, "speculative_config", None) if vllm_cfg is not None else None
             model_cfg = getattr(vllm_cfg, "model_config", None)
             cache = self._omni_talker_kstep_cache = (
-                talker_kstep_frames(getattr(model_cfg, "model_stage", None), spec) > 0
+                talker_kstep_frames(getattr(model_cfg, "model_stage", None), spec, model_config=model_cfg) > 0
             )
         return cache
 
@@ -1613,6 +1613,9 @@ class OmniSchedulerMixin(_SchedulerMixinBase):
         cudagraph_stats: CUDAGraphStat | None,
         perf_stats: PerfStats | None,
     ) -> None:
+        pending = getattr(self, "_pending_kv_connector_stats", None)
+        if pending is not None:
+            kv_connector_stats = pending.aggregate(kv_connector_stats) if kv_connector_stats is not None else pending
         stats = self.make_stats(
             spec_decoding_stats,
             kv_connector_stats,
@@ -1620,7 +1623,11 @@ class OmniSchedulerMixin(_SchedulerMixinBase):
             perf_stats,
         )
         if stats is None:
+            self._pending_kv_connector_stats = (
+                kv_connector_stats if kv_connector_stats is not None and self.collect_stats else None
+            )
             return
+        self._pending_kv_connector_stats = None
         if (output := next(iter(engine_core_outputs.values()), None)) is None:
             engine_core_outputs[0] = output = EngineCoreOutputs()
         output.scheduler_stats = stats

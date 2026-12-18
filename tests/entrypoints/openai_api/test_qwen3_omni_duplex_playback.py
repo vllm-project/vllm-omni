@@ -667,7 +667,7 @@ def _run_tool_session(omni_server, config: SessionConfig, body) -> None:
 
 
 @pytest.mark.omni
-@hardware_test(res={"cuda": ["H100", "B200"]}, num_cards=2)
+@hardware_test(res={"cuda": ["H100", "B200"], "rocm": "MI325"}, num_cards=2)
 class TestQwen3OmniDuplexTools:
     @pytest.mark.advanced_model
     def test_live_tool_runner_completes_a_tool_round_trip(self, qwen_duplex_server):

@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 import importlib
+import inspect
+from typing import TYPE_CHECKING
 
 import torch.nn as nn
 from vllm.logger import init_logger
@@ -18,6 +20,9 @@ from vllm_omni.diffusion.forward_context import get_forward_context
 from vllm_omni.diffusion.hooks.sequence_parallel import apply_sequence_parallel
 from vllm_omni.diffusion.utils.tf_utils import find_module_with_attr
 from vllm_omni.platforms import current_omni_platform
+
+if TYPE_CHECKING:
+    from vllm_omni.diffusion.model_loader.diffusers_loader import DiffusersPipelineLoader
 
 logger = init_logger(__name__)
 
@@ -145,6 +150,7 @@ _DIFFUSION_MODELS = {
         "pipeline_minimax_h3",
         "MiniMaxH3Pipeline",
     ),
+    "RegenerateH3Pipeline": ("regenerate_ic", "pipeline", "RegenerateH3Pipeline"),
     "MiniMaxH3ModularPipeline": (
         "minimax_h3",
         "pipeline_minimax_h3",
@@ -205,6 +211,7 @@ _DIFFUSION_MODELS = {
         "pipeline",
         "TaoMateH3Pipeline",
     ),
+    "InvokerRenderPipeline": ("invoker_render", "pipeline", "InvokerRenderPipeline"),
     "ABotWorldCausalPipeline": (
         "abot_world",
         "pipeline_abot_world",
@@ -435,6 +442,11 @@ _DIFFUSION_MODELS = {
         "pipeline_magi2",
         "Magi2Pipeline",
     ),
+    "KyutaiAuraPipeline": (
+        "kyutai_aura",
+        "pipeline_kyutai_aura",
+        "KyutaiAuraPipeline",
+    ),
     "OmniVoicePipeline": (
         "omnivoice",
         "pipeline_omnivoice",
@@ -444,6 +456,11 @@ _DIFFUSION_MODELS = {
         "omnivoice",
         "pipeline_omnivoice",
         "OmniVoicePipeline",
+    ),
+    "LongCatAudioDiT": (
+        "longcat_audiodit2",
+        "pipeline_longcat_audiodit2",
+        "LongCatAudioDiT2Pipeline",
     ),
     "Cosmos3OmniDiffusersPipeline": (
         "cosmos3",
@@ -464,6 +481,11 @@ _DIFFUSION_MODELS = {
         "cosmos3_nano_sim_bimanual",
         "pipeline_cosmos3_nano_sim_bimanual",
         "Cosmos3NanoSimBimanualPipeline",
+    ),
+    "Cosmos3NanoSimTransferPipeline": (
+        "cosmos3_nano_sim_bimanual",
+        "pipeline_cosmos3_nano_sim_transfer",
+        "Cosmos3NanoSimTransferPipeline",
     ),
     "Cosmos3NanoSimAutoPipeline": (
         "cosmos3_nano_sim_auto",
@@ -582,6 +604,8 @@ _NO_CACHE_ACCELERATION = {
     "Motubrain2Pipeline",
     # Praxis-1 jointly denoises video and actions in its own Euler window loop.
     "Praxis1Pipeline",
+    # Kyutai AURA runs 4 causal steps per chunk over its own rolling K/V history.
+    "KyutaiAuraPipeline",
     # Pipelines that do not support cache acceleration (cache_dit / tea_cache).
     "NextStep11Pipeline",
     "AnimaPipeline",
@@ -599,6 +623,7 @@ _NO_CACHE_ACCELERATION = {
     "Sam3VideoModel",
     "LingBotWorldCausalDMDPipeline",
     "Cosmos3NanoSimBimanualPipeline",
+    "Cosmos3NanoSimTransferPipeline",
     "TaoMateH3Pipeline",
     # PDD release: one fused output head per step, nothing to cache or skip.
     "MiniMaxH3ImagePipeline",
@@ -635,6 +660,7 @@ def _prepare_diffusion_quant_config(
 def initialize_model(
     od_config: OmniDiffusionConfig,
     model_init_kwargs: dict | None = None,
+    loader: "DiffusersPipelineLoader | None" = None,
 ) -> nn.Module:
     """Initialize a diffusion model from the registry.
 
@@ -656,8 +682,11 @@ def initialize_model(
     model_class = DiffusionModelRegistry._try_load_model_cls(od_config.model_class_name)
     if model_class is not None:
         _prepare_diffusion_quant_config(od_config, model_class)
+        kwargs = dict(model_init_kwargs or {})
+        if loader is not None and "checkpoint_loader" in inspect.signature(model_class).parameters:
+            kwargs["checkpoint_loader"] = loader
         with set_current_diffusion_config(od_config):
-            model = model_class(od_config=od_config, **(model_init_kwargs or {}))
+            model = model_class(od_config=od_config, **kwargs)
 
         vae_pp_size = od_config.parallel_config.vae_patch_parallel_size
         vae_mode = od_config.parallel_config.vae_parallel_mode
@@ -666,7 +695,9 @@ def initialize_model(
             raise ValueError(
                 "VAE batch parallel decode requires DistributedAutoencoderKL or DistributedAutoencoderKLFlux2"
             )
-        if vae_pp_size > 1 and not is_distributed_vae:
+        # A pipeline that wires vae_patch_parallel_size into its own codec opts out of this warning.
+        handles_vae_pp = getattr(model, "handles_vae_patch_parallel", False)
+        if vae_pp_size > 1 and not is_distributed_vae and not handles_vae_pp:
             logger.warning(
                 "vae_patch_parallel_size=%d is set but VAE patch parallelism is NOT enabled for %s; ignoring.",
                 vae_pp_size,
@@ -843,6 +874,7 @@ _DIFFUSION_POST_PROCESS_FUNCS = {
     "LTX2T2VDMD2Pipeline": "get_ltx2_post_process_func",
     "LTX2I2VDMD2Pipeline": "get_ltx2_post_process_func",
     "MiniMaxH3Pipeline": "get_minimax_h3_post_process_func",
+    "RegenerateH3Pipeline": "get_minimax_h3_post_process_func",
     "MiniMaxH3ModularPipeline": "get_minimax_h3_post_process_func",
     "MiniMaxH3DecoderPipeline": "get_minimax_h3_post_process_func",
     "MiniMaxH3ImagePipeline": "get_minimax_h3_image_post_process_func",
@@ -886,6 +918,7 @@ _DIFFUSION_POST_PROCESS_FUNCS = {
     "SanaVideoPipeline": "get_sana_video_post_process_func",
     "SanaImageToVideoPipeline": "get_sana_video_i2v_post_process_func",
     "Magi2Pipeline": "get_magi2_post_process_func",
+    "KyutaiAuraPipeline": "get_kyutai_aura_post_process_func",
     "SeedVR2Pipeline": "get_seedvr2_post_process_func",
     "OmniVoicePipeline": "get_omnivoice_post_process_func",
     "SenseNovaU1Pipeline": "get_sensenova_u1_post_process_func",
@@ -893,6 +926,7 @@ _DIFFUSION_POST_PROCESS_FUNCS = {
     "Cosmos3OmniPipeline": "get_cosmos3_post_process_func",
     "Cosmos3MultiviewPipeline": "get_cosmos3_multiview_post_process_func",
     "Cosmos3NanoSimBimanualPipeline": "get_cosmos3_post_process_func",
+    "Cosmos3NanoSimTransferPipeline": "get_cosmos3_post_process_func",
     "Cosmos3NanoSimAutoPipeline": "get_cosmos3_nano_sim_auto_post_process_func",
     "HiDreamO1ImagePipeline": "get_hidream_o1_image_post_process_func",
     "StableDiffusionXLPipeline": "get_sdxl_image_post_process_func",
@@ -914,6 +948,7 @@ _DIFFUSION_IR_OP_PRIORITY_FUNCS = {
     "Cosmos3OmniPipeline": "get_cosmos3_ir_op_priority_func",
     "Cosmos3MultiviewPipeline": "get_cosmos3_ir_op_priority_func",
     "Cosmos3NanoSimBimanualPipeline": "get_cosmos3_ir_op_priority_func",
+    "Cosmos3NanoSimTransferPipeline": "get_cosmos3_ir_op_priority_func",
     "Cosmos3NanoSimAutoPipeline": "get_cosmos3_ir_op_priority_func",
 }
 
@@ -942,6 +977,7 @@ _DIFFUSION_PRE_PROCESS_FUNCS = {
     "WanI2VDMD2Pipeline": "get_wan22_i2v_pre_process_func",
     "LingBotWorldCausalDMDPipeline": "get_lingbot_world_pre_process_func",
     "ABotWorldCausalPipeline": "get_abot_world_pre_process_func",
+    "InvokerRenderPipeline": "get_invoker_render_pre_process_func",
     "OmniGen2Pipeline": "get_omnigen2_pre_process_func",
     "HeliosPipeline": "get_helios_pre_process_func",
     "HeliosPyramidPipeline": "get_helios_pre_process_func",
@@ -954,6 +990,7 @@ _DIFFUSION_PRE_PROCESS_FUNCS = {
     "Cosmos3OmniPipeline": "get_cosmos3_pre_process_func",
     "Cosmos3MultiviewPipeline": "get_cosmos3_multiview_pre_process_func",
     "Cosmos3NanoSimBimanualPipeline": "get_cosmos3_nano_sim_bimanual_pre_process_func",
+    "Cosmos3NanoSimTransferPipeline": "get_cosmos3_nano_sim_transfer_pre_process_func",
     "Cosmos3NanoSimAutoPipeline": "get_cosmos3_nano_sim_auto_pre_process_func",
     "MammothModa2DiTPipeline": "get_mammoth_moda2_pre_process_func",
     "Kandinsky6TI2VAPipeline": "get_kandinsky6_pre_process_func",

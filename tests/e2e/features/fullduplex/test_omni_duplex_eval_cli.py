@@ -280,7 +280,7 @@ async def test_generate_rejects_unreadable_cached_mix(tmp_path, monkeypatch):
         pytest.fail("unreadable metadata must be rejected before preparation")
 
     monkeypatch.setattr(runner, "prepare_sample", unexpected_preparation)
-    with pytest.raises(ValueError, match="cannot read mix"):
+    with pytest.raises(ValueError, match="cannot read backend"):
         await runner.generate_sample(
             sample,
             url="ws://unused",
@@ -1200,6 +1200,8 @@ async def test_generate_server_vad_sends_image_items_and_waits_for_server_turns(
 
     # A large append can contain both an endpoint and a new onset. The first
     # endpoint must reach ServerTurnDetector before the next speech starts.
+    assert result.session_metrics["real_time_factor_coverage"]["one_packet"] == 2
+    assert all(row["real_time_factor"] is None for row in result.request_metrics)
     assert len(commits) == 2, commits
     assert len(speech_starts) == 2, speech_starts
     assert commits == [(speech_frames + 16) * 32, (speech_frames + silence_frames + 21 + 16) * 32]
@@ -1303,6 +1305,8 @@ def _fake_generate(results: dict[str, GenerateSampleResult | None]):
         collect_stage_metrics: bool = False,
         instructions: str | None = None,
         turn_detection: str = "none",
+        backend: str = "openai-realtime-duplex",
+        voice: str | None = None,
     ) -> GenerateSampleResult:
         _ = (
             url,
@@ -1317,6 +1321,8 @@ def _fake_generate(results: dict[str, GenerateSampleResult | None]):
             collect_stage_metrics,
             instructions,
             turn_detection,
+            backend,
+            voice,
         )
         result = results[sample.id]
         if result is None:
@@ -1584,6 +1590,29 @@ def test_cli_generate_partial_resume_merges_metrics(tmp_path: Path, monkeypatch:
     assert duplex_metrics["duplex_stream_rtf"]["mean"] == 1.0
 
 
+def test_overwrite_silent_sample_drops_previous_replies(tmp_path: Path):
+    first = {"split": "PR_correction", "sample_id": "first"}
+    kept = {"split": "PR_correction", "sample_id": "kept"}
+    cli._write_duplex_metrics(
+        tmp_path,
+        [
+            GenerateSampleResult(
+                output=tmp_path / f"{sample['sample_id']}.json",
+                request_metrics=[{**sample, "real_time_factor": factor}],
+                session_metrics={**sample, "real_time_factor_coverage": {"measured": 1}},
+            )
+            for sample, factor in ((first, 3.0), (kept, 0.5))
+        ],
+    )
+    silent = GenerateSampleResult(
+        output=tmp_path / "first.json", session_metrics={**first, "real_time_factor_coverage": {"measured": 0}}
+    )
+    path = cli._write_duplex_metrics(tmp_path, [silent])
+    report = json.loads(path.read_text())
+    assert report["real_time_factor_coverage"]["measured"] == report["real_time_factor"]["count"] == 1
+    assert report["real_time_factor"]["p90"] == 0.5
+
+
 def test_collect_duplex_session_metrics_matches_omniinteract_window():
     collector = EventCollector()
     audio = {
@@ -1726,3 +1755,74 @@ def test_session_metrics_copy_raw_stage_maps(monkeypatch):
     retained["0"]["num_tokens_out"] = 99
     retained["1"] = {"stage_gen_time_ms": 5.0}
     assert snapshots == {"0": {"num_tokens_out": 7, "stage_gen_time_ms": 10.0}}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("disconnect", [False, True])
+async def test_input_clock_replays_whole_units_and_excludes_drain_silence(tmp_path, monkeypatch, disconnect):
+    import websockets
+
+    from vllm_omni.benchmarks.duplex.omni_duplex_eval_serving import OmniDuplexEvalSampleRequest
+    from vllm_omni.benchmarks.patch import patch
+
+    appends = []
+
+    async def handler(ws):
+        async for raw in ws:
+            event = json.loads(raw)
+            if event["type"] == "session.update":
+                assert event["session"]["extra_body"]["clock"] == "input"
+                caps = {
+                    "required_input_modalities": ["audio"],
+                    "optional_input_modalities": ["video"],
+                    "chunk_period_ms": 1000,
+                }
+                await ws.send(json.dumps({"type": "session.created", "session": {"capabilities": caps}}))
+            elif event["type"] == "input_audio_buffer.append":
+                appends.append(event)
+                if disconnect:
+                    await ws.close()
+                    return
+                if len(appends) == 1:
+                    await ws.send(json.dumps({"type": "input_audio_buffer.speech_started"}))
+                unit = {"end_ms": event["audio_end_ms"], "decision": "listen"}
+                await ws.send(json.dumps({"type": "input_audio_buffer.processed", "units": [unit]}))
+            elif event["type"] == "session.close":
+                await ws.send(json.dumps({"type": "session.closed"}))
+                return
+            else:
+                assert event["type"] != "input_audio_buffer.commit"
+
+    monkeypatch.setattr(runner, "_COMPLETION_SETTLE_S", 0.01)
+    sample = DuplexSample("sample", "PR_correction", "pr", "correction", tmp_path / "v", tmp_path / "a")
+    pcm = b"\1\0" * 12000
+    prepared = runner.PreparedSample(pcm, ((0.0, b"jpeg"),), 0.75, None, None)
+    monkeypatch.setattr(patch, "prepare_duplex_eval_sample", lambda _: prepared)
+    async with websockets.serve(handler, "127.0.0.1", 0) as server:
+        port = server.sockets[0].getsockname()[1]
+        request = patch.MixRequestFuncInput(
+            api_url=f"ws://127.0.0.1:{port}/v1/realtime?duplex=1",
+            model="mock",
+            prompt="",
+            prompt_len=1,
+            output_len=1,
+            request_id="test",
+            extra_body={"clock": "input"},
+        )
+        request.duplex_eval_sample = OmniDuplexEvalSampleRequest(
+            prompt="", prompt_len=1, expected_output_len=1, sample=sample, response_root=tmp_path
+        )
+        result = await patch._async_request_duplex_eval(request, pbar=None)
+
+    assert base64.b64decode(appends[0]["audio"]) == pcm + bytes(8000)
+    assert appends[0]["video_frames"] == [base64.b64encode(b"jpeg").decode()]
+    metrics = result.duplex_session_metrics
+    assert metrics["units_expected"] == 1
+    if disconnect:
+        assert not result.success and result.error
+        assert metrics["units_completed"] == 0
+        assert metrics["units_missed"] == 1
+    else:
+        assert base64.b64decode(appends[1]["audio"]) == bytes(32000)
+        assert result.success and not result.error
+        assert metrics["units_completed"] == 1
