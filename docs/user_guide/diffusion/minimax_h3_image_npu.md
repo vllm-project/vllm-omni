@@ -34,11 +34,6 @@ To keep AdaLN weights resident, pass
 does not disable the projection cache. Explicitly enabling it with quantization,
 DiT offload or HSDP remains an error.
 
-On Ascend, `minimax_h3_reuse_refined_text` defaults to `true` for an
-unquantized BF16 DiT. Set it to `false` in `--additional-config` to disable
-reuse. A step or sigma attention schedule or a nonempty
-`--diffusion-kv-cache-skip-steps` selection disables reuse automatically.
-
 ## VAE options
 
 Pass these options through `--additional-config`:
