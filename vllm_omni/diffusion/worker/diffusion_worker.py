@@ -448,7 +448,10 @@ def _get_mem_allocator_instance() -> Any:
 
 
 def _vae_tile_drain_hooks(worker: Any) -> tuple[Callable[[float | None], None], ...]:
-    return (worker._drain_vae_tile_outputs, lambda timeout: worker.synchronize_device(timeout=timeout))
+    return (
+        lambda timeout: worker._drain_vae_tile_outputs(timeout),
+        lambda timeout: worker.synchronize_device(timeout=timeout),
+    )
 
 
 def _vae_tile_runtime_of(worker: Any) -> VaeTileRuntime:
