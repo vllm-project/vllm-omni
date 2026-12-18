@@ -236,6 +236,19 @@ def test_npu_fused_qkv_project(monkeypatch, npu_runtime, num_modality):
 
     monkeypatch.setattr(modeling_magi2, "try_fused_qkv", None)
     expected = project()
+
+    def unexpected_fusion(*args, **kwargs):
+        pytest.fail("The projection must bypass the fused adapter under TP or compilation")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(modeling_magi2, "try_fused_qkv", unexpected_fusion)
+        mp.setattr(attention.tp_group, "world_size", 2)
+        torch.testing.assert_close(project(), expected, rtol=0, atol=0)
+    with monkeypatch.context() as mp:
+        mp.setattr(modeling_magi2, "try_fused_qkv", unexpected_fusion)
+        mp.setattr(torch.compiler, "is_compiling", lambda: True)
+        torch.testing.assert_close(project(), expected, rtol=0, atol=0)
+
     monkeypatch.setattr(modeling_magi2, "try_fused_qkv", norm_rope.try_fused_qkv)
     with monkeypatch.context() as mp:
         mp.setattr(norm_rope, "indexed_split_qkv_norm_rope", None)
