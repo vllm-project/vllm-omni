@@ -76,7 +76,6 @@ def select_vae_tile_batch_size(
     best = 0
     start = upper = count
     while best < upper:
-        # Try the largest first. After OOM, look above the midpoint before discarding that interval.
         for size in range(start, upper + 1):
             fits = estimate(size) and probe(size)
             if fits is None:
@@ -131,7 +130,6 @@ def plan_batches(
                     staging = max(staging, cost.staging_bytes * scale)
                 else:
                     eager = max(eager, peak)
-        # Full graphs stay resident while eager tails execute one at a time.
         headroom = fixed + max(staging, eager)
         return resident + headroom, headroom
 
