@@ -258,10 +258,10 @@ def test_require_admits_a_device_whose_soc_version_cannot_be_read(operator_calls
 _FakeDevice = collections.namedtuple("_FakeDevice", ("type", "index"))
 
 
-def _resolve(provider="auto", precision="bf16", dtype=torch.bfloat16, head_size=128, block_size=64):
+def _resolve(provider="auto", precision="bf16", dtype=torch.bfloat16, head_size=128, block_size=64, device_type="npu"):
     block_sparse.resolve_block_sparse_provider.cache_clear()
     return block_sparse.resolve_block_sparse_provider(
-        provider, precision, _FakeDevice("npu", 0), dtype, head_size, block_size=block_size
+        provider, precision, _FakeDevice(device_type, 0), dtype, head_size, block_size=block_size
     )
 
 
@@ -302,3 +302,30 @@ def test_dispatch_routes_the_npu_provider(operator_calls):
     assert output.shape == query.shape and len(operator_calls) == 1
     with pytest.raises(ValueError, match="64-token tiles"):
         block_sparse.block_sparse_attn_bshd(query, key, value, block_map, sizes, SCALE, provider="npu", block_size=128)
+
+
+@pytest.mark.parametrize("device_type", ["cpu", "cuda", "xpu"])
+def test_resolver_refuses_the_npu_provider_on_a_non_ascend_device(operator_calls, device_type):
+    """The operator being importable says nothing about the operand's device.
+
+    ``require_npu_tile64_sparse`` reads the environment and takes no device, so
+    with the operator present this branch admitted any device at tile64, BF16 and
+    head size 128, and the caller then reached the operator with tensors it
+    cannot take.
+    """
+    with pytest.raises(ValueError, match=f"runs on Ascend only, and this is a {device_type} device"):
+        _resolve(provider="npu", device_type=device_type)
+    assert not operator_calls
+
+
+def test_resolver_reports_the_device_before_the_tile_on_a_non_ascend_device():
+    """Order matters: the device is why this cannot run, the tile is incidental.
+
+    With the check placed after the tile test, a non-Ascend box naming ``npu``
+    with a 128-token layout is told it needs 64-token tiles, which is true of the
+    operator and useless to someone whose real problem is that the operator does
+    not run on their hardware at all. Pinning the order keeps the first failure
+    the actionable one.
+    """
+    with pytest.raises(ValueError, match="runs on Ascend only, and this is a cuda device"):
+        _resolve(provider="npu", device_type="cuda", block_size=128)

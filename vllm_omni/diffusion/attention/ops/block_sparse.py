@@ -192,6 +192,8 @@ def resolve_block_sparse_provider(
     if provider == "npu":
         from .npu_tile64_block_sparse import require_npu_tile64_sparse
 
+        if device.type != "npu":
+            raise ValueError(f"the npu VSA provider runs on Ascend only, and this is a {device.type} device")
         if block_size != 64:
             raise ValueError("NPU VSA runs 64-token tiles only")
         if precision != "bf16" or dtype != torch.bfloat16 or head_size != 128:

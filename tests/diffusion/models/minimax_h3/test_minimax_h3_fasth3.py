@@ -391,7 +391,7 @@ def test_the_request_denoises_on_the_release_ladder(tmp_path):
     assert _pipeline_stub()._resolve_sigma_positions("t2va", _sampling()) == (None, FASTH3_DENOISE_STEPS)
 
 
-def _ascend_tile64_contract(tmp_path, monkeypatch, spec, *, scheduled=False):
+def _ascend_tile64_contract(tmp_path, monkeypatch, spec, *, scheduled=False, device_type="npu"):
     """Drive the adapter's serving contract on an Ascend worker at tile 64.
 
     The fused gates run at tile 64, so ``fasth3.py`` is the only call site that
@@ -414,7 +414,7 @@ def _ascend_tile64_contract(tmp_path, monkeypatch, spec, *, scheduled=False):
     resolve_block_sparse_provider.cache_clear()
     # torch.device("npu") is not constructible on a CPU build, so mirror the
     # stand-in test_fasth3_omni.py uses for an Ascend worker.
-    device = Mock(spec=torch.device, type="npu", index=0)
+    device = Mock(spec=torch.device, type=device_type, index=0)
     monkeypatch.setattr(fasth3_checkpoint, "get_local_device", lambda: device)
     monkeypatch.delenv("VLLM_OMNI_FASTH3_ASCEND_EXPERIMENT", raising=False)
     # Both variables, not just the mode.  Clearing the mode alone leaves a
@@ -513,6 +513,33 @@ def test_tile64_admission_admits_the_npu_provider_on_an_a3(tmp_path, monkeypatch
         tmp_path, monkeypatch, AttentionSpec(backend="FASTVIDEO_VSA", fastvideo_vsa_provider="npu")
     )
     run()
+
+
+@pytest.mark.parametrize("device_type", ["cpu", "cuda", "xpu"])
+@pytest.mark.parametrize("soc", ["A3", None])
+def test_tile64_admission_refuses_a_non_ascend_device_with_the_operator_present(
+    tmp_path, monkeypatch, device_type, soc
+):
+    """Having the operator is not having the device.
+
+    ``require_npu_tile64_sparse`` reads the environment, the operator symbol and
+    the SoC version, and takes no device argument, so with a callable operator and
+    either a classified A3 or a classifier it cannot read, every check in the
+    explicit ``npu`` branch used to pass for a CPU, CUDA or XPU device and the
+    branch returned ``npu``.  That call clears checkpoint admission and reaches the
+    NPU dispatch with tensors the operator cannot take.  Both SoC outcomes are
+    parametrized because the unreadable one is the permissive branch, which is
+    where an admit-by-default would survive a guard placed after it.
+    """
+    _stub_tile64_operator(monkeypatch, soc=soc)
+    run = _ascend_tile64_contract(
+        tmp_path,
+        monkeypatch,
+        AttentionSpec(backend="FASTVIDEO_VSA", fastvideo_vsa_provider="npu"),
+        device_type=device_type,
+    )
+    with pytest.raises(ValueError, match=f"runs on Ascend only, and this is a {device_type} device"):
+        run()
 
 
 def test_tile64_admission_admits_a_device_whose_soc_version_cannot_be_read(tmp_path, monkeypatch):

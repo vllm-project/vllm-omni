@@ -5,6 +5,7 @@ import math
 import sys
 import types
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -15,6 +16,8 @@ from vllm_omni.diffusion.attention.backends.abstract import (
     VideoTokenLayout,
     VideoTokenSpan,
 )
+from vllm_omni.diffusion.attention.ops.block_sparse import resolve_block_sparse_provider
+from vllm_omni.diffusion.models.minimax_h3.attention import fastvideo_h3
 from vllm_omni.diffusion.models.minimax_h3.attention.fastvideo_h3 import (
     MiniMaxH3VSAImpl,
     _build_h3_region_block_map,
@@ -36,9 +39,54 @@ def _clear_ascend_experiment(monkeypatch):
     mode, so leaving it set turns the mode resolver's own validation into the
     failure instead. Tests that want an experiment set it themselves, and a
     ``monkeypatch`` set after this one wins.
+
+    It also clears the provider cache on both sides. ``resolve_block_sparse_provider``
+    is ``lru_cache``d on its arguments and calls ``require_npu_tile64_sparse`` INSIDE
+    the cached body, so an entry warmed by a test that installed a fake ``torch_npu``
+    answers a later test that did not: before, so no earlier test decides this one's
+    provider; after, so this test's fake operator does not outlive its monkeypatch.
     """
     monkeypatch.delenv("VLLM_OMNI_FASTH3_ASCEND_EXPERIMENT", raising=False)
     monkeypatch.delenv("VLLM_OMNI_FASTH3_ASCEND_SPARSITY", raising=False)
+    resolve_block_sparse_provider.cache_clear()
+    yield
+    resolve_block_sparse_provider.cache_clear()
+
+
+@pytest.fixture
+def npu_resolver_device(monkeypatch):
+    """Show the provider resolver an Ascend device while the tensors stay on CPU.
+
+    These cases simulate the NPU route with CPU tensors, so ``query.device`` is
+    ``cpu`` and the explicit ``npu`` provider is refused for it, correctly.
+    Substituting the device argument alone keeps the REAL resolver in the path:
+    the tile, precision, dtype, head-size, operator and SoC checks all still run,
+    and a tile128 layout is still refused by the resolver rather than by a stub.
+    """
+    device = Mock(spec=torch.device, type="npu", index=0)
+
+    def resolve(provider, precision, _device, dtype, head_size, *, block_size):
+        return resolve_block_sparse_provider(provider, precision, device, dtype, head_size, block_size=block_size)
+
+    monkeypatch.setattr(fastvideo_h3, "resolve_block_sparse_provider", resolve)
+
+
+@pytest.fixture
+def stubbed_provider_lookup(monkeypatch):
+    """Take provider resolution out of the path entirely.
+
+    The failure-policy cases assert on what happens AFTER the route is chosen, by
+    replacing ``_forward_h3``. Resolution runs before that, so without this they
+    pass only while the cache holds an entry warmed elsewhere, and fail at
+    ``require_npu_tile64_sparse`` when run alone. What they test is the policy,
+    not the lookup.
+
+    Do not attach this to a case that asserts a refusal FROM the resolver: this
+    stub returns ``"npu"`` unconditionally and can never refuse, so such a test
+    would pass without exercising anything. Those want ``npu_resolver_device``,
+    which keeps the real resolver and only substitutes the device it sees.
+    """
+    monkeypatch.setattr(fastvideo_h3, "resolve_block_sparse_provider", lambda *a, **k: "npu")
 
 
 @pytest.mark.parametrize("topk", [0, -1])
@@ -381,7 +429,7 @@ def _dense_reference(query):
 
 
 @pytest.mark.parametrize("video_shape", [(2, 4, 4), (8, 4, 4)], ids=["even_tiles", "odd_tiles"])
-def test_h3_npu_tile64_tiles_untiles_and_ignores_zero_padded_keys(monkeypatch, video_shape):
+def test_h3_npu_tile64_tiles_untiles_and_ignores_zero_padded_keys(monkeypatch, npu_resolver_device, video_shape):
     calls: dict[str, Any] = {}
     _fake_npu_block_sparse_operator(monkeypatch, calls)
     prefix_segments = (5, 70)
@@ -399,7 +447,7 @@ def test_h3_npu_tile64_tiles_untiles_and_ignores_zero_padded_keys(monkeypatch, v
     assert calls["rows"] == (tiles * 64, (tiles + tiles % 2) * 64)
 
 
-def test_h3_npu_tile64_keeps_prefix_dense_and_pairs_the_selected_video_tiles(monkeypatch):
+def test_h3_npu_tile64_keeps_prefix_dense_and_pairs_the_selected_video_tiles(monkeypatch, npu_resolver_device):
     calls: dict[str, Any] = {}
     _fake_npu_block_sparse_operator(monkeypatch, calls)
     prefix_segments, video_shape = (5,), (16, 4, 4)
@@ -415,7 +463,7 @@ def test_h3_npu_tile64_keeps_prefix_dense_and_pairs_the_selected_video_tiles(mon
     assert (mask[..., 1:, 1:].sum(dim=-1) <= 1).all(), "one selected video tile enables at most one more key block"
 
 
-def test_h3_npu_tile64_applies_the_learned_compression_gate(monkeypatch):
+def test_h3_npu_tile64_applies_the_learned_compression_gate(monkeypatch, npu_resolver_device):
     _fake_npu_block_sparse_operator(monkeypatch, {})
     impl = _h3_npu_impl()
     prefix_segments, video_shape = (5,), (2, 4, 4)
@@ -434,7 +482,7 @@ def test_h3_npu_tile64_applies_the_learned_compression_gate(monkeypatch):
     assert not torch.allclose(live_gate.float(), without_gate.float())
 
 
-def test_h3_npu_tile64_drops_the_packed_padding_and_restores_it_as_zeros(monkeypatch):
+def test_h3_npu_tile64_drops_the_packed_padding_and_restores_it_as_zeros(monkeypatch, npu_resolver_device):
     _fake_npu_block_sparse_operator(monkeypatch, {})
     impl = _h3_npu_impl()
     prefix_segments, video_shape = (5,), (2, 4, 4)
@@ -472,7 +520,7 @@ def test_h3_npu_keeps_the_dense_path_without_a_layout(monkeypatch):
     torch.testing.assert_close(output, impl.sdpa_fallback.forward_npu(query, query, query, metadata), rtol=0, atol=0)
 
 
-def test_h3_npu_refuses_a_tile128_layout(monkeypatch):
+def test_h3_npu_refuses_a_tile128_layout(monkeypatch, npu_resolver_device):
     # A tile128 checkpoint is already refused while the pipeline is built, so
     # this path is unreachable in serving.  It must still refuse rather than
     # fall back: the layout comes from a checkpoint that pins its sparsity, and
@@ -492,7 +540,9 @@ def test_h3_npu_refuses_a_tile128_layout(monkeypatch):
 
 @pytest.mark.parametrize("pinned_sparsity", [False, True])
 @pytest.mark.parametrize("fallback_on_error", [False, True])
-def test_h3_npu_kernel_failure_preserves_fallback_policy(monkeypatch, pinned_sparsity, fallback_on_error):
+def test_h3_npu_kernel_failure_preserves_fallback_policy(
+    monkeypatch, stubbed_provider_lookup, pinned_sparsity, fallback_on_error
+):
     impl = _h3_npu_impl(fallback_on_error=fallback_on_error)
     query = torch.randn(1, 37, 2, 128, dtype=torch.bfloat16)
     metadata = _h3_metadata((5,), (2, 4, 4))
@@ -513,7 +563,7 @@ def test_h3_npu_kernel_failure_preserves_fallback_policy(monkeypatch, pinned_spa
             impl.forward_npu(query, query, query, metadata)
 
 
-def test_h3_npu_accelerator_failure_is_not_swallowed(monkeypatch):
+def test_h3_npu_accelerator_failure_is_not_swallowed(monkeypatch, stubbed_provider_lookup):
     impl = _h3_npu_impl(fallback_on_error=True)
     query = torch.randn(1, 37, 2, 128, dtype=torch.bfloat16)
 
