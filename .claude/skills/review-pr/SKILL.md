@@ -101,7 +101,7 @@ If docs and live code disagree, verify the code/tests and report the drift.
 | Reference | Read when |
 | --- | --- |
 | [model-addition-checklist.md](references/checks/model-addition-checklist.md) | A model, architecture, loader, processor, registry, pipeline config, or deploy config is added. |
-| [perf-verification.md](references/checks/perf-verification.md) | The PR makes a latency, throughput, memory, or quality claim. |
+| [perf-verification.md](references/checks/perf-verification.md) | The PR makes a latency, throughput, memory, or quality claim or reports agreement between generated outputs. |
 | [review-score.md](references/checks/review-score.md) | The user requests a numerical score for the reviewed revision. |
 | [test-quality-evaluation.md](references/checks/test-quality-evaluation.md) | Tests change, are absent for risky code, or may not exercise production behavior. |
 | [tests-docs-checklist.md](references/checks/tests-docs-checklist.md) | Coverage, CI markers, examples, user docs, or PR evidence need review. |
@@ -137,6 +137,10 @@ evidence only. For a local review, freeze the committed, index, worktree,
 and NUL-safe in-scope untracked contents. Follow
 [review-execution.md](references/process/review-execution.md) for trust gates,
 state fingerprints, and byte-for-byte staleness checks.
+
+For repeat requests, including description-only updates, follow
+[re-review safely](references/process/review-execution.md#re-review-safely)
+even on the same head. Recheck changed evidence before inheriting any rating.
 
 ### 2. Build the diff census
 
@@ -229,7 +233,15 @@ Re-read the remote head and reverify or recreate the pristine validation
 snapshot immediately before delivery. If either changed, mark the review stale
 and restart from the new snapshot.
 
-Return findings first. Use
+Lead with one or two short sentences for the author. State the most
+important consequence and the smallest next action. If earlier concerns
+remain open or evidence is incomplete, say so. Distinguish optional ideas
+from required fixes. When only access is missing, ask for existing records.
+
+Put the agent-facing review after that opening. Use a collapsible
+`<details>` section on GitHub and a separate details section in plain text.
+Keep the full findings, rechecks, evidence references and score breakdown
+there. Leave any stale-snapshot warning visible. Use
 [maintainer-style-study.md](references/delivery/maintainer-style-study.md) to keep them
 direct and brief. For consolidated replies with multiple actions, use its short
 contributor-owned checklist; omit routine process and maintainer CI narration.

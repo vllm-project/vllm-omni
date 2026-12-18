@@ -153,7 +153,7 @@ from Step 1. Request findings and the
 committed diff.
 
 Submission requires **at least 80/100** and resolution of blocking findings.
-If the score is lower or withheld, return the findings to the author for
+If the score is lower, provisional or withheld, return the findings to the author for
 fixes and request a fresh score after validation. Before submission,
 confirm the current target and outgoing head still match the review.
 Rescore if either SHA or any material claim or evidence changes. When no
