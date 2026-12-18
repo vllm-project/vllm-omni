@@ -556,3 +556,80 @@ def test_rtf_counts_only_pooled_replies_and_uses_negotiated_rate(created):
     assert coverage["interrupted"] == 1
     assert coverage["measured"] == report["real_time_factor"]["count"] == int(created >= 1.0)
     assert report["real_time_factor"]["p90"] == (0.5 if created >= 1.0 else None)
+
+
+@pytest.mark.parametrize(
+    ("clip_us", "arrivals", "expected_lags", "missed"),
+    [
+        (2_500_000, [101.16, 103.0, 103.1], [0.2, 1.08, 0.6], 1),
+        (2_500_000, [101.16, 102.12], [0.2, 0.2], 1),
+        (2_000_000, [101.96, 102.92], [1.0, 1.0], 0),
+        (1_999_937, [101.16, 102.12], [0.2, 0.120063], 0),  # One 16 kHz sample trimmed for commit.
+        (500_000, [100.8], [0.3], 0),
+    ],
+)
+def test_wall_clock_unit_deadlines(clip_us, arrivals, expected_lags, missed):
+    from vllm_omni.benchmarks.duplex_session_metrics import collect_unit_metrics, duplex_stream_metrics
+
+    collector = EventCollector()
+    for index, offset in enumerate(range(0, clip_us, 80_000)):
+        collector.note_client_append({"event_id": str(index), "sent_at_s": 100 + offset / 1e6})
+    collector.commit_sent_at_s = 100 + clip_us / 1e6
+    for n, at in enumerate(arrivals, 1):
+        collector.add(
+            {
+                "type": "input_audio_buffer.unit_done",
+                "audio_end_us": min(n * 1_000_000, clip_us),
+                "decision": "speak" if n == 2 else "listen",
+            },
+            received_at_s=at,
+        )
+    expected = (clip_us + 999_999) // 1_000_000
+    row = collect_unit_metrics(
+        collector, expected=expected, period_ms=1000, packet_ms=80, clip_end_us=clip_us, success=True
+    )
+    assert row["unit_lags_s"] == pytest.approx(expected_lags)
+    assert row["units_missed"] == missed
+    summary = duplex_stream_metrics([row])
+    assert summary["unit_miss_rate"] == missed / expected
+    if len(arrivals) == 3:
+        assert summary["unit_lag_s"]["p90"] == pytest.approx(0.984)
+
+
+@pytest.mark.parametrize("packet_ms", [1000, 80])
+def test_wall_clock_drain_cannot_complete_discarded_clip_tail(packet_ms):
+    from vllm_omni.benchmarks.duplex_session_metrics import collect_unit_metrics, duplex_stream_metrics
+
+    collector = EventCollector()
+    for offset in range(0, 2500, packet_ms):
+        collector.note_client_append({"event_id": str(offset), "sent_at_s": offset / 1000})
+    collector.commit_sent_at_s = 2.5
+    # The silent 0.5 s tail was discarded. Only the drain advances audio time to 3 s.
+    for index in range(6):
+        collector.note_client_append({"event_id": f"drain-{index}", "sent_at_s": 2.5 + index})
+    for end_us, at in [(1_000_000, 1.0), (2_000_000, 2.0), (3_000_000, 2.6)]:
+        collector.add(
+            {"type": "input_audio_buffer.unit_done", "audio_end_us": end_us, "decision": "listen"}, received_at_s=at
+        )
+    row = collect_unit_metrics(
+        collector, expected=3, period_ms=1000, packet_ms=packet_ms, clip_end_us=2_500_000, success=True
+    )
+    assert row["units_completed"] == 2
+    assert "unit_timing_errors" not in row
+    assert duplex_stream_metrics([row])["unit_miss_rate"] == 1 / 3
+
+
+def test_wall_clock_bad_receipt_cannot_be_replaced_by_duplicate_or_drain():
+    from vllm_omni.benchmarks.duplex_session_metrics import collect_unit_metrics, duplex_stream_metrics
+
+    collector = EventCollector()
+    collector.note_client_append({"event_id": "a", "sent_at_s": 1.0})
+    for end_us, at in [(1_000_000, 0.5), (1_000_000, 1.5), (2_000_000, 2.5)]:
+        collector.add(
+            {"type": "input_audio_buffer.unit_done", "audio_end_us": end_us, "decision": "listen"}, received_at_s=at
+        )
+    row = collect_unit_metrics(
+        collector, expected=1, period_ms=1000, packet_ms=1000, clip_end_us=1_000_000, success=True
+    )
+    assert row["units_missed"] == 1
+    assert duplex_stream_metrics([row])["unit_timing_errors"] == 1

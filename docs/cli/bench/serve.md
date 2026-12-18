@@ -451,14 +451,17 @@ or heard in the clip, such as the word-repetition prompts in
 `PR_post_event_reminder` and `RTD_Omni`; a clip without an audio track keeps the
 instruction alone. The standalone `generate` command accepts the same choice as `--mix`.
 
-For MiniCPM-o 4.5, add `--extra-body '{"clock":"input"}'` to the Realtime
-command above to measure native unit deadlines. Use realtime pacing, native
-turn detection and a fresh output directory. The client sends one second of
-audio per append with its frames, pads the final partial second and sends
-silence until the reply ends. Only the clip units count.
-`unit_lag_s` measures client send completion to receipt of
-`input_audio_buffer.processed` for each LISTEN or SPEAK unit (linear p50, p90,
-p99). A SPEAK receipt covers audio available at that boundary, subject to
+For MiniCPM-o 4.5, add `--extra-body '{"unit_receipts":true}'` to the Realtime
+command above to measure native unit deadlines on the default clock. This
+experimental option keeps realtime pacing, native turn detection, the final
+commit and silence continuation. Both MiniCPM-o Omni-DuplexEval nightly runs
+request these receipts. Use a fresh output directory.
+
+`unit_lag_s` measures the time from the last required packet's send completion
+to receipt of `input_audio_buffer.unit_done` for each LISTEN or SPEAK unit
+(linear p50, p90, p99). A short final unit also requires the commit. Only
+clip units count. An unmatched send or negative lag counts as a miss and
+is reported in `unit_timing_errors` when present. A SPEAK receipt covers audio available at that boundary, subject to
 [vocoder lookahead](../../serving/realtime_duplex_api.md#input-clocked-sessions).
 `unit_miss_rate` is the fraction of expected units missing or taking longer
 than one unit period. `units_completed` includes late receipts. Only
@@ -467,8 +470,10 @@ unit, one late unit and one missing unit give two completions and two misses.
 `sessions_failed` counts failed sessions with a recorded unit budget.
 Even if only the final drain fails, all units of that session count as misses
 and its lags are excluded from percentiles. Check setup failures separately.
-Compare runs using the same clock mode because the client controls model
-progress in this mode.
+
+The separate `--extra-body '{"clock":"input"}'` mode measures the same fields
+using `input_audio_buffer.processed`. It sends whole, padded units and drives
+model progress explicitly. Keep the clock and packet size fixed across runs.
 
 The MiniCPM-o Omni-DuplexEval nightly (`tests/dfx/perf/tests/test_minicpmo_4_5_omni_duplex_eval.json`)
 runs with `question` on the same 120 `PR_correction` IDs as Qwen3-Omni; the

@@ -1194,6 +1194,7 @@ class DuplexModelPlugin(ABC):
         *,
         call_id: str,
         history_len: int,
+        source_id: int | None = None,
     ) -> dict[str, object] | None:
         """Record where this call sat in session history when it was published.
 

@@ -1387,15 +1387,23 @@ class Attention(nn.Module):
             return 0
         if get_ulysses_mode(default="strict") != "strict":
             return 0
-        if query.dim() != 4 or query.shape[0] != 1 or key.shape != query.shape or value.shape != query.shape:
+        if query.dim() != 4 or key.shape != query.shape or value.shape != query.shape:
             return 0
-        if query.shape[2] % (sp_group.ulysses_world_size * chunks):
+        groups = sp_group.ulysses_world_size * chunks
+        partitions = attn_metadata.extra.get("qkv_head_partitions", 1) if attn_metadata is not None else 1
+        if partitions > 1:
+            if query.device.type != "npu" or partitions != groups or partitions != strategy.qkv_head_partitions:
+                return 0
+            if not all(x.is_contiguous() for x in (query, key, value)):
+                return 0
+        total_heads = query.shape[2] * partitions
+        if query.shape[0] != partitions or total_heads % groups:
             return 0
         if query.device.type == "npu":
             # Each extra chunk adds one collective per tensor, and HCCL charges ~0.2 ms of fixed cost
             # per collective here. Splitting only pays when every chunk's per-peer slice is big enough
             # to dominate that cost; below the crossover the overlap hides less than it adds.
-            per_peer = query.shape[1] * (query.shape[2] // (sp_group.ulysses_world_size * chunks)) * query.shape[3]
+            per_peer = query.shape[1] * (total_heads // groups) * query.shape[3]
             if per_peer * query.element_size() < _NPU_OVERLAP_MIN_CHUNK_BYTES:
                 return 0
         elif query.is_cuda and _is_nvidia_cuda():
