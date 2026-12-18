@@ -103,6 +103,7 @@ class ResponseState:
     active_response_input_commit_seq: int | None = None
     active_response_awaits_input_commit: bool = False
     last_response_id: str | None = None
+    last_response_turn_id: int | None = None
     #: Overlapped-input: prior-turn Stage2/3 request ids still draining under
     #: their own ``response_id`` after the next turn opened a new response.
     draining_response_by_request: dict[str, str] = field(default_factory=dict)
@@ -137,6 +138,8 @@ RESPONSE_REQUEST_MEASUREMENT_ORIGIN: dict[str, str] = {
 class PlaybackLedger:
     current: DuplexPlaybackCursor = field(default_factory=DuplexPlaybackCursor)
     by_response: dict[str, DuplexPlaybackCursor] = field(default_factory=dict)
+    ack_received: bool = False
+    rollback_cutoff_ms: int | None = None
 
 
 @dataclass
@@ -528,6 +531,10 @@ class DuplexEngineSession:
         placeholders = {id(message) for message in self._conversation.history_item_placeholders.values()}
         return tuple(message for message in self._conversation.messages if id(message) not in placeholders)
 
+    def tool_history_anchor(self) -> tuple[int, int | None]:
+        messages = self._visible_history_messages()
+        return len(messages), self._history_source(messages[-1]).source_id if messages else None
+
     def history_for_prompt(self) -> tuple[tuple[dict[str, object], ...], tuple[str | None, ...]]:
         """Capture aligned prompt history/IDs, preserving nested media identity.
 
@@ -641,6 +648,19 @@ class DuplexEngineSession:
     @property
     def last_response_id(self) -> str | None:
         return self._response.last_response_id
+
+    @property
+    def last_response_turn_id(self) -> int | None:
+        return self._response.last_response_turn_id
+
+    @property
+    def playback_ack_received(self) -> bool:
+        return self._playback.ack_received
+
+    @property
+    def playback_rollback_cutoff_ms(self) -> int | None:
+        """The latest response's hard playback limit, retained until its resident interruption."""
+        return self._playback.rollback_cutoff_ms
 
     @property
     def overlap_speech_ms(self) -> int:
@@ -842,6 +862,8 @@ class DuplexEngineSession:
 
     def bind_response_turn(self, turn_id: int | None) -> None:
         self._response.active_response_turn_id = turn_id
+        if turn_id is not None:
+            self._response.last_response_turn_id = turn_id
 
     def active_response_accepts_model_turn(self, turn_id: int | None) -> bool:
         if self._response.active_response_id is None:
@@ -1181,6 +1203,7 @@ class DuplexEngineSession:
         response_id = f"resp-{self.session_id}-{self.epoch}-{uuid4().hex[:8]}"
         self._response.active_response_id = response_id
         self._response.active_response_turn_id = self.turn_id if turn_id is None else int(turn_id)
+        self._response.last_response_turn_id = self._response.active_response_turn_id
         self._clear_response_request_timing()
         self._response.active_response_request_started_at_s = self._response.request_started_at_s_by_turn.pop(
             self._response.active_response_turn_id,
@@ -1192,6 +1215,7 @@ class DuplexEngineSession:
         self._response.assistant_text_buffer.clear()
         self._response.assistant_audio_text_marks.clear()
         self._clear_response_metrics()
+        self._playback.rollback_cutoff_ms = None
         self._playback.current = DuplexPlaybackCursor()
         self._playback.by_response[response_id] = self._playback.current
         self.turn_state = DuplexTurnState.ASSISTANT_GENERATING
@@ -1626,6 +1650,7 @@ class DuplexEngineSession:
         *,
         response_id: str | None = None,
     ) -> DuplexPlaybackView:
+        self._playback.ack_received = True
         playback = self._playback_cursor_for_response(response_id)
         playback.acknowledge(played_ms, committed_ms)
         return playback.snapshot()
@@ -1638,6 +1663,10 @@ class DuplexEngineSession:
     ) -> DuplexPlaybackView:
         playback = self._playback_cursor_for_response(response_id)
         playback.truncate_committed(committed_ms)
+        if response_id == self.last_response_id and self.last_response_turn_id is not None:
+            prior = self._playback.rollback_cutoff_ms
+            cutoff = playback.committed_ms if playback.sent_ms or playback.generated_ms else max(0, int(committed_ms))
+            self._playback.rollback_cutoff_ms = cutoff if prior is None else min(prior, cutoff)
         return playback.snapshot()
 
     def release_response_playback(self, response_id: str | None) -> None:
@@ -1761,9 +1790,12 @@ class DuplexEngineSession:
         return self.finalize_response_playback(response_id, require_audio_complete=require_audio_complete)
 
     def clear_playback_cursor(self) -> None:
+        self._playback.rollback_cutoff_ms = None
         self._playback.current = DuplexPlaybackCursor()
         if self.active_response_id is not None:
             self._playback.by_response[self.active_response_id] = self._playback.current
+        else:
+            self._response.last_response_turn_id = None
 
     def end_response(
         self,
@@ -2377,6 +2409,8 @@ class DuplexEngineSession:
             "voice": self.config.voice,
             "response_format": self.config.response_format,
             "temperature": self.config.temperature,
+            "top_p": self.config.top_p,
+            "top_k": self.config.top_k,
             "max_tokens": self.config.max_tokens,
             "speed": self.config.speed,
             "idle_timeout_s": self.config.idle_timeout_s,

@@ -379,7 +379,7 @@
       "full_model",
       "diffusion"
     ],
-    "description": "MiniMax-H3 T2VA at 50 steps and 5 s of video requested by duration (1344x768, no frame count in the request) on 4 cards with the DiT resident, the adaLN weights kept on the host and the text encoder layer-offloaded, USP4, encoder-TP4 and VAE-PP4 tile on Ascend, serving through the MindIE-SD (mindiesd) ascend_laser_attention operator path",
+    "description": "MiniMax-H3 T2VA at 50 steps and 5 s of video requested by duration (1344x768, no frame count in the request) on 4 cards with the DiT resident, the adaLN weights kept on the host with a 2048 MiB projection cache (validated on 910B1, uncalibrated on A3), and the text encoder layer-offloaded, USP4, encoder-TP4 and VAE-PP4 tile on Ascend, serving through the MindIE-SD (mindiesd) ascend_laser_attention operator path",
     "server_params": {
       "model": "MiniMaxAI/MiniMax-H3",
       "serve_args": {
@@ -399,7 +399,8 @@
         },
         "cache-config": {
           "minimax_h3_adaln_cache": true,
-          "minimax_h3_adaln_offload": true
+          "minimax_h3_adaln_offload": true,
+          "minimax_h3_adaln_cache_mb": 2048
         },
         "enforce-eager": true,
         "stage-init-timeout": 1800,
@@ -785,7 +786,7 @@
     ]
   },
   {
-    "test_name": "test_minimax_h3_t2v_partial_hsdp_4gpu",
+    "test_name": "test_minimax_h3_t2v_50step_4gpu",
     "mark": [
       {
         "hardware_marks": {
@@ -801,7 +802,7 @@
       "full_model",
       "diffusion"
     ],
-    "description": "MiniMax-H3 T2VA with partial HSDP sharding (first 18 of 50 DiT blocks sharded, the rest resident) on 4 GPUs",
+    "description": "MiniMax-H3 T2VA at 50 steps and 5 s of video requested by duration (1344x768, no frame count in the request) on 4 GPUs (USP4, no HSDP, adaLN weights on the host with a 2048 MiB projection cache, encoder-TP4, VAE-PP4 tile; validated on 4x H200, uncalibrated on H100/B200)",
     "server_params": {
       "model": "MiniMaxAI/MiniMax-H3",
       "serve_args": {
@@ -810,21 +811,23 @@
         "num-gpus": 4,
         "usp": 4,
         "ring": 1,
-        "use-hsdp": true,
-        "hsdp-shard-size": 4,
         "text-encoder-tp-size": 4,
         "vae-patch-parallel-size": 4,
         "vae-parallel-mode": "tile",
         "vae-use-tiling": true,
+        "cache-config": {
+          "minimax_h3_adaln_cache": true,
+          "minimax_h3_adaln_offload": true,
+          "minimax_h3_adaln_cache_mb": 2048
+        },
         "stage-init-timeout": 1800,
         "init-timeout": 1800,
-        "enable-diffusion-pipeline-profiler": true,
-        "hsdp-shard-layers": 18
+        "enable-diffusion-pipeline-profiler": true
       }
     },
     "benchmark_params": [
       {
-        "name": "1344x768_frames209_steps8",
+        "name": "1344x768_duration5_steps50",
         "dataset_name": "custom",
         "dataset_path": "tests/assets/minimax_h3/perf_t2va.jsonl",
         "skip_tokenizer_init": true,
@@ -837,26 +840,21 @@
         "extra_body": {
           "width": 1344,
           "height": 768,
-          "num_inference_steps": 8,
-          "num_frames": 209,
-          "fps": 24,
+          "num_inference_steps": 50,
           "seed": 1101,
           "flow_shift": 12.0,
-          "extra_params": "{\"task\":\"t2va\",\"duration\":8.7,\"aspect_ratio\":\"16:9\",\"audio_flow_shift\":3.0}"
+          "extra_params": "{\"task\":\"t2va\",\"duration\":5.0,\"aspect_ratio\":\"16:9\",\"audio_flow_shift\":3.0}"
         }
       }
     ]
   },
   {
-    "test_name": "test_minimax_h3_t2v_partial_hsdp_50step_4gpu",
+    "test_name": "test_minimax_h3_t2v_50step_4gpu_mi300",
     "mark": [
       {
         "hardware_marks": {
           "res": {
-            "cuda": [
-              "H100",
-              "B200"
-            ]
+            "rocm": "MI325"
           },
           "num_cards": 4
         }
@@ -864,7 +862,7 @@
       "full_model",
       "diffusion"
     ],
-    "description": "MiniMax-H3 T2VA at 50 steps and 5 s of video requested by duration (1344x768, no frame count in the request), with partial HSDP sharding (first 18 of 50 DiT blocks sharded, the rest resident) on 4 GPUs",
+    "description": "MiniMax-H3 T2VA on four MI300 GPUs with the resident ROCm USP4 recipe and the 50-step, five-second CUDA workload.",
     "server_params": {
       "model": "MiniMaxAI/MiniMax-H3",
       "serve_args": {
@@ -873,8 +871,6 @@
         "num-gpus": 4,
         "usp": 4,
         "ring": 1,
-        "use-hsdp": true,
-        "hsdp-shard-size": 4,
         "text-encoder-tp-size": 4,
         "vae-patch-parallel-size": 4,
         "vae-parallel-mode": "tile",
@@ -882,7 +878,7 @@
         "stage-init-timeout": 1800,
         "init-timeout": 1800,
         "enable-diffusion-pipeline-profiler": true,
-        "hsdp-shard-layers": 18
+        "diffusion-attention-backend": "FLASH_ATTN"
       }
     },
     "benchmark_params": [

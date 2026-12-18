@@ -117,6 +117,8 @@ from vllm_omni.metrics.execution import worker_runtime
 from vllm_omni.platforms import current_omni_platform
 
 if TYPE_CHECKING:
+    from vllm_omni.diffusion.weight_management.interfaces import MemoryPools
+    from vllm_omni.diffusion.weight_management.startup import WeightStackHandle
     from vllm_omni.inputs.data import OmniInteractionPrompt
 
 logger = init_logger(__name__)
@@ -228,6 +230,21 @@ def _attention_schedule_scope(
     return bind_attention_schedule(schedule, sigma_schedule, from_request=from_request, trace=trace)
 
 
+class WorkerMemoryPools:
+    """Use ordinary allocations unless the worker owns a sleep allocator."""
+
+    def __init__(self, allocator: Any = None) -> None:
+        self.allocator = allocator
+
+    def weights(self) -> AbstractContextManager[None]:
+        """Enter the permanent weight pool."""
+        return self.allocator.use_memory_pool(tag="weights") if self.allocator is not None else nullcontext()
+
+    def slots(self) -> AbstractContextManager[None]:
+        """Enter the fixed slot pool."""
+        return self.allocator.use_memory_pool(tag="weight_slots") if self.allocator is not None else nullcontext()
+
+
 class DiffusionModelRunner(DiffusionStagePayloadMixin):
     """
     Model runner that handles model loading and execution for diffusion models.
@@ -260,6 +277,7 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
         self.od_config = od_config
         self.device = device
         self.pipeline: Any | None = None
+        self.weight_stack: WeightStackHandle | None = None
         self.cache_backend: Any | None = None
         self.offload_backend: Any | None = None
         self.prompt_embed_cache: Any | None = None
@@ -335,7 +353,11 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
             self._compile_transformer(attr_name)
 
     def _compile_transformer(self, attr_name: str) -> None:
-        """Compile a transformer attribute on the pipeline with torch.compile."""
+        """Compile a transformer attribute on the pipeline with torch.compile.
+
+        A transformer may expose an ``inductor_compile_options`` dict to add
+        Inductor options; options set here take precedence.
+        """
         model = getattr(self.pipeline, attr_name, None)
         if model is None:
             return
@@ -355,6 +377,9 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
                 "triton.cudagraph_trees": False,
             }
             logger.info("Model runner: %s combines %s with torch.compile.", attr_name, graph_layer)
+        model_options = getattr(model, "inductor_compile_options", None)
+        if model_options:
+            compile_kwargs["options"] = {**model_options, **compile_kwargs.get("options", {})}
 
         compile_granularity = self.od_config.diffusion_compile_granularity
         compile_dynamic = self.od_config.diffusion_compile_dynamic
@@ -394,12 +419,144 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
             compile_kwargs["dynamic"],
         )
 
+    def close_weight_stack(self) -> None:
+        """Close the active unified weight stack locally and clear model references. Idempotent."""
+        handle = getattr(self, "weight_stack", None)
+        self.weight_stack = None
+        try:
+            if handle is not None:
+                handle.close()
+        finally:
+            self.pipeline = None
+            self._interaction_coordinator = None
+            self.cache_backend = None
+            self.prompt_embed_cache = None
+
+    def _install_runtime_services(self, enable_pec: bool, pec_size: int) -> None:
+        """Install cache backend, prompt-embedding cache, and interaction coordinator."""
+        self.cache_backend = get_cache_backend(self.od_config.cache_backend, self.od_config.cache_config)
+
+        if self.cache_backend is not None:
+            if self.od_config.model_class_name in _NO_CACHE_ACCELERATION:
+                logger.warning(
+                    "Cache backend '%s' is not supported for %s; disabling cache acceleration.",
+                    self.od_config.cache_backend,
+                    self.od_config.model_class_name,
+                )
+                self.cache_backend = None
+                self.od_config.cache_backend = None
+            else:
+                self.cache_backend.enable(self.pipeline)
+                if isinstance(self.cache_backend, CacheDiTBackend) and adopt_request_scoped_cache_dit(
+                    self.pipeline,
+                    self.cache_backend,
+                ):
+                    logger.info(
+                        "Pipeline %s owns request-scoped Cache-DiT transitions.",
+                        type(self.pipeline).__name__,
+                    )
+                    self.cache_backend = None
+
+        if enable_pec:
+            self.prompt_embed_cache = install_prompt_embed_cache(
+                self.pipeline,
+                max_size=pec_size,
+                enabled=True,
+                model_tag=self.od_config.model_class_name,
+            )
+
+        self._interaction_coordinator = InteractionCoordinator.build(self.pipeline, self.od_config)
+        if self.pipeline is not None and hasattr(self.pipeline, "_interaction_coordinator"):
+            self.pipeline._interaction_coordinator = self._interaction_coordinator
+
+        self._validate_service_attention_schedule()
+
+    def _load_model_unified(
+        self,
+        memory_pools: MemoryPools | None = None,
+        load_format: str = "default",
+        custom_pipeline_name: str | None = None,
+    ) -> None:
+        from vllm_omni.diffusion.weight_management.errors import LifecycleError
+        from vllm_omni.diffusion.weight_management.interfaces import StartupContext
+        from vllm_omni.diffusion.weight_management.startup import run_unified_startup
+
+        if self.weight_stack is not None:
+            raise LifecycleError(
+                "existing unified weight stack must be closed before reloading",
+                where="DiffusionModelRunner._load_model_unified",
+            )
+
+        enable_pec = bool(self.od_config.enable_prompt_embed_cache)
+        pec_size = int(self.od_config.prompt_embed_cache_size)
+
+        current_omni_platform.init_diffusion_model_runner_runtime(
+            vllm_config=self.vllm_config,
+            od_config=self.od_config,
+            device=self.device,
+        )
+
+        if torch.distributed.is_initialized():
+            from vllm_omni.diffusion.distributed.parallel_state import get_world_group
+
+            world = get_world_group()
+            rank, local_rank, world_size = world.rank_in_group, world.local_rank, world.world_size
+        else:
+            rank, local_rank, world_size = 0, 0, 1
+
+        if memory_pools is None:
+            memory_pools = WorkerMemoryPools()
+
+        ctx = StartupContext(
+            od_config=self.od_config,
+            vllm_config=self.vllm_config,
+            device=self.device,
+            rank=rank,
+            local_rank=local_rank,
+            world_size=world_size,
+            load_format=load_format,
+            custom_pipeline_name=custom_pipeline_name,
+            memory_pools=memory_pools,
+            policy=None,
+            compile_enabled=not self.od_config.enforce_eager and current_omni_platform.supports_torch_inductor(),
+        )
+
+        with DeviceMemoryProfiler() as m:
+            handle = run_unified_startup(ctx)
+
+        self.weight_stack = handle
+        self.pipeline = handle.model
+        self.offload_backend = None
+        self.model_memory_usage = int(m.consumed_memory)
+
+        try:
+            if self.od_config.streaming_output and not self.od_config.step_execution and self._supports_step_mode():
+                logger.warning("streaming_output=True enables step execution for a step-capable pipeline.")
+                self.od_config.step_execution = True
+
+            if self.od_config.step_execution and not self._supports_step_mode():
+                raise ValueError(
+                    "step_execution=True requires a pipeline implementing "
+                    "prepare_encode(), denoise_step(), post_decode(), and either "
+                    "step_scheduler() or denoise_step_updates_state=True; "
+                    f"{self.od_config.model_class_name} does not support that contract."
+                )
+
+            self._install_runtime_services(enable_pec, pec_size)
+            handle.mark_in_service()
+        except BaseException:
+            self.close_weight_stack()
+            raise
+
+        logger.info("Model runner: Unified initialization complete.")
+
     def load_model(
         self,
         memory_pool_context_fn: Callable[[str], AbstractContextManager[Any]] | None = None,
         load_format: str = "default",
         custom_pipeline_name: str | None = None,
         initialize_lora: Callable[[], None] | None = None,
+        memory_pools: MemoryPools | None = None,
     ) -> None:
         """
         Launch the diffusion pipeline, applying compilation, offloading, and caching.
@@ -413,6 +570,7 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
                 - "dummy": Skip actual weight loading, useful for testing and custom pipelines that
                     don't require default weights.
             custom_pipeline_name: Optional custom pipeline class name to use.
+            memory_pools: Optional unified sleep-mode memory pools supplied by worker.
         """
 
         if getattr(self, "_weight_share_backend", None) is not None:
@@ -425,7 +583,16 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
         if load_format == "dummy":
             return
 
+        from vllm_omni.diffusion.weight_management.startup import is_unified
+
         self._require_attention_schedule_pipeline(load_format)
+        if is_unified(self.od_config):
+            self._load_model_unified(
+                memory_pools=memory_pools,
+                load_format=load_format,
+                custom_pipeline_name=custom_pipeline_name,
+            )
+            return
 
         # Resolve environment overrides before model loading. Rank-local
         # prompt-cache hits cannot safely skip text-encoder collectives.
@@ -434,6 +601,7 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
             max_size=self.od_config.prompt_embed_cache_size,
         )
         resolved_offload = resolve_offload(self.od_config)
+        assert self.od_config.parallel_config.data_parallel_size is not None
         dp_size = int(self.od_config.parallel_config.data_parallel_size)
         if (
             enable_pec
@@ -457,9 +625,10 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
 
         # Built inline: ``load_class_methods`` executes this method with a
         # whitelisted namespace, so module-level helpers are not reachable here.
-        get_memory_context = (
-            partial(memory_pool_context_fn, "weights") if memory_pool_context_fn is not None else nullcontext
-        )
+        if memory_pool_context_fn is None:
+            get_memory_context: Callable[[], AbstractContextManager[Any]] = nullcontext
+        else:
+            get_memory_context = partial(memory_pool_context_fn, "weights")
         # Load model within forward context
         weight_sharing_backend = None
         if shared_group is not None:
@@ -562,49 +731,7 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
             if not runners or any(runner is None or not runner.compiled for runner in runners):
                 raise ValueError("Every strategy transformer must activate its configured compilation mode")
 
-        # Setup cache backend
-        self.cache_backend = get_cache_backend(self.od_config.cache_backend, self.od_config.cache_config)
-
-        if self.cache_backend is not None:
-            if self.od_config.model_class_name in _NO_CACHE_ACCELERATION:
-                logger.warning(
-                    "Cache backend '%s' is not supported for %s; disabling cache acceleration.",
-                    self.od_config.cache_backend,
-                    self.od_config.model_class_name,
-                )
-                self.cache_backend = None
-                self.od_config.cache_backend = None
-            else:
-                # Install configured cache capability once at startup. A model
-                # may explicitly adopt the enabled Cache-DiT backend and then
-                # own all later request-boundary enable/disable transitions.
-                self.cache_backend.enable(self.pipeline)
-                if isinstance(self.cache_backend, CacheDiTBackend) and adopt_request_scoped_cache_dit(
-                    self.pipeline,
-                    self.cache_backend,
-                ):
-                    logger.info(
-                        "Pipeline %s owns request-scoped Cache-DiT transitions.",
-                        type(self.pipeline).__name__,
-                    )
-                    self.cache_backend = None
-
-        # Install prompt-embedding cache (transparent wrapper around
-        # ``pipeline.encode_prompt``). Enabled via config or env var; a no-op
-        # when the pipeline does not expose ``encode_prompt``.
-        if enable_pec:
-            self.prompt_embed_cache = install_prompt_embed_cache(
-                self.pipeline,
-                max_size=pec_size,
-                enabled=True,
-                model_tag=self.od_config.model_class_name,
-            )
-
-        self._interaction_coordinator = InteractionCoordinator.build(self.pipeline, self.od_config)
-        if hasattr(self.pipeline, "_interaction_coordinator"):
-            self.pipeline._interaction_coordinator = self._interaction_coordinator
-
-        self._validate_service_attention_schedule()
+        self._install_runtime_services(enable_pec, pec_size)
         logger.info("Model runner: Initialization complete.")
 
     def _require_attention_schedule_pipeline(self, load_format: str) -> None:

@@ -274,6 +274,7 @@ Startup configuration uses `model_config`:
 | `text_encoder_device` | Non-TP text encoder placement; omit under TP4 |
 | `task_type` | Optional startup check matching the variant task |
 | `keep_models_resident` | Offline only: keep the VAE, backbone and refiner loaded between stages and requests; Mini defaults to whether every rank's card has room (CUDA only), Pro to `false`; an explicit `true` is kept after an out-of-memory error |
+| `conditioning_cache_size` | Offline only: recent prompts, soundtracks, portraits, Editing sources and reference images whose conditioning is kept, per kind, so a request repeating one skips its encoder; `0` keeps none; default `4` for Mini, `0` for Pro. Pro's sharded text encoder is never cached, so there the option covers media only |
 
 `OmniDiffusionSamplingParams` carries request sampling values:
 
@@ -310,10 +311,10 @@ the Vidu S3-specific status and topology.
 
 | Feature | Vidu S3 status | Guide |
 | --- | --- | --- |
-| Sequence parallel | Mini only; Ulysses across the whole run (`ulysses_degree` 1, 2 or 4), no ring or allgather | [Sequence parallel](../../docs/user_guide/diffusion/parallelism/sequence_parallel.md) |
+| Sequence parallel | Mini only; Ulysses across the whole run (`ulysses_degree` 1, 2, 4 or 8), no ring or allgather | [Sequence parallel](../../docs/user_guide/diffusion/parallelism/sequence_parallel.md) |
 | Tensor parallel | Pro only; exactly TP4 over four GPUs, sharding attention heads, MoE experts, VAE and text encoder | [Tensor parallel](../../docs/user_guide/diffusion/parallelism/tensor_parallel.md) |
 | Text-encoder placement | One copy on rank 0 without TP (CUDA or host); sharded over the TP ranks with TP | — |
-| VAE parallelism | Not wired to `vae_patch_parallel_size`; Pro's codec shards encode and decode spatially over the TP ranks | [VAE parallelism](../../docs/user_guide/diffusion/parallelism/vae_parallelism.md) |
+| VAE parallelism | Mini: set `vae_patch_parallel_size` equal to `ulysses_degree` to shard encode and decode spatially over all ranks (the default 1 leaves it unsharded). Pro: always shards encode and decode over the four TP ranks; leave `vae_patch_parallel_size` at 1 | [VAE parallelism](../../docs/user_guide/diffusion/parallelism/vae_parallelism.md) |
 | CFG parallel, pipeline parallel, HSDP | Not supported; rejected at construction | [Feature matrix](../../docs/user_guide/diffusion_features.md) |
 | Batching and CUDA graphs | One request at a time, eager execution only | [Feature matrix](../../docs/user_guide/diffusion_features.md) |
 | Online serving | Realtime Mini profiles validated on H200 | [H200 realtime recipe](Vidu-S3-H200.md) |

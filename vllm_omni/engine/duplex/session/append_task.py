@@ -36,6 +36,7 @@ from vllm_omni.engine.duplex.session import helpers
 from vllm_omni.engine.duplex.session.context import DuplexSessionContext
 from vllm_omni.engine.duplex.session.emitter import SessionEmitter
 from vllm_omni.engine.duplex.session.model_channel import ModelChannel
+from vllm_omni.engine.duplex.session.weight_sync_fence import DuplexWeightSyncInProgressError
 
 logger = init_logger(__name__)
 
@@ -95,7 +96,13 @@ class AppendAttempt:
         ):
             self.ctx.session.release_input_bytes(model_state.clear_committed_audio())
 
-    def abandon(self, *, reason: str = "runtime_append_failed", response_taken_over: bool = False) -> None:
+    def abandon(
+        self,
+        *,
+        reason: str = "runtime_append_failed",
+        response_taken_over: bool = False,
+        discard_pcm: bool = False,
+    ) -> None:
         """Give back everything this append reserved but never used.
 
         That includes the response it precreated: once the append is off,
@@ -103,9 +110,17 @@ class AppendAttempt:
         is owed a ``response.done``. It is left alone only when somebody else
         ends it: the runner that cancelled this append on purpose
         (``response_taken_over``) or the close already under way.
+
+        ``discard_pcm`` consumes the reserved audio instead of rolling it back
+        into the buffer: for an input the client sends again, so that a later
+        drain cannot submit it a second time.
         """
         if self.pcm_reservation is not None:
-            self.pcm_reservation.rollback()
+            if discard_pcm and self.pcm_reservation.active:
+                self.pcm_reservation.commit()
+                self.ctx.session.release_input_bytes(self.pcm_reservation.byte_count)
+            else:
+                self.pcm_reservation.rollback()
         self.discard_retained_audio()
         if response_taken_over:
             return
@@ -252,7 +267,7 @@ class AppendAttempt:
         except asyncio.CancelledError:
             raise
         except DuplexInputCapacityError as exc:
-            self.abandon(reason=exc.code)
+            self.abandon(reason=exc.code, discard_pcm=isinstance(exc, DuplexWeightSyncInProgressError))
             if not self.ctx.run.closing and session.state == DuplexSessionState.OPEN and session.epoch == self.epoch:
                 session.restore_unanswered_user_sources(self.unanswered_source_ids)
             self.out.emit_error(exc.code, str(exc), retryable=True)
