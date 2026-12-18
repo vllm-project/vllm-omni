@@ -1402,6 +1402,62 @@ async def test_ack_playback_continues_paced_when_the_microphone_pauses(monkeypat
 
 
 @pytest.mark.asyncio
+async def test_publication_bootstraps_ack_playback_without_prior_speech(monkeypatch):
+    paced: list[dict[str, object]] = []
+
+    def immediate_deadline(**kwargs):
+        paced.append(kwargs)
+        return 0.0, 0.0
+
+    monkeypatch.setattr(runner_module, "compute_silence_continuation_deadline", immediate_deadline)
+    tools = [{"type": "function", "name": "lookup", "ack_messages": ["One moment."]}]
+    async with open_nemotron_harness(monkeypatch, extra_body={"realtime_tools": tools}) as h:
+        await h.run(append_audio(samples=1280))
+        before = len(h.port.submissions)
+
+        call_id, _ = await expose_function_call(h)
+        await h.settle()
+
+        # Publication happens after EOTC, when no prior speech has opened a
+        # response. It must itself schedule the first paced ACK frame.
+        assert h.runner.run.ack_path_active is True
+        assert len(h.port.submissions) == before + 1
+        payload = submitted_payloads(h)[-1]
+        assert payload.get("fast_path") is not True
+        assert not any(decode_pcm_f32le(payload))
+
+        runtime = dict(h.session.runtime_config)
+        client_payload = thinker_ack_client_payload_from_runtime(runtime, forced=False)
+        before = len(h.port.submissions)
+        events = await deliver(h, token_id=0, **client_payload)
+        assert error_codes(events) == []
+        assert h.runner.run.ack_path_active is True
+        assert len(h.port.submissions) == before + 1
+        assert not any(decode_pcm_f32le(submitted_payloads(h)[-1]))
+
+        real_decode = h.tokenizer.decode
+
+        def decode(ids, **kwargs):
+            return "One moment." if list(ids) == [101] else real_decode(ids, **kwargs)
+
+        h.tokenizer.decode = decode
+        events = await deliver(h, token_id=101, **client_payload)
+        assert error_codes(events) == []
+        text = "".join(
+            str(value)
+            for event in events
+            for value in (getattr(event, "delta", None), getattr(event, "text", None))
+            if isinstance(value, str)
+        )
+        assert "One moment." in text
+        assert paced
+
+        result = await answer(h, call_id)
+        assert error_codes(result) == []
+        assert h.runner.tool_calls.record(call_id).state is ToolCallState.ACCEPTED
+
+
+@pytest.mark.asyncio
 async def test_a_forced_result_does_not_exhaust_another_call_ack_budget(monkeypatch):
     paced: list[dict[str, object]] = []
 
