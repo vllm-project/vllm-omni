@@ -292,16 +292,32 @@ def test_sinkhorn_op_numerical_contract_on_device(npu_runtime, monkeypatch):
     reference = sinkhorn_knopp(bounded, 20, 1e-12)
     torch.testing.assert_close(op, reference, rtol=2e-3, atol=1e-4)
 
+
+@hardware_test(res={"npu": "A5"}, num_cards=1)
+@pytest.mark.skipif(not current_omni_platform.is_npu(), reason="requires NPU")
+@pytest.mark.parametrize("dim", [1, 2])
+def test_sinkhorn_opt_in_preserves_vendor_output_for_degenerate_sums(npu_runtime, monkeypatch, mocker, dim):
     handler = npu_mhc.MHCHandler(4, 3072)
-    for dim in (1, 2):
-        degenerate = torch.zeros(16, 4, 4, dtype=torch.float32, device="npu")
-        degenerate.narrow(dim, 1, 3).fill_(-1e9)
-        assert npu_mhc.try_mhc_sinkhorn(degenerate, iterations=20, epsilon=1e-12) is None
-        expected = sinkhorn_knopp(degenerate, 20, 1e-12)
-        _, actual = handler.compute_post_residual_from_gates(
-            torch.ones(16, 4, device="npu"), degenerate, out_dtype=torch.float32
-        )
-        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    logits = torch.zeros(16, 4, 4, dtype=torch.float32, device="npu")
+    logits[1:].narrow(dim, 1, 3).fill_(-1e9)
+    post = torch.ones(16, 4, device="npu")
+    eager = sinkhorn_knopp(logits, 20, 1e-12)
+    vendor = npu_runtime.npu_mhc_sinkhorn(
+        logits.transpose(-1, -2).contiguous(), eps=0.0, num_iters=20, out_flag=0
+    )[0].transpose(-1, -2)
+    op = mocker.spy(npu_runtime, "npu_mhc_sinkhorn")
+
+    monkeypatch.delenv("MAGI2_NPU_MHC_SINKHORN", raising=False)
+    _, default = handler.compute_post_residual_from_gates(post, logits, out_dtype=torch.float32)
+    op.assert_not_called()
+    assert torch.isfinite(default).all()
+    torch.testing.assert_close(default, eager, rtol=0, atol=0)
+
+    monkeypatch.setenv("MAGI2_NPU_MHC_SINKHORN", "1")
+    _, actual = handler.compute_post_residual_from_gates(post, logits, out_dtype=torch.float32)
+    op.assert_called_once()
+    torch.testing.assert_close(actual, vendor, rtol=0, atol=0, equal_nan=True)
+    torch.testing.assert_close(actual[0], eager[0], rtol=2e-3, atol=1e-4)
 
 
 @pytest.mark.cpu

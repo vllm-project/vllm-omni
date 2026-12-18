@@ -91,7 +91,11 @@ def try_mhc_sinkhorn(
     iterations: int,
     epsilon: float,
 ) -> torch.Tensor | None:
-    """Fall back when damping can affect the first row or column normalization."""
+    """Use the opt-in zero-damping operator without inspecting tensor values.
+
+    Epsilon gates dispatch only. Near-zero row or column sums can yield
+    large errors or non-finite outputs, which are returned unchanged.
+    """
     if (
         gated.device.type != "npu"
         or not sinkhorn_epsilon_supported(epsilon)
@@ -112,12 +116,6 @@ def try_mhc_sinkhorn(
         return None
 
     try:
-        weights = torch.exp(gated - gated.amax(dim=(-2, -1), keepdim=True))
-        columns = weights.sum(dim=-2, keepdim=True)
-        floor = max(1e-7, epsilon * 2**25)
-        rows = (weights / columns.clamp_min(floor)).sum(dim=-1)
-        if not ((columns.amin() >= floor) & (rows.amin() >= floor)).item():
-            return None
         gated_t = gated.transpose(-1, -2).contiguous()
         result_t = torch_npu.npu_mhc_sinkhorn(
             gated_t,
