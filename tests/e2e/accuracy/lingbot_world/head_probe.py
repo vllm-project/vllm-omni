@@ -27,17 +27,22 @@ product's own phase 4 and head.
     runs on all ranks (``tokens_per_frame=None``, ``token_offset=0``), there is
     no second gather, and the original projected-shape check is left in place.
 
-``pad`` (the ``pad`` stage only)
+``pad`` (the ``pad`` stage only, exported as the ``pad_offset`` arm)
     Leave phase 4, its stock head call and its stock gather exactly as the
     product has them, and change only what the head does between the local
-    normalization and ``_linear_fp32``: zero rows are appended along M to this
-    rank's ``[1, 1170, 5120]`` FP32 shard to make ``[1, 4680, 5120]``, the full
-    projection runs over all of those rows with the same weight and bias, and
-    the leading 1170 rows -- the rank's own tokens -- are sliced back out
-    contiguously. This is unconditional, so every call takes it: the warmups and
-    the clean-x0 KV commits included. The probe keeps hashing the original local
+    normalization and ``_linear_fp32``: a zeroed ``[1, 4680, 5120]`` FP32 buffer
+    is allocated, this rank's own ``[1, 1170, 5120]`` shard is written into it at
+    the shard's *normalized row offset* -- ``token_offset``, the local shard
+    start phase 4 already passes into the head, i.e. ``ulysses_rank * 1170`` --
+    the full projection runs over all 4680 rows with the same weight and bias,
+    and the rank's own 1170 rows are sliced back out at that same offset and made
+    contiguous. Every other row of the buffer stays zero, so the rank's tokens
+    keep their global row position inside the GEMM instead of being moved to the
+    front. This is unconditional, so every call takes it: the warmups and the
+    clean-x0 KV commits included. The probe keeps hashing the original local
     ``normalized`` and the sliced output, so its rows stay directly comparable
-    with the other stages', and the geometry of every step is asserted.
+    with the other stages', and the offset and the geometry of every step are
+    asserted.
 
 No collective and no private data is added: the probe writes hashes plus the AR
 chunk and denoise step of the measured probe it belongs to.
@@ -80,31 +85,42 @@ _HEAD_NEW = """            normalized = normalized * (1 + scale) + shift
 # --- pad stage only: widen the head's own GEMM, keep the stock gather. ------
 # Replaces the same tail as ``_HEAD_NEW``, so exactly one of the two is applied.
 _PAD_NEW = f"""            normalized = normalized * (1 + scale) + shift
-        # #12358 pad arm: this rank's own [1, {SHARD_TOKENS}, {HIDDEN_DIM}] FP32 token shard is
-        # padded with zero rows along M to the global {GLOBAL_TOKENS}-token count, one projection
-        # runs over all of those rows with the same weight and bias, and the
-        # leading {SHARD_TOKENS} rows are sliced back out and made contiguous. Phase 4 and
-        # its gather are the product's own. Unconditional, so every call takes
-        # this path: the warmups and the clean-x0 KV commits included.
+        # #12358 pad_offset arm: this rank's own [1, {SHARD_TOKENS}, {HIDDEN_DIM}] FP32 token shard
+        # is written into a zeroed [1, {GLOBAL_TOKENS}, {HIDDEN_DIM}] buffer at the shard's own
+        # normalized row offset -- ``token_offset``, the local shard start phase 4
+        # already passes in -- one projection runs over all {GLOBAL_TOKENS} rows with the same
+        # weight and bias, and the rank's own {SHARD_TOKENS} rows are sliced back out at that
+        # same offset and made contiguous. Every other row stays zero, so the
+        # rank's tokens keep their global row position inside the GEMM. Phase 4
+        # and its gather are the product's own. Unconditional, so every call
+        # takes this path: the warmups and the clean-x0 KV commits included.
         if normalized.shape != (1, {SHARD_TOKENS}, {HIDDEN_DIM}) or normalized.dtype != torch.float32:
             raise RuntimeError(
-                "LingBot #12358 pad arm needs a [1, {SHARD_TOKENS}, {HIDDEN_DIM}] FP32 normalized shard, got "
+                "LingBot #12358 pad_offset arm needs a [1, {SHARD_TOKENS}, {HIDDEN_DIM}] FP32 normalized shard, got "
                 f"{{tuple(normalized.shape)}} {{normalized.dtype}}."
             )
-        padded = torch.cat(
-            (normalized, normalized.new_zeros((1, {GLOBAL_TOKENS} - {SHARD_TOKENS}, {HIDDEN_DIM}))),
-            dim=1,
-        )
+        if (
+            not isinstance(token_offset, int)
+            or token_offset % {SHARD_TOKENS} != 0
+            or not 0 <= token_offset <= {GLOBAL_TOKENS - SHARD_TOKENS}
+        ):
+            raise RuntimeError(
+                "LingBot #12358 pad_offset arm needs a shard-aligned local token offset in "
+                f"[0, {GLOBAL_TOKENS - SHARD_TOKENS}] that is a multiple of {SHARD_TOKENS}, got {{token_offset!r}}."
+            )
+        padded = normalized.new_zeros((1, {GLOBAL_TOKENS}, {HIDDEN_DIM}))
+        padded[:, token_offset : token_offset + {SHARD_TOKENS}] = normalized
         if padded.shape != (1, {GLOBAL_TOKENS}, {HIDDEN_DIM}) or padded.dtype != normalized.dtype:
             raise RuntimeError(
-                "LingBot #12358 pad arm built "
+                "LingBot #12358 pad_offset arm built "
                 f"{{tuple(padded.shape)}} {{padded.dtype}}, expected [1, {GLOBAL_TOKENS}, {HIDDEN_DIM}] FP32."
             )
-        projected = _linear_fp32(self.head, padded)[:, :{SHARD_TOKENS}].contiguous()
+        projected = _linear_fp32(self.head, padded)[:, token_offset : token_offset + {SHARD_TOKENS}].contiguous()
         if projected.shape[:2] != (1, {SHARD_TOKENS}) or not projected.is_contiguous():
             raise RuntimeError(
-                "LingBot #12358 pad arm sliced "
-                f"{{tuple(projected.shape)}}, expected the leading {SHARD_TOKENS} rows contiguously."
+                "LingBot #12358 pad_offset arm sliced "
+                f"{{tuple(projected.shape)}} at offset {{token_offset}}, expected the rank's own "
+                "{SHARD_TOKENS} rows contiguously."
             )
         # The original local ``normalized`` and the sliced output, so these rows
         # stay comparable with the stages that do not pad.
@@ -230,8 +246,9 @@ def install_head(root: Path, *, gather_first: bool = False, pad: bool = False) -
 
     ``gather_first`` additionally rewrites phase 4 to gather before the head; it
     belongs to the ``gather`` stage alone. ``pad`` instead leaves phase 4 and its
-    gather untouched and pads the head's own GEMM to the global token count; it
-    belongs to the ``pad`` stage alone. The two change the same arrangement in
+    gather untouched and widens the head's own GEMM to the global token count
+    with this rank's shard held at its normalized row offset; it belongs to the
+    ``pad`` stage alone. The two change the same arrangement in
     two different ways, so they are mutually exclusive, and the ``sp4`` and
     ``sp1`` stages must take neither -- they keep the product's own phase 4 and
     head for the comparison to mean anything.
@@ -274,7 +291,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("root", type=Path, help="checkout root of the isolated copy")
     arrangement = parser.add_mutually_exclusive_group()
     arrangement.add_argument("--gather-first", action="store_true", help="also gather before the head (gather stage)")
-    arrangement.add_argument("--pad", action="store_true", help="pad the head's GEMM to 4680 tokens (pad stage)")
+    arrangement.add_argument(
+        "--pad",
+        action="store_true",
+        help="pad the head's GEMM to 4680 tokens with the shard at its own row offset (pad stage)",
+    )
     args = parser.parse_args(argv)
     install_head(args.root, gather_first=args.gather_first, pad=args.pad)
     return 0

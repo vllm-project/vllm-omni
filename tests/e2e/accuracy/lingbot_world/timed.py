@@ -52,7 +52,10 @@ VIDEO_NAME = "rollout.mp4"
 RESULT_NAME = "serve-result.json"
 
 # Arm label per output directory token. 'post' is the stock (unpatched) arm.
-ARMS = {"post": "stock", "gather": "gather", "pad": "pad"}
+# The 'pad' directory keeps its name, but exports as 'pad_offset': its shard is
+# held at its own normalized row offset, not moved to the front of the GEMM, so
+# the label must not collide with the earlier tail-padded 'pad' results.
+ARMS = {"post": "stock", "gather": "gather", "pad": "pad_offset"}
 
 PROVENANCE_ENV = {
     "branch": "LB_BUILD_BRANCH",
