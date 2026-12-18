@@ -340,7 +340,13 @@ class OmniPlatform(Platform):
             event.record()
             return event
         except Exception:
-            logger.warning("Failed to record device event for cross-stream sync")
+            # vLLM's Platform subclasses carry a class-level ``device_name``
+            # ("cuda", "rocm", "xpu", ...); the base class has only the
+            # annotation, hence the fallback to the class name.
+            logger.warning(
+                "Failed to record device event for cross-stream sync on %s",
+                getattr(cls, "device_name", None) or cls.__name__,
+            )
             return None
 
     @classmethod
