@@ -645,17 +645,21 @@ vllm serve GensPI/Vidu-S3 --omni \
 | Output per unit | 13 frames for the first unit, then 12 | 1 frame for the first unit, then 4 |
 | Audio in the delta | The input speech, after one frame of silence | Silence |
 | Reference | One portrait | One or two images |
-| Changing it mid-session | Refused with `portrait_locked`, unless a cancel restarts the rollout | Refused with `references_locked` until cancellation |
+| Changing it mid-session | Refused with `portrait_locked`, unless a cancel restarts the rollout | Prepare a replacement and switch on a one-frame head |
 
 - The session must be input-clocked (`clock: "input"`, see
   [Input-clocked sessions](#input-clocked-sessions)); otherwise it is refused
   with `input_clock_required`. Each `input_audio_buffer.processed` acknowledges
-  the rendered chunks, so a client paces itself on them.
-- `instructions` is the prompt and is required (`instructions_required`). For
-  Avatar, new `instructions` apply from the next unit. Editing locks the prompt
-  and references together at the first unit. Changing the prompt during a
-  rollout returns `instructions_update_unsupported`. Both errors leave the
-  current rollout running.
+  an append in input order. A partial append can have an empty `units` list.
+- `instructions` is required (`instructions_required`). Send a new prompt
+  through `session.update`. Avatar keeps rendering with its current prompt
+  until the new embeddings are ready. Check `video.updates` for
+  `prompt.applied` or `prompt.failed`. An applied update includes the
+  revision and zero-based `chunk_seq`. A session caches four prompts.
+- For Avatar, `input_audio_buffer.clear` discards buffered speech and unsent
+  audio units while retaining model history. Already submitted units can still
+  render. Send `session.close` and continue reading until `session.closed`
+  to receive a final partial unit padded with silence.
 - Send the reference as a `conversation.item.create` with `input_image` content
   before the first append. An append without one fails, and the session has to
   be reopened. The latest item at the start of each rollout supplies the
@@ -704,12 +708,36 @@ asyncio.run(main())
 For Editing, send frames with `await client.append_audio(b"", video_frames=frames)`,
 where `frames` holds one or two base64 JPEG or PNG strings.
 
-To switch scenes in Editing, stop appending frames and send `response.cancel`.
-Wait for `response.done` with status `cancelled`, then update `instructions`
-with `session.update` or send a new reference set with `conversation.item.create`,
-or both. Resume on the same connection. The first four frames start a new
-rollout using only the newest frame. Repeat the desired opening frame four
-times to keep it as the first frame.
+To switch scenes in Editing, send new `instructions` through `session.update`
+or send a replacement reference set through `conversation.item.create`.
+The active scene keeps rendering four-frame groups during preparation.
+After preparation succeeds, the first available camera frame opens the new
+scene. A frame already buffered can serve as this head. Check `video.updates`
+for `editing.switched` or `editing.failed`. A successful switch keeps the
+output clock running. A failed prompt encode leaves the old scene active.
+
+### Run the Mini duplex checks
+
+Start one of the Mini deployments above. Use the official Vidu-S3 repository's
+`assets` directory and install the client dependencies, Pillow, NumPy,
+PyAV, soundfile and SciPy. Run this command from the vLLM-Omni checkout
+with `TASK=avatar`, then restart the server with the Editing configuration
+and repeat with `TASK=editing`.
+
+```bash
+TASK=avatar
+python -m tests.e2e.online_serving.run_vidu_s3_duplex "$TASK" \
+    --assets ../vidu-s3/assets --output /tmp/vidu-check --check-effect
+```
+
+The driver checks ordered acknowledgements, JPEG frames, PCM samples and
+continuous clocks with two units in flight. Use `--stream-chunks 60` for a
+longer run. Each task writes a JSON report and the last JPEG of each chunk.
+Elapsed times include queueing and any earlier chunks in the same burst.
+With the default fixed seed, `--check-effect` compares Avatar against a second
+session without the prompt change. Editing repeats the same camera head
+while varying first the prompt and then the reference. Pixel differences
+detect unchanged output. Review the JPEGs for semantic fidelity.
 
 ### Video on the audio delta
 
@@ -729,15 +757,15 @@ Schedule frames on the audio clock: frame `f` starts at
 `f * video_time_base` seconds. The indices restart from 0 when a cancel
 (`response.cancel`, `output_audio_buffer.clear`) starts a new epoch, which also
 restarts the rollout from the latest reference. An Editing rollout restarted
-this way opens from the newest of its first four frames.
+this way opens as soon as one new camera frame arrives.
 
 ### Vidu S3 limits
 
 - One replica serves one session. With `max_sessions` above 1 the server does
   not start unless `replica_policy: least_sessions` and
   `max_sessions_per_replica: 1` place each session on its own replica.
-- The first unit also encodes the prompt and the references, and there is no
-  startup warmup, so it takes longer than the rest. The preset raises
+- Avatar can prefill the portrait before speech arrives. Editing starts
+  prefill on the first camera frame. The preset raises
   `input_clock_unit_timeout_s` to 60 for it.
 - Avatar lip sync can differ from an offline render of the same speech. A chunk
   is rendered as soon as its 0.5 s arrives, so its audio conditioning has no
