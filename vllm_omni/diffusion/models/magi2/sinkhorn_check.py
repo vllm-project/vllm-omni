@@ -34,7 +34,6 @@ def check_sinkhorn_step(device: torch.device, group: Magi2ParallelGroup) -> Iter
     finally:
         _invalid.reset(token)
 
-    # Vote even when this rank skipped the vendor kernel. Peers may have used it.
     if group.world_size > 1:
         flag = flag.to(torch.int32)
         dist.all_reduce(flag, op=dist.ReduceOp.MAX, group=group.group)

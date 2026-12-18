@@ -190,8 +190,6 @@ def _overlap_check_deadline(group: Magi2ParallelGroup) -> Iterator[None]:
         watchdog.start()
         yield
     except Exception as exc:
-        # Peers may already be in another collective. Never attempt a recovery
-        # vote on this communicator. Keep the deadline armed through teardown.
         logger.exception("MAGI-2 distributed overlap validation failed on rank %d", group.rank)
         raise SystemExit(70) from exc
     watchdog.cancel()
