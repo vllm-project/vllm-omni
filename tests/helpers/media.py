@@ -434,20 +434,24 @@ def generate_synthetic_video(
         radius: int
         color_bgr: tuple[int, int, int]
 
-    rng = random if seed is None else random.Random(seed)
-    num_balls = rng.randint(3, 8)
+    if seed is None:
+        randint, uniform = random.randint, random.uniform
+    else:
+        rng = random.Random(seed)
+        randint, uniform = rng.randint, rng.uniform
+    num_balls = randint(3, 8)
     balls: list[_BouncingBall] = []
     for _ in range(num_balls):
         radius = min(width, height) // 8
         if radius < 1:
             raise ValueError(f"Video dimensions ({width}x{height}) too small")
-        x = rng.randint(radius, width - radius)
-        y = rng.randint(radius, height - radius)
-        speed = rng.uniform(3.0, 8.0)
-        angle = rng.uniform(0, 2 * math.pi)
+        x = randint(radius, width - radius)
+        y = randint(radius, height - radius)
+        speed = uniform(3.0, 8.0)
+        angle = uniform(0, 2 * math.pi)
         vx = speed * math.cos(angle)
         vy = speed * math.sin(angle)
-        color_bgr = (rng.randint(50, 255), rng.randint(50, 255), rng.randint(50, 255))
+        color_bgr = (randint(50, 255), randint(50, 255), randint(50, 255))
         balls.append(
             {
                 "x": float(x),
