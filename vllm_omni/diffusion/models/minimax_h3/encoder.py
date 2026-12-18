@@ -1219,6 +1219,17 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
     def tp_size(self) -> int:
         return self._tp_size
 
+    def map_checkpoint_weight_name(self, name: str) -> tuple[str, str | int | None] | None:
+        """Map one checkpoint tensor onto this encoder's runtime namespace.
+
+        Returns ``None`` for tensors this encoder intentionally drops. A fused
+        runtime tensor is reported by each of the checkpoint slices that build
+        it, in checkpoint order; ``load_weights`` and the checkpoint-mmap plan
+        both consume this rule, so the disk path fuses exactly what the
+        ordinary loader would have fused.
+        """
+        return self._map_weight_name(name)
+
     def _map_weight_name(self, name: str) -> tuple[str, str | int | None] | None:
         if name == "lm_head.weight" or name == "model.language_model.norm.weight":
             return None
@@ -1294,9 +1305,8 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
     def prepare_weight_offload(self, *, pin_memory: bool) -> PinnedModuleStager | None:
         """Build CPU masters for the whole-component sequential offload hook.
 
-        Packing reduces H2D transfers; offload discards live device weights
-        without D2H copies. The bounded cache retains reusable allocator
-        blocks, not live device tensors.
+        Offload restores the CPU weights without D2H copies. Only reusable
+        allocator blocks remain cached after device tensors are released.
         """
         if not self.is_loaded or self.device_target.type != "npu":
             return None
@@ -1311,7 +1321,6 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
             pin_memory=pin_memory,
             cache_retention=BoundedAllocatorCache(self.device_target),
             retain_device_storage=False,
-            pack_by_dtype=True,
         )
 
     def enable_block_offload(self, root: str | Path, *, num_slots: int = 3) -> Qwen3VLBlockOffloader:

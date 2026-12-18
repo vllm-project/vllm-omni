@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from itertools import chain
 from typing import Any
 
@@ -20,7 +20,6 @@ from .tensor_utils import dtype_size, is_dtensor, set_tensor_storage
 logger = init_logger(__name__)
 
 _PINNED_ALIGNMENT_BYTES = 256
-_PACKED_ALIGNMENT_BYTES = 512
 _PINNED_SLAB_BYTES = 4 * 1024 * 1024 * 1024
 
 
@@ -112,6 +111,10 @@ class _PinnedSlabPlan:
     @property
     def packed_backing_bytes(self) -> int:
         return sum(self.allocations)
+
+
+class _PinnedMasterAllocationError(RuntimeError):
+    """An optional CPU master could not be pinned."""
 
 
 class _PinnedSlabAllocationError(RuntimeError):
@@ -258,6 +261,7 @@ def _copy_groups_to_cpu(
     pin_memory: bool,
     pack_pinned: bool,
     non_blocking: bool,
+    optional_pinning: bool = False,
 ) -> list[_StorageGroup]:
     if pack_pinned and any(group.source.device.type not in {"cpu", "cuda"} for group in source_groups):
         pack_pinned = False
@@ -267,7 +271,16 @@ def _copy_groups_to_cpu(
             storage_view = _physical_storage_view(group.source)
             master = storage_view.detach() if storage_view.device.type == "cpu" else storage_view.to("cpu")
             if pin_memory and not master.is_pinned():
-                master = master.pin_memory()
+                try:
+                    master = master.pin_memory()
+                except (RuntimeError, MemoryError) as exc:
+                    if not optional_pinning or not (
+                        isinstance(exc, (MemoryError, torch.OutOfMemoryError))
+                        or "out of memory" in str(exc).lower()
+                        or "MallocHost" in str(exc)
+                    ):
+                        raise
+                    raise _PinnedMasterAllocationError from exc
             groups.append(_StorageGroup(master=master, bindings=group.bindings))
         return groups
 
@@ -444,12 +457,6 @@ class PinnedModuleStager:
     immutable, so no H2D copy repeats). The stable storage addresses keep
     CUDA-graph-captured weight pointers valid across offload/load swaps, at
     the cost of keeping the device storage resident while offloaded.
-
-    With ``pack_by_dtype`` the host masters are merged into one pinned pack
-    per module and dtype, so ``load`` issues fewer, larger H2D copies. A
-    pinned-allocation failure releases the packs built so far and falls back
-    to separate pageable masters. ``pack_by_dtype`` records the selected mode
-    for callers that must verify it before reusing a stager.
     """
 
     def __init__(
@@ -461,7 +468,7 @@ class PinnedModuleStager:
         copy_stream: Any | None = None,
         cache_retention: BoundedAllocatorCache | None = None,
         retain_device_storage: bool = False,
-        pack_by_dtype: bool = False,
+        _prepared_groups: list[_StorageGroup] | None = None,
     ) -> None:
         modules = (module,) if isinstance(module, nn.Module) else tuple(module)
         if not modules or not all(isinstance(item, nn.Module) for item in modules):
@@ -472,16 +479,40 @@ class PinnedModuleStager:
         self._ready_event = current_omni_platform.Event()
         self.cache_retention = cache_retention
         self.retain_device_storage = retain_device_storage
-        self.pack_by_dtype = pack_by_dtype
         self.loaded = False
-        self._groups = self._snapshot_groups(
-            modules,
-            pin_memory=pin_memory,
-            pack_pinned=pin_memory and current_omni_platform.is_rocm(),
-            pack_by_dtype=pack_by_dtype,
-        )
+        if _prepared_groups is None:
+            _prepared_groups = self._snapshot_groups(
+                modules,
+                pin_memory=pin_memory,
+                pack_pinned=pin_memory and current_omni_platform.is_rocm(),
+            )
+        self._groups = _prepared_groups
         self._device_storages: list[torch.Tensor] = []
         self._restore_masters()
+
+    @classmethod
+    def try_stage_modules(
+        cls, modules: Iterable[nn.Module], device: torch.device
+    ) -> dict[int, PinnedModuleStager] | None:
+        """Prepare every optional CPU master before rebinding any module."""
+        prepared = []
+        for module in modules:
+            try:
+                groups = _copy_groups_to_cpu(
+                    _collect_source_groups((module,)),
+                    pin_memory=True,
+                    pack_pinned=False,
+                    non_blocking=False,
+                    optional_pinning=True,
+                )
+            except _PinnedMasterAllocationError:
+                logger.warning(
+                    "Cannot pin CPU weights for %s; using pageable model offload for this pipeline.",
+                    type(module).__name__,
+                )
+                return None
+            prepared.append((module, groups))
+        return {id(module): cls(module, device, _prepared_groups=groups) for module, groups in prepared}
 
     @staticmethod
     def _snapshot_groups(
@@ -489,34 +520,8 @@ class PinnedModuleStager:
         *,
         pin_memory: bool,
         pack_pinned: bool = False,
-        pack_by_dtype: bool = False,
     ) -> list[_StorageGroup]:
         source_groups = _collect_source_groups(modules)
-        if pack_by_dtype:
-            groups = _copy_groups_to_cpu(
-                source_groups,
-                pin_memory=False,
-                pack_pinned=False,
-                non_blocking=False,
-            )
-            module_indices: dict[int, int] = {}
-            for index, module in enumerate(modules):
-                for target in chain(module.parameters(), module.buffers()):
-                    module_indices.setdefault(id(target), index)
-            packs: dict[tuple[int, torch.dtype], list[_StorageGroup]] = {}
-            for group in groups:
-                binding = group.bindings[0]
-                key = (module_indices[id(binding.target)], binding.dtype)
-                packs.setdefault(key, []).append(group)
-            packed_groups: list[_StorageGroup] = []
-            try:
-                for pack in packs.values():
-                    packed_groups.append(PinnedModuleStager._pack_groups(pack, pin_memory))
-            except _PinnedSlabAllocationError:
-                del packed_groups
-                logger.debug("Module pinned-host allocation failed; using separate pageable masters", exc_info=True)
-                return groups
-            return packed_groups
         try:
             return _copy_groups_to_cpu(
                 source_groups,
@@ -532,34 +537,6 @@ class PinnedModuleStager:
                 pack_pinned=False,
                 non_blocking=False,
             )
-
-    @staticmethod
-    def _pack_groups(groups: list[_StorageGroup], pin_memory: bool) -> _StorageGroup:
-        """Copy storage groups into one master storage, preserving aliases.
-
-        Every backing storage starts on a pack-aligned boundary, which keeps
-        each supported element size on an element boundary inside the pack
-        and matches the granularity of the H2D copies the pack feeds. All
-        bindings of a storage move together.
-        """
-        alignment = _PACKED_ALIGNMENT_BYTES
-        lengths = [group.master.numel() for group in groups]
-        spans = [(length + alignment - 1) // alignment * alignment for length in lengths]
-        try:
-            master = torch.empty(sum(spans), dtype=torch.uint8, device="cpu", pin_memory=pin_memory)
-        except (RuntimeError, MemoryError) as exc:
-            if not pin_memory:
-                raise
-            raise _PinnedSlabAllocationError("Module pinned-host allocation failed") from exc
-        bindings = []
-        offset = 0
-        for group, length, span in zip(groups, lengths, spans, strict=True):
-            master[offset : offset + length].copy_(group.master)
-            for binding in group.bindings:
-                element_size = binding.target.element_size()
-                bindings.append(replace(binding, storage_offset=binding.storage_offset + offset // element_size))
-            offset += span
-        return _StorageGroup(master, bindings)
 
     @staticmethod
     def _view(backing: torch.Tensor, binding: _TensorBinding) -> torch.Tensor:
@@ -638,7 +615,7 @@ class PinnedModuleStager:
             self._cleanup_failed_load()
             raise
 
-    def offload(self) -> None:
+    def offload(self, *, force_cache_release: bool = False) -> None:
         if not self.loaded:
             return
 
@@ -655,7 +632,7 @@ class PinnedModuleStager:
         if not self.retain_device_storage:
             self._device_storages.clear()
         self.loaded = False
-        self._release_cache()
+        self._release_cache(force=force_cache_release)
 
 
 __all__ = ["BoundedAllocatorCache", "PinnedModuleStager"]

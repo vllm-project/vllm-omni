@@ -6,7 +6,7 @@ from collections.abc import Mapping
 
 
 def encoder_weight_transfer(additional_config: Mapping[str, object] | None) -> bool:
-    """Enable immutable CPU masters for whole-component NPU encoder offload."""
+    """Enable immutable CPU masters for NPU encoder offload."""
     value = (additional_config or {}).get("encoder_weight_transfer", False)
     if not isinstance(value, bool):
         raise TypeError("additional_config.encoder_weight_transfer must be a boolean")

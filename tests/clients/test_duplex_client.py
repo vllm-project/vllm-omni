@@ -893,6 +893,66 @@ async def test_aexit_sends_session_close_on_error_path():
     assert "session.close" in sock.sent_types()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("expires_first", ["handshake", "request"])
+async def test_handshake_deadline_aborts_before_transport_close(monkeypatch, expires_first):
+    from types import SimpleNamespace
+
+    sock = FakeSocket()
+    client, _ = make_client(sock, handshake_timeout_s=0.05 if expires_first == "handshake" else 5)
+    aborted = asyncio.Event()
+    closing = asyncio.Event()
+    release = asyncio.Event()
+    monkeypatch.setattr(sock, "transport", SimpleNamespace(abort=aborted.set), raising=False)
+
+    async def close():
+        closing.set()
+        if not aborted.is_set():
+            await release.wait()
+
+    monkeypatch.setattr(sock, "close", close)
+    timeout = 0.05 if expires_first == "request" else 5
+    task = asyncio.create_task(asyncio.wait_for(client.__aenter__(), timeout))
+    try:
+        await asyncio.wait_for(closing.wait(), timeout=2)
+        assert aborted.is_set()
+        with pytest.raises(TimeoutError):
+            await task
+        assert sock.sent_types() == ["session.update"]
+    finally:
+        release.set()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_cancel_during_graceful_close_aborts_websocket(monkeypatch):
+    from types import SimpleNamespace
+
+    sock = FakeSocket()
+    sock.feed(SESSION_CREATED)
+    client, _ = make_client(sock)
+    closing = asyncio.Event()
+    aborted = asyncio.Event()
+    monkeypatch.setattr(sock, "transport", SimpleNamespace(abort=aborted.set), raising=False)
+
+    async def stalled_close():
+        closing.set()
+        await aborted.wait()
+
+    monkeypatch.setattr(sock, "close", stalled_close)
+
+    async def session():
+        async with client:
+            sock.feed({"type": "session.closed"})
+
+    task = asyncio.create_task(session())
+    await asyncio.wait_for(closing.wait(), timeout=2)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert aborted.is_set()
+
+
 def test_target_url_forces_autostart_off():
     client = DuplexClient("ws://test-host:8099/v1/realtime?autostart=1", model="m")
     query = parse_qs(urlsplit(client._target_url()).query)
