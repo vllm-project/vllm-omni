@@ -1,0 +1,8 @@
+{
+  "status": "unselected",
+  "calibration_notes": "No accuracy floors have been selected. One H100 run of the default configuration measured SSIM 0.884 / PSNR 22.8 dB; per-stage tensors match the reference (text embeddings 0.07%, first DiT step 1.6%, VAE decode 0.12% relative error), so the image gap is bf16 drift amplified by the 8-step sampler. Collect repeated default-configuration H100 runs before enabling P_IMAGE_CALIBRATE=0.",
+  "t2i": {
+    "default": {"ssim": null, "psnr": null},
+    "H100": {"ssim": null, "psnr": null}
+  }
+}
