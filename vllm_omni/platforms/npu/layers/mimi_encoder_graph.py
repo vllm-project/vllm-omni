@@ -3,6 +3,8 @@
 
 import torch
 
+from vllm_omni.platforms.npu.graph_tools import NPUExactGraphRunner
+
 
 def run_transformer(module, x):
     return module(x, past_key_values=None, use_cache=False, return_dict=True)[0]
@@ -45,6 +47,8 @@ class MimiEncoderGraphRunner:
             return None
         p = next(tr.parameters())
         if p.device.type != "npu" or p.dtype != torch.bfloat16:
+            return None
+        if not NPUExactGraphRunner.is_supported() or torch.npu.is_current_stream_capturing():
             return None
         return cls(model)
 

@@ -5,12 +5,13 @@ from __future__ import annotations
 
 import time
 from collections.abc import Sequence
-from dataclasses import dataclass
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from vllm.logger import init_logger
+
+from .reference_encoder_graph import CapturedBucket, CUDAEncoderGraphRunner
 
 logger = init_logger(__name__)
 
@@ -94,15 +95,7 @@ def collect_nonzero_pads(encoder: nn.Module) -> tuple[int, ...]:
     return tuple(sorted(pads))
 
 
-@dataclass
-class CapturedBucket:
-    graph: torch.cuda.CUDAGraph
-    static_in: torch.Tensor
-    static_len: torch.Tensor
-    static_out: torch.Tensor
-
-
-class ECAPASpeakerGraphRunner:
+class ECAPASpeakerGraphRunner(CUDAEncoderGraphRunner):
     """Pre-captured bucketed CUDA Graph runner for ``ECAPATimeDelayNet`` (batch=1)."""
 
     def __init__(
@@ -114,24 +107,12 @@ class ECAPASpeakerGraphRunner:
         mel_dim: int = 128,
         buckets: Sequence[int] = DEFAULT_SPEAKER_ENCODER_GRAPH_BUCKETS,
     ) -> None:
-        self.encoder = encoder
-        self.params = tuple(encoder.parameters())
-        self.device = self.params[0].device if self.params else device
-        self.dtype = dtype
+        super().__init__(encoder, device, dtype)
         self.mel_dim = int(mel_dim)
         self.buckets = tuple(sorted({int(b) for b in buckets if int(b) > 0}))
         self.pads = collect_nonzero_pads(encoder)
         self.max_pad = max(self.pads, default=0)
-        self.param_ptrs: tuple[int, ...] = ()
         self.captured: dict[int, CapturedBucket] = {}
-
-    def params_intact(self) -> bool:
-        """Verify captured weight storages were not replaced (e.g., via ``.to()`` round-trip)."""
-        current = tuple(self.encoder.parameters())
-        return len(current) == len(self.param_ptrs) and all(
-            old is new and new.data_ptr() == ptr
-            for old, new, ptr in zip(self.params, current, self.param_ptrs, strict=True)
-        )
 
     def capture(self) -> None:
         if not self.buckets or self.device.type != "cuda" or getattr(torch.version, "hip", None) is not None:
@@ -168,18 +149,7 @@ class ECAPASpeakerGraphRunner:
 
     def maybe_encode(self, mels: torch.Tensor) -> torch.Tensor | None:
         """Replay a captured bucket if eligible; return None to fall back to eager."""
-        if (
-            not self.captured
-            or self.encoder.training
-            or torch.is_grad_enabled()
-            or (self.device.type == "cuda" and torch.cuda.is_current_stream_capturing())
-            or mels.ndim != 3
-            or mels.shape[0] != 1
-            or mels.shape[2] != self.mel_dim
-            or mels.device != self.device
-            or mels.dtype != self.dtype
-            or not self.params_intact()
-        ):
+        if not self.captured or not self.can_replay(mels) or mels.shape[0] != 1 or mels.shape[2] != self.mel_dim:
             return None
         length = int(mels.shape[1])
         if length <= self.max_pad:

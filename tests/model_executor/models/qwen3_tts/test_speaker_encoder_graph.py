@@ -6,8 +6,8 @@ import pytest
 import torch
 
 from vllm_omni.model_executor.models.common.ecapa_tdnn import ECAPATimeDelayNet
+from vllm_omni.model_executor.models.qwen3_tts.reference_encoder_graph import CapturedBucket
 from vllm_omni.model_executor.models.qwen3_tts.speaker_encoder_graph import (
-    CapturedBucket,
     ECAPASpeakerGraphRunner,
     collect_nonzero_pads,
     encode_ecapa_bucketed,

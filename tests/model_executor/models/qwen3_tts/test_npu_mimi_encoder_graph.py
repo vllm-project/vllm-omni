@@ -118,8 +118,8 @@ def test_reject_after_rebind(monkeypatch):
     assert not runner.usable(model, values)
 
 
-@pytest.mark.parametrize("mode", ["training", "stream", "attention", "rope", "causal", "cpu"])
-def test_unsupported_encoder_falls_back(mode):
+@pytest.mark.parametrize("mode", ["training", "stream", "attention", "rope", "causal", "cpu", "missing_api", "nested"])
+def test_unsupported_encoder_falls_back(mode, monkeypatch):
     cfg = SimpleNamespace(
         use_streaming=mode == "stream",
         _attn_implementation="eager" if mode == "attention" else "sdpa",
@@ -129,4 +129,11 @@ def test_unsupported_encoder_falls_back(mode):
     tr.config = cfg
     tr.layers = [SimpleNamespace(self_attn=SimpleNamespace(is_causal=mode != "causal"))]
     model = SimpleNamespace(training=mode == "training", encoder_stages=lambda: (None, tr, object()))
+    if mode in ("missing_api", "nested"):
+        param = SimpleNamespace(device=SimpleNamespace(type="npu"), dtype=torch.bfloat16)
+        monkeypatch.setattr(tr, "parameters", lambda: iter([param]))
+        npu = SimpleNamespace(is_current_stream_capturing=lambda: mode == "nested")
+        if mode == "nested":
+            npu.NPUGraph = npu.graph = npu.synchronize = None
+        monkeypatch.setattr(torch, "npu", npu, raising=False)
     assert MimiEncoderGraphRunner.capture(model) is None

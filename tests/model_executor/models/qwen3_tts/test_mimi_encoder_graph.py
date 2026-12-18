@@ -8,10 +8,10 @@ import torch
 from transformers.models.mimi.modeling_mimi import MimiConfig
 
 from vllm_omni.model_executor.models.qwen3_tts.mimi_encoder_graph import (
-    CapturedMimiBucket,
     MimiEncoderGraphRunner,
     collect_causal_strided_convs,
 )
+from vllm_omni.model_executor.models.qwen3_tts.reference_encoder_graph import CapturedBucket
 from vllm_omni.model_executor.models.qwen3_tts.tokenizer_12hz.modeling_qwen3_tts_tokenizer_v2 import (
     Qwen3TTSTokenizerV2Encoder,
 )
@@ -109,7 +109,7 @@ def test_runner_fallbacks_rocm_oversize_clone_and_param_reallocation(monkeypatch
             pass
 
     runner.param_ptrs = tuple(p.data_ptr() for p in runner.params)
-    runner.captured[(2, 8)] = CapturedMimiBucket(
+    runner.captured[(2, 8)] = CapturedBucket(
         graph=FakeGraph(),
         static_in=torch.zeros(2, 1, 256, dtype=torch.bfloat16),
         static_len=torch.tensor(256, dtype=torch.long),

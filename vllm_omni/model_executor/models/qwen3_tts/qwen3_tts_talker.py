@@ -1601,58 +1601,62 @@ class Qwen3TTSTalkerForConditionalGeneration(nn.Module, WeightReloadValidator):
             self.stream_sample_rate = int(holder.sample_rate)
             logger.info("Qwen3-TTS Talker stream decode enabled (%d slots)", slots)
 
-        enforce_eager = bool(getattr(self.vllm_config.model_config, "enforce_eager", False))
-        if enforce_eager or self.config.tts_model_type != "base":
-            return loaded
+        self.capture_reference_graphs(device, has_speaker_weights=bool(speaker_weights))
+        return loaded
+
+    def capture_reference_graphs(self, device: torch.device, *, has_speaker_weights: bool) -> None:
+        if self.vllm_config.model_config.enforce_eager or self.config.tts_model_type != "base":
+            return
 
         if device.type == "npu":
-            try:
-                from vllm_omni.platforms.npu.layers.mimi_encoder_graph import (
-                    MimiEncoderGraphRunner as NPUMimiEncoderGraphRunner,
-                )
+            from vllm_omni.platforms.npu.layers.mimi_encoder_graph import (
+                MimiEncoderGraphRunner as NPUMimiEncoderGraphRunner,
+            )
 
-                with torch.inference_mode():
-                    self.mimi_graph_runner = NPUMimiEncoderGraphRunner.capture(self.encoder)
-            except (ImportError, RuntimeError, AttributeError, TypeError, ValueError) as exc:
-                logger.warning("Mimi NPU graph capture failed. Using eager encoding: %s", exc)
-        elif current_platform.is_cuda() and device.type == "cuda":
-            try:
-                from .mimi_encoder_graph import MimiEncoderGraphRunner
+            with torch.inference_mode():
+                self.mimi_graph_runner = NPUMimiEncoderGraphRunner.capture(self.encoder)
+            return
 
-                runner = MimiEncoderGraphRunner(
-                    self.encoder,
-                    device=device,
-                    dtype=torch.bfloat16,
-                    downsample_rate=self._encoder_downsample_rate,
-                    num_quantizers=self._encoder_valid_num_quantizers,
-                )
-                runner.capture()
-                if runner.captured:
-                    self.mimi_graph_runner = runner
-                else:
-                    runner.close()
-            except (ImportError, RuntimeError, AttributeError, TypeError, ValueError) as exc:
-                self.mimi_graph_runner = None
-                logger.warning("Mimi reference encoder graph capture failed; falling back to eager: %s", exc)
+        if device.type != "cuda" or not current_platform.is_cuda():
+            return
 
-            if speaker_weights:
-                try:
-                    from .speaker_encoder_graph import ECAPASpeakerGraphRunner
+        try:
+            from .mimi_encoder_graph import MimiEncoderGraphRunner
 
-                    spk_dtype = self._prompt_builder._embedding_dtype
-                    self.speaker_encoder.to(device=device, dtype=spk_dtype).eval()
-                    mel_dim = int(getattr(self.config.speaker_encoder_config, "mel_dim", 128) or 128)
-                    runner = ECAPASpeakerGraphRunner(
-                        self.speaker_encoder, device=device, dtype=spk_dtype, mel_dim=mel_dim
-                    )
-                    runner.capture()
-                    if runner.captured:
-                        self._prompt_builder.speaker_graph_runner = runner
-                except (ImportError, RuntimeError, AttributeError, TypeError, ValueError) as exc:
-                    self._prompt_builder.speaker_graph_runner = None
-                    logger.warning("ECAPA speaker graph capture failed; falling back to eager: %s", exc)
+            runner = MimiEncoderGraphRunner(
+                self.encoder,
+                device=device,
+                dtype=torch.bfloat16,
+                downsample_rate=self._encoder_downsample_rate,
+                num_quantizers=self._encoder_valid_num_quantizers,
+            )
+            runner.capture()
+            if runner.captured:
+                self.mimi_graph_runner = runner
+            else:
+                runner.close()
+        except (ImportError, RuntimeError, AttributeError, TypeError, ValueError) as exc:
+            self.mimi_graph_runner = None
+            logger.warning("Mimi reference encoder graph capture failed; falling back to eager: %s", exc)
 
-        return loaded
+        if not has_speaker_weights:
+            return
+
+        try:
+            from .speaker_encoder_graph import ECAPASpeakerGraphRunner
+
+            spk_dtype = self._prompt_builder._embedding_dtype
+            self.speaker_encoder.to(device=device, dtype=spk_dtype).eval()
+            mel_dim = self.config.speaker_encoder_config.mel_dim
+            speaker_runner = ECAPASpeakerGraphRunner(
+                self.speaker_encoder, device=device, dtype=spk_dtype, mel_dim=mel_dim
+            )
+            speaker_runner.capture()
+            if speaker_runner.captured:
+                self._prompt_builder.speaker_graph_runner = speaker_runner
+        except (ImportError, RuntimeError, AttributeError, TypeError, ValueError) as exc:
+            self._prompt_builder.speaker_graph_runner = None
+            logger.warning("ECAPA speaker graph capture failed; falling back to eager: %s", exc)
 
     def capture_stream_decode_graphs(self, batch_sizes: list[int]) -> None:
         if self.stream_decoder is None or self.stream_graphs is not None:

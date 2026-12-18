@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import time
 from collections.abc import Sequence
-from dataclasses import dataclass
 from types import MethodType
 
 import torch
@@ -13,18 +12,12 @@ import torch.nn as nn
 from transformers.models.mimi.modeling_mimi import MimiConv1d
 from vllm.logger import init_logger
 
+from .reference_encoder_graph import CapturedBucket, CUDAEncoderGraphRunner
+
 logger = init_logger(__name__)
 
 DEFAULT_MIMI_BATCH_BUCKETS: tuple[int, ...] = (1, 2, 4)
 DEFAULT_MIMI_FRAME_BUCKETS: tuple[int, ...] = (64, 96, 128)
-
-
-@dataclass
-class CapturedMimiBucket:
-    graph: torch.cuda.CUDAGraph
-    static_in: torch.Tensor
-    static_len: torch.Tensor
-    static_out: torch.Tensor
 
 
 def collect_causal_strided_convs(encoder: nn.Module) -> tuple[list[tuple[MimiConv1d, int]], int]:
@@ -52,7 +45,7 @@ def collect_causal_strided_convs(encoder: nn.Module) -> tuple[list[tuple[MimiCon
     return strided, cum_stride
 
 
-class MimiEncoderGraphRunner:
+class MimiEncoderGraphRunner(CUDAEncoderGraphRunner):
     """Captures bucketed ``(B, F * downsample_rate)`` CUDA Graphs for Mimi ``encode()``.
 
     Preserves causal strided-convolution boundary semantics by zero-masking tail
@@ -71,10 +64,7 @@ class MimiEncoderGraphRunner:
         batch_buckets: Sequence[int] = DEFAULT_MIMI_BATCH_BUCKETS,
         frame_buckets: Sequence[int] = DEFAULT_MIMI_FRAME_BUCKETS,
     ) -> None:
-        self.encoder = encoder
-        self.params = tuple(encoder.parameters())
-        self.device = self.params[0].device if self.params else device
-        self.dtype = dtype
+        super().__init__(encoder, device, dtype)
         self.downsample_rate = int(downsample_rate)
         self.num_quantizers = int(num_quantizers)
         self.batch_buckets = tuple(sorted({int(b) for b in batch_buckets if int(b) > 0}))
@@ -82,8 +72,7 @@ class MimiEncoderGraphRunner:
         self.active_len_holder: list[torch.Tensor | None] = [None]
         self.strided_convs, self.total_stride = collect_causal_strided_convs(encoder)
         self.orig_forwards: list[tuple[MimiConv1d, object]] = []
-        self.param_ptrs: tuple[int, ...] = ()
-        self.captured: dict[tuple[int, int], CapturedMimiBucket] = {}
+        self.captured: dict[tuple[int, int], CapturedBucket] = {}
 
     def install_mask_hooks(self) -> None:
         if self.orig_forwards:
@@ -126,13 +115,6 @@ class MimiEncoderGraphRunner:
         self.param_ptrs = ()
         self.uninstall_mask_hooks()
 
-    def params_intact(self) -> bool:
-        current = tuple(self.encoder.parameters())
-        return len(current) == len(self.param_ptrs) and all(
-            old is new and new.data_ptr() == ptr
-            for old, new, ptr in zip(self.params, current, self.param_ptrs, strict=True)
-        )
-
     def capture(self) -> None:
         if (
             not self.batch_buckets
@@ -144,7 +126,7 @@ class MimiEncoderGraphRunner:
         ):
             return
         t0 = time.perf_counter()
-        captured: dict[tuple[int, int], CapturedMimiBucket] = {}
+        captured: dict[tuple[int, int], CapturedBucket] = {}
         try:
             self.install_mask_hooks()
             pool = torch.cuda.graph_pool_handle()
@@ -170,7 +152,7 @@ class MimiEncoderGraphRunner:
                                 return_dict=True,
                             )
                             static_out = out.audio_codes[:, : self.num_quantizers]
-                        captured[(b, f)] = CapturedMimiBucket(
+                        captured[(b, f)] = CapturedBucket(
                             graph=graph,
                             static_in=static_in,
                             static_len=static_len,
@@ -198,15 +180,9 @@ class MimiEncoderGraphRunner:
         """Encode ``[B, 1, L]`` via captured CUDA Graph, or return ``None`` for eager fallback."""
         if (
             not self.captured
-            or self.encoder.training
-            or torch.is_grad_enabled()
-            or (self.device.type == "cuda" and torch.cuda.is_current_stream_capturing())
-            or input_values.ndim != 3
-            or input_values.shape[1] != 1
-            or input_values.device != self.device
-            or input_values.dtype != self.dtype
             or int(num_quantizers) != self.num_quantizers
-            or not self.params_intact()
+            or not self.can_replay(input_values)
+            or input_values.shape[1] != 1
         ):
             return None
 

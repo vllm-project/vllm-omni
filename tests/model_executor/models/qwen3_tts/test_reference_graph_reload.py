@@ -9,6 +9,7 @@ import torch
 
 from vllm_omni.model_executor.models.qwen3_tts import mimi_encoder_graph, speaker_encoder_graph
 from vllm_omni.model_executor.models.qwen3_tts import qwen3_tts_talker as talker
+from vllm_omni.platforms.npu.layers.mimi_encoder_graph import MimiEncoderGraphRunner
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -137,8 +138,6 @@ def test_non_clone_models_skip_capture(model, model_type):
 
 
 def test_npu_reference_graph_lifetime(model, monkeypatch):
-    from vllm_omni.platforms.npu.layers.mimi_encoder_graph import MimiEncoderGraphRunner
-
     model.vllm_config.device_config.device = SimpleNamespace(type="npu")
     capture = Mock()
     monkeypatch.setattr(MimiEncoderGraphRunner, "capture", capture)
@@ -149,3 +148,12 @@ def test_npu_reference_graph_lifetime(model, monkeypatch):
     model.validate_weight_reload()
     capture.return_value.close.assert_called_once_with()
     assert model.mimi_graph_runner is None
+
+
+def test_npu_capture_failure_aborts_loading(model, monkeypatch):
+    model.vllm_config.device_config.device = SimpleNamespace(type="npu")
+    monkeypatch.setattr(MimiEncoderGraphRunner, "capture", Mock(side_effect=RuntimeError("NPUGraph capture failed")))
+    with pytest.raises(RuntimeError, match="NPUGraph capture failed"):
+        model.load_weights(weights())
+    assert model.mimi_graph_runner is None
+    assert model._prompt_builder.speaker_graph_runner is None
