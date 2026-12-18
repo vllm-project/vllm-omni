@@ -291,7 +291,7 @@ def test_chunk_delivered_while_pipeline_forward_is_blocked() -> None:
         delivered.set()
 
     executor.register_chunk_ready_handler(deliver)
-    messages = queue.Queue()
+    messages: queue.Queue[AsyncDiffusionOutput] = queue.Queue()
 
     def receive(timeout=None):
         try:
