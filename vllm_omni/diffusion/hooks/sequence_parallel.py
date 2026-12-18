@@ -593,10 +593,6 @@ class SequenceParallelGatherHook(ModelHook):
         if len(output) != len(self.metadata):
             raise ValueError(f"Expected {len(self.metadata)} outputs, got {len(output)}.")
 
-        # Preserve the single-collective all_gather fast path whenever shard
-        # lengths are already guaranteed equal across ranks: in strict mode
-        # (divisibility is enforced at split time) or when the active split
-        # boundary used auto_pad.
         equal_lengths = get_ulysses_mode(default="strict") == "strict" or (
             is_forward_context_available()
             and bool(get_forward_context()._sp_equal_pad_stack)

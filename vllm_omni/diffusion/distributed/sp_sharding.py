@@ -69,9 +69,6 @@ def sp_shard(
             f"Tensor size along dim {dim} ({size}) must be >= world_size ({world_size}). Tensor shape: {tensor.shape}"
         )
 
-    # torch.chunk may return fewer than world_size chunks for a non-divisible
-    # size (e.g. 5 split into 4 parts returns only three); tensor_split always
-    # returns exactly world_size chunks, giving earlier ranks the remainder.
     return tensor.tensor_split(world_size, dim=dim)[rank]
 
 
@@ -106,10 +103,6 @@ def sp_gather(
     if validate:
         return sp_group.all_gather(tensor, dim=dim)
 
-    # ``validate=False`` opts into uneven shards (the advanced_uaa path).
-    # all_gather_into_tensor requires equal input shapes, so exchange shard
-    # lengths, pad to the largest shard, gather, and trim back to each rank's
-    # length before concatenating in rank order.
     local_size = tensor.size(dim)
     size_tensor = torch.tensor([local_size], dtype=torch.long, device=tensor.device)
     shard_sizes = sp_group.all_gather(size_tensor, dim=0).tolist()

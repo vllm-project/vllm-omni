@@ -51,11 +51,9 @@ class _FakeSPGroup:
     def all_gather(self, tensor: torch.Tensor, dim: int = 0, separate_tensors: bool = False):
         assert not separate_tensors
         if self.expect_length_exchange and self.calls == 0:
-            # Uneven sp_gather first exchanges the per-rank shard lengths.
             assert dim == 0 and tensor.numel() == 1
             self.calls += 1
             return torch.tensor(self.shard_sizes, dtype=tensor.dtype, device=tensor.device)
-        # all_gather_into_tensor requires every rank to contribute the same shape.
         assert dim == self.dim
         assert all(shard.size(self.dim) == tensor.size(self.dim) for shard in self.padded_shards)
         assert torch.equal(tensor, self.padded_shards[self.rank])
