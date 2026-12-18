@@ -39,6 +39,7 @@ from vllm_omni.engine.messages import ErrorMessage
 from vllm_omni.entrypoints.async_omni import AsyncOmni
 from vllm_omni.entrypoints.duplex_omni import DuplexOmni, DuplexSessionHandle
 from vllm_omni.entrypoints.omni_base import OmniEngineDeadError
+from vllm_omni.entrypoints.transcription import SameModelTranscriber, TranscriptionStage
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -77,7 +78,7 @@ class FakeDuplexEngine(FakeAsyncOmniEngine):
     def _result(self, operation: str, session_id: str, **fields: Any) -> DuplexControlResultMessage:
         return DuplexControlResultMessage(control_id="c", operation=operation, session_id=session_id, ok=True, **fields)
 
-    async def open_session_async(self, session_id, session_config, *, output_buffer, timeout=None):
+    async def open_session_async(self, session_id, session_config, *, output_buffer, timeout=None, recognizer=None):
         self.opened.append((session_id, session_config))
         if self.open_error is not None:
             raise self.open_error
@@ -141,10 +142,11 @@ class FakeDuplexEngine(FakeAsyncOmniEngine):
 
 
 def _make_omni(monkeypatch: pytest.MonkeyPatch) -> tuple[DuplexOmni, FakeDuplexEngine]:
-    engine = FakeDuplexEngine()
-    monkeypatch.setattr("vllm_omni.entrypoints.duplex_omni.DuplexOmniEngine", lambda *args, **kwargs: engine)
+    # open_session checks the engine type before passing in-process services.
+    monkeypatch.setattr("vllm_omni.entrypoints.duplex_omni.DuplexOmniEngine", FakeDuplexEngine)
     monkeypatch.setattr("vllm_omni.entrypoints.omni_base.omni_snapshot_download", lambda model, *, revision=None: model)
-    return DuplexOmni("dummy-model"), engine
+    omni = DuplexOmni("dummy-model")
+    return omni, omni.engine
 
 
 async def _collect(handle: DuplexSessionHandle, count: int, *, timeout_s: float = 2.0) -> list[DuplexEvent]:
@@ -158,6 +160,36 @@ async def _collect(handle: DuplexSessionHandle, count: int, *, timeout_s: float 
 
     await asyncio.wait_for(consume(), timeout=timeout_s)
     return events
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("service", ["unavailable", "stage", "alias"])
+async def test_open_session_passes_only_available_same_model_recognition(monkeypatch, mocker, service):
+    omni, engine = _make_omni(monkeypatch)
+    try:
+        opened = mocker.spy(engine, "open_session_async")
+        if service != "unavailable":
+            model = mocker.Mock(supported_languages={"en": "English"})
+            omni.transcription_stage = TranscriptionStage(0, object(), model)
+            if service == "alias":
+                omni.input_transcriber = SameModelTranscriber(omni, omni.transcription_stage, {"served-alias"})
+
+        await omni.open_session()
+        options = opened.await_args.kwargs
+        if service == "unavailable":
+            assert "recognizer" not in options
+            return
+
+        recognizer = options["recognizer"]
+        expected_model = "served-alias" if service == "alias" else "dummy-model"
+        settings = recognizer.settings({"language": "en"})
+        assert settings == {"model": expected_model, "language": "en"}
+        transcribe = mocker.patch.object(omni.input_transcriber, "transcribe_committed", return_value=("hello", 0.1))
+        parts = ({"audio": bytes(3200), "format": "pcm16", "sample_rate_hz": 16000},)
+        assert await asyncio.wait_for(recognizer.recognize(parts, settings, "asr-1"), timeout=5) == ("hello", 0.1)
+        transcribe.assert_awaited_once_with(parts, settings, "asr-1")
+    finally:
+        omni.shutdown()
 
 
 @pytest.mark.asyncio

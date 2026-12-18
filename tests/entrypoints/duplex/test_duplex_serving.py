@@ -24,6 +24,7 @@ from vllm_omni.engine.duplex.events import (
     AudioDelta,
     DuplexEvent,
     ErrorEvent,
+    InputTranscriptionCompleted,
     SessionClosed,
     SessionCreated,
     SessionUpdated,
@@ -696,35 +697,49 @@ async def test_resume_after_disconnect_replays_missed_events_and_rotates_the_tok
     omni = FakeOmni()
     handler = _handler(omni)
     ws, handle, task = await _open(handler, omni)
-    token = ws.sent[0]["resume_token"]
-    handle.deliver(AudioDelta(session_id=handle.session_id, response_id="r1", delta="one"))
-    await ws.wait_for("response.output_audio.delta")
-    ws.disconnect()
-    await asyncio.wait_for(task, timeout=2.0)
-    assert omni.detached == [handle.session_id]
-    # Emitted while detached: journaled for replay only.
-    handle.deliver(AudioDelta(session_id=handle.session_id, response_id="r1", delta="two"))
-    await asyncio.sleep(0.05)
+    pump = handler._pumps[handle.session_id]
+    sockets = [(ws, task)]
+    try:
+        token = ws.sent[0]["resume_token"]
+        handle.deliver(AudioDelta(session_id=handle.session_id, response_id="r1", delta="one"))
+        await ws.wait_for("response.output_audio.delta")
+        ws.disconnect()
+        await asyncio.wait_for(task, timeout=2.0)
+        assert omni.detached == [handle.session_id]
 
-    ws2, task2 = await _resume(handler, handle.session_id, token, last_seq=1)
-    resumed = await ws2.wait_for("session.resumed")
-    assert resumed["session_id"] == handle.session_id
-    assert resumed["attachment_generation"] == 2
-    assert resumed["resume_token"] != token
-    assert "incarnation" not in resumed
-    replayed = await ws2.wait_for("response.output_audio.delta")
-    assert replayed["delta"] == "two" and replayed["server_event_seq"] == 2
-    assert omni.resumed == [(handle.session_id, 0)]
+        # Wait for journal acceptance so live delivery cannot masquerade as replay.
+        journal = handler._attachment_registry._sessions[handle.session_id].journal
+        handle.deliver(AudioDelta(session_id=handle.session_id, response_id="r1", delta="two"))
+        handle.deliver(InputTranscriptionCompleted(item_id="original-input", content_index=1, transcript="heard"))
+        await _wait_until(lambda: journal.last_sequence == 3)
 
-    # The old token is revoked by the rotation.
-    ws3, task3 = await _resume(handler, handle.session_id, token)
-    await asyncio.wait_for(task3, timeout=2.0)
-    assert ws3.sent[0]["error"]["code"] == "invalid_resume_token"
+        ws2, task2 = await _resume(handler, handle.session_id, token, last_seq=1)
+        sockets.append((ws2, task2))
+        resumed = await ws2.wait_for("session.resumed")
+        assert resumed["session_id"] == handle.session_id
+        assert resumed["attachment_generation"] == 2
+        assert resumed["resume_token"] != token
+        assert "incarnation" not in resumed
+        replayed = await ws2.wait_for("response.output_audio.delta")
+        assert replayed["delta"] == "two" and replayed["server_event_seq"] == 2
+        outcome = await ws2.wait_for("conversation.item.input_audio_transcription.completed")
+        assert (outcome["item_id"], outcome["content_index"], outcome["transcript"]) == ("original-input", 1, "heard")
+        assert outcome["server_event_seq"] == 3
+        assert omni.resumed == [(handle.session_id, 0)]
 
-    ws2.feed({"type": "session.close"})
-    await asyncio.sleep(0.05)
-    ws2.disconnect()
-    await asyncio.wait_for(task2, timeout=2.0)
+        # The old token is revoked by the rotation.
+        ws3, task3 = await _resume(handler, handle.session_id, token)
+        sockets.append((ws3, task3))
+        await asyncio.wait_for(task3, timeout=2.0)
+        assert ws3.sent[0]["error"]["code"] == "invalid_resume_token"
+        ws2.feed({"type": "session.close"})
+        await _wait_until(lambda: any(isinstance(command, commands.CloseSession) for command in handle.commands))
+    finally:
+        await handle.close()
+        for socket, reader in sockets:
+            if not reader.done():
+                socket.disconnect()
+        await asyncio.wait_for(asyncio.gather(pump, *(reader for _, reader in sockets)), timeout=2.0)
 
 
 @pytest.mark.asyncio

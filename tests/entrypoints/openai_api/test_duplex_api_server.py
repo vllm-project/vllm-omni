@@ -101,6 +101,7 @@ class _FakeDuplexOmni(DuplexOmni):
 
     def __init__(self) -> None:
         self.model = "demo-duplex-model"
+        self.transcription_stage = None
         self.engine = SimpleNamespace(duplex_frontend_group_count=1)
         self._stage_configs = [object(), object(), object()]
         self._vllm_config = SimpleNamespace(
@@ -145,6 +146,36 @@ class _FakeDuplexOmni(DuplexOmni):
 class _FakeModels:
     def __init__(self, *args, **kwargs) -> None:
         self.base_model_paths = kwargs.get("base_model_paths") or []
+
+
+@pytest.mark.parametrize(
+    "stage,native,process", [(True, False, False), (False, True, False), (False, False, False), (True, False, True)]
+)
+@pytest.mark.asyncio
+async def test_duplex_speech_services_do_not_depend_on_chat(mocker, stage, native, process):
+    engine = _FakeDuplexOmni()
+    engine.session_only = process
+    engine.transcription_stage = api_server.TranscriptionStage(1, object(), object()) if stage else None
+    engine._capabilities = DuplexCapabilities(supports_chat_completions=False)
+    mocker.patch.object(api_server, "OpenAIServingModels", _FakeModels)
+    adapter = mocker.patch.object(api_server, "OmniServingTranscription")
+    recognizer = mocker.patch.object(api_server, "SameModelTranscriber")
+    transcription = mocker.patch.object(api_server, "OpenAIServingTranscription")
+    translation = mocker.patch.object(api_server, "OpenAIServingTranslation")
+    state = State()
+    state.supported_tasks = {"transcription"} if native else {"generate"}
+    await api_server._init_duplex_app_state(
+        engine, state, _minimal_args(), [BaseModelPath(name="alias", model_path="demo")], None, None
+    )
+    assert state.openai_serving_chat is None
+    if stage and not process:
+        assert state.openai_serving_transcription is adapter.return_value
+        assert engine.input_transcriber is state.same_model_transcriber is recognizer.return_value
+        recognizer.assert_called_once_with(engine, engine.transcription_stage, {"alias"})
+    else:
+        assert state.same_model_transcriber is None
+        assert state.openai_serving_transcription is (transcription.return_value if native else None)
+    assert state.openai_serving_translation is (translation.return_value if native else None)
 
 
 def test_realtime_handler_reads_both_vad_model_paths() -> None:

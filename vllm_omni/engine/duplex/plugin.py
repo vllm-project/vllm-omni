@@ -733,6 +733,18 @@ class DuplexModelPlugin(ABC):
         defaults: tuple[object, ...],
     ) -> tuple[object, ...]: ...
 
+    supports_targeted_audio: bool = False
+
+    def consume_answered_input(self, state: DuplexModelSessionState, item_id: str) -> int:
+        """Remove only the answered item from pending input and return the number of bytes released."""
+        return 0
+
+    def runtime_after_item_insertion(
+        self, runtime_config: Mapping[str, object], index: int, following_calls: set[str]
+    ) -> dict[str, object] | None:
+        """Return the runtime config with history positions adjusted for the inserted item, or None if unchanged."""
+        return None
+
     def prepare_prompt_config(
         self, config: dict[str, object], *, state: DuplexModelSessionState, payload: dict[str, object]
     ) -> dict[str, object]:

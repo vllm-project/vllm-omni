@@ -32,6 +32,7 @@ from vllm_omni.entrypoints.client_request_state import ClientRequestState
 from vllm_omni.entrypoints.omni import Omni
 from vllm_omni.entrypoints.omni_base import OmniBase, OmniEngineDeadError
 from vllm_omni.entrypoints.openai.speech_usage import SpeechOutputTokenCounter
+from vllm_omni.entrypoints.transcription import SameModelTranscriber, TranscriptionStage
 from vllm_omni.errors import (
     OmniClientError,
     client_error_from_metadata,
@@ -582,10 +583,56 @@ def _enqueue_fatal_error_message(engine: FakeAsyncOmniEngine, msg: dict[str, Any
 async def test_get_supported_tasks_returns_engine_supported_tasks():
     omni = object.__new__(AsyncOmni)
     omni.engine = SimpleNamespace(supported_tasks=("generate", "speech"))
+    omni.transcription_stage = None
 
     supported_tasks = await omni.get_supported_tasks()
 
     assert supported_tasks == ("generate", "speech")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("already_supported", [False, True])
+async def test_supported_transcription_preserves_other_tasks(already_supported):
+    omni = object.__new__(AsyncOmni)
+    tasks = ("generate", "speech")
+    omni.engine = SimpleNamespace(supported_tasks=tasks + ("transcription",) if already_supported else tasks)
+    omni.transcription_stage = object()
+    assert await omni.get_supported_tasks() == ("generate", "speech", "transcription")
+
+
+@pytest.mark.asyncio
+async def test_recognition_enters_and_finishes_at_selected_text_stage(monkeypatch, mocker):
+    def finish(engine, request):
+        message = make_output_msg(request["request_id"], 1, payload="recognized", output_finished=True)
+        message.engine_outputs.outputs[0].finish_reason = "stop"
+        engine.output_q.put_nowait(message)
+
+    text = _stage_meta(stage_type="llm", final_output=True, final_output_type="text")
+    audio = _stage_meta(stage_type="llm", final_output=True, final_output_type="audio")
+    engine = FakeAsyncOmniEngine(stage_metadata=[text, text, audio], on_add_request=finish)
+    _patch_engine(monkeypatch, engine)
+    submit = mocker.spy(engine, "add_request_async")
+    renderer = SimpleNamespace(render_cmpl_async=mocker.AsyncMock(return_value=[{"prompt_token_ids": [1, 2]}]))
+    engine.get_stage_renderer = mocker.Mock(return_value=renderer)
+    model = mocker.Mock()
+    model.post_process_output.side_effect = lambda text, model_config: text
+    stage = TranscriptionStage(1, SimpleNamespace(max_model_len=100), model)
+    mocker.patch("vllm_omni.entrypoints.transcription.parse_model_prompt", side_effect=lambda config, prompt: prompt)
+    app = AsyncOmni("dummy-model")
+    try:
+        transcriber = SameModelTranscriber(app, stage, {"served"})
+        result = await asyncio.wait_for(transcriber.transcribe_prompt({"prompt": "recognize"}, "asr"), timeout=5)
+        assert result == "recognized"
+        engine.get_stage_renderer.assert_called_once_with(1)
+        submit.assert_awaited_once()
+        request = submit.await_args.kwargs
+        assert request["entry_stage_id"] == request["final_stage_id"] == 1
+        assert request["final_output_stage_ids"] == [1]
+        assert request["sampling_params_list"][1].max_tokens == 98
+        assert request["prompt"]["prompt_token_ids"] == [1, 2]
+        assert not app.request_states
+    finally:
+        app.shutdown()
 
 
 def test_model_config_and_vllm_config_forward_from_comprehension_stage():

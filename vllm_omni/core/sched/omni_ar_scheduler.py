@@ -323,7 +323,7 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         self.transfer_triggered_requests: set[str] = set()
 
         # Cache per-request flags to avoid repeated deserialization of
-        # additional_information. Value is (payload_id, is_stage_zero_final,
+        # additional_information. Value is (payload_id, is_final_stage,
         # force_kv_transfer); payload_id invalidates the entry when the
         # object is replaced.
         self._omits_kv_transfer_cache: dict[str, tuple[int, bool, bool]] = {}
@@ -608,7 +608,7 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         return getattr(config, key, default) if config is not None else default
 
     def _omni_final_stage_flags(self, request: Request) -> tuple[bool, bool]:
-        """Return ``(is_stage_zero_final, force_kv_transfer)`` from request metadata."""
+        """Return ``(is_final_stage, force_kv_transfer)`` from request metadata."""
         payload = getattr(request, "additional_information", None)
         if payload is None:
             return False, False
@@ -622,7 +622,8 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
                 return cached[1], cached[2]
 
         info = deserialize_additional_information(payload)
-        is_final = info.get("omni_final_stage_id") == 0
+        model_config = getattr(getattr(self, "vllm_config", None), "model_config", None)
+        is_final = info.get("omni_final_stage_id") == getattr(model_config, "stage_id", 0)
         force_kv = bool(info.get("omni_force_kv_transfer", False))
         if cache is not None:
             cache[rid] = (payload_id, is_final, force_kv)
@@ -666,7 +667,7 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
             self._dtps.update_dit_load(dit_load)
 
     def _request_omits_kv_transfer_to_next_stage(self, request: Request) -> bool:
-        """True when this stage-zero-final request does not need downstream KV."""
+        """True when the request ends at this stage and does not force downstream KV transfer."""
         is_final, force_kv = self._omni_final_stage_flags(request)
         return is_final and not force_kv
 
@@ -2393,8 +2394,9 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
             if omits_chunk_transfer and inter_stage_output is not None:
                 logger.warning(
                     "Skipping inter-stage chunk for request %s: "
-                    "omni_final_stage_id=0 but inter_stage_output is present",
+                    "omni_final_stage_id=%s but inter_stage_output is present",
                     req_id,
+                    self.vllm_config.model_config.stage_id,
                 )
             if (
                 self.chunk_transfer_adapter is not None

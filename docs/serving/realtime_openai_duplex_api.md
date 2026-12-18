@@ -49,7 +49,8 @@ is base64-encoded raw PCM16.
 | Server to client | `response.created` | Starts a response |
 | Server to client | `response.output_text.delta` / `.done` | Carries text output |
 | Server to client | `response.output_audio_transcript.delta` / `.done` | Carries the transcript of audio output |
-| Server to client | `conversation.item.input_audio_transcription.delta` / `.completed` | Streams and finalizes the transcript of committed input audio |
+| Server to client | `conversation.item.input_audio_transcription.completed` | Finalizes the transcript of committed input audio when captions are enabled |
+| Server to client | `conversation.item.input_audio_transcription.delta` | Streams caption text only for a transcription-only session or generic prompted recognition |
 | Server to client | `conversation.item.input_audio_transcription.failed` | Reports a failed input audio transcription |
 | Server to client | `response.output_audio.delta` | Carries incremental PCM16 response audio |
 | Server to client | `response.output_audio.done` | Marks the end of response audio |
@@ -159,15 +160,78 @@ Remote MCP tools are not supported. An MCP entry in `tools` or an MCP
 
 ### Input processing and turn detection
 
-`audio.input.transcription` transcribes each committed input audio item with
-the loaded model. The server honors `language` and `prompt`, normalizes the
-transcription model to the served model name, and clears unsupported
-transcription options (`delay`, `keywords`, and `languages`) plus `include`
-logprob requests from `session.updated`. `audio.input.noise_reduction` is
-accepted for client compatibility but is not implemented: the server clears it
-and does not reduce input noise. Non-null noise reduction values on
-`response.create` are rejected. Preprocess audio in the client when noise
-reduction is required.
+Input noise reduction is not implemented. `audio.input.noise_reduction` is
+accepted for client compatibility and cleared. A non-null noise-reduction value
+on `response.create` is rejected, as is a non-null per-response input
+transcription setting. Preprocess audio in the client when noise reduction is
+required. Neither this handler nor native Duplex calls
+`/v1/audio/transcriptions` for a caption.
+
+Input captions are optional and off unless the session enables them. On an
+ordinary `realtime` session, send either nested `audio.input.transcription` or
+flat `input_audio_transcription`. The two spellings must agree when both are
+present. Omitting the object preserves the current setting. Explicit `null`
+disables captions for future commits only; those commits and their answers still
+proceed. `include` logprob requests are cleared and are not honored.
+
+`session.type: "transcription"` is a Turn mode, not native Duplex. It replaces
+answers with a streamed transcript of each committed recording and rejects
+`response.create` with `invalid_request_error`. That mode, and generic prompted
+recognition below, are the only paths that send
+`conversation.item.input_audio_transcription.delta`.
+
+On a conversational `realtime` session, the choice below is between native
+recognition and generic prompted recognition. It does not apply to
+`session.type: "transcription"`.
+
+When a qualifying transcription-capable comprehension/text stage is loaded,
+recognition uses that same stage. A new transcription object replaces the
+previous settings. An omitted model becomes the served model. Only `language`
+and `prompt` may be added, and `language` must be one the stage supports. An
+unknown model, unsupported language, or any other option is rejected. A native
+recognition error is not retried through the generic prompt path. This
+recognition is private in-process generation. The HTTP service is separate and
+can share the recognizer. Same-model non-streaming `/v1/audio/transcriptions`
+accepts `response_format` `json` or `text`, but both return JSON with `text` and
+duration `usage`, not bare text. No timestamps or translation. Streaming responses
+are a separate path. The native Duplex stage matrix is in
+[Optional input transcription](realtime_duplex_api.md#optional-input-transcription).
+This handler uses 24 kHz mono PCM16, not the native duplex input format.
+
+Without that stage, the conversational session still captions by prompting the
+already loaded conversational model. No extra ASR model is loaded. Partial
+updates merge. The server normalizes `model` to the served model, honors
+`language` and `prompt`, and clears `delay`, `keywords`, and `languages`.
+
+The original recording stays on the item either way. The item is announced
+before the terminal caption event. Read `item_id` from
+`input_audio_buffer.committed`, then correlate
+`conversation.item.input_audio_transcription.completed` or `.failed` by
+`item_id` and `content_index`. `response.create` is not required for a caption,
+and the caption is independent of `response.output_audio_transcript.*`, which
+captions generated assistant audio.
+
+Treat `.delta` text as provisional until `.completed`. A blank result fails
+with `transcription_empty`. If the engine aborts or truncates a partial
+transcript, the item gets `.failed` with `transcription_error` instead of
+`.completed`.
+
+A connection can have 32 transcriptions running or queued across modes. At the
+limit, only the new caption fails (`transcription_queue_full`). The audio
+commit still succeeds.
+
+Server VAD with `create_response: false` still commits. Do not also send a
+manual commit. Disable turn detection to commit manually. An empty manual commit
+returns `invalid_request_error`. The native empty-buffer code
+`input_audio_buffer_empty` does not apply here.
+
+To answer one retained original recording, set `response.metadata.input_item_id`
+to that recording's `item_id` string. Do not also send `response.input`.
+Selecting that item chooses the context. Placing the answer before the next
+user item is separate from that selection. Native Duplex history-policy limits
+are not part of this handler; see the
+[native section](realtime_duplex_api.md#optional-input-transcription) for those
+constraints and the Qwen policies.
 
 `audio.input.turn_detection` supports `server_vad` and `semantic_vad`;
 `semantic_vad` requires `interrupt_response: true`. Set `turn_detection` to

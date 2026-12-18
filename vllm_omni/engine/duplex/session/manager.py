@@ -821,6 +821,7 @@ class DuplexSessionManager:
                 session_id=session_id,
                 config=config,
                 capabilities=capabilities,
+                recognizer=message.recognizer,
                 lease=DuplexLeaseState(config=self._lease_config, generation=0, last_activity=self._clock()),
                 _clock=self._clock,
                 _runtime_config=dict(runtime_config),
@@ -831,6 +832,7 @@ class DuplexSessionManager:
                 # Spill target for the retention window.
                 capture_retention_sink=self._capture_retention_sink(session_id),
             )
+            session.validate_transcription(config)
             # Validates the plugin's sampling policy for this runtime config before admission.
             self.sampling_params_for(session)
             session.model_state = self.plugin.create_session_state()

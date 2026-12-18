@@ -73,11 +73,11 @@ class OpenAIRealtimeHandler:
             await _reject_unavailable_realtime_websocket(websocket)
             return
 
-        model_name = state.openai_serving_models.base_model_paths[0].name
+        model_names = [path.name for path in state.openai_serving_models.base_model_paths]
         # Some OpenAI-compatible clients always send ``model=`` even when the
         # caller leaves model selection to this single-model Omni server.
         requested_model = websocket.query_params.get("model")
-        if requested_model and requested_model != model_name:
+        if requested_model and requested_model not in model_names:
             await reject_realtime_websocket(websocket, f"Model '{requested_model}' is not available")
             return
 
@@ -88,7 +88,8 @@ class OpenAIRealtimeHandler:
         connection = OpenAIFullDuplexConnection(
             websocket=websocket,
             engine=state.engine_client,
-            model_name=model_name,
+            model_name=requested_model or model_names[0],
+            transcriber=getattr(state, "same_model_transcriber", None),
             chat_handler=state.openai_serving_chat,
             vad_backend_provider=self._vad_backend_provider,
             semantic_vad_backend_provider=self._semantic_vad_backend_provider,

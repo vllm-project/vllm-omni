@@ -33,8 +33,38 @@ from vllm_omni.entrypoints.openai.realtime.session import (
     ActiveResponse,
     AudioFullDuplexSessionState,
 )
+from vllm_omni.entrypoints.transcription import SameModelTranscriber, TranscriptionStage
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
+
+
+@pytest.mark.asyncio
+async def test_audio_transcript_metadata_does_not_replace_recording():
+    connection, renderer = _make_connection(max_model_len=1000)
+    audio = b"\x01\x02" * 100
+    item = types.RealtimeConversationItemUserMessage(
+        type="message",
+        role="user",
+        id="spoken-question",
+        content=[{"type": "input_audio", "audio": base64.b64encode(audio).decode(), "transcript": "Wie geht es dir?"}],
+    )
+    context = types.RealtimeConversationItemSystemMessage(
+        type="message", role="system", id="chat-context", content=[{"type": "input_text", "text": "Existing chat"}]
+    )
+    await connection._build_full_prompt(items=[context, item])
+    messages = renderer.conversations[-1]
+    assert messages[0] == {"role": "system", "content": "Existing chat"}
+    assert len(messages) == 2
+    _assert_recording(messages[1], audio)
+
+
+def _assert_recording(message, audio):
+    assert message["role"] == "user"
+    (part,) = message["content"]
+    assert part["type"] == "input_audio"
+    with wave.open(io.BytesIO(base64.b64decode(part["input_audio"]["data"]))) as recording:
+        assert recording.getframerate() == 24000
+        assert recording.readframes(recording.getnframes()) == audio
 
 
 class _FakeRenderer:
@@ -111,6 +141,8 @@ def _make_connection(
 ) -> tuple[OpenAIFullDuplexConnection, _FakeRenderer]:
     renderer = _FakeRenderer()
     model_config = SimpleNamespace(max_model_len=max_model_len, multimodal_config=None, hf_config=hf_config)
+    if engine is not None and not hasattr(engine.model_config, "hf_config"):
+        engine.model_config.hf_config = hf_config
 
     async def preprocess_chat(request: Any, messages: list[dict[str, Any]], **kwargs: Any):
         tok_params = request.build_tok_params(model_config)
@@ -173,6 +205,35 @@ def _assistant_item(item_id: str, text: str) -> types.RealtimeConversationItemAs
         status="completed",
         content=[{"type": "output_text", "text": text}],
     )
+
+
+@pytest.mark.asyncio
+async def test_correlated_response_keeps_context_but_excludes_later_audio():
+    connection, _ = _make_connection(max_model_len=1000)
+    first = _audio_item("first", b"\x01\x02")
+    second = _audio_item("second", b"\x03\x04")
+    context = types.RealtimeConversationItemSystemMessage(
+        type="message", role="system", id="context", content=[{"type": "input_text", "text": "Current chat"}]
+    )
+    for item in (first, second, context):
+        connection.session.insert_item(item)
+    event = types.ResponseCreateEvent.model_validate(
+        {"type": "response.create", "response": {"metadata": {"input_item_id": "first"}}}
+    )
+    response = connection._resolve_response(event.response)
+    assert response.input_item_id == "first"
+    assert response.metadata == {"input_item_id": "first"}
+    assert await connection._truncate_prompt_items(response) == [first, context]
+    assert connection.session.items == [first, second, context]
+
+
+def test_correlated_response_rejects_deleted_audio():
+    connection, _ = _make_connection()
+    event = types.ResponseCreateEvent.model_validate(
+        {"type": "response.create", "response": {"metadata": {"input_item_id": "deleted"}}}
+    )
+    with pytest.raises(ValueError, match="retained model context"):
+        connection._resolve_response(event.response)
 
 
 def _websocket_events(websocket: _FakeWebSocket) -> list[dict[str, Any]]:
@@ -1587,20 +1648,673 @@ async def test_run_response_applies_parser_request_adjustments(monkeypatch) -> N
     assert [params.skip_special_tokens for params in submitted[0]] == [False]
 
 
+def _recorded_turns():
+    websocket = _FakeWebSocket()
+    connection, renderer = _make_connection(websocket=websocket, max_model_len=4096)
+    connection.engine.default_sampling_params_list = []
+    for name in ("A", "B"):
+        item = _audio_item(name, name.encode() * 480)
+        item.content.extend(_message_item(name).content)
+        connection.session.insert_item(item)
+    return connection, renderer, websocket
+
+
+async def _start_response(connection, target: str | None = None, *, modality: str = "text"):
+    response: dict[str, Any] = {"output_modalities": [modality]}
+    if target is not None:
+        response["metadata"] = {"input_item_id": target}
+    event = types.ResponseCreateEvent.model_validate({"type": "response.create", "response": response})
+    previous_task = connection._response_task
+    await connection._handle_response_create(event)
+    assert connection._response_task is not None and connection._response_task is not previous_task
+    return connection._response_task
+
+
+async def _respond(connection, text: str, target: str | None = None) -> None:
+    async def generate(**kwargs):
+        yield _text_output(text, [1], finish_reason="stop")
+
+    connection.engine.generate = generate
+    task = await _start_response(connection, target)
+    await asyncio.wait_for(task, timeout=5)
+
+
+async def _dispatch_wire(connection, event_type, **fields):
+    raw = json.dumps({"type": event_type, **fields})
+    await connection._dispatch_event(_parse_client_event(connection._absorb_transcription_session(raw)))
+
+
+@pytest.mark.asyncio
+async def test_generic_captions_render_only_each_recording_and_keep_conversation_history():
+    websocket = _FakeWebSocket()
+    connection, renderer = _make_connection(websocket=websocket, max_model_len=4096)
+    connection.engine.default_sampling_params_list = [SamplingParams()]
+    requests = []
+
+    async def generate(**request):
+        requests.append(request)
+        yield _text_output("spoken ", [1])
+        yield _text_output("words", [2], finish_reason="stop")
+
+    connection.session.insert_item(_message_item("prior"))
+    await _dispatch_wire(
+        connection,
+        "session.update",
+        session={"type": "realtime", "input_audio_transcription": {"language": "en", "prompt": "names"}},
+    )
+    try:
+        for index, pcm in enumerate((b"AA" * 240, b"BB" * 240), start=1):
+            connection.engine.generate = generate
+            await _dispatch_wire(connection, "input_audio_buffer.append", audio=base64.b64encode(pcm).decode())
+            await _dispatch_wire(connection, "input_audio_buffer.commit")
+            await asyncio.wait_for(connection._transcription_queue.join(), timeout=5)
+            assert len(requests) == index
+            request = requests[-1]
+            assert request["output_modalities"] == ["text"]
+            assert request["sampling_params_list"][0].output_kind == RequestOutputKind.DELTA
+            assert request["prompt"] == renderer.engine_inputs[-1]
+            assert renderer.skip_mm_cache[-1] is True
+            instructions, recording = renderer.conversations[-1]
+            assert instructions["role"] == "system"
+            assert "Transcribe" in instructions["content"]
+            assert "language is en" in instructions["content"]
+            assert "Context: names" in instructions["content"]
+            _assert_recording(recording, pcm)
+
+            events = _websocket_events(websocket)
+            item_id = [e["item_id"] for e in events if e["type"] == "input_audio_buffer.committed"][-1]
+            captions = [e for e in events if e.get("item_id") == item_id and "input_audio_transcription" in e["type"]]
+            assert [e["type"].split(".")[-1] for e in captions] == ["delta", "delta", "completed"]
+            assert all(e["content_index"] == 0 for e in captions)
+            assert "".join(e["delta"] for e in captions[:-1]) == captions[-1]["transcript"] == "spoken words"
+            await _respond(connection, f"answer {index}")
+            assert renderer.skip_mm_cache[-1] is False
+            _assert_recording(renderer.conversations[-1][-1], pcm)
+        assert [m["role"] for m in renderer.conversations[-1]] == ["user", "user", "assistant", "user"]
+        assert renderer.conversations[-1][-2]["content"] == "answer 1"
+        assert connection.session.items[-1].content[0].text == "answer 2"
+        assert requests[0]["request_id"] != requests[1]["request_id"]
+        await _dispatch_wire(
+            connection, "session.update", session={"type": "realtime", "input_audio_transcription": None}
+        )
+        connection.engine.generate = generate
+        await _dispatch_wire(connection, "input_audio_buffer.append", audio=base64.b64encode(b"CC" * 240).decode())
+        await _dispatch_wire(connection, "input_audio_buffer.commit")
+        await asyncio.wait_for(connection._transcription_queue.join(), timeout=5)
+        assert len(requests) == 2
+        await _respond(connection, "answer without captions")
+        _assert_recording(renderer.conversations[-1][-1], b"CC" * 240)
+        events = _websocket_events(websocket)
+        assert len([e for e in events if e["type"] == "input_audio_buffer.committed"]) == 3
+        assert len([e for e in events if e["type"].endswith("input_audio_transcription.completed")]) == 2
+        assert [e["response"]["status"] for e in events if e["type"] == "response.done"] == ["completed"] * 3
+        assert not any(e["type"] == "error" for e in events)
+    finally:
+        await connection._cleanup()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["caption_first", "answer_first", "native_failure", "cancel_answer"])
+async def test_native_caption_and_answer_use_independent_requests_for_original_audio(mocker, outcome):
+    websocket = _FakeWebSocket()
+    connection, renderer = _make_connection(websocket=websocket, max_model_len=4096)
+    engine = connection.engine
+    engine.abort = mocker.AsyncMock()
+    engine.default_sampling_params_list = [SamplingParams()]
+    engine.renderer = SimpleNamespace(render_cmpl_async=mocker.AsyncMock(return_value=[{"prompt_token_ids": [1]}]))
+    model = mocker.Mock(supported_languages={"en": "English"})
+    model.get_speech_to_text_config.return_value = SimpleNamespace(sample_rate=24000, max_audio_clip_s=30)
+    model.get_generation_prompt.return_value = {"prompt": "recognize"}
+    model.post_process_output.side_effect = lambda text, model_config: text
+    mocker.patch("vllm_omni.entrypoints.transcription.parse_model_prompt", side_effect=lambda config, prompt: prompt)
+    connection._transcriber = SameModelTranscriber(
+        engine, TranscriptionStage(0, engine.model_config, model), {"test-model"}
+    )
+    recognizing = asyncio.Event()
+    answering = asyncio.Event()
+    release_caption = asyncio.Event()
+    release_answer = asyncio.Event()
+    requests = []
+
+    async def generate(**request):
+        requests.append(request)
+        if "entry_stage_id" in request:
+            recognizing.set()
+            await release_caption.wait()
+            if outcome == "native_failure":
+                raise RuntimeError("recognition failed")
+            output = _text_output("caption", [1], finish_reason="stop")
+            output.stage_id = 0
+            output.error = None
+            yield output
+        else:
+            answering.set()
+            await release_answer.wait()
+            yield _text_output("answer", [2], finish_reason="stop")
+
+    engine.generate = generate
+    options = {"language": "en", "prompt": "names"}
+    pcm = b"\x00\x20" * 240
+    try:
+        await _dispatch_wire(
+            connection, "session.update", session={"type": "realtime", "audio": {"input": {"transcription": options}}}
+        )
+        (updated,) = _websocket_events(websocket)
+        assert updated["type"] == "session.updated"
+        assert updated["session"]["audio"]["input"]["transcription"] == {"model": "test-model", **options}
+        await _dispatch_wire(connection, "input_audio_buffer.append", audio=base64.b64encode(pcm).decode())
+        await _dispatch_wire(connection, "input_audio_buffer.commit")
+        await asyncio.wait_for(recognizing.wait(), timeout=5)
+        (item,) = connection.session.items
+        job = connection._transcription_tasks[item.id]
+        assert connection.session.active_response is None
+        answer = await _start_response(connection, item.id)
+        await asyncio.wait_for(answering.wait(), timeout=5)
+        _assert_recording(renderer.conversations[-1][-1], pcm)
+        if outcome == "caption_first":
+            release_caption.set()
+            await asyncio.wait_for(job, timeout=5)
+            assert not answer.done()
+        if outcome == "cancel_answer":
+            await asyncio.wait_for(_dispatch_wire(connection, "response.cancel"), timeout=5)
+        else:
+            release_answer.set()
+        await asyncio.wait_for(answer, timeout=5)
+        if outcome != "caption_first":
+            assert not job.done()
+            release_caption.set()
+            await asyncio.wait_for(job, timeout=5)
+        assert connection._transcription_task is None
+        recognition, response = requests
+        assert recognition["request_id"] != response["request_id"]
+        assert recognition["output_modalities"] == ["text"]
+        params = model.get_generation_prompt.call_args.args[0]
+        assert (params.language, params.request_prompt) == ("en", "names")
+        np.testing.assert_array_equal(params.audio, np.full(240, 0.25))
+        events = _websocket_events(websocket)
+        (caption,) = [e for e in events if "input_audio_transcription" in e["type"]]
+        assert (caption["item_id"], caption["content_index"]) == (item.id, 0)
+        (done,) = [e for e in events if e["type"] == "response.done"]
+        assert (events.index(caption) < events.index(done)) == (outcome == "caption_first")
+        recording, reply = connection.session.items
+        assert base64.b64decode(recording.content[0].audio) == pcm
+        if outcome == "cancel_answer":
+            engine.abort.assert_awaited_once_with(response["request_id"])
+            assert done["response"]["status"] == "cancelled"
+            assert reply.status == "incomplete"
+        else:
+            engine.abort.assert_not_awaited()
+            assert done["response"]["status"] == "completed"
+            assert reply.content[0].text == "answer"
+        if outcome == "native_failure":
+            assert caption["type"] == "conversation.item.input_audio_transcription.failed"
+            assert caption["error"]["code"] == "transcription_error"
+            assert not recording.content[0].transcript
+        else:
+            assert caption["type"] == "conversation.item.input_audio_transcription.completed"
+            assert recording.content[0].transcript == caption["transcript"] == "caption"
+    finally:
+        release_caption.set()
+        release_answer.set()
+        await connection._cleanup()
+
+
+@pytest.mark.asyncio
+async def test_targeted_answer_precedes_next_recording_in_ordinary_prompt() -> None:
+    connection, renderer, websocket = _recorded_turns()
+    session = connection.session
+    a, b = session.items
+
+    await _respond(connection, "answer_A", "A")
+
+    assert _prompt_texts(renderer.conversations[-1]) == ["A"]
+    events = _websocket_events(websocket)
+    [done] = [e["response"] for e in events if e["type"] == "response.done"]
+    assert done["status"] == "completed"
+    answer = session.find_item(done["output"][0]["id"])
+    assert answer is not None
+    assert session.items == [a, answer, b]
+    assert session.model_context_items() == [a, answer, b]
+    for kind in ("conversation.item.added", "conversation.item.done"):
+        [event] = [e for e in events if e["type"] == kind]
+        assert event["item"]["id"] == answer.id
+        assert event["previous_item_id"] == "A"
+
+    await _respond(connection, "answer_B")
+
+    assert _prompt_texts(renderer.conversations[-1]) == ["A", "answer_A", "B"]
+    assert session.items[:-1] == [a, answer, b]
+    assert session.items[-1].content[0].text == "answer_B"
+
+
+@pytest.mark.asyncio
+async def test_repeated_target_extends_turn_before_text_user_and_later_system() -> None:
+    connection, renderer, _ = _recorded_turns()
+    session = connection.session
+    source = session.source_tokens["A"]
+    updated = session.items[0].model_copy(deep=True)
+    updated.content[0].transcript = "transcript"
+    session.replace_item(updated)
+    session.insert_item(_message_item("text"), previous_item_id="A")
+    system = types.ConversationItemCreateEvent.model_validate(
+        {
+            "type": "conversation.item.create",
+            "item": {
+                "type": "message",
+                "role": "system",
+                "id": "system",
+                "content": [{"type": "input_text", "text": "later"}],
+            },
+        }
+    )
+    await connection._handle_item_create(system)
+
+    await _respond(connection, "first", "A")
+    await _respond(connection, "second", "A")
+
+    assert _prompt_texts(renderer.conversations[-1]) == ["A", "first", "later"]
+    a, first, second, text, b, last = session.items
+    assert [a.id, text.id, b.id, last.id] == ["A", "text", "B", "system"]
+    assert [first.content[0].text, second.content[0].text] == ["first", "second"]
+    assert session.response_sources[second.id] is source
+
+
 class _ToolCallResponseParser(_StubResponseParser):
-    """Combined-parser stand-in that reports one complete tool call."""
+    """Combined-parser stand-in that reports complete tool calls."""
+
+    def __init__(self, count: int = 1):
+        super().__init__()
+        self.count = count
 
     def parse_delta(self, delta_text, delta_token_ids, request, prompt_token_ids=None, *, finished):
         return SimpleNamespace(
-            content=None,
+            content=delta_text or None,
             tool_calls=[
                 SimpleNamespace(
-                    index=0,
-                    id="call_1",
+                    index=index,
+                    id=f"call_{index + 1}",
                     function=SimpleNamespace(name="get_time", arguments='{"tz":"UTC"}'),
                 )
+                for index in range(self.count)
             ],
         )
+
+
+async def _submit_result(connection, call_id: str, previous: str | None = None) -> None:
+    event = types.ConversationItemCreateEvent(
+        type="conversation.item.create",
+        previous_item_id=previous,
+        item=types.RealtimeConversationItemFunctionCallOutput(
+            type="function_call_output",
+            call_id=call_id,
+            output=f"result_{call_id}",
+        ),
+    )
+    await connection._handle_item_create(event)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("message", ["", "checking"])
+async def test_targeted_calls_follow_message_or_replace_empty_placeholder(monkeypatch, message) -> None:
+    connection, _, websocket = _recorded_turns()
+    monkeypatch.setattr(connection, "_build_response_parser", _stub_parser(_ToolCallResponseParser(2)))
+    await _respond(connection, message, "A")
+
+    session = connection.session
+    stored = session.items[1:-1]
+    assert [session.items[0].id, session.items[-1].id] == ["A", "B"]
+    assert [item.type for item in stored] == (["message"] if message else []) + ["function_call"] * 2
+    assert [item.call_id for item in stored[-2:]] == ["call_1", "call_2"]
+    assert all(session.response_sources[item.id] is session.source_tokens["A"] for item in stored)
+    events = _websocket_events(websocket)
+    ids = [item.id for item in stored]
+    for kind in ("conversation.item.added", "conversation.item.done"):
+        pairs = [(e["item"]["id"], e["previous_item_id"]) for e in events if e["type"] == kind]
+        assert pairs == list(zip(ids, ["A", *ids[:-1]], strict=True))
+    output = [e for e in events if e["type"] == "response.output_item.done"]
+    assert [e["output_index"] for e in output] == [0, 1, 2]
+    assert [e["item"]["id"] for e in output[-2:]] == ids[-2:]
+    [done] = [e["response"] for e in events if e["type"] == "response.done"]
+    assert [item["id"] for item in done["output"]] == ids
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream_audio", [False, True])
+async def test_targeted_tool_truncation_respects_streamed_audio(monkeypatch, stream_audio) -> None:
+    connection, _, websocket = _recorded_turns()
+    session = connection.session
+    monkeypatch.setattr(connection, "_build_response_parser", _stub_parser(_ToolCallResponseParser()))
+
+    async def generate(**kwargs):
+        if stream_audio:
+            yield _audio_output(np.zeros(240, dtype=np.float32), SAMPLE_RATE_HZ)
+        yield _text_output("", [1], finish_reason="stop")
+        await connection._handle_item_truncate(
+            types.ConversationItemTruncateEvent(
+                type="conversation.item.truncate",
+                event_id="truncate",
+                item_id=session.active_response.item_id,
+                content_index=0,
+                audio_end_ms=0,
+            )
+        )
+
+    connection.engine.generate = generate
+    task = await _start_response(connection, "A", modality="audio")
+    await asyncio.wait_for(task, timeout=5)
+    events = _websocket_events(websocket)
+    assert not session.pending_truncations_ms and not session.item_in_progress
+    assert session.items[-2].call_id == "call_1"
+    assert session.items[-1].id == "B"
+    if stream_audio:
+        message = session.items[1]
+        assert message.role == "assistant"
+        assert session.item_duration_ms[message.id] == pytest.approx(10)
+        assert message.id not in session.item_token_ids
+        assert [e["item_id"] for e in events if e["type"] == "conversation.item.truncated"] == [message.id]
+    else:
+        assert len(session.items) == 3
+        assert [e["error"]["event_id"] for e in events if e["type"] == "error"] == ["truncate"]
+
+
+@pytest.mark.asyncio
+async def test_rejected_targeted_call_still_answers_deferred_truncate(monkeypatch, mocker) -> None:
+    connection, _, websocket = _recorded_turns()
+    session = connection.session
+    monkeypatch.setattr(connection, "_build_response_parser", _stub_parser(_ToolCallResponseParser()))
+    insert = mocker.spy(session, "insert_item")
+    limit = session._history_size()
+
+    async def generate(**kwargs):
+        yield _text_output("", [1], finish_reason="stop")
+        await connection._handle_item_truncate(
+            types.ConversationItemTruncateEvent(
+                type="conversation.item.truncate",
+                event_id="truncate",
+                item_id=session.active_response.item_id,
+                content_index=0,
+                audio_end_ms=0,
+            )
+        )
+        # Only the two recordings fit once the placeholder is dropped.
+        monkeypatch.setattr("vllm_omni.entrypoints.openai.realtime.session.MAX_HISTORY_BYTES", limit)
+        insert.reset_mock()
+
+    connection.engine.generate = generate
+    task = await _start_response(connection, "A", modality="audio")
+    await asyncio.wait_for(task, timeout=5)
+
+    insert.assert_called_once()
+    assert insert.call_args.kwargs["previous_item_id"] == "A"
+    assert [item.id for item in session.items] == ["A", "B"]
+    assert not session.pending_truncations_ms and not session.item_in_progress
+    assert not session.targeted_call_item_ids and not session.response_sources
+    events = _websocket_events(websocket)
+    assert [e["error"]["event_id"] for e in events if e["type"] == "error"] == ["truncate"]
+    assert not any(e["type"] == "response.function_call_arguments.done" for e in events)
+    assert [e["response"]["status"] for e in events if e["type"] == "response.done"] == ["failed"]
+
+
+@pytest.mark.asyncio
+async def test_targeted_results_and_continuation_precede_next_recording(monkeypatch) -> None:
+    connection, renderer, websocket = _recorded_turns()
+    with monkeypatch.context() as patch:
+        patch.setattr(connection, "_build_response_parser", _stub_parser(_ToolCallResponseParser(2)))
+        await _respond(connection, "", "A")
+    await _submit_result(connection, "call_2")
+    await _submit_result(connection, "call_1")
+    a, first, second, result2, result1, b = connection.session.items
+    assert [a.id, b.id] == ["A", "B"]
+    assert [first.call_id, second.call_id, result2.call_id, result1.call_id] == ["call_1", "call_2", "call_2", "call_1"]
+    for kind in ("conversation.item.added", "conversation.item.done"):
+        events = [e for e in _websocket_events(websocket) if e["type"] == kind]
+        assert [e["previous_item_id"] for e in events[-2:]] == [second.id, result2.id]
+
+    await _respond(connection, "continuation", "A")
+    prompt = renderer.conversations[-1]
+    assert _prompt_texts(prompt) == ["A", "", "", "result_call_2", "result_call_1"]
+    assert [m["tool_calls"][0]["id"] for m in prompt[1:3]] == ["call_1", "call_2"]
+    assert [m["tool_call_id"] for m in prompt[3:]] == ["call_2", "call_1"]
+
+    await _respond(connection, "answer_B")
+    ordinary = renderer.conversations[-1]
+    assert ordinary[:-2] == prompt
+    assert _prompt_texts(ordinary[-2:]) == ["continuation", "B"]
+
+
+@pytest.mark.asyncio
+async def test_targeted_turn_keeps_its_late_tool_result_and_assistant_message(monkeypatch):
+    connection, renderer, _ = _recorded_turns()
+    session = connection.session
+    with monkeypatch.context() as patch:
+        patch.setattr(connection, "_build_response_parser", _stub_parser(_ToolCallResponseParser()))
+        await _respond(connection, "", "A")
+    call = session.items[1]
+    await _submit_result(connection, call.call_id)
+    await _respond(connection, "Done", "A")
+
+    # An explicit insertion splits the stored turn; its result and answer still belong to A.
+    session.insert_item(_message_item("other"), previous_item_id=call.id)
+    await _respond(connection, "follow-up", "A")
+    assert _prompt_texts(renderer.conversations[-1]) == ["A", "", "result_call_1", "Done"]
+    assert session.items[2].content[0].text == "follow-up"
+    assert session.items[3].id == "other"
+
+
+@pytest.mark.asyncio
+async def test_targeted_call_accepts_result_at_arguments_done(monkeypatch) -> None:
+    connection, _, _ = _recorded_turns()
+    monkeypatch.setattr(connection, "_build_response_parser", _stub_parser(_ToolCallResponseParser(2)))
+    send = connection._send_event
+
+    async def immediate_result(event):
+        await send(event)
+        if event.type == "response.function_call_arguments.done" and event.call_id == "call_1":
+            await _submit_result(connection, event.call_id)
+
+    monkeypatch.setattr(connection, "_send_event", immediate_result)
+    await _respond(connection, "", "A")
+    a, first, second, result, b = connection.session.items
+    assert [a.id, first.call_id, second.call_id, result.output, b.id] == ["A", "call_1", "call_2", "result_call_1", "B"]
+
+
+@pytest.mark.asyncio
+async def test_explicit_and_unrelated_result_placement(monkeypatch) -> None:
+    connection, _, _ = _recorded_turns()
+    session = connection.session
+    with monkeypatch.context() as patch:
+        patch.setattr(connection, "_build_response_parser", _stub_parser(_ToolCallResponseParser(2)))
+        await _respond(connection, "", "A")
+    await _submit_result(connection, "call_1", "root")
+    await _submit_result(connection, "call_2", "B")
+    await _submit_result(connection, "unknown")
+    assert session.items[0].call_id == "call_1"
+    assert session.items[-3].id == "B"
+    assert [item.call_id for item in session.items[-2:]] == ["call_2", "unknown"]
+    await _respond(connection, "continuation", "A")
+    assert session.items[-4].content[0].text == "continuation"
+
+
+@pytest.mark.asyncio
+async def test_ordinary_call_result_still_appends_after_later_user(monkeypatch) -> None:
+    connection, _, _ = _recorded_turns()
+    session = connection.session
+    monkeypatch.setattr(connection, "_build_response_parser", _stub_parser(_ToolCallResponseParser()))
+    await _respond(connection, "")
+    call = session.items[-1]
+    assert session.response_sources[call.id] is session.source_tokens["B"]
+    session.insert_item(_message_item("C"))
+    await _submit_result(connection, call.call_id)
+    assert session.items[-1].output == "result_call_1"
+
+
+@pytest.mark.asyncio
+async def test_targeted_placeholder_stays_in_turn_across_commit() -> None:
+    connection, _, websocket = _recorded_turns()
+    session = connection.session
+    started = asyncio.Event()
+    resume = asyncio.Event()
+
+    async def generate(**kwargs):
+        started.set()
+        await resume.wait()
+        yield _text_output("answer", [1], finish_reason="stop")
+
+    connection.engine.generate = generate
+    task = await _start_response(connection, "A")
+    try:
+        await asyncio.wait_for(started.wait(), timeout=5)
+        a, placeholder, b = session.items
+        assert placeholder.status == "in_progress"
+        session.input_audio_buffer.extend(b"\x01\x02" * 240)
+        c = await connection._commit_audio_buffer(item_id="C")
+        earlier = _assistant_item("earlier", "earlier")
+        session.insert_item(earlier, previous_item_id="A")
+    finally:
+        resume.set()
+        await asyncio.wait_for(task, timeout=5)
+
+    answer = session.find_item(placeholder.id)
+    assert session.items == [a, earlier, answer, b, c]
+    assert answer.content[0].text == "answer"
+    events = _websocket_events(websocket)
+    for kind in ("conversation.item.added", "conversation.item.done"):
+        [event] = [e for e in events if e["type"] == kind and e["item"]["id"] == answer.id]
+        assert event["previous_item_id"] == earlier.id
+
+
+@pytest.mark.asyncio
+async def test_tool_only_chain_survives_source_deletion_without_inheriting_reused_id(monkeypatch) -> None:
+    connection, _, websocket = _recorded_turns()
+    session = connection.session
+    source = session.source_tokens["A"]
+    monkeypatch.setattr(connection, "_build_response_parser", _stub_parser(_ToolCallResponseParser()))
+
+    async def generate(**kwargs):
+        session.remove_item("A")
+        session.insert_item(_audio_item("A", b"AA"))
+        yield _text_output("", [1], finish_reason="stop")
+
+    connection.engine.generate = generate
+    task = await _start_response(connection, "A")
+    await asyncio.wait_for(task, timeout=5)
+    call, b, replacement = session.items
+    assert session.source_tokens["A"] is not source
+    assert session.response_sources[call.id] is source
+    assert call.id in session.targeted_call_item_ids
+    events = _websocket_events(websocket)
+    for kind in ("conversation.item.added", "conversation.item.done"):
+        [event] = [e for e in events if e["type"] == kind]
+        assert event["previous_item_id"] is None
+    await _submit_result(connection, call.call_id)
+    assert session.items[1].output == "result_call_1"
+    assert session.items[2:] == [b, replacement]
+
+    session.remove_item(call.id)
+    assert call.id not in session.targeted_call_item_ids
+    assert call.id not in session.response_sources
+    session.insert_item(call, previous_item_id="root")
+    await _submit_result(connection, call.call_id)
+    assert session.items[-1].output == "result_call_1"
+
+
+@pytest.mark.asyncio
+async def test_deleted_targeted_placeholder_cannot_overwrite_reused_id(monkeypatch) -> None:
+    connection, _, websocket = _recorded_turns()
+    session = connection.session
+    monkeypatch.setattr(connection, "_build_response_parser", _stub_parser(_ToolCallResponseParser()))
+
+    async def generate(**kwargs):
+        item_id = session.active_response.item_id
+        session.remove_item(item_id)
+        session.insert_item(_message_item(item_id, "replacement"))
+        yield _text_output("", [1], finish_reason="stop")
+
+    connection.engine.generate = generate
+    task = await _start_response(connection, "A")
+    await asyncio.wait_for(task, timeout=5)
+    assert [item.role for item in session.items] == ["user", "user", "user"]
+    assert session.items[-1].content[0].text == "replacement"
+    assert not session.item_in_progress and not session.response_sources
+    assert [e["response"]["status"] for e in _websocket_events(websocket) if e["type"] == "response.done"] == ["failed"]
+
+
+@pytest.mark.asyncio
+async def test_cancelled_targeted_response_finalizes_once_in_turn(mocker) -> None:
+    connection, _, websocket = _recorded_turns()
+    session = connection.session
+    started = asyncio.Event()
+
+    async def generate(**kwargs):
+        yield _text_output("partial", [1])
+        started.set()
+        await asyncio.Event().wait()
+
+    connection.engine.generate = generate
+    connection.engine.abort = mocker.AsyncMock()
+    task = await _start_response(connection, "A")
+    try:
+        await asyncio.wait_for(started.wait(), timeout=5)
+        await connection._handle_response_cancel(types.ResponseCancelEvent(type="response.cancel"))
+        await asyncio.wait_for(task, timeout=5)
+    finally:
+        if not task.done():
+            await connection._cleanup()
+    a, incomplete, b = session.items
+    assert [a.id, incomplete.status, b.id] == ["A", "incomplete", "B"]
+    assert incomplete.content[0].text == ""
+    assert not session.item_in_progress and session.active_response is None
+    [done] = [e["response"] for e in _websocket_events(websocket) if e["type"] == "response.done"]
+    assert done["status"] == "cancelled"
+    assert done["output"][0]["content"][0]["text"] == "partial"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("invalidate", ["reuse", "cursor", "capacity"])
+async def test_targeted_start_failure_never_retries_at_tail(monkeypatch, mocker, invalidate) -> None:
+    connection, _, websocket = _recorded_turns()
+    session = connection.session
+    send = connection._send_event
+    insert = mocker.spy(session, "insert_item")
+
+    async def invalidate_before_start(event):
+        await send(event)
+        if event.type != "response.created":
+            return
+        if invalidate == "reuse":
+            session.remove_item("A")
+            session.insert_item(_audio_item("A", b"AA"))
+        elif invalidate == "cursor":
+            session.commit_model_context_items(session.items[1:])
+        else:
+            monkeypatch.setattr(
+                "vllm_omni.entrypoints.openai.realtime.session.MAX_HISTORY_BYTES", session._history_size()
+            )
+        insert.reset_mock()
+
+    monkeypatch.setattr(connection, "_send_event", invalidate_before_start)
+    await _respond(connection, "unrelated", "A")
+    assert insert.call_count == (1 if invalidate == "capacity" else 0)
+    assert len(session.items) == 2
+    assert not session.item_in_progress and not session.response_sources
+    [done] = [e["response"] for e in _websocket_events(websocket) if e["type"] == "response.done"]
+    assert done["status"] == "failed"
+
+
+@pytest.mark.asyncio
+async def test_targeted_preflight_does_not_commit_shortened_context() -> None:
+    connection, renderer, _ = _recorded_turns()
+    session = connection.session
+    session.insert_item(_message_item("prefix"), previous_item_id="root")
+    session.commit_model_context_items(session.items)
+    session.insert_item(_audio_item("excluded", b"xx"), previous_item_id="root")
+    renderer.token_counts[2] = 5000
+    await _respond(connection, "answer", "A")
+    assert _prompt_texts(renderer.conversations[-1]) == ["A"]
+    assert session.model_context_first_item_id == "prefix"
+    assert session.model_context_items() == session.items[1:]
+    with pytest.raises(ValueError, match="retained model context"):
+        session.targeted_context("excluded")
 
 
 @pytest.mark.asyncio

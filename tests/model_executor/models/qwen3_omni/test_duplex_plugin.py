@@ -33,16 +33,20 @@ from vllm_omni.engine.duplex.commands import (
     Commit,
     CreateItem,
     CreateResponse,
+    DeleteItem,
     UpdateSession,
 )
 from vllm_omni.engine.duplex.config import DuplexSessionConfig
 from vllm_omni.engine.duplex.delivery import DuplexOutputBuffer
-from vllm_omni.engine.duplex.messages import OpenDuplexSessionMessage
+from vllm_omni.engine.duplex.events import InputCommitted, InputTranscriptionCompleted, InputTranscriptionFailed
+from vllm_omni.engine.duplex.messages import DuplexSessionCommandMessage, OpenDuplexSessionMessage
 from vllm_omni.engine.duplex.plugin import DuplexRuntimeConfigError
 from vllm_omni.engine.duplex.session import history_calibration as history_calibration_module
 from vllm_omni.engine.duplex.session.history_calibration import HistoryCalibrationPolicy
 from vllm_omni.engine.duplex.session.manager import DuplexSessionManager
 from vllm_omni.engine.duplex.session.tool_calls import ToolCallOrigin, ToolCallState
+from vllm_omni.entrypoints.duplex_omni import _SessionRecognizer
+from vllm_omni.entrypoints.transcription import SameModelTranscriber, TranscriptionStage
 from vllm_omni.model_executor.models.qwen3_omni.duplex.input import QwenPcmBuffer
 from vllm_omni.model_executor.models.qwen3_omni.duplex.plugin import MAX_PROMPT_IMAGES, Qwen3OmniDuplexPlugin
 from vllm_omni.outputs import OmniRequestOutput
@@ -109,6 +113,8 @@ async def open_qwen(
     requires_audio=True,
     history_policy=None,
     clock=None,
+    recognizer=None,
+    max_sessions=1,
     **config_overrides: Any,
 ):
     plugin = Qwen3OmniDuplexPlugin(lambda audio, *args: "AAAA")
@@ -126,6 +132,7 @@ async def open_qwen(
         output_sink=output,
         result_sink=results,
         runtime_config=DuplexSessionRuntimeConfig(
+            max_sessions=max_sessions,
             model_custom_options={} if history_policy is None else {"history_policy": history_policy},
             collect_stats=collect_stats,
             history_calibration_timeout_ms=calibration_timeout_ms,
@@ -139,10 +146,14 @@ async def open_qwen(
         setattr(config, key, value)
     await manager.handle(
         OpenDuplexSessionMessage(
-            control_id="open", session_id=SESSION_ID, session_config=config, output_buffer=output_buffer
+            control_id="open",
+            session_id=SESSION_ID,
+            session_config=config,
+            output_buffer=output_buffer,
+            recognizer=recognizer,
         )
     )
-    result = await results.get()
+    result = await asyncio.wait_for(results.get(), timeout=5)
     assert result.ok, result
     harness = Harness(
         manager=manager,
@@ -154,6 +165,363 @@ async def open_qwen(
     )
     await harness.settle()
     return harness
+
+
+def _session_recognizer(mocker):
+    model = mocker.Mock(supported_languages={"en": "English", "de": "German"})
+    model.get_speech_to_text_config.return_value = SimpleNamespace(sample_rate=16000, max_audio_clip_s=30)
+    transcriber = SameModelTranscriber(mocker.Mock(), TranscriptionStage(0, object(), model), {"qwen"})
+    mocker.patch.object(transcriber, "transcribe_committed")
+    return _SessionRecognizer(transcriber, "qwen")
+
+
+def _captions(events):
+    return [event for event in events if isinstance(event, (InputTranscriptionCompleted, InputTranscriptionFailed))]
+
+
+@pytest.mark.asyncio
+async def test_transcription_updates_echo_only_accepted_settings(mocker):
+    recognizer = _session_recognizer(mocker)
+    h = await open_qwen(recognizer=recognizer)
+    try:
+
+        async def update(patch, expected):
+            (ack,) = await h.run(UpdateSession(patch=patch))
+            assert ack.type == "session.updated"
+            assert ack.session["input_audio_transcription"] == expected
+            assert ack.session["audio"]["input"]["transcription"] == expected
+
+        spec = {"language": "de", "prompt": "Anna"}
+        accepted = {"model": "qwen", **spec}
+        await update({"audio": {"input": {"transcription": spec}}}, accepted)
+        await update({"instructions": "brief"}, accepted)
+        for invalid in ({"model": "other"}, {"language": "xx"}, {"delay": "low"}):
+            (error,) = await h.run(UpdateSession(patch={"instructions": "lost", "input_audio_transcription": invalid}))
+            assert error.type == "error" and error.code == "bad_event"
+            assert h.session.config.instructions == "brief"
+            assert h.session.as_public_dict()["input_audio_transcription"] == accepted
+        await update({"input_audio_transcription": {"language": "en"}}, {"model": "qwen", "language": "en"})
+        await update({"audio": {"input": {"transcription": None}}}, None)
+        await h.run(append_audio())
+        events = await h.run(Commit(final=True, create_response=True))
+        assert any(isinstance(event, InputCommitted) for event in events)
+        assert len(h.port.submissions) == 1 and not _captions(events)
+        recognizer.recognizer.transcribe_committed.assert_not_awaited()
+    finally:
+        await h.manager.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("enabled", [False, True])
+async def test_supplied_transcript_is_published_once_even_without_recognition(mocker, enabled):
+    recognizer = _session_recognizer(mocker) if enabled else None
+    h = await open_qwen(recognizer=recognizer)
+    try:
+        (reply,) = await h.run(UpdateSession(patch={"input_audio_transcription": {}}))
+        if enabled:
+            assert reply.type == "session.updated"
+        else:
+            assert reply.type == "error" and reply.code == "bad_event"
+            assert h.session.as_public_dict()["input_audio_transcription"] is None
+        await h.run(replace(append_audio(), hints={"transcript": "provided"}))
+        events = await h.run(Commit(final=True, create_response=False))
+        (caption,) = _captions(events)
+        assert caption.transcript == "provided"
+        index = events.index(caption)
+        assert events[index - 1].type == "input_audio_buffer.committed"
+        assert events[index - 1].item_id == caption.item_id
+        assert events[index + 1].type == "conversation.item.done"
+        assert h.session.input_audio_part(caption.item_id)["transcript"] == "provided"
+        if enabled:
+            recognizer.recognizer.transcribe_committed.assert_not_awaited()
+    finally:
+        await h.manager.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_manual_commits_recognize_separate_recordings_and_answer_selected_audio(mocker):
+    recognizer = _session_recognizer(mocker)
+    recognize = recognizer.recognizer.transcribe_committed
+    recognize.side_effect = [("first", 1.0), ("second", 1.0)]
+    h = await open_qwen(recognizer=recognizer)
+    try:
+        await h.run(UpdateSession(patch={"audio": {"input": {"transcription": {"language": "en"}}}}))
+        item_ids = []
+        for value, text in ((0.25, "first"), (0.5, "second")):
+            await h.run(append_audio(value=value))
+            events = await h.run(Commit(final=True, create_response=False))
+            (committed,) = [e for e in events if isinstance(e, InputCommitted)]
+            (completed,) = _captions(events)
+            assert events.index(committed) < events.index(completed)
+            assert completed.item_id == committed.item_id
+            assert completed.transcript == h.session.input_audio_part(committed.item_id)["transcript"] == text
+            assert completed.usage == {"type": "duration", "seconds": 1.0}
+            item_ids.append(committed.item_id)
+            parts, settings, _ = recognize.await_args.args
+            assert settings == {"model": "qwen", "language": "en"}
+            (part,) = parts
+            assert part["format"] == "pcm_f32le" and part["sample_rate_hz"] == 16000
+            np.testing.assert_array_equal(
+                np.frombuffer(base64.b64decode(part["audio"]), dtype="<f4"), np.full(16000, value)
+            )
+        assert not h.port.submissions
+        await h.run(CreateResponse(options={"metadata": {"input_item_id": item_ids[0]}}))
+        (audio,) = h.port.submissions[-1].prompt["multi_modal_data"]["audio"]
+        np.testing.assert_array_equal(audio[0], np.full(16000, 0.25))
+        pending = h.runner.model_state.committed_audio_payload
+        assert pending["realtime_item_id"] == item_ids[1]
+        np.testing.assert_array_equal(
+            np.frombuffer(base64.b64decode(pending["audio"]), dtype="<f4"), np.full(16000, 0.5)
+        )
+        assert recognize.await_count == 2
+        assert len({call.args[2] for call in recognize.await_args_list}) == 2
+        assert len(_captions(h.events)) == 2
+    finally:
+        await h.manager.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_manual_caption_during_active_response_keeps_its_own_audio(mocker):
+    recognizer = _session_recognizer(mocker)
+    backend = recognizer.recognizer.transcribe_committed
+    backend.return_value = ("second", 1.0)
+    h = await open_qwen(recognizer=recognizer)
+    try:
+        await h.run(UpdateSession(patch={"turn_detection": None}))
+        await h.run(append_audio(value=0.25))
+        await h.run(Commit(final=True, create_response=True))
+        response_id = h.session.active_response_id
+        assert response_id is not None
+
+        await h.run(UpdateSession(patch={"input_audio_transcription": {}}))
+        # Explicit listen buffers speech without advancing the overlap counter.
+        await h.run(replace(append_audio(value=0.5), hints={"overlap_action": "listen"}))
+        assert h.session.overlap_speech_ms == 0
+        events = await h.run(Commit(final=True, create_response=False, realtime_item_id="second"))
+        (caption,) = _captions(events)
+        assert (caption.item_id, caption.transcript) == ("second", "second")
+        (part,) = backend.await_args.args[0]
+        assert base64.b64decode(part["audio"]) == append_audio(value=0.5).audio
+        assert h.session.active_response_id == response_id and len(h.port.submissions) == 1
+
+        await h.run(CancelResponse(response_id=response_id))
+        pending = h.runner.model_state.committed_audio_payload
+        assert pending["realtime_item_id"] == "second"
+        assert pending["audio"] == part["audio"]
+    finally:
+        await h.manager.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["success", "empty", "failure", "cancelled"])
+async def test_vad_answer_starts_before_transcription_finishes(mocker, outcome):
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def recognize(parts, settings, request_id):
+        started.set()
+        await release.wait()
+        if outcome == "failure":
+            raise RuntimeError("private detail")
+        if outcome == "cancelled":
+            raise asyncio.CancelledError
+        return (" " if outcome == "empty" else "hello", 1.0)
+
+    recognizer = _session_recognizer(mocker)
+    recognizer.recognizer.transcribe_committed.side_effect = recognize
+    h = await open_qwen(recognizer=recognizer)
+    try:
+        await h.run(UpdateSession(patch={"input_audio_transcription": {"language": "en"}}))
+        h.runner.control._detector = _speech_then_stop()
+        await h.run(append_audio(value=0.25))
+        # Harness.settle waits for all background tasks, including this held job.
+        h.port.submit_gate = asyncio.Event()
+        h.port.submit_gate.set()
+        h.submit(append_audio(is_speech=False, value=0.0))
+        await asyncio.wait_for(started.wait(), timeout=5)
+        await asyncio.wait_for(h.port.submit_started.wait(), timeout=5)
+        (answer,) = h.port.submissions
+        (audio,) = answer.prompt["multi_modal_data"]["audio"]
+        np.testing.assert_array_equal(audio[0][:16000], np.full(16000, 0.25))
+        release.set()
+        events = await h.settle()
+        (commit,) = [event for event in events if isinstance(event, InputCommitted)]
+        (terminal,) = _captions(events)
+        assert events.index(commit) < events.index(terminal)
+        assert (terminal.item_id, terminal.content_index) == (commit.item_id, 0)
+        assert not h.runner._recognition_jobs
+        assert h.session.active_request_id == answer.context.request_id
+        if outcome == "success":
+            assert terminal.transcript == "hello"
+        else:
+            assert terminal.error["code"] == ("transcription_empty" if outcome == "empty" else "transcription_error")
+            assert "private detail" not in str(terminal.error)
+            assert "transcript" not in h.session.input_audio_part(commit.item_id)
+    finally:
+        release.set()
+        await h.manager.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_queued_captions_keep_commit_settings_and_reject_only_overflow(mocker, monkeypatch):
+    monkeypatch.setattr("vllm_omni.engine.duplex.session.runner.MAX_PENDING_TRANSCRIPTIONS", 2)
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def recognize(parts, settings, request_id):
+        started.set()
+        await release.wait()
+        return settings["language"], 1.0
+
+    recognizer = _session_recognizer(mocker)
+    backend = recognizer.recognizer.transcribe_committed
+    backend.side_effect = recognize
+    h = await open_qwen(recognizer=recognizer)
+    try:
+        for item_id, language, value in (("first", "en", 0.25), ("queued", "de", 0.5), ("overflow", "en", 0.75)):
+            h.submit(UpdateSession(patch={"input_audio_transcription": {"language": language}}))
+            h.submit(append_audio(value=value))
+            h.submit(Commit(final=True, create_response=False, realtime_item_id=item_id))
+            if item_id == "first":
+                await asyncio.wait_for(started.wait(), timeout=5)
+
+        # The overflow event proves all three commits landed before the first job finished.
+        while True:
+            event = await asyncio.wait_for(h.output_buffer.get(), timeout=5)
+            assert event is not None and event.type != "error"
+            assert not isinstance(event, InputTranscriptionCompleted)
+            if isinstance(event, InputTranscriptionFailed):
+                assert (event.item_id, event.error["code"]) == ("overflow", "transcription_queue_full")
+                break
+        assert backend.await_count == 1
+        assert set(h.runner._recognition_jobs) == {"first", "queued"}
+        release.set()
+        completed = _captions(await h.settle())
+        assert [(event.item_id, event.transcript) for event in completed] == [("first", "en"), ("queued", "de")]
+        assert backend.await_count == 2
+        # The answer buffer merged all three commits while the first job waited.
+        for call, value in zip(backend.await_args_list, (0.25, 0.5), strict=True):
+            (part,) = call.args[0]
+            assert base64.b64decode(part["audio"]) == append_audio(value=value).audio
+        assert not h.runner._recognition_jobs
+        assert "transcript" not in h.session.input_audio_part("overflow")
+    finally:
+        release.set()
+        await h.manager.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_transcription_timeout_keeps_the_committed_audio_answerable(mocker, monkeypatch):
+    monkeypatch.setattr("vllm_omni.engine.duplex.session.runner.TRANSCRIPTION_TIMEOUT_S", 0)
+    recognizer = _session_recognizer(mocker)
+    h = await open_qwen(recognizer=recognizer)
+    try:
+        await h.run(UpdateSession(patch={"input_audio_transcription": {}}))
+        await h.run(append_audio(value=0.25))
+        events = await h.run(Commit(final=True, create_response=False))
+        (commit,) = [event for event in events if isinstance(event, InputCommitted)]
+        (failure,) = _captions(events)
+        assert (failure.item_id, failure.error["code"]) == (commit.item_id, "transcription_error")
+        assert not h.runner._recognition_jobs
+        await h.run(CreateResponse(options={"metadata": {"input_item_id": commit.item_id}}))
+        (answer,) = h.port.submissions
+        (audio,) = answer.prompt["multi_modal_data"]["audio"]
+        np.testing.assert_array_equal(audio[0], np.full(16000, 0.25))
+        assert len(_captions(h.events)) == 1
+    finally:
+        await h.manager.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("retire", ["delete", "shutdown"])
+async def test_retiring_one_session_does_not_cancel_another_sessions_same_item(mocker, retire):
+    started = asyncio.Event()
+    cancelled = asyncio.Event()
+
+    async def recognize(parts, settings, request_id):
+        if settings["language"] == "de":
+            return "zweite", 1.0
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cancelled.set()
+
+    recognizer = _session_recognizer(mocker)
+    recognize_audio = recognizer.recognizer.transcribe_committed
+    recognize_audio.side_effect = recognize
+    h = await open_qwen(recognizer=recognizer, max_sessions=2)
+    try:
+        await h.run(UpdateSession(patch={"input_audio_transcription": {"language": "en"}}))
+        await h.run(append_audio())
+        commit = Commit(final=True, create_response=False, realtime_item_id="shared")
+        h.submit(commit)
+        await asyncio.wait_for(started.wait(), timeout=5)
+        output = DuplexOutputBuffer(max_bytes=2 * 1024 * 1024, max_events=512)
+        await h.manager.handle(
+            OpenDuplexSessionMessage(
+                control_id="second-open",
+                session_id="second",
+                session_config=DuplexSessionConfig(
+                    model="qwen", extra_body={"realtime_input_audio_transcription": {"language": "de"}}
+                ),
+                output_buffer=output,
+                recognizer=recognizer,
+            )
+        )
+        result = await asyncio.wait_for(h.results.get(), timeout=5)
+        assert result.ok, result
+        for command in (append_audio(value=0.5), commit):
+            h.manager.dispatch(DuplexSessionCommandMessage(session_id="second", command=command))
+        while True:
+            event = await asyncio.wait_for(output.get(), timeout=5)
+            assert event is not None and event.type != "error"
+            if isinstance(event, InputTranscriptionCompleted):
+                assert (event.session_id, event.item_id, event.transcript) == ("second", "shared", "zweite")
+                break
+        first, second = recognize_audio.await_args_list
+        assert first.args[2] != second.args[2]
+        assert "transcript" not in h.session.input_audio_part("shared")
+        if retire == "delete":
+            h.submit(DeleteItem(item_id="shared"))
+        else:
+            h.submit(CloseSession(reason="finished"))
+        await asyncio.wait_for(cancelled.wait(), timeout=5)
+        assert not _captions(await h.settle())
+        assert not h.runner._recognition_jobs
+        assert h.manager.runners["second"].session.input_audio_part("shared")["transcript"] == "zweite"
+        if retire == "delete":
+            assert h.session.input_audio_part("shared") is None
+            await h.run(UpdateSession(patch={"input_audio_transcription": {"language": "de"}}))
+            await h.run(append_audio())
+            (replacement,) = _captions(await h.run(commit))
+            assert (replacement.item_id, replacement.transcript) == ("shared", "zweite")
+    finally:
+        await h.manager.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_explicit_insertion_keeps_model_and_projected_order():
+    h = await open_qwen()
+    try:
+
+        async def create(key, predecessor=None):
+            item = normalize_conversation_item(
+                {"type": "message", "role": "user", "id": key, "content": [{"type": "input_text", "text": key}]}
+            )
+            return await h.run(CreateItem(item=item, previous_item_id=predecessor))
+
+        for key, predecessor in [("last", None), ("first", "root"), ("middle", "first"), ("tail", None)]:
+            events = await create(key, predecessor)
+            (created,) = [e for e in events if e.type == "conversation.item.created"]
+            assert created.item["id"] == key
+            assert created.previous_item_id == {"last": None, "first": None, "middle": "first", "tail": "last"}[key]
+        for key, predecessor in [("rejected", "unknown"), ("first", None)]:
+            assert [e.type for e in await create(key, predecessor)] == ["error"]
+        _, ids = h.session.history_for_prompt()
+        assert ids == tuple(h.runner._require_projector().conversation_items) == ("first", "middle", "last", "tail")
+    finally:
+        await h.manager.shutdown()
 
 
 def _register_exposed_call(
@@ -215,6 +583,32 @@ def _published_call(events, call_id: str):
         for event in events
         if event.type == "response.function_call_arguments.done" and getattr(event, "call_id", None) == call_id
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("predecessor", ["user", "item_response"])
+async def test_filling_response_slot_rebases_call_after_inserted_message(predecessor):
+    h = await open_qwen()
+    try:
+
+        async def create(key, previous=None):
+            item = normalize_conversation_item(
+                {"type": "message", "role": "user", "id": key, "content": [{"type": "input_text", "text": key}]}
+            )
+            await h.run(CreateItem(item=item, previous_item_id=previous))
+
+        await create("user")
+        h.session.reserve_history_item("item_response")
+        h.runner.emit({"type": "response.created", "response_id": "response", "modalities": ["text"]})
+        await _publish_call(h, "call")
+        await create("new", predecessor)
+        assert h.session.runtime_config["qwen_call_anchors"]["call"] == 2
+        h.session._store_history_item_message("item_response", {"role": "assistant", "content": "reply"})
+        _, ids = h.session.history_for_prompt()
+        assert ids == (("user", "new", "item_response") if predecessor == "user" else ("user", "item_response", "new"))
+        assert h.session.runtime_config["qwen_call_anchors"]["call"] == 3
+    finally:
+        await h.manager.shutdown()
 
 
 @pytest.mark.asyncio
@@ -1764,7 +2158,8 @@ async def test_visual_capture_records_submitted_pixels_and_request(tmp_path, mon
 
 
 @pytest.mark.asyncio
-async def test_pending_tool_result_reaches_the_prompt_after_an_intervening_turn():
+@pytest.mark.parametrize("targeted", [False, True])
+async def test_pending_tool_result_reaches_the_prompt_after_an_intervening_turn(targeted):
     """Keep the published call and deliver its result without judging generated answers."""
     h = await open_qwen(
         modalities=["text"],
@@ -1772,17 +2167,22 @@ async def test_pending_tool_result_reaches_the_prompt_after_an_intervening_turn(
         extra_body={"function_call_interrupt_policy": "keep"},
     )
     try:
-        await h.run(
-            CreateItem(
-                item=normalize_conversation_item(
-                    {
-                        "type": "message",
-                        "role": "user",
-                        "content": [{"type": "input_text", "text": "original input"}],
-                    }
+        if targeted:
+            await h.run(append_audio(value=0.25))
+            events = await h.run(Commit(final=True, create_response=False))
+            (item_id,) = [event.item_id for event in events if event.type == "input_audio_buffer.committed"]
+        else:
+            await h.run(
+                CreateItem(
+                    item=normalize_conversation_item(
+                        {
+                            "type": "message",
+                            "role": "user",
+                            "content": [{"type": "input_text", "text": "original input"}],
+                        }
+                    )
                 )
             )
-        )
         await h.run(CreateResponse())
         assert len(h.port.submissions) == 1
         request_id = h.port.submissions[-1].context.request_id
@@ -1836,11 +2236,12 @@ async def test_pending_tool_result_reaches_the_prompt_after_an_intervening_turn(
         )
         assert [event.item["call_id"] for event in accepted if event.type == "conversation.item.created"] == [call_id]
         assert record.state is ToolCallState.ACCEPTED
-        await h.run(CreateResponse())
+        await h.run(CreateResponse(options={"metadata": {"input_item_id": item_id}}) if targeted else CreateResponse())
         assert len(h.port.submissions) == 3
         messages = ast.literal_eval(h.port.submissions[-1].prompt["prompt"])
-        assert messages == [
-            {"role": "user", "content": [{"type": "text", "text": "original input"}]},
+        original = [{"type": "audio"}] if targeted else [{"type": "text", "text": "original input"}]
+        expected = [
+            {"role": "user", "content": original},
             {
                 "role": "assistant",
                 "tool_calls": [
@@ -1852,9 +2253,18 @@ async def test_pending_tool_result_reaches_the_prompt_after_an_intervening_turn(
                 ],
             },
             {"role": "tool", "tool_call_id": call_id, "content": output},
-            {"role": "user", "content": [{"type": "text", "text": "intervening input"}]},
-            {"role": "assistant", "content": "intervening reply"},
         ]
+        if targeted:
+            (audio,) = h.port.submissions[-1].prompt["multi_modal_data"]["audio"]
+            np.testing.assert_array_equal(audio[0], np.full(16000, 0.25))
+        else:
+            expected.extend(
+                [
+                    {"role": "user", "content": [{"type": "text", "text": "intervening input"}]},
+                    {"role": "assistant", "content": "intervening reply"},
+                ]
+            )
+        assert messages == expected
         assert not any(event.type == "error" for event in h.events)
     finally:
         await h.manager.shutdown()

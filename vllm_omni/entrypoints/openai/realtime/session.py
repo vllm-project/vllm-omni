@@ -101,6 +101,11 @@ class AudioFullDuplexSessionState:
 
     item_duration_ms: dict[str, float] = field(default_factory=dict)
     item_token_ids: dict[str, list[int]] = field(default_factory=dict)
+    # Private source identities survive transcript replacement, not deletion/ID reuse.
+    source_tokens: dict[str, object] = field(default_factory=dict)
+    response_sources: dict[str, object] = field(default_factory=dict)
+    # Ordinary calls can also carry a source token, but their results still append.
+    targeted_call_item_ids: set[str] = field(default_factory=set)
     item_in_progress: dict[str, bool] = field(default_factory=dict)
     pending_truncations_ms: dict[str, types.ConversationItemTruncateEvent] = field(default_factory=dict)
 
@@ -176,6 +181,56 @@ class AudioFullDuplexSessionState:
         self.model_context_first_item_id = items[0].id if items else None
         self.model_context_cursor_at_end = not items
 
+    def targeted_context(self, item_id: str) -> list[types.ConversationItem]:
+        items = self.model_context_items()
+        index = next((i for i, item in enumerate(items) if item.id == item_id), None)
+        if index is None or item_id not in self.source_tokens:
+            raise ValueError("input_item_id must identify user audio in the retained model context")
+        source = self.source_tokens[item_id]
+        selected = items[: index + 1]
+        calls = {item.call_id for item in selected if item.type == "function_call"}
+        # System instructions apply across turns. Late replies follow their source
+        # and tool results follow their call; only unowned items rely on position.
+        same_turn = True
+        for item in items[index + 1 :]:
+            role = getattr(item, "role", None)
+            if role == "user":
+                same_turn = False
+            owner = self.response_sources.get(item.id)
+            include = owner is source if owner is not None else same_turn
+            if item.type == "function_call_output":
+                include = item.call_id in calls
+            if include or role == "system":
+                selected.append(item)
+                if item.type == "function_call":
+                    calls.add(item.call_id)
+        return selected
+
+    def _turn_end_id(self, index: int) -> str:
+        # Unlike targeted_context, placement stops at the very next user.
+        while index + 1 < len(self.items) and getattr(self.items[index + 1], "role", None) != "user":
+            index += 1
+        return self.items[index].id
+
+    def targeted_turn_end(self, item_id: str, source: object | None) -> str:
+        index = self.find_item_index(item_id)
+        if (
+            index is None
+            or index < self._model_context_start_index()
+            or source is None
+            or self.source_tokens.get(item_id) is not source
+        ):
+            raise ValueError("Target recording is no longer in the retained model context")
+        return self._turn_end_id(index)
+
+    def tool_result_predecessor(self, call_id: str) -> str | None:
+        # Anchor on the retained call, not a possibly deleted or reused recording ID.
+        for index in range(len(self.items) - 1, -1, -1):
+            item = self.items[index]
+            if item.type == "function_call" and item.call_id == call_id:
+                return self._turn_end_id(index) if item.id in self.targeted_call_item_ids else None
+        return None
+
     def insert_item(self, item: Any, previous_item_id: str | None = None) -> int:
         if item.id is not None:
             existing_idx = self.find_item_index(item.id)
@@ -203,6 +258,10 @@ class AudioFullDuplexSessionState:
         candidate.insert(pos, item)
         self._ensure_history_capacity(candidate)
         self.items.insert(pos, item)
+        if isinstance(item, types.RealtimeConversationItemUserMessage) and any(
+            part.type == "input_audio" and part.audio for part in item.content
+        ):
+            self.source_tokens[item.id] = object()
         # A past-the-end cursor only advances for an item appended after it.
         # Inserting before the end leaves the cursor past every included item.
         if self.model_context_cursor_at_end and pos == len(self.items) - 1:
@@ -229,6 +288,9 @@ class AudioFullDuplexSessionState:
         return idx
 
     def _clear_item_metadata(self, item_id: str) -> None:
+        self.source_tokens.pop(item_id, None)
+        self.response_sources.pop(item_id, None)
+        self.targeted_call_item_ids.discard(item_id)
         self.item_duration_ms.pop(item_id, None)
         self.item_token_ids.pop(item_id, None)
         self.item_in_progress.pop(item_id, None)

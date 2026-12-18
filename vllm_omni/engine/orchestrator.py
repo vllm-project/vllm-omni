@@ -3125,9 +3125,12 @@ class OrchestratorBase:
         req_state: OrchestratorRequestState,
         lora_request: Any = None,
         replica_id: int | None = None,
+        data_parallel_rank: int | None = None,
     ) -> Any:
-        """Process a bypassing request's raw prompt with the input processor that also prepares the
-        prompts forwarded to this stage, so the stage keeps a single multimodal cache sender."""
+        """Process a bypassing request with the input processor that also prepares the
+        prompts forwarded to this stage, so the stage keeps a single multimodal cache sender.
+        Chat keeps media raw; pre-rendered transcription inputs bypass the sender cache.
+        """
         if replica_id is not None:
             prompt = await asyncio.to_thread(self._scope_stage_mm_cache_to_replica, stage_id, prompt, replica_id)
         request = await self._process_stage_inputs(
@@ -3138,6 +3141,7 @@ class OrchestratorBase:
             supported_tasks=("generate",),
             arrival_time=req_state.request_timestamp,
             lora_request=lora_request,
+            data_parallel_rank=data_parallel_rank,
         )
         request = self._upgrade_processed_stage_request(request, prompt)
         request.external_req_id = req_id
@@ -3451,6 +3455,8 @@ class OrchestratorBase:
     ) -> None:
         """Forward output from the current logical stage to the next data-plane stage."""
         next_logical = self._resolve_next_stage_id(src_stage_id, target_stage_id)
+        if next_logical > req_state.final_stage_id:
+            return
         next_pool = self.stage_pools[next_logical]
         pinned_replica_id = self._session_route(next_logical, req_state)
         if pinned_replica_id is not None:
@@ -4717,6 +4723,7 @@ class Orchestrator(OrchestratorBase):
                         req_state,
                         lora_request=msg.lora_request,
                         replica_id=expected_replica_id,
+                        data_parallel_rank=msg.data_parallel_rank,
                     )
                 except StageUnavailableError:
                     await self._fail_request_dead_stage(request_id, stage_id)
