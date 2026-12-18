@@ -252,3 +252,21 @@ def test_data_plane_emits_one_call_across_units_and_preserves_turn_end(monkeypat
     assert outputs[-1]["end_of_turn"] is True
     plane.close_request("request")
     assert plane._delegations == {}
+
+
+@pytest.mark.parametrize(
+    "text, expected",
+    [
+        ("The code is 461234", True),
+        ("The code is 46 12 34", True),
+        ("The code is 46 12 34, widget inventory is 46.", False),
+        ("Widget inventory is 46. Code 461234", False),
+        ("Code 1461234", False),
+        ("Code 46 12 345", False),
+        ("Code 46 12 35", False),
+    ],
+)
+def test_voice_audit_digits(text, expected):
+    from tests.e2e.online_serving.test_realtime_venus_tool_recall import _matches_audit
+
+    assert _matches_audit(text, 461234, 46) is expected

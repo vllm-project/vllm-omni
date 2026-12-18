@@ -17,6 +17,7 @@ import asyncio
 import io
 import json
 import os
+import re
 import secrets
 from pathlib import Path
 from typing import TypedDict
@@ -79,6 +80,14 @@ def _camera_frame(second: int) -> str:
 
 def _has_count(text: str, count: int) -> bool:
     return str(count) in "".join(char if char.isascii() and char.isdigit() else " " for char in text).split()
+
+
+def _matches_audit(text: str, audit: int, widget_count: int) -> bool:
+    digits = r"\s*".join(str(audit))
+    match = re.search(rf"(?<!\d){digits}(?!\d)", text)
+    if match is None:
+        return False
+    return not _has_count(text[: match.start()] + " " + text[match.end() :], widget_count)
 
 
 async def _run_recall(
@@ -267,10 +276,10 @@ async def _run_recall(
                 check_calls()
                 assert frames_sent == media_seconds_sent == media_seconds
                 if media_seconds:
-                    assert _has_count("".join(recalled.split()), audit), (audit, recalled)
+                    assert _matches_audit(recalled, audit, counts["widget"]), (audit, recalled)
                 else:
                     assert _has_count(recalled, counts["gadget"]), (counts, recalled)
-                assert not _has_count(recalled, counts["widget"]), (counts, recalled)
+                    assert not _has_count(recalled, counts["widget"]), (counts, recalled)
             finally:
                 for task in tasks:
                     task.cancel()

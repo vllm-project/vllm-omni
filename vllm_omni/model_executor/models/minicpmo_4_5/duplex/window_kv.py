@@ -929,6 +929,7 @@ class MiniCPMO45SchedulerWindowPolicy:
             return None
         dual = (
             window.get("basic_dual_span")
+            and not runtime.get("duplex_preserve_tool_frames")
             and window.get("sliding_window_mode") == "basic"
             and current_platform.is_cuda()
         )

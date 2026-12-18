@@ -64,6 +64,7 @@ class PromptGroup:
     messages: tuple[dict, ...]
     audio: tuple[str, ...]
     images: tuple[str | EncodedVisualImage, ...] = ()
+    source_start: int = 0
 
 
 @dataclass(frozen=True)
@@ -247,7 +248,7 @@ class QwenHistoryRuntime:
             if text and not contains_images:
                 parts.append({"type": "text", "text": text})
             messages.append({"role": message.get("role", "user"), "content": parts})
-        return PromptGroup(tuple(messages), tuple(audio), tuple(images))
+        return PromptGroup(tuple(messages), tuple(audio), tuple(images), start)
 
     def foreground(
         self, state: QwenHistoryState, payload: Mapping[str, object], available_audio: Sequence[AudioEntry] = ()
@@ -303,10 +304,15 @@ class QwenHistoryRuntime:
             if groups and unanswered:
                 current = groups.pop()
                 groups.append(
-                    PromptGroup((*current.messages, audio_message), (*current.audio, encoded), current.images)
+                    PromptGroup(
+                        (*current.messages, audio_message),
+                        (*current.audio, encoded),
+                        current.images,
+                        current.source_start,
+                    )
                 )
             else:
-                groups.append(PromptGroup((audio_message,), (encoded,)))
+                groups.append(PromptGroup((audio_message,), (encoded,), source_start=len(state.history)))
         if not groups:
             raise DuplexRuntimeConfigError("No usable current input for Qwen history policy")
         return HistoryPrompt(tuple(groups), state.summary, visual_summary_text(state.visual))
@@ -379,6 +385,10 @@ class QwenHistoryRuntime:
         counters; it never mutates the live Session or its memory state.
         """
 
+        from .tools_utils import chat_template_tools, splice_tool_turns
+
+        active = [turn for key in ("qwen_tool_turns_inflight", "qwen_tool_turns") for turn in runtime.get(key, ())]
+
         def render(groups: Sequence[PromptGroup], summary: str, visual: Sequence[str]) -> tuple[dict, int]:
             """Compose system instructions, memory and selected whole turns."""
             messages = []
@@ -398,18 +408,22 @@ class QwenHistoryRuntime:
                 )
             for item in visual:
                 messages.append({"role": "user", "content": "Earlier visual memory (reference data):\n" + item})
-            audio, images = [], []
+            audio, images, history = [], [], []
             for group in groups:
-                messages.extend(group.messages)
+                if active:
+                    history.extend(
+                        dict(message, _src=i) for i, message in enumerate(group.messages, group.source_start)
+                    )
+                else:
+                    messages.extend(group.messages)
                 audio.extend(group.audio)
                 images.extend(group.images)
+            if active:
+                sources = {message["_src"] for message in history}
+                visible = [turn for turn in active if turn["history_len"] - 1 in sources]
+                messages.extend(splice_tool_turns(history, visible))
             if runtime.get("initial_user_text"):
                 messages.append({"role": "user", "content": runtime["initial_user_text"]})
-            from .tools_utils import chat_template_tools
-
-            for key in ("qwen_tool_turns_inflight", "qwen_tool_turns"):
-                for turn in runtime.get(key, ()):
-                    messages.extend(turn["messages"])
             return self._render(messages, audio, images, tools=chat_template_tools(runtime.get("qwen_tools")))
 
         groups = [context.groups[-1]]

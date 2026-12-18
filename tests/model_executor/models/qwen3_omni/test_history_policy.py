@@ -92,6 +92,49 @@ def seed_summary(state, text):
     state.summary_node_id = node.node_id
 
 
+@pytest.mark.parametrize("policy", ["incremental", "bounded_recent"])
+@pytest.mark.parametrize("clipped", [False, True])
+def test_active_tool_history_order(policy, clipped):
+    from vllm_omni.model_executor.models.qwen3_omni.duplex.plugin import _tool_turn
+
+    plugin = Qwen3OmniDuplexPlugin(lambda *args: "")
+    owner = plugin._history_runtime = runtime(policy)
+    history = [{"role": "user", "content": "Taipei"}]
+    if clipped:
+        history.append({"role": "assistant", "content": "x" * 4096})
+        owner.max_model_len = 512
+    history.append({"role": "user", "content": "Tokyo"})
+    state = plugin.create_session_state().history_policy_state
+    sync_history(state, history)
+    context = owner.foreground(state, {})
+    assert len(context.groups) == (2 if clipped else 1)
+    first = dict(_tool_turn(1, "a", "weather", "{}", "sun"), response_id="first")
+    second = _tool_turn(len(history), "b", "weather", "{}", "rain")
+    prompt = plugin.plan_append(
+        request_id="test",
+        fence=None,
+        session_config={HISTORY_PROMPT: context},
+        runtime_config={"qwen_tool_turns_inflight": [first], "qwen_tool_turns": [second], "initial_user_text": "last"},
+        seq=1,
+        turn_seq=1,
+        payload={"type": "conversation"},
+        final=True,
+        sampling_params=Mock(max_tokens=32),
+    ).prompt
+    rendered = json.loads(prompt["prompt"])
+    assert [m["role"] for m in rendered] == ["user", "assistant", "tool"] * (1 if clipped else 2) + ["user"]
+    assert rendered[-1]["content"] == "last"
+    assert rendered[-2]["content"] == "rain"
+    if not clipped:
+        assert rendered[2]["content"] == "sun"
+    assert "_src" not in prompt["prompt"]
+    assert prompt["_qwen_tool_turns_inflight"] == [first, second]
+    patch = plugin.runtime_patch_for_submitted_prompt(prompt)
+    bound = plugin.bind_inflight_response(patch, response_id="second")
+    settled = plugin.runtime_config_after_response(bound, committed=True, response_id="first")
+    assert settled["qwen_tool_turns_inflight"] == [dict(second, response_id="second")]
+
+
 def text_history(n=20):
     return [{"role": "user" if i % 2 == 0 else "assistant", "content": f"message {i}"} for i in range(n)]
 

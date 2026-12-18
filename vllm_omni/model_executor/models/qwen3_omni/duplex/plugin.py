@@ -52,6 +52,7 @@ from vllm_omni.model_executor.models.qwen3_omni.duplex.session import QwenDuplex
 from vllm_omni.model_executor.models.qwen3_omni.duplex.tools_utils import (
     ThinkerToolCursor,
     chat_template_tools,
+    splice_tool_turns,
 )
 from vllm_omni.utils.speakers import (
     get_supported_speakers,
@@ -1376,18 +1377,7 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
             return earliest is None or not isinstance(history_len, int) or history_len > earliest
 
         waiting = [turn for turn in waiting if _kept(turn)]
-        pending = sorted(waiting, key=lambda turn: turn["history_len"])
-        spliced = []
-        for message in messages:
-            src = message.get("_src")
-            src_index = src if isinstance(src, int) else 10**9
-            while pending and pending[0]["history_len"] <= src_index:
-                spliced.extend(pending.pop(0)["messages"])
-            cleaned = {key: value for key, value in message.items() if key != "_src"}
-            spliced.append(cleaned)
-        for turn in pending:
-            spliced.extend(turn["messages"])
-        return spliced, [], waiting
+        return splice_tool_turns(messages, waiting), [], waiting
 
     async def prepare_append_plan(self, **kwargs):
         # History mutation has already happened on the session loop. The worker
