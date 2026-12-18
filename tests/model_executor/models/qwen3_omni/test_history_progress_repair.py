@@ -20,7 +20,7 @@ def camera_frames(count):
 
 @pytest.mark.asyncio
 async def test_truncated_visual_batch_retries_a_smaller_prefix_and_preserves_remaining_images():
-    owner = runtime(recent_messages=2, max_images_per_summary=8, model_context_tokens=16384)
+    owner = runtime(recent_messages=2, max_images_per_summary=8, max_model_len=16384)
     state = state_for(owner)
     history = camera_frames(8)
     history.extend(text_history(4))
@@ -43,7 +43,7 @@ async def test_truncated_visual_batch_retries_a_smaller_prefix_and_preserves_rem
 
 @pytest.mark.asyncio
 async def test_dialogue_compressor_excludes_already_summarized_camera_scaffolding():
-    owner = runtime(recent_messages=2, model_context_tokens=16384)
+    owner = runtime(recent_messages=2, max_model_len=16384)
     state = state_for(owner)
     message = image_message()
     message["content"].insert(0, {"type": "text", "text": "<10.000000 seconds>"})
@@ -90,7 +90,7 @@ async def test_recent_visual_retention(max_images, compression_trigger_tokens, r
         compression_trigger_tokens=compression_trigger_tokens,
         dialogue_input_tokens_per_summary=3328,
         max_images_per_summary=100,
-        model_context_tokens=65536,
+        max_model_len=65536,
     )
     owner.max_images = max_images
     state = state_for(owner)
@@ -198,7 +198,7 @@ async def test_unrelated_append_does_not_reset_a_stalled_dialogue_batch():
 
 @pytest.mark.asyncio
 async def test_mixed_question_stays_in_dialogue_and_fits_one_visual_frame():
-    owner = runtime(compression_trigger_tokens=200, model_context_tokens=8192, max_visual_summary_tokens=4096)
+    owner = runtime(compression_trigger_tokens=200, max_model_len=8192, max_visual_summary_tokens=4096)
     state = state_for(owner)
     message = camera_frames(1)[0]
     question = "Describe the object. " * 850

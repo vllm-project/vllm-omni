@@ -81,10 +81,10 @@ def test_visual_defaults_are_independent_of_dialogue_summary_size():
     assert limits.visual_summary_repetition_penalty == 1.05
 
 
-@pytest.mark.parametrize("model_limit,configured_limit", [(4096, None), (8192, 4096), (4096, 8192)])
-def test_visual_summary_capacity_rejects_unusable_effective_context(mocker, model_limit, configured_limit):
-    owner = QwenHistoryRuntime("incremental", {"max_context_tokens": configured_limit})
-    model = mocker.Mock(spec=ModelConfig, max_model_len=model_limit, multimodal_config=None)
+@pytest.mark.parametrize("max_model_len", [2048, 4096])
+def test_visual_summary_capacity_rejects_unusable_model_length(mocker, max_model_len):
+    owner = QwenHistoryRuntime("incremental", {})
+    model = mocker.Mock(spec=ModelConfig, max_model_len=max_model_len, multimodal_config=None)
     with pytest.raises(DuplexRuntimeConfigError, match="max_visual_summary_tokens"):
         owner.bind(Processor(), model)
 
@@ -106,9 +106,9 @@ def test_audio_only_deployment_does_not_reserve_visual_output(mocker):
 
 def test_unreachable_compression_trigger_warns_at_bind(caplog):
     with caplog.at_level("WARNING", logger="vllm_omni.model_executor.models.qwen3_omni.duplex.history_runtime"):
-        runtime(model_context_tokens=8192, max_context_tokens=4096, compression_trigger_tokens=4096)
+        runtime(max_model_len=4096, compression_trigger_tokens=4096)
     assert "compression_trigger_tokens=4096" in caplog.text
-    assert "effective context capacity of 4096" in caplog.text
+    assert "max_model_len=4096" in caplog.text
 
 
 def test_visual_summary_capacity_allows_an_explicit_smaller_output_limit(mocker):
@@ -201,7 +201,7 @@ async def test_summary_length_target_leaves_room_below_generation_and_storage_li
 @pytest.mark.asyncio
 @pytest.mark.parametrize("hard_limit", [2048, 4096])
 async def test_larger_hard_limit_keeps_fixed_target_and_stores_complete_unclipped_memory(hard_limit):
-    owner = runtime(max_dialogue_summary_tokens=hard_limit, summary_target_tokens=768, model_context_tokens=65536)
+    owner = runtime(max_dialogue_summary_tokens=hard_limit, summary_target_tokens=768, max_model_len=65536)
     state = owner.create_state()
     sync_history(state, text_history())
     request = await owner.prepare(state)

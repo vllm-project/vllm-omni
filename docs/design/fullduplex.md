@@ -274,12 +274,11 @@ keep pending tool-call anchors beyond the legacy 16-message window. Full history
 uses original sources even when `context_keep_media_turns` is configured; select
 `recent` to use that policy's media-dropped view.
 
-The plugin checks the deployment's per-request audio/image counts and passes its
-context limit and reserved output to the stage submission. The engine renders
+The plugin checks the deployment's per-request audio/image counts and passes
+the Thinker's resolved `max_model_len` and reserved output to stage 0. The engine renders
 the input once, checks those actual expanded tokens before backend admission,
 then passes the same rendered input and media features to `InputProcessor`.
-Full-history validation does not run a separate HF processor pass. The context
-limit includes `max_context_tokens` when configured. Overflow
+Full-history validation does not run a separate HF processor pass. Overflow
 raises a recoverable `input_capacity_exceeded` error without submitting a partial
 request or deleting history. Clients can delete source items and retry. Session
 input-admission limits still reject additional material before it is accepted.
@@ -481,7 +480,7 @@ For ten minutes at one frame per second, allow at least 600 stored images.
 This example allows 640 images and 128 MiB of encoded image URLs per Session.
 The byte limit must also fit the actual frames. The model context must have
 room for the trigger, memories, the current question and output. The example
-assumes a 65536-token model context. Check these limits when changing the
+sets the Thinker's context to 65536 tokens. Check these limits when changing the
 input resolution, frame rate or model deployment.
 
 ```yaml
@@ -505,6 +504,9 @@ duplex_session:
       max_visual_items: 640
       max_visual_bytes: 134217728
       max_visual_pixel_bytes: 536870912
+stages:
+  - stage_id: 0
+    max_model_len: 65536
 ```
 
 Pass the overlay with `vllm serve ... --omni --deploy-config /path/to/history.yaml`.
@@ -513,8 +515,12 @@ Omitting the policy selects `full_history`. Set `history_policy` to
 `bounded_recent` for clipping, or to `your_package.policy:YourPolicy` for
 a server-importable class with a no-argument constructor. Subclass
 `IncrementalHistoryPolicy` to reuse its selection and batching while
-overriding compression. The optional `history_limits.max_context_tokens`
-caps context below the resolved model limit, including reserved output.
+overriding compression.
+
+For each foreground answer or background summary, the input and reserved
+output must fit within stage 0's `max_model_len`. For example, with `max_model_len`
+set to 65536 and `max_visual_summary_tokens` set to 4096, a visual summary
+request can use up to 61440 input tokens, including instructions and frame labels.
 
 When the combined cost of remaining originals crosses 15360 tokens, Qwen
 tries old images first. If the dialogue still needs compression, Qwen selects
@@ -534,7 +540,7 @@ option leaves old frames in the Session so the server can validate summaries.
 window. When omitted, token-based compression uses the shared trigger as
 the image retention target. The event timeline, visual priority and removal
 of fully summarized observations also apply with the default message window.
-A trigger at or above the effective context limit produces a startup warning
+A trigger at or above the Thinker's `max_model_len` produces a startup warning
 because a foreground request can lose older turns before compression starts.
 
 ### Dialogue and visual summary limits
@@ -594,10 +600,9 @@ length-truncated result. Visual prompts do not specify a token-length target.
 and storage for both frame summaries and visual-note consolidation. Changing
 `max_dialogue_summary_tokens` or `summary_target_tokens` does not change those visual limits.
 When image input and visual compression are enabled, `max_visual_summary_tokens` must be
-below the effective context limit (the smaller of model capacity and
-`max_context_tokens`). Initialization rejects an unusable reservation. Smaller
-contexts therefore need an explicit smaller visual limit; noncompressing
-policies do not reserve visual summary output.
+below the Thinker's `max_model_len`. Initialization rejects an unusable reservation.
+For a context of 4096 tokens or less, lower the default visual output limit.
+Noncompressing policies do not reserve visual summary output.
 Both visual paths apply `visual_summary_repetition_penalty` (default 1.05) to
 reduce repeated-token generation. The value must be finite and positive;
 1.0 disables the penalty on the first attempt for comparison. This visual
@@ -656,8 +661,9 @@ image for that response.
 Counting runs in joined CPU workers. Dialogue targets sum the rendered token
 costs of complete original turns, including their chat templates and expanded
 audio/image tokens. Existing summaries, compression instructions and reserved
-output are excluded from these source targets; the final rendered request
-must still fit all of them within the effective model-context limit. The shared `SourceTokenCache` stores only scalar costs, public source references
+output are excluded from these source targets. The final rendered request
+must still fit all of them within `max_model_len`. The shared `SourceTokenCache`
+stores only scalar costs, public source references
 and model-supplied media-view keys. Unchanged turns reuse their costs after an
 append; edits, regrouping, audio rebinding and visual summary/omission changes
 require a fresh count. Processed and removed groups are pruned. Token counting
@@ -669,9 +675,9 @@ observations arrive without repeatedly invalidating older eligible material.
 Visual frame batches and visual-note merges ignore
 `dialogue_input_tokens_per_summary`. Qwen selects eligible visual sources
 before fitting the dialogue batch. The image count or summary group size
-and the effective model context determine the visual batch size. The full visual
-prompt plus `max_visual_summary_tokens` must fit the model context; remaining
-sources stay pending. `compression_trigger_tokens` still counts visual inputs when deciding
+limits the candidate batch. The full visual prompt plus
+`max_visual_summary_tokens` must fit within `max_model_len`. Remaining sources
+stay pending. `compression_trigger_tokens` still counts visual inputs when deciding
 whether retained history needs compression. Visual planning also counts original
 images independently to retain a recent suffix within that token target rather
 than summarizing the entire eligible range. Image-count pressure can trigger

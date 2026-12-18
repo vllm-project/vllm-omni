@@ -113,7 +113,7 @@ async def test_small_tail_keeps_the_most_recent_observation_for_a_camera_only_re
 
 @pytest.mark.asyncio
 async def test_old_image_does_not_block_fixed_dialogue_batch():
-    owner = runtime(compression_trigger_tokens=800, dialogue_input_tokens_per_summary=1024, model_context_tokens=16384)
+    owner = runtime(compression_trigger_tokens=800, dialogue_input_tokens_per_summary=1024, max_model_len=16384)
     state = owner.create_state()
     history = [image_message(), {"role": "assistant", "content": "OK"}, *text_history(48)]
     sync_history(state, history)

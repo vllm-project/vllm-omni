@@ -112,14 +112,12 @@ class QwenHistoryRuntime:
                 image_cap = self.behavior.prompt_images
                 self.max_audio = audio_limit if audio_cap is None else min(audio_cap, audio_limit)
                 self.max_images = image_limit if image_cap is None else min(image_cap, image_limit)
-        if self.limits.max_context_tokens is not None:
-            self.max_model_len = min(self.max_model_len, self.limits.max_context_tokens)
         if not self.uses_budgeted_renderer:
             return
         trigger = self.limits.compression_trigger_tokens
         if trigger is not None and trigger >= self.max_model_len:
             logger.warning(
-                "Qwen compression_trigger_tokens=%d reaches or exceeds the effective context capacity of %d tokens. "
+                "Qwen compression_trigger_tokens=%d reaches or exceeds stage 0 max_model_len=%d. "
                 "Foreground requests may omit earlier turns before compression starts. "
                 "Leave room for memory, the current input and generated output.",
                 trigger,
@@ -127,7 +125,7 @@ class QwenHistoryRuntime:
             )
         if self.max_model_len <= self.limits.max_dialogue_summary_tokens:
             raise DuplexRuntimeConfigError(
-                "Qwen history requires max_dialogue_summary_tokens below the effective model context limit"
+                "Qwen history requires max_dialogue_summary_tokens below stage 0 max_model_len"
             )
         if (
             self.policy.compress_visual_history
@@ -135,7 +133,7 @@ class QwenHistoryRuntime:
             and self.max_model_len <= self.limits.max_visual_summary_tokens
         ):
             raise DuplexRuntimeConfigError(
-                "Qwen visual history requires max_visual_summary_tokens below the effective model context limit"
+                "Qwen visual history requires max_visual_summary_tokens below stage 0 max_model_len"
             )
 
     @property

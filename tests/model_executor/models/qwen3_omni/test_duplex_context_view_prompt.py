@@ -181,7 +181,7 @@ async def test_current_input_survives_system_item_before_response(keep, policy, 
         if policy != "recent":
             from tests.model_executor.models.qwen3_omni.test_history_policy import runtime
 
-            h.runner.plugin._history_runtime = runtime(policy, max_dialogue_summary_tokens=64, max_context_tokens=512)
+            h.runner.plugin._history_runtime = runtime(policy, max_dialogue_summary_tokens=64, max_model_len=512)
             h.session.register_history_item("old-user", {"role": "user", "content": "old question " * 500})
             h.session.register_history_item("old-reply", {"role": "assistant", "content": "old answer"})
         question = "describe this input" if fits else "describe this oversized input " * 200

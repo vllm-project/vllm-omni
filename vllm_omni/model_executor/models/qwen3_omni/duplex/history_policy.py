@@ -102,8 +102,7 @@ class HistoryLimits:
     max_visual_bytes: int = 32 * 1024 * 1024
     max_visual_pixel_bytes: int = 150 * 1024 * 1024
 
-    # Model context and original Session image storage are separate hard limits.
-    max_context_tokens: int | None = None
+    # Original images retained by the Session, including summarized frames.
     max_session_images: int = 200
     max_session_image_bytes: int = 32 * 1024 * 1024
 

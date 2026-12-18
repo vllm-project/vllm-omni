@@ -114,6 +114,9 @@ async def test_deployment_overlay_loads_token_targets_into_compression(tmp_path)
     base = Path(__file__).resolve().parents[4] / "vllm_omni/deploy/qwen3_omni_duplex.yaml"
     config_path.write_text(
         f"""base_config: {base}
+stages:
+  - stage_id: 0
+    max_model_len: 4096
 duplex_session:
   model_custom_options:
     history_policy: incremental
@@ -131,8 +134,13 @@ duplex_session:
 """
     )
     plugin = Qwen3OmniDuplexPlugin(lambda *args: "")
-    plugin.configure_server(load_deploy_config(config_path).duplex_session)
-    plugin._history_runtime.bind(Processor(), Mock(spec=ModelConfig, max_model_len=4096, multimodal_config=None))
+    deploy = load_deploy_config(config_path)
+    plugin.configure_server(deploy.duplex_session)
+    thinker = next(stage for stage in deploy.stages if stage.stage_id == 0)
+    plugin._history_runtime.bind(
+        Processor(), Mock(spec=ModelConfig, max_model_len=thinker.max_model_len, multimodal_config=None)
+    )
+    assert plugin._history_runtime.max_model_len == 4096
     state = plugin.create_session_state()
     limits = state.history_policy_state.limits
     assert limits.compression_trigger_tokens == 1000
@@ -280,9 +288,7 @@ async def test_source_edit_during_token_counting_discards_the_old_plan(monkeypat
 @pytest.mark.asyncio
 @pytest.mark.parametrize("frames,input_target,timestamped", [(3, 200, False), (3, 200, True), (100, 3328, True)])
 async def test_visual_batch_ignores_dialogue_input_target(mocker, frames, input_target, timestamped):
-    owner = runtime(
-        compression_trigger_tokens=1, dialogue_input_tokens_per_summary=input_target, model_context_tokens=65536
-    )
+    owner = runtime(compression_trigger_tokens=1, dialogue_input_tokens_per_summary=input_target, max_model_len=65536)
     owner.bind(
         Processor(),
         mocker.Mock(
