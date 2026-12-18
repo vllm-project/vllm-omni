@@ -404,13 +404,14 @@ class DuplexSessionRunner:
         clocked = input_clocked(session.config.extra_body)
         self._unit_tracker: InputClock | None = None
         if clocked or unit_receipts_enabled(session.config.extra_body):
+            clock_options = session.config.extra_body if clocked else None
             self._unit_tracker = InputClock(
                 receipts_only=not clocked,
                 emit=self._emit_events,
                 plugin=plugin,
                 runtime_config=self._input_clock_runtime_config,
-                unit_timeout_s=unit_timeout_s(session.config.extra_body),
-                unit_max_age_s=unit_max_age_s(session.config.extra_body),
+                unit_timeout_s=unit_timeout_s(clock_options),
+                unit_max_age_s=unit_max_age_s(clock_options),
                 clock=session._clock,
             )
         self._input_clock = self._unit_tracker if clocked else None
