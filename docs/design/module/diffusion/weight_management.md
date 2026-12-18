@@ -131,3 +131,24 @@ queries read committed booleans, including false for nonresident HSDP entries,
 and reject precommit reads. `execution_device` delegates to the distributed
 device resolver. Each catalog owns a generation counter starting at zero;
 `bump_weight_generation` advances it after a dynamic weight change.
+
+## Structure construction boundary
+
+`model_loader/construct.py` supplies `build_component`, `declare_weights`,
+`hf_component`, and frozen `WeightSource` and `BufferSource` declarations.
+Legacy factories retain their original calls. Unified declarations require
+CONSTRUCT, reject duplicate module identities, and preserve ordered sources.
+Nested registrations carve inner module ownership. Buffer sources identify
+registered meta nonpersistent buffers, including component roots reached
+through ordinary objects.
+
+`loader/manifest.py` derives an expected manifest from canonical catalog
+entries. Each entry describes a strided storage extent, its aliases and whether
+finalization can replace it. A write group identifies tensors that need a
+single producer. The final manifest records their actual layout.
+
+`loader/checkpoint.py` inspects checkpoint metadata. `loader/rules/` supplies
+versioned loading rules for HF components, including UMT5. The Diffusers
+structure adapter reads the model index and constructs weight-bearing
+components from configuration. `loader/test_context.py` and
+`loader/test_manifest.py` cover the construction and manifest boundaries.

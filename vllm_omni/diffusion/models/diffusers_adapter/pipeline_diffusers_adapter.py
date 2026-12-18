@@ -204,6 +204,31 @@ class DiffusersAdapterPipeline(nn.Module, DiffusionPipelineProfilerMixin):
         logger.info("Loading Diffusers pipeline class %s", loader_class.__name__)
         return load_diffusers_pipeline(loader_class, model_id, load_kwargs)
 
+    def attach_structure_only_pipeline(self, pipeline: DiffusionPipeline) -> None:
+        """Apply nonweight pretrained setup without device movement or offload hooks."""
+        self._pipeline = pipeline
+        self._pipeline_utils = get_pipeline_utils_for_config(self.od_config)
+        self._pipeline_utils.apply_post_load_updates(pipeline, self.od_config)
+        self._accept_call_kwargs = set(inspect.signature(pipeline.__call__).parameters)
+        for component in pipeline.components.values():
+            if isinstance(component, nn.Module):
+                component.eval()
+        for feature, enabled in (
+            ("slicing", self.od_config.vae_use_slicing),
+            ("tiling", self.od_config.vae_use_tiling),
+        ):
+            if enabled:
+                try:
+                    getattr(pipeline, f"enable_vae_{feature}")()
+                except Exception as exc:
+                    logger.warning(
+                        "Failed to enable VAE %s for diffusers pipeline %s: %s",
+                        feature,
+                        type(pipeline).__name__,
+                        exc,
+                    )
+        self._set_attention_backend()
+
     # ------------------------------------------------------------------
     # Step-wise execution — explicitly rejected
     # ------------------------------------------------------------------
@@ -252,6 +277,8 @@ class DiffusersAdapterPipeline(nn.Module, DiffusionPipelineProfilerMixin):
 
     def _raise_unsupported_features(self) -> None:
         """Raise an error for incompatible feature switches."""
+        from vllm_omni.diffusion.weight_management.components import using_unified_weights
+
         attention_config = self.od_config.diffusion_attention_config
         specs = [("default", attention_config.default), *attention_config.per_role.items()]
         for role, spec in specs:
@@ -261,7 +288,7 @@ class DiffusersAdapterPipeline(nn.Module, DiffusionPipelineProfilerMixin):
                     "select a supported dense configuration or use a native model integration."
                 )
 
-        if self.od_config.diffusion_offload_config is not None:
+        if self.od_config.diffusion_offload_config is not None and not using_unified_weights():
             raise NotImplementedError(
                 "diffusion_offload_config is not supported with the diffusers backend. "
                 "Its component selectors cannot be represented by Diffusers' pipeline-wide "

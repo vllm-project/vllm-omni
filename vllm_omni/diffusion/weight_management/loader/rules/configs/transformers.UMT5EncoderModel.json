@@ -1,0 +1,10 @@
+{
+  "vocab_size": 32,
+  "d_model": 8,
+  "d_kv": 4,
+  "d_ff": 16,
+  "num_layers": 1,
+  "num_heads": 2,
+  "dropout_rate": 0.0,
+  "feed_forward_proj": "gated-gelu"
+}

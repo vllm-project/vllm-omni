@@ -3,6 +3,7 @@
 
 import importlib
 import inspect
+from operator import attrgetter
 from typing import TYPE_CHECKING
 
 import torch.nn as nn
@@ -19,6 +20,7 @@ from vllm_omni.diffusion.distributed.sp_plan import SequenceParallelConfig, get_
 from vllm_omni.diffusion.forward_context import get_forward_context
 from vllm_omni.diffusion.hooks.sequence_parallel import apply_sequence_parallel
 from vllm_omni.diffusion.utils.tf_utils import find_module_with_attr
+from vllm_omni.diffusion.weight_management.components import component_paths, using_unified_weights
 from vllm_omni.platforms import current_omni_platform
 
 if TYPE_CHECKING:
@@ -694,63 +696,60 @@ def initialize_model(
         with set_current_diffusion_config(od_config):
             model = model_class(od_config=od_config, **kwargs)
 
-        vae_pp_size = od_config.parallel_config.vae_patch_parallel_size
-        vae_mode = od_config.parallel_config.vae_parallel_mode
-        is_distributed_vae = hasattr(model, "vae") and isinstance(model.vae, DistributedVaeMixin)
-        if vae_mode == "batch" and not isinstance(getattr(model, "vae", None), DistributedAutoencoderKL_base):
-            raise ValueError(
-                "VAE batch parallel decode requires DistributedAutoencoderKL or DistributedAutoencoderKLFlux2"
-            )
-        # A pipeline that wires vae_patch_parallel_size into its own codec opts out of this warning.
-        handles_vae_pp = getattr(model, "handles_vae_patch_parallel", False)
-        if vae_pp_size > 1 and not is_distributed_vae and not handles_vae_pp:
-            logger.warning(
-                "vae_patch_parallel_size=%d is set but VAE patch parallelism is NOT enabled for %s; ignoring.",
-                vae_pp_size,
-                od_config.model_class_name,
-            )
-        # Only tile mode distributes the tiled path's tiles; spatial_shard_* decodes the full frame.
-        if vae_pp_size > 1 and is_distributed_vae and vae_mode == "tile" and not od_config.vae_use_tiling:
-            logger.info(
-                "vae_patch_parallel_size=%d in tile mode requires vae_use_tiling; automatically enabling it.",
-                vae_pp_size,
-            )
-            od_config.vae_use_tiling = True
-
-        # Configure VAE memory optimization settings from config
-        if hasattr(model, "vae") and hasattr(model.vae, "use_slicing"):
-            model.vae.use_slicing = od_config.vae_use_slicing
-        if hasattr(model, "vae") and hasattr(model.vae, "use_tiling"):
-            model.vae.use_tiling = od_config.vae_use_tiling
-
-        from vllm_omni.diffusion.distributed.autoencoders.autoencoder_kl_wan import DistributedAutoencoderKLWan
-
-        if isinstance(getattr(model, "vae", None), DistributedAutoencoderKLWan):
-            model.vae.spatial_temporal_chunk_size = od_config.vae_spatial_temporal_chunk_size
-
-        if is_distributed_vae:
-            model.vae.set_parallel_size(vae_pp_size, mode=vae_mode)
-
-        # Apply sequence parallelism if enabled
-        # This follows diffusers' pattern where enable_parallelism() is called
-        # at model loading time, not inside individual model files
-        _apply_sequence_parallel_if_enabled(model, od_config)
-
-        # Apply the MixFusion packed-layout hooks declared by _mixfusion_plan.
-        # They are the MixFusion counterpart of _sp_plan and stay inert unless
-        # the MixFusionDriver arms a MixFusionStep on the forward context.
-        _apply_mixfusion_if_enabled(model, od_config)
-
-        # Install the VAE fast paths once the VAE parallel mode is known. This
-        # runs inside the weight-loading memory pool, so any weight re-layout
-        # it performs stays offloadable by sleep mode.
-        _apply_vae_fast_paths_if_enabled(model, od_config)
-
-        current_omni_platform.apply_diffusion_model_patches(model, od_config)
-
+        if not using_unified_weights():
+            _configure_model(model, od_config)
         return model
     else:
         raise ValueError(f"Model class {od_config.model_class_name} not found in diffusion model registry.")
+
+
+def _configure_model(model: nn.Module, od_config: OmniDiffusionConfig) -> None:
+    """Apply construction settings after catalog registration in unified mode."""
+    vae_paths = component_paths(model, "vae", legacy=lambda: ("vae",))
+    for path in vae_paths:
+        try:
+            vae = attrgetter(path)(model) if path else model
+        except AttributeError:
+            vae = None
+        _configure_vae(vae, od_config, handles_vae_pp=getattr(model, "handles_vae_patch_parallel", False))
+    _apply_sequence_parallel_if_enabled(model, od_config)
+    _apply_mixfusion_if_enabled(model, od_config)
+    _apply_vae_fast_paths_if_enabled(model, od_config)
+    current_omni_platform.apply_diffusion_model_patches(model, od_config)
+
+
+def _configure_vae(vae: nn.Module | None, od_config: OmniDiffusionConfig, *, handles_vae_pp: bool) -> None:
+    """Apply slicing, tiling and parallel settings to one selected VAE."""
+    vae_pp_size = od_config.parallel_config.vae_patch_parallel_size
+    vae_mode = od_config.parallel_config.vae_parallel_mode
+    is_distributed_vae = isinstance(vae, DistributedVaeMixin)
+    if vae_mode == "batch" and not isinstance(vae, DistributedAutoencoderKL_base):
+        raise ValueError("VAE batch parallel decode requires DistributedAutoencoderKL or DistributedAutoencoderKLFlux2")
+    if vae_pp_size > 1 and not is_distributed_vae and not handles_vae_pp:
+        logger.warning(
+            "vae_patch_parallel_size=%d is set but VAE patch parallelism is NOT enabled for %s; ignoring.",
+            vae_pp_size,
+            od_config.model_class_name,
+        )
+    if vae_pp_size > 1 and is_distributed_vae and vae_mode == "tile" and not od_config.vae_use_tiling:
+        logger.info(
+            "vae_patch_parallel_size=%d in tile mode requires vae_use_tiling; automatically enabling it.",
+            vae_pp_size,
+        )
+        od_config.vae_use_tiling = True
+
+    if vae is not None and hasattr(vae, "use_slicing"):
+        vae.use_slicing = od_config.vae_use_slicing
+    if vae is not None and hasattr(vae, "use_tiling"):
+        vae.use_tiling = od_config.vae_use_tiling
+
+    from vllm_omni.diffusion.distributed.autoencoders.autoencoder_kl_wan import DistributedAutoencoderKLWan
+
+    if isinstance(vae, DistributedAutoencoderKLWan):
+        vae.spatial_temporal_chunk_size = od_config.vae_spatial_temporal_chunk_size
+
+    if isinstance(vae, DistributedVaeMixin):
+        vae.set_parallel_size(vae_pp_size, mode=vae_mode)
 
 
 def _apply_vae_fast_paths_if_enabled(model, od_config: OmniDiffusionConfig) -> None:
@@ -788,21 +787,24 @@ def _apply_sequence_parallel_if_enabled(model, od_config: OmniDiffusionConfig) -
 
         # Prefer the pipeline's declared DiT components so custom component
         # names receive the same SP hooks as conventional transformer names.
-        transformer_attrs = getattr(model, "_dit_modules", None)
-        if not transformer_attrs:
-            transformer_attrs = ("transformer", "transformer_2", "dit", "unet")
+        unified = using_unified_weights()
+        transformer_attrs = component_paths(
+            model,
+            "dit",
+            legacy=lambda: getattr(model, "_dit_modules", None) or ("transformer", "transformer_2", "dit", "unet"),
+        )
         applied_count = 0
 
         for attr in transformer_attrs:
-            if not hasattr(model, attr):
-                # Some pipelines have recursive
-                # modules that have the transformer
-                module = find_module_with_attr(model, attr)
-                if module is None:
-                    continue
-                model = module
-
-            transformer = getattr(model, attr)
+            if unified:
+                transformer = attrgetter(attr)(model) if attr else model
+            else:
+                if not hasattr(model, attr):
+                    module = find_module_with_attr(model, attr)
+                    if module is None:
+                        continue
+                    model = module
+                transformer = getattr(model, attr)
             if transformer is None:
                 continue
 
