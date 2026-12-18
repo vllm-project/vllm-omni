@@ -25,7 +25,6 @@ from __future__ import annotations
 
 import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from contextvars import ContextVar
 from dataclasses import dataclass, field
 
 from vllm_omni.core.sched.duplex_stage_work import PERF_CHUNK_KEY
@@ -39,15 +38,12 @@ TURN_DONE = "done"
 TURN_CANCELLED = "cancelled"
 TURN_LISTEN = "listen"
 
-_output_chunk: ContextVar[tuple[int, int] | None] = ContextVar("duplex_perf_output_chunk", default=None)
-
 
 @dataclass
 class AudioPiece:
     response_id: str | None
     emitted_ns: int
     duration_ms: float
-    submitted_ns: int | None = None
 
 
 @dataclass
@@ -127,8 +123,6 @@ class SessionPerfLedger:
         self.max_turns = max(1, int(max_turns))
         self.max_spans_per_chunk = max(1, int(max_spans_per_chunk))
         self.dropped_turns = 0
-        self._speaking_chunks: dict[tuple[int, int], int] = {}
-        self._settled_through_ns = 0
         self.dropped_spans = 0
         # Insertion order is turn order; eviction takes the oldest final or cancelled turn.
         self._turns: dict[tuple[int, int], TurnPerfRecord] = {}
@@ -186,10 +180,6 @@ class SessionPerfLedger:
             if found is None:
                 continue
             turn, chunk = found
-            if self.stages and int(stage_id) == self.stages[-1][0] and chunk.submitted_ns > self._settled_through_ns:
-                self._speaking_chunks.setdefault((int(epoch), int(seq)), chunk.submitted_ns)
-                if len(self._speaking_chunks) > self.max_turns:
-                    del self._speaking_chunks[next(iter(self._speaking_chunks))]
             if turn.final:
                 # Reported numbers must not move; count the span instead.
                 turn.late_spans += 1
@@ -214,56 +204,13 @@ class SessionPerfLedger:
             if chunk.handled_ns is None or now > chunk.handled_ns:
                 chunk.handled_ns = now
 
-    def begin_output(self, chunk: tuple[int, int] | None) -> None:
-        """Name the chunk whose step produced the stage output now being handled, or None after it.
-
-        The name is context-local: a task spawned while handling an output keeps that output's chunk.
-        """
-        _output_chunk.set(chunk)
-
-    def _output_ns(self) -> int | None:
-        """When the chunk of the output now being handled was submitted, or None if it is unknown."""
-        output_chunk = _output_chunk.get()
-        if output_chunk is None:
-            return None
-        found = self._chunk(*output_chunk)
-        return self._speaking_chunks.get(output_chunk) if found is None else found[1].submitted_ns
-
-    def _take_speaking_chunks(self, through_ns: int | None) -> int | None:
-        """Forget the chunks submitted up to ``through_ns`` that the last stage worked on; return the first one's time.
-
-        Outputs are handled in chunk order but spans arrive as steps finish, so later chunks stay.
-        """
-        if through_ns is None:
-            return None
-        taken = [chunk for chunk, submitted_ns in self._speaking_chunks.items() if submitted_ns <= through_ns]
-        return min((self._speaking_chunks.pop(chunk) for chunk in taken), default=None)
-
-    def _settle_chunks(self, through_ns: int | None) -> None:
-        """No chunk submitted up to ``through_ns`` opens a later response, even if its last-stage work comes later."""
-        if through_ns is not None:
-            self._settled_through_ns = through_ns
-            self._take_speaking_chunks(through_ns)
-
     def record_audio(self, *, response_id: str, duration_ms: float) -> None:
-        """Add one emitted audio delta to the turn its response belongs to.
-
-        The delta keeps the submission time of the first chunk the last stage worked on since the previous
-        delta or response end. For a response's first delta that is the append that made the model speak:
-        its step may have produced too few codec frames for audio, and the chunk can sit in an earlier turn.
-        """
+        """Add one emitted audio delta to the turn its response belongs to."""
         turn_key = self._response_turns.get(response_id)
         turn = self._turns.get(turn_key) if turn_key is not None else None
         if turn is None or turn.final or duration_ms <= 0:
             return
-        turn.audio.append(
-            AudioPiece(
-                response_id=response_id,
-                emitted_ns=self._clock(),
-                duration_ms=float(duration_ms),
-                submitted_ns=self._take_speaking_chunks(self._output_ns()),
-            )
-        )
+        turn.audio.append(AudioPiece(response_id=response_id, emitted_ns=self._clock(), duration_ms=float(duration_ms)))
 
     def record_speak_open(self, *, epoch: int, turn_id: int, chunk: tuple[int, int]) -> None:
         """Stage 0 handed ``chunk``'s output to the next stage in model turn ``turn_id``.
@@ -285,16 +232,8 @@ class SessionPerfLedger:
             turn.open_responses.add(response_id)
             self._response_turns[response_id] = turn.key
 
-    def end_response(self, response_id: str, *, next_started: bool = False) -> None:
-        """The response finished (``response.done``); its turn may now become final.
-
-        Chunks the last stage worked on up to this output were its tail, not the next response's start,
-        unless the output itself starts the next one. Outside an output, all the work so far was for it.
-        """
-        if _output_chunk.get() is None:
-            self._take_speaking_chunks(self._clock())
-        elif not next_started:
-            self._settle_chunks(self._output_ns())
+    def end_response(self, response_id: str) -> None:
+        """The response finished (``response.done``); its turn may now become final."""
         turn_key = self._response_turns.get(response_id)
         turn = self._turns.get(turn_key) if turn_key is not None else None
         if turn is not None:
@@ -306,16 +245,8 @@ class SessionPerfLedger:
             if turn.epoch == epoch and turn.turn_id <= up_to_turn_id:
                 turn.closed = True
 
-    def interrupt(self) -> None:
-        """The output now being handled confirms an interruption that keeps the epoch.
-
-        Appends reach the model in order, so every chunk up to this output's was for the interrupted reply.
-        """
-        self._settle_chunks(self._output_ns())
-
     def cancel_epoch(self, epoch: int) -> None:
         """Barge-in: every turn of the old epoch that is not final yet ends cancelled."""
-        self._settle_chunks(self._clock())
         for turn in self._turns.values():
             if turn.epoch == epoch and not turn.final:
                 turn.cancelled = True
@@ -414,7 +345,6 @@ def _turn_document(turn: TurnPerfRecord, origin: int, speak_open_ns: int | None)
                 "response_id": piece.response_id,
                 "emitted_ns": piece.emitted_ns - origin,
                 "duration_ms": piece.duration_ms,
-                "submitted_ns": None if piece.submitted_ns is None else piece.submitted_ns - origin,
             }
             for piece in turn.audio
         ],

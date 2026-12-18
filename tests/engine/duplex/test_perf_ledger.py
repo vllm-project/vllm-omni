@@ -2,8 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """The per-session ledger behind ``session.stats`` (RFC #8325)."""
 
-import asyncio
-
 import pytest
 
 from vllm_omni.benchmarks.duplex_session_metrics import (
@@ -65,9 +63,8 @@ def test_snapshot_is_session_relative_and_final_after_turn_and_responses_end() -
         {"stage_id": 0, "spans": [[6 * MS, 4 * MS]]},
         {"stage_id": 1, "spans": [[8 * MS, 10 * MS]]},
     ]
-    assert turn["audio"] == [
-        {"response_id": "resp-1", "emitted_ns": 20 * MS, "duration_ms": 480.0, "submitted_ns": None}
-    ]
+    assert turn["audio"] == [{"response_id": "resp-1", "emitted_ns": 20 * MS, "duration_ms": 480.0}]
+    assert turn["speak_open_ns"] is None
     assert (chunk["complete"], chunk["done_ns"]) == (False, None)
 
     ledger.close_turns(epoch=0, up_to_turn_id=0)
@@ -285,175 +282,76 @@ def test_span_cap_marks_the_chunk_truncated_and_the_turn_never_final() -> None:
     assert stats["turns"][0]["final"] is False
 
 
-def _vocode(ledger: SessionPerfLedger, seq: int, *, at: int, epoch: int = 0) -> None:
-    ledger.record_stage_work([(1, epoch, seq, ledger.opened_at_ns + at, MS)])
-
-
-def _emit(
-    ledger: SessionPerfLedger, clock: _Clock, response_id: str, chunk: tuple[int, int] | None, *, at: int
+def _speak(
+    ledger: SessionPerfLedger, clock: _Clock, response_id: str, *, turn_id: int, at: int, epoch: int = 0
 ) -> None:
+    ledger.bind_response(epoch=epoch, turn_id=turn_id, response_id=response_id)
     clock.now = ledger.opened_at_ns + at
-    ledger.begin_output(chunk)
     ledger.record_audio(response_id=response_id, duration_ms=100.0)
-    ledger.begin_output(None)
 
 
-def test_first_audio_keeps_the_append_whose_chunk_spoke_first() -> None:
-    """Chunk 2 speaks with too few codec frames for audio, so chunk 3's step produces the first piece."""
+def test_the_first_chunk_forwarded_in_a_model_turn_opens_its_speech() -> None:
+    """Chunk 2 speaks with too few codec frames for audio, so the first piece comes with chunk 3's step."""
     ledger, clock = _ledger()
-    for seq in (1, 2, 3, 4):
+    for seq in (1, 2, 3):
         _open(ledger, seq=seq, at=seq * 1000 * MS)
-    ledger.bind_response(epoch=0, turn_id=0, response_id="resp-1")
-    _vocode(ledger, 2, at=2200 * MS)
-    _vocode(ledger, 3, at=3200 * MS)
-    _vocode(ledger, 4, at=3250 * MS)
-    _emit(ledger, clock, "resp-1", (0, 3), at=3300 * MS)
-    _emit(ledger, clock, "resp-1", (0, 4), at=4300 * MS)
-    _emit(ledger, clock, "resp-1", None, at=4400 * MS)
+    ledger.record_speak_open(epoch=0, turn_id=0, chunk=(0, 2))
+    ledger.record_speak_open(epoch=0, turn_id=0, chunk=(0, 3))
+    _speak(ledger, clock, "resp-1", turn_id=0, at=3300 * MS)
+    _speak(ledger, clock, "resp-1", turn_id=0, at=3400 * MS)
     turn = _turn(ledger)
-    assert [piece["submitted_ns"] for piece in turn["audio"]] == [2000 * MS, 4000 * MS, None]
+    assert turn["speak_open_ns"] == 2000 * MS
     assert session_stats_speak_open_ttfp_ms(turn, "resp-1") == 1300.0
 
 
-@pytest.mark.parametrize("tail", ["before_the_end", "after_the_end"])
-def test_the_silent_tail_of_a_reply_does_not_open_the_next_one(tail) -> None:
-    """Chunk 2's last-stage work flushed no audio; chunk 4 is already vocoded when resp-1 ends on chunk 2's output.
-
-    A listen decision of an earlier stage can end resp-1 before the last stage has worked on chunk 2.
-    """
+def test_each_model_turn_and_epoch_keeps_its_own_speak_open_chunk() -> None:
+    """Chunk 2 still speaks for interrupted turn 0 after chunk 4 opened turn 1; a barge-in restarts at turn 1 of epoch 1."""
     ledger, clock = _ledger()
     for seq in (1, 2, 3, 4):
         _open(ledger, seq=seq, turn_id=0 if seq < 4 else 1, at=seq * 1000 * MS)
-    ledger.bind_response(epoch=0, turn_id=0, response_id="resp-1")
-    _vocode(ledger, 1, at=1200 * MS)
-    _emit(ledger, clock, "resp-1", (0, 1), at=1300 * MS)
-    if tail == "before_the_end":
-        _vocode(ledger, 2, at=2200 * MS)
-    _vocode(ledger, 4, at=4200 * MS)
-    ledger.begin_output((0, 2))
-    ledger.end_response("resp-1")
-    ledger.begin_output(None)
-    if tail == "after_the_end":
-        _vocode(ledger, 2, at=4250 * MS)
-    ledger.bind_response(epoch=0, turn_id=1, response_id="resp-2")
-    _emit(ledger, clock, "resp-2", (0, 4), at=4300 * MS)
+    _open(ledger, seq=0, turn_id=1, epoch=1, at=9000 * MS)
+    ledger.record_speak_open(epoch=0, turn_id=0, chunk=(0, 1))
+    ledger.record_speak_open(epoch=0, turn_id=1, chunk=(0, 4))
+    ledger.record_speak_open(epoch=0, turn_id=0, chunk=(0, 2))
+    ledger.record_speak_open(epoch=1, turn_id=1, chunk=(1, 0))
+    _speak(ledger, clock, "resp-1", turn_id=0, at=1300 * MS)
+    _speak(ledger, clock, "resp-2", turn_id=1, at=4300 * MS)
+    _speak(ledger, clock, "resp-3", turn_id=1, epoch=1, at=9400 * MS)
+    assert session_stats_speak_open_ttfp_ms(_turn(ledger), "resp-1") == 300.0
     assert session_stats_speak_open_ttfp_ms(_turn(ledger, turn_id=1), "resp-2") == 300.0
+    assert session_stats_speak_open_ttfp_ms(_turn(ledger, turn_id=1, epoch=1), "resp-3") == 400.0
 
 
-@pytest.mark.parametrize("cancel", ["new_epoch", "same_epoch"])
-def test_an_interrupted_reply_does_not_open_the_next_one(cancel) -> None:
-    """Chunks 2 and 3 were for a reply the user interrupted; chunk 3 reaches the last stage only afterwards.
-
-    A barge-in advances the epoch. A model that keeps its request confirms the interruption with the output of
-    a control chunk (4) instead, in the same epoch, and chunk 5 can already be queued behind it.
-    """
+def test_a_resubmitted_chunk_opens_its_turn_under_its_retry_id() -> None:
     ledger, clock = _ledger()
-    _open(ledger, seq=2, at=2000 * MS)
-    _open(ledger, seq=3, at=3000 * MS)
-    ledger.bind_response(epoch=0, turn_id=0, response_id="resp-1")
-    _vocode(ledger, 2, at=3100 * MS)
-    ledger.end_response("resp-1")
-    clock.now = ledger.opened_at_ns + 3200 * MS
-    epoch, seq = 1, 0
-    if cancel == "new_epoch":
-        ledger.cancel_epoch(0)
-    else:
-        epoch, seq = 0, 5
-        _open(ledger, seq=4, at=3200 * MS)
-    _open(ledger, seq=seq, turn_id=1, epoch=epoch, at=10_000 * MS)
-    if cancel == "same_epoch":
-        ledger.begin_output((0, 4))
-        ledger.interrupt()
-        ledger.begin_output(None)
-    _vocode(ledger, 3, at=3300 * MS)
-    ledger.bind_response(epoch=epoch, turn_id=1, response_id="resp-2")
-    _vocode(ledger, seq, at=11_200 * MS, epoch=epoch)
-    _emit(ledger, clock, "resp-2", (epoch, seq), at=11_300 * MS)
-    assert session_stats_speak_open_ttfp_ms(_turn(ledger, turn_id=1, epoch=epoch), "resp-2") == 1300.0
-
-
-def test_a_resubmitted_chunk_keeps_its_place_in_the_order() -> None:
-    """Chunk 2's submit was compensated and its seq reused, so the retry carries a negative id."""
-    ledger, clock = _ledger()
-    _open(ledger, seq=1, at=1000 * MS)
     ledger.drop_chunk((0, 2))
-    retry = _open(ledger, seq=2, turn_id=1, at=2000 * MS)
-    ledger.bind_response(epoch=0, turn_id=0, response_id="resp-1")
-    ledger.bind_response(epoch=0, turn_id=1, response_id="resp-2")
-    _vocode(ledger, 1, at=1200 * MS)
-    _vocode(ledger, retry[1], at=2200 * MS)
-    _emit(ledger, clock, "resp-1", (0, 1), at=2250 * MS)
-    _emit(ledger, clock, "resp-2", retry, at=2300 * MS)
+    retry = _open(ledger, seq=2, at=2000 * MS)
     assert retry[1] < 0
-    assert session_stats_speak_open_ttfp_ms(_turn(ledger), "resp-1") == 1250.0
-    assert session_stats_speak_open_ttfp_ms(_turn(ledger, turn_id=1), "resp-2") == 300.0
+    ledger.record_speak_open(epoch=0, turn_id=0, chunk=retry)
+    _speak(ledger, clock, "resp-1", turn_id=0, at=2300 * MS)
+    assert session_stats_speak_open_ttfp_ms(_turn(ledger), "resp-1") == 300.0
 
 
-def test_a_reply_that_ends_the_previous_one_counts_every_chunk_since_its_last_piece() -> None:
-    """Chunk 3's output ends resp-1 and starts resp-2; nothing tells which of them chunk 2's silent work was for."""
+def test_a_turn_opened_by_a_chunk_the_ledger_no_longer_holds_reports_no_speak_open() -> None:
+    """A later chunk of the same turn must not stand in for the dropped one."""
     ledger, clock = _ledger()
-    for seq in (1, 2, 3):
-        _open(ledger, seq=seq, at=seq * 1000 * MS)
-    ledger.bind_response(epoch=0, turn_id=0, response_id="resp-1")
-    _vocode(ledger, 1, at=1200 * MS)
-    _emit(ledger, clock, "resp-1", (0, 1), at=1300 * MS)
-    _vocode(ledger, 2, at=2200 * MS)
-    _vocode(ledger, 3, at=3200 * MS)
-    ledger.begin_output((0, 3))
-    ledger.end_response("resp-1", next_started=True)
-    ledger.bind_response(epoch=0, turn_id=1, response_id="resp-2")
-    _emit(ledger, clock, "resp-2", (0, 3), at=3300 * MS)
-    assert session_stats_speak_open_ttfp_ms(_turn(ledger, turn_id=1), "resp-2") == 1300.0
+    dropped = _open(ledger, seq=1, at=1000 * MS)
+    _open(ledger, seq=2, at=2000 * MS)
+    ledger.drop_chunk(dropped)
+    ledger.record_speak_open(epoch=0, turn_id=0, chunk=dropped)
+    ledger.record_speak_open(epoch=0, turn_id=0, chunk=(0, 2))
+    _speak(ledger, clock, "resp-1", turn_id=0, at=2300 * MS)
+    turn = _turn(ledger)
+    assert turn["speak_open_ns"] is None
+    assert session_stats_speak_open_ttfp_ms(turn, "resp-1") is None
 
 
-@pytest.mark.asyncio
-async def test_a_response_ended_by_a_spawned_task_is_settled_at_the_output_that_spawned_it() -> None:
-    """Chunk 1's output spawns the task that ends resp-1; it runs while chunk 3's output is being handled."""
-    ledger, clock = _ledger()
-    for seq in (1, 2, 3):
-        _open(ledger, seq=seq, at=seq * 1000 * MS)
-    ledger.bind_response(epoch=0, turn_id=0, response_id="resp-1")
-    _vocode(ledger, 1, at=1200 * MS)
-
-    async def finish() -> None:
-        ledger.end_response("resp-1")
-
-    ledger.begin_output((0, 1))
-    task = asyncio.create_task(finish())
-    ledger.begin_output((0, 3))
-    _vocode(ledger, 2, at=2200 * MS)
-    _vocode(ledger, 3, at=3200 * MS)
-    await task
-    ledger.bind_response(epoch=0, turn_id=1, response_id="resp-2")
-    _emit(ledger, clock, "resp-2", (0, 3), at=3300 * MS)
-    assert session_stats_speak_open_ttfp_ms(_turn(ledger, turn_id=1), "resp-2") == 1300.0
-
-
-def test_chunks_that_never_lead_to_audio_stay_bounded() -> None:
-    """A text-only deployment's last stage works on every listen unit and emits no audio."""
+def test_speak_open_chunks_are_bounded_like_turns() -> None:
     ledger, clock = _ledger(max_turns=2)
     for seq in range(1, 6):
-        _open(ledger, seq=seq, at=seq * 1000 * MS)
-        _vocode(ledger, seq, at=seq * 1000 * MS + MS)
-    assert list(ledger._speaking_chunks) == [(0, 4), (0, 5)]
-
-
-def test_a_chunk_in_a_final_and_later_evicted_turn_still_times_the_next_reply() -> None:
-    """Under backlog the chunk that opens resp-2 joined turn 0, which is final when its last-stage work arrives."""
-    ledger, clock = _ledger(max_turns=2)
-    _open(ledger, seq=1, at=0)
-    _open(ledger, seq=2, at=1000 * MS)
-    ledger.mark_handled([(0, 1), (0, 2)])
-    ledger.close_turns(epoch=0, up_to_turn_id=0)
-    assert _turn(ledger)["final"] is True
-    _vocode(ledger, 2, at=2300 * MS)
-    assert _turn(ledger)["late_spans"] == 1
-    _open(ledger, seq=3, turn_id=1, at=2000 * MS)
-    ledger.bind_response(epoch=0, turn_id=1, response_id="resp-2")
-    _open(ledger, seq=4, turn_id=2, at=3000 * MS)
-    assert [turn["turn_id"] for turn in ledger.snapshot()["turns"]] == [1, 2]
-    _emit(ledger, clock, "resp-2", (0, 2), at=2400 * MS)
-    assert session_stats_speak_open_ttfp_ms(_turn(ledger, turn_id=1), "resp-2") == 1400.0
+        _open(ledger, seq=seq, turn_id=seq, at=seq * 1000 * MS)
+        ledger.record_speak_open(epoch=0, turn_id=seq, chunk=(0, seq))
+    assert list(ledger._speak_open) == [(0, 4), (0, 5)]
 
 
 def test_retention_evicts_the_oldest_finished_turn_first() -> None:

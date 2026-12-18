@@ -353,10 +353,11 @@ def _spoken_turn(**overrides):
         "status": "done",
         "final": True,
         "response_ids": ["r1"],
+        "speak_open_ns": 2000 * _MS,
         "chunks": [],
         "audio": [
-            {"response_id": "r1", "emitted_ns": 4300 * _MS, "duration_ms": 1000.0, "submitted_ns": 2000 * _MS},
-            {"response_id": "r1", "emitted_ns": 4400 * _MS, "duration_ms": 1000.0, "submitted_ns": 3000 * _MS},
+            {"response_id": "r1", "emitted_ns": 4300 * _MS, "duration_ms": 1000.0},
+            {"response_id": "r1", "emitted_ns": 4400 * _MS, "duration_ms": 1000.0},
         ],
     }
     turn.update(overrides)
@@ -395,27 +396,25 @@ def test_stats_ttfp_starts_at_the_speak_open_append_where_the_append_origin_wrap
 
 def test_stats_ttfp_reads_the_responses_own_first_piece() -> None:
     pieces = [
-        {"response_id": "r0", "emitted_ns": 300 * _MS, "duration_ms": 1.0, "submitted_ns": 0},
-        {"response_id": "r1", "emitted_ns": 2400 * _MS, "duration_ms": 1.0, "submitted_ns": 1000 * _MS},
-        {"response_id": "r1", "emitted_ns": 2500 * _MS, "duration_ms": 1.0, "submitted_ns": 2000 * _MS},
+        {"response_id": "r0", "emitted_ns": 2300 * _MS, "duration_ms": 1.0},
+        {"response_id": "r1", "emitted_ns": 2500 * _MS, "duration_ms": 1.0},
+        {"response_id": "r1", "emitted_ns": 2400 * _MS, "duration_ms": 1.0},
     ]
-    turn = _spoken_turn(response_ids=["r0", "r1"], audio=pieces)
-    assert [session_stats_speak_open_ttfp_ms(turn, rid) for rid in ("r0", "r1", "r2")] == [300.0, 1400.0, None]
+    turn = _spoken_turn(response_ids=["r0", "r1"], speak_open_ns=1000 * _MS, audio=pieces)
+    assert [session_stats_speak_open_ttfp_ms(turn, rid) for rid in ("r0", "r1", "r2")] == [1300.0, 1400.0, None]
 
 
 @pytest.mark.parametrize(
-    "audio",
-    [
-        None,
-        [],
-        [{"response_id": "r1", "emitted_ns": 4300 * _MS, "duration_ms": 1000.0}],
-        [{"response_id": "r1", "emitted_ns": 4300 * _MS, "duration_ms": 1000.0, "submitted_ns": None}],
-    ],
-    ids=["no_audio", "empty", "older_server", "unknown_chunk"],
+    "overrides",
+    [{"audio": None}, {"audio": []}, {"speak_open_ns": None}, {"speak_open_ns": "older_server"}],
+    ids=["no_audio", "empty", "unknown_chunk", "older_server"],
 )
-def test_stats_ttfp_is_absent_without_a_recorded_append(audio) -> None:
+def test_stats_ttfp_is_absent_without_a_recorded_append(overrides) -> None:
+    turn = _spoken_turn(**overrides)
+    if turn["speak_open_ns"] == "older_server":
+        del turn["speak_open_ns"]
     rows: list[dict[str, object]] = [{"response_id": "r1"}]
-    apply_session_stats_to_request_metrics(rows, {"turns": [_spoken_turn(audio=audio)]})
+    apply_session_stats_to_request_metrics(rows, {"turns": [turn]})
     assert rows[0]["stats_ttfp_ms"] is None
     assert "mean_duplex_stats_ttfp_ms" not in duplex_response_latency_metrics(rows)
 

@@ -1060,13 +1060,10 @@ class ModelChannel:
 
     async def on_stage_output_item(self, item: StageOutput) -> CommittedInputContinuation | None:
         perf = self._ctx.session.perf
-        if perf is not None:
-            perf.begin_output(item.context.output_chunk)
         try:
             return await self._on_stage_output_item(item)
         finally:
             if perf is not None:
-                perf.begin_output(None)
                 # A chunk's turn cannot be final before its outputs are handled.
                 perf.mark_handled(item.context.perf_chunks)
 
@@ -1289,8 +1286,6 @@ class ModelChannel:
             result_turn = coerce_int(model_result.get("model_turn_id"))
             if model_result.get("interruption_completed") is True and run.interruption_pending:
                 run.pending_interruptions -= 1
-                if session.perf is not None:
-                    session.perf.interrupt()
                 self._deferred_text_listen = None
                 if result_turn is not None:
                     run.interrupted_through_turn = (session.epoch, result_turn)
@@ -2033,7 +2028,7 @@ class ModelChannel:
             # Draining requests are exempt: resolve ownership before this filter.
             return close_reason, emitted_response
         if draining_response_id is None:
-            self._end_active_response_before_future_model_turn(model_turn_id=model_turn_id, next_started=True)
+            self._end_active_response_before_future_model_turn(model_turn_id=model_turn_id)
         if self._ctx.run.closing:
             return close_reason, emitted_response
         if (
@@ -2322,9 +2317,7 @@ class ModelChannel:
         )
         return committed
 
-    def _end_active_response_before_future_model_turn(
-        self, *, model_turn_id: int | None, next_started: bool = False
-    ) -> None:
+    def _end_active_response_before_future_model_turn(self, *, model_turn_id: int | None) -> None:
         session = self._ctx.session
         if not self._out.auto_responds():
             return
@@ -2336,9 +2329,7 @@ class ModelChannel:
             return
         session.complete_model_turn(int(model_turn_id) - 1)
         should_commit = self.should_commit_response_to_history(session, response_id)
-        committed_message = session.end_response(
-            commit_text=should_commit, preserve_request=True, next_started=next_started
-        )
+        committed_message = session.end_response(commit_text=should_commit, preserve_request=True)
         committed = self._settle_finished_response(
             session,
             response_id,
