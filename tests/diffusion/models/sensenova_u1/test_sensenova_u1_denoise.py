@@ -215,6 +215,7 @@ def test_denoise_loop_preserves_cfg_boundaries_and_request_isolation(
         assert not torch.equal(pipe.steps[0][1], pipe.steps[1][1])
 
 
+@pytest.mark.nvidia_only
 @pytest.mark.skipif(not NVIDIA_CUDA_OR_XPU, reason="NVIDIA CUDA or XPU required")
 @hardware_test(res={"cuda": "L4", "xpu": "B60"})
 @torch.inference_mode()

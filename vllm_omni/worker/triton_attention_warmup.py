@@ -101,7 +101,7 @@ def _run_lone_prefill(worker: Any, num_tokens: int) -> None:
     runner = worker.model_runner
     num_tokens = min(num_tokens, runner.max_model_len - 1, runner.max_num_tokens)
     block_count = _warmup_block_counter(runner)
-    block_counts = [block_count(num_tokens, g.kv_cache_spec) for g in runner.kv_cache_config.kv_cache_groups]
+    block_counts = [block_count(num_tokens, group) for group in runner.kv_cache_config.kv_cache_groups]
     if num_committable_kv_blocks(runner) <= sum(block_counts):
         logger.warning("Skipping the lone Triton attention prefill warmup: too few KV blocks.")
         return
@@ -116,7 +116,7 @@ def _run_lone_prefill(worker: Any, num_tokens: int) -> None:
     req_id = LONE_PREFILL_REQ_ID
     token_ids = _warmup_token_ids(runner, num_tokens)
     prefill_output = SchedulerOutput.make_empty()
-    prefill_output.num_spec_tokens_to_schedule = runner.num_speculative_steps
+    prefill_output.num_spec_tokens_to_schedule = runner.vllm_config.num_scheduled_spec_tokens
     prefill_output.scheduled_new_reqs = [
         NewRequestData(
             req_id=req_id,

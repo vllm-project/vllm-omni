@@ -22,13 +22,13 @@ import websockets
 from aiohttp import web
 from aiohttp.test_utils import TestServer as AiohttpTestServer
 from fastapi import FastAPI
-from vllm.benchmarks.lib.endpoint_request_func import RequestFuncInput
 
 from tests.helpers.assertions import assert_duplex_artifact_publication
 from vllm_omni.benchmarks.duplex import omni_duplex_eval_runner as runner
 from vllm_omni.benchmarks.duplex import omni_duplex_eval_serving as adapter
 from vllm_omni.benchmarks.metrics.metrics import _build_stage_metrics_from_outputs
 from vllm_omni.benchmarks.patch import patch
+from vllm_omni.benchmarks.patch.patch import MixRequestFuncInput
 from vllm_omni.clients import duplex as duplex_client
 from vllm_omni.clients import realtime as realtime_client
 from vllm_omni.entrypoints.cli.benchmark.cli_args import preprocess_serve_args
@@ -87,7 +87,7 @@ def _samples(tmp_path):
 
 
 def _request(sample, *, measured=True):
-    request = RequestFuncInput(
+    request = MixRequestFuncInput(
         model="mock",
         model_name="served-model",
         prompt="",
@@ -443,6 +443,28 @@ def test_finalization_reports_published_samples_with_unfinished_responses(
     if evaluate:
         assert summary["accuracy"]["evaluated"] == summary["published"]
         assert summary["accuracy"]["pr"]["mean_all_success"] == 1
+
+
+@pytest.mark.parametrize("has_result", [True, False])
+def test_failed_input_clock_units_survive_report_export(tmp_path, prepared, has_result):
+    from vllm_omni.benchmarks.duplex_session_metrics import failed_unit_metrics
+
+    samples = _samples(tmp_path)
+    units = {"units_expected": 4, "units_missed": 0, "unit_lags_s": [0.25] * 4}
+    good = patch.MixRequestFuncOutput(success=True, duplex_session_metrics=units)
+    good.duplex_eval_result = replace(_result(samples[0]), session_metrics=units)
+    failed = patch.MixRequestFuncOutput(success=False, duplex_session_metrics=failed_unit_metrics(4))
+    if has_result:
+        failed.duplex_eval_result = replace(_result(samples[1]), session_metrics=failed.duplex_session_metrics)
+
+    summary = adapter.finalize_duplex_eval(samples, [good, failed])
+    report = json.loads((samples[0].response_root / "duplex_metrics.json").read_text())
+    assert summary["published"] == 1
+    assert report["sessions_failed"] == 1
+    assert report["unit_miss_rate"] == 0.5
+    assert report["units_expected"] == 8
+    assert report["unit_lag_s"]["count"] == 4
+    assert len(report["duplex_request_metrics"]) == 1
 
 
 def test_admission_diagnostics_survive_without_a_sample_result(tmp_path):
