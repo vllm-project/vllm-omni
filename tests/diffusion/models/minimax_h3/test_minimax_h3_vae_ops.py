@@ -125,6 +125,45 @@ def test_h3_vae_qk_norm_rope_edge_heads_and_scales_is_bit_exact(heads, scale):
 
 
 @hardware_test(res=_CUDA_OPERATORS, num_cards=1)
+def test_h3_vae_qk_norm_rope_signed_zero_bit_patterns():
+    device, operators = _selected_operators()
+
+    qkv = torch.zeros(1, 4, 8, 192, device=device, dtype=torch.float16)
+    neg_zero = torch.tensor(-0.0, device=device, dtype=torch.float16)
+    qkv[0, 1] = neg_zero
+    qkv[0, 2, :, 1::2] = neg_zero
+    qkv[0, 3, :, 0::4] = 1.5
+    qkv[0, 3, :, 1::4] = neg_zero
+    qkv[0, 3, :, 2::4] = -2.25
+    qkv[0, 3, :, 3::4] = 0.0
+    q, k, _ = qkv.chunk(3, dim=-1)
+    cos = torch.ones(1, 4, 1, 48, device=device, dtype=torch.float16)
+    sin = torch.zeros(1, 4, 1, 48, device=device, dtype=torch.float16)
+    sin[0, 1] = neg_zero
+    sin[0, 2, :, 1::2] = neg_zero
+    cos[0, 3, :, 0::2] = 0.5
+    sin[0, 3, :, 1::2] = -0.5
+
+    expected_q = _qk_reference(q, cos, sin)
+    expected_k = _qk_reference(k, cos, sin)
+    with torch.inference_mode():
+        actual = operators.qk_norm_rope(q, k, (cos, sin), 1e-5)
+
+    assert actual is not None
+    actual_q, actual_k = actual
+    assert torch.equal(actual_q.contiguous().view(torch.int16), expected_q.contiguous().view(torch.int16))
+    assert torch.equal(actual_k.contiguous().view(torch.int16), expected_k.contiguous().view(torch.int16))
+    assert torch.equal(
+        actual_q[..., 48:].contiguous().view(torch.int16),
+        expected_q[..., 48:].contiguous().view(torch.int16),
+    )
+    assert torch.equal(
+        actual_k[..., 48:].contiguous().view(torch.int16),
+        expected_k[..., 48:].contiguous().view(torch.int16),
+    )
+
+
+@hardware_test(res=_CUDA_OPERATORS, num_cards=1)
 def test_h3_vae_scaled_residual_is_bit_exact():
     device, operators = _selected_operators()
 

@@ -42,13 +42,7 @@ if HAS_TRITON:
 
     @triton.jit
     def _rms_sum_squares(values, heads_per_program: tl.constexpr):
-        """Sum squares in PyTorch's N=64 vectorized RMSNorm order.
-
-        Each group of four lanes is an ``fma.rn`` chain, matching one float4
-        thread. Groups then combine like a warp shuffle-down (strides 8, 4, 2, 1)
-        via ``tl.split`` so the exact parenthesization is preserved without
-        masked ``tl.sum`` reductions or layout-dependent ``tl.reduce`` ordering.
-        """
+        """Sum squares in PyTorch's N=64 vectorized RMSNorm order."""
 
         even, odd = tl.split(tl.reshape(values, [heads_per_program, 16, 2, 2]))
         v0, v2 = tl.split(even)
