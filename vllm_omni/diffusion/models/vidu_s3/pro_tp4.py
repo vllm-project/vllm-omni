@@ -80,6 +80,21 @@ def gather_rows(
     return quantized.view(-1, width), scale_bytes.view(torch.float32).view(-1, groups), audio
 
 
+def exchange_heads(codes: Tensor, scales: Tensor, rows: int, group: dist.ProcessGroup) -> tuple[Tensor, Tensor]:
+    """[global rows, local heads] -> [local rows, all heads], grouping scales in the same order."""
+    peers = codes.shape[0] // rows
+    width = codes.shape[1]
+    send = _pack(codes, scales, peers)
+    received = torch.empty_like(send)
+    dist.all_to_all_single(received, send, group=group)
+    local = received[:, : rows * width].view(peers, rows, width)
+    factors = received[:, rows * width :].view(torch.float32).view(peers, rows, -1)
+    return (
+        local.transpose(0, 1).reshape(rows, -1).contiguous(),
+        factors.transpose(1, 2).reshape(-1, rows).contiguous(),
+    )
+
+
 def split_experts(
     run: Callable[[Tensor, Tensor, Tensor], Tensor],
     group: dist.ProcessGroup,

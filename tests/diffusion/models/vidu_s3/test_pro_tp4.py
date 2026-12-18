@@ -11,7 +11,7 @@ import torch
 import torch.distributed as dist
 from torch import nn
 
-from vllm_omni.diffusion.models.vidu_s3.pro_tp4 import gather_rows, split_experts
+from vllm_omni.diffusion.models.vidu_s3.pro_tp4 import exchange_heads, gather_rows, rank_local, split_experts
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 
@@ -28,6 +28,13 @@ def _packets(rank, group):
         assert torch.equal(q, codes)
         assert torch.equal(s.view(torch.int32), scales.view(torch.int32))
         assert torch.equal(residual, torch.full_like(audio, 2))
+
+    rows = 4
+    codes = torch.arange(16 * 512).view(16, 512).remainder(251).to(torch.int8)
+    scales = torch.arange(16 * 8).float().view(16, 8) / 19
+    q, s = exchange_heads(codes.chunk(4, 1)[rank].contiguous(), scales.chunk(4, 1)[rank], rows, group)
+    assert torch.equal(q, codes.chunk(4)[rank])
+    assert torch.equal(s, scales.chunk(4)[rank].t())
 
 
 def _moe(rank, group):
@@ -150,6 +157,10 @@ def _worker(rank, rendezvous):
         _moe(rank, dist.group.WORLD)
         _avatar(rank, dist.group.WORLD)
         _upload_errors(rank, dist.group.WORLD)
+        with pytest.raises(RuntimeError, match="bad owner" if rank == 2 else "another TP rank"):
+            with rank_local(dist.group.WORLD, "refiner audio"):
+                if rank == 2:
+                    raise RuntimeError("bad owner")
         dist.barrier()
     finally:
         dist.destroy_process_group()
@@ -158,3 +169,37 @@ def _worker(rank, rendezvous):
 @pytest.mark.skipif(not dist.is_gloo_available(), reason="requires Gloo")
 def test_tp4_collectives(tmp_path):
     torch.multiprocessing.spawn(_worker, args=((tmp_path / "rendezvous").as_uri(),), nprocs=4)
+
+
+@pytest.mark.parametrize("rank", [0, 1, 2, 3])
+def test_refiner_loads_local_heads_and_rotates_audio(tmp_path, monkeypatch, rank):
+    from safetensors.torch import save_file
+
+    from vllm_omni.diffusion.models.vidu_s3 import dense_refiner
+    from vllm_omni.diffusion.models.vidu_s3.weights import load_weights
+
+    monkeypatch.setattr(dist, "get_world_size", lambda group: 4)
+    monkeypatch.setattr(dist, "get_rank", lambda group: rank)
+    monkeypatch.setattr(dense_refiner, "Attention", lambda *args, **kwargs: nn.Identity())
+    model = nn.Module()
+    with torch.device("meta"):
+        model.vidu_blocks = nn.ModuleList(
+            dense_refiner.RefinerBlock(256, 4, 256, avatar=True, quantized=True, cp_group=object()) for _ in range(2)
+        )
+    state = {
+        name: torch.arange(t.numel()).reshape(t.shape).remainder(251).to(t.dtype)
+        for name, t in model.state_dict().items()
+    }
+    path = tmp_path / "model.safetensors"
+    save_file(state, str(path))
+    unused = [key for i, block in enumerate(model.vidu_blocks) for key in block.shard_avatar(i, rank)]
+    load_weights(model, path, unused_checkpoint_keys=unused)
+    for i, block in enumerate(model.vidu_blocks):
+        attention = block.self_attention
+        assert (block.a_mlp is not None) == (i == rank)
+        assert (attention.a_proj is not None) == (i == rank)
+        assert attention.audio_source == (0 if i else None)
+        for projection in ("x_qkv", "a_qkv"):
+            for key in ("weight", "weight_scale"):
+                full = state[f"vidu_blocks.{i}.self_attention.{projection}.{key}"]
+                assert torch.equal(getattr(getattr(attention, projection), key), full.chunk(4)[rank])

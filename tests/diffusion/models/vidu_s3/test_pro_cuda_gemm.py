@@ -182,3 +182,12 @@ def test_tp4_quantize_before_exchange_preserves_products():
     actual = x.new_empty((rows, out))
     gemm.int8_weight_product(codes, scales, weight, channel, actual)
     assert torch.equal(actual, gemm.int8_weight_linear(x, weight, channel, smooth))
+
+    group_scale = (torch.rand(out, width // 64, generator=generator) * 0.01).to("cuda")
+    reference = gemm.int8_linear(x, weight, group_scale, autotune=True)
+    for axis in (0, 1):
+        parts = [gemm._quantize_rows(piece.contiguous(), 64) for piece in x.chunk(4, dim=axis)]
+        codes = torch.cat([q for q, _ in parts], dim=axis)
+        scales = torch.cat([s for _, s in parts], dim=axis).t().contiguous()
+        gemm._int8_matmul(codes, scales, weight, group_scale, actual, autotune=True)
+        assert torch.equal(actual, reference)
