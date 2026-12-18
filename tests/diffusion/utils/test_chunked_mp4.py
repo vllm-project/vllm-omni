@@ -5,6 +5,7 @@ import hashlib
 import io
 import shutil
 import subprocess
+import threading
 from contextlib import contextmanager
 from threading import Event
 from types import SimpleNamespace
@@ -29,41 +30,57 @@ def _frames() -> np.ndarray:
     return rng.integers(0, 256, size=(8, 16, 24, 3), dtype=np.uint8)
 
 
-@pytest.fixture
-def audio_done(monkeypatch):
-    audio_done = Event()
+class _AudioStreamProxy:
+    """Audio stream wrapper that routes ``encode`` through a test hook."""
+
+    def __init__(self, stream, hook):
+        self.stream = stream
+        self._hook = hook
+
+    @property
+    def layout(self):
+        return self.stream.layout
+
+    @layout.setter
+    def layout(self, value):
+        self.stream.layout = value
+
+    def encode(self, frame=None):
+        return self._hook(self.stream, frame)
+
+
+def _install_audio_stream_proxy(monkeypatch, hook) -> None:
     open_container = av.open
 
-    class AudioStream:
-        def __init__(self, stream):
-            self.stream = stream
-
-        @property
-        def layout(self):
-            return self.stream.layout
-
-        @layout.setter
-        def layout(self, value):
-            self.stream.layout = value
-
-        def encode(self, frame=None):
-            packets = self.stream.encode(frame)
-            if frame is None:
-                audio_done.set()
-            return packets
-
     @contextmanager
-    def recorded_container(*args, **kwargs):
+    def wrapped_container(*args, **kwargs):
         with open_container(*args, **kwargs) as container:
 
             def add_stream(*args, **kwargs):
                 stream = container.add_stream(*args, **kwargs)
-                return AudioStream(stream) if stream.type == "audio" else stream
+                return _AudioStreamProxy(stream, hook) if stream.type == "audio" else stream
 
-            yield SimpleNamespace(add_stream=add_stream, mux=container.mux)
+            yield SimpleNamespace(
+                add_stream=add_stream,
+                mux=container.mux,
+                start_encoding=container.start_encoding,
+            )
 
-    monkeypatch.setattr(av, "open", recorded_container)
-    return audio_done
+    monkeypatch.setattr(av, "open", wrapped_container)
+
+
+@pytest.fixture
+def audio_done(monkeypatch):
+    done = Event()
+
+    def hook(stream, frame):
+        packets = stream.encode(frame)
+        if frame is None:
+            done.set()
+        return packets
+
+    _install_audio_stream_proxy(monkeypatch, hook)
+    return done
 
 
 @pytest.mark.parametrize("encode_audio_first", [None, False, True])
@@ -161,6 +178,172 @@ def test_early_audio_preserves_decoded_media_and_timestamps(encode_audio_first) 
     np.testing.assert_array_equal(new_audio, old_audio)
     assert new_timing == old_timing
     assert new_audio_timing == old_audio_timing
+
+
+@pytest.fixture
+def audio_started(monkeypatch):
+    started = Event()
+
+    def hook(stream, frame):
+        if frame is not None:
+            started.set()
+        return stream.encode(frame)
+
+    _install_audio_stream_proxy(monkeypatch, hook)
+    return started
+
+
+def _mux_with_audio(frames, *, parallel_audio, **kwargs):
+    return mux_av_video_audio_bytes(
+        (av.VideoFrame.from_ndarray(frame, format="rgb24") for frame in frames),
+        width=24,
+        height=16,
+        fps=24,
+        audio_waveform=np.zeros((2, 8000), dtype=np.float32),
+        audio_sample_rate=24000,
+        video_codec_options={"threads": "1", "mbtree": "0"},
+        parallel_audio=parallel_audio,
+        **kwargs,
+    )
+
+
+def test_parallel_audio_is_byte_identical_to_serial() -> None:
+    frames = _frames()
+
+    serial = _mux_with_audio(frames, parallel_audio=False)
+    parallel = _mux_with_audio(frames, parallel_audio=True)
+
+    assert parallel == serial
+
+
+def test_parallel_audio_takes_precedence_over_audio_first() -> None:
+    frames = _frames()
+
+    serial = _mux_with_audio(frames, parallel_audio=False)
+    both = _mux_with_audio(frames, parallel_audio=True, encode_audio_first=True)
+
+    assert both == serial
+
+
+def test_parallel_audio_starts_before_video_frames_are_consumed(audio_started) -> None:
+    def video():
+        assert audio_started.wait(timeout=5), "AAC encoding did not overlap video encoding"
+        yield from (av.VideoFrame.from_ndarray(frame, format="rgb24") for frame in _frames())
+
+    assert mux_av_video_audio_bytes(
+        video(),
+        width=24,
+        height=16,
+        fps=24,
+        audio_waveform=np.zeros((2, 8000), dtype=np.float32),
+        audio_sample_rate=24000,
+        video_codec_options={"threads": "1", "mbtree": "0"},
+        parallel_audio=True,
+    )
+
+
+def test_parallel_audio_propagates_encoder_error(monkeypatch) -> None:
+    def hook(stream, frame):
+        raise RuntimeError("AAC encoder failed")
+
+    _install_audio_stream_proxy(monkeypatch, hook)
+
+    with pytest.raises(RuntimeError, match="AAC encoder failed"):
+        _mux_with_audio(_frames(), parallel_audio=True)
+
+
+def test_parallel_audio_joins_worker_before_closing_container(monkeypatch) -> None:
+    started = Event()
+    release = Event()
+    finished = Event()
+
+    def hook(stream, frame):
+        started.set()
+        assert release.wait(timeout=5), "audio worker was never released"
+        packets = stream.encode(frame)
+        if frame is None:
+            finished.set()
+        return packets
+
+    _install_audio_stream_proxy(monkeypatch, hook)
+
+    def video():
+        raise RuntimeError("video encoder failed")
+        yield  # pragma: no cover - makes this a generator
+
+    errors: list[BaseException] = []
+
+    def encode() -> None:
+        try:
+            mux_av_video_audio_bytes(
+                video(),
+                width=24,
+                height=16,
+                fps=24,
+                audio_waveform=np.zeros((2, 8000), dtype=np.float32),
+                audio_sample_rate=24000,
+                video_codec_options={"threads": "1", "mbtree": "0"},
+                parallel_audio=True,
+            )
+        except BaseException as exc:
+            errors.append(exc)
+
+    caller = threading.Thread(target=encode)
+    caller.start()
+    assert started.wait(timeout=5)
+    caller.join(timeout=0.2)
+    assert caller.is_alive(), "muxer finished while the audio worker was still encoding"
+    assert not finished.is_set()
+    release.set()
+    caller.join(timeout=5)
+    assert not caller.is_alive()
+    assert isinstance(errors[0], RuntimeError)
+    assert finished.is_set()
+    assert not any(thread.name == "vllm-omni-aac" for thread in threading.enumerate())
+
+
+def test_join_thread_retries_after_interrupt() -> None:
+    from vllm_omni.diffusion.utils.media_utils import _join_thread
+
+    release = Event()
+    finished = Event()
+
+    def work() -> None:
+        release.wait(timeout=5)
+        finished.set()
+
+    thread = threading.Thread(target=work)
+    thread.start()
+    real_join = thread.join
+    calls = []
+
+    def interrupting_join(timeout=None):
+        calls.append(timeout)
+        if len(calls) < 2:
+            raise KeyboardInterrupt
+        release.set()
+        return real_join(timeout)
+
+    thread.join = interrupting_join
+    with pytest.raises(KeyboardInterrupt):
+        _join_thread(thread)
+    assert len(calls) >= 2, "the interrupted join was not retried"
+    assert finished.is_set()
+    assert not thread.is_alive()
+
+
+def test_parallel_audio_skips_worker_without_audio() -> None:
+    result = mux_av_video_audio_bytes(
+        (av.VideoFrame.from_ndarray(frame, format="rgb24") for frame in _frames()),
+        width=24,
+        height=16,
+        fps=24,
+        video_codec_options={"threads": "1", "mbtree": "0"},
+        parallel_audio=True,
+    )
+
+    assert result
+    assert not any(thread.name == "vllm-omni-aac" for thread in threading.enumerate())
 
 
 def test_chunked_mp4_is_byte_identical_to_whole_mux() -> None:
