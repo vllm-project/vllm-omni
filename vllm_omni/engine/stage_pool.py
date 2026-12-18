@@ -305,10 +305,7 @@ class StagePool:
         # payload for the Talker), so those stages hold transfer resources
         # that need the same release RPC. Reuse the scheduler's predicate so
         # the two gates cannot drift apart.
-        self._has_native_mrv2_data_plane = uses_native_mrv2_data_plane(
-            model_config,
-            use_v2_model_runner=bool(getattr(model_config, "use_v2_model_runner", False)),
-        )
+        self._has_native_mrv2_data_plane = uses_native_mrv2_data_plane(model_config)
         # Per-replica release batching: ids waiting for the replica's next RPC
         # and the task sending them (also the strong reference keeping it alive).
         self._pending_releases: dict[int, dict[str, None]] = {}
