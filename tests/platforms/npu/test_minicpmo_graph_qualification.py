@@ -579,3 +579,21 @@ def test_compact_batch_checks_the_entire_kstep(monkeypatch, rows, wide_capacity,
 )
 def test_talker_prefill_bucket_rounds_live_lengths(length, bucket):
     assert prefill_graph.talker_prefill_bucket(length) == bucket
+
+
+def test_prefill_reload_keeps_graph_addresses_and_original_forward(monkeypatch):
+    from vllm_omni.platforms.npu.worker import thinker_prefill_w8a8 as prefill
+
+    layer = torch.nn.Linear(2, 2)
+    layer.mlp = SimpleNamespace(gate_up_proj=layer)
+    original = layer.forward
+    monkeypatch.setattr(prefill, "pack_gate_up", lambda w: (w.clone(), w.sum(1)))
+    assert prefill._pack_or_refresh([layer]) == 1
+    packed, scale = layer._minicpmo_w8a8_gate_up, layer._minicpmo_w8a8_weight_scale
+    with torch.no_grad():
+        layer.weight.fill_(7)
+    assert prefill._pack_or_refresh([layer]) == 1
+    assert layer._minicpmo_bf16_forward == original
+    assert layer._minicpmo_w8a8_gate_up is packed and layer._minicpmo_w8a8_weight_scale is scale
+    torch.testing.assert_close(packed, layer.weight)
+    torch.testing.assert_close(scale, layer.weight.sum(1))

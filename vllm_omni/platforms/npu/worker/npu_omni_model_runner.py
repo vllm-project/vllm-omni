@@ -324,15 +324,6 @@ class NPUOmniARModelRunner(NPUOmniV2RunnerMixin, OmniARModelRunner, NPUModelRunn
 
     def load_model(self, *args: Any, **kwargs: Any) -> None:
         OmniGPUModelRunner.load_model(self, *args, **kwargs)
-        if (
-            getattr(self.model, "_colocated_npu_duplex", False)
-            and self.lora_config is None
-            and (self.vllm_config.additional_config or {}).get("enable_prefill_w8a8") is True
-        ):
-            from .thinker_prefill_w8a8 import enable_thinker_prefill_w8a8
-
-            layers = enable_thinker_prefill_w8a8(self.model, self.vllm_config.parallel_config)
-            logger.info("MiniCPM-o duplex W8A8 prefill layers=%d", layers)
         if not getattr(self.model_state, "uses_ascend_attn_metadata", False):
             raise NotImplementedError(
                 "NPU Model Runner V2 needs a model state that builds Ascend attention "

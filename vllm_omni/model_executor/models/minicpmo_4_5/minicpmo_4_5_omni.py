@@ -2532,6 +2532,17 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
         # even when every logit is shifted by the same constant.
         return torch.softmax(logits, dim=-1)[:, chunk_eos_id]
 
+    def process_weights_after_loading(self) -> None:
+        if (
+            self._colocated_npu_duplex
+            and self.vllm_config.lora_config is None
+            and (self.vllm_config.additional_config or {}).get("enable_prefill_w8a8") is True
+        ):
+            from vllm_omni.platforms.npu.worker.thinker_prefill_w8a8 import enable_thinker_prefill_w8a8
+
+            layers = enable_thinker_prefill_w8a8(self, self.vllm_config.parallel_config)
+            logger.info("MiniCPM-o duplex W8A8 prefill layers=%d", layers)
+
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         """Load weights for all components of the omni model."""
         loaded_weights = set()
