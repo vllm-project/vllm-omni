@@ -232,7 +232,7 @@ In `DiffusionParallelConfig`:
 | `allgather_degree` | int | 1 | Number of GPUs for AllGather-KV sequence parallelism. Gathers K/V in an orthogonal group so every rank runs local-Q/global-KV attention. May be combined with `ulysses_degree`, but not with `ring_degree > 1`. |
 | `ulysses_mode` | str | `"strict"` | Ulysses attention mode. Set to `"advanced_uaa"` to handle arbitrary sequence lengths and head counts without padding. |
 | `ulysses_a2a_backend` | str | `"auto"` | Strict Ulysses all-to-all transport: `auto`, `nccl` or `copy_engine` (see below). On NPU, `copy_engine` selects platform SHMEM. |
-| `ulysses_overlap_chunks` | int | `0` | Overlap the copy-engine exchange with attention in this many head chunks; `0` disables. |
+| `ulysses_overlap_chunks` | int | `0` | Overlap Ulysses communication with attention in this many head chunks. CUDA uses equal-width chunks. [NPU HCCL](../../../design/feature/sequence_parallel.md#npu-chunked-hccl-overlap) also supports uneven chunks within each rank. Set to `0` to disable. |
 | `mask_sp_padding` | bool | `False` | When the sequence length is not divisible by the SP size, tokens are auto-padded with zeros. Set to `True` to mask those padding tokens (strict, but uses the slower varlen attention path); the default `False` leaves them unmasked, keeping the fast path with negligible numerical impact. |
 
 **Notes:**
@@ -256,6 +256,13 @@ vllm serve Qwen/Qwen-Image --omni --ulysses-degree 2 --ulysses-a2a-backend copy_
 
 On NPU, the flag retains the existing
 [NPU symmetric-memory requirements](../../../design/feature/sequence_parallel.md#npu-symmetric-memory-ulysses).
+
+For NPU overlap, strict Ulysses still requires equal head counts across ranks.
+Within each rank the chunk widths may differ by one. For example, 56 heads on
+8 ranks with `--ulysses-overlap-chunks 2` gives 3 heads followed by 4 on each
+rank. Each collective still exchanges equal sizes between peers without padding.
+The standard path runs if the smallest chunk falls below 3 MiB per peer or the
+first comparison with standard attention differs on any rank.
 
 `additional_config.hccl_expansion_mode` optionally selects the engine for
 Ulysses and AllGather-KV groups: `2` for AICPU or `3` for AIV. Omit it to keep

@@ -1389,18 +1389,17 @@ class Attention(nn.Module):
             return 0
         if query.dim() != 4 or query.shape[0] != 1 or key.shape != query.shape or value.shape != query.shape:
             return 0
-        if query.shape[2] % (sp_group.ulysses_world_size * chunks):
+        heads_per_rank, remainder = divmod(query.shape[2], sp_group.ulysses_world_size)
+        if remainder or chunks > heads_per_rank:
             return 0
         if query.device.type == "npu":
             # Each extra chunk adds one collective per tensor, and HCCL charges ~0.2 ms of fixed cost
             # per collective here. Splitting only pays when every chunk's per-peer slice is big enough
             # to dominate that cost; below the crossover the overlap hides less than it adds.
-            per_peer = query.shape[1] * (query.shape[2] // (sp_group.ulysses_world_size * chunks)) * query.shape[3]
-            if per_peer * query.element_size() < _NPU_OVERLAP_MIN_CHUNK_BYTES:
+            min_peer_elements = query.shape[1] * (heads_per_rank // chunks) * query.shape[3]
+            if min_peer_elements * query.element_size() < _NPU_OVERLAP_MIN_CHUNK_BYTES:
                 return 0
-        elif query.is_cuda and _is_nvidia_cuda():
-            pass
-        else:
+        elif not (query.is_cuda and _is_nvidia_cuda()) or heads_per_rank % chunks:
             return 0
         if _stream_capture_active(query.device.type):
             # Both runners keep host-side state that a replayed graph would not advance.

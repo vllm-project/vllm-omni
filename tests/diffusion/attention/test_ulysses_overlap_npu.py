@@ -8,6 +8,7 @@ helpers, and exercise the 3 MiB per-peer boundary, the graph-capture fallback, a
 the runner's buffer reuse across repeated calls with changing shapes.
 """
 
+from contextlib import nullcontext
 from types import SimpleNamespace
 
 import pytest
@@ -72,6 +73,16 @@ def test_npu_gate_three_mib_boundary(seq, expected):
     assert _gate(attention, strategy, tensor, metadata) == expected
 
 
+@pytest.mark.parametrize("seq, expected", [(4095, 0), (4096, 2), (9296, 2)])
+def test_npu_gate_uses_smallest_local_chunk_h3_sp8(seq, expected):
+    assert _gate(*_case(seq, heads=56, head_dim=128, world=8)) == expected
+
+
+@pytest.mark.parametrize("heads, chunks", [(57, 2), (56, 8)])
+def test_npu_gate_requires_equal_rank_shards_and_nonempty_chunks(heads, chunks):
+    assert _gate(*_case(12288, heads=heads, head_dim=128, world=8, chunks=chunks)) == 0
+
+
 def test_npu_gate_falls_back_during_graph_capture(monkeypatch):
     attention, strategy, tensor, metadata = _case(12288)
     monkeypatch.setattr(layer, "_stream_capture_active", lambda device_type: True)
@@ -102,6 +113,35 @@ def test_runner_reuses_buffers_for_the_same_layout_and_reallocates_on_change(mon
     runner._configure(128, 8, 64, 2, torch.bfloat16)
     assert runner.fwd_in[0] is not first_input
     assert runner.s == 128 and tuple(runner.output.shape) == (1, 128, 8, 64)
+
+
+@pytest.mark.parametrize("widths", [(3, 4), (2, 2, 3), (4, 4)])
+def test_npu_runner_reassembles_dense_heads_from_strided_qkv(monkeypatch, widths):
+    _stub_npu(monkeypatch)
+    npu = npu_overlap.torch.npu
+    npu.current_stream = lambda device: None
+    npu.stream = lambda stream: nullcontext()
+    pg = SimpleNamespace(group_name="g")
+    runner = npu_overlap.NPUOverlapUlysses(pg, device=torch.device("cpu"))
+    runner.stream.wait_event = lambda event: None
+    heads = 2 * sum(widths)
+    runner._configure(3, heads, 4, len(widths), torch.float32)
+    q, k, v = torch.arange(3 * 3 * heads * 4, dtype=torch.float32).reshape(1, 3, 3, heads, 4).unbind(2)
+    seen = []
+
+    def swap_peers(output, source, *, group, async_op):
+        assert group is pg and async_op and source.is_contiguous()
+        return SimpleNamespace(wait=lambda: output.copy_(source.flip(0)))
+
+    def attend(query, key, value):
+        seen.append(query.shape[2])
+        assert query.shape == key.shape == value.shape == (1, 6, seen[-1], 4)
+        return query + 2 * key + 3 * value
+
+    monkeypatch.setattr(npu_overlap.dist, "all_to_all_single", swap_peers)
+    out = runner.run(q, k, v, attend)
+    assert seen == list(widths)
+    assert torch.equal(out, q + 2 * k + 3 * v)
 
 
 def test_runner_cache_reuses_one_instance_across_shape_changes(monkeypatch):

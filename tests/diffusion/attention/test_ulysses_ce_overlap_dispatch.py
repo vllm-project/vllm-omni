@@ -42,9 +42,13 @@ def _case(**overrides):
         _sp_group=SimpleNamespace(ring_world_size=1, ulysses_world_size=2),
     )
     tensor = torch.empty(1, 8, 8, 16)
-    args = dict(query=_CudaTensor(tensor), key=_CudaTensor(tensor), value=_CudaTensor(tensor))
-    args["attn_metadata"] = AttentionMetadata()
-    args["use_paged_attention"] = False
+    args = dict(
+        query=_CudaTensor(tensor),
+        key=_CudaTensor(tensor),
+        value=_CudaTensor(tensor),
+        attn_metadata=AttentionMetadata(),
+        use_paged_attention=False,
+    )
     for name, value in overrides.items():
         target = attention if hasattr(attention, name) else strategy if hasattr(strategy, name) else None
         if target is None:
@@ -83,6 +87,13 @@ def test_ineligible_layers_keep_the_standard_path(monkeypatch, overrides):
     assert layer.Attention._ulysses_ce_overlap_chunks(attention, strategy, **args) == 0
 
 
+def test_cuda_still_requires_equal_head_chunks(monkeypatch):
+    monkeypatch.setattr(layer, "get_ulysses_mode", lambda default: "strict")
+    qkv = _CudaTensor(torch.empty(1, 8, 6, 16))
+    attention, strategy, args = _case(query=qkv, key=qkv, value=qkv)
+    assert layer.Attention._ulysses_ce_overlap_chunks(attention, strategy, **args) == 0
+
+
 def test_non_strict_mode_keeps_the_standard_path(monkeypatch):
     monkeypatch.setattr(layer, "get_ulysses_mode", lambda default: "advanced_uaa")
     attention, strategy, args = _case()
@@ -108,7 +119,12 @@ def test_eligible_layer_runs_local_attention_per_chunk(monkeypatch):
     metadata = AttentionMetadata()
     calls = []
     attention._with_kv_cache_dtype = lambda m: m
-    attention._run_local_attention = lambda q, k, v, m: calls.append(m) or q
+
+    def local_attention(q, k, v, m):
+        calls.append(m)
+        return q
+
+    attention._run_local_attention = local_attention
 
     def runner(pg, query, key, value, attn_fn, *, chunks):
         assert pg == "pg" and chunks == 2
