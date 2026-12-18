@@ -66,6 +66,15 @@ class VaeTileAdmissionError(RuntimeError):
         self.report = report
 
 
+def check_probe_budget(budget: VaeTileBudget, margin: int) -> None:
+    required = budget.peak_headroom_bytes + margin
+    if budget.limit_bytes <= required:
+        raise VaeTileAdmissionError(
+            "Insufficient headroom for a VAE tile probe",
+            AdmissionReport({}, budget.limit_bytes, budget.peak_headroom_bytes, required, limited_by="memory"),
+        )
+
+
 def select_k(count: int, *, budget: int, estimate: Callable[[int], int], requested: BatchSize) -> int:
     """Search only feasible candidates. Include non-power-of-two groups and actual tails."""
     upper = count if requested == "auto" else min(requested, count)
@@ -96,6 +105,7 @@ def plan_batches(
     A singleton estimate screens large allocations before any larger probe.
     A nonlinear measured peak can reduce auto K further. No OOM-driven search.
     """
+    check_probe_budget(budget, margin)
     costs = {(key, 1): measure(key, 1) for key in counts}
     sizes = dict.fromkeys(counts, 1)
     fixed = budget.peak_headroom_bytes + sum(max(ns) * costs[key, 1].output_bytes for key, ns in counts.items())
@@ -110,7 +120,6 @@ def plan_batches(
                 cost = cost or costs[key, 1]
                 peaks.append(int(cost.peak_bytes * scale * (1 + ratio)) + margin)
                 staging = max(staging, cost.staging_bytes * scale)
-        # Only one batch is live at a time. Graph allocations persist across shapes.
         return fixed + (sum(peaks) + staging if graph else max(peaks)), fixed + staging
 
     limited = False

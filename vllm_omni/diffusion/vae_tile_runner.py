@@ -20,6 +20,7 @@ from vllm_omni.diffusion.vae_tile_admission import (
     VaeTileAdmissionError,
     VaeTileBudget,
     batch_extents,
+    check_probe_budget,
     parse_batch_size,
     plan_batches,
 )
@@ -47,7 +48,6 @@ class VaeTileLimits:
 
 
 def packed_signature(tensor: torch.Tensor) -> Hashable:
-    # Singleton axes may have zero stride after expand without changing any address.
     strides = tuple(0 if size == 1 else stride for size, stride in zip(tensor.shape, tensor.stride(), strict=True))
     return tuple(tensor.shape), strides, tensor.dtype, tensor.device
 
@@ -115,6 +115,8 @@ class _Prepared:
     generation: int
     signatures: frozenset[Hashable]
     report: AdmissionReport
+    max_tiles: Mapping[Hashable, int]
+    extents: Mapping[Hashable, set[int]]
 
 
 class VaeTileRunner:
@@ -213,9 +215,21 @@ class VaeTileRunner:
             groups.setdefault(self.batch_key(task), []).append(task)
         return groups
 
-    def _plan(self, tasks: Sequence[TileTask], sizes: Mapping[Hashable, int]):
-        for key, group in self._groups(tasks).items():
-            k = sizes.get(key, 1) if self.limits.batch_size == "auto" else self.limits.batch_size
+    def _plan(self, tasks: Sequence[TileTask]):
+        groups = self._groups(tasks)
+        prepared = self._prepared
+        if prepared is None and self.limits.batch_size != 1:
+            raise VaeTileAdmissionError("Tile batching requires preparation")
+        sizes = prepared.report.batch_sizes if prepared else {}
+        if prepared:
+            for key, group in groups.items():
+                if len(group) > prepared.max_tiles.get(key, 0):
+                    raise VaeTileAdmissionError("Tile group exceeds the prepared profile")
+                k = sizes[key]
+                if not batch_extents({len(group)}, k).issubset(prepared.extents[key]):
+                    raise VaeTileAdmissionError("Unmeasured tile batch extent")
+        for key, group in groups.items():
+            k = sizes.get(key, 1)
             for start in range(0, len(group), k):
                 yield k, group[start : start + k]
 
@@ -250,7 +264,7 @@ class VaeTileRunner:
 
     def prepare(
         self,
-        examples: Sequence[Sequence[TileTask]],
+        examples: Sequence[Sequence[TileTask]] | Callable[[], Sequence[Sequence[TileTask]]],
         budget: VaeTileBudget,
         authorization: CaptureAuthorization,
         *,
@@ -261,10 +275,13 @@ class VaeTileRunner:
         authorization.require_active()
         with self._exclusive():
             self._check_live()
-            if not examples:
-                raise ValueError("prepare() needs at least one bounded example")
             self._release("prepare")
             try:
+                check_probe_budget(budget, margin_bytes)
+                if callable(examples):
+                    examples = examples()
+                if not examples:
+                    raise ValueError("prepare() needs at least one bounded example")
                 return self._prepare(examples, budget, authorization, margin_ratio, margin_bytes)
             except BaseException:
                 self._release("prepare_failed")
@@ -297,8 +314,9 @@ class VaeTileRunner:
             counts, measure, self.limits.batch_size, budget, self.contract.capture_safe, ratio, margin
         )
         samples: dict[Hashable, list[TileTask]] = {}
-        for key, lengths in counts.items():
-            for count in batch_extents(lengths, report.batch_sizes[key]):
+        extents = {key: batch_extents(lengths, report.batch_sizes[key]) for key, lengths in counts.items()}
+        for key, sizes in extents.items():
+            for count in sizes:
                 chunk = groups[key][:count]
                 samples.setdefault(packed_signature(self.pack(chunk).tensor), chunk)
         if self.contract.capture_safe:
@@ -315,15 +333,17 @@ class VaeTileRunner:
                         replace(report, measured_peak_bytes=measured, limited_by="memory"),
                     )
             report = replace(report, measured_peak_bytes=measured)
-        self._prepared = _Prepared(self.generation, frozenset(samples), report)
+        self._prepared = _Prepared(
+            self.generation, frozenset(samples), report, {key: max(ns) for key, ns in counts.items()}, extents
+        )
         return report
 
     def _run_tensor(self, packed: torch.Tensor) -> torch.Tensor:
         """Execute exactly one packed input. Never plan, profile or capture here."""
         prepared = self._prepared
         if prepared and packed_signature(packed) not in prepared.signatures:
-            self._signature_miss = True
-        elif prepared and self.contract.capture_safe:
+            raise VaeTileAdmissionError("Packed signature was not prepared")
+        if prepared and self.contract.capture_safe:
             self._replays += 1
             return self.backend.replay(packed)
         return self._execute_tensor(packed)
@@ -352,16 +372,12 @@ class VaeTileRunner:
 
     def _planned_groups(self, tasks: list[TileTask]) -> Iterator[list[TileTask]]:
         prepared = self._prepared
-        sizes = prepared.report.batch_sizes if prepared else {}
         reason = None if prepared else "unprepared"
         full = tail = self._replays = 0
-        self._signature_miss = False
-        for k, group in self._plan(tasks, sizes):
+        for k, group in self._plan(tasks):
             yield group
             full += int(len(group) == k)
             tail += int(len(group) < k)
-        if self._signature_miss:
-            reason = "signature_miss"
         total = full + tail
         self.last_run = dict(
             tiles=len(tasks),

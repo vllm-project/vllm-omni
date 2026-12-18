@@ -357,6 +357,7 @@ def test_execute_releases_copied_buffers(monkeypatch, boundary: str, return_view
 
 
 def test_execute_dispatches_packed_batches_and_single_tail(monkeypatch):
+    from tests.helpers.vae_tile_controlled_backend import ControlledBackend, prepare_tiles
     from vllm_omni.diffusion.vae_tile_runner import VaeTileContract, VaeTileLimits, VaeTileRunner
 
     executor = DistributedVaeExecutor()
@@ -367,6 +368,7 @@ def test_execute_dispatches_packed_batches_and_single_tail(monkeypatch):
     class BatchOperator(E2EOperator):
         planner = VaeTileRunner(
             runner_id="dispatch",
+            backend=ControlledBackend(),
             device=torch.device("cpu"),
             execute_fn=lambda x: x,
             contract=VaeTileContract("decode", True, False, "none", True, 0),
@@ -394,6 +396,8 @@ def test_execute_dispatches_packed_batches_and_single_tail(monkeypatch):
             )
 
     inputs = torch.arange(24, dtype=torch.float32).reshape(1, 1, 1, 4, 6)
-    result = executor.execute(inputs, BatchOperator(), broadcast_result=False)
+    op = BatchOperator()
+    prepare_tiles(op.planner, op.split(inputs)[0])
+    result = executor.execute(inputs, op, broadcast_result=False)
     assert calls == [("many", (5, 1, 1, 2, 2)), ("single", 5)]
     torch.testing.assert_close(result, inputs + 1)
