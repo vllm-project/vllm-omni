@@ -174,8 +174,17 @@ def test_single_file_config_preserves_h3_architecture_and_reference_inputs(tmp_p
     assert config.supports_mixed_reference_inputs
 
 
-@pytest.mark.parametrize("filename", ["hybrid.safetensors", "glm_image.safetensors"])
-def test_single_file_resolves_serving_stage_without_hub_discovery(tmp_path, checkpoint_tensors, monkeypatch, filename):
+@pytest.mark.parametrize(
+    ("filename", "selected_class", "frontend_class"),
+    [
+        ("hybrid.safetensors", "MiniMaxH3Pipeline", "MiniMaxH3Pipeline"),
+        ("glm_image.safetensors", "MiniMaxH3Pipeline", "MiniMaxH3Pipeline"),
+        ("hybrid.safetensors", "AnimaPipeline", None),
+    ],
+)
+def test_single_file_resolves_serving_stage_without_hub_discovery(
+    tmp_path, checkpoint_tensors, monkeypatch, filename, selected_class, frontend_class
+):
     def unexpected_discovery(*args, **kwargs):
         pytest.fail("single-file H3 must not resolve its local filename as a Hub repository")
 
@@ -186,7 +195,7 @@ def test_single_file_resolves_serving_stage_without_hub_discovery(tmp_path, chec
         str(path),
         trust_remote_code=False,
         deploy_config_path=None,
-        cli_overrides={"model_class_name": "MiniMaxH3Pipeline"},
+        cli_overrides={"model_class_name": selected_class},
         stage_overrides=None,
         strategy_config_path=None,
     )
@@ -199,8 +208,10 @@ def test_single_file_resolves_serving_stage_without_hub_discovery(tmp_path, chec
     engine._config_resolution = resolved
     engine._diffusion_od_config_view = None
     od_config = engine.get_diffusion_od_config()
-    assert od_config.model_class_name == "MiniMaxH3Pipeline"
-    assert should_preserve_reference_image_size(od_config.model_class_name, model=str(path))
+    assert od_config.model_class_name == frontend_class
+    assert should_preserve_reference_image_size(od_config.model_class_name, model=str(path)) is (
+        frontend_class is not None
+    )
 
 
 @pytest.mark.parametrize(
@@ -408,7 +419,7 @@ def _single_file_pipeline_inputs(tmp_path, checkpoint_tensors, monkeypatch, **op
         model_class_name="MiniMaxH3Pipeline",
         task_type="fl2va",
         model_loaded={"text_encoder": False, "vae_encoder": True},
-        custom_pipeline_args={"base_model": str(base)},
+        custom_pipeline_args={"base_model": str(base)} | options.pop("custom_pipeline_args", {}),
         **options,
     )
     config.enrich_config()
@@ -423,9 +434,10 @@ def _single_file_pipeline_inputs(tmp_path, checkpoint_tensors, monkeypatch, **op
         ("lora_backend", "distill", "--lora-backend distill"),
         ("quantization_config", "fp8", "DiT quantization"),
         ("hsdp_weight_load_strategy", "pre_sharded", "hsdp_weight_load_strategy=pre_sharded"),
-        ("additional_config", {"transformer_checkpoint": "merged/transformer"}, "transformer_checkpoint"),
+        ("additional_config", {"transformer_checkpoint": ""}, "transformer_checkpoint"),
+        ("custom_pipeline_args", {"pipeline_class": "pkg.MiniMaxH3Pipeline"}, "custom_pipeline_args.pipeline_class"),
         ("additional_config", {"minimax_h3_file_backed_offload": True}, "minimax_h3_file_backed_offload"),
-        ("additional_config", {"minimax_h3_adaln_online": True}, "minimax_h3_adaln_online"),
+        ("additional_config", {"minimax_h3_adaln_online": 0}, "minimax_h3_adaln_online"),
     ],
 )
 def test_single_file_rejects_incompatible_options_before_resolving_components(

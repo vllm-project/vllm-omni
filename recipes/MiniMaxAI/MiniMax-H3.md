@@ -659,9 +659,9 @@ vllm-omni serve /models/10eros-max/10Eros_Max_h3_TURBO-hybrid_beta5.safetensors 
 - These options are rejected at startup with a single file: `--lora-path`,
   `--lora-backend distill`, `--controlnet-model-path`, DiT quantization,
   `transformer_checkpoint`, file-backed DiT offload,
-  `minimax_h3_adaln_online`, pre-sharded HSDP weights and a
-  `--diffusion-load-format` other than `default`. Request LoRA adapters are
-  rejected per request. The
+  `minimax_h3_adaln_online`, pre-sharded HSDP weights, a `pipeline_class` in
+  `--custom-pipeline-args` and a `--diffusion-load-format` other than
+  `default`. Request LoRA adapters are rejected per request. The
   [disaggregated deployments](MiniMax-H3-Disaggregated.md) need a component
   tree.
 - Validated with one replica on NVIDIA L40S 46 GB with TP2 +

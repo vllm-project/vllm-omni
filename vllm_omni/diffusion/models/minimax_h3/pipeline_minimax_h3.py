@@ -1438,9 +1438,10 @@ class MiniMaxH3Pipeline(
                 "--controlnet-model-path": od_config.controlnet_model_path,
                 "--lora-path": od_config.lora_path,
                 "--lora-backend distill": od_config.lora_backend == LoRABackend.DISTILL,
-                "transformer_checkpoint": additional_config.get("transformer_checkpoint"),
+                "transformer_checkpoint": additional_config.get("transformer_checkpoint") is not None,
+                "custom_pipeline_args.pipeline_class": "pipeline_class" in (od_config.custom_pipeline_args or {}),
                 "minimax_h3_file_backed_offload": file_backed,
-                "minimax_h3_adaln_online": additional_config.get("minimax_h3_adaln_online"),
+                "minimax_h3_adaln_online": additional_config.get("minimax_h3_adaln_online", False) is not False,
                 "DiT quantization": _resolve_component_quant_config(od_config.quantization_config, "transformer"),
                 "hsdp_weight_load_strategy=pre_sharded": od_config.hsdp_weight_load_strategy == "pre_sharded",
             }
