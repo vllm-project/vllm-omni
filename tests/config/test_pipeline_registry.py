@@ -211,6 +211,16 @@ def test_wan_egd_topology_and_deploy_wiring():
     assert deploy.stages[1].output_connectors == {"to_stage_2": "wan_latent_connector"}
     assert deploy.stages[2].input_connectors == {"from_stage_1": "wan_latent_connector"}
 
+    eg_cpu = load_deploy_config("vllm_omni/deploy/wan2_2_eg_cpu_nixl.yaml")
+    assert eg_cpu.pipeline == "wan2_2_eg"
+    assert eg_cpu.connectors is not None
+    assert set(eg_cpu.connectors) == {"wan_encode_connector"}
+    assert [stage.devices for stage in eg_cpu.stages] == ["cpu", "0,1,2,3"]
+    assert eg_cpu.stages[0].num_replicas == 1
+    assert eg_cpu.stages[0].tensor_parallel_size == 1
+    assert eg_cpu.stages[1].num_replicas == 2
+    assert eg_cpu.stages[1].tensor_parallel_size == 4
+
 
 def test_omni_pipelines_sorted_alphabetically():
     """OMNI_PIPELINES keys must stay sorted (case-insensitive) by model_type."""
