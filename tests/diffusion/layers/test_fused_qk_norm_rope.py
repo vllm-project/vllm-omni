@@ -134,6 +134,41 @@ def test_fused_qk_norm_rope_interleaved(strided):
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 @pytest.mark.skipif(not HAS_TRITON, reason="Triton required")
+@pytest.mark.parametrize("strided", [False, True])
+def test_fused_qk_norm_rope_interleaved_partial_rotary(strided):
+    """Interleaved register pair swap must preserve partial RoPE (rotary_dim < head_dim)
+    and leave the unrotated suffix ``dims >= rotary_dim`` untouched."""
+    from vllm_omni.diffusion.layers.fused_qk_norm_rope import (
+        _eager_qk_norm_rope,
+        _launch_fused_qk_norm_rope,
+        fused_qk_norm_rope,
+    )
+
+    torch.manual_seed(19)
+    seq_len, heads = 257, 14
+    if strided:
+        qkv = torch.randn(seq_len, heads * _HEAD_DIM * 3, device="cuda", dtype=torch.bfloat16)
+        q = qkv[:, : heads * _HEAD_DIM].view(seq_len, heads, _HEAD_DIM)
+        k = qkv[:, heads * _HEAD_DIM : 2 * heads * _HEAD_DIM].view(seq_len, heads, _HEAD_DIM)
+    else:
+        q = torch.randn(seq_len, heads, _HEAD_DIM, device="cuda", dtype=torch.bfloat16)
+        k = torch.randn(seq_len, heads, _HEAD_DIM, device="cuda", dtype=torch.bfloat16)
+    q_weight = torch.randn(_HEAD_DIM, device="cuda", dtype=torch.bfloat16)
+    k_weight = torch.randn(_HEAD_DIM, device="cuda", dtype=torch.bfloat16)
+    freqs = torch.randn(seq_len, _ROTARY_DIM // 2, device="cuda", dtype=torch.float32)
+    rope_table = torch.cat((torch.cos(freqs), torch.sin(freqs)), dim=-1).to(torch.bfloat16)
+
+    expected = _eager_qk_norm_rope(q, k, q_weight, k_weight, rope_table, _EPS, _HEAD_DIM, _ROTARY_DIM, True)
+    via_op = fused_qk_norm_rope(q, k, q_weight, k_weight, rope_table, _EPS, interleaved=True)
+    via_launcher = _launch_fused_qk_norm_rope(q, k, q_weight, k_weight, rope_table, _EPS, interleaved=True)
+    for a, b, e in zip(via_op, via_launcher, expected):
+        assert torch.equal(a, b)
+        torch.testing.assert_close(a, e, atol=0.0625, rtol=0.02)
+        torch.testing.assert_close(a[..., _ROTARY_DIM:], e[..., _ROTARY_DIM:], atol=0.0625, rtol=0.02)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.skipif(not HAS_TRITON, reason="Triton required")
 def test_fused_qk_norm_rope_half_split_general_dim():
     """head_dim=120 off the MiniMax-H3 128 pin, half-split pairing.
 
