@@ -10,7 +10,7 @@ import pytest
 import torch
 from PIL import Image
 
-from vllm_omni.diffusion.data import AttentionConfig, AttentionSpec, OmniDiffusionConfig
+from vllm_omni.diffusion.data import AttentionConfig, AttentionScheduleConfig, AttentionSpec, OmniDiffusionConfig
 from vllm_omni.diffusion.models.minimax_h3 import fasth3_checkpoint
 from vllm_omni.diffusion.models.minimax_h3.fasth3_checkpoint import FastH3CheckpointSpec, FastH3OmniCheckpointSpec
 from vllm_omni.diffusion.models.minimax_h3.lora import TurboSpec
@@ -240,6 +240,65 @@ def test_omni_serving_rejects_tile128_on_ascend(monkeypatch, mocker):
     )
     with pytest.raises(ValueError, match="64-token tiles only"):
         FastH3OmniCheckpointSpec().check_serving_contract(partition="ref2va", od_config=config)
+
+
+@pytest.mark.parametrize("where", ["base", "scheduled"])
+@pytest.mark.parametrize("provider", ["triton", "flashinfer", "cudnn", "fastvideo"])
+def test_omni_serving_refuses_a_cuda_only_provider_on_ascend(monkeypatch, mocker, where, provider):
+    """A named CUDA provider must be refused, not admitted and then served densely.
+
+    Only ``auto`` returns early on an Ascend part, because that is the lane that
+    genuinely takes the MindIE SD route or dense SDPA.  Every named provider has
+    to reach the resolver: these four are CUDA kernels, and letting one through
+    admission would start the server and then hand a checkpoint that pins its
+    own sparsity to dense SDPA on the first forward, which is the exact failure
+    this route exists to prevent.  @amy-why-3459 found this by reproducing it on
+    the base spec and on a schedule profile, so both are covered here.
+    """
+    device = mocker.Mock(spec=torch.device, type="npu")
+    monkeypatch.setattr("vllm_omni.diffusion.models.minimax_h3.fasth3_checkpoint.get_local_device", lambda: device)
+    monkeypatch.delenv("VLLM_OMNI_FASTH3_ASCEND_EXPERIMENT", raising=False)
+    spec = AttentionSpec(backend="FASTVIDEO_VSA", fastvideo_vsa_provider=provider)
+    if where == "base":
+        config = OmniDiffusionConfig(diffusion_attention_config=AttentionConfig(default=spec))
+    else:
+        # The base spec stays on auto so the base check passes and the profile is
+        # what raises; otherwise this would retest the base path twice.
+        config = OmniDiffusionConfig(
+            diffusion_attention_config=AttentionConfig(default=AttentionSpec(backend="FASTVIDEO_VSA")),
+            diffusion_attention_schedule=AttentionScheduleConfig(
+                profiles={"sparse": AttentionConfig(default=spec)},
+                default=[{"start": 0, "end": 1, "profile": "sparse"}],
+            ),
+        )
+    with pytest.raises(ValueError, match="CUDA-only"):
+        FastH3OmniCheckpointSpec().check_serving_contract(partition="ref2va", od_config=config)
+
+
+@pytest.mark.parametrize("where", ["base", "scheduled"])
+def test_omni_serving_admits_auto_on_ascend(monkeypatch, mocker, where):
+    """The control for the refusal above: ``auto`` is still admitted.
+
+    With the experiment unset, an Ascend deployment on ``auto`` takes dense SDPA
+    or, since #11859, the MindIE SD route.  Neither is this resolution's to
+    judge, so admission must stay silent rather than refuse a configuration the
+    platform supports.
+    """
+    device = mocker.Mock(spec=torch.device, type="npu")
+    monkeypatch.setattr("vllm_omni.diffusion.models.minimax_h3.fasth3_checkpoint.get_local_device", lambda: device)
+    monkeypatch.delenv("VLLM_OMNI_FASTH3_ASCEND_EXPERIMENT", raising=False)
+    spec = AttentionSpec(backend="FASTVIDEO_VSA")
+    if where == "base":
+        config = OmniDiffusionConfig(diffusion_attention_config=AttentionConfig(default=spec))
+    else:
+        config = OmniDiffusionConfig(
+            diffusion_attention_config=AttentionConfig(default=spec),
+            diffusion_attention_schedule=AttentionScheduleConfig(
+                profiles={"sparse": AttentionConfig(default=spec)},
+                default=[{"start": 0, "end": 1, "profile": "sparse"}],
+            ),
+        )
+    FastH3OmniCheckpointSpec().check_serving_contract(partition="ref2va", od_config=config)
 
 
 def test_omni_serving_resolves_its_base_with_bf16_whatever_the_dtype(mocker):

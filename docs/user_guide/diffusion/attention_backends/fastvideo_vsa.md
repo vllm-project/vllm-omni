@@ -264,13 +264,25 @@ fail inside the operator. A device whose SoC version cannot be read is allowed
 through with a warning.
 
 Layers without a VSA gate (the token refiner) keep the dense path on this
-platform, as they do on CUDA. A 128-token layout does not: the Ascend operator
-runs 64-token tiles only, so FastH3 Omni's tile128 configuration, which the
-CUDA and XPU providers serve sparsely, is rejected at startup here rather than
-served densely. The checkpoint pins `FASTVIDEO_VSA` and tile128, and its
-serving contract resolves that provider while the pipeline is built, so the
-rejection happens before the server accepts a request. FastH3 Omni therefore
-remains unsupported on Ascend; only the 64-token route runs.
+platform, as they do on CUDA.
+
+A 128-token layout is the in-tree operator's limit, not the platform's, so
+which configurations work depends on what the deployment asks for:
+
+- `fastvideo_vsa_provider: npu` runs the in-tree operator, which takes
+  64-token tiles only. FastH3 Omni pins tile128, so naming this provider for
+  it is rejected while the pipeline is built, before the server accepts a
+  request, rather than served densely. The checkpoint pins `FASTVIDEO_VSA` and
+  tile128, and its serving contract resolves the provider on the worker's
+  device.
+- `fastvideo_vsa_provider: auto` leaves the routing alone. A 128-token layout
+  is admitted and runs on dense SDPA.
+- With `VLLM_OMNI_FASTH3_ASCEND_EXPERIMENT` set, the MindIE SD route takes the
+  request and serves tile128 sparsely. It wins over a named `npu` provider,
+  both at startup and on the first forward.
+
+So FastH3 Omni is supported on Ascend through the MindIE SD route; what the
+in-tree 64-token operator cannot do is run its tile128 layout.
 
 ## Automatic provider selection
 
