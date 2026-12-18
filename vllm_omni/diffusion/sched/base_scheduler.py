@@ -224,14 +224,26 @@ class BaseScheduler(ABC):
         # Second, schedule WAITING requests while capacity remains.
         deferred: list[str] = []
         waiting_budget = len(self._waiting)
+        max_lookahead = self._max_incompatible_lookahead()
+        skipped_incompatible = False
+        lookahead_remaining = 0
         while self._waiting and waiting_budget and len(self._running) < self.max_num_running_reqs:
             waiting_budget -= 1
             request_id = self._waiting[0]
             state = self._request_states.get(request_id)
-            if state is None:
+            if state is None or state.is_finished():
                 self._waiting.popleft()
                 continue
+            if skipped_incompatible:
+                if lookahead_remaining <= 0:
+                    break
+                lookahead_remaining -= 1
             if not self._can_schedule_waiting(state):
+                if not skipped_incompatible and max_lookahead > 0 and self._can_accept_more_for_current_batch():
+                    skipped_incompatible = True
+                    lookahead_remaining = max_lookahead
+                    deferred.append(self._waiting.popleft())
+                    continue
                 break
 
             diffusion_kv_metadata: DiffusionKVMetadata | None = None
@@ -785,6 +797,18 @@ class BaseScheduler(ABC):
                 "paged_scheduler Diffusion KV does not accept legacy dense KV payloads; "
                 f"clear these fields before admission: {fields_text}"
             )
+
+    def _max_incompatible_lookahead(self) -> int:
+        """Maximum queue entries to inspect past one incompatible waiting request.
+
+        Returns 0 by default (strict arrival-order admission). Subclasses may
+        opt in to bounded lookahead past a single live incompatible request.
+        """
+        return 0
+
+    def _can_accept_more_for_current_batch(self) -> bool:
+        """Return whether the active batch can accept additional compatible requests."""
+        return bool(self._running) and self._current_sampling_params_key() is not None
 
     def _can_schedule_waiting(self, state: SchedulerRequestState) -> bool:
         if not self._running:

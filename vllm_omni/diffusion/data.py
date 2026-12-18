@@ -1441,6 +1441,12 @@ class OmniDiffusionConfig:
     # 0 disables admission. None resolves to
     # HSDP_DATA_PARALLEL_DEFAULT_BATCH_WAIT_MS with hsdp_data_parallel, else 0.
     request_batch_max_wait_ms: float | None = None
+    # Opt-in whole-request batching lookahead: when enabled and max_num_seqs > 1,
+    # RequestScheduler may skip past one incompatible waiting request to fill
+    # remaining slots with compatible requests (scanning at most max_num_seqs
+    # entries and stopping at a second live incompatible request), while keeping
+    # the skipped request at the head of the queue for the next batch.
+    request_batch_allow_skip_incompatible: bool = False
 
     # Supplementary model specific parameters
     extras: dict[str, Any] = field(default_factory=dict)

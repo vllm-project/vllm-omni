@@ -1657,6 +1657,229 @@ class TestRequestScheduler:
         assert second.num_running_reqs == 1
         assert second.num_waiting_reqs == 1
 
+    def test_lookahead_batches_compatible_requests_and_gives_skipped_next_turn(self) -> None:
+        scheduler = RequestScheduler()
+        scheduler.initialize(_scheduler_config(max_num_seqs=3, request_batch_allow_skip_incompatible=True))
+
+        req_id_a = scheduler.add_request(_make_request("a"))
+        req_id_b = scheduler.add_request(
+            OmniDiffusionRequest(
+                prompt="prompt_b",
+                sampling_params=OmniDiffusionSamplingParams(width=768),
+                request_id="b",
+            )
+        )
+        req_id_c = scheduler.add_request(_make_request("c"))
+
+        first = scheduler.schedule()
+        assert _new_ids(first) == [req_id_a, req_id_c]
+        assert first.num_running_reqs == 2
+        assert first.num_waiting_reqs == 1
+
+        # A new request compatible with A arrives while A+C runs; B must still start next.
+        req_id_d = scheduler.add_request(_make_request("d"))
+        req_id_e = scheduler.add_request(
+            OmniDiffusionRequest(
+                prompt="prompt_e",
+                sampling_params=OmniDiffusionSamplingParams(width=768),
+                request_id="e",
+            )
+        )
+
+        scheduler.update_from_output(
+            first,
+            BatchRunnerOutput.from_list([_make_request_output(req_id_a), _make_request_output(req_id_c)]),
+        )
+        second = scheduler.schedule()
+        assert _new_ids(second) == [req_id_b, req_id_e]
+        assert second.num_running_reqs == 2
+        assert second.num_waiting_reqs == 1
+
+        scheduler.update_from_output(
+            second,
+            BatchRunnerOutput.from_list([_make_request_output(req_id_b), _make_request_output(req_id_e)]),
+        )
+        third = scheduler.schedule()
+        assert _new_ids(third) == [req_id_d]
+        assert third.num_running_reqs == 1
+        assert third.num_waiting_reqs == 0
+
+    def test_lookahead_cancelled_skipped_request_yields_to_oldest_live_request(self) -> None:
+        scheduler = RequestScheduler()
+        scheduler.initialize(_scheduler_config(max_num_seqs=3, request_batch_allow_skip_incompatible=True))
+
+        req_id_a = scheduler.add_request(_make_request("a"))
+        req_id_b = scheduler.add_request(
+            OmniDiffusionRequest(
+                prompt="prompt_b",
+                sampling_params=OmniDiffusionSamplingParams(width=768),
+                request_id="b",
+            )
+        )
+        req_id_c = scheduler.add_request(_make_request("c"))
+
+        first = scheduler.schedule()
+        assert _new_ids(first) == [req_id_a, req_id_c]
+
+        req_id_d = scheduler.add_request(_make_request("d"))
+        scheduler.finish_requests(req_id_b, DiffusionRequestStatus.FINISHED_ABORTED)
+
+        scheduler.update_from_output(
+            first,
+            BatchRunnerOutput.from_list([_make_request_output(req_id_a), _make_request_output(req_id_c)]),
+        )
+        second = scheduler.schedule()
+        assert _new_ids(second) == [req_id_d]
+        assert second.num_running_reqs == 1
+        assert second.num_waiting_reqs == 0
+
+    def test_lookahead_stops_at_second_live_incompatible_request(self) -> None:
+        scheduler = RequestScheduler()
+        scheduler.initialize(_scheduler_config(max_num_seqs=3, request_batch_allow_skip_incompatible=True))
+
+        req_id_a = scheduler.add_request(_make_request("a"))
+        req_id_b = scheduler.add_request(
+            OmniDiffusionRequest(
+                prompt="prompt_b",
+                sampling_params=OmniDiffusionSamplingParams(width=768),
+                request_id="b",
+            )
+        )
+        req_id_d = scheduler.add_request(
+            OmniDiffusionRequest(
+                prompt="prompt_d",
+                sampling_params=OmniDiffusionSamplingParams(height=768),
+                request_id="d",
+            )
+        )
+        req_id_c = scheduler.add_request(_make_request("c"))
+
+        first = scheduler.schedule()
+        assert _new_ids(first) == [req_id_a]
+        assert first.num_running_reqs == 1
+        assert first.num_waiting_reqs == 3
+        assert list(scheduler._waiting) == [req_id_b, req_id_d, req_id_c]
+
+    def test_lookahead_stops_when_batch_is_full_and_preserves_skipped_front(self) -> None:
+        scheduler = RequestScheduler()
+        scheduler.initialize(_scheduler_config(max_num_seqs=3, request_batch_allow_skip_incompatible=True))
+
+        req_id_a = scheduler.add_request(_make_request("a"))
+        req_id_b = scheduler.add_request(
+            OmniDiffusionRequest(
+                prompt="prompt_b",
+                sampling_params=OmniDiffusionSamplingParams(width=768),
+                request_id="b",
+            )
+        )
+        req_id_c1 = scheduler.add_request(_make_request("c1"))
+        req_id_c2 = scheduler.add_request(_make_request("c2"))
+        req_id_c3 = scheduler.add_request(_make_request("c3"))
+
+        first = scheduler.schedule()
+        assert _new_ids(first) == [req_id_a, req_id_c1, req_id_c2]
+        assert list(scheduler._waiting) == [req_id_b, req_id_c3]
+
+        scheduler.update_from_output(
+            first,
+            BatchRunnerOutput.from_list(
+                [_make_request_output(req_id_a), _make_request_output(req_id_c1), _make_request_output(req_id_c2)]
+            ),
+        )
+        second = scheduler.schedule()
+        assert _new_ids(second) == [req_id_b]
+        assert list(scheduler._waiting) == [req_id_c3]
+
+    def test_lookahead_respects_scan_limit_and_all_compatible_queue(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        scheduler = RequestScheduler()
+        scheduler.initialize(_scheduler_config(max_num_seqs=4, request_batch_allow_skip_incompatible=True))
+
+        # All-compatible queue preserves arrival order.
+        req_a = scheduler.add_request(_make_request("all_a"))
+        req_b = scheduler.add_request(_make_request("all_b"))
+        req_c = scheduler.add_request(_make_request("all_c"))
+        first = scheduler.schedule()
+        assert _new_ids(first) == [req_a, req_b, req_c]
+        scheduler.update_from_output(
+            first,
+            BatchRunnerOutput.from_list(
+                [_make_request_output(req_a), _make_request_output(req_b), _make_request_output(req_c)]
+            ),
+        )
+
+        # Explicit scan limit stops inspecting past the configured bound.
+        monkeypatch.setattr(scheduler, "_max_incompatible_lookahead", lambda: 1)
+        r1 = scheduler.add_request(_make_request("s1"))
+        r_bad = scheduler.add_request(
+            OmniDiffusionRequest(
+                prompt="prompt_bad",
+                sampling_params=OmniDiffusionSamplingParams(width=768),
+                request_id="s_bad",
+            )
+        )
+        r2 = scheduler.add_request(_make_request("s2"))
+        r3 = scheduler.add_request(_make_request("s3"))
+
+        second = scheduler.schedule()
+        assert _new_ids(second) == [r1, r2]
+        assert list(scheduler._waiting) == [r_bad, r3]
+
+    def test_step_scheduler_ignores_request_batch_lookahead_flag(self) -> None:
+        step_scheduler = StepScheduler()
+        step_scheduler.initialize(_scheduler_config(max_num_seqs=3, request_batch_allow_skip_incompatible=True))
+
+        req_id_a = step_scheduler.add_request(_make_step_request("step_a", num_inference_steps=4))
+        step_scheduler.add_request(
+            _make_step_request(
+                "step_b",
+                sampling_params=OmniDiffusionSamplingParams(num_inference_steps=4, width=768),
+            )
+        )
+        step_scheduler.add_request(_make_step_request("step_c", num_inference_steps=4))
+
+        first = step_scheduler.schedule()
+        assert _new_ids(first) == [req_id_a]
+        assert first.num_waiting_reqs == 2
+
+    def test_lookahead_does_not_scan_when_running_head_is_unbatchable(self) -> None:
+        scheduler = RequestScheduler()
+        scheduler.initialize(_scheduler_config(max_num_seqs=3, request_batch_allow_skip_incompatible=True))
+
+        req_a = scheduler.add_request(_make_request("unbatchable_a"))
+        scheduler.get_request_state(req_a).requires_single_request = True
+        req_b = scheduler.add_request(_make_request("compat_b"))
+        req_c = scheduler.add_request(_make_request("compat_c"))
+
+        first = scheduler.schedule()
+        assert _new_ids(first) == [req_a]
+        assert list(scheduler._waiting) == [req_b, req_c]
+
+    def test_lookahead_skips_aborted_entries_without_using_incompatible_slot(self) -> None:
+        scheduler = RequestScheduler()
+        scheduler.initialize(_scheduler_config(max_num_seqs=3, request_batch_allow_skip_incompatible=True))
+
+        req_a = scheduler.add_request(_make_request("a"))
+        req_b = scheduler.add_request(
+            OmniDiffusionRequest(
+                prompt="prompt_b",
+                sampling_params=OmniDiffusionSamplingParams(width=768),
+                request_id="b",
+            )
+        )
+        req_aborted = scheduler.add_request(
+            OmniDiffusionRequest(
+                prompt="prompt_aborted",
+                sampling_params=OmniDiffusionSamplingParams(height=768),
+                request_id="aborted",
+            )
+        )
+        req_c = scheduler.add_request(_make_request("c"))
+        scheduler.finish_requests(req_aborted, DiffusionRequestStatus.FINISHED_ABORTED)
+
+        first = scheduler.schedule()
+        assert _new_ids(first) == [req_a, req_c]
+        assert list(scheduler._waiting) == [req_b]
+
     def test_abort_request_for_waiting_and_running(self) -> None:
         req_id_a = self.scheduler.add_request(_make_request("a"))
         req_id_b = self.scheduler.add_request(_make_request("b"))

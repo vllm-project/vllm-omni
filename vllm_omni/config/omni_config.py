@@ -1067,6 +1067,7 @@ class _DiffusionConfigProjection(_TrackExplicitConfigFields):
     engine_backend: str | type = "default"
     diffusion_model_runner_cls: str | type | None = None
     request_batch_max_wait_ms: float | None = None
+    request_batch_allow_skip_incompatible: bool = False
     streaming_output: bool = False
     model_arch: str | None = None
     task_type: str | None = None

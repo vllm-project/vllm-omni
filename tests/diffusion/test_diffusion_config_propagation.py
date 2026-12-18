@@ -219,6 +219,16 @@ class TestParallelConfigPropagation:
         od = OmniDiffusionConfig.from_kwargs(model="x", parallel_config=pc, num_gpus=4)
 
         assert od.request_batch_max_wait_ms == 0.0
+        assert od.request_batch_allow_skip_incompatible is False
+
+    def test_request_batch_allow_skip_incompatible_propagates(self):
+        od = OmniDiffusionConfig.from_kwargs(model="x", request_batch_allow_skip_incompatible=True)
+        assert od.request_batch_allow_skip_incompatible is True
+
+        stages = StageConfigFactory.create_default_diffusion(
+            {"model": "x", "request_batch_allow_skip_incompatible": True}
+        )
+        assert stages[0]["engine_args"]["request_batch_allow_skip_incompatible"] is True
 
     def test_hsdp_without_data_parallel_keeps_cache_backends(self):
         pc = DiffusionParallelConfig(use_hsdp=True, hsdp_shard_size=4)

@@ -147,6 +147,23 @@ class RequestScheduler(BaseScheduler):
         state.requires_single_request = requires_single_request
         return state
 
+    def _max_incompatible_lookahead(self) -> int:
+        if (
+            self.od_config is None
+            or not bool(getattr(self.od_config, "request_batch_allow_skip_incompatible", False))
+            or self.max_num_running_reqs <= 1
+            or self._diffusion_kv_manager is not None
+            or self._kv_connector is not None
+        ):
+            return 0
+        return self.max_num_running_reqs
+
+    def _can_accept_more_for_current_batch(self) -> bool:
+        if not super()._can_accept_more_for_current_batch():
+            return False
+        current_state = self._request_states.get(self._running[0])
+        return current_state is not None and not current_state.requires_single_request
+
     def _can_schedule_waiting(self, state: SchedulerRequestState) -> bool:
         if not super()._can_schedule_waiting(state):
             return False
