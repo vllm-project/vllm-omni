@@ -182,8 +182,16 @@ class DeviceSubmissionGate:
 
 
 @dataclass
+class _Registration:
+    gate: DeviceSubmissionGate
+    allocation: tuple[CaptureAuthorization, VaeTileBudget] | None = None
+    revoked: bool = False
+
+
+@dataclass
 class _Entry:
     runner: VaeTileRunner
+    registration: _Registration
     examples: Callable[[], Sequence[Sequence[TileTask]]]
 
 
@@ -210,8 +218,15 @@ class VaeTileRuntime:
         self.last_prepare: dict[str, Any] = {}
 
     def set_budget(self, budget: VaeTileBudget) -> None:
-        """Set the per-device runner budget (after other resident work is reserved)."""
-        self.budget = budget
+        """Revoke execution on tighter budgets, retaining resources until the next drain."""
+        with self.gate.lease(), self._lock:
+            old = self.budget
+            if old is not None and (
+                budget.limit_bytes < old.limit_bytes or budget.peak_headroom_bytes > old.peak_headroom_bytes
+            ):
+                for entry in self._entries.values():
+                    entry.registration.revoked = True
+            self.budget = budget
 
     def add_drain_hook(self, hook: Callable[[float | None], None]) -> None:
         """Register work to complete after leases drain (e.g. async output copies)."""
@@ -222,8 +237,8 @@ class VaeTileRuntime:
         with self.gate.lease(), self._lock:
             if runner.runner_id in self._entries:
                 raise ValueError(f"Runner '{runner.runner_id}' is already registered")
-            runner.attach_gate(self.gate, generation=self.generation)
-            self._entries[runner.runner_id] = _Entry(runner, examples)
+            registration = runner.attach_gate(self.gate, generation=self.generation)
+            self._entries[runner.runner_id] = _Entry(runner, registration, examples)
 
     def unregister_many(self, identities: set[str]) -> None:
         self._retire(identities)
@@ -256,13 +271,13 @@ class VaeTileRuntime:
 
     def prepare(self, *, timeout: float | None = DEFAULT_DRAIN_TIMEOUT_S) -> dict[str, Any]:
         """Drain submissions and admit registered runners under one shared budget."""
-        budget = self.budget
-        if budget is None:
+        if self.budget is None:
             raise RuntimeError("VaeTileRuntime budget is not set; the Worker must assign a per-device budget first")
         prepared: dict[str, dict[str, Any]] = {}
         failed: dict[str, dict[str, Any]] = {}
         with self.gate.authorize_capture("vae_tile_prepare", timeout=timeout, drain_hooks=self._drain_hooks) as auth:
             with self._lock:
+                budget = self.budget
                 entries = dict(self._entries)
             for entry in entries.values():
                 entry.runner.check_live()
@@ -274,10 +289,12 @@ class VaeTileRuntime:
             for name, entry in entries.items():
                 reservations.pop(name, None)
                 available = max(0, budget.limit_bytes - sum(reservations.values()))
+                allocation = VaeTileBudget(available, budget.peak_headroom_bytes)
+                entry.registration.allocation = (auth, allocation)
                 try:
                     report = entry.runner.prepare(
                         entry.examples,
-                        VaeTileBudget(available, budget.peak_headroom_bytes),
+                        allocation,
                         auth,
                         margin_ratio=self.margin_ratio,
                         margin_bytes=self.margin_bytes,
@@ -285,8 +302,11 @@ class VaeTileRuntime:
                 except VaeTileAdmissionError as exc:
                     failed[name] = {"error": str(exc), "report": None if exc.report is None else exc.report.as_dict()}
                 else:
+                    entry.registration.revoked = False
                     reservations[name] = report.budget_charge_bytes
                     prepared[name] = report.as_dict()
+                finally:
+                    entry.registration.allocation = None
         self.last_prepare = {"generation": self.generation, "prepared": prepared, "failed": failed}
         return self.last_prepare
 
