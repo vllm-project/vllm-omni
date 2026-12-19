@@ -73,6 +73,9 @@ def test_reuse_routing_indices_across_layers(token_ids):
     torch.testing.assert_close(actual, expected, atol=0, rtol=0)
     nonzero_calls = sum(event.count for event in profile.key_averages() if event.key == "aten::nonzero")
     assert nonzero_calls <= (0 if mask.all() else 2)
+    if (input_ids == model.config.audio_token_id).all():
+        captured = model(input_ids, positions, audio_decode_embeds=embeddings)
+        torch.testing.assert_close(captured, expected, atol=0, rtol=0)
 
 
 @dataclass
@@ -367,3 +370,75 @@ def test_higgs_audio_v2_stream_token_config_round_trip():
     assert (restored.audio_stream_bos_id, restored.audio_stream_eos_id) == (1024, 1025)
     boundary = HiggsAudioV2Config(codebook_size=8, audio_stream_bos_id=0, audio_stream_eos_id=7)
     assert (boundary.audio_stream_bos_id, boundary.audio_stream_eos_id) == (0, 7)
+
+
+def test_device_bias_tracks_request_order_and_reuse():
+    model = _model()
+    model.config = _Config()
+    model._audio_state = {
+        "end": {"device_delay": torch.tensor([1, 0], dtype=torch.int32)},
+        "live": {"device_delay": torch.tensor([1, 1], dtype=torch.int32)},
+    }
+    keys = ["text", "live", "end", "new"]
+    logits = torch.arange(32, dtype=torch.float32).reshape(4, 8)
+    expected = torch.full_like(logits, -torch.inf)
+    expected[0] = logits[0]
+    expected[1, 4] = logits[1, 4]
+    expected[2, 5] = logits[2, 5]
+    expected[3, 4] = logits[3, 4]
+    model._bias_device_audio(logits, torch.tensor([2, 4, 4, 3]), keys)
+    torch.testing.assert_close(logits, expected, rtol=0, atol=0)
+    assert model._last_first_audio_after_bos.tolist() == [False, False, False, True]
+    model.on_requests_finished(["end", "absent"])
+    assert model._device_delays(["end", "live"], logits.device).tolist() == [[0, -1], [1, 1]]
+
+
+def test_dense_publication_preserves_multirow_boundaries():
+    model = _model()
+    model._all_rows_have_codes = True
+    model._last_audio_codes = torch.arange(6).reshape(3, 2)
+    batch = _CodesBatch(num_reqs=3, cu_num_logits_np=np.array([0, 2, 2, 3]))
+    rows = model._current_codes_by_request(batch)["codes"]["audio"]
+    assert [r.tolist() for r in rows] == [[[0, 1], [2, 3]], [], [[4, 5]]]
+
+
+def test_audio_decode_graph_requires_live_audio_feedback(mocker):
+    state = object.__new__(HiggsAudioV2ModelState)
+    state._audio_buffer = torch.ones(4, 2)
+    state.model = mocker.Mock(config=_Config())
+    history = state.model._audio_state = {"b": {"audio_out_ids": torch.tensor([[1, 2], [3, 4]])}}
+    batch = mocker.Mock(has_prefill=False, req_ids=["b", "a"], idx_mapping_np=np.array([2, 0]))
+    requests = mocker.Mock(last_sampled_tokens=torch.tensor([[4], [1], [4]]))
+    assert not state.can_replay_decode(batch, requests)
+    history["a"] = {"audio_out_ids": torch.tensor([[5], [6]])}
+    assert state.can_replay_decode(batch, requests)
+    batch.has_prefill = True
+    assert not state.can_replay_decode(batch, requests)
+    batch.has_prefill = False
+    for token in (1, 3, 5, 9):
+        requests.last_sampled_tokens[2] = token
+        assert not state.can_replay_decode(batch, requests)
+    requests.last_sampled_tokens[2] = 4
+    state._audio_buffer = None
+    assert not state.can_replay_decode(batch, requests)
+
+
+def test_audio_decode_graph_reuses_capture_storage_after_compaction(mocker):
+    state = object.__new__(HiggsAudioV2ModelState)
+    state._audio_buffer = torch.ones(4, 2)
+    state.model = mocker.Mock()
+    state.model._audio_state = {
+        "a": {"audio_out_ids": torch.tensor([[5], [6]])},
+        "b": {"audio_out_ids": torch.tensor([[1, 2], [3, 4]])},
+    }
+    state.model.embed_audio_codes = lambda codes: codes.T.float()
+    mocker.patch.object(OmniModelState, "prepare_dummy_inputs", side_effect=lambda *_: {})
+    assert "audio_decode_embeds" not in state.prepare_dummy_inputs(2, 4)
+    captured = state.prepare_dummy_inputs(4, 4)["audio_decode_embeds"]
+    batch = mocker.Mock(req_ids=["b", "a"], num_reqs=2, num_tokens_after_padding=4)
+    state.stage_decode_feedback(batch)
+    assert captured.tolist() == [[2, 4], [5, 6], [0, 0], [0, 0]]
+    batch.req_ids = ["a"]
+    batch.num_reqs = 1
+    state.stage_decode_feedback(batch)
+    assert captured.tolist() == [[5, 6], [0, 0], [0, 0], [0, 0]]

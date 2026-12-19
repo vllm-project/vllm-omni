@@ -523,6 +523,28 @@ GPUS=6,7 PORT=8094 bash examples/online_serving/text_to_speech/higgs_audio_v2/ru
 
 Deploy config auto-loads from `vllm_omni/deploy/higgs_audio_v2.yaml`.
 
+The default talker uses eager execution. To opt into CUDA graph replay for
+single-GPU MRv2 audio decode, replace the corresponding **stage 0** fields
+in a copy of the deploy config. This example uses the default four requests:
+
+```yaml
+attention_backend: TRITON_ATTN
+enforce_eager: false
+async_scheduling: false
+compilation_config:
+  mode: 0
+  cudagraph_mode: FULL_DECODE_ONLY
+  cudagraph_capture_sizes: [1, 2, 3, 4]
+  cudagraph_num_of_warmups: 1
+```
+
+Pass the copy with `--deploy-config`. Use a backend that supports full decode
+graphs on your GPU. Capturing more batch sizes trades startup time and GPU
+memory for coverage. The talker stages the last codec frame for each request
+before replay. Prefill, mixed batches and requests without audio feedback
+keep the ordinary forward path. This opt-in path excludes LoRA, speculative
+decoding and async scheduling. Code2Wav and sampling run outside the graph.
+
 ### Sending requests
 
 ```bash
