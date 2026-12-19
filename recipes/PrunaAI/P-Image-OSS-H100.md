@@ -158,16 +158,17 @@ CUDA context and memory the PyTorch allocator keeps reserved.
   only online.
 - Fidelity: against the Diffusers reference with the prompt upsampler removed,
   run one after the other on the same H100 with the same seeds, three 1024×1024
-  prompts gave SSIM 0.859, 0.910 and 0.963 (PSNR 22.4, 24.8 and 25.2 dB); one
-  2912×2912 prompt gave SSIM 0.635 (PSNR 14.8 dB). At 1024×1024 the gap is about
-  as large as the reference's own variation: the same Diffusers code with and
-  without CPU offload differs by SSIM 0.822. At 2912×2912 the gap is larger than
-  that variation (0.773); with the TORCH_SDPA attention backend, vLLM-Omni
-  scored 0.755. The vLLM-Omni images were byte-identical across runs and
+  prompts gave SSIM 0.859, 0.910 and 0.963 (PSNR 22.4, 24.8 and 25.2 dB). That
+  gap is about as large as the reference's own variation: the same Diffusers
+  code with and without CPU offload differs by SSIM 0.822. At 2912×2912, four
+  prompt and seed pairs gave SSIM 0.635 to 0.959 with the default FLASH_ATTN
+  attention backend and 0.755 to 0.941 with TORCH_SDPA; on the same pairs the
+  reference against itself with and without offload ranged from 0.773 to
+  byte-identical. The vLLM-Omni images were byte-identical across runs and
   between online and offline serving. Given the reference's inputs, each stage
   matches it: text embeddings within 0.07% relative error, the DiT velocity
-  output within 1–9% at each of the eight steps (cosine similarity at least
-  0.996), and the image decoder within 0.12%. The test is
+  output within 1–9% at each of the eight steps (the two attention backends
+  differ from each other by 1–4%), and the image decoder within 0.12%. The test is
   [`tests/e2e/accuracy/p_image_oss`](../../tests/e2e/accuracy/p_image_oss/test_diffusers_similarity.py).
 
 ## Supported features
