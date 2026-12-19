@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Wan TI2V first-frame conditioning shared by FULL and disaggregated stages.
+"""Shared Wan prompt and first-frame conditioning.
 
 The wire tensor is float32, normalized BCTHW with B=T=1, before output
 fan-out. It is not the denoiser's output ``latents``. Versioned metadata is
@@ -12,6 +12,63 @@ from typing import Any
 
 import PIL.Image
 import torch
+
+
+def encode_wan_prompt(
+    pipeline: Any,
+    prompt: str | list[str],
+    negative_prompt: str | list[str] | None,
+    do_classifier_free_guidance: bool,
+    num_videos_per_prompt: int,
+    max_sequence_length: int,
+    device: torch.device | None,
+    dtype: torch.dtype | None,
+    *,
+    replace_empty_negative_prompts: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    device = device or pipeline.device
+    dtype = dtype or pipeline.text_encoder.dtype
+    prompt = [prompt] if isinstance(prompt, str) else prompt
+    batch_size = len(prompt)
+
+    def encode(texts: list[str]) -> torch.Tensor:
+        text_inputs = pipeline.tokenizer(
+            [pipeline._prompt_clean(text) for text in texts],
+            padding="max_length",
+            max_length=max_sequence_length,
+            truncation=True,
+            add_special_tokens=True,
+            return_attention_mask=True,
+            return_tensors="pt",
+        )
+        ids, mask = text_inputs.input_ids, text_inputs.attention_mask
+        seq_lens = mask.gt(0).sum(dim=1).long()
+        embeds = pipeline.text_encoder(ids.to(device), mask.to(device)).last_hidden_state
+        embeds = embeds.to(dtype=dtype, device=device)
+        trimmed = [row[:length] for row, length in zip(embeds, seq_lens)]
+        return torch.stack(
+            [torch.cat([row, row.new_zeros(max_sequence_length - row.size(0), row.size(1))]) for row in trimmed],
+            dim=0,
+        )
+
+    prompt_embeds = encode(prompt)
+    _, seq_len, _ = prompt_embeds.shape
+    output_batch_size = batch_size * num_videos_per_prompt
+    prompt_embeds = prompt_embeds.repeat(1, num_videos_per_prompt, 1).view(output_batch_size, seq_len, -1)
+
+    negative_prompt_embeds = None
+    if do_classifier_free_guidance:
+        negative_prompt = negative_prompt or ""
+        if isinstance(negative_prompt, str):
+            negative_prompt = batch_size * [negative_prompt]
+        if replace_empty_negative_prompts:
+            negative_prompt = [text or "" for text in negative_prompt]
+        negative_prompt_embeds = encode(negative_prompt)
+        negative_prompt_embeds = negative_prompt_embeds.repeat(1, num_videos_per_prompt, 1).view(
+            output_batch_size, seq_len, -1
+        )
+
+    return prompt_embeds, negative_prompt_embeds
 
 
 def validate_wan_batch_settings(settings: list[dict[str, Any]], *, stage: str) -> None:
