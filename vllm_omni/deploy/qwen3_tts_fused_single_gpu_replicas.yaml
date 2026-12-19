@@ -1,0 +1,16 @@
+base_config: qwen3_tts_fused_single_gpu.yaml
+cuda_mps: true
+
+stages:
+  - stage_id: 0
+    devices: "0,0"
+    num_replicas: 2
+    max_num_seqs: 64
+    gpu_memory_utilization: 0.25
+    additional_config:
+      talker_stream_decode: true
+      talker_stream_first_audio: true
+      ref_code_context_frames: 72
+      code_predictor_kv_cache: true
+      code_predictor_fused_sampling: true
+      code_predictor_fused: true
