@@ -29,7 +29,7 @@ ViT image decoder, distilled to eight steps without classifier-free guidance.
 | `guidance_scale` | Omit, or `1`. The model runs without CFG. |
 | `negative_prompt` | Not supported. |
 | `n` | `1`. |
-| `seed` | Optional; default `0`. `generator_device=cpu` makes the noise independent of the GPU. |
+| `seed` | Optional; random when omitted. `generator_device=cpu` makes the noise independent of the GPU. |
 
 The prompt is rendered as written. The upstream Diffusers pipeline rewrites
 every prompt with a Qwen3.5-9B prompt upsampler first; this runtime does not
