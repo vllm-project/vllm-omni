@@ -67,6 +67,49 @@ Encoder categories are resolved from `OffloadPlan.encoder_component_types`
 first. A name-based fallback is retained for pipelines that predate
 `OffloadPlan`.
 
+## Limit pinned weights per component
+
+If pinned memory is scarce, set `layer_options.<component>.pin_memory_budget_bytes`
+to a non-negative integer. For example, reserve up to 8 GiB per worker for
+DiT blocks and keep text encoder blocks pageable.
+
+```json
+{
+  "mode": "layer",
+  "components": ["dit", "text_encoder"],
+  "pin_memory": true,
+  "layer_options": {
+    "dit": {"pin_memory_budget_bytes": 8589934592},
+    "text_encoder": {"pin_memory_budget_bytes": 0}
+  }
+}
+```
+
+The budget covers the layerwise hooks' CPU block weight buffers for all stacks of
+that component on one rank. Large buffers can use several power-of-two
+allocations to reduce allocator rounding. The budget includes padding.
+Groups that do not fit stay pageable and may transfer more slowly.
+Zero keeps those block buffers pageable. Omit the field to preserve the
+existing single-buffer policy for that component.
+The budget limits the capacity requested by the hooks. The host allocator
+may round small allocations up further. A loaded component must have
+streamable blocks to use a budget.
+
+MiniMax-H3-Image streams the encoder's vision blocks and language layers.
+Its separate stager handles non-block weights such as embeddings outside
+the block budget. When created, the stager takes its pinning setting from
+the first block hook. A zero budget disables new pinning there. A positive
+budget can allow pinning even if no block fits. The stager can reuse
+already pinned storage.
+
+A loaded encoder that only stages weights and has no streamable blocks
+rejects a block budget, including zero. Omit the option for that encoder.
+
+Only ordinary layerwise offload supports this option. Positive budgets
+require pinning to be enabled. AllGather and resident layers use a different
+backend. Allow extra memory for other ranks, loading, temporary buffers,
+allocator caches and the rest of the process.
+
 ## Model integration
 
 Transformer classes declare containers of executable blocks:

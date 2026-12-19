@@ -3,7 +3,7 @@
 
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Protocol, runtime_checkable
 
 import torch
@@ -78,6 +78,7 @@ class OffloadConfig:
     # a frozenset is an explicit compact-API selection.
     components: frozenset[str] | None = None
     dlo_transfers: dict[str, DLOTransfer] | None = None
+    pin_memory_budgets: dict[str, int] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         if self.components is not None:
@@ -222,6 +223,13 @@ class OffloadConfig:
             dlo_host_registration_limit_gib=dlo_host_registration_limit_gib,
             components=components,
             dlo_transfers=dlo_transfers,
+            pin_memory_budgets={
+                name: options.pin_memory_budget_bytes
+                for name, options in public_config.layer_options.items()
+                if options.pin_memory_budget_bytes is not None
+            }
+            if public_config is not None
+            else {},
         )
 
 

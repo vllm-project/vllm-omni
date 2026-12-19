@@ -72,6 +72,7 @@ class LayerOffloadOptions:
 
     weight_transfer: DLOTransfer | None = None
     resident_layers: int = 0
+    pin_memory_budget_bytes: int | None = None
 
 
 @dataclass(frozen=True)
@@ -157,11 +158,11 @@ def _parse_layer_options(component: str, value: Any) -> LayerOffloadOptions:
             f"diffusion_offload_config.layer_options[{component!r}] must be a mapping, got {type(value).__name__}"
         )
     _validate_string_keys(value, f"diffusion_offload_config.layer_options[{component!r}]")
-    unknown = sorted(set(value) - {"weight_transfer", "resident_layers"})
+    unknown = sorted(set(value) - {"weight_transfer", "resident_layers", "pin_memory_budget_bytes"})
     if unknown:
         raise ValueError(
             f"Unknown diffusion offload setting(s) for {component}: {', '.join(unknown)}; "
-            "choose from: weight_transfer, resident_layers"
+            "choose from: weight_transfer, resident_layers, pin_memory_budget_bytes"
         )
     weight_transfer = (
         _parse_enum(value["weight_transfer"], DLOTransfer, "offload transfer") if "weight_transfer" in value else None
@@ -170,9 +171,13 @@ def _parse_layer_options(component: str, value: Any) -> LayerOffloadOptions:
 
     if type(resident_layers) is not int or resident_layers < 0:
         raise ValueError(f"resident_layers for {component} must be a non-negative integer")
+    budget = value.get("pin_memory_budget_bytes")
+    if "pin_memory_budget_bytes" in value and (type(budget) is not int or budget < 0):
+        raise ValueError(f"pin_memory_budget_bytes for {component} must be a non-negative integer")
     parsed = LayerOffloadOptions(
         weight_transfer=weight_transfer,
         resident_layers=resident_layers,
+        pin_memory_budget_bytes=budget,
     )
     if component != DIT_COMPONENT and parsed.resident_layers:
         raise ValueError("resident_layers currently supports only the 'dit' component")
@@ -328,14 +333,24 @@ def resolve_offload(config: Any) -> ResolvedOffload:
         for component, options in public.layer_options.items():
             transfers[component] = options.weight_transfer or DLOTransfer.RANK_LOCAL
         dit_options = public.layer_options.get(DIT_COMPONENT)
+        pin_memory = (
+            public.pin_memory if public.pin_memory is not None else bool(getattr(config, "pin_cpu_memory", True))
+        )
+        for component, options in public.layer_options.items():
+            if options.pin_memory_budget_bytes is None:
+                continue
+            if strategy is not OffloadStrategy.LAYER_WISE:
+                raise ValueError(
+                    "pin_memory_budget_bytes requires ordinary layerwise offload without AllGather or resident_layers"
+                )
+            if not pin_memory and options.pin_memory_budget_bytes:
+                raise ValueError(f"pin_memory_budget_bytes for {component} requires pin_memory enabled")
         resolved = ResolvedOffload(
             strategy=strategy,
             public=public,
             components=public.components,
             transfers=transfers,
-            pin_memory=(
-                public.pin_memory if public.pin_memory is not None else bool(getattr(config, "pin_cpu_memory", True))
-            ),
+            pin_memory=pin_memory,
             resident_layers=0 if dit_options is None else dit_options.resident_layers,
         )
 
