@@ -85,6 +85,20 @@ def regionally_compile(
     if not compiled_forwards:
         logger.warning(f"Regional compilation skipped because {repeated_blocks} classes are not found in the model.")
     else:
+        # Each repeated block is a separate Dynamo specialization of the same
+        # Python function. Leave headroom above the default recompile/cache
+        # limits (8) so later blocks do not silently fall back to eager.
+        try:
+            import torch._dynamo.config as dynamo_config
+
+            needed = len(compiled_forwards) + 16
+            if dynamo_config.recompile_limit < needed:
+                dynamo_config.recompile_limit = needed
+            if dynamo_config.cache_size_limit < needed:
+                dynamo_config.cache_size_limit = needed
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Could not raise Dynamo compile limits for regional compile: %s", exc)
+
         for submod, original_forward, compiled_forward in compiled_forwards:
             if original_forward is None:
                 submod.forward = compiled_forward
