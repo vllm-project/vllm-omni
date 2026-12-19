@@ -132,11 +132,11 @@ def _as_bool(value: object) -> bool:
 def validate_weight_backend(config: object) -> str:
     """Validate the selector and temporary unified admission limits (RFC 01-2)."""
     from vllm_omni.diffusion.weight_management.errors import ConfigError
-    from vllm_omni.diffusion.weight_management.startup import WeightStack, parse_weight_stack
+    from vllm_omni.diffusion.weight_management.startup import WeightBackend, parse_weight_backend
 
     values = config if isinstance(config, Mapping) else vars(config)
-    stack = parse_weight_stack(values.get("weight_backend"))
-    if stack is WeightStack.UNIFIED:
+    backend = parse_weight_backend(values.get("weight_backend"))
+    if backend is WeightBackend.UNIFIED:
         unsupported = [name for name in _UNIFIED_UNSUPPORTED_FLAGS if _as_bool(values.get(name, False))]
         additional = values.get("additional_config")
         if isinstance(additional, Mapping) and additional.get("minimax_h3_file_backed_offload"):
@@ -167,7 +167,7 @@ def validate_weight_backend(config: object) -> str:
                 f"unified does not yet support {', '.join(unsupported)}",
                 fix="use --weight-backend legacy",
             )
-    return stack.value
+    return backend.value
 
 
 def normalize_omni_diffusion_kwargs(
