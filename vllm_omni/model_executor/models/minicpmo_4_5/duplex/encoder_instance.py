@@ -204,6 +204,7 @@ def _publish(connector, output, ipc_buffer=None):
 
 
 def _consume(connector, directory, descriptor, ipc_buffer=None, *, device=None):
+    """Return embeddings owned by the caller so window replay can outlive the IPC slot."""
     location, layout, rows = descriptor
     layout = treespec_loads(layout)
     if location is None:
@@ -212,8 +213,10 @@ def _consume(connector, directory, descriptor, ipc_buffer=None, *, device=None):
         dtype = getattr(torch, location["dtype"])
         shape = location["shape"]
         count = prod(shape)
-        # Window replay can outlive the slot. Keep the one ownership copy on the transfer stream.
-        packed = ipc_buffer.view(dtype)[:count].view(shape).clone()
+        try:
+            packed = ipc_buffer.view(dtype)[:count].view(shape).clone()
+        except torch.OutOfMemoryError as exc:
+            raise EncoderRequestError("Failed to copy MiniCPM-o encoder embeddings") from exc
     elif isinstance(location, torch.Tensor):
         packed = location.to(device)
     else:
@@ -261,8 +264,6 @@ class _IpcSlot:
             else:
                 peer = exchange(("open_ipc", (handle, token)))
                 if peer is not None:
-                    # A failed import after the child mapped the buffer must tear
-                    # down both peers, never free a live mapping unilaterally.
                     received = events.from_ipc_handle(device, peer)
                     stream = torch.Stream(device=device)
                     local.callback(stream.synchronize)
@@ -308,7 +309,6 @@ class _Channel:
             return None
         ok, result = _receive(self.sock, deadline)
         if self.slot is not None:
-            # Even a failed request can have queued reads of the camera input.
             self.slot.received.wait(self.slot.stream)
         if not ok:
             logger.error("MiniCPM-o encoder request failed:\n%s", result)
@@ -327,7 +327,6 @@ class _Channel:
                         if descriptor is not None:
                             operation, payload = "vision_ipc", descriptor
                             logger.info_once("MiniCPM-o encoder sending vision patches via CUDA IPC")
-                    # Ordered after the previous ownership copy and this request's input.
                     slot.sent.record()
             result = self.exchange((operation, payload))
             if slot is None or not isinstance(result[0], dict):
@@ -343,8 +342,7 @@ class _Channel:
 
 
 def _close_worker(channels, process, resources):
-    # Wake blocked readers before waiting for their locks. Neither slot may
-    # be unmapped while the other host thread is still enqueueing work.
+    """Unblock both readers and drain all slot users before unmapping either buffer."""
     for channel in channels:
         with suppress(OSError):
             channel.sock.shutdown(socket.SHUT_RDWR)
@@ -384,6 +382,7 @@ class _EarlyVisionRuntime(MiniCPMO45Stage0DuplexRuntime):
     def _init_vision(self, dtype: torch.dtype, *, background: bool = True) -> None:
         self._vision_queue: list[_PendingFrame] = []
         self._vision_queue_lock = threading.Lock()
+        self._vision_lock = threading.Lock()
         self._vision_executor: ThreadPoolExecutor | None = None
         if dtype == torch.bfloat16:
             from .vision_bf16 import BF16VisionFrameProcessor
@@ -419,7 +418,7 @@ class _EarlyVisionRuntime(MiniCPMO45Stage0DuplexRuntime):
         if not active:
             return
         try:
-            with self._vision_stream:
+            with self._vision_lock, self._vision_stream:
                 encoded = self._encode_frames([item.frame for item in active], early=True)
                 ready = self._vision_stream.record_event()
             if encoded is not None and len(encoded) != len(active):
@@ -463,17 +462,15 @@ class _EarlyVisionRuntime(MiniCPMO45Stage0DuplexRuntime):
 
 
 class StreamEncoderRuntime(_EarlyVisionRuntime):
+    """Protect the stream context stack and resampler cache across duplex, chat and profiling."""
+
     def __init__(self, stage_model, **kwargs):
         super().__init__(stage_model, **kwargs)
-        self._vision_lock = threading.Lock()
         self._init_vision(stage_model.vllm_config.model_config.dtype)
 
     def _encode_frames(self, processed, *, early=False):
         if self._vision_executor is None or early:
-            with self._vision_lock:
-                return MiniCPMO45Stage0DuplexRuntime._encode_processed_vision_batch(self, processed)
-        # Both scheduled misses and early jobs use the same stream, including
-        # resampler cache updates. Only the caller consuming a result waits.
+            return MiniCPMO45Stage0DuplexRuntime._encode_processed_vision_batch(self, processed)
         with self._vision_lock:
             owner = torch.accelerator.current_stream(self.device)
             with self._vision_stream:
@@ -488,7 +485,6 @@ class StreamEncoderRuntime(_EarlyVisionRuntime):
     def multimodal_embeddings(self, inputs):
         if self._vision_executor is None:
             return self.thinker.get_multimodal_embeddings(**inputs)
-        # Profiling and chat share the resampler's position cache with duplex vision.
         with self._vision_lock:
             owner = torch.accelerator.current_stream(self.device)
             owner.wait_stream(self._vision_stream)
@@ -724,7 +720,6 @@ def _serve_loop(channel, runtime, connector, device, early=None):
         slots = {}
         seen = set()
         while True:
-            # Prefer scheduled audio and control traffic if both sockets are ready.
             peer = channel if early is None else select.select([channel, early], [], [])[0][0]
             operation, payload = _receive(peer)
             if operation == "open_ipc":

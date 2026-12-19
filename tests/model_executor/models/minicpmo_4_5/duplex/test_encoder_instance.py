@@ -410,8 +410,9 @@ def test_encoder_reload_rejected_before_writing_parameters():
     torch.testing.assert_close(thinker.llm.weight, torch.zeros_like(old))
 
 
-@pytest.mark.parametrize("failure", ["save", "load", "load_oom"])
-def test_failed_ec_transfer_spares_chat_and_unrelated_sessions(tmp_path, monkeypatch, failure):
+@pytest.mark.parametrize("failure", ["save", "load", "load_oom", "ipc_oom"])
+def test_failed_encoder_transfer_spares_chat_and_unrelated_sessions(tmp_path, monkeypatch, failure):
+    from vllm_omni.model_executor.models.minicpmo_4_5.duplex import encoder_instance
     from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni import MiniCPMO45OmniForConditionalGeneration
 
     monkeypatch.setattr(
@@ -457,7 +458,22 @@ def test_failed_ec_transfer_spares_chat_and_unrelated_sessions(tmp_path, monkeyp
             for key in ("a", "b")
         ]
         with monkeypatch.context() as patch:
-            if failure == "save":
+            if failure == "ipc_oom":
+
+                class UncopyableSlot(torch.Tensor):
+                    def clone(self, *args, **kwargs):
+                        raise torch.OutOfMemoryError("no memory for window replay")
+
+                buffer = torch.empty(64, dtype=torch.uint8)
+                slot = MagicMock(buffer=buffer.as_subclass(UncopyableSlot))
+                patch.setattr(runtime._main, "slot", slot)
+                patch.setattr(torch.accelerator, "current_stream", Mock())
+                patch.setattr(
+                    encoder_instance,
+                    "_publish",
+                    lambda connector, output, _: _publish(connector, output, buffer if connector is producer else None),
+                )
+            elif failure == "save":
                 patch.setattr(producer, "save_caches", Mock(side_effect=OSError("tmpfs full")))
             else:
                 error = torch.OutOfMemoryError if failure == "load_oom" else OSError
@@ -503,6 +519,7 @@ def early_vision(monkeypatch):
     runtime = EncoderConsumerRuntime.__new__(EncoderConsumerRuntime)
     runtime._vision_queue = []
     runtime._vision_queue_lock = Lock()
+    runtime._vision_lock = Lock()
     runtime._vision_stream = MagicMock()
     runtime._vision_executor = Mock()
     runtime._vision_prefetch_chunk_size = lambda: 3
