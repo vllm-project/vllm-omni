@@ -389,6 +389,17 @@ class TestInstallAndUninstall:
         assert cache.stats()["hits"] == 0
         assert pipe.call_count == 2
 
+    def test_pending_prompt_embeds_bypass_cache(self):
+        pipe = _FakePipeline()
+        cache = install_prompt_embed_cache(pipe)
+        pipe.encode_prompt("")
+        pipe._pending_prompt_embeds = [torch.zeros(1)]
+        pipe.encode_prompt("")
+        pipe.encode_prompt("")
+        assert cache.stats()["bypassed"] == 2
+        assert cache.stats()["hits"] == 0
+        assert pipe.call_count == 3
+
     def test_install_is_idempotent(self):
         pipe = _FakePipeline()
         c1 = install_prompt_embed_cache(pipe, max_size=4)
