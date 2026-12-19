@@ -8,6 +8,7 @@ import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
+from typing import NoReturn
 
 import torch
 import torch.distributed as dist
@@ -29,6 +30,15 @@ def sinkhorn_result_usable(result: torch.Tensor) -> bool:
     return True
 
 
+def retire_sinkhorn_worker(group: Magi2ParallelGroup, exc: Exception) -> NoReturn:
+    """Exit a failed replica member without issuing another collective."""
+    watchdog = threading.Timer(_EXIT_TIMEOUT_S, os._exit, args=(124,))
+    watchdog.daemon = True
+    watchdog.start()
+    logger.exception("MAGI-2 sampling step failed on rank %d", group.rank)
+    raise SystemExit(70) from exc
+
+
 @contextmanager
 def check_sinkhorn_step(device: torch.device, group: Magi2ParallelGroup) -> Iterator[None]:
     """Reject the entire prediction before CFG or scheduler state can consume it."""
@@ -48,11 +58,7 @@ def check_sinkhorn_step(device: torch.device, group: Magi2ParallelGroup) -> Iter
     except Exception as exc:
         if not distributed:
             raise
-        watchdog = threading.Timer(_EXIT_TIMEOUT_S, os._exit, args=(124,))
-        watchdog.daemon = True
-        watchdog.start()
-        logger.exception("MAGI-2 forward or Sinkhorn vote failed on rank %d", group.rank)
-        raise SystemExit(70) from exc
+        retire_sinkhorn_worker(group, exc)
 
     if invalid:
         raise FloatingPointError("MAGI-2 Sinkhorn produced non-finite values; discarding the denoising step")

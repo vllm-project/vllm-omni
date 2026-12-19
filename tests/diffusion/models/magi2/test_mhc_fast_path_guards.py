@@ -10,7 +10,7 @@ import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 
-from vllm_omni.diffusion.models.magi2 import attention, sinkhorn_check
+from vllm_omni.diffusion.models.magi2 import attention, sampler_magi2, sinkhorn_check
 from vllm_omni.diffusion.models.magi2.common_layers import SINKHORN_OP_MAX_EPSILON, sinkhorn_epsilon_supported
 from vllm_omni.diffusion.models.magi2.configuration_magi2 import Magi2PreviewConfig
 from vllm_omni.diffusion.models.magi2.modeling_magi2 import Magi2TransformerLayer
@@ -228,7 +228,7 @@ def test_one_invalid_sinkhorn_rank_rejects_step_on_both_ranks(tmp_path):
     mp.spawn(_sinkhorn_failure_worker, args=((tmp_path / "sinkhorn").as_uri(),), nprocs=2)
 
 
-def _sinkhorn_early_exit_worker(rank, rendezvous, voting, calls):
+def _sinkhorn_early_exit_worker(rank, rendezvous, voting, calls, failure):
     from datetime import timedelta
 
     dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2, timeout=timedelta(seconds=60))
@@ -240,21 +240,40 @@ def _sinkhorn_early_exit_worker(rank, rendezvous, voting, calls):
         voting.set()
         return reduce(*args, **kwargs)
 
-    with patch.object(dist, "all_reduce", record_vote):
-        with check_sinkhorn_step(torch.device("cpu"), group):
-            if rank == 1:
-                if not voting.wait(10):
-                    raise SystemExit(2)
-                raise torch.OutOfMemoryError("output projection failed")
+    def fail_on_peer(stage):
+        if rank == 1 and failure == stage:
+            if not voting.wait(10):
+                raise SystemExit(2)
+            raise torch.OutOfMemoryError(stage)
+
+    def pack(_):
+        fail_on_peer("packing")
+        return SimpleNamespace(model_args=(), output_layout=None)
+
+    def forward():
+        fail_on_peer("forward")
+        return torch.ones(1)
+
+    sampler = sampler_magi2.Magi2PreviewSampler(forward, SimpleNamespace(process_input=pack), sinkhorn_group=group)
+    sampler.device = SimpleNamespace(type="npu")
+    with (
+        patch.object(dist, "all_reduce", record_vote),
+        patch.object(sampler_magi2, "env_flag", return_value=True),
+        patch.object(sampler_magi2, "check_sinkhorn_step", lambda _, g: check_sinkhorn_step(torch.device("cpu"), g)),
+    ):
+        sampler.forward(None)
 
 
 @pytest.mark.skipif(not dist.is_available() or not dist.is_gloo_available(), reason="requires Gloo")
-def test_sinkhorn_early_exit_retires_workers_without_recovery_vote(tmp_path):
+@pytest.mark.parametrize("failure", ["packing", "forward"])
+def test_sinkhorn_early_exit_retires_workers_without_recovery_vote(tmp_path, failure):
     context = mp.get_context("spawn")
     voting = context.Event()
     calls = context.Array("i", 2)
     workers = [
-        context.Process(target=_sinkhorn_early_exit_worker, args=(rank, (tmp_path / "early").as_uri(), voting, calls))
+        context.Process(
+            target=_sinkhorn_early_exit_worker, args=(rank, (tmp_path / "early").as_uri(), voting, calls, failure)
+        )
         for rank in range(2)
     ]
     for worker in workers:
@@ -306,3 +325,47 @@ def test_sinkhorn_completed_vote_does_not_retire_worker(monkeypatch):
             assert sinkhorn_result_usable(torch.ones(1))
     assert vote.call_count == 2
     timer.assert_not_called()
+
+
+@pytest.mark.parametrize(("enabled", "world_size"), [(False, 2), (True, 1)])
+def test_sampler_packing_failure_preserves_request_error(enabled, world_size):
+    proxy = Mock()
+    proxy.process_input.side_effect = torch.OutOfMemoryError("packing")
+    model = Mock()
+    group = Magi2ParallelGroup(None, world_size, 0)
+    sampler = sampler_magi2.Magi2PreviewSampler(model, proxy, sinkhorn_group=group)
+    sampler.device = SimpleNamespace(type="npu")
+    with (
+        patch.object(sampler_magi2, "env_flag", return_value=enabled),
+        patch.object(
+            sampler_magi2, "check_sinkhorn_step", side_effect=lambda _, g: check_sinkhorn_step(torch.device("cpu"), g)
+        ) as guard,
+        patch.object(dist, "all_reduce") as vote,
+        pytest.raises(torch.OutOfMemoryError, match="packing"),
+    ):
+        sampler.forward(None)
+    assert guard.call_count == int(enabled)
+    model.assert_not_called()
+    proxy.process_output.assert_not_called()
+    vote.assert_not_called()
+
+
+@pytest.mark.parametrize("failure", ["output_type", "unpacking"])
+def test_sampler_output_failure_retires_distributed_worker(failure):
+    proxy = Mock()
+    proxy.process_input.return_value.model_args = ()
+    proxy.process_output.side_effect = torch.OutOfMemoryError("unpacking")
+    model = Mock(return_value=None if failure == "output_type" else torch.ones(1))
+    group = Magi2ParallelGroup(None, 2, 0)
+    sampler = sampler_magi2.Magi2PreviewSampler(model, proxy, sinkhorn_group=group)
+    sampler.device = SimpleNamespace(type="npu")
+    with (
+        patch.object(sampler_magi2, "env_flag", return_value=True),
+        patch.object(sampler_magi2, "check_sinkhorn_step", lambda _, g: check_sinkhorn_step(torch.device("cpu"), g)),
+        patch.object(dist, "all_reduce") as vote,
+        patch.object(sinkhorn_check.threading, "Timer"),
+        pytest.raises(SystemExit) as exc,
+    ):
+        sampler.forward(None)
+    assert exc.value.code == 70
+    assert vote.call_count == proxy.process_output.call_count == int(failure == "unpacking")

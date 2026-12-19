@@ -59,9 +59,12 @@ request on all ranks before the schedulers advance. Intermediate values
 can be affected within the forward. Standalone calls without a step check
 retry non-finite operator outputs eagerly and fail if the retry is invalid.
 
-If the distributed forward raises before the vote, the failing worker exits
-without starting another collective. Setup or vote errors also retire the
-worker. The executor shuts down the replica. Restart it before serving again.
+If input packing, the transformer or output type validation raises before
+the distributed vote, the failing worker exits without starting another
+collective. Setup and vote errors also retire the worker. Unpacking starts
+only after a successful vote. An unpacking error retires the worker before
+peers can be left waiting in the next step.
+The executor shuts down the replica. Restart it before serving again.
 A 60-second Python watchdog guards teardown only on failure. A completed
 vote reporting NaN or infinity rejects just that request.
 
