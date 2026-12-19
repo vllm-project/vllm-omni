@@ -11,7 +11,7 @@ from tests.engine.duplex.test_session_auxiliary import auxiliary_submissions, wa
 from tests.model_executor.models.qwen3_omni.test_duplex_plugin import _publish_call, open_qwen, tts_output
 from tests.model_executor.models.qwen3_omni.test_history_multimodal import image_message
 from tests.model_executor.models.qwen3_omni.test_history_policy import completion, runtime, text_history
-from vllm_omni.engine.duplex.commands import CreateItem, CreateResponse, Heartbeat
+from vllm_omni.engine.duplex.commands import CreateItem, CreateResponse, DeleteItem, Heartbeat
 from vllm_omni.engine.duplex.session.tool_calls import ToolCallState
 from vllm_omni.protocol.realtime.items import normalize_conversation_item
 
@@ -216,6 +216,27 @@ async def accept_camera_result(h):
     assert not h.session.runtime_config.get("qwen_tool_turns_inflight")
     (waiting,) = h.session.runtime_config["qwen_tool_turns"]
     return waiting
+
+
+@pytest.mark.parametrize("prior_answer", [False, True])
+async def test_deleted_tool_source_cannot_start_a_followup(prior_answer):
+    h = await open_qwen(extra_body={"function_call_interrupt_policy": "keep"})
+    try:
+        h.runner.plugin._history_runtime = runtime()
+        if prior_answer:
+            h.session.register_history_item("old", {"role": "user", "content": "Old question"})
+            h.session.register_history_item("reply", {"role": "assistant", "content": "Old answer"})
+        await append_camera(h, 0)
+        await _publish_call(h, "call-red", name="lookup", arguments='{"key":"red"}')
+        await accept_camera_result(h)
+        await h.run(DeleteItem(item_id="camera-0"))
+        events = await h.run(CreateResponse())
+        assert [e.code for e in events if e.type == "error"] == ["response_create_without_input"]
+        assert not any(e.type == "response.created" for e in events)
+        assert not h.port.submissions
+        assert not h.session.runtime_config.get("qwen_tool_turns")
+    finally:
+        await h.manager.shutdown()
 
 
 async def test_pending_tool_result_survives_camera_compression(monkeypatch):

@@ -543,13 +543,17 @@ class DuplexEngineSession:
         messages = self._visible_history_messages()
         return len(messages), self._history_source(messages[-1]).source_id if messages else None
 
+    def history_source_ids(self) -> set[int]:
+        """Return live source identities without copying message payloads."""
+        return {item.source_id for item in self._conversation.sources.values()}
+
     def commit_response_tools(self, response_id: str, exchanges: tuple[DuplexToolExchange, ...]) -> None:
         """Version the stored answer with the tool steps that produced it."""
         answer = self._conversation.item_ids.get(f"item_{response_id}")
         if answer is None or answer.get("role") != "assistant":
             return
         source = self._history_source(answer)
-        live = {item.source_id for item in self._conversation.sources.values()}
+        live = self.history_source_ids()
         tools = tuple(step for step in exchanges if step.source_id is None or step.source_id in live)
         if tools and tools != source.tool_exchanges:
             source.tool_exchanges = tools

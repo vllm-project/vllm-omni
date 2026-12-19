@@ -3889,13 +3889,15 @@ class DuplexSessionRunner:
                 unanswered_source_ids=unanswered_source_ids,
             )
             return
-        if session.capabilities.supports_text_only_turn and self.plugin.has_pending_tool_followup(
-            session.runtime_config
-        ):
-            # The plugin drops the waiting result only after this append is
-            # accepted, so a failed submit leaves the next response.create armed.
-            await self._start_append({"type": "conversation"}, final=True, precreate_response=True)
-            return
+        if session.capabilities.supports_text_only_turn:
+            runtime = session.runtime_config
+            updated = self.plugin.prune_tool_followups(runtime, history_source_ids=session.history_source_ids)
+            if updated is not None:
+                session.replace_runtime_config(updated)
+                runtime = updated
+            if self.plugin.has_pending_tool_followup(runtime):
+                await self._start_append({"type": "conversation"}, final=True, precreate_response=True)
+                return
         if session.unanswered_user_items():
             # Conversation items are context, not a turn. A model-native model
             # decides to speak from the audio it hears, and there is no audio

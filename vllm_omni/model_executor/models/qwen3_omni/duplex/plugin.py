@@ -13,7 +13,7 @@ import copy
 import hashlib
 import json
 import os
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
@@ -620,6 +620,18 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
         updated["qwen_call_anchors"] = kept
         _remember_expired(updated, expired)
         return updated
+
+    def prune_tool_followups(
+        self, runtime_config: Mapping[str, object], *, history_source_ids: Callable[[], set[int]]
+    ) -> Mapping[str, object] | None:
+        waiting = tool_turns(runtime_config, "qwen_tool_turns")
+        if not any(turn["exchange"].source_id is not None for turn in waiting):
+            return None
+        live = history_source_ids()
+        kept = [turn for turn in waiting if (source := turn["exchange"].source_id) is None or source in live]
+        if len(kept) == len(waiting):
+            return None
+        return {**runtime_config, "qwen_tool_turns": kept}
 
     def has_pending_tool_followup(self, runtime_config: Mapping[str, object]) -> bool:
         # A notice waits for the next user turn; it is not an answer to speak.

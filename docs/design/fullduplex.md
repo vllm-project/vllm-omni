@@ -1860,8 +1860,10 @@ chunk can publish multiple calls. `note_published_function_call` records the
 history position for each call. With `incremental`, it also records the
 source ID from the submitted request. On a result,
 `runtime_config_for_function_output` requires the original name and arguments
-and queues the pair at its originating position. `has_pending_tool_followup`
-lets a bare `response.create` open a conversation request. `plan_append`
+and queues the pair at its originating position. Before a bare
+`response.create`, Qwen drops waiting results whose source ID has been
+deleted. Compression preserves that ID. A surviving result can open a
+conversation request through `has_pending_tool_followup`. `plan_append`
 splices the pairs into the prompt, and `runtime_patch_for_submitted_prompt`
 assigns them to the accepted response. Qwen rejects `tool_choice: none`.
 Policies with a fixed tool anchor window reject expired calls.

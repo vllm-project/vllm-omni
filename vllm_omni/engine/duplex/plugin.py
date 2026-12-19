@@ -1218,6 +1218,12 @@ class DuplexModelPlugin(ABC):
         del runtime_config, call_id, history_len
         return None
 
+    def prune_tool_followups(
+        self, runtime_config: Mapping[str, object], *, history_source_ids: Callable[[], set[int]]
+    ) -> Mapping[str, object] | None:
+        """Drop obsolete waiting results before a bare response.create, or return None for no change."""
+        return None
+
     def has_pending_tool_followup(self, runtime_config: Mapping[str, object]) -> bool:
         """Whether a bare ``response.create`` should answer an accepted tool result.
 
