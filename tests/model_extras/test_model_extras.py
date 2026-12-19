@@ -19,6 +19,7 @@ from vllm_omni.model_extras import (
     get_extra_body_params,
     get_extra_output_params,
     get_output_tensor_range,
+    get_video_generation_defaults,
     get_x_to_text_model_family,
     should_init_extra_args_for_non_diffusion_stages,
     should_preserve_reference_image_size,
@@ -115,6 +116,17 @@ def test_sensenova_extra_registry_declares_request_and_response_params() -> None
     )
     assert get_extra_output_params("SenseNovaU1Pipeline") == frozenset({"think_text"})
     assert should_init_extra_args_for_non_diffusion_stages("SenseNovaU1Pipeline") is False
+
+
+@pytest.mark.core_model
+@pytest.mark.cpu
+def test_sensenova_realita_extra_registry_declares_segments_and_defaults() -> None:
+    assert get_extra_body_params("SenseNovaRealitaPipeline") == frozenset({"segments", "source_fps"})
+    defaults = get_video_generation_defaults("SenseNovaRealitaPipeline")
+    assert defaults is not None
+    assert defaults.num_inference_steps == 4
+    assert defaults.fps == 24.0
+    assert defaults.guidance_scale is None
 
 
 @pytest.mark.core_model

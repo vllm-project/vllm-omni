@@ -537,6 +537,9 @@ DIFFUSION_MERGED_LORA_REGISTRY: dict[str, MergedLoRARegistryEntry] = {
     "SanaVideoPipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
     "SanaWmPipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
     "SeedVR2Pipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
+    "SenseNovaRealitaPipeline": _not_capable(
+        "drives the H3 DiT block by block over a streaming K/V cache; no merged-LoRA contract"
+    ),
     "SenseNovaU1Pipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
     "StableAudio3Pipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
     "StableAudioPipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),

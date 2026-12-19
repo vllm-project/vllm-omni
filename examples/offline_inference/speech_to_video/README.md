@@ -29,11 +29,19 @@ python speech_to_video.py \
   --output s2v_singing_480p.mp4
 ```
 
+### Other Speech-to-Video Pipelines
+
+`--model-class-name` selects another speech-to-video pipeline, and `--extra-args` passes its pipeline-specific sampling arguments as JSON (or `@path` to a JSON file). Defaults the pipeline declares in `vllm_omni/model_extras/` replace the Wan2.2 S2V defaults below. For SenseNova-Realita V1.0 RefA2V, see the [AMD recipe](../../../recipes/SenseNova/SenseNova-Realita-AMD.md).
+
 ## Key Arguments
 
+The defaults below are those of Wan2.2 S2V.
+
 | Parameter | Default | Description |
-|-----------|---------|-------------|
-| `--model` | *(required)* | Path to Wan2.2 S2V model (local path or HuggingFace ID) |
+| ----------- | --------- | ------------- |
+| `--model` | *(required)* | Model path or HuggingFace ID |
+| `--model-class-name` | `WanS2VPipeline` | Diffusion pipeline class |
+| `--extra-args` | *(none)* | Pipeline-specific sampling arguments as a JSON object, or `@path` to a JSON file |
 | `--image` | *(required)* | Path to reference image (face/portrait) |
 | `--audio` | *(required)* | Path to audio file (wav/mp3) |
 | `--prompt` | `"A person speaking naturally"` | Text prompt describing the scene |
@@ -44,7 +52,7 @@ python speech_to_video.py \
 | `--guidance-scale` | `4.5` | Classifier-free guidance scale |
 | `--flow-shift` | `3.0` | Scheduler flow shift |
 | `--seed` | `42` | Random seed for reproducibility |
-| `--fps` | `16` | Frames per second for the saved MP4 |
+| `--fps` | `16` | Frame rate of the saved MP4 when the pipeline does not report one |
 | `--init-first-frame` | `False` | Use reference image as the first frame |
 | `--output` | `s2v_output.mp4` | Output video file path |
 | `--vae-use-slicing` | `False` | Enable VAE slicing for memory optimization |
@@ -62,7 +70,7 @@ python speech_to_video.py \
 The dominant cost in S2V is self-attention across the full token sequence (~80K at 720p), which scales quadratically with resolution. Strategies to speed up generation:
 
 | Strategy | Speedup | How |
-|---|---|---|
+| --- | --- | --- |
 | **Lower resolution** (480p) | ~3.5x | `--height 448 --width 832` — reduces tokens from 80K to 33K |
 | **Tensor parallelism** (2 GPUs) | ~1.4x | `--tensor-parallel-size 2` — splits attention/GEMM across GPUs |
 | **Fewer steps** | Linear | `--num-inference-steps 5` — trades quality for speed |
@@ -110,7 +118,7 @@ python speech_to_video.py \
 **Profiler Arguments:**
 
 | Parameter | Description |
-|-----------|-------------|
+| ----------- | ------------- |
 | `--profile-dir` | Enable torch profiler and save traces to this directory |
 | `--profile-record-shapes` | Record tensor shapes (increases trace size) |
 | `--profile-with-stack` | Record stack traces (increases overhead) |
@@ -118,6 +126,7 @@ python speech_to_video.py \
 | `--profile-with-flops` | Estimate FLOPs for operations |
 
 **Output Files:**
+
 - `trace_rank*.json.gz` - Chrome trace (open in `chrome://tracing`)
 - `ops_rank*.xlsx` - Excel workbook with operation statistics
 

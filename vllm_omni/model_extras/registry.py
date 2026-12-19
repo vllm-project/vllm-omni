@@ -124,6 +124,10 @@ from vllm_omni.model_extras.qwen_image_21 import (
     build_image_to_image_prompt as build_qwen_image_21_image_to_image_prompt,
 )
 from vllm_omni.model_extras.sana_video import SANA_VIDEO_EXTRA_BODY_PARAMS
+from vllm_omni.model_extras.sensenova_realita import (
+    SENSENOVA_REALITA_EXTRA_BODY_PARAMS,
+    get_sensenova_realita_video_generation_defaults,
+)
 from vllm_omni.model_extras.sensenova_u1 import (
     SENSENOVA_U1_EXTRA_BODY_PARAMS,
     SENSENOVA_U1_EXTRA_OUTPUT_PARAMS,
@@ -258,6 +262,10 @@ _EXTRA_SPECS: dict[str, dict[str, Any]] = {
     "SenseNovaU1Pipeline": {
         "extra_body_params": SENSENOVA_U1_EXTRA_BODY_PARAMS,
         "extra_output_params": SENSENOVA_U1_EXTRA_OUTPUT_PARAMS,
+    },
+    "SenseNovaRealitaPipeline": {
+        "extra_body_params": SENSENOVA_REALITA_EXTRA_BODY_PARAMS,
+        "video_generation_defaults_builder": get_sensenova_realita_video_generation_defaults,
     },
     # Cosmos3 scales and center crops the conditioning image to the requested
     # size itself.
