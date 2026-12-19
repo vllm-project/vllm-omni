@@ -21,6 +21,7 @@ def _import_optional(module_name: str) -> ModuleType:
         return importlib.import_module(module_name)
     except (ImportError, OSError) as exc:
         pytest.skip(f"Optional dependency {module_name!r} is unavailable: {exc}")
+        raise AssertionError("unreachable") from exc
 
 
 def test_deepklox_deepsymm_coload_preserves_v3_and_ring_entry_points():
