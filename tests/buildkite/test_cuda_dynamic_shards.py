@@ -48,6 +48,7 @@ from runtime_shard import (  # noqa: E402
     _file_shard_command,
     _inject_plugin,
     apply_automatic_shard,
+    discover_test_files,
     fallback_file_bins,
     fallback_shard_count,
     pack_files,
@@ -980,6 +981,94 @@ def test_cpu():
     (tests / "test_match_b.py").unlink()
     single = plan()
     assert "parallelism" not in single
+
+
+@pytest.mark.parametrize("ignore_option", ["--ignore", "--ignore-glob"], ids=["path", "glob"])
+@pytest.mark.parametrize("with_timings", [False, True], ids=["fallback", "weighted"])
+def test_shard_planning_respects_pytest_ignore(tmp_path: Path, with_timings: bool, ignore_option: str) -> None:
+    label = "Diffusion · Model Test"
+    kept = "tests/test_kept.py"
+    ignored_file = "tests/test_ignored.py"
+    ignored_dir = "tests/ignored"
+    nested = f"{ignored_dir}/test_nested.py"
+    for name in (kept, ignored_file, nested):
+        path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            "import pytest\npytestmark = [pytest.mark.core_model, pytest.mark.cuda]\ndef test_example(): pass\n",
+            encoding="utf-8",
+        )
+
+    file_pattern = "tests/test_ignor*.py" if ignore_option == "--ignore-glob" else ignored_file
+    dir_pattern = "tests/ignor[ea]d" if ignore_option == "--ignore-glob" else ignored_dir
+    command = f"pytest tests {ignore_option}={shlex.quote(file_pattern)} {ignore_option} {shlex.quote(dir_pattern)}"
+    command += " -m 'core_model and cuda'"
+    assert discover_test_files(command, tmp_path) == [kept]
+
+    step = apply_automatic_shard(
+        {
+            "label": label,
+            "automatic_shard": True,
+            "timeout_in_minutes": 1,
+            "commands": [command],
+        },
+        timings={label: {kept: 1, ignored_file: 40, nested: 40}} if with_timings else None,
+        root=tmp_path,
+        log=lambda _message: None,
+    )
+
+    assert "parallelism" not in step
+    assert not (tmp_path / "timings" / "file-shards").exists()
+
+
+def test_ignore_glob_matches_the_path_relative_to_the_invocation_directory(tmp_path: Path) -> None:
+    nested = "tests/sub/test_model_slow.py"
+    path = tmp_path / nested
+    path.parent.mkdir(parents=True)
+    path.write_text("def test_example(): pass\n", encoding="utf-8")
+
+    assert discover_test_files("pytest tests --ignore-glob='*_slow.py'", tmp_path) == []
+    assert discover_test_files("pytest tests --ignore-glob=test_model_slow.py", tmp_path) == [nested]
+
+
+def test_discover_test_files_preserves_explicit_ignore_glob_targets(tmp_path: Path) -> None:
+    test_dir = tmp_path / "tests" / "ignored"
+    test_dir.mkdir(parents=True)
+    (test_dir / "test_kept.py").write_text("def test_example(): pass\n", encoding="utf-8")
+
+    command = "pytest tests/ignored/test_kept.py --ignore-glob='tests/*'"
+
+    assert discover_test_files(command, tmp_path) == ["tests/ignored/test_kept.py"]
+
+
+@pytest.mark.parametrize("prefix", ["", "timeout\t60\t"], ids=["pytest", "timeout"])
+def test_single_job_preserves_explicit_shell_glob_targets(tmp_path: Path, prefix: str) -> None:
+    label = "Diffusion shell glob"
+    test_dir = tmp_path / "tests"
+    test_dir.mkdir()
+    files = ["tests/test_ignored.py", "tests/test_kept.py"]
+    for name in files:
+        (tmp_path / name).write_text("def test_example(): pass\n", encoding="utf-8")
+
+    args = "tests/test_*.py --ignore=tests/test_ignored.py --ignore-glob='tests/test_ignor*.py'"
+    command = f"{prefix}pytest {args}"
+    # Shell-expanded file paths reach pytest as explicit collection targets.
+    assert discover_test_files(command, tmp_path) == files
+
+    step = apply_automatic_shard(
+        {
+            "label": label,
+            "automatic_shard": True,
+            "timeout_in_minutes": 1,
+            "commands": [command],
+        },
+        timings={label: dict.fromkeys(files, 1)},
+        root=tmp_path,
+        log=lambda _message: None,
+    )
+
+    assert "parallelism" not in step
+    assert f"{prefix}pytest -p {PLUGIN_MODULE} {args}" in step["commands"]
 
 
 def test_marker_match_follows_each_item(tmp_path: Path) -> None:
