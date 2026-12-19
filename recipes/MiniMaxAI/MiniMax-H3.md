@@ -1180,6 +1180,12 @@ in every window. Both window and overlap use the `17n+5` frame grid; the window
 must be 107..345 frames and larger than the overlap. A final window may be shorter.
 Audio boundaries are rounded on the cumulative 24 FPS / 40 Hz timeline to avoid
 drift; a locked driving track is sliced separately for each stereo channel.
+With `continuation_pin` set to `video` or `all`, each window's hidden overlap is
+also held to the preceding tail at every step, as for
+[`continue_from`](../../docs/serving/videos_api.md#minimax-h3-continuation-across-requests).
+A window's overlap is returned once, as the end of the window before it, so
+`continue_return_overlap` only adds the hidden overlap of a `continue_from`
+request in front of its first window.
 
 Before RoPE evaluation, every window adds `start_frame * 40 / 24` to the temporal
 position IDs of its target audio/video, reference audio/video, and latent-tail
@@ -2228,6 +2234,7 @@ reused as they are.
 | `latent_upscale` | unset | A default target applied to every request, in the request's own format. A request overrides it, and `false` opts out. |
 | `latent_refine` | unset | A default refine strength applied to every request. A request overrides it, and `false` opts out. |
 | `latent_cache_clips` | `16` | Finished clips whose latents each DiT worker keeps for `continue_from`. `0` disables continuation. |
+| `latent_cache_dir` | unset | Absolute directory that keeps `continue_from` sources across evictions and restarts. Rank 0 writes the clip of each `POST /v1/videos` job to `<dir>/<job id>.pt`, every DiT rank reloads a clip it no longer holds from there, and `DELETE` removes it, also after a restart. Not supported with rank-local data parallelism (`hsdp_data_parallel` or an allgather layerwise offload). |
 
 The `latent_upscale` request value is a multiplier (`2.0`), `false`, or an
 object naming one mode: `{"scale": 2.0}`, `{"width": …, "height": …}` or
