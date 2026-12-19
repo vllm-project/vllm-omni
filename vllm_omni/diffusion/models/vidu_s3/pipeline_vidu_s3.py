@@ -387,7 +387,7 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
             from .kernels.int8_sm90 import fp8_linear_supported
 
             if not fp8_linear_supported(self.device):
-                raise ValueError("Vidu S3 fp8_linear requires an NVIDIA SM89+ CUDA GPU")
+                raise ValueError("Vidu S3 fp8_linear requires an NVIDIA SM89+ CUDA GPU or a ROCm gfx942 GPU")
             if self.checkpoint.refiner_precision != "int8":
                 raise ValueError(
                     f"Vidu S3 fp8_linear={self.fp8_linear!r} requires refiner_precision='int8'. "

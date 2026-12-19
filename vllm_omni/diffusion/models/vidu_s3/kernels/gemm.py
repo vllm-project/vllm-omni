@@ -328,39 +328,52 @@ def _is_sm89_tuned(group_size: int, device: torch.device) -> bool:
 
 def _int8_tile(
     m: int, n: int, group_size: int, device: torch.device, pro_k: int | None = None
-) -> tuple[int, int, int, int, int]:
-    """Return ``(block_m, block_n, block_k, warps, stages)`` for the grouped INT8 matmul.
+) -> tuple[int, int, int, int, int, int]:
+    """Return ``(block_m, block_n, block_k, warps, stages, waves_per_eu)`` for the grouped INT8 matmul.
 
     Hopper and Ada (SM89) take three-stage rectangular tiles tuned to their
     shared-memory budgets. Only the CUDA Pro refiner supplies pro_k; Hopper
-    uses measured FFN tiles for it without online tuning. None of these
-    choices changes the per-group INT32 dots or the order of the FP32
-    accumulation, so the output does not depend on the choice.
+    uses measured FFN tiles for it without online tuning. ROCm gfx942 (MI300
+    series) takes its own tiles with ``waves_per_eu=2``; other ROCm targets
+    keep the default launch until measured. ``waves_per_eu=0`` leaves the
+    backend default. None of these choices changes the per-group INT32 dots or
+    the order of the FP32 accumulation, so the output does not depend on the
+    choice.
     """
     if device.type == "musa":
         if m >= 512 and n >= 256 and group_size % 32 == 0:
             # Wide video projections favor the larger row tile even for shorter sequences on S5000.
             if m >= 4096 or n >= 4096:
-                return 128, 256, 32, 16, 1
-            return 64, 256, 32, 8, 1
-        return 16, 128 if n >= 128 else 64, 64, 4, 1
+                return 128, 256, 32, 16, 1, 0
+            return 64, 256, 32, 8, 1, 0
+        return 16, 128 if n >= 128 else 64, 64, 4, 1, 0
     block_k = max(32, triton.next_power_of_2(group_size))
+    if (
+        block_k <= 128
+        and current_omni_platform.is_rocm()
+        and current_omni_platform.get_device_capability(device.index or 0) == (9, 4)
+    ):
+        if min(m, n) < 128:
+            return 16, 32, block_k, 2, 3, 2
+        if m * n >= (1 << 26):
+            return 128, 256, block_k, 8, 2, 2
+        return 128, 128, block_k, 4, 2, 2
     capability = cuda_capability(device)
     if capability == (8, 9) and group_size in (64, 128):
         if min(m, n) < 128:
-            return 16, 64, block_k, 4, 3
+            return 16, 64, block_k, 4, 3, 0
         if group_size == 128 or m >= n:
-            return 128, 64, block_k, 4, 3
-        return 64, 128, block_k, 4, 3
+            return 128, 64, block_k, 4, 3, 0
+        return 64, 128, block_k, 4, 3, 0
     hopper = capability == (9, 0)
     stages = 3 if hopper else 2
     if min(m, n) < 128 or block_k > 128:
-        return 16, 64, block_k, 4, stages
+        return 16, 64, block_k, 4, stages, 0
     if hopper and (n, pro_k, group_size) == (4096, 10880, 64):
-        return (64, 64, 64, 4, 4) if m < 2048 else (128, 64, 64, 4, 3)
+        return (64, 64, 64, 4, 4, 0) if m < 2048 else (128, 64, 64, 4, 3, 0)
     if hopper or m * n < (1 << 24):
-        return 64, 128, block_k, 4, stages
-    return 128, 128, block_k, 8, stages
+        return 64, 128, block_k, 4, stages, 0
+    return 128, 128, block_k, 8, stages, 0
 
 
 def _int8_linear_sm90(flat: Tensor, weight: Tensor, weight_scale: Tensor, output: Tensor) -> bool:
@@ -411,7 +424,8 @@ def _int8_matmul(quantized, scales, weight, weight_scale, output, *, autotune: b
         tile = _int8_tile(m, n, group_size, quantized.device, k)
     else:
         tile = _int8_tile(m, n, group_size, quantized.device)
-    block_m, block_n, block_k, warps, stages = tile
+    block_m, block_n, block_k, warps, stages, waves_per_eu = tile
+    launch_options = {"waves_per_eu": waves_per_eu} if waves_per_eu else {}
     if pro and not _is_hopper(quantized.device) and min(m, n) >= 128 and block_k <= 128:
 
         def tuned_grid(meta):
@@ -470,6 +484,7 @@ def _int8_matmul(quantized, scales, weight, weight_scale, output, *, autotune: b
         num_warps=warps,
         num_stages=stages,
         enable_fp_fusion=False,
+        **launch_options,
     )
 
 
@@ -572,6 +587,7 @@ def _swiglu_quantize_fp8_kernel(
     K: tl.constexpr,
     STRIDE_X,
     BLOCK_K: tl.constexpr,
+    QMAX: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
     if row >= M:
@@ -586,7 +602,7 @@ def _swiglu_quantize_fp8_kernel(
         up = tl.load(X + base_up + cols, mask=mask, other=0).to(tl.float32)
         val = gate * tl.sigmoid(gate) * up
         amax = tl.maximum(amax, tl.max(tl.abs(val), axis=0))
-    scale = tl.maximum(amax, 1.0e-12) * (1.0 / 448.0)
+    scale = tl.maximum(amax, 1.0e-12) * (1.0 / QMAX)
     inv_scale = 1.0 / scale
     tl.store(SCALE + row, scale)
     base_out = row * K
@@ -596,14 +612,23 @@ def _swiglu_quantize_fp8_kernel(
         gate = tl.load(X + base_gate + cols, mask=mask, other=0).to(tl.float32)
         up = tl.load(X + base_up + cols, mask=mask, other=0).to(tl.float32)
         val = gate * tl.sigmoid(gate) * up
-        q = tl.minimum(tl.maximum(val * inv_scale, -448.0), 448.0).to(tl.float8e4nv)
+        q = tl.minimum(tl.maximum(val * inv_scale, -QMAX), QMAX).to(OUT.dtype.element_ty)
         tl.store(OUT + base_out + cols, q, mask=mask)
+
+
+def fp8_format() -> tuple[torch.dtype, float]:
+    """Return the platform FP8 dtype and its largest finite value (e4m3fn / 448, or e4m3fnuz / 240 on gfx942)."""
+    from vllm.platforms import current_platform
+
+    dtype = current_platform.fp8_dtype()
+    return dtype, torch.finfo(dtype).max
 
 
 def _swiglu_quantize_fp8(flat: Tensor) -> tuple[Tensor, Tensor]:
     m, width = flat.shape
     k = width // 2
-    out = torch.empty((m, k), device=flat.device, dtype=torch.float8_e4m3fn)
+    dtype, qmax = fp8_format()
+    out = torch.empty((m, k), device=flat.device, dtype=dtype)
     scale = torch.empty((m, 1), device=flat.device, dtype=torch.float32)
     if m:
         block_k = 2048 if k >= 2048 else max(128, triton.next_power_of_2(k))
@@ -616,6 +641,7 @@ def _swiglu_quantize_fp8(flat: Tensor) -> tuple[Tensor, Tensor]:
                 k,
                 flat.stride(0),
                 block_k,
+                qmax,
                 num_warps=8,
             )
     return out, scale
@@ -624,18 +650,19 @@ def _swiglu_quantize_fp8(flat: Tensor) -> tuple[Tensor, Tensor]:
 def fp8_linear(x: Tensor, weight_t: Tensor, weight_scale_t: Tensor, *, swiglu: bool = False) -> Tensor:
     """Apply per-channel FP8 weights ``[K, N]`` (column-major) with dynamic per-token FP8 activations.
 
-    Dispatches large Refiner shapes (``M > 4096`` and ``N >= 16384`` or ``4096x4096``) to
-    ``cutlass_scaled_mm`` and remaining shapes to ``torch._scaled_mm``.
+    On NVIDIA, dispatches large Refiner shapes (``M > 4096`` and ``N >= 16384`` or ``4096x4096``) to
+    ``cutlass_scaled_mm`` and remaining shapes to ``torch._scaled_mm``; ROCm has no
+    ``cutlass_scaled_mm`` and takes ``torch._scaled_mm`` (hipBLASLt) for every shape.
     """
     from vllm import _custom_ops as ops
 
+    rocm = getattr(torch.version, "hip", None) is not None
     if (
         x.device.type != "cuda"
-        or torch.version.cuda is None
-        or getattr(torch.version, "hip", None) is not None
+        or (torch.version.cuda is None and not rocm)
         or x.dtype not in (torch.float16, torch.bfloat16)
     ):
-        raise ValueError("FP8 linear requires NVIDIA CUDA FP16 or BF16 activations")
+        raise ValueError("FP8 linear requires CUDA or ROCm FP16 or BF16 activations")
     if weight_t.ndim != 2 or weight_t.stride(0) != 1 or weight_scale_t.ndim != 2:
         raise ValueError("FP8 linear requires a 2D column-major weight_t and 2D weight_scale_t")
     k, n = weight_t.shape
@@ -650,7 +677,7 @@ def fp8_linear(x: Tensor, weight_t: Tensor, weight_scale_t: Tensor, *, swiglu: b
         xq, xs = _swiglu_quantize_fp8(flat)
     else:
         xq, xs = ops.scaled_fp8_quant(flat, use_per_token_if_dynamic=True)
-    if m > 4096 and (n >= 16384 or (n == 4096 and k == 4096)):
+    if not rocm and m > 4096 and (n >= 16384 or (n == 4096 and k == 4096)):
         out = ops.cutlass_scaled_mm(xq, weight_t, xs, weight_scale_t, out_dtype=x.dtype)
     else:
         out = torch._scaled_mm(xq, weight_t, scale_a=xs, scale_b=weight_scale_t, out_dtype=x.dtype)
