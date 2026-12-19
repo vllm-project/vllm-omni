@@ -260,7 +260,14 @@ def resolve_minimax_h3_shape(
         raise OmniClientError(
             f"MiniMax H3 target.short_edge must be {MINIMAX_H3_OUTPUT_SHORT_EDGE}, got {raw_short_edge!r}"
         )
-    if height is None or width is None:
+    if extra.get("adaptive_sr"):
+        from .adaptive_geometry import plan
+
+        try:
+            height, width = plan(height, width).high
+        except ValueError as exc:
+            raise OmniClientError(str(exc)) from exc
+    elif height is None or width is None:
         height, width = resolve_minimax_h3_output_canvas(aspect_ratio, int(raw_short_edge))
     height = int(height) // 32 * 32
     width = int(width) // 32 * 32

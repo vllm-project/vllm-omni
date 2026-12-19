@@ -140,6 +140,7 @@ from vllm_omni.quantization.component_config import (
     resolve_encoder_quant_config as _resolve_encoder_quant_config,
 )
 
+from .adaptive_sr import AdaptiveSR, HighbandRefine, resolve_split
 from .condition_noise import (
     minimax_h3_audio_cond_noise_aug_rows,
     minimax_h3_imgvid_cond_noise_aug_rows,
@@ -1841,6 +1842,12 @@ class MiniMaxH3Pipeline(
             config = _load_component_config(os.path.join(vae_model_path, "video_vae"))
             return config["latents_mean"], config["latents_std"]
 
+        self._adaptive_sr = None
+        self._adaptive_stats = (
+            _upscaler_latent_stats()
+            if (getattr(od_config, "additional_config", None) or {}).get("adaptive_sr_bundle")
+            else None
+        )
         self.latent_upscaler = resolve_minimax_h3_latent_upscaler(
             od_config,
             device=self.device,
@@ -2827,7 +2834,8 @@ class MiniMaxH3Pipeline(
             start = refine.start_index(len(video_sigmas))
             video_sigmas = video_sigmas[start:]
             audio_sigmas = audio_sigmas[start:]
-            initial_video, initial_audio = self._renoise_rows(
+            renoise = refine.renoise_rows if isinstance(refine, HighbandRefine) else self._renoise_rows
+            initial_video, initial_audio = renoise(
                 init_latents,
                 noise_video=initial_video,
                 noise_audio=initial_audio,
@@ -2922,7 +2930,7 @@ class MiniMaxH3Pipeline(
                 dtype=torch.float32,
                 device=initial_video.device,
             )
-            full_video[branch.update_mask] = initial_video
+            full_video[branch.update_mask if initial_video.is_cpu else branch.update_mask_dev] = initial_video
             initial_video = full_video
 
         base_branch = None
@@ -3021,7 +3029,9 @@ class MiniMaxH3Pipeline(
                 dtype=torch.float32,
                 device=initial_audio.device,
             )
-            full_audio[branch.audio_update_mask] = initial_audio
+            full_audio[branch.audio_update_mask if initial_audio.is_cpu else branch.audio_update_mask_dev] = (
+                initial_audio
+            )
             initial_audio = full_audio
 
         video_edit = None
@@ -4712,6 +4722,8 @@ class MiniMaxH3Pipeline(
                 f"{field} cannot be combined with MiniMax H3 Cache-DiT (quality=high); send quality=lossless, "
                 "or attention_schedule=[] and attention_sigma_schedule=[]"
             )
+        if attention_schedule and extra.get("adaptive_sr"):
+            raise InvalidAttentionScheduleError("adaptive_sr uses separate step counts. Send attention_schedule=[]")
         if attention_schedule and self._resolve_latent_refine(extra) is not None:
             # latent_refine runs a second denoise sequence over the tail of the sigma list. It publishes step
             # indexes from 0 and its own step count, and the schedule was checked against num_steps only. A
@@ -5213,6 +5225,90 @@ class MiniMaxH3Pipeline(
                 facts["video_vae_decoder"] = "nvfp4"
         return facts
 
+    def _adaptive_request(self, sampling, context):
+        from vllm_omni.model_executor.models.minimax_h3.adaptive_geometry import plan
+
+        try:
+            canvas = plan(sampling.height, sampling.width)
+        except ValueError as exc:
+            raise OmniClientError(str(exc)) from exc
+        if canvas.high != (context["height"], context["width"]):
+            raise OmniClientError("Adaptive SR encoder canvas mismatch. Update all encoder workers.")
+        if context["task"] != "ref2va" or sampling.quality != "lossless":
+            raise OmniClientError("adaptive_sr requires Ref2VA and quality=lossless")
+        if sampling.extra_args.get("abc_variant") is not None or any(
+            context.get(k) is not None
+            for k in (
+                "latent_upscale",
+                "latent_refine",
+                "continuation",
+                "video_edit_clean_rows",
+                "audio_edit_clean_rows",
+                "locked_audio_rows",
+                "guide_blocks",
+                "pad_seq_len",
+                "latent_continuation",
+                "regenerate_source",
+                "keep_steps",
+            )
+        ):
+            raise OmniClientError("adaptive_sr requires an unedited request without other SR or layout overrides")
+        if canvas.low is not None and (
+            self._fixed_startup_lora is not None or getattr(self.od_config, "lora_application", "runtime") != "runtime"
+        ):
+            raise OmniClientError("adaptive_sr requires lora_application=runtime")
+        turbo = self._active_turbo_spec(sampling)
+        active = self._active_lora_adapters(sampling)
+        if (
+            turbo is None
+            or isinstance(turbo, PDDSpec)
+            or context["num_steps"] != turbo.denoise_steps
+            or context["sampler"] != "euler"
+            or context["base_schedule"] is not None
+            or len(active) > 1
+            or any(float(scale) != 1.0 for _, scale in active)
+        ):
+            raise OmniClientError("adaptive_sr needs a matching Ref2VA Turbo LoRA, scale=1 and Euler")
+        value = sampling.extra_args["adaptive_sr"]
+        if canvas.low is None:
+            if value is not True:
+                raise OmniClientError("An explicit SR split requires a short edge above 384")
+            return canvas, None
+        if int(getattr(self.parallel_config, "tensor_parallel_size", 1)) != 1:
+            raise OmniClientError("adaptive_sr supports sequence parallelism with TP=1")
+        self._validate_refine_token_budget(
+            task="ref2va",
+            target=None,
+            latent_t=context["latent_t"],
+            latent_h=context["latent_h"],
+            latent_w=context["latent_w"],
+            audio_t=context["audio_t"],
+            text_len=context["text_embeddings"].shape[0],
+            keyframe_count=0,
+            ref_blocks=context["ref_blocks"],
+        )
+        config = self.od_config.additional_config or {}
+        if not config.get("adaptive_sr_bundle"):
+            raise OmniClientError("Set adaptive_sr_bundle in the server additional config")
+        if self._adaptive_sr is None:
+            self._adaptive_sr = AdaptiveSR(
+                config["adaptive_sr_bundle"],
+                self.device,
+                self._adaptive_stats,
+                turbo,
+                allow_preview=config.get("adaptive_sr_allow_preview", False),
+            )
+            logger.info("Loaded adaptive SR bundle (B preview=%s)", self._adaptive_sr.preview)
+        if turbo.filename != self._adaptive_sr.turbo:
+            raise OmniClientError("Active Turbo adapter does not match deployment bundle")
+        try:
+            lr = resolve_split(value, turbo.denoise_steps, self._adaptive_sr.lr_steps)
+        except ValueError as exc:
+            raise OmniClientError(str(exc)) from exc
+        if lr != self._adaptive_sr.lr_steps:
+            logger.warning("Overriding the trained LR step count from %d to %d", self._adaptive_sr.lr_steps, lr)
+        return canvas, lr
+
     @torch.no_grad()
     def forward(self, request: DiffusionRequestBatch) -> DiffusionOutput:
         if len(request.prompts) != 1:
@@ -5223,11 +5319,17 @@ class MiniMaxH3Pipeline(
             request.sampling_params,
         )
         check_request_cancellation()
+        extra = getattr(request.sampling_params, "extra_args", None) or {}
+        adaptive, lr_steps = None, None
+        if extra.get("adaptive_sr") is not None and extra["adaptive_sr"] is not False:
+            adaptive, lr_steps = self._adaptive_request(request.sampling_params, context)
         denoise_kwargs = self._denoise_kwargs(context)
         num_outputs = context["num_outputs"]
         upscale_target = context.get("latent_upscale")
         latent_refine = context.get("latent_refine")
         height, width = _minimax_h3_output_canvas(context, upscale_target)
+        if adaptive is not None:
+            height, width = adaptive.output
         crop_top = context.get("crop_top", 0)
         latent_continuation = context.get("latent_continuation")
         prefix = None if latent_continuation is None else _device_prefix(latent_continuation, self.device)
@@ -5245,7 +5347,16 @@ class MiniMaxH3Pipeline(
         for output_index, output_seed in enumerate(_minimax_h3_output_seeds(context["seed"], num_outputs)):
             check_request_cancellation()
             output_kwargs = {**denoise_kwargs, "seed": output_seed}
-            if regenerate_source is not None:
+            if adaptive is not None and adaptive.low is not None:
+                video_latent, audio_latent = self._adaptive_sr.run(
+                    self,
+                    output_kwargs,
+                    adaptive.low,
+                    check_request_cancellation,
+                    requested_short=min(adaptive.output),
+                    lr_steps=lr_steps,
+                )
+            elif regenerate_source is not None:
                 # Open-H3-Regenerate starts from the encoded draft, not noise.
                 video_latent, audio_latent = regenerate_source
             elif context.get("continuation") is None and prefix is None:
@@ -5433,6 +5544,8 @@ class MiniMaxH3Pipeline(
     def prepare_encode(self, state: StepRequestState, **kwargs: Any) -> StepRequestState:
         """Run every request-level stage once and seed the per-request step state."""
         del kwargs
+        if (getattr(state.sampling, "extra_args", None) or {}).get("adaptive_sr"):
+            raise OmniClientError("adaptive_sr uses two schedules. Drop --step-execution.")
         # Two request-mode features have no place in the shared step contract:
         # a request state carries exactly one latent tensor, and distributed
         # layerwise offload streams the DiT around one whole denoise loop rather
