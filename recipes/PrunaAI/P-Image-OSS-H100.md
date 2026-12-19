@@ -130,24 +130,26 @@ CUDA context and memory the PyTorch allocator keeps reserved.
 
 | Request | HTTP | Latency | Output |
 | --- | --- | ---: | --- |
-| default size, twice | 200 | 16.7 s, 16.3 s | 2912×2912 |
-| `3872x2176` | 200 | 16.0 s | 3872×2176 |
-| `1024x1024`, twice | 200 | 2.0 s, 2.0 s | 1024×1024 |
+| default size, twice | 200 | 13.6 s, 13.0 s | 2912×2912 |
+| `3872x2176` | 200 | 13.7 s | 3872×2176 |
+| `1024x1024`, twice | 200 | 1.6 s, 1.6 s | 1024×1024 |
 | `1000x1024` | 400 | — | `width must be a positive multiple of 32` |
 | `num_inference_steps: 50` | 400 | — | fixed eight-step grid message |
 
-- Startup: 85 s with the checkpoint already cached; loading the weights took 35 s.
+- Startup: 43 s with the checkpoint already cached; loading the weights took 14 s.
 - Memory: 74.1 GiB after loading the weights; 75.3 GiB idle after the warmup;
   77.0 GiB at the peak of the 8 MP requests, out of 79.6 GiB.
-- Offline example: the command above produced a 1024×1024 image in 52 s,
+- Offline example: the command above produced a 1024×1024 image in 45 s,
   including engine startup. Other sizes follow the same contract but were run
   only online.
-- Fidelity: at 1024×1024 and seed 42, against the Diffusers reference with the
-  prompt upsampler removed, SSIM 0.884 and PSNR 22.8 dB. Given identical inputs,
-  each stage matches the reference closely: text embeddings within 0.07%
-  relative error, the first DiT step within 1.6%, and the image decoder within
-  0.12%. The eight-step sampler amplifies the BF16 differences in the DiT into
-  the image-level gap. The test is
+- Fidelity: against the Diffusers reference with the prompt upsampler removed,
+  both on the same H100 with the same seeds, three 1024×1024 prompts gave SSIM
+  0.859, 0.922 and 0.957 (PSNR 22.4, 26.5 and 24.7 dB); one 2912×2912 prompt gave
+  SSIM 0.635 (PSNR 14.8 dB). Given identical inputs, each stage matches the
+  reference at both sizes: text embeddings within 0.07% relative error, the
+  first DiT step within 1.6% (1024×1024) and 2.0% (2912×2912), and the image
+  decoder within 0.12%. The eight-step sampler amplifies the BF16 differences in
+  the DiT into the image-level gap, more so at 8 MP. The test is
   [`tests/e2e/accuracy/p_image_oss`](../../tests/e2e/accuracy/p_image_oss/test_diffusers_similarity.py).
 
 ## Supported features
