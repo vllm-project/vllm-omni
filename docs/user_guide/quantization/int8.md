@@ -36,11 +36,14 @@ quality still require their own validation.
 
 ### Diffusion Model (Qwen-Image, Wan2.2)
 
-| Model      | HF models                                 | CUDA          | Ascend NPU    | Mode        | Recommendation                   |
-| ---------- | ----------------------------------------- | :-----------: | :-----------: | ----------- | -------------------------------- |
-| Qwen-Image | `Qwen/Qwen-Image`, `Qwen/Qwen-Image-2512` | Yes           | Yes           | Online W8A8 | All layers                       |
-| Wan2.2     | Wan2.2 diffusion pipelines                | Not validated | Not validated | Online W8A8 | Validate before enabling in docs |
-| Z-Image    | `Tongyi-MAI/Z-Image-Turbo`                | Yes           | Yes           | Online W8A8 | All layers                       |
+| Model           | HF models                                 | CUDA            | Ascend NPU    | Mode        | Recommendation                                   |
+| --------------- | ----------------------------------------- | :-------------: | :-----------: | ----------- | ------------------------------------------------ |
+| Qwen-Image      | `Qwen/Qwen-Image`, `Qwen/Qwen-Image-2512` | Yes             | Yes           | Online W8A8 | All layers                                       |
+| Wan2.2          | Wan2.2 diffusion pipelines                | Not validated   | Not validated | Online W8A8 | Validate before enabling in docs                 |
+| Z-Image         | `Tongyi-MAI/Z-Image-Turbo`                | Yes             | Yes           | Online W8A8 | All layers                                       |
+| MOSS-Image-Base | `OpenMOSS-Team/MOSS-Image-Base`           | Yes (A800, TP1) | Not validated | Online W8A8 | Main DiT projections; text refinement stays BF16 |
+
+See the [MOSS recipe](https://github.com/vllm-project/vllm-omni/blob/main/recipes/MOSS-Image/MOSS-Image-Base.md#int8-quantization) for its precision policy and deployment command.
 
 Other diffusion models may work if their transformer uses supported linear
 layers, but they are not validated in this guide.
