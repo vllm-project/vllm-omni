@@ -2624,7 +2624,9 @@ When the answer commits, including on playback acknowledgement, the Session
 attaches the calls and results to that answer's source. The snapshot keeps
 the original message indices and client-visible `session.history` unchanged.
 Within the turn, Qwen replays each pair after its originating message using
-`assistant.tool_calls` and `role=tool`. A result from an earlier turn stays
+`assistant.tool_calls` and `role=tool`. When two results for one input trigger
+separate responses, the already committed pair stays ahead of the newly
+delivered pair through playback and compression. A result from an earlier turn stays
 with the answer that consumed it. Deleting the answer or originating item
 removes the corresponding steps and invalidates affected summaries.
 

@@ -251,9 +251,6 @@ class QwenHistoryRuntime:
             else:
                 groups.append(PromptGroup((audio_message,), (encoded,), positions=(len(state.history),)))
         elif only_tools:
-            # The result is the entire current turn. Its messages are spliced
-            # at render time. Older answers must remain optional, even when
-            # there are no unsummarized originals left.
             groups.append(PromptGroup((), ()))
         if not groups:
             raise DuplexRuntimeConfigError("No usable current input for Qwen history policy")

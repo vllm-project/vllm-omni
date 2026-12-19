@@ -56,21 +56,22 @@ def dialogue_call(call: object) -> DuplexToolCall:
     return DuplexToolCall(call_id, name, arguments)
 
 
-def _tool_steps(state: QwenHistoryState, start: int, end: int) -> dict[int, list[DuplexToolExchange]]:
+def _tool_steps(state: QwenHistoryState, start: int, end: int) -> dict[int, list[tuple[int, DuplexToolExchange]]]:
     """Keep publication order within a turn, even across intervening user items."""
     snapshot = state.snapshot
     if snapshot is None or not any(snapshot.tool_exchanges[start:end]):
         return {}
-    steps: dict[int, list[DuplexToolExchange]] = {}
+    steps: dict[int, list[tuple[int, DuplexToolExchange]]] = {}
     for left, right in turn_ranges(state.history[start:end]):
         positions: dict[int, int] = {}
         for answer in range(start + left, start + right):
             for exchange in snapshot.tool_exchanges[answer]:
-                # A result from an earlier turn belongs with the answer using it,
-                # even when that turn has already been summarized.
-                before = positions.get(exchange.source_id, answer) if exchange.source_id is not None else answer
-                steps.setdefault(before, []).append(exchange)
-            positions[snapshot.source_ids[answer]] = answer + 1
+                origin = positions.get(exchange.source_id) if exchange.source_id is not None else None
+                if origin is None:
+                    steps.setdefault(answer, []).append((answer, exchange))
+                else:
+                    steps.setdefault(origin + 1, []).append((origin, exchange))
+            positions[snapshot.source_ids[answer]] = answer
     return steps
 
 
@@ -128,9 +129,9 @@ class PromptGroup:
         positions: list[int] = []
         steps = _tool_steps(state, start, end)
         for index, message in enumerate(state.history[start:end], start):
-            for exchange in steps.get(index, ()):
+            for position, exchange in steps.get(index, ()):
                 messages.extend(tool_messages(exchange.call, exchange.output))
-                positions.extend((index, index))
+                positions.extend((position, position))
             if not preserve_images and state.covered_camera(index):
                 continue
             if message.get("role") == "tool" or message.get("tool_calls"):

@@ -169,6 +169,27 @@ async def test_qwen_multiple_calls_share_one_answer_and_clip_with_it(policy):
         await h.manager.shutdown()
 
 
+@pytest.mark.asyncio
+async def test_qwen_split_results_keep_the_same_order_across_playback():
+    h = await open_qwen(extra_body={"function_call_interrupt_policy": "keep"})
+    try:
+        h.runner.plugin._history_runtime = runtime(max_model_len=8192, recent_messages=32)
+        await h.run(user_message("Compare stock."))
+        for i in range(2):
+            await _publish_call(h, f"stock-{i}", name="stock", arguments=json.dumps({"product": i}))
+        for i in range(2):
+            await accept_result(h, f"stock-{i}", f"stock-result-{i}")
+            await h.run(CreateResponse())
+            prompt = await finish_answer(h, f"stock-result-{i}", f"Answer {i}.")
+        await h.run(user_message("Compare again."))
+        await h.run(CreateResponse())
+        for rendered in (prompt, h.port.submissions[-1].prompt["prompt"]):
+            results = [m["tool_call_id"] for m in json.loads(rendered) if m["role"] == "tool"]
+            assert results == ["stock-0", "stock-1"]
+    finally:
+        await h.manager.shutdown()
+
+
 async def joyai_observation(monkeypatch):
     h = await joy_tools.delegating_session()
     try:

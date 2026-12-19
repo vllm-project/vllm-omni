@@ -632,8 +632,6 @@ class DuplexEngineSession:
             self._conversation.unanswered_user_source_ids.discard(source.source_id)
             del self._conversation.sources[id(message)]
             self._conversation.revision += 1
-            # An answer may have arrived several turns after the original input.
-            # Recreating its public item ID must not revive those results.
             for owner in self._conversation.sources.values():
                 if owner.tool_exchanges:
                     kept = tuple(step for step in owner.tool_exchanges if step.source_id != source.source_id)
