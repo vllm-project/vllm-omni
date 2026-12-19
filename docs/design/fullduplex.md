@@ -824,8 +824,10 @@ if no dialogue summary covers their position. The latest camera frame still
 accompanies a question about the current scene. When space is tight, Qwen drops these
 recovered images before trimming recent turns. Retiring a long-term note at
 the retention limit keeps its unchanged images covered across later edits.
-Changing a source revision makes its new images eligible again. Changes to
-dialogue evidence still revoke its summary.
+Editing a retired frame makes the replacement eligible for compression again.
+Until then, it appears as historical evidence, so a one-image request can
+keep the current frame and earlier dialogue together. Changes to dialogue
+evidence still revoke its summary.
 Cancellation joins decoding and rendering before another preparation can own
 the materials.
 

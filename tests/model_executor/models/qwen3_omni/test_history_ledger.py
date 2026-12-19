@@ -505,3 +505,41 @@ async def test_reopened_camera_is_historical_even_when_dialogue_cursor_precedes_
     updated = owner.build_foreground(owner.foreground(state, {}), {}, 64)
     assert updated["prompt"].index("Previously red.") < updated["prompt"].index("Blue twice.")
     assert len(updated["multi_modal_data"]["image"]) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("note_limit", [1, 2])
+@pytest.mark.parametrize("image_limit", [1, 8])
+async def test_revised_camera_stays_historical_after_note_retirement(note_limit, image_limit):
+    owner = runtime(
+        recent_messages=1,
+        max_images_per_summary=1,
+        visual_summaries_per_merge=1,
+        max_long_term_visual_summaries=note_limit,
+    )
+    owner.max_images = image_limit
+    dialogue = [
+        {"role": "user", "content": "Remember my number 452."},
+        {"role": "assistant", "content": "I will remember it."},
+    ]
+    frames = [image_message(color) for color in ("red", "blue", "green")]
+    state, session = setup_history([*dialogue, *frames], owner=owner)
+    for text in ("Red.", "Red.", "Blue.", "Blue."):
+        assert owner.apply(state, await owner.prepare(state), completion(text))
+    assert len(state.visual.memory.long_term) == note_limit and state.processed == 0
+
+    question = "What is visible now, and what was my number?"
+    session.register_history_item("2", image_message("purple"))
+    session.register_history_item("q", {"role": "user", "content": question})
+    refresh(state, session)
+    prompt = owner.build_foreground(owner.foreground(state, {}), {}, 64)
+    messages = json.loads(prompt["prompt"])
+    assert messages[-1]["content"] == [{"type": "image"}, {"type": "text", "text": question}]
+    assert messages[-3:-1] == [
+        {"role": message["role"], "content": [{"type": "text", "text": message["content"]}]} for message in dialogue
+    ]
+    assert messages[-4]["content"].endswith("Blue.")
+    pixels = [image.getpixel((0, 0)) for image in prompt["multi_modal_data"]["image"]]
+    assert pixels == ([(0, 128, 0)] if image_limit == 1 else [(128, 0, 128), (0, 128, 0)])
+    if image_limit > 1:
+        assert "Visual source message 3:" in messages[0]["content"][0]["text"]
