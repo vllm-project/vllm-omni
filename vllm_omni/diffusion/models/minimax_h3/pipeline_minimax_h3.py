@@ -1704,6 +1704,8 @@ class MiniMaxH3Pipeline(
             # ever fills or reads.
             self.transformer.enable_vsa_gates()
 
+        self._configure_enrc_partitions(od_config, transformer_quant_config)
+
         self._configure_adaln_sidecar(
             self.transformer,
             "minimax_h3_adaln_cache_path",
@@ -2087,6 +2089,27 @@ class MiniMaxH3Pipeline(
             or self._vdn is not None
             or self._regenerate is not None
         )
+
+    def _configure_enrc_partitions(
+        self, od_config: OmniDiffusionConfig, quant_config: QuantizationConfig | None
+    ) -> None:
+        """Only the standard BF16 video DiT always executes inside the SP region."""
+        if (
+            not current_omni_platform.is_npu()
+            or type(self) is not MiniMaxH3Pipeline
+            or od_config.dtype != torch.bfloat16
+            or quant_config is not None
+            or od_config.diffusion_attention_schedule is not None
+            or self.lora_is_fused
+            or self._fasth3_checkpoint is not None
+        ):
+            return
+
+        from vllm_omni.diffusion.layers.fused_qk_norm_rope import supports_eagle_head_partitions
+
+        if supports_eagle_head_partitions():
+            for block in self.transformer.blocks:
+                block.attn.configure_enrc_partitions()
 
     def _configure_adaln_sidecar(
         self,
