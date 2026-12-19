@@ -294,6 +294,11 @@ class OmniPlatform(Platform):
         return False
 
     @classmethod
+    def get_vae_tile_backend_cls(cls) -> type | None:
+        """Return a platform backend lazily. Other platforms can still batch in eager mode."""
+        return None
+
+    @classmethod
     def get_diffusion_worker_cls(cls) -> str:
         """Get the diffusion worker class path for this platform.
 
