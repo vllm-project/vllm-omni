@@ -197,7 +197,7 @@ class Qwen3TTSTalkerForConditionalGeneration(nn.Module, WeightReloadValidator):
             apply_qwen3_tts_patches()
 
         self.vllm_config = vllm_config
-        self.model_path = vllm_config.model_config.model
+        model_path = vllm_config.model_config.model
         self.config: Qwen3TTSConfig = vllm_config.model_config.hf_config  # type: ignore[assignment]
         self.talker_config: Qwen3TTSTalkerConfig = self.config.talker_config
 
@@ -256,6 +256,7 @@ class Qwen3TTSTalkerForConditionalGeneration(nn.Module, WeightReloadValidator):
         self.stream_ref_context_frames = stream_ref_context_frames(vllm_config) if self.stream_decode else 0
         self.has_talker_mtp = True
         self.stream_decoder = None
+        self.stream_graph_batch_sizes: list[int] = []
         self.stream_graphs = None
         self.stream_prime_graphs = None
         # Power-of-two frame counts below the priming chunk: see prime_stream_decoder.
@@ -394,7 +395,7 @@ class Qwen3TTSTalkerForConditionalGeneration(nn.Module, WeightReloadValidator):
         self._embedding_dtype = model_dtype
 
         tokenizer_config = Qwen3TTSTokenizerV2Config.from_pretrained(
-            self.model_path,
+            model_path,
             subfolder="speech_tokenizer",
         )
         self.encoder = Qwen3TTSTokenizerV2Encoder._from_config(
@@ -406,7 +407,7 @@ class Qwen3TTSTalkerForConditionalGeneration(nn.Module, WeightReloadValidator):
         self._encoder_downsample_rate = int(tokenizer_config.encode_downsample_rate)
 
         self._encoder_feature_extractor = AutoFeatureExtractor.from_pretrained(
-            self.model_path,
+            model_path,
             subfolder="speech_tokenizer",
         )
 
@@ -430,7 +431,7 @@ class Qwen3TTSTalkerForConditionalGeneration(nn.Module, WeightReloadValidator):
         self._prompt_builder = Qwen3TTSPromptEmbedsBuilder(
             config=self.config,
             talker_config=self.talker_config,
-            model_path=self.model_path,
+            model_path=model_path,
             text_embedding=self.text_embedding,
             text_projection=self.text_projection,
             codec_embed=self.embed_input_ids,
@@ -1514,6 +1515,11 @@ class Qwen3TTSTalkerForConditionalGeneration(nn.Module, WeightReloadValidator):
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         self.invalidate_reference_state()
+        if self.stream_decode:
+            self.stream_graphs = None
+            self.stream_prime_graphs = None
+            self.stream_prime_pieces.clear()
+            self.stream_decoder = None
         # Consume talker weights, and conditionally consume speaker encoder
         # weights only if they are present in the checkpoint.
         speaker_weights: list[tuple[str, torch.Tensor]] = []
@@ -1541,8 +1547,9 @@ class Qwen3TTSTalkerForConditionalGeneration(nn.Module, WeightReloadValidator):
         # subfolder.  Skip decoder weights — the Talker only uses the
         # encoder for ref_audio encoding.
         model_loader = DefaultModelLoader(self.vllm_config.load_config)
+        model_path = self.vllm_config.model_config.model
         source = DefaultModelLoader.Source(
-            model_or_path=self.model_path,
+            model_or_path=model_path,
             revision=self.vllm_config.model_config.revision,
             subfolder="speech_tokenizer",
         )
@@ -1557,12 +1564,7 @@ class Qwen3TTSTalkerForConditionalGeneration(nn.Module, WeightReloadValidator):
         # are registered as buffers. Load them from the checkpoint
         # directly so the quantizer produces correct codes.
         encoder_buffers = dict(self.encoder.named_buffers())
-        source2 = DefaultModelLoader.Source(
-            model_or_path=self.model_path,
-            revision=self.vllm_config.model_config.revision,
-            subfolder="speech_tokenizer",
-        )
-        for name, tensor in model_loader._get_weights_iterator(source2):
+        for name, tensor in model_loader._get_weights_iterator(source):
             if not name.startswith("encoder."):
                 continue
             buf_name = name[len("encoder.") :]
@@ -1577,7 +1579,7 @@ class Qwen3TTSTalkerForConditionalGeneration(nn.Module, WeightReloadValidator):
         if talker_first_audio_enabled(self.vllm_config):
             from .first_frame_decoder import Qwen3TTSFirstFrameDecoder
 
-            self.first_frame_decoder = Qwen3TTSFirstFrameDecoder(self.model_path)
+            self.first_frame_decoder = Qwen3TTSFirstFrameDecoder(model_path)
             decoder_loaded = self.first_frame_decoder.load(self.vllm_config)
             loaded = set(loaded) | {f"first_frame_decoder.{name}" for name in decoder_loaded}
         elif self.stream_decode:
@@ -1586,7 +1588,7 @@ class Qwen3TTSTalkerForConditionalGeneration(nn.Module, WeightReloadValidator):
             from .first_frame_decoder import Qwen3TTSFirstFrameDecoder
             from .tokenizer_12hz.streaming_decoder import StreamingCodecDecoder
 
-            holder = Qwen3TTSFirstFrameDecoder(self.model_path)
+            holder = Qwen3TTSFirstFrameDecoder(model_path)
             decoder_loaded = holder.load(self.vllm_config)
             loaded = set(loaded) | {f"stream_decoder.{name}" for name in decoder_loaded}
             slots = int(self.vllm_config.scheduler_config.max_num_seqs)
@@ -1604,6 +1606,8 @@ class Qwen3TTSTalkerForConditionalGeneration(nn.Module, WeightReloadValidator):
         self._build_stacked_codec_embed()
         if self.stream_decode:
             self._prompt_builder.build_projected_text_table()
+            if self.stream_graph_batch_sizes:
+                self.capture_stream_decode_graphs(self.stream_graph_batch_sizes)
         self.capture_reference_graphs(self.vllm_config.device_config.device)
 
     def capture_reference_graphs(self, device: torch.device) -> None:
@@ -1689,6 +1693,7 @@ class Qwen3TTSTalkerForConditionalGeneration(nn.Module, WeightReloadValidator):
                         self.stream_decoder, prime_sizes(piece), frames=piece, pool=self.stream_prime_graphs.pool
                     )
                     piece //= 2
+        self.stream_graph_batch_sizes = self.stream_graphs.sizes
         logger.info("Captured Talker stream decode graphs for batch sizes %s", self.stream_graphs.sizes)
         if self.stream_prime_graphs is not None:
             logger.info(

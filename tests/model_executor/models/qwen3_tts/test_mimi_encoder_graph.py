@@ -210,3 +210,21 @@ def test_reload_invalidates_mimi_state_before_writes(monkeypatch, checkpoint):
         inplace.reload_weights(SimpleNamespace(), model, iter(()), None, checkpoint)
     assert model.mimi_graph_runner is None
     assert model._prompt_builder.speaker_graph_runner is None
+
+
+@torch.inference_mode()
+def test_streaming_mimi_skips_bucket_capture(monkeypatch):
+    encoder = tiny_mimi()
+    _, transformer, _ = encoder.encoder_stages()
+    transformer.config.use_streaming = True
+    runner = CUDAMimiEncoderGraphRunner(
+        encoder, device=torch.device("cpu"), dtype=torch.float32, downsample_rate=32, num_quantizers=3
+    )
+    runner.device = torch.device("cuda")
+    monkeypatch.setattr(torch.version, "hip", None, raising=False)
+    runner.capture()
+    assert not runner.captured
+    values = torch.randn(1, 1, 2015)
+    assert runner.maybe_encode(values, 3) is None
+    eager = encoder.encode(input_values=values, num_quantizers=3, return_dict=True)
+    assert eager.audio_codes.shape[-1] == 62

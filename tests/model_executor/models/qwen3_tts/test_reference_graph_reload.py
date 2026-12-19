@@ -6,13 +6,17 @@ from unittest.mock import Mock
 
 import pytest
 import torch
+from transformers.models.mimi.modeling_mimi import MimiEuclideanCodebook
 from vllm.model_executor.model_loader.reload import inplace
 from vllm.model_executor.model_loader.weight_utils import finalize_model_weights
 
-from tests.helpers.mark import hardware_marks
-from vllm_omni.model_executor.models.qwen3_tts import mimi_encoder_graph, speaker_encoder_graph
+from tests.helpers.mark import hardware_marks, hardware_test
+from tests.model_executor.models.qwen3_tts.test_mimi_encoder_graph import tiny_mimi
+from tests.model_executor.models.qwen3_tts.test_time_major_decoder import _make_decoder
+from vllm_omni.model_executor.models.qwen3_tts import first_frame_decoder, mimi_encoder_graph, speaker_encoder_graph
 from vllm_omni.model_executor.models.qwen3_tts import qwen3_tts_talker as talker
 from vllm_omni.model_executor.models.qwen3_tts.prompt_embeds_builder import Qwen3TTSPromptEmbedsBuilder
+from vllm_omni.model_executor.models.qwen3_tts.tokenizer_12hz.streaming_decoder import StreamingCodecDecoder
 from vllm_omni.platforms.npu.layers.mimi_encoder_graph import NPUMimiEncoderGraphRunner
 
 pytestmark = [pytest.mark.core_model]
@@ -24,13 +28,12 @@ def model(monkeypatch):
     model = cls.__new__(cls)
     torch.nn.Module.__init__(model)
     model.vllm_config = SimpleNamespace(
-        model_config=SimpleNamespace(revision=None, enforce_eager=False, quantization=None),
+        model_config=SimpleNamespace(model="A", revision=None, enforce_eager=False, quantization=None),
         device_config=SimpleNamespace(device=torch.device("cuda")),
         load_config=None,
         lora_config=None,
     )
     model.config = SimpleNamespace(tts_model_type="base", speaker_encoder_config=SimpleNamespace(mel_dim=128))
-    model.model_path = "test"
     model.encoder = Mock()
     model.encoder.modules.return_value = []
     model.encoder.named_buffers.return_value = []
@@ -56,6 +59,10 @@ def model(monkeypatch):
     model._build_stacked_codec_embed = Mock()
     model._stacked_codec_embed = None
     model.stream_decode = False
+    model.stream_graph_batch_sizes = []
+    model.stream_graphs = None
+    model.stream_prime_graphs = None
+    model.stream_prime_pieces = {}
 
     class Loader:
         Source = SimpleNamespace
@@ -277,3 +284,82 @@ def test_mtp_residual_embeddings_survive_kernel_reload(model, device):
     with pytest.raises(RuntimeError, match="model restart"):
         model._build_stacked_codec_embed()
     assert model._stacked_codec_embed is table
+
+
+@pytest.mark.cpu
+@torch.inference_mode()
+def test_checkpoint_reload_uses_active_speech_tokenizer(model, monkeypatch):
+    torch.manual_seed(42)
+    model.vllm_config.device_config.device = torch.device("cpu")
+    model.encoder = tiny_mimi()
+    books = {name: book for name, book in model.encoder.named_modules() if isinstance(book, MimiEuclideanCodebook)}
+    sources = []
+
+    def checkpoint_weights(loader, source):
+        sources.append((source.model_or_path, source.subfolder))
+        index = {"A": 1, "B": 2}[source.model_or_path]
+        for name, book in books.items():
+            table = torch.full_like(book.embed_sum, 100)
+            table[index].zero_()
+            yield f"encoder.{name}.embed_sum", table
+            yield f"encoder.{name}.cluster_usage", torch.ones_like(book.cluster_usage)
+
+    monkeypatch.setattr(talker.DefaultModelLoader, "_get_weights_iterator", checkpoint_weights)
+    monkeypatch.setattr(talker, "talker_first_audio_enabled", lambda _: True)
+    decoder = Mock()
+    decoder.return_value.load.return_value = set()
+    monkeypatch.setattr(first_frame_decoder, "Qwen3TTSFirstFrameDecoder", decoder)
+    values = torch.randn(1, 1, 831, dtype=torch.bfloat16)
+    for path, index in (("A", 1), ("B", 2)):
+        model.vllm_config.model_config.model = path
+        load_checkpoint(model, weights())
+        decoder.assert_called_with(path)
+        assert sources[-2:] == [(path, "speech_tokenizer")] * 2
+        codes = model.encoder.encode(input_values=values, num_quantizers=3, return_dict=True).audio_codes
+        assert codes.numel() and (codes == index).all()
+
+
+@hardware_test(res={"cuda": "L4"})
+@torch.inference_mode()
+def test_stream_decoder_reload_recaptures_priming_and_pcm(model, monkeypatch):
+    if not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    model.stream_decode = True
+    model.stream_ref_context_frames = model.stream_chunk_frames = 4
+    model.vllm_config.scheduler_config = SimpleNamespace(max_num_seqs=1, max_num_batched_tokens=8)
+    model._prompt_builder.build_projected_text_table = Mock()
+    model.to("cuda")
+
+    def make_holder(path):
+        decoder = _make_decoder().to(device="cuda", dtype=torch.bfloat16)
+        decoder.config.head_dim = decoder.config.hidden_size // decoder.config.num_attention_heads
+        decoder.decoder[-1].conv.bias.fill_({"A": -0.25, "B": 0.25}[path])
+        return SimpleNamespace(decoder=decoder, sample_rate=24000, load=Mock(return_value=set()))
+
+    monkeypatch.setattr(first_frame_decoder, "Qwen3TTSFirstFrameDecoder", make_holder)
+    load_checkpoint(model, weights())
+    model.capture_stream_decode_graphs([1])
+    old = model.stream_decoder
+    ref = torch.arange(12, device="cuda", dtype=torch.int32).reshape(6, 2)
+    codes = torch.ones(1, 1, 2, device="cuda", dtype=torch.int32)
+    slots = torch.zeros(1, device="cuda", dtype=torch.int32)
+    pos = torch.full_like(slots, 6)
+    model.prime_stream_decoder([(0, ref)])
+    before = model.stream_graphs(codes, slots, pos).clone()
+    model.vllm_config.model_config.model = "B"
+    model.load_weights(weights())
+    assert model.stream_decoder is not old
+    assert (model.stream_graphs, model.stream_prime_graphs) == (None, None)
+    assert not model.stream_prime_pieces
+    finalize_model_weights(model)
+    assert model.stream_graphs.sd is model.stream_decoder
+    assert model.stream_prime_graphs.sd is model.stream_decoder
+    assert model.stream_prime_pieces[2].sd is model.stream_decoder
+    model.prime_stream_decoder([(0, ref)])
+    actual = model.stream_graphs(codes, slots, pos)
+    oracle = StreamingCodecDecoder(make_holder("B").decoder, 1)
+    oracle(ref[:4].unsqueeze(0), slots, torch.zeros_like(pos))
+    oracle(ref[4:].unsqueeze(0), slots, torch.full_like(pos, 4))
+    expected = oracle(codes, slots, pos)
+    assert not torch.equal(before, actual)
+    torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-6)

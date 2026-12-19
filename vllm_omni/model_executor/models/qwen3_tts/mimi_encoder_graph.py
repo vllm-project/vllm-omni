@@ -24,7 +24,9 @@ def collect_causal_strided_convs(encoder: nn.Module) -> tuple[list[tuple[MimiCon
     """Return ``(strided_convs, total_stride)`` in execution order if all are causal constant/replicate-pad."""
     if not hasattr(encoder, "encoder_stages"):
         return [], 1
-    seanet, _transformer, downsample = encoder.encoder_stages()
+    seanet, transformer, downsample = encoder.encoder_stages()
+    if getattr(transformer.config, "use_streaming", False):
+        return [], 0
     strided: list[tuple[MimiConv1d, int]] = []
     cum_stride = 1
     for module in seanet.modules():
