@@ -2,15 +2,34 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """ACE-Music-V1-Flash pipeline topology: Looped Qwen3.5 AR LM -> FlowText2Music DiT + SpecDecoder."""
 
+from dataclasses import replace
+
 from vllm_omni.config.stage_config import (
     PipelineConfig,
     StageExecutionType,
     StagePipelineConfig,
 )
+from vllm_omni.request_capabilities import InputConstraint, RequestConstraints
+from vllm_omni.serving_capabilities import AUDIO_RESPONSE, LYRICS_TO_MUSIC, TEXT_RESPONSE, declare_capabilities
 
 _PROC = "vllm_omni.model_executor.stage_input_processors.ace_music_flash"
 
 ACE_MUSIC_V1_FLASH_PIPELINE = PipelineConfig(
+    serving_capabilities=declare_capabilities(
+        replace(
+            LYRICS_TO_MUSIC,
+            required_inputs=("instructions",),
+            request=RequestConstraints(
+                inputs={
+                    "text": InputConstraint(support="supported", min_count=0, max_count=1),
+                    "instructions": InputConstraint(support="supported", min_count=1, max_count=1),
+                }
+            ),
+        ),
+        replace(TEXT_RESPONSE, support="unknown", reason_code="chat_prompt_contract_undeclared"),
+        replace(AUDIO_RESPONSE, support="unknown", reason_code="chat_prompt_contract_undeclared"),
+        sources=("vllm_omni/entrypoints/openai/tts_adapters/ace_music_flash.py",),
+    ),
     model_type="ace_music_v1_flash",
     model_arch="AceMusicFlashARForConditionalGeneration",
     hf_architectures=("AceMusicFlashARForConditionalGeneration",),

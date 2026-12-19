@@ -7,8 +7,10 @@ from vllm_omni.config.stage_config import (
     StageExecutionType,
     StagePipelineConfig,
 )
+from vllm_omni.diffusion.model_metadata import get_diffusion_model_metadata
 
 COSMOS3_NANO_SIM_BIMANUAL_PIPELINE = PipelineConfig(
+    serving_capabilities=get_diffusion_model_metadata("Cosmos3NanoSimBimanualPipeline").serving_capabilities,
     model_type="cosmos3_nano_sim_bimanual",
     default_deploy_config_name="cosmos3_nano_sim_bimanual.yaml",
     model_arch="Cosmos3NanoSimBimanualPipeline",
@@ -27,6 +29,7 @@ COSMOS3_NANO_SIM_BIMANUAL_PIPELINE = PipelineConfig(
 )
 
 COSMOS3_NANO_SIM_TRANSFER_PIPELINE = PipelineConfig(
+    serving_capabilities=get_diffusion_model_metadata("Cosmos3NanoSimTransferPipeline").serving_capabilities,
     model_type="cosmos3_nano_sim_transfer",
     default_deploy_config_name="cosmos3_nano_sim_transfer.yaml",
     model_arch="Cosmos3NanoSimTransferPipeline",

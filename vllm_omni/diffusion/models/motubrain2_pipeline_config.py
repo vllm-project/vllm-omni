@@ -7,8 +7,10 @@ from vllm_omni.config.stage_config import (
     StageExecutionType,
     StagePipelineConfig,
 )
+from vllm_omni.diffusion.model_metadata import get_diffusion_model_metadata
 
 MOTUBRAIN2_PIPELINE = PipelineConfig(
+    serving_capabilities=get_diffusion_model_metadata("Motubrain2Pipeline").serving_capabilities,
     model_type="motubrain2",
     model_arch="Motubrain2Pipeline",
     diffusers_class_name="Motubrain2Pipeline",

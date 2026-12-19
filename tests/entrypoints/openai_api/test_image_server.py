@@ -11,7 +11,9 @@ import base64
 import copy
 import io
 import json
+import socket
 from argparse import Namespace
+from functools import partial
 from http import HTTPStatus
 from pathlib import Path
 from types import SimpleNamespace
@@ -22,6 +24,7 @@ from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 from PIL import Image
 from pytest_mock import MockerFixture
+from starlette.datastructures import State
 from vllm import SamplingParams
 from vllm.entrypoints.openai.models.protocol import BaseModelPath
 from vllm.sampling_params import RequestOutputKind
@@ -29,6 +32,8 @@ from vllm.sampling_params import RequestOutputKind
 from vllm_omni.config.config_factory import StageConfigFactory
 from vllm_omni.config.omni_config import VllmOmniConfig
 from vllm_omni.config.resolver import resolve_omni_config
+from vllm_omni.config.stage_config import StageConfig, StageType
+from vllm_omni.diffusion.model_metadata import get_diffusion_model_metadata
 from vllm_omni.engine.omni_engine_base import _derive_supported_tasks
 from vllm_omni.entrypoints.async_omni import AsyncOmni
 from vllm_omni.entrypoints.openai import media_input
@@ -40,12 +45,389 @@ from vllm_omni.entrypoints.openai.image_api_utils import (
 from vllm_omni.entrypoints.openai.images import helpers as image_helpers
 from vllm_omni.entrypoints.openai.images.helpers import _check_max_generated_image_size
 from vllm_omni.entrypoints.openai.models.serving import _DiffusionServingModels
+from vllm_omni.entrypoints.openai.serving_capabilities import OmniServingCapabilities
 from vllm_omni.entrypoints.openai.serving_chat import OmniOpenAIServingChat
 from vllm_omni.errors import GuardrailViolationError
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 from vllm_omni.model_executor.models.cosmos3.pipeline import COSMOS3_OMNI_DEPLOY_PIPELINE
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
+
+
+@pytest.mark.parametrize("path", ["/v1/images/generations", "/v1/images/edits"])
+@pytest.mark.parametrize(
+    "output_format,expected_format",
+    [
+        (None, "png"),
+        ("png", "png"),
+        ("jpeg", "jpeg"),
+        ("webp", "webp"),
+        ("PNG", "png"),
+        ("JPEG", "jpeg"),
+        ("WEBP", "webp"),
+        ("jpg", "jpg"),
+        ("unrecognized", "jpeg"),
+    ],
+)
+def test_image_format_discovery_preserves_actual_route_inputs(test_client, path, output_format, expected_format):
+    """Discovery must accept the strings normalized by the existing image routes."""
+    state = test_client.app.state
+    engine = state.engine_client
+    engine.engine = State(
+        {"serving_capabilities": get_diffusion_model_metadata("Flux2KleinPipeline").serving_capabilities}
+    )
+    state.omni_serving_capabilities = OmniServingCapabilities(test_client.app, engine)
+    discovery = test_client.get("/v1/omni/capabilities")
+    assert discovery.status_code == 200
+    assert engine.generate_calls == 0
+    operation = "image_edit" if path.endswith("/edits") else "image_generation"
+    profile = discovery.json()["models"][0]["operations"][operation]["profiles"][0]
+    route = next(route for route in profile["routes"] if route["path"] == path)
+    assert route["exposure"] == "enabled"
+    fields = {"prompt": "blue square", "size": "64x64"}
+    if output_format is not None:
+        fields["output_format"] = output_format
+    response = (
+        test_client.post(path, data=fields, files={"image": make_test_image_bytes()})
+        if operation == "image_edit"
+        else test_client.post(path, json=fields)
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["output_format"] == expected_format
+    with Image.open(io.BytesIO(base64.b64decode(body["data"][0]["b64_json"]))) as decoded:
+        decoded.load()
+        assert decoded.size == (64, 64)
+        assert decoded.format == ("JPEG" if expected_format == "jpg" else expected_format.upper())
+    assert engine.generate_calls == 1
+    constraint = route["request"]["parameters"]["output_format"]
+    assert constraint["support"] == "supported" and constraint["type"] == "string"
+    if output_format is not None and "enum" in constraint:
+        assert output_format in constraint["enum"]
+
+
+@pytest.mark.parametrize("path", ["/v1/images/generations", "/v1/images/edits"])
+@pytest.mark.parametrize(
+    "fixture,condition,error",
+    [
+        ("test_client", "ready", None),
+        ("test_client", "no_engine", "Multi-stage engine not initialized"),
+        ("test_client", "no_stages", "Stage configs not found"),
+        ("test_client", "text_stages", "No image generation stage found"),
+        ("async_omni_test_client", "ready", None),
+        ("async_omni_test_client", "missing_chat", "openai_serving_chat is not initialized"),
+        ("async_omni_test_client", "engine_only", None),
+        ("async_omni_test_client", "text_stages", "No image generation stage found"),
+    ],
+)
+def test_image_exposure_matches_real_route_guards(request, fixture, condition, error, path):
+    client = request.getfixturevalue(fixture)
+    state = client.app.state
+    engine = state.engine_client
+    if condition == "no_engine":
+        state.engine_client = None
+    elif condition in {"no_stages", "engine_only"}:
+        state.stage_configs = []
+    elif condition == "text_stages":
+        state.stage_configs = [StageConfig(0, "text", stage_type=StageType.LLM).to_omegaconf()]
+    elif condition == "missing_chat":
+        state.openai_serving_chat = None
+    state.omni_serving_capabilities = OmniServingCapabilities(client.app, engine)
+    body = client.get("/v1/omni/capabilities").json()
+    route = next(r for r in body["routes"] if r["path"] == path and r["method"] == "POST")
+    if path.endswith("/edits"):
+        response = client.post(path, data={"prompt": "edit", "size": "64x64"}, files={"image": make_test_image_bytes()})
+    else:
+        response = client.post(path, json={"prompt": "draw", "size": "64x64"})
+    if error is not None:
+        assert route["exposure"] == "disabled"
+        assert response.status_code == 503, response.text
+        assert error in response.json()["detail"]
+        assert engine.captured_prompt is None
+    else:
+        assert route["exposure"] == "enabled"
+        assert response.status_code == 200, response.text
+        output = Image.open(io.BytesIO(base64.b64decode(response.json()["data"][0]["b64_json"])))
+        assert output.size == (64, 64)
+        assert engine.captured_prompt is not None
+
+
+@pytest.fixture
+def edit_image_transport(monkeypatch):
+    """Control DNS and HTTP responses while retaining the production downloader."""
+    requests = []
+    image = Image.new("RGBA", (64, 64), (12, 34, 56, 0))
+    image.putpixel((1, 2), (200, 100, 50, 255))
+    exif = Image.Exif()
+    exif[274] = 6
+    buffer = io.BytesIO()
+    image.save(buffer, format="PNG", exif=exif)
+    payload = buffer.getvalue()
+
+    async def chunks():
+        yield payload[:10]
+        yield payload[10:]
+
+    def respond(request):
+        requests.append((request.headers["host"], request.url.path))
+        assert request.url.host == "93.184.216.34"
+        if request.url.path == "/redirect":
+            return httpx.Response(302, headers={"Location": "http://127.0.0.1/target"}, content=payload)
+        if request.url.path == "/stream":
+            return httpx.Response(200, content=chunks())
+        return httpx.Response(200, headers={"Content-Type": "image/png"}, content=payload)
+
+    resolve = socket.getaddrinfo
+
+    def getaddrinfo(host, port, *args, **kwargs):
+        addresses = {"media.example.com": "93.184.216.34", "private.example.com": "10.0.0.1"}
+        return resolve(addresses.get(host, host), port, *args, **kwargs)
+
+    monkeypatch.setattr(socket, "getaddrinfo", getaddrinfo)
+    monkeypatch.setattr(
+        media_input.httpx, "AsyncClient", partial(httpx.AsyncClient, transport=httpx.MockTransport(respond))
+    )
+    return requests, payload
+
+
+@pytest.mark.parametrize("field", ["url", "url[]", "mask_image", "reference_image"])
+@pytest.mark.parametrize("domains", [None, [], ["media.example.com"], ["other.example.com"]])
+def test_image_edit_urls_follow_deployment_domains(test_client, edit_image_transport, field, domains):
+    client = test_client
+    requests, payload = edit_image_transport
+    client.app.state.args.allowed_media_domains = domains
+    data = {"prompt": "edit", "size": "64x64", field: "https://media.example.com/image.png"}
+    files = [] if field in ("url", "url[]") else [("image", payload)]
+    response = client.post("/v1/images/edits", data=data, files=files)
+    allowed = not domains or "media.example.com" in domains
+    assert response.status_code == (200 if allowed else 400), response.text
+    assert len(requests) == int(allowed)
+    assert client.app.state.engine_client.generate_calls == int(allowed)
+    if not allowed:
+        assert "allowed domains" in response.json()["detail"]
+        assert client.app.state.engine_client.captured_prompt is None
+
+
+@pytest.mark.parametrize("field", ["url", "mask_image", "reference_image"])
+@pytest.mark.parametrize("authority", ["media.example.com@127.0.0.1", "media.example.com.invalid"])
+def test_image_edit_domains_match_hostname(test_client, edit_image_transport, field, authority):
+    client = test_client
+    requests, payload = edit_image_transport
+    client.app.state.args.allowed_media_domains = ["media.example.com"]
+    data = {"prompt": "edit", field: f"https://{authority}/image.png"}
+    files = [] if field == "url" else [("image", payload)]
+    response = client.post("/v1/images/edits", data=data, files=files)
+    assert response.status_code == 400, response.text
+    assert "allowed domains" in response.json()["detail"]
+    assert requests == []
+    assert client.app.state.engine_client.generate_calls == 0
+
+
+@pytest.mark.parametrize("field", ["url", "mask_image", "reference_image"])
+def test_image_edit_does_not_enable_local_file_urls(test_client, edit_image_transport, tmp_path, field):
+    client = test_client
+    requests, payload = edit_image_transport
+    source = tmp_path / "local.png"
+    source.write_bytes(payload)
+    client.app.state.args.allowed_local_media_path = str(tmp_path)
+    data = {"prompt": "edit", field: source.as_uri()}
+    files = [] if field == "url" else [("image", payload)]
+    response = client.post("/v1/images/edits", data=data, files=files)
+    assert response.status_code == 400, response.text
+    assert "Unsupported input" in response.json()["detail"]
+    assert requests == []
+    assert client.app.state.engine_client.generate_calls == 0
+
+
+@pytest.mark.parametrize("field", ["url", "url[]", "mask_image", "reference_image"])
+@pytest.mark.parametrize("domains", [None, ["media.example.com"]])
+def test_image_edit_urls_do_not_follow_redirects(test_client, edit_image_transport, monkeypatch, field, domains):
+    client = test_client
+    requests, payload = edit_image_transport
+    client.app.state.args.allowed_media_domains = domains
+    monkeypatch.setenv("VLLM_MEDIA_URL_ALLOW_REDIRECTS", "1")
+    data = {"prompt": "edit", "size": "64x64", field: "https://media.example.com/redirect"}
+    files = [] if field in ("url", "url[]") else [("image", payload)]
+    response = client.post("/v1/images/edits", data=data, files=files)
+    assert response.status_code == 400, response.text
+    assert requests == [("media.example.com", "/redirect")]
+    assert client.app.state.engine_client.generate_calls == 0
+
+
+@pytest.mark.parametrize("wire", ["url", "data", "upload"])
+@pytest.mark.parametrize("normalize_rgb", [False, True])
+def test_image_edit_transports_preserve_pixels(test_client, edit_image_transport, wire, normalize_rgb):
+    client = test_client
+    requests, payload = edit_image_transport
+    client.app.state.args.allowed_media_domains = ["media.example.com"] if wire == "url" else ["other.example.com"]
+    data = {"prompt": "edit", "size": "64x64"}
+    if normalize_rgb:
+        data["sys_type"] = "default"
+    files = []
+    for field in ("image", "mask_image", "reference_image"):
+        if wire == "upload":
+            files.append((field, payload))
+        else:
+            name = "url" if field == "image" else field
+            data[name] = (
+                "https://media.example.com/image.png"
+                if wire == "url"
+                else "data:image/png;base64," + base64.b64encode(payload).decode()
+            )
+    response = client.post("/v1/images/edits", data=data, files=files)
+    assert response.status_code == 200, response.text
+    assert len(requests) == (3 if wire == "url" else 0)
+    media = client.app.state.engine_client.captured_prompt["multi_modal_data"]
+    original = Image.open(io.BytesIO(payload))
+    for field in ("image", "mask_image", "reference_image"):
+        actual = media[field][0] if field == "image" else media[field]
+        expected = original.convert("RGB") if normalize_rgb and field != "mask_image" else original
+        assert isinstance(actual, Image.Image)
+        assert actual.mode == expected.mode
+        assert actual.size == expected.size
+        assert actual.tobytes() == expected.tobytes()
+
+
+@pytest.mark.parametrize("field", ["url", "url[]", "mask_image", "reference_image"])
+@pytest.mark.parametrize("host", ["localhost", "127.0.0.1", "::1", "10.0.0.1", "private.example.com"])
+def test_image_edit_rejects_private_addresses_before_download(test_client, edit_image_transport, field, host):
+    client = test_client
+    requests, payload = edit_image_transport
+    client.app.state.args.allowed_media_domains = [host]
+    authority = f"[{host}]" if ":" in host else host
+    response = client.post(
+        "/v1/images/edits",
+        data={"prompt": "edit", "size": "64x64", field: f"http://{authority}/image.png"},
+        files=[] if field in ("url", "url[]") else [("image", payload)],
+    )
+    assert response.status_code == 400, response.text
+    assert "public IP address" in response.json()["detail"]
+    assert requests == []
+    assert client.app.state.engine_client.generate_calls == 0
+
+
+@pytest.mark.parametrize("field", ["url", "url[]", "mask_image", "reference_image"])
+@pytest.mark.parametrize("path", ["/image.png", "/stream"])
+def test_image_edit_bounds_every_remote_role_before_decode(
+    test_client, edit_image_transport, monkeypatch, mocker, field, path
+):
+    requests, payload = edit_image_transport
+    monkeypatch.setattr(image_helpers, "MAX_IMAGE_INPUT_BYTES", len(payload) - 1)
+    decode = mocker.spy(image_helpers, "open_image")
+    response = test_client.post(
+        "/v1/images/edits",
+        data={"prompt": "edit", "size": "64x64", field: f"https://media.example.com{path}"},
+        files=[] if field in ("url", "url[]") else [("image", payload)],
+    )
+    assert response.status_code == 400
+    assert "exceeds" in response.json()["detail"]
+    assert requests == [("media.example.com", path)]
+    assert decode.call_count == (0 if field in ("url", "url[]") else 1)
+    assert test_client.app.state.engine_client.generate_calls == 0
+
+
+@pytest.mark.parametrize("field", ["mask_image", "reference_image"])
+def test_image_edit_rejects_unsupported_native_fields_before_loading(async_omni_test_client, monkeypatch, field):
+    import vllm_omni.entrypoints.openai.api_server as api_server_module
+
+    engine = async_omni_test_client.app.state.engine_client
+    async_omni_test_client.app.state.stage_configs = [SimpleNamespace(stage_type="diffusion")]
+    engine.get_diffusion_od_config = lambda: SimpleNamespace(model_class_name="ZImagePipeline")
+    monkeypatch.setattr(
+        api_server_module, "_load_input_images", lambda *a, **kw: pytest.fail("must reject before decoding")
+    )
+    response = async_omni_test_client.post(
+        "/v1/images/edits",
+        files=[("image", make_test_image_bytes((64, 64))), (field, make_test_image_bytes((64, 64)))],
+        data={"prompt": "edit the selection"},
+    )
+    assert response.status_code == 400
+    assert field in response.json()["detail"]
+    assert engine.captured_prompt is None
+
+
+@pytest.mark.parametrize("wire", ["upload", "data_uri"])
+def test_native_klein_mask_and_independent_reference_reach_engine(test_client, wire):
+    engine = test_client.app.state.engine_client
+    engine.get_diffusion_od_config = lambda: SimpleNamespace(
+        model_class_name="Flux2KleinPipeline", supports_multimodal_inputs=True, max_multimodal_image_inputs=4
+    )
+    mask = Image.new("L", (64, 64), color=255)
+    mask.putpixel((0, 0), 0)
+    buffer = io.BytesIO()
+    mask.save(buffer, format="PNG")
+    files = [("image", make_test_image_bytes((64, 64))), ("reference_image", make_test_image_bytes((32, 32)))]
+    data = {"prompt": "edit selection", "size": "64x64"}
+    if wire == "upload":
+        files.append(("mask_image", buffer.getvalue()))
+    else:
+        data["mask_image"] = "data:image/png;base64," + base64.b64encode(buffer.getvalue()).decode()
+    response = test_client.post("/v1/images/edits", files=files, data=data)
+    assert response.status_code == 200, response.text
+    media = engine.captured_prompt["multi_modal_data"]
+    assert media["mask_image"].getpixel((0, 0)) == 0
+    assert media["mask_image"].getpixel((1, 1)) == 255
+    assert len(media["image"]) == 1
+    assert media["reference_image"].size == (32, 32)
+
+
+@pytest.mark.parametrize("source_count,mask_size", [(2, (64, 64)), (1, (32, 64))])
+def test_native_klein_rejects_ambiguous_mask_canvas(test_client, source_count, mask_size):
+    engine = test_client.app.state.engine_client
+    engine.get_diffusion_od_config = lambda: SimpleNamespace(
+        model_class_name="Flux2KleinPipeline", supports_multimodal_inputs=True, max_multimodal_image_inputs=4
+    )
+    response = test_client.post(
+        "/v1/images/edits",
+        files=[
+            *[("image", make_test_image_bytes((64, 64))) for _ in range(source_count)],
+            ("mask_image", make_test_image_bytes(mask_size)),
+        ],
+        data={"prompt": "edit selection", "size": "64x64"},
+    )
+    assert response.status_code == 400
+    assert engine.captured_prompt is None
+
+
+@pytest.mark.parametrize(
+    "architecture,maximum", [("Flux2KleinPipeline", 4), ("ZImagePipeline", 1), ("Flux3Pipeline", 10)]
+)
+@pytest.mark.parametrize("over_limit", [False, True])
+def test_image_edit_source_count_matches_real_handler_limit(test_client, architecture, maximum, over_limit):
+    engine = test_client.app.state.engine_client
+    engine.get_diffusion_od_config = lambda: SimpleNamespace(
+        model_class_name=architecture,
+        supports_multimodal_inputs=maximum > 1,
+        max_multimodal_image_inputs=maximum,
+    )
+    count = maximum + int(over_limit)
+    response = test_client.post(
+        "/v1/images/edits",
+        files=[("image", make_test_image_bytes((64, 64))) for _ in range(count)],
+        data={"prompt": "edit", "size": "64x64"},
+    )
+    assert response.status_code == (400 if over_limit else 200), response.text
+    if over_limit:
+        assert engine.captured_prompt is None
+    else:
+        media = engine.captured_prompt["multi_modal_data"]["image"]
+        assert len(media) == count if isinstance(media, list) else count == 1
+
+
+@pytest.mark.parametrize("field", ["mask_image", "reference_image"])
+def test_multi_stage_edit_rejects_native_fields_instead_of_dropping_them(async_omni_test_client, field):
+    response = async_omni_test_client.post(
+        "/v1/images/edits",
+        files=[
+            ("image", make_test_image_bytes((64, 64))),
+            (field, make_test_image_bytes((64, 64))),
+        ],
+        data={"prompt": "edit selection"},
+    )
+    assert response.status_code == 400
+    assert "multi-stage" in response.json()["detail"]
+    assert async_omni_test_client.app.state.engine_client.captured_prompt is None
+
 
 # Unit Tests
 
@@ -1679,6 +2061,29 @@ def test_generate_images_rejects_model_mismatch(test_client):
     )
     assert response.status_code == 400
     assert "model mismatch" in response.json()["detail"].lower()
+
+
+@pytest.mark.parametrize("endpoint", ["generations", "edits"])
+@pytest.mark.parametrize("model", [None, "auto", "Qwen/Qwen-Image", "image-alias", "missing-model"])
+def test_image_endpoints_check_all_served_model_names(test_client, mock_async_diffusion, endpoint, model):
+    from vllm.entrypoints.openai.models.protocol import BaseModelPath
+
+    test_client.app.state.openai_serving_models.base_model_paths.append(
+        BaseModelPath(name="image-alias", model_path="Qwen/Qwen-Image")
+    )
+    listed = test_client.get("/v1/models").json()
+    assert {entry["id"] for entry in listed["data"]} == {"Qwen/Qwen-Image", "image-alias"}
+    payload = {"prompt": "a blue square"}
+    if model is not None:
+        payload["model"] = model
+    if endpoint == "edits":
+        response = test_client.post(
+            "/v1/images/edits", data=payload, files={"image": ("image.png", make_test_image_bytes(), "image/png")}
+        )
+    else:
+        response = test_client.post("/v1/images/generations", json=payload)
+    assert response.status_code == (400 if model == "missing-model" else 200)
+    assert mock_async_diffusion.generate_calls == (0 if model == "missing-model" else 1)
 
 
 @pytest.mark.parametrize(
