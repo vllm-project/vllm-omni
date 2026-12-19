@@ -416,6 +416,15 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help='Quantization JSON, e.g. \'{"method":"mxfp4","w4a8_fallback_steps":[0,2]}\'.',
     )
+    parser.add_argument(
+        "--lingbot-reuse-last-step-kv",
+        action="store_true",
+        help=(
+            "For LingBot-World causal-fast, reuse the final denoising-step KV "
+            "instead of the clean-latent writeback. This is an opt-in "
+            "performance/quality trade-off."
+        ),
+    )
 
     # Distributed and parallel execution
     parser.add_argument(
@@ -620,8 +629,13 @@ def main():
 
     # Cosmos3 loads its (gated) guardrail models at build time, so the guardrails
     # gate is an engine-level config (offline analog of the server's --no-guardrails).
+    model_config = {}
     if args.extra_body and "guardrails" in args.extra_body:
-        omni_kwargs["model_config"] = {"guardrails": bool(args.extra_body["guardrails"])}
+        model_config["guardrails"] = bool(args.extra_body["guardrails"])
+    if args.lingbot_reuse_last_step_kv:
+        model_config["lingbot_reuse_last_step_kv"] = True
+    if model_config:
+        omni_kwargs["model_config"] = model_config
 
     omni = Omni(**omni_kwargs)
     model_class_name = get_model_class_name(omni) or model_class_name
