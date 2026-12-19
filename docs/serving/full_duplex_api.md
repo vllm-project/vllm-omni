@@ -112,6 +112,14 @@ turn-based HTTP route (speech, batch, embeddings, video, ...) answers "not
 available". Set `session_mode: turn` to select the ordinary online serving
 stack instead. The model's supported tasks and endpoint restrictions still apply.
 
+`DuplexOmni` servers disable WebSocket `permessage-deflate` by default
+(`ws_per_message_deflate=False`) to reduce CPU work on the frontend event
+loop. This can increase bandwidth use because compression can shrink base64
+audio and repeated JSON fields even when the underlying media compresses
+poorly. If bandwidth is limited, programmatic callers can enable compression
+by passing `ws_per_message_deflate=True` to `omni_run_server_worker` unless
+`--disable-websocket-compression` is set.
+
 `/v1/chat/completions` is the ordinary chat service running on the duplex
 engine: a request is a turn-based generation on the same stages, served
 alongside the live websocket sessions, with the request options the chat

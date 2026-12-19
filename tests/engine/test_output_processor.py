@@ -1147,6 +1147,33 @@ def test_mm_only_nonfinal_audio_retains_state_without_segment_marker(monkeypatch
     assert "r" not in processor.request_states
 
 
+@pytest.mark.parametrize("segment_finished", [False, True])
+def test_mm_only_same_batch_preserves_audio_deltas(segment_finished):
+    state = _make_no_detok_state(RequestOutputKind.DELTA)
+    processor = _stats_processor(state)
+    chunks = [torch.tensor([0.1, 0.2]), torch.tensor([0.3])]
+    outputs = [
+        OmniEngineCoreOutput(
+            request_id=state.request_id,
+            new_token_ids=[],
+            multimodal_output={"model_outputs": audio, "meta.tts_is_last_chunk": torch.tensor([index])},
+            finish_reason=FinishReason.STOP,
+            is_segment_finished=segment_finished and index == 0,
+        )
+        for index, audio in enumerate(chunks)
+    ]
+
+    processed = processor.process_outputs(outputs)
+
+    assert [out.finished for out in processed.request_outputs] == [False, True]
+    for index, out in enumerate(processed.request_outputs):
+        payload = out.outputs[0].multimodal_output
+        torch.testing.assert_close(payload[AUDIO], chunks[index])
+        assert payload["meta"]["tts_is_last_chunk"].item() == index
+    assert state.request_id not in processor.request_states
+    assert not processed.reqs_to_abort
+
+
 def test_mm_only_terminal_finish_removes_request_state(monkeypatch):
     processor = _make_mm_only_output_processor(monkeypatch)
 
@@ -1780,3 +1807,169 @@ def test_native_finished_stats_preserve_watermark_status(watermarked, skipped, s
     assert stats.num_watermarked_reqs == int(watermarked)
     assert stats.num_watermark_skipped_reqs == int(skipped)
     assert stats.num_not_watermarked_reqs == int(not watermarked and not skipped)
+
+
+def test_streaming_update_drains_segment_latent_ledger_per_unit():
+    state = OmniRequestState(**_DEFAULT_STATE_KWARGS, output_kind=RequestOutputKind.DELTA, stream_input=True)
+    state.add_multimodal_tensor(
+        {
+            "latent": torch.full((2, 4), 1.0),
+            "latent_input_ids": torch.tensor([[10], [11]]),
+            "latent_positions": torch.tensor([[0], [1]]),
+            "duplex_prompt_token_ids": [10, 11],
+            "meta.listen_token_id": torch.tensor([151705]),
+        },
+        mm_type=LATENT,
+    )
+    step1 = state.make_request_output([12], None, None, None)
+    assert step1 is not None
+    state.add_multimodal_tensor(
+        {
+            "latent": torch.full((1, 4), 2.0),
+            "latent_input_ids": torch.tensor([[12]]),
+            "latent_positions": torch.tensor([[2]]),
+        },
+        mm_type=LATENT,
+    )
+    assert isinstance(state.mm_accumulated.tensors["latent"], list)
+    seg1 = state.make_request_output([13], None, FinishReason.STOP, None)
+    assert seg1 is not None
+    assert seg1.outputs[0].multimodal_output["latent"].shape == (3, 4)
+
+    state.apply_streaming_update(_StreamingUpdate(final=False, prompt=None, prompt_token_ids=[20], arrival_time=1.0))
+    assert "latent" not in state.mm_accumulated
+    assert "latent_input_ids" not in state.mm_accumulated
+    assert "latent_positions" not in state.mm_accumulated
+    assert state.mm_accumulated["duplex_prompt_token_ids"] == [10, 11]
+    assert state.mm_accumulated["meta.listen_token_id"].tolist() == [151705]
+
+    state.add_multimodal_tensor(
+        {
+            "latent": torch.full((2, 4), 3.0),
+            "latent_input_ids": torch.tensor([[20], [21]]),
+            "latent_positions": torch.tensor([[3], [4]]),
+        },
+        mm_type=LATENT,
+    )
+    seg2 = state.make_request_output([22], None, FinishReason.STOP, None)
+    assert seg2 is not None
+    assert seg2.outputs[0].multimodal_output["latent"].shape == (2, 4)
+    assert torch.equal(seg2.outputs[0].multimodal_output["latent_input_ids"], torch.tensor([[20], [21]]))
+
+
+def test_process_outputs_flushes_same_request_before_next_segment_tensors():
+    state = _make_text_stage_state(stream_input=True)
+    state.output_kind = RequestOutputKind.DELTA
+    processor = _stats_processor(state)
+    processor.output_modality = OutputModality.LATENT
+    processor.add_request(_streaming_input(1.0), prompt=None)
+    processor.add_request(_streaming_input(2.0, resumable=False), prompt=None)
+
+    seg1_end = OmniEngineCoreOutput(
+        request_id=state.request_id,
+        multimodal_output={
+            "latent": torch.full((2, 4), 1.0),
+            "latent_input_ids": torch.tensor([[10], [11]]),
+            "latent_positions": torch.tensor([[0], [1]]),
+        },
+        new_token_ids=[12],
+        finish_reason=FinishReason.STOP,
+        is_segment_finished=True,
+    )
+    seg2_end = OmniEngineCoreOutput(
+        request_id=state.request_id,
+        multimodal_output={
+            "latent": torch.full((3, 4), 5.0),
+            "latent_input_ids": torch.tensor([[20], [21], [22]]),
+            "latent_positions": torch.tensor([[2], [3], [4]]),
+        },
+        new_token_ids=[23],
+        finish_reason=FinishReason.STOP,
+    )
+
+    processed = processor.process_outputs([seg1_end, seg2_end])
+
+    assert [out.finished for out in processed.request_outputs] == [False, True]
+    for out, segment in zip(processed.request_outputs, [seg1_end, seg2_end], strict=True):
+        for key, expected in segment.multimodal_output.items():
+            torch.testing.assert_close(out.outputs[0].multimodal_output[key], expected)
+    assert state.request_id not in processor.request_states
+
+
+def test_delta_keeps_repeated_meta_token_ids_scalar_for_special_token_lookup():
+    from vllm_omni.model_executor.models.minicpmo_4_5.duplex.data_plane import _special_token_ids
+
+    state = OmniRequestState(**_DEFAULT_STATE_KWARGS, output_kind=RequestOutputKind.DELTA, stream_input=True)
+    special = {
+        "meta.listen_token_id": torch.tensor([151705]),
+        "meta.chunk_eos_token_id": torch.tensor([151718]),
+        "meta.turn_eos_token_id": torch.tensor([151719]),
+    }
+    state.add_multimodal_tensor(
+        {
+            **special,
+            "latent": torch.ones(2, 4),
+            "latent_input_ids": torch.tensor([[1], [2]]),
+            "latent_positions": torch.tensor([[0], [1]]),
+        },
+        mm_type=LATENT,
+    )
+    assert state.make_request_output([3], None, FinishReason.STOP, None) is not None
+    state.apply_streaming_update(_StreamingUpdate(final=False, prompt=None, prompt_token_ids=[4], arrival_time=1.0))
+
+    state.add_multimodal_tensor(
+        {
+            **special,
+            "latent": torch.ones(1, 4),
+            "latent_input_ids": torch.tensor([[4]]),
+            "latent_positions": torch.tensor([[2]]),
+        },
+        mm_type=LATENT,
+    )
+    non_final_prefill = state.make_request_output([5], None, None, None)
+    assert non_final_prefill is not None
+    mm_prefill = non_final_prefill.outputs[0].multimodal_output
+    assert isinstance(mm_prefill["meta"]["listen_token_id"], torch.Tensor)
+    assert mm_prefill["meta"]["listen_token_id"].tolist() == [151705]
+    assert _special_token_ids(dict(mm_prefill)) == {
+        "listen_token_id": 151705,
+        "chunk_eos_token_id": 151718,
+        "turn_eos_token_id": 151719,
+    }
+
+    state.add_multimodal_tensor(
+        {
+            "latent": torch.ones(1, 4),
+            "latent_input_ids": torch.tensor([[5]]),
+            "latent_positions": torch.tensor([[3]]),
+        },
+        mm_type=LATENT,
+    )
+    non_final_decode = state.make_request_output([6], None, None, None)
+    assert non_final_decode is not None
+    mm_decode = non_final_decode.outputs[0].multimodal_output
+    assert _special_token_ids(dict(mm_decode)) == {
+        "listen_token_id": 151705,
+        "chunk_eos_token_id": 151718,
+        "turn_eos_token_id": 151719,
+    }
+
+
+@pytest.mark.parametrize("key", ["duplex_text_input", "duplex_explicit_reply", "duplex_interruption"])
+def test_delta_persists_top_level_duplex_markers_until_next_append(key):
+    state = OmniRequestState(**_DEFAULT_STATE_KWARGS, output_kind=RequestOutputKind.DELTA, stream_input=True)
+    state.add_multimodal_tensor({key: True, "latent": torch.ones(1, 4)}, mm_type=LATENT)
+    first = state.make_request_output([1], None, None, None)
+    assert first is not None
+    assert first.outputs[0].multimodal_output[key] is True
+
+    state.add_multimodal_tensor({"latent": torch.ones(1, 4)}, mm_type=LATENT)
+    second = state.make_request_output([2], None, FinishReason.STOP, None)
+    assert second is not None
+    assert second.outputs[0].multimodal_output[key] is True
+
+    state.apply_streaming_update(_StreamingUpdate(final=False, prompt=None, prompt_token_ids=[3], arrival_time=1.0))
+    state.add_multimodal_tensor({key: False, "latent": torch.ones(1, 4)}, mm_type=LATENT)
+    third = state.make_request_output([4], None, FinishReason.STOP, None)
+    assert third is not None
+    assert third.outputs[0].multimodal_output[key] is False
