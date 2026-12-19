@@ -115,6 +115,7 @@ from vllm_omni.errors import OmniClientError
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 from vllm_omni.metrics.execution import worker_runtime
 from vllm_omni.platforms import current_omni_platform
+from vllm_omni.utils.startup_timing import log_startup_duration
 
 if TYPE_CHECKING:
     from vllm_omni.diffusion.weight_management.interfaces import MemoryPools
@@ -640,7 +641,7 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
             # Own uncertain imports even when the loader never returns a pipeline.
             self._weight_share_backend = weight_sharing_backend
             self._weight_share_session_id = shared_group.session_id
-        load_config = LoadConfig()
+        load_config = LoadConfig(download_dir=getattr(self.od_config, "download_dir", None))
         model_loader = DiffusersPipelineLoader(load_config, od_config=self.od_config)
         time_before_load = time.perf_counter()
 
@@ -667,6 +668,7 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
         if self._execution_summary_enabled():
             self._execution_runtime = worker_runtime(self.pipeline)
         warn_if_denoise_graph_unsupported(self.od_config, self.pipeline)
+        runtime_setup_started = time.perf_counter()
 
         if self.od_config.streaming_output and not self.od_config.step_execution and self._supports_step_mode():
             logger.warning("streaming_output=True enables step execution for a step-capable pipeline.")
@@ -732,6 +734,12 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
                 raise ValueError("Every strategy transformer must activate its configured compilation mode")
 
         self._install_runtime_services(enable_pec, pec_size)
+        log_startup_duration(
+            logger,
+            "model.runtime_setup",
+            time.perf_counter() - runtime_setup_started,
+            model=self.od_config.model_class_name,
+        )
         logger.info("Model runner: Initialization complete.")
 
     def _require_attention_schedule_pipeline(self, load_format: str) -> None:
