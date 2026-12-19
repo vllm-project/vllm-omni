@@ -527,6 +527,107 @@ def test_unregister_closes_the_runner():
         runner.run(_tiles(1))
 
 
+@pytest.mark.parametrize("budget", [VaeTileBudget(1000), VaeTileBudget(2000, 900)])
+def test_tighter_budget_blocks_stale_runs_even_if_drain_times_out(mocker, budget):
+    runtime = VaeTileRuntime(margin_ratio=0, margin_bytes=0)
+    backend = ControlledBackend(cost=lambda x: SignatureCost(1400, 0))
+    runner = _runner(backend)
+    runtime.register(runner, lambda: [_tiles(1)])
+    runtime.set_budget(VaeTileBudget(2000))
+    runtime.prepare()
+    report = runner.prepared_report
+    assert report is not None and report.budget_charge_bytes == 1400
+    pack = mocker.spy(runner, "pack")
+    forward = mocker.spy(runner, "execute_fn")
+    replay = mocker.spy(backend, "replay")
+    release = mocker.spy(backend, "release")
+
+    with ThreadPoolExecutor(max_workers=1) as pool, runtime.submission():
+        runtime.set_budget(budget)
+        with pytest.raises(VaeTileAdmissionError):
+            runner.run(_tiles(1))
+        with pytest.raises(VaeTileDrainTimeoutError):
+            pool.submit(runtime.prepare, timeout=0).result(timeout=5)
+
+    assert runner.prepared_report is report
+    with pytest.raises(VaeTileAdmissionError):
+        runner.run(_tiles(1))
+    pack.assert_not_called()
+    forward.assert_not_called()
+    replay.assert_not_called()
+    release.assert_not_called()
+
+    assert "rt" in runtime.prepare()["failed"]
+    runtime.set_budget(VaeTileBudget(2000))
+    assert "rt" in runtime.prepare()["prepared"]
+    assert len(runner.run(_tiles(1))) == 1
+
+
+def test_relaxing_budget_does_not_interrupt_admitted_runner():
+    runtime = VaeTileRuntime(margin_ratio=0, margin_bytes=0)
+    runner = _runner(ControlledBackend())
+    runtime.register(runner, lambda: [_tiles(1)])
+    runtime.set_budget(VaeTileBudget(1000, 100))
+    runtime.prepare()
+    for budget in (VaeTileBudget(1000, 100), VaeTileBudget(2000, 50)):
+        runtime.set_budget(budget)
+        assert len(runner.run(_tiles(1))) == 1
+
+
+@pytest.mark.parametrize("admitted", [False, True])
+def test_same_gate_cannot_override_runtime_allocation(mocker, admitted):
+    runtime = VaeTileRuntime(margin_ratio=0, margin_bytes=0)
+    backend = ControlledBackend(cost=lambda x: SignatureCost(1400, 0))
+    runner = _runner(backend)
+    runtime.register(runner, lambda: [_tiles(1)])
+    runtime.set_budget(VaeTileBudget(2000 if admitted else 1000))
+    runtime.prepare()
+    report = runner.prepared_report
+    release = mocker.spy(backend, "release")
+    pack = mocker.spy(runner, "pack")
+    with runtime.gate.authorize_capture("vae_tile_prepare") as auth:
+        with pytest.raises(RuntimeError, match="runtime allocation"):
+            runner.prepare([_tiles(1)], VaeTileBudget(3000), auth, margin_ratio=0, margin_bytes=0)
+    release.assert_not_called()
+    pack.assert_not_called()
+    assert runner.prepared_report is report
+    if admitted:
+        assert len(runner.run(_tiles(1))) == 1
+    else:
+        with pytest.raises(VaeTileAdmissionError):
+            runner.run(_tiles(1))
+
+
+def test_prepare_authorization_does_not_cover_a_sibling_runner():
+    runtime = VaeTileRuntime(margin_ratio=0, margin_bytes=0)
+    sibling = _runner(ControlledBackend(), identity="sibling")
+
+    def try_sibling(auth):
+        with pytest.raises(RuntimeError, match="runtime allocation"):
+            sibling.prepare([_tiles(1)], VaeTileBudget(10**9), auth)
+
+    runtime.register(_runner(ControlledBackend(on_measure=try_sibling)), lambda: [_tiles(1)])
+    runtime.register(sibling, lambda: [_tiles(1)])
+    runtime.set_budget(VaeTileBudget(150))
+    result = runtime.prepare()
+    assert set(result["prepared"]) == {"rt"}
+    assert result["failed"]["sibling"]["report"]["limit_bytes"] == 50
+
+
+def test_budget_cannot_change_during_authorized_preparation():
+    runtime = VaeTileRuntime(margin_ratio=0, margin_bytes=0)
+    budget = VaeTileBudget(150)
+    runtime.set_budget(budget)
+
+    def change_budget(auth):
+        with pytest.raises(VaeTileGateClosedError):
+            runtime.set_budget(VaeTileBudget(1))
+
+    runtime.register(_runner(ControlledBackend(on_measure=change_budget)), lambda: [_tiles(1)])
+    assert "rt" in runtime.prepare()["prepared"]
+    assert runtime.budget == budget
+
+
 def test_live_runners_share_one_budget_across_repeated_preparation():
     runtime = VaeTileRuntime(margin_ratio=0.0, margin_bytes=0)
     for name in ("first", "second"):
