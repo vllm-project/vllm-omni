@@ -86,6 +86,7 @@ Online serving:
 vllm serve PrunaAI/P-Image-OSS --omni \
   --revision e6030847022639fea1ca0a52cf7f945ba5ae8d07 \
   --num-gpus 1 \
+  --max-generated-image-size 8479744 \
   --host 0.0.0.0 --port 8000
 ```
 
@@ -120,6 +121,16 @@ curl -s http://localhost:8000/v1/images/generations \
 
 `check.png` should be a 2912×2912 image of the prompt.
 
+## Notes
+
+- Memory usage: 77.0 GiB peak at 8 MP on an 80 GB H100; no other process
+  should share the GPU.
+- Key flags: `--max-generated-image-size 8479744` caps requests at 2912×2912
+  pixels, the largest recommended size; larger requests return HTTP 400.
+  Sizes above 8 MP were not run.
+- Known limitations: no prompt upsampler, no image editing, no cache
+  acceleration; `num_inference_steps` and `guidance_scale` are fixed.
+
 ## Qualification evidence
 
 One bounded run on one H100 with the online command above: the default
@@ -143,7 +154,7 @@ CUDA context and memory the PyTorch allocator keeps reserved.
   including engine startup. Other sizes follow the same contract but were run
   only online.
 - Fidelity: against the Diffusers reference with the prompt upsampler removed,
-  both on the same H100 with the same seeds, three 1024×1024 prompts gave SSIM
+  run one after the other on the same H100 with the same seeds, three 1024×1024 prompts gave SSIM
   0.859, 0.922 and 0.957 (PSNR 22.4, 26.5 and 24.7 dB); one 2912×2912 prompt gave
   SSIM 0.635 (PSNR 14.8 dB). Given identical inputs, each stage matches the
   reference at both sizes: text embeddings within 0.07% relative error, the
