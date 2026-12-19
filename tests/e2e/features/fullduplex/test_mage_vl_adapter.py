@@ -165,3 +165,29 @@ async def test_mage_vl_session_state_is_isolated():
         pass
     assert [window.segment_id for window in seen["mage-a"]] == ["a"]
     assert [window.segment_id for window in seen["mage-b"]] == ["b"]
+
+
+@pytest.mark.asyncio
+async def test_mage_vl_barge_in_preserves_interrupting_query():
+    seen: list[str | None] = []
+
+    async def generate(session, windows, query, gate):
+        del session, windows, gate
+        seen.append(query)
+        yield query or "No query"
+
+    adapter = MageVLDuplexAdapter(generate=generate)
+    session = DuplexSession(
+        "mage-barge-in",
+        DuplexSessionConfig(
+            input_modalities=("video", "text"),
+            output_modalities=("text",),
+            proactive=True,
+        ),
+    )
+    await adapter.on_input(session, "video", {"segment_id": "bus", "frames": ["f0"]})
+    await adapter.on_input(session, "text", "What color is the bus?")
+    await adapter.on_barge_in(session)
+    chunks = [chunk async for chunk in adapter.respond(session)]
+    assert seen == ["What color is the bus?"]
+    assert [chunk.data for chunk in chunks] == ["What color is the bus?"]
