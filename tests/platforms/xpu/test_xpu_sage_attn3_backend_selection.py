@@ -24,6 +24,9 @@ def _make_fake_deepklox(
     with_v3_hybrid_py: bool = True,
     with_v3_hybrid_c: bool = True,
     v3_hybrid_callable: bool = True,
+    with_v3_pure_py: bool = True,
+    with_v3_pure_c: bool = True,
+    v3_pure_callable: bool = True,
 ) -> types.ModuleType:
     pkg = types.ModuleType("deepklox")
     pkg.__spec__ = ModuleSpec("deepklox", loader=None)
@@ -36,6 +39,11 @@ def _make_fake_deepklox(
         setattr(pkg, "sageattn_v3_hybrid", v3_kernel)
     if with_v3_hybrid_c:
         setattr(c_mod, "sageattn_v3_hybrid", lambda *args, **kwargs: None)
+    if with_v3_pure_py:
+        v3_pure = (lambda *args, **kwargs: None) if v3_pure_callable else None
+        setattr(pkg, "sageattn_v3", v3_pure)
+    if with_v3_pure_c:
+        setattr(c_mod, "sageattn_v3", lambda *args, **kwargs: None)
     setattr(pkg, "_C", c_mod)
     return pkg
 
@@ -71,17 +79,46 @@ def test_xe3p_sage_attn3_raises_when_deepklox_missing(monkeypatch):
 @pytest.mark.parametrize(
     "kwargs",
     [
-        {"with_v3_hybrid_py": False},
-        {"with_v3_hybrid_c": False},
-        {"v3_hybrid_callable": False},
+        {
+            "with_v3_hybrid_py": False,
+            "with_v3_hybrid_c": False,
+            "with_v3_pure_py": False,
+            "with_v3_pure_c": False,
+        },
+        {"with_v3_hybrid_py": False, "with_v3_pure_py": False},
+        {"with_v3_hybrid_c": False, "with_v3_pure_c": False},
+        {"v3_hybrid_callable": False, "v3_pure_callable": False},
     ],
 )
-def test_xe3p_sage_attn3_raises_when_deepklox_lacks_v3_hybrid(monkeypatch, kwargs):
+def test_xe3p_sage_attn3_raises_when_deepklox_lacks_v3_entries(monkeypatch, kwargs):
     monkeypatch.setattr(torch.xpu, "get_device_capability", lambda *args, **kwargs: _XE3P_CAPABILITY)
     monkeypatch.setitem(sys.modules, "deepklox", _make_fake_deepklox(**kwargs))
 
-    with pytest.raises(ImportError, match="sageattn_v3_hybrid"):
+    with pytest.raises(ImportError) as exc_info:
         XPUOmniPlatform.get_diffusion_attn_backend_cls("SAGE_ATTN_3", head_size=128)
+    message = str(exc_info.value)
+    assert "sageattn_v3_hybrid" in message
+    assert "sageattn_v3" in message
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {},
+        {"with_v3_pure_py": False, "with_v3_pure_c": False},
+        {"with_v3_hybrid_py": False, "with_v3_hybrid_c": False},
+        {"with_v3_hybrid_c": False},
+        {"with_v3_pure_c": False},
+    ],
+)
+def test_xe3p_sage_attn3_accepts_any_implemented_v3_entry(monkeypatch, kwargs):
+    monkeypatch.setattr(torch.xpu, "get_device_capability", lambda *args, **kwargs: _XE3P_CAPABILITY)
+    monkeypatch.setitem(sys.modules, "deepklox", _make_fake_deepklox(**kwargs))
+    monkeypatch.setattr(XPUOmniPlatform, "validate_diffusion_attn_backend", classmethod(lambda cls, name: None))
+
+    path = XPUOmniPlatform.get_diffusion_attn_backend_cls("SAGE_ATTN_3", head_size=128)
+
+    assert path == DiffusionAttentionBackendEnum.SAGE_ATTN_3.get_path()
 
 
 @pytest.mark.parametrize("capability", [_XE2_CAPABILITY, _PVC_CAPABILITY])

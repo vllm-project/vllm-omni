@@ -2679,12 +2679,16 @@ class SageAttnSpec:
       restore it on output (default ``True``).
     - ``rotation_seed``: Deterministic sign seed for ``qk_rotation`` (default ``42``).
 
-    ``SAGE_ATTN_3`` on Intel XPU (Xe3P) uses ``variant`` and ``hmt`` instead:
+    ``SAGE_ATTN_3`` on Intel XPU (Xe3P) uses ``variant``, ``hmt``, and
+    ``bf16_scores`` instead:
 
-    - ``variant``: SageAttention V3 variant. Currently only ``"hybrid"``
-      (MXFP4 Q/K + MXFP8 P/V) is supported.
+    - ``variant``: SageAttention V3 variant. ``"hybrid"`` runs MXFP4 Q/K +
+      MXFP8 P/V (``head_dim`` 128 or 256); ``"pure"`` runs MXFP4 Q/K + MXFP4
+      P/V (``head_dim=128``).
     - ``hmt``: Apply Hadamard rotation to Q/K before MXFP4 quantization
       (default ``False``; supported for ``head_dim=128`` by the kernel).
+    - ``bf16_scores``: Pure-MXFP4 only. Accumulate BF16 scores in the V3
+      kernel instead of FP32 scores (default ``False``).
 
     Fields that do not apply to the selected backend are not serialized by
     :meth:`AttentionSpec.backend_kwargs`.
@@ -2695,9 +2699,10 @@ class SageAttnSpec:
     rotation_seed: int = 42
     variant: str = "hybrid"
     hmt: bool = False
+    bf16_scores: bool = False
 
     _VALID_QK_ROTATIONS = frozenset({"auto", "rh128", "none"})
-    _VALID_VARIANTS = frozenset({"hybrid"})
+    _VALID_VARIANTS = frozenset({"hybrid", "pure"})
 
     def __post_init__(self) -> None:
         if not isinstance(self.qk_rotation, str):
@@ -2722,6 +2727,8 @@ class SageAttnSpec:
         self.variant = variant
         if not isinstance(self.hmt, bool):
             raise ValueError(f"sage.hmt must be a boolean; got {self.hmt!r}.")
+        if not isinstance(self.bf16_scores, bool):
+            raise ValueError(f"sage.bf16_scores must be a boolean; got {self.bf16_scores!r}.")
 
 
 @dataclass
@@ -3014,6 +3021,8 @@ class AttentionSpec:
             elif backend_upper == "SAGE_ATTN_3":
                 kw["sage_variant"] = sg.variant
                 kw["sage_hmt"] = sg.hmt
+                if sg.variant == "pure":
+                    kw["sage_bf16_scores"] = sg.bf16_scores
         if self.block_sparse is not None:
             bs = self.block_sparse
             kw["sparsity"] = bs.sparsity

@@ -22,6 +22,10 @@ _XPU_XE3P_SAGE_V2_HEAD_SIZES = (64, 128, 256)
 _XPU_XE3P_SAGE_V3_HEAD_SIZES = (128, 256)
 
 
+def _deepklox_exposes_symbol(module: object, symbol: str) -> bool:
+    return callable(getattr(module, symbol, None)) and hasattr(getattr(module, "_C", None), symbol)
+
+
 class XPUOmniPlatform(OmniPlatform, XPUPlatform):
     """XPU/Intel GPU implementation of OmniPlatform.
 
@@ -114,15 +118,16 @@ class XPUOmniPlatform(OmniPlatform, XPUPlatform):
                     raise ImportError(
                         "SAGE_ATTN_3 was explicitly selected on Intel XPU (Xe3P), but the deepklox "
                         "package is not available. Install DeepKLOX (https://github.com/intel/DeepKLOX) "
-                        "with SageAttention V3 Hybrid enabled, or select a different backend."
+                        "with a SageAttention V3 variant enabled, or select a different backend."
                     ) from e
-                if not callable(getattr(deepklox_mod, "sageattn_v3_hybrid", None)) or not hasattr(
-                    getattr(deepklox_mod, "_C", None), "sageattn_v3_hybrid"
+                if not any(
+                    _deepklox_exposes_symbol(deepklox_mod, symbol) for symbol in ("sageattn_v3_hybrid", "sageattn_v3")
                 ):
                     raise ImportError(
                         "SAGE_ATTN_3 was explicitly selected on Intel XPU (Xe3P), but the installed "
-                        "deepklox package does not expose SageAttention V3 Hybrid (sageattn_v3_hybrid). "
-                        "Rebuild DeepKLOX with SageAttention V3 Hybrid enabled, or select a different backend."
+                        "deepklox package does not expose a SageAttention V3 entry point "
+                        "(sageattn_v3_hybrid or sageattn_v3). Rebuild DeepKLOX with a SageAttention "
+                        "V3 variant enabled, or select a different backend."
                     )
                 if head_size > 0 and head_size not in _XPU_XE3P_SAGE_V3_HEAD_SIZES:
                     raise ValueError(
