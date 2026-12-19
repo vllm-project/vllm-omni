@@ -57,7 +57,7 @@ from vllm_omni.diffusion.model_loader.host_weight_plan import (
 )
 from vllm_omni.diffusion.model_loader.weight_reload import prepare_model_for_weight_reload
 from vllm_omni.diffusion.models.diffusers_adapter.pipeline_diffusers_adapter import DiffusersAdapterPipeline
-from vllm_omni.diffusion.offloader.component_utils import encoder_component_type
+from vllm_omni.diffusion.offloader.component_utils import encoder_component_type, get_encoder_block_groups
 from vllm_omni.diffusion.offloader.config import (
     DIT_COMPONENT,
     TEXT_ENCODER_COMPONENT,
@@ -67,6 +67,7 @@ from vllm_omni.diffusion.offloader.config import (
 )
 from vllm_omni.diffusion.offloader.module_collector import ModuleDiscovery, PipelineModules
 from vllm_omni.diffusion.offloader.offload_plan import BackingKind, OffloadPlan, get_offload_plan
+from vllm_omni.diffusion.offloader.prebound_storage import prebind_blocks
 from vllm_omni.diffusion.registry import DiffusionModelRegistry, initialize_model
 from vllm_omni.model_executor.model_loader.weight_utils import download_weights_from_hf_specific
 from vllm_omni.transformers_utils.repo_utils import hf_api
@@ -1498,6 +1499,24 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
                 if needs_device_move:
                     module.to(module_device)
 
+    def _prebind_encoder_storage(self, model: nn.Module, sources: Sequence["ComponentSource"] | None) -> None:
+        resolved = resolve_offload(self.od_config)
+        if not resolved.low_cpu_mem_usage or getattr(self.od_config, "quantization_config", None) is not None:
+            return
+        declared = sources if sources is not None else getattr(model, "weights_sources", ())
+        prefixes = {source.prefix for source in declared}
+        discovery = ModuleDiscovery.discover(model)
+        plan = get_offload_plan(model)
+        blocks = []
+        for name, encoder in zip(discovery.encoder_names, discovery.encoders):
+            if name + "." in prefixes:
+                for group in get_encoder_block_groups(encoder, name, plan):
+                    blocks.extend(group)
+        try:
+            prebind_blocks(blocks, pin_memory=resolved.pin_memory, owner=model)
+        except (RuntimeError, MemoryError):
+            logger.warning("Host prebinding unavailable; preserving initialized block storage", exc_info=True)
+
     def load_weights(
         self,
         model: nn.Module,
@@ -1514,6 +1533,14 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
             if model_class.__dict__.get("supports_startup_lora_fusion") is not True or not callable(prepare):
                 raise ValueError(f"startup-merge is not supported by {model_class.__name__}")
             prepare()
+        elif (
+            not stream_online_quant_to_cpu
+            and weight_name_filter is None
+            and not planned_weights
+            and not disallow_weights
+            and getattr(self, "host_weight_plan", None) is None
+        ):
+            self._prebind_encoder_storage(model, sources)
         weights_to_load = self._get_expected_parameter_names(model)
         weights = self.get_all_weights(model) if sources is None else self.get_all_weights(model, sources=sources)
         if weight_name_filter is not None:

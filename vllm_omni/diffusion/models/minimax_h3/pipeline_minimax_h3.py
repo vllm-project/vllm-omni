@@ -1642,7 +1642,9 @@ class MiniMaxH3Pipeline(
         if control_path and (transformer_quant_config is not None or ref_quant_config is not None):
             raise ValueError("H3 control requires dense weights; checkpoint quantization is not supported")
         transformer_cls = type(self)._transformer_cls or MiniMaxH3DiTModel
-        with torch.device("meta") if file_backed else nullcontext():
+        with self._transformer_init_device(
+            od_config, file_backed=file_backed, quantized=transformer_quant_config is not None
+        ):
             self.transformer = transformer_cls(
                 od_config,
                 quant_config=self._record_component_quantization("transformer", transformer_quant_config),
@@ -1667,12 +1669,17 @@ class MiniMaxH3Pipeline(
                 spec.vsa_tile_size,
             )
         if ref2va_model_path is not None:
-            self.transformers_ref = MiniMaxH3DiTModel(
-                od_config,
-                quant_config=ref_quant_config,
-                diffusers_weights=modular,
-                attention_component="transformers_ref",
-            )
+            with (
+                nullcontext()
+                if file_backed
+                else self._transformer_init_device(od_config, file_backed=False, quantized=ref_quant_config is not None)
+            ):
+                self.transformers_ref = MiniMaxH3DiTModel(
+                    od_config,
+                    quant_config=ref_quant_config,
+                    diffusers_weights=modular,
+                    attention_component="transformers_ref",
+                )
             self.transformers_ref._quantization_lora_error = h3_quantization_lora_error(ref_quant_config)
 
         self._vdn = VDNCheckpoint.from_od_config(od_config, self.transformer)
@@ -1996,6 +2003,17 @@ class MiniMaxH3Pipeline(
             # staging snapshots before the next model allocates its weights.
             gc.collect()
             self._release_stage_cache()
+
+    def _transformer_init_device(
+        self, config: OmniDiffusionConfig, *, file_backed: bool, quantized: bool
+    ) -> torch.device | nullcontext[None]:
+        """Keep final-layout restoration authoritative; opt in only for a resident dense DiT."""
+        if file_backed:
+            return torch.device("meta")
+        resolved = resolve_offload(config)
+        if resolved.low_cpu_mem_usage and not resolved.offloads(DIT_COMPONENT) and not quantized:
+            return torch.device(self.device)
+        return nullcontext()
 
     def load_weights(
         self,
