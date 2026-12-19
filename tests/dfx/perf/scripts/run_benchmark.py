@@ -7,6 +7,7 @@ import os
 import tempfile
 import threading
 from collections.abc import Callable, Mapping
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import AbstractContextManager, ExitStack, contextmanager
 from datetime import datetime
 from pathlib import Path
@@ -397,6 +398,34 @@ def benchmark_params(request):
             root.mkdir(parents=True, exist_ok=True)
             params["duplex_eval_response_root"] = stack.enter_context(TemporaryDirectory(prefix="tmp-", dir=root))
         yield {"test_name": test_name, "params": params}
+
+
+def _warmup_image_batches(server: OmniServer, params: dict[str, Any]) -> None:
+    """Exercise batched image paths once, outside the measured concurrency sweep."""
+    from tests.helpers.client import OnlineOmniClient
+
+    batches = params["image_warmup_batches"]
+    if params.get("endpoint") != "/v1/images/generations":
+        raise ValueError("image_warmup_batches requires /v1/images/generations")
+    if (
+        not isinstance(batches, list)
+        or not batches
+        or any(
+            not isinstance(batch, list) or not batch or not all(isinstance(p, str) and p for p in batch)
+            for batch in batches
+        )
+    ):
+        raise ValueError("image_warmup_batches must be a non-empty list of non-empty prompt lists")
+
+    body = dict(params.get("extra_body") or {})
+    if "width" in body and "height" in body:
+        body.setdefault("size", f"{body.pop('width')}x{body.pop('height')}")
+    client = OnlineOmniClient(host=server.host, port=server.port)
+    with client.client, ThreadPoolExecutor(max_workers=max(map(len, batches))) as pool:
+        for prompts in batches:
+            print(f"Warming up image generation with {len(prompts)} concurrent prompts", flush=True)
+            requests = [{"json": {**body, "model": server.model, "prompt": prompt}} for prompt in prompts]
+            list(pool.map(client.send_images_generations_http_request, requests))
 
 
 def _resolve_num_warmups(params: dict[str, Any], *, default: int, sweep_index: int = 0, sweep_size: int = 1) -> int:
@@ -1109,6 +1138,7 @@ def test_performance_benchmark(omni_server, benchmark_params, pytestconfig: pyte
         "num_prompts",
         "max_concurrency",
         "num_warmups",
+        "image_warmup_batches",
         "task",
         "enabled",
         "eval_phase",
@@ -1209,7 +1239,11 @@ def test_performance_benchmark(omni_server, benchmark_params, pytestconfig: pyte
                 _maybe_write_omniinteract_aggregate_accuracy_result(result, assert_params)
 
         # concurrency test
+        warmup_batches = "image_warmup_batches" in params
         for sweep_index, (concurrency, num_prompt) in enumerate(zip(max_concurrency_list, num_prompt_list)):
+            if warmup_batches and concurrency > 1:
+                _warmup_image_batches(omni_server, params)
+                warmup_batches = False
             args = args + [
                 "--max-concurrency",
                 str(concurrency),
