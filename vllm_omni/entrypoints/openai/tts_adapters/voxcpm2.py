@@ -2,7 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """VoxCPM2 serving adapter (AR base-LM + diffusion side-computation)."""
 
+import os
 import time
+import zlib
 from functools import lru_cache
 from typing import TYPE_CHECKING, Any
 
@@ -35,6 +37,95 @@ def _text_normalizer():
     except Exception:
         logger.warning("VoxCPM2 TextNormalizer unavailable, TN disabled")
         return None
+
+
+@lru_cache(maxsize=1)
+def _default_ref_anchor() -> tuple[bytes, int] | None:
+    """Env-configured default reference audio for zero-shot anchoring.
+
+    VoxCPM2 zero-shot (no reference) free-runs accent/prosody, which
+    surfaces as dialect-feel drift and melodic ("singing") renders. A
+    pinned default reference (a clean, human-verified clip + transcript)
+    anchors every request that does not carry its own reference audio.
+    Loaded once and cached for the process lifetime; ``None`` when unset
+    or unreadable (zero-shot then stays free-running).
+    """
+    path = os.environ.get("VLLM_OMNI_SPEECH_DEFAULT_REF_WAV")
+    if not path:
+        return None
+    try:
+        import wave as _wave
+
+        with _wave.open(path, "rb") as w:
+            sr = w.getframerate()
+            channels = w.getnchannels()
+            sample_width = w.getsampwidth()
+            frames = w.readframes(w.getnframes())
+        if sample_width == 2:
+            x = np.frombuffer(frames, dtype=np.int16).astype(np.float32) / 32768.0
+        elif sample_width == 4:
+            x = np.frombuffer(frames, dtype=np.int32).astype(np.float32) / 2147483648.0
+        elif sample_width == 3:
+            raw = np.frombuffer(frames, dtype=np.uint8).reshape(-1, 3).astype(np.int32)
+            x = raw[:, 0] | (raw[:, 1] << 8) | (raw[:, 2] << 16)
+            x = np.where(x >= 1 << 23, x - (1 << 24), x).astype(np.float32) / 8388608.0
+        else:
+            logger.warning("Unsupported default ref WAV sample width %d: %s", sample_width, path)
+            return None
+        if channels > 1:
+            x = x.reshape(-1, channels).mean(axis=1).astype(np.float32)
+        logger.info(
+            "Default VoxCPM2 reference audio loaded: %s (%.2fs @%dHz, %dch/%dbit) - zero-shot anchoring enabled",
+            path,
+            x.size / sr,
+            sr,
+            channels,
+            sample_width * 8,
+        )
+        return np.ascontiguousarray(x, dtype=np.float32).tobytes(), sr
+    except Exception as exc:
+        logger.warning("Failed to load default ref audio %s: %s", path, exc)
+        return None
+
+
+def resolve_ref_with_default_anchor(
+    request_ref_text: str | None,
+    ref_audio: bytes | None,
+    ref_sr: int | None,
+    voice_profile: dict[str, Any] | None,
+    request_voice: str | None = None,
+) -> tuple[bytes | None, int | None, str | None, bool]:
+    """Apply the default anchor to a zero-shot request.
+
+    Zero-shot means no request reference audio, no uploaded voice and no
+    resolvable voice profile. Returns ``(ref_audio, ref_sr, ref_text,
+    anchored)``; ``anchored`` marks that the caller must tag the built
+    prompt with the stable ``default_ref_anchor`` speaker-cache key. A
+    request that names a voice which cannot be loaded raises instead of
+    silently substituting the anchor clip.
+    """
+    ref_text = request_ref_text
+    if ref_audio is None and voice_profile is None:
+        if request_voice is not None:
+            raise ValueError(
+                f"Voice '{request_voice}' could not be loaded; refusing to substitute the default anchor clip"
+            )
+        default_ref = _default_ref_anchor()
+        if default_ref is not None:
+            ref_audio, ref_sr = default_ref
+            ref_text = ref_text or os.environ.get("VLLM_OMNI_SPEECH_DEFAULT_REF_TEXT") or None
+            return ref_audio, ref_sr, ref_text, True
+    return ref_audio, ref_sr, ref_text, False
+
+
+def anchor_cache_created_at(ref_text: str | None) -> int:
+    """Cache-key discriminator for anchored prompts.
+
+    ``0`` for audio-only anchors; otherwise a stable per-transcript value,
+    so an audio-only warmed entry can never be reused by a request that
+    carries a transcript (and vice versa).
+    """
+    return 0 if ref_text is None else zlib.crc32(ref_text.encode("utf-8"))
 
 
 @register_tts_adapter
@@ -103,21 +194,29 @@ class VoxCPM2Adapter(ARTTSAdapter):
             ref_audio = np.ascontiguousarray(wav_np, dtype=np.float32).tobytes()
         elif request.voice is not None:
             voice_profile = self.capabilities.precomputed_speakers.get(request.voice.lower())
+        ref_audio, ref_sr, ref_text, anchored = resolve_ref_with_default_anchor(
+            request.ref_text, ref_audio, ref_sr, voice_profile, request_voice=request.voice
+        )
         # Edge digit-run prosody shaping (comma lead-in / sentence-final stop /
         # lone-zero sentinel) BEFORE tokenization, then TextNormalizer on the
         # shaped text; see voxcpm2_digits for the measured rationale.
         text = shape_voxcpm2_edge_digits(request.input)
         text = normalize_voxcpm2_text(text, _text_normalizer())
-        return build_voxcpm2_prompt(
+        prompt = build_voxcpm2_prompt(
             hf_config=self.ctx.engine_client.model_config.hf_config,
             tokenizer=self._tokenizer,
             split_map=self._split_map,
             text=text,
             ref_audio=ref_audio,
             ref_sr=ref_sr,
-            ref_text=request.ref_text,
+            ref_text=ref_text,
             voice_profile=voice_profile,
         )
+        if anchored:
+            additional = prompt.setdefault("additional_information", {})
+            additional["voice_name"] = "default_ref_anchor"
+            additional["voice_created_at"] = anchor_cache_created_at(ref_text)
+        return prompt
 
     def validate(self, request: "OpenAICreateSpeechRequest") -> str | None:
         """Validate VoxCPM2 request parameters. Returns error message or None."""
