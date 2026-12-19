@@ -735,9 +735,9 @@ class OmniServeCommand(CLISubcommand):
         )
         omni_config_group.add_argument(
             "--lora-application",
-            choices=["runtime", "merged"],
+            choices=["runtime", "merged", "startup-merge"],
             default=None,
-            help="Apply diffusion LoRA per request, or merge one global policy into dense weights.",
+            help=("Apply runtime LoRA, a merged policy, or fixed startup fusion before quantization."),
         )
         omni_config_group.add_argument(
             "--lora-scale",
@@ -749,6 +749,18 @@ class OmniServeCommand(CLISubcommand):
                 "value the reference framework uses (e.g. LightX2V's --lora-scale), "
                 "not the pre-multiplied scale * alpha / rank. Distilled LoRAs are "
                 "fused at their checkpoint scale."
+            ),
+        )
+        omni_config_group.add_argument(
+            "--enable-moe-lora",
+            action=argparse.BooleanOptionalAction,
+            default=None,
+            help=(
+                "Opt in to MoE expert LoRA before model load. Required for "
+                "request-time expert adapters when no startup --lora-path is set. "
+                "Use --no-enable-moe-lora to override a stage YAML opt-in back to off. "
+                "On XPU this flag alone does not install LoRAConfig; pass a startup "
+                "--lora-path. Default leaves MoE kernel selection to vLLM."
             ),
         )
         omni_config_group.add_argument(
@@ -886,10 +898,12 @@ class OmniServeCommand(CLISubcommand):
             type=int,
             default=None,
             help=(
-                "Split each rank's attention heads into this many chunks and overlap their exchange with attention "
-                "(must divide num_heads / ulysses_degree; 0 disables). On CUDA it uses copy engines on the "
-                "copy-engine transport and is ignored when auto resolves to nccl; on NPU it uses chunked HCCL "
-                "collectives over the default transport. Requires strict pure Ulysses. Defaults to disabled."
+                "Split each rank's attention heads into this many chunks and overlap their exchange with attention. "
+                "Equal chunks require the count to divide num_heads / ulysses_degree. On Ascend, set "
+                "ulysses_overlap_chunk_sizes in --additional-config to specify a positive head count for each chunk. "
+                "Layers whose local head count differs from the sum of the chunk sizes use the standard exchange. "
+                "NPU uses chunked HCCL over the default transport. CUDA requires the copy-engine transport and "
+                "ignores this option when auto resolves to nccl. Requires strict pure Ulysses. 0 disables (default)."
             ),
         )
         omni_config_group.add_argument(
@@ -1221,6 +1235,8 @@ class OmniServeCommand(CLISubcommand):
             default=None,
             help="MiniMax-H3 reference-KV cache as JSON: mode=on, "
             "kv_refresh_interval (default 2), kv_host_quantization=none|fp8|int8. "
+            "kv_packet_io enables A5 Ulysses packet reuse. kv_packet_resident keeps "
+            "unquantized packets on device. Both default to false. "
             "Reference projections are skipped on reuse steps. "
             "Omit to keep the existing attention path.",
         )
@@ -1686,6 +1702,7 @@ def run_headless(args: TrackingNamespace) -> None:
     from vllm_omni.distributed.omni_connectors.utils.initialization import resolve_omni_kv_config_for_stage
     from vllm_omni.engine.stage_engine_startup import (
         get_headless_replica_devices,
+        get_headless_runtime_config,
         launch_headless_diffusion_replicas,
         launch_headless_llm_replicas,
     )
@@ -1697,6 +1714,7 @@ def run_headless(args: TrackingNamespace) -> None:
         inject_omni_kv_connector_config,
         load_omni_transfer_config_for_model,
         prepare_engine_environment,
+        stage_runtime_env,
     )
 
     model = args.model
@@ -1856,7 +1874,8 @@ def run_headless(args: TrackingNamespace) -> None:
             head_node_address,
         )
 
-        executor = MultiprocExecutor(vllm_config, monitor_workers=False)
+        with stage_runtime_env(stage_id, get_headless_runtime_config(stage_cfg)):
+            executor = MultiprocExecutor(vllm_config, monitor_workers=False)
         executor.start_worker_monitor(inline=True)
         return
 

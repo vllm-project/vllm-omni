@@ -209,6 +209,7 @@ def test_native_constructor_enables_cache_by_default(monkeypatch, tp_size):
         monkeypatch.setattr(blocks, name, _FakeLinear)
     monkeypatch.setattr(blocks, "build_attention", _FakeAttention)
     monkeypatch.setattr(h3, "get_tensor_model_parallel_world_size", lambda: tp_size)
+    monkeypatch.setattr(h3.current_omni_platform, "is_cuda", lambda: False)
     config = _small_od_config()
     model = h3.MiniMaxH3DiTModel(config, diffusers_weights=False)
     assert model.adaln_cache.max_bytes > 0
