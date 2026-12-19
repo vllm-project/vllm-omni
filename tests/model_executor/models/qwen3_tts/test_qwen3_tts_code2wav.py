@@ -1312,7 +1312,8 @@ def test_decode_autotune_restores_process_flags(mocker, monkeypatch, capture_fai
     _load_weights_noop(model)
     model.capture_auxiliary_graphs()
     capture_mock.assert_called_once()
-    assert observed == [(True, 10, *original)]
+    expected_limit = 10 if torch.backends.cudnn.is_available() else 5
+    assert observed == [(True, expected_limit, *original)]
     assert torch.backends.cudnn.benchmark is False
     assert torch.backends.cudnn.benchmark_limit == 5
 
