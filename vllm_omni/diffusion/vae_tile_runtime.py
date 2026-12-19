@@ -222,11 +222,7 @@ class VaeTileRuntime:
         with self.gate.lease(), self._lock:
             if runner.runner_id in self._entries:
                 raise ValueError(f"Runner '{runner.runner_id}' is already registered")
-            if runner.generation != self.generation:
-                raise ValueError(
-                    f"Runner generation {runner.generation} does not match runtime generation {self.generation}"
-                )
-            runner.attach_gate(self.gate)
+            runner.attach_gate(self.gate, generation=self.generation)
             self._entries[runner.runner_id] = _Entry(runner, examples)
 
     def unregister_many(self, identities: set[str]) -> None:
