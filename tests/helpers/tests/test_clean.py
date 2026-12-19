@@ -59,3 +59,52 @@ def test_wait_matches_whisper_on_physical_id_not_logical(mocker, monkeypatch):
     clean.wait_for_gpu_memory_to_clear(devices=[0, 1], threshold_ratio=0.15, timeout_s=1)
 
     assert queried == [0, 1]
+
+
+def test_empty_device_cache_skips_non_callable_empty_cache(monkeypatch):
+    """#12354: Unspecified platform resolves empty_cache to None via __getattr__."""
+    monkeypatch.setattr(clean.current_omni_platform, "empty_cache", None)
+
+    clean._empty_device_cache()  # must not raise TypeError
+
+
+def test_empty_device_cache_calls_platform_empty_cache(mocker, monkeypatch):
+    empty_cache = mocker.Mock()
+    monkeypatch.setattr(clean.current_omni_platform, "empty_cache", empty_cache)
+
+    clean._empty_device_cache()
+
+    empty_cache.assert_called_once_with()
+
+
+def test_cleanup_skips_memory_wait_when_platform_has_no_devices(mocker, monkeypatch):
+    """#12354: UnspecifiedOmniPlatform.get_device_count() is 0, so cleanup
+    must not wait on device(0) even though the inherited device_count()
+    falls back to torch.cpu.device_count() == 1."""
+    import sys
+    import types
+
+    fake_envs = types.SimpleNamespace(disable_envs_cache=mocker.Mock())
+    fake_parallel_state = types.SimpleNamespace(
+        destroy_distributed_environment=mocker.Mock(),
+        destroy_model_parallel=mocker.Mock(),
+    )
+    fake_vllm = types.ModuleType("vllm")
+    fake_vllm.envs = fake_envs
+    fake_distributed = types.ModuleType("vllm.distributed")
+    fake_distributed.parallel_state = fake_parallel_state
+    monkeypatch.setitem(sys.modules, "vllm", fake_vllm)
+    monkeypatch.setitem(sys.modules, "vllm.distributed", fake_distributed)
+    monkeypatch.setitem(sys.modules, "vllm.distributed.parallel_state", fake_parallel_state)
+
+    platform = clean.current_omni_platform
+    monkeypatch.setattr(platform, "is_rocm", lambda: False)
+    monkeypatch.setattr(platform, "is_cpu", lambda: True)
+    monkeypatch.setattr(platform, "is_available", lambda: False)
+    monkeypatch.setattr(platform, "get_device_count", lambda: 0)
+    monkeypatch.setattr(platform, "device_count", lambda: 1)
+    wait = mocker.patch.object(clean, "wait_for_gpu_memory_to_clear")
+
+    clean.cleanup_test_environment()
+
+    wait.assert_not_called()

@@ -68,6 +68,25 @@ def _logical_to_physical(logical: int) -> int:
     return mapped[0] if mapped else logical
 
 
+def _empty_device_cache() -> None:
+    """Empty the device cache when the resolved platform provides it.
+
+    A worker that fails to detect its accelerator resolves to
+    ``UnspecifiedOmniPlatform``: ``is_cpu()`` is False, yet no platform class
+    defines ``empty_cache`` and vLLM's ``Platform.__getattr__`` fallback
+    returns ``None`` for it, so calling it unguarded raises ``TypeError``
+    during fixture cleanup (#12354). Skip with a warning instead.
+    """
+    empty_cache = getattr(current_omni_platform, "empty_cache", None)
+    if callable(empty_cache):
+        empty_cache()
+    else:
+        logger.warning(
+            "Skipping device cache cleanup: %s provides no callable empty_cache",
+            type(current_omni_platform).__name__,
+        )
+
+
 def wait_for_gpu_memory_to_clear(
     *,
     devices: list[int],
@@ -152,7 +171,7 @@ def wait_for_gpu_memory_to_clear(
             )
 
         gc.collect()
-        current_omni_platform.empty_cache()
+        _empty_device_cache()
         time.sleep(5)
 
 
@@ -255,7 +274,7 @@ def cleanup_test_environment(*, shutdown_ray: bool = False, wait_for_device_memo
     print("Pre-test device status:")
     gc.collect()
     if not current_omni_platform.is_cpu():
-        current_omni_platform.empty_cache()
+        _empty_device_cache()
         try:
             import torch
 
@@ -263,7 +282,10 @@ def cleanup_test_environment(*, shutdown_ray: bool = False, wait_for_device_memo
         except AttributeError:
             logger.warning("torch._C._host_emptyCache() only available in Pytorch >=2.5")
 
-    num_devices = current_omni_platform.device_count()
+    # get_device_count() is 0 on UnspecifiedOmniPlatform, while the inherited
+    # device_count() falls back to torch.cpu.device_count() == 1 and would
+    # wait on device(0), which raises TypeError there (#12354).
+    num_devices = current_omni_platform.get_device_count()
     if num_devices > 0 and wait_for_device_memory:
         try:
             wait_for_gpu_memory_to_clear(
