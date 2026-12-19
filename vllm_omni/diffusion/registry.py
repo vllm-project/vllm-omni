@@ -639,7 +639,7 @@ _NO_CACHE_ACCELERATION = {
     "TaoMateR1Pipeline",
     # PDD release: one fused output head per step, nothing to cache or skip.
     "MiniMaxH3ImagePipeline",
-    # Fixed 8-step distilled grid; cache acceleration is not validated.
+    # Eight-step distilled grid: step skipping garbles rendered text.
     "PH3ImageModularPipeline",
     "CausVidWanPipeline",
     "PhysisWanPipeline",

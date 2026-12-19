@@ -156,7 +156,7 @@ CUDA context and memory the PyTorch allocator keeps reserved.
 | --- | --- | --- |
 | Tensor parallel, sequence parallel | Not qualified | [Tensor parallel](../../docs/user_guide/diffusion/parallelism/tensor_parallel.md), [Sequence parallel](../../docs/user_guide/diffusion/parallelism/sequence_parallel.md) |
 | CFG parallel, HSDP | Unsupported (no CFG; rejected at startup) | [CFG parallel](../../docs/user_guide/diffusion/parallelism/cfg_parallel.md) |
-| Cache acceleration | Unsupported (disabled for the fixed eight-step grid) | [Cache-DiT](../../docs/user_guide/diffusion/cache_acceleration/cache_dit.md) |
+| Cache acceleration | Unsupported (step skipping garbles rendered text on the eight-step grid) | [Cache-DiT](../../docs/user_guide/diffusion/cache_acceleration/cache_dit.md) |
 | CPU offload | Not qualified | [CPU offload](../../docs/user_guide/diffusion/cpu_offload.md) |
 | `torch.compile` of the DiT | Off; the DiT runs eagerly | [Regional compilation](../../docs/user_guide/diffusion/regional_compilation.md) |
 | LoRA | Not supported | [LoRA](../../docs/user_guide/diffusion/lora.md) |
