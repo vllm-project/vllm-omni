@@ -64,6 +64,7 @@ from vllm_omni.entrypoints.openai.video.proxy_ingress import ProxyIngress
 from vllm_omni.entrypoints.openai.video_api_utils import (
     FragmentedMP4VideoEncoder,
     StreamingVideoFormat,
+    _count_array_video_frames,
     _resolve_audio_sample_rate,
     create_streaming_video_encoder,
     decode_input_reference,
@@ -1525,8 +1526,9 @@ class OmniStreamingVideoOutputHandler:
 
     @staticmethod
     def _num_video_frames(video: DiffusionPayloadValue) -> int:
+        """Frame count matching the frames ``_coerce_video_to_frames`` emits."""
         if isinstance(video, (torch.Tensor, np.ndarray)) and len(video.shape) > 0:
-            return int(video.shape[0])
+            return _count_array_video_frames(video)
         if isinstance(video, list):
             return len(video)
         return 0

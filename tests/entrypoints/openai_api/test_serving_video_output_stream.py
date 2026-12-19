@@ -18,11 +18,13 @@ from unittest.mock import ANY, MagicMock
 import anyio
 import numpy as np
 import pytest
+import torch
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from pytest_mock import MockerFixture
 from starlette.testclient import TestClient
 
 from tests.helpers.media import generate_synthetic_image
+from vllm_omni.entrypoints.openai import video_api_utils
 from vllm_omni.entrypoints.openai.protocol.videos import VideoGenerationRequest
 from vllm_omni.entrypoints.openai.serving_video_output_stream import OmniStreamingVideoOutputHandler
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
@@ -2376,3 +2378,71 @@ async def test_video_abort_passes_deadline_to_rpc_waiter(mocker: MockerFixture):
     transport._router.unregister.assert_called_once()
     message = transport._request_queue.put.call_args.args[0]
     assert message.request_ids == ["internal"]
+
+
+def _video_payload(shape: tuple[int, ...], kind: str) -> np.ndarray | torch.Tensor:
+    if kind == "numpy":
+        return np.zeros(shape, dtype=np.uint8)
+    if kind == "torch":
+        return torch.zeros(shape, dtype=torch.uint8)
+    raise AssertionError(kind)
+
+
+@pytest.mark.parametrize("kind", ["numpy", "torch"])
+@pytest.mark.parametrize(
+    ("shape", "frame_count", "normalized_shape"),
+    [
+        pytest.param((3, 8, 16, 16), 8, (8, 16, 16, 3), id="channel-first-rgb"),
+        pytest.param((4, 6, 12, 10), 6, (6, 12, 10, 4), id="channel-first-rgba"),
+        pytest.param((8, 3, 16, 16), 8, (8, 16, 16, 3), id="frames-channel-second"),
+        pytest.param((8, 16, 16, 3), 8, (8, 16, 16, 3), id="frames-first"),
+        pytest.param((16, 16, 3), 1, (16, 16, 3), id="single-frame-hwc"),
+        pytest.param((3, 16, 16), 1, (3, 16, 16), id="single-frame-chw"),
+        # Leading and trailing axes are both 3 or 4. Trailing channels win,
+        # so these stay frames-first instead of being read as (C, T, H, W).
+        pytest.param((3, 8, 16, 3), 3, (3, 8, 16, 3), id="ambiguous-3-t-h-3"),
+        pytest.param((3, 8, 16, 4), 3, (3, 8, 16, 4), id="ambiguous-3-t-h-4"),
+        pytest.param((4, 8, 16, 3), 4, (4, 8, 16, 3), id="ambiguous-4-t-h-3"),
+        pytest.param((4, 8, 16, 4), 4, (4, 8, 16, 4), id="ambiguous-4-t-h-4"),
+        pytest.param((3, 4, 16, 3), 3, (3, 4, 16, 3), id="ambiguous-3-4-h-3"),
+        pytest.param((4, 3, 16, 4), 4, (4, 3, 16, 4), id="ambiguous-4-3-h-4"),
+        # Both channel-first layouts match; the leading axis is channels.
+        pytest.param((3, 4, 8, 16), 4, (4, 8, 16, 3), id="leading-channel-over-second"),
+        pytest.param((4, 3, 8, 16), 3, (3, 8, 16, 4), id="leading-rgba-over-second"),
+    ],
+)
+def test_num_video_frames_matches_encoded_layout(
+    shape: tuple[int, ...],
+    frame_count: int,
+    normalized_shape: tuple[int, ...],
+    kind: str,
+) -> None:
+    """Streaming metadata must count the frames the encoder actually emits."""
+    video = _video_payload(shape, kind)
+    if kind == "numpy":
+        normalized = video_api_utils._normalize_single_video_array(video)
+    else:
+        normalized = video_api_utils._normalize_video_tensor(video)
+    encoded = video_api_utils._coerce_video_to_uint8_frames(video)
+
+    assert tuple(normalized.shape) == normalized_shape
+    assert OmniStreamingVideoOutputHandler._num_video_frames(video) == frame_count
+    assert encoded.shape[0] == frame_count
+
+    result = OmniRequestOutput.from_diffusion(
+        request_id="frames",
+        images=[],
+        multimodal_output={"video": video},
+        final_output_type="video",
+    )
+    encoder = SimpleNamespace(encode=lambda *_args, **_kwargs: b"chunk")
+    _chunk, metadata = next(OmniStreamingVideoOutputHandler(None)._encode_generation_result(result, "frames", encoder))
+    assert metadata["num_frames"] == frame_count
+    assert metadata["kind"] == "media"
+
+
+def test_num_video_frames_counts_a_frame_list() -> None:
+    frames = [np.zeros((4, 4, 3), dtype=np.uint8) for _ in range(5)]
+
+    assert OmniStreamingVideoOutputHandler._num_video_frames(frames) == 5
+    assert video_api_utils._coerce_video_to_uint8_frames(frames).shape[0] == 5
