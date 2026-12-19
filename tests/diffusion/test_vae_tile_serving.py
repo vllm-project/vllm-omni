@@ -288,6 +288,12 @@ def image_vae(mocker: MockerFixture):
 
     mocker.patch("vllm_omni.diffusion.models.hunyuan_image3.autoencoder.ResnetBlock", ResnetBlock)
     mocker.patch.object(DistributedAutoencoderKLHunyuan, "init_distributed")
+    vae = _small_vae()
+    vae.distributed_executor = SimpleNamespace(parallel_size=1, parallel_mode="tile")
+    return vae
+
+
+def _small_vae():
     vae = DistributedAutoencoderKLHunyuan.from_config(
         {
             "in_channels": 3,
@@ -302,7 +308,6 @@ def image_vae(mocker: MockerFixture):
         }
     ).eval()
     vae.use_spatial_tiling = True
-    vae.distributed_executor = SimpleNamespace(parallel_size=1, parallel_mode="tile")
     return vae
 
 
@@ -661,10 +666,14 @@ def test_off_profile_requests_bypass_packing_and_return_to_prepared_shape(image_
     expected = vae.decode(sample).sample
     setup_vae_tile_runners(_image_worker(vae, mocker))
     runner = vae.vae_tile_runner
+    vae.decode(torch.randn(1, 16, 1, 8, 8))
+    assert runner.last_run["units"] > 0
     pack = mocker.spy(runner, "pack")
     torch.testing.assert_close(vae.decode(sample).sample, expected)
     pack.assert_not_called()
-    assert not runner.last_run
+    assert runner.last_run["fallback_reason"] == "profile_miss"
+    assert runner.last_run["mode"] == "native"
+    assert runner.last_run["units"] == runner.last_run["graph_batches"] == 0
     vae.decode(torch.randn(1, 16, 1, 8, 8))
     assert runner.last_run["units"] == 4
 
@@ -687,3 +696,85 @@ def test_idle_rank_skips_device_probe(image_vae, mocker):
     assert not report["prepared"]
     measure.assert_not_called()
     assert not _vae_tile_runtime_of(worker).has_runners
+
+
+@pytest.mark.parametrize("fixed", [None, 0, 8 * 2**30])
+def test_only_pending_paged_kv_reduces_tile_budget(image_vae, mocker, fixed):
+    from vllm_omni.diffusion.diffusion_kv.config import DiffusionKVCacheMode
+    from vllm_omni.diffusion.vae_tile_serving import reprepare_vae_tile_runners
+
+    worker = _image_worker(image_vae, mocker)
+    worker.device = torch.device("cpu")
+    worker.od_config.diffusion_kv_mode = DiffusionKVCacheMode.PAGED_SCHEDULER
+    worker.vllm_config = SimpleNamespace(cache_config=SimpleNamespace(kv_cache_memory_bytes=fixed))
+    worker.model_runner.kv_cache_config = None
+    mocker.patch("vllm_omni.diffusion.vae_tile_serving.current_omni_platform.get_free_memory", return_value=10 * 2**30)
+    report = setup_vae_tile_runners(worker)
+    if fixed:
+        assert report is None
+        assert image_vae.vae_tile_runner is None
+        assert image_vae.vae_tile_encode_runner is None
+        worker.model_runner.kv_cache_config = object()
+        report = setup_vae_tile_runners(worker)
+    assert report and len(report["prepared"]) == 2
+    worker.model_runner.kv_cache_config = object()
+    reprepare_vae_tile_runners(worker)
+    assert _vae_tile_runtime_of(worker).budget.limit_bytes == 9 * 2**30
+
+
+def _mixed_encode_rank(rank, rendezvous):
+    from datetime import timedelta
+    from unittest.mock import patch
+
+    import torch.distributed as dist
+
+    from vllm_omni.diffusion.models.hunyuan_image3.layers.native import ResnetBlock
+
+    dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2, timeout=timedelta(seconds=45))
+    try:
+        torch.manual_seed(13)
+        world = SimpleNamespace(device_group=dist.group.WORLD, cpu_group=dist.group.WORLD)
+        with (
+            patch(
+                "vllm_omni.diffusion.distributed.autoencoders.distributed_vae_executor.get_world_group",
+                return_value=world,
+            ),
+            patch("vllm_omni.diffusion.models.hunyuan_image3.autoencoder.ResnetBlock", ResnetBlock),
+        ):
+            vae = _small_vae()
+        image = torch.randn(1, 3, 16, 16)
+        expected = vae.encode(image).latent_dist.parameters
+        vae.set_parallel_size(2)
+        worker = DiffusionWorker.__new__(DiffusionWorker)
+        worker.rank = rank
+        worker.model_runner = SimpleNamespace(pipeline=SimpleNamespace(vae=vae))
+        worker.od_config = SimpleNamespace(
+            vae_use_tiling=True,
+            vae_tile_graph=False,
+            additional_config={"diffusion_kv_profile_height": 16, "diffusion_kv_profile_width": 16},
+        )
+        with (
+            patch(
+                "vllm_omni.diffusion.vae_tile_serving.current_omni_platform.get_free_memory",
+                return_value=0 if rank else 10**12,
+            ),
+            patch(
+                "vllm_omni.diffusion.vae_tile_serving.create_vae_tile_backend",
+                side_effect=lambda *a, **kw: ControlledBackend(),
+            ),
+            patch("vllm_omni.diffusion.worker.diffusion_worker.current_omni_platform.synchronize"),
+        ):
+            setup_vae_tile_runners(worker)
+        runner = vae.vae_tile_encode_runner
+        assert (runner is None) == (rank == 1)
+        actual = vae.encode(image).latent_dist.parameters
+        torch.testing.assert_close(actual, expected, atol=1e-4, rtol=1e-4)
+        if runner is not None:
+            assert 0 < runner.last_run["tiles"] < 9
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.skipif(not torch.distributed.is_gloo_available(), reason="requires Gloo")
+def test_mixed_encode_admission_across_ranks(tmp_path):
+    torch.multiprocessing.spawn(_mixed_encode_rank, args=((tmp_path / "gloo").as_uri(),), nprocs=2)

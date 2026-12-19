@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any, Literal
 import torch
 from vllm.logger import init_logger
 
+from vllm_omni.diffusion.diffusion_kv.config import DiffusionKVCacheMode
 from vllm_omni.diffusion.distributed.autoencoders.distributed_vae_executor import TileTask
 from vllm_omni.diffusion.vae_tile_backend import create_vae_tile_backend, packed_signature
 from vllm_omni.diffusion.vae_tile_runner import VaeTileContract, VaeTileLimits, VaeTileRunner
@@ -173,12 +174,19 @@ def _retire_before_fallback(worker: DiffusionWorker, runner_ids: set[str]) -> No
         raise RuntimeError("Cannot safely fall back to native VAE tiling: runner cleanup failed") from exc
 
 
-def _tile_budget(device: torch.device) -> tuple[int, int] | None:
+def _tile_budget(worker: DiffusionWorker, device: torch.device) -> tuple[int, int] | None:
     try:
         limit, headroom = derive_vae_tile_budget(device)
     except NotImplementedError:
         logger.warning("No VAE tile budget available on %s", device)
         return None
+    config = getattr(worker, "od_config", None)
+    if (
+        getattr(config, "diffusion_kv_mode", None) == DiffusionKVCacheMode.PAGED_SCHEDULER
+        and getattr(worker.model_runner, "kv_cache_config", None) is None
+    ):
+        cache = getattr(getattr(worker, "vllm_config", None), "cache_config", config)
+        limit -= max(0, getattr(cache, "kv_cache_memory_bytes", None) or 0)
     if limit <= headroom:
         logger.warning("Insufficient VAE tile budget on %s", device)
         return None
@@ -188,7 +196,7 @@ def _tile_budget(device: torch.device) -> tuple[int, int] | None:
 def reprepare_vae_tile_runners(worker: DiffusionWorker) -> None:
     """Refresh existing registrations only after a successful weight restore."""
     try:
-        budget = _tile_budget(worker.device)
+        budget = _tile_budget(worker, worker.device)
         if budget is not None:
             report = worker.prepare_vae_tile_runners(*budget)
             if report["failed"]:
@@ -204,7 +212,7 @@ def _prepare_and_attach(
     if not bindings:
         return None
     device = next(iter(bindings)).device
-    budget = _tile_budget(device)
+    budget = _tile_budget(worker, device)
     if budget is None:
         return None
     limit_bytes, peak_headroom = budget

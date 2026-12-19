@@ -4,7 +4,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Hashable
+from collections.abc import Callable
 from typing import Any, Protocol
 
 import torch
@@ -14,7 +14,7 @@ from vllm_omni.diffusion.vae_tile_runtime import CaptureAuthorization
 from vllm_omni.platforms import current_omni_platform
 
 
-def packed_signature(tensor: torch.Tensor) -> Hashable:
+def packed_signature(tensor: torch.Tensor) -> tuple:
     strides = tuple(0 if size == 1 else stride for size, stride in zip(tensor.shape, tensor.stride(), strict=True))
     return tuple(tensor.shape), strides, tensor.dtype, tensor.device
 

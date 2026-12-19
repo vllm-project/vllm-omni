@@ -282,6 +282,14 @@ class DistributedVaeMixin:
         ):
             image = None
         if image is None:
+            if runner is not None:
+                runner.last_run = dict(
+                    mode="native",
+                    fallback_reason="unprepared" if runner.prepared_report is None else "profile_miss",
+                    graph_batches=0,
+                    eager_batches=0,
+                    units=0,
+                )
             if not distributed and native is not None:
                 return native(tensor)
             runner = None
