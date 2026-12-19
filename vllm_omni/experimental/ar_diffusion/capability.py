@@ -228,7 +228,8 @@ class SupportsARDiffusionPipeline(Protocol):
     completion on the stepwise path. ``bind_ar_diffusion_state`` exposes the
     runner-owned KV state only for the duration of one runner invocation
     (``execute_model`` or ``execute_stepwise``). The pipeline must not retain
-    the state after the context exits. Uncommitted scratch lives on the
+    the state after the context exits, unless it implements
+    :class:`SupportsARDiffusionOverlap`. Uncommitted scratch lives on the
     runner-owned session object and survives across stepwise invocations of
     the same request.
     """
@@ -275,6 +276,24 @@ class SupportsARDiffusionRequestAdmission(Protocol):
         self, admission: ARDiffusionRequestAdmission
     ) -> AbstractContextManager[None]:
         """Expose request admission for one forward without binding KV yet."""
+        ...
+
+
+@runtime_checkable
+class SupportsARDiffusionOverlap(Protocol):
+    """Optional capability to keep computing the next chunk between stepwise calls.
+
+    Such a pipeline may use the bound KV state after the context exits. The
+    runner drains it before it releases the session's KV, and leaves the chunk
+    barrier to the pipeline, which knows which work belongs to the next chunk.
+    """
+
+    def drain_ar_diffusion_session(self, session_id: str) -> None:
+        """Wait until no work of ``session_id`` touches KV or model state."""
+        ...
+
+    def synchronize_ar_diffusion_chunk(self) -> None:
+        """Surface errors for the emitted chunk. Check prefetched work before use."""
         ...
 
 

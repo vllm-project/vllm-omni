@@ -1,0 +1,144 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+"""Run the next chunk's backbone beside the current chunk's Refiner and VAE.
+
+The backbone reads only its own low-resolution history, so chunk ``i + 1`` can
+start as soon as chunk ``i`` leaves the backbone. ``BackboneLane`` launches it
+from a second host thread on a second CUDA stream: while one model waits for a
+collective, the device runs the other model's kernels.
+
+Collectives of the two models use separate communicators, and every rank must
+launch them in the same order. ``LaunchTurns`` fixes that order: exactly one
+thread launches at a time, and the turn moves only at block boundaries, never
+according to timing.
+"""
+
+from __future__ import annotations
+
+import threading
+from collections.abc import Callable, Iterator
+from concurrent.futures import Future, ThreadPoolExecutor, wait
+from contextlib import contextmanager, nullcontext
+
+import torch
+from torch import Tensor
+
+from vllm_omni.diffusion.forward_context import (
+    ForwardContext,
+    get_forward_context,
+    is_forward_context_available,
+    thread_forward_context,
+)
+from vllm_omni.platforms import current_omni_platform
+
+REFINER_SIDE = 0
+BACKBONE_SIDE = 1
+
+_CURRENT = threading.local()
+
+
+class LaunchTurns:
+    """Strict alternation between the Refiner thread and the backbone thread."""
+
+    def __init__(self) -> None:
+        self._condition = threading.Condition()
+        self._running = [True, True]
+        self._turn = REFINER_SIDE
+
+    @contextmanager
+    def hold(self, side: int) -> Iterator[None]:
+        """Take part as ``side``; leaving hands every later turn to the other side."""
+        with self._condition:
+            self._condition.wait_for(lambda: self._turn == side)
+        _CURRENT.turns = (self, side)
+        try:
+            yield
+        finally:
+            _CURRENT.turns = None
+            with self._condition:
+                self._running[side] = False
+                self._turn = 1 - side
+                self._condition.notify_all()
+
+    def switch(self, side: int) -> None:
+        with self._condition:
+            if not self._running[1 - side]:
+                return
+            self._turn = 1 - side
+            self._condition.notify_all()
+            self._condition.wait_for(lambda: self._turn == side)
+
+
+def yield_launch_turn() -> None:
+    """Let the other model launch one block; does nothing outside an overlapped chunk."""
+    current = getattr(_CURRENT, "turns", None)
+    if current is not None:
+        turns, side = current
+        turns.switch(side)
+
+
+class BackboneLane:
+    """One host thread and one CUDA stream that own every backbone launch of a session."""
+
+    def __init__(self, device: torch.device) -> None:
+        self.device = device
+        self.stream = torch.cuda.Stream(device=device) if device.type == "cuda" else None
+        self._executor = ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="vidu-s3-backbone", initializer=self._bind_thread
+        )
+
+    def _bind_thread(self) -> None:
+        # The current CUDA device belongs to the host thread.
+        if self.stream is not None:
+            current_omni_platform.set_device(self.device)
+
+    def submit(
+        self,
+        produce: Callable[[], Tensor],
+        *,
+        turns: LaunchTurns | None = None,
+        inputs: tuple[Tensor, ...] = (),
+    ) -> Future:
+        """Launch ``produce`` after the work already queued on the caller's stream.
+
+        ``inputs`` are tensors the caller may release before the lane is done.
+        """
+        ready = None
+        if self.stream is not None:
+            ready = torch.cuda.current_stream(self.device).record_event()
+            for tensor in inputs:
+                # Live prompt embeddings may still be on the host until prepare_caption.
+                if tensor.is_cuda:
+                    tensor.record_stream(self.stream)
+        context = get_forward_context() if is_forward_context_available() else None
+        return self._executor.submit(self._run, produce, turns, ready, context)
+
+    def _run(
+        self,
+        produce: Callable[[], Tensor],
+        turns: LaunchTurns | None,
+        ready: torch.cuda.Event | None,
+        context: ForwardContext | None,
+    ) -> tuple[Tensor, torch.cuda.Event | None]:
+        turn = nullcontext() if turns is None else turns.hold(BACKBONE_SIDE)
+        with turn, torch.inference_mode(), thread_forward_context(context):
+            if self.stream is None:
+                return produce(), None
+            with torch.cuda.stream(self.stream):
+                self.stream.wait_event(ready)
+                window = produce()
+                return window, self.stream.record_event()
+
+    def take(self, future: Future) -> Tensor:
+        """Surface device errors before handing the completed window to the refiner."""
+        window, done = future.result()
+        if done is not None:
+            done.synchronize()
+            window.record_stream(torch.cuda.current_stream(self.device))
+        return window
+
+    def drain(self, future: Future) -> None:
+        """Wait until the host and the device are both done, whatever the outcome."""
+        wait((future,))
+        if self.stream is not None:
+            self.stream.synchronize()

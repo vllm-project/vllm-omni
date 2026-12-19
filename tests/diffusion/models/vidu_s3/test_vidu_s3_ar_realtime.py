@@ -3,6 +3,7 @@
 
 import json
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -13,6 +14,7 @@ from tests.diffusion.models.vidu_s3.test_pipeline import _batch, _config_for
 from vllm_omni.diffusion.models.vidu_s3 import pipeline_vidu_s3 as vidu
 from vllm_omni.diffusion.models.vidu_s3.interaction import ViduS3PromptInteractionHandler
 from vllm_omni.diffusion.models.vidu_s3.kv_history import BODY_AUDIO, BODY_FRAMES, HEAD_AUDIO, ViduS3PagedHistory
+from vllm_omni.diffusion.models.vidu_s3.overlap import BackboneLane
 from vllm_omni.diffusion.models.vidu_s3.weights import validate_export
 from vllm_omni.diffusion.worker.diffusion_model_runner import DiffusionModelRunner
 from vllm_omni.diffusion.worker.input_batch import InputBatch
@@ -53,8 +55,16 @@ class _Codec:
         self.started = False
 
 
-@pytest.mark.parametrize(("task", "abort"), [("avatar", False), ("avatar", True), ("editing", False)])
-def test_vidu_realtime_runner_owns_pages_and_causal_state(tmp_path, monkeypatch, task, abort):
+@pytest.mark.parametrize(
+    ("task", "abort", "overlap", "fail_window"),
+    [
+        (task, abort, overlap, None)
+        for overlap in (False, True)
+        for task, abort in (("avatar", False), ("avatar", True), ("editing", False))
+    ]
+    + [("avatar", False, True, failure) for failure in (0, 1, "device")],
+)
+def test_vidu_realtime_runner_owns_pages_and_causal_state(tmp_path, monkeypatch, task, abort, overlap, fail_window):
     monkeypatch.setattr(vidu, "get_local_device", lambda: torch.device("cpu"))
     monkeypatch.setattr(vidu.current_omni_platform, "synchronize", lambda: None)
     config = _config_for(tmp_path, f"{task}-mini")
@@ -112,6 +122,8 @@ def test_vidu_realtime_runner_owns_pages_and_causal_state(tmp_path, monkeypatch,
         return torch.zeros(1, 48, frames, 1, 1)
 
     pipe.backbone = SimpleNamespace(infer=infer, reset=lambda: None)
+    if overlap:
+        pipe._backbone_lane = BackboneLane(torch.device("cpu"))
     if task == "avatar":
         monkeypatch.setattr(vidu, "build_avatar_audio", lambda *_args, **_kwargs: torch.zeros(1, 65, 58))
         state = StepRequestState(
@@ -144,6 +156,46 @@ def test_vidu_realtime_runner_owns_pages_and_causal_state(tmp_path, monkeypatch,
         )
 
     monkeypatch.setattr(DiffusionModelRunner, "execute_stepwise", execute)
+    if fail_window is not None:
+        lane = pipe._backbone_lane
+        denoise = pipe._denoise_window
+
+        def fail_after_append(rollout, index, live_prompt, *, ar_kv):
+            result = denoise(rollout, index, live_prompt, ar_kv=ar_kv)
+            if index == fail_window:
+                raise RuntimeError("backbone failed after KV append")
+            return result
+
+        monkeypatch.setattr(pipe, "_denoise_window", fail_after_append)
+        drain = lane.drain
+        pages_at_drain: list[int] = []
+
+        def observe_drain(window):
+            drain(window)
+            pages_at_drain.append(runner.kv_cache.manager.block_pool.get_num_free_blocks())
+
+        monkeypatch.setattr(lane, "drain", observe_drain)
+        error = "backbone failed after KV append"
+        if fail_window in (1, "device"):
+            runner.execute_stepwise(scheduler_output())
+        if fail_window == "device":
+            error = "asynchronous backbone kernel failed"
+            completion_event = Mock()
+            completion_event.synchronize.side_effect = RuntimeError(error)
+            window, _ = pipe._next_window.result()
+            monkeypatch.setattr(pipe._next_window, "result", lambda: (window, completion_event))
+        with pytest.raises(RuntimeError, match=error):
+            runner.execute_stepwise(scheduler_output())
+        assert state.request_id not in runner.state_cache
+        assert state.request_id not in runner._sessions
+        assert state.request_id not in runner._stepwise_chunk_started
+        assert len(runner._perf_e2e_times) == int(fail_window != 0)
+        assert len(pages_at_drain) == 1 and pages_at_drain[0] < free_pages
+        assert runner.kv_cache.manager.block_pool.get_num_free_blocks() == free_pages
+        assert pipe._next_window is None
+        assert pipe._active_session is None
+        return
+
     first = runner.execute_stepwise(scheduler_output()).get_request_output(state.request_id).result
     assert pipe._bound_ar_kv is None
     assert runner.kv_cache.manager.block_pool.get_num_free_blocks() < free_pages
@@ -171,9 +223,14 @@ def test_vidu_realtime_runner_owns_pages_and_causal_state(tmp_path, monkeypatch,
         assert len(payload["video"]) == (12 if task == "avatar" else 2)
         if task == "avatar":
             assert len(payload["audio"]) == 24_000
-            assert chunks[-1].prompt.size(-2) == 3
+            if overlap:
+                # The last window was already running when the prompt changed.
+                assert chunks[-1].prompt is None
+            else:
+                assert chunks[-1].prompt.size(-2) == 3
     assert runner.kv_cache.manager.block_pool.get_num_free_blocks() == free_pages
     assert pipe._active_session is None
+    assert pipe._next_window is None
     assert not pipe.vae.started
 
 

@@ -51,7 +51,8 @@ import threading
 import time
 from collections import OrderedDict
 from collections.abc import Callable, Iterable, Iterator, Sequence
-from contextlib import contextmanager
+from concurrent.futures import Future, wait
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import ClassVar
@@ -108,6 +109,7 @@ from .conditioning import (
     probe_editing_source,
 )
 from .kv_history import BODY_AUDIO, BODY_FRAMES, CACHE_FRAME_LIMITS, HEAD_AUDIO
+from .overlap import REFINER_SIDE, BackboneLane, LaunchTurns
 from .utils import (
     ViduS3AvatarBackboneRequest,
     ViduS3AvatarRefinerRequest,
@@ -269,6 +271,10 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
             Capture and replay the refiner transformer blocks with
             GraphedForward; incompatible with stage_residency="cpu_offload"
             (default: False).
+        overlap_chunks (bool):
+            Pro realtime on CUDA only: run the next chunk's backbone beside the
+            current chunk's refiner and VAE. Requires resident stages and no
+            CUDA graph capture (default: False).
         enable_vae_fast_path (bool):
             Apply vLLM-Omni's ``vae_fast_path`` and ``vae_encode_fast_path``
             hooks when loading the video VAE codec. Defaults to True for
@@ -380,6 +386,11 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
             raise ValueError("model_config.refiner_cuda_graph must be a boolean")
         if self.refiner_cuda_graph and self.stage_residency == "cpu_offload":
             raise ValueError("model_config.refiner_cuda_graph cannot be combined with stage_residency='cpu_offload'")
+        self.overlap_chunks = cfg.get("overlap_chunks", False)
+        if type(self.overlap_chunks) is not bool:
+            raise ValueError("model_config.overlap_chunks must be a boolean")
+        if self.overlap_chunks:
+            self._validate_overlap_chunks(od_config)
         self.fp8_linear = str(cfg.get("fp8_linear", "off"))
         if self.fp8_linear not in ("off", "refiner", "all"):
             raise ValueError(f"Vidu S3 fp8_linear must be 'off', 'refiner' or 'all', got {self.fp8_linear!r}")
@@ -421,6 +432,8 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         self._audio_stage_lock = threading.Lock()
         self._active_session: str | None = None
         self._bound_ar_kv: ARDiffusionSegmentedKVState | None = None
+        self._backbone_lane: BackboneLane | None = None
+        self._next_window: Future | None = None
 
         # Component holders; populated by ensure_loaded().
         self.backbone: nn.Module | None = None
@@ -556,6 +569,14 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
 
         self.loaded = True
 
+    def _validate_overlap_chunks(self, od_config: OmniDiffusionConfig) -> None:
+        if self.variant != "pro" or not od_config.step_execution or self.device.type != "cuda":
+            raise ValueError("model_config.overlap_chunks is only supported for Pro realtime serving on CUDA")
+        if self.stage_residency == "cpu_offload":
+            raise ValueError("model_config.overlap_chunks cannot be combined with stage_residency='cpu_offload'")
+        if self.refiner_cuda_graph:
+            raise ValueError("model_config.overlap_chunks cannot be combined with CUDA graph capture")
+
     def agree_on_residency(self, group) -> bool:
         """Whether every rank's device has room for the resident stage models.
 
@@ -615,12 +636,18 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         if self.variant == "pro":
             from .moe_backbone import ViduS3MoEBackbone
 
+            world = get_world_group()
+            tp_group = world.device_group
+            if self.overlap_chunks:
+                # The Refiner and VAE launch on the world communicator meanwhile.
+                tp_group = torch.distributed.new_group(world.ranks, backend=torch.distributed.get_backend(tp_group))
+                self._backbone_lane = BackboneLane(self.device)
             with set_current_diffusion_config(self.od_config):
                 backbone = ViduS3MoEBackbone(
                     path=self.checkpoint.backbone,
                     device=self.device,
                     task=self.task,
-                    tp_group=get_world_group().device_group,
+                    tp_group=tp_group,
                 )
             if (
                 getattr(self, "expert_int8_weights", False)
@@ -696,6 +723,8 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
                 self.stage_residency = "resident" if total_bytes >= 64 * 1024**3 else "cpu_offload"
             if self.avatar_cuda_graph and self.stage_residency == "cpu_offload":
                 raise ValueError("model_config.avatar_cuda_graph cannot be combined with stage_residency='cpu_offload'")
+            if self.overlap_chunks:
+                self._validate_overlap_chunks(self.od_config)
             if self.refiner_cuda_graph and self.stage_residency == "cpu_offload":
                 raise ValueError(
                     "model_config.refiner_cuda_graph cannot be combined with stage_residency='cpu_offload'"
@@ -792,6 +821,22 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         finally:
             self._bound_ar_kv = None
 
+    def drain_ar_diffusion_session(self, session_id: str) -> None:
+        """Wait for the backbone work that outlived its step, before its KV is released."""
+        if self._active_session == session_id and self._next_window is not None:
+            window, self._next_window = self._next_window, None
+            self._backbone_lane.drain(window)
+
+    def synchronize_ar_diffusion_chunk(self) -> None:
+        """Finish the current chunk without waiting for the next backbone window."""
+        prefetch = self._next_window
+        if prefetch is None or self.device.type != "cuda":
+            current_omni_platform.synchronize()
+            return
+        torch.cuda.current_stream(self.device).synchronize()
+        if prefetch.done():
+            prefetch.result()
+
     def close_ar_diffusion_session(self, session_id: str) -> None:
         if self._active_session != session_id:
             return
@@ -866,6 +911,10 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         )
 
     def encode_prompt(self, prompt: str, **_kwargs) -> tuple[torch.Tensor, torch.Tensor]:
+        if self._next_window is not None:
+            # The text encoder has collectives too; keep their launch order the
+            # same on every rank by letting the backbone launch all of its own.
+            wait((self._next_window,))
         embeds, masks = self._encode_text([prompt], get_world_group())
         return embeds[0], masks[0]
 
@@ -1097,7 +1146,12 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
             self.backbone.reset()
 
     def _denoise_window(
-        self, rollout: _ViduS3Rollout, index: int, live_prompt: torch.Tensor | None = None
+        self,
+        rollout: _ViduS3Rollout,
+        index: int,
+        live_prompt: torch.Tensor | None = None,
+        *,
+        ar_kv: ARDiffusionSegmentedKVState | None = None,
     ) -> torch.Tensor:
         if self.task == "editing":
             return self.backbone.infer(
@@ -1109,7 +1163,7 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
                     prompt=rollout.prompt_embeds[0],
                     prompt_mask=rollout.prompt_masks[0],
                 ),
-                ar_kv=self._bound_ar_kv,
+                ar_kv=ar_kv,
             )
 
         previous = rollout.timeline_index
@@ -1135,10 +1189,10 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
             prompt_mask=mask,
         )
         if index == 0:
-            head = self.backbone.infer(replace(request, mode="prefill"), ar_kv=self._bound_ar_kv)
-            body = self.backbone.infer(replace(request, prompt=None, prompt_mask=None), ar_kv=self._bound_ar_kv)
+            head = self.backbone.infer(replace(request, mode="prefill"), ar_kv=ar_kv)
+            body = self.backbone.infer(replace(request, prompt=None, prompt_mask=None), ar_kv=ar_kv)
             return torch.cat((head, body), dim=2)
-        return self.backbone.infer(request, ar_kv=self._bound_ar_kv)
+        return self.backbone.infer(request, ar_kv=ar_kv)
 
     def _refine_window(self, rollout: _ViduS3Rollout, lr: torch.Tensor, index: int, *, last: bool) -> torch.Tensor:
         lr = lr.to(self.device)
@@ -1212,6 +1266,27 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
             state.prompt_embeds_mask = None
             state.txt_seq_lens = [state.prompt_embeds.size(-2)]
 
+    @staticmethod
+    def _take_live_prompt(state: StepRequestState) -> torch.Tensor | None:
+        """Return the prompt an interaction installed since the last backbone window."""
+        rollout: _ViduS3Rollout = state.extra["vidu_s3"]
+        prompt = state.interaction_sessions.get("prompt")
+        if isinstance(prompt, PromptSession) and prompt.version != rollout.prompt_version:
+            rollout.prompt_version = prompt.version
+            return state.prompt_embeds
+        return None
+
+    def _launch_window(self, state: StepRequestState, index: int, *, turns: LaunchTurns | None = None) -> Future:
+        """Start chunk ``index`` on the backbone lane; the KV binding may end before it does."""
+        rollout: _ViduS3Rollout = state.extra["vidu_s3"]
+        live_prompt = self._take_live_prompt(state)
+        ar_kv = self._bound_ar_kv
+        return self._backbone_lane.submit(
+            lambda: self._denoise_window(rollout, index, live_prompt, ar_kv=ar_kv),
+            turns=turns,
+            inputs=() if live_prompt is None else (live_prompt,),
+        )
+
     def denoise_step(
         self, input_batch: InputBatch, *, states: Sequence[StepRequestState] | None = None
     ) -> dict[str, Exception | None]:
@@ -1220,15 +1295,19 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
             raise RuntimeError("Vidu S3 realtime requires one bound AR Diffusion session")
         state = states[0]
         rollout: _ViduS3Rollout = state.extra["vidu_s3"]
-        prompt = state.interaction_sessions.get("prompt")
-        live_prompt = None
-        if isinstance(prompt, PromptSession) and prompt.version != rollout.prompt_version:
-            rollout.prompt_version = prompt.version
-            live_prompt = state.prompt_embeds
-        if self.stage_residency == "cpu_offload":
-            self.refiner.to("cpu")
-            self.backbone.to(self.device)
-        rollout.pending_window = self._denoise_window(rollout, state.chunk_index, live_prompt)
+        if self._backbone_lane is not None:
+            if self._next_window is None:
+                self._next_window = self._launch_window(state, state.chunk_index)
+            rollout.pending_window = self._backbone_lane.take(self._next_window)
+            self._next_window = None
+        else:
+            if self.stage_residency == "cpu_offload":
+                self.refiner.to("cpu")
+                self.backbone.to(self.device)
+            live_prompt = self._take_live_prompt(state)
+            rollout.pending_window = self._denoise_window(
+                rollout, state.chunk_index, live_prompt, ar_kv=self._bound_ar_kv
+            )
         state.step_index += 1
         state.step_in_chunk += 1
         return {state.request_id: None}
@@ -1246,7 +1325,18 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         frame_start = rollout.emitted_frames
         finished = index + 1 == state.total_chunks
         expected_frames = self.peek_chunk_media(state).num_media_frames
-        frames = self._refine_window(rollout, lr, index, last=finished)
+        overlap = self._backbone_lane is not None and not finished
+        turn = nullcontext()
+        if overlap and index > 0:
+            turns = LaunchTurns()
+            self._next_window = self._launch_window(state, index + 1, turns=turns)
+            turn = turns.hold(REFINER_SIDE)
+        with turn:
+            frames = self._refine_window(rollout, lr, index, last=finished)
+        if overlap and index == 0:
+            # Nothing competes with the first chunk: its latency is the wait
+            # before playback starts.
+            self._next_window = self._launch_window(state, 1)
         if frames.size(2) != expected_frames:
             raise RuntimeError(f"Vidu S3 decoded {frames.size(2)} frames; expected {expected_frames}")
         n = expected_frames if rollout.output_rank else 0
