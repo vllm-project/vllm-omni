@@ -8,6 +8,8 @@ import pytest
 import torch
 from PIL import Image
 
+from vllm_omni.diffusion.data import DiffusionParallelConfig, OmniDiffusionConfig
+from vllm_omni.diffusion.models.minimax_h3 import latent_cache as latent_cache_module
 from vllm_omni.diffusion.models.minimax_h3.continuation import (
     ContinuationWindow,
     _audio_t,
@@ -30,6 +32,8 @@ from vllm_omni.errors import OmniClientError
 from vllm_omni.model_executor.models.minimax_h3.continuation_request import (
     ContinuationRequest,
     continuation_output_frames,
+    latent_cache_dir,
+    persisted_clip_path,
     resolve_continuation_request,
     window_frame_index,
 )
@@ -39,7 +43,7 @@ pytestmark = [pytest.mark.core_model, pytest.mark.cpu, pytest.mark.diffusion]
 LATENT_H, LATENT_W = 4, 6
 
 
-def _clip(num_frames: int, *, start: int = 0, fill: float = 0.0) -> CachedClip:
+def _clip(num_frames: int, *, start: int = 0, fill: float = 0.0, overlap: int = 0) -> CachedClip:
     latent_t = _video_t(num_frames)
     audio_t = _audio_t(start + num_frames) - _audio_t(start)
     video = fill + torch.arange(latent_t, dtype=torch.float32).view(1, 1, latent_t, 1, 1)
@@ -49,6 +53,7 @@ def _clip(num_frames: int, *, start: int = 0, fill: float = 0.0) -> CachedClip:
         audio=audio.expand(2, 32, audio_t).contiguous(),
         start_frame=start,
         num_frames=num_frames,
+        overlap_frames=overlap,
     )
 
 
@@ -77,6 +82,92 @@ def test_cache_size_comes_from_additional_config():
     for value in (-1, "8", True, 2.5):
         with pytest.raises(ValueError, match="latent_cache_clips"):
             latent_cache_clips({"latent_cache_clips": value})
+
+
+def _same(a: CachedClip, b: CachedClip) -> bool:
+    return (
+        torch.equal(a.video, b.video)
+        and torch.equal(a.audio, b.audio)
+        and (a.start_frame, a.num_frames, a.overlap_frames) == (b.start_frame, b.num_frames, b.overlap_frames)
+    )
+
+
+def test_persisted_clips_survive_eviction_and_a_new_cache(tmp_path):
+    first, second = _clip(277, start=255, overlap=22), _clip(22, fill=1.0)
+    cache = LatentClipCache(capacity=1, directory=tmp_path)
+    cache.put("video_gen_a", first)
+    cache.put("video_gen_b", second)
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["video_gen_a.pt", "video_gen_b.pt"]
+    assert _same(cache.get("video_gen_a"), first) and len(cache) == 1
+    reloaded = LatentClipCache(capacity=4, directory=tmp_path).get("video_gen_b")
+    assert _same(reloaded, second) and reloaded.video.dtype == reloaded.audio.dtype == torch.float32
+
+
+def test_only_rank0_persists_and_zero_capacity_never_does(tmp_path, monkeypatch):
+    LatentClipCache(capacity=0, directory=tmp_path).put("a", _clip(22))
+    monkeypatch.setattr(latent_cache_module.dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(latent_cache_module.dist, "get_rank", lambda: 1)
+    cache, clip = LatentClipCache(capacity=4, directory=tmp_path), _clip(22)
+    cache.put("a", clip)
+    assert list(tmp_path.iterdir()) == [] and cache.get("a") is clip
+
+
+@pytest.mark.parametrize("key", ["", ".a", "../a", "a/b", "a" * 129, 7])
+def test_keys_that_cannot_name_a_file_are_never_persisted(tmp_path, key):
+    directory = tmp_path / "latents"
+    assert persisted_clip_path(directory, key) is None
+    LatentClipCache(capacity=4, directory=directory).put(key, _clip(22))
+    assert [path.name for path in tmp_path.iterdir()] == ["latents"] and list(directory.iterdir()) == []
+    assert LatentClipCache(capacity=4, directory=directory).get(key) is None
+
+
+def test_persisted_paths_resolve_inside_the_directory(tmp_path):
+    directory = tmp_path / "latents"
+    LatentClipCache(capacity=4, directory=tmp_path).put("outside", _clip(22))
+    directory.mkdir()
+    (directory / "escape.pt").symlink_to(tmp_path / "outside.pt")
+    (tmp_path / "link").symlink_to(directory)
+    assert LatentClipCache(capacity=4, directory=directory).get("escape") is None
+    assert persisted_clip_path(directory, "escape") is None
+    assert persisted_clip_path(tmp_path / "link", "a", ".done") == directory.resolve() / "a.done"
+
+
+def test_unreadable_or_inconsistent_persisted_clips_are_misses(tmp_path):
+    clip = _clip(277, start=255, overlap=22)
+    state = {
+        "format": 1,
+        "video": clip.video,
+        "audio": clip.audio,
+        "start_frame": 255,
+        "num_frames": 277,
+        "overlap_frames": 22,
+    }
+    bad = {
+        "format": {"format": 2},
+        "channels": {"video": clip.video[:, :16]},
+        "frames": {"num_frames": 226},
+        "audio": {"audio": clip.audio[..., :-1]},
+        "start": {"start_frame": True},
+        "overlap": {"overlap_frames": 277},
+        "dtype": {"video": clip.video.bfloat16()},
+    }
+    for key, fields in bad.items():
+        torch.save({**state, **fields}, tmp_path / f"{key}.pt")
+    (tmp_path / "garbage.pt").write_bytes(b"not a checkpoint")
+    (tmp_path / "folder.pt").mkdir()
+    torch.save(state, tmp_path / "good.pt")
+    cache = LatentClipCache(capacity=16, directory=tmp_path)
+    keys = [*bad, "garbage", "folder", "absent"]
+    assert [cache.get(key) for key in keys] == [None] * len(keys) and len(cache) == 0
+    assert _same(cache.get("good"), clip)
+
+
+def test_latent_cache_dir_comes_from_additional_config(tmp_path):
+    assert latent_cache_dir(None) is None and latent_cache_dir({}) is None
+    assert latent_cache_dir({"latent_cache_dir": str(tmp_path)}) == tmp_path
+    for value in ("relative/latents", 5):
+        with pytest.raises(ValueError, match="latent_cache_dir must be an absolute path"):
+            latent_cache_dir({"latent_cache_dir": value})
 
 
 def test_request_contract():
@@ -630,6 +721,106 @@ def test_unknown_source_is_a_client_error():
     pipeline, _, _ = _pipeline()
     with pytest.raises(OmniClientError, match="no cached latents"):
         _run(pipeline, _conditioning("ref2va", 141), {"continue_from": "missing"})
+
+
+def test_pipeline_builds_its_latent_cache_before_loading_weights(tmp_path, monkeypatch):
+    from vllm_omni.diffusion.models.minimax_h3 import pipeline_minimax_h3 as pipeline_module
+
+    class LoadingError(Exception):
+        pass
+
+    def loading():
+        raise LoadingError
+
+    def build(additional_config):
+        pipeline = object.__new__(pipeline_module.MiniMaxH3Pipeline)
+        od_config = OmniDiffusionConfig(additional_config=additional_config)
+        with pytest.raises(LoadingError):
+            pipeline_module.MiniMaxH3Pipeline.__init__(pipeline, od_config=od_config)
+        return pipeline._latent_clip_cache
+
+    monkeypatch.setattr(pipeline_module, "get_local_device", loading)
+    cache = build(None)
+    assert (cache.capacity, cache.directory) == (16, None)
+    cache = build({"latent_cache_clips": 3, "latent_cache_dir": str(tmp_path / "latents")})
+    assert (cache.capacity, cache.directory, cache.directory.is_dir()) == (3, tmp_path / "latents", True)
+    (tmp_path / "file").touch()
+    for value, error in (("relative/latents", ValueError), (str(tmp_path / "file"), FileExistsError)):
+        with pytest.raises(error):
+            build({"latent_cache_dir": value})
+
+
+@pytest.mark.parametrize("data_parallel", ["hsdp", "allgather", "replicated"])
+def test_latent_cache_dir_refuses_rank_local_data_parallelism(tmp_path, monkeypatch, data_parallel):
+    from vllm_omni.diffusion.models.minimax_h3 import pipeline_minimax_h3 as pipeline_module
+
+    class LoadingError(Exception):
+        pass
+
+    def loading():
+        raise LoadingError
+
+    options = {"parallel_config": DiffusionParallelConfig(data_parallel_size=2)}
+    if data_parallel == "hsdp":
+        options["parallel_config"] = DiffusionParallelConfig(use_hsdp=True, hsdp_shard_size=2, hsdp_data_parallel=True)
+    elif data_parallel == "allgather":
+        options["diffusion_offload_config"] = {
+            "mode": "layer",
+            "components": ["dit"],
+            "layer_options": {"dit": {"weight_transfer": "allgather"}},
+        }
+
+    def build(additional_config):
+        pipeline = object.__new__(pipeline_module.MiniMaxH3Pipeline)
+        od_config = OmniDiffusionConfig(additional_config=additional_config, **options)
+        pipeline_module.MiniMaxH3Pipeline.__init__(pipeline, od_config=od_config)
+
+    monkeypatch.setattr(pipeline_module, "get_local_device", loading)
+    with pytest.raises(LoadingError):
+        build(None)
+    rank_local = data_parallel != "replicated"
+    with pytest.raises(ValueError if rank_local else LoadingError) as error:
+        build({"latent_cache_dir": str(tmp_path / "latents")})
+    if rank_local:
+        assert "latent_cache_dir with rank-local data parallelism" in str(error.value)
+        assert not (tmp_path / "latents").exists()
+
+
+def test_continue_from_survives_a_restart_through_the_latent_directory(tmp_path):
+    pipeline, _, _ = _pipeline()
+    pipeline._latent_clip_cache = LatentClipCache(capacity=8, directory=tmp_path)
+    _run(pipeline, _conditioning("t2va", 124), {"latent_cache_key": "a"})
+    source = pipeline._latent_clip_cache.get("a")
+
+    restarted, calls, _ = _pipeline()
+    restarted._latent_clip_cache = LatentClipCache(capacity=8, directory=tmp_path)
+    _run(restarted, _conditioning("ref2va", 141), {"latent_cache_key": "b", "continue_from": "a"})
+    torch.testing.assert_close(
+        calls[0]["visual_condition"], minimax_h3_patchify_video_latent(source.video[:, :, -7:], patch_size=(1, 2, 2))
+    )
+    continued = LatentClipCache(capacity=8, directory=tmp_path).get("b")
+    assert (continued.start_frame, continued.num_frames) == (102, 141)
+
+
+def test_a_clip_any_dit_rank_misses_is_missing_on_every_rank(tmp_path, monkeypatch):
+    from vllm_omni.diffusion.models.minimax_h3 import pipeline_minimax_h3 as pipeline_module
+
+    pipeline, calls, _ = _pipeline()
+    pipeline._latent_clip_cache = LatentClipCache(capacity=8, directory=tmp_path)
+    _run(pipeline, _conditioning("t2va", 124), {"latent_cache_key": "a"})
+    held = []
+
+    def all_reduce(tensor, op, group):
+        assert (op, group) == (pipeline_module.dist.ReduceOp.MIN, "cpu")
+        held.append(int(tensor.item()))
+        tensor.zero_()
+
+    monkeypatch.setattr(pipeline_module, "_dit_cpu_rank_world", lambda: ("cpu", 0, 2))
+    monkeypatch.setattr(pipeline_module.dist, "all_reduce", all_reduce)
+    with pytest.raises(OmniClientError, match="no cached latents for continue_from='a'"):
+        _run(pipeline, _conditioning("ref2va", 141), {"continue_from": "a"})
+    pipeline._latent_clip_cache.directory = None
+    assert pipeline._shared_cached_clip("a") is not None and held == [1] and len(calls) == 1
 
 
 def test_preencoded_multi_output_and_decoder_stage_outputs_are_trimmed():

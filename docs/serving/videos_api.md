@@ -552,13 +552,28 @@ curl -s http://localhost:8091/v1/videos \
   longer than the source clip. Use the source clip's canvas; a different `size`
   is rejected, since latents cannot change size.
 - The source must be a completed job of this server. `/v1/videos/sync` can
-  continue such a job, but its own output is not addressable. With
-  `num_outputs_per_prompt > 1`, the first output is the one a later request
-  continues. A chain may span up to 300 seconds of global timeline.
+  continue such a job, but its own output is neither addressable nor cached.
+  With `num_outputs_per_prompt > 1`, the first output is the one a later
+  request continues. A chain may span up to 300 seconds of global timeline.
 - Latents live in each DiT worker process, in an LRU of 16 clips; serve with
   `--additional-config '{"latent_cache_clips": N}'` to change it (`0` disables
   it). They are lost on restart and not shared across data-parallel replicas.
   A missing or evicted source returns 400; regenerate it or start a new chain.
+- To keep sources across evictions and restarts, set an absolute
+  `latent_cache_dir` in `--additional-config`. Rank 0 writes each cached clip to
+  `<dir>/<job id>.pt`, and every DiT rank reloads a clip it no longer holds
+  from there. Each completed `POST /v1/videos` job is marked with
+  `<dir>/<job id>.done`; a job that fails or is cancelled removes its `.pt`.
+  `DELETE` removes both files. For an id the server no
+  longer holds, such as one from before a restart, it removes them only when
+  `<id>.done` exists and returns 404 otherwise. After a restart, an id is
+  accepted as `continue_from` only when both files exist. The API server and
+  every DiT rank must see the same directory. When storage expiration
+  (`VLLM_OMNI_SERVER_STORAGE__FILE_TTL`) deletes a video, both files go with
+  it; nothing else prunes the directory. The server refuses to start with
+  `latent_cache_dir` under rank-local data parallelism (`data_parallel_size > 1`
+  with `hsdp_data_parallel` or an allgather layerwise offload), where each DP
+  rank runs its own request.
 
 ### MiniMax H3 Early-Only Video Conditioning (`keep_steps`)
 

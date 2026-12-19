@@ -27,7 +27,7 @@ from PIL import Image
 from pytest_mock import MockerFixture
 from vllm import envs
 
-from vllm_omni.diffusion.data import DIFFUSION_REQUEST_LIFECYCLE_KEY, DIFFUSION_REQUEST_STARTED
+from vllm_omni.diffusion.data import DIFFUSION_REQUEST_LIFECYCLE_KEY, DIFFUSION_REQUEST_STARTED, OmniDiffusionConfig
 from vllm_omni.diffusion.diffusion_engine import DiffusionEngine
 from vllm_omni.diffusion.executor.multiproc_executor import MultiprocDiffusionExecutor
 from vllm_omni.diffusion.request import OmniDiffusionRequest
@@ -528,6 +528,7 @@ class BlockingVideoHandler:
     supports_mixed_reference_inputs = False
     supports_multiview_reference_inputs = False
     supports_latent_mask_editing = False
+    supports_latent_continuation = False
     supported_control_upload_types: frozenset[str] = frozenset()
     is_minimax_h3 = False
 
@@ -4856,6 +4857,183 @@ def test_latent_continuation_rejects_invalid_sources(
     assert response.status_code == 400
     assert detail in response.text
     assert engine.captured_prompt is None
+
+
+def _serve_latent_directory(engine, directory):
+    engine.get_diffusion_od_config = lambda: OmniDiffusionConfig(  # type: ignore[method-assign]
+        model_class_name="MiniMaxH3Pipeline", additional_config={"latent_cache_dir": str(directory)}
+    )
+
+
+def test_latent_sources_outlive_the_video_store_through_the_latent_directory(
+    test_client, mocker: MockerFixture, tmp_path
+):
+    _mock_encode_video_bytes(mocker)
+    engine = test_client.app.state.openai_serving_video._engine_client
+    latents = tmp_path / "latents"
+    latents.mkdir()
+    _serve_latent_directory(engine, latents)
+    jobs = []
+    for _ in range(3):
+        job = test_client.post("/v1/videos", data={"prompt": "A lighthouse at dusk."}).json()["id"]
+        _wait_for_status(test_client, job, VideoGenerationStatus.COMPLETED.value)
+        jobs.append(job)
+    deleted, restarted, unpersisted = jobs
+    sync = test_client.post("/v1/videos/sync", data={"prompt": "A lighthouse at dusk."}).headers["X-Request-Id"]
+    assert "latent_cache_key" not in engine.captured_sampling_params_list[0].extra_args
+    for source in (deleted, restarted, sync):
+        (latents / f"{source}.pt").write_bytes(b"latents")
+    assert sorted(path.name for path in latents.iterdir()) == sorted(
+        [*(f"{job}.done" for job in jobs), f"{deleted}.pt", f"{restarted}.pt", f"{sync}.pt"]
+    )
+    assert test_client.delete(f"/v1/videos/{deleted}").status_code == 200
+    assert not (latents / f"{deleted}.pt").exists() and not (latents / f"{deleted}.done").exists()
+    for job in (restarted, unpersisted):
+        asyncio.run(api_server.VIDEO_STORE.pop(job))
+
+    def continue_from(source):
+        data = {"prompt": "Continue.", "extra_params": json.dumps({"continue_from": source})}
+        return test_client.post("/v1/videos", data=data)
+
+    for source in (deleted, unpersisted, sync):
+        response = continue_from(source)
+        assert response.status_code == 400 and "is unknown or has not completed" in response.text
+    response = continue_from(restarted)
+    assert response.status_code == 200 and response.json()["remixed_from_video_id"] == restarted
+    _wait_for_status(test_client, response.json()["id"], VideoGenerationStatus.COMPLETED.value)
+    assert engine.captured_sampling_params_list[0].extra_args["continue_from"] == restarted
+
+
+def test_delete_removes_the_latents_of_ids_the_video_store_no_longer_holds(
+    test_client, mocker: MockerFixture, monkeypatch, tmp_path
+):
+    _mock_encode_video_bytes(mocker)
+    engine = test_client.app.state.openai_serving_video._engine_client
+    latents = tmp_path / "latents"
+    latents.mkdir()
+    _serve_latent_directory(engine, latents)
+    restarted = test_client.post("/v1/videos", data={"prompt": "A lighthouse at dusk."}).json()["id"]
+    _wait_for_status(test_client, restarted, VideoGenerationStatus.COMPLETED.value)
+    asyncio.run(api_server.VIDEO_STORE.pop(restarted))
+    orphan = "video_gen_orphan"
+    for source in (restarted, orphan):
+        (latents / f"{source}.pt").write_bytes(b"latents")
+
+    response = test_client.delete(f"/v1/videos/{restarted}")
+    assert response.status_code == 200
+    assert response.json() == {"id": restarted, "deleted": True, "object": "video.deleted"}
+    assert test_client.delete(f"/v1/videos/{orphan}").status_code == 404
+    assert [path.name for path in latents.iterdir()] == [f"{orphan}.pt"]
+    data = {"prompt": "Continue.", "extra_params": json.dumps({"continue_from": restarted})}
+    assert test_client.post("/v1/videos", data=data).status_code == 400
+    assert test_client.delete(f"/v1/videos/{restarted}").status_code == 404
+    monkeypatch.setattr(test_client.app.state, "openai_serving_video", None)
+    assert test_client.delete(f"/v1/videos/{orphan}").status_code == 404
+
+
+def test_ttl_expiration_removes_the_latents_of_expired_videos(
+    test_client, monkeypatch, mocker: MockerFixture, tmp_path
+):
+    _mock_encode_video_bytes(mocker)
+    handler = test_client.app.state.openai_serving_video
+    latents = tmp_path / "latents"
+    latents.mkdir()
+    _serve_latent_directory(handler._engine_client, latents)
+    storage = LocalStorageTTLManager(storage_path=str(tmp_path / "ttl"), ttl_seconds=60, sweep_interval_seconds=3600)
+    monkeypatch.setattr(api_server, "STORAGE_MANAGER", storage)
+    monkeypatch.setattr(video_generation_helpers, "STORAGE_MANAGER", storage)
+
+    async def start_storage():
+        await storage.start(on_expire=video_generation_helpers._video_expiry(handler))
+        await asyncio.sleep(0)
+
+    def continue_from(source):
+        data = {"prompt": "Continue.", "extra_params": json.dumps({"continue_from": source})}
+        return test_client.post("/v1/videos", data=data)
+
+    test_client.portal.call(start_storage)
+    try:
+        jobs = []
+        for _ in range(2):
+            job = test_client.post("/v1/videos", data={"prompt": "A lighthouse at dusk."}).json()["id"]
+            _wait_for_status(test_client, job, VideoGenerationStatus.COMPLETED.value)
+            (latents / f"{job}.pt").write_bytes(b"latents")
+            jobs.append(job)
+        expired, retained = jobs
+        old_mtime = time.time() - 70
+        os.utime(storage.get_full_file_path(expired), (old_mtime, old_mtime))
+        assert test_client.portal.call(storage._sweep_once, time.time() - 60) == 1
+
+        assert sorted(path.name for path in latents.iterdir()) == [f"{retained}.done", f"{retained}.pt"]
+        response = continue_from(expired)
+        assert response.status_code == 400 and "is unknown or has not completed" in response.text
+        assert test_client.delete(f"/v1/videos/{expired}").status_code == 404
+        response = continue_from(retained)
+        assert response.status_code == 200
+        _wait_for_status(test_client, response.json()["id"], VideoGenerationStatus.COMPLETED.value)
+    finally:
+        test_client.portal.call(storage.stop)
+
+
+@pytest.mark.parametrize("outcome", ["failed", "in_flight"])
+def test_failed_and_deleted_jobs_remove_the_latents_they_wrote(test_client, mocker: MockerFixture, tmp_path, outcome):
+    engine = test_client.app.state.openai_serving_video._engine_client
+    latents = tmp_path / "latents"
+    latents.mkdir()
+    _serve_latent_directory(engine, latents)
+
+    async def generate_video_bytes(self, request, reference_id, **kwargs):
+        (latents / f"{reference_id}.pt").write_bytes(b"latents")
+        if outcome == "failed":
+            raise RuntimeError("MP4 encoding failed")
+        await asyncio.Future()
+
+    mocker.patch.object(OmniOpenAIServingVideo, "generate_video_bytes", generate_video_bytes)
+    video_id = test_client.post("/v1/videos", data={"prompt": "A lighthouse at dusk."}).json()["id"]
+    if outcome == "failed":
+        _wait_for_status(test_client, video_id, VideoGenerationStatus.FAILED.value)
+        assert list(latents.iterdir()) == []
+    else:
+        _wait_until(lambda: (latents / f"{video_id}.pt").exists())
+    response = test_client.delete(f"/v1/videos/{video_id}")
+    assert response.status_code == 200 and response.json()["deleted"] is True
+    assert list(latents.iterdir()) == []
+
+
+@pytest.mark.parametrize("typed_stage", [False, True], ids=["legacy", "typed"])
+def test_remote_diffusion_stage_supplies_the_latent_directory(tmp_path, typed_stage):
+    from vllm_omni.config.config_factory import StageConfigFactory
+
+    options = {"model_class_name": "MiniMaxH3Pipeline", "additional_config": {"latent_cache_dir": str(tmp_path)}}
+    stage = (
+        StageConfigFactory.create_typed_default_diffusion("test-model", options).stage_configs[0]
+        if typed_stage
+        else StageConfigFactory.create_default_diffusion(options)[0]
+    )
+    engine = FakeAsyncOmni()
+    engine.model_class_name = "MiniMaxH3Pipeline"
+    engine.stage_configs = [stage]
+    handler = OmniOpenAIServingVideo.for_diffusion(engine, model_name="test-model", stage_configs=engine.stage_configs)
+    try:
+        assert handler.latent_cache_dir == tmp_path
+    finally:
+        handler.shutdown()
+
+
+@pytest.mark.parametrize("endpoint", ["/v1/videos/sync", "/v1/videos"])
+def test_clients_cannot_name_the_latent_cache_key(test_client, mocker: MockerFixture, endpoint):
+    _mock_encode_video_bytes(mocker)
+    engine = test_client.app.state.openai_serving_video._engine_client
+    engine.model_class_name = "MiniMaxH3Pipeline"
+    data = {"prompt": "A lighthouse at dusk.", "extra_params": json.dumps({"latent_cache_key": "video_gen_victim"})}
+    response = test_client.post(endpoint, data=data)
+    assert response.status_code == 200
+    if endpoint == "/v1/videos/sync":
+        assert "latent_cache_key" not in engine.captured_sampling_params_list[0].extra_args
+    else:
+        job = response.json()["id"]
+        _wait_for_status(test_client, job, VideoGenerationStatus.COMPLETED.value)
+        assert engine.captured_sampling_params_list[0].extra_args["latent_cache_key"] == job
 
 
 @pytest.mark.parametrize(
