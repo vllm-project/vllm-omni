@@ -46,6 +46,7 @@ from vllm_omni.data_entry_keys import EmbeddingsStruct, OmniPayloadStruct, to_di
 from vllm_omni.inputs.mm_processor import OmniDummyInputsBuilder, OmniMultiModalProcessor
 from vllm_omni.model_executor.models.cosyvoice3.ras_sampler import MAX_FUSED_TOP_K, fused_ras_sample
 from vllm_omni.model_executor.models.cosyvoice3.runtime import (
+    INSTRUCT2_KEY,
     cosyvoice3_batch_flow_debug,
     cosyvoice3_batch_flow_enabled,
     cosyvoice3_packed_inference_enabled,
@@ -784,13 +785,11 @@ class CosyVoice3MultiModalProcessor(OmniMultiModalProcessor[CosyVoice3MultiModal
         hf_processor_mm_kwargs: Mapping[str, object],
         out_mm_kwargs: MultiModalKwargsItems,
     ) -> Sequence[PromptUpdate]:
-        def insertion_end(item_idx):
-            # TODO: Think if this can be done better
-            # sos + task + audio token ... ideally this needs to be split into
-            # two start and end but somehow I couldn't pass two of these
-            # wutg target .start() and .end()
-            token_len = out_mm_kwargs["audio"][0]["speech_token_len"].data[0].item()
-            return [1] * (1 + 1 + token_len)
+        def insertion_end(item_idx: int) -> list[int]:
+            if hf_processor_mm_kwargs.get(INSTRUCT2_KEY):
+                return [1, 1]
+            token_len = out_mm_kwargs["audio"][item_idx]["speech_token_len"].data[0].item()
+            return [1] * (2 + token_len)
 
         return [
             PromptInsertion(
@@ -1529,9 +1528,9 @@ class CosyVoice3Model(
                         raise ValueError("CosyVoice3 MRv2 prefill lost its prompt conditioning")
                     encoded.move_to_end(key)
                     self._mrv2_step_conditioning.append(conditioning)
+                if request_mask[:3] == [True, True, False]:
+                    speech = speech[:0]
                 prefix_len = 2 + speech.shape[0]
-                # The processor marks SOS, TASK_ID and all speech placeholders.
-                # Rearrangement needs the complete prompt block in this call.
                 if request_mask != [True] * prefix_len + [False] * (end - start - prefix_len):
                     raise ValueError("CosyVoice3 requires a complete prefill block within each request boundary")
                 segments.extend((sos, text_embeds[start + prefix_len : end], task_id, speech))

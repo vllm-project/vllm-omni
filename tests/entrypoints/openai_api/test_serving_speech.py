@@ -6361,6 +6361,7 @@ def cosyvoice3_server(mocker: MockerFixture):
     mock_engine_client.model_config = mocker.MagicMock(model="FunAudioLLM/Fun-CosyVoice3-0.5B-2512")
     mock_engine_client.default_sampling_params_list = [SimpleNamespace(max_tokens=2048)]
     mock_engine_client.tts_batch_max_items = 32
+    mock_engine_client.tts_max_instructions_length = 200
     mock_engine_client.generate = mocker.MagicMock(return_value="generator")
     mock_engine_client.stage_configs = [
         SimpleNamespace(
@@ -6412,6 +6413,37 @@ class TestCosyVoice3Serving:
         error = cosyvoice3_server._validate_tts_request(request)
         assert error is not None
         assert "ref_text" in error.lower()
+
+    @pytest.mark.parametrize(
+        ("instructions", "ref_text"),
+        [
+            ("请用广东话表达。", None),
+            ("You are a helpful assistant. 请用广东话表达。<|endofprompt|>", "Ignored transcript"),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_cosyvoice3_instruct2_prompt(self, cosyvoice3_server, mocker, monkeypatch, instructions, ref_text):
+        monkeypatch.setenv("COSYVOICE3_REFERENCE_PREFETCH", "0")
+        cosyvoice3_server._resolve_ref_audio_array = mocker.AsyncMock(return_value=([0.0], 24000, "key"))
+        request = OpenAICreateSpeechRequest(
+            input="你好", ref_audio="data:audio/wav;base64,abc", ref_text=ref_text, instructions=instructions
+        )
+        assert cosyvoice3_server._validate_tts_request(request) is None
+        prompt = await cosyvoice3_server._adapter._build_prompt(request)
+        assert prompt["prompt"] == request.input
+        assert prompt["mm_processor_kwargs"] == {
+            "prompt_text": "You are a helpful assistant. 请用广东话表达。<|endofprompt|>",
+            "sample_rate": 24000,
+            "instruct2": True,
+        }
+
+    @pytest.mark.parametrize("instructions", ["a" * 201, "bad<|endofprompt|>transcript", "<|endofprompt|>"])
+    def test_validate_cosyvoice3_invalid_instructions(self, cosyvoice3_server, instructions):
+        request = OpenAICreateSpeechRequest(
+            input="Hello", ref_audio="data:audio/wav;base64,abc", instructions=instructions, ref_text="Reference"
+        )
+        error = cosyvoice3_server._validate_tts_request(request)
+        assert error is not None and "instructions" in error.lower()
 
     def test_validate_cosyvoice3_invalid_ref_audio_format(self, cosyvoice3_server):
         request = OpenAICreateSpeechRequest(input="Hello", ref_audio="/local/path.wav", ref_text="hello")
