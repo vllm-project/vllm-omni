@@ -141,26 +141,33 @@ CUDA context and memory the PyTorch allocator keeps reserved.
 
 | Request | HTTP | Latency | Output |
 | --- | --- | ---: | --- |
-| default size, twice | 200 | 13.6 s, 13.0 s | 2912×2912 |
-| `3872x2176` | 200 | 13.7 s | 3872×2176 |
-| `1024x1024`, twice | 200 | 1.6 s, 1.6 s | 1024×1024 |
+| default size, twice | 200 | 16.3 s, 16.8 s | 2912×2912 |
+| `3872x2176` | 200 | 17.2 s | 3872×2176 |
+| `1024x1024`, twice | 200 | 1.9 s, 1.9 s | 1024×1024 |
 | `1000x1024` | 400 | — | `width must be a positive multiple of 32` |
 | `num_inference_steps: 50` | 400 | — | fixed eight-step grid message |
+| `2944x2944` | 400 | — | exceeds `--max-generated-image-size` |
 
-- Startup: 43 s with the checkpoint already cached; loading the weights took 14 s.
+- Startup: 51 s with the checkpoint already cached; loading the weights took 14 s.
 - Memory: 74.1 GiB after loading the weights; 75.3 GiB idle after the warmup;
   77.0 GiB at the peak of the 8 MP requests, out of 79.6 GiB.
-- Offline example: the command above produced a 1024×1024 image in 45 s,
+- Latency varies between machines: an earlier run of the same requests on
+  another H100 took 13.0–13.6 s at the default size.
+- Offline example: the command above produced a 1024×1024 image in 54 s,
   including engine startup. Other sizes follow the same contract but were run
   only online.
 - Fidelity: against the Diffusers reference with the prompt upsampler removed,
-  run one after the other on the same H100 with the same seeds, three 1024×1024 prompts gave SSIM
-  0.859, 0.922 and 0.957 (PSNR 22.4, 26.5 and 24.7 dB); one 2912×2912 prompt gave
-  SSIM 0.635 (PSNR 14.8 dB). Given identical inputs, each stage matches the
-  reference at both sizes: text embeddings within 0.07% relative error, the
-  first DiT step within 1.6% (1024×1024) and 2.0% (2912×2912), and the image
-  decoder within 0.12%. The eight-step sampler amplifies the BF16 differences in
-  the DiT into the image-level gap, more so at 8 MP. The test is
+  run one after the other on the same H100 with the same seeds, three 1024×1024
+  prompts gave SSIM 0.859, 0.910 and 0.963 (PSNR 22.4, 24.8 and 25.2 dB); one
+  2912×2912 prompt gave SSIM 0.635 (PSNR 14.8 dB). At 1024×1024 the gap is about
+  as large as the reference's own variation: the same Diffusers code with and
+  without CPU offload differs by SSIM 0.822. At 2912×2912 the gap is larger than
+  that variation (0.773); with the TORCH_SDPA attention backend, vLLM-Omni
+  scored 0.755. The vLLM-Omni images were byte-identical across runs and
+  between online and offline serving. Given the reference's inputs, each stage
+  matches it: text embeddings within 0.07% relative error, the DiT velocity
+  output within 1–9% at each of the eight steps (cosine similarity at least
+  0.996), and the image decoder within 0.12%. The test is
   [`tests/e2e/accuracy/p_image_oss`](../../tests/e2e/accuracy/p_image_oss/test_diffusers_similarity.py).
 
 ## Supported features
