@@ -218,7 +218,7 @@ class PImageOSSPipeline(nn.Module, ProgressBarMixin):
             prompt = raw.get("prompt")
             media = raw.get("multi_modal_data") or {}
             negative = raw.get("negative_prompt")
-        if not isinstance(prompt, str) or not prompt:
+        if not isinstance(prompt, str) or not prompt.strip():
             raise OmniClientError("prompt must be a non-empty string")
         if media.get("image") is not None:
             raise OmniClientError("P-Image-OSS image editing is not supported yet")

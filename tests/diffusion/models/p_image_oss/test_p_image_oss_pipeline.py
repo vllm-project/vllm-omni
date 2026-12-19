@@ -133,6 +133,7 @@ def _request(prompt, **sampling) -> DiffusionRequestBatch:
     ("prompt", "sampling", "message"),
     [
         ("", {}, "non-empty"),
+        ("   ", {}, "non-empty"),
         ({"prompt": "a cat", "multi_modal_data": {"image": object()}}, {}, "editing"),
         ({"prompt": "a cat", "negative_prompt": "dog"}, {}, "negative_prompt"),
         ("a cat", {"num_inference_steps": 20}, "num_inference_steps must be 8"),
