@@ -23,6 +23,7 @@ from vllm.benchmarks.startup import (
     add_cli_args,
     cold_startup,
 )
+from vllm.benchmarks.startup import main as vllm_startup_main
 
 from vllm_omni.entrypoints.cli.benchmark.base import OmniBenchmarkSubcommandBase
 from vllm_omni.entrypoints.omni import Omni
@@ -83,7 +84,7 @@ class OmniBenchmarkStartupSubcommand(OmniBenchmarkSubcommandBase):
     """The `startup` subcommand for vllm bench."""
 
     name = "startup"
-    help = "Benchmark the cold and warm startup time of vLLM-Omni pipelines."
+    help = "Benchmark cold and warm startup of an Omni pipeline or server."
 
     @classmethod
     def add_cli_args(cls, parser: argparse.ArgumentParser) -> None:
@@ -95,6 +96,15 @@ class OmniBenchmarkStartupSubcommand(OmniBenchmarkSubcommandBase):
         # Omni.from_cli_args needs the explicit-arg tracking; fail here rather than in every subprocess.
         if not isinstance(args, TrackingNamespace):
             raise TypeError(f"expected a TrackingNamespace, got {type(args)}")
+
+        serve_cmd = getattr(args, "serve_cmd", None)
+        if serve_cmd is not None:
+            if not serve_cmd.strip():
+                raise ValueError("--serve-cmd requires a non-empty command")
+            if args.deploy_config is not None:
+                raise ValueError("Put --deploy-config inside --serve-cmd")
+            vllm_startup_main(args)
+            return
 
         # Set multiprocessing start method to 'spawn' for clean process isolation
         # This ensures each subprocess starts fresh without inheriting state
