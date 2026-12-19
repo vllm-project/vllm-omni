@@ -25,8 +25,19 @@ def WNConvTranspose1d(*args, **kwargs):
     return weight_norm(nn.ConvTranspose1d(*args, **kwargs))
 
 
-# Scripting this brings model speed up 1.4x
-@torch.jit.script
+def _script_if_available(fn):
+    """Script ``fn`` when TorchScript is available, else return it unchanged.
+
+    PyTorch 2.16 removed ``torch.jit.script``; decorating at import time
+    must not make the module unimportable there. Older versions keep the
+    scripted fast path.
+    """
+    script = getattr(getattr(torch, "jit", None), "script", None)
+    return script(fn) if script is not None else fn
+
+
+# Scripting this brings model speed up 1.4x where TorchScript exists
+@_script_if_available
 def snake(x, alpha):
     shape = x.shape
     x = x.reshape(shape[0], shape[1], -1)
