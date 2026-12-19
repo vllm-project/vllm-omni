@@ -1072,12 +1072,28 @@ class MiniCPMO45DuplexPlugin(DuplexModelPlugin):
         )
 
     def project_intermediate_output(self, *, stage_id: int, output: object, context: object) -> bool:
-        # Observe the text unit's actual model turn without consuming the
-        # Thinker output: speech still needs its normal Talker handoff.
-        return (
-            stage_id == 0
-            and _coerce_int(_multimodal_output(output, _first_completion(output)).get("duplex_text_input")) == 1
-        )
+        # Text-input units still need a mailbox hop for continuation ownership.
+        # Speech units hop while Stage 0 still has text or token ids so the
+        # decoder cursor can advance across auto-response turns; Talker/Code2Wav
+        # still own the protocol response.
+        if stage_id != 0:
+            return False
+        completion = _first_completion(output)
+        mm_output = _multimodal_output(output, completion)
+        if _coerce_int(mm_output.get("duplex_text_input")) == 1:
+            return True
+        if self.data_plane.thinker_only:
+            return False
+        # Keep hopping after the first stamp so the cumulative Stage-0 cursor
+        # advances; otherwise leftover tokens of this turn become the next
+        # turn's first-text. Data plane emits observes_first_text once per turn
+        # with an explicit Thinker ttft_origin; handoff is independent.
+        text = getattr(completion, "text", "") if completion is not None else ""
+        if isinstance(text, str) and text:
+            return True
+        # Stage 0 often streams specials first; hop on token ids so TTFT is
+        # stamped from the decoder, not from a later detokenized snapshot.
+        return bool(_completion_token_ids(completion))
 
     # ---- session policy ----
 
@@ -1186,11 +1202,12 @@ class MiniCPMO45DuplexPlugin(DuplexModelPlugin):
             runtime_config["initial_user_text"] = initial_user_text
         tokenizer = await self._tokenizer_for(model_config)
         runtime_config[TOKENIZER_KEY] = _tokenizer_key(model_config)
-        if self.data_plane.thinker_only:
-            backend = getattr(tokenizer, "backend_tokenizer", None)
-            if not isinstance(backend, Tokenizer):
-                raise DuplexRuntimeConfigError("MiniCPM-o Thinker-only output requires a fast tokenizer.")
+        backend = getattr(tokenizer, "backend_tokenizer", None)
+        if isinstance(backend, Tokenizer):
+            # Full-pipeline server TTFT also decodes Stage 0 tokens before Code2Wav.
             self.data_plane.tokenizer = backend
+        elif self.data_plane.thinker_only:
+            raise DuplexRuntimeConfigError("MiniCPM-o Thinker-only output requires a fast tokenizer.")
         _apply_default_scheduler_policy(runtime_config, config=config, tokenizer=tokenizer, model_config=model_config)
         listen_scale, listen_top_k = _duplex_listen_knobs(extra_body)
         runtime_config["duplex_listen_prob_scale"] = listen_scale

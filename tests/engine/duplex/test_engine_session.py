@@ -25,6 +25,7 @@ from vllm_omni.engine.duplex.contracts import DuplexFence
 from vllm_omni.engine.duplex.events import TurnEvent
 from vllm_omni.engine.duplex.session import helpers
 from vllm_omni.engine.duplex.session.engine_session import (
+    PRE_PROTOCOL_FIRST_TEXT_TTFT_ORIGIN,
     RESPONSE_REQUEST_MEASUREMENT_ORIGIN,
     DuplexEngineSession,
     DuplexFenceMismatchError,
@@ -1175,6 +1176,61 @@ def test_response_timing_binds_latest_request_start_for_model_turn():
     )
     assert audio["ttft_ms"] == pytest.approx(200.0)
     assert audio["ttfp_ms"] == pytest.approx(1300.0)
+
+
+def test_pending_pre_protocol_ttft_survives_begin_response_and_freezes_origin():
+    session = _session()
+    session.mark_model_turn_request_started(0, 10.0)
+    assert session.mark_turn_first_text(0, observed_at_s=10.2, origin="plugin-pre-protocol-origin") == {}
+    # Later overlapping speech must not move the origin after first text.
+    session.mark_model_turn_request_started(0, 10.5)
+    session.begin_response(turn_id=0)
+
+    audio = session.mark_response_first_outputs(
+        observed_at_s=10.8,
+        has_text=True,
+        has_audio=True,
+    )
+    assert audio["ttft_ms"] == pytest.approx(200.0)
+    assert audio["ttfp_ms"] == pytest.approx(800.0)
+    assert audio["measurement_origin"]["ttft"] == "plugin-pre-protocol-origin"
+    assert audio["measurement_origin"]["ttfp"] == RESPONSE_REQUEST_MEASUREMENT_ORIGIN["ttfp"]
+
+
+def test_mark_turn_first_text_on_active_response_stamps_ttft_before_audio():
+    session = _session()
+    session.mark_model_turn_request_started(0, 10.0)
+    session.begin_response(turn_id=0)
+
+    first = session.mark_turn_first_text(0, observed_at_s=10.2)
+    assert first["ttft_ms"] == pytest.approx(200.0)
+    assert "ttfp_ms" not in first
+    assert first["measurement_origin"]["ttft"] == PRE_PROTOCOL_FIRST_TEXT_TTFT_ORIGIN
+    audio = session.mark_response_first_outputs(observed_at_s=10.4, has_text=True, has_audio=True)
+    assert audio["ttft_ms"] == pytest.approx(200.0)
+    assert audio["ttfp_ms"] == pytest.approx(400.0)
+
+
+def test_mark_turn_first_text_without_origin_is_not_labeled_thinker():
+    session = _session()
+    session.mark_model_turn_request_started(0, 10.0)
+    session.begin_response(turn_id=0)
+
+    first = session.mark_turn_first_text(0, observed_at_s=10.2)
+    assert first["measurement_origin"]["ttft"] == PRE_PROTOCOL_FIRST_TEXT_TTFT_ORIGIN
+    assert "Thinker" not in first["measurement_origin"]["ttft"]
+
+
+def test_complete_model_turn_drops_pending_pre_protocol_ttft():
+    session = _session()
+    session.mark_model_turn_request_started(0, 10.0)
+    session.mark_turn_first_text(0, observed_at_s=10.2)
+    session.complete_model_turn(0)
+    session.mark_model_turn_request_started(1, 11.0)
+    session.begin_response(turn_id=1)
+    first = session.mark_response_first_outputs(observed_at_s=11.25, has_text=True, has_audio=False)
+    assert first["ttft_ms"] == pytest.approx(250.0)
+    assert first["measurement_origin"]["ttft"] == RESPONSE_REQUEST_MEASUREMENT_ORIGIN["ttft"]
 
 
 def test_response_timing_attaches_metrics_only_when_newly_observed():

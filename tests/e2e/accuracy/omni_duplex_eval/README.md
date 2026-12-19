@@ -194,11 +194,14 @@ The job uses the shared benchmark's server and client latency metrics.
 See [benchmark timing definitions](../../../../docs/cli/bench/serve.md)
 for their measurement origins.
 
-Server TTFT and Audio TTFP record the first text and audio output independently.
-When both first appear in one model output, they share an observation timestamp.
-This occurred in all 66 sessions of the H800 reference, giving equal means of
-277.978 ms. These describe the response output boundary; Thinker token timing
-is available separately in the per-response `stage0_tokens` metrics.
+Server TTFT is the native-append start to the first non-empty Thinker text,
+including when MiniCPM-o holds that transcript until Code2Wav and does not emit
+it on the protocol wire. Server TTFP is the same origin to the first audio
+packet. They share one origin timestamp, so TTFT is slightly earlier than TTFP
+by the Talker and Code2Wav first-chunk delay. Client envelope fields such as
+`response_created_to_first_text_ms` still follow the protocol packet, which
+carries transcript and PCM together. Engine-side Thinker token timing remains
+in the per-response `stage0_tokens` metrics.
 
 Session E2EL and request throughput include real-time input replay.
 Audio RTF retains the benchmark's documented generation-window-to-output-
