@@ -93,6 +93,7 @@ from vllm_omni.experimental.ar_diffusion.kv_cache.segmented import ARDiffusionSe
 from vllm_omni.experimental.ar_diffusion.kv_cache.state import ARDiffusionKVState
 from vllm_omni.model_executor.model_loader.weight_utils import download_weights_from_hf_specific
 from vllm_omni.platforms import current_omni_platform
+from vllm_omni.quantization import ComponentQuantizationConfig, resolve_component_quant_config
 
 from .conditioning import (
     DacAudioVAE,
@@ -310,8 +311,53 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         self.text_encoder_sharded = od_config.parallel_config.tensor_parallel_size > 1
         if self.text_encoder_sharded and cfg.get("text_encoder_device") is not None:
             raise ValueError("text_encoder_device requires tensor_parallel_size=1")
-        self.text_encoder_device = torch.device(cfg.get("text_encoder_device") or get_local_device())
+        self.device = get_local_device()
+        self.text_encoder_device = torch.device(cfg.get("text_encoder_device") or self.device)
         self.revision = od_config.revision
+        quant_config = od_config.quantization_config
+        self.backbone_quant_config = resolve_component_quant_config(quant_config, "transformer")
+        # Global MXFP8 historically selects only the BF16 backbone. Requantizing INT8 is opt-in.
+        self.refiner_quant_config = (
+            quant_config.component_configs.get("refiner")
+            if isinstance(quant_config, ComponentQuantizationConfig)
+            else None
+        )
+        backbone_precision = cfg.get("backbone_precision")
+        self.moe_parallel_mode = cfg.get("moe_parallel_mode", "tp")
+        if self.moe_parallel_mode not in ("tp", "ep"):
+            raise ValueError("Vidu S3 moe_parallel_mode must be 'tp' or 'ep'")
+        if ("moe_parallel_mode" in cfg or "moe_backend" in cfg) and not variant_str.endswith("-pro"):
+            raise ValueError("Vidu S3 MoE configuration is only supported by Pro")
+        default_backend = "mindiesd" if self.moe_parallel_mode == "ep" else "native"
+        self.moe_backend = cfg.get("moe_backend", default_backend)
+        if self.moe_backend not in ("native", "mindiesd"):
+            raise ValueError("Vidu S3 moe_backend must be 'native' or 'mindiesd'")
+        if self.moe_parallel_mode == "ep" and self.moe_backend != "mindiesd":
+            raise ValueError("Vidu S3 EP requires moe_backend='mindiesd'")
+        if self.moe_backend == "mindiesd":
+            if backbone_precision not in (None, "bf16"):
+                raise ValueError("MindIE-SD FusedMoE requires backbone_precision='bf16'")
+            backbone_precision = "bf16"
+        if self.backbone_quant_config is not None or self.refiner_quant_config is not None:
+            from vllm_omni.platforms.npu import is_a5
+            from vllm_omni.quantization.mxfp8_config import DiffusionMXFP8Config
+
+            if not is_a5(self.device):
+                raise ValueError("Vidu S3 online quantization requires an Ascend A5 device")
+            for component, config in (
+                ("transformer", self.backbone_quant_config),
+                ("refiner", self.refiner_quant_config),
+            ):
+                if config is not None and (
+                    not isinstance(config, DiffusionMXFP8Config) or config.is_checkpoint_mxfp8_serialized
+                ):
+                    raise ValueError(f"Vidu S3 {component} expects online MXFP8")
+        if self.refiner_quant_config is not None and cfg.get("refiner_precision", "int8") != "int8":
+            raise ValueError("Vidu S3 online MXFP8 refiner requires refiner_precision='int8'")
+        if self.backbone_quant_config is not None:
+            if backbone_precision not in (None, "bf16"):
+                raise ValueError("Vidu S3 online quantization requires backbone_precision='bf16'")
+            backbone_precision = "bf16"
         self.model_root = resolve_model_root(str(od_config.model), self.revision, variant_str)
 
         # Cheap metadata read (no tensor load) so task/variant are available
@@ -319,15 +365,16 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         self.checkpoint = ViduS3Checkpoint.from_snapshot(
             self.model_root,
             variant_str,
-            backbone_precision=cfg.get("backbone_precision"),
+            backbone_precision=backbone_precision,
             refiner_precision=cfg.get("refiner_precision", "int8"),
             validate=False,
         )
         self.task = self.checkpoint.task  # "avatar" | "editing"
         self.variant = self.checkpoint.variant  # "pro" | "mini"
         validate_parallelism(od_config, self.variant)
+        if self.moe_backend == "mindiesd" and not current_omni_platform.is_npu():
+            raise ValueError("Vidu S3 MindIE-SD FusedMoE requires Ascend NPUs")
 
-        self.device = get_local_device()
         attn_cfg = od_config.diffusion_attention_config
         if (
             (self.device.type == "npu" or current_omni_platform.is_npu())
@@ -618,9 +665,12 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
             with set_current_diffusion_config(self.od_config):
                 backbone = ViduS3MoEBackbone(
                     path=self.checkpoint.backbone,
+                    quant_config=self.backbone_quant_config,
                     device=self.device,
                     task=self.task,
                     tp_group=get_world_group().device_group,
+                    moe_parallel_mode=self.moe_parallel_mode,
+                    use_mindiesd=self.moe_backend == "mindiesd",
                 )
             if (
                 getattr(self, "expert_int8_weights", False)
@@ -640,6 +690,7 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         with set_current_diffusion_config(self.od_config):
             backbone = ViduS3DenseBackbone(
                 path=self.checkpoint.backbone,
+                quant_config=self.backbone_quant_config,
                 gemm_backend=self.checkpoint.backbone_precision,
                 device=self.device,
                 task=self.task,
@@ -665,6 +716,7 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
             refiner = ViduS3DenseRefiner(
                 path=self.checkpoint.refiner,
                 gemm_backend=self.checkpoint.refiner_precision,
+                quant_config=self.refiner_quant_config,
                 device=self.device,
                 task=self.task,
                 cp_group=get_world_group().device_group,

@@ -7,6 +7,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
@@ -73,6 +74,7 @@ def _quantize_int8(values: Tensor, scales: Tensor) -> Tensor:
 def _a5_groupwise_int8(
     quantized: Tensor, activation_scale: Tensor, weight: Tensor, weight_scale: Tensor, result: Tensor
 ) -> None:
+    """Bound INT32 partials to 512 MiB and FP32 reduction tiles to 64 MiB when one group fits."""
     m, n = result.shape
     if m == 0 or n == 0:
         return
@@ -276,6 +278,64 @@ def grouped_bf16_linear(x: Tensor, weight: Tensor, row_offsets: Tensor) -> Tenso
     return torch_npu.npu_grouped_matmul(
         [x], [weight], group_list=row_offsets[1:].long(), group_list_type=0, group_type=0, split_item=2
     )[0]
+
+
+class ViduGroupedMXFP8Linear(nn.Module):
+    """MXFP8 grouped projection over Vidu's already-dispatched expert rows."""
+
+    def __init__(self, experts: int, inputs: int, outputs: int, device: torch.device):
+        super().__init__()
+        self.load_device = device
+        weight = torch.empty((experts, inputs, outputs), dtype=torch.bfloat16, device="meta")
+        weight.weight_loader = self.load_weight
+        self.register_buffer("weight", weight)
+        self.register_buffer("scale", None)
+
+    def load_weight(self, target: Tensor, source: Tensor) -> None:
+        from vllm_omni.platforms.npu.layers.moe.expert_weight_quantization import quantize_expert_weight
+
+        experts, inputs, outputs = source.shape
+        weight = torch.empty(target.shape, dtype=torch.float8_e4m3fn, device=self.load_device)
+        scales = torch.empty((experts, (inputs + 63) // 64, outputs, 2), dtype=torch.uint8, device=self.load_device)
+        for expert, matrix in enumerate(source.unbind()):
+            q, scale = quantize_expert_weight(matrix.T.contiguous().to(self.load_device), "mxfp8")
+            weight[expert].copy_(q.T)
+            scales[expert].copy_(scale.reshape(outputs, -1, 2).transpose(0, 1))
+        self.gelu_nz = False
+        if (
+            getattr(self, "ep_merge_axis", None) == 2
+            and inputs == 4096
+            and outputs == 1920
+            and os.getenv("VIDU_MOE_NZ") == "1"
+            and is_a5(weight.device)
+        ):
+            import torch_npu
+
+            weight = torch_npu.npu_format_cast(weight, 29)
+            self.gelu_nz = True
+        self.weight, self.scale = weight, scales
+
+    def forward(self, x: Tensor, routing: ExpertRouting, *, gather: bool = False) -> Tensor:
+        import torch_npu
+
+        if gather:
+            x = x.index_select(0, routing.token_indices.long())
+        if x.shape[0] == 0:
+            return x.new_empty((0, self.weight.shape[-1]))
+        q, per_token = torch_npu.npu_dynamic_mx_quant(x.contiguous(), dst_type=torch.float8_e4m3fn)
+        return torch_npu.npu_grouped_matmul(
+            [q],
+            [self.weight],
+            scale=[self.scale],
+            per_token_scale=[per_token],
+            scale_dtype=torch_npu.float8_e8m0fnu,
+            per_token_scale_dtype=torch_npu.float8_e8m0fnu,
+            group_list=routing.row_offsets[1:].long(),
+            group_list_type=0,
+            group_type=0,
+            split_item=2,
+            output_dtype=x.dtype,
+        )[0]
 
 
 def dispatch_expert_routes(

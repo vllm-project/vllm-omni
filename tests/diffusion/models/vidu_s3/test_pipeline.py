@@ -144,6 +144,80 @@ def od_config(tmp_path):
     return _config_for(tmp_path, "avatar-mini")
 
 
+def test_online_backbone_selects_bf16_snapshot(od_config, monkeypatch):
+    from vllm_omni.quantization import build_quant_config
+
+    monkeypatch.setattr("vllm_omni.platforms.npu.is_a5", lambda device: True)
+    od_config.quantization_config = build_quant_config({"transformer": {"method": "mxfp8"}})
+    pipeline = ViduS3Pipeline(od_config=od_config)
+    assert pipeline.backbone_quant_config.get_name() == "mxfp8"
+    assert pipeline.checkpoint.backbone.parts[-2:] == ("backbone", "bf16")
+    assert pipeline.checkpoint.refiner.name == "quantized"
+
+    od_config.model_config["backbone_precision"] = "int8"
+    with pytest.raises(ValueError, match="backbone_precision"):
+        ViduS3Pipeline(od_config=od_config)
+
+
+@pytest.mark.parametrize("variant", ["avatar-mini", "editing-pro"])
+@pytest.mark.parametrize("backbone", [False, True])
+def test_online_refiner_is_independent(tmp_path, monkeypatch, variant, backbone):
+    from vllm_omni.diffusion.models.vidu_s3 import dense_refiner
+    from vllm_omni.quantization import build_quant_config
+
+    tp = 4 if variant.endswith("-pro") else 1
+    cfg = _config_for(tmp_path, variant, DiffusionParallelConfig(tensor_parallel_size=tp))
+    monkeypatch.setattr("vllm_omni.platforms.npu.is_a5", lambda device: True)
+    spec = {"refiner": {"method": "mxfp8"}}
+    if backbone:
+        spec["transformer"] = {"method": "mxfp8"}
+    cfg.quantization_config = build_quant_config(spec)
+    pipe = ViduS3Pipeline(od_config=cfg)
+    assert (pipe.backbone_quant_config is not None) == backbone
+    assert pipe.checkpoint.backbone.name == ("bf16" if backbone else "quantized")
+    assert pipe.checkpoint.refiner.name == "quantized"
+    monkeypatch.setattr(pipeline_vidu_s3, "get_world_group", lambda: SimpleNamespace(device_group=None))
+    monkeypatch.setattr(pipeline_vidu_s3.current_omni_platform, "is_cuda", lambda: False)
+    monkeypatch.setattr(dense_refiner, "ViduS3DenseRefiner", lambda **kwargs: kwargs)
+    kwargs = pipe.load_refiner()
+    assert kwargs["gemm_backend"] == "int8"
+    assert kwargs["quant_config"].get_name() == "mxfp8"
+
+
+def test_online_refiner_requires_explicit_config(od_config, monkeypatch):
+    from vllm_omni.quantization import build_quant_config
+
+    monkeypatch.setattr("vllm_omni.platforms.npu.is_a5", lambda device: True)
+    for spec in (
+        {"method": "mxfp8"},
+        {"default": {"method": "mxfp8"}},
+        {"transformer": {"method": "mxfp8"}},
+        {"refiner": None, "transformer": {"method": "mxfp8"}},
+    ):
+        od_config.quantization_config = build_quant_config(spec)
+        assert ViduS3Pipeline(od_config=od_config).refiner_quant_config is None
+
+
+@pytest.mark.parametrize(
+    "a5,serialized,precision,message",
+    [
+        (False, False, "int8", "Ascend A5"),
+        (True, True, "int8", "online MXFP8"),
+        (True, False, "bf16", "refiner_precision"),
+    ],
+)
+def test_online_refiner_requires_int8_source(od_config, monkeypatch, a5, serialized, precision, message):
+    from vllm_omni.quantization import build_quant_config
+
+    monkeypatch.setattr("vllm_omni.platforms.npu.is_a5", lambda device: a5)
+    od_config.model_config["refiner_precision"] = precision
+    od_config.quantization_config = build_quant_config(
+        {"refiner": {"method": "mxfp8", "is_checkpoint_mxfp8_serialized": serialized}}
+    )
+    with pytest.raises(ValueError, match=message):
+        ViduS3Pipeline(od_config=od_config)
+
+
 class _Group:
     """Two-rank stand-in for a GroupCoordinator, sharing one broadcast slot."""
 
@@ -327,7 +401,6 @@ def test_pipeline_rejects_a_task_type_that_does_not_match_the_variant(tmp_path):
 @pytest.mark.parametrize(
     ("variant", "parallel", "message"),
     [
-        # Pro shards over the TP group, so the world must be exactly those 4 ranks.
         ("editing-pro", DiffusionParallelConfig(tensor_parallel_size=1, ulysses_degree=4), "tensor_parallel_size=4"),
         ("editing-pro", DiffusionParallelConfig(tensor_parallel_size=4, ulysses_degree=2), "tensor_parallel_size=4"),
         # Mini shards over the Ulysses group, so no other axis may take ranks.
@@ -389,6 +462,70 @@ def test_pipeline_rejects_parallel_layouts(tmp_path, variant, parallel, message)
 )
 def test_pipeline_accepts_supported_parallel_layouts(tmp_path, variant, parallel):
     ViduS3Pipeline(od_config=_config_for(tmp_path, variant, parallel))
+
+
+@pytest.mark.parametrize("variant", ["avatar-pro", "editing-pro"])
+@pytest.mark.parametrize(
+    "mode,backend,expected",
+    [("tp", None, False), ("tp", "mindiesd", True), ("ep", None, True), ("ep", "mindiesd", True)],
+)
+def test_pro_moe_keeps_tp4_attention(tmp_path, monkeypatch, variant, mode, backend, expected):
+    from types import SimpleNamespace
+
+    from vllm_omni.diffusion.models.vidu_s3 import moe_backbone
+
+    config = _config_for(tmp_path, variant, DiffusionParallelConfig(tensor_parallel_size=4))
+    config.model_config["moe_parallel_mode"] = mode
+    if backend is not None:
+        config.model_config["moe_backend"] = backend
+    monkeypatch.setattr(pipeline_vidu_s3.current_omni_platform, "is_npu", lambda: True)
+    pipeline = ViduS3Pipeline(od_config=config)
+    group = object()
+    monkeypatch.setattr(pipeline_vidu_s3, "get_world_group", lambda: SimpleNamespace(device_group=group))
+    monkeypatch.setattr(moe_backbone, "ViduS3MoEBackbone", lambda **kwargs: kwargs)
+    kwargs = pipeline.load_backbone()
+    assert kwargs["tp_group"] is group
+    assert kwargs["moe_parallel_mode"] == mode
+    assert kwargs["use_mindiesd"] is expected
+    assert "attention_ulysses" not in kwargs
+    assert pipeline.text_encoder_sharded
+    if expected:
+        assert pipeline.checkpoint.backbone_precision == "bf16"
+
+
+@pytest.mark.parametrize(
+    "variant,settings,error",
+    [
+        ("avatar-mini", {}, "only supported by Pro"),
+        ("avatar-pro", {"moe_backend": "unknown"}, "moe_backend"),
+        ("avatar-pro", {"moe_parallel_mode": "ep", "moe_backend": "native"}, "EP requires"),
+        ("editing-pro", {"backbone_precision": "w4a8"}, "requires backbone_precision"),
+        ("avatar-pro", {}, "requires Ascend"),
+    ],
+)
+def test_pro_moe_rejects_incompatible_backend(tmp_path, monkeypatch, variant, settings, error):
+    config = _config_for(tmp_path, variant, DiffusionParallelConfig(tensor_parallel_size=4))
+    config.model_config.update({"moe_backend": "mindiesd", **settings})
+    monkeypatch.setattr(pipeline_vidu_s3.current_omni_platform, "is_npu", lambda: False)
+    with pytest.raises(ValueError, match=error):
+        ViduS3Pipeline(od_config=config)
+
+
+@pytest.mark.parametrize(
+    ("variant", "mode", "precision", "error"),
+    [
+        ("avatar-mini", "ep", "bf16", "only supported by Pro"),
+        ("editing-pro", "ep", "w4a8", "requires backbone_precision"),
+        ("avatar-pro", "invalid", "bf16", "moe_parallel_mode"),
+        ("avatar-pro", "ep", "bf16", "requires Ascend"),
+    ],
+)
+def test_pro_ep_rejects_incompatible_config(tmp_path, monkeypatch, variant, mode, precision, error):
+    config = _config_for(tmp_path, variant, DiffusionParallelConfig(tensor_parallel_size=4))
+    config.model_config.update(moe_parallel_mode=mode, backbone_precision=precision)
+    monkeypatch.setattr(pipeline_vidu_s3.current_omni_platform, "is_npu", lambda: False)
+    with pytest.raises(ValueError, match=error):
+        ViduS3Pipeline(od_config=config)
 
 
 # ---------------------------------------------------------------------------
@@ -1379,6 +1516,8 @@ def test_vidu_s3_attention_layers_use_unified_attention(tmp_path, monkeypatch):
     from vllm_omni.diffusion.models.vidu_s3.moe_backbone import MoEAttention
     from vllm_omni.platforms import current_omni_platform
 
+    monkeypatch.setattr(current_omni_platform, "is_cuda", lambda: True)
+    monkeypatch.setattr(current_omni_platform, "is_npu", lambda: False)
     monkeypatch.setattr(
         type(current_omni_platform),
         "get_device_capability",
@@ -1477,6 +1616,8 @@ def test_vidu_s3_lazy_loaders_propagate_diffusion_config(tmp_path, monkeypatch):
     pipe.variant = "mini"
     pipe.task = "avatar"
     pipe.device = torch.device("cpu")
+    pipe.backbone_quant_config = None
+    pipe.refiner_quant_config = None
     pipe.checkpoint = ViduS3Checkpoint.from_snapshot(tmp_path, "avatar-mini", backbone_precision="bf16", validate=False)
 
     seen: list[object] = []
@@ -1511,6 +1652,8 @@ def test_vidu_s3_lazy_loaders_propagate_diffusion_config(tmp_path, monkeypatch):
     pipe.load_backbone()
     pipe.load_refiner()
     pipe.variant = "pro"
+    pipe.moe_parallel_mode = "tp"
+    pipe.moe_backend = "native"
     pipe.load_backbone()
     assert seen == [od_config, od_config, od_config]
 
@@ -2190,6 +2333,7 @@ def test_refiner_autotune_is_local_to_cuda_pro(tmp_path, monkeypatch, variant, c
     pipe.variant = variant
     pipe.task = "avatar"
     pipe.device = torch.device("cuda")
+    pipe.refiner_quant_config = None
     pipe.checkpoint = SimpleNamespace(refiner="ref", refiner_precision="int8")
     calls = []
 
