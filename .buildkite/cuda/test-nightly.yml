@@ -430,6 +430,14 @@ steps:
             VLLM_OMNI_DEVICE_POSTPROCESS_MODEL=Wan-AI/Wan2.2-TI2V-5B-Diffusers \
               pytest -s -v tests/e2e/offline_inference/test_device_postprocess_equivalence.py -m "full_model and H100 and B200 and cuda and cards_1" --run-level "full_model"
 
+      - label: ":full_moon: Diffusion X2V · Micro-World Accuracy Test"
+        mirror_hardwares: h100_2
+        timeout_in_minutes: 180
+        commands:
+          - |
+            eval "$(python -m tests.e2e.accuracy.micro_world.build_combined | sed 's/^/export /')" && \
+            pytest -s -v tests/e2e/accuracy/micro_world/test_micro_world_regression.py -m full_model --run-level full_model
+
       - label: ":full_moon: Diffusion X2V · Wan2.2 Accuracy Test"
         source_file_dependencies: [diffusion_wan22_accuracy, ci_cuda]
         timeout_in_minutes: 180

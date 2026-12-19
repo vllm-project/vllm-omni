@@ -421,6 +421,16 @@ _DIFFUSION_MODELS = {
         "pipeline_hunyuan_video_1_5_i2v",
         "HunyuanVideo15I2VPipeline",
     ),
+    "MicroWorldT2WPipeline": (
+        "micro_world",
+        "pipeline_micro_world_t2w",
+        "MicroWorldT2WPipeline",
+    ),
+    "MicroWorldI2WPipeline": (
+        "micro_world",
+        "pipeline_micro_world_i2w",
+        "MicroWorldI2WPipeline",
+    ),
     # PAN 2 checkpoints are Modular Diffusers repositories: `modular_model_index.json` declares this class.
     "PAN2ModularPipeline": (
         "pan2",
@@ -919,6 +929,8 @@ _DIFFUSION_POST_PROCESS_FUNCS = {
     "Flux2Pipeline": "get_flux2_post_process_func",
     "HunyuanVideo15Pipeline": "get_hunyuan_video_15_post_process_func",
     "HunyuanVideo15ImageToVideoPipeline": "get_hunyuan_video_15_i2v_post_process_func",
+    "MicroWorldT2WPipeline": "get_micro_world_t2w_post_process_func",
+    "MicroWorldI2WPipeline": "get_micro_world_i2w_post_process_func",
     "PAN2ModularPipeline": "get_pan2_post_process_func",
     "HunyuanImage3Pipeline": "get_hunyuan_image3_post_process_func",
     "LingBotVideoPipeline": "get_lingbot_video_post_process_func",
@@ -992,6 +1004,8 @@ _DIFFUSION_PRE_PROCESS_FUNCS = {
     "LingBotVideoPipeline": "get_lingbot_video_pre_process_func",
     "SanaImageToVideoPipeline": "get_sana_video_i2v_pre_process_func",
     "HunyuanImage3ForCausalMM": "get_hunyuan_image_3_pre_process_func",
+    "MicroWorldT2WPipeline": "get_micro_world_t2w_pre_process_func",
+    "MicroWorldI2WPipeline": "get_micro_world_i2w_pre_process_func",
     "SanaWmPipeline": "get_sana_wm_pre_process_func",
     "Cosmos3OmniDiffusersPipeline": "get_cosmos3_pre_process_func",
     "Cosmos3OmniPipeline": "get_cosmos3_pre_process_func",
