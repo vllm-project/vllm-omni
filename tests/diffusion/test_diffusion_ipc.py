@@ -894,8 +894,22 @@ def test_shm_ring_cross_lease_release_and_zero_leak_cleanup(
         "unregister",
         lambda seg_name, rtype: unregistered.append((seg_name, rtype)),
     )
-    opened = diffusion_ipc._open_consumer_ring_shm(names[0], owner_pid=os.getpid() + 99999)
+    opened = diffusion_ipc._open_consumer_ring_shm(
+        names[0],
+        owner_pid=os.getpid() + 99999,
+        owner_tracker_pid=11111,
+    )
     assert (opened._name, "shared_memory") in unregistered
+
+    diffusion_ipc._cleanup_consumer_ring_cache()
+    unregistered.clear()
+    monkeypatch.setattr(diffusion_ipc, "_current_resource_tracker_pid", lambda: 22222)
+    diffusion_ipc._open_consumer_ring_shm(
+        names[0],
+        owner_pid=os.getpid() + 99999,
+        owner_tracker_pid=22222,
+    )
+    assert unregistered == []
 
     # Cleanup unlinks every ring segment with zero leaks.
     diffusion_ipc._cleanup_producer_ring_slots()
@@ -903,6 +917,29 @@ def test_shm_ring_cross_lease_release_and_zero_leak_cleanup(
     for name in names:
         with pytest.raises(FileNotFoundError):
             shared_memory.SharedMemory(name=name)
+
+
+def test_shm_ring_enospc_fallocate_reuses_free_slot_without_sigbus(
+    monkeypatch: pytest.MonkeyPatch,
+    clean_ipc_ring_state: None,
+) -> None:
+    monkeypatch.setenv("VLLM_OMNI_DIFFUSION_SHM_RING", "1")
+    monkeypatch.setenv("VLLM_OMNI_DIFFUSION_SHM_RING_SLOTS", "2")
+
+    first = np.arange(4096, dtype=np.float32)
+    h1 = diffusion_ipc._array_to_shm(first, borrow_on_unpack=False)
+    assert h1["ring_slot"] is True
+    np.testing.assert_array_equal(diffusion_ipc._array_from_shm(h1), first)
+
+    def _fail_fallocate(_fd: int, _offset: int, _length: int) -> None:
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(os, "posix_fallocate", _fail_fallocate, raising=False)
+    second = first + 1.0
+    h2 = diffusion_ipc._array_to_shm(second, borrow_on_unpack=False)
+    assert h2["ring_slot"] is True
+    assert h2["name"] == h1["name"]
+    np.testing.assert_array_equal(diffusion_ipc._array_from_shm(h2), second)
 
 
 def test_shm_ring_bf16_bit_exact_and_reused_pinned_d2h(

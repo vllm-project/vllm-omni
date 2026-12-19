@@ -148,6 +148,15 @@ def _cleanup_consumer_ring_cache() -> None:
         _close_shm_quietly(shm)
 
 
+def _current_resource_tracker_pid() -> int | None:
+    try:
+        from multiprocessing import resource_tracker
+
+        return getattr(resource_tracker._resource_tracker, "_pid", None)
+    except Exception:
+        return None
+
+
 def _create_producer_ring_slot_locked(slot_idx: int, capacity: int) -> _ProducerRingSlot | None:
     global _PRODUCER_RING_GEN, _PRODUCER_RING_ATEXIT_REGISTERED
     from multiprocessing import shared_memory
@@ -157,11 +166,16 @@ def _create_producer_ring_slot_locked(slot_idx: int, capacity: int) -> _Producer
     total_size = _SHM_RING_HEADER_BYTES + capacity
     shm = None
     try:
+        if hasattr(os, "statvfs") and os.path.isdir("/dev/shm"):
+            st = os.statvfs("/dev/shm")
+            if st.f_bavail * st.f_frsize < total_size:
+                return None
         shm = shared_memory.SharedMemory(name=name, create=True, size=total_size)
+        if hasattr(os, "posix_fallocate") and getattr(shm, "_fd", -1) >= 0:
+            os.posix_fallocate(shm._fd, 0, total_size)
         buf = shm.buf
         if buf is None:
             raise OSError("SharedMemory buffer is unavailable")
-        # Pre-fault every 4 KiB page once so subsequent writes incur zero page faults.
         pages = np.frombuffer(buf, dtype=np.uint8)
         pages[::4096] = 0
         del pages
@@ -215,7 +229,7 @@ def _try_ring_array_to_shm(
             if slot is None:
                 created = _create_producer_ring_slot_locked(idx, aligned_cap)
                 if created is None:
-                    return None
+                    continue
                 _PRODUCER_RING_SLOTS[idx] = created
                 slot = created
             elif slot.shm.buf is None or slot.shm.buf[0] != 0:
@@ -223,7 +237,7 @@ def _try_ring_array_to_shm(
             elif slot.capacity < nbytes:
                 created = _create_producer_ring_slot_locked(idx, aligned_cap)
                 if created is None:
-                    return None
+                    continue
                 old_slot = slot
                 _PRODUCER_RING_SLOTS[idx] = created
                 slot = created
@@ -275,6 +289,7 @@ def _try_ring_array_to_shm(
         "offset": _SHM_RING_HEADER_BYTES,
         "ring_slot": True,
         "owner_pid": os.getpid(),
+        "owner_tracker_pid": _current_resource_tracker_pid(),
         "borrow_on_unpack": borrow_on_unpack,
     }
 
@@ -282,6 +297,7 @@ def _try_ring_array_to_shm(
 def _open_consumer_ring_shm(
     name: str,
     owner_pid: int | None,
+    owner_tracker_pid: int | None = None,
     *,
     pin_lease: bool = False,
 ) -> Any:
@@ -295,19 +311,23 @@ def _open_consumer_ring_shm(
                 shm_id = id(cached)
                 _CONSUMER_RING_ACTIVE_LEASES[shm_id] = _CONSUMER_RING_ACTIVE_LEASES.get(shm_id, 0) + 1
             return cached
-        shm = shared_memory.SharedMemory(name=name)
-        # Producer owns creation and unlinking of ring segments; unregister on
-        # distinct consumer processes so resource_tracker does not emit leak
-        # warnings or unlink active producer segments on consumer exit.
-        if owner_pid is not None and owner_pid != os.getpid():
-            try:
-                from multiprocessing import resource_tracker
+        try:
+            shm = shared_memory.SharedMemory(name=name, track=False)
+            tracked = False
+        except TypeError:
+            shm = shared_memory.SharedMemory(name=name)
+            tracked = True
+        if tracked and owner_pid is not None and owner_pid != os.getpid():
+            consumer_tracker_pid = _current_resource_tracker_pid()
+            if owner_tracker_pid is None or consumer_tracker_pid is None or owner_tracker_pid != consumer_tracker_pid:
+                try:
+                    from multiprocessing import resource_tracker
 
-                tracker_name = getattr(shm, "_name", None)
-                if tracker_name:
-                    resource_tracker.unregister(tracker_name, "shared_memory")
-            except Exception:
-                pass
+                    tracker_name = getattr(shm, "_name", None)
+                    if tracker_name:
+                        resource_tracker.unregister(tracker_name, "shared_memory")
+                except Exception:
+                    pass
         if len(_CONSUMER_RING_SHM_CACHE) >= _SHM_RING_CONSUMER_CACHE_MAX:
             for evict_name, evict_shm in list(_CONSUMER_RING_SHM_CACHE.items()):
                 if _CONSUMER_RING_ACTIVE_LEASES.get(id(evict_shm), 0) == 0:
@@ -453,7 +473,12 @@ def _array_from_shm(handle: dict[str, Any]) -> np.ndarray:
     """Materialize or borrow an array from shared memory and release/unlink it."""
     if handle.get("ring_slot"):
         name = handle["name"]
-        shm = _open_consumer_ring_shm(name, handle.get("owner_pid"), pin_lease=True)
+        shm = _open_consumer_ring_shm(
+            name,
+            handle.get("owner_pid"),
+            handle.get("owner_tracker_pid"),
+            pin_lease=True,
+        )
         offset = int(handle.get("offset", _SHM_RING_HEADER_BYTES))
         nbytes = int(handle["nbytes"])
         array: np.ndarray | None = None
