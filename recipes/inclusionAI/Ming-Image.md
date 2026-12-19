@@ -138,50 +138,56 @@ vllm serve inclusionAI/Ming-Image-0.1-Design-Layer --omni \
   --deploy-config vllm_omni/deploy/ming_image_layer_spatial_shard.yaml --port 8091
 ```
 
-The spatial-shard configuration uses `tensor_parallel_size: 1`,
-`ulysses_degree: 2`, and `vae_patch_parallel_size: 2` for Stage 1. The VAE
-parallel size must equal the VAE executor process-group size (two ranks here),
-and distributed initialization is required for multiple ranks. Invalid
-configurations raise an error without falling back to tile decoding. To shard
-along width, use the shipped
+The four layer-decomposition presets keep Stage 1 in eager mode
+(`enforce_eager: true`), matching the tested configuration. The spatial-shard
+configuration uses `tensor_parallel_size: 1`, `ulysses_degree: 2`, and
+`vae_patch_parallel_size: 2` for Stage 1. The VAE parallel size must equal the
+VAE executor process-group size (two ranks here), and distributed initialization
+is required for multiple ranks. Invalid configurations raise an error without
+falling back to tile decoding. To shard along width, use the shipped
 `vllm_omni/deploy/ming_image_layer_spatial_shard_width.yaml`, which uses the
 same GPU layout and parallel sizes. A VAE instance is bound to its spatial-shard direction, process
 group, and parallel size after its first multi-rank spatial-shard decode;
 restart with a fresh instance to change them or return to tile mode.
 
-Tile mode decodes overlapping spatial tiles independently and blends their
-boundaries. Spatial-shard mode exchanges boundary features between decoder
-layers and gathers the complete valid feature map for global attention. It
-preserves the full decoding algorithm for the same latent, including small
-inputs below the tiling threshold, with floating-point numerical differences
-allowed. It does not introduce tile cropping or blending approximations.
-Single-rank spatial-shard mode performs full, non-tiled decoding without
-collectives. These equivalence claims apply to latent decoding, not reference
-image encoding. The existing tiled configurations remain separate options.
+Tile mode (`ming_image_layer_tiled.yaml` and
+`ming_image_layer_tile_parallel.yaml`) sets `vae_use_tiling: true` for both
+reference-image encoding and latent decoding, blending overlapping spatial tiles
+independently. Treat both tiled profiles as a **memory/quality trade-off**: they
+cut Stage 1 peak device memory most aggressively (54.89 GiB to 21.29–21.41 GiB
+in the three-GPU serving check), but can degrade editable-layer transparency
+even when the composite looks close. On the official Card poster, both tiled
+profiles lost the Layer 3 bottom-left paint palette relative to Full (5,230
+pixels with `|Δα| >= 200` and max alpha difference 255/255, while the composite
+remained 51.61 dB / 39/255). **Use Full or Height/Width spatial sharding when
+editable-layer alpha fidelity matters.** Spatial-shard mode sets
+`vae_use_tiling: false`, exchanges boundary features between decoder layers, and
+gathers the complete valid feature map for global attention. It preserves the
+full decoding algorithm for the same latent, including small inputs below the
+tiling threshold, with floating-point numerical differences allowed. It does not
+introduce tile cropping or blending approximations. Single-rank spatial-shard
+mode performs full, non-tiled decoding without collectives. These equivalence
+claims apply to latent decoding, not reference image encoding.
 
 Run one command at a time, then use the request below with the same input
 image, prompt, seed, `num_layers=6`, 1024x1024 dimensions, and 12 steps.
 Warm up the same shape and layer count before timing. Record request latency,
 `vae.decode` stage duration with `enable_diffusion_pipeline_profiler`, and peak
-GPU memory for each configuration. Check all seven returned images in order:
-composite first, then layers 1 through 6. Compare tiled outputs numerically
-between the two deployments; report untiled differences separately because
-tile-boundary blending can change individual pixels. Compare spatial-shard and
-full decoding using the same latent when checking decode equivalence.
-`vae_patch_parallel_size` controls the VAE parallel size for both distributed
-tile and spatial-shard modes. In the standalone bf16 same-latent VAE decode benchmark at commit `6405dad6c`
-(two RTX PRO 6000 Blackwell Server Edition GPUs, without `vae_fast_path`, two
-warmups, ten synchronized iterations, median of the slower rank), decoding seven
-1024×1024 RGBA outputs took 773.18 ms full, 418.82 ms height-sharded (1.85×),
-and 433.17 ms width-sharded (1.78×); a single 1024×1024 output took 107.27 ms
-full, 57.72 ms height-sharded (1.86×), and 58.69 ms width-sharded (1.83×).
-In default online HTTP serving at commit `35cb3a960` on the same GPUs (where
-`vae_fast_path="lossless"` accelerates full decode and is skipped for multi-rank
-spatial sharding), median seven-output VAE decode was 500.1 ms full vs. 405.9 ms
-height-sharded (1.23×) and 425.8 ms width-sharded (1.17×), while Stage 1 peak
-device memory dropped from 57.52 GiB to 52.63 GiB.
+GPU memory for each configuration. Inspect the composite and **all six editable
+layers** (including their alpha channels) in order—composite first, then layers
+1 through 6—because checking the composite alone can miss editable-layer alpha
+regressions. Compare spatial-shard and tiled outputs against untiled Full
+decoding on the same input. `vae_patch_parallel_size` controls the VAE parallel
+size for both distributed tile and spatial-shard modes. In eager online HTTP
+serving at commit `b9b5a0355` on three RTX PRO 6000 Blackwell Server Edition
+GPUs (where `vae_fast_path="lossless"` accelerates Full decode and is skipped
+for multi-rank spatial sharding), median seven-output VAE decode dropped from
+499 ms (Full) to 406–407 ms (Height, 1.23×) and 424–425 ms (Width, 1.17–1.18×),
+Stage 1 peak device memory dropped from 54.89 GiB to 36.97 GiB (−32.6%), and
+every editable layer stayed within 3/255 (Height) and 2/255 (Width) max alpha
+difference vs. Full; total ~22 s eager HTTP latency shortened by 0.08–0.16 s.
 [PR #8397](https://github.com/vllm-project/vllm-omni/pull/8397) includes the raw
-timings, paired per-layer RGBA outputs, and full end-to-end serving latency
+HTTP timings, paired per-layer RGBA outputs, and full end-to-end serving latency
 measurements (these VAE-only timings are not an end-to-end speedup guarantee).
 
 Spatial sharding is intentionally available to all pipelines using

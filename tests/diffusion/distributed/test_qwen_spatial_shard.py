@@ -26,7 +26,10 @@ from vllm_omni.diffusion.distributed.autoencoders.wan_vae_fastpath import (
 )
 from vllm_omni.diffusion.executor import multiproc_executor
 from vllm_omni.diffusion.executor.multiproc_executor import MultiprocDiffusionExecutor, _ExecutorShutdownCleaner
+from vllm_omni.diffusion.models.anima.pipeline_anima import AnimaPipeline
+from vllm_omni.diffusion.models.krea2.pipeline_krea2 import Krea2Pipeline
 from vllm_omni.diffusion.models.ming_image.pipeline import MingImageDiffusionPipeline
+from vllm_omni.diffusion.models.qwen_image.pipeline_qwen_image import QwenImagePipeline
 from vllm_omni.diffusion.worker.diffusion_worker import WorkerProc
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
@@ -311,6 +314,131 @@ def _ming_pre_vae_preparation_failure_worker(rank, path):
 def test_ming_pre_vae_preparation_failure_propagates_and_recovers(tmp_path):
     mp.start_processes(
         _ming_pre_vae_preparation_failure_worker,
+        args=(str(tmp_path / "gloo"),),
+        nprocs=2,
+        join=True,
+        start_method="spawn",
+    )
+
+
+def _sibling_pre_vae_preparation_failure_worker(rank, path):
+    torch.set_num_threads(1)
+    dist.init_process_group(
+        "gloo", init_method=f"file://{path}", rank=rank, world_size=2, timeout=timedelta(seconds=15)
+    )
+    try:
+        error_group = dist.new_group(backend="gloo", timeout=timedelta(seconds=15))
+
+        def forbid_decode(*args, **kwargs):
+            raise AssertionError("vae.decode entered after another rank failed pre-VAE preparation")
+
+        for direction in ("height", "width"):
+            torch.manual_seed(23)
+            reference = _model(AutoencoderKLQwenImage)
+            vae = _model()
+            vae.load_state_dict(reference.state_dict())
+            vae.requires_grad_(False)
+            vae.distributed_executor = _executor(f"spatial_shard_{direction}", group=dist.group.WORLD)
+            vae.distributed_executor._error_group = error_group
+
+            qwen = QwenImagePipeline.__new__(QwenImagePipeline)
+            torch.nn.Module.__init__(qwen)
+            qwen.vae = vae
+            qwen.vae_scale_factor = 2
+            packed = torch.randn(1, 4, 8)
+            unpacked = QwenImagePipeline._unpack_latents(packed, 8, 8, 2)
+            with torch.no_grad():
+                expected = reference.decode(unpacked.to(reference.dtype), return_dict=False)[0][:, :, 0]
+
+            def fail_qwen_unpack(latents, height, width, scale):
+                if rank == 1:
+                    raise torch.OutOfMemoryError("injected Qwen-Image pre-VAE unpack OOM")
+                return QwenImagePipeline._unpack_latents(latents, height, width, scale)
+
+            with pytest.MonkeyPatch.context() as patch:
+                patch.setattr(vae, "decode", forbid_decode)
+                patch.setattr(qwen, "_unpack_latents", fail_qwen_unpack)
+                with pytest.raises(torch.OutOfMemoryError, match="Qwen-Image latent preparation"):
+                    qwen._decode_latents(packed, 8, 8)
+            assert getattr(vae, "_qwen_spatial_shard_config", None) is None
+
+            with torch.no_grad():
+                torch.testing.assert_close(qwen._decode_latents(packed, 8, 8).output, expected, rtol=1e-4, atol=1e-5)
+            assert getattr(vae, "_qwen_spatial_shard_config", None) is not None
+
+            def fail_qwen_post_install(latents, height, width, scale):
+                if rank == 1:
+                    raise ValueError("injected Qwen-Image post-install preparation error")
+                return QwenImagePipeline._unpack_latents(latents, height, width, scale)
+
+            with pytest.MonkeyPatch.context() as patch:
+                patch.setattr(vae, "decode", forbid_decode)
+                patch.setattr(qwen, "_unpack_latents", fail_qwen_post_install)
+                with pytest.raises(RuntimeError, match="Qwen-Image latent preparation"):
+                    qwen._decode_latents(packed, 8, 8)
+
+            with torch.no_grad():
+                torch.testing.assert_close(qwen._decode_latents(packed, 8, 8).output, expected, rtol=1e-4, atol=1e-5)
+
+        for name, expected_stage in (("krea2", "Krea2 latent preparation"), ("anima", "Anima latent preparation")):
+            torch.manual_seed(29)
+            reference = _model(AutoencoderKLQwenImage)
+            vae = _model()
+            vae.load_state_dict(reference.state_dict())
+            vae.requires_grad_(False)
+            vae.distributed_executor = _executor("spatial_shard_height", group=dist.group.WORLD)
+            vae.distributed_executor._error_group = error_group
+
+            if name == "krea2":
+                pipeline = Krea2Pipeline.__new__(Krea2Pipeline)
+                torch.nn.Module.__init__(pipeline)
+                pipeline.vae = vae
+                pipeline.vae_scale_factor = 2
+                pipeline.patch_size = 2
+                packed = torch.randn(1, 4, 8)
+                unpacked = pipeline._unpack_latents(packed, 8, 8)
+                with torch.no_grad():
+                    expected = reference.decode(unpacked.to(reference.dtype), return_dict=False)[0][:, :, 0]
+                original_unpack = pipeline._unpack_latents
+
+                def fail_krea2_unpack(latents, height, width, _orig=original_unpack):
+                    if rank == 1:
+                        raise torch.OutOfMemoryError("injected Krea2 pre-VAE OOM")
+                    return _orig(latents, height, width)
+
+                with pytest.MonkeyPatch.context() as patch:
+                    patch.setattr(vae, "decode", forbid_decode)
+                    patch.setattr(pipeline, "_unpack_latents", fail_krea2_unpack)
+                    with pytest.raises(torch.OutOfMemoryError, match=expected_stage):
+                        pipeline._decode_latents(packed, 8, 8)
+                assert getattr(vae, "_qwen_spatial_shard_config", None) is None
+                with torch.no_grad():
+                    torch.testing.assert_close(pipeline._decode_latents(packed, 8, 8), expected, rtol=1e-4, atol=1e-5)
+            else:
+                pipeline = AnimaPipeline.__new__(AnimaPipeline)
+                torch.nn.Module.__init__(pipeline)
+                pipeline.vae = vae
+                latents_5d = torch.randn(1, 2, 1, 4, 4)
+                with torch.no_grad():
+                    expected = reference.decode(latents_5d.to(reference.dtype), return_dict=False)[0][:, :, 0]
+                with pytest.MonkeyPatch.context() as patch:
+                    patch.setattr(vae, "decode", forbid_decode)
+                    if rank == 1:
+                        patch.setattr(vae.config, "latents_mean", [0.0])
+                    with pytest.raises(RuntimeError, match=expected_stage):
+                        pipeline.decode_latents(latents_5d)
+                assert getattr(vae, "_qwen_spatial_shard_config", None) is None
+                with torch.no_grad():
+                    torch.testing.assert_close(
+                        pipeline.decode_latents(latents_5d).output, expected, rtol=1e-4, atol=1e-5
+                    )
+    finally:
+        dist.destroy_process_group()
+
+
+def test_sibling_pre_vae_preparation_failure_propagates_and_recovers(tmp_path):
+    mp.start_processes(
+        _sibling_pre_vae_preparation_failure_worker,
         args=(str(tmp_path / "gloo"),),
         nprocs=2,
         join=True,
