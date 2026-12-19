@@ -81,6 +81,14 @@ class TestExtractCompleteUnits:
         assert units == ["नमस्ते।", "कैसे हो?"]
         assert remainder == ""
 
+    def test_abbreviation_lookback_does_not_cross_previous_unit(self):
+        # Once `。.` has been split off, the trailing `.` belongs to that unit;
+        # the following `a.` is still a single-letter initial, so it must not
+        # split even though the same buffer also contains the earlier `.`.
+        units, remainder, _ = extract_complete_units("。.a. a", frozenset(".!?。"), flush=True)
+        assert units == ["。.", "a. a"]
+        assert remainder == ""
+
     def test_scan_cursor_skips_already_examined_text(self):
         units, remainder, scan = extract_complete_units("no terminator yet", frozenset(".!?"), flush=False)
         assert units == []
@@ -125,3 +133,17 @@ class TestSpeechTextSplitter:
     def test_empty_flush(self):
         splitter = SpeechTextSplitter("sentence")
         assert splitter.flush() == []
+
+    @pytest.mark.parametrize("granularity", ["sentence", "clause"])
+    @pytest.mark.parametrize("text", ["。.a. a", "。.a.。a", "你好。.e.g.测试"])
+    def test_feed_chunking_does_not_change_units(self, text, granularity):
+        one_shot = SpeechTextSplitter(granularity)
+        expected = one_shot.feed(text) + one_shot.flush()
+
+        for step in (1, 2, 3, 7):
+            splitter = SpeechTextSplitter(granularity)
+            units = []
+            for start in range(0, len(text), step):
+                units.extend(splitter.feed(text[start : start + step]))
+            units.extend(splitter.flush())
+            assert units == expected
