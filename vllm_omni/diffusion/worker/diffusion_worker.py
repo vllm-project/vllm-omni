@@ -40,6 +40,9 @@ from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec
 from vllm.v1.worker.utils import request_memory
 from vllm.v1.worker.workspace import init_workspace_manager
 
+from vllm_omni.diffusion.attention.backends.ring.xpu_ring_attn import (
+    clear_deepsymm_ring_cache_if_imported,
+)
 from vllm_omni.diffusion.data import (
     AsyncDiffusionOutput,
     AsyncOutputKind,
@@ -1544,6 +1547,11 @@ class DiffusionWorker:
             raise ValueError("Cannot sleep while native KV connector memory is registered")
         allocator = _get_mem_allocator_instance()
 
+        try:
+            clear_deepsymm_ring_cache_if_imported()
+        except Exception:
+            logger.exception("Failed to release DeepSymm ring IPC cache before sleep")
+
         usage_before = allocator.get_current_usage()
 
         if level == 2 and self.model_runner is not None:
@@ -1836,6 +1844,11 @@ class DiffusionWorker:
                 a2a_permute.clear_a2a_permute_workspaces()
         except Exception:
             logger.exception("Failed to release fused Ulysses symmetric-memory workspaces")
+
+        try:
+            clear_deepsymm_ring_cache_if_imported()
+        except Exception:
+            logger.exception("Failed to release DeepSymm ring IPC cache during shutdown")
 
         if unified_mode and owns_parallel:
             try:

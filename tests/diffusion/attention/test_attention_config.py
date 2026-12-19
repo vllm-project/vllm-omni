@@ -1203,10 +1203,19 @@ class TestAttentionInitUsesCurrentDiffusionConfig:
             return _FakeBackend, AttentionSpec(backend="TRTLLM_ATTN", skip_softmax={"target_sparsity": 0.5})
 
         class _FakeRingParallelAttention:
-            def __init__(self, sp_group, attn_backend_pref=None, attn_backend_explicit=False):
+            def __init__(
+                self,
+                sp_group,
+                attn_backend_pref=None,
+                attn_backend_explicit=False,
+                backend_kwargs=None,
+                attn_spec=None,
+            ):
                 self.sp_group = sp_group
                 self.attn_backend_pref = attn_backend_pref
                 self.attn_backend_explicit = attn_backend_explicit
+                self.backend_kwargs = backend_kwargs
+                self.attn_spec = attn_spec
 
         monkeypatch.setattr(layer_mod, "get_attn_backend_for_role", _fake_get_attn_backend_for_role)
         monkeypatch.setattr(layer_mod.SDPABackend, "get_impl_cls", staticmethod(lambda: _FakeAttentionImpl))
@@ -1577,10 +1586,19 @@ class TestDiffusionKvCacheQuantization:
                 return _FakeAttentionImpl
 
         class _FakeRingParallelAttention:
-            def __init__(self, sp_group, attn_backend_pref=None, attn_backend_explicit=False):
+            def __init__(
+                self,
+                sp_group,
+                attn_backend_pref=None,
+                attn_backend_explicit=False,
+                backend_kwargs=None,
+                attn_spec=None,
+            ):
                 self.sp_group = sp_group
                 self.attn_backend_pref = attn_backend_pref
                 self.attn_backend_explicit = attn_backend_explicit
+                self.backend_kwargs = backend_kwargs
+                self.attn_spec = attn_spec
 
         monkeypatch.setattr(
             layer_mod,
