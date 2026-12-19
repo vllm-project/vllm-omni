@@ -651,11 +651,11 @@ A length rejection feeds back into the next compression attempt. Visual retries
 use a smaller source prefix, retaining the other frames for later work. Both
 visual and dialogue retries increase repetition penalty by 0.05 per rejection,
 starting from at least 1.0. The changed attempt gets a fresh scheduling identity.
-Eight consecutive length rejections stop retries for the same source.
-When a single visual note needs a reduced output reservation, empty or
-otherwise invalid completions count toward the same eight attempts as
-truncated output. At that limit Qwen retains the previously validated note
-in long-term memory and continues with later sources. Other exhausted sources
+Visual merges can shrink to one note. After eight consecutive length
+rejections, Qwen promotes the oldest validated note in the failed merge
+to long-term memory unchanged so later frames can progress. When a single
+note needs a reduced output reservation, empty or otherwise invalid
+completions also count toward the eight attempts. Other exhausted sources
 remain stalled until they change. Their original evidence and previous valid
 memory remain available.
 Dialogue failure feedback records the full public source references of the

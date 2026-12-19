@@ -1078,20 +1078,19 @@ class QwenHistoryRuntime:
         retry = self._retry_for(state, work)
         return retry is not None and retry.attempts >= MAX_COMPRESSION_ATTEMPTS
 
-    def _record_retry(self, state: QwenHistoryState, work: HistoryWork | VisualWork, *, reduced_note: bool) -> None:
+    def _record_retry(self, state: QwenHistoryState, work: HistoryWork | VisualWork) -> None:
         key = self._retry_key(work)
         previous = self._retry_for(state, work)
         attempts = previous.attempts + 1 if previous is not None else 1
         if isinstance(work, VisualWork):
             assert work.source is not None
             count = len(work.source.covered_ids)
-            minimum = 2 if work.source.kind != "frames" and count > 1 else 1
-            state.visual_retry = CompressionRetry(key, attempts, max(minimum, count // 2))
+            state.visual_retry = CompressionRetry(key, attempts, max(1, count // 2))
         else:
             state.compression_retry = CompressionRetry(key, attempts, sources=work.sources)
         if attempts == MAX_COMPRESSION_ATTEMPTS:
             state.token_plan = None
-            if reduced_note and isinstance(work, VisualWork) and self._promote_visual_note(state, work):
+            if isinstance(work, VisualWork) and self._promote_visual_note(state, work):
                 return
             state.counts["stalled_summaries"] += 1
             logger.warning(
@@ -1306,6 +1305,6 @@ class QwenHistoryRuntime:
             and output_limit < self.limits.max_visual_summary_tokens
         )
         if truncated or reduced_note:
-            self._record_retry(state, work, reduced_note=reduced_note)
+            self._record_retry(state, work)
         state.counts["rejected_summaries"] += 1
         return False

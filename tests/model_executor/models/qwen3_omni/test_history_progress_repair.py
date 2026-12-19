@@ -170,6 +170,27 @@ async def test_latest_frame_and_separate_question_take_priority_over_visual_note
         owner.build_foreground(context, {}, 920)
 
 
+async def test_truncated_merge_keeps_oldest_note_and_allows_later_frames():
+    owner = runtime(recent_messages=1, max_images_per_summary=1, visual_summaries_per_merge=2)
+    state = owner.create_state()
+    sync_history(state, camera_frames(4))
+    for note in ("First scene.", "Second scene."):
+        assert owner.apply(state, await owner.prepare(state), completion(note))
+
+    for attempt in range(MAX_COMPRESSION_ATTEMPTS):
+        request = await owner.prepare(state)
+        assert request.sampling_params.max_tokens == owner.limits.max_visual_summary_tokens
+        assert "First scene." in request.prompt["prompt"]
+        assert ("Second scene." in request.prompt["prompt"]) == (attempt == 0)
+        assert not owner.apply(state, request, completion("cut off", "length"))
+
+    assert [note.text for note in state.visual.summaries()] == ["First scene.", "Second scene."]
+    request = await owner.prepare(state)
+    assert request.model_source.source.kind == "frames"
+    assert owner.apply(state, request, completion("Third scene."))
+    assert state.visual.covered == 3
+
+
 @pytest.mark.parametrize("outcome", ["complete", "exhausted", "no_space"])
 async def test_oversized_visual_note_does_not_block_new_frames(outcome):
     owner = runtime(
