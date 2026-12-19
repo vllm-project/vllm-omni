@@ -402,12 +402,30 @@ class CacheDiTBackend(CacheBackend):
                 raise ValueError(f"Pipeline {pipeline_name} has no declared DiT modules for Cache-DiT")
 
         pipeline._cache_dit_targets = tuple(self._cache_targets)
+        self._install_chunk_refresh(pipeline)
         # Under CFG parallel, Cache-DiT counts one transformer call per rank as one denoise step
         # (resolve_has_separate_cfg), so CFGParallelMixin must not run two branches on one rank.
         pipeline._cache_dit_one_call_per_cfg_rank = _cfg_parallel_world_size() > 1
 
         self.enabled = True
         logger.info("Cache-dit enabled successfully on %s", pipeline_name)
+
+    def _install_chunk_refresh(self, pipeline: SupportsComponentDiscovery) -> None:
+        """Let pipelines with several schedules per request restart the cache.
+
+        Cache-DiT counts denoise steps against ``num_inference_steps`` and
+        assumes one monotone schedule per request. A pipeline that runs several
+        independent schedules back to back (Helios: one per video chunk, and one
+        per pyramid stage) needs the counter reset at every boundary, otherwise a
+        later schedule is served from the previous schedule's final-step
+        residual.
+        """
+
+        def refresh_for_chunk(num_steps: int) -> None:
+            for refresh in self._refresh_funcs:
+                refresh(pipeline, num_inference_steps=num_steps, verbose=False)
+
+        pipeline._cache_chunk_refresh = refresh_for_chunk
 
     def disable(self, pipeline: SupportsComponentDiscovery) -> None:
         """Remove Cache-DiT hooks so later requests use native forwards."""
@@ -431,6 +449,8 @@ class CacheDiTBackend(CacheBackend):
             pipeline._cache_dit_one_call_per_cfg_rank = False
             if hasattr(pipeline, "_cache_dit_refresh_for_schedule"):
                 del pipeline._cache_dit_refresh_for_schedule
+            if hasattr(pipeline, "_cache_chunk_refresh"):
+                del pipeline._cache_chunk_refresh
             self.enabled = False
 
     def refresh(self, pipeline: SupportsComponentDiscovery, num_inference_steps: int, verbose: bool = True) -> None:
