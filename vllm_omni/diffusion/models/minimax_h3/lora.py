@@ -22,6 +22,8 @@ from vllm.model_executor.models.utils import WeightsMapper
 
 from vllm_omni.lora.request import LoRARequest
 
+from .pika import PIKA_ALPHA, PIKA_RANK, PikaSpec, read_pika_spec, verify_pika_weights
+
 logger = init_logger(__name__)
 
 
@@ -470,6 +472,53 @@ def load_minimax_h3_turbo_lora(
         len(converted.adaln),
         spec.video_shift,
         spec.audio_shift,
+    )
+    return lora_model, peft_helper, spec
+
+
+def load_pika_h3_lora(
+    *,
+    partition: str,
+    lora_request: LoRARequest,
+    lora_path: str | Path,
+    dtype: torch.dtype,
+    unsupported_offload_mode: str | None = None,
+) -> tuple[LoRAModel, PEFTHelper, PikaSpec] | None:
+    spec = read_pika_spec(lora_path)
+    if spec is None:
+        return None
+    if partition != spec.task:
+        raise ValueError(f"Pika {spec.task} requires a dedicated --task-type {spec.task} server, got {partition!r}")
+    if unsupported_offload_mode is not None:
+        raise ValueError(f"Pika dynamic LoRA does not support {unsupported_offload_mode}")
+    if dtype != torch.bfloat16:
+        raise ValueError(f"Pika H3 Flex requires BF16 resident dynamic LoRA factors, got {dtype}")
+    verify_pika_weights(spec)
+    with safe_open(spec.weights_path, framework="pt", device="cpu") as checkpoint:
+        converted = _validate_and_convert_tensors(checkpoint, require_adaln=False)
+    if converted.alpha is not None or converted.adaln:
+        raise ValueError("Pika H3 Flex adapters carry no per-target alpha or AdaLN pairs")
+    peft_helper = PEFTHelper.from_dict(
+        {"r": PIKA_RANK, "lora_alpha": PIKA_ALPHA, "target_modules": _TURBO_TARGET_PATTERN}
+    )
+    lora_model = LoRAModel.from_lora_tensors(
+        lora_model_id=lora_request.lora_int_id,
+        tensors=converted.tensors,
+        peft_helper=peft_helper,
+        device="cpu",
+        dtype=dtype,
+        weights_mapper=_TURBO_WEIGHTS_MAPPER,
+    )
+    _pack_h3_turbo_fc1(lora_model)
+    logger.info(
+        "Pika H3 Flex %s adapter %s (sha256 %s verified): %d tensors -> %d modules, rank=alpha=%d (scale 1.0), "
+        "BF16 dynamic LoRA",
+        spec.task,
+        spec.weights_path,
+        spec.sha256[:12],
+        len(converted.tensors),
+        len(lora_model.loras),
+        PIKA_RANK,
     )
     return lora_model, peft_helper, spec
 

@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 
 import torch
 from vllm.logger import init_logger
@@ -20,6 +20,9 @@ from vllm_omni.diffusion.sampler import ModelEvaluation, SamplingState
 
 from .latent_mask import MiniMaxH3LatentEdit
 from .scheduling_minimax_h3_euler_ancestral import minimax_h3_rf_v_to_x0
+
+X0Pin = tuple[torch.Tensor, torch.Tensor]
+X0Pins = tuple[X0Pin | None, X0Pin | None]
 
 if TYPE_CHECKING:
     from vllm_omni.diffusion.attention.schedule import AttentionScheduleTrace
@@ -47,6 +50,14 @@ def _assign_rows(rows: torch.Tensor, index: torch.Tensor, values: torch.Tensor) 
     rows.index_copy_(0, index, values)
 
 
+class _PreparedEvaluation(NamedTuple):
+    rows: tuple[torch.Tensor, ...]
+    model_rows: list[tuple[torch.Tensor, torch.Tensor | None]]
+    times: tuple[float, ...]
+    cond: tuple[float, ...]
+    sigmas: tuple[float, ...]
+
+
 class MiniMaxH3Model:
     """Translate sampler evaluations into H3 inputs and raw velocity into x0."""
 
@@ -61,7 +72,15 @@ class MiniMaxH3Model:
         attention_schedule=None,
         attention_sigma_schedule=(),
         attention_schedule_trace: AttentionScheduleTrace | None = None,
+        grid_sigma_x0: bool = False,
+        pins: X0Pins | None = None,
     ):
+        self.grid_sigma_x0 = bool(grid_sigma_x0)
+        if self.grid_sigma_x0 and any(edit is not None for edit in edits):
+            raise ValueError("grid-sigma x0 does not support latent edits")
+        if pins is not None and not self.grid_sigma_x0:
+            raise ValueError("x0 pins require grid-sigma x0 (the re-noising sampler)")
+        self.pins = pins
         self.transformer, self.branch, self.rows = transformer, branch, rows
         self.attention_schedule = attention_schedule
         self.attention_sigma_schedule = attention_sigma_schedule
@@ -114,10 +133,19 @@ class MiniMaxH3Model:
             if edit is not None:
                 row[mask], target_timesteps = edit.prepare(row[mask], t, c, sigma=sigma)
             prepared.append((row, target_timesteps))
-        return rows, prepared, times, cond
+        return _PreparedEvaluation(rows, prepared, times, cond, tuple(float(sigma) for sigma in evaluation.sigmas))
 
     def to_denoised(self, prepared, velocities):
-        rows, model_rows, times, _ = prepared
+        rows, model_rows, times = prepared[:3]
+        if self.grid_sigma_x0:
+            x0 = tuple(
+                row.index_select(0, index) + sigma * v.float().index_select(0, index)
+                for row, index, sigma, v in zip(rows, self.indices, prepared.sigmas, velocities, strict=True)
+            )
+            for x, pin in zip(x0, self.pins or (None, None), strict=True):
+                if pin is not None:
+                    x[pin[0]] = pin[1]
+            return x0
         return tuple(
             minimax_h3_rf_v_to_x0(
                 row.index_select(0, index),
@@ -238,7 +266,7 @@ class MiniMaxH3ModelBatch:
                     return [self([e])[0] for e in evaluations]
             prepared = [m.prepare(e) for m, e in zip(models, evaluations, strict=True)]
             if len(models) == 1:
-                _, rows, times, cond = prepared[0]
+                rows, times, cond = prepared[0].model_rows, prepared[0].times, prepared[0].cond
                 kwargs = models[0].branch.forward_kwargs(
                     video_rows=rows[0][0],
                     audio_rows=rows[1][0],
