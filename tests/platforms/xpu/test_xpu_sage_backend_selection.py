@@ -21,11 +21,11 @@ _PVC_CAPABILITY = {"architecture": 13136561920, "version": "12.60.7", "name": "I
 def _make_fake_deepklox(*, with_v2: bool = True) -> types.ModuleType:
     pkg = types.ModuleType("deepklox")
     pkg.__spec__ = ModuleSpec("deepklox", loader=None)
-    pkg.sageattn = lambda *args, **kwargs: None
+    setattr(pkg, "sageattn", lambda *args, **kwargs: None)
     c_mod = types.ModuleType("deepklox._C")
     if with_v2:
-        c_mod.sageattn_v2 = lambda *args, **kwargs: None
-    pkg._C = c_mod
+        setattr(c_mod, "sageattn_v2", lambda *args, **kwargs: None)
+    setattr(pkg, "_C", c_mod)
     return pkg
 
 

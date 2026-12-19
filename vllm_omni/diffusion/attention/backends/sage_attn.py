@@ -86,6 +86,8 @@ if current_omni_platform.is_xpu():
                 if getattr(_ark_mod, "xpu_lib", None) is None:
                     raise ImportError("auto_round_kernel XPU extension failed to load")
                 xpu_sageattn = _ark_mod.sagev1
+            if xpu_sageattn is None:
+                raise ImportError("auto_round_kernel sagev1 is unavailable")
             _sagev1_params = inspect.signature(xpu_sageattn).parameters
             _sagev1_has_tensor_layout = "tensor_layout" in _sagev1_params
             _sagev1_scale_param = "sm_scale" if "sm_scale" in _sagev1_params else "scale"

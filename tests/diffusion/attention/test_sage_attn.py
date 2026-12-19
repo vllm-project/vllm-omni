@@ -401,15 +401,13 @@ def xpu_deepklox_sage_backend(sage_backend, monkeypatch):
     backend, _ = sage_backend
     pkg = types.ModuleType("deepklox")
     pkg.__spec__ = ModuleSpec("deepklox", loader=None)
-    pkg.sageattn = lambda *args, **kwargs: pytest.fail("unexpected DeepKLOX Sage kernel call")
+    setattr(pkg, "sageattn", lambda *args, **kwargs: pytest.fail("unexpected DeepKLOX Sage kernel call"))
     c_mod = types.ModuleType("deepklox._C")
-    c_mod.sageattn_v2 = lambda *args, **kwargs: None
-    pkg._C = c_mod
+    setattr(c_mod, "sageattn_v2", lambda *args, **kwargs: None)
+    setattr(pkg, "_C", c_mod)
     monkeypatch.setitem(sys.modules, "deepklox", pkg)
-    monkeypatch.setattr(backend, "xpu_deepklox_sageattn", pkg.sageattn)
-    monkeypatch.setattr(
-        backend, "_sage_xpu_kernel_variant", lambda query: backend._XPU_DEEPKLOX_SAGE_V2_KERNEL_VARIANT
-    )
+    monkeypatch.setattr(backend, "xpu_deepklox_sageattn", getattr(pkg, "sageattn"))
+    monkeypatch.setattr(backend, "_sage_xpu_kernel_variant", lambda query: backend._XPU_DEEPKLOX_SAGE_V2_KERNEL_VARIANT)
     monkeypatch.setattr(backend.SageAttentionImpl, "_should_use_xpu_deepklox", lambda self, query: True)
     return backend, pkg
 
@@ -417,9 +415,7 @@ def xpu_deepklox_sage_backend(sage_backend, monkeypatch):
 @pytest.mark.parametrize("head_size", [64, 128, 256])
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("causal", [False, True])
-def test_xpu_deepklox_sage_v2_mxfp8_dispatch_and_compile(
-    xpu_deepklox_sage_backend, tmp_path, head_size, dtype, causal
-):
+def test_xpu_deepklox_sage_v2_mxfp8_dispatch_and_compile(xpu_deepklox_sage_backend, tmp_path, head_size, dtype, causal):
     backend, pkg = xpu_deepklox_sage_backend
     marker = tmp_path / "deepklox_kernel"
     marker.write_text("loaded")

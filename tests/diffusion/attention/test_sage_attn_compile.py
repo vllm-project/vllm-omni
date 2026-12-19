@@ -173,9 +173,7 @@ def test_real_xpu_deepklox_sage_v2_production_attention_and_prefix_slicing(monke
     for length, valid_kv in ((128, None), (256, 193), (128, None)):
         q, k, v = (torch.randn(1, length, 8, 128, device="xpu", dtype=torch.bfloat16) for _ in range(3))
         metadata = AttentionMetadata(extra={"valid_kv_length": valid_kv}) if valid_kv is not None else None
-        path = layer.resolve_execution_path(
-            ExecutionContext(platform="xpu", require_fullgraph=True), q, k, v, metadata
-        )
+        path = layer.resolve_execution_path(ExecutionContext(platform="xpu", require_fullgraph=True), q, k, v, metadata)
         assert path.support.status is SupportStatus.SUPPORTED
         eager = layer(q, k, v, metadata)
         out = compiled(q, k, v, metadata)
