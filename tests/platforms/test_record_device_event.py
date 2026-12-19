@@ -155,7 +155,6 @@ class TestNPUOmniPlatformRecordDeviceEvent:
         assert NPUOmniPlatform.record_device_event.__func__ is OmniPlatform.record_device_event.__func__
 
     @hardware_test(res={"npu": "A2"})
-
     def test_recorded_event_orders_side_stream_d2h(self):
         """On-device: the event must make a side-stream D2H wait for compute."""
         import torch
