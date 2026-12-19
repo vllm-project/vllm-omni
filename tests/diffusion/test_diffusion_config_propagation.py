@@ -414,6 +414,11 @@ def test_vae_spatial_temporal_chunk_size_roundtrip():
     )
 
 
+def test_vae_tile_per_rank_roundtrip():
+    assert _roundtrip_diffusion_config(model="x").vae_tile_per_rank is False
+    assert _roundtrip_diffusion_config(model="x", vae_tile_per_rank=True).vae_tile_per_rank is True
+
+
 @pytest.mark.parametrize("value", [0, -1, True, 1.5, "4"])
 def test_invalid_vae_spatial_temporal_chunk_size(value):
     with pytest.raises(ValueError, match="vae_spatial_temporal_chunk_size"):
