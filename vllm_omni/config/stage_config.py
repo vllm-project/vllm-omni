@@ -1072,12 +1072,8 @@ class DeployConfig:
     """
 
     def has_explicit_speculation(self, stage_id: int, default_name: str | None) -> bool:
-        from vllm_omni.platforms import current_omni_platform
-
-        sources = getattr(self, "_speculation_sources", {})
-        platform = (current_omni_platform.device_name or "").lower()
-        default = (_DEPLOY_DIR / default_name).resolve() if default_name else None
-        return any(sources[key] != default for key in ((None, stage_id), (platform, stage_id)) if key in sources)
+        source = getattr(self, "_effective_speculation_sources", {}).get(stage_id)
+        return source is not None and (not default_name or source != (_DEPLOY_DIR / default_name).resolve())
 
     # Async chunk's default depends on whether or not the pipeline supports it.
     async_chunk: bool | None = None
@@ -1670,6 +1666,9 @@ def _apply_platform_overrides(
     platform_stages = platform_section.get("stages", []) if platform_section else []
     base_by_id = {s.stage_id: s for s in deploy.stages}
 
+    sources = getattr(deploy, "_speculation_sources", {})
+    effective = {sid: sources.get((None, sid)) for sid in base_by_id}
+    object.__setattr__(deploy, "_effective_speculation_sources", effective)
     for ps in platform_stages:
         base = base_by_id.get(ps["stage_id"])
         if base is None:
@@ -1677,6 +1676,8 @@ def _apply_platform_overrides(
         po = _extract_platform_overrides(ps)
         _validate_gpu_memory_utilization_mapping(po.overrides.get("gpu_memory_utilization"), stage_id=base.stage_id)
         resolved_defaults = _resolve_platform_engine_defaults(base.engine_extras, po.overrides)
+        if "speculative_config" in po.overrides or "speculative_config" in (po.overrides.get("engine_extras") or {}):
+            effective[base.stage_id] = sources.get((platform, base.stage_id))
         if po.devices is not None:
             base.devices = po.devices
         if po.env is not None:

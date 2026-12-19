@@ -722,6 +722,7 @@ def test_platform_connector_overlay_preserves_inherited_options(tmp_path, monkey
         ),
         ("npu", _DEPLOY, {}, "yaml_spec", True),
         ("npu", _DEPLOY, {}, "yaml_inherited", True),
+        ("npu", _DEPLOY, {}, "yaml_shadowed", True),
         ("npu", _DEPLOY, {}, "unsupported", True),
         ("npu", _DEPLOY, {}, "yaml_cap", True),
         ("npu", _DEPLOY, {"stage_0_enforce_eager": True}, "explicit", True),
@@ -754,12 +755,15 @@ def test_duplex_preparation_defaults_follow_resolved_placement(
         lambda device: device == 0 and deployment != "unsupported",
     )
     path = Path(get_deploy_config_path(deploy_name))
-    if deployment in ("yaml_spec", "yaml_inherited"):
+    if deployment in ("yaml_spec", "yaml_inherited", "yaml_shadowed"):
         overlay: dict = {"base_config": str(path)}
-        if deployment == "yaml_spec":
+        if deployment != "yaml_inherited":
             stock = yaml.safe_load(path.read_text(encoding="utf-8"))
             spec = next(s["speculative_config"] for s in stock["platforms"]["npu"]["stages"] if s["stage_id"] == 0)
-            overlay["platforms"] = {"npu": {"stages": [{"stage_id": 0, "speculative_config": spec}]}}
+            if deployment == "yaml_shadowed":
+                overlay["stages"] = [{"stage_id": 0, "speculative_config": {**spec, "num_speculative_tokens": 5}}]
+            else:
+                overlay["platforms"] = {"npu": {"stages": [{"stage_id": 0, "speculative_config": spec}]}}
         path = tmp_path / deploy_name
         path.write_text(yaml.safe_dump(overlay), encoding="utf-8")
     if deployment == "yaml_cap":
@@ -801,8 +805,11 @@ def test_duplex_preparation_defaults_follow_resolved_placement(
         assert compilation.max_prefill_cudagraph_capture_tokens == 128
         assert compilation.cudagraph_mode is CUDAGraphMode.FULL_DECODE_ONLY
         assert compilation.prefill_cudagraph_capture_token_sizes is None
-    use_full_profile = prepared and deployment in ("default", "yaml_spec", "yaml_inherited")
-    if deployment == "yaml_spec":
+    use_full_profile = prepared and deployment in ("default", "yaml_spec", "yaml_inherited", "yaml_shadowed")
+    if deployment == "yaml_shadowed":
+        assert original_spec == spec
+        assert engine_args.get("speculative_config") is None
+    elif deployment == "yaml_spec":
         assert engine_args["speculative_config"] == spec
     elif "stage_0_speculative_config" in cli_overrides:
         assert engine_args["speculative_config"] == cli_overrides["stage_0_speculative_config"]
