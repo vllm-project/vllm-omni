@@ -17,7 +17,7 @@ MESSAGES = [{"role": "user", "content": "Hi"}]
 
 def _chat_params(**request):
     """Build chat params as the server does, including its template defaults."""
-    params = ChatCompletionRequest(messages=MESSAGES, **request).build_chat_params(None, "auto")
+    params = ChatCompletionRequest(messages=MESSAGES, **request).build_chat_params()
     return params.with_defaults({"cohere_format": "cmd4"})
 
 

@@ -9,6 +9,7 @@ from typing import Any
 
 import pytest
 from vllm import SamplingParams
+from vllm.renderers.types import ChatTemplateConfig
 
 import vllm_omni.entrypoints.openai.serving_chat as serving_chat_module
 from vllm_omni.entrypoints.openai.serving_chat import OmniOpenAIServingChat
@@ -108,13 +109,19 @@ def _build_chat(monkeypatch, engine):
     chat._diffusion_mode = False
     chat.engine_client = engine
     chat.models = SimpleNamespace(model_name=lambda lora_request: "glm-image")
-    chat.renderer = SimpleNamespace(get_tokenizer=lambda: None)
+    # Upstream moved the startup chat-template settings onto the renderer's
+    # ChatTemplateConfig; OmniOpenAIServingChat reads them back from there.
+    chat.renderer = SimpleNamespace(
+        get_tokenizer=lambda: None,
+        chat_template_config=ChatTemplateConfig(
+            chat_template=None,
+            chat_template_content_format="openai",
+            trust_request_chat_template=False,
+        ),
+    )
     chat.online_renderer = SimpleNamespace(validate_chat_template=lambda **kwargs: None)
     chat.parser_cls = None
     chat.use_harmony = False
-    chat.chat_template = None
-    chat.chat_template_content_format = "openai"
-    chat.trust_request_chat_template = False
     chat.enable_prompt_tokens_details = False
     chat.request_logger = None
     monkeypatch.setattr(chat, "_input_modalities", lambda messages: ["image"])
