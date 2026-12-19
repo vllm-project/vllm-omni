@@ -110,6 +110,19 @@ outputs were byte-identical and full decode passed. This is evidence for host
 CPU response encoding. Actual gains depend on the CPU and runtime, and should
 not be interpreted as GPU, DiT, or stage 0 speedups.
 
+## FP32 VAE construction
+
+The loader constructs the pipeline under the engine's BF16 default dtype, so the
+video and audio VAEs, whose checkpoint contract is FP32, are first built in BF16
+and only then cast to FP32: their FP32 weights and construction-time constants,
+such as the audio VAE's BigVGAN anti-aliasing filters, are rounded on the way.
+`--additional-config '{"minimax_h3_vae_build_fp32": true}'` builds both VAEs
+under an FP32 default dtype instead, for reference encoding and for video and
+audio decoding. It is off by default, which keeps existing outputs unchanged.
+With a separate encoder stage, reference encoding runs in that stage's
+encode-only VAEs, which are already built in FP32, so the option only changes
+decoding there.
+
 ## Start a server
 
 Pass the repository ID directly. The pipeline uses `FL2VA` for model discovery
