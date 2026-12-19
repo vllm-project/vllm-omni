@@ -213,7 +213,6 @@ _REJECTED_OVERRIDES = [
     {"lora_request": LoRARequest("other", 3, "/unused")},
     {"num_outputs_per_prompt": 2},
     {"num_outputs_per_prompt": 10},
-    {"extra_args": {"continue_from": "clip-123"}},
     {"extra_args": {"long_video": True}},
 ]
 
@@ -231,6 +230,8 @@ _ACCEPTED_OVERRIDES = [
     {"quality": "lossless"},
     {"num_outputs_per_prompt": 1},
     {"extra_args": {"long_video": True, "long_video_mode": "full"}},
+    {"extra_args": {"continue_from": "clip-123", "continuation_pin": "video"}},
+    {"extra_args": {"continue_from": "clip-123", "continue_into": "clip-456"}},
 ]
 
 
@@ -726,7 +727,7 @@ def test_base_build_inputs_unchanged_without_pika():
         audio_condition=None,
         ref_audio_t=None,
     )
-    assert inputs["noise_source"] is None and inputs["sampler"] == "euler"
+    assert inputs["noise_source"] is None and inputs["pins"] is None and inputs["sampler"] == "euler"
     video, audio = pipe._initial_noise(seed=5, latent_t=2, latent_h=4, latent_w=6, audio_t=3)
     torch.testing.assert_close(inputs["video_rows"], video, rtol=0, atol=0)
     torch.testing.assert_close(inputs["audio_rows"], audio, rtol=0, atol=0)
@@ -778,6 +779,79 @@ def _plain_inputs(pipe, **overrides):
     )
 
 
+@pytest.mark.parametrize("pin_audio", [False, True])
+def test_pika_continuation_pins_hold_x0_rows_and_skip_latent_edits(pin_audio):
+    from vllm_omni.diffusion.models.minimax_h3.continuation import pin_args
+    from vllm_omni.diffusion.models.minimax_h3.packed_tokens import (
+        minimax_h3_pack_audio_latent,
+        minimax_h3_patchify_video_latent,
+    )
+
+    model = _RecordingModel()
+    pipe = _step_pipeline(model)
+    pipe._pika_spec = _spec()
+    generator = torch.Generator().manual_seed(11)
+    tail = torch.randn(1, 24, 1, 4, 6, generator=generator)
+    audio_tail = torch.randn(2, 32, 2, generator=generator) if pin_audio else None
+    inputs = _plain_inputs(pipe, **pin_args({"latent_t": 2, "audio_t": 3}, tail, audio_tail))
+    assert inputs["video_edit"] is None and inputs["audio_edit"] is None
+    video_pin, audio_pin = inputs["pins"]
+    clean = minimax_h3_patchify_video_latent(tail, patch_size=(1, 2, 2))
+    assert torch.equal(video_pin[0], torch.arange(6)) and torch.equal(video_pin[1], clean)
+    if pin_audio:
+        packed = minimax_h3_pack_audio_latent(audio_tail)
+        assert torch.equal(audio_pin[0], torch.tensor([0, 1, 3, 4]))
+        assert torch.equal(audio_pin[1], packed)
+    else:
+        assert audio_pin is None
+    branch = inputs["branch"]
+    update, audio_update = branch.update_mask, branch.audio_update_mask
+    video, audio = minimax_h3_denoise_loop(
+        model=model,
+        positive=branch,
+        initial_video_rows=inputs["video_rows"],
+        initial_audio_rows=inputs["audio_rows"],
+        keyframe_cond_rows=inputs["cond_anchor"],
+        sigmas_video=inputs["sigmas_video"],
+        sigmas_audio=inputs["sigmas_audio"],
+        device=torch.device("cpu"),
+        sampler=inputs["sampler"],
+        noise_source=inputs["noise_source"],
+        pins=inputs["pins"],
+    )
+    assert torch.equal(video[update][:6], clean)
+    if pin_audio:
+        assert torch.equal(audio[audio_update][audio_pin[0]], audio_pin[1])
+    reference = _noise()
+    sv, sa = pika_sigmas(12.0), pika_sigmas(3.0)
+    rows_v, rows_a = inputs["video_rows"][update].clone(), inputs["audio_rows"][audio_update].clone()
+    for i, call in enumerate(model.calls):
+        torch.testing.assert_close(call["video_rows"][update], rows_v, rtol=0, atol=0)
+        torch.testing.assert_close(call["audio_rows"][audio_update], rows_a, rtol=0, atol=0)
+        x0_v = rows_v + sv[i] * call["video_out"][update].float()
+        x0_a = rows_a + sa[i] * call["audio_out"][audio_update].float()
+        x0_v[:6] = clean
+        if pin_audio:
+            x0_a[audio_pin[0]] = audio_pin[1]
+        eps = reference.draw(i, (x0_v if sv[i + 1] else None, x0_a if sa[i + 1] else None))
+        rows_v = renoise_step(x0_v, eps[0], sigma_next=sv[i + 1])
+        rows_a = renoise_step(x0_a, eps[1], sigma_next=sa[i + 1])
+    torch.testing.assert_close(video[update], rows_v, rtol=0, atol=0)
+    torch.testing.assert_close(audio[audio_update], rows_a, rtol=0, atol=0)
+
+
+def test_pika_edit_pins_take_only_binary_restore_masks():
+    pipe = _step_pipeline(_SegmentMeanModel())
+    pipe._pika_spec = _spec()
+    edit = {
+        "video_edit_clean_rows": torch.zeros(12, 96),
+        "video_edit_mask_rows": torch.ones(12),
+        "video_edit_restore_mask_rows": torch.tensor([0.0] * 6 + [0.5] * 6),
+    }
+    with pytest.raises(OmniClientError, match="latent editing"):
+        _plain_inputs(pipe, **edit)
+
+
 def test_pika_refuses_real_latent_edits():
     pipe = _step_pipeline(_SegmentMeanModel())
     pipe._pika_spec = _spec()
@@ -800,14 +874,25 @@ def _pika_pipeline():
     return pipeline, calls
 
 
-def test_pika_refuses_continue_from():
+def test_pika_chains_continue_from_and_continue_into_under_its_contract():
     from .test_minimax_h3_latent_cache import _conditioning, _run
 
     pipeline, calls = _pika_pipeline()
+    chain = {"continuation_pin": "video"}
     _run(pipeline, _conditioning("ref2va", 124), {"latent_cache_key": "h0"})
-    with pytest.raises(OmniClientError, match="continue_from is not supported"):
-        _run(pipeline, _conditioning("ref2va", 124), {"latent_cache_key": "h1", "continue_from": "h0"})
-    assert len(calls) == 1 and calls[0]["sampler"] == RENOISE_SAMPLER
+    _run(pipeline, _conditioning("ref2va", 124), {"latent_cache_key": "h1", "continue_from": "h0", **chain})
+    _run(pipeline, _conditioning("ref2va", 124), {"latent_cache_key": "h2", "continue_from": "h1", **chain})
+    _run(
+        pipeline,
+        _conditioning("ref2va", 124),
+        {"latent_cache_key": "h1b", "continue_from": "h0", "continue_into": "h2", **chain},
+    )
+    for call in calls:
+        assert call["sampler"] == RENOISE_SAMPLER and call["num_steps"] == 6
+        assert (call["video_shift"], call["audio_shift"]) == (12.0, 3.0)
+    assert [call.get("temporal_offset") for call in calls] == [None, 170.0, 340.0, 170.0]
+    assert calls[1]["video_edit_clean_rows"] is not None and calls[1]["audio_edit_clean_rows"] is None
+    assert [block["frame_index"] for block in calls[3]["guide_blocks"]] == [0, 102]
 
 
 @pytest.mark.parametrize(

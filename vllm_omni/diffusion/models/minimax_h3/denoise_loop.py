@@ -33,7 +33,7 @@ from vllm_omni.platforms import current_omni_platform
 from .latent_mask import MiniMaxH3LatentEdit
 from .packed_sequence import MINIMAX_H3_SEQ_ALIGN
 from .reference_isolation import MiniMaxH3ReferenceIsolation, reference_isolation_enabled
-from .sampling import MiniMaxH3Model, MiniMaxH3ModelBatch
+from .sampling import MiniMaxH3Model, MiniMaxH3ModelBatch, X0Pins
 
 MINIMAX_H3_IMGVID_COND_TIMESTEP = 0.999
 # ref2va audio reference anchor timestep
@@ -502,6 +502,7 @@ def minimax_h3_denoise_loop(
     keep_steps: int | None = None,
     base_cond_rows: torch.Tensor | None = None,
     noise_source: RenoiseNoiseSource | None = None,
+    pins: X0Pins | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Run the full denoise loop; returns final (video_rows, audio_rows).
 
@@ -604,6 +605,7 @@ def minimax_h3_denoise_loop(
             (video_edit, audio_edit),
             (imgvid_cond_noise_aug_for_inference, audio_cond_noise_aug_for_inference),
             grid_sigma_x0=noise_source is not None,
+            pins=pins,
         )
         state = SamplingState(
             (video_rows[update], audio_rows[audio_update]), (sigmas_video, sigmas_audio), history=noise_source
