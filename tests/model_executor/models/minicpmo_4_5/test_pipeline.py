@@ -53,6 +53,7 @@ _DEPLOY_DIR = Path(__file__).resolve().parents[4] / "vllm_omni" / "deploy"
 _DEPLOY_LAYOUTS = {
     "minicpmo_4_5.yaml": ["0", "0", "0"],
     "minicpmo_4_5_duplex_1e1pd.yaml": ["0", "0", "0"],
+    "minicpmo_4_5_duplex_stream.yaml": ["0", "0", "0"],
     "minicpmo_4_5_2device.yaml": ["0", "1", "1"],
     "minicpmo_4_5_3gpu.yaml": ["0", "1", "2"],
     "minicpmo_4_5_8x4090.yaml": ["0,1,2,3", "4", "5"],
@@ -179,6 +180,7 @@ class TestDeployTopology:
             "minicpmo_4_5_3gpu.yaml",
             "minicpmo_4_5_turn.yaml",
             "minicpmo_4_5_duplex_1e1pd.yaml",
+            "minicpmo_4_5_duplex_stream.yaml",
             "minicpmo_4_5_duplex_h200.yaml",
             "minicpmo_4_5_live.yaml",
         }
@@ -198,7 +200,7 @@ class TestDeployTopology:
         pipeline = OMNI_PIPELINES[deploy.pipeline]
         stages = merge_pipeline_deploy(pipeline, deploy)
 
-        single_gpu = filename in {"minicpmo_4_5.yaml", "minicpmo_4_5_duplex_1e1pd.yaml"}
+        single_gpu = devices == ["0", "0", "0"]
         cuda_replicas = platform == "cuda" and single_gpu
         npu_replicas = platform == "npu" and filename == "minicpmo_4_5_2device.yaml"
         expected_devices = ["0", "0", "0,0"] if cuda_replicas else devices
