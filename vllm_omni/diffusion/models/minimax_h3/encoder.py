@@ -43,6 +43,7 @@ import torch.nn.functional as F
 from vllm.logger import init_logger
 from vllm.model_executor.layers.linear import LinearBase, UnquantizedLinearMethod
 from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
+from vllm.utils.platform_utils import is_pin_memory_available
 
 from vllm_omni.diffusion.layers.norm import RMSNorm as DiffusionRMSNorm
 from vllm_omni.diffusion.models.minimax_h3.qwen3vl_offload import Qwen3VLBlockOffloader
@@ -1318,7 +1319,8 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
         return PinnedModuleStager(
             modules,
             self.device_target,
-            pin_memory=pin_memory,
+            pin_memory=pin_memory and is_pin_memory_available(),
+            fallback_to_pageable=True,
             cache_retention=BoundedAllocatorCache(self.device_target),
             retain_device_storage=False,
         )

@@ -67,6 +67,30 @@ def _aliased_modules() -> tuple[nn.Module, nn.Module]:
     return left, right
 
 
+def test_pageable_fallback_requires_opt_in_and_preserves_aliases(patched_runtime, mocker):
+    left, right = _aliased_modules()
+    modules = (left, right)
+    device = torch.device("cpu")
+    mocker.patch.object(residency_module.current_omni_platform, "is_rocm", return_value=False)
+    mocker.patch.object(torch.Tensor, "is_pinned", return_value=False)
+    pin = mocker.patch.object(torch.Tensor, "pin_memory", side_effect=MemoryError("pin failed"))
+    with pytest.raises(MemoryError, match="pin failed"):
+        PinnedModuleStager(modules, device)
+
+    master = left.weight.data_ptr()
+    expected = right.weight.detach().clone()
+    stager = PinnedModuleStager(modules, device, fallback_to_pageable=True)
+    for _ in range(2):
+        stager.load()
+        assert left.weight.data_ptr() != master
+        assert left.weight[1].data_ptr() == right.weight[0].data_ptr()
+        torch.testing.assert_close(right.weight, expected)
+        stager.offload()
+        assert left.weight.data_ptr() == master
+        torch.testing.assert_close(right.weight, expected)
+    assert pin.call_count == 2
+
+
 @pytest.mark.parametrize("inference_parameter", [False, True])
 def test_inference_staging_preserves_parameter_version_tracking(patched_runtime, mocker, inference_parameter):
     with torch.inference_mode(inference_parameter):

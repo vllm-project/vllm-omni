@@ -10,6 +10,7 @@ from vllm_omni.diffusion.models.minimax_h3 import pipeline_minimax_h3
 from vllm_omni.diffusion.models.minimax_h3.encoder import MiniMaxH3Qwen3VLEncoder
 from vllm_omni.diffusion.models.minimax_h3.encoder_config import encoder_weight_transfer
 from vllm_omni.diffusion.models.minimax_h3.pipeline_minimax_h3 import MiniMaxH3Pipeline
+from vllm_omni.diffusion.offloader import module_residency
 from vllm_omni.diffusion.offloader.module_residency import BoundedAllocatorCache
 from vllm_omni.diffusion.offloader.sequential_backend import (
     SequentialOffloadHook,
@@ -109,9 +110,40 @@ def test_prepare_stages_all_weights_without_device_retention(mocker, encoder):
         ],
         encoder.device_target,
         pin_memory=False,
+        fallback_to_pageable=True,
         cache_retention=cache,
         retain_device_storage=False,
     )
+
+
+@pytest.mark.parametrize("available", [False, True])
+def test_encoder_optional_pinning_preserves_pageable_masters(mocker, encoder, available):
+    mocker.patch.object(module_residency, "current_omni_platform", is_rocm=lambda: False)
+    mocker.patch.object(torch.Tensor, "is_pinned", return_value=False)
+    mocker.patch.object(encoder_module, "is_pin_memory_available", return_value=available)
+    original = [p.data_ptr() for p in encoder.parameters()]
+    pin = mocker.patch.object(
+        torch.Tensor,
+        "pin_memory",
+        side_effect=[
+            encoder.vision.patch_embed.weight.detach().clone().view(torch.uint8).flatten(),
+            RuntimeError("MallocHost failed"),
+        ],
+    )
+    stager = encoder.prepare_weight_offload(pin_memory=True)
+    assert pin.call_count == (2 if available else 0)
+    assert [p.data_ptr() for p in encoder.parameters()] == original
+    assert stager.cache_retention is not None
+    assert not stager.retain_device_storage
+
+
+def test_encoder_pinning_propagates_unrelated_errors(mocker, encoder):
+    mocker.patch.object(module_residency, "current_omni_platform", is_rocm=lambda: False)
+    mocker.patch.object(encoder_module, "is_pin_memory_available", return_value=True)
+    mocker.patch.object(torch.Tensor, "is_pinned", return_value=False)
+    mocker.patch.object(torch.Tensor, "pin_memory", side_effect=RuntimeError("invalid device"))
+    with pytest.raises(RuntimeError, match="invalid device"):
+        encoder.prepare_weight_offload(pin_memory=True)
 
 
 @pytest.mark.parametrize("block_offload", [False, True])

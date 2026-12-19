@@ -468,6 +468,7 @@ class PinnedModuleStager:
         copy_stream: Any | None = None,
         cache_retention: BoundedAllocatorCache | None = None,
         retain_device_storage: bool = False,
+        fallback_to_pageable: bool = False,
         _prepared_groups: list[_StorageGroup] | None = None,
     ) -> None:
         modules = (module,) if isinstance(module, nn.Module) else tuple(module)
@@ -485,6 +486,7 @@ class PinnedModuleStager:
                 modules,
                 pin_memory=pin_memory,
                 pack_pinned=pin_memory and current_omni_platform.is_rocm(),
+                fallback_to_pageable=fallback_to_pageable,
             )
         self._groups = _prepared_groups
         self._device_storages: list[torch.Tensor] = []
@@ -520,6 +522,7 @@ class PinnedModuleStager:
         *,
         pin_memory: bool,
         pack_pinned: bool = False,
+        fallback_to_pageable: bool = False,
     ) -> list[_StorageGroup]:
         source_groups = _collect_source_groups(modules)
         try:
@@ -528,15 +531,14 @@ class PinnedModuleStager:
                 pin_memory=pin_memory,
                 pack_pinned=pack_pinned,
                 non_blocking=pack_pinned,
+                optional_pinning=fallback_to_pageable,
             )
+        except _PinnedMasterAllocationError:
+            logger.warning("Cannot pin CPU weights; using pageable masters for this stager.")
+            pin_memory = False
         except _PinnedSlabAllocationError:
             logger.debug("Packed pinned-host allocation failed; using separate pinned masters", exc_info=True)
-            return _copy_groups_to_cpu(
-                source_groups,
-                pin_memory=pin_memory,
-                pack_pinned=False,
-                non_blocking=False,
-            )
+        return _copy_groups_to_cpu(source_groups, pin_memory=pin_memory, pack_pinned=False, non_blocking=False)
 
     @staticmethod
     def _view(backing: torch.Tensor, binding: _TensorBinding) -> torch.Tensor:

@@ -196,7 +196,9 @@ Notes:
   during offload setup, after the initial DiT offload when selected. Budget
   host RAM for one copy of that rank's encoder weights throughout the
   pipeline lifetime, including while the encoder is on the NPU. With CPU
-  pinning enabled, this storage uses page-locked RAM. Allow extra headroom
+  pinning enabled, this storage uses page-locked RAM. If pinning is unavailable
+  or pinned memory runs out, the encoder uses pageable CPU weights and
+  blocking transfers for unpinned weights. Allow extra headroom
   for temporary copies during initialization. The required size depends on
   the checkpoint, dtype and text encoder TP degree.
 - The MiniMax-H3 encoder's object payloads no longer cross HCCL: they travel
