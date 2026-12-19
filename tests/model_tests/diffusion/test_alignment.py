@@ -57,13 +57,13 @@ EXCLUDED_MODELS = [
     "MiniMaxH3Pipeline",
     "MiniMaxH3ModularPipeline",
     "RegenerateH3Pipeline",
+    "PH3ImageModularPipeline",
     # Needs the full MiniMax-H3-Image checkpoint (126 GiB); covered by
     # tests/diffusion/models/minimax_h3/test_minimax_h3_image*.py.
     "MiniMaxH3ImagePipeline",
     # Decoder-only stage consumes upstream latents; covered by H3 decoder
     # handoff tests and real-checkpoint disaggregated E2E validation.
     "MiniMaxH3DecoderPipeline",
-    "PH3ImageModularPipeline",
     "StableAudioPipeline",
     # Loads a single upstream model.safetensors + T5Gemma, no diffusers tiny
     # config; covered by the gated-checkpoint offline/online E2E tests.
