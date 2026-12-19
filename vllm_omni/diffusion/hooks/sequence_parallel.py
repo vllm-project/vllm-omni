@@ -575,7 +575,11 @@ class SequenceParallelGatherHook(ModelHook):
 
     def post_forward(self, module: nn.Module, output: Any) -> Any:
         """Gather outputs after forward and remove padding if applied."""
-        from vllm_omni.diffusion.forward_context import get_forward_context, is_forward_context_available
+        from vllm_omni.diffusion.forward_context import (
+            get_forward_context,
+            get_ulysses_mode,
+            is_forward_context_available,
+        )
 
         is_tensor = isinstance(output, torch.Tensor)
 
@@ -588,6 +592,12 @@ class SequenceParallelGatherHook(ModelHook):
 
         if len(output) != len(self.metadata):
             raise ValueError(f"Expected {len(self.metadata)} outputs, got {len(output)}.")
+
+        equal_lengths = get_ulysses_mode(default="strict") == "strict" or (
+            is_forward_context_available()
+            and bool(get_forward_context()._sp_equal_pad_stack)
+            and get_forward_context()._sp_equal_pad_stack[-1]
+        )
 
         actually_gathered = False
 
@@ -603,7 +613,7 @@ class SequenceParallelGatherHook(ModelHook):
                 continue
 
             # Gather from all ranks
-            gathered = sp_gather(x, spm.gather_dim, validate=False)
+            gathered = sp_gather(x, spm.gather_dim, validate=equal_lengths)
 
             # Remove padding if it was applied
             original_seq_len = None
