@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 import json
+from dataclasses import replace
 from fnmatch import fnmatch
 from types import SimpleNamespace
 
@@ -195,14 +196,18 @@ def test_single_file_resolves_serving_stage_without_hub_discovery(
     monkeypatch.setattr(StageConfigFactory, "create_from_model", unexpected_discovery)
     path = tmp_path / filename
     save_file(checkpoint_tensors, path)
-    resolved = resolve_omni_config(
-        str(path),
-        trust_remote_code=False,
-        deploy_config_path=None,
-        cli_overrides={"model_class_name": selected_class},
-        stage_overrides=None,
-        strategy_config_path=None,
-    )
+
+    def resolve(model_class_name):
+        return resolve_omni_config(
+            str(path),
+            trust_remote_code=False,
+            deploy_config_path=None,
+            cli_overrides={"model_class_name": model_class_name},
+            stage_overrides=None,
+            strategy_config_path=None,
+        )
+
+    resolved = resolve(selected_class)
     assert len(resolved.stage_configs) == 1
     engine = object.__new__(AsyncOmniEngine)
     engine.model = str(tmp_path)
@@ -216,6 +221,11 @@ def test_single_file_resolves_serving_stage_without_hub_discovery(
     assert should_preserve_reference_image_size(od_config.model_class_name, model=str(path)) is (
         frontend_class is not None
     )
+    engine._config_resolution = replace(
+        resolved, stage_configs=(*resolved.stage_configs, *resolve("AnimaPipeline").stage_configs)
+    )
+    engine._diffusion_od_config_view = None
+    assert engine.get_diffusion_od_config().model_class_name == frontend_class
 
 
 @pytest.mark.parametrize(
@@ -578,8 +588,13 @@ def test_single_file_ref2va_loads_encoder_components_from_fl2va(tmp_path, checkp
     monkeypatch.setattr(pipeline_module, "MiniMaxH3Qwen3VLEncoder", record)
     monkeypatch.setattr(pipeline_module.Qwen2TokenizerFast, "from_pretrained", record)
     monkeypatch.setattr(pipeline_module.Qwen3VLProcessor, "from_pretrained", record)
-    pipeline_module.MiniMaxH3Pipeline(od_config=config)
-    assert [str(path) for path in loaded] == [str(root), str(root), str(root / "text_encoder")]
+    pipeline = pipeline_module.MiniMaxH3Pipeline(od_config=config)
+    assert loaded == [str(root), str(root), str(root / "text_encoder")]
+    assert [
+        (source.model_or_path, source.subfolder, source.revision)
+        for source in pipeline.weights_sources
+        if source.prefix == "text_encoder."
+    ] == [(str(root), "text_encoder", None)]
 
 
 def test_single_file_rejects_h3_pipeline_subclasses(tmp_path, checkpoint_tensors, monkeypatch):
