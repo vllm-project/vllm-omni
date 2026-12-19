@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import json
 import math
 import os
 import warnings
@@ -83,6 +84,30 @@ _SOURCE_IMAGE_ERROR = (
     "Unable to load multi_modal_data.image; expected a decodable image within 4096 * 4096 source pixels."
 )
 _ACTION_CONTROL_DIM = 32
+
+_TEXT_ENCODER_CONFIG_FILE = "text_encoder_config.json"
+_VAE_CONFIG_FILE = "vae_config.json"
+_TEXT_ENCODER_OVERRIDABLE = frozenset({"d_model", "d_kv", "d_ff", "num_layers", "num_heads", "vocab_size"})
+_VAE_OVERRIDABLE = frozenset({"base_dim", "decoder_base_dim"})
+_UMT5_XXL_CONFIG: dict[str, Any] = {
+    "d_model": 4096,
+    "d_kv": 64,
+    "d_ff": 10240,
+    "num_layers": 24,
+    "num_decoder_layers": 24,
+    "num_heads": 64,
+    "relative_attention_num_buckets": 32,
+    "relative_attention_max_distance": 128,
+    "dropout_rate": 0.1,
+    "layer_norm_epsilon": 1e-06,
+    "feed_forward_proj": "gated-gelu",
+    "is_encoder_decoder": True,
+    "pad_token_id": 0,
+    "eos_token_id": 1,
+    "vocab_size": 256384,
+    "tie_word_embeddings": False,
+    "scalable_attention": True,
+}
 
 
 def _wan_decode_cache_bytes(decoder: nn.Module, height: int, width: int, dtype: torch.dtype) -> int:
@@ -218,6 +243,44 @@ def _validate_local_model_files(model_path: str, *, vae_backend: str = "wan") ->
         missing.append("google/umt5-xxl/")
     if missing:
         raise FileNotFoundError("ABot-World checkpoint is incomplete; missing: " + ", ".join(missing))
+
+
+def _read_config_overrides(model_path: str, filename: str, allowed: frozenset[str]) -> dict[str, int]:
+    """Read an optional width-override sidecar from the checkpoint directory.
+
+    Released checkpoints ship no sidecar, so they keep the original UMT5-XXL and
+    Wan2.2 geometry. Reduced test checkpoints use one to declare smaller widths.
+    Only the positive-integer fields in ``allowed`` may be set; the VAE latent
+    contract and block layout stay fixed.
+
+    Raises:
+        ValueError: If the file is not a JSON object, sets a field outside
+            ``allowed``, or sets a value that is not a positive integer.
+    """
+    path = os.path.join(model_path, filename)
+    if not os.path.isfile(path):
+        return {}
+    with open(path) as f:
+        overrides = json.load(f)
+    if not isinstance(overrides, dict):
+        raise ValueError(f"{filename} must contain a JSON object.")
+    unknown = sorted(set(overrides) - allowed)
+    if unknown:
+        raise ValueError(f"{filename} may only set {sorted(allowed)}; got {unknown}.")
+    invalid = sorted(key for key, value in overrides.items() if type(value) is not int or value <= 0)
+    if invalid:
+        raise ValueError(f"{filename} fields must be positive integers; got {invalid}.")
+    return overrides
+
+
+def _umt5_encoder_config(model_path: str) -> UMT5Config:
+    """The original Wan UMT5-XXL encoder config, with optional sidecar overrides."""
+    return UMT5Config(
+        **{
+            **_UMT5_XXL_CONFIG,
+            **_read_config_overrides(model_path, _TEXT_ENCODER_CONFIG_FILE, _TEXT_ENCODER_OVERRIDABLE),
+        }
+    )
 
 
 def _convert_wan_umt5_encoder_state_dict(
@@ -506,26 +569,7 @@ class ABotWorldCausalPipeline(
     def _load_text_encoder(self, model: str, dtype: torch.dtype) -> UMT5EncoderModel:
         encoder_pth = os.path.join(model, "models_t5_umt5-xxl-enc-bf16.pth")
 
-        # Match the original Wan UMT5-XXL encoder checkpoint exactly.
-        config = UMT5Config(
-            d_model=4096,
-            d_kv=64,
-            d_ff=10240,
-            num_layers=24,
-            num_decoder_layers=24,
-            num_heads=64,
-            relative_attention_num_buckets=32,
-            relative_attention_max_distance=128,
-            dropout_rate=0.1,
-            layer_norm_epsilon=1e-06,
-            feed_forward_proj="gated-gelu",
-            is_encoder_decoder=True,
-            pad_token_id=0,
-            eos_token_id=1,
-            vocab_size=256384,
-            tie_word_embeddings=False,
-            scalable_attention=True,
-        )
+        config = _umt5_encoder_config(model)
 
         if not os.path.isfile(encoder_pth):
             raise FileNotFoundError(f"UMT5 encoder checkpoint not found at {encoder_pth}")
@@ -542,21 +586,23 @@ class ABotWorldCausalPipeline(
         # Load Wan2.2 VAE from bundled .pth (no HF fallback).
         vae_pth = os.path.join(model, "Wan2.2_VAE.pth")
         if os.path.isfile(vae_pth):
-            return self._load_vae_from_local_pth(vae_pth, dtype)
+            overrides = _read_config_overrides(model, _VAE_CONFIG_FILE, _VAE_OVERRIDABLE)
+            return self._load_vae_from_local_pth(vae_pth, dtype, config_overrides=overrides)
         raise FileNotFoundError(f"Wan2.2_VAE.pth not found at {vae_pth}")
 
     @staticmethod
-    def _load_vae_from_local_pth(vae_pth: str, dtype: torch.dtype) -> DistributedAutoencoderKLWan:
+    def _load_vae_from_local_pth(
+        vae_pth: str, dtype: torch.dtype, *, config_overrides: dict[str, Any] | None = None
+    ) -> DistributedAutoencoderKLWan:
         state_dict = torch.load(vae_pth, map_location="cpu", weights_only=True)
         if isinstance(state_dict, dict) and isinstance(state_dict.get("state_dict"), dict):
             state_dict = state_dict["state_dict"]
-        vae = DistributedAutoencoderKLWan.from_wan22_state_dict(state_dict).to(dtype=dtype)
+        vae = DistributedAutoencoderKLWan.from_wan22_state_dict(state_dict, config_overrides=config_overrides)
+        vae = vae.to(dtype=dtype)
         vae.init_distributed()
         return vae
 
     def _create_transformer(self, model: str) -> ABotWorldCausalTransformer3DModel:
-        import json
-
         config_path = os.path.join(model, "config.json")
         if os.path.isfile(config_path):
             with open(config_path) as f:
