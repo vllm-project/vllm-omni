@@ -6,6 +6,7 @@ import os
 import queue
 import signal
 import sys
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -72,7 +73,8 @@ def test_shutdown_survives_repeated_termination_signal(
     config.model_config = None
     config.logging_config = None
     process = multiprocessing.get_context("fork").Process(
-        target=StageEngineCoreProc.run_stage_core, kwargs={"vllm_config": config, "omni_stage_id": 0}
+        target=StageEngineCoreProc.run_stage_core,
+        kwargs={"vllm_config": config, "omni_stage_id": 0, "local_client": True},
     )
     process.start()
     try:
@@ -93,6 +95,102 @@ def test_shutdown_survives_repeated_termination_signal(
             except FileNotFoundError:
                 pass
         process.close()
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Requires Linux fork and device file locks")
+@pytest.mark.parametrize("local_client", [False, True], ids=["headless", "local"])
+def test_headless_device_lock_covers_only_engine_initialization(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mocker: MockerFixture, local_client: bool
+) -> None:
+    """Only a headless child should lock its own DP slice, and only until READY."""
+    from vllm_omni.engine import stage_engine_core_proc as module
+    from vllm_omni.engine import stage_phase_lock
+    from vllm_omni.platforms import current_omni_platform
+
+    monkeypatch.setenv(current_omni_platform.device_control_env_var, "4,7")
+    monkeypatch.setattr(stage_phase_lock, "device_init_lock_path", lambda device, _: str(tmp_path / str(device)))
+    other = stage_phase_lock.DevicePhaseLock([4], timeout_s=0)
+    peer = stage_phase_lock.DevicePhaseLock([7], timeout_s=0)
+
+    def construct(self: StageEngineCoreProc, **kwargs: object) -> None:
+        assert kwargs["local_client"] is local_client
+        with other.exclusive():
+            if local_client:
+                with peer.exclusive():
+                    pass
+            else:
+                with pytest.raises(stage_phase_lock.DeviceLockTimeoutError), peer.shared():
+                    pass
+
+    def run(self: StageEngineCoreProc) -> None:
+        with peer.exclusive():
+            (tmp_path / "running").touch()
+
+    mocker.patch.object(StageEngineCoreProc, "__init__", construct)
+    mocker.patch.object(StageEngineCoreProc, "run_busy_loop", run)
+    mocker.patch.object(StageEngineCoreProc, "shutdown")
+    mocker.patch.object(module, "maybe_register_config_serialize_by_value")
+    process = multiprocessing.get_context("fork").Process(
+        target=StageEngineCoreProc.run_stage_core,
+        kwargs={"vllm_config": VllmConfig(), "local_client": local_client, "local_dp_rank": 1},
+    )
+    process.start()
+    try:
+        process.join(timeout=15)
+        assert process.exitcode == 0
+        assert (tmp_path / "running").exists()
+    finally:
+        if process.is_alive():
+            process.kill()
+            process.join(timeout=5)
+        process.close()
+
+
+def test_headless_checks_legacy_device_lock_before_registration(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mocker: MockerFixture
+) -> None:
+    from vllm_omni.engine import stage_engine_startup, stage_init_utils
+    from vllm_omni.platforms import current_omni_platform
+
+    monkeypatch.setenv(current_omni_platform.device_control_env_var, "4,7")
+    monkeypatch.setattr(stage_init_utils, "device_init_lock_path", lambda device: str(tmp_path / str(device)))
+    legacy = tmp_path / "7"
+    legacy.touch(mode=0o600)
+    inode = legacy.stat().st_ino
+    real_open = os.open
+
+    def open_as_peer(path, flags, *args, **kwargs):
+        if path == str(legacy) and (flags & os.O_RDWR or not legacy.stat().st_mode & 0o004):
+            raise PermissionError(path)
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", open_as_peer)
+    register = mocker.patch.object(stage_engine_startup, "register_stage_with_omni_master")
+    manager = mocker.patch("vllm_omni.engine.stage_engine_core_proc_manager.StageEngineCoreProcManager")
+    config = VllmConfig()
+    config.parallel_config.data_parallel_size_local = 2
+    launch = partial(
+        stage_engine_startup.launch_headless_llm_replica,
+        vllm_config=config,
+        executor_class=UniProcExecutor,
+        log_stats=False,
+        omni_master_address="127.0.0.1",
+        omni_master_port=26000,
+        stage_id=1,
+        stage_config={},
+    )
+
+    with pytest.raises(PermissionError, match=r"7.*chmod a\+r"):
+        launch()
+    register.assert_not_called()
+    manager.assert_not_called()
+    assert not (tmp_path / "4").exists()
+
+    legacy.chmod(0o644)
+    launch()
+    register.assert_called_once()
+    manager.assert_called_once()
+    assert legacy.stat().st_ino == inode
 
 
 def test_ordered_abort_supports_scheduler_without_overflow_fences(mocker):
@@ -132,7 +230,7 @@ def test_input_stream_admission_error_does_not_enter_the_scheduler(mocker, unsup
     assert output.finished_requests == {"invalid"}
     assert output.outputs[0].finish_reason == FinishReason.ERROR
     assert output.outputs[0].stop_reason == reason
-    decoded = msgspec.msgpack.decode(msgspec.msgpack.encode(output), type=OmniEngineCoreOutputs)
+    decoded: OmniEngineCoreOutputs = msgspec.msgpack.decode(msgspec.msgpack.encode(output), type=OmniEngineCoreOutputs)
     assert decoded.finished_requests == {"invalid"}
     assert decoded.outputs[0].stop_reason == reason
 

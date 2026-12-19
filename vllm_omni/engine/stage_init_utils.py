@@ -1811,9 +1811,18 @@ def _open_existing_lock_file(lock_file: str) -> tuple[int, bool] | None:
     except PermissionError as exc:
         raise PermissionError(
             f"Device init lock {lock_file} exists but is not readable by this user "
-            f"({exc}). It coordinates GPU initialization across users, so it must stay "
-            "readable by all of them; have its owner remove it or chmod it to 0644."
+            f"({exc}). Ask the owner or administrator to verify the lock file and grant "
+            f"read access in place (chmod a+r {lock_file}). Do not delete or replace it "
+            "while other processes may hold locks on its inode."
         ) from exc
+
+
+def check_device_lock_access(device_ids: Sequence[int]) -> None:
+    """Check existing init locks without creating files or waiting for a peer."""
+    for device_id in device_ids:
+        existing = _open_existing_lock_file(device_init_lock_path(device_id))
+        if existing is not None:
+            os.close(existing[0])
 
 
 def open_device_lock_file(lock_file: str) -> tuple[int, bool]:
