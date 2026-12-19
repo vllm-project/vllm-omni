@@ -52,6 +52,7 @@ class Ming3RealtimeConnection(RealtimeConnection):
             },
         }
         self._messages: list[dict[str, Any]] = []
+        self._permitted_tool_calls: dict[str, dict[str, str]] = {}
         self._input_audio = bytearray()
         self._audio_started = False
         self._spoken_voice = None
@@ -125,9 +126,10 @@ class Ming3RealtimeConnection(RealtimeConnection):
                 if not isinstance(options, dict):
                     raise ValueError("response must be an object")
                 session = copy.deepcopy(self._session)
-                for key in ("instructions", "output_modalities", "max_output_tokens"):
+                for key in ("instructions", "output_modalities", "max_output_tokens", "tools", "tool_choice"):
                     if key in options:
-                        session[key] = options[key]
+                        session[key] = copy.deepcopy(options[key])
+                self._normalize_tool_config(session, "response")
                 if "audio" in options:
                     audio = options["audio"]
                     if not isinstance(audio, dict) or not isinstance(audio.get("output", {}), dict):
@@ -160,6 +162,11 @@ class Ming3RealtimeConnection(RealtimeConnection):
         for key in ("model", "instructions", "additional_information", "output_modalities", "max_output_tokens"):
             if key in update:
                 session[key] = update[key]
+        if "tools" in update:
+            session["tools"] = copy.deepcopy(update["tools"])
+        if "tool_choice" in update:
+            session["tool_choice"] = copy.deepcopy(update["tool_choice"])
+        self._normalize_tool_config(session, "session")
         # Retain compatibility with the upstream top-level model field.
         session["model"] = event.get("model") or session["model"]
         if not session["model"]:
@@ -194,6 +201,88 @@ class Ming3RealtimeConnection(RealtimeConnection):
         if not isinstance(fmt, dict) or fmt.get("type", "audio/pcm") != "audio/pcm" or fmt.get("rate", 24000) != 24000:
             raise ValueError("Ming3 Realtime supports PCM16 mono at 24000 Hz")
         return {"type": "audio/pcm", "rate": 24000}
+
+    @staticmethod
+    def _normalize_tool_config(session, prefix):
+        raw_tools = session.get("tools", [])
+        if not isinstance(raw_tools, list):
+            raise ValueError(f"{prefix}.tools must be an array")
+        tools = []
+        names = set()
+        for index, tool in enumerate(raw_tools):
+            field = f"{prefix}.tools[{index}]"
+            if not isinstance(tool, dict) or tool.get("type") != "function":
+                raise ValueError(f"{field}.type must be 'function'")
+            unsupported = set(tool) - {"type", "name", "description", "parameters", "strict"}
+            if unsupported:
+                raise ValueError(f"{field} has unsupported fields: {sorted(unsupported)}")
+            name = tool.get("name")
+            if not isinstance(name, str) or not name:
+                raise ValueError(f"{field}.name must be a non-empty string")
+            if name in names:
+                raise ValueError(f"Duplicate function tool name: {name}")
+            names.add(name)
+            normalized = {"type": "function", "name": name}
+            if "description" in tool:
+                if not isinstance(tool["description"], str):
+                    raise ValueError(f"{field}.description must be a string")
+                normalized["description"] = tool["description"]
+            if "parameters" in tool:
+                parameters = tool["parameters"]
+                if not isinstance(parameters, dict):
+                    raise ValueError(f"{field}.parameters must be an object")
+                try:
+                    json.dumps(parameters, allow_nan=False)
+                except (TypeError, ValueError) as exc:
+                    raise ValueError(f"{field}.parameters must be JSON-compatible") from exc
+                normalized["parameters"] = copy.deepcopy(parameters)
+            if "strict" in tool:
+                if not isinstance(tool["strict"], bool):
+                    raise ValueError(f"{field}.strict must be a boolean")
+                normalized["strict"] = tool["strict"]
+            tools.append(normalized)
+
+        choice_present = "tool_choice" in session
+        choice = session.get("tool_choice")
+        if choice is None and not choice_present:
+            choice = "auto" if tools else None
+        elif isinstance(choice, str):
+            if choice not in {"auto", "none", "required"}:
+                raise ValueError(f"{prefix}.tool_choice must be 'auto', 'none', 'required', or a named function")
+        elif isinstance(choice, dict):
+            if set(choice) != {"type", "name"} or choice.get("type") != "function":
+                raise ValueError(f"{prefix}.tool_choice must be {{'type': 'function', 'name': '<function name>'}}")
+            if not isinstance(choice.get("name"), str) or not choice["name"]:
+                raise ValueError(f"{prefix}.tool_choice.name must be a non-empty string")
+            choice = copy.deepcopy(choice)
+        else:
+            raise ValueError(f"{prefix}.tool_choice must be 'auto', 'none', 'required', or a named function")
+        if choice == "required" and not tools:
+            raise ValueError(f"{prefix}.tool_choice 'required' requires at least one function tool")
+        if isinstance(choice, dict) and choice["name"] not in names:
+            raise ValueError(f"{prefix}.tool_choice names a function tool that is not configured: {choice['name']}")
+        session["tools"] = tools
+        if choice is not None:
+            session["tool_choice"] = choice
+
+    @classmethod
+    def _http_tool_config(cls, session):
+        tools = session.get("tools", [])
+        choice = session.get("tool_choice")
+        # Chat Completions rejects tool_choice without tools; "none" therefore
+        # means omitting both fields from the HTTP request.
+        if not tools or choice == "none":
+            return None, None
+        converted = []
+        for tool in tools:
+            function = {"name": tool["name"]}
+            for key in ("description", "parameters", "strict"):
+                if key in tool:
+                    function[key] = copy.deepcopy(tool[key])
+            converted.append({"type": "function", "function": function})
+        if isinstance(choice, dict):
+            choice = {"type": "function", "function": {"name": choice["name"]}}
+        return converted, choice
 
     @staticmethod
     def _voice_key(session):
@@ -249,11 +338,34 @@ class Ming3RealtimeConnection(RealtimeConnection):
                 await resolve_stored_voice(self.serving._ming3_speech_service, selected)
             session["audio"]["output"]["voice"] = selected
 
+    async def _add_tool_output(self, item):
+        call_id = item.get("call_id")
+        if not isinstance(call_id, str) or not call_id:
+            raise ValueError("function_call_output.call_id must be a non-empty string")
+        if call_id not in self._permitted_tool_calls:
+            raise ValueError(f"Unknown, unsolicited, or duplicate tool call_id: {call_id}")
+        output = item.get("output")
+        if isinstance(output, (dict, list)):
+            try:
+                output = json.dumps(copy.deepcopy(output), ensure_ascii=False, allow_nan=False)
+            except (TypeError, ValueError) as exc:
+                raise ValueError("function_call_output.output must be JSON-compatible") from exc
+        elif not isinstance(output, str):
+            raise ValueError("function_call_output.output must be a string or JSON-compatible object/list")
+        self._messages.append({"role": "tool", "tool_call_id": call_id, "content": output})
+        del self._permitted_tool_calls[call_id]
+        self._last_item_id = item.get("id") or f"item_{uuid4().hex}"
+        created = {**copy.deepcopy(item), "id": self._last_item_id, "output": output}
+        await self.send_json({"type": "conversation.item.created", "item": created})
+
     async def _add_item(self, item):
         if not isinstance(item, dict):
             raise ValueError("item must be an object")
+        if item.get("type") == "function_call_output":
+            await self._add_tool_output(item)
+            return
         if item.get("type") != "message" or item.get("role") not in {"user", "assistant", "system"}:
-            raise ValueError("Only conversation message items are supported")
+            raise ValueError("Only conversation message and function_call_output items are supported")
         parts = item.get("content", [])
         if not isinstance(parts, list) or not all(isinstance(part, dict) for part in parts):
             raise ValueError("item.content must be an array of objects")
@@ -308,6 +420,112 @@ class Ming3RealtimeConnection(RealtimeConnection):
         self._last_item_id = item.get("id") or f"item_{uuid4().hex}"
         await self.send_json({"type": "conversation.item.created", "item": {**item, "id": self._last_item_id}})
 
+    async def _stream_tool_calls(self, response_id, deltas, pending, next_output_index):
+        if not isinstance(deltas, list):
+            raise ValueError("choice.delta.tool_calls must be an array")
+        for delta in deltas:
+            if not isinstance(delta, dict):
+                raise ValueError("Each tool call delta must be an object")
+            index = delta.get("index")
+            if type(index) is not int or index < 0:
+                raise ValueError("Each tool call delta requires a non-negative integer index")
+            function = delta.get("function") or {}
+            if not isinstance(function, dict):
+                raise ValueError(f"Tool call {index}.function must be an object")
+            name = function.get("name")
+            if name is not None and (not isinstance(name, str) or not name):
+                raise ValueError(f"Tool call {index} function.name must be a non-empty string")
+            arguments = function.get("arguments")
+            if arguments is not None and not isinstance(arguments, str):
+                raise ValueError(f"Tool call {index} function.arguments must be a string")
+            upstream_id = delta.get("id")
+            if upstream_id is not None and (not isinstance(upstream_id, str) or not upstream_id):
+                raise ValueError(f"Tool call {index}.id must be a non-empty string")
+
+            entry = pending.get(index)
+            if entry is None:
+                call_id = upstream_id or f"call_{uuid4().hex}"
+                if call_id in self._permitted_tool_calls or any(
+                    other["call_id"] == call_id for other in pending.values()
+                ):
+                    raise ValueError(f"Duplicate tool call_id: {call_id}")
+                entry = {
+                    "item_id": f"item_{uuid4().hex}",
+                    "call_id": call_id,
+                    "generated_call_id": upstream_id is None,
+                    "name": name or "",
+                    "arguments": "",
+                    "output_index": next_output_index,
+                }
+                next_output_index += 1
+                pending[index] = entry
+                await self.send_json(
+                    {
+                        "type": "response.output_item.added",
+                        "response_id": response_id,
+                        "output_index": entry["output_index"],
+                        "item": {
+                            "id": entry["item_id"],
+                            "type": "function_call",
+                            "call_id": entry["call_id"],
+                            "name": entry["name"],
+                            "arguments": "",
+                            "status": "in_progress",
+                        },
+                    }
+                )
+            else:
+                if upstream_id and not entry["generated_call_id"] and upstream_id != entry["call_id"]:
+                    raise ValueError(f"Tool call {index} changed its ID during streaming")
+                if name:
+                    if entry["name"] and entry["name"] != name:
+                        raise ValueError(f"Tool call {index} changed its function name during streaming")
+                    entry["name"] = name
+            if arguments:
+                entry["arguments"] += arguments
+                await self.send_json(
+                    {
+                        "type": "response.function_call_arguments.delta",
+                        "response_id": response_id,
+                        "item_id": entry["item_id"],
+                        "output_index": entry["output_index"],
+                        "call_id": entry["call_id"],
+                        "delta": arguments,
+                    }
+                )
+        return next_output_index
+
+    async def _finish_tool_calls(self, response_id, pending, status):
+        items = []
+        for entry in pending.values():
+            item = {
+                "id": entry["item_id"],
+                "type": "function_call",
+                "call_id": entry["call_id"],
+                "name": entry["name"],
+                "arguments": entry["arguments"],
+                "status": "completed" if status == "completed" else "incomplete",
+            }
+            common = {
+                "response_id": response_id,
+                "item_id": entry["item_id"],
+                "output_index": entry["output_index"],
+                "call_id": entry["call_id"],
+            }
+            await self.send_json(
+                {
+                    "type": "response.function_call_arguments.done",
+                    **common,
+                    "name": entry["name"],
+                    "arguments": entry["arguments"],
+                }
+            )
+            await self.send_json(
+                {"type": "response.output_item.done", "response_id": response_id, "output_index": entry["output_index"], "item": item}
+            )
+            items.append((entry["output_index"], item))
+        return items
+
     async def _respond(self, session, options):
         response_id, item_id = f"resp_{uuid4().hex}", f"item_{uuid4().hex}"
         result = None
@@ -320,36 +538,23 @@ class Ming3RealtimeConnection(RealtimeConnection):
         common = {"response_id": response_id, "item_id": item_id, "output_index": 0, "content_index": 0}
         messages = copy.deepcopy(self._messages)
         history_index = len(self._messages)
-        try:
-            self._response_started.set()
-            await self.send_json({"type": "response.created", "response": {"id": response_id, "status": "in_progress"}})
-            if not self._is_model_validated:
-                raise ValueError("Send session.update before response.create")
-            controls = dict(session.get("additional_information") or {})
-            voice = session["audio"]["output"].get("voice")
-            if voice is not None:
-                controls["voice_name"] = voice_id(voice)
-            if session.get("instructions"):
-                messages.insert(0, {"role": "system", "content": session["instructions"]})
-            request = ChatCompletionRequest(
-                model=session["model"],
-                messages=messages,
-                stream=True,
-                modalities=["text", "audio"] if audio_output else ["text"],
-                audio={"format": "wav"},
-                additional_information=controls,
-                max_completion_tokens=options.get("max_output_tokens", session.get("max_output_tokens"))
-                if options.get("max_output_tokens", session.get("max_output_tokens")) != "inf"
-                else None,
-            )
-            result = await self.serving.create_chat_completion(request)
-            if isinstance(result, ErrorResponse):
-                raise ValueError(result.error.message)
+        pending_tool_calls = {}
+        next_output_index = 0
+        message_started = False
+        tool_call_seen = False
+
+        async def ensure_message_started():
+            nonlocal message_started, next_output_index
+            if message_started:
+                return
+            common["output_index"] = next_output_index
+            next_output_index += 1
+            message_started = True
             await self.send_json(
                 {
                     "type": "response.output_item.added",
                     "response_id": response_id,
-                    "output_index": 0,
+                    "output_index": common["output_index"],
                     "item": {
                         "id": item_id,
                         "type": "message",
@@ -366,6 +571,35 @@ class Ming3RealtimeConnection(RealtimeConnection):
                     "part": {"type": "audio", "transcript": ""} if audio_output else {"type": "text", "text": ""},
                 }
             )
+
+        try:
+            self._response_started.set()
+            await self.send_json({"type": "response.created", "response": {"id": response_id, "status": "in_progress"}})
+            if not self._is_model_validated:
+                raise ValueError("Send session.update before response.create")
+            controls = dict(session.get("additional_information") or {})
+            voice = session["audio"]["output"].get("voice")
+            if voice is not None:
+                controls["voice_name"] = voice_id(voice)
+            if session.get("instructions"):
+                messages.insert(0, {"role": "system", "content": session["instructions"]})
+            http_tools, http_tool_choice = self._http_tool_config(session)
+            request = ChatCompletionRequest(
+                model=session["model"],
+                messages=messages,
+                stream=True,
+                modalities=["text", "audio"] if audio_output else ["text"],
+                audio={"format": "wav"},
+                tools=http_tools,
+                tool_choice=http_tool_choice,
+                additional_information=controls,
+                max_completion_tokens=options.get("max_output_tokens", session.get("max_output_tokens"))
+                if options.get("max_output_tokens", session.get("max_output_tokens")) != "inf"
+                else None,
+            )
+            result = await self.serving.create_chat_completion(request)
+            if isinstance(result, ErrorResponse):
+                raise ValueError(result.error.message)
             async for event in result:
                 for line in event.splitlines():
                     if not line.startswith("data: ") or line == "data: [DONE]":
@@ -377,8 +611,19 @@ class Ming3RealtimeConnection(RealtimeConnection):
                         # Terminal choices may have no content; later audio
                         # choices must not overwrite the Thinker's limit.
                         limit_reached |= choice.get("finish_reason") == "length"
-                        content = choice.get("delta", {}).get("content")
-                        if not content:
+                        delta = choice.get("delta") or {}
+                        if not isinstance(delta, dict):
+                            raise ValueError("choice.delta must be an object")
+                        tool_deltas = delta.get("tool_calls")
+                        if tool_deltas:
+                            tool_call_seen = True
+                            next_output_index = await self._stream_tool_calls(
+                                response_id, tool_deltas, pending_tool_calls, next_output_index
+                            )
+                        content = delta.get("content")
+                        # Tool markup and audio following a structured call are
+                        # control output, not assistant content to expose/speak.
+                        if not content or tool_call_seen:
                             continue
                         if data.get("modality") == "audio":
                             samples, rate = sf.read(io.BytesIO(base64.b64decode(content)), dtype="float32")
@@ -388,8 +633,12 @@ class Ming3RealtimeConnection(RealtimeConnection):
                                 resampler = StreamingAudioResampler(rate, 24000)
                             elif resampler.source_rate != rate:
                                 raise ValueError("Audio sample rate changed within a response")
-                            sent_audio |= await self._emit_audio(resampler.process(samples), common, session)
+                            samples = resampler.process(samples)
+                            if samples.size:
+                                await ensure_message_started()
+                                sent_audio |= await self._emit_audio(samples, common, session)
                         else:
+                            await ensure_message_started()
                             transcript += content
                             kind = (
                                 "response.output_audio_transcript.delta"
@@ -397,20 +646,27 @@ class Ming3RealtimeConnection(RealtimeConnection):
                                 else "response.output_text.delta"
                             )
                             await self.send_json({"type": kind, **common, "delta": content})
-            if resampler is not None:
+            if resampler is not None and not tool_call_seen:
                 tail = resampler.process(np.empty(0, dtype=np.float32), final=True)
-                sent_audio |= await self._emit_audio(tail, common, session)
-            if audio_output:
-                if not sent_audio:
-                    raise ValueError("Audio generation completed without producing audio")
-                await self.send_json({"type": "response.output_audio.done", **common})
-            await self.send_json(
-                {
-                    "type": "response.output_audio_transcript.done" if audio_output else "response.output_text.done",
-                    **common,
-                    "transcript" if audio_output else "text": transcript,
-                }
-            )
+                if tail.size:
+                    await ensure_message_started()
+                    sent_audio |= await self._emit_audio(tail, common, session)
+            if any(not entry["name"] for entry in pending_tool_calls.values()):
+                raise ValueError("A streamed tool call completed without a function name")
+            if not message_started and not pending_tool_calls:
+                await ensure_message_started()
+            if message_started:
+                if audio_output:
+                    if not sent_audio:
+                        raise ValueError("Audio generation completed without producing audio")
+                    await self.send_json({"type": "response.output_audio.done", **common})
+                await self.send_json(
+                    {
+                        "type": "response.output_audio_transcript.done" if audio_output else "response.output_text.done",
+                        **common,
+                        "transcript" if audio_output else "text": transcript,
+                    }
+                )
             if limit_reached:
                 status = "incomplete"
         except asyncio.CancelledError:
@@ -419,29 +675,61 @@ class Ming3RealtimeConnection(RealtimeConnection):
             status = "failed"
             await self.send_error(str(exc), "processing_error")
         finally:
-            # Keep the text already delivered to the client when a response is cancelled.
-            if transcript:
-                self._messages.insert(history_index, {"role": "assistant", "content": transcript})
+            # Only completed calls may receive tool results; partial calls are
+            # omitted from model history on failure/cancellation/token limits.
+            completed_calls = status == "completed" and bool(pending_tool_calls)
+            if transcript or completed_calls:
+                assistant = {"role": "assistant", "content": transcript}
+                if completed_calls:
+                    assistant["tool_calls"] = [
+                        {
+                            "id": entry["call_id"],
+                            "type": "function",
+                            "function": {"name": entry["name"], "arguments": entry["arguments"]},
+                        }
+                        for entry in pending_tool_calls.values()
+                    ]
+                    for entry in pending_tool_calls.values():
+                        self._permitted_tool_calls[entry["call_id"]] = {
+                            "name": entry["name"],
+                            "arguments": entry["arguments"],
+                        }
+                self._messages.insert(history_index, assistant)
             if result is not None and hasattr(result, "aclose"):
                 await result.aclose()
             if self._is_connected:
-                part = (
-                    {"type": "audio", "transcript": transcript}
-                    if audio_output
-                    else {"type": "text", "text": transcript}
-                )
-                item = {
-                    "id": item_id,
-                    "type": "message",
-                    "role": "assistant",
-                    "status": "completed" if status == "completed" else "incomplete",
-                    "content": [part],
+                output_items = []
+                if not message_started and not pending_tool_calls:
+                    await ensure_message_started()
+                if message_started:
+                    part = (
+                        {"type": "audio", "transcript": transcript}
+                        if audio_output
+                        else {"type": "text", "text": transcript}
+                    )
+                    item = {
+                        "id": item_id,
+                        "type": "message",
+                        "role": "assistant",
+                        "status": "completed" if status == "completed" else "incomplete",
+                        "content": [part],
+                    }
+                    output_items.append((common["output_index"], item))
+                    await self.send_json({"type": "response.content_part.done", **common, "part": part})
+                    await self.send_json(
+                        {
+                            "type": "response.output_item.done",
+                            "response_id": response_id,
+                            "output_index": common["output_index"],
+                            "item": item,
+                        }
+                    )
+                output_items.extend(await self._finish_tool_calls(response_id, pending_tool_calls, status))
+                response: dict[str, object] = {
+                    "id": response_id,
+                    "status": status,
+                    "output": [item for _, item in sorted(output_items, key=lambda pair: pair[0])],
                 }
-                await self.send_json({"type": "response.content_part.done", **common, "part": part})
-                await self.send_json(
-                    {"type": "response.output_item.done", "response_id": response_id, "output_index": 0, "item": item}
-                )
-                response: dict[str, object] = {"id": response_id, "status": status, "output": [item]}
                 if status == "incomplete":
                     response["status_details"] = {"type": "incomplete", "reason": "max_output_tokens"}
                 await self.send_json({"type": "response.done", "response": response})
