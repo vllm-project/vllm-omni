@@ -13,11 +13,9 @@ from tests.helpers.mark import hardware_test
 from vllm_omni.diffusion.models.magi2.layers.native.mh_moe import (
     Magi2MultiHeadMoEConfig,
     global_sort_routes,
-    swiglu7_pair as native_swiglu7_pair,
     torch_mh_moe_forward,
 )
 from vllm_omni.diffusion.models.magi2.layers.npu import mh_moe as npu_moe
-from vllm_omni.diffusion.models.magi2.layers.npu.swiglu7 import swiglu7_pair, triton_ascend_ready
 from vllm_omni.diffusion.models.magi2.parallel import Magi2ParallelGroup
 from vllm_omni.platforms import current_omni_platform
 
@@ -125,25 +123,6 @@ def test_npu_local_forward_uses_real_routing_and_grouped_matmuls(npu_device, moc
     assert actual.shape == x.shape
     assert actual.dtype == torch.bfloat16
     assert torch.isfinite(actual).all()
-
-
-@hardware_test(res={"npu": "A5"}, num_cards=1)
-@pytest.mark.skipif(not current_omni_platform.is_npu(), reason="requires NPU")
-def test_npu_swiglu7_pairs_match_native(npu_device, monkeypatch):
-    if not triton_ascend_ready():
-        pytest.skip("requires Triton-Ascend")
-    monkeypatch.setenv("MAGI2_FUSED_SWIGLU", "1")
-    gate = torch.randn(2051, dtype=torch.bfloat16)
-    up = torch.randn_like(gate)
-    gate[:5] = torch.tensor([7.5, -8.0, float("nan"), float("-inf"), float("inf")])
-    up[:5] = torch.tensor([-8.0, 8.0, 1.0, 1.0, float("nan")])
-    expected = native_swiglu7_pair(gate, up)
-    gate, up = gate.to(npu_device), up.to(npu_device)
-    actual = swiglu7_pair(gate, up, reuse_gate=True)
-    assert actual is gate
-    torch.testing.assert_close(actual.cpu(), expected, rtol=8e-3, atol=1e-4, equal_nan=True)
-
-
 
 
 @pytest.mark.cpu

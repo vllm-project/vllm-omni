@@ -11,8 +11,9 @@ MagiCompiler and external Triton runtime dependencies.
 
 from __future__ import annotations
 
-import os
 from typing import NamedTuple
+
+import os
 
 import torch
 import torch.distributed as dist
@@ -22,6 +23,19 @@ import torch.nn.functional as F
 from vllm_omni.diffusion.layers.swiglu7 import SwiGLU7
 
 from .parallel import Magi2ParallelGroup, get_magi2_tp_group
+
+
+def env_flag(name: str, default: str = "0") -> bool:
+    """Parse a MAGI2 opt-in environment switch (``1``/``true``/``yes``/``on``)."""
+    return os.environ.get(name, default).strip().lower() in ("1", "true", "yes", "on")
+
+
+SINKHORN_OP_MAX_EPSILON = 1e-9
+
+
+def sinkhorn_epsilon_supported(epsilon: float) -> bool:
+    return 0.0 <= epsilon <= SINKHORN_OP_MAX_EPSILON
+
 
 _swiglu7_op = SwiGLU7()
 
@@ -34,20 +48,11 @@ def swiglu7(
 ) -> torch.Tensor:
     """Released GPT-OSS-style clamped SwiGLU activation."""
 
-    # Keep the native expression visible to torch.compile.
-    if torch.compiler.is_compiling():
-        return _swiglu7_op.forward_native(x, alpha, limit, out_dtype)
-
-    if (
-        x.device.type == "npu"
-        and os.environ.get("MAGI2_FUSED_INTERLEAVED_SWIGLU", "0").lower() in ("1", "true")
-    ):
-        from .layers.npu.swiglu7 import try_swiglu7_interleaved
-
-        output = try_swiglu7_interleaved(x, alpha, limit, out_dtype)
-        if output is not None:
-            return output
-    return _swiglu7_op(x, alpha, limit, out_dtype)
+    # Keep the native expression visible to torch.compile while dispatching
+    # the fused CustomOp for eager inference.
+    if not torch.compiler.is_compiling():
+        return _swiglu7_op(x, alpha, limit, out_dtype)
+    return _swiglu7_op.forward_native(x, alpha, limit, out_dtype)
 
 
 class ModalityDispatcher:

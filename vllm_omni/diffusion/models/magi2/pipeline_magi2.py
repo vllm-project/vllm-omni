@@ -613,6 +613,7 @@ class Magi2Pipeline(
             self.data_proxy,
             device=self.device_str,
             dtype=self.dtype,
+            sinkhorn_group=get_magi2_replica_group(1) if mmap_dlo else self._parallel_group,
         )
 
         root = Path(self.checkpoint_root)

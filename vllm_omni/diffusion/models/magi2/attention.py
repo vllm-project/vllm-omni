@@ -8,6 +8,9 @@ from __future__ import annotations
 
 import logging
 import os
+import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 
 import torch
@@ -16,6 +19,7 @@ import torch.nn as nn
 
 from vllm_omni.diffusion.attention.backends.abstract import AttentionMetadata
 
+from .common_layers import env_flag
 from .layers import varlen_attention_with_sink
 from .parallel import (
     Magi2ParallelGroup,
@@ -26,54 +30,40 @@ from .parallel import (
 
 logger = logging.getLogger(__name__)
 
-# Overlap the QKV pre all-to-all with attention by splitting the Ulysses
-# head exchange into ``chunks`` groups on a side stream. Disabled by default
-# (0/1 = off). Only the forward (pre) exchange is overlapped; ``post`` stays a
-# single collective because its per-peer slice is below the ~3 MiB crossover
-# where HCCL's fixed per-collective cost stops dominating.
 _MAGI2_OVERLAP_CHUNKS_ENV = "MAGI2_ULYSSES_OVERLAP_CHUNKS"
 _MAGI2_OVERLAP_CHECK_ENV = "MAGI2_ULYSSES_OVERLAP_CHECK"
 
 _SIDE_STREAMS: dict = {}
+_OVERLAP_CHECK_TIMEOUT_S = 60.0
 _OVERLAP_VALIDATED: set = set()
 _OVERLAP_BAD_LAYOUTS: set = set()
 
-# CCU scheduling (Ascend 950): the overlapped pre all-to-all otherwise runs as an
-# ``AivKernel`` on the AIV core and preempts the concurrent QKV ``Slice`` copies.
-# ``hccl_op_expansion_mode=5`` (CCU_SCHED) moves it onto the CCU. Opt in with
-# ``MAGI2_EP_CCU_SCHED=1``; override with ``MAGI2_EP_HCCL_EXPANSION_MODE`` (default 5).
 _CCU_SCHED_ENV = "MAGI2_EP_CCU_SCHED"
-_CCU_EXPANSION_MODE_ENV = "MAGI2_EP_HCCL_EXPANSION_MODE"
-_CCU_GROUPS: dict[tuple[int, ...], dist.ProcessGroup] = {}
-_CCU_DISABLED = False
+_CCU_GROUPS: dict[dist.ProcessGroup, dist.ProcessGroup] = {}
 _CCU_SUBGROUP_WARNED = False
 
 
-def _ccu_alltoall_group(group: Magi2ParallelGroup) -> dist.ProcessGroup:
-    """Return a CCU-scheduled HCCL group for the overlapped pre exchange.
+def _ccu_options():
+    from torch_npu._C._distributed_c10d import ProcessGroupHCCL
 
-    Falls back to ``group.group`` when disabled, unsupported, capturing a graph, or
-    when the subgroup is not the full world (``dist.new_group`` is WORLD-wide).
-    """
+    options = ProcessGroupHCCL.Options()
+    options.hccl_config = {**options.hccl_config, "hccl_op_expansion_mode": 5}
+    return options
 
-    global _CCU_DISABLED, _CCU_SUBGROUP_WARNED
-    if _CCU_DISABLED or os.environ.get(_CCU_SCHED_ENV, "").strip().lower() not in ("1", "true", "yes", "on"):
-        return group.group
-    if group.group is None or group.world_size <= 1 or not (dist.is_available() and dist.is_initialized()):
-        return group.group
+
+def _ccu_alltoall_group(group: Magi2ParallelGroup, device: torch.device) -> dist.ProcessGroup:
+    global _CCU_SUBGROUP_WARNED
+    original = group.group
+    if original is None or group.world_size <= 1 or not (dist.is_available() and dist.is_initialized()):
+        return original
     if torch.npu.is_current_stream_capturing():
-        # Never construct a process group while capturing a graph.
-        return group.group
-    try:
-        from torch_npu._C._distributed_c10d import ProcessGroupHCCL
-    except Exception:
-        logger.warning("%s set but torch_npu ProcessGroupHCCL is unavailable; using default group.", _CCU_SCHED_ENV)
-        _CCU_DISABLED = True
-        return group.group
+        return original
+    if original in _CCU_GROUPS:
+        return _CCU_GROUPS[original]
     world = dist.get_world_size()
     ranks = tuple(dist.get_process_group_ranks(group.group))
     if set(ranks) != set(range(world)):
-        if not _CCU_SUBGROUP_WARNED:
+        if env_flag(_CCU_SCHED_ENV) and not _CCU_SUBGROUP_WARNED:
             logger.warning(
                 "%s ignored: group ranks %s are not the full world of %d (needs TP=1, DP=1, CFG=1).",
                 _CCU_SCHED_ENV,
@@ -82,22 +72,26 @@ def _ccu_alltoall_group(group: Magi2ParallelGroup) -> dist.ProcessGroup:
             )
             _CCU_SUBGROUP_WARNED = True
         return group.group
-    cached = _CCU_GROUPS.get(ranks)
-    if cached is None:
+    options = None
+    if env_flag(_CCU_SCHED_ENV):
         try:
-            try:
-                mode = int(os.environ.get(_CCU_EXPANSION_MODE_ENV, "5").strip())
-            except ValueError:
-                mode = 5
-            options = ProcessGroupHCCL.Options()
-            options.hccl_config = {**options.hccl_config, "hccl_op_expansion_mode": mode}
-            cached = dist.new_group(ranks=list(ranks), backend="hccl", pg_options=options)
+            options = _ccu_options()
         except Exception as exc:
-            logger.warning("%s group creation failed (%s); using default group.", _CCU_SCHED_ENV, exc)
-            _CCU_DISABLED = True
-            return group.group
-        _CCU_GROUPS[ranks] = cached
-    return cached
+            logger.warning("CCU options unavailable: %s", exc)
+    if _overlap_mismatch_agreed(options is None, device, group):
+        _CCU_GROUPS[original] = original
+        return original
+
+    candidate = None
+    error = None
+    try:
+        candidate = dist.new_group(ranks=list(ranks), backend="hccl", pg_options=options)
+    except Exception as exc:
+        error = exc
+    if _overlap_mismatch_agreed(candidate is None, device, group):
+        raise RuntimeError("MAGI-2 CCU group creation failed on at least one rank") from error
+    _CCU_GROUPS[original] = candidate
+    return candidate
 
 
 @dataclass(frozen=True)
@@ -163,7 +157,43 @@ def _overlap_chunks_from_env() -> int:
 
 
 def _exactness_check_from_env() -> bool:
-    return os.environ.get(_MAGI2_OVERLAP_CHECK_ENV, "").strip().lower() in ("1", "true", "yes", "on")
+    return env_flag(_MAGI2_OVERLAP_CHECK_ENV)
+
+
+def _overlap_mismatch_agreed(mismatch: bool, device: torch.device, group: Magi2ParallelGroup | None) -> bool:
+    """Reduce the local exactness-mismatch flag over the Ulysses group.
+
+    ``torch.equal`` only sees this rank's shard: divergent fallback decisions
+    would split the group across two collective sequences and hang the next
+    all-to-all.
+    """
+
+    if group is None or group.world_size <= 1 or group.group is None:
+        return mismatch
+    if not (dist.is_available() and dist.is_initialized()):
+        return mismatch
+    flag = torch.tensor(int(mismatch), device=device)
+    dist.all_reduce(flag, op=dist.ReduceOp.MAX, group=group.group)
+    return bool(flag.item())
+
+
+@contextmanager
+def _overlap_check_deadline(group: Magi2ParallelGroup) -> Iterator[None]:
+    """Cover the first exchange, reference, vote and cache update with one deadline."""
+    if group.world_size <= 1:
+        yield
+        return
+
+    watchdog = threading.Timer(_OVERLAP_CHECK_TIMEOUT_S, os._exit, args=(124,))
+    watchdog.daemon = True
+    try:
+        watchdog.start()
+        yield
+    except Exception as exc:
+        logger.exception("MAGI-2 distributed overlap validation failed on rank %d", group.rank)
+        raise SystemExit(70) from exc
+    watchdog.cancel()
+    watchdog.join()
 
 
 def _get_side_stream(device: torch.device):
@@ -208,7 +238,7 @@ def _overlap_layout(
     for tensor in (q, k, v):
         if tensor.shape[1] % (world * chunks):
             return None
-    return (sum(split_sizes), q.shape[1], k.shape[1], v.shape[1], q.shape[2], q.dtype, chunks, tuple(split_sizes))
+    return (group.group, q.shape[1], k.shape[1], v.shape[1], q.shape[2], q.dtype, chunks, tuple(split_sizes))
 
 
 def _ulysses_packed_attention_plain(
@@ -251,11 +281,9 @@ def _ulysses_packed_attention_overlap(
 ) -> torch.Tensor:
     """Chunked QKV pre exchange overlapped with attention; single post at the end.
 
-    Mirrors ``scatter_heads_gather_seqlen`` but only for a head sub-range per
-    chunk, keeping Q/K/V fused into one ``all_to_all_single`` per chunk and the
-    uneven sequence ``split_sizes``. The attention output of every chunk keeps
-    the framework's ``[S_total, heads_per_rank, D]`` layout so the existing
-    ``scatter_seqlen_gather_heads`` post exchange stays unchanged.
+    Q/K/V head sub-ranges are fused into one ``all_to_all_single`` per chunk;
+    chunk outputs keep the per-rank head layout so the unchunked post exchange
+    applies unchanged.
     """
 
     world = group.world_size
@@ -270,24 +298,14 @@ def _ulysses_packed_attention_overlap(
 
     compute = torch.npu.current_stream(device)
     side = _get_side_stream(device)
-    # Inputs were produced on the compute stream; make the side stream observe them.
     side.wait_stream(compute)
-    # Optionally move the collective off the AIV core (CCU scheduling). Resolve
-    # before entering the side stream so any process-group creation stays off it.
-    comm_group = _ccu_alltoall_group(group)
+    comm_group = _ccu_alltoall_group(group, device)
 
     outs = [torch.empty((s_total, fused_hc, head_dim), dtype=q.dtype, device=device) for _ in range(chunks)]
     works: list = []
-    # Keep every fused pre-input alive until the matching async exchange is
-    # waited on; ``permute().reshape()`` + ``torch.cat`` materialises a fresh
-    # buffer per chunk, so the tensor must outlive the in-flight all-to-all.
     pre_inputs: list[torch.Tensor] = []
     with torch.npu.stream(side):
         for c in range(chunks):
-            # Fuse this chunk's Q/K/V head range into one contiguous pre buffer.
-            # ``permute().reshape()`` + ``torch.cat`` is cheaper on NPU than a
-            # strided ``copy_`` into a persistent buffer (which lowers to a slow
-            # ViewCopy), so keep the materialising path.
             parts = [
                 tensor.view(s_rank, world, hpr, head_dim)[:, :, c * hc : (c + 1) * hc, :]
                 .permute(1, 0, 2, 3)
@@ -306,14 +324,12 @@ def _ulysses_packed_attention_overlap(
                     async_op=True,
                 )
             )
+            outs[c].record_stream(side)
 
     chunk_outputs: list[torch.Tensor] = []
     for c in range(chunks):
         works[c].wait()
         block = outs[c]
-        # Keep the three cheap slice copies. A single permute-copy to
-        # [3, S_total, hc, D] lowers to a bandwidth-poor Transpose kernel on NPU
-        # (measured ~1 ms/op, ~+90 ms/step), far worse than these slices.
         q_c = block[:, :hc_q, :].contiguous()
         k_c = block[:, hc_q : hc_q + hc_k, :].contiguous()
         v_c = block[:, hc_q + hc_k :, :].contiguous()
@@ -323,8 +339,6 @@ def _ulysses_packed_attention_overlap(
             sink_c = sink[:, base + c * hc_q : base + (c + 1) * hc_q].contiguous()
         chunk_outputs.append(packed_attention_with_sink(q_c, k_c, v_c, varlen, softcap=softcap, sink=sink_c))
 
-    # Concatenating the per-chunk outputs restores the plain-Ulysses per-rank
-    # head layout, so the existing (unchunked) post exchange applies as-is.
     merged = torch.cat(chunk_outputs, dim=1).contiguous()
     return scatter_seqlen_gather_heads(merged, split_sizes, group)
 
@@ -342,10 +356,9 @@ def ulysses_packed_attention_with_sink(
 ) -> torch.Tensor:
     """MAGI-2 attention with Ulysses CP/head exchange.
 
-    Set ``MAGI2_ULYSSES_OVERLAP_CHUNKS=N`` (N>1, NPU) to hide the QKV pre
-    all-to-all behind attention; default off keeps the synchronous path.
-    ``MAGI2_ULYSSES_OVERLAP_CHECK=1`` runs the plain path per new shape and
-    falls back for that shape on any mismatch (bit-exact guard).
+    ``MAGI2_ULYSSES_OVERLAP_CHUNKS=N`` (N>1, NPU) overlaps the QKV pre
+    all-to-all with attention (default off); ``MAGI2_ULYSSES_OVERLAP_CHECK=1``
+    adds a per-shape bit-exact guard with fallback.
     """
 
     group = group or get_magi2_ulysses_group()
@@ -363,14 +376,19 @@ def ulysses_packed_attention_with_sink(
     if layout is None or layout in _OVERLAP_BAD_LAYOUTS:
         return plain()
 
-    output = _ulysses_packed_attention_overlap(
-        q, k, v, varlen, split_sizes, softcap=softcap, sink=sink, group=group, chunks=chunks
-    )
+    def overlap() -> torch.Tensor:
+        return _ulysses_packed_attention_overlap(
+            q, k, v, varlen, split_sizes, softcap=softcap, sink=sink, group=group, chunks=chunks
+        )
 
-    if _exactness_check_from_env() and layout not in _OVERLAP_VALIDATED:
-        _OVERLAP_VALIDATED.add(layout)
+    if not _exactness_check_from_env() or layout in _OVERLAP_VALIDATED:
+        return overlap()
+
+    with _overlap_check_deadline(group):
+        output = overlap()
         reference = plain()
-        if not torch.equal(output, reference):
+        mismatch = _overlap_mismatch_agreed(not torch.equal(output, reference), output.device, group)
+        if mismatch:
             _OVERLAP_BAD_LAYOUTS.add(layout)
             logger.warning(
                 "MAGI-2 Ulysses overlap output differs from plain Ulysses for layout %r; "
@@ -379,6 +397,7 @@ def ulysses_packed_attention_with_sink(
                 _MAGI2_OVERLAP_CHUNKS_ENV,
             )
             return reference
+        _OVERLAP_VALIDATED.add(layout)
     return output
 
 

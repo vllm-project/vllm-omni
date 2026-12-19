@@ -11,8 +11,8 @@ import torch_npu
 
 from ..native.mh_moe import (
     Magi2MultiHeadMoE as NativeMagi2MultiHeadMoE,
+    swiglu7_pair,
 )
-from .swiglu7 import swiglu7_pair
 
 
 def npu_mh_moe_forward(
@@ -74,7 +74,7 @@ def npu_mh_moe_forward(
     }
     gate = torch_npu.npu_grouped_matmul(x=[sorted_hidden], weight=[w_gate], **grouped_kwargs)[0]
     up = torch_npu.npu_grouped_matmul(x=[sorted_hidden], weight=[w_up], **grouped_kwargs)[0]
-    hidden = swiglu7_pair(gate, up, reuse_gate=True)
+    hidden = swiglu7_pair(gate, up)
     sorted_output = torch_npu.npu_grouped_matmul(
         x=[hidden],
         weight=[w_down],
