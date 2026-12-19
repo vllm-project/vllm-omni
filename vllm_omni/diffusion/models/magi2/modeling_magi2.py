@@ -13,10 +13,9 @@ preserving the released checkpoint module names and tensor layouts.
 from __future__ import annotations
 
 import os
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from enum import IntEnum
 from functools import partial
-from typing import Any
 
 import torch
 import torch.nn as nn
@@ -711,14 +710,31 @@ class Magi2PreviewTransformer(nn.Module):
 
         return self.block.layers
 
-    def compile_regions(self, **compile_kwargs: Any) -> None:
+    def compile_regions(
+        self,
+        *,
+        fullgraph: bool = False,
+        dynamic: bool | None = None,
+        backend: str | Callable[..., object] = "inductor",
+        mode: str | None = None,
+        options: dict[str, str | int | bool | Callable[..., object]] | None = None,
+        disable: bool = False,
+    ) -> None:
         """Compile the dense compute between the eager attention and MoE kernels."""
-
-        self.pre_adapter.forward = torch.compile(self.pre_adapter.forward, **compile_kwargs)
-        self.post_adapter.forward = torch.compile(self.post_adapter.forward, **compile_kwargs)
+        compile_fn = partial(
+            torch.compile,
+            fullgraph=fullgraph,
+            dynamic=dynamic,
+            backend=backend,
+            mode=mode,
+            options=options,
+            disable=disable,
+        )
+        self.pre_adapter.forward = compile_fn(self.pre_adapter.forward)
+        self.post_adapter.forward = compile_fn(self.post_adapter.forward)
         for layer in self.block.layers:
             for name in layer.region_methods:
-                setattr(layer, name, torch.compile(getattr(layer, name), **compile_kwargs))
+                setattr(layer, name, compile_fn(getattr(layer, name)))
 
     def forward(
         self,
