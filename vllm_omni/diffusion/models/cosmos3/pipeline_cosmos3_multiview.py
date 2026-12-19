@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import math
 import os
+import time
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, ClassVar
@@ -482,6 +483,36 @@ class Cosmos3MultiviewPipeline(MultiviewVaeMixin, Cosmos3OmniDiffusersPipeline):
         self.multiview_cameras = tuple(multiview_config["cameras"])
         self.multiview_cross_view_past_window_seconds = multiview_config["cross_view_past_window_seconds"]
         self.multiview_backend = resolved_backend
+
+        if os.environ.get("COSMOS3_VAE_WARMUP", "1") == "1":
+            try:
+                self._warmup_vae()
+            except Exception as exc:  # warmup is best-effort; never block serving
+                logger.warning("Cosmos3 VAE warmup failed: %s", exc)
+
+    def _warmup_vae(self) -> None:
+        """Exercise every VAE component once so lazy init is not paid by the first request.
+
+        The first camera encode of a process took ~16 s while later encodes of
+        the same shape took ~1 s; one tiny call per component moves that cost
+        to server startup. Shapes are minimal; this only triggers weight
+        conversion and kernel selection.
+        """
+        started = time.perf_counter()
+        with torch.no_grad():
+            frames = torch.zeros((1, 3, 1, 64, 64), dtype=self.vae.dtype, device=self.device)
+            latent = self._encode_video_tensor(frames)
+            self._decode_latents(latent)
+            if self.lidar_encoder is not None and self.lidar_decoder is not None:
+                projection = self.lidar_encoder.config["range_projection"]
+                sweeps = torch.zeros(
+                    (3, 1, projection["native_height"], projection["semantic_width"]),
+                    dtype=torch.float32,
+                    device=self.device,
+                )
+                lidar_latent = self.lidar_encoder(sweeps)
+                self.lidar_decoder(lidar_latent)
+        logger.info("Cosmos3 VAE warmup finished in %.1f s", time.perf_counter() - started)
 
     def setup_compile(self) -> None:
         """Compile multiview GEN layers with static shapes."""
