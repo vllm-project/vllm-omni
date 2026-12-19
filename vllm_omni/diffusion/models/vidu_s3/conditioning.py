@@ -35,10 +35,13 @@ from PIL import Image, ImageOps
 from safetensors import safe_open
 from torch import nn
 from transformers import Wav2Vec2FeatureExtractor, Wav2Vec2Model
+from vllm.logger import init_logger
 
 from vllm_omni.platforms import current_omni_platform
 
-from .utils import resolve_gpu_device
+from .utils import out_of_memory, resolve_gpu_device
+
+logger = init_logger(__name__)
 
 # ===========================================================================
 # Media I/O
@@ -384,10 +387,24 @@ def build_avatar_audio(
     n_chunks = body.shape[-1] // CHUNK_SAMPLES
     boundaries = range(0, n_chunks * CHUNK_TOKENS + 1, CHUNK_TOKENS)
 
-    latents = torch.cat(
-        [audio_vae.encode(head), encode_audio_chunks(audio_vae, body, boundaries, overlap_tokens=5)],
-        dim=2,
-    )  # [1, 64, 8 + 25*N]
+    def encode_dac() -> torch.Tensor:
+        return torch.cat(
+            [audio_vae.encode(head), encode_audio_chunks(audio_vae, body, boundaries, overlap_tokens=5)],
+            dim=2,
+        )
+
+    try:
+        latents = encode_dac()
+    except RuntimeError as exc:
+        if audio_vae.device.type != "npu" or not out_of_memory(exc):
+            raise
+        logger.warning("Vidu S3 ran out of memory encoding DAC on %s, retrying on CPU", audio_vae.device)
+        latents = None
+    if latents is None:
+        cpu = torch.device("cpu")
+        audio_vae.to(cpu)
+        audio_vae.device = cpu
+        latents = encode_dac()
 
     speech = wav2vec(torch.cat([head, body], dim=-1)).transpose(1, 2)
     # [1, 768, 8 + 25*N]

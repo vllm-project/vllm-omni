@@ -500,7 +500,8 @@ rounding, so this does not promise bit-identical embeddings or waveforms.
 
 The ragged Whole-Euler path masks padded history and returns each request's
 own cache length, reserving each row's retained length so it can reuse its
-storage across chunks. Encoder work still groups by compatible cache shapes.
+storage across chunks. Encoder work groups by compatible cache shapes unless
+the Ascend padded encoder can replay the mixed batch in one graph.
 Unsupported ragged graph shapes retain the existing exact-shape fallback.
 This changes compute batching, not the content-based reference cache identity
 or reference normalization policy.
@@ -581,13 +582,14 @@ the concurrent proactive-reminder quality floor.
 ## Code2Wav encoder shapes outside the startup arena
 
 The shared encoder arena captures continuation chunks for the default prompt.
-By default, startup then freezes admission: tail chunks and uncached prompt
-initialization shapes run eagerly. In connector `extra`, opt in to
+By default, startup then freezes admission. Shapes outside the captured
+graphs run eagerly. In connector `extra`, opt in to
 `code2wav_encoder_capture_after_precapture: true` to keep exact-shape runtime
 capture enabled with `enable_code2wav_encoder_graph: true`.
 `code2wav_encoder_capture_after` controls how often an exact signature must
 appear before capture (minimum 2). The capture call still runs eager warmup;
-later calls replay. No tail padding or continuation-graph substitution occurs:
+later calls replay. For these runtime captures, no tail padding or
+continuation-graph substitution occurs.
 `last_chunk`, cache presence, shapes, positional tables and stream identity
 remain part of the graph signature.
 
@@ -597,6 +599,17 @@ remain eager and existing graphs stay replayable. Enabling this option costs
 additional device memory and synchronous capture latency on admitted requests;
 warm representative prompts and tail lengths before measuring steady-state
 performance. A few warmup requests do not guarantee coverage of variable tails.
+
+On Ascend, a positive `code2wav_encoder_padded_flow_history` sets the history
+limit for a separate four-row padded graph. A ragged batch of two to four
+rows can replay this graph once when it contains both tails and steady-width
+continuations. Every row needs a positive even history within the limit and
+at least two valid frames after accounting for lookahead. Tails must also
+fit the steady width. Otherwise, tails and continuations keep their separate
+routes. Separate padded continuation groups also require at least two valid
+frames per row. In the two-device profile, both Code2Wav replicas can reuse
+the tail graph for a mixed batch. Only replica 0 enables separate padded
+continuation groups via `code2wav_encoder_padded_flow_continuations`.
 
 ## NPU MRv2 Talker decode graphs
 
