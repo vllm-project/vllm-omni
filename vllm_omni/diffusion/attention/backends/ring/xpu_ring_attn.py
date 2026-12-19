@@ -18,9 +18,13 @@ import torch
 _DEEPSYMM_RING_MODULE = "deep_symm.ring_attn"
 _DEEPSYMM_NATIVE_RING_SYMBOLS = ("ring_attn_ipc_get_handle", "ring_attn_ipc_p2p_copy_wait")
 _VALID_QK_ROTATIONS = ("auto", "rh128", "none")
-_VALID_SAGE_V3_RING_VARIANTS = ("hybrid", "pure")
+_VALID_SAGE_V3_RING_VARIANTS = ("hybrid", "pure", "phhybrid")
+_VALID_PHYBRID_MAIN_HEAD_METHODS = ("fp8", "v3_pure", "v3_hybrid")
+_VALID_PHYBRID_OUTLIER_MODES = ("k",)
+_VALID_PHYBRID_FALLBACK_BACKENDS = ("bf16", "mxfp8")
+_VALID_FALLBACK_QK_ROTATIONS = ("rh128", "none")
 _PREPARED_MX_RING_PRECISIONS = ("mxfp8", "fp8_mixed", "fp8_mixed_hmt", "mxfp4", "mxfp4_hmt")
-_RING_PRECISIONS = ("bf16", *_PREPARED_MX_RING_PRECISIONS)
+_RING_PRECISIONS = ("bf16", *_PREPARED_MX_RING_PRECISIONS, "phhybrid")
 
 DeepsymmRingForward = Callable[..., Any]
 
@@ -33,6 +37,14 @@ class DeepsymmRingConfig:
     smooth_v: bool = True
     qk_rotation: str = "auto"
     rotation_seed: int = 42
+    outlier_heads: int = 1
+    main_head_method: str = "fp8"
+    outlier_mode: str = "k"
+    fallback_backend: str = "bf16"
+    fallback_qk_rotation: str = "rh128"
+    fallback_smooth_v: bool = True
+    fallback_rotation_seed: int = 42
+    hmt: bool = False
 
 
 def is_xpu_ring_tensor(tensor: torch.Tensor) -> bool:
@@ -81,8 +93,7 @@ def _normalize_sage_v3_ring_variant(variant: object) -> str:
     if not isinstance(variant, str) or variant.lower() not in _VALID_SAGE_V3_RING_VARIANTS:
         raise ValueError(
             f"SAGE_ATTN_3 ring: unsupported sage_variant={variant!r}; "
-            f"Ring SP currently supports only {list(_VALID_SAGE_V3_RING_VARIANTS)} "
-            "(phhybrid is not yet supported)."
+            f"Ring SP supports only {list(_VALID_SAGE_V3_RING_VARIANTS)}."
         )
     return variant.lower()
 
@@ -90,7 +101,20 @@ def _normalize_sage_v3_ring_variant(variant: object) -> str:
 def _sage_attn3_ring_precision(variant: str, hmt: bool) -> str:
     if variant == "pure":
         return "mxfp4_hmt" if hmt else "mxfp4"
+    if variant == "phhybrid":
+        return "phhybrid"
     return "fp8_mixed_hmt" if hmt else "fp8_mixed"
+
+
+def _phhybrid_fallback_qk_rotation(qk_rotation: object) -> str:
+    """Map SageAttention Q/K rotation to DeepSymm's phhybrid fallback rotation (D=128)."""
+    if not isinstance(qk_rotation, str) or qk_rotation.lower() not in _VALID_QK_ROTATIONS:
+        raise ValueError(
+            "SAGE_ATTN_3 phhybrid ring: unsupported sage_qk_rotation="
+            f"{qk_rotation!r}; use one of {list(_VALID_QK_ROTATIONS)}."
+        )
+    rotation = qk_rotation.lower()
+    return "rh128" if rotation == "auto" else rotation
 
 
 def resolve_deepsymm_precision(
@@ -133,6 +157,86 @@ def _sage_v3_spec_defaults(attn_spec: object | None) -> tuple[str, bool]:
     )
 
 
+def _sage_phhybrid_spec_defaults(attn_spec: object | None) -> dict[str, Any]:
+    sage_spec = getattr(attn_spec, "sage", attn_spec)
+    if sage_spec is None:
+        return {}
+    return {
+        "outlier_heads": getattr(sage_spec, "outlier_heads", 1),
+        "main_head_method": getattr(sage_spec, "main_head_method", "fp8"),
+        "outlier_mode": getattr(sage_spec, "outlier_mode", "k"),
+        "fallback_backend": getattr(sage_spec, "fallback_backend", "bf16"),
+        "qk_rotation": getattr(sage_spec, "qk_rotation", "auto"),
+        "smooth_v": getattr(sage_spec, "smooth_v", True),
+        "rotation_seed": getattr(sage_spec, "rotation_seed", 42),
+        "bf16_scores": getattr(sage_spec, "bf16_scores", False),
+    }
+
+
+def _resolve_phhybrid_ring_config(
+    kwargs: Mapping[str, Any],
+    attn_spec: object | None,
+    *,
+    hmt: bool,
+) -> DeepsymmRingConfig:
+    defaults = _sage_phhybrid_spec_defaults(attn_spec)
+    bf16_scores = kwargs.get("sage_bf16_scores", defaults.get("bf16_scores", False))
+    if not isinstance(bf16_scores, bool):
+        raise ValueError(f"SAGE_ATTN_3 phhybrid ring: sage_bf16_scores must be a boolean; got {bf16_scores!r}.")
+
+    outlier_heads = kwargs.get("sage_outlier_heads", defaults.get("outlier_heads", 1))
+    if isinstance(outlier_heads, bool) or not isinstance(outlier_heads, int) or outlier_heads < 0:
+        raise ValueError(
+            f"SAGE_ATTN_3 phhybrid ring: sage_outlier_heads must be a non-negative integer; got {outlier_heads!r}."
+        )
+
+    main_head_method = kwargs.get("sage_main_head_method", defaults.get("main_head_method", "fp8"))
+    if not isinstance(main_head_method, str) or main_head_method.lower() not in _VALID_PHYBRID_MAIN_HEAD_METHODS:
+        raise ValueError(
+            "SAGE_ATTN_3 phhybrid ring: sage_main_head_method must be one of "
+            f"{list(_VALID_PHYBRID_MAIN_HEAD_METHODS)}; got {main_head_method!r}."
+        )
+
+    outlier_mode = kwargs.get("sage_outlier_mode", defaults.get("outlier_mode", "k"))
+    if not isinstance(outlier_mode, str) or outlier_mode.lower() not in _VALID_PHYBRID_OUTLIER_MODES:
+        raise ValueError(
+            "SAGE_ATTN_3 phhybrid ring: sage_outlier_mode must be 'k' "
+            f"(K-amax is the only supported selector); got {outlier_mode!r}."
+        )
+
+    fallback_backend = kwargs.get("sage_fallback_backend", defaults.get("fallback_backend", "bf16"))
+    if not isinstance(fallback_backend, str) or fallback_backend.lower() not in _VALID_PHYBRID_FALLBACK_BACKENDS:
+        raise ValueError(
+            "SAGE_ATTN_3 phhybrid ring: sage_fallback_backend must be one of "
+            f"{list(_VALID_PHYBRID_FALLBACK_BACKENDS)}; got {fallback_backend!r}."
+        )
+
+    qk_rotation = kwargs.get("sage_qk_rotation", defaults.get("qk_rotation", "auto"))
+    fallback_qk_rotation = _phhybrid_fallback_qk_rotation(qk_rotation)
+
+    fallback_smooth_v = kwargs.get("sage_smooth_v", defaults.get("smooth_v", True))
+    if not isinstance(fallback_smooth_v, bool):
+        raise ValueError(f"SAGE_ATTN_3 phhybrid ring: sage_smooth_v must be a boolean; got {fallback_smooth_v!r}.")
+
+    fallback_rotation_seed = kwargs.get("sage_rotation_seed", defaults.get("rotation_seed", 42))
+    if isinstance(fallback_rotation_seed, bool) or not isinstance(fallback_rotation_seed, int):
+        raise ValueError(
+            f"SAGE_ATTN_3 phhybrid ring: sage_rotation_seed must be an integer; got {fallback_rotation_seed!r}."
+        )
+
+    return DeepsymmRingConfig(
+        precision="phhybrid",
+        outlier_heads=outlier_heads,
+        main_head_method=main_head_method.lower(),
+        outlier_mode=outlier_mode.lower(),
+        fallback_backend=fallback_backend.lower(),
+        fallback_qk_rotation=fallback_qk_rotation,
+        fallback_smooth_v=fallback_smooth_v,
+        fallback_rotation_seed=fallback_rotation_seed,
+        hmt=hmt,
+    )
+
+
 def resolve_deepsymm_ring_config(
     backend_pref: str | None,
     backend_kwargs: Mapping[str, Any] | None = None,
@@ -141,7 +245,7 @@ def resolve_deepsymm_ring_config(
     """Map the selected backend and per-layer Sage options to DeepSymm ring options.
 
     DeepSymm's ``ring_attn_ipc_forward`` does not accept a ``bf16_scores`` argument,
-    so pure-MXFP4 Ring SP uses DeepSymm's native MXFP4 score format.
+    so pure-MXFP4 and per-head hybrid Ring SP use DeepSymm's native score formats.
     """
     backend = backend_pref.lower() if backend_pref is not None else None
     if backend == "sage_attn_3":
@@ -155,6 +259,8 @@ def resolve_deepsymm_ring_config(
             raise ValueError(
                 f"SAGE_ATTN_3 ring: sage_bf16_scores must be a boolean, got {kwargs['sage_bf16_scores']!r}."
             )
+        if variant == "phhybrid":
+            return _resolve_phhybrid_ring_config(kwargs, attn_spec, hmt=hmt)
         return DeepsymmRingConfig(precision=_sage_attn3_ring_precision(variant, hmt))
 
     precision = resolve_deepsymm_precision(backend)
@@ -281,6 +387,49 @@ def derive_valid_kv_lens(
     return [max(0, min(local_kv_len, valid_kv_length - rank * local_kv_len)) for rank in range(ring_world_size)]
 
 
+def _phhybrid_config_support_error(
+    *,
+    num_heads: int,
+    outlier_heads: int,
+    main_head_method: str,
+    outlier_mode: str,
+    fallback_backend: str,
+    fallback_qk_rotation: str,
+    fallback_rotation_seed: int,
+    fallback_smooth_v: bool,
+    hmt: bool,
+) -> str | None:
+    if isinstance(outlier_heads, bool) or not isinstance(outlier_heads, int) or not 0 <= outlier_heads < num_heads:
+        return (
+            "phhybrid requires outlier_heads in [0, num_heads); "
+            f"got outlier_heads={outlier_heads!r} for {num_heads} heads"
+        )
+    if not isinstance(main_head_method, str) or main_head_method.lower() not in _VALID_PHYBRID_MAIN_HEAD_METHODS:
+        return (
+            "phhybrid main_head_method must be one of "
+            f"{list(_VALID_PHYBRID_MAIN_HEAD_METHODS)}, got {main_head_method!r}"
+        )
+    if not isinstance(outlier_mode, str) or outlier_mode.lower() not in _VALID_PHYBRID_OUTLIER_MODES:
+        return f"phhybrid supports outlier_mode='k' only, got {outlier_mode!r}"
+    if not isinstance(fallback_backend, str) or fallback_backend.lower() not in _VALID_PHYBRID_FALLBACK_BACKENDS:
+        return (
+            "phhybrid fallback_backend must be one of "
+            f"{list(_VALID_PHYBRID_FALLBACK_BACKENDS)}, got {fallback_backend!r}"
+        )
+    if not isinstance(fallback_qk_rotation, str) or fallback_qk_rotation.lower() not in _VALID_FALLBACK_QK_ROTATIONS:
+        return (
+            "phhybrid fallback_qk_rotation must be one of "
+            f"{list(_VALID_FALLBACK_QK_ROTATIONS)}, got {fallback_qk_rotation!r}"
+        )
+    if isinstance(fallback_rotation_seed, bool) or not isinstance(fallback_rotation_seed, int):
+        return f"phhybrid fallback_rotation_seed must be an integer, got {fallback_rotation_seed!r}"
+    if not isinstance(fallback_smooth_v, bool):
+        return f"phhybrid fallback_smooth_v must be a boolean, got {fallback_smooth_v!r}"
+    if not isinstance(hmt, bool):
+        return f"phhybrid hmt must be a boolean, got {hmt!r}"
+    return None
+
+
 def deepsymm_support_error(
     *,
     query: torch.Tensor,
@@ -298,6 +447,14 @@ def deepsymm_support_error(
     joint_sharded: bool,
     has_attn_mask: bool = False,
     has_joint_attn_mask: bool = False,
+    outlier_heads: int = 1,
+    main_head_method: str = "fp8",
+    outlier_mode: str = "k",
+    fallback_backend: str = "bf16",
+    fallback_qk_rotation: str = "rh128",
+    fallback_rotation_seed: int = 42,
+    fallback_smooth_v: bool = True,
+    hmt: bool = False,
 ) -> str | None:
     """Return why DeepSymm cannot run these inputs, or None when they are supported."""
     if precision not in _RING_PRECISIONS:
@@ -334,7 +491,14 @@ def deepsymm_support_error(
         return f"invalid ring topology rank={ring_rank}, world={ring_world_size}"
 
     head_dim = query.shape[3]
-    if precision in _PREPARED_MX_RING_PRECISIONS:
+    if precision == "phhybrid":
+        if query.shape[0] != 1:
+            return "phhybrid requires batch size 1"
+        if query.shape[2] != key.shape[2]:
+            return "phhybrid requires MHA (number of Q heads must equal KV heads)"
+        if head_dim != 128:
+            return f"phhybrid requires head_dim=128, got {head_dim}"
+    elif precision in _PREPARED_MX_RING_PRECISIONS:
         if query.shape[0] != 1:
             return f"{precision} requires batch size 1"
         if query.shape[2] != key.shape[2]:
@@ -392,6 +556,27 @@ def deepsymm_support_error(
             "DeepSymm XPU ring attention requires local Q and K/V lengths to match "
             f"(got Q={query.shape[1]}, K/V={key.shape[1]})"
         )
+
+    if precision == "phhybrid":
+        config_error = _phhybrid_config_support_error(
+            num_heads=query.shape[2],
+            outlier_heads=outlier_heads,
+            main_head_method=main_head_method,
+            outlier_mode=outlier_mode,
+            fallback_backend=fallback_backend,
+            fallback_qk_rotation=fallback_qk_rotation,
+            fallback_rotation_seed=fallback_rotation_seed,
+            fallback_smooth_v=fallback_smooth_v,
+            hmt=hmt,
+        )
+        if config_error is not None:
+            return config_error
+        effective_kv_len = key.shape[1] + (joint_key.shape[1] if joint_key is not None else 0)
+        if query.shape[1] != effective_kv_len:
+            return (
+                "phhybrid ring attention supports self-attention only "
+                f"(Sq must equal Skv; got Q={query.shape[1]}, K/V={effective_kv_len})"
+            )
 
     try:
         derive_valid_kv_lens(valid_kv_length, key.shape[1], ring_world_size)
@@ -488,6 +673,14 @@ def run_deepsymm_ring_attention(
     rotation_seed: int = 42,
     has_attn_mask: bool = False,
     has_joint_attn_mask: bool = False,
+    outlier_heads: int = 1,
+    main_head_method: str = "fp8",
+    outlier_mode: str = "k",
+    fallback_backend: str = "bf16",
+    fallback_qk_rotation: str = "rh128",
+    fallback_rotation_seed: int = 42,
+    fallback_smooth_v: bool = True,
+    hmt: bool = False,
 ) -> torch.Tensor:
     """Validate inputs, fold joint K/V, and call DeepSymm's unified ring forward."""
     if (
@@ -516,6 +709,14 @@ def run_deepsymm_ring_attention(
         joint_sharded=joint_sharded,
         has_attn_mask=has_attn_mask,
         has_joint_attn_mask=has_joint_attn_mask,
+        outlier_heads=outlier_heads,
+        main_head_method=main_head_method,
+        outlier_mode=outlier_mode,
+        fallback_backend=fallback_backend,
+        fallback_qk_rotation=fallback_qk_rotation,
+        fallback_rotation_seed=fallback_rotation_seed,
+        fallback_smooth_v=fallback_smooth_v,
+        hmt=hmt,
     )
     if support_error is not None:
         raise ValueError(f"DeepSymm XPU ring attention input is unsupported: {support_error}")
@@ -549,6 +750,18 @@ def run_deepsymm_ring_attention(
             qk_rotation=qk_rotation,
             rotation_seed=rotation_seed,
         )
+    elif precision == "phhybrid":
+        call_kwargs.update(
+            outlier_heads=outlier_heads,
+            main_head_method=main_head_method.lower(),
+            fp8_scale_mode="per_head",
+            outlier_mode="k",
+            fallback_backend=fallback_backend.lower(),
+            fallback_qk_rotation=fallback_qk_rotation.lower(),
+            fallback_rotation_seed=fallback_rotation_seed,
+            fallback_smooth_v=fallback_smooth_v,
+            hmt=hmt,
+        )
     output = forward(**call_kwargs)
     if isinstance(output, tuple):
         output = output[0]
@@ -577,6 +790,14 @@ if not hasattr(torch.ops.vllm_omni, "xpu_deepsymm_ring_attention"):
         smooth_v: bool,
         qk_rotation: str,
         rotation_seed: int,
+        outlier_heads: int,
+        main_head_method: str,
+        outlier_mode: str,
+        fallback_backend: str,
+        fallback_qk_rotation: str,
+        fallback_rotation_seed: int,
+        fallback_smooth_v: bool,
+        hmt: bool,
     ) -> torch.Tensor:
         # Keep DeepSymm's IPC runtime, IPC cache, and host control plane outside Dynamo tracing.
         forward = require_deepsymm_ring_forward()
@@ -599,6 +820,14 @@ if not hasattr(torch.ops.vllm_omni, "xpu_deepsymm_ring_attention"):
             smooth_v=smooth_v,
             qk_rotation=qk_rotation,
             rotation_seed=rotation_seed,
+            outlier_heads=outlier_heads,
+            main_head_method=main_head_method,
+            outlier_mode=outlier_mode,
+            fallback_backend=fallback_backend,
+            fallback_qk_rotation=fallback_qk_rotation,
+            fallback_rotation_seed=fallback_rotation_seed,
+            fallback_smooth_v=fallback_smooth_v,
+            hmt=hmt,
         )
 
     @_xpu_deepsymm_ring_attention_op.register_fake
@@ -619,10 +848,20 @@ if not hasattr(torch.ops.vllm_omni, "xpu_deepsymm_ring_attention"):
         smooth_v: bool,
         qk_rotation: str,
         rotation_seed: int,
+        outlier_heads: int,
+        main_head_method: str,
+        outlier_mode: str,
+        fallback_backend: str,
+        fallback_qk_rotation: str,
+        fallback_rotation_seed: int,
+        fallback_smooth_v: bool,
+        hmt: bool,
     ) -> torch.Tensor:
         del key, value, joint_key, joint_value, valid_kv_length, process_group_key
         del ring_rank, ring_world_size, precision, softmax_scale, joint_strategy
         del joint_sharded, smooth_v, qk_rotation, rotation_seed
+        del outlier_heads, main_head_method, outlier_mode, fallback_backend
+        del fallback_qk_rotation, fallback_rotation_seed, fallback_smooth_v, hmt
         return torch.empty(query.shape, dtype=query.dtype, device=query.device)
 
 
@@ -647,6 +886,14 @@ def dispatch_deepsymm_ring_attention(
     smooth_v: bool,
     qk_rotation: str,
     rotation_seed: int,
+    outlier_heads: int = 1,
+    main_head_method: str = "fp8",
+    outlier_mode: str = "k",
+    fallback_backend: str = "bf16",
+    fallback_qk_rotation: str = "rh128",
+    fallback_rotation_seed: int = 42,
+    fallback_smooth_v: bool = True,
+    hmt: bool = False,
 ) -> torch.Tensor:
     return _xpu_deepsymm_ring_attention(
         query,
@@ -665,4 +912,12 @@ def dispatch_deepsymm_ring_attention(
         smooth_v,
         qk_rotation,
         rotation_seed,
+        outlier_heads,
+        main_head_method,
+        outlier_mode,
+        fallback_backend,
+        fallback_qk_rotation,
+        fallback_rotation_seed,
+        fallback_smooth_v,
+        hmt,
     )

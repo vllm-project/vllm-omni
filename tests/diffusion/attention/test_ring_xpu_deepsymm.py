@@ -89,6 +89,8 @@ def test_ring_precision_mapping_and_sage_options():
         ("hybrid", True, "fp8_mixed_hmt"),
         ("pure", False, "mxfp4"),
         ("pure", True, "mxfp4_hmt"),
+        ("phhybrid", False, "phhybrid"),
+        ("phhybrid", True, "phhybrid"),
     ],
 )
 def test_ring_sage_attn3_precision_mapping(variant, hmt, expected_precision):
@@ -102,9 +104,11 @@ def test_ring_sage_attn3_precision_mapping(variant, hmt, expected_precision):
         backend_kwargs=spec.backend_kwargs(),
         attn_spec=spec,
     )
-    assert config == xpu_ring_attn.DeepsymmRingConfig(precision=expected_precision)
+    expected_hmt = hmt if variant == "phhybrid" else False
+    assert config == xpu_ring_attn.DeepsymmRingConfig(precision=expected_precision, hmt=expected_hmt)
     fallback = xpu_ring_attn.resolve_deepsymm_ring_config("SAGE_ATTN_3", attn_spec=spec)
     assert fallback.precision == expected_precision
+    assert fallback.hmt is expected_hmt
     assert xpu_ring_attn.resolve_deepsymm_precision("SAGE_ATTN_3", hmt=hmt, variant=variant) == expected_precision
 
 
@@ -142,15 +146,110 @@ def test_ring_sage_attn3_pure_config_resolution_and_bf16_scores():
     assert override.precision == "mxfp4_hmt"
 
 
+def test_ring_sage_attn3_phhybrid_config_resolution_from_spec_and_defaults():
+    spec = AttentionSpec(
+        backend="SAGE_ATTN_3",
+        sage=SageAttnSpec(
+            variant="phhybrid",
+            hmt=True,
+            bf16_scores=True,
+            outlier_heads=2,
+            main_head_method="v3_hybrid",
+            outlier_mode="k",
+            fallback_backend="mxfp8",
+            qk_rotation="auto",
+            smooth_v=False,
+            rotation_seed=17,
+        ),
+    )
+    expected = xpu_ring_attn.DeepsymmRingConfig(
+        precision="phhybrid",
+        outlier_heads=2,
+        main_head_method="v3_hybrid",
+        outlier_mode="k",
+        fallback_backend="mxfp8",
+        fallback_qk_rotation="rh128",
+        fallback_smooth_v=False,
+        fallback_rotation_seed=17,
+        hmt=True,
+    )
+    assert (
+        xpu_ring_attn.resolve_deepsymm_ring_config(
+            "SAGE_ATTN_3",
+            backend_kwargs=spec.backend_kwargs(),
+            attn_spec=spec,
+        )
+        == expected
+    )
+    assert xpu_ring_attn.resolve_deepsymm_ring_config("SAGE_ATTN_3", attn_spec=spec) == expected
+    assert xpu_ring_attn.resolve_deepsymm_ring_config(
+        "SAGE_ATTN_3",
+        backend_kwargs={"sage_variant": "phhybrid"},
+    ) == xpu_ring_attn.DeepsymmRingConfig(precision="phhybrid")
+
+
+def test_ring_sage_attn3_phhybrid_backend_kwargs_override_spec():
+    spec = AttentionSpec(
+        backend="SAGE_ATTN_3",
+        sage=SageAttnSpec(variant="phhybrid", hmt=False),
+    )
+    config = xpu_ring_attn.resolve_deepsymm_ring_config(
+        "SAGE_ATTN_3",
+        backend_kwargs={
+            "sage_variant": "PHHYBRID",
+            "sage_hmt": True,
+            "sage_outlier_heads": 3,
+            "sage_main_head_method": "V3_PURE",
+            "sage_outlier_mode": "K",
+            "sage_fallback_backend": "MXFP8",
+            "sage_qk_rotation": "NONE",
+            "sage_smooth_v": False,
+            "sage_rotation_seed": 9,
+        },
+        attn_spec=spec,
+    )
+    assert config == xpu_ring_attn.DeepsymmRingConfig(
+        precision="phhybrid",
+        outlier_heads=3,
+        main_head_method="v3_pure",
+        outlier_mode="k",
+        fallback_backend="mxfp8",
+        fallback_qk_rotation="none",
+        fallback_smooth_v=False,
+        fallback_rotation_seed=9,
+        hmt=True,
+    )
+
+
+@pytest.mark.parametrize(
+    ("qk_rotation", "expected"),
+    [("auto", "rh128"), ("RH128", "rh128"), ("none", "none")],
+)
+def test_ring_sage_attn3_phhybrid_qk_rotation_mapping(qk_rotation, expected):
+    config = xpu_ring_attn.resolve_deepsymm_ring_config(
+        "SAGE_ATTN_3",
+        backend_kwargs={"sage_variant": "phhybrid", "sage_qk_rotation": qk_rotation},
+    )
+    assert config.fallback_qk_rotation == expected
+
+
 def test_ring_sage_attn3_rejects_non_bool_bf16_scores():
     with pytest.raises(ValueError, match="sage_bf16_scores must be a boolean"):
         xpu_ring_attn.resolve_deepsymm_ring_config(
             "SAGE_ATTN_3",
             backend_kwargs={"sage_variant": "pure", "sage_bf16_scores": 1},
         )
+    with pytest.raises(ValueError, match="sage_bf16_scores must be a boolean"):
+        xpu_ring_attn.resolve_deepsymm_ring_config(
+            "SAGE_ATTN_3",
+            backend_kwargs={"sage_variant": "phhybrid", "sage_bf16_scores": 1},
+        )
+    spec = SimpleNamespace(sage=SimpleNamespace(variant="phhybrid", hmt=False, bf16_scores=1))
+    with pytest.raises(ValueError, match="sage_bf16_scores must be a boolean"):
+        xpu_ring_attn.resolve_deepsymm_ring_config("SAGE_ATTN_3", attn_spec=spec)
 
 
-@pytest.mark.parametrize("variant", ["phhybrid", "invalid", 123])
+@pytest.mark.parametrize("variant", ["invalid", 123])
 def test_ring_sage_attn3_rejects_unsupported_variants(variant):
     with pytest.raises(ValueError, match="unsupported sage_variant"):
         xpu_ring_attn.resolve_deepsymm_ring_config(
@@ -160,7 +259,7 @@ def test_ring_sage_attn3_rejects_unsupported_variants(variant):
 
 
 def test_ring_sage_attn3_rejects_unsupported_spec_variant():
-    spec = SimpleNamespace(sage=SimpleNamespace(variant="phhybrid", hmt=False))
+    spec = SimpleNamespace(sage=SimpleNamespace(variant="invalid", hmt=False))
     with pytest.raises(ValueError, match="unsupported sage_variant"):
         xpu_ring_attn.resolve_deepsymm_ring_config("SAGE_ATTN_3", attn_spec=spec)
 
@@ -171,6 +270,69 @@ def test_ring_sage_attn3_rejects_non_bool_hmt(hmt):
         xpu_ring_attn.resolve_deepsymm_ring_config(
             "SAGE_ATTN_3",
             backend_kwargs={"sage_hmt": hmt},
+        )
+
+
+@pytest.mark.parametrize("outlier_mode", ["q", "qk", "q+k", "", 1, None])
+def test_ring_sage_attn3_phhybrid_rejects_unsupported_outlier_mode(outlier_mode):
+    with pytest.raises(ValueError, match="sage_outlier_mode must be 'k'"):
+        xpu_ring_attn.resolve_deepsymm_ring_config(
+            "SAGE_ATTN_3",
+            backend_kwargs={"sage_variant": "phhybrid", "sage_outlier_mode": outlier_mode},
+        )
+
+
+@pytest.mark.parametrize("main_head_method", ["fp16", "", 1, None])
+def test_ring_sage_attn3_phhybrid_rejects_invalid_main_head_method(main_head_method):
+    with pytest.raises(ValueError, match="sage_main_head_method"):
+        xpu_ring_attn.resolve_deepsymm_ring_config(
+            "SAGE_ATTN_3",
+            backend_kwargs={"sage_variant": "phhybrid", "sage_main_head_method": main_head_method},
+        )
+
+
+@pytest.mark.parametrize("fallback_backend", ["fp8", "", 1, None])
+def test_ring_sage_attn3_phhybrid_rejects_invalid_fallback_backend(fallback_backend):
+    with pytest.raises(ValueError, match="sage_fallback_backend"):
+        xpu_ring_attn.resolve_deepsymm_ring_config(
+            "SAGE_ATTN_3",
+            backend_kwargs={"sage_variant": "phhybrid", "sage_fallback_backend": fallback_backend},
+        )
+
+
+@pytest.mark.parametrize("qk_rotation", ["fp8", "", 1, None])
+def test_ring_sage_attn3_phhybrid_rejects_invalid_qk_rotation(qk_rotation):
+    with pytest.raises(ValueError, match="sage_qk_rotation"):
+        xpu_ring_attn.resolve_deepsymm_ring_config(
+            "SAGE_ATTN_3",
+            backend_kwargs={"sage_variant": "phhybrid", "sage_qk_rotation": qk_rotation},
+        )
+
+
+@pytest.mark.parametrize("outlier_heads", [-1, True, 1.5, "1", None])
+def test_ring_sage_attn3_phhybrid_rejects_invalid_outlier_heads(outlier_heads):
+    with pytest.raises(ValueError, match="sage_outlier_heads"):
+        xpu_ring_attn.resolve_deepsymm_ring_config(
+            "SAGE_ATTN_3",
+            backend_kwargs={"sage_variant": "phhybrid", "sage_outlier_heads": outlier_heads},
+        )
+
+
+@pytest.mark.parametrize("smooth_v", [1, "true", None])
+def test_ring_sage_attn3_phhybrid_rejects_invalid_smooth_v(smooth_v):
+    with pytest.raises(ValueError, match="sage_smooth_v"):
+        xpu_ring_attn.resolve_deepsymm_ring_config(
+            "SAGE_ATTN_3",
+            backend_kwargs={"sage_variant": "phhybrid", "sage_smooth_v": smooth_v},
+        )
+
+
+@pytest.mark.parametrize("rotation_seed", ["42", 1.5, True, None])
+def test_ring_sage_attn3_phhybrid_rejects_invalid_rotation_seed(rotation_seed):
+    with pytest.raises(ValueError, match="sage_rotation_seed"):
+        xpu_ring_attn.resolve_deepsymm_ring_config(
+            "SAGE_ATTN_3",
+            backend_kwargs={"sage_variant": "phhybrid", "sage_rotation_seed": rotation_seed},
         )
 
 
@@ -214,6 +376,23 @@ def test_attention_passes_sage_kwargs_and_spec_to_ring_runner(monkeypatch):
             True,
             True,
             {"sage_variant": "pure", "sage_hmt": True, "sage_bf16_scores": True},
+        ),
+        (
+            "phhybrid",
+            True,
+            True,
+            {
+                "sage_variant": "phhybrid",
+                "sage_hmt": True,
+                "sage_bf16_scores": True,
+                "sage_outlier_heads": 1,
+                "sage_main_head_method": "fp8",
+                "sage_outlier_mode": "k",
+                "sage_fallback_backend": "bf16",
+                "sage_qk_rotation": "auto",
+                "sage_smooth_v": True,
+                "sage_rotation_seed": 42,
+            },
         ),
     ],
 )
@@ -370,7 +549,7 @@ def test_front_joint_prefix_folding_rejects_rear_and_bad_shapes():
         )
 
 
-@pytest.mark.parametrize("precision", ["mxfp8", "fp8_mixed", "fp8_mixed_hmt", "mxfp4", "mxfp4_hmt"])
+@pytest.mark.parametrize("precision", ["mxfp8", "fp8_mixed", "fp8_mixed_hmt", "mxfp4", "mxfp4_hmt", "phhybrid"])
 def test_deepsymm_call_receives_exact_folded_kv_and_valid_lengths(xpu_ring, precision):
     captured: dict[str, Any] = {}
 
@@ -407,6 +586,19 @@ def test_deepsymm_call_receives_exact_folded_kv_and_valid_lengths(xpu_ring, prec
             assert captured["smooth_v"] is False
             assert captured["qk_rotation"] == "none"
             assert captured["rotation_seed"] == 11
+        elif precision == "phhybrid":
+            assert "smooth_v" not in captured
+            assert "qk_rotation" not in captured
+            assert "rotation_seed" not in captured
+            assert captured["outlier_heads"] == 1
+            assert captured["main_head_method"] == "fp8"
+            assert captured["fp8_scale_mode"] == "per_head"
+            assert captured["outlier_mode"] == "k"
+            assert captured["fallback_backend"] == "bf16"
+            assert captured["fallback_qk_rotation"] == "rh128"
+            assert captured["fallback_rotation_seed"] == 42
+            assert captured["fallback_smooth_v"] is True
+            assert captured["hmt"] is False
         else:
             assert "smooth_v" not in captured
             assert "qk_rotation" not in captured
@@ -513,12 +705,68 @@ def test_ring_sage_attn3_xpu_dispatches_variant(monkeypatch, xpu_ring, variant, 
         assert unsupported_key not in captured
 
 
+def test_ring_sage_attn3_phhybrid_xpu_dispatches_exact_kwargs(monkeypatch, xpu_ring):
+    captured: dict[str, Any] = {}
+
+    def fake_forward(**kwargs):
+        captured.update(kwargs)
+        return torch.full_like(kwargs["q"], 5.0)
+
+    _install_fake_deepsymm(monkeypatch, fake_forward)
+    sp_group = _sp_group(world=2, rank=0)
+    spec = AttentionSpec(
+        backend="SAGE_ATTN_3",
+        sage=SageAttnSpec(
+            variant="phhybrid",
+            hmt=True,
+            bf16_scores=True,
+            outlier_heads=1,
+            main_head_method="v3_hybrid",
+            outlier_mode="k",
+            fallback_backend="mxfp8",
+            qk_rotation="auto",
+            smooth_v=False,
+            rotation_seed=17,
+        ),
+    )
+    strategy = RingParallelAttention(
+        sp_group,
+        attn_backend_pref="SAGE_ATTN_3",
+        attn_backend_explicit=True,
+        backend_kwargs=spec.backend_kwargs(),
+        attn_spec=spec,
+    )
+    query = torch.randn(1, 8, 2, 128, dtype=torch.bfloat16)
+    metadata = AttentionMetadata(extra={"valid_kv_length": 12})
+
+    output = strategy.run_attention(query, query, query, metadata, softmax_scale=None, causal=False)
+
+    assert output.shape == query.shape
+    torch.testing.assert_close(output, torch.full_like(query, 5.0))
+    assert captured["process_group"] is sp_group.ring_group
+    assert captured["precision"] == "phhybrid"
+    assert captured["valid_kv_lens"] == [8, 4]
+    assert captured["outlier_heads"] == 1
+    assert captured["main_head_method"] == "v3_hybrid"
+    assert captured["fp8_scale_mode"] == "per_head"
+    assert captured["outlier_mode"] == "k"
+    assert captured["fallback_backend"] == "mxfp8"
+    assert captured["fallback_qk_rotation"] == "rh128"
+    assert captured["fallback_rotation_seed"] == 17
+    assert captured["fallback_smooth_v"] is False
+    assert captured["hmt"] is True
+    for unsupported_key in ("bf16_scores", "smooth_v", "qk_rotation", "rotation_seed"):
+        assert unsupported_key not in captured
+
+
 @pytest.mark.parametrize(
     ("variant", "hmt", "expected_precision"),
     [
         ("hybrid", False, "fp8_mixed"),
         ("pure", False, "mxfp4"),
         ("pure", True, "mxfp4_hmt"),
+        ("phhybrid", False, "phhybrid"),
+        ("phhybrid", True, "phhybrid"),
     ],
 )
 def test_ring_sage_attn3_xpu_folds_front_joint_prefix(monkeypatch, xpu_ring, variant, hmt, expected_precision):
@@ -609,6 +857,8 @@ def test_ring_sage_xpu_rejects_causal_with_valid_kv_length(monkeypatch, xpu_ring
         ("SAGE_ATTN_3", None),
         ("SAGE_ATTN_3", {"sage_variant": "pure"}),
         ("SAGE_ATTN_3", {"sage_variant": "pure", "sage_hmt": True}),
+        ("SAGE_ATTN_3", {"sage_variant": "phhybrid"}),
+        ("SAGE_ATTN_3", {"sage_variant": "phhybrid", "sage_hmt": True, "sage_fallback_backend": "mxfp8"}),
     ],
 )
 def test_ring_sage_xpu_missing_deepsymm_raises_import_error(monkeypatch, xpu_ring, backend, backend_kwargs):
@@ -686,7 +936,7 @@ def test_ring_xpu_requires_xe3p_for_deepsymm(monkeypatch, xpu_ring, backend):
         strategy.run_attention(query, query, query, None)
 
 
-@pytest.mark.parametrize("variant", ["hybrid", "pure"])
+@pytest.mark.parametrize("variant", ["hybrid", "pure", "phhybrid"])
 @pytest.mark.parametrize(
     ("case", "match"),
     [
@@ -723,24 +973,46 @@ def test_ring_sage_attn3_xpu_rejects_unsupported_inputs_without_falling_back(
         strategy.run_attention(query, key, value, metadata, softmax_scale=softmax_scale)
 
 
-def test_ring_sage_attn3_xpu_rejects_phhybrid_without_falling_back(monkeypatch, xpu_ring):
+@pytest.mark.parametrize(
+    ("backend_kwargs", "match"),
+    [
+        ({"sage_variant": "phhybrid", "sage_outlier_mode": "q"}, "sage_outlier_mode must be 'k'"),
+        ({"sage_variant": "phhybrid", "sage_outlier_mode": "q+k"}, "sage_outlier_mode must be 'k'"),
+        (
+            {"sage_variant": "phhybrid", "sage_outlier_heads": 2},
+            r"outlier_heads in \[0, num_heads\)",
+        ),
+        ({"sage_variant": "phhybrid", "sage_main_head_method": "fp16"}, "sage_main_head_method"),
+        ({"sage_variant": "phhybrid", "sage_fallback_backend": "fp8"}, "sage_fallback_backend"),
+    ],
+)
+def test_ring_sage_attn3_phhybrid_rejects_invalid_config_without_falling_back(
+    monkeypatch, xpu_ring, backend_kwargs, match
+):
     _install_fake_deepsymm(monkeypatch, lambda **kwargs: pytest.fail("unexpected DeepSymm call"))
     monkeypatch.setattr(ring_pytorch_attn, "ring_pytorch_attn_func", lambda *a, **k: pytest.fail("unexpected SDPA"))
     strategy = RingParallelAttention(
         _sp_group(),
         attn_backend_pref="SAGE_ATTN_3",
         attn_backend_explicit=True,
-        backend_kwargs={"sage_variant": "phhybrid"},
+        backend_kwargs=backend_kwargs,
     )
     query = torch.randn(1, 8, 2, 128, dtype=torch.bfloat16)
 
-    with pytest.raises(ValueError, match="unsupported sage_variant"):
+    with pytest.raises(ValueError, match=match):
         strategy.run_attention(query, query, query, None)
 
 
 @pytest.mark.parametrize(
     ("variant", "hmt"),
-    [("hybrid", False), ("hybrid", True), ("pure", False), ("pure", True)],
+    [
+        ("hybrid", False),
+        ("hybrid", True),
+        ("pure", False),
+        ("pure", True),
+        ("phhybrid", False),
+        ("phhybrid", True),
+    ],
 )
 def test_ring_auto_sage_attn3_xpu_falls_back_to_sdpa_when_deepsymm_missing(monkeypatch, xpu_ring, variant, hmt):
     monkeypatch.setitem(sys.modules, "deep_symm", None)
@@ -771,7 +1043,7 @@ def test_ring_auto_sage_attn3_xpu_falls_back_to_sdpa_when_deepsymm_missing(monke
     assert len(sdpa_calls) == 1
 
 
-@pytest.mark.parametrize("variant", ["hybrid", "pure"])
+@pytest.mark.parametrize("variant", ["hybrid", "pure", "phhybrid"])
 def test_ring_auto_sage_attn3_xpu_falls_back_for_unsupported_inputs(monkeypatch, xpu_ring, variant):
     _install_fake_deepsymm(monkeypatch, lambda **kwargs: pytest.fail("unexpected DeepSymm call"))
     sdpa_calls: list[torch.Tensor] = []
@@ -933,6 +1205,8 @@ def test_ring_auto_sage_on_non_xpu_falls_back_to_sdpa(monkeypatch, backend):
         ("SAGE_ATTN_3", "hybrid", True),
         ("SAGE_ATTN_3", "pure", False),
         ("SAGE_ATTN_3", "pure", True),
+        ("SAGE_ATTN_3", "phhybrid", False),
+        ("SAGE_ATTN_3", "phhybrid", True),
     ],
 )
 def test_ring_xpu_deepsymm_preserves_fullgraph_compile(monkeypatch, xpu_ring, backend, variant, hmt):
@@ -947,9 +1221,20 @@ def test_ring_xpu_deepsymm_preserves_fullgraph_compile(monkeypatch, xpu_ring, ba
             sage=SageAttnSpec(qk_rotation="none", smooth_v=False, rotation_seed=7),
         )
     elif backend == "SAGE_ATTN_3":
+        sage_kwargs: dict[str, Any] = {"variant": variant, "hmt": hmt}
+        if variant == "phhybrid":
+            sage_kwargs.update(
+                outlier_heads=1,
+                main_head_method="v3_hybrid",
+                outlier_mode="k",
+                fallback_backend="mxfp8",
+                qk_rotation="none",
+                smooth_v=False,
+                rotation_seed=17,
+            )
         spec = AttentionSpec(
             backend="SAGE_ATTN_3",
-            sage=SageAttnSpec(variant=variant, hmt=hmt),
+            sage=SageAttnSpec(**sage_kwargs),
         )
     strategy = RingParallelAttention(
         _sp_group(),

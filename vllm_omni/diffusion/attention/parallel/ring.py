@@ -216,6 +216,14 @@ class RingParallelAttention:
             joint_sharded=joint_sharded,
             has_attn_mask=has_attn_mask,
             has_joint_attn_mask=has_joint_attn_mask,
+            outlier_heads=config.outlier_heads,
+            main_head_method=config.main_head_method,
+            outlier_mode=config.outlier_mode,
+            fallback_backend=config.fallback_backend,
+            fallback_qk_rotation=config.fallback_qk_rotation,
+            fallback_rotation_seed=config.fallback_rotation_seed,
+            fallback_smooth_v=config.fallback_smooth_v,
+            hmt=config.hmt,
         )
         if support_error is not None:
             if fail_fast:
@@ -241,6 +249,14 @@ class RingParallelAttention:
             smooth_v=config.smooth_v,
             qk_rotation=config.qk_rotation,
             rotation_seed=config.rotation_seed,
+            outlier_heads=config.outlier_heads,
+            main_head_method=config.main_head_method,
+            outlier_mode=config.outlier_mode,
+            fallback_backend=config.fallback_backend,
+            fallback_qk_rotation=config.fallback_qk_rotation,
+            fallback_rotation_seed=config.fallback_rotation_seed,
+            fallback_smooth_v=config.fallback_smooth_v,
+            hmt=config.hmt,
         )
 
     def run_attention(

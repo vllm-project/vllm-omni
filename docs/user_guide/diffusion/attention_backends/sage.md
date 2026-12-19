@@ -89,28 +89,43 @@ uses [DeepSymm](https://github.com/intel/DeepSymm) through
   DeepSymm's `ring_attn_ipc_forward` does not accept a `bf16_scores` argument,
   so pure-MXFP4 Ring SP uses DeepSymm's native MXFP4 score format/default;
   `AttentionSpec.sage.bf16_scores` is not forwarded on this path.
+- Explicit `SAGE_ATTN_3` with `variant="phhybrid"` runs with
+  `precision="phhybrid"` and forwards `outlier_heads`, `main_head_method`,
+  `outlier_mode="k"`, `fallback_backend`, `fallback_qk_rotation`,
+  `fallback_rotation_seed`, `fallback_smooth_v`, and `hmt`, with
+  `fp8_scale_mode="per_head"`. `qk_rotation="auto"` maps to
+  `fallback_qk_rotation="rh128"` for `head_dim=128`, while `"rh128"` and
+  `"none"` pass through; `smooth_v` and `rotation_seed` map to
+  `fallback_smooth_v` and `fallback_rotation_seed`. `bf16_scores` is validated
+  but not forwarded because `ring_attn_ipc_forward` does not accept it.
 - Non-Sage/dense layers use `precision="bf16"` when DeepSymm is available and
   the inputs are supported; otherwise the existing PyTorch SDPA XPU Ring
   fallback is used.
 - Explicit `SAGE_ATTN` and `SAGE_ATTN_3` Ring SP require DeepSymm. Missing
   `deep_symm` or ring symbols raise an error instead of silently falling back.
-- `SAGE_ATTN_3` Ring SP supports `variant="hybrid"` and `variant="pure"`;
-  `phhybrid` is not yet supported and is rejected.
+- `SAGE_ATTN_3` Ring SP supports `variant="hybrid"`, `variant="pure"`, and
+  `variant="phhybrid"`.
 
 DeepSymm Ring SP constraints:
 
 - Targets Intel Xe3P and single-node XPU peer IPC; inference-only and
   non-causal.
-- `SAGE_ATTN` MXFP8, `SAGE_ATTN_3` Hybrid (`fp8_mixed` / `fp8_mixed_hmt`), and
-  `SAGE_ATTN_3` Pure-MXFP4 (`mxfp4` / `mxfp4_hmt`) require BF16 Q/K/V, batch
-  size `1`, MHA (`Q` heads equal `KV` heads), head dimension `128`, and the
-  default softmax scale. Dropout, sliding window, softcap, ALiBi, and attention
-  masks are unsupported.
+- `SAGE_ATTN` MXFP8, `SAGE_ATTN_3` Hybrid (`fp8_mixed` / `fp8_mixed_hmt`),
+  `SAGE_ATTN_3` Pure-MXFP4 (`mxfp4` / `mxfp4_hmt`), and `SAGE_ATTN_3` Per-Head
+  Hybrid (`phhybrid`) require BF16 Q/K/V, batch size `1`, MHA (`Q` heads equal
+  `KV` heads), head dimension `128`, and the default softmax scale. Dropout,
+  sliding window, softcap, ALiBi, and attention masks are unsupported.
 - `SAGE_ATTN_3` Ring SP requires local `Q` and image `K/V` lengths to match.
   With front joint folding, local `Q` length must equal local image `K/V`
-  length plus the joint length. Rectangular `Sq != Skv` inputs and head
-  dimension `256`, which single-card Hybrid supports, are not supported by the
-  DeepSymm prepared-MX ring path.
+  length plus the joint length, and the padded K/V ring blocks have that same
+  length, so per-hop self-attention (`Sq == Skv`) holds. Rectangular `Sq != Skv`
+  inputs and head dimension `256`, which single-card Hybrid supports, are not
+  supported by the DeepSymm ring path.
+- `SAGE_ATTN_3` `variant="phhybrid"` Ring SP supports `outlier_mode="k"` only
+  (K-amax selection), requires `0 <= outlier_heads < num_heads`, and accepts
+  `main_head_method` values `"fp8"`, `"v3_pure"`, or `"v3_hybrid"` with
+  `fallback_backend` `"bf16"` or `"mxfp8"`. `bf16_scores` is not forwarded on
+  the Ring SP path.
 - `valid_kv_length` is partitioned across ring ranks for non-causal attention
   and is rejected with causal attention.
 - Front joint prefixes (`joint_strategy="front"`) are folded once into the
@@ -152,6 +167,17 @@ vllm-omni serve <model> --ring 4 \
 
 Set `hmt` to `true` to use `precision="mxfp4_hmt"` or to `false` to use
 `precision="mxfp4"`.
+
+Select `SAGE_ATTN_3` Per-Head Hybrid with Ring SP:
+
+```bash
+vllm-omni serve <model> --ring 4 \
+  --diffusion-attention-config '{"default": {"backend": "SAGE_ATTN_3", "sage": {"variant": "phhybrid", "outlier_heads": 2, "main_head_method": "v3_hybrid", "outlier_mode": "k", "fallback_backend": "mxfp8", "qk_rotation": "auto", "smooth_v": true, "rotation_seed": 42, "hmt": true}}}'
+```
+
+For per-head hybrid Ring SP, `outlier_mode` must be `"k"`; other single-card
+outlier selectors are rejected. `bf16_scores` is not forwarded on the DeepSymm
+Ring SP path.
 
 `--ring` is equivalent to `--ring-degree`. DeepSymm transport settings are read
 before `deep_symm.ring_attn` is imported:
@@ -312,10 +338,15 @@ explicitly to DeepKLOX.
 
 For multi-card Ring SP on Intel Xe3P, `SAGE_ATTN_3` Hybrid uses DeepSymm with
 `precision="fp8_mixed"` (`hmt=false`) or `precision="fp8_mixed_hmt"`
-(`hmt=true`), and `SAGE_ATTN_3` Pure-MXFP4 uses `precision="mxfp4"`
-(`hmt=false`) or `precision="mxfp4_hmt"` (`hmt=true`). Ring pure-MXFP4 uses
-DeepSymm's native MXFP4 score format/default; `bf16_scores` is not forwarded
-because `ring_attn_ipc_forward` does not accept it. See
+(`hmt=true`), `SAGE_ATTN_3` Pure-MXFP4 uses `precision="mxfp4"` (`hmt=false`)
+or `precision="mxfp4_hmt"` (`hmt=true`), and `SAGE_ATTN_3` Per-Head Hybrid uses
+`precision="phhybrid"`. DeepSymm's `ring_attn_ipc_forward` does not accept a
+`bf16_scores` argument, so `bf16_scores` is not forwarded on the Ring pure-MXFP4
+or per-head hybrid paths. For per-head hybrid Ring SP, `outlier_mode` must be
+`"k"`, `qk_rotation` maps to `fallback_qk_rotation` (`"auto"` maps to `"rh128"`
+for `head_dim=128`), `smooth_v` and `rotation_seed` map to `fallback_smooth_v`
+and `fallback_rotation_seed`, and `hmt` is forwarded as the phhybrid HMT flag.
+See
 [Intel XPU (Xe3P) Ring Sequence Parallelism](#intel-xpu-xe3p-ring-sequence-parallelism)
 for Ring SP usage and constraints.
 
