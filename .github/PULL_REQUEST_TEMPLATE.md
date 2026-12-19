@@ -1,46 +1,40 @@
 <!-- markdownlint-disable -->
-PLEASE FILL IN THE PR DESCRIPTION HERE.
-
-## Contributor intent (required human answers)
-
-All four questions must be answered by the human contributor before submission.
-An agent may reuse explicit human answers with a public-safe source reference;
-it must not invent, infer, or prefill missing answers. If an answer is missing
-or materially ambiguous, ask the human and wait. Do not publish private
-conversation content without authorization.
-
-### 1. What outcome do you want to achieve?
-
-<!-- Required: the human contributor's answer, or a public-safe reference to their explicit answer. -->
-
-### 2. What is the highest-leverage variable for that outcome?
-
-<!-- Required: the human contributor's answer, or a public-safe reference to their explicit answer. -->
-
-### 3. How will this work move that variable?
-
-<!-- Required: the human contributor's answer, or a public-safe reference to their explicit answer. -->
-
-### 4. Whose customer or user needs does this address, and what are those needs?
-
-<!-- Required: the human contributor's answer, or a public-safe reference to their explicit answer. -->
 
 ## Purpose
 
-<!-- Describe the behavior before and after this change. Link the affected
-module/feature contract and user guide/example, or explain why unchanged.
-Use existing pages; a draft invariant is not an automatic blocker. -->
+<!-- 2-4 sentences: what changes in user-visible behavior, before vs after.
+Link the affected module/feature contract and user guide/example, or say why unchanged. -->
 
-## Test Plan
+## Design
 
-**vLLM Version:**
+<!-- High-level design: a few bullets or a small diagram naming the moving parts
+and any contract changed. File inventories, alternatives and trade-offs belong in Details for agents. -->
 
-**vLLM-Omni Commit:**
+## End-to-end evidence
 
-## Test Result
+<!-- Omit this section for documentation-only changes that do not introduce or
+change a user-facing behavior claim. New or changed performance and hardware
+support claims still need evidence, including in recipes. Put lint and other
+validation checks under Details for agents; they are not end-to-end evidence.
 
-<!-- Name the regression test or other supporting evidence, commands and actual
-results at the reported commit. Explicitly list relevant checks not run. -->
+New model:
+- Batch 1: <command> -> <result>
+- Batch > 1 / parallelism / concurrency: <topology and command> -> <result>
+- Accuracy check: <command or artifact link>; metric <name> = <value>; tolerance <...>
+
+Bug fix: reproducer command that fails on base, root cause, fix.
+Performance: before/after metric, hardware, commands.
+General: command or workflow exercising the affected behavior and its result. -->
+
+<details>
+<summary>Details for agents</summary>
+
+- **Environment:** vLLM <version>, vLLM-Omni base <sha> / head <sha>, torch <version>, CUDA <version>, GPU <model x count>, peak memory.
+- **Validation:** exact commands, pytest summaries, warmup and measured rounds; checks not run and why.
+- **AI assistance:** <tools and role>. Independent pre-review: <score>/100 at base <sha>..head <sha>; findings resolved; material validation gaps.
+- **Deferred / follow-ups:** linked issue or PR.
+
+</details>
 
 **BEFORE SUBMITTING** Read [CONTRIBUTING.md](https://github.com/vllm-project/vllm-omni/blob/main/CONTRIBUTING.md) and run the [precheck-pr skill](https://github.com/vllm-project/vllm-omni/blob/main/.claude/skills/precheck-pr/SKILL.md) with the code agent. If a coding agent wrote or modified submitted code, tests, or documentation, include the independent pre-review score, reviewed base and head, and material validation gaps.
 

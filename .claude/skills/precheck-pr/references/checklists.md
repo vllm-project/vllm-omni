@@ -77,7 +77,7 @@ Judgment calls that don't grep cleanly — apply them while reading the diff, no
 
 ### Quick
 
-- [ ] **PR body has 4 sections:** what broke (error message), repro steps, root cause, fix description
+- [ ] **PR body covers the failure and fix:** what broke (error message), repro steps, root cause, and fix description under Purpose / End-to-end evidence
 - [ ] **Fix is minimal:** diff touches only files directly related to the bug. No unrelated refactors or style changes.
 - [ ] **Repro is runnable:** the PR body includes a copy-paste command that reproduces the bug
 - [ ] **Branch is rebased:** check the pinned merge base against the target tip and check for merge conflicts
@@ -89,7 +89,7 @@ Judgment calls that don't grep cleanly — apply them while reading the diff, no
 - [ ] **Fix matches root cause exactly:** no "fix the symptom + something else" — if the root cause is dtype, the fix is dtype, not dtype + reformatting
 - [ ] **No silent failure risk:** no bare `except: pass`, no `try: ... except: return None`, no empty fallback added. See the broad-except pattern in [code-quality.md](code-quality.md#2-broad-exception-swallow) for the full severity rule (⚠ any new broad catch; ✗ for a swallow on a fail-fast path).
 - [ ] **Upstream pattern match:** the fix follows the same pattern as existing code for similar cases (grep for analogous `from_pretrained` calls, etc.)
-- [ ] **Environment documented:** torch/transformers/vllm versions listed if the bug is version-dependent
+- [ ] **Environment documented:** torch/transformers/vllm versions listed under Details for agents if the bug is version-dependent
 
 ---
 
@@ -105,7 +105,7 @@ Judgment calls that don't grep cleanly — apply them while reading the diff, no
 
 ### Full (adds)
 
-- [ ] **Software versions:** torch, CUDA, vllm, vllm-omni versions in PR body
+- [ ] **Software versions:** torch, CUDA, vllm, vllm-omni versions under Details for agents
 - [ ] **Warmup stated:** "1 warmup + 3 measured" or equivalent
 - [ ] **Stddev or range:** not just a single best run. "average of 2 rounds" is minimum.
 - [ ] **VRAM measured:** peak GPU memory before and after
