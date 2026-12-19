@@ -91,7 +91,7 @@ class VaeTileRunner:
         self._lock = Lock()
         self._closed = False
         self._cleanup_failed = False
-        self._admission_failed = False
+        self._budget_managed = False
         self._gate: DeviceSubmissionGate | None = None
         self._prepared: _Prepared | None = None
         self.last_run: dict[str, Any] = {}
@@ -113,7 +113,7 @@ class VaeTileRunner:
         finally:
             self._lock.release()
 
-    def _check_live(self) -> None:
+    def check_live(self) -> None:
         if self._closed:
             raise RuntimeError("Runner is closed")
         if self._cleanup_failed:
@@ -198,8 +198,8 @@ class VaeTileRunner:
         """Profile singletons first, then validate actual selected full and tail batches."""
         authorization.require_active()
         with self._exclusive():
-            self._check_live()
-            self._admission_failed = True
+            self.check_live()
+            self._budget_managed = True
             self._release("prepare")
             try:
                 check_probe_budget(budget, margin_bytes)
@@ -207,9 +207,7 @@ class VaeTileRunner:
                     examples = examples()
                 if not examples:
                     raise ValueError("prepare() needs at least one bounded example")
-                report = self._prepare(examples, budget, authorization, margin_ratio, margin_bytes)
-                self._admission_failed = False
-                return report
+                return self._prepare(examples, budget, authorization, margin_ratio, margin_bytes)
             except BaseException:
                 self._release("prepare_failed")
                 raise
@@ -284,9 +282,9 @@ class VaeTileRunner:
     def run(self, tasks: list[TileTask]) -> list[tuple[int, torch.Tensor]]:
         lease = self._gate.lease() if self._gate is not None else nullcontext()
         with lease, self._exclusive():
-            self._check_live()
-            if self._admission_failed:
-                raise VaeTileAdmissionError("Tile preparation failed; successful admission is required")
+            self.check_live()
+            if self._budget_managed and self._prepared is None:
+                raise VaeTileAdmissionError("Budget-managed tiles require successful admission")
             if len({t.tile_id for t in tasks}) != len(tasks):
                 raise ValueError("Duplicate tile IDs")
             try:
@@ -351,7 +349,7 @@ class VaeTileRunner:
     def invalidate(self, reason: str = "manual", generation: int | None = None) -> None:
         """After the owner drains submissions, disable replay until the next authorized preparation."""
         with self._exclusive():
-            self._check_live()
+            self.check_live()
             new_generation = self.generation + 1 if generation is None else generation
             if new_generation <= self.generation:
                 raise ValueError(f"generation must advance: {new_generation} <= {self.generation}")

@@ -277,6 +277,8 @@ class VaeTileRuntime:
         with self.gate.authorize_capture("vae_tile_prepare", timeout=timeout, drain_hooks=self._drain_hooks) as auth:
             with self._lock:
                 entries = dict(self._entries)
+            for entry in entries.values():
+                entry.runner.check_live()
             reservations = {
                 name: report.budget_charge_bytes
                 for name, entry in entries.items()

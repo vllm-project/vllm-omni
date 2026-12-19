@@ -11,6 +11,7 @@ from typing import Any
 
 import torch
 
+from vllm_omni.diffusion.vae_tile_admission import VaeTileAdmissionError
 from vllm_omni.diffusion.vae_tile_backend import EagerTileBackend, Forward, packed_signature
 from vllm_omni.diffusion.vae_tile_runtime import CaptureAuthorization
 
@@ -20,7 +21,6 @@ class _Graph:
     graph: Any
     static_input: torch.Tensor
     static_output: torch.Tensor
-    resident_bytes: int
 
 
 class TorchVaeTileBackend(EagerTileBackend):
@@ -30,7 +30,12 @@ class TorchVaeTileBackend(EagerTileBackend):
     @classmethod
     def graph_supported(cls) -> bool:
         api = getattr(torch, cls.device_type, None)
-        return all(callable(getattr(api, name, None)) for name in (cls.graph_name, "graph", "Stream"))
+        graph = getattr(api, cls.graph_name, None)
+        return (
+            callable(graph)
+            and callable(getattr(graph, "pool", None))
+            and all(callable(getattr(api, name, None)) for name in ("graph", "Stream", "memory_snapshot"))
+        )
 
     def __init__(self, device: torch.device | str, *, enable_graph: bool = False, warmup_iters: int = 2):
         super().__init__(device)
@@ -66,7 +71,7 @@ class TorchVaeTileBackend(EagerTileBackend):
             return max(
                 self._memory.max_memory_allocated(self.device) - allocated,
                 self._memory.max_memory_reserved(self.device) - reserved,
-                sum(g.resident_bytes for g in self._graphs.values()),
+                self._resident_bytes(),
             )
 
     def replay(self, tensor: torch.Tensor) -> torch.Tensor:
@@ -100,8 +105,32 @@ class TorchVaeTileBackend(EagerTileBackend):
     def _device_context(self) -> Any:
         return nullcontext()
 
-    def _resident_bytes(self, graph: Any, static_input: torch.Tensor, static_output: torch.Tensor) -> int:
-        return static_input.untyped_storage().nbytes() + static_output.untyped_storage().nbytes()
+    def _resident_bytes(self) -> int:
+        """Charge each live private pool once, even when profiling freed cached blocks."""
+        try:
+            pools = {tuple(entry.graph.pool()) for entry in self._graphs.values()}
+            snapshot = self.api.memory_snapshot()
+        except (RuntimeError, TypeError) as exc:
+            raise VaeTileAdmissionError("Unable to inspect VAE graph private pools") from exc
+        try:
+            segments = [
+                segment
+                for segment in snapshot
+                if (self.device.index is None or segment["device"] == self.device.index)
+                and tuple(segment["segment_pool_id"]) in pools
+            ]
+            if (0, 0) in pools or {tuple(seg["segment_pool_id"]) for seg in segments} != pools:
+                raise VaeTileAdmissionError("Missing VAE graph private pool")
+            external = {}
+            for entry in self._graphs.values():
+                for tensor in (entry.static_input, entry.static_output):
+                    storage = tensor.untyped_storage()
+                    ptr = storage.data_ptr()
+                    if not any(0 <= ptr - seg["address"] < seg["total_size"] for seg in segments):
+                        external[ptr] = storage.nbytes()
+            return sum(seg["total_size"] for seg in segments) + sum(external.values())
+        except (KeyError, TypeError) as exc:
+            raise VaeTileAdmissionError("Unsupported VAE graph memory snapshot") from exc
 
     def _capture_one(
         self,
@@ -124,5 +153,4 @@ class TorchVaeTileBackend(EagerTileBackend):
                 static_output = execute(static_input)
             graph.replay()
             stream.synchronize()
-        resident = self._resident_bytes(graph, static_input, static_output)
-        return _Graph(graph, static_input, static_output, resident)
+        return _Graph(graph, static_input, static_output)
