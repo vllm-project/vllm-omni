@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Unit tests for ServerSettings env-var parameterization."""
 
 import pytest
@@ -82,3 +82,17 @@ def test_new_env_var_wins_over_deprecated_alias(monkeypatch):
         storage = ServerSettings().storage
 
     assert storage.path == "/new/path"
+
+
+def test_invalid_ttl_is_rejected(monkeypatch):
+    monkeypatch.setenv("VLLM_OMNI_SERVER_STORAGE__FILE_TTL", "0")
+
+    with pytest.raises(ValueError, match="file_ttl"):
+        ServerSettings().storage
+
+
+def test_invalid_sweep_interval_is_rejected(monkeypatch):
+    monkeypatch.setenv("VLLM_OMNI_SERVER_STORAGE__TTL_SWEEP_INTERVAL", "0")
+
+    with pytest.raises(ValueError, match="ttl_sweep_interval"):
+        ServerSettings().storage

@@ -71,6 +71,7 @@ from vllm_omni.entrypoints.openai.serving_video import (
 from vllm_omni.entrypoints.openai.storage import STORAGE_MANAGER
 from vllm_omni.entrypoints.openai.stores import VIDEO_STORE
 from vllm_omni.entrypoints.openai.utils import get_stage_type, resolve_diffusion_od_config
+from vllm_omni.entrypoints.openai.video.paths import lidar_storage_key
 from vllm_omni.entrypoints.openai.video_api_utils import (
     VideoFrames,
     _decode_image_bytes,
@@ -365,15 +366,78 @@ def _video_error_from_exception(exc: Exception) -> VideoError:
 
 
 def _lidar_storage_key(video_id: str) -> str:
-    return f"{video_id}.lidar.safetensors"
+    return lidar_storage_key(video_id)
 
 
 async def _cleanup_video(video_id: str):
+    """Remove generated payloads but keep the job record intact.
+
+    The caller decides the terminal job state (failed/cancelled/pop) after the
+    artifacts are gone; deleting the record here used to make the subsequent
+    FAILED update impossible.
+    """
     for key in (video_id, _lidar_storage_key(video_id)):
         try:
-            await STORAGE_MANAGER.delete(key)
+            await STORAGE_MANAGER.delete_artifact(key)
         except Exception:
             logger.warning("Failed to cleanup partial video artifact '%s'", key)
+
+
+async def _release_job_ownership(video_id: str) -> None:
+    """Release the owner control so the maintenance leader can recover a job."""
+    try:
+        release_owner = getattr(VIDEO_STORE, "release_job_owner", None)
+        if release_owner is not None:
+            await release_owner(video_id)
+        else:
+            await VIDEO_STORE.clear_job_controls(video_id)
+    except Exception:
+        logger.warning("Failed to release ownership for video job %s", video_id, exc_info=True)
+
+
+async def _persist_terminal_record(
+    video_id: str,
+    fields: dict[str, Any],
+    *,
+    attempts: int = 3,
+) -> tuple[VideoResponse | None, bool]:
+    """Persist a terminal job record, releasing ownership if storage stays down."""
+    for attempt in range(attempts):
+        try:
+            return await VIDEO_STORE.update_fields(video_id, fields, durable=True), True
+        except Exception as exc:
+            if attempt + 1 >= attempts:
+                logger.warning("Failed to persist terminal record for video job %s", video_id, exc_info=exc)
+                break
+            await asyncio.sleep(0.1 * (attempt + 1))
+    await _release_job_ownership(video_id)
+    return None, False
+
+
+async def watch_remote_cancel(
+    video_id: str,
+    task: asyncio.Task[None],
+    handler: "OmniOpenAIServingVideo",
+    *,
+    interval: float = 0.5,
+    abort_timeout: float = 10.0,
+) -> None:
+    """Cancel a local generation task when another API worker requests it.
+
+    In multi-API-worker mode the job may be deleted through a different worker
+    than the one running the generation task. That worker writes a cancel
+    control record; the owning worker polls it here and cancels the local
+    task so its normal cleanup path runs.
+    """
+    while not task.done():
+        requested = await VIDEO_STORE.is_cancel_requested(video_id)
+        if requested:
+            logger.info("Remote cancellation requested for video job %s", video_id)
+            with suppress(Exception):
+                await asyncio.wait_for(handler.abort_request(video_id), timeout=abort_timeout)
+            task.cancel()
+            return
+        await asyncio.sleep(interval)
 
 
 @dataclasses.dataclass
@@ -441,10 +505,16 @@ async def _run_video_generation_job(
                 file_name=_lidar_storage_key(video_id),
                 **result.lidar_metadata,
             )
+            # Persist the sidecar descriptor before saving so a crash before the
+            # completion record still lets reconcile promote the job with it.
+            try:
+                await VIDEO_STORE.update_fields(video_id, {"lidar": lidar}, durable=True)
+            except Exception:
+                logger.warning("Failed to pre-save LiDAR metadata for %s", video_id, exc_info=True)
 
-        save_context = await STORAGE_MANAGER.save(result.video_bytes, video_id)
+        save_context = await STORAGE_MANAGER.save(video_id, result.video_bytes)
         if result.lidar_bytes is not None:
-            await STORAGE_MANAGER.save(result.lidar_bytes, _lidar_storage_key(video_id))
+            await STORAGE_MANAGER.save(_lidar_storage_key(video_id), result.lidar_bytes)
         logger.info("Video request %s persisted %s output file.", video_id, save_context.key)
 
         updated_fields = {
@@ -462,12 +532,22 @@ async def _run_video_generation_job(
         if save_context.expires_at is not None:
             updated_fields["expires_at"] = save_context.expires_at
 
-        await VIDEO_STORE.update_fields(video_id, updated_fields)
+        # Published only after the record is durable: a client that is told the
+        # job completed must still find it (and its artifact) after a restart.
+        # A failure to persist the terminal record must NOT delete the already
+        # saved artifacts; release ownership so reconcile can promote/retry it.
+        updated, committed = await _persist_terminal_record(video_id, updated_fields)
+        if not committed:
+            return
+        if updated is None:
+            # The job record disappeared (e.g. cancelled/deleted by another worker).
+            await _cleanup_video(video_id)
+            return
     except (EngineGenerateError, EngineDeadError) as exc:
         logger.exception("Video generation failed (engine error) for id=%s", video_id)
 
         await _cleanup_video(video_id)
-        await VIDEO_STORE.update_fields(
+        await _persist_terminal_record(
             video_id,
             {
                 "status": VideoGenerationStatus.FAILED,
@@ -487,7 +567,7 @@ async def _run_video_generation_job(
         logger.exception("Video generation failed for id=%s", video_id)
 
         await _cleanup_video(video_id)
-        await VIDEO_STORE.update_fields(
+        await _persist_terminal_record(
             video_id,
             {
                 "status": VideoGenerationStatus.FAILED,
@@ -497,8 +577,11 @@ async def _run_video_generation_job(
             },
         )
     except asyncio.CancelledError:
-        await _cleanup_video(video_id)
-        await VIDEO_STORE.pop(video_id)
+        try:
+            await _cleanup_video(video_id)
+            await VIDEO_STORE.pop(video_id)
+        except Exception:
+            logger.warning("Failed to clean up cancelled video job %s", video_id, exc_info=True)
         raise
     finally:
         resources.cleanup()

@@ -2126,30 +2126,125 @@ def test_api_topology_rejects_inconsistent_launch(requested, config):
         api_server._resolve_api_server_count(Namespace(api_server_count=requested), config)
 
 
-@pytest.mark.parametrize("count,status", [(2, 409), (None, 503)])
-@pytest.mark.parametrize(
-    "method,path",
-    [
-        ("POST", "/v1/videos"),
-        ("GET", "/v1/videos"),
-        ("GET", "/v1/videos/job"),
-        ("GET", "/v1/videos/job/content"),
-        ("GET", "/v1/videos/job/content?variant=lidar"),
-        ("DELETE", "/v1/videos/job"),
-    ],
-)
-def test_video_lifecycle_guard_precedes_processing(monkeypatch, count, status, method, path):
+@pytest.mark.parametrize("count", [1, 2])
+def test_video_jobs_no_longer_require_single_api_worker(count, monkeypatch):
+    """Async video jobs are shared across API workers via the storage layer."""
     from fastapi.testclient import TestClient
 
     app = FastAPI()
-    if count is not None:
-        app.state.api_server_count = count
+    app.state.api_server_count = count
     app.include_router(api_server.router)
 
     async def forbidden_form():
-        pytest.fail("video form processing must not run before topology rejection")
+        pytest.fail("video form processing must not run before route handling")
 
     app.dependency_overrides[api_server._parse_video_form] = forbidden_form
     with TestClient(app) as client:
-        response = client.request(method, path)
-    assert response.status_code == status
+        response = client.request("GET", "/v1/videos")
+    # The route is no longer blocked by topology; it reaches the handler (which
+    # has no state/engine configured in this unit test) rather than returning 409.
+    assert response.status_code != 409
+
+
+@pytest.mark.asyncio
+async def test_lost_lease_during_recovery_does_not_start_maintenance_loop(monkeypatch):
+    reconcile_started = asyncio.Event()
+    release_reconcile = asyncio.Event()
+    http_stop = asyncio.Event()
+    leases: list[Any] = []
+    reconcile_calls: list[list[str]] = []
+    sweeper_calls: list[bool] = []
+
+    class _FakeLease:
+        def __init__(self, backend, *, on_acquired=None, on_lost=None):
+            self.backend = backend
+            self.on_acquired = on_acquired
+            self.on_lost = on_lost
+            self.held = False
+            leases.append(self)
+
+        async def acquire(self):
+            self.held = True
+            return True
+
+        async def start(self):
+            return None
+
+        async def release(self):
+            self.held = False
+
+    class _FakeStore:
+        async def start(self):
+            return None
+
+        async def stop(self):
+            return None
+
+        async def remove_many(self, keys):
+            return None
+
+        async def reconcile_orphans(self, *, skip=()):
+            reconcile_calls.append(list(skip))
+            reconcile_started.set()
+            await release_reconcile.wait()
+            return []
+
+    async def storage_start(*, on_expire):
+        return None
+
+    async def storage_stop():
+        return None
+
+    async def record_get(key):
+        return None
+
+    async def video_task_keys():
+        return []
+
+    @asynccontextmanager
+    async def build_engine(*_args, **_kwargs):
+        yield _FakeEngineClient()
+
+    async def init_state(engine, state, _args):
+        state.engine_client = engine
+
+    async def get_config(_engine):
+        return None
+
+    async def serve_http(_app, **_kwargs):
+        async def run_http():
+            await http_stop.wait()
+
+        return asyncio.create_task(run_http())
+
+    storage = SimpleNamespace(
+        start=storage_start,
+        stop=storage_stop,
+        set_sweeper_active=sweeper_calls.append,
+        record_get=record_get,
+    )
+    monkeypatch.setattr(api_server, "BackendLease", _FakeLease)
+    monkeypatch.setattr(api_server, "VIDEO_STORE", _FakeStore())
+    monkeypatch.setattr(api_server, "VIDEO_TASKS", SimpleNamespace(keys=video_task_keys))
+    monkeypatch.setattr(api_server, "STORAGE_MANAGER", storage)
+    monkeypatch.setattr(api_server, "_ORPHAN_RECONCILE_INTERVAL_SECONDS", 0.01)
+    monkeypatch.setattr(api_server, "build_async_omni", build_engine)
+    monkeypatch.setattr(api_server, "build_openai_app", lambda *_args: FastAPI())
+    monkeypatch.setattr(api_server, "omni_init_app_state", init_state)
+    monkeypatch.setattr(api_server.openai_app_state, "_get_vllm_config", get_config)
+    monkeypatch.setattr(api_server, "shutdown_unsupported_routes", lambda *_args: None)
+    monkeypatch.setattr(api_server, "serve_http", serve_http)
+
+    worker = asyncio.create_task(api_server.omni_run_server_worker("127.0.0.1:8000", _FakeSocket(), _minimal_args()))
+    await asyncio.wait_for(reconcile_started.wait(), timeout=2)
+    lease = leases[-1]
+    lease.held = False
+    await lease.on_lost()
+    release_reconcile.set()
+    await asyncio.sleep(0.05)
+
+    assert reconcile_calls == [[]]
+    assert True not in sweeper_calls
+
+    http_stop.set()
+    await asyncio.wait_for(worker, timeout=2)
