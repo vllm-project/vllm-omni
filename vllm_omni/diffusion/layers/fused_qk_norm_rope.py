@@ -764,10 +764,16 @@ def fused_qk_norm_rope_available(
     rotary_dim: int,
     interleaved: bool = True,
 ) -> bool:
-    """Whether the fused CUDA kernels would run for activations of this
+    """Whether the fused Triton kernels would run for activations of this
     device/dtype/geometry. Consumers gate their per-forward rope-table packing
-    on it so CPU, NPU, ROCm and non-bf16 paths pay no allocation or copy."""
-    if not (HAS_TRITON and current_platform.is_cuda() and device.type == "cuda" and dtype == torch.bfloat16):
+    on it so CPU, NPU and non-bf16 paths pay no allocation or copy.
+
+    ROCm runs the interleaved kernels too. Without them it falls back to RoPE
+    with BF16 cos/sin, which moves Qwen-Image-Layered away from Diffusers
+    (layer PSNR 23 dB on MI300X against 36 dB with the fused path and on H100).
+    The half-split MiniMax-H3 kernel stays CUDA-only."""
+    platform_ok = current_platform.is_cuda() or (interleaved and current_platform.is_rocm())
+    if not (HAS_TRITON and platform_ok and device.type == "cuda" and dtype == torch.bfloat16):
         return False
     if interleaved:
         return rotary_dim % 2 == 0 and 2 <= rotary_dim <= head_dim <= _FUSED_MAX_HEAD_DIM

@@ -344,7 +344,7 @@ def test_packed_table_skipped_when_fused_path_unavailable(force_always_fuse):
         assert torch.equal(table, expected)  # text first, as the eager cat
     elif _rocm_available():
         vid, txt = vid.to(DEVICE_TYPE), txt.to(DEVICE_TYPE)
-        assert _packed_qk_norm_rope_table(vid, txt, 1, torch.bfloat16) is None
+        assert _packed_qk_norm_rope_table(vid, txt, 1, torch.float16) is None  # non-bf16 activations
 
 
 @_REQUIRES_NVIDIA_CUDA
@@ -409,14 +409,17 @@ def test_min_tokens_env_zero_forces_both_paths(monkeypatch):
 
 @hardware_test(res={"rocm": "MI325"}, num_cards=1)
 @_REQUIRES_ROCM
-def test_packed_table_is_none_on_rocm(force_always_fuse):
-    """The token gate is open, but ROCm has no fused CUDA kernel."""
+def test_packed_table_is_built_on_rocm(force_always_fuse):
+    """ROCm takes the fused interleaved kernel: the FP32 joint table, text first."""
     from vllm_omni.diffusion.models.qwen_image.qwen_image_transformer import _packed_qk_norm_rope_table
 
     assert torch.version.hip is not None
     vid = torch.polar(torch.ones(64, HEAD_DIM // 2), torch.randn(64, HEAD_DIM // 2)).to(DEVICE_TYPE)
     txt = torch.polar(torch.ones(16, HEAD_DIM // 2), torch.randn(16, HEAD_DIM // 2)).to(DEVICE_TYPE)
-    assert _packed_qk_norm_rope_table(vid, txt, 1, torch.bfloat16) is None
+    table = _packed_qk_norm_rope_table(vid, txt, 1, torch.bfloat16)
+    assert table is not None and table.dtype == torch.float32
+    expected = torch.cat((torch.cat((txt, vid)).real, torch.cat((txt, vid)).imag), dim=-1)
+    assert torch.equal(table, expected)
 
 
 @hardware_test(res={"rocm": "MI325", "xpu": "B60"}, num_cards=1)

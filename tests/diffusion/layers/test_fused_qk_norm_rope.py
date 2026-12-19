@@ -8,7 +8,11 @@ from vllm.triton_utils import HAS_TRITON
 
 from tests.helpers.mark import hardware_marks
 
-pytestmark = [pytest.mark.core_model, *hardware_marks(res={"cuda": "L4"}, num_cards=1), pytest.mark.diffusion]
+pytestmark = [
+    pytest.mark.core_model,
+    *hardware_marks(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1),
+    pytest.mark.diffusion,
+]
 
 _HEAD_DIM = 128
 _ROTARY_DIM = 96
@@ -330,6 +334,8 @@ def test_fused_joint_qkv_norm_rope_matches_eager_reference():
     assert torch.equal(actual[2], expected[2])
 
 
+# The eager chain it reproduces uses CUDA's vllm_c RMSNorm provider; ROCm's is native.
+@pytest.mark.nvidia_only
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 @pytest.mark.skipif(not HAS_TRITON, reason="Triton required")
 @pytest.mark.parametrize("cuda_rms_norm", [False, True])
