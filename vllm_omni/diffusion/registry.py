@@ -105,6 +105,11 @@ _DIFFUSION_MODELS = {
         "pipeline_wan2_2_vace",
         "Wan22VACEPipeline",
     ),
+    "WanAnimate2Pipeline": (
+        "wan2_2",
+        "pipeline_wan2_2_animate",
+        "Wan22AnimatePipeline",
+    ),
     "LTX2Pipeline": (
         "ltx2",
         "pipeline_ltx2",
@@ -634,6 +639,7 @@ _NO_CACHE_ACCELERATION = {
     # PDD release: one fused output head per step, nothing to cache or skip.
     "MiniMaxH3ImagePipeline",
     "CausVidWanPipeline",
+    "WanAnimate2Pipeline",
     "PhysisWanPipeline",
     "PhysisH3Pipeline",
     "PhysisLTXPipeline",
@@ -871,6 +877,7 @@ _DIFFUSION_POST_PROCESS_FUNCS = {
     "WanPipeline": "get_wan22_post_process_func",
     "WanDMDPipeline": "get_wan22_post_process_func",
     "WanVACEPipeline": "get_wan22_vace_post_process_func",
+    "WanAnimate2Pipeline": "get_wan22_animate_post_process_func",
     "LTX2Pipeline": "get_ltx2_post_process_func",
     "LTX2TextToAudioPipeline": "get_ltx2_audio_post_process_func",
     "LTX2TwoStagePipeline": "get_ltx2_post_process_func",
@@ -978,6 +985,7 @@ _DIFFUSION_PRE_PROCESS_FUNCS = {
     "WanPipeline": "get_wan22_pre_process_func",
     "WanDMDPipeline": "get_wan22_pre_process_func",
     "WanVACEPipeline": "get_wan22_vace_pre_process_func",
+    "WanAnimate2Pipeline": "get_wan22_animate_pre_process_func",
     "WanImageToVideoPipeline": "get_wan22_i2v_pre_process_func",
     "WanS2VPipeline": "get_wan22_s2v_pre_process_func",
     "WanT2VDMD2Pipeline": "get_wan22_pre_process_func",
