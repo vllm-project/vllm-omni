@@ -10,6 +10,7 @@ We use **Qwen-Image** as the reference implementation for decode parallel, and *
 - [Overview](#overview)
 - [Step-by-Step Implementation (Decode)](#step-by-step-implementation-decode)
 - [Encode Parallel Implementation](#encode-parallel-implementation)
+- [Automatic image tile batching](#automatic-image-tile-batching)
 - [Testing](#testing)
 - [Reference Implementations](#reference-implementations)
 - [Summary](#summary)
@@ -439,6 +440,72 @@ def tiled_encode(self, x: torch.Tensor) -> torch.Tensor:
 | `broadcast_result` | Often `False` (only rank 0 needs output) | `True` (all ranks need latents for diffusion) |
 | Patchify | Applied in merge (unpatchify) | Handled by parent `_encode()` before `tiled_encode()` |
 | Temporal chunking | Frame-by-frame | Chunk-based (e.g., 1 + 4n frames) |
+
+## Automatic image tile batching
+
+With `--vae-use-tiling`, compatible VAEs automatically batch independent image tiles
+on a single stream. The Worker selects a batch size for each compatible group.
+Graph replay is off by default. Use `--vae-tile-graph` to request it. If the
+platform lacks graph support, batching continues in eager mode. VAEs that
+have not declared support keep their native tiling path.
+
+For a VAE using `DistributedVaeMixin`, enable `supports_tile_batch_decode` or
+`supports_tile_batch_encode` only for independent, stateless image tiles with
+resident weights. The default layout is `[B, C, 1, H, W]`. Set
+`tile_input_ndim = 4` for `[B, C, H, W]`. Both keep their layout through replay.
+
+Call `execute_tiled_decode(z, native)` or `execute_tiled_encode(x, native)`
+from the tiled path. Pass the original bound method as `native` for local
+fallback. The mixin reuses `tile_split`, `tile_exec`, `tile_merge` and their
+`encode_tile_*` counterparts. Native dispatch uses the model's single-tile callback. Every prepared batch,
+including a single tile or tail, enters the runner through `exec_many`. Override `decode_tile_batch` or
+`encode_tile_batch` for extra steps such as a post-quantization convolution.
+Override `tile_batch_input` to normalize image views or return `None` to
+preserve native processing for ineligible requests.
+
+The Worker builds calibration inputs lazily. Decode derives the spatial factor
+from `ffactor_spatial` or one downsampling per transition in `block_out_channels`.
+For other compression rules, supply
+`build_tile_example(operation, h, w, *, device, dtype)` returning one tensor
+for the standard split and rank assignment. The profile supplies height and width
+in pixels. Override `tile_input_dtype` for nonstandard input types.
+
+Hunyuan prepares decode before conditioning-image encode under a shared budget.
+Its encoder restores the expanded temporal view after packing.
+Temporal sequences, posterior sampling, blending and collectives stay outside
+the graph. Models with mutable caches must qualify their own adapter.
+
+After loading weights, the Worker drains submissions and asynchronous copies.
+The default budget reserves 1 GiB for the pipeline and includes 1 GiB of peak
+headroom per operation. Preparation uses a 1024 x 1024 image unless both
+`diffusion_kv_profile_height` and `diffusion_kv_profile_width` are supplied.
+Each rank uses the same assignment as serving. Auto screens candidates using
+a singleton measurement before probing full and tail batches. If a full-batch
+probe runs out of memory, the runner releases temporary tensors, synchronizes,
+and clears unused accelerator cache before trying half the size. It then searches
+upward for the largest feasible batch. Tail costs can vary with the remainder,
+so a budget rejection alone does not rule out larger batches. Earlier groups
+keep their limits while later groups have space reserved for K=1.
+This is a conservative capacity estimate for prepared examples, not a latency
+search or a hard bound on larger requests. Capture costs are checked again
+and the larger estimate is charged before preparing another operation.
+
+The local planner groups tensors by shape, strides, dtype and device. It packs
+one batch at a time and preserves real edge shapes and original batch extents.
+All forwards use the caller stream. Only full batches create graphs, including
+groups whose full size is one. A measured tail reuses a matching full-batch
+graph or runs eagerly. The budget reserves room for the largest eager tail
+alongside resident graphs. Each graph owns one static input and output.
+The runner copies outputs before reuse. Before packing, the runner
+checks all local group counts and batch extents against the prepared profile.
+A profile miss routes the entire local request through single-tile eager execution
+without graph replay, profiling or capture.
+Weight changes invalidate prepared resources. Until preparation runs again,
+replay is disabled. Failed preparation can fall back to native tiling only after
+successful cleanup. If cleanup fails, the affected operation rejects tiled
+inference, including native fallback. Distributed ranks report this failure
+before gathering tiles. A weight update cannot start during sleep or wake-up
+and only releases the gate it acquired. Errors during inference propagate to the caller.
 
 ## Testing
 
