@@ -99,10 +99,12 @@ class VaeTileRunner:
         if self.limits.batch_size != 1 and not contract.batching_safe:
             raise ValueError("K>1 requires contract.batching_safe=True")
 
-    def attach_gate(self, gate: DeviceSubmissionGate) -> None:
+    def attach_gate(self, gate: DeviceSubmissionGate, *, generation: int | None = None) -> None:
         """Bind once, before admission under the runtime's budget."""
         with self._exclusive():
             self.check_live()
+            if generation is not None and self.generation != generation:
+                raise ValueError(f"Runner generation {self.generation} does not match runtime generation {generation}")
             if self._gate is not None:
                 raise ValueError(f"Runner '{self.runner_id}' is already registered")
             if self._prepared is not None:
