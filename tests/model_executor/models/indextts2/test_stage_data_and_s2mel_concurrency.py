@@ -787,6 +787,7 @@ def test_ref_audio_and_emo_audio_cache_keys_reuse_speaker_cache_and_isolate_vers
         talker.text_embedding = nn.Embedding(32, HIDDEN)
         talker.mel_embedding = nn.Embedding(8194, HIDDEN)
         talker.text_pos_embedding = lambda ids: torch.zeros(ids.shape[0], ids.shape[1], HIDDEN)
+        talker.max_text_tokens = 600
         talker.mel_pos_embedding = SimpleNamespace(
             get_fixed_embedding=lambda _pos, device: torch.zeros(1, 1, HIDDEN, device=device)
         )
