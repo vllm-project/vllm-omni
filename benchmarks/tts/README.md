@@ -187,6 +187,12 @@ requests have null entries; use the corresponding errors to interpret failures.
 These are client HTTP read boundaries, which can split or merge server audio
 chunks. They do not measure codec execution intervals.
 
+For `openai-audio-speech`, `first_pcm_frame_s` records seconds from request
+start until the client has one complete sample for every channel. It is null
+if no frame arrived. For example, if the first read contains one byte of
+16-bit stereo PCM, `audio_ttfp` records that read, while `first_pcm_frame_s`
+records the read that brings the total to at least four bytes.
+
 For every `openai-audio-speech` run, including without `--save-detailed`, an
 HTTP 200 response with no PCM bytes or an incomplete final PCM frame is a
 failed request. It is excluded from `completed` and successful-request metrics;
