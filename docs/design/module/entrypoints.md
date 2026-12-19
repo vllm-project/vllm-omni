@@ -113,6 +113,14 @@ helper locations are not treated as current paths.
 
 ## Ownership boundary
 
+Hy-SimulMT Realtime serving uses a negotiated replacement-hypothesis extension
+on `/v1/realtime`, selected only for `HYV3SpeechForCausalLM`. The transport owns
+PCM validation, acknowledgements and serialized WebSocket delivery; the
+streaming controller owns admission and lifecycle. The model-serving adapter
+uses the existing speech prompt interface, renderer and engine abort API.
+See [the wire guide](../../serving/hy_simulmt_realtime.md) for configuration,
+revision events and a client example.
+
 This document owns offline API semantics, CLI and serve composition,
 supported OpenAI-compatible routes, request validation and normalization,
 response conversion, streaming/session behavior, and engine handoff.
