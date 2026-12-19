@@ -660,6 +660,40 @@ prefix is kept. Dropped input and earlier replies are no longer directly
 available to the Thinker. The retained time span depends on the input and
 generated speech; these limits are token counts, not a fixed number of seconds.
 
+To keep earlier observations, set
+`extra_body={"sliding_window_mode": "basic", "basic_dual_span": True}`
+when opening a session. At each trim the server can retain up to two runs
+of complete audio/video units (800 tokens total) alongside the recent tail.
+It scores frame changes and audio energy relative to recent observations.
+On the first trim, if a selected run starts at the second input unit and
+the opening unit fits with that run, the planner includes it and uses the
+original span plan's recent boundary. This can displace the other run.
+Subsequent trims align the recent tail to the unit boundary nearest the
+basic cut. A scene change may outrank quiet dialogue. Retained keys are repositioned
+without recomputing the original context, so answers can differ from replay.
+There is no question-time search or recovery of discarded units.
+
+This option targets MiniCPM-o CUDA deployments with unquantized packed KV rows,
+standard RoPE and an explicit FlashAttention or Triton attention backend.
+The session keeps its allocated pages for reuse until release. When the
+scheduler lacks the prefix length, cannot select spans or cannot establish
+exclusive ownership, ordinary basic trimming applies. The option is off by
+default.
+
+Aligning the tail to the basic cut can retain more recent context than the
+original span plan. An earlier tail start can also increase the number of KV
+rows moved per trim. If alignment would exceed the high watermark, the
+planner uses the original span plan.
+
+The planner compares each observation with up to 64 earlier observations.
+It considers runs of up to 400 or 800 tokens, splitting runs at gaps in
+the original stream. Each run scores the sum of its three strongest observations
+divided by three. Missing observations count as zero, so a one- or two-unit
+fragment has less weight. A second run contributes 55% of its score
+and must improve the best single-run score by more than 0.10. The worker
+moves retained runs in chronological order, using temporary storage for
+one layer so that overlapping writes cannot overwrite unread rows.
+
 Pass `extra_body={"sliding_window_mode": "off"}` to retain the full history.
 The `"context"` mode instead retains `context_max_units` (24) recent units
 plus up to `context_previous_max_tokens` (500) tokens of earlier model text.
@@ -1409,8 +1443,19 @@ requires a model that supports it (see below).
 | `silence_continuation` | `true` | `false` stops the server from feeding the model silence units of its own while a response is running. Use it when the client streams its microphone continuously (silence included), so the model only ever hears audio the client sent. |
 | `silence_continuation_max_lead_units` | `2` (once `playback.ack` is received) | Bounds how many unacknowledged audio units synthetic silence continuation may run ahead of client `playback.ack` before pausing until `playback.ack` advances. Sessions that never send `playback.ack` remain uncapped when omitted. Once a session sends `playback.ack`, the adaptive cap stays active for the rest of the session and the client must continue sending incremental `playback.ack` updates while audio plays; clients that only acknowledge at `response.done` or want uncapped lookahead alongside ACKs must set `0` / `false` (or set a positive integer to enforce an explicit cap immediately). |
 | `clock` | unset | `"input"` makes the session *input-clocked*: model time advances only with client input, and every client input is acknowledged once its outputs are out (see below). Set it when the session is created. |
+| `unit_receipts` | `false` | Experimental. Set at session creation to observe model units on the default clock. Requires a plugin supporting unit completion. Mutually exclusive with `clock=input`. |
 | `input_clock_unit_timeout_s` | `15` | Input-clocked sessions only: liveness valve, see [Timeouts](#timeouts). Set it when the session is created. |
 | `input_clock_unit_max_s` | `60` | Input-clocked sessions only: maximum unit age, see [Timeouts](#timeouts). Set it when the session is created. |
+
+#### Unit receipts on the default clock
+
+With `extra_body.unit_receipts=true`, the server sends
+`input_audio_buffer.unit_done` after a client audio unit completes. Its
+`decision` is `listen` or `speak`. The cumulative `audio_end_us` excludes
+server-generated silence and padding added when flushing a partial unit.
+Continue sending audio at the usual pace. The session keeps its existing
+commit, silence continuation and cancellation behavior. A receipt covers
+output available for that unit, including any audio emitted by the vocoder.
 
 #### Input-clocked sessions
 

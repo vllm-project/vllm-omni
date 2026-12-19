@@ -40,7 +40,6 @@ if TYPE_CHECKING:
     from vllm_omni.diffusion.weight_management.loader import ExpectedManifest, FinalManifest, Preflight
     from vllm_omni.diffusion.weight_management.offload import PlacementPlan, Unit
     from vllm_omni.diffusion.weight_management.policy import OffloadPolicy
-    from vllm_omni.diffusion.weight_management.startup import FaultPlan  # type: ignore[attr-defined]
 
 
 class WeightStack(str, enum.Enum):
@@ -171,7 +170,6 @@ class StartupContext:
     memory_pools: MemoryPools
     policy: OffloadPolicy | None  # None means no offload
     compile_enabled: bool  # not enforce_eager, and the platform supports torch inductor
-    faults: FaultPlan | None  # only used by fault-injection tests
 
 
 class Loader(Protocol):
