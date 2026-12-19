@@ -7,6 +7,13 @@ from dataclasses import dataclass
 # These coefficients account for model-specific characteristics in how embeddings change
 # Source: TeaCache paper and ComfyUI-TeaCache empirical tuning
 _MODEL_COEFFICIENTS = {
+    # Helios (Wan2.2-derived DiT with multi-term memory history and guidance
+    # cross-attention). UNCALIBRATED: the identity rescale assumes the per-step
+    # output change tracks the adaLN-modulated input change one to one, so the
+    # threshold acts on the raw relative L1 distance. Refit with the
+    # TeaCacheCoefficientEstimator before treating skips as quality-neutral, or
+    # pass explicit ``coefficients`` in the cache config.
+    "HeliosTransformer3DModel": [0.0, 0.0, 0.0, 1.0, 0.0],
     # FLUX transformer coefficients from TeaCache paper
     # Uncalibrated stand-in so Kandinsky 6 TeaCache can be enabled.
     # Copied from Qwen-Image; refit before treating skips as quality-neutral.
