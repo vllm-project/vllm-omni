@@ -4,6 +4,7 @@
 import contextlib
 import gc
 import multiprocessing as mp
+import os
 import queue
 import threading
 import time
@@ -725,3 +726,357 @@ def test_d2h_uses_pinned_buffer_when_available(monkeypatch):
     restored = _tensor_from_shm(handle)
     assert restored.dtype == x.dtype
     assert torch.equal(restored, x)
+
+
+def _reset_ring_and_pinned_state() -> None:
+    diffusion_ipc._cleanup_producer_ring_slots()
+    diffusion_ipc._cleanup_consumer_ring_cache()
+    with diffusion_ipc._CONSUMER_RING_LOCK:
+        diffusion_ipc._CONSUMER_RING_ACTIVE_LEASES.clear()
+    if hasattr(diffusion_ipc._PINNED_HOST_TLS, "buffer"):
+        delattr(diffusion_ipc._PINNED_HOST_TLS, "buffer")
+
+
+@pytest.fixture
+def clean_ipc_ring_state():
+    _reset_ring_and_pinned_state()
+    try:
+        yield
+    finally:
+        gc.collect()
+        _reset_ring_and_pinned_state()
+
+
+def _ring_slot_flag(name: str) -> int:
+    with diffusion_ipc._PRODUCER_RING_LOCK:
+        for slot in diffusion_ipc._PRODUCER_RING_SLOTS:
+            if slot is not None and slot.name == name and slot.shm.buf is not None:
+                return int(slot.shm.buf[0])
+    raise AssertionError(f"Ring slot {name!r} not found")
+
+
+def test_shm_ring_borrow_copy_and_wraparound_reuse(
+    monkeypatch: pytest.MonkeyPatch,
+    clean_ipc_ring_state: None,
+) -> None:
+    monkeypatch.setenv("VLLM_OMNI_DIFFUSION_SHM_RING", "1")
+    monkeypatch.setenv("VLLM_OMNI_DIFFUSION_SHM_RING_SLOTS", "2")
+
+    # Borrow mode: slot ownership byte stays 1 while tensor or a slice view lives,
+    # and flips back to 0 once the final view is collected.
+    src = torch.arange(_large_numel(torch.float32), dtype=torch.float32)
+    packed = _pack_value_if_large(src)
+    assert isinstance(packed, dict)
+    assert packed["ring_slot"] is True
+    assert packed["borrow_on_unpack"] is True
+    assert packed["name"].startswith("vomni_ring_")
+    assert _ring_slot_flag(packed["name"]) == 1
+
+    unpacked = _unpack_if_shm_handle(packed)
+    assert isinstance(unpacked, torch.Tensor)
+    assert _ring_slot_flag(packed["name"]) == 1
+    tail = unpacked[1:]
+    del unpacked
+    gc.collect()
+    assert _ring_slot_flag(packed["name"]) == 1
+    torch.testing.assert_close(tail, src[1:])
+    del tail
+    gc.collect()
+    assert _ring_slot_flag(packed["name"]) == 0
+
+    # Copy mode: slot ownership byte flips to 0 immediately on unpack while
+    # the copied ndarray remains valid and isolated from subsequent writes.
+    arr = np.arange(4096, dtype=np.float32)
+    copy_handle = diffusion_ipc._array_to_shm(arr, borrow_on_unpack=False)
+    assert copy_handle["ring_slot"] is True
+    assert copy_handle["borrow_on_unpack"] is False
+    assert _ring_slot_flag(copy_handle["name"]) == 1
+    copied = diffusion_ipc._array_from_shm(copy_handle)
+    assert _ring_slot_flag(copy_handle["name"]) == 0
+    np.testing.assert_array_equal(copied, arr)
+
+    # Wraparound reuse across 6 sequential transfers reuses the exact 2 slots.
+    seen_names: set[str] = set()
+    for step in range(6):
+        tensor = torch.full((_large_numel(torch.float32),), float(step), dtype=torch.float32)
+        handle = _pack_value_if_large(tensor)
+        assert isinstance(handle, dict) and handle["ring_slot"] is True
+        seen_names.add(handle["name"])
+        restored = _unpack_if_shm_handle(handle)
+        assert isinstance(restored, torch.Tensor)
+        torch.testing.assert_close(restored, tensor)
+        del restored
+        gc.collect()
+        assert _ring_slot_flag(handle["name"]) == 0
+    assert len(seen_names) == 2
+
+
+def test_shm_ring_resizes_slot_when_payload_grows(
+    monkeypatch: pytest.MonkeyPatch,
+    clean_ipc_ring_state: None,
+) -> None:
+    monkeypatch.setenv("VLLM_OMNI_DIFFUSION_SHM_RING", "1")
+    monkeypatch.setenv("VLLM_OMNI_DIFFUSION_SHM_RING_SLOTS", "1")
+
+    small = torch.arange(_large_numel(torch.float32), dtype=torch.float32)
+    small_handle = _pack_value_if_large(small)
+    assert isinstance(small_handle, dict) and small_handle["ring_slot"] is True
+    small_name = small_handle["name"]
+    small_restored = _unpack_if_shm_handle(small_handle)
+    torch.testing.assert_close(small_restored, small)
+    del small_restored
+    gc.collect()
+    assert _ring_slot_flag(small_name) == 0
+
+    large = torch.arange(_large_numel(torch.float32) * 2, dtype=torch.float32)
+    large_handle = _pack_value_if_large(large)
+    assert isinstance(large_handle, dict) and large_handle["ring_slot"] is True
+    assert large_handle["name"] != small_name
+    with pytest.raises(FileNotFoundError):
+        shared_memory.SharedMemory(name=small_name)
+
+    large_restored = _unpack_if_shm_handle(large_handle)
+    torch.testing.assert_close(large_restored, large)
+    del large_restored
+    gc.collect()
+    assert _ring_slot_flag(large_handle["name"]) == 0
+
+
+def test_shm_ring_full_and_oversized_fallback_to_oneshot_shm(
+    monkeypatch: pytest.MonkeyPatch,
+    clean_ipc_ring_state: None,
+) -> None:
+    monkeypatch.setenv("VLLM_OMNI_DIFFUSION_SHM_RING", "1")
+    monkeypatch.setenv("VLLM_OMNI_DIFFUSION_SHM_RING_SLOTS", "2")
+
+    t0 = torch.full((_large_numel(torch.float32),), 1.0, dtype=torch.float32)
+    t1 = torch.full((_large_numel(torch.float32),), 2.0, dtype=torch.float32)
+    t2 = torch.full((_large_numel(torch.float32),), 3.0, dtype=torch.float32)
+
+    h0 = _pack_value_if_large(t0)
+    h1 = _pack_value_if_large(t1)
+    h2 = _pack_value_if_large(t2)
+    try:
+        assert isinstance(h0, dict) and h0["ring_slot"] is True
+        assert isinstance(h1, dict) and h1["ring_slot"] is True
+        # Ring is full: third payload falls back to one-shot SharedMemory without
+        # overwriting in-flight slots 0 or 1.
+        assert isinstance(h2, dict) and not h2.get("ring_slot")
+        assert not h2.get("borrow_on_unpack")
+
+        r0 = _unpack_if_shm_handle(h0)
+        r1 = _unpack_if_shm_handle(h1)
+        r2 = _unpack_if_shm_handle(h2)
+        with pytest.raises(FileNotFoundError):
+            shared_memory.SharedMemory(name=h2["name"])
+        torch.testing.assert_close(r0, t0)
+        torch.testing.assert_close(r1, t1)
+        torch.testing.assert_close(r2, t2)
+        del r0, r1, r2
+        gc.collect()
+        assert _ring_slot_flag(h0["name"]) == 0
+        assert _ring_slot_flag(h1["name"]) == 0
+    finally:
+        _cleanup_shm_handle(h2)
+
+    # Oversized payload (> per-slot cap) also falls back cleanly to one-shot SHM.
+    monkeypatch.setattr(diffusion_ipc, "_SHM_RING_MAX_SLOT_BYTES", 4096)
+    oversized = np.arange(2048, dtype=np.float32)
+    h_big = diffusion_ipc._array_to_shm(oversized)
+    assert not h_big.get("ring_slot")
+    np.testing.assert_array_equal(diffusion_ipc._array_from_shm(h_big), oversized)
+    with pytest.raises(FileNotFoundError):
+        shared_memory.SharedMemory(name=h_big["name"])
+
+
+def test_shm_ring_cross_lease_release_and_zero_leak_cleanup(
+    monkeypatch: pytest.MonkeyPatch,
+    clean_ipc_ring_state: None,
+) -> None:
+    monkeypatch.setenv("VLLM_OMNI_DIFFUSION_SHM_RING", "1")
+    monkeypatch.setenv("VLLM_OMNI_DIFFUSION_SHM_RING_SLOTS", "3")
+    monkeypatch.setattr(diffusion_ipc, "_SHM_RING_CONSUMER_CACHE_MAX", 2)
+
+    arrays = [np.full(1024, i + 1, dtype=np.float32) for i in range(3)]
+    handles = [diffusion_ipc._array_to_shm(arr) for arr in arrays]
+    names = [h["name"] for h in handles]
+    assert all(h["ring_slot"] for h in handles)
+
+    # Borrow all 3 while cache max is 2: evicting the oldest entry must not
+    # unmap the segment while its borrowed view is still alive.
+    borrowed = [diffusion_ipc._array_from_shm(h) for h in handles]
+    assert names[0] not in diffusion_ipc._CONSUMER_RING_SHM_CACHE
+    for view, expected in zip(borrowed, arrays):
+        np.testing.assert_array_equal(view, expected)
+
+    del view, borrowed
+    gc.collect()
+    for name in names:
+        assert _ring_slot_flag(name) == 0
+    assert not diffusion_ipc._CONSUMER_RING_ACTIVE_LEASES
+
+    # Distinct-PID consumer open unregisters from resource_tracker so consumer
+    # exit cannot warn or unlink producer-owned ring segments.
+    diffusion_ipc._cleanup_consumer_ring_cache()
+    unregistered: list[tuple[str, str]] = []
+    from multiprocessing import resource_tracker
+
+    monkeypatch.setattr(
+        resource_tracker,
+        "unregister",
+        lambda seg_name, rtype: unregistered.append((seg_name, rtype)),
+    )
+    opened = diffusion_ipc._open_consumer_ring_shm(
+        names[0],
+        owner_pid=os.getpid() + 99999,
+        owner_tracker_pid=11111,
+    )
+    assert (opened._name, "shared_memory") in unregistered
+
+    diffusion_ipc._cleanup_consumer_ring_cache()
+    unregistered.clear()
+    monkeypatch.setattr(diffusion_ipc, "_current_resource_tracker_pid", lambda: 22222)
+    diffusion_ipc._open_consumer_ring_shm(
+        names[0],
+        owner_pid=os.getpid() + 99999,
+        owner_tracker_pid=22222,
+    )
+    assert unregistered == []
+
+    # Cleanup unlinks every ring segment with zero leaks.
+    diffusion_ipc._cleanup_producer_ring_slots()
+    diffusion_ipc._cleanup_consumer_ring_cache()
+    for name in names:
+        with pytest.raises(FileNotFoundError):
+            shared_memory.SharedMemory(name=name)
+
+
+def test_shm_ring_enospc_fallocate_reuses_free_slot_without_sigbus(
+    monkeypatch: pytest.MonkeyPatch,
+    clean_ipc_ring_state: None,
+) -> None:
+    monkeypatch.setenv("VLLM_OMNI_DIFFUSION_SHM_RING", "1")
+    monkeypatch.setenv("VLLM_OMNI_DIFFUSION_SHM_RING_SLOTS", "2")
+
+    first = np.arange(4096, dtype=np.float32)
+    h1 = diffusion_ipc._array_to_shm(first, borrow_on_unpack=False)
+    assert h1["ring_slot"] is True
+    np.testing.assert_array_equal(diffusion_ipc._array_from_shm(h1), first)
+
+    def _fail_fallocate(_fd: int, _offset: int, _length: int) -> None:
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(os, "posix_fallocate", _fail_fallocate, raising=False)
+    second = first + 1.0
+    h2 = diffusion_ipc._array_to_shm(second, borrow_on_unpack=False)
+    assert h2["ring_slot"] is True
+    assert h2["name"] == h1["name"]
+    np.testing.assert_array_equal(diffusion_ipc._array_from_shm(h2), second)
+
+
+def test_shm_ring_bf16_bit_exact_and_reused_pinned_d2h(
+    monkeypatch: pytest.MonkeyPatch,
+    clean_ipc_ring_state: None,
+) -> None:
+    monkeypatch.setenv("VLLM_OMNI_DIFFUSION_SHM_RING", "1")
+    monkeypatch.setenv("VLLM_OMNI_DIFFUSION_SHM_RING_SLOTS", "2")
+    monkeypatch.setenv("VLLM_OMNI_DIFFUSION_REUSE_PINNED_D2H", "1")
+
+    attempts, stream = _drive_d2h(monkeypatch)
+    special = torch.tensor([0x7FC1, 0xFFA5, 0x7F81, 0x7FC0, 0xFF80, 0x0001], dtype=torch.int32).to(torch.uint16)
+    bits1 = special.repeat(4).reshape(4, 6)
+    bits2 = torch.flip(bits1, dims=[1]).contiguous()
+    bits3 = special.repeat(8).reshape(8, 6)
+
+    handle1 = _tensor_to_shm(_DeviceTensorDouble(bits1.view(torch.bfloat16)), stream, created=[])
+    handle2 = _tensor_to_shm(_DeviceTensorDouble(bits2.view(torch.bfloat16)), stream, created=[])
+    assert handle1["ring_slot"] is True
+    assert handle2["ring_slot"] is True
+    assert handle1["name"] != handle2["name"]
+    assert handle1["numpy_dtype"] == "uint16"
+    assert handle2["numpy_dtype"] == "uint16"
+    assert handle1["torch_dtype_view"] is True
+    assert handle2["torch_dtype_view"] is True
+    assert attempts == [True]
+
+    restored1 = _tensor_from_shm(handle1)
+    restored2 = _tensor_from_shm(handle2)
+    assert restored1.dtype == torch.bfloat16
+    assert restored2.dtype == torch.bfloat16
+    assert torch.equal(restored1.view(torch.uint16), bits1)
+    assert torch.equal(restored2.view(torch.uint16), bits2)
+    del restored1, restored2
+    gc.collect()
+
+    handle3 = _tensor_to_shm(_DeviceTensorDouble(bits3.view(torch.bfloat16)), stream, created=[])
+    assert handle3["ring_slot"] is True
+    assert handle3["numpy_dtype"] == "uint16"
+    assert handle3["torch_dtype_view"] is True
+    assert attempts == [True, True]
+    restored3 = _tensor_from_shm(handle3)
+    assert restored3.dtype == torch.bfloat16
+    assert torch.equal(restored3.view(torch.uint16), bits3)
+    del restored3
+    gc.collect()
+
+
+def test_reuse_pinned_d2h_falls_back_to_pageable_on_oom(
+    monkeypatch: pytest.MonkeyPatch,
+    clean_ipc_ring_state: None,
+) -> None:
+    monkeypatch.setenv("VLLM_OMNI_DIFFUSION_REUSE_PINNED_D2H", "1")
+    x = torch.arange(12, dtype=torch.bfloat16).reshape(3, 4)
+    attempts, stream = _drive_d2h(
+        monkeypatch,
+        pin_error=RuntimeError("aclrtMallocHostWithCfg failed: MallocHost out of memory"),
+    )
+
+    handle = _tensor_to_shm(_DeviceTensorDouble(x), stream, created=[])
+    assert attempts == [True, False]
+    assert getattr(diffusion_ipc._PINNED_HOST_TLS, "buffer", None) is None
+    restored = _tensor_from_shm(handle)
+    assert restored.dtype == x.dtype
+    assert torch.equal(restored, x)
+
+
+def test_shm_ring_pack_failure_releases_slot_without_unlinking(
+    monkeypatch: pytest.MonkeyPatch,
+    clean_ipc_ring_state: None,
+) -> None:
+    monkeypatch.setenv("VLLM_OMNI_DIFFUSION_SHM_RING", "1")
+    monkeypatch.setenv("VLLM_OMNI_DIFFUSION_SHM_RING_SLOTS", "1")
+
+    first = torch.arange(_large_numel(torch.float32), dtype=torch.float32)
+    second = torch.arange(_large_numel(torch.float32), dtype=torch.float32) + 1.0
+    output = DiffusionOutput(output=first, trajectory_latents=second)
+
+    real_tensor_to_shm = diffusion_ipc._tensor_to_shm
+    calls = 0
+
+    def fail_on_second(tensor, d2h_stream=None, created=None, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise RuntimeError("simulated mid-pack failure")
+        return real_tensor_to_shm(tensor, d2h_stream=d2h_stream, created=created, **kwargs)
+
+    monkeypatch.setattr(diffusion_ipc, "_tensor_to_shm", fail_on_second)
+    with pytest.raises(RuntimeError, match="simulated mid-pack failure"):
+        pack_diffusion_output_shm(output)
+
+    # Caller payload remained unmutated, slot 0 stayed allocated (not unlinked),
+    # and its ownership flag returned to FREE so the next transfer reuses it.
+    assert output.output is first
+    assert output.trajectory_latents is second
+    slot0 = diffusion_ipc._PRODUCER_RING_SLOTS[0]
+    assert slot0 is not None
+    assert _ring_slot_flag(slot0.name) == 0
+
+    monkeypatch.setattr(diffusion_ipc, "_tensor_to_shm", real_tensor_to_shm)
+    reused = DiffusionOutput(output=first)
+    pack_diffusion_output_shm(reused)
+    assert isinstance(reused.output, dict)
+    assert reused.output["ring_slot"] is True
+    assert reused.output["name"] == slot0.name
+    unpack_diffusion_output_shm(reused)
+    torch.testing.assert_close(reused.output, first)
