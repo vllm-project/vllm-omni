@@ -7,6 +7,7 @@ from __future__ import annotations
 import contextlib
 import json
 from types import SimpleNamespace
+from unittest.mock import Mock, call
 
 import numpy as np
 import PIL.Image
@@ -23,6 +24,7 @@ from vllm_omni.diffusion.distributed.autoencoders.wan_streaming_decode import (
     WanStreamingDecoder,
     WanStreamingDecodeState,
 )
+from vllm_omni.diffusion.models.abot_world import pipeline_abot_world
 from vllm_omni.diffusion.models.abot_world.abot_world_transformer import (
     ABotAttentionCache,
     ABotSimpleAdapter,
@@ -32,6 +34,12 @@ from vllm_omni.diffusion.models.abot_world.abot_world_transformer import (
 from vllm_omni.diffusion.models.abot_world.actions import (
     PREPROCESSED_CAMERA_ACTION_SCRIPT_KEY,
     parse_abot_camera_action_script,
+)
+from vllm_omni.diffusion.models.abot_world.fantasydecoder import (
+    FantasyStreamingDecoder,
+    FlashDecoder,
+    FlashDecoderConfig,
+    _FantasyState,
 )
 from vllm_omni.diffusion.models.abot_world.interaction import ABotCameraSession, ABotPromptSession
 from vllm_omni.diffusion.models.abot_world.iris_text import IrisText
@@ -127,7 +135,8 @@ def test_official_generator_prefix_is_normalized() -> None:
     assert torch.equal(model.blocks[0].norm3.weight, weight)
 
 
-def test_realtime_vae_decode_keeps_state_across_chunks() -> None:
+@pytest.mark.parametrize("backend", ["taew2_2", "fantasydecoder"])
+def test_realtime_vae_decode_keeps_state_across_chunks(backend) -> None:
     class Decoder:
         dtype = torch.float32
 
@@ -135,6 +144,7 @@ def test_realtime_vae_decode_keeps_state_across_chunks() -> None:
             return StreamingDecodeState(session_id)
 
         def decode_chunk(self, latents, state):
+            torch.testing.assert_close(latents, chunk)
             history = state.frames_decoded
             frames = 9 if not state.started else 12
             output = latents.new_full((*latents.shape[:2], frames, *latents.shape[3:]), history / 10)
@@ -142,8 +152,8 @@ def test_realtime_vae_decode_keeps_state_across_chunks() -> None:
             return output
 
     vae = Decoder()
-    pipeline = SimpleNamespace(vae=vae, _streaming_decoder=vae, _vae_backend="taew2_2")
-    chunk = torch.zeros(1, 1, 3, 2, 2)
+    pipeline = SimpleNamespace(vae=vae, _streaming_decoder=vae, _vae_backend=backend)
+    chunk = torch.randn(1, 48, 3, 2, 2)
 
     first, cache = ABotWorldCausalPipeline._decode_realtime_chunk(pipeline, chunk, None)
     continued, _ = ABotWorldCausalPipeline._decode_realtime_chunk(pipeline, chunk, cache)
@@ -155,10 +165,107 @@ def test_realtime_vae_decode_keeps_state_across_chunks() -> None:
     assert restarted[:, :, 0].eq(0).all()
 
 
-def test_ar_diffusion_spec_reserves_persistent_vae_state(monkeypatch) -> None:
+def test_fantasy_decoder_group_must_divide_ar_block(monkeypatch, tmp_path) -> None:
+    for name in ("_load_text_encoder", "_load_vae"):
+        monkeypatch.setattr(ABotWorldCausalPipeline, name, Mock(return_value=torch.nn.Identity()))
+    monkeypatch.setattr(pipeline_abot_world, "get_local_device", lambda: torch.device("cpu"))
+    monkeypatch.setattr(pipeline_abot_world, "_validate_local_model_files", Mock())
+    monkeypatch.setattr(pipeline_abot_world.AutoTokenizer, "from_pretrained", Mock())
+    monkeypatch.setattr(
+        pipeline_abot_world, "FantasyStreamingDecoder", Mock(return_value=SimpleNamespace(group_size=2))
+    )
+    config = OmniDiffusionConfig(model=str(tmp_path), model_config={"abot_vae": "fantasydecoder"}, enforce_eager=True)
+
+    with pytest.raises(ValueError, match="latent_chunk_size must divide"):
+        ABotWorldCausalPipeline(od_config=config)
+
+
+def test_fantasy_decoder_offloads_wan_after_encoding(monkeypatch) -> None:
+    latent = torch.ones(1, 48, 1, 2, 2)
+    encoder = Mock(dtype=torch.float32, config=SimpleNamespace(latents_mean=None, latents_std=None))
+    encoder.encode.return_value = SimpleNamespace(latents=latent)
+    pipeline = _bare_pipeline(
+        device=torch.device("cpu"),
+        vae_encoder=encoder,
+        _vae_backend="fantasydecoder",
+        transformer=SimpleNamespace(config=SimpleNamespace(in_channels=48, use_relative_rope=True)),
+    )
+    empty_cache = Mock()
+    monkeypatch.setattr(torch.accelerator, "empty_cache", empty_cache)
+
+    result = pipeline._encode_first_frame(torch.zeros(3, 32, 32), 32, 32, torch.float32)
+
+    torch.testing.assert_close(result, latent)
+    assert encoder.to.call_args_list == [call(pipeline.device), call("cpu")]
+    assert empty_cache.call_count == 1
+
+
+@pytest.mark.parametrize("backend", ["taew2_2", "fantasydecoder"])
+def test_encode_condition_images_offloads_wan_encoder_once_for_5_references(monkeypatch, backend) -> None:
+    latent = torch.ones(1, 48, 1, 2, 2)
+    encoder = Mock(dtype=torch.float32, config=SimpleNamespace(latents_mean=None, latents_std=None))
+    encoder.encode.return_value = SimpleNamespace(latents=latent)
+    pipeline = _bare_pipeline(
+        device=torch.device("cpu"),
+        vae_encoder=encoder,
+        _vae_backend=backend,
+        vae_scale_factor_spatial=16,
+        transformer=SimpleNamespace(config=SimpleNamespace(in_channels=48, use_relative_rope=True)),
+    )
+    empty_cache = Mock()
+    monkeypatch.setattr(torch.accelerator, "empty_cache", empty_cache)
+    refs = tuple(torch.zeros(3, 32, 32) for _ in range(5))
+    inputs = SimpleNamespace(image=torch.zeros(3, 32, 32), height=32, width=32, reference_images=refs)
+
+    first_frame, ref_kwargs = pipeline._encode_condition_images(inputs, torch.float32, relative=True)
+
+    torch.testing.assert_close(first_frame, latent)
+    assert ref_kwargs["ref_latents"].shape == (1, 5, 48, 1, 2, 2)
+    assert ref_kwargs["ref_mask"].tolist() == [[1.0, 1.0, 1.0, 1.0, 1.0]]
+    assert encoder.to.call_args_list == [call(pipeline.device), call("cpu")]
+    assert empty_cache.call_count == 1
+    assert encoder.encode.call_count == 6
+
+
+def test_realtime_decode_chunk_with_tiny_fantasydecoder(tmp_path) -> None:
+    """Exercise a real tiny FantasyStreamingDecoder through _decode_realtime_chunk without Wan stats."""
+    cfg = FlashDecoderConfig(dim=32, depth=1, refinement_depth=1, num_heads=2, num_kv_heads=1, window_frames=1)
+    ckpt = tmp_path / "model.pt"
+    torch.save(
+        {"config": {"model": vars(cfg), "training": {"latent_chunk_size": 3}}, "model": FlashDecoder(cfg).state_dict()},
+        ckpt,
+    )
+    decoder = FantasyStreamingDecoder(str(ckpt), torch.float32)
+    pipeline = _bare_pipeline(
+        vae=decoder,
+        _streaming_decoder=decoder,
+        _vae_backend="fantasydecoder",
+        vae_encoder=SimpleNamespace(config=SimpleNamespace(latents_mean=[99.0] * 48, latents_std=[99.0] * 48)),
+    )
+    z = torch.randn(1, 48, 7, 2, 2, generator=torch.Generator().manual_seed(91))
+    first, second = z.split((4, 3), dim=2)
+
+    out_first, state = ABotWorldCausalPipeline._decode_realtime_chunk(pipeline, first, None)
+    out_second, state = ABotWorldCausalPipeline._decode_realtime_chunk(pipeline, second, state)
+
+    ref_state = decoder.new_decode_state("ref")
+    ref_first = decoder.decode_chunk(first, ref_state)
+    ref_second = decoder.decode_chunk(second, ref_state)
+    assert out_first.shape == (1, 3, 13, 32, 32)
+    assert out_second.shape == (1, 3, 12, 32, 32)
+    torch.testing.assert_close(out_first, ref_first, rtol=0, atol=0)
+    torch.testing.assert_close(out_second, ref_second, rtol=0, atol=0)
+    assert state.frames_decoded == 7 and state.chunks_decoded == 2
+
+
+@pytest.mark.parametrize(("backend", "vae_cache_bytes"), [("taew2_2", 17_891_328), ("fantasydecoder", 4096)])
+def test_ar_diffusion_spec_reserves_persistent_vae_state(monkeypatch, backend, vae_cache_bytes) -> None:
     monkeypatch.setattr(
         "vllm_omni.diffusion.models.abot_world.pipeline_abot_world.get_tensor_model_parallel_world_size",
         lambda: 1,
+    )
+    cache_budget = (
+        Mock(return_value=vae_cache_bytes) if backend == "fantasydecoder" else TAEW2Decoder.persistent_state_bytes
     )
     pipeline = SimpleNamespace(
         transformer=SimpleNamespace(
@@ -174,8 +281,8 @@ def test_ar_diffusion_spec_reserves_persistent_vae_state(monkeypatch) -> None:
             ),
             dtype=torch.bfloat16,
         ),
-        vae=SimpleNamespace(dtype=torch.bfloat16),
-        _vae_backend="taew2_2",
+        vae=SimpleNamespace(dtype=torch.bfloat16, persistent_state_bytes=cache_budget),
+        _vae_backend=backend,
         vae_scale_factor_spatial=16,
         vae_scale_factor_temporal=4,
         _ar_height=512,
@@ -188,8 +295,10 @@ def test_ar_diffusion_spec_reserves_persistent_vae_state(monkeypatch) -> None:
     spec = ABotWorldCausalPipeline.ar_diffusion_kv_cache_spec(pipeline)
 
     assert spec.window_frames == 7
-    vae_cache_bytes = TAEW2Decoder.persistent_state_bytes(32, 52, torch.bfloat16)
-    assert vae_cache_bytes == 17_891_328
+    if backend == "fantasydecoder":
+        cache_budget.assert_called_once_with(32, 52, torch.bfloat16)
+    else:
+        assert TAEW2Decoder.persistent_state_bytes(32, 52, torch.bfloat16) == vae_cache_bytes
     assert (
         spec.model_owned_state_bytes_per_session
         == 4_792_320 + vae_cache_bytes + 512 * 4096 * 2 + 32 * 3 * 512 * 832 * 2
@@ -266,22 +375,60 @@ def test_streaming_decode_matches_whole_clip_and_isolates_sessions(backend, monk
     assert b.nbytes() > 0
 
 
-def test_decode_failure_releases_partial_session_cache() -> None:
-    state = TAEW2DecodeState("failed", memory=[torch.ones(2)], frames_decoded=3)
+@pytest.mark.parametrize("backend", ["taew2_2", "fantasydecoder"])
+def test_decode_failure_releases_partial_session_cache(backend) -> None:
+    if backend == "taew2_2":
+        state: StreamingDecodeState = TAEW2DecodeState("failed", memory=[torch.ones(2)], frames_decoded=3)
+    else:
+        state = _FantasyState("failed", feat_map=[torch.ones(2)], frames_decoded=3)
 
     class Decoder:
         def decode_chunk(self, latent, cache):
-            cache.memory[0] = torch.ones(4)
+            if isinstance(cache, TAEW2DecodeState):
+                cache.memory[0] = torch.ones(4)
+            else:
+                cache.feat_map[0] = torch.ones(4)
             raise RuntimeError("decode failed")
 
     pipeline = SimpleNamespace(
         _streaming_decoder=Decoder(),
-        _vae_backend="taew2_2",
+        _vae_backend=backend,
         vae=SimpleNamespace(dtype=torch.float32),
     )
     with pytest.raises(RuntimeError, match="decode failed"):
         ABotWorldCausalPipeline._decode_realtime_chunk(pipeline, torch.zeros(1, 48, 3, 2, 2), state)
     assert state.nbytes() == 0
+
+
+def test_fantasydecoder_benchmark_wan_preprocessing_matches_pipeline() -> None:
+    """Replay Wan preprocessing must hand the exact same BF16 tensor to the decoder as serving."""
+    from benchmarks.diffusion.abot_fantasydecoder import make_wan_stats, prepare_wan_chunk
+
+    gen = torch.Generator().manual_seed(123)
+    z_fp32 = torch.randn(1, 48, 7, 2, 3, generator=gen, dtype=torch.float32)
+    mean_vals = torch.randn(48, generator=gen, dtype=torch.float32).tolist()
+    std_vals = (torch.rand(48, generator=gen, dtype=torch.float32) + 0.5).tolist()
+
+    captured: list[torch.Tensor] = []
+
+    class CaptureDecoder:
+        def decode_chunk(self, latent, cache):
+            captured.append(latent.clone())
+            return torch.zeros(1, 3, 1, 16, 16)
+
+    pipeline = _bare_pipeline(
+        _streaming_decoder=CaptureDecoder(),
+        _vae_backend="wan",
+        vae=SimpleNamespace(dtype=torch.bfloat16),
+        vae_encoder=SimpleNamespace(config=SimpleNamespace(latents_mean=mean_vals, latents_std=std_vals)),
+    )
+    ABotWorldCausalPipeline._decode_realtime_chunk(pipeline, z_fp32, StreamingDecodeState("capture"))
+    assert len(captured) == 1
+    assert captured[0].dtype == torch.bfloat16
+
+    stats = make_wan_stats(mean_vals, std_vals, device=z_fp32.device, dtype=z_fp32.dtype)
+    bench_input = prepare_wan_chunk(z_fp32, stats, torch.bfloat16)
+    assert torch.equal(bench_input, captured[0])
 
 
 def test_session_close_releases_decode_state_without_touching_other_session() -> None:
