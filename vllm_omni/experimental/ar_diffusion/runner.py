@@ -5,8 +5,8 @@ from __future__ import annotations
 import dataclasses
 import time
 from collections import OrderedDict
-from collections.abc import Callable, Iterator, Sequence
-from contextlib import AbstractContextManager, contextmanager
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import AbstractContextManager, ExitStack, contextmanager
 from functools import partial
 from typing import TYPE_CHECKING, Any
 
@@ -23,9 +23,13 @@ from vllm_omni.diffusion.sched.interface import DiffusionSchedulerOutput, KVPref
 from vllm_omni.diffusion.worker.diffusion_model_runner import DiffusionModelRunner
 from vllm_omni.diffusion.worker.utils import BatchRunnerOutput, StepRequestState
 from vllm_omni.experimental.ar_diffusion.capability import (
+    AR_DIFFUSION_REQUEST_REJECTED_ERROR_TYPE,
     ARDiffusionKVCacheSpec,
+    ARDiffusionRequestAdmission,
+    ARDiffusionRequestRejectedError,
     SupportsARDiffusionNoisyKV,
     SupportsARDiffusionPipeline,
+    SupportsARDiffusionRequestAdmission,
     SupportsARDiffusionWarmup,
 )
 from vllm_omni.experimental.ar_diffusion.kv_cache.config import ARDiffusionKVConfig
@@ -107,6 +111,33 @@ def resolve_ar_diffusion_kv_config(od_config: OmniDiffusionConfig) -> ARDiffusio
     return ARDiffusionKVConfig(enable=True)
 
 
+_SP_FAST_PATH_PAGE = 160
+
+
+def _require_sp_fast_path_page(od_config: OmniDiffusionConfig, *, block_size: int, superpage_tokens: int) -> None:
+    """Refuse to serve an SP fast path whose KV pages its kernel will not take.
+
+    The SM90 kernel is dispatched only on 160-token superpages; on any other
+    page the stage would run the FlashAttention path while configured, and
+    quantized, for the fast one. Takes the resolved values the cache is about
+    to be built with, so a mismatch fails before the pools are allocated.
+    """
+    model_config = getattr(od_config, "model_config", None)
+    if not isinstance(model_config, dict):
+        return
+    if model_config.get("lingbot_sp2_fast_path", model_config.get("lingbot_sp_fast_path", False)) is not True:
+        return
+    if superpage_tokens == block_size == _SP_FAST_PATH_PAGE:
+        return
+    raise RuntimeError(
+        f"model_config.lingbot_sp_fast_path requires {_SP_FAST_PATH_PAGE}-token KV superpages, but this worker "
+        f"resolved block_size={block_size} with superpage_tokens={superpage_tokens}. Set "
+        f"ar_diffusion_kv_config.superpage_tokens={_SP_FAST_PATH_PAGE} and use a vLLM build whose FlashAttention "
+        "resolves to FA3/FA4 on this GPU (FA2 disables superpages), or select a profile without the fast path, "
+        'e.g. --stage-overrides \'{"0":{"lingbot_profile":"bf16_sp2"}}\'.'
+    )
+
+
 class ARDiffusionModelRunner(DiffusionModelRunner):
     """Own AR KV pools and session lifetime for a capable diffusion pipeline.
 
@@ -150,18 +181,36 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
             )
         return pipeline
 
+    def close_weight_stack(self) -> None:
+        """Release sessions while the old pipeline and its KV pools are still available."""
+        try:
+            for session_id in tuple(self._sessions):
+                self._release_session(session_id, reset_model=False, reason="unload", suppress_errors=True)
+        finally:
+            self._ar_diffusion_capability = None
+            self._ar_diffusion_noisy_kv_capability = None
+            self._ar_diffusion_kv_cache_spec = None
+            self.kv_cache = None
+            self.noisy_kv_cache = None
+            self._session_capacity = 0
+            self._active_stepwise_request_id = None
+            self._stepwise_chunk_started.clear()
+            super().close_weight_stack()
+
     def load_model(
         self,
         memory_pool_context_fn: Callable[[str], AbstractContextManager[Any]] | None = None,
         load_format: str = "default",
         custom_pipeline_name: str | None = None,
         initialize_lora: Callable[[], None] | None = None,
+        memory_pools: Any | None = None,
     ) -> None:
         super().load_model(
             memory_pool_context_fn=memory_pool_context_fn,
             load_format=load_format,
             custom_pipeline_name=custom_pipeline_name,
             initialize_lora=initialize_lora,
+            memory_pools=memory_pools,
         )
         if self.pipeline is None:
             return
@@ -252,6 +301,7 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
                 "ARDiffusionModelRunner currently supports request-mode execution only; "
                 "step_execution=True would bypass per-request AR session binding."
             )
+        self.ar_diffusion_kv_config = resolve_ar_diffusion_kv_config(self.od_config)
         # Which pool to build. Request vs step execution is chosen by the caller.
         if isinstance(self.pipeline, SupportsARDiffusionNoisyKV):
             self._preallocate_noisy_kv(self.pipeline, available_bytes=available_bytes)
@@ -306,6 +356,7 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
                 )
                 config = dataclasses.replace(config, superpage_tokens=0)
                 self.ar_diffusion_kv_config = config
+        _require_sp_fast_path_page(self.od_config, block_size=block_size, superpage_tokens=config.superpage_tokens)
         self.kv_cache = ARDiffusionKVCache(
             config,
             num_layers=spec.num_layers,
@@ -321,6 +372,7 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
             cross_attention_lengths=spec.cross_attention_lengths,
             cross_attention_kv_heads=spec.cross_attention_kv_heads,
             frames_per_block=spec.frames_per_block,
+            max_scratch_frames_per_branch=spec.max_scratch_frames_per_branch,
             max_scratch_tokens_per_branch=spec.max_scratch_tokens_per_branch,
             model_owned_state_bytes_per_session=spec.model_owned_state_bytes_per_session,
             segmented=spec.segmented,
@@ -330,7 +382,7 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
         self._session_capacity = self.kv_cache.session_capacity
         logger.info(
             "AR-Diffusion KV cache: blocks=%d layers=%d local_kv_heads=%d head_size=%d "
-            "tokens/frame=%d frames/block=%d window=%d sink=%d kv_branches=%s cross=%s "
+            "tokens/frame=%d frames/block=%d scratch-frames/branch=%d window=%d sink=%d kv_branches=%s cross=%s "
             "resident_capacity=%d requested_capacity=%d",
             self.kv_cache.num_blocks,
             spec.num_layers,
@@ -338,6 +390,7 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
             spec.head_size,
             spec.tokens_per_frame,
             spec.frames_per_block,
+            self.kv_cache.max_scratch_frames_per_branch,
             config.window_chunks,
             config.sink_chunks,
             [(kv_branch.name, kv_branch.local_index) for kv_branch in spec.kv_branches],
@@ -441,9 +494,18 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
     @staticmethod
     def _request_session(
         req: OmniDiffusionRequest,
-    ) -> tuple[str, dict, ARDiffusionTickRequest | None]:
-        extra_args = req.sampling_params.extra_args or {}
-        tick = ARDiffusionTickRequest.from_extra_args(extra_args)
+    ) -> tuple[str, Mapping, ARDiffusionTickRequest | None]:
+        extra_args = req.sampling_params.extra_args
+        if extra_args is None:
+            extra_args = {}
+        if not isinstance(extra_args, Mapping):
+            raise ARDiffusionRequestRejectedError(
+                f"AR-Diffusion extra_args must be a mapping, got {type(extra_args).__name__}."
+            )
+        try:
+            tick = ARDiffusionTickRequest.from_extra_args(extra_args)
+        except ValueError as exc:
+            raise ARDiffusionRequestRejectedError(str(exc)) from exc
         if tick is not None:
             return tick.session_id, extra_args, tick
         return str(extra_args.get("session_id") or "default"), extra_args, None
@@ -458,9 +520,9 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
     ) -> Iterator[None]:
         """Bind runner-owned KV for one runner invocation and fail closed.
 
-        The pipeline sees the state only inside this context. On any failure the
-        session is released before the exception propagates, so a later request
-        for the same id cannot resume half-written pages.
+        The pipeline sees the state only inside this context. Execution failures
+        release the session before propagating, so a later request cannot resume
+        half-written pages. Side-effect-free admission rejections retain it.
         """
         capability = self._ar_diffusion_capability
         if capability is None:
@@ -472,6 +534,15 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
             if synchronize:
                 current_omni_platform.synchronize()
                 state.finish_request(session_id)
+        except ARDiffusionRequestRejectedError:
+            # Admission rejection is guaranteed to occur before any session or
+            # KV mutation, so retain the paid-for history for a corrected retry.
+            logger.info(
+                "AR-Diffusion %s rejected at admission for session=%s; session state retained",
+                description,
+                session_id,
+            )
+            raise
         except Exception:
             self._release_session(
                 session_id,
@@ -632,24 +703,45 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
             return super().execute_model(
                 req, kv_prefetch_job=kv_prefetch_job, diffusion_kv_metadata=diffusion_kv_metadata
             )
-        if self._ar_diffusion_capability is None:
+        capability = self._ar_diffusion_capability
+        if capability is None:
             raise RuntimeError("AR-Diffusion capability missing after KV cache initialization")
 
-        session_id, extra_args, tick = self._request_session(req)
+        try:
+            session_id, extra_args, tick = self._request_session(req)
+        except ARDiffusionRequestRejectedError as exc:
+            return DiffusionOutput.from_exception(exc)
         reset = tick.reset if tick is not None else bool(extra_args.get("reset", False))
         close_session = tick.close_session if tick is not None else bool(extra_args.get("close_session", False))
-        if reset:
-            self.reset_session(session_id)
         started = time.perf_counter()
-        with self._bound_ar_session(session_id, description="forward"):
+        admitted = False
+        with ExitStack() as stack:
+
+            def admit() -> None:
+                nonlocal admitted
+                if admitted:
+                    raise RuntimeError(f"AR-Diffusion request for session {session_id!r} was already admitted")
+                if reset:
+                    self.reset_session(session_id)
+                stack.enter_context(self._bound_ar_session(session_id, description="forward"))
+                admitted = True
+
+            if isinstance(capability, SupportsARDiffusionRequestAdmission):
+                admission = ARDiffusionRequestAdmission(session_id, self.kv_cache.spec.chunk_size, admit)
+                stack.enter_context(capability.bind_ar_diffusion_request_admission(admission))
+            else:
+                admit()
             output = super().execute_model(
                 req, kv_prefetch_job=kv_prefetch_job, diffusion_kv_metadata=diffusion_kv_metadata
             )
         self._perf_e2e_times.append(time.perf_counter() - started)
+        if not admitted:
+            return output
         if getattr(output, "error", None):
             # The base runner serializes OmniClientError into DiffusionOutput,
-            # so _bound_ar_session cannot observe it as a failed forward.
-            self._release_session(session_id, reset_model=False, reason="forward_error", suppress_errors=True)
+            # including admission rejections that must retain the session.
+            if output.error_type != AR_DIFFUSION_REQUEST_REJECTED_ERROR_TYPE:
+                self._release_session(session_id, reset_model=False, reason="forward_error", suppress_errors=True)
         elif close_session:
             self.close_session(session_id)
         return output
@@ -723,6 +815,8 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
                 "AR-Diffusion step execution supports one request at a time; "
                 f"got {len(request_ids)} scheduled requests."
             )
+        if scheduler_output.scheduled_new_reqs and not scheduler_output.scheduled_new_reqs[0].req.use_step_execution:
+            return super().execute_stepwise(scheduler_output)
         request_id = request_ids[0]
         session_id = request_id
         chunk_started = self._stepwise_chunk_started.setdefault(request_id, time.perf_counter())

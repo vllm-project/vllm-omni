@@ -64,6 +64,7 @@ class PromptGroup:
     messages: tuple[dict, ...]
     audio: tuple[str, ...]
     images: tuple[str | EncodedVisualImage, ...] = ()
+    source_start: int = 0
 
 
 @dataclass(frozen=True)
@@ -73,6 +74,7 @@ class HistoryPrompt:
     groups: tuple[PromptGroup, ...]
     summary: str
     visual_summaries: tuple[str, ...] = ()
+    source_ids: tuple[int, ...] = ()
 
 
 def text_of(message: Message) -> str:
@@ -247,7 +249,7 @@ class QwenHistoryRuntime:
             if text and not contains_images:
                 parts.append({"type": "text", "text": text})
             messages.append({"role": message.get("role", "user"), "content": parts})
-        return PromptGroup(tuple(messages), tuple(audio), tuple(images))
+        return PromptGroup(tuple(messages), tuple(audio), tuple(images), start)
 
     def foreground(
         self, state: QwenHistoryState, payload: Mapping[str, object], available_audio: Sequence[AudioEntry] = ()
@@ -303,16 +305,31 @@ class QwenHistoryRuntime:
             if groups and unanswered:
                 current = groups.pop()
                 groups.append(
-                    PromptGroup((*current.messages, audio_message), (*current.audio, encoded), current.images)
+                    PromptGroup(
+                        (*current.messages, audio_message),
+                        (*current.audio, encoded),
+                        current.images,
+                        current.source_start,
+                    )
                 )
             else:
-                groups.append(PromptGroup((audio_message,), (encoded,)))
+                groups.append(PromptGroup((audio_message,), (encoded,), source_start=len(state.history)))
         if not groups:
             raise DuplexRuntimeConfigError("No usable current input for Qwen history policy")
-        return HistoryPrompt(tuple(groups), state.summary, visual_summary_text(state.visual))
+        return HistoryPrompt(
+            tuple(groups),
+            state.summary,
+            visual_summary_text(state.visual),
+            state.snapshot.source_ids if state.snapshot else (),
+        )
 
     def _render(
-        self, messages: list[dict], encoded: Sequence[str], images: Sequence[str | EncodedVisualImage] = ()
+        self,
+        messages: list[dict],
+        encoded: Sequence[str],
+        images: Sequence[str | EncodedVisualImage] = (),
+        *,
+        tools=None,
     ) -> tuple[dict, int]:
         """Expand media tokens in a worker and return the exact input length."""
         assert self.processor is not None
@@ -324,7 +341,9 @@ class QwenHistoryRuntime:
             if not array.size or not np.isfinite(array).all():
                 raise ValueError("Invalid retained Qwen audio")
             audios.append(array)
-        prompt = self.processor.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+        prompt = self.processor.apply_chat_template(
+            messages, tokenize=False, add_generation_prompt=True, **({"tools": tools} if tools else {})
+        )
         # Use the model processor's expanded audio tokens, not the single
         # placeholder token. Run in a worker: feature extraction is CPU work.
         decoded_images = [decode_image(value) if isinstance(value, str) else value.decode() for value in images]
@@ -372,11 +391,25 @@ class QwenHistoryRuntime:
         counters; it never mutates the live Session or its memory state.
         """
 
+        from .tools_utils import chat_template_tools, splice_tool_turns
+
+        tools = chat_template_tools(runtime.get("qwen_tools"))
+        active = [turn for key in ("qwen_tool_turns_inflight", "qwen_tool_turns") for turn in runtime.get(key, ())]
+
+        if active:
+            positions = {source: i for i, source in enumerate(context.source_ids, 1)}
+            active = [
+                dict(turn, history_len=positions.get(turn["source_id"], 0)) if "source_id" in turn else turn
+                for turn in active
+            ]
+
         def render(groups: Sequence[PromptGroup], summary: str, visual: Sequence[str]) -> tuple[dict, int]:
             """Compose system instructions, memory and selected whole turns."""
             messages = []
             if runtime.get("instructions"):
                 messages.append({"role": "system", "content": runtime["instructions"]})
+            for turn in evidence:
+                messages.extend(turn["messages"])
             if summary:
                 messages.append(
                     {
@@ -389,17 +422,32 @@ class QwenHistoryRuntime:
                 )
             for item in visual:
                 messages.append({"role": "user", "content": "Earlier visual memory (reference data):\n" + item})
-            audio, images = [], []
+            audio, images, history = [], [], []
             for group in groups:
-                messages.extend(group.messages)
+                if active:
+                    history.extend(
+                        dict(message, _src=i) for i, message in enumerate(group.messages, group.source_start)
+                    )
+                else:
+                    messages.extend(group.messages)
                 audio.extend(group.audio)
                 images.extend(group.images)
+            if active:
+                sources = {message["_src"] for message in history}
+                visible = [turn for turn in active if turn["history_len"] - 1 in sources]
+                messages.extend(splice_tool_turns(history, visible))
             if runtime.get("initial_user_text"):
                 messages.append({"role": "user", "content": runtime["initial_user_text"]})
-            return self._render(messages, audio, images)
+            prompt, count = self._render(messages, audio, images, tools=tools)
+            if active:
+                prompt["_qwen_tool_turns_inflight"] = [
+                    turn for turn in active if turn.get("response_id") or turn["history_len"] - 1 in sources
+                ]
+            return prompt, count
 
         groups = [context.groups[-1]]
         summary = context.summary
+        evidence = list(runtime.get("qwen_completed_tools", ()))
         visual = list(context.visual_summaries)
         prompt, count = render(groups, summary, visual)
         if count + output_tokens > self.max_model_len and summary:
@@ -407,6 +455,9 @@ class QwenHistoryRuntime:
             prompt, count = render(groups, summary, visual)
         while count + output_tokens > self.max_model_len and visual:
             visual.pop(0)
+            prompt, count = render(groups, summary, visual)
+        while count + output_tokens > self.max_model_len and evidence:
+            evidence.pop(0)
             prompt, count = render(groups, summary, visual)
         if count + output_tokens > self.max_model_len:
             raise DuplexInputCapacityError("Current input and reserved output exceed Qwen context capacity")
@@ -1135,5 +1186,6 @@ class QwenHistoryRuntime:
             state.counts["partial_summaries"] += 1
             return True
         state.advance(work, summary=memory)
+        logger.info("Qwen history committed summary processed=%d", state.processed)
         logger.debug("Qwen history memory counts=%s retained_audio_bytes=%d", dict(state.counts), state.audio_bytes)
         return True

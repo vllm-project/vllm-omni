@@ -704,13 +704,9 @@ def test_register_replica_preserves_existing_metrics(stats_config, initial_map):
     new_idx = len(initial_map)
     stat_logger.register_replica(new_idx, "0", "4")
     scheduler = SchedulerStats(num_running_reqs=2, num_waiting_reqs=3)
-    scheduler.spec_decoding_stats = SpecDecodingStats(
-        num_spec_tokens=3,
-        num_drafts=1,
-        num_draft_tokens=3,
-        num_accepted_tokens=2,
-        num_accepted_tokens_per_pos=[1, 1, 0],
-    )
+    spec_stats = SpecDecodingStats.new(num_spec_tokens=3)
+    spec_stats.observe_draft_stats_per_req(num_draft_tokens=3, num_accepted_tokens=2, num_verified_tokens=3)
+    scheduler.spec_decoding_stats = spec_stats
     stat_logger.record(scheduler, iteration, engine_idx=new_idx)
     stat_logger.register_replica(new_idx, "0", "4")  # Rejoin keeps the same counters.
     stat_logger.record(None, iteration, engine_idx=new_idx)

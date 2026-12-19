@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import importlib.util
 import math
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import Any
 
 import torch
@@ -146,10 +146,8 @@ class FastVideoVSABackend(AttentionBackend):
         # FastVideo accepts variable-sized edge blocks. This lets packed
         # [real, pad] inputs run on their valid prefix without materializing an
         # attention mask; the implementation restores the ignored pad rows.
-        # CUDA FastVideo, the XPU ARK path, and the XPU SDPA fallback honour
-        # packed_padding. NPU/MUSA still hand the tensors straight to SDPA,
-        # which reads attn_mask and nothing else, so pad rows would be attended
-        # as real keys there.
+        if current_omni_platform.is_npu():
+            return True
         if current_omni_platform.is_xpu():
             from vllm_omni.diffusion.attention.ops.ark_block_sparse import supports_ark_sparse
 
@@ -158,6 +156,8 @@ class FastVideoVSABackend(AttentionBackend):
 
     @classmethod
     def validate_available(cls) -> None:
+        if current_omni_platform.is_npu():
+            return
         if all(
             importlib.util.find_spec(name) is None
             for name in ("fastvideo_kernel", "flashinfer", "cudnn", "auto_round_kernel")
@@ -271,6 +271,8 @@ class FastVideoVSAImpl(AttentionImpl):
         value: torch.Tensor,
         attn_metadata: AttentionMetadata | None,
         reason: str,
+        *,
+        forward_sdpa: Callable[..., torch.Tensor] | None = None,
     ) -> torch.Tensor:
         """Run dense SDPA, honouring the mask-free packed contract this backend claims.
 
@@ -280,14 +282,13 @@ class FastVideoVSAImpl(AttentionImpl):
         and leave the pad rows zeroed, exactly as the VSA path does.
         """
         _warn_fallback_once(reason)
+        forward_sdpa = self.sdpa_fallback.forward if forward_sdpa is None else forward_sdpa
         packed = attn_metadata.packed_padding if attn_metadata is not None else None
         if attn_metadata is None or packed is None or attn_metadata.attn_mask is not None:
-            return self.sdpa_fallback.forward(query, key, value, attn_metadata)
+            return forward_sdpa(query, key, value, attn_metadata)
         q_length = min(int(packed.q_length), query.shape[1])
         kv_length = min(int(packed.kv_length), key.shape[1])
-        output = self.sdpa_fallback.forward(
-            query[:, :q_length], key[:, :kv_length], value[:, :kv_length], attn_metadata
-        )
+        output = forward_sdpa(query[:, :q_length], key[:, :kv_length], value[:, :kv_length], attn_metadata)
         if q_length == query.shape[1]:
             return output
         restored = torch.zeros(
@@ -476,7 +477,16 @@ class FastVideoVSAImpl(AttentionImpl):
         value: torch.Tensor,
         attn_metadata: AttentionMetadata | None = None,
     ) -> torch.Tensor:
-        return self.sdpa_fallback.forward_npu(query, key, value, attn_metadata)
+        if attn_metadata is None or attn_metadata.packed_padding is None:
+            return self.sdpa_fallback.forward_npu(query, key, value, attn_metadata)
+        return self._fallback(
+            query,
+            key,
+            value,
+            attn_metadata,
+            "NPU VSA execution is using SDPA",
+            forward_sdpa=self.sdpa_fallback.forward_npu,
+        )
 
     def forward_xpu(
         self,
