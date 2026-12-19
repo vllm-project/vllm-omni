@@ -47,6 +47,7 @@ from vllm_omni.engine.stage_init_utils import (
     initialize_diffusion_stage,
     release_device_locks,
 )
+from vllm_omni.engine.stage_phase_lock import resolve_driver_device_ids
 from vllm_omni.entrypoints.utils import inject_omni_kv_config
 from vllm_omni.platforms import current_omni_platform
 
@@ -1363,6 +1364,9 @@ def launch_headless_llm_replica(
     if local_engine_count <= 0:
         raise ValueError("data_parallel_size_local must be > 0 in headless mode")
     dp_rank = parallel_config.data_parallel_rank if parallel_config.data_parallel_rank is not None else 0
+
+    for local_dp_rank in range(local_engine_count):
+        stage_init_utils.check_device_lock_access(resolve_driver_device_ids(vllm_config, local_dp_rank))
 
     response = register_stage_with_omni_master(
         omni_master_address=omni_master_address,
