@@ -4,7 +4,10 @@
 
 import pytest
 
-from vllm_omni.benchmarks.duplex_session_metrics import session_stats_turn_metrics
+from vllm_omni.benchmarks.duplex_session_metrics import (
+    session_stats_speak_open_ttfp_ms,
+    session_stats_turn_metrics,
+)
 from vllm_omni.engine.duplex.session.perf_ledger import SessionPerfLedger, with_perf_chunk
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
@@ -26,8 +29,8 @@ def _ledger(**kwargs) -> tuple[SessionPerfLedger, _Clock]:
     return ledger, clock
 
 
-def _open(ledger: SessionPerfLedger, *, seq: int, turn_id: int = 0, epoch: int = 0, at: int = 0) -> None:
-    ledger.open_chunk(epoch=epoch, seq=seq, turn_id=turn_id, turn_seq=seq, submitted_ns=ledger.opened_at_ns + at)
+def _open(ledger: SessionPerfLedger, *, seq: int, turn_id: int = 0, epoch: int = 0, at: int = 0) -> tuple[int, int]:
+    return ledger.open_chunk(epoch=epoch, seq=seq, turn_id=turn_id, turn_seq=seq, submitted_ns=ledger.opened_at_ns + at)
 
 
 def _handle(ledger: SessionPerfLedger, clock: _Clock, chunk: tuple[int, int], *, at: int) -> None:
@@ -61,6 +64,7 @@ def test_snapshot_is_session_relative_and_final_after_turn_and_responses_end() -
         {"stage_id": 1, "spans": [[8 * MS, 10 * MS]]},
     ]
     assert turn["audio"] == [{"response_id": "resp-1", "emitted_ns": 20 * MS, "duration_ms": 480.0}]
+    assert turn["speak_open_ns"] is None
     assert (chunk["complete"], chunk["done_ns"]) == (False, None)
 
     ledger.close_turns(epoch=0, up_to_turn_id=0)
@@ -276,6 +280,78 @@ def test_span_cap_marks_the_chunk_truncated_and_the_turn_never_final() -> None:
     assert stats["dropped_spans"] == 1
     assert stats["turns"][0]["chunks"][0]["truncated"] is True
     assert stats["turns"][0]["final"] is False
+
+
+def _speak(
+    ledger: SessionPerfLedger, clock: _Clock, response_id: str, *, turn_id: int, at: int, epoch: int = 0
+) -> None:
+    ledger.bind_response(epoch=epoch, turn_id=turn_id, response_id=response_id)
+    clock.now = ledger.opened_at_ns + at
+    ledger.record_audio(response_id=response_id, duration_ms=100.0)
+
+
+def test_the_first_chunk_forwarded_in_a_model_turn_opens_its_speech() -> None:
+    """Chunk 2 speaks with too few codec frames for audio, so the first piece comes with chunk 3's step."""
+    ledger, clock = _ledger()
+    for seq in (1, 2, 3):
+        _open(ledger, seq=seq, at=seq * 1000 * MS)
+    ledger.record_speak_open(epoch=0, turn_id=0, chunk=(0, 2))
+    ledger.record_speak_open(epoch=0, turn_id=0, chunk=(0, 3))
+    _speak(ledger, clock, "resp-1", turn_id=0, at=3300 * MS)
+    _speak(ledger, clock, "resp-1", turn_id=0, at=3400 * MS)
+    turn = _turn(ledger)
+    assert turn["speak_open_ns"] == 2000 * MS
+    assert session_stats_speak_open_ttfp_ms(turn, "resp-1") == 1300.0
+
+
+def test_each_model_turn_and_epoch_keeps_its_own_speak_open_chunk() -> None:
+    """Chunk 2 still speaks for interrupted turn 0 after chunk 4 opened turn 1; a barge-in restarts at turn 1 of epoch 1."""
+    ledger, clock = _ledger()
+    for seq in (1, 2, 3, 4):
+        _open(ledger, seq=seq, turn_id=0 if seq < 4 else 1, at=seq * 1000 * MS)
+    _open(ledger, seq=0, turn_id=1, epoch=1, at=9000 * MS)
+    ledger.record_speak_open(epoch=0, turn_id=0, chunk=(0, 1))
+    ledger.record_speak_open(epoch=0, turn_id=1, chunk=(0, 4))
+    ledger.record_speak_open(epoch=0, turn_id=0, chunk=(0, 2))
+    ledger.record_speak_open(epoch=1, turn_id=1, chunk=(1, 0))
+    _speak(ledger, clock, "resp-1", turn_id=0, at=1300 * MS)
+    _speak(ledger, clock, "resp-2", turn_id=1, at=4300 * MS)
+    _speak(ledger, clock, "resp-3", turn_id=1, epoch=1, at=9400 * MS)
+    assert session_stats_speak_open_ttfp_ms(_turn(ledger), "resp-1") == 300.0
+    assert session_stats_speak_open_ttfp_ms(_turn(ledger, turn_id=1), "resp-2") == 300.0
+    assert session_stats_speak_open_ttfp_ms(_turn(ledger, turn_id=1, epoch=1), "resp-3") == 400.0
+
+
+def test_a_resubmitted_chunk_opens_its_turn_under_its_retry_id() -> None:
+    ledger, clock = _ledger()
+    ledger.drop_chunk((0, 2))
+    retry = _open(ledger, seq=2, at=2000 * MS)
+    assert retry[1] < 0
+    ledger.record_speak_open(epoch=0, turn_id=0, chunk=retry)
+    _speak(ledger, clock, "resp-1", turn_id=0, at=2300 * MS)
+    assert session_stats_speak_open_ttfp_ms(_turn(ledger), "resp-1") == 300.0
+
+
+def test_a_turn_opened_by_a_chunk_the_ledger_no_longer_holds_reports_no_speak_open() -> None:
+    """A later chunk of the same turn must not stand in for the dropped one."""
+    ledger, clock = _ledger()
+    dropped = _open(ledger, seq=1, at=1000 * MS)
+    _open(ledger, seq=2, at=2000 * MS)
+    ledger.drop_chunk(dropped)
+    ledger.record_speak_open(epoch=0, turn_id=0, chunk=dropped)
+    ledger.record_speak_open(epoch=0, turn_id=0, chunk=(0, 2))
+    _speak(ledger, clock, "resp-1", turn_id=0, at=2300 * MS)
+    turn = _turn(ledger)
+    assert turn["speak_open_ns"] is None
+    assert session_stats_speak_open_ttfp_ms(turn, "resp-1") is None
+
+
+def test_speak_open_chunks_are_bounded_like_turns() -> None:
+    ledger, clock = _ledger(max_turns=2)
+    for seq in range(1, 6):
+        _open(ledger, seq=seq, turn_id=seq, at=seq * 1000 * MS)
+        ledger.record_speak_open(epoch=0, turn_id=seq, chunk=(0, seq))
+    assert list(ledger._speak_open) == [(0, 4), (0, 5)]
 
 
 def test_retention_evicts_the_oldest_finished_turn_first() -> None:

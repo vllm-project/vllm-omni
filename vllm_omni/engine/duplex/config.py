@@ -223,6 +223,7 @@ class DuplexCapabilities:
     #: Plugin-declared: the sampler can emit per-action records with
     #: pre-truncation joint logprobs (compose via :func:`apply_action_capture_capability`).
     supports_action_capture: bool = False
+    supports_speak_open_stats: bool = False
 
     @property
     def emits_audio(self) -> bool:
@@ -282,6 +283,7 @@ class DuplexCapabilities:
             "target_barge_in_latency_ms": self.target_barge_in_latency_ms,
             "supports_session_stats": self.supports_session_stats,
             "supports_action_capture": self.supports_action_capture,
+            "supports_speak_open_stats": self.supports_speak_open_stats,
         }
 
     def accepts_input_modality(self, modality: str) -> bool:

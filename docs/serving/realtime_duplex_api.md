@@ -2018,7 +2018,7 @@ formats (`pcm16`, `pcm_s16le`, `s16le`, `pcm_f32le`, `g711_ulaw`,
 | `session.created` | 2 | Session opened. OpenAI name; adds `attachment_generation`, `resume_token` and vLLM-Omni keys inside `session` (`id` is the server-allocated session id, `epoch`, `turn_id`, `playback`, `capabilities`, ...). |
 | `session.updated` | 2 | Echo of the effective session config after every `session.update` (same extended `session` object). |
 | `session.heartbeat_ack` | 3 | Reply to `session.heartbeat`. |
-| `session.stats` | 3 | Reply to `session.stats.get`: `request_event_id` and a raw `stats` document (per turn: `status`, `final`, `late_spans`, chunks with `submitted_ns`, `done_ns`, `complete` and per-stage `[start_ns, duration_ns]` spans, plus the turn's audio pieces; times relative to the session open). Not journaled, so never replayed on resume. |
+| `session.stats` | 3 | Reply to `session.stats.get`: `request_event_id` and a raw `stats` document (per turn: `status`, `final`, `late_spans`, chunks with `submitted_ns`, `done_ns`, `complete` and per-stage `[start_ns, duration_ns]` spans, the turn's audio pieces and its `speak_open_ns`; times relative to the session open). Not journaled, so never replayed on resume. |
 | `session.closed` | 3 | Last event on the socket, emitted once the engine released the session; `reason` ∈ `client_close`, `disconnect`, `timeout`, `transport_error`, `shutdown`, `output_backpressure`, `close_details_exceed_output_limit`, ... |
 | `session.resumed` | 3 | Resume accepted; carries the new `attachment_generation` and rotated `resume_token`; journaled events are replayed after it. |
 | `session.replaced` | 3 | Sent to the superseded socket when another socket resumes the session. |
@@ -2183,7 +2183,12 @@ every response bound to it ended (a draining TTS response included) and every
 chunk was handled. A cancelled turn (barge-in, session close) never becomes final,
 and spans that arrive after a turn is final are counted in `late_spans` instead of
 changing it. A chunk's `done_ns` is the end of its last stage span: the wait for
-the next input is not engine time. Given the snapshot's `stages`, the helper also
+the next input is not engine time. A turn's `speak_open_ns` is the `submitted_ns`
+of the chunk whose stage-0 output first went to the next stage in that model turn,
+the append that made the model speak. Only a model that advertises
+`capabilities.supports_speak_open_stats` records it (MiniCPM-o 4.5): its stage 0
+forwards only the units it speaks and it advances its own model turn. Elsewhere,
+and when that chunk was dropped, it is null. Given the snapshot's `stages`, the helper also
 withholds numbers for a turn that emitted audio but has no spans from some stage
 (`missing_stage_ids`). The server still answers while the session closes. Times are
 comparable only when every stage runs on the API server's
@@ -2198,6 +2203,7 @@ host.
  "stats": {"schema_version": 1, "clock": {"source": "CLOCK_MONOTONIC", "unit": "ns", "origin": "session_opened"},
   "stages": [{"stage_id": 0, "name": "thinker"}, {"stage_id": 1, "name": "talker"}, {"stage_id": 2, "name": "code2wav"}],
   "turns": [{"epoch": 0, "turn_id": 0, "status": "done", "final": true, "late_spans": 0, "response_ids": ["resp-…"],
+   "speak_open_ns": 4000312000,
    "chunks": [{"seq": 1, "turn_seq": 1, "submitted_ns": 4000312000, "done_ns": 4291000000,
     "complete": true, "truncated": false,
     "stage_work": [{"stage_id": 0, "spans": [[4001100000, 48000000]]}]}],

@@ -17,6 +17,7 @@ from vllm_omni.benchmarks.duplex_session_metrics import (
     collect_duplex_session_metrics,
     duplex_response_latency_metrics,
     print_duplex_response_latency_metrics,
+    session_stats_speak_open_ttfp_ms,
     session_stats_turn_metrics,
     union_ns,
 )
@@ -343,6 +344,79 @@ def test_collect_attaches_session_stats_and_flattens_busy_rtf(capsys) -> None:
     lines = [" ".join(line.split()) for line in printed.splitlines()]
     assert "Mean busy RTF: 0.200000" in lines
     assert "Mean stall ratio: 0.000000" in lines
+
+
+def _spoken_turn(**overrides):
+    turn = {
+        "epoch": 0,
+        "turn_id": 0,
+        "status": "done",
+        "final": True,
+        "response_ids": ["r1"],
+        "speak_open_ns": 2000 * _MS,
+        "chunks": [],
+        "audio": [
+            {"response_id": "r1", "emitted_ns": 4300 * _MS, "duration_ms": 1000.0},
+            {"response_id": "r1", "emitted_ns": 4400 * _MS, "duration_ms": 1000.0},
+        ],
+    }
+    turn.update(overrides)
+    return turn
+
+
+def test_stats_ttfp_starts_at_the_speak_open_append_where_the_append_origin_wraps(capsys) -> None:
+    collector = EventCollector()
+    collector.add({"type": "response.created", "response": {"id": "r1"}}, received_at_s=14.25)
+    collector.add(
+        _server_timed(
+            {"type": "response.output_audio.delta", "response_id": "r1", "delta": "AAAA"}, ttft_ms=250.0, ttfp_ms=300.0
+        ),
+        received_at_s=14.3,
+    )
+    collector.add({"type": "response.done", "response": {"id": "r1"}}, received_at_s=15.0)
+    stats = {"stages": [{"stage_id": 0}, {"stage_id": 1}], "turns": [_spoken_turn()]}
+
+    bundle = collect_duplex_session_metrics(collector, stream_start=10.0, session_id="s", session_stats=stats)
+
+    (metric,) = bundle.request_metrics
+    assert metric["ttfp_ms"] == 300.0
+    assert metric["stats_ttfp_ms"] == 2300.0
+    assert bundle.session_metrics["stats_ttfp_ms"]["mean"] == 2300.0
+    report = build_duplex_metrics_report(
+        request_metrics=bundle.request_metrics,
+        session_metrics=[bundle.session_metrics],
+    )
+    assert report["mean_duplex_response_ttfp_ms"] == 300.0
+    assert report["mean_duplex_stats_ttfp_ms"] == 2300.0
+    assert report["num_duplex_stats_ttfp_ms_samples"] == 1
+    print_duplex_response_latency_metrics(duplex_response_latency_metrics(bundle.request_metrics))
+    lines = [" ".join(line.split()) for line in capsys.readouterr().out.splitlines()]
+    assert "Mean stats speak-open TTFP (ms): 2300.00" in lines
+
+
+def test_stats_ttfp_reads_the_responses_own_first_piece() -> None:
+    pieces = [
+        {"response_id": "r0", "emitted_ns": 2300 * _MS, "duration_ms": 1.0},
+        {"response_id": "r1", "emitted_ns": 2500 * _MS, "duration_ms": 1.0},
+        {"response_id": "r1", "emitted_ns": 2400 * _MS, "duration_ms": 1.0},
+    ]
+    turn = _spoken_turn(response_ids=["r0", "r1"], speak_open_ns=1000 * _MS, audio=pieces)
+    assert [session_stats_speak_open_ttfp_ms(turn, rid) for rid in ("r0", "r1", "r2")] == [1300.0, 1400.0, None]
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [{"audio": None}, {"audio": []}, {"speak_open_ns": None}, {"speak_open_ns": "older_server"}],
+    ids=["no_audio", "empty", "unknown_chunk", "older_server"],
+)
+def test_stats_ttfp_is_absent_without_a_recorded_append(overrides) -> None:
+    turn = _spoken_turn(**overrides)
+    if turn["speak_open_ns"] == "older_server":
+        del turn["speak_open_ns"]
+    rows: list[dict[str, object]] = [{"response_id": "r1"}]
+    apply_session_stats_to_request_metrics(rows, {"turns": [turn]})
+    assert rows[0]["stats_ttfp_ms"] is None
+    assert "mean_duplex_stats_ttfp_ms" not in duplex_response_latency_metrics(rows)
 
 
 def _cancelled_before_output(*, modalities: list[str] | None) -> EventCollector:

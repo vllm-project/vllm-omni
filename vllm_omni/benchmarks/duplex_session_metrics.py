@@ -38,6 +38,7 @@ DUPLEX_RESPONSE_LATENCY_FIELDS = (
     ("ttft_ms", "duplex_response_ttft_ms", "server TTFT", 3, "ms"),
     ("ttfp_ms", "duplex_response_ttfp_ms", "server TTFP", 3, "ms"),
     ("client_ttfp_ms", "duplex_client_ttfp_ms", "client append TTFP", 3, "ms"),
+    ("stats_ttfp_ms", "duplex_stats_ttfp_ms", "stats speak-open TTFP", 3, "ms"),
     ("client_rtf", "duplex_client_rtf", "client append RTF", 6, ""),
     ("busy_rtf", "duplex_busy_rtf", "busy RTF", 6, ""),
     ("stall_ratio", "duplex_stall_ratio", "stall ratio", 6, ""),
@@ -159,6 +160,29 @@ def session_stats_turn_metrics(
     }
 
 
+def session_stats_speak_open_ttfp_ms(turn: Mapping[str, object], response_id: str) -> float | None:
+    """Milliseconds from the append that made the model speak in ``turn`` to ``response_id``'s first audio piece.
+
+    RFC #8283, origin 2. The server records that append's time as the turn's ``speak_open_ns``. None when the
+    response emitted no audio or the server does not report it.
+    """
+    speak_open_ns = turn.get("speak_open_ns")
+    if not isinstance(speak_open_ns, int):
+        return None
+    audio = turn.get("audio")
+    pieces = [
+        piece
+        for piece in (audio if isinstance(audio, list) else ())
+        if isinstance(piece, Mapping)
+        and piece.get("response_id") == response_id
+        and isinstance(piece.get("emitted_ns"), int)
+    ]
+    first = min(pieces, key=lambda piece: piece["emitted_ns"], default=None)
+    if first is None:
+        return None
+    return round((first["emitted_ns"] - speak_open_ns) / 1e6, 3)
+
+
 def apply_session_stats_to_request_metrics(
     request_metrics: Sequence[dict[str, object]],
     session_stats: Mapping[str, object] | None,
@@ -166,7 +190,7 @@ def apply_session_stats_to_request_metrics(
     """Copy RFC #8325 turn fields onto request rows that share a ``response_id``.
 
     No-op when ``session_stats`` is omitted (server did not collect, or the
-    client never asked). Same keys as the Seed-TTS probe's ``turn_session_stats``.
+    client never asked). Same keys as the Seed-TTS probe's ``turn_session_stats``, plus ``stats_ttfp_ms``.
     """
     if session_stats is None:
         return
@@ -211,6 +235,7 @@ def apply_session_stats_to_request_metrics(
                 "server_stats_final": bool(derived.get("final")),
                 "server_missing_stage_ids": derived.get("missing_stage_ids", []),
                 "server_stage_ids": reported_stage_ids,
+                "stats_ttfp_ms": None if turn is None else session_stats_speak_open_ttfp_ms(turn, response_id),
             }
         )
 
