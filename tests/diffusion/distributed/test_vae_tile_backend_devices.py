@@ -23,10 +23,11 @@ def test_single_stream_replay_and_ownership(graph, k, shape):
     device = current_omni_platform.get_torch_device(0)
     backend = create_vae_tile_backend(device, enable_graph=graph)
     tasks = [TileTask(i, (i,), torch.randn(shape, device=device)) for i in range(7)]
+    weight = 2 * torch.eye(shape[-1], device=device)
     runner = VaeTileRunner(
         runner_id="single",
         device=device,
-        execute_fn=lambda x: x * 2 + 1,
+        execute_fn=lambda x: x @ weight + 1,
         contract=VaeTileContract("decode", True, graph, "none", True, 0),
         backend=backend,
         limits=VaeTileLimits(k),
@@ -39,7 +40,8 @@ def test_single_stream_replay_and_ownership(graph, k, shape):
             assert runner.contract.capture_safe == (graph and native)
         if k == "auto":
             assert list(report.batch_sizes.values()) == [7]
-        first = runner.run(tasks)
+        with torch.autocast(device.type, enabled=device.type == "cuda"):
+            first = runner.run(tasks)
         stats = runner.last_run
         assert stats["graph_batches"] == (stats["full_batches"] if runner.contract.capture_safe else 0)
         if runner.contract.capture_safe and k == 3:

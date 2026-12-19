@@ -231,7 +231,6 @@ def test_profile_miss_rejects_unbudgeted_fallback(monkeypatch, oversized):
     from vllm_omni.diffusion.vae_tile_admission import VaeTileAdmissionError
 
     runner = _runner(batch_size=2)
-    runner.native_fallback = True
     tasks = _tiles(3)
     prepare_tiles(runner, tasks)
     if oversized:
@@ -251,3 +250,19 @@ def test_idle_rank_skips_unprepared_runner(monkeypatch):
     runner = _runner(batch_size=4)
     monkeypatch.setattr(runner, "run", lambda _: pytest.fail("idle runner invoked"))
     assert dispatch_tiles([], lambda _: pytest.fail("unexpected tile"), runner) == []
+
+
+@pytest.mark.core_model
+@pytest.mark.cpu
+@pytest.mark.parametrize("dtype", [None, torch.bfloat16])
+def test_graph_and_eager_tail_share_autocast_policy(dtype):
+    weight = torch.randn(4, 4)
+    runner = _runner(batch_size=2, capture_safe=True, autocast_dtype=dtype, execute_fn=lambda x: x @ weight)
+    tasks = _tiles(3)
+    prepare_tiles(runner, tasks)
+    with torch.autocast("cpu", dtype=torch.bfloat16, enabled=dtype is None):
+        outputs = runner.run(tasks)
+    assert runner.last_run["mode"] == "mixed"
+    with torch.autocast("cpu", dtype=dtype, enabled=dtype is not None):
+        for i, output in outputs:
+            torch.testing.assert_close(output, tasks[i].tensor @ weight)
