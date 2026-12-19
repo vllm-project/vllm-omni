@@ -31,6 +31,7 @@ from vllm_omni.distributed.omni_connectors.utils.initialization import (
     KV_TRANSFER_PORT_OFFSET,
 )
 from vllm_omni.distributed.omni_connectors.utils.kv_utils import kv_zmq_port
+from vllm_omni.distributed.omni_connectors.utils.network import is_auto_host
 from vllm_omni.engine import OmniEngineCoreOutput, OmniEngineCoreOutputs
 from vllm_omni.engine.messages import TextInputUpdate
 from vllm_omni.engine.stage_client import StageClientBase
@@ -231,11 +232,12 @@ class StageEngineCoreClientBase(StageClientBase):
                 client_index=client_index,
                 renderer=renderer,
             )
+            client = cast(MPClient, self)
             if engine_manager is not None:
-                self.resources.engine_manager = engine_manager
-                self.start_engine_core_monitor()
+                client.resources.engine_manager = engine_manager
+                client.start_engine_core_monitor()
             if coordinator is not None:
-                self.resources.coordinator = coordinator
+                client.resources.coordinator = coordinator
         except Exception:
             logger.exception(
                 "[%s] stage-%s [rep-%s] EngineCore init failed",
@@ -271,7 +273,7 @@ class StageEngineCoreClientBase(StageClientBase):
         Called by ``OmniBase.check_health()`` and transitively by the
         ``/health`` HTTP endpoint.
         """
-        if self.resources.engine_dead:
+        if cast(MPClient, self).resources.engine_dead:
             raise EngineDeadError(f"Stage-{self.stage_id} engine core is dead")
 
     def _apply_ready_response(self, payload: bytes) -> None:
@@ -288,7 +290,7 @@ class StageEngineCoreClientBase(StageClientBase):
             self.replica_id,
             request.request_id,
         )
-        await super().add_request_async(request)
+        await cast(AsyncMPClient, super()).add_request_async(request)
 
     # ==================== Stage Methods ====================
 
@@ -321,7 +323,7 @@ class StageEngineCoreClientBase(StageClientBase):
             if not address:
                 continue
             host = urlparse(address).hostname
-            if host in {None, "", "*", "0.0.0.0", "::"}:
+            if not host or host in {"*", "0.0.0.0", "::"}:
                 continue
             if _is_loopback_host(host):
                 detected = self._detect_local_ip()
@@ -343,6 +345,7 @@ class StageEngineCoreClientBase(StageClientBase):
     def _build_payload_sender_info(self) -> dict[str, Any] | None:
         model_config = getattr(self.vllm_config, "model_config", None)
         connector_config = getattr(model_config, "stage_connector_config", None)
+        connector_type = connector_config.get("name") if isinstance(connector_config, dict) else None
         extra = connector_config.get("extra") if isinstance(connector_config, dict) else None
         outgoing = extra.get("outgoing") if isinstance(extra, dict) else None
 
@@ -365,6 +368,7 @@ class StageEngineCoreClientBase(StageClientBase):
         else:
             if not isinstance(extra, dict) or extra.get("role") != "sender":
                 extra = kv_connector_config
+                connector_type = extra.get("type") if isinstance(extra, dict) else None
             if not isinstance(extra, dict) or extra.get("role") != "sender":
                 return None
             base_port = extra.get("zmq_port", 50051)
@@ -373,7 +377,7 @@ class StageEngineCoreClientBase(StageClientBase):
                 base_port = int(os.path.expandvars(str(kv_port))) - KV_TRANSFER_PORT_OFFSET
         if base_port is None:
             return None
-        sender_host = self._resolve_sender_host_from_config(extra)
+        sender_host = self._resolve_sender_host_from_config(extra, connector_type)
         if sender_host is None:
             return None
         from vllm_omni.distributed.omni_connectors.utils.initialization import compute_connector_zmq_port
@@ -391,11 +395,18 @@ class StageEngineCoreClientBase(StageClientBase):
     def get_payload_sender_info(self) -> dict[str, Any] | None:
         return dict(self._payload_sender_info) if self._payload_sender_info is not None else None
 
-    def _resolve_sender_host_from_config(self, connector_config: dict[str, Any]) -> str | None:
-        host = connector_config.get("sender_host") or connector_config.get("host")
-        if host in {None, "", "auto", "*", "0.0.0.0", "::"}:
-            return self._resolve_contact_host()
-        return str(host)
+    def _resolve_sender_host_from_config(
+        self, connector_config: dict[str, Any], connector_type: str | None
+    ) -> str | None:
+        host = connector_config.get("sender_host")
+        if connector_type == "NixlConnector":
+            if is_auto_host(host):
+                host = connector_config.get("host")
+            automatic = is_auto_host(host)
+        else:
+            host = host or connector_config.get("host")
+            automatic = host in {None, "", "auto", "*", "0.0.0.0", "::"}
+        return self._resolve_contact_host() if automatic else str(host)
 
     def _initialize_kv_sender_endpoint(self) -> None:
         if self._kv_sender_initialized:
@@ -405,11 +416,11 @@ class StageEngineCoreClientBase(StageClientBase):
         if connector_config is None or connector_config.get("role") != "sender":
             return
 
-        sender_host = self._resolve_sender_host_from_config(connector_config)
+        connector_type = connector_config.get("type")
+        sender_host = self._resolve_sender_host_from_config(connector_config, connector_type)
         if sender_host is not None:
             self._kv_sender_host = sender_host
 
-        connector_type = connector_config.get("type")
         sender_port = connector_config.get("sender_zmq_port")
         if connector_type in TRANSFER_ENGINE_CONNECTOR_NAMES or sender_port is None:
             base_port = connector_config.get("zmq_port")
@@ -569,7 +580,7 @@ class StageEngineCoreClientBase(StageClientBase):
         control operations should be executed here and then fanned in-core
         across the workers managed by this EngineCore client.
         """
-        return await super().collective_rpc_async(
+        return await cast(AsyncMPClient, super()).collective_rpc_async(
             method=method,
             timeout=timeout,
             args=args,

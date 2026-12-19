@@ -15,6 +15,7 @@ from .config import TRANSFER_ENGINE_CONNECTOR_NAMES, ConnectorSpec, OmniTransfer
 from .env import expand_env_int
 from .local_rank import get_connector_local_rank
 from .logging import get_connector_logger
+from .network import is_auto_host, resolve_local_host
 
 if TYPE_CHECKING:
     from ..connectors.base import OmniConnectorBase
@@ -90,7 +91,7 @@ def resolve_connector_spec(
     local_rank: int = 0,
     replica_id: int = 0,
 ) -> ConnectorSpec:
-    """Copy and resolve a connector spec for one stage worker."""
+    """Resolve one stage worker; NIXL can infer the sender only for a same-host fallback."""
     extra = dict(spec.extra or {})
     extra["stage_id"] = stage_id
     if role is not None:
@@ -108,7 +109,14 @@ def resolve_connector_spec(
             replica_id=replica_id,
         )
     if role == "receiver":
-        extra.setdefault("sender_host", extra.get("host", "127.0.0.1"))
+        if spec.name == "NixlConnector":
+            sender_host = extra.get("sender_host")
+            if is_auto_host(sender_host):
+                host = extra.get("host")
+                sender_host = resolve_local_host() if is_auto_host(host) else host
+            extra["sender_host"] = sender_host
+        else:
+            extra.setdefault("sender_host", extra.get("host", "127.0.0.1"))
         extra.setdefault("sender_zmq_port", resolved_port)
         extra.pop("zmq_port", None)
         outgoing = extra.get("outgoing")
