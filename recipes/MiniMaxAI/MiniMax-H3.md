@@ -1570,7 +1570,7 @@ rejected.
 | `minimax_h3_fl2v_turbo_8step_v1.0_768p_bf16.safetensors` | T2VA / FL2VA | 8 | 8 | 6 | 8 |
 | `minimax_h3_fl2v_turbo_8step_v1.2_768p_bf16.safetensors` | T2VA / FL2VA / Ref2VA | 8 | 8 | 12 | 128 |
 | `minimax_h3_ref2v_turbo_4step_v0.1_bf16.safetensors` | Ref2VA | 4 | 4 | 12 | 8 |
-| `minimax_h3_ref2v_turbo_8step_v1.0_768p_bf16.safetensors` | Ref2VA | 8 | 8 | 6 | 8 |
+| `minimax_h3_ref2v_turbo_8step_v1.0_768p_bf16.safetensors` | Ref2VA | 8 | 8 | 12 | 8 |
 
 The 8-step v1.2 row also serves Ref2VA, but only on a server started with
 `--task-type ref2va`. The combined partition still cannot serve Ref2VA with
@@ -1594,9 +1594,10 @@ request-level `scale` is a further multiplier on top of it.
 > it adds a rank-16 pair on the AdaLN projection of each of the 50 DiT blocks
 > and of the output layer, and stores an alpha tensor next to every pair. Those
 > 51 pairs are applied at their own `scale * alpha / rank` (16 / 16), not at
-> the rank-128 pairs' value. It is also the one `_768p` artifact that runs at
-> `flow_shift` 12: LightX2V's reference configs use 12 for it and 6 for the
-> other `_768p` files.
+> the rank-128 pairs' value.
+>
+> Two `_768p` artifacts use video `flow_shift` 12: FL2VA 8-step v1.2 and
+> Ref2VA 8-step v1.0. Both use audio `audio_flow_shift` 3.
 
 Every artifact except `minimax_h3_fl2v_turbo_4step_v0.1` also ships a
 `_comfyui_` export of the same weights. Those fuse Q/K/V into one projection
@@ -1606,10 +1607,15 @@ either -- a renamed file is rejected rather than served on a guess.
 
 FL2VA artifacts serve `t2va` and `fl2va` on any FL2VA or combined server.
 The 8-step v1.2 FL2VA artifact also serves `ref2va`, but only on a server
-started with `--task-type ref2va`. Dedicated Ref2VA artifacts likewise require
-`--task-type ref2va`: a combined server serves `ref2va` from a second DiT that
-the adapter cannot bind to, so loading one there is refused rather than silently
-running an undistilled model on the few-step schedule.
+started with `--task-type ref2va`. Dedicated Ref2VA artifacts support both
+`--task-type ref2va` and combined servers. In combined mode, Ref2VA adapters
+bind to `transformers_ref` and FL2VA adapters bind to `transformer`; switching
+adapter families keeps their weights isolated. An FL2VA-only server still
+rejects Ref2VA artifacts.
+
+The Ref2VA 8-step v1.0 768p artifact uses video/audio shifts **12/3**,
+as specified in the [publisher release](https://huggingface.co/lightx2v/Minimax-h3-Turbo/discussions/51).
+Do not infer its video shift from the FL2VA 768p profiles.
 
 Download the artifact you want:
 
