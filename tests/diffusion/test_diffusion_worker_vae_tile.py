@@ -114,6 +114,25 @@ def test_weight_update_session_blocks_admission_then_advances_generation(mocker:
     assert len(runner.run(_tiles(4))) == 4
 
 
+@pytest.mark.parametrize("reason", ["sleep", "wake_up"])
+def test_weight_update_cannot_take_over_another_mutation(mocker, reason):
+    worker = _worker(mocker)
+    engine = mocker.Mock()
+    mocker.patch.object(worker, "_get_weight_transfer_engine", return_value=engine)
+    worker.register_vae_tile_runner(_runner(), lambda: [_tiles(2)])
+    runtime = _vae_tile_runtime_of(worker)
+    with runtime.weight_mutation(reason):
+        with pytest.raises(RuntimeError, match="already open"):
+            worker.start_weight_update()
+        engine.start_weight_update.assert_not_called()
+        assert not worker.abort_weight_update()
+        assert runtime.gate.closed_reason == reason
+        with pytest.raises(VaeTileGateClosedError):
+            worker.execute_model(mocker.Mock(), worker.od_config)
+    assert runtime.gate.closed_reason is None
+    assert runtime.generation == 1
+
+
 def test_failed_start_and_abort_close_the_mutation(mocker: MockerFixture):
     worker = _worker(mocker)
     engine = mocker.Mock()

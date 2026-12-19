@@ -281,8 +281,10 @@ class DistributedVaeMixin:
             and (runner.prepared_report is None or image is None or packed_signature(image) != profile)
         ):
             image = None
-        if image is None:
+
+        def check_native_fallback() -> None:
             if runner is not None:
+                runner.check_live()
                 runner.last_run = dict(
                     mode="native",
                     fallback_reason="unprepared" if runner.prepared_report is None else "profile_miss",
@@ -290,26 +292,33 @@ class DistributedVaeMixin:
                     eager_batches=0,
                     units=0,
                 )
-            if not distributed and native is not None:
-                return native(tensor)
-            runner = None
-        else:
-            tensor = image
+
+        if image is None and not distributed and native is not None:
+            check_native_fallback()
+            return native(tensor)
 
         prefix = "encode_tile" if encode else "tile"
+
+        def split(value: torch.Tensor) -> tuple[list[TileTask], GridSpec]:
+            if image is None:
+                check_native_fallback()
+            return getattr(self, f"{prefix}_split")(value)
+
         exec_one = getattr(self, f"{prefix}_exec", None)
-        if exec_one is None and runner is None:
+        if exec_one is None and image is None:
             raise ValueError(f"Native tiling requires {prefix}_exec")
         op = DistributedOperator(
-            split=getattr(self, f"{prefix}_split"),
+            split=split,
             exec=exec_one,
             merge=getattr(self, f"{prefix}_merge"),
-            runner=runner,
+            runner=runner if image is not None else None,
         )
+        if image is not None:
+            tensor = image
         if distributed:
             return self.distributed_executor.execute(tensor, op, broadcast_result=True)
         tasks, grid = op.split(tensor)
-        outputs = dict(dispatch_tiles(tasks, op.exec, runner))
+        outputs = dict(dispatch_tiles(tasks, op.exec, op.runner))
         return op.merge({task.grid_coord: outputs[task.tile_id] for task in tasks}, grid)
 
     def init_distributed(self):

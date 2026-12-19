@@ -502,7 +502,10 @@ A profile miss routes the entire local request through single-tile eager executi
 without graph replay, profiling or capture.
 Weight changes invalidate prepared resources. Until preparation runs again,
 replay is disabled. Failed preparation can fall back to native tiling only after
-successful cleanup. Errors during inference propagate to the caller.
+successful cleanup. If cleanup fails, the affected operation rejects tiled
+inference, including native fallback. Distributed ranks report this failure
+before gathering tiles. A weight update cannot start during sleep or wake-up
+and only releases the gate it acquired. Errors during inference propagate to the caller.
 
 ## Testing
 

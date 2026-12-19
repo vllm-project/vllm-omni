@@ -89,7 +89,7 @@ from vllm_omni.diffusion.sched.interface import (
     validate_new_request_data_identity,
 )
 from vllm_omni.diffusion.vae_tile_admission import VaeTileBudget
-from vllm_omni.diffusion.vae_tile_runtime import VaeTileDrainTimeoutError, VaeTileRuntime
+from vllm_omni.diffusion.vae_tile_runtime import GateClosure, VaeTileDrainTimeoutError, VaeTileRuntime
 from vllm_omni.diffusion.vllm_config import create_diffusion_vllm_config, resolve_diffusion_moe_lora_token_capacity
 from vllm_omni.diffusion.weight_management.startup import (
     clear_process_weight_stack,
@@ -522,6 +522,7 @@ class DiffusionWorker:
     """
 
     _async_output_drain: Callable[[float | None], bool] | None = None
+    _vae_tile_update_closure: GateClosure | None = None
 
     def weight_sharing_control(self, operation: str, messages: tuple[bytes, ...] = ()) -> dict[str, object]:
         from vllm_omni.distributed.weight_sharing.worker_session import control_runner
@@ -1289,16 +1290,18 @@ class DiffusionWorker:
 
     def _begin_vae_tile_weight_mutation(self, reason: str) -> None:
         runtime = vars(self).get("_vae_tile_runtime")
-        if runtime is not None and runtime.has_runners and not runtime.mutation_open:
-            runtime.begin_weight_mutation(reason)
+        if runtime is not None and runtime.has_runners:
+            self._vae_tile_update_closure = runtime.begin_weight_mutation(reason)
             self._vae_tile_restore_pending = False
 
     def _end_vae_tile_weight_mutation(self, *, committed: bool = False) -> None:
         runtime = vars(self).get("_vae_tile_runtime")
-        if runtime is None or not runtime.mutation_open:
+        closure = self._vae_tile_update_closure
+        if runtime is None or closure is None:
             return
+        self._vae_tile_update_closure = None
         try:
-            runtime.end_weight_mutation()
+            runtime.end_weight_mutation(closure)
         except Exception:
             logger.exception("Failed to invalidate VAE tile runners after weight transfer")
             return

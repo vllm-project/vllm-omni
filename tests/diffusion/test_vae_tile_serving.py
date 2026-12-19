@@ -424,6 +424,8 @@ def test_hunyuan_image_roundtrip_and_owned_outputs(image_vae, mocker, distribute
         pass
     assert enc.generation == dec.generation == 1
     assert enc.prepared_report is dec.prepared_report is None
+    torch.testing.assert_close(vae.decode(latent).sample, expected)
+    assert dec.last_run["fallback_reason"] == "unprepared"
 
 
 def test_temporal_chunks_stay_native(image_vae, mocker):
@@ -521,9 +523,10 @@ def test_shutdown_aborts_open_tile_weight_session(image_vae, mocker):
     worker = _image_worker(image_vae, mocker)
     setup_vae_tile_runners(worker)
     runtime = _vae_tile_runtime_of(worker)
-    worker._weight_update_active = True
+    worker._weight_update_active = False
     worker.weight_transfer_engine = mocker.Mock()
-    runtime.begin_weight_mutation("weight_update")
+    worker.start_weight_update()
+    assert runtime.mutation_open
     mocker.patch("vllm_omni.diffusion.worker.diffusion_worker.destroy_distributed_env")
     mocker.patch("vllm_omni.diffusion.worker.diffusion_worker.shutdown_kv_connector")
     engine = worker.weight_transfer_engine
@@ -678,6 +681,25 @@ def test_off_profile_requests_bypass_packing_and_return_to_prepared_shape(image_
     assert runner.last_run["units"] == 4
 
 
+@pytest.mark.parametrize("operation", ["encode", "decode"])
+@torch.inference_mode()
+def test_native_fallback_requires_successful_cleanup(image_vae, mocker, operation):
+    worker = _image_worker(image_vae, mocker)
+    worker._weight_update_active = False
+    mocker.patch.object(worker, "_get_weight_transfer_engine", return_value=mocker.Mock())
+    sample = torch.randn(1, 3, 16, 16) if operation == "encode" else torch.randn(1, 16, 1, 8, 8)
+    forward = getattr(image_vae, operation)
+    assert not setup_vae_tile_runners(worker)["failed"]
+    runner = image_vae.vae_tile_encode_runner if operation == "encode" else image_vae.vae_tile_runner
+    worker.start_weight_update()
+    mocker.patch.object(runner.backend, "release", side_effect=RuntimeError("release failed"))
+    worker.finish_weight_update()
+    native = mocker.spy(image_vae.encoder if operation == "encode" else image_vae.decoder, "forward")
+    with pytest.raises(RuntimeError, match="failed backend cleanup"):
+        forward(sample)
+    native.assert_not_called()
+
+
 def test_setup_uses_current_generation(image_vae, mocker):
     worker = _image_worker(image_vae, mocker)
     runtime = _vae_tile_runtime_of(worker)
@@ -771,6 +793,13 @@ def _mixed_encode_rank(rank, rendezvous):
         torch.testing.assert_close(actual, expected, atol=1e-4, rtol=1e-4)
         if runner is not None:
             assert 0 < runner.last_run["tiles"] < 9
+            with (
+                patch.object(runner.backend, "release", side_effect=RuntimeError("release failed")),
+                pytest.raises(RuntimeError, match="release failed"),
+            ):
+                runner.invalidate()
+        with pytest.raises(RuntimeError, match="Distributed VAE tile decode failed"):
+            vae.encode(image)
     finally:
         dist.destroy_process_group()
 
