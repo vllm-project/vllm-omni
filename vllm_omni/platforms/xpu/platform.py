@@ -77,6 +77,12 @@ class XPUOmniPlatform(OmniPlatform, XPUPlatform):
         return True
 
     @classmethod
+    def get_diffusion_fused_ops(cls) -> dict:
+        from vllm_omni.platforms.xpu.fused_ops import get_xpu_diffusion_fused_ops
+
+        return get_xpu_diffusion_fused_ops()
+
+    @classmethod
     def get_default_stage_config_path(cls) -> str:
         return "vllm_omni/platforms/xpu/stage_configs"
 
