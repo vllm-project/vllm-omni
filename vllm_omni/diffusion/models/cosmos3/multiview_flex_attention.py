@@ -18,6 +18,8 @@ import torch
 from torch.nn.attention.flex_attention import BlockMask
 from torch.nn.attention.flex_attention import flex_attention as torch_flex_attention
 
+from vllm_omni.diffusion.data import AttentionConfig, AttentionSpec
+
 SPARSE_Q_BLOCK_SIZE = 64
 SPARSE_KV_BLOCK_SIZE = 64
 
@@ -67,6 +69,21 @@ def validate_multiview_backend(backend: str) -> str:
             f"Cosmos3 multiview attention backend must be one of {list(MULTIVIEW_BACKENDS)}, got {backend!r}."
         )
     return backend
+
+
+def generation_attention_backend(attention_config: AttentionConfig | None) -> tuple[str | None, str | None]:
+    """Return the backend configured for the ``cosmos3.gen`` role and its config source, or ``(None, None)``."""
+    if attention_config is None or attention_config.strategy is not None:
+        return None, None
+    spec, source = attention_config.resolve_with_source("cosmos3.gen", "self")
+    if spec is None:
+        return None, None
+    return (spec.backend.upper() if isinstance(spec, AttentionSpec) else spec.name), source
+
+
+def maskless_kernel_override(attention_config: AttentionConfig | None) -> str | None:
+    """Return the maskless pass kernel selected by the ``cosmos3.gen`` backend, or None for the bundled kernel."""
+    return "sage" if generation_attention_backend(attention_config)[0] == "SAGE_ATTN" else None
 
 
 @dataclass(frozen=True)

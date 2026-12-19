@@ -466,7 +466,7 @@ def test_ulysses_matches_dense_reference_over_real_all_to_all(
 
 
 @pytest.mark.nvidia_only
-@hardware_test(res={"cuda": ["L4", "H100"]}, num_cards=1)
+@hardware_test(res={"cuda": "H100"}, num_cards=1)
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA and vLLM's bundled FlashAttention")
 @pytest.mark.parametrize("fa_version", [2, 3, 4])
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
@@ -559,3 +559,79 @@ def test_same_view_planning_preserves_targets_and_kv_order():
     assert all(a is b for a, b in zip(trimmed.plan[5:], runtime.plan[5:], strict=True))
     assert trimmed.plan[4][META_Q_START] == -1
     assert torch.unique(trimmed.plan[0]).numel() == trimmed.plan[0].numel()
+
+
+def dense_lse_attention(calls: list[int]):
+    """Exact dense attention in the ``[1, L, H, D]`` layout, recording each call's query length."""
+
+    def attention(q, k, v, scale):
+        calls.append(q.shape[1])
+        ratio = q.shape[2] // k.shape[2]
+        keys, values = (t.double().repeat_interleave(ratio, 2) for t in (k, v))
+        scores = torch.einsum("bqhd,bkhd->bhqk", q.double(), keys) * scale
+        return torch.einsum("bhqk,bkhd->bqhd", scores.softmax(-1), values).to(q.dtype), scores.logsumexp(-1).float()
+
+    return attention
+
+
+@pytest.mark.cpu
+@pytest.mark.parametrize(("q_lengths", "k_lengths"), [([5, 5, 5], [9, 9, 9]), ([4, 6, 4], [7, 7, 8])])
+def test_segment_lse_kernel_matches_varlen_reference(q_lengths: list[int], k_lengths: list[int]) -> None:
+    generator = torch.Generator().manual_seed(7)
+    q = torch.randn(sum(q_lengths), 4, 8, generator=generator, dtype=torch.float64)
+    k, v = (torch.randn(sum(k_lengths), 2, 8, generator=generator, dtype=torch.float64) for _ in "kv")
+    offsets = {
+        "cu_seqlens_q": torch.tensor([0, *torch.tensor(q_lengths).cumsum(0).tolist()], dtype=torch.int32),
+        "cu_seqlens_k": torch.tensor([0, *torch.tensor(k_lengths).cumsum(0).tolist()], dtype=torch.int32),
+        "max_seqlen_q": max(q_lengths),
+        "max_seqlen_k": max(k_lengths),
+    }
+    calls: list[int] = []
+    out, lse = m.make_segment_lse_kernel(dense_lse_attention(calls))(q, k, v, **offsets)
+    expected, expected_lse = m.torch_reference_pass_kernel(q, k, v, **offsets)
+    assert calls == q_lengths
+    assert lse.dtype == torch.float32
+    torch.testing.assert_close(out, expected, atol=1e-12, rtol=1e-12)
+    torch.testing.assert_close(lse, expected_lse, atol=1e-6, rtol=1e-6)
+
+
+@pytest.mark.cpu
+def test_sage_kernel_runs_only_the_same_view_pass(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[int] = []
+    monkeypatch.setitem(m.PASS_KERNELS, "sage", lambda: m.make_segment_lse_kernel(dense_lse_attention(calls)))
+    monkeypatch.setattr(m, "resolve_maskless_kernel", lambda: "torch")
+    m.get_pass_kernel.cache_clear()
+    spec = layout(views=3)
+    num_und = sum(spec.caption_lengths)
+    qkv = tensors(spec, num_und)
+    context = prepared_context(spec, num_und, kernel="sage")
+    try:
+        actual = multiview_attention(*qkv, context)
+    finally:
+        m.get_pass_kernel.cache_clear()
+    assert len(calls) == context.maskless.plan[2].numel() - 1
+    torch.testing.assert_close(actual, dense_reference(spec, *qkv), atol=1e-6, rtol=1e-5)
+
+
+@pytest.mark.cpu
+def test_sage_kernel_is_rejected_outside_multiview_attention() -> None:
+    spec = layout(views=3)
+    num_und = sum(spec.caption_lengths)
+    q, k, v, k_und, v_und = tensors(spec, num_und)
+    runtime = prepared_context(spec, num_und, kernel="sage").maskless
+    with pytest.raises(ValueError, match="sage pass kernel serves only"):
+        m.maskless_attention_streams(q, [k[0], k_und[0]], [v[0], v_und[0]], runtime.plan, runtime.num_passes, "sage")
+
+
+@hardware_test(res={"cuda": "H100"}, num_cards=1)
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA and vLLM's bundled FlashAttention")
+def test_cuda_sage_same_view_pass_is_close_to_dense() -> None:
+    pytest.importorskip("sageattention")
+    spec = layout(views=3)
+    num_und = sum(spec.caption_lengths)
+    qkv = tensors(spec, num_und, dtype=torch.bfloat16, head_dim=128, kv_heads=2, device="cuda")
+    with torch.inference_mode():
+        sage = multiview_attention(*qkv, prepared_context(spec, num_und, kernel="sage", device="cuda"))
+    reference = dense_reference(spec, *qkv)
+    cosine = torch.nn.functional.cosine_similarity(sage.double().flatten(), reference.flatten(), dim=0)
+    assert cosine > 0.998

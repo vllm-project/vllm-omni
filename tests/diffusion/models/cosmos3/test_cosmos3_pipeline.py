@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import sys
 import types
 import weakref
@@ -6093,6 +6094,34 @@ def test_multiview_accepts_seacache_and_no_cache(cache_backend) -> None:
     from vllm_omni.diffusion.models.cosmos3.pipeline_cosmos3_multiview import _validate_multiview_cache_backend
 
     _validate_multiview_cache_backend(OmniDiffusionConfig(cache_backend=cache_backend))
+
+
+@pytest.mark.parametrize(
+    ("attention_config", "multiview_backend", "warning"),
+    [
+        ({}, "maskless", None),
+        ({"default": {"backend": "FLASH_ATTN"}}, "triton", None),
+        ({"default": {"backend": "SAGE_ATTN"}}, "maskless", None),
+        ({"per_role": {"cosmos3.und": {"backend": "TORCH_SDPA"}}}, "maskless", None),
+        ({"default": {"backend": "SAGE_ATTN"}}, "triton", "only with the maskless backend"),
+        ({"per_role": {"cosmos3.gen": {"backend": "TORCH_SDPA"}}}, "maskless", "ignores TORCH_SDPA"),
+        ({"presets": {"dense": {"backend": "TORCH_SDPA"}}, "layout": {"default": "dense"}}, "maskless", None),
+    ],
+)
+def test_multiview_warns_about_ignored_generation_attention(
+    caplog: pytest.LogCaptureFixture, attention_config: dict, multiview_backend: str, warning: str | None
+) -> None:
+    from vllm_omni.diffusion.data import OmniDiffusionConfig
+    from vllm_omni.diffusion.models.cosmos3 import pipeline_cosmos3_multiview as multiview
+
+    od_config = OmniDiffusionConfig(model=None, diffusion_attention_config=attention_config)
+    with caplog.at_level(logging.WARNING):
+        multiview._warn_ignored_generation_attention(od_config, multiview_backend)
+    messages = [record.getMessage() for record in caplog.records]
+    if warning is None:
+        assert messages == []
+    else:
+        assert len(messages) == 1 and warning in messages[0]
 
 
 @pytest.mark.parametrize(("cache_backend", "loads"), [("cache_dit", False), ("sea_cache", True)])

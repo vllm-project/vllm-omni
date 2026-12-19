@@ -17,6 +17,7 @@ from .multiview_flex_attention import (
     MaskItem,
     MultiviewAttentionContext,
     MultiviewLayout,
+    maskless_kernel_override,
 )
 from .multiview_packing import (
     add_rig_view_embedding,
@@ -174,6 +175,7 @@ class Cosmos3MultiviewVFMTransformer(Cosmos3VFMTransformer):
             )
         deployment = _tf_config_get(od_config.tf_model_config, "multiview", {})
         super().__init__(*args, **kwargs)
+        self._maskless_kernel = maskless_kernel_override(attention_config)
         self.lidar_config = _tf_config_get(deployment, "lidar", None)
         self.lidar_patch_hw: tuple[int, int]
         if self.lidar_config is not None:
@@ -333,7 +335,9 @@ class Cosmos3MultiviewVFMTransformer(Cosmos3VFMTransformer):
                 prepare_maskless_context,
             )
 
-            context = prepare_maskless_context(context, num_und_tokens=int(text_ids.shape[1]), device=camera.device)
+            context = prepare_maskless_context(
+                context, num_und_tokens=int(text_ids.shape[1]), device=camera.device, kernel=self._maskless_kernel
+            )
             context = prepare_long_first_same_view_context(context, head_dim=self.head_dim, dtype=camera.dtype)
             final_context = prepare_last_layer_same_view_context(context, head_dim=self.head_dim, dtype=camera.dtype)
         # Compact prompt-dependent dimensions cross the compiled GEN boundary
