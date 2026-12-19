@@ -489,13 +489,26 @@ def test_silence_is_reencoded_when_the_clip_length_changes():
     assert first.device.type == "cpu" and first.dtype == torch.float32
 
 
-def test_silence_encodes_exactly_the_canvas_length_for_two_mod_three_frames():
-    """362 frames is 603.33 audio latents: the canvas rounds down to 603,
-    so the silence must not be encoded from the frame-derived sample count
-    (which the VAE would pad up to 604 latents)."""
+@pytest.mark.parametrize(
+    ("num_frames", "expected_audio_t"),
+    [(243, 405), (124, 207), (362, 603)],
+)
+def test_silence_encodes_exactly_the_canvas_length(num_frames, expected_audio_t):
+    """Pinned (num_frames, audio_t) pairs across the rounding classes
+    (362 frames is 603.33 audio latents: the canvas rounds down to 603,
+    so the silence must not be encoded from the frame-derived sample count,
+    which the VAE would pad up to 604 latents). The production shape
+    planner must agree with each pinned value first, so a planner
+    regression cannot silently move the expected length with it."""
     from contextlib import nullcontext
 
-    from vllm_omni.diffusion.models.minimax_h3.pipeline_minimax_h3 import MiniMaxH3Pipeline
+    from vllm_omni.diffusion.models.minimax_h3.pipeline_minimax_h3 import (
+        MINIMAX_H3_FPS,
+        MiniMaxH3Pipeline,
+    )
+    from vllm_omni.diffusion.models.minimax_h3.time_request import MINIMAX_H3_SHAPE_PLANNER
+
+    assert MINIMAX_H3_SHAPE_PLANNER.audio_latent_t(num_frames / MINIMAX_H3_FPS) == expected_audio_t
 
     pipeline = object.__new__(MiniMaxH3Pipeline)
     nn.Module.__init__(pipeline)
@@ -509,6 +522,6 @@ def test_silence_encodes_exactly_the_canvas_length_for_two_mod_three_frames():
         return torch.zeros(2 * encoded_t, 32, dtype=torch.bfloat16), encoded_t
 
     pipeline.audio_vae = SimpleNamespace(encode_waveform=encode_waveform)
-    rows = pipeline._regenerate_silence_rows(362, 603)
-    assert calls == [603 * 800]
-    assert rows.shape[0] == 2 * 603
+    rows = pipeline._regenerate_silence_rows(num_frames, expected_audio_t)
+    assert calls == [expected_audio_t * 800]
+    assert rows.shape[0] == 2 * expected_audio_t
