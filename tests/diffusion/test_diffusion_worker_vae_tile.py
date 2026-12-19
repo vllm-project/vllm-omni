@@ -17,6 +17,7 @@ from pytest_mock import MockerFixture
 from tests.helpers.vae_tile_controlled_backend import ControlledBackend
 from vllm_omni.diffusion.data import DiffusionOutput
 from vllm_omni.diffusion.distributed.autoencoders.distributed_vae_executor import TileTask
+from vllm_omni.diffusion.vae_tile_admission import VaeTileAdmissionError
 from vllm_omni.diffusion.vae_tile_runner import VaeTileContract, VaeTileLimits, VaeTileRunner
 from vllm_omni.diffusion.vae_tile_runtime import VaeTileDrainTimeoutError, VaeTileGateClosedError
 from vllm_omni.diffusion.worker import diffusion_worker as worker_module
@@ -133,6 +134,9 @@ def test_failed_start_and_abort_close_the_mutation(mocker: MockerFixture):
     assert worker.abort_weight_update() is True
     assert not runtime.mutation_open
     assert runtime.generation == 2
+    with pytest.raises(VaeTileAdmissionError):
+        runner.run(_tiles(2))
+    worker.prepare_vae_tile_runners(limit_bytes=10**9)
     assert len(runner.run(_tiles(2))) == 2
 
 
