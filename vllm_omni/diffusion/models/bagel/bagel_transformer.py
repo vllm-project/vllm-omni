@@ -1679,7 +1679,9 @@ class Bagel(CFGParallelMixin, nn.Module):
 
         return past_key_values
 
-    def prepare_input(self, curr_kvlens, curr_rope, image_sizes, new_token_ids=None):
+    def prepare_input(
+        self, curr_kvlens, curr_rope, image_sizes, new_token_ids=None, *, generator: torch.Generator | None = None
+    ):
         packed_text_ids, packed_text_indexes = list(), list()
         packed_vae_position_ids, packed_vae_token_indexes, packed_init_noises = list(), list(), list()
         packed_position_ids, packed_seqlens = list(), list()
@@ -1698,7 +1700,13 @@ class Bagel(CFGParallelMixin, nn.Module):
             h, w = H // self.latent_downsample, W // self.latent_downsample
             num_image_tokens = h * w
 
-            packed_init_noises.append(torch.randn(num_image_tokens, self.latent_channel * self.latent_patch_size**2))
+            shape = (num_image_tokens, self.latent_channel * self.latent_patch_size**2)
+            if generator is None:
+                packed_init_noises.append(torch.randn(*shape))
+            else:
+                packed_init_noises.append(
+                    torch.randn(*shape, generator=generator, device=generator.device, dtype=torch.float32)
+                )
             packed_vae_token_indexes.extend(range(query_curr, query_curr + num_image_tokens))
             packed_seqlens.append(num_image_tokens + 2)
             query_curr += num_image_tokens
@@ -1722,8 +1730,10 @@ class Bagel(CFGParallelMixin, nn.Module):
 
         return generation_input
 
-    def prepare_vae_latent(self, curr_kvlens, curr_rope, image_sizes, new_token_ids):
-        return self.prepare_input(curr_kvlens, curr_rope, image_sizes, new_token_ids)
+    def prepare_vae_latent(
+        self, curr_kvlens, curr_rope, image_sizes, new_token_ids, *, generator: torch.Generator | None = None
+    ):
+        return self.prepare_input(curr_kvlens, curr_rope, image_sizes, new_token_ids, generator=generator)
 
     def prepare_vae_latent_cfg(self, curr_kvlens, curr_rope, image_sizes):
         packed_position_ids = list()
@@ -1838,7 +1848,16 @@ class Bagel(CFGParallelMixin, nn.Module):
         # ``mse_loss_indexes``-exclusion behaviour from PR #33: cond
         # positions are never updated and get ``timestep=0``.
         frame_condition_token_indexes: torch.LongTensor | None = None,
+        # Per-image lengths used for the final ``x_t`` unpack, defaulting to
+        # ``packed_seqlens``.  Callers that collapse several images into ONE
+        # packed query sequence (recon3d multi-view; upstream sums the
+        # per-view seqlens in ``inferencer.py:164-166``) must pass the
+        # pre-collapse per-view lengths here, since the denoised ``x_t`` still
+        # holds one contiguous chunk of ``h*w`` latent tokens per image.
+        unpack_seqlens: torch.IntTensor | None = None,
     ):
+        if unpack_seqlens is None:
+            unpack_seqlens = packed_seqlens
         x_t = packed_init_noises
         # Snapshot the pinned subtensor BEFORE the denoise loop touches
         # x_t; the cond positions in packed_init_noises hold the
@@ -1891,6 +1910,7 @@ class Bagel(CFGParallelMixin, nn.Module):
                 return_trajectory_latents=return_trajectory_latents,
                 scheduler=scheduler,
                 scheduler_kwargs=scheduler_kwargs,
+                unpack_seqlens=unpack_seqlens,
             )
 
         # ── SP + CFG: sequential single-branch forwards ──
@@ -1960,7 +1980,7 @@ class Bagel(CFGParallelMixin, nn.Module):
                     trajectory_latents.append(x_t.clone())
                     trajectory_timesteps.append(timesteps[i])
 
-            unpacked_latent = x_t.split((packed_seqlens - 2).tolist())
+            unpacked_latent = x_t.split((unpack_seqlens - 2).tolist())
             return unpacked_latent, trajectory_latents, trajectory_timesteps, trajectory_log_probs
 
         # ── SP without CFG: direct single-branch loop ──
@@ -1998,7 +2018,7 @@ class Bagel(CFGParallelMixin, nn.Module):
                     trajectory_latents.append(x_t.clone())
                     trajectory_timesteps.append(timesteps[i])
 
-            unpacked_latent = x_t.split((packed_seqlens - 2).tolist())
+            unpacked_latent = x_t.split((unpack_seqlens - 2).tolist())
             return unpacked_latent, trajectory_latents, trajectory_timesteps, trajectory_log_probs
 
         # ── Sequential CFG mode (cfg_parallel_size=1, no SP) ──
@@ -2067,7 +2087,7 @@ class Bagel(CFGParallelMixin, nn.Module):
                 trajectory_latents.append(x_t.clone())
                 trajectory_timesteps.append(timesteps[i])
 
-        unpacked_latent = x_t.split((packed_seqlens - 2).tolist())
+        unpacked_latent = x_t.split((unpack_seqlens - 2).tolist())
         return unpacked_latent, trajectory_latents, trajectory_timesteps, trajectory_log_probs
 
     def _generate_image_parallel(
@@ -2095,6 +2115,7 @@ class Bagel(CFGParallelMixin, nn.Module):
         scheduler: object | None = None,
         scheduler_kwargs: dict | None = None,
         frame_condition_token_indexes: torch.LongTensor | None = None,
+        unpack_seqlens: torch.IntTensor | None = None,
     ):
         """CFG parallel denoising loop: each rank computes one CFG branch.
 
@@ -2197,7 +2218,7 @@ class Bagel(CFGParallelMixin, nn.Module):
                 trajectory_latents.append(x_t.clone())
                 trajectory_timesteps.append(timesteps[i])
 
-        unpacked_latent = x_t.split((packed_seqlens - 2).tolist())
+        unpacked_latent = x_t.split(((packed_seqlens if unpack_seqlens is None else unpack_seqlens) - 2).tolist())
         return unpacked_latent, trajectory_latents, trajectory_timesteps, trajectory_log_probs
 
     @staticmethod

@@ -1,0 +1,301 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+
+"""
+SenseNova-Vision OpenAI-compatible chat client.
+
+Demonstrates the SenseNova-Vision modality matrix against an
+``vllm-omni serve`` endpoint.  At minimum the client exercises:
+
+- mixed (caption_generate): caption-conditioned segmentation image
+- img2text: image understanding via the OpenAI chat completions API
+- text2img: image generation
+
+Usage:
+    # Text-to-image
+    python openai_chat_client.py --modality text2img \
+        --prompt "A cute corgi astronaut on the moon, cinematic" \
+        --output sensenova_vision_text2img.png
+
+    # Image understanding (img2text)
+    python openai_chat_client.py --modality img2text \
+        --image-url /path/to/photo.jpg \
+        --prompt "What are the main objects in this scene and their relationships?"
+
+    # Caption-conditioned segmentation image (caption_generate)
+    python openai_chat_client.py --modality mixed \
+        --image-url /path/to/photo.jpg \
+        --output sensenova_vision_mixed.png
+
+    # Image editing (img2img)
+    python openai_chat_client.py --modality img2img \
+        --image-url /path/to/photo.jpg \
+        --prompt "Turn this image into a vibrant cartoon-style illustration." \
+        --output sensenova_vision_img2img.png
+
+    # Text-to-text (chat)
+    python openai_chat_client.py --modality text2text \
+        --prompt "What is the capital of France?"
+"""
+
+import argparse
+import base64
+from pathlib import Path
+
+import requests
+
+
+def _encode_image(image_url: str) -> str:
+    """Encode a local file or URL to a base64 data URI."""
+    if Path(image_url).exists():
+        with open(image_url, "rb") as f:
+            b64_data = base64.b64encode(f.read()).decode("utf-8")
+        return f"data:image/jpeg;base64,{b64_data}"
+    return image_url
+
+
+def _format_prompt(modality: str, prompt: str) -> str:
+    """Apply the SenseNova-Vision scaffold required for image generation.
+
+    Text-output requests deliberately remain ordinary chat content: the OpenAI
+    serving layer renders their user/assistant and image-pad tokens.  Image
+    requests bypass that rendering so their control tokens must be supplied by
+    the client, matching the offline ``end2end.py`` format.
+    """
+    im_start = "<|im_start|>"
+    im_end = "<|im_end|>"
+
+    if modality == "text2img":
+        return f"{im_start}{prompt}{im_end}"
+    if modality in ("img2img", "img2dense"):
+        # The serving model processor inserts <|fim_middle|> when img2img
+        # media is present, so retain the same user text span as offline.
+        return f"{im_start}{prompt}{im_end}"
+    if modality == "mixed":
+        # caption_generate needs VAE+ViT conditioning followed by a bare BOS
+        # from which the AR stage decodes the complete interleaved caption.
+        # This is byte-for-byte the offline formatter's scaffold.
+        text = prompt.replace("<image>", "").strip()
+        return f"<|fim_middle|>{im_start}{text}{im_end}{im_start}"
+    return prompt
+
+
+def generate(
+    prompt: str,
+    server_url: str = "http://localhost:8092",
+    image_url: str | list[str] | None = None,
+    modality: str = "text2img",
+    **kwargs: object,
+) -> tuple[bytes | None, str | None]:
+    """Send a request to the SenseNova-Vision server.
+
+    All keyword arguments (height, width, seed, num_inference_steps, ...) are
+    forwarded as top-level fields in the request payload.  The serving layer
+    maps standard keys to sampling params and forwards model-specific keys
+    (cfg_text_scale, cfg_img_scale, timestep_shift, ...) to ``extra_args``
+    through the model extra registry.
+
+    Returns:
+        ``(image_bytes, text)``. Exactly one is non-None. The ``mixed``
+        (``caption_generate``) mode requests the image because OpenAI serving
+        does not serialize the intermediate caption alongside an image.
+    """
+    content = [{"type": "text", "text": _format_prompt(modality, prompt)}]
+
+    image_urls = [image_url] if isinstance(image_url, str) else (image_url or [])
+    for url in image_urls:
+        content.append({"type": "image_url", "image_url": {"url": _encode_image(url)}})
+
+    messages = [{"role": "user", "content": content}]
+    payload: dict = {"messages": messages}
+
+    if modality == "mixed":
+        # The single-stage chat endpoint routes any request containing
+        # ``text`` through its text-only response branch. Request the image
+        # so the segmentation result reaches the OpenAI response. The
+        # intermediate caption remains available through offline inference.
+        payload["modalities"] = ["image"]
+    elif modality in ("text2img", "img2img", "img2dense"):
+        payload["modalities"] = ["image"]
+    else:
+        payload["modalities"] = ["text"]
+
+    for key, val in kwargs.items():
+        if val is not None and val is not False:
+            payload[key] = val
+
+    # The OpenAI serving layer carries this model-specific selector to the
+    # SenseNova pipeline. It is needed for the dense and mixed variants whose
+    # output modality alone cannot identify the inference mode.
+    mode_by_modality = {
+        "text2img": "generate",
+        "img2img": "edit",
+        "img2text": "understanding",
+        "text2text": "understanding",
+        "img2dense": "dense_perception",
+        "dense_detection": "dense_detection",
+        "dense_OCR": "dense_OCR",
+        "multi-img2text": "understanding",
+        "mixed": "caption_generate",
+    }
+    payload["extra_args"] = {"sensenova_vision_mode": mode_by_modality[modality]}
+
+    try:
+        print(f"Sending {modality} request to {server_url}...")
+        response = requests.post(
+            f"{server_url}/v1/chat/completions",
+            headers={"Content-Type": "application/json"},
+            json=payload,
+            timeout=600,
+        )
+        response.raise_for_status()
+        data = response.json()
+
+        metrics = data.get("metrics") or {}
+        think_text = metrics.get("think_text")
+        if think_text:
+            print(f"\n[Think]\n{think_text}\n")
+
+        image_bytes: bytes | None = None
+        text: str | None = None
+
+        choices = data.get("choices", [])
+        for choice in choices:
+            choice_content = choice.get("message", {}).get("content")
+            if isinstance(choice_content, list):
+                for item in choice_content:
+                    if isinstance(item, dict) and "image_url" in item:
+                        img_url_str = item["image_url"].get("url", "")
+                        if img_url_str.startswith("data:image"):
+                            _, b64_data = img_url_str.split(",", 1)
+                            image_bytes = base64.b64decode(b64_data)
+                    elif isinstance(item, dict) and item.get("type") == "text":
+                        text = item.get("text") or text
+            elif isinstance(choice_content, str) and choice_content:
+                text = choice_content
+
+        return image_bytes, text
+
+    except Exception as e:
+        print(f"Error: {e}")
+        return None, None
+
+
+def main():
+    parser = argparse.ArgumentParser(description="SenseNova-Vision multimodal chat client")
+    parser.add_argument("--prompt", "-p", default=None, help="Text prompt (official per-mode default if omitted)")
+    parser.add_argument("--output", "-o", default="sensenova_vision_output.png", help="Output file (for image results)")
+    parser.add_argument("--text-output", type=Path, help="Optional file for text-only results")
+    parser.add_argument("--server", "-s", default="http://localhost:8092", help="Server URL")
+    parser.add_argument("--image-url", "-i", nargs="+", help="Input image URL(s) or local path(s)")
+    parser.add_argument(
+        "--modality",
+        "-m",
+        default="text2img",
+        choices=[
+            "text2img",
+            "img2img",
+            "img2text",
+            "text2text",
+            "img2dense",
+            "dense_detection",
+            "dense_OCR",
+            "multi-img2text",
+            "mixed",
+        ],
+        help="Task modality",
+    )
+    parser.add_argument(
+        "--dense-task",
+        choices=["depth", "normal", "segmentation"],
+        default="depth",
+        help="Dense prediction task (used with --modality img2dense).",
+    )
+    # Standard generation parameters
+    parser.add_argument("--height", type=int, default=1024, help="Image height")
+    parser.add_argument("--width", type=int, default=1024, help="Image width")
+    parser.add_argument("--num-steps", type=int, default=50, help="Inference steps")
+    parser.add_argument("--seed", type=int, default=42, help="Random seed")
+    # Model-specific parameters forwarded via the model extra registry.
+    parser.add_argument("--cfg-text-scale", type=float, default=None, help="Text CFG scale")
+    parser.add_argument("--cfg-img-scale", type=float, default=None, help="Image CFG scale")
+    parser.add_argument("--timestep-shift", type=float, default=None, help="Timestep shift")
+    parser.add_argument("--max-think-tokens", type=int, default=None, help="Max think tokens")
+
+    args = parser.parse_args()
+
+    default_prompts = {
+        "text2img": "A cute corgi astronaut on the moon, cinematic",
+        "img2img": "Turn this image into a vibrant cartoon-style illustration.",
+        "img2text": "What are the main objects in this scene and their relationships?",
+        "text2text": "What is the capital of France?",
+        "img2dense": {
+            "depth": "Estimate relative depth for each pixel in the image, with closer objects appearing brighter and distant objects appearing darker. Output is a grayscale image with pixel values ranging from 0-255.",
+            "normal": "Generate an RGB normal map where R, G, B channels represent X, Y, Z surface directions. The output should show continuous color variations with no discrete regions, unlike segmentation results.",
+            "segmentation": "Could you return the binary segmentation masks for the specified categories: <p>person furthest to the right</p>?",
+        },
+        "dense_detection": "Please detect all instances of <p>bird</p>, <p>boat</p>, <p>person</p>, <p>cell phone</p>, <p>backpack</p>, <p>handbag</p> in the image. Output the results as a structured text list with each detection including category and bounding box coordinates in <bbox> format.",
+        "dense_OCR": "Please recognize all the text in the image. Output the results as a structured text list with each detection including the recognized text and its bounding box coordinates in <bbox> format.",
+        "multi-img2text": "With the first frame as the reference frame, output the relative pose of all subsequent frames (excluding the first frame) with respect to the first frame.",
+        "mixed": (
+            "Please briefly describe the contents of the image. Please respond "
+            "with interleaved segmentation masks for the corresponding parts of the answer."
+        ),
+    }
+    default_prompt = default_prompts[args.modality]
+    if args.modality == "img2dense":
+        default_prompt = default_prompt[args.dense_task]
+    prompt = args.prompt or default_prompt
+
+    print(f"Mode: {args.modality}")
+    if args.image_url:
+        print(f"Input Image(s): {', '.join(args.image_url)}")
+
+    extra: dict[str, object] = {
+        "seed": args.seed,
+    }
+    if args.modality in ("text2img", "img2img", "img2dense", "mixed"):
+        extra.update(
+            height=args.height,
+            width=args.width,
+            num_inference_steps=args.num_steps,
+        )
+    if args.cfg_text_scale is not None:
+        extra["cfg_text_scale"] = args.cfg_text_scale
+    if args.cfg_img_scale is not None:
+        extra["cfg_img_scale"] = args.cfg_img_scale
+    if args.timestep_shift is not None:
+        extra["timestep_shift"] = args.timestep_shift
+    if args.max_think_tokens is not None:
+        extra["max_think_tokens"] = args.max_think_tokens
+
+    image_bytes, text = generate(
+        prompt=prompt,
+        server_url=args.server,
+        image_url=args.image_url,
+        modality=args.modality,
+        **extra,
+    )
+
+    saved = False
+    if image_bytes:
+        output_path = Path(args.output)
+        output_path.write_bytes(image_bytes)
+        print(f"Image saved to: {output_path}")
+        print(f"Size: {len(image_bytes) / 1024:.1f} KB")
+        saved = True
+    if text:
+        print(f"[Response]\n{text}")
+        if args.text_output:
+            args.text_output.parent.mkdir(parents=True, exist_ok=True)
+            args.text_output.write_text(text, encoding="utf-8")
+            print(f"Text saved to: {args.text_output}")
+        saved = True
+    if not saved:
+        print("Failed to generate response")
+        exit(1)
+
+
+if __name__ == "__main__":
+    main()
