@@ -737,11 +737,25 @@ class EuclideanCodebook(nn.Module):
 
         self.cluster_usage = nn.Parameter(torch.ones(codebook_size))
         self.embedding_sum = nn.Parameter(torch.zeros(codebook_size, dim))
+        self._embedding: torch.Tensor | None
+        self.register_buffer("_embedding", None, persistent=False)
+
+    def _normalized_embedding(self) -> torch.Tensor:
+        return self.embedding_sum / self.cluster_usage.clamp(min=self.epsilon)[:, None]
+
+    def _apply(self, fn: Callable[[torch.Tensor], torch.Tensor], recurse: bool = True):
+        self._embedding = None
+        return super()._apply(fn, recurse=recurse)
+
+    def _load_from_state_dict(self, *args, **kwargs) -> None:
+        self._embedding = None
+        super()._load_from_state_dict(*args, **kwargs)
 
     def decode(self, codes: torch.Tensor) -> torch.Tensor:
-        embedding = self.embedding_sum / self.cluster_usage.clamp(min=self.epsilon)[:, None]
-        quantized = F.embedding(codes, embedding)
-        return quantized
+        embedding = self._embedding
+        if embedding is None or torch.is_grad_enabled():
+            embedding = self._normalized_embedding()
+        return F.embedding(codes, embedding)
 
 
 class VectorQuantization(nn.Module):
@@ -990,6 +1004,13 @@ class Qwen3TTSTokenizerV2Decoder(Qwen3TTSTokenizerV2DecoderPreTrainedModel):
         if wrapper is not None:
             specs.extend(wrapper.model_local_kv_specs())
         return specs
+
+    @torch.no_grad()
+    def precompute_codebook_embeddings(self) -> None:
+        """Normalize the frozen codebooks after weight placement and before graph capture."""
+        for book in self.quantizer.modules():
+            if isinstance(book, EuclideanCodebook):
+                book._embedding = book._normalized_embedding()
 
     def precompute_snake_caches(self):
         """Precompute exp(alpha) and 1/(exp(beta)+eps) for all SnakeBeta modules."""
