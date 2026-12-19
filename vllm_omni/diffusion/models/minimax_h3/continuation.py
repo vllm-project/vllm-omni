@@ -214,8 +214,8 @@ def window_args(
     audio_tail: torch.Tensor | None = None,
     timeline_guide: bool = False,
     audio_origin: int = 0,
+    clock: str = "global",
 ) -> dict[str, Any]:
-    """Denoise arguments for one window: global AV clock, window lengths and any tail guide."""
     frames = window.end - window.start
     args = {
         **kwargs,
@@ -223,7 +223,7 @@ def window_args(
         "latent_t": _video_t(frames),
         "audio_t": window.audio_end - window.audio_start,
         # Keep fractional RoPE units; audio slice indices alone are rounded.
-        "temporal_offset": window.start * (40.0 / 24.0),
+        "temporal_offset": 0.0 if clock == "window" else window.start * (40.0 / 24.0),
     }
     source = kwargs.get("locked_audio_rows")
     if source is not None:
@@ -245,6 +245,7 @@ def diffuse_continuation(
     text_conditioning: Sequence[tuple[torch.Tensor, torch.Tensor]] | None = None,
     prefix: LatentPrefix | None = None,
     timeline_guides: bool = False,
+    clock: str = "global",
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Denoise fresh windows; retain old latents and append only new suffixes.
 
@@ -292,6 +293,7 @@ def diffuse_continuation(
             audio_tail=audio[..., -window.overlap_audio_t :] if guided else None,
             timeline_guide=timeline_guides or (prefix is not None and index == 0),
             audio_origin=_audio_t(origin),
+            clock=clock,
         )
         if text_conditioning is not None:
             args["text_embeddings"], args["text_tags"] = text_conditioning[index]

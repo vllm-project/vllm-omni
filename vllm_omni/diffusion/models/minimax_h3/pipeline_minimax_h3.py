@@ -103,6 +103,7 @@ from vllm_omni.model_executor.models.minimax_h3.conditioning import (
     MiniMaxH3TextConditioning,
 )
 from vllm_omni.model_executor.models.minimax_h3.continuation_request import (
+    resolve_continuation_clock,
     resolve_continuation_request,
     window_frame_index,
 )
@@ -4390,6 +4391,7 @@ class MiniMaxH3Pipeline(
         continuation = resolve_continuation(
             extra, task=conditioning.task, step_execution=bool(self.od_config.step_execution)
         )
+        continuation_clock = resolve_continuation_clock(extra, conditioning.task)
         validate_encoded_frame_limit(extra, conditioning.task, conditioning.num_frames)
         if continuation is not None and (
             conditioning.video_edit_clean_rows is not None or conditioning.audio_edit_clean_rows is not None
@@ -4793,6 +4795,7 @@ class MiniMaxH3Pipeline(
         self._bind_adapter_heads(turbo_spec)
         return {
             "continuation": continuation,
+            "continuation_clock": continuation_clock,
             "latent_continuation": latent_continuation,
             "latent_cache_key": cache_key if isinstance(cache_key, str) else None,
             "task": task,
@@ -5269,6 +5272,7 @@ class MiniMaxH3Pipeline(
                     prefix=prefix,
                     # Ref2VA appends each tail as a latent_guide reference.
                     timeline_guides=continuation_uses_timeline_guides(context["task"]),
+                    clock=context.get("continuation_clock", "global"),
                 )
             check_request_cancellation()
             # Continuations stay on the base canvas, so an upscaled clip is cached
@@ -5485,7 +5489,6 @@ class MiniMaxH3Pipeline(
         continuation = context.get("latent_continuation")
         prefix = None if continuation is None else _device_prefix(continuation, self.device)
         if prefix is not None:
-            # One window behind the hidden prefix, on the chain's global clock.
             denoise_kwargs = window_args(
                 denoise_kwargs,
                 ContinuationWindow(
@@ -5495,6 +5498,7 @@ class MiniMaxH3Pipeline(
                 audio_tail=prefix.audio,
                 timeline_guide=True,
                 audio_origin=_audio_t(prefix.start_frame),
+                clock=context.get("continuation_clock", "global"),
             )
         inputs = self._build_denoise_inputs(
             **denoise_kwargs,
