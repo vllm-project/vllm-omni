@@ -282,12 +282,62 @@ def test_strategy_rejects_unsupported_parallel_combinations(parallel):
         validate_strategy_parallel(config)
 
 
-@pytest.mark.parametrize("preset", ["CUDNN_ATTN", {"backend": "FLASH_ATTN", "quant": {"precision": "fp8"}}])
+@pytest.mark.parametrize(
+    "preset",
+    ["CUDNN_ATTN", {"backend": "FLASH_ATTN", "quant": {"precision": "fp8"}}],
+)
 def test_ring_strategy_rejects_presets_the_ring_runner_cannot_execute(local_attention, preset):
     config = configuration(presets={"candidate": preset}, layout={"default": "candidate"})
     config.parallel_config.ring_degree = 2
     with set_current_diffusion_config(config), pytest.raises(ValueError, match="plain TORCH_SDPA or FLASH_ATTN"):
         NewlySupportedTransformer("first")
+
+
+@pytest.mark.parametrize(
+    ("backend", "preset"),
+    [
+        ("SAGE_ATTN", "SAGE_ATTN"),
+        (
+            "SAGE_ATTN",
+            {"backend": "SAGE_ATTN", "sage": {"qk_rotation": "none", "smooth_v": False, "rotation_seed": 7}},
+        ),
+        ("SAGE_ATTN_3", "SAGE_ATTN_3"),
+        ("SAGE_ATTN_3", {"backend": "SAGE_ATTN_3", "sage": {"variant": "hybrid", "hmt": True}}),
+    ],
+)
+def test_ring_strategy_admits_sage_attn(local_attention, monkeypatch, backend, preset):
+    config = configuration(presets={"candidate": preset}, layout={"default": "candidate"})
+    config.num_gpus = 2
+    config.parallel_config = SimpleNamespace(ring_degree=2, world_size=2, sequence_parallel_size=2)
+    sp_group = SimpleNamespace(ring_group=object(), ring_world_size=2, ring_rank=0)
+    monkeypatch.setattr(NewlySupportedTransformer, "attention_strategy_support", StrategyModelSupport(ring=True))
+    monkeypatch.setattr(layer_mod, "get_sp_group", lambda: sp_group)
+
+    with set_current_diffusion_config(config):
+        model = NewlySupportedTransformer("first")
+
+    executor = model.attn.for_layout(0)
+    assert executor.ring_runner is not None
+    assert executor.ring_runner.attn_backend_pref == backend
+    assert executor.ring_runner.attn_backend_explicit is True
+    if isinstance(preset, dict):
+        if backend == "SAGE_ATTN":
+            assert executor.ring_runner.backend_kwargs["sage_qk_rotation"] == "none"
+            assert executor.ring_runner.backend_kwargs["sage_smooth_v"] is False
+            assert executor.ring_runner.backend_kwargs["sage_rotation_seed"] == 7
+        else:
+            assert executor.ring_runner.backend_kwargs == {"sage_variant": "hybrid", "sage_hmt": True}
+        assert executor.attn_spec.sage is not None
+
+
+@pytest.mark.parametrize("variant", ["pure", "phhybrid"])
+def test_ring_strategy_rejects_non_hybrid_sage_attn3_variants(variant):
+    from vllm_omni.diffusion.data import AttentionSpec, SageAttnSpec
+
+    spec = AttentionSpec(backend="SAGE_ATTN_3", sage=SageAttnSpec(variant="hybrid"))
+    assert spec.sage is not None
+    spec.sage.variant = variant
+    assert layer_mod._ring_attention_spec_allowed(spec) is False
 
 
 def test_strategy_admits_pure_tp():

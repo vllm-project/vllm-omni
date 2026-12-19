@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
+import importlib
 import math
+from collections.abc import Callable
 from dataclasses import replace
 
 import torch
@@ -21,18 +23,47 @@ from vllm_omni.diffusion.attention.capabilities import (
     PackingMode,
     ParallelStrategy,
 )
+from vllm_omni.diffusion.attention.contracts import MethodCapabilities
 from vllm_omni.platforms import current_omni_platform
 
 logger = init_logger(__name__)
 
-try:
-    from sageattn3 import sageattn3_blackwell  # noqa: F401
-except ImportError:
-    logger.warning(
-        "SageAttention3Backend is not available. Install `sageattn3` from "
-        "https://github.com/thu-ml/SageAttention/tree/main/sageattention3_blackwell"
-    )
-    raise ImportError
+_XPU_DEEPKLOX_SAGE_V3_HEAD_SIZES = (128, 256)
+_XPU_DEEPKLOX_SAGE_V3_DTYPE = torch.bfloat16
+_XPU_DEEPKLOX_SAGE_V3_KERNEL_VARIANT = "deepklox_sage_v3_hybrid_xe3p"
+_VALID_XPU_SAGE_V3_VARIANTS = ("hybrid",)
+
+xpu_deepklox_sageattn_v3_hybrid: Callable[..., torch.Tensor] | None = None
+
+
+def _is_xpu_xe3p_device(device: torch.device | None = None) -> bool:
+    if not current_omni_platform.is_xpu():
+        return False
+    is_xe3p_fn = getattr(current_omni_platform, "is_xe3p", None)
+    if not callable(is_xe3p_fn):
+        return False
+    device_id = device.index if device is not None and device.type == "xpu" else None
+    return bool(is_xe3p_fn(device_id))
+
+
+def _probe_xpu_deepklox_v3_hybrid() -> Callable[..., torch.Tensor] | None:
+    try:
+        import deepklox as deepklox_mod
+    except ImportError:
+        return None
+    kernel = getattr(deepklox_mod, "sageattn_v3_hybrid", None)
+    if not callable(kernel) or not hasattr(getattr(deepklox_mod, "_C", None), "sageattn_v3_hybrid"):
+        return None
+    return kernel
+
+
+if current_omni_platform.is_xpu() and _is_xpu_xe3p_device():
+    xpu_deepklox_sageattn_v3_hybrid = _probe_xpu_deepklox_v3_hybrid()
+    if xpu_deepklox_sageattn_v3_hybrid is None:
+        logger.warning(
+            "XPU SageAttention on Xe3P (DeepKLOX sageattn_v3_hybrid) is not available. "
+            "Install DeepKLOX (https://github.com/intel/DeepKLOX) for Xe3P V3 Hybrid support."
+        )
 
 
 # Wrapping sageattn3_blackwell as a torch.library custom op keeps it opaque to
@@ -62,6 +93,70 @@ if not hasattr(torch.ops.vllm_omni, "sageattn3_blackwell"):
 _sageattn3_blackwell_op = torch.ops.vllm_omni.sageattn3_blackwell
 
 
+def _is_v3_hybrid_aligned(tensor: torch.Tensor) -> bool:
+    """Return whether a BF16 NHD view meets DeepKLOX V3 Hybrid row alignment."""
+    if tensor.stride(-1) != 1 or tensor.data_ptr() % 8 != 0:
+        return False
+    element_size = tensor.element_size()
+    for dim in range(tensor.ndim - 1):
+        if tensor.shape[dim] > 1 and (tensor.stride(dim) * element_size) % 8 != 0:
+            return False
+    return True
+
+
+def _ensure_v3_hybrid_aligned_nhd(tensor: torch.Tensor) -> torch.Tensor:
+    """Return an NHD view with contiguous head elements and 8-byte-aligned rows.
+
+    DeepKLOX V3 Hybrid accepts non-canonical pitches when every row starts on
+    an 8-byte boundary, so aligned transposed or sliced views pass through
+    without copying.
+    """
+    if _is_v3_hybrid_aligned(tensor):
+        return tensor
+    return tensor.clone(memory_format=torch.contiguous_format)
+
+
+if not hasattr(torch.ops.vllm_omni, "xpu_deepklox_sage_v3_hybrid"):
+
+    @torch.library.custom_op("vllm_omni::xpu_deepklox_sage_v3_hybrid", mutates_args=())
+    def _xpu_deepklox_sage_v3_hybrid_op(
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        valid_kv_len: int,
+        hmt: bool,
+    ) -> torch.Tensor:
+        from deepklox import sageattn_v3_hybrid as kernel
+
+        q = _ensure_v3_hybrid_aligned_nhd(query)
+        k = _ensure_v3_hybrid_aligned_nhd(key)
+        v = _ensure_v3_hybrid_aligned_nhd(value)
+        output = kernel(
+            q,
+            k,
+            v,
+            tensor_layout="NHD",
+            return_lse=False,
+            valid_kv_len=None if valid_kv_len < 0 else valid_kv_len,
+            hmt=hmt,
+        )
+        return output.to(torch.bfloat16).contiguous()
+
+    @_xpu_deepklox_sage_v3_hybrid_op.register_fake
+    def _(
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        valid_kv_len: int,
+        hmt: bool,
+    ) -> torch.Tensor:
+        del key, value, valid_kv_len, hmt
+        return torch.empty(query.shape, dtype=torch.bfloat16, device=query.device)
+
+
+_xpu_deepklox_sage_v3_hybrid_op = torch.ops.vllm_omni.xpu_deepklox_sage_v3_hybrid
+
+
 def _sage3_kernel_variant(query: torch.Tensor) -> str | None:
     if query.device.type != "cuda" or not current_omni_platform.is_cuda():
         return None
@@ -71,17 +166,76 @@ def _sage3_kernel_variant(query: torch.Tensor) -> str | None:
     return f"sage3_sm{capability[0]}{capability[1]}"
 
 
+def _sage3_xpu_kernel_variant(query: torch.Tensor) -> str | None:
+    if query.device.type != "xpu" or not _is_xpu_xe3p_device(query.device):
+        return None
+    return _XPU_DEEPKLOX_SAGE_V3_KERNEL_VARIANT
+
+
 def _validate_sage3_metadata(attn_metadata: AttentionMetadata | None) -> None:
     if attn_metadata is not None and attn_metadata.attn_mask is not None:
         raise ValueError("SAGE_ATTN_3 does not support attn_mask. Select a mask-capable backend.")
 
 
+def _valid_kv_prefix_length(attn_metadata: AttentionMetadata | None, kv_len: int, causal: bool) -> int | None:
+    """Return the valid K/V prefix length, or None when all K/V rows are valid."""
+    valid_kv_length = attn_metadata.extra.get("valid_kv_length") if attn_metadata is not None else None
+    if valid_kv_length is None:
+        return None
+    if isinstance(valid_kv_length, bool) or not isinstance(valid_kv_length, int):
+        raise ValueError("valid_kv_length must be a Python integer")
+    if not 0 < valid_kv_length <= kv_len:
+        raise ValueError(f"valid_kv_length must be within the K/V sequence, got {valid_kv_length} for length {kv_len}")
+    if valid_kv_length == kv_len:
+        return None
+    if causal:
+        raise ValueError("SAGE_ATTN_3 does not support valid_kv_length with causal attention")
+    return valid_kv_length
+
+
+def _slice_valid_kv_prefix(
+    key: torch.Tensor,
+    value: torch.Tensor,
+    attn_metadata: AttentionMetadata | None,
+    causal: bool,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    keep = _valid_kv_prefix_length(attn_metadata, key.shape[1], causal)
+    if keep is None:
+        return key, value
+    return key[:, :keep], value[:, :keep]
+
+
 class SageAttention3Backend(AttentionBackend):
+    strategy_capabilities = MethodCapabilities(local_execution=True)
     accept_output_buffer: bool = True
+    supports_prefix_kv_slicing: bool = True
+    supported_platforms = ("cuda", "xpu")
 
     @classmethod
     def resolve_capabilities(cls, context: ExecutionContext) -> ExecutionPathResult:
         return ExecutionPathResult.unmigrated(cls.get_name(), replace(context, kernel_variant=None), path="unverified")
+
+    @classmethod
+    def validate_available(cls) -> None:
+        if current_omni_platform.is_xpu():
+            is_xe3p_fn = getattr(current_omni_platform, "is_xe3p", None)
+            if callable(is_xe3p_fn) and not is_xe3p_fn():
+                raise ValueError("SAGE_ATTN_3 on Intel XPU requires an Xe3P device.")
+            if _probe_xpu_deepklox_v3_hybrid() is None:
+                raise ImportError(
+                    "SAGE_ATTN_3 on Intel XPU (Xe3P) requires DeepKLOX with SageAttention V3 Hybrid "
+                    "(sageattn_v3_hybrid) enabled. Install DeepKLOX (https://github.com/intel/DeepKLOX) "
+                    "or select a different backend."
+                )
+            return
+        if current_omni_platform.is_cuda():
+            try:
+                importlib.import_module("sageattn3")
+            except ImportError as exc:
+                raise ImportError(
+                    "SAGE_ATTN_3 requires sageattn3. Install `sageattn3` from "
+                    "https://github.com/thu-ml/SageAttention/tree/main/sageattention3_blackwell"
+                ) from exc
 
     @staticmethod
     def get_supported_head_sizes() -> list[int]:
@@ -105,18 +259,112 @@ class SageAttention3Impl(AttentionImpl):
         causal: bool = False,
         num_kv_heads: int | None = None,
         prefix: str = "",
+        backend_kwargs: dict | None = None,
         **extra_impl_args,
     ) -> None:
         self.causal = causal
         self.head_size = head_size
         self.softmax_scale = softmax_scale
         self.dropout = extra_impl_args.get("dropout_p", 0.0)
+        self._xpu_is_xe3p = _is_xpu_xe3p_device()
         expected_scale = head_size**-0.5
         if not math.isclose(softmax_scale, expected_scale, rel_tol=1e-6):
             raise ValueError(
                 "SAGE_ATTN_3 does not expose a custom softmax scale; "
                 f"expected {expected_scale} for head_size={head_size}, got {softmax_scale}."
             )
+
+        kwargs = dict(backend_kwargs or {})
+        variant = kwargs.pop("sage_variant", "hybrid")
+        if not isinstance(variant, str) or variant.lower() not in _VALID_XPU_SAGE_V3_VARIANTS:
+            raise ValueError(
+                f"SAGE_ATTN_3: unsupported sage_variant={variant!r}; "
+                f"supported variants: {list(_VALID_XPU_SAGE_V3_VARIANTS)}."
+            )
+        self.variant = variant.lower()
+
+        hmt = kwargs.pop("sage_hmt", False)
+        if not isinstance(hmt, bool):
+            raise ValueError(f"SAGE_ATTN_3: sage_hmt must be a boolean, got {hmt!r}.")
+        self.hmt = hmt
+
+        if kwargs:
+            logger.warning("SageAttention3Impl ignoring backend_kwargs: %s", sorted(kwargs.keys()))
+
+    def _should_use_xpu_deepklox(self, query: torch.Tensor) -> bool:
+        return self._xpu_is_xe3p and query.device.type == "xpu"
+
+    def _resolve_xpu_execution_path(
+        self,
+        context: ExecutionContext,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        attn_metadata: AttentionMetadata | None,
+        result: ExecutionPathResult,
+    ) -> ExecutionPathResult:
+        del key, value
+        kernel_variant = _sage3_xpu_kernel_variant(query)
+        if kernel_variant != _XPU_DEEPKLOX_SAGE_V3_KERNEL_VARIANT:
+            return result
+        extra = attn_metadata.extra if attn_metadata is not None else {}
+        packed = any(name in extra for name in ("cu_seqlens_q", "cu_seqlens_k", "max_seqlen_q", "max_seqlen_k"))
+        if attn_metadata is not None and attn_metadata.packed_padding is not None:
+            packing_mode = PackingMode.PACKED_PADDING
+        else:
+            packing_mode = PackingMode.MULTI_DOCUMENT if packed else PackingMode.NONE
+        resolved_context = replace(
+            context,
+            kernel_variant=kernel_variant,
+            dtype=str(query.dtype).removeprefix("torch."),
+            causal=self.causal,
+            mask_mode=MaskMode.NONE,
+            packing_mode=packing_mode,
+            piecewise=attn_metadata is not None and attn_metadata.full_attn_spans is not None,
+            kv_cache_dtype=extra.get("kv_cache_dtype"),
+        )
+        result = ExecutionPathResult.unmigrated("SAGE_ATTN_3", resolved_context, path="sage3_dense")
+        if xpu_deepklox_sageattn_v3_hybrid is None:
+            return replace(
+                result,
+                support=CapabilityResult.unsupported(
+                    "SAGE_ATTN_3 on Xe3P requires deepklox with SageAttention V3 Hybrid enabled; "
+                    "install it or select another backend."
+                ),
+            )
+        if query.dtype != _XPU_DEEPKLOX_SAGE_V3_DTYPE:
+            reason = "Q, K, and V must be bfloat16."
+        elif query.shape[0] != 1:
+            reason = "batch size must be 1."
+        elif query.shape[-1] not in _XPU_DEEPKLOX_SAGE_V3_HEAD_SIZES:
+            reason = f"head dimension must be one of {list(_XPU_DEEPKLOX_SAGE_V3_HEAD_SIZES)}."
+        elif self.causal:
+            reason = "does not support causal attention."
+        else:
+            reason = None
+        if reason is not None:
+            return replace(
+                result,
+                support=CapabilityResult.unsupported(
+                    "SAGE_ATTN_3: " + reason + " Select compatible inputs or another backend."
+                ),
+            )
+        if (
+            resolved_context.packing_mode is not PackingMode.NONE
+            or resolved_context.piecewise
+            or resolved_context.paged_kv
+            or resolved_context.kv_cache_dtype not in (None, "auto", "float")
+            or resolved_context.parallel_strategy is not ParallelStrategy.NONE
+            or resolved_context.outer_boundaries
+        ):
+            return replace(
+                result,
+                support=CapabilityResult.unmigrated(
+                    "Only dense BF16 SageAttention V3 Hybrid on Xe3P without packed, parallel, "
+                    "or outer boundaries is migrated."
+                ),
+            )
+        return replace(result, support=CapabilityResult.supported(), compilation_mode=CompilationMode.CUSTOM_OP)
 
     def resolve_execution_path(
         self,
@@ -168,6 +416,12 @@ class SageAttention3Impl(AttentionImpl):
             reason = None
         if reason:
             return replace(result, support=CapabilityResult.unsupported("SAGE_ATTN_3: " + reason))
+        try:
+            _valid_kv_prefix_length(attn_metadata, key.shape[1], self.causal)
+        except ValueError as exc:
+            return replace(result, support=CapabilityResult.unsupported(f"SAGE_ATTN_3: {exc}"))
+        if context.platform == "xpu":
+            return self._resolve_xpu_execution_path(context, query, key, value, attn_metadata, result)
         if (
             context.platform != "cuda"
             or context.kernel_variant != "sage3_sm120"
@@ -205,6 +459,7 @@ class SageAttention3Impl(AttentionImpl):
             raise ValueError(
                 f"SAGE_ATTN_3: softmax_scale {self.softmax_scale} does not match head dim {query.shape[-1]}."
             )
+        key, value = _slice_valid_kv_prefix(key, value, attn_metadata, self.causal)
         query = query.transpose(1, 2).contiguous()
         key = key.transpose(1, 2).contiguous()
         value = value.transpose(1, 2).contiguous()
@@ -223,3 +478,60 @@ class SageAttention3Impl(AttentionImpl):
         output = _sageattn3_blackwell_op(query, key, value, self.causal)
 
         return output.transpose(1, 2).contiguous()
+
+    def forward_xpu(
+        self,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        attn_metadata: AttentionMetadata | None = None,
+    ) -> torch.Tensor:
+        _validate_sage3_metadata(attn_metadata)
+        if self.dropout != 0.0:
+            raise ValueError(f"SAGE_ATTN_3: does not support dropout (dropout_p={self.dropout}).")
+        if query.shape[-1] != self.head_size:
+            raise ValueError(
+                f"SAGE_ATTN_3: softmax_scale {self.softmax_scale} does not match head dim {query.shape[-1]}."
+            )
+        if not self._should_use_xpu_deepklox(query):
+            raise NotImplementedError(
+                "SAGE_ATTN_3 on Intel XPU requires an Xe3P device; Xe2/BMG and non-XPU devices are not supported."
+            )
+        if xpu_deepklox_sageattn_v3_hybrid is None:
+            raise ImportError(
+                "SAGE_ATTN_3 on Xe3P requires DeepKLOX (https://github.com/intel/DeepKLOX) "
+                "with SageAttention V3 Hybrid enabled."
+            )
+        if query.ndim != 4 or key.ndim != 4 or value.ndim != 4:
+            raise ValueError("SAGE_ATTN_3 on Xe3P requires rank-4 Q, K, and V tensors.")
+        if query.dtype != torch.bfloat16 or key.dtype != torch.bfloat16 or value.dtype != torch.bfloat16:
+            raise ValueError("SAGE_ATTN_3 on Xe3P requires bfloat16 Q, K, and V inputs.")
+        if query.device != key.device or query.device != value.device:
+            raise ValueError("SAGE_ATTN_3 on Xe3P requires Q, K, and V on the same device.")
+        if query.shape[0] != 1 or key.shape[0] != 1:
+            raise ValueError(
+                f"SAGE_ATTN_3 on Xe3P requires batch size 1, got Q batch={query.shape[0]} and K/V batch={key.shape[0]}."
+            )
+        if key.shape != value.shape or query.shape[-1] != key.shape[-1]:
+            raise ValueError("SAGE_ATTN_3 on Xe3P requires matching K/V shapes and Q/K head dimensions.")
+        if query.shape[2] != key.shape[2]:
+            raise NotImplementedError(
+                f"SAGE_ATTN_3 on Xe3P does not support GQA/MQA (q_heads={query.shape[2]}, kv_heads={key.shape[2]})."
+            )
+        if query.shape[-1] not in _XPU_DEEPKLOX_SAGE_V3_HEAD_SIZES:
+            raise ValueError(
+                f"SAGE_ATTN_3 on Xe3P supports head dimensions {list(_XPU_DEEPKLOX_SAGE_V3_HEAD_SIZES)}, "
+                f"got {query.shape[-1]}."
+            )
+        if self.causal:
+            raise ValueError("SAGE_ATTN_3 on Xe3P does not support causal attention.")
+        if query.shape[1] == 0 or query.shape[2] == 0 or key.shape[1] == 0:
+            raise ValueError("SAGE_ATTN_3 on Xe3P requires nonzero Q, K, and V dimensions.")
+        valid_kv_len = _valid_kv_prefix_length(attn_metadata, key.shape[1], self.causal)
+        return _xpu_deepklox_sage_v3_hybrid_op(
+            query,
+            key,
+            value,
+            -1 if valid_kv_len is None else valid_kv_len,
+            self.hmt,
+        )

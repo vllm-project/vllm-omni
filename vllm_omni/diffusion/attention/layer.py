@@ -120,6 +120,29 @@ def _attention_identity(
     )
 
 
+def _ring_attention_spec_allowed(spec: object) -> bool:
+    """Whether a strategy preset is valid for the Ring SP runner.
+
+    ``SAGE_ATTN`` and ``SAGE_ATTN_3`` hybrid presets carry typed SageAttention
+    options that the XPU DeepSymm ring runner consumes.
+    """
+    if not isinstance(spec, AttentionSpec):
+        return False
+    backend = spec.backend.upper()
+    if backend in {"TORCH_SDPA", "FLASH_ATTN"}:
+        return spec == AttentionSpec(backend=spec.backend)
+    if backend == "SAGE_ATTN":
+        return spec == AttentionSpec(backend=spec.backend, sage=spec.sage)
+    if backend == "SAGE_ATTN_3":
+        if spec != AttentionSpec(backend=spec.backend, sage=spec.sage):
+            return False
+        if spec.sage is None:
+            return True
+        variant = getattr(spec.sage, "variant", None)
+        return isinstance(variant, str) and variant.lower() == "hybrid"
+    return False
+
+
 def _promote_marked_paged_default(
     backend_cls: type[AttentionBackend],
     spec: AttentionSpec | BlockSparseAttentionSpec | None,
@@ -672,12 +695,11 @@ class Attention(nn.Module):
                 if getattr(parallel_config, "ring_degree", 1) > 1 and not (
                     skip_sequence_parallel or self._explicit_cross_contract
                 ):
-                    if (
-                        not isinstance(spec, AttentionSpec)
-                        or spec.backend.upper() not in {"TORCH_SDPA", "FLASH_ATTN"}
-                        or spec != AttentionSpec(backend=spec.backend)
-                    ):
-                        raise ValueError("Ring attention strategies require a plain TORCH_SDPA or FLASH_ATTN preset")
+                    if not _ring_attention_spec_allowed(spec):
+                        raise ValueError(
+                            "Ring attention strategies require a plain TORCH_SDPA or FLASH_ATTN preset, "
+                            "a SAGE_ATTN preset, or a SAGE_ATTN_3 hybrid preset"
+                        )
                 validate_strategy_attention(
                     spec,
                     attn_backend_cls,
@@ -815,6 +837,8 @@ class Attention(nn.Module):
                     sp_group,
                     attn_backend_pref=self.backend_pref,
                     attn_backend_explicit=self.backend_explicit,
+                    backend_kwargs=backend_kwargs,
+                    attn_spec=self.attn_spec,
                 )
 
         self.parallel_strategy = build_parallel_attention_strategy(
