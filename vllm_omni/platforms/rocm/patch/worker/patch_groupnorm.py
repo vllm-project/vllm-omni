@@ -45,9 +45,11 @@ def apply_aiter_groupnorm(model: nn.Module, model_class_name: str | None) -> Non
             return
 
         try:
-            from vllm._aiter_ops import is_aiter_found_and_supported
+            from vllm_omni.platforms.rocm.aiter_support import (
+                is_aiter_supported_for_diffusion,
+            )
 
-            if is_aiter_found_and_supported() and _replace_groupnorm_with_aiter(model.vae):
+            if is_aiter_supported_for_diffusion() and _replace_groupnorm_with_aiter(model.vae):
                 logger.info("AITER GroupNorm is enabled for VAE.")
         except Exception:
             logger.warning("Failed to apply AITER GroupNorm to VAE.")
