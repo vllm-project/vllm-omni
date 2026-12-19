@@ -482,7 +482,46 @@ def test_silence_is_reencoded_when_the_clip_length_changes():
     pipeline.audio_vae = SimpleNamespace(encode_waveform=encode_waveform)
     first = pipeline._regenerate_silence_rows(22, 3)
     assert pipeline._regenerate_silence_rows(22, 3) is first and len(calls) == 1
-    # Another frame count that happens to share the audio length still re-encodes.
+    # Another frame count that happens to share the audio length still re-encodes,
+    # but the silence length depends only on the canvas audio length.
     pipeline._regenerate_silence_rows(23, 3)
-    assert len(calls) == 2 and calls[0] != calls[1]
+    assert len(calls) == 2 and calls == [3 * 800, 3 * 800]
     assert first.device.type == "cpu" and first.dtype == torch.float32
+
+
+@pytest.mark.parametrize(
+    ("num_frames", "expected_audio_t"),
+    [(243, 405), (124, 207), (362, 603)],
+)
+def test_silence_encodes_exactly_the_canvas_length(num_frames, expected_audio_t):
+    """Pinned (num_frames, audio_t) pairs across the rounding classes
+    (362 frames is 603.33 audio latents: the canvas rounds down to 603,
+    so the silence must not be encoded from the frame-derived sample count,
+    which the VAE would pad up to 604 latents). The production shape
+    planner must agree with each pinned value first, so a planner
+    regression cannot silently move the expected length with it."""
+    from contextlib import nullcontext
+
+    from vllm_omni.diffusion.models.minimax_h3.pipeline_minimax_h3 import (
+        MINIMAX_H3_FPS,
+        MiniMaxH3Pipeline,
+    )
+    from vllm_omni.diffusion.models.minimax_h3.time_request import MINIMAX_H3_SHAPE_PLANNER
+
+    assert MINIMAX_H3_SHAPE_PLANNER.audio_latent_t(num_frames / MINIMAX_H3_FPS) == expected_audio_t
+
+    pipeline = object.__new__(MiniMaxH3Pipeline)
+    nn.Module.__init__(pipeline)
+    pipeline._component_on_device = lambda _module: nullcontext()
+    calls = []
+
+    def encode_waveform(waveform, sample_rate):
+        calls.append(waveform.shape[-1])
+        # The audio VAE pads up to a whole 800-sample latent.
+        encoded_t = -(-waveform.shape[-1] // 800)
+        return torch.zeros(2 * encoded_t, 32, dtype=torch.bfloat16), encoded_t
+
+    pipeline.audio_vae = SimpleNamespace(encode_waveform=encode_waveform)
+    rows = pipeline._regenerate_silence_rows(num_frames, expected_audio_t)
+    assert calls == [expected_audio_t * 800]
+    assert rows.shape[0] == 2 * expected_audio_t
