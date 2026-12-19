@@ -136,6 +136,27 @@ def _from_pipeline_key(
     )
 
 
+def test_aura_v2_dflash_only_overrides_thinker() -> None:
+    from vllm_omni.engine.stage_init_utils import _project_omni_stage_engine_args
+
+    base = _from_pipeline_key("aura_omni", deploy_config_path=get_deploy_config_path("aura_omni_v2_2gpu.yaml"))
+    dflash = _from_pipeline_key("aura_omni", deploy_config_path=get_deploy_config_path("aura_omni_v2_2gpu_dflash.yaml"))
+    for stage_id in range(4):
+        original = base.stage_by_id(stage_id)
+        candidate = dflash.stage_by_id(stage_id)
+        expected = _project_omni_stage_engine_args(original)
+        assert not expected.get("speculative_config")
+        if stage_id == 1:
+            expected["speculative_config"] = {
+                "method": "dflash",
+                "model": "z-lab/Qwen3.5-9B-DFlash",
+                "revision": "5fc3b3d474760f18c516db87d84c37edbfd3ede6",
+                "num_speculative_tokens": 3,
+            }
+        assert _project_omni_stage_engine_args(candidate) == expected
+        assert candidate.model_config.default_sampling_params == original.model_config.default_sampling_params
+
+
 @pytest.mark.parametrize("deploy_name", ["aura_omni_v2.yaml", "aura_omni_v2_2gpu.yaml"])
 def test_aura_v2_thinker_projects_native_prefix_caching(deploy_name):
     from vllm_omni.engine.stage_init_utils import _project_omni_stage_engine_args

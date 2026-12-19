@@ -99,6 +99,19 @@ vllm serve aurateam/AURA_2 --omni --trust-remote-code \
   --host 0.0.0.0 --port 8091
 ```
 
+### 2-GPU with DFlash (experimental)
+
+To evaluate speculative decoding on the Stage1 thinker, replace the
+`--deploy-config` path above with
+`vllm_omni/deploy/aura_omni_v2_2gpu_dflash.yaml`. This loads the
+[pinned Qwen3.5-9B DFlash checkpoint](https://huggingface.co/z-lab/Qwen3.5-9B-DFlash/tree/5fc3b3d474760f18c516db87d84c37edbfd3ede6)
+on GPU 1 and proposes up to three tokens per step. Leave space for the
+additional draft weights and KV cache.
+
+Compare first-audio latency, silent turns and playback completion on your
+workload. The qualification figures below apply to the original profiles.
+Switch back to `aura_omni_v2_2gpu.yaml` to disable DFlash.
+
 ### 1-GPU
 
 ```bash

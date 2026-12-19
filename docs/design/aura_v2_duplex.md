@@ -71,6 +71,15 @@ temperature from the deploy profile (the shipped profile uses 0.2). The plugin
 forces ``min_tokens`` to 0 and the penalty fields to their no-penalty values so
 a penalty cannot push the control token; it does not override temperature.
 
+### Optional DFlash verification
+
+The experimental `aura_omni_v2_2gpu_dflash.yaml` profile inherits the
+two-GPU deployment and enables DFlash only on Stage1. The draft model
+proposes up to three tokens per step. The AURA thinker verifies them using
+the existing control-token processor. Stage0, Talker and Code2Wav retain
+their baseline configuration. See the [two-GPU recipe](../../recipes/AURA/AURA_v2-H200.md)
+for the checkpoint and launch options.
+
 ## Control-token families
 
 v1 and v2 tokenizers share ids: v2's vocabulary still contains v1's silent id
