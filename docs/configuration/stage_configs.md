@@ -98,7 +98,7 @@ The new deploy schema lives under `vllm_omni/deploy/` and is paired with a froze
 
 | Field | Type | Required | Default | Description |
 | ------- | ------ | ---------- | --------- | ------------- |
-| `base_config` | str (path) | optional | — | Overlay parent (relative or absolute). `stages:` / `platforms:` deep-merged by stage_id; other scalars overlay-wins. Intended for user-authored overlays; prod yamls stay flat. |
+| `base_config` | str (path) | optional | — | Overlay parent (relative or absolute). `stages:` merge by stage_id; `platforms:` merge per platform, with stages by stage_id. Named `connectors:` deep-merge recursively, including `extra`, at the top level and within platforms. Other scalars overlay-wins. |
 | `async_chunk` | bool | optional | `true` | Enable chunked streaming between stages. Pin to `false` if the pipeline runs end-to-end. |
 | `session_mode` | str | optional | `"turn"` | Session behavior. For pipelines with a `duplex_plugin`, explicitly select `"duplex"` for the duplex engine or `"turn"` for the ordinary online serving stack. The shipped MiniCPM-o 4.5 default remains `"duplex"`. See [Full Duplex](../serving/full_duplex_api.md#enable-full-duplex). |
 | `active_stream_window` | int | optional | `0` | Number of active downstream stream slots; `0` preserves all-stream cycling. |
@@ -770,6 +770,7 @@ Select one of these deployment profiles:
 | `qwen3_tts_high_concurrency_single_gpu.yaml` | V2 | B1–B8 | Experimental two-stage deployment on one GPU, with MPS |
 | `qwen3_tts_high_concurrency.yaml` | V2 (default) | Existing defaults | Original high-concurrency tuning |
 | `qwen3_tts_fused_single_gpu.yaml` | V2 | N/A (in-Talker decoder) | Opt-in single-stage CUDA pipeline on one GPU |
+| `qwen3_tts_a10_low_latency.yaml` | V2 on CUDA | Existing defaults | Opt-in two-stage profile with frame-local predictor KV and the fused code predictor; results differ from re-prefill |
 
 Use `qwen3_tts.yaml` for the default V2 deployment on CUDA, ROCm, NPU and XPU.
 The B2/B4 and single-GPU profiles retain their distinct tuning; they are not required to enable V2.
@@ -779,6 +780,16 @@ The B2/B4 and single-GPU profiles retain their distinct tuning; they are not req
 vllm serve Qwen/Qwen3-TTS-12Hz-1.7B-Base --omni \
   --deploy-config vllm_omni/deploy/qwen3_tts.yaml
 ```
+
+`qwen3_tts_a10_low_latency.yaml` is purely additive: it inherits
+`qwen3_tts.yaml` and enables the two opt-in residual-predictor paths,
+`code_predictor_kv_cache` and `code_predictor_fused`. Reusing a frame's keys
+and values changes GEMM shapes and attention
+reduction order, so this profile is **not** bitwise equivalent to the re-prefill
+default and the same seed does not reproduce the same audio across profiles;
+validate audio quality for your workload. The fused predictor activates only for
+`do_sample`, `temperature > 0`, `top_p == 1` and fp32 sample uniforms; other
+requests, greedy decoding included, keep the frame-local KV predictor.
 
 The V2 profiles bound Talker prefill to 512 tokens per step and select the
 Talker AR runner and the Code2Wav generation
