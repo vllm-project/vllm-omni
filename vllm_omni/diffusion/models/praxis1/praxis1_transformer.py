@@ -145,7 +145,8 @@ class Praxis1Transformer(nn.Module):
         proprio_all: Tensor,
         seed: int,
         settings: SamplerSettings,
-    ) -> tuple[Tensor, Tensor]:
+        skip_last_video: bool = False,
+    ) -> tuple[Tensor | None, Tensor]:
         """Denoise the window of the chunk at depth ``d = len(cleans)`` jointly.
 
         ``text`` is ``(1, S, C_text)``; ``text_uncond`` is the encoded blank
@@ -154,6 +155,10 @@ class Praxis1Transformer(nn.Module):
         normalized boundary pose of each chunk ``(1, d + 1, P)``, current last.
         Returns the last chunk's video latent ``(1, C, L, h, w)`` and its
         normalized action tokens ``(1, L, A)``, both float32.
+
+        If ``skip_last_video`` is set, skip the final video decoder pass and
+        Euler update, returning ``None`` for the video latent. The action expert
+        only reads encoder taps, and no later step consumes the video update.
         """
         guided = settings.guided
         if guided and text_uncond is None:
@@ -210,16 +215,20 @@ class Praxis1Transformer(nn.Module):
         actions_uncond = float(settings.cfg_scale) != 1.0
         for step in range(settings.num_steps):
             t_cur, t_next = ts[step], ts[step + 1]
-            v, a = velocity(text_c, xv, xa, t_cur, True)
-            assert v is not None and a is not None
-            if guided:
+            should_decode_video = not (skip_last_video and step == settings.num_steps - 1)
+            v, a = velocity(text_c, xv, xa, t_cur, should_decode_video)
+            assert a is not None
+            if guided and (should_decode_video or actions_uncond):
                 assert text_u is not None
-                v_u, a_u = velocity(text_u, xv, xa, t_cur, decode_uncond, actions_uncond)
-                if v_u is not None:
+                v_u, a_u = velocity(text_u, xv, xa, t_cur, should_decode_video and decode_uncond, actions_uncond)
+                if v is not None and v_u is not None:
                     v = guidance_combine(v, v_u, settings.cfg_video_scale)
                 if a_u is not None:
                     a = guidance_combine(a, a_u, settings.cfg_scale)
             dt = t_next - t_cur
-            xv = xv + dt * v
+            if should_decode_video:
+                assert v is not None
+                xv = xv + dt * v
             xa = xa + dt * a
-        return xv[:, :, d * lat :].contiguous(), xa[d * lat :].contiguous()[None]
+        actions = xa[d * lat :].contiguous()[None]
+        return (None if skip_last_video else xv[:, :, d * lat :].contiguous()), actions
