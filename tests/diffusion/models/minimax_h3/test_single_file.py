@@ -228,6 +228,23 @@ def test_single_file_resolves_serving_stage_without_hub_discovery(
     assert engine.get_diffusion_od_config().model_class_name == frontend_class
 
 
+def test_frontend_class_lookup_leaves_component_trees_to_discovery(tmp_path):
+    resolved = resolve_omni_config(
+        str(tmp_path),
+        trust_remote_code=False,
+        deploy_config_path=None,
+        cli_overrides={"model_class_name": "MiniMaxH3Pipeline"},
+        stage_overrides=None,
+        strategy_config_path=None,
+    )
+    engine = object.__new__(AsyncOmniEngine)
+    engine.model = str(tmp_path)
+    engine.pipeline_config = None
+    engine._config_resolution = resolved
+    engine._diffusion_od_config_view = None
+    assert engine.get_diffusion_od_config().model_class_name is None
+
+
 @pytest.mark.parametrize(
     "resolve_stage_model",
     [
