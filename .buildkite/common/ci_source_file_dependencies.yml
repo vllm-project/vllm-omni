@@ -1187,6 +1187,10 @@ source_file_dependencies:
     - *minicpmo_4_5_duplex
     - tests/dfx/perf/tests/test_minicpmo_4_5_ready.json
 
+  omni_minicpmo_4_5_cuda_ready_smoke:
+    - *minicpmo_ready_perf
+    - tests/dfx/perf/tests/test_minicpmo_4_5_ready_cuda_smoke.json
+
   omni_minicpmo_4_5_npu_perf:
     - *minicpmo_ready_perf
     - *minicpmo_4_5_ascend
