@@ -4,6 +4,8 @@
 
 See the [pipeline and deploy configuration documentation](https://docs.vllm.ai/projects/vllm-omni/en/latest/configuration/stage_configs/) to configure memory allocation for your hardware.
 
+Deployment recipe: [`recipes/Qwen/Qwen2.5-Omni-H100.md`](../../../recipes/Qwen/Qwen2.5-Omni-H100.md).
+
 ## Run examples
 
 ### Multiple Prompts
