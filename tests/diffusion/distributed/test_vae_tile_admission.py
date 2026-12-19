@@ -142,7 +142,8 @@ def test_auto_reduces_k_on_nonlinear_cost_and_dispatches_tensors(monkeypatch):
 def test_tail_reuses_another_groups_full_graph_and_keeps_original_batch():
     runner = make(True, 4)
     tasks = tiles(6) + [TileTask(6, (6,), torch.ones(2, 2, 1, 4, 4))]
-    prepare(runner, tasks)
+    report = prepare(runner, tasks, limit=600)
+    assert report.predicted_peak_bytes == 600
     assert len(runner.backend.graphs) == 2
     results = runner.run(tasks)
     assert runner.last_run["tail_batches"] == 1
@@ -222,3 +223,13 @@ def test_non_oom_errors_and_capture_failures_are_not_retried(mocker):
         prepare(runner, tiles())
     capture.assert_called_once()
     assert runner.prepared_report is None
+
+
+@pytest.mark.parametrize("ratio,margin", [(-0.5, 0), (0, -1), (float("inf"), 0), (float("nan"), 0)])
+def test_reject_invalid_margins_before_examples(ratio, margin):
+    runner = make()
+    with DeviceSubmissionGate().authorize_capture("test") as auth, pytest.raises(ValueError, match="margins"):
+        runner.prepare(
+            lambda: pytest.fail("built examples"), VaeTileBudget(100), auth, margin_ratio=ratio, margin_bytes=margin
+        )
+    assert runner.backend.measure_calls == 0

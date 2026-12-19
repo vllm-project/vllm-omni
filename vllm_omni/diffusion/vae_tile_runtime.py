@@ -31,14 +31,10 @@ class VaeTileDrainTimeoutError(TimeoutError):
 
 
 class CaptureAuthorization:
-    """Revocable proof that the Worker excluded every other submitter.
+    """Gate-bound capture permission, revoked before submissions resume."""
 
-    Issued only by :meth:`DeviceSubmissionGate.authorize_capture`. It is revoked
-    on exit from the window, so a stale token held past the window cannot
-    authorize serving-time capture.
-    """
-
-    def __init__(self, reason: str) -> None:
+    def __init__(self, reason: str, gate: DeviceSubmissionGate) -> None:
+        self._gate = gate
         self.reason = reason
         self._active = True
         self._owner = threading.get_ident()
@@ -47,7 +43,9 @@ class CaptureAuthorization:
     def active(self) -> bool:
         return self._active
 
-    def require_active(self) -> None:
+    def require_active(self, gate: DeviceSubmissionGate | None = None) -> None:
+        if gate is not None and gate is not self._gate:
+            raise RuntimeError("Capture authorization belongs to a different gate")
         if not self._active:
             raise RuntimeError(
                 f"Capture authorization for '{self.reason}' was revoked; serving-time capture is not allowed"
@@ -176,7 +174,7 @@ class DeviceSubmissionGate:
     ) -> Iterator[CaptureAuthorization]:
         """Close, drain, then issue authorization; revoke before reopening."""
         with self.closed(reason, timeout=timeout, drain_hooks=drain_hooks):
-            authorization = CaptureAuthorization(reason)
+            authorization = CaptureAuthorization(reason, self)
             try:
                 yield authorization
             finally:
@@ -261,14 +259,7 @@ class VaeTileRuntime:
         return self.gate.lease()
 
     def prepare(self, *, timeout: float | None = DEFAULT_DRAIN_TIMEOUT_S) -> dict[str, Any]:
-        """Prepare every registered runner inside one authorized window.
-
-        Ordinary submissions are blocked first and in-flight work (including
-        drain hooks) completes before any backend measurement runs. Authorization
-        is revoked before the gate reopens. A runner whose N=1 cannot be admitted
-        stays unprepared and is reported; the caller chooses to fail or to use a
-        validated non-optimized path.
-        """
+        """Drain submissions and admit registered runners under one shared budget."""
         budget = self.budget
         if budget is None:
             raise RuntimeError("VaeTileRuntime budget is not set; the Worker must assign a per-device budget first")

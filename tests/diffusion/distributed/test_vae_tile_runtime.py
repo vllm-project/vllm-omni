@@ -584,3 +584,15 @@ def test_nested_submission_cannot_run_during_mutation(mocker):
         runner.run(_tiles())
     forward.assert_not_called()
     replay.assert_not_called()
+
+
+def test_foreign_gate_cannot_prepare_during_weight_mutation():
+    runtime = VaeTileRuntime()
+    backend = ControlledBackend()
+    runner = _runner(backend)
+    runtime.register(runner, lambda: [_tiles()])
+    with runtime.weight_mutation("reload"), DeviceSubmissionGate().authorize_capture("other") as auth:
+        with pytest.raises(RuntimeError, match="different gate"):
+            runner.prepare([_tiles()], VaeTileBudget(10**9), auth)
+    assert backend.measure_calls == 0
+    assert backend.releases == ["reload"]

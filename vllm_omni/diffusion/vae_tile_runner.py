@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable, Hashable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, replace
@@ -70,7 +71,6 @@ class VaeTileRunner:
         contract: VaeTileContract,
         limits: VaeTileLimits | None = None,
         backend: VaeTileBackend | None = None,
-        native_fallback: bool = False,
     ) -> None:
         if contract.operation not in ("decode", "encode"):
             raise ValueError(f"Unqualified operation {contract.operation!r}; image encode/decode only")
@@ -79,7 +79,6 @@ class VaeTileRunner:
         if not contract.resident_weights:
             raise ValueError("The runner requires resident weights")
 
-        self.native_fallback = native_fallback
         self.runner_id = runner_id
         self.device = torch.device(device)
         self.execute_fn = execute_fn
@@ -177,11 +176,9 @@ class VaeTileRunner:
         return [part.detach().clone() for part in parts]
 
     def _execute_tensor(self, tensor: torch.Tensor) -> torch.Tensor:
-        if self.contract.autocast_dtype is None or self.device.type == "cpu":
+        dtype = self.contract.autocast_dtype
+        with torch.autocast(self.device.type, dtype=dtype, enabled=dtype is not None, cache_enabled=False):
             output = self.execute_fn(tensor)
-        else:
-            with torch.autocast(self.device.type, dtype=self.contract.autocast_dtype, cache_enabled=False):
-                output = self.execute_fn(tensor)
         if not isinstance(output, torch.Tensor):
             raise TypeError("execute_fn must return a torch.Tensor")
         return output
@@ -196,13 +193,13 @@ class VaeTileRunner:
         margin_bytes: int = 64 * 1024 * 1024,
     ) -> AdmissionReport:
         """Profile singletons first, then validate actual selected full and tail batches."""
-        authorization.require_active()
+        authorization.require_active(self._gate)
         with self._exclusive():
             self.check_live()
             self._budget_managed = True
             self._release("prepare")
             try:
-                check_probe_budget(budget, margin_bytes)
+                check_probe_budget(budget, margin_ratio, margin_bytes)
                 if callable(examples):
                     examples = examples()
                 if not examples:
@@ -230,7 +227,17 @@ class VaeTileRunner:
         if not groups:
             raise VaeTileAdmissionError("No local preparation examples")
 
-        signatures: dict[tuple[Hashable, int], Hashable] = {}
+        signatures: dict[tuple[Hashable, int], tuple] = {}
+
+        def batch_signature(key: Hashable, n: int) -> Hashable:
+            if (key, n) in signatures:
+                return signatures[key, n]
+            tensor = groups[key][0].tensor
+            assert isinstance(tensor, torch.Tensor)
+            if not tensor.is_contiguous():
+                return key, n
+            shape, strides, dtype, device = signatures[key, 1]
+            return (shape[0] * n, *shape[1:]), (math.prod(shape[1:]), *strides[1:]), dtype, device
 
         def measure(key: Hashable, count: int) -> SignatureCost | None:
             try:
@@ -245,11 +252,10 @@ class VaeTileRunner:
                 torch.accelerator.empty_cache()
             return None
 
-        report = select_batch_sizes(
-            counts, measure, self.limits.batch_size, budget, self.contract.capture_safe, ratio, margin
-        )
+        signature_fn = batch_signature if self.contract.capture_safe else None
+        report = select_batch_sizes(counts, measure, self.limits.batch_size, budget, signature_fn, ratio, margin)
         extents = {key: batch_extents(lengths, report.batch_sizes[key]) for key, lengths in counts.items()}
-        replay = {signatures[key, n]: False for key, sizes in extents.items() for n in sizes}
+        replay: dict[Hashable, bool] = {signatures[key, n]: False for key, sizes in extents.items() for n in sizes}
         if self.contract.capture_safe:
             auth.require_active()
             measured = 0
@@ -292,29 +298,9 @@ class VaeTileRunner:
             finally:
                 self.backend.synchronize()
 
-    def _exec_native(self, task: TileTask) -> torch.Tensor:
-        assert isinstance(task.tensor, torch.Tensor)
-        with torch.inference_mode():
-            output = self._execute_tensor(task.tensor)
-        with torch.inference_mode(False):
-            return output.detach().clone()
-
     def _run_local(self, tasks: list[TileTask]) -> list[tuple[int, torch.Tensor]]:
         prepared = self._prepared
-        try:
-            plan = self._plan(tasks)
-        except VaeTileAdmissionError:
-            if prepared is not None or self._gate is not None or not self.native_fallback:
-                raise
-            self.last_run = dict(
-                tiles=len(tasks),
-                units=len(tasks),
-                mode="native",
-                graph_batches=0,
-                fallback_reason="unprepared",
-            )
-            return [(task.tile_id, self._exec_native(task)) for task in tasks]
-
+        plan = self._plan(tasks)
         outputs = {}
         full = tail = self._replays = 0
         for k, group in plan:

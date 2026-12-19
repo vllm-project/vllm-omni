@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable, Hashable, Mapping
 from dataclasses import dataclass
 from typing import Any, Literal
@@ -56,7 +57,9 @@ class VaeTileAdmissionError(RuntimeError):
         self.report = report
 
 
-def check_probe_budget(budget: VaeTileBudget, margin: int) -> None:
+def check_probe_budget(budget: VaeTileBudget, ratio: float, margin: int) -> None:
+    if not math.isfinite(ratio) or ratio < 0 or not math.isfinite(margin) or margin < 0:
+        raise ValueError("VAE tile margins must be finite and non-negative")
     required = budget.peak_headroom_bytes + margin
     if budget.limit_bytes <= required:
         raise VaeTileAdmissionError(
@@ -102,12 +105,11 @@ def select_batch_sizes(
     measure: Callable[[Hashable, int], SignatureCost | None],
     requested: BatchSize,
     budget: VaeTileBudget,
-    graph: bool,
+    signature: Callable[[Hashable, int], Hashable] | None,
     ratio: float,
     margin: int,
 ) -> AdmissionReport:
     """Reserve later groups at one tile. A recovered probe OOM returns None."""
-    check_probe_budget(budget, margin)
     costs: dict[tuple[Hashable, int], SignatureCost] = {}
     for key in counts:
         cost = measure(key, 1)
@@ -118,20 +120,22 @@ def select_batch_sizes(
     fixed = budget.peak_headroom_bytes + sum(max(ns) * costs[key, 1].output_bytes for key, ns in counts.items())
 
     def bound() -> tuple[int, int]:
-        resident = staging = eager = 0
+        graphs: dict[Hashable, int] = {}
+        staging = eager = 0
+        full = {signature(key, k) for key, k in sizes.items()} if signature else set()
         for key, lengths in counts.items():
             for n in batch_extents(lengths, sizes[key]):
                 cost = costs.get((key, n))
                 scale = 1 if cost is not None else n
                 cost = cost or costs[key, 1]
                 peak = int(cost.peak_bytes * scale * (1 + ratio)) + margin
-                if graph and n == sizes[key]:
-                    resident += peak
+                if signature and (sig := signature(key, n)) in full:
+                    graphs[sig] = max(graphs.get(sig, 0), peak)
                     staging = max(staging, cost.staging_bytes * scale)
                 else:
                     eager = max(eager, peak)
         headroom = fixed + max(staging, eager)
-        return resident + headroom, headroom
+        return sum(graphs.values()) + headroom, headroom
 
     limited = False
     for key, lengths in counts.items():
