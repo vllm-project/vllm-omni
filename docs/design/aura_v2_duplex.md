@@ -77,7 +77,7 @@ The experimental `aura_omni_v2_2gpu_dflash.yaml` profile inherits the
 two-GPU deployment and enables DFlash only on Stage1. The draft model
 proposes up to three tokens per step. The AURA thinker verifies them using
 the existing control-token processor. Stage0, Talker and Code2Wav retain
-their baseline configuration. See the [two-GPU recipe](../../recipes/AURA/AURA_v2-H200.md)
+their baseline configuration. See the [two-GPU recipe](https://github.com/vllm-project/vllm-omni/blob/main/recipes/AURA/AURA_v2-H200.md)
 for the checkpoint and launch options.
 
 ## Control-token families
