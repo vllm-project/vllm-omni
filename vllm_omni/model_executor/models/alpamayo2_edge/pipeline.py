@@ -7,8 +7,10 @@ from vllm_omni.config.stage_config import (
     StageExecutionType,
     StagePipelineConfig,
 )
+from vllm_omni.diffusion.model_metadata import get_diffusion_model_metadata
 
 ALPAMAYO2_EDGE_PIPELINE = PipelineConfig(
+    serving_capabilities=get_diffusion_model_metadata("Alpamayo2EdgePipeline").serving_capabilities,
     model_type="alpamayo2_edge",
     default_deploy_config_name="alpamayo2_edge.yaml",
     model_arch="Alpamayo2EdgePolicy",

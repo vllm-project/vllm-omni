@@ -32,6 +32,9 @@ class OmniServingCapability(Enum):
 
     HEALTH = RouteTarget("/health", frozenset({"GET"}), requires_full_pipeline=False, runs_inference=False)
     METRICS = RouteTarget("/metrics", frozenset({"GET"}), requires_full_pipeline=False, runs_inference=False)
+    CAPABILITIES = RouteTarget(
+        "/v1/omni/capabilities", frozenset({"GET"}), requires_full_pipeline=False, runs_inference=False
+    )
     COMPLETIONS = RouteTarget("/v1/completions", frozenset({"POST"}))
     CHAT_COMPLETIONS = RouteTarget("/v1/chat/completions", frozenset({"POST"}))
     CHAT_COMPLETIONS_BATCH = RouteTarget("/v1/chat/completions/batch", frozenset({"POST"}))
@@ -103,19 +106,25 @@ def build_rejection_handler(reason: str):
     return rejection_handler
 
 
+def route_requires_full_pipeline(path: str) -> bool:
+    """Share the standalone-stage route policy with capability discovery."""
+    return not any(
+        capability.path == path and not capability.requires_full_pipeline for capability in OmniServingCapability
+    )
+
+
 def shutdown_full_pipeline_routes(app: FastAPI, reason: str) -> None:
     """Reject HTTP routes that need the full pipeline and remove WebSocket routes.
 
     This is useful for putting an API server in front of a single stage in a multistage
     pipeline.
     """
-    keep_paths = {capability.path for capability in OmniServingCapability if not capability.requires_full_pipeline}
     rejection_handler = build_rejection_handler(reason)
     routes = []
     for route in app.router.routes:
-        if isinstance(route, Route) and route.path not in keep_paths:
+        if isinstance(route, Route) and route_requires_full_pipeline(route.path):
             routes.append(APIRoute(route.path, rejection_handler, methods=route.methods))
-        elif not (isinstance(route, WebSocketRoute) and route.path not in keep_paths):
+        elif not (isinstance(route, WebSocketRoute) and route_requires_full_pipeline(route.path)):
             routes.append(route)
     app.router.routes = routes
 

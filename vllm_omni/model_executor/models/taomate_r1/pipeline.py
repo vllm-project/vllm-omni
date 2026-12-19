@@ -14,10 +14,12 @@ from vllm_omni.config.stage_config import (
     StageExecutionType,
     StagePipelineConfig,
 )
+from vllm_omni.diffusion.model_metadata import get_diffusion_model_metadata
 
 TAOMATE_R1_PIPELINE = PipelineConfig(
     model_type="taomate_r1",
     model_arch="TaoMateR1Pipeline",
+    serving_capabilities=get_diffusion_model_metadata("TaoMateR1Pipeline").serving_capabilities,
     stages=(
         StagePipelineConfig(
             stage_id=0,

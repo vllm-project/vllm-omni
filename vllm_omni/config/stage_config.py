@@ -26,6 +26,7 @@ from vllm_omni.config.weight_sharing import WeightSharingConfig, parse_weight_sh
 from vllm_omni.config.yaml_util import create_config, load_yaml_config, to_dict
 from vllm_omni.core.sched.omni_ar_scheduler import OmniARAsyncScheduler, OmniARScheduler
 from vllm_omni.core.sched.omni_generation_scheduler import OmniGenerationScheduler
+from vllm_omni.serving_capabilities import ServingCapabilities
 
 logger = init_logger(__name__)
 
@@ -637,6 +638,8 @@ class PipelineConfig:
     deploy_config_key_aliases: dict[str, str] = field(default_factory=dict)
     stage_deploy_config_key_aliases: dict[int, dict[str, str]] = field(default_factory=dict)
     startup_lora_stage_id: int | None = None
+    serving_capabilities: ServingCapabilities | None = None
+    serving_capabilities_resolver: str | None = None
 
     def __post_init__(self) -> None:
         errors = self.get_validation_errors()

@@ -23,9 +23,11 @@ See ``images/README.md`` (utils vs helpers, no overlap).
 
 import io
 import json
+from collections.abc import Sequence
 from http import HTTPStatus
 from numbers import Integral
 from typing import Any
+from urllib.parse import urlsplit
 
 import numpy as np
 import pybase64 as base64
@@ -34,6 +36,7 @@ from PIL import Image
 from vllm.logger import init_logger
 from vllm.multimodal.image import open_image
 
+from vllm_omni.diffusion.model_metadata import get_diffusion_model_metadata
 from vllm_omni.entrypoints.openai.app_state import _get_diffusion_od_config
 from vllm_omni.entrypoints.openai.media_input import (
     MAX_IMAGE_INPUT_BYTES,
@@ -45,12 +48,61 @@ from vllm_omni.entrypoints.openai.protocol.images import (
     SegmentationMaskFormat,
     SegmentationRLE,
 )
+from vllm_omni.request_capabilities import MaskConstraint
+from vllm_omni.serving_capabilities import ServingCapabilities
 
 logger = init_logger(__name__)
 
 
+def _validate_native_edit_inputs(
+    raw_request: Request,
+    engine_client: Any,
+    *,
+    stage_count: int,
+    image_count: int,
+    has_mask: bool,
+    has_reference: bool,
+) -> MaskConstraint | None:
+    """Reject native fields that would be discarded, before fetching inputs."""
+    if not has_mask and not has_reference:
+        return None
+    fields = [name for name, supplied in (("mask_image", has_mask), ("reference_image", has_reference)) if supplied]
+    if stage_count > 1:
+        raise HTTPException(400, f"{', '.join(fields)} is not supported by the multi-stage image edit route")
+    from vllm_omni.diffusion.data import uses_diffusers_adapter
+
+    config = _get_diffusion_od_config(raw_request, engine_client)
+    if uses_diffusers_adapter(config):
+        return None
+    declaration = getattr(getattr(engine_client, "engine", None), "serving_capabilities", None)
+    if not isinstance(declaration, ServingCapabilities):
+        architecture = getattr(config, "model_class_name", None)
+        declaration = get_diffusion_model_metadata(
+            architecture if isinstance(architecture, str) else None
+        ).serving_capabilities
+    if declaration is None:
+        return None
+    profile = next((p for p in declaration.get("image_edit").profiles if p.id == "image_to_image"), None)
+    request = profile.request if profile is not None else None
+    if profile is not None and profile.support == "unsupported":
+        raise HTTPException(400, "This model does not support image editing")
+    if request is None:
+        return None
+    for field in fields:
+        constraint = request.inputs.get(field)
+        if constraint is not None and constraint.support == "unsupported":
+            raise HTTPException(400, f"{field} is not supported by this model")
+    mask = request.mask if has_mask else None
+    if mask is not None and mask.max_source_count is not None and image_count > mask.max_source_count:
+        raise HTTPException(400, f"mask_image requires at most {mask.max_source_count} source image")
+    return mask
+
+
 def _get_max_edit_input_images(raw_request: Request, engine_client: Any) -> int | None:
-    od_config = _get_diffusion_od_config(raw_request, engine_client)
+    return _max_edit_input_images_from_config(_get_diffusion_od_config(raw_request, engine_client))
+
+
+def _max_edit_input_images_from_config(od_config: object | None) -> int | None:
     if od_config is None:
         # Preserve the existing compatibility behavior when the diffusion
         # config is not exposed on the serving surface.
@@ -189,12 +241,18 @@ def _generated_size_str(images: list[Any], fallback: str | None) -> str | None:
 
 
 async def _load_input_images(
-    inputs: list[str],
+    inputs: Sequence[str | UploadFile],
     *,
     normalize_rgb: bool = True,
+    allowed_media_domains: list[str] | None = None,
 ) -> list[Image.Image]:
-    """
-    convert to PIL.Image.Image list
+    """Load uploads, image data URLs, or public HTTP(S) URLs in input order.
+
+    ``allowed_media_domains`` restricts URL hostnames when nonempty. Every URL
+    also passes the shared media reader's address, redirect, byte and time
+    checks before decoding. ``normalize_rgb=False`` retains mask channels;
+    otherwise decoded images are converted to RGB without EXIF rotation.
+    Invalid, inaccessible or disallowed inputs raise ``ValueError``.
     """
     if isinstance(inputs, str):
         inputs = [inputs]
@@ -216,21 +274,25 @@ async def _load_input_images(
             except Exception as e:
                 raise ValueError(f"Invalid base64 image: {e}")
 
-        # 2. URL
         elif isinstance(inp, str) and inp.startswith("http"):
+            hostname = urlsplit(inp).hostname
+            if allowed_media_domains and hostname not in allowed_media_domains:
+                raise ValueError(
+                    f"The URL must be from one of the allowed domains: {allowed_media_domains}. "
+                    f"Input URL domain: {hostname}"
+                )
             try:
                 image_bytes = await download_media_bytes(
                     inp,
                     max_bytes=MAX_IMAGE_INPUT_BYTES,
                     source="image edit input",
                 )
-                img = open_image(io.BytesIO(image_bytes))
-                images.append(img)
+                images.append(open_image(io.BytesIO(image_bytes)))
             except Exception as e:
                 raise ValueError(f"Failed to download image from URL {inp}: {e}") from e
 
         # 3. UploadFile
-        elif hasattr(inp, "file"):
+        elif not isinstance(inp, str) and hasattr(inp, "file"):
             try:
                 img_data = await inp.read()
                 img = open_image(io.BytesIO(img_data))
