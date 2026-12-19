@@ -55,8 +55,8 @@ _COMPRESSION_ECHO_LINES = frozenset(
     }
 )
 _COMPRESSION_SOURCE_LABEL = re.compile(
-    r"(?:Source role:\s*(?:system|user|assistant)\s*)?"
-    r"(?:Visual source messages?\s+\d+(?:[–-]\d+)?:\s*)?"
+    r"(?:Source role:\s*(?:system|user|assistant|tool)\s*)?"
+    r"(?:(?:Visual source messages?\s+\d+(?:[–-]\d+)?|Tool result for \S+):\s*)?"
 )
 _VISUAL_METADATA = re.compile(
     _COMPRESSION_SOURCE_LABEL.pattern

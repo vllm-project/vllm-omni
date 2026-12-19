@@ -490,7 +490,8 @@ input. The interface uses the same Qwen Thinker; it does not support external
 summarization services, arbitrary retrieval stores or mid-session switching.
 
 The built-in incremental parser also rejects output containing only source
-delimiter markers, role labels, numbered visual-source labels and the closing
+delimiter markers, role labels, tool result headers, numbered visual-source
+labels and the closing
 instruction `Return the complete updated memory.` Rejection preserves published
 memory, pending images and text, and compression progress for retry. Labels
 accompanied by actual facts remain valid memory. These checks detect structural

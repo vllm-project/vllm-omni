@@ -91,6 +91,25 @@ def test_late_result_fits_without_unrelated_completed_turn(policy):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("label", ["Source role: tool", "Source role: tool\nTool result for call-a:"])
+async def test_tool_labels_alone_do_not_replace_memory_or_consume_the_turn(label):
+    owner = runtime(recent_messages=1)
+    state = owner.create_state()
+    first = [{"role": "user", "content": "Use Celsius."}, {"role": "assistant", "content": "OK."}]
+    sync_history(state, first)
+    assert owner.apply(state, await owner.prepare(state), completion("Use Celsius."))
+    sync_history(state, [*first, *dialogue(), {"role": "assistant", "content": "Both are sunny."}])
+    request = await owner.prepare(state)
+    assert not owner.apply(state, request, completion(f"{label}\nEND_SOURCE_MESSAGE"))
+    assert state.summary == "Use Celsius." and state.processed == len(first)
+    retry = await owner.prepare(state)
+    assert "first-result" in retry.prompt["prompt"] and "second-result" in retry.prompt["prompt"]
+    memory = f"{label}\nParis and Tokyo are sunny. Use Celsius."
+    assert owner.apply(state, retry, completion(memory))
+    assert state.summary == memory and state.processed == len(state.history)
+
+
+@pytest.mark.asyncio
 async def test_tool_output_triggers_compression_and_survives_folding():
     owner = runtime(compression_trigger_tokens=256, dialogue_input_tokens_per_summary=160)
     state = owner.create_state()
