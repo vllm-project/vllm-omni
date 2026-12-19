@@ -1809,6 +1809,24 @@ class FlashAttentionImpl(AttentionImpl[AttentionMetadata]):
 
         from mindiesd import attention_forward
 
+        input_scale_raw = extra.get("laser_input_scale")
+        if isinstance(input_scale_raw, (int, float)) and input_scale_raw > 1:
+            input_scale = float(input_scale_raw)
+        else:
+            input_scale = 1.0
+        preserve_input_range = input_scale > 1
+        scale = self.softmax_scale * (input_scale**2 if preserve_input_range else 1.0)
+
+        fast_out = self._try_direct_laser_attention_npu(
+            query,
+            key[:, :used_k],
+            value[:, :used_k],
+            scale=scale,
+            input_scale=input_scale,
+        )
+        if fast_out is not None:
+            return fast_out
+
         # mindiesd always takes BSND input regardless of `layout`; the arg
         # selects the op-internal layout and laser only supports BNSD, so do
         # NOT forward the model's qkv_layout ("BSND" for MiniMax-H3) here.
@@ -1816,19 +1834,10 @@ class FlashAttentionImpl(AttentionImpl[AttentionMetadata]):
         key = key[:, :used_k]
         value = value[:, :used_k]
 
-        input_scale_raw = extra.get("laser_input_scale")
-        if isinstance(input_scale_raw, (int, float)) and input_scale_raw > 1:
-            input_scale = float(input_scale_raw)
-        else:
-            input_scale = 1.0
-        preserve_input_range = input_scale > 1
         if preserve_input_range:
             query = query / input_scale
             key = key / input_scale
             value = value / input_scale
-        scale = self.softmax_scale
-        if preserve_input_range:
-            scale *= input_scale**2
 
         def _postprocess(out: torch.Tensor) -> torch.Tensor:
             return out * input_scale if preserve_input_range else out
@@ -1845,3 +1854,126 @@ class FlashAttentionImpl(AttentionImpl[AttentionMetadata]):
                 scale=scale,
             )
         )
+
+    def _try_direct_laser_attention_npu(
+        self,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        *,
+        scale: float,
+        input_scale: float,
+    ) -> torch.Tensor | None:
+        """Direct Ascend LaserAttention fast path using reusable padded BNSD buffers.
+
+        Eliminates per-call ``torch.cat`` 256-alignment padding allocations and
+        intermediate scaled Q/K/V allocations by writing scaled/transposed Q/K/V
+        directly into reusable 256-aligned BNSD scratch buffers before invoking
+        ``mindiesd.layers._custom_ops.laser_attention``.
+
+        When ``query``/``key`` are BF16 and ``value`` is FP16, the Ascend
+        LaserAttention custom op returns BF16 directly (matching
+        ``AscendLaserAttention.la_postprocess_output`` where
+        ``dtype == attention_out.dtype`` skips the FP16 cast). If the op ever
+        returns a different dtype, this helper preserves the original
+        ``to(float16).to(query.dtype)`` cast ordering before post-scaling.
+
+        Returns ``None`` to fall back to ``mindiesd.attention_forward`` whenever
+        LaserAttention is not selected, the platform is A5, shapes/dtypes do not
+        match, or no padding/scaling work would be saved.
+        """
+        if os.environ.get("MINDIE_SD_FA_TYPE", "") != "ascend_laser_attention":
+            return None
+        if (
+            query.ndim != 4
+            or query.shape[0] != 1
+            or query.dtype != torch.bfloat16
+            or query.shape[-1] != 128
+            or query.shape[2] != key.shape[2]
+            or key.shape != value.shape
+        ):
+            return None
+
+        batch, seq_q, num_heads, head_dim = query.shape
+        seq_k = key.shape[1]
+        # Match AscendLaserAttention.is_supported_shape: self-attn >= 4000,
+        # cross-attn in [118404, 119056].
+        if seq_q == seq_k:
+            if seq_q < 4000:
+                return None
+        elif not (118404 <= seq_q <= 119056 and 118404 <= seq_k <= 119056):
+            return None
+
+        # Only enter the reusable-buffer path when it avoids scaling copies or
+        # 256-alignment padding allocations; otherwise mindiesd's direct view is
+        # already zero-pad and avoids an extra buffer copy.
+        if input_scale <= 1.0 and seq_q % 256 == 0 and seq_k % 256 == 0:
+            return None
+
+        try:
+            from mindiesd.layers import _custom_ops as mindie_ops
+            from mindiesd.utils.get_platform import is_a5_device
+        except Exception:
+            return None
+        if is_a5_device():
+            return None
+
+        seq_pad = ((max(seq_q, seq_k) + 255) // 256) * 256
+        inv_scale = 1.0 / input_scale
+
+        cache = getattr(self, "_h3_laser_scratch", None)
+        if cache is None:
+            cache = {}
+            self._h3_laser_scratch = cache
+        buf_key = (batch, num_heads, seq_pad, head_dim, query.dtype, query.device)
+        entry = cache.get(buf_key)
+        if entry is None:
+            cache.clear()
+            q_buf = torch.zeros((batch, num_heads, seq_pad, head_dim), dtype=query.dtype, device=query.device)
+            k_buf = torch.zeros((batch, num_heads, seq_pad, head_dim), dtype=key.dtype, device=query.device)
+            v_buf = torch.zeros((batch, num_heads, seq_pad, head_dim), dtype=torch.float16, device=query.device)
+            entry = [q_buf, k_buf, v_buf, seq_q, seq_k]
+            cache[buf_key] = entry
+        else:
+            q_buf, k_buf, v_buf, prev_q, prev_k = entry
+            if seq_q < prev_q:
+                q_buf[:, :, seq_q:prev_q, :].zero_()
+            if seq_k < prev_k:
+                k_buf[:, :, seq_k:prev_k, :].zero_()
+                v_buf[:, :, seq_k:prev_k, :].zero_()
+            entry[3] = seq_q
+            entry[4] = seq_k
+
+        q_t = query.transpose(1, 2)
+        k_t = key.transpose(1, 2)
+        v_t = value.transpose(1, 2)
+        if input_scale > 1.0:
+            torch.mul(q_t, inv_scale, out=q_buf[:, :, :seq_q, :])
+            torch.mul(k_t, inv_scale, out=k_buf[:, :, :seq_k, :])
+            v_buf[:, :, :seq_k, :].copy_(torch.mul(v_t, inv_scale).to(torch.float16))
+        else:
+            q_buf[:, :, :seq_q, :].copy_(q_t)
+            k_buf[:, :, :seq_k, :].copy_(k_t)
+            v_buf[:, :, :seq_k, :].copy_(v_t.to(torch.float16))
+
+        pre_tokens = 2147483647 if (seq_k % 256 == 0) else (((seq_k // 256) + 1) * 256 - seq_k)
+        _, out_raw = mindie_ops.laser_attention(
+            q_buf,
+            k_buf,
+            v_buf,
+            None,
+            None,
+            None,
+            scale,
+            num_heads,
+            "BNSD",
+            1.0,
+            pre_tokens,
+            1,
+            True,
+        )
+        out_slice = out_raw[:, :, :seq_q, :]
+        if out_slice.dtype != query.dtype:
+            out_slice = out_slice.to(torch.float16).to(query.dtype)
+        out = out_slice.transpose(1, 2).contiguous()
+        return out * input_scale if input_scale > 1.0 else out
