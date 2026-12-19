@@ -94,7 +94,22 @@ class MoTRMSNorm(CustomOp):
         text_indices: torch.Tensor | None = None,
         vae_indices: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        return self.forward_native(x, text_indices, vae_indices)
+        if text_indices is None:
+            # und mode: single-weight RMSNorm; keep the native path.
+            return self._rms_norm_native(x, self.weight)
+        from vllm_omni.diffusion.models.bagel.mot.ops.mot_rms_norm import (
+            mot_rms_norm,
+        )
+
+        return mot_rms_norm(
+            x,
+            self.weight.data,
+            self.gen_weight.data,
+            text_indices,
+            vae_indices,
+            head_norm=self.head_norm,
+            eps=self.variance_epsilon,
+        )
 
     # ------------------------------------------------------------------
     # Helpers
