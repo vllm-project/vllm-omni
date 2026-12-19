@@ -95,6 +95,20 @@ def test_views_fit_in_the_workspace_after_the_flags(fake_runtime):
     assert runner._slot("out", 1) < runner.data_off
 
 
+def test_grow_returns_cached_blocks_before_symmetric_allocation(fake_runtime, monkeypatch):
+    order = []
+
+    def empty_strided_p2p(size, stride, dtype, device):
+        order.append("alloc")
+        return torch.empty(size, dtype=dtype)
+
+    monkeypatch.setattr(torch.accelerator, "synchronize", lambda device=None: order.append("synchronize"))
+    monkeypatch.setattr(torch.accelerator, "empty_cache", lambda: order.append("empty_cache"))
+    monkeypatch.setattr(ulysses_ce_overlap.symm_mem._SymmetricMemory, "empty_strided_p2p", empty_strided_p2p)
+    _configure((384, 56, 7))
+    assert order[:3] == ["synchronize", "empty_cache", "alloc"], "empty_cache must run before the symmetric allocation"
+
+
 def test_a2a_permute_teardown_releases_the_runners(fake_runtime, monkeypatch):
     allocations, events = fake_runtime
     _configure((384, 56, 7))
