@@ -410,6 +410,7 @@ class Qwen3TTSTalkerForConditionalGeneration(nn.Module, WeightReloadValidator):
             subfolder="speech_tokenizer",
         )
 
+        self.has_speaker_weights = False
         self._speaker_cache = get_speaker_cache()
         raw_subtalker_sampling = getattr(vllm_config.model_config, "subtalker_sampling_params", None)
         self._subtalker_sampling_params: dict[str, Any] = (
@@ -1503,7 +1504,7 @@ class Qwen3TTSTalkerForConditionalGeneration(nn.Module, WeightReloadValidator):
         if old_mimi_runner is not None:
             old_mimi_runner.close()
         self.mimi_graph_runner = None
-        self._prompt_builder._ref_audio_artifact_cache.clear()
+        self._prompt_builder.clear_weight_caches()
         for module in self.encoder.modules():
             if isinstance(module, MimiEuclideanCodebook) and hasattr(module, "_embed"):
                 module._embed = None
@@ -1513,7 +1514,6 @@ class Qwen3TTSTalkerForConditionalGeneration(nn.Module, WeightReloadValidator):
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         self.invalidate_reference_state()
-        self._prompt_builder._projected_token_cache.clear()
         # Consume talker weights, and conditionally consume speaker encoder
         # weights only if they are present in the checkpoint.
         speaker_weights: list[tuple[str, torch.Tensor]] = []
@@ -1573,14 +1573,7 @@ class Qwen3TTSTalkerForConditionalGeneration(nn.Module, WeightReloadValidator):
         device = self.vllm_config.device_config.device
         self.encoder.to(device=device, dtype=torch.bfloat16).eval()
 
-        self._init_runtime_buffers()
-        self._init_silence_mask()
-
         logger.info("Loaded %d weights for Qwen3TTSTalkerForConditionalGeneration", len(loaded))
-        self._build_stacked_codec_embed()
-        # The table costs ~0.6 GB at 1.7B and is used by the fused MRv2 prefill path.
-        if self.stream_decode:
-            self._prompt_builder.build_projected_text_table()
         if talker_first_audio_enabled(self.vllm_config):
             from .first_frame_decoder import Qwen3TTSFirstFrameDecoder
 
@@ -1601,10 +1594,19 @@ class Qwen3TTSTalkerForConditionalGeneration(nn.Module, WeightReloadValidator):
             self.stream_sample_rate = int(holder.sample_rate)
             logger.info("Qwen3-TTS Talker stream decode enabled (%d slots)", slots)
 
-        self.capture_reference_graphs(device, has_speaker_weights=bool(speaker_weights))
+        self.has_speaker_weights = bool(speaker_weights)
         return loaded
 
-    def capture_reference_graphs(self, device: torch.device, *, has_speaker_weights: bool) -> None:
+    @torch.no_grad()
+    def process_weights_after_loading(self) -> None:
+        self._init_runtime_buffers()
+        self._init_silence_mask()
+        self._build_stacked_codec_embed()
+        if self.stream_decode:
+            self._prompt_builder.build_projected_text_table()
+        self.capture_reference_graphs(self.vllm_config.device_config.device)
+
+    def capture_reference_graphs(self, device: torch.device) -> None:
         if self.vllm_config.model_config.enforce_eager or self.config.tts_model_type != "base":
             return
 
@@ -1639,7 +1641,7 @@ class Qwen3TTSTalkerForConditionalGeneration(nn.Module, WeightReloadValidator):
             self.mimi_graph_runner = None
             logger.warning("Mimi reference encoder graph capture failed; falling back to eager: %s", exc)
 
-        if not has_speaker_weights:
+        if not self.has_speaker_weights:
             return
 
         try:

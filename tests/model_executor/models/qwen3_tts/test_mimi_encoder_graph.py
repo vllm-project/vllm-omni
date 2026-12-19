@@ -184,7 +184,7 @@ def test_reload_invalidates_mimi_state_before_writes(monkeypatch, checkpoint):
     model = Qwen3TTSTalkerForConditionalGeneration.__new__(Qwen3TTSTalkerForConditionalGeneration)
     torch.nn.Module.__init__(model)
     model.encoder = tiny_mimi()
-    model._prompt_builder = SimpleNamespace(_ref_audio_artifact_cache={"old": {}})
+    model._prompt_builder = Mock()
     old = model.mimi_graph_runner = Mock()
     model._prompt_builder.speaker_graph_runner = Mock()
     book = next(m for m in model.encoder.modules() if isinstance(m, MimiEuclideanCodebook))
@@ -199,7 +199,7 @@ def test_reload_invalidates_mimi_state_before_writes(monkeypatch, checkpoint):
         assert model.mimi_graph_runner is None
         assert model._prompt_builder.speaker_graph_runner is None
         old.close.assert_called_once_with()
-        assert not model._prompt_builder._ref_audio_artifact_cache
+        model._prompt_builder.clear_weight_caches.assert_called_once_with()
         book.embed_sum.fill_(2)
         book.embed_sum[1].zero_()
         assert book.quantize(query).item() == 1

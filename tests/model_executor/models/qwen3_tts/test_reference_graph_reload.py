@@ -6,12 +6,16 @@ from unittest.mock import Mock
 
 import pytest
 import torch
+from vllm.model_executor.model_loader.reload import inplace
+from vllm.model_executor.model_loader.weight_utils import finalize_model_weights
 
+from tests.helpers.mark import hardware_marks
 from vllm_omni.model_executor.models.qwen3_tts import mimi_encoder_graph, speaker_encoder_graph
 from vllm_omni.model_executor.models.qwen3_tts import qwen3_tts_talker as talker
+from vllm_omni.model_executor.models.qwen3_tts.prompt_embeds_builder import Qwen3TTSPromptEmbedsBuilder
 from vllm_omni.platforms.npu.layers.mimi_encoder_graph import MimiEncoderGraphRunner
 
-pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
+pytestmark = [pytest.mark.core_model]
 
 
 @pytest.fixture
@@ -20,9 +24,10 @@ def model(monkeypatch):
     model = cls.__new__(cls)
     torch.nn.Module.__init__(model)
     model.vllm_config = SimpleNamespace(
-        model_config=SimpleNamespace(revision=None, enforce_eager=False),
+        model_config=SimpleNamespace(revision=None, enforce_eager=False, quantization=None),
         device_config=SimpleNamespace(device=torch.device("cuda")),
         load_config=None,
+        lora_config=None,
     )
     model.config = SimpleNamespace(tts_model_type="base", speaker_encoder_config=SimpleNamespace(mel_dim=128))
     model.model_path = "test"
@@ -32,8 +37,19 @@ def model(monkeypatch):
     model.speaker_encoder = Mock()
     model._encoder_downsample_rate = 1920
     model._encoder_valid_num_quantizers = 16
-    model._prompt_builder = SimpleNamespace(
-        _ref_audio_artifact_cache={}, _projected_token_cache={}, _embedding_dtype=torch.bfloat16
+    model.text_embedding = torch.nn.Embedding(8, 4)
+    model.codec_embedding = torch.nn.Embedding(8, 4)
+    model._prompt_builder = Qwen3TTSPromptEmbedsBuilder(
+        config=model.config,
+        talker_config=None,
+        model_path="test",
+        text_embedding=model.text_embedding,
+        text_projection=torch.nn.Identity(),
+        codec_embed=model.codec_embedding,
+        residual_code_embeddings=lambda: [],
+        speaker_encoder=model.speaker_encoder,
+        tts_pad_embed=torch.zeros(1, 4),
+        encode_ref_audio_batch=Mock(),
     )
     model._init_runtime_buffers = Mock()
     model._init_silence_mask = Mock()
@@ -69,10 +85,16 @@ def weights():
     return iter([("speaker_encoder.weight", torch.ones(1))])
 
 
+def load_checkpoint(model, tensors):
+    model.load_weights(tensors)
+    finalize_model_weights(model)
+
+
+@pytest.mark.cpu
 def test_reference_graphs_reloaded_and_cleared_on_failure(model):
     builder = model._prompt_builder
     for _ in range(2):
-        model.load_weights(weights())
+        load_checkpoint(model, weights())
         old = model.mimi_graph_runner
         speaker = builder.speaker_graph_runner
         old.capture.assert_called_once_with()
@@ -87,17 +109,18 @@ def test_reference_graphs_reloaded_and_cleared_on_failure(model):
             raise RuntimeError("incomplete checkpoint")
 
         with pytest.raises(RuntimeError, match="incomplete checkpoint"):
-            model.load_weights(failing_weights())
+            load_checkpoint(model, failing_weights())
         assert builder.speaker_graph_runner is model.mimi_graph_runner is None
 
-    model.load_weights(weights())
+    load_checkpoint(model, weights())
     model._build_stacked_codec_embed.side_effect = RuntimeError("late failure")
     with pytest.raises(RuntimeError, match="late failure"):
-        model.load_weights(weights())
+        load_checkpoint(model, weights())
     assert builder.speaker_graph_runner is model.mimi_graph_runner is None
 
 
 @pytest.mark.parametrize("failure", ["mimi", "speaker"])
+@pytest.mark.cpu
 def test_capture_failure_keeps_other_graph(model, failure):
     factory = (
         mimi_encoder_graph.MimiEncoderGraphRunner
@@ -107,53 +130,105 @@ def test_capture_failure_keeps_other_graph(model, failure):
     broken = graph()
     broken.capture.side_effect = RuntimeError("capture failed")
     factory.side_effect = [broken]
-    model.load_weights(weights())
+    load_checkpoint(model, weights())
     broken.capture.assert_called_once_with()
     assert (model.mimi_graph_runner is None) == (failure == "mimi")
     assert (model._prompt_builder.speaker_graph_runner is None) == (failure == "speaker")
 
 
+@pytest.mark.cpu
 def test_reference_graph_guards_after_reload(model):
-    model.load_weights(weights())
-    model.load_weights(iter(()))
+    load_checkpoint(model, weights())
+    load_checkpoint(model, iter(()))
     assert model.mimi_graph_runner is not None
     assert model._prompt_builder.speaker_graph_runner is None
     model.vllm_config.model_config.enforce_eager = True
-    model.load_weights(weights())
+    load_checkpoint(model, weights())
     assert model.mimi_graph_runner is model._prompt_builder.speaker_graph_runner is None
     model.vllm_config.model_config.enforce_eager = False
     model.vllm_config.device_config.device = torch.device("cpu")
-    model.load_weights(weights())
+    load_checkpoint(model, weights())
     assert model.mimi_graph_runner is model._prompt_builder.speaker_graph_runner is None
     assert mimi_encoder_graph.MimiEncoderGraphRunner.call_count == 2
     assert speaker_encoder_graph.ECAPASpeakerGraphRunner.call_count == 1
 
 
 @pytest.mark.parametrize("model_type", ["custom_voice", "voice_design"])
+@pytest.mark.cpu
 def test_non_clone_models_skip_capture(model, model_type):
     model.config.tts_model_type = model_type
-    model.load_weights(weights())
+    load_checkpoint(model, weights())
     mimi_encoder_graph.MimiEncoderGraphRunner.assert_not_called()
     speaker_encoder_graph.ECAPASpeakerGraphRunner.assert_not_called()
 
 
+@pytest.mark.cpu
 def test_npu_reference_graph_lifetime(model, monkeypatch):
     model.vllm_config.device_config.device = SimpleNamespace(type="npu")
     capture = Mock()
     monkeypatch.setattr(MimiEncoderGraphRunner, "capture", capture)
-    model.load_weights(weights())
+    load_checkpoint(model, weights())
     capture.assert_called_once_with(model.encoder)
     assert model.mimi_graph_runner is capture.return_value
     assert model._prompt_builder.speaker_graph_runner is None
-    model.validate_weight_reload()
-    capture.return_value.close.assert_called_once_with()
-    assert model.mimi_graph_runner is None
+    original = model.mimi_graph_runner
+    capture.return_value = Mock()
+    inplace.reload_weights(model.vllm_config, model, iter(()), None, is_checkpoint_format=False)
+    original.close.assert_called_once_with()
+    assert capture.call_count == 2
+    assert model.mimi_graph_runner is capture.return_value
 
 
+@pytest.mark.cpu
 def test_npu_capture_failure_aborts_loading(model, monkeypatch):
     model.vllm_config.device_config.device = SimpleNamespace(type="npu")
     monkeypatch.setattr(MimiEncoderGraphRunner, "capture", Mock(side_effect=RuntimeError("NPUGraph capture failed")))
     with pytest.raises(RuntimeError, match="NPUGraph capture failed"):
-        model.load_weights(weights())
+        load_checkpoint(model, weights())
     assert model.mimi_graph_runner is None
     assert model._prompt_builder.speaker_graph_runner is None
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize(
+    "device_type,with_table",
+    [
+        pytest.param("cpu", False, marks=pytest.mark.cpu),
+        pytest.param("cuda", False, marks=hardware_marks(res={"cuda": "L4"})),
+        pytest.param("cuda", True, marks=hardware_marks(res={"cuda": "L4"})),
+    ],
+)
+@torch.inference_mode()
+def test_kernel_reload_refreshes_embeddings_and_graphs(model, device_type, with_table, dtype):
+    if device_type == "cuda" and not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    model.to(device=device_type, dtype=dtype)
+    builder = model._prompt_builder
+    device = model.text_embedding.weight.device
+    model.text_embedding.weight.fill_(3)
+    model.codec_embedding.weight.fill_(7)
+    load_checkpoint(model, weights())
+    old_mimi = model.mimi_graph_runner
+    old_speaker = builder.speaker_graph_runner
+    model.stream_decode = with_table
+    if with_table:
+        builder.build_projected_text_table()
+        assert builder._projected_text_table is not None
+    assert (builder._projected_tokens([1, 2], device) == 3).all()
+    assert (builder._codec_embeds([1, 2], device) == 7).all()
+
+    replacements = [
+        ("text_embedding.weight", torch.full_like(model.text_embedding.weight, 13)),
+        ("codec_embedding.weight", torch.full_like(model.codec_embedding.weight, 17)),
+    ]
+    inplace.reload_weights(model.vllm_config, model, iter(replacements), None, is_checkpoint_format=False)
+
+    assert (builder._projected_text_table is not None) == with_table
+    for ids in ([1, 2], [3, 4]):
+        assert (builder._projected_tokens(ids, device) == 13).all()
+        assert (builder._codec_embeds(ids, device) == 17).all()
+    old_mimi.close.assert_called_once_with()
+    assert model.mimi_graph_runner is not old_mimi
+    assert builder.speaker_graph_runner is not old_speaker
+    model.mimi_graph_runner.capture.assert_called_once_with()
+    builder.speaker_graph_runner.capture.assert_called_once_with()

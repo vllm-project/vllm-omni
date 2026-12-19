@@ -6,7 +6,7 @@ from typing import Any
 import pytest
 import torch
 
-from tests.helpers.mark import hardware_test
+from tests.helpers.mark import hardware_marks
 from vllm_omni.model_executor.models.qwen3_tts import prompt_embeds_builder
 from vllm_omni.model_executor.models.qwen3_tts.configuration_qwen3_tts import (
     Qwen3TTSConfig,
@@ -180,21 +180,28 @@ def test_batched_prompt_consumption_matches_serial_and_clears_cache(task_type: s
         assert not batched._batched_text_embeds
 
 
-@hardware_test(res={"cuda": ["L4", "H100", "H200"], "rocm": "MI325"})
+@pytest.mark.parametrize(
+    "device",
+    [
+        pytest.param("cuda", id="l4", marks=hardware_marks(res={"cuda": "L4"})),
+        pytest.param("cuda", id="h100-h200", marks=hardware_marks(res={"cuda": ["H100", "H200"]})),
+        pytest.param("cuda", id="mi325", marks=hardware_marks(res={"rocm": "MI325"})),
+    ],
+)
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 @pytest.mark.parametrize("allow_table", [False, True])
 @torch.inference_mode()
-def test_projected_text_table_matches_the_projection_per_token(monkeypatch, allow_table):
+def test_projected_text_table_matches_the_projection_per_token(monkeypatch, allow_table, device):
     use_table = allow_table and current_omni_platform.is_cuda()
     monkeypatch.setattr(current_omni_platform, "is_cuda", lambda: use_table)
     builder = Qwen3TTSPromptEmbedsBuilder.__new__(Qwen3TTSPromptEmbedsBuilder)
     torch.manual_seed(0)
-    builder._text_embedding = torch.nn.Embedding(1000, 32).cuda()
-    mlp = torch.nn.Sequential(torch.nn.Linear(32, 48), torch.nn.SiLU(), torch.nn.Linear(48, 16)).cuda()
+    builder._text_embedding = torch.nn.Embedding(1000, 32).to(device)
+    mlp = torch.nn.Sequential(torch.nn.Linear(32, 48), torch.nn.SiLU(), torch.nn.Linear(48, 16)).to(device)
     builder._text_projection = mlp
     builder._projected_text_table = None
     builder._projected_token_cache = {("cuda:0", (1,)): torch.zeros(1)}
-    ids = torch.tensor([[5, 999, 0, 5, 321]], device="cuda")
+    ids = torch.tensor([[5, 999, 0, 5, 321]], device=device)
     direct = mlp(builder._text_embedding(ids))
     torch.testing.assert_close(builder._project_text_ids(ids), direct)
 

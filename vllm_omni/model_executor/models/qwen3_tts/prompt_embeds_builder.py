@@ -531,6 +531,18 @@ class Qwen3TTSPromptEmbedsBuilder:
         self._resampler_cache: OrderedDict[tuple[int, int], AudioResampler] = OrderedDict()
         self._resampler_cache_max = 16
 
+    def clear_weight_caches(self) -> None:
+        self._projected_text_table = None
+        self._projected_token_cache.clear()
+        self._ref_audio_artifact_cache.clear()
+        self._custom_voice_prompt_cache.clear()
+        self._speaker_embed_cache.clear()
+        self._batched_text_embeds.clear()
+        self.__dict__.pop("_codec_embed_cache", None)
+        self.__dict__.pop("_cv_fast_keys", None)
+        self.__dict__.pop("_prompt_rows_index", None)
+        self.__dict__.pop("_prompt_rows", None)
+
     # -------------------- device / buffer helpers --------------------
 
     def _device(self) -> torch.device:
