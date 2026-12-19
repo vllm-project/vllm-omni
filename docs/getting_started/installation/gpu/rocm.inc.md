@@ -109,6 +109,11 @@ Its development dependency install builds the hash-pinned temporary Gradio
 source backport and installs the resulting local wheel with the normal resolver.
 ROCm model validation remains pending.
 
+Use Docker Engine 23.0 or newer. The `vllm/vllm-openai-rocm:v0.34.0` base
+image uses zstd-compressed layers, which Docker 20.10 downloads but fails to
+register (`failed to register layer: ... unexpected EOF`), and the Dockerfile
+uses `COPY --link`.
+
 ```bash
 git clone --depth 1 https://github.com/vllm-project/vllm-omni.git
 cd vllm-omni
