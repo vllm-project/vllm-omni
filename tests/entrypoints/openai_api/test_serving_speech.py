@@ -26,7 +26,7 @@ import numpy as np
 import pytest
 import soundfile as sf
 import torch
-from fastapi import FastAPI, HTTPException, Request, UploadFile
+from fastapi import FastAPI, HTTPException, Request, UploadFile, WebSocketDisconnect
 from fastapi.params import File, Form
 from fastapi.responses import JSONResponse
 from fastapi.testclient import TestClient
@@ -70,6 +70,7 @@ from vllm_omni.entrypoints.openai.serving_speech import (
     _coerce_sample_rate,
     _create_wav_header,
 )
+from vllm_omni.entrypoints.openai.serving_speech_stream import OmniStreamingSpeechHandler
 from vllm_omni.entrypoints.openai.tts_adapters.base import (
     DEFAULT_TTS_LANGUAGES,
     PreparedRequest,
@@ -8281,6 +8282,63 @@ class TestLengthTruncationSignal:
     async def test_sse_done_field(self, make_server, model_stage: str, finish_reason: str):
         payload = await self._sse_done(make_server(model_stage), self._output("req-trunc-sse", finish_reason))
         assert payload["truncated"] is (finish_reason == "length")
+
+    @staticmethod
+    def _websocket_handler(mocker: MockerFixture, server, generator):
+        server.engine_client.abort = mocker.AsyncMock()
+        mocker.patch.object(server, "_prepare_speech_generation", return_value=("req-trunc-ws", generator, {}))
+        websocket = mocker.MagicMock()
+        websocket.send_json = mocker.AsyncMock()
+        websocket.send_bytes = mocker.AsyncMock()
+        return OmniStreamingSpeechHandler(server), websocket
+
+    @staticmethod
+    def _last_audio_done(websocket) -> dict:
+        done = websocket.send_json.await_args_list[-1].args[0]
+        assert done["type"] == "audio.done"
+        return done
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("stream_audio", [False, True])
+    @pytest.mark.parametrize("finish_reason", ["length", "stop"])
+    async def test_websocket_done_field(self, make_server, mocker: MockerFixture, stream_audio, finish_reason):
+        async def generator():
+            yield self._output("req-trunc-ws", finish_reason)
+
+        handler, websocket = self._websocket_handler(mocker, make_server("qwen3_tts"), generator())
+        config = StreamingSpeechSessionConfig(stream_audio=stream_audio, response_format="pcm")
+
+        assert await handler._generate_and_send(websocket, config, "Hello", utterance_index=0, sentence_index=0)
+        assert self._last_audio_done(websocket)["truncated"] is (finish_reason == "length")
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("stream_audio", [False, True])
+    @pytest.mark.parametrize("interruption", ["cancel", "disconnect"])
+    async def test_interrupted_websocket_request_omits_truncation(
+        self, make_server, mocker: MockerFixture, stream_audio, interruption
+    ):
+        first_output_consumed = asyncio.Event()
+
+        async def generator():
+            yield self._output("req-trunc-ws", "length")
+            first_output_consumed.set()
+            if interruption == "cancel":
+                await asyncio.Event().wait()
+
+        handler, websocket = self._websocket_handler(mocker, make_server("qwen3_tts"), generator())
+        if interruption == "disconnect":
+            websocket.send_bytes.side_effect = WebSocketDisconnect()
+        config = StreamingSpeechSessionConfig(stream_audio=stream_audio, response_format="pcm")
+        task = asyncio.create_task(
+            handler._generate_and_send(websocket, config, "Hello", utterance_index=0, sentence_index=0)
+        )
+        if interruption == "cancel":
+            await first_output_consumed.wait()
+            task.cancel()
+        with pytest.raises(asyncio.CancelledError if interruption == "cancel" else WebSocketDisconnect):
+            await task
+
+        assert "truncated" not in self._last_audio_done(websocket)
 
     @pytest.mark.asyncio
     async def test_adapters_that_do_not_opt_in_are_unchanged(self, make_server, mocker: MockerFixture):
