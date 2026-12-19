@@ -57,6 +57,10 @@ runs the Rust checks, CLI rejection tests and committed replays without fetching
 the Python source or running network tests. The full suite also regenerates the
 reference in memory, checks the fixtures, and runs the opt-in ZMQ test explicitly. It separately regenerates the same seven scenarios using the parent checkout at HEAD. The comparison fails if the traced decisions change or the Python source files differ from their committed blobs.
 
+CI runs on pull requests touching the workspace or its workflow, and on matching
+pushes to `main`. After Python-only changes, use the manual workflow or run the
+suite locally to check for drift.
+
 ## Where to review
 
 - [Replay contract and assumptions](docs/prototype-contract.md)

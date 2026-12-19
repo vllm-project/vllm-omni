@@ -1,6 +1,7 @@
 name: CPU compatibility
 on:
   push:
+    branches: [main]
     paths:
       - 'rust/**'
       - '.github/workflows/rust-control-plane.yml'

@@ -226,8 +226,7 @@ class FixtureTests(unittest.TestCase):
                             acks[(rid, a["rpc_id"])] += 1
                             self.assertEqual(acks[(rid, a["rpc_id"])], 1, "duplicate ack")
 
-    def test_architect_review_semantics(self):
-        """Shapes required by the architect review (values still come from the reference)."""
+    def test_binding_failure_and_cancellation_actions(self):
         seen = Counter()
         for path in TRACES:
             t = load(path)
