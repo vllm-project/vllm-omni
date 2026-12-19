@@ -8,6 +8,7 @@ import asyncio
 from binascii import Error as Base64DecodeError
 from collections.abc import Callable, Hashable, Mapping, Sequence
 from dataclasses import replace
+from enum import Enum, auto
 from typing import TYPE_CHECKING, ParamSpec, TypeVar
 
 import numpy as np
@@ -39,6 +40,7 @@ from vllm_omni.model_executor.models.qwen3_omni.duplex.history_prompt import (
     PromptGroup,
     compose_foreground,
     dialogue_call,
+    tool_messages,
 )
 from vllm_omni.model_executor.models.qwen3_omni.duplex.history_state import (
     AudioEntry,
@@ -67,6 +69,14 @@ MAX_COMPRESSION_ATTEMPTS = 8
 MAX_LOCAL_ADVANCES = 8
 WorkerArgs = ParamSpec("WorkerArgs")
 WorkerResult = TypeVar("WorkerResult")
+
+
+class PreparationOutcome(Enum):
+    """A preparation without a model request. Only ADVANCED retries on this wake."""
+
+    ADVANCED = auto()
+    DEFERRED = auto()
+    STALE = auto()
 
 
 class QwenHistoryRuntime:
@@ -217,7 +227,10 @@ class QwenHistoryRuntime:
         if current_start < len(state.history):
             valid.add((current_start, len(state.history)))
         valid.update((state.processed, end) for start, end in turns if start < state.processed < end)
-        for start, end in self.policy.select(state, self.limits):
+        selected = self.policy.select(state, self.limits)
+        first = selected[0][0] if selected else current_start
+        groups.extend(PromptGroup.visual_repairs(state, min(state.processed, first)))
+        for start, end in selected:
             if (start, end) not in valid or start < last:
                 raise ValueError("History policy selected invalid or unordered turn ranges")
             last = end
@@ -250,11 +263,11 @@ class QwenHistoryRuntime:
                 )
             else:
                 groups.append(PromptGroup((audio_message,), (encoded,), positions=(len(state.history),)))
-        elif only_tools:
-            groups.append(PromptGroup((), ()))
+        if only_tools and not submitted:
+            return HistoryPrompt.from_state(state, groups, None)
         if not groups:
             raise DuplexRuntimeConfigError("No usable current input for Qwen history policy")
-        return HistoryPrompt.from_state(state, groups)
+        return HistoryPrompt.from_state(state, groups[:-1], groups[-1])
 
     @staticmethod
     def _decode_image(value: str | EncodedVisualImage | Image.Image) -> Image.Image:
@@ -376,12 +389,15 @@ class QwenHistoryRuntime:
         tools = chat_template_tools(runtime.get("qwen_tools"))
         active = [turn for key in ("qwen_tool_turns_inflight", "qwen_tool_turns") for turn in runtime.get(key, ())]
 
+        groups = context.groups
         if active:
             positions = {source: i for i, source in enumerate(context.source_ids, 1)}
-            for group in context.groups:
+            for group in groups:
                 positions.update(group.tool_continuations)
             active = [
-                dict(turn, history_len=positions.get(turn["source_id"], 0)) if "source_id" in turn else turn
+                dict(turn, history_len=positions.get(source_id, 0))
+                if (source_id := turn["exchange"].source_id) is not None
+                else turn
                 for turn in active
             ]
 
@@ -394,12 +410,13 @@ class QwenHistoryRuntime:
                 for turn in active:
                     # Compression can hide a message while its Session source
                     # remains valid. Legacy calls have only a message position.
-                    if "source_id" in turn:
-                        present = turn["source_id"] in positions
+                    exchange = turn["exchange"]
+                    if exchange.source_id is not None:
+                        present = exchange.source_id in positions
                     else:
                         present = turn["history_len"] - 1 in sources
                     if present:
-                        visible.append(turn)
+                        visible.append({"history_len": turn["history_len"], "messages": tool_messages(exchange)})
                     if present or turn.get("response_id"):
                         inflight.append(turn)
             prompt, count = self._render(
@@ -409,37 +426,38 @@ class QwenHistoryRuntime:
                 prompt["_qwen_tool_turns_inflight"] = inflight
             return prompt, count
 
-        groups = [context.groups[-1]]
+        # Fit mandatory input first. Tool exchanges are spliced by render()
+        # even when there are no mandatory original messages.
+        trimmed = len(context.history)
         summary = context.summary
         visual = list(context.visual_summaries)
-        prompt, count = render(groups, summary, visual)
+        mandatory = groups[trimmed:]
+        prompt, count = render(mandatory, summary, visual)
         if count + output_tokens > self.max_model_len and summary:
             summary = ""
-            prompt, count = render(groups, summary, visual)
+            prompt, count = render(mandatory, summary, visual)
         while count + output_tokens > self.max_model_len and visual:
             visual.pop(0)
-            prompt, count = render(groups, summary, visual)
+            prompt, count = render(mandatory, summary, visual)
         if count + output_tokens > self.max_model_len:
             raise DuplexInputCapacityError("Current input and reserved output exceed Qwen context capacity")
-        if len(context.groups) > 1:
-            candidate, count = render(context.groups, summary, visual)
+        if trimmed:
+            candidate, count = render(groups, summary, visual)
             if count + output_tokens <= self.max_model_len:
-                groups = list(context.groups)
-                prompt = candidate
+                trimmed, prompt = 0, candidate
             else:
-                lower, upper = 1, len(context.groups)
-                while upper - lower > 1:
-                    size = (lower + upper) // 2
-                    candidate, count = render(context.groups[-size:], summary, visual)
+                # Find the shortest prefix of optional turns to discard.
+                lower = 0
+                while trimmed - lower > 1:
+                    start = (lower + trimmed) // 2
+                    candidate, count = render(groups[start:], summary, visual)
                     if count + output_tokens <= self.max_model_len:
-                        lower, prompt = size, candidate
+                        trimmed, prompt = start, candidate
                     else:
-                        upper = size
-                groups = list(context.groups[-lower:])
+                        lower = start
         voice = runtime.get("voice")
         if isinstance(voice, str) and voice:
             prompt["additional_information"] = {"speaker": [voice]}
-        trimmed = len(context.groups) - len(groups)
         summary_dropped = int(bool(context.summary) and not summary)
         logger.debug(
             "Qwen history foreground degraded=%d trimmed_turns=%d summary_dropped=%d",
@@ -712,9 +730,10 @@ class QwenHistoryRuntime:
                 if len(uncovered) >= self.max_images
                 else 0
             )
-            completed_end = min(completed_end, max(recent_end, pressure_end))
+            completed_end = min(completed_end, max(recent_end, pressure_end, state.processed))
+        # Revoked notes can expose frames earlier than the dialogue cursor.
         return state.visual.plan(
-            required_end=required_end,
+            required_end=max(required_end, state.processed),
             completed_end=completed_end,
             max_images=self.max_images,
         )
@@ -782,6 +801,19 @@ class QwenHistoryRuntime:
             has_original = True
         return has_original
 
+    @staticmethod
+    def _independent_dialogue(state: QwenHistoryState, work: HistoryWork) -> HistoryWork | None:
+        """Stop before the first whole turn that still needs an image."""
+        for index in state.visual.indices(work.start, work.end):
+            if state.visual.is_covered(index) or index in state.visual.omitted:
+                continue
+            image = state.visual.inputs[index].message_index
+            end = next(start for start, stop in state.turns if start <= image < stop)
+            if end <= work.start or work.previous_partial is not None:
+                return None
+            return replace(work, end=end, sources=work.sources[:end], source_tokens=None)
+        return work
+
     def _propose(self, state: QwenHistoryState) -> HistoryPlan | None:
         """Use the same pre-measurement decision for scheduling and preparation."""
         fitted = self._token_plan(state)
@@ -789,20 +821,28 @@ class QwenHistoryRuntime:
             key, selected = fitted
             return HistoryPlan(key, selected, selected if isinstance(selected, HistoryWork) else None, fitted=True)
         dialogue = self.work(state)
+        stalled = dialogue is not None and self._retry_exhausted(state, dialogue)
         required_end = 0
         if self.limits.compression_trigger_tokens is None:
+            if stalled:
+                dialogue = None
             required_end = dialogue.end if dialogue else self.limits.message_cutoff(len(state.history))
         visual = self._visual_work(state, required_end)
-        if visual is None and dialogue is not None and self._below_trigger(state, dialogue):
-            return None
-        if visual is None and dialogue is not None and self._retry_exhausted(state, dialogue):
-            if self.limits.compression_trigger_tokens is None:
+        if visual is not None and self._retry_exhausted(state, visual):
+            if dialogue is None or stalled:
                 return None
-            end = len(state.history) - int(is_camera_observation(state.history[-1]))
-            visual = self._visual_work(state, end)
-            if visual is None:
+            visual = None
+            dialogue = self._independent_dialogue(state, dialogue)
+        if visual is None and dialogue is not None:
+            if self._below_trigger(state, dialogue):
                 return None
-            return HistoryPlan(self._planning_key(state, dialogue), visual, dialogue)
+            if stalled:
+                # The token trigger can make images beyond a stalled batch eligible.
+                end = len(state.history) - int(is_camera_observation(state.history[-1]))
+                visual = self._visual_work(state, end)
+                if visual is None:
+                    return None
+                return HistoryPlan(self._planning_key(state, dialogue), visual, dialogue)
         selected = visual or dialogue
         if selected is None:
             return None
@@ -816,10 +856,7 @@ class QwenHistoryRuntime:
         key = state.policy_cache_key
         if key is not None and key == self._plan_key(state, key[1]):
             return state.cached_plan
-        plan = self._propose(state)
-        if plan is None or self._retry_exhausted(state, plan.selected):
-            return None
-        return plan
+        return self._propose(state)
 
     def policy_for(
         self, state: QwenHistoryState, history: Sequence[Message], history_revision: int | None = None
@@ -909,12 +946,16 @@ class QwenHistoryRuntime:
         (note,) = state.visual.resolved(state.visual.memory.mid_term[:1])
         return state.publish(replace(work, source=source), note.text, note.token_count)
 
-    async def _prepare_visual(self, state: QwenHistoryState, work: VisualWork) -> DuplexAuxiliaryRequest | None:
+    async def _prepare_visual(
+        self, state: QwenHistoryState, work: VisualWork
+    ) -> DuplexAuxiliaryRequest | PreparationOutcome:
         visual = state.visual
         if work.source is None:
             images = await self._joined_worker(self._decode_visual_batch, work)
-            if not images or not visual.matches(work):
-                return None
+            if not visual.matches(work):
+                return PreparationOutcome.STALE
+            if not images:
+                return PreparationOutcome.DEFERRED
             visual.memory.check_capacity([image for image in images if image is not None])
             for index, image in enumerate(images, work.start):
                 if image is None:
@@ -929,7 +970,7 @@ class QwenHistoryRuntime:
             state.media_revision += 1
             if not visual.memory.pending:
                 visual.advance_retained()
-                return None  # The next wake can select later images or dialogue.
+                return PreparationOutcome.DEFERRED  # The next wake can select later images or dialogue.
             work = VisualWork(
                 visual.memory.generation,
                 visual.inputs[: visual.admitted],
@@ -947,12 +988,13 @@ class QwenHistoryRuntime:
         )
         group = PromptGroup.from_visual(entries, work.inputs, state.history)
         result = await self._joined_worker(self._render_visual, work, group)
-        if result is None:
-            self._promote_visual_note(state, work)
-            return None
-        prompt, count, temperature, work = result
         if not visual.matches(work):
-            return None
+            return PreparationOutcome.STALE
+        if result is None:
+            if self._promote_visual_note(state, work):
+                return PreparationOutcome.ADVANCED
+            return PreparationOutcome.DEFERRED
+        prompt, count, temperature, work = result
         return self._summary_request(state, work, prompt, count, temperature)
 
     def _summary_request(
@@ -1089,7 +1131,7 @@ class QwenHistoryRuntime:
     ) -> HistoryWork | VisualWork | None:
         """Apply image retention without parking a ready dialogue behind an old frame."""
         visual = self._visual_work(state, visual_end)
-        if visual is None:
+        if visual is None or self._retry_exhausted(state, visual):
             return dialogue
         if visual.source is not None:
             return visual  # Pending images and note merges already own their evidence.
@@ -1117,18 +1159,15 @@ class QwenHistoryRuntime:
                 if state.cached_plan is proposal:
                     state.cached_plan = None
                 return None
-            if work is not proposal.selected and self._retry_exhausted(state, work):
-                return None
             if isinstance(work, VisualWork):
-                before = len(state.visual.memory.mid_term)
                 request = await self._prepare_visual(state, work)
-                if request is None and len(state.visual.memory.mid_term) < before:
-                    continue
             else:
                 request = await self._prepare_dialogue(state, work, audio_provider)
-                if request is None and state.processed > work.start:
-                    continue
-            if request is not None and self.limits.uses_token_targets:
+            if request is PreparationOutcome.ADVANCED:
+                continue
+            if isinstance(request, PreparationOutcome):
+                return None
+            if self.limits.uses_token_targets:
                 assert isinstance(request.model_source, (VisualWork, HistoryWork))
                 state.token_plan = (proposal.key, request.model_source)
             return request
@@ -1136,7 +1175,7 @@ class QwenHistoryRuntime:
 
     async def _prepare_dialogue(
         self, state: QwenHistoryState, work: HistoryWork, audio_provider: Callable[[], Sequence[AudioEntry]] | None
-    ) -> DuplexAuxiliaryRequest | None:
+    ) -> DuplexAuxiliaryRequest | PreparationOutcome:
         """Try smaller whole prefixes before folding an indivisible turn.
 
         Re-read live audio before each attempt so an await cannot pin an entire
@@ -1155,12 +1194,12 @@ class QwenHistoryRuntime:
                 if not single:
                     continue
                 state.advance(candidate, omission="source_unavailable")
-                return None
+                return PreparationOutcome.ADVANCED
             if group.images:
-                return None  # Wait for publication of the corresponding visual evidence.
+                return PreparationOutcome.DEFERRED
             if not group.messages:
                 state.advance(candidate)
-                return None
+                return PreparationOutcome.ADVANCED
             if len(group.audio) > self.max_audio:
                 if not single:
                     continue
@@ -1178,12 +1217,13 @@ class QwenHistoryRuntime:
                     state, group, self._prepare_compression, group, candidate, allow_fold=single
                 )
                 if not state.matches(candidate, state.history):
-                    return None
+                    return PreparationOutcome.STALE
                 if count + self.limits.max_dialogue_summary_tokens <= self.max_model_len:
                     return self._summary_request(state, candidate, prompt, count, temperature)
             if single and group.audio:
                 state.advance(candidate, omission="summary_capacity")
-        return None
+                return PreparationOutcome.ADVANCED
+        return PreparationOutcome.DEFERRED
 
     def _validated_summary(self, text: str, work: HistoryWork | VisualWork) -> tuple[str, int] | None:
         """Bound both the generated text and any replacement produced by a custom parser."""

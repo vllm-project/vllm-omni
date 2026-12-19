@@ -396,8 +396,19 @@ class QwenHistoryPolicy(ABC):
         """
 
 
-class NonCompressingHistoryPolicy(QwenHistoryPolicy):
-    """Shared no-compression operations for original and clipping policies."""
+class FullHistoryPolicy(QwenHistoryPolicy):
+    """Preserve every original source; reject capacity overflow without clipping."""
+
+    behavior = HistoryBehavior(
+        original_messages=True,
+        overflow="reject",
+        message_window=None,
+        audio_retention="original",
+        audio_cache_items=None,
+        audio_cache_bytes=None,
+        prompt_images=None,
+        use_media_view=False,
+    )
 
     compress_visual_history = False
 
@@ -412,31 +423,6 @@ class NonCompressingHistoryPolicy(QwenHistoryPolicy):
 
     def parse_compression(self, text: str) -> str | None:
         raise NotImplementedError("This history policy does not schedule compression")
-
-
-class BoundedRecentPolicy(NonCompressingHistoryPolicy):
-    """Equal-budget clipping control: retain media, but never summarize it."""
-
-    def select(self, state: QwenHistoryState, limits: HistoryLimits) -> list[tuple[int, int]]:
-        """Offer all turns; the renderer fits the most recent ones to context."""
-        # The equal-budget control uses the available context rather than the
-        # legacy 16-message cap. Rendering removes oldest complete turns.
-        return state.foreground_turns()
-
-
-class FullHistoryPolicy(NonCompressingHistoryPolicy):
-    """Preserve every original source; reject capacity overflow without clipping."""
-
-    behavior = HistoryBehavior(
-        original_messages=True,
-        overflow="reject",
-        message_window=None,
-        audio_retention="original",
-        audio_cache_items=None,
-        audio_cache_bytes=None,
-        prompt_images=None,
-        use_media_view=False,
-    )
 
     def select(self, state: QwenHistoryState, limits: HistoryLimits) -> list[tuple[int, int]]:
         """Select all original groups, including leading assistant records."""
@@ -580,13 +566,11 @@ def load_history_policy(name: str) -> QwenHistoryPolicy:
         return FullHistoryPolicy()
     if name == "recent":
         return RecentHistoryPolicy()
-    if name == "bounded_recent":
-        return BoundedRecentPolicy()
     if name == "incremental":
         return IncrementalHistoryPolicy()
     module, separator, attribute = name.partition(":")
     if not separator:
-        raise ValueError("history policy must be full_history, recent, bounded_recent, incremental, or module:Class")
+        raise ValueError("history policy must be full_history, recent, incremental, or module:Class")
     policy = getattr(importlib.import_module(module), attribute)()
     if not isinstance(policy, QwenHistoryPolicy):
         raise TypeError("history policy must inherit QwenHistoryPolicy and implement all four policy methods")

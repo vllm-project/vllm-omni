@@ -46,7 +46,6 @@ from vllm_omni.model_executor.models.qwen3_omni.duplex.history_policy import (
     RECENT_PROMPT_IMAGES,
 )
 from vllm_omni.model_executor.models.qwen3_omni.duplex.history_prompt import (
-    dialogue_call,
     format_qwen_history,
     tool_messages,
 )
@@ -88,12 +87,21 @@ MAX_PROMPT_IMAGES = RECENT_PROMPT_IMAGES
 _TOOL_ANCHOR_WINDOW = RECENT_MESSAGE_WINDOW
 
 
-def _tool_turn(history_len: int, call_id: str, name: str, arguments: str, output: str) -> dict[str, object]:
-    """One call and its tool message, spliced after ``history_len`` messages."""
-    return {
-        "history_len": history_len,
-        "messages": tool_messages(DuplexToolCall(call_id, name, arguments), output),
-    }
+def _tool_turn(
+    history_len: int,
+    call_id: str,
+    name: str,
+    arguments: str,
+    output: str,
+    source_id: int | None = None,
+    *,
+    original_messages: bool = False,
+) -> dict[str, object]:
+    """Keep the exchange independent of its mutable position and response owner."""
+    exchange = DuplexToolExchange(DuplexToolCall(call_id, name, arguments), output, source_id)
+    if original_messages:
+        return {"history_len": history_len, "messages": tool_messages(exchange)}
+    return {"history_len": history_len, "exchange": exchange}
 
 
 def _anchored_history_len(
@@ -175,6 +183,9 @@ def _call_ids_of(turns: object) -> list[str]:
 
 
 def _tool_call_id(turn: Mapping[str, object]) -> str | None:
+    exchange = turn.get("exchange")
+    if isinstance(exchange, DuplexToolExchange):
+        return exchange.call.call_id
     messages = turn.get("messages")
     if not isinstance(messages, list):
         return None
@@ -920,15 +931,9 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
         if committed:
             updated["qwen_tool_turns"] = [turn for turn in waiting if turn not in tagged_waiting]
             if self._history_runtime.uses_budgeted_renderer:
-                exchanges = []
-                for turn in [*owned, *tagged_waiting]:
-                    if turn.get("notice"):
-                        continue
-                    invocation, result = turn["messages"]
-                    call = dialogue_call(invocation["tool_calls"][0])
-                    exchanges.append(DuplexToolExchange(call, result["content"], turn.get("source_id")))
+                exchanges = tuple(turn["exchange"] for turn in [*owned, *tagged_waiting] if not turn.get("notice"))
                 if exchanges:
-                    return DuplexResponseCommit(updated, tuple(exchanges))
+                    return DuplexResponseCommit(updated, exchanges)
         elif not committed and owned:
             restored = []
             for turn in owned:
@@ -1009,12 +1014,21 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
         history_len = _anchored_history_len(current, item, history_len)
         updated = dict(current)
         turns = [turn for turn in updated.get("qwen_tool_turns", []) if isinstance(turn, dict)]
-        turn = _tool_turn(history_len, call_id, name, arguments, output)
+        source_id = None
         sources = updated.get("qwen_call_sources")
         if isinstance(sources, Mapping) and call_id in sources:
             remaining = dict(sources)
-            turn["source_id"] = remaining.pop(call_id)
+            source_id = remaining.pop(call_id)
             updated["qwen_call_sources"] = remaining
+        turn = _tool_turn(
+            history_len,
+            call_id,
+            name,
+            arguments,
+            output,
+            source_id,
+            original_messages=self._history_runtime.behavior.original_messages,
+        )
         turns.append(turn)
         updated["qwen_tool_turns"] = turns
         anchors = updated.get("qwen_call_anchors")
@@ -1090,7 +1104,9 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
         # deletion. Only genuinely unbound input needs an anonymous fallback.
         current = {} if current_is_in_history else payload
         followup = any(
-            not turn.get("notice") and turn.get("source_id") in memory.snapshot.source_ids
+            not turn.get("notice")
+            and isinstance(exchange := turn.get("exchange"), DuplexToolExchange)
+            and exchange.source_id in memory.snapshot.source_ids
             for turn in _tool_turns(config, "qwen_tool_turns")
             if memory.snapshot is not None
         )
@@ -1410,8 +1426,8 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
         if HISTORY_PROMPT in session_config:
             output_tokens = getattr(sampling_params, "max_tokens", None) or 2048
             active = [
-                *self._collect_tool_turns(runtime_config.get("qwen_tool_turns_inflight")),
-                *self._collect_tool_turns(runtime_config.get("qwen_tool_turns")),
+                *_tool_turns(runtime_config, "qwen_tool_turns_inflight"),
+                *_tool_turns(runtime_config, "qwen_tool_turns"),
             ]
             prompt = self._history_runtime.build_foreground(
                 session_config[HISTORY_PROMPT], runtime_config, output_tokens

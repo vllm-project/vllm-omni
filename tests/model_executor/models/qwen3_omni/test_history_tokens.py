@@ -577,11 +577,13 @@ async def test_visual_token_cost_expires_when_the_same_source_becomes_summary_or
     assert count.call_count == 1
     work = state.visual.plan(required_end=2, completed_end=2, max_images=owner.max_images)
     assert work is not None
+    from vllm_omni.model_executor.models.qwen3_omni.duplex.history_runtime import PreparationOutcome
+
     request = await owner._prepare_visual(state, work)
     if decodable:
         assert request is not None and owner.apply(state, request, completion("red image"))
     else:
-        assert request is None and state.counts["visual_omissions"] == 1
+        assert request is PreparationOutcome.DEFERRED and state.counts["visual_omissions"] == 1
     assert state.sources == refs
     assert await owner.prepare(state) is None
     assert count.call_count == 2

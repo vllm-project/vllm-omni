@@ -262,17 +262,6 @@ async def test_visual_preparation_cancellation_joins_worker(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_bounded_recent_uses_images_without_creating_memory():
-    owner = runtime("bounded_recent")
-    state = owner.create_state()
-    sync_history(state, [image_message(), {"role": "assistant", "content": "red"}, *text_history(10)])
-    assert await owner.prepare(state) is None
-    prompt = owner.build_foreground(owner.foreground(state, {}), {}, 128)
-    assert len(prompt["multi_modal_data"]["image"]) == 1
-    assert state.visual.covered == 0
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize("policy,limit", [("recent", 8), ("incremental", 10)])
 async def test_session_image_admission_uses_plugin_limits(policy, limit):
     from tests.model_executor.models.qwen3_omni.test_duplex_plugin import open_qwen

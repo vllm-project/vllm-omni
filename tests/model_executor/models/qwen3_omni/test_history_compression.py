@@ -89,7 +89,7 @@ def test_visual_summary_capacity_rejects_unusable_model_length(mocker, max_model
         owner.bind(Processor(), model)
 
 
-@pytest.mark.parametrize("policy", ["full_history", "bounded_recent", "recent"])
+@pytest.mark.parametrize("policy", ["full_history", "recent"])
 def test_visual_summary_capacity_does_not_restrict_noncompressing_policies(mocker, policy):
     owner = QwenHistoryRuntime(policy, {})
     owner.bind(Processor(), mocker.Mock(spec=ModelConfig, max_model_len=4096, multimodal_config=None))

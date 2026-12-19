@@ -316,13 +316,14 @@ async def test_pending_tool_result_survives_camera_compression(monkeypatch):
         messages = json.loads(prompt["prompt"])
         assert prompt["prompt"].count("code-73") == 1
         assert "The first frame was red." in messages[0]["content"]
-        assert messages[1:3] == waiting["messages"]
+        assert messages[1]["tool_calls"][0]["id"] == messages[2]["tool_call_id"] == "call-red"
+        assert messages[2]["content"] == waiting["exchange"].output == "code-73"
         assert {"type": "text", "text": "<1.000 seconds>"} in messages[3]["content"]
         assert len(prompt["multi_modal_data"]["image"]) == 8
         assert not h.session.runtime_config.get("qwen_tool_turns")
         (inflight,) = h.session.runtime_config["qwen_tool_turns_inflight"]
         assert inflight["response_id"] == h.session.active_response_id
-        assert inflight["source_id"] == waiting["source_id"]
+        assert inflight["exchange"] == waiting["exchange"]
     finally:
         await h.manager.shutdown()
 
@@ -359,7 +360,7 @@ async def test_late_tool_result_after_all_dialogue_compressed():
         await h.run(CreateItem(item=normalize_conversation_item(result)))
         assert h.runner.tool_calls.record("call-red").state is ToolCallState.ACCEPTED
         (waiting,) = h.session.runtime_config["qwen_tool_turns"]
-        assert waiting["source_id"] in state.snapshot.source_ids
+        assert waiting["exchange"].source_id in state.snapshot.source_ids
         previous = len(h.port.submissions)
         events = await h.run(CreateResponse())
         assert not [(e.code, e.message) for e in events if e.type == "error"]

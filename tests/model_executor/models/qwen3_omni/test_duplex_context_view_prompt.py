@@ -167,12 +167,7 @@ async def test_keep_zero_preserves_current_image_during_tool_followup():
     ("policy", "kind", "fits"),
     [
         ("recent", "image", True),
-        *[
-            (policy, kind, fits)
-            for policy in ("bounded_recent", "incremental")
-            for kind in ("text", "image")
-            for fits in (True, False)
-        ],
+        *(("incremental", kind, fits) for kind in ("text", "image") for fits in (True, False)),
     ],
 )
 async def test_current_input_survives_system_item_before_response(keep, policy, kind, fits):

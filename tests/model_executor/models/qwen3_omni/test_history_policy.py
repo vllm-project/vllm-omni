@@ -93,12 +93,11 @@ def seed_summary(state, text):
     state.summary_node_id = node.node_id
 
 
-@pytest.mark.parametrize("policy", ["incremental", "bounded_recent"])
 @pytest.mark.parametrize("deleted", ["earlier", "question"])
 @pytest.mark.parametrize("owned", [False, True])
-def test_tool_source_survives_history_renumbering(policy, deleted, owned):
+def test_tool_source_survives_history_renumbering(deleted, owned):
     plugin = Qwen3OmniDuplexPlugin(lambda *args: "")
-    owner = plugin._history_runtime = runtime(policy)
+    owner = plugin._history_runtime = runtime()
     config = DuplexSessionConfig(model="test")
     session = DuplexEngineSession(session_id="tool-source", config=config)
     session.register_history_item("earlier", {"role": "user", "content": "Earlier"})
@@ -133,13 +132,12 @@ def test_tool_source_survives_history_renumbering(policy, deleted, owned):
         assert [turn.get("response_id") for turn in inflight] == (["old"] if owned else [])
 
 
-@pytest.mark.parametrize("policy", ["incremental", "bounded_recent"])
 @pytest.mark.parametrize("clipped,late", [(False, False), (True, False), (True, True)])
-def test_active_tool_history_order(policy, clipped, late):
+def test_active_tool_history_order(clipped, late):
     from vllm_omni.model_executor.models.qwen3_omni.duplex.plugin import _tool_turn
 
     plugin = Qwen3OmniDuplexPlugin(lambda *args: "")
-    owner = plugin._history_runtime = runtime(policy)
+    owner = plugin._history_runtime = runtime()
     history = [{"role": "user", "content": "Taipei"}]
     if clipped:
         history.append({"role": "assistant", "content": "x" * 4096})
@@ -228,7 +226,7 @@ class IdleHistoryPolicy(IncrementalHistoryPolicy):
 
 @pytest.mark.parametrize("system_update", [False, True])
 def test_unavailable_current_audio_cannot_silently_fall_back_to_old_question(system_update):
-    owner = runtime("bounded_recent")
+    owner = runtime()
     state = owner.create_state()
     missing, _ = audio_message(0)
     history = [*text_history(2), missing, {"role": "user", "content": "current budget is 5000"}]
@@ -242,7 +240,7 @@ def test_unavailable_current_audio_cannot_silently_fall_back_to_old_question(sys
 @pytest.mark.parametrize("system_update", [False, True])
 def test_current_mixed_input_survives_too_small_history_media_pool(system_update):
     plugin = Qwen3OmniDuplexPlugin(lambda *args: "")
-    plugin._history_runtime = runtime("bounded_recent", max_audio_bytes=100)
+    plugin._history_runtime = runtime(max_audio_bytes=100)
     message, payload = audio_message(0)
     message["content"].append({"type": "text", "text": "current budget is 5000"})
     state = plugin.create_session_state()
@@ -401,7 +399,7 @@ def test_foreground_clipping_records_one_degradation_event(caplog):
     sync_history(state, text_history(20))
     context = owner.foreground(state, {})
     # Fit the latest turn, but not its predecessor or the summary.
-    latest = replace(context, groups=context.groups[-1:], summary="")
+    latest = replace(context, history=(), summary="")
     rendered = owner.build_foreground(latest, {}, 128)
     owner.max_model_len = len(owner.processor.tokenizer(text=[rendered["prompt"]])["input_ids"][0]) + 128
     context = replace(context, summary="budget 3000 " * 20)
@@ -745,7 +743,7 @@ def test_byte_trigger_is_independent_of_legacy_cache(trigger_bytes, pool_bytes, 
     ("policy", "commits", "system_update"),
     [
         *(("incremental", commits, system) for commits, system in [(5, False), (8, False), (10, False), (2, True)]),
-        *((policy, 2, True) for policy in ["recent", "bounded_recent", "full_history"]),
+        *((policy, 2, True) for policy in ["recent", "full_history"]),
     ],
 )
 async def test_consecutive_commits_share_one_source_in_foreground_and_summary(commits, system_update, policy):
@@ -810,7 +808,7 @@ async def test_consecutive_commits_share_one_source_in_foreground_and_summary(co
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("policy", ["recent", "bounded_recent", "incremental", "full_history"])
+@pytest.mark.parametrize("policy", ["recent", "incremental", "full_history"])
 @pytest.mark.parametrize("system_update", [False, True])
 async def test_deleted_reply_does_not_rebind_old_audio_to_new_commit(policy, system_update):
     from tests.engine.duplex.test_session_runner import append_audio, tts_output

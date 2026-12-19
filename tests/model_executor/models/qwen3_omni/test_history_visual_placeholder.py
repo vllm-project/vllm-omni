@@ -38,7 +38,7 @@ async def test_materializing_assistant_placeholder_keeps_valid_visual_memory(mer
     session.register_history_item("pending-reply", {"role": "assistant", "content": "played reply"})
     snapshot = session.history_snapshot()
     session.context_ledger.refresh(snapshot)
-    assert all(session.context_ledger.valid(node) for node in nodes.values())
+    assert all(session.context_ledger.valid(note.node_id) for note in nodes.values())
     sync_history(state, session.history, session=session)
     assert {item.source for item in state.visual.inputs} == source_ids
     assert state.visual.nodes == nodes

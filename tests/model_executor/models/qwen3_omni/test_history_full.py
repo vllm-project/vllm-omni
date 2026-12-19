@@ -50,19 +50,19 @@ def plugin_for(policy=None, *, max_audio=8, max_images=12, history_limits=None, 
     return plugin
 
 
-@pytest.mark.parametrize("policy", [None, "bounded_recent", "incremental", "recent"])
+@pytest.mark.parametrize("policy", [None, "incremental", "recent"])
 def test_history_media_limits_follow_deployment_and_strategy_budgets(policy):
     plugin = plugin_for(policy, max_audio=12, max_images=16)
     owner = plugin._history_runtime
     assert (owner.max_audio, owner.max_images) == ((4, 8) if policy == "recent" else (12, 16))
-    if policy in {"bounded_recent", "incremental"}:
+    if policy == "incremental":
         owner = type(owner)(policy, {"max_audio_items": 6, "max_visual_summary_tokens": 512})
         media = MultiModalConfig(limit_per_prompt={"audio": 12, "image": 16})
         owner.bind(plugin.processor, Mock(spec=ModelConfig, max_model_len=4096, multimodal_config=media))
         assert (owner.max_audio, owner.max_images) == (6, 16)
 
 
-@pytest.mark.parametrize("policy", [None, "bounded_recent", "incremental"])
+@pytest.mark.parametrize("policy", [None, "incremental"])
 def test_nonlegacy_policies_keep_six_audio_inputs_and_nine_images(policy):
     plugin = plugin_for(policy, max_audio=12, max_images=16)
     state = plugin.create_session_state()
@@ -78,12 +78,11 @@ def test_nonlegacy_policies_keep_six_audio_inputs_and_nine_images(policy):
     assert "heard 0" in prompt["prompt"]
 
 
-@pytest.mark.parametrize("policy", ["bounded_recent", "incremental"])
 @pytest.mark.parametrize("budget", ["items", "bytes"])
-def test_budgeted_audio_cache_inherits_strategy_limits(policy, budget):
+def test_budgeted_audio_cache_inherits_strategy_limits(budget):
     _, payload = audio_message(0)
     limits = {"max_audio_items": 2} if budget == "items" else {"max_audio_bytes": len(payload["audio"])}
-    plugin = plugin_for(policy, history_limits=limits)
+    plugin = plugin_for("incremental", history_limits=limits)
     state = plugin.create_session_state()
     history = []
     for index in range(3):
@@ -299,7 +298,7 @@ def test_full_history_keeps_tool_anchors_outside_the_recent_window():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("keep_question", [False, True])
-@pytest.mark.parametrize("policy", ["full_history", "bounded_recent", "incremental"])
+@pytest.mark.parametrize("policy", ["full_history", "incremental"])
 async def test_history_capacity_error_preserves_session_and_can_retry_after_deletion(keep_question, policy):
     from tests.model_executor.models.qwen3_omni.test_duplex_plugin import open_qwen
     from vllm_omni.engine.duplex.commands import CreateItem, CreateResponse, DeleteItem
@@ -354,7 +353,7 @@ async def test_history_capacity_error_preserves_session_and_can_retry_after_dele
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("complete_first", "delete_all"), [(False, False), (True, False), (False, True)])
-@pytest.mark.parametrize("policy", ["full_history", "recent", "bounded_recent", "incremental"])
+@pytest.mark.parametrize("policy", ["full_history", "recent", "incremental"])
 async def test_deleting_one_merged_commit_removes_only_its_pcm(complete_first, delete_all, policy):
     from tests.engine.duplex.test_session_runner import append_audio, tts_output
     from tests.model_executor.models.qwen3_omni.test_duplex_plugin import open_qwen
@@ -403,9 +402,8 @@ async def test_deleting_one_merged_commit_removes_only_its_pcm(complete_first, d
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("policy", ["bounded_recent", "incremental"])
 @pytest.mark.parametrize("evict_before_delete", [False, True])
-async def test_deleted_pcm_is_removed_from_pool_after_foreground_cache_eviction(policy, evict_before_delete):
+async def test_deleted_pcm_is_removed_from_pool_after_foreground_cache_eviction(evict_before_delete):
     from tests.engine.duplex.test_session_runner import append_audio, tts_output
     from tests.model_executor.models.qwen3_omni.test_duplex_plugin import open_qwen
     from vllm_omni.engine.duplex.commands import AckPlayback, Commit, CreateItem, CreateResponse, DeleteItem
@@ -413,7 +411,7 @@ async def test_deleted_pcm_is_removed_from_pool_after_foreground_cache_eviction(
     h = await open_qwen()
     try:
         plugin = h.runner.plugin
-        plugin._history_runtime = runtime(policy)
+        plugin._history_runtime = runtime()
         # Two clips exceed the foreground cache, while the larger pool keeps
         # both. This exercises the same eviction without allocating 8 MiB.
         plugin._history_runtime.behavior = replace(plugin._history_runtime.behavior, audio_cache_bytes=100000)

@@ -367,7 +367,7 @@ class DuplexToolCall:
 
 @dataclass(frozen=True, slots=True)
 class DuplexToolExchange:
-    """One call and result consumed by a committed assistant answer."""
+    """One call and its result, carried through response preparation and commit."""
 
     call: DuplexToolCall
     output: str

@@ -32,12 +32,13 @@ from vllm_omni.model_executor.models.qwen3_omni.duplex.history_state import (
 )
 
 
-def tool_messages(call: DuplexToolCall, output: str) -> list[dict]:
+def tool_messages(exchange: DuplexToolExchange) -> list[dict]:
     """Use the same template representation before and after playback commits."""
+    call = exchange.call
     function = {"name": call.name, "arguments": call.arguments}
     return [
         {"role": "assistant", "tool_calls": [{"id": call.call_id, "type": "function", "function": function}]},
-        {"role": "tool", "tool_call_id": call.call_id, "content": output},
+        {"role": "tool", "tool_call_id": call.call_id, "content": exchange.output},
     ]
 
 
@@ -132,7 +133,7 @@ class PromptGroup:
         steps = _tool_steps(state, start, end)
         for index, message in enumerate(state.history[start:end], start):
             for position, exchange in steps.get(index, ()):
-                messages.extend(tool_messages(exchange.call, exchange.output))
+                messages.extend(tool_messages(exchange))
                 positions.extend((position, position))
                 if exchange.source_id is not None:
                     continuations[exchange.source_id] = position + 1
@@ -187,6 +188,27 @@ class PromptGroup:
             positions.append(index)
             messages.append({"role": message.get("role", "user"), "content": parts})
         return cls(tuple(messages), tuple(audio), tuple(images), tuple(positions), tuple(continuations.items()))
+
+    @classmethod
+    def visual_repairs(cls, state: QwenHistoryState, before: int) -> list[PromptGroup]:
+        """Restore uncovered images without repeating already summarized text or audio."""
+        visual = state.visual
+        pending: dict[int, list[str]] = {}
+        for index in range(visual.covered, len(visual.inputs)):
+            item = visual.inputs[index]
+            if item.message_index >= before:
+                break
+            if index not in visual.retained and index not in visual.omitted:
+                pending.setdefault(item.message_index, []).append(item.url)
+        groups = []
+        for position, urls in pending.items():
+            parts = [{"type": "image"} for _ in urls]
+            seconds = _camera_seconds(state.history[position])
+            if seconds:
+                parts.insert(0, {"type": "text", "text": f"<{seconds} seconds>"})
+            message = {"role": "user", "content": parts}
+            groups.append(cls((message,), (), tuple(urls), (position,)))
+        return groups
 
     @classmethod
     def from_visual(
@@ -281,19 +303,27 @@ def _audio_binding(
 class HistoryPrompt:
     """Immutable model-input view; safe to pass to a rendering worker."""
 
-    groups: tuple[PromptGroup, ...]
+    history: tuple[PromptGroup, ...]
+    # A late tool result can supply the entire current input at render time.
+    current: PromptGroup | None
     summary: str
     visual_summaries: tuple[str, ...] = ()
     source_ids: tuple[int, ...] = ()
 
+    @property
+    def groups(self) -> tuple[PromptGroup, ...]:
+        return self.history if self.current is None else (*self.history, self.current)
+
     @classmethod
-    def from_state(cls, state: QwenHistoryState, groups: Sequence[PromptGroup]) -> HistoryPrompt:
+    def from_state(
+        cls, state: QwenHistoryState, history: Sequence[PromptGroup], current: PromptGroup | None
+    ) -> HistoryPrompt:
         """Resolve published notes before handing the prompt to the worker."""
         notes = tuple(
             _visual_note(item, state.visual.inputs, state.history, label="Visual observations from source messages")
             for item in state.visual.summaries()
         )
-        return cls(tuple(groups), state.summary, notes, state.snapshot.source_ids if state.snapshot else ())
+        return cls(tuple(history), current, state.summary, notes, state.snapshot.source_ids if state.snapshot else ())
 
 
 def text_of(message: Message) -> str:

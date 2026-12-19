@@ -236,10 +236,10 @@ async def test_stalled_dialogue_allows_independent_visual_work(tokens):
     remaining = await owner.prepare(state)
     assert owner.apply(state, remaining, completion("More red frames."))
     assert state.visual.covered == admitted
-    if tokens:
-        followup = await owner.prepare(state)
-        assert owner.apply(state, followup, completion("Last red frames."))
-        assert state.visual.covered == len(state.visual.inputs) - 1
+    followup = await owner.prepare(state)
+    assert owner.apply(state, followup, completion("Last red frames."))
+    retained = 1 if tokens else owner.limits.recent_messages
+    assert state.visual.covered == len(state.visual.inputs) - retained
     assert state.processed == 0
     assert owner.policy_for(state, history) is None
     assert await owner.prepare(state) is None
@@ -388,3 +388,41 @@ async def test_oversized_visual_note_does_not_block_new_frames(outcome, monkeypa
     session.delete_history_item("source-0")
     sync_history(state, list(session.history), session=session)
     assert [note.text for note in state.visual.summaries()] == ["Next scene.", "Third scene."]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tokens", [False, True])
+async def test_stalled_visual_allows_only_independent_dialogue(tokens):
+    owner = runtime(**({"compression_trigger_tokens": 32, "dialogue_input_tokens_per_summary": 256} if tokens else {}))
+    state = state_for(owner)
+    history = [*text_history(16), *camera_frames(11)]
+    sync_history(state, history)
+    for _ in range(MAX_COMPRESSION_ATTEMPTS):
+        request = await owner.prepare(state)
+        assert request.model_source.source.kind == "frames"
+        assert not owner.apply(state, request, completion("unfinished", "length"))
+    retry = state.visual_retry
+    while state.processed < 16:
+        assert owner.policy_for(state, history) is not None
+        request = await owner.prepare(state)
+        assert request is not None and state.processed < request.model_source.end <= 16
+        assert not request.prompt["multi_modal_data"].get("image")
+        assert owner.apply(state, request, completion("Text facts."))
+        assert state.visual_retry == retry
+    assert owner.policy_for(state, history) is None
+    assert await owner.prepare(state) is None
+    assert state.visual.covered == 0 and state.visual.memory.pending
+
+
+@pytest.mark.asyncio
+async def test_stalled_dialogue_allows_images_outside_recent_message_window():
+    owner, state, history = await stalled_dialogue()
+    retry = state.compression_retry
+    history.extend(camera_frames(3))
+    sync_history(state, history)
+    assert owner.policy_for(state, history) is not None
+    request = await owner.prepare(state)
+    assert len(request.prompt["multi_modal_data"]["image"]) == 1
+    assert owner.apply(state, request, completion("A red cup."))
+    assert state.compression_retry == retry and state.processed == 0
+    assert await owner.prepare(state) is None

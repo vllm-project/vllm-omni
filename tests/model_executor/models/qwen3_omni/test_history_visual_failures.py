@@ -177,7 +177,7 @@ async def test_admitted_corrupt_image_does_not_block_valid_visual_or_dialogue(ca
         request = await owner.prepare(state)
         assert len(request.prompt["multi_modal_data"]["image"]) == 1
         assert owner.apply(state, request, completion("red square"))
-        visual_node = state.ledger.get(next(iter(state.visual.nodes.values())))
+        visual_node = state.ledger.get(next(iter(state.visual.nodes.values())).node_id)
         snapshot = h.session.history_snapshot()
         assert visual_node.sources == source_refs(snapshot, snapshot.source_ids[1])
         assert not state.visual.covered_image(0, 0)

@@ -339,3 +339,58 @@ async def test_edit_preserves_unrelated_decode_failure_until_bad_source_is_repla
     prompt = owner.build_foreground(owner.foreground(state, {}), {}, 64)
     assert "image decoding failed" not in prompt["prompt"]
     assert len(prompt["multi_modal_data"]["image"]) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mutation", ["delete", "edit"])
+async def test_camera_repair_preserves_independent_dialogue(mutation):
+    owner = runtime(recent_messages=2, chunk_messages=4)
+    state, session = setup_history([image_message(), image_message(), *text_history(8)], owner=owner)
+    assert owner.apply(state, await owner.prepare(state), completion("Two red frames."))
+    assert owner.apply(state, await owner.prepare(state), completion("Remember the budget."))
+    node = session.context_ledger.get(state.summary_node_id)
+    assert node.sources == state.sources[2:4]
+    pending = await owner.prepare(state)
+    if mutation == "delete":
+        session.delete_history_item("0")
+    else:
+        session.register_history_item("0", image_message("blue"))
+    refresh(state, session)
+    assert session.context_ledger.valid(node.node_id) and state.summary_node_id == node.node_id
+    assert state.processed == 4 - int(mutation == "delete")
+    assert not owner.apply(state, pending, completion("Stale."))
+    view = owner.foreground(state, {})
+    assert view.summary == "Remember the budget."
+    assert sum(len(group.images) for group in view.groups) == 2 - int(mutation == "delete")
+    repair = await owner.prepare(state)
+    assert len(repair.prompt["multi_modal_data"]["image"]) == 2 - int(mutation == "delete")
+    assert owner.apply(state, repair, completion("Updated frames."))
+    next_batch = await owner.prepare(state)
+    prompt = next_batch.prompt["prompt"]
+    assert "Remember the budget." in prompt and "message 2" in prompt and "message 0" not in prompt
+    assert owner.apply(state, next_batch, completion("Updated budget."))
+    assert set(session.context_ledger.get(state.summary_node_id).sources) == set(
+        state.sources[state.processed - 6 : state.processed]
+    )
+
+
+@pytest.mark.asyncio
+async def test_revoked_note_restores_image_without_replaying_summarized_question():
+    owner = runtime(recent_messages=2, chunk_messages=4)
+    question = image_message("blue")
+    question["content"].append({"type": "text", "text": "Identify this color."})
+    state, session = setup_history(
+        [image_message(), question, {"role": "assistant", "content": "Blue."}, *text_history(2)], owner=owner
+    )
+    assert owner.apply(state, await owner.prepare(state), completion("Two colors."))
+    assert owner.apply(state, await owner.prepare(state), completion("The answer was blue."))
+    session.delete_history_item("0")
+    refresh(state, session)
+    prompt = owner.build_foreground(owner.foreground(state, {}), {}, 128)
+    assert "The answer was blue." in prompt["prompt"] and "Identify this color." not in prompt["prompt"]
+    assert len(prompt["multi_modal_data"]["image"]) == 1
+    request = await owner.prepare(state)
+    assert len(request.prompt["multi_modal_data"]["image"]) == 1
+    assert owner.apply(state, request, completion("Only blue."))
+    assert await owner.prepare(state) is None
+    assert state.processed == 2 and state.summary == "The answer was blue."

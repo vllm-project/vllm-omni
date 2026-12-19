@@ -30,6 +30,18 @@ class VisualInput:
     url: str
     source: DuplexSourceRef
 
+    @property
+    def identity(self) -> tuple[DuplexSourceRef, int]:
+        return self.source, self.part_index
+
+
+@dataclass(frozen=True)
+class VisualNote:
+    """Ledger authority and exact image parts, independent of prompt positions."""
+
+    node_id: int
+    members: tuple[tuple[DuplexSourceRef, int], ...]
+
 
 @dataclass(frozen=True)
 class VisualWork:
@@ -54,7 +66,7 @@ class SessionVisualHistory:
     retained: set[int] = field(default_factory=set)
     # VisualMemory holds frame/batch metadata. Text is read
     # exclusively from these Session ledger nodes, keyed by last frame ID.
-    nodes: dict[int, int] = field(default_factory=dict)
+    nodes: dict[int, VisualNote] = field(default_factory=dict)
     snapshot: DuplexHistorySnapshot | None = None
     ledger: DuplexContextLedger | None = None
 
@@ -75,52 +87,32 @@ class SessionVisualHistory:
         # Published memory depends on source identity/revision, not list offsets.
         # DuplexSourceRef equality checks both the source ID and revision.
         sources_changed = len(inputs) < len(self.inputs) or any(
-            old.source != new.source or old.part_index != new.part_index or old.url != new.url
-            for old, new in zip(self.inputs, inputs)
+            old.identity != new.identity or old.url != new.url for old, new in zip(self.inputs, inputs)
         )
-        if sources_changed or any(not ledger.valid(node) for node in self.nodes.values()):
+        if sources_changed or any(not ledger.valid(note.node_id) for note in self.nodes.values()):
             self._rebase(inputs, ledger)
         self.inputs = inputs
 
     def _rebase(self, inputs: tuple[VisualInput, ...], ledger: DuplexContextLedger) -> None:
         """Drop stale work and remap surviving notes by source revision and image part."""
-        positions = {(item.source, item.part_index): i for i, item in enumerate(inputs)}
-
-        def position(index: int) -> int | None:
-            item = self.inputs[index]
-            new = positions.get((item.source, item.part_index))
-            return new if new is not None and inputs[new].url == item.url else None
-
-        def remap(note: VisualSummary) -> list[int]:
-            node = ledger.get(self.nodes[note.last_id])
-            if node is None:
-                return []
-            refs = set(node.sources)
-            result = []
-            for i in range(int(note.first_source_id), int(note.last_source_id) + 1):
-                item = self.inputs[i]
-                if item.source not in refs or not self.is_covered(i):
-                    continue
-                new = position(i)
-                if new is None:
-                    return []
-                result.append(new)
-            return result
+        positions = {item.identity: i for i, item in enumerate(inputs)}
 
         retained = set()
         for tier in (self.memory.long_term, self.memory.mid_term):
             kept = []
             for note in tier:
-                indices = remap(note)
-                if not indices:
-                    ledger.remove(self.nodes.pop(note.last_id))
+                record = self.nodes[note.last_id]
+                if not ledger.valid(record.node_id) or any(key not in positions for key in record.members):
+                    ledger.remove(self.nodes.pop(note.last_id).node_id)
                     continue
-                kept.append(replace(note, first_source_id=str(indices[0]), last_source_id=str(indices[-1])))
+                indices = [positions[key] for key in record.members]
+                kept.append(replace(note, first_source_id=str(min(indices)), last_source_id=str(max(indices))))
                 retained.update(indices)
             tier[:] = kept
         self.memory.generation += 1
         self.memory.pending.clear()
-        self.omitted = {new for i in self.omitted if (new := position(i)) is not None}
+        omitted = {self.inputs[i].identity for i in self.omitted}
+        self.omitted = {positions[key] for key in omitted if key in positions}
         self.retained = retained | self.omitted
         self.covered = self.admitted = 0
         self.advance_retained()
@@ -193,7 +185,7 @@ class SessionVisualHistory:
     def matches(self, work: VisualWork) -> bool:
         return (
             self.ledger is not None
-            and all(self.ledger.valid(node) for node in self.nodes.values())
+            and all(self.ledger.valid(note.node_id) for note in self.nodes.values())
             and work.generation == self.memory.generation
             and self.inputs[: len(work.inputs)] == work.inputs
             and (self.memory.matches(work.source) if work.source is not None else self.admitted == work.start)
@@ -204,7 +196,7 @@ class SessionVisualHistory:
         assert self.ledger is not None
         result = []
         for item in items:
-            node = self.ledger.get(self.nodes[item.last_id])
+            node = self.ledger.get(self.nodes[item.last_id].node_id)
             if node is None:
                 raise ValueError("Visual summary was invalidated before rendering")
             result.append(replace(item, text=str(node.message["content"])))
@@ -225,10 +217,13 @@ class SessionVisualHistory:
         replaces: tuple[int, ...] = ()
         if work.source.kind == "frames":
             frames = self.memory.pending[:count]
-            sources = tuple(dict.fromkeys(self.inputs[int(frame.source_id)].source for frame in frames))
+            members = tuple(self.inputs[int(frame.source_id)].identity for frame in frames)
+            sources = tuple(dict.fromkeys(source for source, _ in members))
             covered = int(frames[-1].source_id) + 1
         else:
-            replaces = tuple(self.nodes[item.last_id] for item in self.memory.mid_term[:count])
+            notes = [self.nodes[item.last_id] for item in self.memory.mid_term[:count]]
+            replaces = tuple(note.node_id for note in notes)
+            members = tuple(key for note in notes for key in note.members)
         # Stage only list/cursor changes; immutable frames keep the same encoded
         # payloads. Either owner's validation can reject without retiring evidence.
         candidate = replace(
@@ -256,9 +251,9 @@ class SessionVisualHistory:
         target.sort(key=lambda note: int(note.first_source_id))
         del candidate.long_term[: max(0, len(candidate.long_term) - candidate.max_long)]
         self.memory = candidate
-        self.nodes[published.last_id] = node.node_id
+        self.nodes[published.last_id] = VisualNote(node.node_id, members)
         live = {item.last_id for item in [*candidate.mid_term, *candidate.long_term]}
-        self.ledger.remove(*(self.nodes.pop(last_id) for last_id in self.nodes.keys() - live))
+        self.ledger.remove(*(self.nodes.pop(last_id).node_id for last_id in self.nodes.keys() - live))
         self.covered = covered
         self.advance_retained()
         return True

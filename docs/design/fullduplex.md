@@ -247,7 +247,6 @@ playback calibration still determine the effective Session records.
 | --- | --- | --- |
 | `full_history` (default) | All effective original messages and media. | Reject the request if the complete input plus reserved output exceeds resolved token or per-request media limits. |
 | `recent` | The legacy 16-message window and bounded input-audio cache. | Preserve the previous clipping behavior. |
-| `bounded_recent` | Recent complete turns under the configured context/media budget. | Remove older turns until the request fits. |
 | `incremental` | Published memory plus selected uncompressed turns. | Compress older sources and fit the foreground request to budget. |
 
 To enable background compression, add this to a Qwen duplex deployment.
@@ -258,7 +257,7 @@ duplex_session:
     history_policy: incremental
 ```
 
-By default Qwen keeps the latest eight messages and summarizes older complete
+By default `incremental` keeps the latest eight messages and summarizes older complete
 turns in batches of up to eight messages. Media pressure can trigger earlier
 work. Standalone camera frames can be summarized before the first question.
 Clients can continue sending ordinary image items without timestamps.
@@ -267,10 +266,10 @@ For longer video sessions see the [continuous video overlay](#continuous-video-o
 The server keeps the original Session items so that edits and deletions can
 invalidate summaries. Size Session storage for the full recording.
 
-Only `recent` applies the legacy four-audio/eight-image window. The budgeted
-policies use the deployment's media counts, with audio additionally bounded by
-`history_limits.max_audio_items`. Their retained-media byte budgets and
-compression triggers remain separate from these per-request counts.
+Only `recent` applies the legacy four-audio/eight-image window. The
+`incremental` policy uses the deployment's media counts, with audio additionally
+bounded by `history_limits.max_audio_items`. Its retained-media byte budgets
+and compression triggers remain separate from these per-request counts.
 
 The default now changes from `recent` to `full_history`. Deployments that need the
 previous bounded window must explicitly set `history_policy: recent`. Full-history
@@ -474,7 +473,7 @@ arguments and matching result as source data for the summarizer. Every media
 reference must appear once in source order within its modality in the returned
 `CompressionPrompt`. The same compression hooks construct and parse visual
 summaries. `compress_visual_history=False` disables visual summarization;
-`bounded_recent` uses this setting. If a batch must shrink
+If a batch must shrink
 to fit context, the builder runs again on that actual smaller batch. Parsers
 run on the Session loop and must be small and nonblocking. Both hooks are
 stateless, perform no I/O and must not retain input material. Selection hooks
@@ -541,7 +540,7 @@ stages:
 Pass the overlay with `vllm serve ... --omni --deploy-config /path/to/history.yaml`.
 The keys under `history_limits` are the keyword arguments of `HistoryLimits`.
 Omitting the policy selects `full_history`. Set `history_policy` to
-`bounded_recent` for clipping, or to `your_package.policy:YourPolicy` for
+`your_package.policy:YourPolicy` for
 a server-importable class with a no-argument constructor. Subclass
 `IncrementalHistoryPolicy` to reuse its selection and batching while
 overriding compression.
@@ -663,9 +662,11 @@ Dialogue failure feedback records the full public source references of the
 failed batch. Editing or deleting any captured source clears that feedback at
 history reconciliation; an unrelated append after the captured prefix does not
 reset the failed batch or its attempt limit. Dialogue and visual work have
-independent retry budgets. When a dialogue batch stalls, older images can
-still be summarized under image pressure or when original tokens exceed the
-shared trigger. The current input remains protected.
+independent retry budgets. If a frame batch stalls, complete dialogue turns
+before the first unresolved image can still be summarized. A question that
+needs that image waits. If a dialogue batch stalls, older images remain
+eligible under image pressure, outside the recent-message window, or when
+original tokens exceed the shared trigger. The current input stays protected.
 
 For experimental deployments, the server option
 `duplex_session.model_custom_options.history_summary_during_audio: true` lets
@@ -808,12 +809,19 @@ mixed messages use a neutral “original image omitted” marker, which remains 
 request. If current input plus memories exceeds capacity, the
 runtime removes dialogue memory and then oldest visual memories before failing
 the current request. It subsequently adds older whole turns while they fit.
-Image edits or deletions revoke derived visual memory and stale results. Worker
-cancellation joins decoding/rendering before another preparation can own its
-materials.
+Each visual summary records its exact image parts by Session source ID,
+revision and part index. Message positions supply display labels. For example,
+deleting one frame from a two-frame note revokes the note and makes the other
+frame available again. If the deleted frame was a standalone observation
+excluded from a dialogue summary, Qwen keeps the dialogue summary and locates
+its last covered message in the updated history. Until the new visual note
+commits, the foreground can include the remaining image without repeating
+summarized dialogue. Changes to dialogue evidence still revoke its summary.
+Cancellation joins decoding and rendering before another preparation can own
+the materials.
 
-The plugin separately provides Session image admission limits. `full_history`,
-`bounded_recent` and `incremental` default to 200 stored images / 32 MiB of encoded
+The plugin separately provides Session image admission limits. `full_history`
+and `incremental` default to 200 stored images / 32 MiB of encoded
 image URLs. Explicit `recent` retains the original Session defaults of 8 images /
 4 MiB, named
 `DEFAULT_IMAGE_HISTORY_MAX_ITEMS` and `DEFAULT_IMAGE_HISTORY_MAX_BYTES` in
@@ -823,7 +831,7 @@ memory derived from them. The visual preparation store has its own configurable
 image count, encoded PNG byte and decoded pixel byte bounds. These are not
 process RSS limits.
 
-`bounded_recent` and `incremental` accept text/audio/images and declared tools.
+`incremental` accepts text/audio/images and declared tools.
 See [tool result retention](#tool-result-retention) for the lifetime of settled calls.
 `full_history` and `recent` retain the original image/tool rendering path.
 
@@ -2608,16 +2616,17 @@ or emit another result event. History stays local to one session.
 
 | Path | When evidence becomes historical | How the next input is constructed |
 | --- | --- | --- |
-| Qwen incremental and bounded recent | The answer that used the result enters history | Replay the call and result as dialogue steps in that turn. Count their tokens when fitting or compressing the turn. |
+| Qwen incremental | The answer that used the result enters history | Replay the call and result as dialogue steps in that turn. Count their tokens when fitting or compressing the turn. |
 | JoyAI delegation | The existing ledger has recorded an answer | On a query with dialogue memory, include the last eight answered records as reference data. Keep pending delivery and chunk reuse independent. |
 | Venus native window | The source unit leaves the window | Rebuild after the preserved prefix with at most eight whole result frames and 1024 tokens total. The scheduler accounts for the change in archive length. Stage 0 reconstructs embeddings from session-local token IDs. |
 
-For Qwen incremental and bounded recent, an active tool result stays tied to
+For Qwen incremental, an active tool result stays tied to
 the Session source ID recorded when the call was published. A summarized or
 clipped frame can still be a valid source. Qwen inserts the call and result
 before any later original messages, even when the frame itself is absent.
-Even if compression has covered every original message, a pending result
-can start a follow-up. A capacity rejection leaves the result available for
+A pending result can supply the entire current input, even after compression
+covers every original message. In that case every earlier turn is optional
+when fitting the prompt. A capacity rejection leaves the result available for
 retry. A response that only calls another function passes the results on to
 the next response.
 

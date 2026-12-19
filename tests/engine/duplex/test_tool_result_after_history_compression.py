@@ -139,11 +139,10 @@ async def test_qwen_tools_follow_the_owning_dialogue_through_compression(monkeyp
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("policy", ["incremental", "bounded_recent"])
-async def test_qwen_multiple_calls_share_one_answer_and_clip_with_it(policy):
+async def test_qwen_multiple_calls_share_one_answer_and_clip_with_it():
     h = await open_qwen(extra_body={"function_call_interrupt_policy": "keep"})
     try:
-        owner = h.runner.plugin._history_runtime = runtime(policy, max_model_len=8192, recent_messages=32)
+        owner = h.runner.plugin._history_runtime = runtime(max_model_len=8192, recent_messages=32)
         await h.run(user_message("Compare stock."))
         for i in range(9):
             await _publish_call(h, f"stock-{i}", name="stock", arguments=json.dumps({"product": i}))

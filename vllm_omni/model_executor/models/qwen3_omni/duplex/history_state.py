@@ -273,7 +273,9 @@ class QwenHistoryState:
     snapshot: DuplexHistorySnapshot | None = None
     ledger: DuplexContextLedger | None = None
     sources: tuple[DuplexSourceRef, ...] = ()
-    processed_sources: tuple[DuplexSourceRef, ...] = ()
+    # A scan cursor can pass standalone frames and omitted turns. Only the
+    # ledger node identifies the evidence incorporated in dialogue memory.
+    scanned: tuple[DuplexSourceRef, ...] = ()
     generation: int = 0
     audio: list[RetainedAudio] = field(default_factory=list)
     # A borrowed Session view, not another accumulated transcript.
@@ -313,7 +315,7 @@ class QwenHistoryState:
     @property
     def processed(self) -> int:
         """Dialogue progress in Session positions, independent of image admission."""
-        return len(self.processed_sources)
+        return len(self.scanned)
 
     @property
     def foreground_start(self) -> int:
@@ -350,7 +352,7 @@ class QwenHistoryState:
             self.sources = source_refs(snapshot, *snapshot.source_ids)
         self.snapshot, self.ledger = snapshot, ledger
         if (self.summary_node_id is not None and not ledger.valid(self.summary_node_id)) or any(
-            not ledger.valid(node) for node in self.visual.nodes.values()
+            not ledger.valid(note.node_id) for note in self.visual.nodes.values()
         ):
             self.policy_cache_key = None
 
@@ -377,6 +379,27 @@ class QwenHistoryState:
             result.append(message)
         return tuple(result)
 
+    def _restore_progress(self, history: Sequence[Message]) -> None:
+        """Rebuild the cursor from surviving dialogue evidence after a prefix change."""
+        assert self.ledger is not None
+        node = self.ledger.get(self.summary_node_id) if self.summary_node_id is not None else None
+        self.generation += 1
+        self.partial = None
+        self.omissions.clear()
+        if node is not None:
+            evidence = set(node.sources)
+            end = max(i + 1 for i, ref in enumerate(self.sources) if ref in evidence)
+            # A new dialogue item inside the published prefix needs a fresh
+            # fold. Independent camera edits are repaired by visual memory.
+            previous = set(self.scanned)
+            if all(ref in previous or is_camera_observation(history[i]) for i, ref in enumerate(self.sources[:end])):
+                self.scanned = self.sources[:end]
+                return
+            self.ledger.remove(node.node_id)
+        self.summary_node_id = None
+        self.scanned = ()
+        self.counts["invalidations"] += 1
+
     def reconcile(self, history: Sequence[Message]) -> None:
         """Update Qwen progress using public source IDs and revisions.
 
@@ -390,17 +413,10 @@ class QwenHistoryState:
         retry = self.compression_retry
         if retry is not None and retry.sources and self.sources[: len(retry.sources)] != retry.sources:
             self.compression_retry = None
-        if (self.processed and self.sources[: self.processed] != self.processed_sources) or (
-            self.summary_node_id is not None and not self.ledger.valid(self.summary_node_id)
-        ):
-            if self.summary_node_id is not None:
-                self.ledger.remove(self.summary_node_id)
-            self.summary_node_id = None
-            self.processed_sources = ()
-            self.generation += 1
-            self.omissions.clear()
-            self.partial = None
-            self.counts["invalidations"] += 1
+        changed = self.sources[: self.processed] != self.scanned
+        invalid = self.summary_node_id is not None and not self.ledger.valid(self.summary_node_id)
+        if changed or invalid:
+            self._restore_progress(history)
         if self.partial is not None and self.sources[: self.partial.end] != self.partial.sources:
             self.partial = None
             self.generation += 1
@@ -525,7 +541,7 @@ class QwenHistoryState:
             self.omissions.append((work.start, work.end, omission))
             self.counts["omissions"] += 1
         self.partial = None
-        self.processed_sources = work.sources
+        self.scanned = work.sources
         self.prune_source_costs()
         self.generation += 1
         self.policy_cache_key = None

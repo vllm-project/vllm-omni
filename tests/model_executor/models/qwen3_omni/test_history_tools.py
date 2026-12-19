@@ -10,7 +10,7 @@ from tests.model_executor.models.qwen3_omni.test_duplex_plugin import _publish_c
 from tests.model_executor.models.qwen3_omni.test_history_policy import completion, runtime, sync_history
 from vllm_omni.engine.duplex.commands import AckPlayback, CancelResponse, CreateItem, CreateResponse
 from vllm_omni.engine.duplex.plugin import DuplexRuntimeConfigError
-from vllm_omni.model_executor.models.qwen3_omni.duplex.history_prompt import PromptGroup
+from vllm_omni.model_executor.models.qwen3_omni.duplex.history_prompt import PromptGroup, tool_messages
 from vllm_omni.model_executor.models.qwen3_omni.duplex.history_state import completed_history_end, turn_ranges
 from vllm_omni.model_executor.models.qwen3_omni.duplex.plugin import _tool_turn
 from vllm_omni.protocol.realtime.items import normalize_conversation_item
@@ -21,9 +21,9 @@ pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 def dialogue(result="first-result"):
     return [
         {"role": "user", "content": "Compare these cities."},
-        *_tool_turn(1, "call-a", "weather", '{"city":"Paris"}', result)["messages"],
+        *tool_messages(_tool_turn(1, "call-a", "weather", '{"city":"Paris"}', result)["exchange"]),
         {"role": "system", "content": "Use metric units."},
-        *_tool_turn(4, "call-b", "weather", '{"city":"Tokyo"}', "second-result")["messages"],
+        *tool_messages(_tool_turn(4, "call-b", "weather", '{"city":"Tokyo"}', "second-result")["exchange"]),
     ]
 
 
@@ -69,9 +69,8 @@ def test_invalid_tool_history_is_rejected_before_compression(message):
         runtime().validate_history([message])
 
 
-@pytest.mark.parametrize("policy", ["incremental", "bounded_recent"])
-def test_late_result_fits_without_unrelated_completed_turn(policy):
-    owner = runtime(policy, max_model_len=1024, max_dialogue_summary_tokens=128)
+def test_late_result_fits_without_unrelated_completed_turn():
+    owner = runtime(max_model_len=1024, max_dialogue_summary_tokens=128)
     state = owner.create_state()
     sync_history(
         state,
@@ -82,9 +81,10 @@ def test_late_result_fits_without_unrelated_completed_turn(policy):
             {"role": "assistant", "content": "story" * 1024},
         ],
     )
-    result = _tool_turn(1, "lookup-a", "lookup", "{}", "code-739")
-    result["source_id"] = state.snapshot.source_ids[0]
+    result = _tool_turn(1, "lookup-a", "lookup", "{}", "code-739", state.snapshot.source_ids[0])
     context = owner.foreground(state, {}, tool_followup=True)
+    assert context.current is None and len(context.history) == 2
+    assert all(group.messages for group in context.groups)
     prompt = owner.build_foreground(context, {"qwen_tool_turns": [result]}, 32)
     assert prompt["prompt"].count("code-739") == 1
     assert "story" not in prompt["prompt"]
