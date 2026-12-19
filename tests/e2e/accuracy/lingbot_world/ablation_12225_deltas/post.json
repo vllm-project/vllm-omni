@@ -1,0 +1,15 @@
+{
+ "mode": "post",
+ "package": "vllm_omni/diffusion/models/lingbot_world",
+ "base": {
+  "vllm_omni/diffusion/models/lingbot_world/pipeline.py": "ca93044ae19921e5d29370e73096715acac53c445946fe1f3d8bb8e3358da6f6",
+  "vllm_omni/diffusion/models/lingbot_world/transformer.py": "4625233a8129f87cbdac85a6fe1a30bfbcae1dd34cd89a83150a5169777804ef",
+  "vllm_omni/diffusion/models/lingbot_world/dmd_block.py": "dce51dcd130fda0cef5f52df16d9cadb2a1dcc67b7dc5078e96e5cd11bdb62a5"
+ },
+ "result": {
+  "vllm_omni/diffusion/models/lingbot_world/pipeline.py": "ca93044ae19921e5d29370e73096715acac53c445946fe1f3d8bb8e3358da6f6",
+  "vllm_omni/diffusion/models/lingbot_world/transformer.py": "4625233a8129f87cbdac85a6fe1a30bfbcae1dd34cd89a83150a5169777804ef",
+  "vllm_omni/diffusion/models/lingbot_world/dmd_block.py": "dce51dcd130fda0cef5f52df16d9cadb2a1dcc67b7dc5078e96e5cd11bdb62a5"
+ },
+ "edits": {}
+}

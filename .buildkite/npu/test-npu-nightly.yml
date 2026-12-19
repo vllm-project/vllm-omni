@@ -695,3 +695,15 @@ steps:
           - export ACC_BENCH_RESULT_DIR=tests/e2e/accuracy/results
           - buildkite-agent artifact download "tests/e2e/accuracy/results/lingbot_world/npu-capture/**" . --step lingbot-npu-nightly-accuracy-data || echo "Accuracy data download failed; each test will validate its required inputs"
           - pytest -sv tests/e2e/accuracy/lingbot_world/test_precision.py tests/e2e/accuracy/lingbot_world/test_wbench.py tests/e2e/accuracy/lingbot_world/test_vbench.py --lingbot-profile=tests/e2e/accuracy/lingbot_world/configs/npu.json --lingbot-generation=tests/e2e/accuracy/results/lingbot_world/npu-capture --lingbot-output=tests/e2e/accuracy/results/lingbot_world/npu --run-level full_model
+      - label: ":microscope: LingBot World · #12550 SP4 peak memory · 910B3"
+        key: lingbot-12225-ablation
+        source_file_dependencies: [lingbot_world_accuracy, ci_npu]
+        timeout_in_minutes: 180
+        depends_on: image-build-a2
+        mirror_hardwares: a2b3_npu_4
+        artifact_paths:
+          - "tests/e2e/accuracy/results/lingbot_world/npu-12225-peak/**/*"
+        commands:
+          - >-
+            python -m tests.e2e.accuracy.lingbot_world.peak
+            --output tests/e2e/accuracy/results/lingbot_world/npu-12225-peak
