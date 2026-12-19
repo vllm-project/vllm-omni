@@ -814,24 +814,24 @@ class MiniMaxH3ImagePipeline(
         sigma_values = torch.tensor(sigmas, dtype=torch.float32, device=self.device)
         deltas = sigma_values[:-1] - sigma_values[1:]
         adaln_steps = ()
-        if (self._prefill_adaln or self._online_adaln) and not reference_isolation_enabled(self.od_config):
-            adaln_steps = self.transformer.prefill_adaln_projections(
-                branch.unique_step_timesteps(
-                    t_video=1.0 - sigma,
-                    t_audio=1.0 - sigma,
-                    imgvid_cond_timestep=MINIMAX_H3_IMGVID_COND_TIMESTEP,
-                    audio_ref_cond_timestep=1.0,
-                )[0]
-                for sigma in sigmas[:num_steps]
-            )
-        refined_text = None
-        if self._reuse_refined_text:
-            if self.training or torch.is_grad_enabled():
-                raise ValueError("Refined text reuse requires eval and no_grad")
-            context = get_forward_context() if is_forward_context_available() else None
-            if context is None or not (context.attention_schedule or context.attention_sigma_schedule):
-                refined_text = MiniMaxH3RefinedText()
         try:
+            if (self._prefill_adaln or self._online_adaln) and not reference_isolation_enabled(self.od_config):
+                adaln_steps = self.transformer.prefill_adaln_projections(
+                    branch.unique_step_timesteps(
+                        t_video=1.0 - sigma,
+                        t_audio=1.0 - sigma,
+                        imgvid_cond_timestep=MINIMAX_H3_IMGVID_COND_TIMESTEP,
+                        audio_ref_cond_timestep=1.0,
+                    )[0]
+                    for sigma in sigmas[:num_steps]
+                )
+            refined_text = None
+            if self._reuse_refined_text:
+                if self.training or torch.is_grad_enabled():
+                    raise ValueError("Refined text reuse requires eval and no_grad")
+                context = get_forward_context() if is_forward_context_available() else None
+                if context is None or not (context.attention_schedule or context.attention_sigma_schedule):
+                    refined_text = MiniMaxH3RefinedText()
             with self.progress_bar(total=num_steps) as progress_bar:
                 for step in range(num_steps):
                     check_request_cancellation()
@@ -858,6 +858,9 @@ class MiniMaxH3ImagePipeline(
                     _euler_target_step(video_rows, velocity, n_cond, deltas[step])
                     progress_bar.update()
         finally:
+            adaln_cache = getattr(self.transformer, "adaln_cache", None)
+            if adaln_cache is not None:
+                adaln_cache.release_online_transient()
             minimax_h3_publish_denoise_progress(None, None, None)
         return video_rows[n_cond:]
 

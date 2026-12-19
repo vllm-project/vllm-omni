@@ -2,7 +2,10 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 import json
+import threading
+from collections.abc import Mapping
 from types import SimpleNamespace
+from typing import cast
 from unittest.mock import patch
 
 import pytest
@@ -457,3 +460,391 @@ def test_ordinary_load_finalizes_post_load_weights_once(monkeypatch):
 
     loader.load_model("cpu")
     assert stub.post_load_calls == 1
+
+
+@pytest.mark.parametrize(
+    ("dev_type", "dev_index"),
+    [("npu", None), ("npu", 1), ("musa", 0), ("xpu", None), ("privateuseone", 0)],
+)
+def test_online_adaln_non_cuda_device_stages_via_cpu_safe_open(tmp_path, monkeypatch, dev_type, dev_index):
+    """Verify non-CUDA devices open safetensors on CPU and reconstruct exact TP2 projections."""
+    import vllm.distributed as vllm_dist
+    import vllm.distributed.parallel_state as vllm_ps
+
+    class _CpuGroupHolder:
+        def __init__(self) -> None:
+            self.cpu_group = object()
+
+    class _FakeAcceleratorDevice:
+        def __init__(self, kind: str, index: int | None) -> None:
+            self.type = kind
+            self.index = index
+
+        def __str__(self) -> str:
+            return f"{self.type}:{self.index}" if self.index is not None else self.type
+
+    fake_dev = _FakeAcceleratorDevice(dev_type, dev_index)
+
+    class _AcceleratorProxyTensor:
+        def __init__(self, inner: torch.Tensor) -> None:
+            self._inner = inner
+            self.requires_grad = inner.requires_grad
+
+        @property
+        def device(self) -> _FakeAcceleratorDevice:
+            return fake_dev
+
+        @property
+        def shape(self) -> torch.Size:
+            return self._inner.shape
+
+        def detach(self) -> torch.Tensor:
+            return self._inner.detach()
+
+        @classmethod
+        def __torch_function__(cls, func, types, args=(), kwargs=None):
+            kwargs = {} if kwargs is None else dict(kwargs)
+            unwrapped = tuple(a._inner if isinstance(a, cls) else a for a in args)
+            return func(*unwrapped, **kwargs)
+
+    arch = _small_arch()
+    weights, refs = _make_adaln_weights(arch, seed=37)
+    weights_fp32 = {name: tensor.to(torch.float32) for name, tensor in weights.items()}
+    save_file(weights_fp32, str(tmp_path / "model.safetensors"))
+
+    opened_devices: list[str] = []
+    real_safe_open = adaln_cache_mod.safe_open
+
+    def strict_safe_open(path, *, framework="pt", device="cpu"):
+        opened_devices.append(str(device))
+        if device != "cpu":
+            raise RuntimeError(f"Non-CUDA accelerator must open safetensors on CPU, got {device!r}")
+        return real_safe_open(path, framework=framework, device=device)
+
+    active_rank = 0
+    recorded_transfers: dict[int, list[tuple[str, int | None, torch.dtype | None, tuple[int, ...]]]] = {0: [], 1: []}
+    real_to = torch.Tensor.to
+
+    def proxy_aware_to(self: torch.Tensor, *args, **kwargs):
+        target_dev = kwargs.get("device", args[0] if args else None)
+        if isinstance(target_dev, _FakeAcceleratorDevice):
+            target_dt = kwargs.get("dtype", args[1] if len(args) > 1 else None)
+            recorded_transfers[active_rank].append((target_dev.type, target_dev.index, target_dt, tuple(self.shape)))
+            if "device" in kwargs:
+                kwargs = {**kwargs, "device": torch.device("cpu")}
+            else:
+                args = (torch.device("cpu"), *args[1:])
+        return real_to(self, *args, **kwargs)
+
+    monkeypatch.setattr(adaln_cache_mod, "safe_open", strict_safe_open)
+    monkeypatch.setattr(adaln_cache_mod.torch, "is_autocast_enabled", lambda _dt: False)
+    monkeypatch.setattr(adaln_cache_mod.torch, "get_autocast_dtype", lambda _dt: torch.bfloat16)
+    monkeypatch.setattr(torch.Tensor, "to", proxy_aware_to)
+    monkeypatch.setattr(vllm_ps, "model_parallel_is_initialized", lambda: True)
+    monkeypatch.setattr(vllm_dist, "get_tensor_model_parallel_world_size", lambda: 2)
+    monkeypatch.setattr(vllm_ps, "get_tp_group", lambda: _CpuGroupHolder())
+    monkeypatch.setattr(dist_utils.dist, "all_reduce", lambda status, op, group: None)
+
+    t_cpu = torch.randn(2, arch.time_embed_dim, dtype=torch.float32)
+    t_accel = _AcceleratorProxyTensor(t_cpu)
+    embeddings = cast(Mapping[str, torch.Tensor], {"t2i": t_accel})
+
+    rank0_shards: dict[str, torch.Tensor] = {}
+    rank1_shards: dict[str, torch.Tensor] = {}
+    expected_shapes = [
+        (arch.adaln_out_features // 2, arch.time_embed_dim),
+        (arch.adaln_out_features // 2,),
+        (arch.adaln_out_features // 2, arch.time_embed_dim),
+        (arch.adaln_out_features // 2,),
+        (arch.final_adaln_out_features // 2, arch.time_embed_dim),
+        (arch.final_adaln_out_features // 2,),
+    ]
+
+    with torch.no_grad():
+        for rank, bucket in ((0, rank0_shards), (1, rank1_shards)):
+            active_rank = rank
+            monkeypatch.setattr(vllm_dist, "get_tensor_model_parallel_rank", lambda r=rank: r)
+
+            def record_shard(out: torch.Tensor, b=bucket) -> torch.Tensor:
+                b[f"call_{len(b)}"] = out
+                return out
+
+            monkeypatch.setattr(vllm_dist, "tensor_model_parallel_all_gather", record_shard)
+            c = MiniMaxH3RuntimeAdalnCache(online_checkpoint=True)
+            c.bind_online_checkpoint(tmp_path, num_layers=arch.num_layers)
+            c.prefill_online_plans(embeddings)
+            assert len(recorded_transfers[rank]) == len(expected_shapes)
+            assert [shape for *_meta, shape in recorded_transfers[rank]] == expected_shapes
+            assert all(
+                (dt_type, dt_idx, dt) == (dev_type, dev_index, torch.bfloat16)
+                for dt_type, dt_idx, dt, _shape in recorded_transfers[rank]
+            )
+
+        assert opened_devices and set(opened_devices) == {"cpu"}
+        prefixes = [
+            *(f"blocks.{i}.adaln_proj" for i in range(arch.num_layers)),
+            "final_layer.adaln_proj",
+        ]
+        silu_bf16 = F.silu(t_cpu).to(torch.bfloat16)
+        for idx, prefix in enumerate(prefixes):
+            w, b, _, _ = refs[prefix]
+            gathered = torch.cat((rank0_shards[f"call_{idx}"], rank1_shards[f"call_{idx}"]), dim=-1)
+            expected = F.linear(silu_bf16, w, b)
+            assert torch.equal(gathered, expected)
+
+
+def test_online_adaln_cold_prefill_and_cyclic_budget_avoid_overshoot(tmp_path, monkeypatch):
+    """Verify static row sizing bounds cold prefill and transient lifecycle without overshoot."""
+    arch = _small_arch()
+    weights, refs = _make_adaln_weights(arch, seed=41)
+    save_file(weights, str(tmp_path / "model.safetensors"))
+
+    one_plan_bytes = (arch.num_layers * arch.adaln_out_features + arch.final_adaln_out_features) * 2
+    budget_for_two = 2 * one_plan_bytes
+
+    cache = MiniMaxH3RuntimeAdalnCache(max_bytes=budget_for_two, online_checkpoint=True)
+    cache.bind_online_checkpoint(tmp_path, num_layers=arch.num_layers)
+    assert cache._online_row_bytes == one_plan_bytes
+
+    open_count = 0
+    real_safe_open = adaln_cache_mod.safe_open
+
+    def counting_safe_open(path, *args, **kwargs):
+        nonlocal open_count
+        open_count += 1
+        return real_safe_open(path, *args, **kwargs)
+
+    ref_weight_ids = {id(w) for w, *_ in refs.values()}
+    cache_linear_calls = 0
+    real_linear = torch.nn.functional.linear
+
+    def counting_linear(x, w, b=None):
+        nonlocal cache_linear_calls
+        if id(w) not in ref_weight_ids:
+            cache_linear_calls += 1
+        return real_linear(x, w, b)
+
+    monkeypatch.setattr(adaln_cache_mod, "safe_open", counting_safe_open)
+    monkeypatch.setattr(torch.nn.functional, "linear", counting_linear)
+
+    steps = {f"s{i}": torch.randn(1, arch.time_embed_dim, dtype=torch.float32) for i in range(4)}
+    with torch.no_grad():
+        cache.prefill_online_plans(steps)
+    assert cache._online_bytes == budget_for_two
+    assert len(cache._online_plans) == 2
+    assert cache._online_transient is None
+    assert open_count == 1
+    assert cache_linear_calls == 2 * (arch.num_layers + 1)
+
+    for idx, (digest, emb) in enumerate(steps.items()):
+        _assert_matches_dense(cache, arch, refs, emb, digest, expect_warm=(idx < 2))
+        assert cache._online_bytes <= budget_for_two
+    assert open_count == 3
+    assert cache_linear_calls == 4 * (arch.num_layers + 1)
+    assert cache._online_transient is not None and cache._online_transient[0][0] == "s3"
+
+    cache.release_online_transient()
+    assert cache._online_transient is None
+    assert cache._online_bytes == budget_for_two
+
+    with torch.no_grad():
+        cache.prefill_online_plans(steps)
+    assert open_count == 3
+    _assert_matches_dense(cache, arch, refs, steps["s0"], "s0", expect_warm=True)
+    _assert_matches_dense(cache, arch, refs, steps["s1"], "s1", expect_warm=True)
+    assert open_count == 3
+    assert cache._online_transient is None
+
+    _assert_matches_dense(cache, arch, refs, steps["s2"], "s2", expect_warm=False)
+    assert cache._online_transient is not None and cache._online_transient[0][0] == "s2"
+    cache.clear()
+    assert cache._online_bytes == 0 and cache._online_transient is None and not cache._online_plans
+
+
+def test_online_adaln_tp2_budget_overflow_keeps_ranks_lockstep(tmp_path, monkeypatch):
+    """Verify TP2 ranks execute identical collectives and warm hits under bounded budgets."""
+    import vllm.distributed as vllm_dist
+    import vllm.distributed.parallel_state as vllm_ps
+
+    class _CpuGroupHolder:
+        def __init__(self) -> None:
+            self.cpu_group = object()
+
+    arch = _small_arch()
+    weights, refs = _make_adaln_weights(arch, seed=43)
+    save_file(weights, str(tmp_path / "model.safetensors"))
+
+    one_plan_bytes = (arch.num_layers * arch.adaln_out_features + arch.final_adaln_out_features) * 2
+    num_projs = arch.num_layers + 1
+    monkeypatch.setattr(vllm_ps, "model_parallel_is_initialized", lambda: True)
+    monkeypatch.setattr(vllm_dist, "get_tensor_model_parallel_world_size", lambda: 2)
+    monkeypatch.setattr(vllm_ps, "get_tp_group", lambda: _CpuGroupHolder())
+    monkeypatch.setattr(dist_utils.dist, "all_reduce", lambda status, op, group: None)
+
+    steps = {f"step_{i}": torch.randn(1, arch.time_embed_dim, dtype=torch.float32) for i in range(3)}
+
+    for budget, expected_calls in ((one_plan_bytes, 5 * num_projs), (one_plan_bytes // 2, 6 * num_projs)):
+        caches = [
+            MiniMaxH3RuntimeAdalnCache(max_bytes=budget, online_checkpoint=True),
+            MiniMaxH3RuntimeAdalnCache(max_bytes=budget, online_checkpoint=True),
+        ]
+        for c in caches:
+            c.bind_online_checkpoint(tmp_path, num_layers=arch.num_layers)
+
+        rank_calls = [0, 0]
+        tls = threading.local()
+        barrier = threading.Barrier(2)
+        gather_slots: list[torch.Tensor | None] = [None, None]
+        worker_errors: list[BaseException] = []
+
+        def get_rank() -> int:
+            return int(tls.rank)
+
+        def lockstep_gather(t: torch.Tensor) -> torch.Tensor:
+            r = int(tls.rank)
+            rank_calls[r] += 1
+            gather_slots[r] = t
+            barrier.wait(timeout=10.0)
+            s0, s1 = gather_slots[0], gather_slots[1]
+            assert s0 is not None and s1 is not None
+            out = torch.cat((s0, s1), dim=-1)
+            barrier.wait(timeout=10.0)
+            return out
+
+        monkeypatch.setattr(vllm_dist, "get_tensor_model_parallel_rank", get_rank)
+        monkeypatch.setattr(vllm_dist, "tensor_model_parallel_all_gather", lockstep_gather)
+
+        def run_rank(r: int) -> None:
+            tls.rank = r
+            try:
+                with torch.no_grad():
+                    for _cycle in range(2):
+                        caches[r].prefill_online_plans(steps)
+                        for digest, emb in steps.items():
+                            caches[r].prepare(emb, digest=digest)
+                            silu_bf16 = F.silu(emb).to(torch.bfloat16)
+                            for layer_idx in range(arch.num_layers):
+                                prefix = f"blocks.{layer_idx}.adaln_proj"
+                                got = caches[r].lookup_online(f"{prefix}.linear", emb)
+                                w, b, _, _ = refs[prefix]
+                                assert torch.equal(got, F.linear(silu_bf16, w, b))
+                            got_final = caches[r].lookup_online("final_layer.adaln_proj.linear", emb)
+                            wf, bf, _, _ = refs["final_layer.adaln_proj"]
+                            assert torch.equal(got_final, F.linear(silu_bf16, wf, bf))
+                        caches[r].release_online_transient()
+                        assert caches[r]._online_transient is None
+                        assert caches[r]._online_bytes <= budget
+            except BaseException as exc:
+                worker_errors.append(exc)
+                barrier.abort()
+
+        threads = [threading.Thread(target=run_rank, args=(0,)), threading.Thread(target=run_rank, args=(1,))]
+        for th in threads:
+            th.start()
+        for th in threads:
+            th.join()
+        if worker_errors:
+            raise worker_errors[0]
+
+        assert rank_calls[0] == rank_calls[1] == expected_calls
+        assert set(caches[0]._online_plans.keys()) == set(caches[1]._online_plans.keys())
+
+
+def test_image_pipeline_denoise_releases_online_transient_on_exit(tmp_path):
+    """Verify MiniMaxH3ImagePipeline._denoise clears transient plans on normal and failing exits."""
+    from contextlib import nullcontext
+
+    from vllm_omni.diffusion.data import OmniDiffusionConfig
+    from vllm_omni.diffusion.forward_context import set_forward_context
+    from vllm_omni.diffusion.models.minimax_h3 import pipeline_minimax_h3_image as h3i
+    from vllm_omni.diffusion.models.minimax_h3.minimax_h3_transformer import MiniMaxH3AdalnStep
+
+    arch = _small_arch()
+    weights, _ = _make_adaln_weights(arch, seed=53)
+    save_file(weights, str(tmp_path / "model.safetensors"))
+    one_plan_bytes = (arch.num_layers * arch.adaln_out_features + arch.final_adaln_out_features) * 2
+
+    class _NoopProgressBar:
+        def update(self, *_args: object, **_kwargs: object) -> None:
+            return None
+
+    class _StubOnlineDiT:
+        def __init__(self, *, fail_mode: str | None = None) -> None:
+            self.adaln_cache = MiniMaxH3RuntimeAdalnCache(max_bytes=one_plan_bytes // 2, online_checkpoint=True)
+            self.adaln_cache.bind_online_checkpoint(tmp_path, num_layers=arch.num_layers)
+            self.fail_mode = fail_mode
+
+        def prepare_rope_table(self, *_args: object, **_kwargs: object) -> None:
+            return None
+
+        def prefill_adaln_projections(self, timestep_groups):
+            groups = list(timestep_groups)
+            steps = tuple(
+                MiniMaxH3AdalnStep(
+                    embedding=torch.full((1, arch.time_embed_dim), float(i + 1)),
+                    digest=f"step_{i}",
+                )
+                for i, _ in enumerate(groups)
+            )
+            self.adaln_cache.prefill_online_plans({s.digest: s.embedding for s in steps})
+            if self.fail_mode == "after_prefill":
+                raise RuntimeError("post-prefill error")
+            return steps
+
+        def __call__(self, *, pdd_step: int, adaln_step=None, **_kwargs: object):
+            assert adaln_step is not None
+            self.adaln_cache.prepare(adaln_step.embedding, key=adaln_step.digest)
+            _ = self.adaln_cache.lookup_online("blocks.0.adaln_proj.linear", adaln_step.embedding)
+            assert self.adaln_cache._online_transient is not None
+            if self.fail_mode == "mid_step" and pdd_step == 1:
+                raise RuntimeError("mid-denoise error")
+            if self.fail_mode == "aborted" and pdd_step == 1:
+                raise DiffusionRequestAbortedError("request aborted")
+            return torch.zeros((4, 96)), None
+
+    for fail_mode, exc_cls, exc_match in (
+        (None, None, None),
+        ("after_prefill", RuntimeError, "post-prefill error"),
+        ("mid_step", RuntimeError, "mid-denoise error"),
+        ("aborted", DiffusionRequestAbortedError, "request aborted"),
+    ):
+        dit = _StubOnlineDiT(fail_mode=fail_mode)
+        pipe = h3i.MiniMaxH3ImagePipeline.__new__(h3i.MiniMaxH3ImagePipeline)
+        torch.nn.Module.__init__(pipe)
+        pipe.device = torch.device("cpu")
+        pipe.transformer = dit
+        pipe.pdd_sigmas = (1.0, 0.7, 0.3, 0.0)
+        pipe._prefill_adaln = False
+        pipe._online_adaln = True
+        pipe._reuse_refined_text = False
+        pipe.od_config = OmniDiffusionConfig(model="dummy")
+        pipe.progress_bar = lambda total: nullcontext(_NoopProgressBar())
+
+        with set_forward_context(vllm_config=None, omni_diffusion_config=pipe.od_config), torch.no_grad():
+            if exc_cls is None:
+                out = pipe._denoise(
+                    hidden=torch.zeros((2, 64)),
+                    text_tags=torch.zeros((2,), dtype=torch.long),
+                    grids=[],
+                    anchors=torch.zeros((0, 96)),
+                    target_noise=torch.zeros((4, 96)),
+                    latent_h=4,
+                    latent_w=4,
+                    num_steps=3,
+                )
+                assert out.shape == (4, 96)
+            else:
+                assert exc_match is not None
+                with pytest.raises(exc_cls, match=exc_match):
+                    pipe._denoise(
+                        hidden=torch.zeros((2, 64)),
+                        text_tags=torch.zeros((2,), dtype=torch.long),
+                        grids=[],
+                        anchors=torch.zeros((0, 96)),
+                        target_noise=torch.zeros((4, 96)),
+                        latent_h=4,
+                        latent_w=4,
+                        num_steps=3,
+                    )
+        assert dit.adaln_cache._online_transient is None
+        assert dit.adaln_cache._online_bytes == 0
