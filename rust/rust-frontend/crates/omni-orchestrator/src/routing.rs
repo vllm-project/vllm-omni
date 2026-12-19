@@ -48,6 +48,43 @@ impl ClusterView {
     }
 }
 
+#[derive(Debug, Clone, Default)]
+pub(crate) struct SlotAddresses {
+    by_addr: [BTreeMap<String, u32>; Stage::COUNT],
+    by_slot: [BTreeMap<u32, String>; Stage::COUNT],
+}
+
+impl SlotAddresses {
+    pub fn observe(&mut self, view: &ClusterView) {
+        for stage in Stage::ALL {
+            let Some(attached) = view.attached.get(&stage.id()) else {
+                continue;
+            };
+            for (addr, &slot) in attached {
+                self.assign(stage, slot, addr);
+            }
+        }
+    }
+
+    fn assign(&mut self, stage: Stage, slot: u32, addr: &str) {
+        let by_addr = &mut self.by_addr[stage.index()];
+        if by_addr.get(addr) == Some(&slot) {
+            return;
+        }
+        let by_slot = &mut self.by_slot[stage.index()];
+        if let Some(previous) = by_addr.insert(addr.to_string(), slot) {
+            by_slot.remove(&previous);
+        }
+        if let Some(previous) = by_slot.insert(slot, addr.to_string()) {
+            by_addr.remove(&previous);
+        }
+    }
+
+    pub fn slot(&self, stage: Stage, addr: &str) -> Option<u32> {
+        self.by_addr[stage.index()].get(addr).copied()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Route {
     pub candidates: Vec<String>,
@@ -114,7 +151,6 @@ impl Router {
         }
     }
 
-    #[cfg(test)]
     pub fn binding(&self, stage: Stage, request: &str) -> Option<&str> {
         self.bindings[stage.index()]
             .get(request)
@@ -156,6 +192,31 @@ mod tests {
                 (1, "d".into(), 21),
             ],
         )
+    }
+
+    #[test]
+    fn slot_addresses_survive_detach_and_yield_to_reuse() {
+        let attach = |members: &[(&str, u32)]| {
+            ClusterView::new(
+                Vec::new(),
+                members.iter().map(|&(a, id)| (1, a.to_string(), id)),
+            )
+        };
+        let mut slots = SlotAddresses::default();
+        slots.observe(&attach(&[("x", 0)]));
+        slots.observe(&attach(&[]));
+        assert_eq!(slots.slot(Stage::One, "x"), Some(0));
+        assert_eq!(slots.slot(Stage::Zero, "x"), None);
+        slots.observe(&attach(&[("y", 0)]));
+        assert_eq!(slots.slot(Stage::One, "x"), None);
+        assert_eq!(slots.slot(Stage::One, "y"), Some(0));
+        slots.observe(&attach(&[("x", 0)]));
+        assert_eq!(slots.slot(Stage::One, "x"), Some(0));
+        assert_eq!(slots.slot(Stage::One, "y"), None);
+        slots.observe(&attach(&[("y", 1)]));
+        assert_eq!(slots.slot(Stage::One, "y"), Some(1));
+        assert_eq!(slots.slot(Stage::One, "x"), Some(0));
+        assert_eq!(slots.by_slot[Stage::One.index()].len(), 2);
     }
 
     #[test]

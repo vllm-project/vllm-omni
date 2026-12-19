@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::routing::{ClusterView, Router};
+use crate::routing::{ClusterView, Router, SlotAddresses};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(try_from = "u32", into = "u32")]
@@ -227,6 +227,7 @@ impl Request {
 #[derive(Debug, Clone, Default)]
 pub struct Orchestrator {
     router: Router,
+    slots: SlotAddresses,
     requests: BTreeMap<String, Request>,
 }
 
@@ -238,6 +239,7 @@ impl Orchestrator {
     pub fn with_cursors(cursors: impl IntoIterator<Item = (Stage, usize)>) -> Self {
         Self {
             router: Router::with_cursors(cursors),
+            slots: SlotAddresses::default(),
             requests: BTreeMap::new(),
         }
     }
@@ -254,6 +256,7 @@ impl Orchestrator {
 
     pub fn handle(&mut self, view: &ClusterView, event: Event) -> Vec<Action> {
         let mut out = Vec::new();
+        self.slots.observe(view);
         let phase = self.phase(event.id());
         match event {
             Event::Bind {
@@ -436,12 +439,19 @@ impl Orchestrator {
         else {
             unreachable!("aborted() is only called in the Aborting phase");
         };
+        let mut partial = partial.filter(|_| {
+            partial_eligible
+                && error.is_none()
+                && self
+                    .router
+                    .binding(Stage::One, &id)
+                    .is_some_and(|addr| self.slots.slot(Stage::One, addr).is_some())
+        });
         match error {
             None => self.finish(id.clone(), TerminalStatus::Cancelled, out),
             Some(_) => self.terminate(id.clone(), TerminalStatus::Failed, out),
         }
 
-        let mut partial = partial.filter(|_| partial_eligible && error.is_none());
         for waiter in waiters {
             let partial = partial.take();
             match waiter {

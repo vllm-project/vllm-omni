@@ -98,7 +98,16 @@ actions to `expected` only after the decision. Events and actions carry
 | `aborted` | Deliver the cancellation outcome, including any eligible partial output |
 
 An abort targets each pool. Whether a pool forwards the request to a worker depends
-on the local binding. An error during the second pool abort precedes resource
+on the local binding. The core keeps the last known input address for each stage-local
+replica slot. Every step's attachment table updates it, whichever request the event
+concerns. Detaching a client keeps the entry. Attaching a different address to the
+slot evicts the previous address, and re-attaching that address restores it. A Stage 1
+partial output is delivered only if the address that received the request still maps
+to a slot when `aborted` arrives. This matches how Python resolves the binding after
+the abort completes. The table grows with distinct slots, not with requests. Python
+rejects moving a still-mapped address to another slot, so no trace covers that case.
+
+An error during the second pool abort precedes resource
 release. The waiting caller still receives an error acknowledgement. The prototype
 cannot infer that Python released resources on this path. In this model,
 a subsequent cancel RPC receives the original error while cleanup is unresolved.

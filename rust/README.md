@@ -54,7 +54,8 @@ from it. The live test binds ephemeral TCP ports on the loopback interface.
 
 After the Cargo dependencies have been cached, `scripts/check.sh --offline`
 runs the Rust checks, CLI rejection tests and committed replays without fetching
-the Python source or running network tests. The full suite also regenerates the
+the Python source or running the live Python Coordinator test. Rust socket tests
+still require TCP loopback. The full suite also regenerates the
 reference in memory, checks the fixtures, and runs the opt-in ZMQ test explicitly. It separately regenerates the same seven scenarios using the parent checkout at HEAD. The comparison fails if the traced decisions change or the Python source files differ from their committed blobs.
 
 CI runs on pull requests touching the workspace or its workflow, and on matching
