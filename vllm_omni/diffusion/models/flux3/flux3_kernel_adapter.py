@@ -64,8 +64,10 @@ class Flux3KernelAdapter:
         return hidden_states
 
     def qkv_qknorm_rope(self, block: Any, prepared_input: Any, rope: Tensor) -> tuple[Tensor, Tensor, Tensor]:
-        hidden_states = prepared_input
-        qkv, _ = block.qkv(hidden_states)
+        qkv, _ = block.qkv(prepared_input)
+        return self.split_qkv_qknorm_rope(block, qkv, rope)
+
+    def split_qkv_qknorm_rope(self, block: Any, qkv: Tensor, rope: Tensor) -> tuple[Tensor, Tensor, Tensor]:
         q, k, v = qkv.chunk(3, dim=-1)
         q = q.unflatten(-1, (block.num_heads_local, block.head_dim))
         k = k.unflatten(-1, (block.num_kv_heads_local, block.head_dim))
