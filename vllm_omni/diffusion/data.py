@@ -2667,7 +2667,7 @@ class AttnQuantSpec:
 
 @dataclass
 class SageAttnSpec:
-    """Typed controls for SageAttention (``SAGE_ATTN``).
+    """Typed controls for SageAttention (``SAGE_ATTN`` and ``SAGE_ATTN_3``).
 
     On Intel XPU (Xe3P) via DeepKLOX, ``SAGE_ATTN`` runs SageAttention V2
     MXFP8 (``precision="mxfp8"``):
@@ -2678,13 +2678,26 @@ class SageAttnSpec:
     - ``smooth_v``: Subtract per-channel V mean before MXFP8 quantization and
       restore it on output (default ``True``).
     - ``rotation_seed``: Deterministic sign seed for ``qk_rotation`` (default ``42``).
+
+    ``SAGE_ATTN_3`` on Intel XPU (Xe3P) uses ``variant`` and ``hmt`` instead:
+
+    - ``variant``: SageAttention V3 variant. Currently only ``"hybrid"``
+      (MXFP4 Q/K + MXFP8 P/V) is supported.
+    - ``hmt``: Apply Hadamard rotation to Q/K before MXFP4 quantization
+      (default ``False``; supported for ``head_dim=128`` by the kernel).
+
+    Fields that do not apply to the selected backend are not serialized by
+    :meth:`AttentionSpec.backend_kwargs`.
     """
 
     qk_rotation: str = "auto"
     smooth_v: bool = True
     rotation_seed: int = 42
+    variant: str = "hybrid"
+    hmt: bool = False
 
     _VALID_QK_ROTATIONS = frozenset({"auto", "rh128", "none"})
+    _VALID_VARIANTS = frozenset({"hybrid"})
 
     def __post_init__(self) -> None:
         if not isinstance(self.qk_rotation, str):
@@ -2701,6 +2714,14 @@ class SageAttnSpec:
             raise ValueError(f"sage.smooth_v must be a boolean; got {self.smooth_v!r}.")
         if isinstance(self.rotation_seed, bool) or not isinstance(self.rotation_seed, int):
             raise ValueError(f"sage.rotation_seed must be an integer; got {self.rotation_seed!r}.")
+        if not isinstance(self.variant, str):
+            raise ValueError(f"sage.variant must be one of {sorted(self._VALID_VARIANTS)}; got {self.variant!r}.")
+        variant = self.variant.lower()
+        if variant not in self._VALID_VARIANTS:
+            raise ValueError(f"sage.variant={self.variant!r} unsupported; use one of {sorted(self._VALID_VARIANTS)}.")
+        self.variant = variant
+        if not isinstance(self.hmt, bool):
+            raise ValueError(f"sage.hmt must be a boolean; got {self.hmt!r}.")
 
 
 @dataclass
@@ -2915,10 +2936,10 @@ class AttentionSpec:
                 f"sparge is only supported by the SPARGE_ATTN backend, but backend={self.backend!r}. "
                 "Remove sparge or set backend to SPARGE_ATTN."
             )
-        if self.sage is not None and self.backend.upper() != "SAGE_ATTN":
+        if self.sage is not None and self.backend.upper() not in ("SAGE_ATTN", "SAGE_ATTN_3"):
             raise ValueError(
-                f"sage is only supported by the SAGE_ATTN backend, but backend={self.backend!r}. "
-                "Remove sage or set backend to SAGE_ATTN."
+                f"sage is only supported by the SAGE_ATTN and SAGE_ATTN_3 backends, but backend={self.backend!r}. "
+                "Remove sage or set backend to SAGE_ATTN or SAGE_ATTN_3."
             )
         if self.backend.upper() in BLOCK_SPARSE_BACKENDS:
             # Selecting the backend is the opt-in; without an explicit block the
@@ -2985,9 +3006,14 @@ class AttentionSpec:
                 kw["sparge_q_tile_override"] = sp.q_tile_override
         if self.sage is not None:
             sg = self.sage
-            kw["sage_qk_rotation"] = sg.qk_rotation
-            kw["sage_smooth_v"] = sg.smooth_v
-            kw["sage_rotation_seed"] = sg.rotation_seed
+            backend_upper = self.backend.upper()
+            if backend_upper == "SAGE_ATTN":
+                kw["sage_qk_rotation"] = sg.qk_rotation
+                kw["sage_smooth_v"] = sg.smooth_v
+                kw["sage_rotation_seed"] = sg.rotation_seed
+            elif backend_upper == "SAGE_ATTN_3":
+                kw["sage_variant"] = sg.variant
+                kw["sage_hmt"] = sg.hmt
         if self.block_sparse is not None:
             bs = self.block_sparse
             kw["sparsity"] = bs.sparsity

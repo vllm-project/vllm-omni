@@ -19,6 +19,7 @@ logger = init_logger(__name__)
 
 _XPU_XE3P_MIN_MAJOR_VERSION = 35
 _XPU_XE3P_SAGE_V2_HEAD_SIZES = (64, 128, 256)
+_XPU_XE3P_SAGE_V3_HEAD_SIZES = (128, 256)
 
 
 class XPUOmniPlatform(OmniPlatform, XPUPlatform):
@@ -99,6 +100,34 @@ class XPUOmniPlatform(OmniPlatform, XPUPlatform):
                     raise ValueError(
                         f"SAGE_ATTN was explicitly selected on Intel XPU (Xe3P) but head_size={head_size} "
                         f"is unsupported. Supported head sizes: {list(_XPU_XE3P_SAGE_V2_HEAD_SIZES)}. "
+                        "Select TORCH_SDPA or another backend."
+                    )
+            if backend_upper == "SAGE_ATTN_3":
+                if not cls._is_xe3p_capability(compute_capability):
+                    raise ValueError(
+                        "SAGE_ATTN_3 was explicitly selected on Intel XPU, but it requires an Xe3P device. "
+                        "Select TORCH_SDPA, FLASH_ATTN, or another backend."
+                    )
+                try:
+                    deepklox_mod = importlib.import_module("deepklox")
+                except ImportError as e:
+                    raise ImportError(
+                        "SAGE_ATTN_3 was explicitly selected on Intel XPU (Xe3P), but the deepklox "
+                        "package is not available. Install DeepKLOX (https://github.com/intel/DeepKLOX) "
+                        "with SageAttention V3 Hybrid enabled, or select a different backend."
+                    ) from e
+                if not callable(getattr(deepklox_mod, "sageattn_v3_hybrid", None)) or not hasattr(
+                    getattr(deepklox_mod, "_C", None), "sageattn_v3_hybrid"
+                ):
+                    raise ImportError(
+                        "SAGE_ATTN_3 was explicitly selected on Intel XPU (Xe3P), but the installed "
+                        "deepklox package does not expose SageAttention V3 Hybrid (sageattn_v3_hybrid). "
+                        "Rebuild DeepKLOX with SageAttention V3 Hybrid enabled, or select a different backend."
+                    )
+                if head_size > 0 and head_size not in _XPU_XE3P_SAGE_V3_HEAD_SIZES:
+                    raise ValueError(
+                        f"SAGE_ATTN_3 was explicitly selected on Intel XPU (Xe3P) but head_size={head_size} "
+                        f"is unsupported. Supported head sizes: {list(_XPU_XE3P_SAGE_V3_HEAD_SIZES)}. "
                         "Select TORCH_SDPA or another backend."
                     )
             cls.validate_diffusion_attn_backend(backend_upper)

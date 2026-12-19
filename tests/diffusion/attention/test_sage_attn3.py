@@ -4,6 +4,7 @@
 import importlib
 import sys
 import types
+from importlib.machinery import ModuleSpec
 
 import pytest
 import torch
@@ -23,6 +24,17 @@ def load_sage_attn3_module(monkeypatch: pytest.MonkeyPatch, kernel_impl):
     monkeypatch.setitem(sys.modules, "sageattn3", fake_module)
     monkeypatch.delitem(sys.modules, SAGE_ATTN3_MODULE, raising=False)
     return importlib.import_module(SAGE_ATTN3_MODULE)
+
+
+def _make_fake_deepklox(*, with_v3_hybrid: bool = True) -> types.ModuleType:
+    pkg = types.ModuleType("deepklox")
+    pkg.__spec__ = ModuleSpec("deepklox", loader=None)
+    c_mod = types.ModuleType("deepklox._C")
+    if with_v3_hybrid:
+        setattr(pkg, "sageattn_v3_hybrid", lambda *args, **kwargs: None)
+        setattr(c_mod, "sageattn_v3_hybrid", lambda *args, **kwargs: None)
+    setattr(pkg, "_C", c_mod)
+    return pkg
 
 
 def test_sage_attn3_forward_uses_blackwell_layout(monkeypatch: pytest.MonkeyPatch):
@@ -384,3 +396,505 @@ def test_sage3_mask_inspection_returns_unsupported(monkeypatch, variant):
     assert result.requested_support(context).status is SupportStatus.UNSUPPORTED
     with pytest.raises(ValueError, match="does not support attn_mask"):
         impl.forward_cuda(q, q, q, metadata)
+
+
+@pytest.fixture
+def sage_attn3_xpu(monkeypatch: pytest.MonkeyPatch):
+    from vllm_omni.platforms import current_omni_platform
+
+    monkeypatch.setattr(current_omni_platform, "is_xpu", lambda: False)
+    monkeypatch.setattr(current_omni_platform, "is_cuda", lambda: False)
+    monkeypatch.setitem(sys.modules, "sageattn3", None)
+    pkg = _make_fake_deepklox(with_v3_hybrid=True)
+    monkeypatch.setitem(sys.modules, "deepklox", pkg)
+    monkeypatch.delitem(sys.modules, SAGE_ATTN3_MODULE, raising=False)
+    module = importlib.import_module(SAGE_ATTN3_MODULE)
+    monkeypatch.setattr(module, "xpu_deepklox_sageattn_v3_hybrid", getattr(pkg, "sageattn_v3_hybrid"))
+    monkeypatch.setattr(module, "_is_xpu_xe3p_device", lambda device=None: True)
+    monkeypatch.setattr(
+        module,
+        "_sage3_xpu_kernel_variant",
+        lambda query: module._XPU_DEEPKLOX_SAGE_V3_KERNEL_VARIANT,
+    )
+    monkeypatch.setattr(
+        module.SageAttention3Impl,
+        "_should_use_xpu_deepklox",
+        lambda self, query: self._xpu_is_xe3p,
+    )
+    yield module, pkg
+    sys.modules.pop(SAGE_ATTN3_MODULE, None)
+
+
+def _reference_attention_nhd_bf16(q, k, v, *, scale, attn_mask=None):
+    out = torch.nn.functional.scaled_dot_product_attention(
+        q.float().transpose(1, 2),
+        k.float().transpose(1, 2),
+        v.float().transpose(1, 2),
+        attn_mask=attn_mask,
+        is_causal=False,
+        scale=scale,
+    )
+    return out.transpose(1, 2).to(torch.bfloat16)
+
+
+def test_sage3_xpu_backend_contract(sage_attn3_xpu):
+    from vllm_omni.diffusion.attention.contracts import validate_strategy_attention
+    from vllm_omni.diffusion.data import AttentionSpec, SageAttnSpec
+
+    module, _ = sage_attn3_xpu
+    backend = module.SageAttention3Backend
+    assert backend.strategy_capabilities is not None
+    assert backend.strategy_capabilities.local_execution is True
+    assert backend.supports_prefix_kv_slicing is True
+    assert backend.supported_platforms == ("cuda", "xpu")
+    spec = AttentionSpec(backend="SAGE_ATTN_3", sage=SageAttnSpec(variant="hybrid", hmt=True))
+    validate_strategy_attention(spec, backend)
+
+
+def test_sage3_xpu_parses_variant_and_hmt(sage_attn3_xpu):
+    module, _ = sage_attn3_xpu
+    impl = module.SageAttention3Impl(4, 128, 128**-0.5, backend_kwargs={"sage_variant": "HYBRID", "sage_hmt": True})
+    assert impl.variant == "hybrid"
+    assert impl.hmt is True
+
+    default_impl = module.SageAttention3Impl(4, 128, 128**-0.5)
+    assert default_impl.variant == "hybrid"
+    assert default_impl.hmt is False
+
+
+@pytest.mark.parametrize("variant", ["pure", "phhybrid", "unknown", "", 123, None])
+def test_sage3_xpu_rejects_unsupported_variants(sage_attn3_xpu, variant):
+    module, _ = sage_attn3_xpu
+    with pytest.raises(ValueError, match="unsupported sage_variant"):
+        module.SageAttention3Impl(4, 128, 128**-0.5, backend_kwargs={"sage_variant": variant})
+
+
+@pytest.mark.parametrize("hmt", ["true", 1, None])
+def test_sage3_xpu_rejects_invalid_hmt(sage_attn3_xpu, hmt):
+    module, _ = sage_attn3_xpu
+    with pytest.raises(ValueError, match="sage_hmt must be a boolean"):
+        module.SageAttention3Impl(4, 128, 128**-0.5, backend_kwargs={"sage_hmt": hmt})
+
+
+def test_sage3_xpu_caches_xe3p_in_init_and_forward_does_not_query(sage_attn3_xpu, monkeypatch):
+    module, pkg = sage_attn3_xpu
+    queries = []
+    monkeypatch.setattr(module, "_is_xpu_xe3p_device", lambda device=None: queries.append(device) or True)
+    setattr(pkg, "sageattn_v3_hybrid", lambda q, k, v, **kwargs: torch.zeros_like(q))
+    impl = module.SageAttention3Impl(4, 128, 128**-0.5)
+    assert impl._xpu_is_xe3p is True
+    assert queries == [None]
+
+    platform = module.current_omni_platform
+    monkeypatch.setattr(platform, "is_xpu", lambda: pytest.fail("forward queried platform"))
+    monkeypatch.setattr(platform, "is_xe3p", lambda *args, **kwargs: pytest.fail("forward queried Xe3P"), raising=False)
+    q, k, v = (torch.randn(1, 8, 4, 128, dtype=torch.bfloat16) for _ in range(3))
+
+    out = impl.forward_xpu(q, k, v)
+
+    assert out.shape == q.shape and out.dtype == torch.bfloat16
+    assert queries == [None]
+
+
+@pytest.mark.parametrize(("head_size", "hmt"), [(128, False), (128, True), (256, False)])
+def test_sage3_xpu_v3_hybrid_dispatch_compile_and_opcheck(sage_attn3_xpu, tmp_path, head_size, hmt):
+    module, pkg = sage_attn3_xpu
+    marker = tmp_path / "v3_hybrid_kernel"
+    marker.write_text("loaded")
+    calls = []
+
+    def kernel(q, k, v, *, tensor_layout, return_lse, valid_kv_len, hmt):
+        assert marker.read_text() == "loaded"
+        assert tensor_layout == "NHD"
+        assert return_lse is False
+        assert q.dtype == k.dtype == v.dtype == torch.bfloat16
+        for tensor in (q, k, v):
+            assert tensor.stride(-1) == 1
+            assert tensor.data_ptr() % 8 == 0
+            for dim in range(tensor.ndim - 1):
+                if tensor.shape[dim] > 1:
+                    assert (tensor.stride(dim) * 2) % 8 == 0
+        calls.append((q.shape, k.shape, v.shape, valid_kv_len, hmt))
+        return _reference_attention_nhd_bf16(q, k, v, scale=head_size**-0.5)
+
+    setattr(pkg, "sageattn_v3_hybrid", kernel)
+    impl = module.SageAttention3Impl(
+        num_heads=4,
+        head_size=head_size,
+        softmax_scale=head_size**-0.5,
+        backend_kwargs={"sage_variant": "hybrid", "sage_hmt": hmt},
+    )
+    # Transposed Q and a B=1 sliced K/V view exercise aligned non-canonical
+    # strides with Sq != Skv.
+    q = torch.randn(1, 4, 5, head_size, dtype=torch.bfloat16).transpose(1, 2)
+    k = torch.randn(1, 12, 4, head_size, dtype=torch.bfloat16)[:, :8]
+    v = torch.randn(1, 12, 4, head_size, dtype=torch.bfloat16)[:, :8]
+    before = [t.clone() for t in (q, k, v)]
+
+    eager = impl.forward_xpu(q, k, v)
+    torch.compiler.reset()
+    try:
+        compiled = torch.compile(impl.forward_xpu, fullgraph=True)
+        actual = compiled(q, k, v)
+    finally:
+        torch.compiler.reset()
+
+    assert actual.shape == q.shape
+    assert actual.dtype == torch.bfloat16
+    assert actual.is_contiguous()
+    torch.testing.assert_close(actual, eager, atol=1e-3, rtol=1e-3)
+    assert calls == [(q.shape, k.shape, v.shape, None, hmt)] * 2
+    for current, original in zip((q, k, v), before):
+        torch.testing.assert_close(current, original, atol=0, rtol=0)
+
+    if head_size == 128 and not hmt:
+        checks = torch.library.opcheck(
+            module._xpu_deepklox_sage_v3_hybrid_op.default,
+            (q, k, v, -1, hmt),
+            test_utils=("test_schema", "test_faketensor"),
+        )
+        assert all(value == "SUCCESS" for value in checks.values())
+
+
+def test_sage3_xpu_valid_kv_length_uses_native_arg_without_slicing(sage_attn3_xpu):
+    module, pkg = sage_attn3_xpu
+    seen = []
+
+    def kernel(q, k, v, *, tensor_layout, return_lse, valid_kv_len, hmt):
+        seen.append((q.shape, k.shape, v.shape, valid_kv_len, hmt))
+        mask = (torch.arange(k.shape[1]) < valid_kv_len)[None, None, None, :]
+        return _reference_attention_nhd_bf16(q, k, v, scale=128**-0.5, attn_mask=mask)
+
+    setattr(pkg, "sageattn_v3_hybrid", kernel)
+    torch.manual_seed(0)
+    q = torch.randn(1, 5, 4, 128, dtype=torch.bfloat16)
+    k = torch.randn(1, 12, 4, 128, dtype=torch.bfloat16)
+    v = torch.randn(1, 12, 4, 128, dtype=torch.bfloat16)
+    impl = module.SageAttention3Impl(4, 128, 128**-0.5)
+    metadata = AttentionMetadata(extra={"valid_kv_length": 9})
+
+    output = impl.forward_xpu(q, k, v, metadata)
+    torch.compiler.reset()
+    try:
+        compiled = torch.compile(impl.forward_xpu, fullgraph=True)
+        actual = compiled(q, k, v, metadata)
+    finally:
+        torch.compiler.reset()
+
+    expected_call = (q.shape, k.shape, v.shape, 9, False)
+    assert seen == [expected_call, expected_call]
+    torch.testing.assert_close(actual, output, atol=1e-3, rtol=1e-3)
+    mask = (torch.arange(12) < 9)[None, None, None, :]
+    expected = _reference_attention_nhd_bf16(q, k, v, scale=128**-0.5, attn_mask=mask)
+    torch.testing.assert_close(output, expected, atol=1e-3, rtol=1e-3)
+
+
+def test_sage3_xpu_valid_kv_length_equal_to_kv_len_is_unset(sage_attn3_xpu):
+    module, pkg = sage_attn3_xpu
+    seen = []
+
+    def kernel(q, k, v, *, tensor_layout, return_lse, valid_kv_len, hmt):
+        seen.append(valid_kv_len)
+        return _reference_attention_nhd_bf16(q, k, v, scale=128**-0.5)
+
+    setattr(pkg, "sageattn_v3_hybrid", kernel)
+    impl = module.SageAttention3Impl(4, 128, 128**-0.5)
+    q, k, v = (torch.randn(1, 8, 4, 128, dtype=torch.bfloat16) for _ in range(3))
+
+    impl.forward_xpu(q, k, v, AttentionMetadata(extra={"valid_kv_length": 8}))
+    impl.forward_xpu(q, k, v)
+
+    assert seen == [None, None]
+
+
+@pytest.mark.parametrize("valid_kv_length", [True, "9", 1.5, 0, -1, 13])
+def test_sage3_xpu_rejects_invalid_valid_kv_length(sage_attn3_xpu, valid_kv_length):
+    from vllm_omni.diffusion.attention.capabilities import ExecutionContext, SupportStatus
+
+    module, _ = sage_attn3_xpu
+    impl = module.SageAttention3Impl(4, 128, 128**-0.5)
+    q, k, v = (torch.randn(1, 12, 4, 128, dtype=torch.bfloat16) for _ in range(3))
+    metadata = AttentionMetadata(extra={"valid_kv_length": valid_kv_length})
+
+    result = impl.resolve_execution_path(ExecutionContext(platform="xpu"), q, k, v, metadata)
+    assert result.support.status is SupportStatus.UNSUPPORTED
+    assert "valid_kv_length" in result.support.reason
+    with pytest.raises(ValueError, match="valid_kv_length"):
+        impl.forward_xpu(q, k, v, metadata)
+
+
+def test_sage3_xpu_rejects_valid_kv_length_with_causal(sage_attn3_xpu):
+    from vllm_omni.diffusion.attention.capabilities import ExecutionContext, SupportStatus
+
+    module, _ = sage_attn3_xpu
+    impl = module.SageAttention3Impl(4, 128, 128**-0.5, causal=True)
+    q, k, v = (torch.randn(1, 12, 4, 128, dtype=torch.bfloat16) for _ in range(3))
+    metadata = AttentionMetadata(extra={"valid_kv_length": 9})
+
+    result = impl.resolve_execution_path(ExecutionContext(platform="xpu"), q, k, v, metadata)
+    assert result.support.status is SupportStatus.UNSUPPORTED
+    assert "causal" in result.support.reason
+    with pytest.raises(ValueError, match="causal"):
+        impl.forward_xpu(q, k, v, metadata)
+
+
+def test_sage3_xpu_alignment_avoids_copy_for_aligned_views(sage_attn3_xpu):
+    module, pkg = sage_attn3_xpu
+    seen_ptrs = []
+
+    def kernel(q, k, v, *, tensor_layout, return_lse, valid_kv_len, hmt):
+        seen_ptrs.append((q.data_ptr(), k.data_ptr(), v.data_ptr()))
+        return _reference_attention_nhd_bf16(q, k, v, scale=128**-0.5)
+
+    setattr(pkg, "sageattn_v3_hybrid", kernel)
+    impl = module.SageAttention3Impl(4, 128, 128**-0.5)
+    q = torch.randn(1, 4, 8, 128, dtype=torch.bfloat16).transpose(1, 2)
+    k = torch.randn(1, 12, 4, 128, dtype=torch.bfloat16)[:, :9]
+    v = torch.randn(1, 12, 4, 128, dtype=torch.bfloat16)[:, :9]
+
+    impl.forward_xpu(q, k, v)
+
+    assert seen_ptrs == [(q.data_ptr(), k.data_ptr(), v.data_ptr())]
+
+
+@pytest.mark.parametrize("case", ["base_offset", "head_stride", "pitch"])
+def test_sage3_xpu_alignment_clones_unaligned_views(sage_attn3_xpu, case):
+    module, pkg = sage_attn3_xpu
+    seen = []
+
+    def kernel(q, k, v, *, tensor_layout, return_lse, valid_kv_len, hmt):
+        for tensor in (q, k, v):
+            assert tensor.stride(-1) == 1
+            assert tensor.data_ptr() % 8 == 0
+            for dim in range(tensor.ndim - 1):
+                if tensor.shape[dim] > 1:
+                    assert (tensor.stride(dim) * 2) % 8 == 0
+        seen.append((q.data_ptr(), k.data_ptr(), v.data_ptr()))
+        return _reference_attention_nhd_bf16(q, k, v, scale=128**-0.5)
+
+    setattr(pkg, "sageattn_v3_hybrid", kernel)
+    impl = module.SageAttention3Impl(4, 128, 128**-0.5)
+    if case == "base_offset":
+        flat = torch.randn(1, 12 * 4 * 128 + 1, dtype=torch.bfloat16)
+        q = flat[:, 1:].view(1, 12, 4, 128)
+    elif case == "head_stride":
+        q = torch.randn(1, 12, 4, 256, dtype=torch.bfloat16)[..., ::2]
+    else:
+        q = torch.randn(1, 12, 4, 130, dtype=torch.bfloat16)[..., :128]
+    k = torch.randn(1, 12, 4, 128, dtype=torch.bfloat16)
+    v = torch.randn(1, 12, 4, 128, dtype=torch.bfloat16)
+    before = q.clone()
+
+    output = impl.forward_xpu(q, k, v)
+
+    assert seen[0][0] != q.data_ptr()
+    assert seen[0][1] == k.data_ptr()
+    assert seen[0][2] == v.data_ptr()
+    torch.testing.assert_close(q, before, atol=0, rtol=0)
+    expected = _reference_attention_nhd_bf16(q, k, v, scale=128**-0.5)
+    torch.testing.assert_close(output, expected, atol=1e-3, rtol=1e-3)
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "batch",
+        "dtype_fp16",
+        "dtype_fp32",
+        "head_dim",
+        "causal",
+        "dropout",
+        "gqa",
+        "kv_shape",
+        "head_dim_mismatch",
+        "zero_dim",
+    ],
+)
+def test_sage3_xpu_rejects_unsupported_geometry(sage_attn3_xpu, case):
+    from vllm_omni.diffusion.attention.capabilities import ExecutionContext, SupportStatus
+
+    module, _ = sage_attn3_xpu
+    batch = 2 if case == "batch" else 1
+    dtype = torch.bfloat16
+    if case == "dtype_fp16":
+        dtype = torch.float16
+    elif case == "dtype_fp32":
+        dtype = torch.float32
+    head_size = 64 if case == "head_dim" else 128
+    causal = case == "causal"
+    dropout_p = 0.1 if case == "dropout" else 0.0
+    q_heads = 4
+    kv_heads = 2 if case == "gqa" else 4
+    q = torch.randn(batch, 8, q_heads, head_size, dtype=dtype)
+    k = torch.randn(batch, 8, kv_heads, head_size, dtype=dtype)
+    v = k.clone()
+    if case == "kv_shape":
+        v = v[:, :6]
+    elif case == "head_dim_mismatch":
+        k = k[..., :64]
+        v = v[..., :64]
+    elif case == "zero_dim":
+        q = q[:, :0]
+        k = k[:, :0]
+        v = v[:, :0]
+    impl = module.SageAttention3Impl(q_heads, head_size, head_size**-0.5, causal=causal, dropout_p=dropout_p)
+
+    result = impl.resolve_execution_path(ExecutionContext(platform="xpu"), q, k, v, None)
+    assert result.support.status is SupportStatus.UNSUPPORTED
+    error = NotImplementedError if case == "gqa" else ValueError
+    with pytest.raises(error):
+        impl.forward_xpu(q, k, v)
+
+
+def test_sage3_xpu_rejects_non_xe3p_forward(sage_attn3_xpu, monkeypatch):
+    module, _ = sage_attn3_xpu
+    monkeypatch.setattr(module.SageAttention3Impl, "_should_use_xpu_deepklox", lambda self, query: False)
+    impl = module.SageAttention3Impl(4, 128, 128**-0.5)
+    q, k, v = (torch.randn(1, 8, 4, 128, dtype=torch.bfloat16) for _ in range(3))
+
+    with pytest.raises(NotImplementedError, match="Xe3P"):
+        impl.forward_xpu(q, k, v)
+
+
+def test_sage3_xpu_missing_deepklox_dependency(sage_attn3_xpu, monkeypatch):
+    from vllm_omni.diffusion.attention.capabilities import ExecutionContext, SupportStatus
+
+    module, _ = sage_attn3_xpu
+    monkeypatch.setattr(module, "xpu_deepklox_sageattn_v3_hybrid", None)
+    impl = module.SageAttention3Impl(4, 128, 128**-0.5)
+    q, k, v = (torch.randn(1, 8, 4, 128, dtype=torch.bfloat16) for _ in range(3))
+
+    result = impl.resolve_execution_path(ExecutionContext(platform="xpu"), q, k, v, None)
+    assert result.support.status is SupportStatus.UNSUPPORTED
+    assert "deepklox" in result.support.reason
+    with pytest.raises(ImportError, match="requires DeepKLOX"):
+        impl.forward_xpu(q, k, v)
+
+
+def test_sage3_xpu_validate_available(sage_attn3_xpu, monkeypatch):
+    module, pkg = sage_attn3_xpu
+    platform = module.current_omni_platform
+    monkeypatch.setattr(platform, "is_xpu", lambda: True)
+    monkeypatch.setattr(platform, "is_xe3p", lambda device_id=None: True, raising=False)
+
+    monkeypatch.setitem(sys.modules, "deepklox", pkg)
+    module.SageAttention3Backend.validate_available()
+
+    monkeypatch.setitem(sys.modules, "deepklox", _make_fake_deepklox(with_v3_hybrid=False))
+    with pytest.raises(ImportError, match="sageattn_v3_hybrid"):
+        module.SageAttention3Backend.validate_available()
+
+    monkeypatch.setitem(sys.modules, "deepklox", None)
+    with pytest.raises(ImportError, match="DeepKLOX"):
+        module.SageAttention3Backend.validate_available()
+
+    monkeypatch.setattr(platform, "is_xe3p", lambda device_id=None: False, raising=False)
+    with pytest.raises(ValueError, match="Xe3P"):
+        module.SageAttention3Backend.validate_available()
+
+
+def test_sage3_cuda_validate_available(sage_attn3_xpu, monkeypatch):
+    module, _ = sage_attn3_xpu
+    platform = module.current_omni_platform
+    monkeypatch.setattr(platform, "is_xpu", lambda: False)
+    monkeypatch.setattr(platform, "is_cuda", lambda: True)
+    imported = []
+    monkeypatch.setattr(module.importlib, "import_module", lambda name: imported.append(name) or object())
+
+    module.SageAttention3Backend.validate_available()
+
+    assert imported == ["sageattn3"]
+
+    def _missing(name):
+        raise ImportError(f"{name} not installed")
+
+    monkeypatch.setattr(module.importlib, "import_module", _missing)
+    with pytest.raises(ImportError, match="sageattn3"):
+        module.SageAttention3Backend.validate_available()
+
+
+def test_sage3_xpu_execution_path_contract(sage_attn3_xpu):
+    from vllm_omni.diffusion.attention.capabilities import (
+        CompilationMode,
+        ExecutionContext,
+        SupportStatus,
+    )
+
+    module, _ = sage_attn3_xpu
+    impl = module.SageAttention3Impl(4, 128, 128**-0.5)
+    q, k, v = (torch.empty(1, 8, 4, 128, dtype=torch.bfloat16) for _ in range(3))
+    context = ExecutionContext(platform="xpu", require_fullgraph=True)
+
+    result = impl.resolve_execution_path(context, q, k, v, None)
+    assert result.backend == "SAGE_ATTN_3" and result.path == "sage3_dense"
+    assert result.kernel_variant == module._XPU_DEEPKLOX_SAGE_V3_KERNEL_VARIANT
+    assert result.support.status is SupportStatus.SUPPORTED
+    assert result.compilation_mode is CompilationMode.CUSTOM_OP
+    assert result.requested_support(context).status is SupportStatus.SUPPORTED
+
+    metadata = AttentionMetadata(extra={"valid_kv_length": 6})
+    assert impl.resolve_execution_path(context, q, k, v, metadata).support.status is SupportStatus.SUPPORTED
+
+
+def test_sage3_xpu_execution_path_xe2_and_boundaries(sage_attn3_xpu, monkeypatch):
+    from dataclasses import replace
+
+    from vllm_omni.diffusion.attention.backends.abstract import PackedPaddingMetadata
+    from vllm_omni.diffusion.attention.capabilities import (
+        ExecutionContext,
+        OuterBoundary,
+        ParallelStrategy,
+        SupportStatus,
+    )
+
+    module, _ = sage_attn3_xpu
+    impl = module.SageAttention3Impl(4, 128, 128**-0.5)
+    q, k, v = (torch.empty(1, 8, 4, 128, dtype=torch.bfloat16) for _ in range(3))
+    context = ExecutionContext(platform="xpu", require_fullgraph=True)
+
+    monkeypatch.setattr(module, "_sage3_xpu_kernel_variant", lambda query: None)
+    xe2 = impl.resolve_execution_path(context, q, k, v, None)
+    assert xe2.support.status is SupportStatus.UNMIGRATED
+    monkeypatch.setattr(
+        module,
+        "_sage3_xpu_kernel_variant",
+        lambda query: module._XPU_DEEPKLOX_SAGE_V3_KERNEL_VARIANT,
+    )
+
+    for change in (
+        {"paged_kv": True},
+        {"parallel_strategy": ParallelStrategy.ULYSSES},
+        {"parallel_strategy": ParallelStrategy.RING},
+        {"outer_boundaries": frozenset({OuterBoundary.HSDP})},
+    ):
+        changed = replace(context, **change)
+        result = impl.resolve_execution_path(changed, q, k, v, None)
+        assert result.support.status is SupportStatus.UNMIGRATED
+        assert result.requested_support(changed).status is SupportStatus.UNSUPPORTED
+    for metadata in (
+        AttentionMetadata(extra={"cu_seqlens_q": torch.tensor([0, 8])}),
+        AttentionMetadata(packed_padding=PackedPaddingMetadata(8, 8, torch.tensor([0, 8]), torch.tensor([0, 8]))),
+        AttentionMetadata(full_attn_spans=[[(0, 8)]]),
+        AttentionMetadata(extra={"kv_cache_dtype": "fp8"}),
+    ):
+        assert impl.resolve_execution_path(context, q, k, v, metadata).support.status is SupportStatus.UNMIGRATED
+
+
+def test_sage3_cuda_valid_kv_length_slices_prefix(monkeypatch):
+    calls = []
+
+    def kernel(q, k, v, is_causal=False):
+        calls.append((q.shape, k.shape, v.shape, is_causal))
+        return q + k + v
+
+    module = load_sage_attn3_module(monkeypatch, kernel)
+    impl = module.SageAttention3Impl(4, 64, 64**-0.5)
+    q = torch.randn(1, 9, 4, 64)
+    k, v = (torch.randn(1, 12, 4, 64) for _ in range(2))
+    metadata = AttentionMetadata(extra={"valid_kv_length": 9})
+
+    output = impl.forward_cuda(q, k, v, metadata)
+
+    assert calls == [((1, 4, 9, 64), (1, 4, 9, 64), (1, 4, 9, 64), False)]
+    expected = (q.transpose(1, 2) + k[:, :9].transpose(1, 2) + v[:, :9].transpose(1, 2)).transpose(1, 2)
+    torch.testing.assert_close(output, expected)
