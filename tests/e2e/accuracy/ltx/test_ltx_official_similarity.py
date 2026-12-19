@@ -237,18 +237,22 @@ TWO_STAGE_CASES = (
 WEEKLY_CASES = TWO_STAGE_CASES
 
 
-def _pin_rocm_miopen_find_mode(env: dict[str, str]) -> None:
-    """Make the official and Omni runs pick the same MIOpen convolution solvers.
+_MIOPEN_ASM_NHWC_FWD = "MIOPEN_DEBUG_CONV_IMPLICIT_GEMM_ASM_FWD_GTC_XDLOPS_NHWC"
 
-    The default Find mode times candidate solvers in each process. Two bf16
-    solvers for the audio VAE input convolution time within about 2% of each
-    other, so the pick is noise, and their rounding differs by ~1e-3. The audio
-    decoder and vocoder amplify that to >10% waveform error, so the audio check
-    fails whenever the two processes pick differently. FAST selects by heuristic
-    instead of timing.
+
+def _pin_rocm_audio_conv_solver(env: dict[str, str]) -> None:
+    """Keep the official reference on the MIOpen solver Omni's audio decode uses.
+
+    For the audio VAE input convolution (8-128-18, 3x3, 512 out, bf16), MIOpen
+    Find times ConvAsmImplicitGemmGTCDynamicFwdXdlopsNHWC and
+    ConvHipImplicitGemmGroupFwdXdlops within about 2% of each other, so each
+    process picks one at random. Their rounding differs by ~1e-3, which the audio
+    decoder and vocoder amplify to 10-20% waveform error. Disabling the ASM NHWC
+    forward solver leaves the group solver, which Omni already lands on in CI.
+    FIND_MODE=FAST does not work here: its heuristic picks a third solver.
     """
     if torch.version.hip is not None:
-        env.setdefault("MIOPEN_FIND_MODE", "FAST")
+        env.setdefault(_MIOPEN_ASM_NHWC_FWD, "0")
 
 
 def _run(command: list[str], *, env: dict[str, str], timeout: int = 1800) -> None:
@@ -429,16 +433,16 @@ def _omni_model_with_pinned_artifacts(
 
 @pytest.mark.parametrize(
     ("hip_version", "preset", "expected"),
-    [("6.3.0", None, "FAST"), ("6.3.0", "NORMAL", "NORMAL"), (None, None, None)],
+    [("6.3.0", None, "0"), ("6.3.0", "1", "1"), (None, None, None)],
     ids=["rocm", "rocm-explicit", "cuda"],
 )
-def test_reference_runs_share_the_miopen_find_mode_on_rocm(
+def test_reference_runs_pin_the_audio_conv_solver_on_rocm(
     monkeypatch: pytest.MonkeyPatch, hip_version: str | None, preset: str | None, expected: str | None
 ) -> None:
     monkeypatch.setattr(torch.version, "hip", hip_version)
-    env = {} if preset is None else {"MIOPEN_FIND_MODE": preset}
-    _pin_rocm_miopen_find_mode(env)
-    assert env.get("MIOPEN_FIND_MODE") == expected
+    env = {} if preset is None else {_MIOPEN_ASM_NHWC_FWD: preset}
+    _pin_rocm_audio_conv_solver(env)
+    assert env.get(_MIOPEN_ASM_NHWC_FWD) == expected
 
 
 def test_omni_model_overlay_pins_artifacts(tmp_path: Path) -> None:
@@ -603,7 +607,7 @@ def test_ltx_matches_official(case: LTXAccuracyCase, accuracy_artifact_root: Pat
     env = os.environ.copy()
     env["VLLM_TEST_LTX_OFFICIAL_REVISION"] = official_revision
     env["PYTHONUNBUFFERED"] = "1"
-    _pin_rocm_miopen_find_mode(env)
+    _pin_rocm_audio_conv_solver(env)
     repository_root = Path(__file__).resolve().parents[4]
     existing_pythonpath = env.get("PYTHONPATH")
     env["PYTHONPATH"] = (
