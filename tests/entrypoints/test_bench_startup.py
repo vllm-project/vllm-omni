@@ -9,8 +9,49 @@ import pytest
 from huggingface_hub import scan_cache_dir
 
 from tests.helpers.mark import hardware_test
+from vllm_omni.entrypoints.cli.benchmark import startup
+from vllm_omni.utils.tracking_parser import TrackingArgumentParser
 
 MODEL = "akshan-main/tiny-ernie-image-modular-pipe"
+
+
+@pytest.mark.benchmark
+@pytest.mark.core_model
+@pytest.mark.cpu
+class TestStartupServeCmd:
+    @pytest.fixture
+    def parser(self, monkeypatch):
+        def unexpected_prestage(args):
+            pytest.fail("Server benchmarks must not pre-download the offline model")
+
+        monkeypatch.setattr(startup, "prestage_in_subprocess", unexpected_prestage)
+        parser = TrackingArgumentParser()
+        startup.OmniBenchmarkStartupSubcommand.add_cli_args(parser)
+        parser.set_defaults(num_iters_cold=0, num_iters_warmup=0, num_iters_warm=0)
+        return parser
+
+    def test_server_results(self, parser, tmp_path):
+        output = tmp_path / "startup.json"
+        cmd = "vllm serve test-model --omni --deploy-config custom.yaml"
+        args = parser.parse_args(["--serve-cmd", cmd, "--output-json", str(output)])
+        startup.OmniBenchmarkStartupSubcommand.cmd(args)
+
+        results = json.loads(output.read_text())
+        for phase in ("cold", "warmup", "warm"):
+            assert results[f"{phase}_verified_starts"] == 0
+            assert results[f"{phase}_iterations"] == []
+
+    @pytest.mark.parametrize(
+        ("argv", "match"),
+        [
+            (["--serve-cmd", ""], "non-empty command"),
+            (["--serve-cmd", "vllm serve test-model --omni", "--deploy-config", "custom.yaml"], "Put --deploy-config"),
+            (["--serve-cmd", "vllm serve test-model --omni", "--model", "other-model"], "Put --model"),
+        ],
+    )
+    def test_invalid_server_args(self, parser, argv, match):
+        with pytest.raises(ValueError, match=match):
+            startup.OmniBenchmarkStartupSubcommand.cmd(parser.parse_args(argv))
 
 
 def build_bench_command(num_iters_cold, num_iters_warmup, num_iters_warm, output):
