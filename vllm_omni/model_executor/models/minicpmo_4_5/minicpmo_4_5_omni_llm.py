@@ -56,6 +56,8 @@ from transformers.modeling_utils import PreTrainedModel
 from transformers.models.qwen2.configuration_qwen2 import Qwen2Config
 from transformers.models.whisper.modeling_whisper import ACT2FN, WhisperAttention, WhisperConfig, WhisperEncoder
 from transformers.utils import (
+    SAFE_WEIGHTS_INDEX_NAME,
+    SAFE_WEIGHTS_NAME,
     TensorType,
     add_start_docstrings,
     add_start_docstrings_to_model_forward,
@@ -75,6 +77,7 @@ from vllm.config.multimodal import (
 )
 from vllm.inputs import ModalityData, MultiModalDataDict
 from vllm.logger import init_logger
+from vllm.model_executor.model_loader.reload.types import WeightReloadValidator
 from vllm.model_executor.models.interfaces import MultiModalEmbeddings, SupportsMRoPE, SupportsMultiModal, SupportsPP
 from vllm.model_executor.models.utils import (
     _merge_multimodal_embeddings as merge_multimodal_embeddings,
@@ -112,6 +115,7 @@ from vllm.multimodal.processing import (
     PromptUpdateDetails,
 )
 from vllm.sequence import IntermediateTensors
+from vllm.transformers_utils.repo_utils import file_or_path_exists
 
 from vllm_omni.model_executor.models.minicpmo_4_5.config import (
     DEFAULT_VISION_BATCH_SIZE,
@@ -3344,7 +3348,9 @@ MiniCPMVImageInputs = MiniCPMVImagePixelInputs | MiniCPMVImageEmbeddingInputs
     info=MiniCPMO45OmniLLMProcessingInfo,
     dummy_inputs=MiniCPMO45OmniLLMDummyInputsBuilder,
 )
-class MiniCPMO45OmniLLMForConditionalGeneration(nn.Module, SupportsMultiModal, SupportsPP, SupportsMRoPE):
+class MiniCPMO45OmniLLMForConditionalGeneration(
+    nn.Module, SupportsMultiModal, SupportsPP, SupportsMRoPE, WeightReloadValidator
+):
     """MiniCPM-o Thinker model: Image preprocessing + Vision encoder + 3D Resampler + LLM.
 
     This model processes images through:
@@ -3353,6 +3359,10 @@ class MiniCPMO45OmniLLMForConditionalGeneration(nn.Module, SupportsMultiModal, S
     3. 3D Resampler (Resampler to convert vision features to fixed-size queries)
     4. LLM (Qwen2ForCausalLM for text generation)
     """
+
+    def validate_weight_reload(self) -> None:
+        if self.uses_encoder_worker or getattr(self, "uses_encoder_stream", False) is True:
+            raise RuntimeError("MiniCPM-o with a separate encoder or stream requires a restart to reload weights")
 
     @classmethod
     def get_placeholder_str(cls, modality: str, i: int) -> str | None:
@@ -3364,13 +3374,34 @@ class MiniCPMO45OmniLLMForConditionalGeneration(nn.Module, SupportsMultiModal, S
             return "(<audio>./</audio>)"
         raise ValueError("Only image, video or audio modality is supported")
 
-    def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
+    def __init__(self, *, vllm_config: VllmConfig, prefix: str = "", encoder_only: bool = False):
         super().__init__()
         from vllm_omni.platforms import current_omni_platform
 
-        config: MiniCPMOConfig = vllm_config.model_config.hf_config
-        multimodal_config = vllm_config.model_config.multimodal_config
+        model_config = vllm_config.model_config
+        config: MiniCPMOConfig = model_config.hf_config
+        multimodal_config = model_config.multimodal_config
 
+        consumer = (
+            getattr(config, "duplex_encoder_instance", False) is True
+            and not encoder_only
+            and getattr(model_config, "session_mode", "turn") == "duplex"
+            and current_omni_platform.is_cuda()
+            and vllm_config.parallel_config.tensor_parallel_size == 1
+            and vllm_config.load_config.load_format in ("auto", "safetensors")
+            and any(
+                file_or_path_exists(model_config.model, filename, model_config.revision)
+                for filename in (SAFE_WEIGHTS_INDEX_NAME, SAFE_WEIGHTS_NAME)
+            )
+        )
+        self.uses_encoder_worker = consumer
+        self.uses_encoder_stream = (
+            getattr(config, "duplex_encoder_instance", False) == "stream"
+            and not encoder_only
+            and getattr(model_config, "session_mode", "turn") == "duplex"
+            and current_omni_platform.is_cuda()
+            and vllm_config.parallel_config.tensor_parallel_size == 1
+        )
         self.config = config
         self._duplex_max_sessions = int(getattr(vllm_config.model_config, "duplex_max_sessions", 1) or 1)
         self._enforce_eager = bool(vllm_config.model_config.enforce_eager)
@@ -3387,7 +3418,7 @@ class MiniCPMO45OmniLLMForConditionalGeneration(nn.Module, SupportsMultiModal, S
         )
 
         # Initialize vision encoder (SigLIP)
-        if multimodal_config.get_limit_per_prompt("image"):
+        if not consumer and multimodal_config.get_limit_per_prompt("image"):
             # Set attention implementation
             # Match the reference vision attention for CUDA duplex: SDPA can
             # change the generated scene descriptions over a long AV session.
@@ -3420,6 +3451,64 @@ class MiniCPMO45OmniLLMForConditionalGeneration(nn.Module, SupportsMultiModal, S
         else:
             self.vpm = None
 
+        self.llm = None if encoder_only else self._init_language_model(vllm_config, config, prefix)
+
+        options = vllm_config.additional_config or {}
+        is_npu = current_omni_platform.is_npu()
+        self.rope_row_offsets: torch.Tensor | None
+        if is_npu and self._use_request_rope(vllm_config, options):
+            self._init_request_rope(vllm_config)
+        else:
+            self.rope_row_offsets = None
+
+        embed_dim = config.hidden_size
+
+        # Initialize 3D Resampler
+        self.resampler_max_frames = resolve_vision_resampler_max_frames(
+            options, config.vision_batch_size, is_npu=is_npu
+        )
+        if self.vpm is not None:
+            vision_dim = self.vpm.embed_dim
+            self.resampler = Resampler(
+                num_queries=config.query_num,
+                embed_dim=embed_dim,  # LLM embedding dimension
+                num_heads=embed_dim // 128,  # Default from MiniCPM-o
+                kv_dim=vision_dim,  # Vision encoder dimension
+            )
+            self.resampler.attn_implementation = config.vision_config._attn_implementation
+        else:
+            self.resampler = None
+        if self.vpm is not None:
+            self.vpm.fused_layers = bool(getattr(config, "vision_fused_layers", False))
+        self.vision_packed_encode, self.vision_cuda_graph = _vision_encode_paths(config, encoder_graphs=encoder_graphs)
+        if self.uses_encoder_stream:
+            self.vision_packed_encode, self.vision_cuda_graph = True, False
+        self._vision_graph_encoder: VisionGraphEncoder | None = None
+
+        # Initialize audio encoder (APM) and audio projection
+        if not consumer and getattr(config, "init_audio", True) and getattr(config, "audio_config", None) is not None:
+            self.apm = MiniCPMWhisperEncoder(config.audio_config)
+            audio_output_dim = int(self.apm.config.encoder_ffn_dim // 4)
+            self.audio_avg_pooler = nn.AvgPool1d(config.audio_pool_step, stride=config.audio_pool_step)
+            self.audio_projection_layer = MultiModalProjector(in_dim=audio_output_dim, out_dim=embed_dim)
+            self.audio_past_key_values = None
+        else:
+            self.apm = None
+            self.audio_avg_pooler = None
+            self.audio_projection_layer = None
+            self.audio_past_key_values = None
+
+        # Ascend Conv1d must stay outside NPUGraph; CUDA retains the full
+        # stateless encoder/projection/pooling capture merged in #8332.
+        audio_forward = (
+            self._encode_audio_transformer if current_omni_platform.is_npu() else self._encode_audio_features
+        )
+        self._audio_encoder_graph = make_encoder_graph(audio_forward, vllm_config)
+        if self.llm is not None:
+            self.make_empty_intermediate_tensors = self.llm.make_empty_intermediate_tensors
+
+    @staticmethod
+    def _init_language_model(vllm_config, config, prefix):
         config_dict = config.to_dict()
         use_qwen3 = config_dict.get("attention_bias") is False
         if use_qwen3:
@@ -3440,63 +3529,12 @@ class MiniCPMO45OmniLLMForConditionalGeneration(nn.Module, SupportsMultiModal, S
             if callable(getattr(vllm_config, "with_hf_config", None))
             else vllm_config
         )
-        self.llm = init_vllm_registered_model(
+        return init_vllm_registered_model(
             vllm_config=text_vllm_config,
             prefix=maybe_prefix(prefix, "llm"),
             hf_config=text_config,
             architectures=[llm_arch],
         )
-
-        options = vllm_config.additional_config or {}
-        is_npu = current_omni_platform.is_npu()
-        self.rope_row_offsets: torch.Tensor | None
-        if is_npu and self._use_request_rope(vllm_config, options):
-            self._init_request_rope(vllm_config)
-        else:
-            self.rope_row_offsets = None
-
-        embed_dim = self.llm.config.hidden_size
-
-        # Initialize 3D Resampler
-        self.resampler_max_frames = resolve_vision_resampler_max_frames(
-            options, config.vision_batch_size, is_npu=is_npu
-        )
-        if self.vpm is not None:
-            vision_dim = self.vpm.embed_dim
-            self.resampler = Resampler(
-                num_queries=config.query_num,
-                embed_dim=embed_dim,  # LLM embedding dimension
-                num_heads=embed_dim // 128,  # Default from MiniCPM-o
-                kv_dim=vision_dim,  # Vision encoder dimension
-            )
-            self.resampler.attn_implementation = config.vision_config._attn_implementation
-        else:
-            self.resampler = None
-        if self.vpm is not None:
-            self.vpm.fused_layers = bool(getattr(config, "vision_fused_layers", False))
-        self.vision_packed_encode, self.vision_cuda_graph = _vision_encode_paths(config, encoder_graphs=encoder_graphs)
-        self._vision_graph_encoder: VisionGraphEncoder | None = None
-
-        # Initialize audio encoder (APM) and audio projection
-        if getattr(config, "init_audio", True) and hasattr(config, "audio_config") and config.audio_config is not None:
-            self.apm = MiniCPMWhisperEncoder(config.audio_config)
-            audio_output_dim = int(self.apm.config.encoder_ffn_dim // 4)
-            self.audio_avg_pooler = nn.AvgPool1d(config.audio_pool_step, stride=config.audio_pool_step)
-            self.audio_projection_layer = MultiModalProjector(in_dim=audio_output_dim, out_dim=embed_dim)
-            self.audio_past_key_values = None
-        else:
-            self.apm = None
-            self.audio_avg_pooler = None
-            self.audio_projection_layer = None
-            self.audio_past_key_values = None
-
-        # Ascend Conv1d must stay outside NPUGraph; CUDA retains the full
-        # stateless encoder/projection/pooling capture merged in #8332.
-        audio_forward = (
-            self._encode_audio_transformer if current_omni_platform.is_npu() else self._encode_audio_features
-        )
-        self._audio_encoder_graph = make_encoder_graph(audio_forward, vllm_config)
-        self.make_empty_intermediate_tensors = self.llm.make_empty_intermediate_tensors
 
     def _use_request_rope(self, vllm_config: VllmConfig, options: Mapping[str, Any]) -> bool:
         configured = options.get("per_request_rope")

@@ -397,7 +397,11 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
             # processor is CPU preprocessing, so keep its tensors on the CPU.
             with torch.device("cpu"):
                 helper = self._duplex_data_plane_helper()
-            if self._colocated_npu_duplex:
+            if (
+                self._colocated_npu_duplex
+                or getattr(self.thinker, "uses_encoder_worker", False) is True
+                or getattr(self.thinker, "uses_encoder_stream", False) is True
+            ):
                 self.early_input_prefetch = helper.prefetch_vision_cpu
 
     @property
@@ -1014,7 +1018,16 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
 
         model_path = getattr(getattr(self.vllm_config, "model_config", None), "model", None)
         device = str(self._module_device(self.thinker if self.thinker is not None else self))
-        helper = MiniCPMO45Stage0DuplexRuntime(
+        runtime = MiniCPMO45Stage0DuplexRuntime
+        if getattr(self.thinker, "uses_encoder_worker", False) is True:
+            from .duplex.encoder_instance import EncoderConsumerRuntime
+
+            runtime = EncoderConsumerRuntime
+        elif getattr(self.thinker, "uses_encoder_stream", False) is True:
+            from .duplex.encoder_instance import StreamEncoderRuntime
+
+            runtime = StreamEncoderRuntime
+        helper = runtime(
             self,
             model_path=model_path,
             device=device,
@@ -1056,6 +1069,11 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
         self._num_aux_hidden_states = len(stored)
 
     def get_multimodal_embeddings(self, **kwargs):
+        if (
+            getattr(self.thinker, "uses_encoder_worker", False) is True
+            or getattr(self.thinker, "uses_encoder_stream", False) is True
+        ):
+            return self._duplex_data_plane_helper().multimodal_embeddings(kwargs)
         # Delegate to the active stage submodule when it implements MM encoding.
         mm_fn = getattr(self.model, "get_multimodal_embeddings", None)
         if mm_fn is not None:
@@ -1409,6 +1427,17 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
                 live_states.pop(str(request_id), None)
         if hasattr(self.model, "on_requests_finished"):
             self.model.on_requests_finished(finished_req_ids)
+        release_encoder = getattr(helper, "release_encoder_state", None)
+        if release_encoder is not None and finished_sessions:
+            for session_key in finished_sessions:
+                try:
+                    release_encoder(session_key)
+                except Exception:
+                    logger.warning(
+                        "Failed to release MiniCPM-o encoder state for session %s",
+                        session_key,
+                        exc_info=True,
+                    )
 
     def sample(
         self,

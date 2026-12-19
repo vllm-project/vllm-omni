@@ -50,6 +50,57 @@ the default remains mono for existing speech plugins.
 The optional process runtime isolates the orchestrator from the frontend GIL
 and serves sessions only. See [process runtime usage, ownership, and limits](../serving/full_duplex_api.md#run-the-duplex-runtime-in-a-separate-process).
 
+### MiniCPM-o encoder placement
+
+The optional `minicpmo_4_5_duplex_1e1pd.yaml` CUDA profile places the vision and audio towers
+in a child process on the single-rank Thinker's GPU. The child owns each
+session's streaming audio encoder cache. The Thinker owns the language KV cache
+for both prefill and decode.
+
+When the CPU budget allows, the Thinker preprocesses camera frames as appends
+arrive. For BF16 models it can pack patches on the CPU after checking each
+layout against the checkpoint processor. With CUDA IPC and packed vision,
+a background thread can send frames to the encoder during Thinker execution.
+The padded path preserves scheduled batches because the padding depends on
+the other frames in the batch.
+
+The background thread batches up to `vision_batch_size` queued frames. The
+scheduler claims frames that have yet to start and reuses in-flight or
+completed work only for the same session, epoch, sequence and frame
+payload. It can retry failed vision
+batches because the vision tower holds no session state. Audio encoding stays
+in scheduled order.
+
+Scheduled requests and early vision use independent socket pairs. Each active
+IPC channel has one 16 MiB device allocation and two interprocess events.
+The child checks the scheduled channel first when both have messages. It
+submits work serially to preserve model and graph ownership. An in-flight
+dispatch cannot be preempted. For eligible camera inputs the parent stages
+patches on a transfer stream. Each side records its event before replying or
+sending and waits on the peer's event on the device, including after a failed
+encode. The parent retains a local copy of the result for window replay.
+Only a consumer of the predicted frame waits on its completion event. When outputs
+exceed the buffer or IPC is unavailable, duplex requests use vLLM's
+`ECExampleConnector` with a fresh key per batch. Native multimodal chat and
+profiling run before duplex request error handling, so they use the private
+socket for these outputs. The Talker and Code2Wav follow the standard deployment.
+
+Encoding can update audio history before a batch is published. If the encoder
+cannot publish the batch, Stage 0 fails the affected requests and discards
+their histories. Other sessions can continue. A transport timeout or disconnect
+closes the worker because the two processes can no longer safely share the buffer.
+The child loads weights only at startup, so Stage 0 rejects live weight reload
+when the child is active.
+
+The optional `minicpmo_4_5_duplex_stream.yaml` profile keeps both towers in
+the single-rank CUDA Thinker. It uses the same bounded vision prefetch queue,
+CPU patch packing and per-batch completion events, without IPC. Packed vision
+runs eagerly on a side stream so that background capture cannot interfere with
+the Thinker's graph pool. Stateful audio stays on the scheduled path. This mode
+also requires restart for weight changes. The default deployment is unchanged.
+
+See the [MiniCPM-o quick start](../serving/full_duplex_api.md#minicpm-o-quick-start).
+
 ## Incremental text input
 
 `AppendText` is admitted only when the model advertises `text` as an input
