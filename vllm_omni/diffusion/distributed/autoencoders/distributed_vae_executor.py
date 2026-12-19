@@ -41,6 +41,10 @@ class DistributedOperator:
     merge: Callable[[dict[tuple[int, ...], torch.Tensor], GridSpec], torch.Tensor]
 
 
+#: Backends whose tile gather runs as an all-gather (see ``gather_tensors``).
+_ALL_GATHER_BACKENDS = ("hccl", "xccl")
+
+
 class DistributedVaeExecutor:
     """
     Abstract util class for distributed patch/tile parallel VAE decoding.
@@ -77,7 +81,10 @@ class DistributedVaeExecutor:
         """Gather tile data to WORLD rank zero with guarded receive allocations."""
         # torch_npu implements gather with hidden non-root allocations and
         # all-gather. Keep those allocations inside our error agreement instead.
-        use_all_gather = dist.get_backend(self.group) == "hccl"
+        # On XPU, oneCCL's first gather on a group is slow (0.5-2 s for ~200 MB
+        # tiles on 4 cards, i.e. the first decode on every server); its first
+        # all-gather is ~90 ms. Warm, both take ~15 ms.
+        use_all_gather = dist.get_backend(self.group) in _ALL_GATHER_BACKENDS
         with self._sync_errors("gather allocation"):
             gather_list = (
                 [torch.empty_like(tensor) for _ in range(self.world_size)] if self.rank == 0 or use_all_gather else None
