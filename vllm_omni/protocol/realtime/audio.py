@@ -8,15 +8,26 @@ import binascii
 import io
 import math
 import wave
+from collections.abc import Callable
 
 import numpy as np
 
 from vllm_omni.utils.audio_resample import StreamingAudioResampler
 
+_AudioOp = Callable[[bytes, int], bytes]
+alaw2lin: _AudioOp | None
+lin2alaw: _AudioOp | None
+lin2ulaw: _AudioOp | None
+ulaw2lin: _AudioOp | None
 try:
-    from audioop import alaw2lin, lin2alaw, lin2ulaw, ulaw2lin
+    from audioop import alaw2lin as _alaw2lin
+    from audioop import lin2alaw as _lin2alaw
+    from audioop import lin2ulaw as _lin2ulaw
+    from audioop import ulaw2lin as _ulaw2lin
 except ImportError:  # pragma: no cover - audioop is removed in newer Python.
     alaw2lin = lin2alaw = lin2ulaw = ulaw2lin = None
+else:
+    alaw2lin, lin2alaw, lin2ulaw, ulaw2lin = _alaw2lin, _lin2alaw, _lin2ulaw, _ulaw2lin
 
 
 MIN_INPUT_SAMPLE_RATE_HZ = 8_000
@@ -38,13 +49,22 @@ def validate_input_sample_rate_hz(sample_rate_hz: object) -> int:
     return rate
 
 
+def _supports_polyphase(source_rate_hz: int, target_rate_hz: int) -> bool:
+    reduced_factor = max(source_rate_hz, target_rate_hz) // math.gcd(source_rate_hz, target_rate_hz)
+    return reduced_factor <= StreamingAudioResampler.max_polyphase_factor
+
+
+def _process_pcm16(raw: bytes, resampler: StreamingAudioResampler, *, final: bool) -> bytes:
+    normalized = np.frombuffer(raw, dtype="<i2").astype(np.float32) * np.float32(1.0 / 32768.0)
+    resampled = resampler.process(normalized, final=final)
+    return np.clip(np.rint(resampled * 32768.0), -32768, 32767).astype("<i2").tobytes()
+
+
 def resample_pcm16_mono(raw: bytes, *, source_rate_hz: int, target_rate_hz: int) -> bytes:
     if source_rate_hz <= 0 or target_rate_hz <= 0 or source_rate_hz == target_rate_hz:
         return raw
-    samples = np.frombuffer(raw, dtype="<i2")
-    rate_gcd = math.gcd(source_rate_hz, target_rate_hz)
-    reduced_factor = max(source_rate_hz // rate_gcd, target_rate_hz // rate_gcd)
-    if reduced_factor > StreamingAudioResampler.max_polyphase_factor:
+    if not _supports_polyphase(source_rate_hz, target_rate_hz):
+        samples = np.frombuffer(raw, dtype="<i2")
         # The FIR size scales with the reduced ratio. Keep unusual client
         # rates bounded while common audio rates use the high-quality path.
         if samples.size <= 1:
@@ -54,10 +74,7 @@ def resample_pcm16_mono(raw: bytes, *, source_rate_hz: int, target_rate_hz: int)
         target_x = np.linspace(0.0, 1.0, num=target_size, endpoint=True)
         resampled = np.interp(target_x, source_x, samples)
         return np.clip(resampled, -32_768, 32_767).astype("<i2").tobytes()
-    resampler = StreamingAudioResampler(source_rate_hz, target_rate_hz)
-    normalized = samples.astype(np.float32) * np.float32(1.0 / 32768.0)
-    resampled = resampler.process(normalized, final=True)
-    return np.clip(np.rint(resampled * 32768.0), -32768, 32767).astype("<i2").tobytes()
+    return _process_pcm16(raw, StreamingAudioResampler(source_rate_hz, target_rate_hz), final=True)
 
 
 def decode_g711_ulaw(raw: bytes) -> bytes:
@@ -222,6 +239,69 @@ def base64_decoded_size(encoded: str) -> int | None:
     return len(encoded) // 4 * 3 - (2 if encoded.endswith("==") else 1 if encoded.endswith("=") else 0)
 
 
+class G711OutputStream:
+    """Encode the contiguous PCM of one response at a negotiated G.711 rate."""
+
+    def __init__(self, target_format: str, sample_rate_hz: int) -> None:
+        self.format = target_format
+        self.sample_rate_hz = sample_rate_hz
+        self._resampler: StreamingAudioResampler | None = None
+
+    def _encode(self, pcm: bytes) -> str:
+        encoder = encode_g711_ulaw if self.format == "g711_ulaw" else encode_g711_alaw
+        return base64.b64encode(encoder(pcm)).decode("ascii")
+
+    def _drain_pcm(self) -> bytes:
+        resampler = self._resampler
+        if resampler is None:
+            return b""
+        self._resampler = None
+        return _process_pcm16(b"", resampler, final=True)
+
+    def finish(self) -> str:
+        return self._encode(self._drain_pcm())
+
+    def convert(
+        self,
+        audio: str,
+        *,
+        source_fmt: str,
+        source_sample_rate_hz: int | None,
+        final: bool = False,
+    ) -> tuple[str, str, int | None]:
+        try:
+            raw = base64.b64decode(audio, validate=False)
+        except (binascii.Error, ValueError):
+            return audio, source_fmt, source_sample_rate_hz
+        source = source_fmt.lower()
+        if source == "wav":
+            pcm_raw, wav_rate = wav_payload_to_pcm16(raw)
+            if pcm_raw is None:
+                return audio, source_fmt, source_sample_rate_hz
+            raw = pcm_raw
+            source_sample_rate_hz = source_sample_rate_hz or wav_rate
+        elif source not in {"pcm", "pcm16", "pcm_s16le", "s16le"} or len(raw) % 2:
+            return audio, source_fmt, source_sample_rate_hz
+
+        prefix = b""
+        if self._resampler is not None and self._resampler.source_rate != source_sample_rate_hz:
+            prefix = self._drain_pcm()
+        if source_sample_rate_hz is not None and source_sample_rate_hz != self.sample_rate_hz:
+            if (
+                source_sample_rate_hz > 0
+                and self.sample_rate_hz > 0
+                and _supports_polyphase(source_sample_rate_hz, self.sample_rate_hz)
+            ):
+                if self._resampler is None:
+                    self._resampler = StreamingAudioResampler(source_sample_rate_hz, self.sample_rate_hz)
+                raw = _process_pcm16(raw, self._resampler, final=final)
+                if final:
+                    self._resampler = None
+            else:
+                raw = resample_pcm16_mono(raw, source_rate_hz=source_sample_rate_hz, target_rate_hz=self.sample_rate_hz)
+        return self._encode(prefix + raw), self.format, self.sample_rate_hz
+
+
 def convert_output_audio(
     audio: str,
     *,
@@ -233,21 +313,6 @@ def convert_output_audio(
     target = target_fmt.lower()
     if target not in {"g711_ulaw", "g711_alaw"}:
         return audio, source_fmt, source_sample_rate_hz
-    try:
-        raw = base64.b64decode(audio, validate=False)
-    except (binascii.Error, ValueError):
-        return audio, source_fmt, source_sample_rate_hz
-    source = source_fmt.lower()
-    if source == "wav":
-        pcm_raw, wav_rate = wav_payload_to_pcm16(raw)
-        if pcm_raw is None:
-            return audio, source_fmt, source_sample_rate_hz
-        raw = pcm_raw
-        source_sample_rate_hz = source_sample_rate_hz or wav_rate
-    elif source not in {"pcm", "pcm16", "pcm_s16le", "s16le"} or len(raw) % 2:
-        return audio, source_fmt, source_sample_rate_hz
-    target_rate = target_sample_rate_hz or 8_000
-    if source_sample_rate_hz is not None:
-        raw = resample_pcm16_mono(raw, source_rate_hz=source_sample_rate_hz, target_rate_hz=target_rate)
-    encoded = encode_g711_ulaw(raw) if target == "g711_ulaw" else encode_g711_alaw(raw)
-    return base64.b64encode(encoded).decode("ascii"), target, target_rate
+    return G711OutputStream(target, target_sample_rate_hz or 8_000).convert(
+        audio, source_fmt=source_fmt, source_sample_rate_hz=source_sample_rate_hz, final=True
+    )
