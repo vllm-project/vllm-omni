@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -195,15 +196,32 @@ class FastH3CheckpointSpec:
             raise ValueError(f"{self.name} is a full checkpoint; additional LoRA adapters are unsupported")
         check_fasth3_vsa_strategy(od_config)
         attention = _resolve_dit_attention_spec(od_config)
-        if _resolve_dit_attention_backend(od_config) != "FASTVIDEO_VSA":
+        parallel = getattr(od_config, "parallel_config", None)
+        if any(int(getattr(parallel, key, 1) or 1) != 1 for key in ("ring_degree", "allgather_degree")):
+            raise ValueError(f"{self.name} supports local attention or pure Ulysses sequence parallelism")
+        backend = _resolve_dit_attention_backend(od_config)
+        if self.variant == FASTH3_OMNI and backend == "RAINFUSION_ATTN" and os.getenv("FASTH3_OMNI_RAINFUSION") == "1":
+            if get_local_device().type != "npu" or resolve_fasth3_ascend_attention()[0] is not None:
+                raise ValueError("FastH3 RainFusion requires Ascend without a FastH3 attention experiment")
+            rf = getattr(attention, "block_sparse", None)
+            if (
+                not getattr(rf, "image_sparsity", 0)
+                or rf.parallel is None
+                or rf.parallel.get("quantized_comm", False)
+                or rf.sparse_type != "rf_v3"
+                or rf.precision != "mix"
+                or parallel is None
+                or parallel.ulysses_degree <= 1
+                or od_config.diffusion_attention_schedule is not None
+            ):
+                raise ValueError("FastH3 Ref requires fixed RF-v3 mix, image sparsity, Ulysses and BF16 communication")
+            return
+        if backend != "FASTVIDEO_VSA":
             raise ValueError(f"{self.name} requires --diffusion-attention-backend FASTVIDEO_VSA")
         if getattr(attention, "fastvideo_vsa_topk", None) is not None:
             raise ValueError(
                 f"{self.name} pins VSA sparsity={self.vsa_sparsity}; remove the fixed fastvideo_vsa_topk override"
             )
-        parallel = getattr(od_config, "parallel_config", None)
-        if any(int(getattr(parallel, key, 1) or 1) != 1 for key in ("ring_degree", "allgather_degree")):
-            raise ValueError(f"{self.name} supports local attention or pure Ulysses sequence parallelism")
         check_base_vsa_provider(attention, name=self.name, tile_size=self.vsa_tile_size)
         for name, spec in _scheduled_vsa_specs(od_config):
             if spec.fastvideo_vsa_topk is not None:
