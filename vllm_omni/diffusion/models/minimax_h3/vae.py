@@ -962,6 +962,67 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
             self._tile_gather_grid_uniform = False
             self._tile_gather_expected_hw = None
 
+    def _wrapped_tile_ownership_supported(self, num_tiles: int) -> bool:
+        """Check the installed checkpoint still hands one tile per rank when narrowed.
+
+        The wrapped branch rests on checkpoint code this repository does not
+        ship: ``_local_tile_indices`` returning ``range(sp_rank, num_tiles,
+        sp_size)`` and ``_all_gather_tiled_results`` rebuilding the grid as
+        ``results[k * sp_size + rank]``. A revision that reorders those, or that
+        asserts ``sp_size == world_size``, would decode an incorrectly ordered or
+        incomplete grid rather than fail, so the assumption is read off the
+        installed code rather than trusted.
+
+        With one task per rank the gather's ``k`` is always zero, so the whole
+        contract is that rank ``r`` owns tile ``r % num_tiles`` and owns only it.
+        That is the assignment checked here, not how it is arrived at. The index
+        function is pure, so this adds no collective and no device work, and
+        every rank reaches the same verdict from the same inputs.
+        """
+
+        indices_fn = getattr(self.model, "_local_tile_indices", None)
+        if not callable(indices_fn):
+            return False
+        try:
+            shares = [list(indices_fn(num_tiles, rank % num_tiles, num_tiles)) for rank in range(self.parallel_size)]
+        except Exception as exc:
+            # warning_once takes no exc_info, and this guard exists to keep a
+            # divergent checkpoint on the safe path, so it must not raise here.
+            logger.warning_once(
+                "MiniMax-H3 VAE: the checkpoint's _local_tile_indices raised while "
+                "checking short-grid tile ownership (%s: %s); keeping the "
+                "rank-local fallback.",
+                type(exc).__name__,
+                exc,
+            )
+            return False
+        return all(len(share) == 1 and share[0] == rank % num_tiles for rank, share in enumerate(shares))
+
+    @contextmanager
+    def _wrapped_tile_ownership(self, num_tiles: int) -> Iterator[None]:
+        """Give every rank exactly one tile when the grid is shorter than the group.
+
+        The checkpoint hands a rank the tiles ``range(sp_rank, num_tiles, sp_size)``
+        and rebuilds the grid from every gathered share as
+        ``results[k * sp_size + rank]``, skipping indices past ``num_tiles``.
+        With ``sp_size = num_tiles`` and ``sp_rank = rank % num_tiles``, rank
+        ``r`` owns tile ``r`` for the first ``num_tiles`` ranks. The surplus
+        ranks repeat a tile, so they hold a non-empty share for the collective,
+        and the reconstruction drops those repeats by its own bounds check.
+
+        The process group and the collectives stay those of the full group, and
+        the decoded frames are those of the rank-local fallback: the same tiles
+        through the same decoder. Each rank decodes one tile instead of all of
+        them.
+        """
+        state = self._native_parallel_state()
+        saved = {"sp_size": state["sp_size"], "sp_rank": state["sp_rank"]}
+        state.update(sp_size=num_tiles, sp_rank=int(saved["sp_rank"]) % num_tiles)
+        try:
+            yield
+        finally:
+            state.update(saved)
+
     @contextmanager
     def _rank_local_tiling(self) -> Iterator[None]:
         state = self._native_parallel_state()
@@ -1277,6 +1338,20 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
         """
         num_tiles = self._decoder_tile_count(latent)
         if self.parallel_size > 1 and num_tiles < self.parallel_size:
+            # The equal-shape replacement gather sizes its buffer for one share
+            # per group rank, so it keeps the rank-local fallback.
+            if (
+                num_tiles > 1
+                and getattr(self, "_checkpoint_tile_gather", None) is None
+                and self._wrapped_tile_ownership_supported(num_tiles)
+            ):
+                logger.info_once(
+                    "MiniMax-H3 VAE decode splits into %d tiles for a tile group of %d ranks; "
+                    "each rank decodes one tile and the surplus ranks repeat one.",
+                    num_tiles,
+                    self.parallel_size,
+                )
+                return self._wrapped_tile_ownership(num_tiles)
             logger.warning_once(
                 "MiniMax-H3 VAE decode splits into %d tile(s) but the tile group has "
                 "%d ranks; decoding rank-locally for this shape instead, which is "
