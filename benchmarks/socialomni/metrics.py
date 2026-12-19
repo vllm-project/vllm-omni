@@ -9,7 +9,7 @@ import random
 from collections.abc import Iterable, Mapping, Sequence
 from typing import Any
 
-SOCIALOMNI_JUDGE_NAMES = ("gpt-4o", "gemini-2.5-pro", "qwen3-omni")
+SOCIALOMNI_JUDGE_NAMES = ("gpt-5.6-sol", "gemini-3.8-flash", "qwen3.8-omni")
 SOCIALOMNI_SCORE_BUCKETS = frozenset({0, 25, 50, 75, 100})
 
 

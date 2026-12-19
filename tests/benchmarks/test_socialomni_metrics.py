@@ -15,13 +15,13 @@ pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 
 def _scores(a: int, b: int, c: int) -> dict[str, int]:
-    return {"gpt-4o": a, "gemini-2.5-pro": b, "qwen3-omni": c}
+    return {"gpt-5.6-sol": a, "gemini-3.8-flash": b, "qwen3.8-omni": c}
 
 
 @pytest.mark.parametrize("score", [True, 25.0, "25", [], None, 80])
 def test_judge_scores_reject_invalid_types_and_buckets(score) -> None:
     scores = _scores(25, 50, 75)
-    scores["gpt-4o"] = score
+    scores["gpt-5.6-sol"] = score
     with pytest.raises(JudgeCompletenessError):
         validate_judge_scores(scores, "invalid")
 
@@ -117,7 +117,7 @@ def test_level2_requires_all_three_judges_for_nonempty_response() -> None:
         "when_success": True,
         "gold_response": "hello",
         "gold_response_success": True,
-        "gold_judge_scores": {"gpt-4o": 75, "qwen3-omni": 75},
+        "gold_judge_scores": {"gpt-5.6-sol": 75, "qwen3.8-omni": 75},
     }
     with pytest.raises(JudgeCompletenessError):
         compute_socialomni_level2_metrics([record])

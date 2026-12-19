@@ -118,7 +118,7 @@ def test_when_parser(raw: str, expected: str) -> None:
     ("raw", "expected"),
     [
         ("75", 75),
-        ("Score: 25", 25),
+        ("Score: 25", None),
         ("75 or 100", None),
         ("-25", None),
         ("25.5", None),
@@ -154,7 +154,7 @@ def test_judge_config_has_only_fixed_public_fields(tmp_path: Path, monkeypatch) 
                         "api_key_env": "SECRET_VALUE" if index == 0 else None,
                         "max_concurrency": 1,
                     }
-                    for index, name in enumerate(("gpt-4o", "gemini-2.5-pro", "qwen3-omni"))
+                    for index, name in enumerate(("gpt-5.6-sol", "gemini-3.8-flash", "qwen3.8-omni"))
                 ]
             }
         ),
@@ -163,8 +163,8 @@ def test_judge_config_has_only_fixed_public_fields(tmp_path: Path, monkeypatch) 
     public = [judge.public_dict() for judge in load_judge_config(path)]
     assert "must-not-appear" not in json.dumps(public)
     assert public[0] == {
-        "name": "gpt-4o",
-        "model": "gpt-4o",
+        "name": "gpt-5.6-sol",
+        "model": "gpt-5.6-sol",
         "base_url": "https://example.com:443/v1",
         "max_concurrency": 1,
     }
@@ -183,7 +183,7 @@ def test_judge_config_rejects_invalid_key_names(tmp_path, api_key_env) -> None:
                         "base_url": "http://localhost:8000",
                         "api_key_env": api_key_env,
                     }
-                    for name in ("gpt-4o", "gemini-2.5-pro", "qwen3-omni")
+                    for name in ("gpt-5.6-sol", "gemini-3.8-flash", "qwen3.8-omni")
                 ]
             }
         ),
@@ -212,7 +212,7 @@ def _completion(text, **extra):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("failed_judge", [None, "qwen3-omni"])
+@pytest.mark.parametrize("failed_judge", [None, "qwen3.8-omni"])
 async def test_complete_protocol_over_http(tmp_path, monkeypatch, failed_judge):
     source = tmp_path / "source.mp4"
     source.write_bytes(b"before-query\x00after-query")
@@ -560,7 +560,7 @@ def test_judge_completeness_requires_configuration_and_every_score():
     }
     assert entrypoint._judges_complete([row], True)
     assert not entrypoint._judges_complete([row], False)
-    del scores["gpt-4o"]
+    del scores["gpt-5.6-sol"]
     assert not entrypoint._judges_complete([row], True)
 
 

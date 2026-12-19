@@ -7,8 +7,8 @@ auto-configured when no explicit connector is specified for an edge.
 
 ## How It Works
 
-All payloads are serialized and stored in shared memory (`/dev/shm`); the SHM
-segment name is returned in metadata.
+All payloads are serialized and stored in shared memory; the SHM segment name
+is returned in metadata. The default Linux implementation uses `/dev/shm`.
 
 ## Configuration
 
@@ -17,6 +17,25 @@ connectors:
   connector_of_shared_memory:
     name: SharedMemoryConnector
 ```
+
+The optional `extra.atomic_chunk_shm` setting uses a private, deployment-scoped
+directory under `/dev/shm` on Linux. Both ends must use the same option and
+scope. The sender writes an anonymous tmpfs file with `O_TMPFILE`, then
+uses `/proc/self/fd` to link it at the hashed chunk key. If the sender
+dies before publication, the kernel reclaims the file when the last
+descriptor closes. After publication the key is the only name. The
+reader that unlinks the key consumes the open
+file. Use this mode only for unique, single-consumer chunk keys. Cleanup
+remains keyed by the original request and chunk IDs. Cancellation and reads
+compete to unlink the same key. A failed decode is logged and returns
+`None` without counting a successful read. The claimed chunk cannot be retried.
+
+Each connector holds a shared lock on its chunk directory for its lifetime.
+Closing the last peer or starting a different deployment can retire that
+directory only after acquiring an exclusive lock. This also reclaims
+published but unread chunks left by a killed sender. The cleanup scans
+only this user's locked scopes and leaves live peers and older unguarded
+directories alone.
 
 ## Notes
 
@@ -28,7 +47,7 @@ connectors:
 
 ### 1. Overview
 
-`SharedMemoryConnector` is the default same-node connector in `vllm_omni/distributed/omni_connectors`. It is designed for stage-to-stage transfer when producer and consumer processes run on the same host and can share `/dev/shm`.
+`SharedMemoryConnector` is the default same-node connector in `vllm_omni/distributed/omni_connectors`. It is designed for stage-to-stage transfer when producer and consumer processes run on the same host and can access the same shared-memory segments.
 
 The connector provides a unified `put()` / `get()` API for arbitrary Python objects while keeping the control plane lightweight:
 
@@ -102,7 +121,7 @@ This metadata is passed over the control plane and allows the downstream stage t
 
 #### 4.3 Locking Model
 
-To avoid races between the producer and consumer, the connector uses a lock file per request:
+To avoid races between the producer and consumer, the connector uses a lock file per request. The default Linux path is:
 
 ```text
 /dev/shm/shm_{put_key}_lockfile.lock
@@ -191,12 +210,12 @@ sequenceDiagram
 
     SenderStage->>SharedMemoryConnector: put(from_stage, to_stage, put_key, data)
     SharedMemoryConnector->>SharedMemoryConnector: serialize object
-    SharedMemoryConnector->>SharedMemoryConnector: write bytes to /dev/shm
+    SharedMemoryConnector->>SharedMemoryConnector: write bytes to shared memory
     SharedMemoryConnector-->>SenderStage: metadata {shm, size}
     SenderStage->>QueueOrControlPlane: forward connector metadata
     QueueOrControlPlane->>ReceiverStage: task + connector metadata
     ReceiverStage->>SharedMemoryConnector: get(from_stage, to_stage, get_key, metadata)
-    SharedMemoryConnector->>SharedMemoryConnector: read bytes from /dev/shm
+    SharedMemoryConnector->>SharedMemoryConnector: read bytes from shared memory
     SharedMemoryConnector->>SharedMemoryConnector: deserialize object
     SharedMemoryConnector-->>ReceiverStage: (data, size)
 ```

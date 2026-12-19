@@ -127,10 +127,12 @@ if not hasattr(torch.ops.vllm_omni, "fastvideo_block_sparse_attn_bshd"):
             except (ImportError, RuntimeError) as exc:
                 if block_size == 128:
                     raise RuntimeError("FastH3 Omni requires a supported Blackwell sparse attention kernel") from exc
+                # warning_once caches its arguments. An exception retains traceback
+                # frames, including this forward's query/key/value tensors.
                 logger.warning_once(
                     "FASTVIDEO_VSA_SM100A=1 requested but the native Blackwell forward is "
                     "unavailable (%s); using the Triton block-sparse route instead.",
-                    exc,
+                    str(exc),
                 )
 
         from fastvideo_kernel.block_sparse_attn import block_sparse_attn
@@ -157,6 +159,16 @@ if not hasattr(torch.ops.vllm_omni, "fastvideo_block_sparse_attn_bshd"):
 fastvideo_block_sparse_attn_bshd = torch.ops.vllm_omni.fastvideo_block_sparse_attn_bshd
 
 
+def require_fastvideo_sparse() -> None:
+    """Fail before launch when fastvideo-kernel lacks the tile64 block-sparse kernel."""
+    try:
+        kernel = importlib.import_module("fastvideo_kernel.block_sparse_attn").block_sparse_attn
+    except (ImportError, AttributeError) as exc:
+        raise ImportError("FastVideo tile64 requires fastvideo-kernel; install vllm-omni[vsa]") from exc
+    if not callable(kernel):
+        raise ImportError("FastVideo block_sparse_attn is unavailable")
+
+
 @functools.lru_cache(maxsize=32)
 def resolve_block_sparse_provider(
     provider: str, precision: str, device: torch.device, dtype: torch.dtype, head_size: int, block_size: int = 64
@@ -170,6 +182,13 @@ def resolve_block_sparse_provider(
     """
     if block_size not in (64, 128):
         raise ValueError("block_size must be 64 or 128")
+    if provider == "xpu":
+        from .ark_block_sparse import require_ark_sparse
+
+        if precision != "bf16":
+            raise ValueError("XPU VSA requires BF16 precision")
+        require_ark_sparse(device, dtype, head_size, block_size)
+        return provider
     if provider == "triton":
         from .triton_block_sparse import require_triton_sparse
 
@@ -187,6 +206,10 @@ def resolve_block_sparse_provider(
     if block_size == 128:
         if precision != "bf16" or dtype != torch.bfloat16 or head_size != 128:
             raise ValueError("tile128 VSA requires BF16 with head dimension 128")
+        if device.type == "xpu":
+            if provider == "auto":
+                return resolve_block_sparse_provider("xpu", precision, device, dtype, head_size, block_size)
+            raise ValueError(f"tile128 provider {provider!r} is unavailable on XPU; use provider='xpu'")
         if device.type != "cuda":
             raise ValueError("tile128 VSA requires CUDA")
         capability = current_omni_platform.get_device_capability(device.index)
@@ -232,6 +255,8 @@ def resolve_block_sparse_provider(
     if device.type != "cuda":
         if precision == "sage":
             raise ValueError(reason)
+        if device.type == "xpu":
+            return resolve_block_sparse_provider("xpu", precision, device, dtype, head_size, block_size)
         # Non-CUDA dispatch belongs to the existing backend fallback; do not
         # import accelerator kernels while resolving its host-side metadata.
         return "fastvideo"
@@ -250,10 +275,8 @@ def resolve_block_sparse_provider(
     elif precision == "sage":
         raise ValueError(reason)
     try:
-        kernel = importlib.import_module("fastvideo_kernel.block_sparse_attn").block_sparse_attn
-        if not callable(kernel):
-            raise ImportError("FastVideo block_sparse_attn is unavailable")
-    except (ImportError, AttributeError) as exc:
+        require_fastvideo_sparse()
+    except ImportError as exc:
         raise ImportError(
             f"VSA auto cannot use FlashInfer ({reason}) and fastvideo-kernel is unavailable. "
             "Install vllm-omni[vsa] for the FastVideo provider."
@@ -299,6 +322,12 @@ def block_sparse_attn_bshd(
     """
     if block_size not in (64, 128):
         raise ValueError("block_size must be 64 or 128")
+    if provider == "xpu":
+        from .ark_block_sparse import ark_block_sparse_attention
+
+        if precision != "bf16":
+            raise ValueError("XPU VSA requires BF16 precision")
+        return ark_block_sparse_attention(query, key, value, block_map, block_sizes, softmax_scale, block_size)
     if provider == "triton":
         from .triton_block_sparse import triton_block_sparse_attention
 
@@ -318,7 +347,7 @@ def block_sparse_attn_bshd(
             query, key, value, block_map, block_sizes, softmax_scale, precision=precision
         )
     if provider not in ("fastvideo", "flashinfer") or precision != "bf16":
-        raise ValueError("block-sparse attention requires fastvideo/bf16, cudnn/bf16 or flashinfer/bf16|sage")
+        raise ValueError("block-sparse attention requires xpu/bf16, fastvideo/bf16, cudnn/bf16 or flashinfer/bf16|sage")
     if query.ndim != 4 or query.shape != key.shape or query.shape != value.shape or min(query.shape) < 1:
         raise ValueError("FastVideo block-sparse requires matching nonempty BSHD inputs")
     if query.shape[1] % block_size:

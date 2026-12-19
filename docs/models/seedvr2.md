@@ -93,6 +93,28 @@ frame is repeated internally to reach 4n+1, and the decoded output is cropped ba
 to the original frame count. Five frames remain five; six frames are internally
 padded to nine and return six.
 
+## DiT compute precision
+
+Some input windows can overflow during FP16 DiT computation. On hardware
+with BF16 support, operators can run the DiT with a wider exponent range
+by adding the following startup option to either serving command above:
+
+```bash
+--additional-config '{"seedvr2_dit_compute_dtype":"bfloat16"}'
+```
+
+Keep `--dtype float16` for the pipeline. SeedVR2 loads the same checkpoint
+into BF16 DiT parameters and uses BF16 text conditioning. RoPE frequency
+buffers retain FP32 precision. The VAE, sampled noise and Euler update use
+FP16. Before the Euler update, SeedVR2 checks the FP16 DiT output directly,
+or the BF16 output after casting it to FP16. If the velocity contains a NaN or
+infinity at that point, the affected request returns an error and skips VAE
+decoding. Other requests in the batch continue.
+Use the same option on all workers.
+
+The default is `float16`. Restart the service to change this setting. Both
+the video endpoint and the long-video endpoint use the loaded model's precision.
+
 ## Colour correction
 
 Restoration reproduces detail faithfully but shifts global colour, so the
@@ -245,7 +267,7 @@ parallel outputs are numerically close rather than bitwise identical.
 
 | Property | Contract |
 | --- | --- |
-| Weights / dtype | Released 3B DiT and VAE, FP16 |
+| Weights / dtype | Released 3B FP16 checkpoint. DiT compute defaults to FP16 and optionally uses BF16. VAE uses FP16. |
 | Reference semantics | C0 whole clip, colour correction on by default |
 | Video input | One uploaded file, or offline TCHW RGB floats / PIL frames |
 | Timing | Constant frame rate, increasing PTS; normalize the video origin to zero |
@@ -278,3 +300,20 @@ See the [RTX 5090 recipe](https://github.com/vllm-project/vllm-omni/blob/main/re
 input/output contract, complete serving command, and media checks. The local
 tests in `tests/diffusion/models/seedvr2/test_seedvr2_e2e.py` exercise the full
 3B pipeline, all colour modes, and HTTP restoration with USP 1 and 8.
+
+## Ascend NPU support
+
+SeedVR2 runs on Ascend NPUs without model-side changes. The DiT never requests
+the packed-varlen attention kernel, so every layer resolves to the portable
+grouped window SDPA path, and the RoPE and sinusoidal tables are computed in
+fp32, which avoids the NPU's missing float64 support. `--enforce-eager` is
+already mandatory, and the memory-budget model derives from the reported
+device memory, so serving works with the standard NPU launch.
+
+Validated on a single Atlas A2 (910B3, 64 GB) with the vllm-ascend 0.31.0
+image (vLLM 0.31.0, vllm-ascend 0.19.1rc2, CANN 9.1.0, torch 2.10, diffusers
+0.40.0): the native e2e in all four colour modes, the NPU module smoke tests in
+`tests/diffusion/models/seedvr2/test_seedvr2_npu.py` (random-weight NaDiT
+forward and causal-VAE round trip), and the long-video HTTP route at USP 1.
+Sequence parallelism above degree 1 is unvalidated on NPU; see the
+[Ascend NPU recipe](https://github.com/vllm-project/vllm-omni/blob/main/recipes/ByteDance/SeedVR2-NPU.md).

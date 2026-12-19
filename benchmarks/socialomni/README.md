@@ -65,18 +65,23 @@ Remove `--mini` for all 2,000 Level 1 and 209 Level 2 samples. Use
 records in source order also produce `first_200` metrics. This selection is
 not a verified manifest of the paper's 200-item core set.
 
-Create a local judge configuration with exactly these three names. Set each
-`model` to the corresponding model ID served by that endpoint:
+Use the [SocialOmni standard panel](https://github.com/MAC-AutoML/SocialOmni/tree/b6a0504463cf56e32b412807b57cb2faa416ca09/evaluation/hosted-omni). Replace each
+endpoint with your deployment and set `SOCIALOMNI_API_KEY` in the environment.
+Model IDs can use local aliases. Judge names identify the three required roles.
 
 ```json
 {
   "judges": [
-    {"name": "gpt-4o", "model": "gpt-4o", "base_url": "https://api.openai.com/v1", "api_key_env": "OPENAI_API_KEY", "max_concurrency": 4},
-    {"name": "gemini-2.5-pro", "model": "gemini-2.5-pro", "base_url": "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions", "api_key_env": "GEMINI_API_KEY", "max_concurrency": 4},
-    {"name": "qwen3-omni", "model": "qwen3-omni", "base_url": "http://localhost:8092/v1", "api_key_env": null, "max_concurrency": 1}
+    {"name": "gemini-3.8-flash", "model": "gemini-3.8-flash", "include_modalities": false, "base_url": "https://YOUR_ENDPOINT/v1", "api_key_env": "SOCIALOMNI_API_KEY", "max_concurrency": 2},
+    {"name": "qwen3.8-omni", "model": "dashscope/qwen3.8-omni-flash", "enable_thinking": false, "base_url": "https://YOUR_ENDPOINT/v1", "api_key_env": "SOCIALOMNI_API_KEY", "max_concurrency": 2},
+    {"name": "gpt-5.6-sol", "model": "gpt-5.6-sol", "include_modalities": false, "reasoning_effort": "none", "base_url": "https://YOUR_ENDPOINT/v1", "api_key_env": "SOCIALOMNI_API_KEY", "max_concurrency": 2}
   ]
 }
 ```
+
+All judges use temperature 0, top-p 1 and an 8,192-token output limit.
+The runner applies the settings shown above even when the optional
+provider flags are omitted. It rejects conflicting flags and other panels.
 
 Endpoints must accept OpenAI-compatible chat completions. API keys are read
 from the named environment variables; key values are not included in results.
@@ -91,14 +96,12 @@ requests. Model prompts receive neither the reference transcript nor the
 reference continuation. Responses are generated for every ground-truth YES,
 even when the model predicts NO. Only the judges receive reference material.
 
-The task questions and answer options come from the pinned dataset. The
-formatting instructions and judge rubric are implemented in the four
-`build_*_prompt` functions in [protocol.py](protocol.py). These are adapted
-prompts, not verbatim paper templates. The judge receives the target
-participant, reference context, reference continuation, and candidate text.
-The public [reference implementation](https://github.com/MAC-AutoML/SocialOmni/tree/0fab46ac73387675afc44c48f126e56615dbefb6)
-uses different prompting and scoring defaults; this runner follows the
-fixed-prefix, forced-response, complete three-judge protocol described above.
+Candidate prompts use questions and options from the pinned dataset.
+Judges receive the standard rubric, dialogue transcript, target question,
+reference continuation and candidate. A trailing reference continuation
+is removed from the transcript before judging. This runner uses the released
+annotations, whereas the hosted evaluation uses curated contexts and a
+200-item core split. Scores across these settings are not interchangeable.
 
 Level 1 reports accuracy, macro-F1 (the mean F1 score over four answer
 positions), and accuracy by speaker visibility. Level 2 reports YES/NO
@@ -130,62 +133,14 @@ warmup, model requests, and judging; it excludes server startup and result
 writing. `config.judges` records each judge's name, model, endpoint, and
 concurrency, omitting credentials and URL query strings.
 
-For example, a mini run with Qwen3-Omni-30B-A3B-Instruct on two H20 96 GB GPUs
-produced the following summary excerpt. All five measured model requests and
-three judge requests succeeded. With one warmup per model phase and cached
-prefixes, the run took 11.1 seconds, excluding server startup. This small
-selection checks the evaluation flow, not representative model quality.
+### Comparing runs
 
-```json
-{
-  "status": "complete",
-  "elapsed_s": 11.134776549879462,
-  "level2": {
-    "metrics": {
-      "judge_status": {
-        "complete": true,
-        "eligible_responses": 1,
-        "completed_scores": 3,
-        "required_scores": 3
-      }
-    }
-  }
-}
-```
+Record the exact panel with your results. Earlier runs used GPT-4o,
+Gemini 2.5 Pro and Qwen3-Omni with a different rubric. Do not compare
+their quality scores directly with the current panel. Report the split
+and YES rate along with decision accuracy and coverage.
 
-This run used vLLM 0.28.0, PyTorch 2.13.0+cu130, and Transformers 5.14.1.
-Judge latency depends on the provider and its load; elapsed time also depends
-on video duration, prefix cache state, and request concurrency.
-
-A full run with the same deployment processed all 2,000 Level 1 and 209
-Level 2 samples in 76.3 minutes, including prefix preparation and judging.
-All 2,342 measured model requests and 399 judge requests succeeded, with no
-unparsable answers. Level 1 accuracy was 74.40%. Level 2 results were:
-
-| Metric | All 209 samples | First 200 samples |
-| ------ | --------------- | ----------------- |
-| When accuracy | 60.29% | 60.50% |
-| `QGold` | 53.57 | 52.86 |
-| `QEns` | 52.96 | 52.17 |
-| `Cov+` | 93.23% | 92.97% |
-| `QEns_joint` | 49.37 | 48.50 |
-
-The run used benchmark commit `0c96505280b1` and model snapshot
-`ea64d566a2a0731823dc44965e7f89bad78f95cb`, with model concurrency 1, one warmup
-per model phase, and judge concurrency 2/2/1 for GPT-4o/Gemini/Qwen3-Omni.
-These are observed results for this deployment, not a controlled reproduction
-of the paper or a cross-framework performance comparison. Prompts, model
-snapshot, serving templates, and media preprocessing must be matched before
-attributing score differences to the serving framework. The full command is the mini command above with
-`--mini` removed; set the judge concurrency values in `judges.json` accordingly.
-
-The first 200 decisions included 119 correct YES, 70 incorrect YES, nine
-incorrect NO, and two correct NO predictions. Predicting YES for every item
-would achieve 64% accuracy on this selection, above the observed 60.50%; high
-`Cov+` alone does not indicate better turn-entry decisions. Macro-F1, the
-mean of the YES and NO F1 scores, was 39.95%. Level 1 accuracy was 76.29%
-for visible speakers and 62.55% for visibility mismatches. These diagnostics
-are included in the result JSON alongside aggregate scores.
+### Timing
 
 `--max-concurrency` bounds model requests. Each non-empty model phase runs one
 warmup request per configured concurrent worker; `--warmup N` overrides this
@@ -226,7 +181,7 @@ external judges. It runs in a separate two-GPU nightly job without a
 dataset-path override. On pull requests, source filtering selects this job
 for changes to the SocialOmni implementation, its model test, or the shared
 Qwen3-Omni serving dependencies. SocialOmni-only changes do not select the
-Daily-Omni or Seed-TTS accuracy job. The test does not run the full dataset
+Qwen3-Omni accuracy and performance job. The test does not run the full dataset
 or contact external judge services.
 
 Reference: [SocialOmni paper](https://arxiv.org/abs/2603.16859).

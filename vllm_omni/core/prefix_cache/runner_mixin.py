@@ -66,6 +66,7 @@ class PrefixCacheRunnerMixin:
     _prefix_cache_group_view: Any = None
     _prefix_cache_step: PrefixCacheStep | None = None
     _prefix_cache_coalesce_decode = False
+    _prefix_cache_coalesce_mm_only = False
     _prefix_cache_decode_cfg: PrefixCacheConfig | None = None
     _prefix_cache_decode_steps: (
         list[tuple[tuple[PrefixCacheWrite, ...], torch.Tensor, dict[str, torch.Tensor]]] | None
@@ -110,11 +111,8 @@ class PrefixCacheRunnerMixin:
         self._omni_prefix_cache_cfg = None
         if cfg is None or not get_pp_group().is_last_rank:
             return
-        view = get_prefix_cache_group_view(
-            self.input_batch,
-            cfg.block_size,
-            kv_cache_groups=getattr(self.kv_cache_config, "kv_cache_groups", None),
-        )
+        adapter = self._new_prefix_cache_adapter()
+        view = self._build_prefix_cache_group_view(cfg, adapter)
         if view is None:
             raise OmniPrefixCacheUnmatchError(
                 "omni prefix caching requires a block table on the input batch; "
@@ -123,12 +121,27 @@ class PrefixCacheRunnerMixin:
         manager = OmniPrefixCacheManager(cfg)
         manager.register_policy(self._omni_cache_policy)
         self.omni_prefix_cache = manager
-        self._prefix_cache_adapter = PrefixCacheSchedulerAdapter()
+        self._prefix_cache_adapter = adapter
         self._prefix_cache_group_view = view
         policy = self._omni_cache_policy
-        if self._prefix_cache_coalesce_decode and policy.needs_full_hidden_states and not policy.deferred_keys:
+        if (
+            self._prefix_cache_coalesce_decode
+            and (policy.needs_full_hidden_states or self._prefix_cache_coalesce_mm_only)
+            and not policy.deferred_keys
+        ):
             self._prefix_cache_decode_cfg = cfg
             self._prefix_cache_decode_steps = []
+
+    def _new_prefix_cache_adapter(self) -> PrefixCacheSchedulerAdapter:
+        return PrefixCacheSchedulerAdapter()
+
+    def _build_prefix_cache_group_view(self, cfg: PrefixCacheConfig, adapter: PrefixCacheSchedulerAdapter) -> Any:
+        """Group view over this runner's block table; None when it has none."""
+        return get_prefix_cache_group_view(
+            self.input_batch,
+            cfg.block_size,
+            kv_cache_groups=getattr(self.kv_cache_config, "kv_cache_groups", None),
+        )
 
     def _prefix_cache_step_begin(self, scheduler_output: SchedulerOutput) -> None:
         """Per-step lifecycle entry; must run before ``_update_states``
@@ -146,6 +159,7 @@ class PrefixCacheRunnerMixin:
                 and bool(step.scheduled_tokens)
                 and all(count == 1 for _, count in step.scheduled_tokens)
                 and not step.events
+                and not step.deliveries
                 and not getattr(scheduler_output, "scheduled_new_reqs", ())
                 and not getattr(scheduler_output, "preempted_req_ids", ())
             )
@@ -188,20 +202,19 @@ class PrefixCacheRunnerMixin:
         hidden_key = self._omni_cache_policy.hidden_key
         if (
             self._prefix_cache_pure_decode
-            and hidden_key is not None
-            and _is_step_token_tensor(hidden_states, n, num_tokens_padded)
+            and (hidden_key is None or _is_step_token_tensor(hidden_states, n, num_tokens_padded))
             and len(layout.writes) == n
             and layout.slots_cpu is not None
             and layout.slots_cpu.numel() == n
         ):
-            rows = {hidden_key: hidden_states[:n]}
+            rows = {} if hidden_key is None else {hidden_key: hidden_states[:n]}
             rows.update(
                 (key, val[:n])
                 for key, val in mm.items()
                 if _is_step_token_tensor(val, n, num_tokens_padded)
                 and not self._omni_cache_policy.skip_immediate_mm(key)
             )
-            if self._prefix_cache_buffer_decode(layout.writes, layout.slots_cpu, rows):
+            if rows and self._prefix_cache_buffer_decode(layout.writes, layout.slots_cpu, rows):
                 return None
         if self._prefix_cache_pure_decode:
             self._prefix_cache_flush_decode()
@@ -260,8 +273,7 @@ class PrefixCacheRunnerMixin:
         cache.release_device_bytes(self._prefix_cache_decode_reserved)
         self._prefix_cache_decode_reserved = 0
         hidden_key = self._omni_cache_policy.hidden_key
-        assert hidden_key is not None
-        hidden = rows.pop(hidden_key)
+        hidden = rows.pop(hidden_key) if hidden_key is not None else None
         step_id = cache.save_outputs(
             hidden,
             rows,

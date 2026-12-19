@@ -8,7 +8,7 @@ from __future__ import annotations
 import torch
 import torch.nn.functional as F
 from vllm.config.quantization import QuantSpec
-from vllm.model_executor.layers.linear import LinearMethodBase
+from vllm.model_executor.layers.linear import LinearMethodBase, QKVParallelLinear
 from vllm.model_executor.layers.quantization.modelopt import ModelOptLinearMethod
 from vllm.model_executor.layers.quantization.utils import nvfp4_emulation_utils
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
@@ -38,6 +38,8 @@ def _has_spec(method: object | None, spec: QuantSpec) -> bool:
 
 class Cosmos3PrecisionStrategy:
     """Quantization-format boundary behind the shared precision schedule."""
+
+    format_name: str
 
     def accepts(self, method: object | None) -> bool:
         """Return whether this strategy owns a native linear method."""
@@ -98,6 +100,8 @@ class Cosmos3PrecisionStrategy:
 class Fp8W8A8W8A16Strategy(Cosmos3PrecisionStrategy):
     """Use native ModelOpt W8A8 or reference dense W8A16."""
 
+    format_name = "fp8"
+
     def accepts(self, method: object | None) -> bool:
         return _has_spec(method, _FP8_W8A8_SPEC)
 
@@ -109,8 +113,11 @@ class Fp8W8A8W8A16Strategy(Cosmos3PrecisionStrategy):
     ) -> None:
         if hasattr(layer, "pre_quant_scale"):
             raise ValueError(f"{module_name} uses unsupported SmoothQuant pre_quant_scale")
+        # Merged layers (e.g. gate/up) hold one tensorwise scale per logical
+        # shard until the native transform requantizes them to a single scale.
         weight_scale = getattr(layer, "weight_scale", None)
-        if not isinstance(weight_scale, torch.Tensor) or weight_scale.numel() != 1:
+        num_shards = len(getattr(layer, "logical_widths", None) or [None])
+        if not isinstance(weight_scale, torch.Tensor) or weight_scale.numel() != num_shards:
             raise ValueError(f"{module_name} requires serialized tensorwise FP8 weights")
         fp8_kernel = getattr(method, "kernel", None)
         from vllm.model_executor.kernels.linear.scaled_mm.marlin import (
@@ -130,7 +137,9 @@ class Fp8W8A8W8A16Strategy(Cosmos3PrecisionStrategy):
     ) -> None:
         weight = getattr(layer, "weight", None)
         scale = getattr(layer, "weight_scale", None)
-        if not isinstance(weight, torch.Tensor) or weight.dtype != torch.float8_e4m3fn:
+        # vLLM normalizes E4M3FN checkpoints to E4M3FNUZ on gfx942, doubling the
+        # scale, so materialize() still dequantizes the same values.
+        if not isinstance(weight, torch.Tensor) or weight.dtype not in (torch.float8_e4m3fn, torch.float8_e4m3fnuz):
             dtype = getattr(weight, "dtype", None)
             raise TypeError(f"{module_name} requires a canonical FP8 weight, got {dtype}")
         if weight.ndim != 2:
@@ -159,6 +168,8 @@ class Fp8W8A8W8A16Strategy(Cosmos3PrecisionStrategy):
 
 class Nvfp4W4A4W4A16Strategy(Cosmos3PrecisionStrategy):
     """Use native ModelOpt W4A4 or reference dense W4A16."""
+
+    format_name = "nvfp4"
 
     def accepts(self, method: object | None) -> bool:
         return _has_spec(method, _NVFP4_W4A4_SPEC)
@@ -210,8 +221,14 @@ class Nvfp4W4A4W4A16Strategy(Cosmos3PrecisionStrategy):
                 "select linear_backend='emulation' for emulated W4A4 on GPUs without native FP4"
             )
         global_scale = _nvfp4_global_scale(layer)
-        if global_scale is None or global_scale.numel() != 1:
+        if global_scale is None:
             raise ValueError(f"{module_name} is missing ModelOpt NVFP4 scales")
+        if global_scale.numel() != 1 and not (
+            isinstance(layer, QKVParallelLinear)
+            and global_scale.shape == (3,)
+            and (global_scale == global_scale[0]).all()
+        ):
+            raise ValueError(f"{module_name} requires ModelOpt NVFP4 scales with a single shared global weight scale")
         # Emulation retains row-major block scales; CUTLASS-family kernels
         # swizzle them during post-load processing. Preserve the live layout
         # rather than copying weights or changing the checkpoint-native path.
