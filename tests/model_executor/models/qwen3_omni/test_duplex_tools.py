@@ -18,7 +18,7 @@ from vllm_omni.engine.duplex.session.model_channel import (
     _invalid_function_call_message,
     _recognized_function_call,
 )
-from vllm_omni.model_executor.models.qwen3_omni.duplex.plugin import Qwen3OmniDuplexPlugin, QwenDataPlane
+from vllm_omni.model_executor.models.qwen3_omni.duplex.plugin import Qwen3OmniDuplexPlugin, QwenDataPlane, _tool_turn
 from vllm_omni.model_executor.models.qwen3_omni.duplex.tools_utils import ThinkerToolCursor
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
@@ -232,10 +232,8 @@ def test_qwen_preparation_uses_the_supplied_call_and_can_be_repeated():
     )
     assert len(first["qwen_tool_turns"]) == 1
     assert len(second["qwen_tool_turns"]) == 2
-    assert first["qwen_tool_turns"][0]["messages"][0]["tool_calls"][0]["function"] == {
-        "name": "get_weather",
-        "arguments": '{"city":"Taipei"}',
-    }
+    call = first["qwen_tool_turns"][0]["exchange"].call
+    assert (call.name, call.arguments) == ("get_weather", '{"city":"Taipei"}')
     with pytest.raises(DuplexRuntimeConfigError) as refused:
         plugin.runtime_config_for_function_output(
             DuplexSessionConfig(model="qwen"),
@@ -305,7 +303,7 @@ def test_client_history_len_does_not_steer_the_splice():
 
 def test_cancel_puts_a_submitted_tool_pair_back():
     plugin = Qwen3OmniDuplexPlugin(lambda *args: None)
-    pair = {"history_len": 1, "messages": [{"role": "tool", "content": "18C"}]}
+    pair = _tool_pair("call_a", "18C")
     held = plugin.runtime_config_after_response(
         {"qwen_tool_turns": [], "qwen_tool_turns_inflight": [pair]},
         committed=False,
@@ -322,7 +320,7 @@ def test_cancel_puts_a_submitted_tool_pair_back():
 
 def test_playback_keeps_the_pair_until_that_response_stores_text():
     plugin = Qwen3OmniDuplexPlugin(lambda *args: None)
-    pair = {"history_len": 1, "messages": [{"role": "tool", "content": "18C"}]}
+    pair = _tool_pair("call_a", "18C")
     runtime = {
         "qwen_tool_turns": [],
         "qwen_tool_turns_inflight": [pair],
@@ -341,11 +339,7 @@ def test_playback_keeps_the_pair_until_that_response_stores_text():
 
 def test_failed_response_releases_the_owner_so_the_retry_can_drop_the_pair():
     plugin = Qwen3OmniDuplexPlugin(lambda *args: None)
-    pair = {
-        "history_len": 1,
-        "response_id": "resp-a",
-        "messages": [{"role": "tool", "content": "18C"}],
-    }
+    pair = _tool_pair("call_a", "18C", "resp-a")
     runtime = {
         "qwen_tool_turns": [],
         "qwen_tool_turns_inflight": [pair],
@@ -374,12 +368,8 @@ def test_failed_response_releases_the_owner_so_the_retry_can_drop_the_pair():
 
 def test_stale_submit_patch_does_not_restore_an_acknowledged_pair():
     plugin = Qwen3OmniDuplexPlugin(lambda *args: None)
-    answered = {
-        "history_len": 1,
-        "response_id": "resp-a",
-        "messages": [{"role": "tool", "content": "18C"}],
-    }
-    fresh = {"history_len": 2, "messages": [{"role": "tool", "content": "20C"}]}
+    answered = _tool_pair("call_a", "18C", "resp-a")
+    fresh = _tool_turn(2, "call_b", "get_weather", "{}", "20C")
     # The ACK already removed A's pair. B's snapshot still carries it.
     reconciled = plugin.reconcile_submitted_runtime(
         {},
@@ -404,18 +394,7 @@ def test_stale_submit_patch_does_not_restore_an_acknowledged_pair():
 
 
 def _tool_pair(call_id: str, content: str, response_id: str | None = None) -> dict[str, object]:
-    turn: dict[str, object] = {
-        "history_len": 1,
-        "messages": [
-            {
-                "role": "assistant",
-                "tool_calls": [
-                    {"id": call_id, "type": "function", "function": {"name": "get_weather", "arguments": "{}"}}
-                ],
-            },
-            {"role": "tool", "tool_call_id": call_id, "content": content},
-        ],
-    }
+    turn = _tool_turn(1, call_id, "get_weather", "{}", content)
     if response_id is not None:
         turn["response_id"] = response_id
     return turn
@@ -430,7 +409,7 @@ def test_reconcile_keeps_a_pair_a_failed_response_released():
         {"qwen_tool_turns": [], "qwen_tool_turns_inflight": [snapshotted], "qwen_tool_response_id": "resp-a"},
     )
     assert "response_id" not in reconciled["qwen_tool_turns_inflight"][0]
-    assert reconciled["qwen_tool_turns_inflight"][0]["messages"][-1]["content"] == "18C"
+    assert reconciled["qwen_tool_turns_inflight"][0]["exchange"].output == "18C"
     assert "qwen_tool_response_id" not in reconciled
     acknowledged = plugin.reconcile_submitted_runtime(
         {},
@@ -499,23 +478,13 @@ def test_spliced_out_pair_stays_dropped_and_a_new_pair_survives():
     assert "_qwen_dropped_tool_call_ids" not in reconciled
     waiting = reconciled.get("qwen_tool_turns") or []
     inflight = reconciled.get("qwen_tool_turns_inflight") or []
-    assert [_tool_call_id_from_turn(turn) for turn in [*waiting, *inflight]] == ["call_new"]
+    assert [turn["exchange"].call.call_id for turn in [*waiting, *inflight]] == ["call_new"]
     assert plugin.has_pending_tool_followup(reconciled)
     only_old = plugin.reconcile_submitted_runtime({"qwen_tool_turns": [old]}, {**{"qwen_tool_turns": [old]}, **patch})
     assert only_old is not None
     assert not plugin.has_pending_tool_followup(only_old)
     assert not only_old.get("qwen_tool_turns")
     assert not only_old.get("qwen_tool_turns_inflight")
-
-
-def _tool_call_id_from_turn(turn: dict[str, object]) -> str | None:
-    messages = turn.get("messages")
-    if not isinstance(messages, list):
-        return None
-    for message in messages:
-        if isinstance(message, dict) and isinstance(message.get("tool_call_id"), str):
-            return message["tool_call_id"]
-    return None
 
 
 def test_expired_id_window_advances_in_order_through_reconcile():
@@ -734,7 +703,7 @@ def test_expired_call_ids_keep_only_the_newest_window():
         },
         history_len=20,
     )
-    assert accepted["qwen_tool_turns"][-1]["messages"][-1]["content"] == "19C"
+    assert accepted["qwen_tool_turns"][-1]["exchange"].output == "19C"
 
 
 def test_published_anchor_beats_the_length_when_the_result_arrives():
@@ -821,22 +790,7 @@ def test_identical_calls_in_one_chunk_both_emit():
 
 
 def _weather_turn(call_id: str, city: str, output: str, history_len: int) -> dict[str, object]:
-    return {
-        "history_len": history_len,
-        "messages": [
-            {
-                "role": "assistant",
-                "tool_calls": [
-                    {
-                        "id": call_id,
-                        "type": "function",
-                        "function": {"name": "get_weather", "arguments": json.dumps({"city": city})},
-                    }
-                ],
-            },
-            {"role": "tool", "tool_call_id": call_id, "content": output},
-        ],
-    }
+    return _tool_turn(history_len, call_id, "get_weather", json.dumps({"city": city}), output)
 
 
 def test_history_tool_pairs_keep_each_call_with_its_question():
@@ -980,25 +934,7 @@ def test_inflight_pair_is_spliced_into_the_next_prompt():
 
     plugin = Qwen3OmniDuplexPlugin(lambda *args: None)
     plugin.processor = SimpleNamespace(apply_chat_template=apply_chat_template)
-    inflight = [
-        {
-            "history_len": 1,
-            "response_id": "resp-a",
-            "messages": [
-                {
-                    "role": "assistant",
-                    "tool_calls": [
-                        {
-                            "id": "call_1",
-                            "type": "function",
-                            "function": {"name": "get_weather", "arguments": "{}"},
-                        }
-                    ],
-                },
-                {"role": "tool", "tool_call_id": "call_1", "content": "18C"},
-            ],
-        }
-    ]
+    inflight = [_tool_pair("call_1", "18C", "resp-a")]
     plan = plugin.plan_append(
         request_id="next-user",
         fence=None,

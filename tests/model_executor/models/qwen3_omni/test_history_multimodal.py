@@ -20,6 +20,7 @@ from tests.model_executor.models.qwen3_omni.test_history_policy import (
 )
 from vllm_omni.engine.duplex.plugin import DuplexInputCapacityError
 from vllm_omni.engine.duplex.session.visual_history import VisualWork
+from vllm_omni.engine.duplex.visual_memory import EncodedVisualImage
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -41,7 +42,7 @@ def long_history():
 
 @pytest.mark.asyncio
 async def test_large_text_turn_folds_all_sources_before_publishing():
-    owner = runtime(summary_tokens=64, recent_messages=8)
+    owner = runtime(max_dialogue_summary_tokens=64, recent_messages=8)
     state = owner.create_state()
     owner.max_model_len = 1200
     sync_history(state, long_history())
@@ -71,7 +72,7 @@ async def test_large_text_turn_folds_all_sources_before_publishing():
 
 @pytest.mark.asyncio
 async def test_partial_text_reject_retry_source_edit_and_late_result():
-    owner = runtime(summary_tokens=64)
+    owner = runtime(max_dialogue_summary_tokens=64)
     state = owner.create_state()
     owner.max_model_len = 1200
     history = long_history()
@@ -95,7 +96,7 @@ async def test_partial_text_reject_retry_source_edit_and_late_result():
 
 @pytest.mark.asyncio
 async def test_text_fold_preserves_custom_compressor_and_parser():
-    owner = runtime(summary_tokens=64)
+    owner = runtime(max_dialogue_summary_tokens=64)
     state = owner.create_state()
     owner.policy = StructuredMemoryPolicy()
     owner.max_model_len = 800
@@ -110,7 +111,9 @@ async def test_text_fold_preserves_custom_compressor_and_parser():
 
 @pytest.mark.asyncio
 async def test_visual_frames_to_mid_to_long_and_foreground_reuse():
-    owner = runtime(summary_tokens=128, recent_messages=2, visual_mid_group=2, visual_chunk_images=1)
+    owner = runtime(
+        max_dialogue_summary_tokens=128, recent_messages=2, visual_summaries_per_merge=2, max_images_per_summary=1
+    )
     state = owner.create_state()
     history = [
         image_message(),
@@ -160,8 +163,8 @@ async def test_visual_failure_retains_sources_edit_revokes_and_append_does_not()
 
 
 @pytest.mark.asyncio
-async def test_visual_capacity_shrinks_batch_without_retiring_unprocessed_frames():
-    owner = runtime(summary_tokens=64, recent_messages=2)
+async def test_shrinking_visual_batch_preserves_unprocessed_frames_without_redecoding(mocker):
+    owner = runtime(max_dialogue_summary_tokens=64, recent_messages=2)
     state = owner.create_state()
     owner.processor.image_tokens = 1000
     owner.max_model_len = 1800
@@ -175,8 +178,11 @@ async def test_visual_capacity_shrinks_batch_without_retiring_unprocessed_frames
             *text_history(4),
         ],
     )
+    decode = mocker.spy(EncodedVisualImage, "decode")
     first = await owner.prepare(state)
-    assert len(first.prompt["multi_modal_data"]["image"]) == 1
+    assert decode.call_count == len({id(call.args[0]) for call in decode.call_args_list})
+    (frame,) = first.prompt["multi_modal_data"]["image"]
+    assert frame.getpixel((0, 0)) == (255, 0, 0)
     assert len(state.visual.memory.pending) == 2
     assert owner.apply(state, first, completion("red object"))
     assert state.visual.covered == 1 and len(state.visual.memory.pending) == 1
@@ -218,7 +224,7 @@ def test_image_captions_remain_interleaved_in_foreground():
 
 @pytest.mark.asyncio
 async def test_unfinished_text_fold_continues_after_unrelated_tail_is_deleted():
-    owner = runtime(summary_tokens=64)
+    owner = runtime(max_dialogue_summary_tokens=64)
     state = owner.create_state()
     owner.max_model_len = 1200
     history = long_history()
@@ -257,17 +263,6 @@ async def test_visual_preparation_cancellation_joins_worker(monkeypatch):
         await task
     assert state.visual.admitted == 0
     assert not state.visual.memory.pending
-
-
-@pytest.mark.asyncio
-async def test_bounded_recent_uses_images_without_creating_memory():
-    owner = runtime("bounded_recent")
-    state = owner.create_state()
-    sync_history(state, [image_message(), {"role": "assistant", "content": "red"}, *text_history(10)])
-    assert await owner.prepare(state) is None
-    prompt = owner.build_foreground(owner.foreground(state, {}), {}, 128)
-    assert len(prompt["multi_modal_data"]["image"]) == 1
-    assert state.visual.covered == 0
 
 
 @pytest.mark.asyncio

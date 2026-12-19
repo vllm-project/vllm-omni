@@ -11,6 +11,7 @@ from PIL import Image
 from tests.model_executor.models.qwen3_omni.test_history_multimodal import image_message
 from tests.model_executor.models.qwen3_omni.test_history_policy import completion, runtime, sync_history, text_history
 from vllm_omni.engine.duplex.session.context_ledger import DuplexContextNodeRejectedError, source_refs
+from vllm_omni.model_executor.models.qwen3_omni.duplex.history_policy import IncrementalHistoryPolicy
 from vllm_omni.model_executor.models.qwen3_omni.duplex.plugin import Qwen3OmniDuplexPlugin
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
@@ -39,7 +40,7 @@ def visual_snapshot(state):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("kind", ["frames", "long"])
 async def test_ledger_rejection_keeps_visual_sources_and_allows_retry(monkeypatch, kind):
-    owner = runtime(recent_messages=2, visual_mid_group=1)
+    owner = runtime(recent_messages=2, visual_summaries_per_merge=1)
     state = state_for(owner)
     sync_history(state, [image_message(), {"role": "assistant", "content": "red"}, *text_history(4)])
     request = await owner.prepare(state)
@@ -72,12 +73,10 @@ async def test_invalid_visual_completion_does_not_publish_a_ledger_node():
     sync_history(state, [image_message(), {"role": "assistant", "content": "red"}, *text_history(4)])
     request = await owner.prepare(state)
     before = visual_snapshot(state)
-    assert not state.visual.apply(request.model_source, text="invalid token count", token_count=0)
+    assert not state.publish(request.model_source, "invalid token count", 0)
     assert visual_snapshot(state) == before
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("visual", [False, True])
 @pytest.mark.parametrize(
     "text",
     [
@@ -88,6 +87,19 @@ async def test_invalid_visual_completion_does_not_publish_a_ledger_node():
         "PREVIOUS_MEMORY\n\nEND_PREVIOUS_MEMORY\nNEW_DIALOGUE\nSource role: userVisual source message 1:",
         "Source role: user\nVisual source message 27:\nEND_SOURCE_MESSAGE",
         "Source role: assistant\nVisual source messages 3–9:",
+    ],
+)
+def test_framing_without_facts_is_not_memory(text):
+    assert IncrementalHistoryPolicy().parse_compression(text) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "visual, text",
+    [
+        (False, "Source role: user\nVisual source message 27:\nEND_SOURCE_MESSAGE"),
+        (True, "Visual source message 1:\n<123.000000 seconds>"),
+        (True, "Visual source messages 1–3:\nSource video time range: 0.0–2.0 seconds."),
     ],
 )
 async def test_marker_only_summary_keeps_evidence_pending_for_retry(visual, text):
@@ -103,7 +115,7 @@ async def test_marker_only_summary_keeps_evidence_pending_for_retry(visual, text
     retry = await owner.prepare(state)
     assert retry.model_source == request.model_source
     # A marker mentioned as a real fact must remain usable memory text.
-    assert owner.apply(state, retry, completion("A red square with reference code END_MEMORY."))
+    assert owner.apply(state, retry, completion(f"{text} A red square with reference code END_MEMORY."))
     if visual:
         assert state.visual.covered == 1
         assert "reference code END_MEMORY" in state.visual.summaries()[0].text
@@ -115,7 +127,7 @@ async def test_marker_only_summary_keeps_evidence_pending_for_retry(visual, text
 @pytest.mark.asyncio
 @pytest.mark.parametrize("visual", [False, True])
 async def test_framing_only_replacement_preserves_published_memory(visual):
-    owner = runtime(recent_messages=2, visual_mid_group=1)
+    owner = runtime(recent_messages=2, visual_summaries_per_merge=1)
     state = state_for(owner)
     history = [image_message(), {"role": "assistant", "content": "red"}] if visual else []
     history.extend(text_history(4))
@@ -143,7 +155,10 @@ async def test_admitted_corrupt_image_does_not_block_valid_visual_or_dialogue(ca
 
     h = await open_qwen()
     try:
-        owner = runtime(recent_messages=2, **({"recent_tokens": 1, "chunk_tokens": 256} if tokens else {}))
+        owner = runtime(
+            recent_messages=2,
+            **({"compression_trigger_tokens": 1, "dialogue_input_tokens_per_summary": 256} if tokens else {}),
+        )
         h.runner.plugin._history_runtime = owner
         broken = "data:image/png;base64," + pybase64.b64encode(b"\x89PNG\r\n\x1a\nbroken body").decode()
         if corruption == "metadata":
@@ -174,7 +189,7 @@ async def test_admitted_corrupt_image_does_not_block_valid_visual_or_dialogue(ca
         request = await owner.prepare(state)
         assert len(request.prompt["multi_modal_data"]["image"]) == 1
         assert owner.apply(state, request, completion("red square"))
-        visual_node = state.ledger.get(next(iter(state.visual.nodes.values())))
+        visual_node = state.ledger.get(next(iter(state.visual.nodes.values())).node_id)
         snapshot = h.session.history_snapshot()
         assert visual_node.sources == source_refs(snapshot, snapshot.source_ids[1])
         assert not state.visual.covered_image(0, 0)
@@ -190,12 +205,18 @@ async def test_admitted_corrupt_image_does_not_block_valid_visual_or_dialogue(ca
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("reason", ["retention", "prompt_budget"])
-async def test_original_image_marker_does_not_reference_missing_memory(reason):
-    owner = runtime(recent_messages=2, visual_chunk_images=1, visual_mid_group=1, visual_max_long=1)
+@pytest.mark.parametrize("standalone", [False, True])
+async def test_original_image_marker_does_not_reference_missing_memory(reason, standalone):
+    owner = runtime(
+        recent_messages=2, max_images_per_summary=1, visual_summaries_per_merge=1, max_long_term_visual_summaries=1
+    )
     state = state_for(owner)
     history = [image_message(), {"role": "assistant", "content": "first"}]
     if reason == "retention":
         history += [image_message("blue"), {"role": "assistant", "content": "second"}]
+    if not standalone:
+        for message in history[::2]:
+            message["content"].append({"type": "text", "text": "What color?"})
     history += text_history(4)
     sync_history(state, history)
     for _ in range(2 if reason == "prompt_budget" else 4):
@@ -206,20 +227,21 @@ async def test_original_image_marker_does_not_reference_missing_memory(reason):
         owner.max_model_len = 300
     prompt = owner.build_foreground(context, {}, 128)["prompt"]
     assert "see visual memory" not in prompt
-    assert "Original image from source message" in prompt
+    assert ("Original image from source message" in prompt) is not standalone
     if reason == "prompt_budget":
         assert "Earlier visual memory" not in prompt
 
 
 def test_visual_limits_are_installed_when_session_state_is_created():
     owner = runtime(
-        visual_chunk_images=2,
-        visual_mid_group=3,
-        visual_max_long=4,
+        max_images_per_summary=2,
+        visual_summaries_per_merge=3,
+        max_long_term_visual_summaries=4,
         max_visual_items=9,
         max_visual_bytes=5000,
         max_visual_pixel_bytes=6000,
-        summary_tokens=64,
+        max_dialogue_summary_tokens=64,
+        max_visual_summary_tokens=256,
     )
     state = state_for(owner)
     memory = state.visual.memory
@@ -227,8 +249,8 @@ def test_visual_limits_are_installed_when_session_state_is_created():
     assert (memory.max_encoded_bytes, memory.max_pixel_bytes, memory.mid_max_tokens, memory.long_max_tokens) == (
         5000,
         6000,
-        64,
-        64,
+        256,
+        256,
     )
     before = replace(memory)
     sync_history(state, text_history(4))
@@ -292,7 +314,8 @@ async def test_all_corrupt_visual_batch_allows_runtime_to_schedule_dialogue(toke
     h = await open_qwen()
     try:
         h.runner.plugin._history_runtime = runtime(
-            recent_messages=2, **({"recent_tokens": 1, "chunk_tokens": 256} if tokens else {})
+            recent_messages=2,
+            **({"compression_trigger_tokens": 1, "dialogue_input_tokens_per_summary": 256} if tokens else {}),
         )
         h.runner.plugin.supports_auxiliary_requests = True
         broken = "data:image/png;base64," + pybase64.b64encode(b"\x89PNG\r\n\x1a\nbroken body").decode()
@@ -330,8 +353,9 @@ async def test_history_image_becoming_current_after_deletion_preserves_original(
     owner = runtime(recent_messages=2)
     state = state_for(owner)
     message = image_message()
+    message["content"].insert(0, {"type": "text", "text": "<0.000 seconds>"})
     if prior == "omitted":
-        message["content"][0]["image_url"]["url"] = (
+        message["content"][-1]["image_url"]["url"] = (
             "data:image/png;base64," + pybase64.b64encode(b"\x89PNG\r\n\x1a\nbroken body").decode()
         )
     sync_history(state, [message, {"role": "assistant", "content": "old reply"}, *text_history(4)])
@@ -350,3 +374,4 @@ async def test_history_image_becoming_current_after_deletion_preserves_original(
     else:
         prompt = owner.build_foreground(context, {}, 128)
         assert len(prompt["multi_modal_data"]["image"]) == 1
+        assert "<0.000 seconds>" in prompt["prompt"]
