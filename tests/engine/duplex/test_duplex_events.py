@@ -124,6 +124,8 @@ def test_optional_wire_fields_are_omitted_when_none():
     delta = AudioDelta(response_id="resp_1", item_id="item_resp_1", delta="AAAA").to_realtime()
     assert "sample_rate_hz" not in delta
     assert "metadata" not in delta
+    assert "video" not in delta
+    assert "channels" not in delta
     assert delta["format"] == "pcm16"
     assert delta["output_index"] == 0
     assert delta["content_index"] == 0
