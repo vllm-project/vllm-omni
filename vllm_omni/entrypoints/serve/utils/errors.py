@@ -14,6 +14,8 @@ from vllm.entrypoints.serve import create_error_response
 from vllm.logger import init_logger
 from vllm.v1.engine.exceptions import EngineDeadError, EngineGenerateError
 
+from vllm_omni.entrypoints.omni_base import OmniServerShuttingDownError
+
 logger = init_logger(__name__)
 
 
@@ -44,8 +46,8 @@ def _create_engine_error_json_response(
     error_stage_id = getattr(exc, "error_stage_id", None)
     engine = req.app.state.engine_client
 
-    if isinstance(exc, EngineDeadError):
-        # Log Omni-specific diagnostic information for dead engines.
+    if isinstance(exc, EngineDeadError) and not isinstance(exc, OmniServerShuttingDownError):
+        # Log Omni-specific diagnostic information for dead engines; a stopping server is not one.
         orchestrator_alive = engine.engine.is_alive() if hasattr(engine, "engine") else "N/A"
         logger.error(
             "EngineDeadError: orchestrator_alive=%s, errored=%s, request_id=%s, error_stage_id=%s",

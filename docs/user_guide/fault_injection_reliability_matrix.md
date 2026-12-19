@@ -45,6 +45,13 @@ More failure modes (for example, network jitter and network interruption) will b
 
 ## Fault Injection Scenario Matrix
 
+For `AsyncOmni` serving, `--shutdown-timeout N` allows active generations up to
+`N` seconds to finish after `SIGTERM` or `SIGINT`. New HTTP requests and
+WebSocket upgrades receive 503 while draining. The server closes the engine when
+the last generation and its result encoding finish, or aborts remaining
+generations with 503 when the timeout expires, then cleans up resources. The
+default, `--shutdown-timeout 0`, aborts without a drain period.
+
 | Scenario | Fault Type | System Behavior | Current Status |
 | ------ | ---------------------------- | ---------- | ---------- |
 | No load | Send `SIGKILL` to Worker | Worker process is killed immediately; main service detects child-process loss and turns unavailable; API enters stable 5xx | |
@@ -57,8 +64,8 @@ More failure modes (for example, network jitter and network interruption) will b
 | Under load | Send `SIGKILL` to Worker | In-flight requests are hard interrupted (5xx/connection drop); main service becomes unavailable | [#3683](https://github.com/vllm-project/vllm-omni/issues/3683) |
 | Under load | Send `SIGTERM` to Worker | In-flight requests are canceled or fail fast; main service becomes unavailable | |
 | Under load | Send `SIGKILL` to serve main process | serve is hard-killed and current connections are interrupted; in-flight requests fail; after cleanup there are no residual processes and GPU memory is released | [#3683](https://github.com/vllm-project/vllm-omni/issues/3683) |
-| Under load | Send `SIGTERM` to serve main process | serve stops accepting new requests and executes shutdown flow; in-flight requests fail; no residue remains and GPU memory is released | [#3683](https://github.com/vllm-project/vllm-omni/issues/3683) |
-| Under load | Send `SIGINT` to serve main process (equivalent to `Ctrl+C`) | `Ctrl+C`-style serve shutdown; in-flight requests fail (5xx/connection interruption); service unavailable; after exit there is no residue and GPU memory is released | [#3683](https://github.com/vllm-project/vllm-omni/issues/3683) |
+| Under load | Send `SIGTERM` to serve main process | serve returns 503 for new HTTP requests and WebSocket upgrades and lets in-flight generations finish for up to `--shutdown-timeout` seconds (default 0 aborts immediately); leftovers fail with 503, then the process exits with no residue and releases GPU memory | [#3683](https://github.com/vllm-project/vllm-omni/issues/3683) |
+| Under load | Send `SIGINT` to serve main process (equivalent to `Ctrl+C`) | `Ctrl+C`-style serve shutdown; same `--shutdown-timeout` drain behavior as `SIGTERM` (503 for new requests, active generations drain up to timeout or abort immediately at default 0, leftovers fail with 503); after exit there is no residue and GPU memory is released | [#3683](https://github.com/vllm-project/vllm-omni/issues/3683) |
 | Under load | Send `SIGKILL` to all related processes | All processes terminate instantly; all in-flight requests fail; service becomes unavailable immediately; GPU memory is released quickly | |
 | Under load | Send `SIGTERM` to all related processes | All processes exit gracefully; in-flight requests fail; service unavailable; GPU memory is released | [#3683](https://github.com/vllm-project/vllm-omni/issues/3683) |
 | OOM | Occupy all free GPU memory via an extra process | After OOM injection process starts, GPU memory is continuously saturated; service enters unavailable/degraded state and health check drops to 503; different request types (chat/speech, etc.) fail fast within a fixed time and return 500 (no hanging) | [#4285](https://github.com/vllm-project/vllm-omni/issues/4285) |
