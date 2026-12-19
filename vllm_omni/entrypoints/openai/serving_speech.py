@@ -3432,9 +3432,14 @@ class OmniOpenAIServingSpeech(OpenAIServing, AudioMixin):
             if validation_error is not None:
                 return SpeechBatchItemResult(index=idx, status="error", error=validation_error)
             usage_box: list[SpeechTokenUsage] = []
+            collect: dict = {}
             try:
                 audio_data, media_type = await self._generate_audio_bytes(
-                    req, base64_encode=True, usage_out=usage_box, has_inline_ref_audio=has_inline_ref_audio
+                    req,
+                    base64_encode=True,
+                    usage_out=usage_box,
+                    has_inline_ref_audio=has_inline_ref_audio,
+                    collect=collect,
                 )
             except Exception as e:
                 logger.exception("Batch item %d failed: %s", idx, e)
@@ -3445,6 +3450,7 @@ class OmniOpenAIServingSpeech(OpenAIServing, AudioMixin):
                 audio_data=audio_data,
                 media_type=media_type,
                 usage=usage_box[0] if usage_box else None,
+                truncated=collect.get("audio_truncated"),
             )
 
         results = await asyncio.gather(

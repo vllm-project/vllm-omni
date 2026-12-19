@@ -726,6 +726,7 @@ class SpeechBatchItemResult(BaseModel):
     # Per-item token usage (input text + reference-audio conditioning, and
     # generated audio tokens). None when the item errored before generation.
     usage: SpeechTokenUsage | None = None
+    truncated: bool | None = None
 
 
 class BatchSpeechResponse(BaseModel):
