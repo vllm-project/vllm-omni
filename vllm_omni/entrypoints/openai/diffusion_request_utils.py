@@ -126,8 +126,8 @@ def normalize_diffusion_request_args(
     return normalized_extra_args, request_args
 
 
-def bound_diffusion_stage_args(stage_configs: Iterable[object], stage_args_list: Iterable[object] | None) -> None:
-    for stage_config, stage_args in zip(stage_configs, stage_args_list or ()):
+def bound_diffusion_stage_args(stage_configs: Iterable[object], stage_args_list: object) -> None:
+    for stage_config, stage_args in zip(stage_configs, stage_args_list if isinstance(stage_args_list, list) else ()):
         if get_stage_type(stage_config) == "diffusion" and isinstance(stage_args, dict):
             for args in (stage_args, stage_args.get("extra_args")):
                 if isinstance(args, dict):

@@ -209,6 +209,11 @@ def test_diffusion_stage_args_are_bounded_in_place() -> None:
     ]
 
 
+@pytest.mark.parametrize("stage_args_list", [1, True])
+def test_non_list_diffusion_stage_args_are_ignored(stage_args_list: object) -> None:
+    bound_diffusion_stage_args([SimpleNamespace(stage_type="diffusion")], stage_args_list)
+
+
 @pytest.mark.parametrize(
     ("stage_args", "name"),
     [({"num_inference_steps": 201}, "num_inference_steps"), ({"extra_args": {"seed": 2**63}}, "seed")],
