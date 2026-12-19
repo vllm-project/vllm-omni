@@ -263,6 +263,208 @@ def invoke_fused_moe_bf16(
 
 
 @triton.jit
+def _fused_moe_bf16_split_gate_kernel(
+    a_ptr,
+    wg_ptr,
+    wu_ptr,
+    c_ptr,
+    sorted_token_ids_ptr,
+    expert_ids_ptr,
+    num_tokens_post_padded_ptr,
+    N,
+    K,
+    EM,
+    num_valid_tokens,
+    stride_am,
+    stride_ak,
+    stride_wge,
+    stride_wgk,
+    stride_wgn,
+    stride_wue,
+    stride_wuk,
+    stride_wun,
+    stride_cm,
+    stride_cn,
+    BLOCK_SIZE_M: tl.constexpr,
+    BLOCK_SIZE_N: tl.constexpr,
+    BLOCK_SIZE_K: tl.constexpr,
+    GROUP_SIZE_M: tl.constexpr,
+    top_k: tl.constexpr,
+    compute_type: tl.constexpr,
+    even_Ks: tl.constexpr,
+    even_Ns: tl.constexpr,
+    SWIGLU_ALPHA: tl.constexpr,
+    SWIGLU_LIMIT: tl.constexpr,
+):
+    """Gate/up SwiGLU7 GEMM reading separate W_gate and W_up banks directly.
+
+    Avoids allocating or caching a copy-packed W13 bank when gate and up
+    weights are streamed or externally managed (for example under layerwise
+    offload or checkpoint-mmap DLO).
+    """
+    pid = tl.program_id(axis=0)
+    num_pid_m = tl.cdiv(EM, BLOCK_SIZE_M)
+    num_pid_n = tl.cdiv(N, BLOCK_SIZE_N)
+    num_pid_in_group = GROUP_SIZE_M * num_pid_n
+    group_id = pid // num_pid_in_group
+    first_pid_m = group_id * GROUP_SIZE_M
+    group_size_m = min(num_pid_m - first_pid_m, GROUP_SIZE_M)
+    pid_m = first_pid_m + ((pid % num_pid_in_group) % group_size_m)
+    pid_n = (pid % num_pid_in_group) // group_size_m
+
+    num_tokens_post_padded = tl.load(num_tokens_post_padded_ptr)
+    if pid_m * BLOCK_SIZE_M >= num_tokens_post_padded:
+        return
+    offs_token_id = pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M).to(tl.int64)
+    offs_token = tl.load(sorted_token_ids_ptr + offs_token_id).to(tl.int64)
+    token_mask = offs_token < num_valid_tokens
+    off_experts_i32 = tl.load(expert_ids_ptr + pid_m)
+    off_experts = off_experts_i32.to(tl.int64)
+    if off_experts == -1:
+        return
+
+    offs_n = pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N).to(tl.int64)
+    offs_bn = offs_n if even_Ns else (offs_n % N)
+    offs_k = tl.arange(0, BLOCK_SIZE_K)
+    a_ptrs = a_ptr + (offs_token[:, None] // top_k * stride_am + offs_k[None, :] * stride_ak)
+    wg_ptrs = wg_ptr + off_experts * stride_wge + (offs_k[:, None] * stride_wgk + offs_bn[None, :] * stride_wgn)
+    wu_ptrs = wu_ptr + off_experts * stride_wue + (offs_k[:, None] * stride_wuk + offs_bn[None, :] * stride_wun)
+
+    acc_gate = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
+    acc_up = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
+    for k_start in range(0, K, BLOCK_SIZE_K):
+        if even_Ks:
+            a = tl.load(a_ptrs, mask=token_mask[:, None], other=0.0)
+            wg = tl.load(wg_ptrs)
+            wu = tl.load(wu_ptrs)
+        else:
+            k_mask = offs_k < K - k_start
+            a = tl.load(a_ptrs, mask=token_mask[:, None] & k_mask[None, :], other=0.0)
+            wg = tl.load(wg_ptrs, mask=k_mask[:, None], other=0.0)
+            wu = tl.load(wu_ptrs, mask=k_mask[:, None], other=0.0)
+        acc_gate += tl.dot(a, wg)
+        acc_up += tl.dot(a, wu)
+        a_ptrs += BLOCK_SIZE_K * stride_ak
+        wg_ptrs += BLOCK_SIZE_K * stride_wgk
+        wu_ptrs += BLOCK_SIZE_K * stride_wuk
+
+    gate_c = tl.minimum(acc_gate, SWIGLU_LIMIT)
+    up_c = tl.maximum(tl.minimum(acc_up, SWIGLU_LIMIT), -SWIGLU_LIMIT)
+    out_act = (gate_c * tl.sigmoid(SWIGLU_ALPHA * gate_c) * (up_c + 1.0)).to(compute_type)
+    c_ptrs = c_ptr + stride_cm * offs_token[:, None] + stride_cn * offs_n[None, :]
+    if even_Ns:
+        tl.store(c_ptrs, out_act, mask=token_mask[:, None])
+    else:
+        tl.store(c_ptrs, out_act, mask=token_mask[:, None] & (offs_n[None, :] < N))
+
+
+def invoke_fused_moe_bf16_split_gate(
+    A: torch.Tensor,
+    W_gate: torch.Tensor,
+    W_up: torch.Tensor,
+    C: torch.Tensor,
+    topk_weights: torch.Tensor,
+    sorted_token_ids: torch.Tensor,
+    expert_ids: torch.Tensor,
+    num_tokens_post_padded: torch.Tensor,
+    *,
+    top_k: int,
+    config: dict[str, int],
+) -> None:
+    """Launch the BF16 gate/up SwiGLU7 GEMM directly over separate W_gate/W_up."""
+    if any(t.dtype != torch.bfloat16 for t in (A, W_gate, W_up, C)):
+        raise ValueError("MAGI-2 split fused MoE requires BF16 activations, weights, and output")
+    if A.ndim != 2 or W_gate.ndim != 3 or W_up.ndim != 3 or topk_weights.ndim != 2:
+        raise ValueError("MAGI-2 split fused MoE expects A [tokens, K], W_gate/W_up [experts, K, N], and 2D weights")
+    if W_gate.shape != W_up.shape:
+        raise ValueError("W_gate and W_up must have identical shapes")
+    if not isinstance(top_k, int) or top_k < 1:
+        raise ValueError("top_k must be a positive integer")
+    if top_k != topk_weights.shape[1] or A.shape[0] * top_k != topk_weights.numel():
+        raise ValueError("top_k and activation rows do not match the gate/up routing layout")
+    if W_gate.shape[1] == 0 or W_gate.shape[2] == 0 or A.shape[1] != W_gate.shape[1]:
+        raise ValueError("MAGI-2 split fused MoE requires matching nonempty GEMM dimensions")
+    expected_shape = (topk_weights.numel(), W_gate.shape[2])
+    if C.shape != expected_shape or not C.is_contiguous():
+        raise ValueError("MAGI-2 split fused MoE output must have the contiguous routed output layout")
+    if not topk_weights.is_floating_point() or not topk_weights.is_contiguous():
+        raise ValueError("routing weights must be a contiguous floating-point tensor")
+    for name, tensor in (
+        ("sorted_token_ids", sorted_token_ids),
+        ("expert_ids", expert_ids),
+    ):
+        if tensor.ndim != 1 or not tensor.is_contiguous() or tensor.dtype not in (torch.int32, torch.int64):
+            raise ValueError(f"{name} must be a contiguous 1D integer tensor")
+    if num_tokens_post_padded.numel() != 1 or num_tokens_post_padded.dtype not in (
+        torch.int32,
+        torch.int64,
+    ):
+        raise ValueError("num_tokens_post_padded must contain one integer")
+    tensors = (W_gate, W_up, C, topk_weights, sorted_token_ids, expert_ids, num_tokens_post_padded)
+    if any(t.device != A.device for t in tensors):
+        raise ValueError("MAGI-2 split fused MoE tensors must share a device")
+
+    supported_config = {
+        "BLOCK_SIZE_M": (128,),
+        "BLOCK_SIZE_N": (64, 128, 256, 512),
+        "BLOCK_SIZE_K": (16, 32, 64, 128),
+        "GROUP_SIZE_M": (16,),
+        "num_warps": (4, 8, 16, 32),
+        "num_stages": (1, 2, 3, 4),
+    }
+    if config.keys() != supported_config.keys() or any(
+        type(config[key]) is not int or config[key] not in values for key, values in supported_config.items()
+    ):
+        raise ValueError("invalid MAGI-2 BF16 MoE launch config")
+    if expert_ids.numel() < triton.cdiv(sorted_token_ids.numel(), config["BLOCK_SIZE_M"]):
+        raise ValueError("expert_ids must contain one expert per padded token block")
+    if sorted_token_ids.numel() % config["BLOCK_SIZE_M"]:
+        raise ValueError("sorted_token_ids capacity must be block aligned")
+
+    # Each CTA loads both W_gate and W_up tiles, so halve BLOCK_SIZE_N to keep
+    # the exact same shared-memory and FP32-accumulator footprint as W13.
+    split_config = dict(config)
+    split_config["BLOCK_SIZE_N"] = max(32, config["BLOCK_SIZE_N"] // 2)
+
+    def grid(meta: dict[str, int]) -> tuple[int]:
+        return (
+            triton.cdiv(sorted_token_ids.shape[0], meta["BLOCK_SIZE_M"])
+            * triton.cdiv(W_gate.shape[2], meta["BLOCK_SIZE_N"]),
+        )
+
+    _fused_moe_bf16_split_gate_kernel[grid](
+        A,
+        W_gate,
+        W_up,
+        C,
+        sorted_token_ids,
+        expert_ids,
+        num_tokens_post_padded,
+        W_gate.shape[2],
+        W_gate.shape[1],
+        sorted_token_ids.shape[0],
+        topk_weights.numel(),
+        A.stride(0),
+        A.stride(1),
+        W_gate.stride(0),
+        W_gate.stride(1),
+        W_gate.stride(2),
+        W_up.stride(0),
+        W_up.stride(1),
+        W_up.stride(2),
+        C.stride(-2),
+        C.stride(-1),
+        top_k=top_k,
+        compute_type=tl.bfloat16,
+        even_Ks=W_gate.shape[1] % split_config["BLOCK_SIZE_K"] == 0,
+        even_Ns=W_gate.shape[2] % split_config["BLOCK_SIZE_N"] == 0,
+        SWIGLU_ALPHA=1.702,
+        SWIGLU_LIMIT=7.0,
+        **split_config,
+    )
+
+
+@triton.jit
 def _route_gather_kernel(
     order_ptr,
     probs_ptr,
