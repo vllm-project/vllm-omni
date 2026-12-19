@@ -2584,6 +2584,8 @@ def test_bagel_online_weekly_has_exact_rocm_owners() -> None:
     assert expansion.count("init_timeout=BAGEL_COLD_INIT_TIMEOUT_S") == 9
     multi_replica = Path("tests/e2e/online_serving/test_bagel_multi_replicas.py").read_text(encoding="utf-8")
     assert '@hardware_test(res={"cuda": "H100", "rocm": "MI300"}, num_cards=4)' in multi_replica
+    assert "stage_init_timeout=1800" in multi_replica
+    assert "init_timeout=2400" in multi_replica
 
 
 _BAGEL_OFFLINE_WEEKLY_NODES = (
