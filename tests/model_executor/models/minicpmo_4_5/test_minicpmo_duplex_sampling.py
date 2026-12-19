@@ -337,3 +337,21 @@ def test_mrv2_sample_step_publishes_capture_payloads_on_the_dedicated_field():
     assert output.finalize_multimodal is not None
     assert producer.take_step() == {}
     assert sampler.sample_step(None, batch, None, None, lambda *_args: standard).action_capture is None
+
+
+@pytest.mark.cpu
+def test_duplex_sampling_skips_kernel_import_without_triton(monkeypatch, mocker):
+    import sys
+
+    from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni import MiniCPMO45OmniForConditionalGeneration
+
+    model = mocker.Mock(model_stage="llm")
+    model.vllm_config.model_config = SimpleNamespace(enforce_eager=False, session_mode="duplex")
+    model.vllm_config.speculative_config = None
+    model._module_device.return_value.type = "npu"
+    monkeypatch.setattr("vllm.triton_utils.HAS_TRITON", False)
+    monkeypatch.setitem(
+        sys.modules, "vllm_omni.model_executor.models.minicpmo_4_5.duplex.duplex_thinker_sampling_tiles", None
+    )
+    MiniCPMO45OmniForConditionalGeneration._capture_duplex_thinker_sampling_graph(model)
+    assert "_duplex_thinker_sampling_graph" not in vars(model)

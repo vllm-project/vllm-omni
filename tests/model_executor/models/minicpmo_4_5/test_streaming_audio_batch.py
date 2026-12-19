@@ -177,7 +177,7 @@ def test_native_cache_can_switch_between_batched_and_single_units(monkeypatch) -
 @pytest.mark.cpu
 @pytest.mark.parametrize("batch_fails", [False, True])
 def test_stage0_ascend_audio_pairs_and_fallback(mocker, batch_fails):
-    """Keep two-row batches and disable them for the remaining groups after a failure."""
+    """Keep the odd row on the paged path and retry all remaining rows after a failure."""
     runtime = stage0_vision_runtime()
     runtime._colocated_npu_duplex = True
     states = [_MiniCPMO45Stage0SessionState(session_id=str(index)) for index in range(5)]
@@ -193,14 +193,13 @@ def test_stage0_ascend_audio_pairs_and_fallback(mocker, batch_fails):
     ]
     caches: list[object] = [object() for _ in requests]
 
-    def encode_pair(chunks):
-        assert len(chunks) == 2
+    def encode_group(chunks):
         if batch_fails:
             raise RuntimeError("injected audio batch failure")
         ids = [int(chunk.features[0, 0, 0]) for chunk in chunks]
         return [torch.tensor(index) for index in ids], [caches[index] for index in ids]
 
-    batch = runtime._batched_audio_encoder_fn = mocker.Mock(side_effect=encode_pair)
+    batch = runtime._batched_audio_encoder_fn = mocker.Mock(side_effect=encode_group)
     single = mocker.patch.object(
         runtime, "_stage_audio_embeddings", side_effect=lambda _feature, *, state: torch.tensor(int(state.session_id))
     )
@@ -208,10 +207,10 @@ def test_stage0_ascend_audio_pairs_and_fallback(mocker, batch_fails):
     outputs = runtime._stage_audio_embeddings_batch(requests)
 
     assert [int(output) for output in outputs if output is not None] == list(range(5))
-    assert batch.call_count == (1 if batch_fails else 2)
-    assert single.call_count == (5 if batch_fails else 1)
+    assert [len(call.args[0]) for call in batch.call_args_list] == ([2] if batch_fails else [2, 2, 1])
+    assert single.call_count == (5 if batch_fails else 0)
     assert runtime._batched_audio_encoder_fn is (None if batch_fails else batch)
-    expected_caches: list[object] = [None] * 5 if batch_fails else [*caches[:4], None]
+    expected_caches: list[object] = [None] * 5 if batch_fails else caches
     assert [state.audio_past_key_values for state in states] == expected_caches
 
 
@@ -471,3 +470,28 @@ def test_streaming_audio_graph_capture_pauses_gc(monkeypatch, mocker) -> None:
 
     assert gc_states == [True, True, True, False]
     assert gc_after
+
+
+@pytest.mark.cpu
+def test_ascend_eager_skips_paged_graph(mocker):
+    runtime = stage0_vision_runtime()
+    runtime._colocated_npu_duplex = True
+    runtime._audio_graph_attempted = True
+    runtime.thinker = mocker.Mock(_enforce_eager=True)
+    assert runtime._batched_audio_encoder() is None
+    runtime.thinker.supports_streaming_audio_batch.assert_not_called()
+
+
+@pytest.mark.cpu
+def test_ascend_capture_failure_is_not_retried_as_ordinary_audio(mocker):
+    from vllm_omni.platforms.npu.graph_tools import NPUGraphCaptureError
+
+    runtime = stage0_vision_runtime()
+    runtime._colocated_npu_duplex = True
+    runtime._batched_audio_encoder_fn = mocker.Mock(side_effect=NPUGraphCaptureError("restart"))
+    request = _MiniCPMO45AudioEncodeRequest(
+        {"audio_features": torch.zeros(1, N_MELS, 102), "audio_feature_lens": torch.tensor([102])},
+        _MiniCPMO45Stage0SessionState(session_id="test"),
+    )
+    with pytest.raises(NPUGraphCaptureError):
+        runtime._stage_audio_embeddings_batch([request])

@@ -281,6 +281,10 @@ platforms:
         # Audio Conv1d stays eager; the transformer stack is what this graph replays.
         engine_extras:
           additional_config:
+            # Single-card 910B1 Duplex only. Enable online W8A8 for large Thinker
+            # gate/up projections. Adds ~1.69 GiB of weights and may change outputs.
+            # Leave disabled to keep BF16 without disabling other Duplex optimizations.
+            enable_prefill_w8a8: false
             encoder_max_npu_graphs: 4  # Per encoder (vision/audio).
             vision_resampler_max_frames: 16
         max_num_batched_tokens: 8192

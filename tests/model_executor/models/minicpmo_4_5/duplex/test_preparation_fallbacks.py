@@ -304,3 +304,75 @@ def test_thread_start_failure_disables_prefetch_and_discards_queued_work(monkeyp
     function, args = queued[0]
     assert function(*args) is None
     runtime._prepare_vision_payload.assert_not_called()
+
+
+def test_batch_vision_capture_failure_propagates():
+    from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni import MiniCPMO45OmniForConditionalGeneration
+    from vllm_omni.platforms.npu.graph_tools import NPUGraphCaptureError
+
+    model = Mock(model_stage="llm")
+    model._duplex_data_plane_helper.return_value.prefetch_vision.side_effect = NPUGraphCaptureError("restart")
+    requests = {key: {"duplex": {"data_plane": True, "payload": {"video_frames": ["frame"]}}} for key in ("a", "b")}
+    with pytest.raises(NPUGraphCaptureError):
+        MiniCPMO45OmniForConditionalGeneration.preprocess_batch(
+            model, req_ids=list(requests), model_intermediate_buffer=requests, device=torch.device("cpu")
+        )
+
+
+def test_grouped_vision_failure_retries_without_cached_graph():
+    from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni_llm import (
+        MiniCPMO45OmniLLMForConditionalGeneration as Thinker,
+    )
+    from vllm_omni.platforms.npu.graph_tools import NPUGraphCaptureError
+
+    grouped = Mock(side_effect=RuntimeError("grouped matmul unavailable"))
+    vision = SimpleNamespace(_grouped_vision_weights=object(), _encoder_graph=Mock())
+    model = SimpleNamespace(vpm=vision, _colocated_npu_duplex=True, _fixed_grid_vision=grouped)
+    model._disable_grouped_vision = lambda: Thinker._disable_grouped_vision(model)
+    ordinary = Mock()
+    model._vision_reference = lambda data: (vision._encoder_graph or ordinary)(data)
+    assert Thinker.get_vision_hidden_states(model, {}) is ordinary.return_value
+    grouped.assert_called_once()
+    assert vision._grouped_vision_weights is None
+    grouped.side_effect = NPUGraphCaptureError("restart")
+    with pytest.raises(NPUGraphCaptureError):
+        Thinker.get_vision_hidden_states(model, {})
+    ordinary.assert_called_once()
+
+
+def test_ingress_fbank_worker_cannot_mutate_live_audio():
+    from vllm_omni.model_executor.models.minicpmo_4_5.duplex.duplex_ingress_fbank_prefetch import _fork
+
+    extractor = SimpleNamespace(filters=np.ones(2))
+    mel = SimpleNamespace(buffer=np.ones(8), feature_extractor=extractor)
+    processor = SimpleNamespace(_streaming_mel_processor=mel, audio_processor=extractor)
+    snapshot = _fork(processor)
+    worker = _fork(snapshot)
+    assert worker.audio_processor is worker._streaming_mel_processor.feature_extractor
+    assert not np.shares_memory(worker._streaming_mel_processor.buffer, mel.buffer)
+    worker._streaming_mel_processor.buffer.fill(0)
+    worker.audio_processor.filters.fill(0)
+    assert mel.buffer.all() and extractor.filters.all()
+    assert snapshot._streaming_mel_processor.buffer.all()
+
+
+def test_bf16_reload_retires_vision_and_whisper_graphs():
+    from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni import MiniCPMO45OmniForConditionalGeneration
+    from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni_llm import (
+        MiniCPMO45OmniLLMForConditionalGeneration as Thinker,
+    )
+
+    vision = SimpleNamespace(_encoder_graph=object(), _grouped_vision_weights=object())
+    thinker = SimpleNamespace(vpm=vision, _fixed_grid_runner=object())
+    thinker._disable_grouped_vision = lambda: Thinker._disable_grouped_vision(thinker)
+    model = SimpleNamespace(
+        _colocated_npu_duplex=True, thinker=thinker, vllm_config=SimpleNamespace(lora_config=None, additional_config={})
+    )
+    helper = model._minicpmo45_duplex_data_plane_helper = SimpleNamespace(_batched_audio_encoder_fn=Mock())
+    finalize = MiniCPMO45OmniForConditionalGeneration.process_weights_after_loading
+    finalize(model)
+    assert thinker._fixed_grid_runner is not None
+    assert helper._batched_audio_encoder_fn is not None
+    finalize(model)
+    assert MiniCPMO45Stage0DuplexRuntime._batched_audio_encoder(helper) is None
+    assert thinker._fixed_grid_runner is vision._encoder_graph is vision._grouped_vision_weights is None

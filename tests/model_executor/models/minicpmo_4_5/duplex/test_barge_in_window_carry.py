@@ -1050,6 +1050,7 @@ def test_the_real_schedule_hands_the_window_and_sends_the_decision_with_the_step
 
     config = VllmConfig()
     config.model_config = SimpleNamespace(
+        enforce_eager=True,
         scheduler_window_policy="vllm_omni.model_executor.models.minicpmo_4_5.duplex.window_kv.MiniCPMO45SchedulerWindowPolicy",
         multimodal_config=None,
         uses_mrope=False,

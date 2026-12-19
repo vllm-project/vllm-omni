@@ -361,6 +361,7 @@ class _StageEngineValues:
     diffusion: _DiffusionEngineOverrides
     compilation_config: Mapping[str, Any] | VllmCompilationConfig | None
     compilation_config_overridden: bool
+    speculative_config_overridden: bool
     kernel_config: Mapping[str, Any] | KernelConfig | None
     profiler_config: Mapping[str, Any] | VllmProfilerConfig | None
     speculative_config: Mapping[str, Any] | VllmSpeculativeConfig | None
@@ -1988,6 +1989,12 @@ def _stage_engine_values(
         diffusion=_DiffusionEngineOverrides(_select_engine_overrides(diffusion_kwargs, _DIFFUSION_STAGE_ENGINE_FIELDS)),
         compilation_config=_copy_value(engine.get("compilation_config")),
         compilation_config_overridden=bool(stage_cli_overrides and "compilation_config" in stage_cli_overrides),
+        speculative_config_overridden=bool(stage_cli_overrides and "speculative_config" in stage_cli_overrides)
+        or (
+            deploy is not None
+            and pipeline is not None
+            and deploy.has_explicit_speculation(topology.stage_id, pipeline.default_deploy_config_name)
+        ),
         kernel_config=_copy_value(engine.get("kernel_config")),
         profiler_config=_copy_value(engine.get("profiler_config")),
         # Same category as the other vLLM config objects above: pass it through
@@ -2063,6 +2070,10 @@ class BaseVllmOmniStageConfig:
     @property
     def compilation_config_overridden(self) -> bool:
         return getattr(self, "_compilation_config_overridden", False)
+
+    @property
+    def speculative_config_overridden(self) -> bool:
+        return getattr(self, "_speculative_config_overridden", False)
 
     @property
     def stage_id(self) -> int:
@@ -2389,6 +2400,7 @@ def _build_stage_config(
         ),
     )
     object.__setattr__(stage, "_compilation_config_overridden", engine.compilation_config_overridden)
+    object.__setattr__(stage, "_speculative_config_overridden", engine.speculative_config_overridden)
     return stage
 
 
