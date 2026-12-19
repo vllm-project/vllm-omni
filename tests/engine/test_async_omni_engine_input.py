@@ -785,6 +785,41 @@ def test_mm_uuid_scoping_keys_reused_prompt_by_its_own_media(mocker: MockerFixtu
     assert all(uuid.count("stage0:") == 1 for uuid in seen_uuids)
 
 
+def test_mm_uuid_scoping_preserves_caller_uuids_for_reused_list_prompt(mocker: MockerFixture):
+    engine, _ = _two_replica_engine_recording_uuids(mocker)
+    mocker.patch(
+        "vllm.multimodal.hasher.MultiModalHasher.hash_kwargs",
+        side_effect=lambda _algorithm, **kwargs: f"hash-{kwargs['image']}",
+    )
+    prompts = [
+        {"prompt": "describe", "multi_modal_data": {"image": "image-a"}},
+        {
+            "prompt": "describe",
+            "multi_modal_data": {"image": "image-b"},
+            "multi_modal_uuids": {"image": ["user-uuid"]},
+        },
+    ]
+    round_robin_replicas = (0, 1, 0)
+
+    scoped = [
+        engine._scope_stage0_multimodal_cache_to_replica(f"req-{index}", prompts)
+        for index in range(len(round_robin_replicas))
+    ]
+
+    assert scoped == [
+        (
+            replica,
+            [
+                {**prompts[0], "multi_modal_uuids": {"image": [f"stage0:rep{replica}:hash-image-a"]}},
+                {**prompts[1], "multi_modal_uuids": {"image": [f"stage0:rep{replica}:user-uuid"]}},
+            ],
+        )
+        for replica in round_robin_replicas
+    ]
+    assert "multi_modal_uuids" not in prompts[0]
+    assert prompts[1]["multi_modal_uuids"] == {"image": ["user-uuid"]}
+
+
 def test_shared_mm_uuid_scoping_preserves_media_and_user_uuids(mocker: MockerFixture):
     hash_kwargs = mocker.patch("vllm.multimodal.hasher.MultiModalHasher.hash_kwargs", return_value="audio-hash")
     audio = ([0.1, 0.2], 16000)
@@ -872,34 +907,34 @@ async def test_build_add_request_message_scopes_mm_uuids_to_distributed_stage0_r
     stage_pool.attach_load_balancer(_RoundRobinLB())
     engine.stage_pools = [stage_pool]
 
+    mocker.patch("vllm.multimodal.hasher.MultiModalHasher.hash_kwargs", return_value="image-hash")
     seen_uuids: list[str] = []
 
     def process_inputs(**kwargs):
-        prompt = kwargs["prompt"]
-        seen_uuids.append(prompt["multi_modal_uuids"]["image"][0])
+        seen_uuids.append(kwargs["prompt"]["multi_modal_uuids"]["image"][0])
         return _make_engine_core_request(kwargs["request_id"])
 
     input_processor = mocker.Mock()
     input_processor.process_inputs.side_effect = process_inputs
     engine.input_processor = input_processor
 
-    for request_id in ("req-1", "req-2"):
+    reused_prompt = {"prompt": "describe", "multi_modal_data": {"image": "same-image"}}
+    round_robin_replicas = (0, 1, 0)
+    for index in range(len(round_robin_replicas)):
         engine._build_add_request_message(
-            request_id=request_id,
-            prompt={
-                "prompt": "describe",
-                "multi_modal_data": {"image": "same-image"},
-            },
+            request_id=f"req-{index + 1}",
+            prompt=reused_prompt,
             sampling_params_list=[params],
             final_stage_id=0,
         )
 
-    assert seen_uuids[0].startswith("stage0:rep0:")
-    assert seen_uuids[1].startswith("stage0:rep1:")
+    assert seen_uuids == [f"stage0:rep{replica}:image-hash" for replica in round_robin_replicas]
+    assert "multi_modal_uuids" not in reused_prompt
     assert stage_pool.get_bound_replica_id("req-1") == 0
     assert stage_pool.get_bound_replica_id("req-2") == 1
     assert await stage_pool.pick("req-1") == 0
     assert await stage_pool.pick("req-2") == 1
+    assert await stage_pool.pick("req-3") == 0
 
     # Replica 0 leaves the hub after req-1's keys were scoped to it: a submit pinned to
     # those keys fails instead of sending them to replica 1, while routing moves on.
