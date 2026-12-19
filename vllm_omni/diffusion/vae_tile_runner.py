@@ -100,9 +100,15 @@ class VaeTileRunner:
             raise ValueError("K>1 requires contract.batching_safe=True")
 
     def attach_gate(self, gate: DeviceSubmissionGate) -> None:
-        """Route ``run()`` through the Worker's submission gate (see ``VaeTileRuntime``)."""
-        self._budget_managed = True
-        self._gate = gate
+        """Bind once, before admission under the runtime's budget."""
+        with self._exclusive():
+            self.check_live()
+            if self._gate is not None:
+                raise ValueError(f"Runner '{self.runner_id}' is already registered")
+            if self._prepared is not None:
+                raise ValueError("Cannot register a prepared runner")
+            self._budget_managed = True
+            self._gate = gate
 
     @contextmanager
     def _exclusive(self) -> Iterator[None]:
@@ -194,8 +200,8 @@ class VaeTileRunner:
         margin_bytes: int = 64 * 1024 * 1024,
     ) -> AdmissionReport:
         """Profile singletons first, then validate actual selected full and tail batches."""
-        authorization.require_active(self._gate)
         with self._exclusive():
+            authorization.require_active(self._gate)
             self.check_live()
             self._budget_managed = True
             self._release("prepare")
@@ -287,9 +293,12 @@ class VaeTileRunner:
         return self._execute_tensor(packed)
 
     def run(self, tasks: list[TileTask]) -> list[tuple[int, torch.Tensor]]:
-        lease = self._gate.lease() if self._gate is not None else nullcontext()
+        gate = self._gate
+        lease = gate.lease() if gate is not None else nullcontext()
         with lease, self._exclusive():
             self.check_live()
+            if gate is not self._gate:
+                raise VaeTileAdmissionError("Runner gate changed during submission")
             if self._budget_managed and self._prepared is None:
                 raise VaeTileAdmissionError("Budget-managed tiles require successful admission")
             if len({t.tile_id for t in tasks}) != len(tasks):

@@ -261,15 +261,89 @@ def test_prepare_reports_unadmittable_runner_without_blocking_others(mocker):
 def test_registration_requires_admission_before_first_run(mocker):
     runtime = VaeTileRuntime()
     runner = _runner(ControlledBackend())
+    pack = mocker.spy(runner, "pack")
     forward = mocker.spy(runner, "execute_fn")
     runtime.register(runner, lambda: [_tiles(1)])
     runtime.set_budget(VaeTileBudget(10**9))
 
     with pytest.raises(VaeTileAdmissionError, match="successful admission"):
         runner.run(_tiles(1))
+    pack.assert_not_called()
     forward.assert_not_called()
 
     runtime.prepare()
+    assert len(runner.run(_tiles(1))) == 1
+
+
+def test_registration_rejects_standalone_admission_without_taking_ownership(mocker):
+    runner = _runner(ControlledBackend(cost=lambda x: SignatureCost(1400, 0)))
+    tasks = _tiles(1)
+    with DeviceSubmissionGate().authorize_capture("standalone") as auth:
+        report = runner.prepare([tasks], VaeTileBudget(2000), auth, margin_ratio=0, margin_bytes=0)
+    assert report.budget_charge_bytes == 1400
+    pack = mocker.spy(runner, "pack")
+    forward = mocker.spy(runner, "execute_fn")
+    replay = mocker.spy(runner.backend, "replay")
+
+    runtime = VaeTileRuntime(margin_ratio=0, margin_bytes=0)
+    runtime.set_budget(VaeTileBudget(1000))
+    with pytest.raises(ValueError, match="prepared runner"):
+        runtime.register(runner, lambda: [tasks])
+
+    assert not runtime.has_runners
+    assert runner.prepared_report is report
+    pack.assert_not_called()
+    forward.assert_not_called()
+    replay.assert_not_called()
+    with runtime.gate.closed("reload"):
+        assert len(runner.run(tasks)) == 1
+
+
+def test_registration_cannot_replace_another_runtime_gate():
+    owner = VaeTileRuntime()
+    other = VaeTileRuntime()
+    runner = _runner(ControlledBackend())
+    owner.register(runner, lambda: [_tiles(1)])
+    with pytest.raises(ValueError, match="already registered"):
+        other.register(runner, lambda: [_tiles(1)])
+
+    assert not other.has_runners
+    with owner.gate.closed("reload"), pytest.raises(VaeTileGateClosedError):
+        runner.run(_tiles(1))
+
+
+def test_registration_cannot_interrupt_standalone_authorization(monkeypatch):
+    runtime = VaeTileRuntime()
+    runner = _runner(ControlledBackend())
+    with DeviceSubmissionGate().authorize_capture("standalone") as auth:
+        require_active = auth.require_active
+
+        def check_then_register(gate=None):
+            require_active(gate)
+            with pytest.raises(RuntimeError, match="already executing"):
+                runtime.register(runner, lambda: [_tiles(1)])
+
+        monkeypatch.setattr(auth, "require_active", check_then_register)
+        runner.prepare([_tiles(1)], VaeTileBudget(10**9), auth)
+    assert not runtime.has_runners
+
+
+def test_standalone_run_cannot_skip_a_new_runtime_gate(monkeypatch):
+    runtime = VaeTileRuntime()
+    runtime.set_budget(VaeTileBudget(10**9))
+    runner = _runner(ControlledBackend())
+    exclusive = runner._exclusive
+
+    # Register and admit after run() selects its lease but before it locks the runner.
+    def register_before_lock():
+        monkeypatch.setattr(runner, "_exclusive", exclusive)
+        runtime.register(runner, lambda: [_tiles(1)])
+        runtime.prepare()
+        return exclusive()
+
+    monkeypatch.setattr(runner, "_exclusive", register_before_lock)
+    with pytest.raises(VaeTileAdmissionError, match="gate"):
+        runner.run(_tiles(1))
     assert len(runner.run(_tiles(1))) == 1
 
 
