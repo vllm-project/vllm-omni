@@ -36,6 +36,10 @@ from diffusers.video_processor import VideoProcessor
 from PIL import Image
 
 from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
+from vllm_omni.diffusion.distributed.mh_moe_head_groups import (
+    enable_cross_card_experts,
+    prepare_cross_card_context,
+)
 from vllm_omni.diffusion.distributed.text_encoder_tp import maybe_shard_text_encoder
 from vllm_omni.diffusion.model_loader.diffusers_loader import DiffusersPipelineLoader
 from vllm_omni.diffusion.models.interface import (
@@ -595,6 +599,7 @@ class Magi2Pipeline(
             resolved_offload.strategy is OffloadStrategy.DISTRIBUTED_LAYER_WISE
             and resolved_offload.uses_allgather(DIT_COMPONENT)
         )
+        prepare_cross_card_context(od_config, MAGI2_PREVIEW_CONFIG.moe.num_heads, MAGI2_PREVIEW_CONFIG.moe.num_experts)
         if mmap_dlo:
             # AllGather DLO binds checkpoint tensors as mmap views and copies
             # only this rank's orthogonal DP shard.  Constructing the 212-GiB
@@ -607,6 +612,7 @@ class Magi2Pipeline(
             self.transformer.requires_grad_(False)
         else:
             self.transformer = Magi2PreviewTransformer(MAGI2_PREVIEW_CONFIG)
+        enable_cross_card_experts(od_config, self.transformer)
         self.data_proxy = Magi2DataProxy()
         self.sampler = Magi2PreviewSampler(
             self.transformer,
