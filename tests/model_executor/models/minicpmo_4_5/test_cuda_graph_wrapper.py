@@ -3408,3 +3408,105 @@ def test_hift_and_cfm_capture_pause_gc(monkeypatch: pytest.MonkeyPatch) -> None:
     assert cfm_result is not None
     assert cfm_gc_during == [False]
     assert cfm_gc_after
+
+
+@pytest.mark.skipif(not torch.cuda.is_available() or torch.version.hip is not None, reason="NVIDIA CUDA graphs")
+def test_parallel_cfm_low_memory_capture_pauses_gc(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Regression for #12341: GC must not free a stale graph during a companion capture.
+
+    Runs the parallel low-memory CFM replay path (companions capture on side
+    streams after the arena refuses another workspace) and drops a stale
+    graph-owning cycle inside the captured body under a low GC threshold. The
+    capture must stay valid and automatic GC must not run while it is active.
+    """
+    from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.graphs import _materialize_att_rows
+
+    pool = torch.cuda.graph_pool_handle()
+    monkeypatch.setattr(current_platform, "get_global_graph_pool", lambda: pool)
+
+    options = _fp16_whole_euler_options(monkeypatch, max_graphs=6, micro_batch_size=2)
+    par = WholeEulerCFMGraphWrapper(**options)
+    original_new_companion = par._new_companion
+
+    def allocate_companion():
+        if len(par._companions) == 2:
+            raise torch.OutOfMemoryError("simulated private arena exhaustion")
+        return original_new_companion()
+
+    monkeypatch.setattr(par, "_new_companion", allocate_companion)
+    seq = WholeEulerCFMGraphWrapper(**options)
+    monkeypatch.setattr(seq, "_parallel_entry", lambda *a, **k: None)
+
+    gc.collect()
+    stale_static = torch.zeros(8, device="cuda")
+    stale_graph = torch.cuda.CUDAGraph()
+    with pause_gc_during_capture(), torch.cuda.graph(stale_graph, pool=pool):
+        stale_static.add_(1)
+    stale_holder = [stale_graph]
+    del stale_graph
+
+    injected: list[weakref.ReferenceType[_StaleGraphOwner]] = []
+    gc_enabled_during_capture: list[bool] = []
+    original_body = par.ragged_body
+
+    def observed_body(estimator, *args, **kwargs):
+        if torch.cuda.is_current_stream_capturing() and stale_holder:
+            gc_enabled_during_capture.append(gc.isenabled())
+            graph = stale_holder.pop()
+            owner = _StaleGraphOwner(graph)
+            injected.append(weakref.ref(owner))
+            del owner, graph
+            churn: list[list[object]] = [[] for _ in range(32)]
+            del churn
+        return original_body(estimator, *args, **kwargs)
+
+    monkeypatch.setattr(par, "ragged_body", observed_body)
+
+    histories = [None, None]
+    cnns = [None, None]
+    was_enabled = gc.isenabled()
+    previous_threshold = gc.get_threshold()
+    collections_during_capture: list[int] = []
+
+    def record_collection(phase: str, info: dict) -> None:
+        if phase == "start" and torch.cuda.is_current_stream_capturing():
+            collections_during_capture.append(info["generation"])
+
+    gc.collect()
+    try:
+        gc.enable()
+        gc.set_threshold(1, 1, 1)
+        gc.callbacks.append(record_collection)
+        for i, width in enumerate((10, 4, 4, 6, 4, 4)):
+            chunk = {k: v.half() for k, v in _whole_euler_chunk(8, width).items()}
+            results = []
+            for n, wrapper in enumerate((seq, par)):
+                result = wrapper.replay(
+                    **chunk,
+                    cnn_cache=cnns[n],
+                    att_cache=histories[n],
+                    att_keep=(10, 4),
+                    prompt_rows=(i == 0),
+                    discard_history=[False] * 8 if i else None,
+                )
+                assert result is not None
+                mel, cnns[n], histories[n] = result
+                results.append((mel, cnns[n], _materialize_att_rows(histories[n])))
+            torch.testing.assert_close(results[0], results[1], rtol=0, atol=0)
+            assert par.stats_snapshot()["cache_size"] <= options["max_graphs"]
+            if i == 1:
+                assert len(par._companions) == 2
+                assert all(peer._cache for peer in par._companions)
+    finally:
+        if record_collection in gc.callbacks:
+            gc.callbacks.remove(record_collection)
+        gc.set_threshold(*previous_threshold)
+        (gc.enable if was_enabled else gc.disable)()
+        gc.collect()
+    torch.accelerator.synchronize()
+
+    assert injected
+    assert par.enabled
+    assert gc_enabled_during_capture == [False] * len(gc_enabled_during_capture)
+    assert collections_during_capture == []
+    assert all(ref() is None for ref in injected)
