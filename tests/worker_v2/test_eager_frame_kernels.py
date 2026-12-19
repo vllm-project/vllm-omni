@@ -342,3 +342,90 @@ def test_eager_mtp_kernels_compile_once_for_every_batch_size(monkeypatch):
     for n in (1, 16, 5, 32, 33):
         step(n)
     assert compiles == []
+
+
+def _device_of(device_type: str):
+    """A stand-in exposing the two attributes the gate reads."""
+    import types
+
+    return types.SimpleNamespace(is_cuda=device_type == "cuda", device=types.SimpleNamespace(type=device_type))
+
+
+@pytest.mark.cpu
+def test_fused_indexing_gate_admits_npu_and_rejects_other_devices():
+    """The gate was ``tensor.is_cuda``; NPU now runs the same kernels via Triton-Ascend."""
+    from vllm_omni.worker_v2.model_states.mtp_model_state import _fused_indexing_supported
+
+    assert _fused_indexing_supported(_device_of("cuda"))
+    assert _fused_indexing_supported(_device_of("npu"))
+    assert not _fused_indexing_supported(_device_of("cpu"))
+    assert not _fused_indexing_supported(_device_of("xpu"))
+
+
+@hardware_test(res={"npu": "A2"}, num_cards=1)
+def test_settled_frames_match_torch_on_npu():
+    import torch_npu  # noqa: F401
+
+    from vllm_omni.worker_v2.model_states.eager_mtp_kernels import settled_frames
+
+    device = torch.device("npu", 0)
+    hidden = 2048
+    eager = torch.randn(16, hidden, device=device).to(torch.bfloat16)
+    step = torch.randn(hidden, device=device, dtype=torch.bfloat16)
+    embeds = torch.randn(40, hidden, device=device, dtype=torch.bfloat16)
+    slots = torch.tensor([3, 0, 15], device=device)
+    rows = torch.tensor([5, 9, 39], device=device)
+    expected = embeds.clone()
+    expected.index_copy_(0, rows, (eager.index_select(0, slots) + step.to(eager.dtype)).to(expected.dtype))
+    settled_frames(torch.stack((slots, rows)).contiguous(), 3, eager, step, embeds)
+    torch.testing.assert_close(embeds, expected, rtol=0, atol=0)
+
+
+@hardware_test(res={"npu": "A2"}, num_cards=1)
+def test_eager_pre_and_post_match_torch_on_npu():
+    """The two per-step kernels reproduce the torch gather/scatter they replace."""
+    import torch_npu  # noqa: F401
+
+    from vllm_omni.worker_v2.model_states.eager_mtp_kernels import eager_post, eager_pre
+
+    device = torch.device("npu", 0)
+    n, num_reqs, hidden, vocab, nq, rows = 3, 3, 2048, 4096, 16, 16
+    meta = torch.tensor([[0, 1, 2], [1, 2, 3], [0, 1, 0], [1, 0, 1]], dtype=torch.int64, device=device)
+    qsl = torch.tensor([0, 4, 9, 15], dtype=torch.int64, device=device)
+    sampled = torch.randint(0, vocab, (num_reqs, 3), dtype=torch.int64, device=device)
+    text_hidden = torch.randn(rows, hidden, device=device, dtype=torch.bfloat16)
+    emb_w = torch.randn(vocab, hidden, device=device, dtype=torch.bfloat16)
+    ids = torch.empty(n, dtype=torch.int64, device=device)
+    emb = torch.empty(n, hidden, device=device, dtype=torch.bfloat16)
+    mtp_hidden = torch.empty(n, hidden, device=device, dtype=torch.bfloat16)
+    step = torch.empty(n, hidden, device=device, dtype=torch.bfloat16)
+
+    last, layer0 = eager_pre(meta, n, qsl, sampled, text_hidden, emb_w, ids, emb, mtp_hidden, step)
+
+    for b in range(n):
+        row = int(meta[0, b])
+        want_last = int(qsl[row + 1]) - 1
+        want_l0 = int(sampled[row, 0])
+        assert (int(last[b]), int(layer0[b]), int(ids[b])) == (want_last, want_l0, want_l0)
+        torch.testing.assert_close(emb[b], emb_w[want_l0], rtol=0, atol=0)
+        torch.testing.assert_close(mtp_hidden[b], text_hidden[want_last], rtol=0, atol=0)
+        assert float(step[b].abs().max()) == 0.0
+
+    layer0 = torch.tensor([10, vocab + 5000, 20], dtype=torch.int64, device=device)  # second row is not a codec id
+    frames = torch.randn(n, hidden, device=device, dtype=torch.bfloat16)
+    eager = torch.zeros(4, hidden, device=device, dtype=torch.bfloat16)
+    codes = torch.randint(0, 2048, (n, nq), dtype=torch.int64, device=device)
+    codes_out = torch.zeros(rows, nq, dtype=torch.int64, device=device)
+    input_ids = torch.randint(0, vocab, (rows,), dtype=torch.int64, device=device)
+    input_ids[8] = -1  # the second row reads a special id, so it is valid only on a prefill row
+    valid_out = torch.zeros(rows, dtype=torch.bool, device=device)
+    valid = eager_post(meta, n, last, layer0, frames, eager, codes, codes_out, input_ids, valid_out, None, None, vocab)
+
+    for b in range(n):
+        req, row = int(meta[1, b]), int(last[b])
+        torch.testing.assert_close(eager[req], frames[b], rtol=0, atol=0)
+        torch.testing.assert_close(codes_out[row], codes[b], rtol=0, atol=0)
+        l0, inp, prefill = int(layer0[b]), int(input_ids[row]), int(meta[2, b]) != 0
+        want = (0 <= l0 < vocab) and ((0 <= inp < vocab) or prefill)
+        assert bool(valid[b]) == want
+        assert bool(valid_out[row]) == want
