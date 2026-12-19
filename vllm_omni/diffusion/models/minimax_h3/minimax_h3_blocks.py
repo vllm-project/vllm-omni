@@ -31,6 +31,7 @@ from vllm_omni.diffusion.attention.backends.vdnh3_attn import VDNLayout
 from vllm_omni.diffusion.attention.fasth3_ascend import resolve_fasth3_ascend_attention
 from vllm_omni.diffusion.attention.layer import Attention, ScheduleCandidate, StrategyAttention, build_attention
 from vllm_omni.diffusion.attention.strategy import AttentionOperation
+from vllm_omni.diffusion.distributed.utils import sync_stage_errors
 from vllm_omni.diffusion.forward_context import get_forward_context, is_forward_context_available
 from vllm_omni.diffusion.kv_offload_config import REFERENCE_ISOLATION
 from vllm_omni.diffusion.layers.activation import SiluAndMul
@@ -812,11 +813,21 @@ class MiniMaxH3AdalnProj(nn.Module):
             self._weight_stager = PinnedModuleStager(self.linear, device, cache_retention=BoundedAllocatorCache(device))
             self._host_signature = self._offload_signature()
 
+    @staticmethod
+    def _stage_error_guard(stage: str):
+        from vllm.distributed.parallel_state import get_tp_group, model_parallel_is_initialized
+
+        tp = get_tp_group() if model_parallel_is_initialized() else None
+        if tp is None or tp.world_size <= 1 or tp.cpu_group is None:
+            return nullcontext()
+        return sync_stage_errors(stage, tp.cpu_group, torch.empty((), dtype=torch.int32, device="cpu"))
+
     def _project_many(self, embeddings: Sequence[torch.Tensor]) -> tuple[torch.Tensor, ...]:
         stager = self._weight_stager
-        if stager is not None:
-            stager.load()
         try:
+            if stager is not None:
+                with self._stage_error_guard("MiniMax H3 AdaLN load"):
+                    stager.load()
             return tuple(self.linear(nn.functional.silu(embedding).to(_BF16_DTYPE))[0] for embedding in embeddings)
         finally:
             if stager is not None:

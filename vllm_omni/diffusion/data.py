@@ -264,7 +264,8 @@ def validate_diffusion_sleep(model_class_name: str | None, additional_config: Ma
     """Reject sleep when retained DiT weights live outside the sleep allocator."""
     # Some stage configs leave pipeline selection to the worker at load time.
     if (
-        model_class_name in (None, "MiniMaxH3ImagePipeline")
+        model_class_name
+        in (None, "MiniMaxH3Pipeline", "MiniMaxH3ModularPipeline", "MiniMaxH3ImagePipeline", "TaoMateH3Pipeline")
         and additional_config.get("minimax_h3_retain_resident_cores") is True
     ):
         raise ValueError("minimax_h3_retain_resident_cores is incompatible with sleep mode")

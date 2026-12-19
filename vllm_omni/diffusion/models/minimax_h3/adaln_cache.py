@@ -343,6 +343,8 @@ def math_identity(device: torch.device) -> dict[str, Any]:
             allow_tf32=torch.backends.cuda.matmul.allow_tf32,
             allow_bf16_reduced_precision_reduction=torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction,
         )
+    elif device.type == "npu":
+        result.update(matmul_allow_hf32=torch.npu.matmul.allow_hf32, conv_allow_hf32=torch.npu.conv.allow_hf32)
     return result
 
 

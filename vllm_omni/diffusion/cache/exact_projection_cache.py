@@ -83,10 +83,15 @@ class ExactProjectionCache:
     @staticmethod
     def _numerical_settings(device_type: str) -> tuple[Any, ...]:
         # A projection may enter its own autocast context after prepare().
-        return (
+        settings = (
             torch.get_float32_matmul_precision(),
             torch.is_autocast_enabled(device_type),
             torch.get_autocast_dtype(device_type),
+        )
+        if device_type == "npu":
+            return (*settings, torch.npu.matmul.allow_hf32, torch.npu.conv.allow_hf32)
+        return (
+            *settings,
             torch.backends.cuda.matmul.allow_tf32,
             torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction,
             torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction,
