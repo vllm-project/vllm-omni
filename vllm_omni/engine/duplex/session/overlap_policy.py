@@ -142,12 +142,11 @@ def decide(
 
     policy = session.config.overlap_policy
     if not is_speech:
-        frames = payload.get("video_frames")
-        has_vision = isinstance(frames, list) and any(isinstance(frame, str) and frame for frame in frames)
-        if has_vision and session.capabilities.allows_video_without_audio():
-            # Same exception as the idle turn-mode path: video without speech is
-            # is_speech=False + a frame. Dropping it while TTS is still playing
-            # leaves Stage0 unsubmitted (empty llm).
+        # Video-only observations still follow while TTS plays. Silent PCM +
+        # JPEG is the legacy non-VAD vision-follow. A VAD detector chunk that
+        # happens to carry a sticky JPEG is not: buffering that PCM commits
+        # speaker echo as the next user turn.
+        if is_vision_follow_observation(session, event, payload):
             return {
                 "action": "listen",
                 "reason": "vision_follow",
@@ -196,15 +195,24 @@ def decide(
     if policy == DuplexOverlapPolicy.BARGE_IN_ON_SPEECH.value:
         speech_started = vad_speech_started(event, payload)
         if speech_started is False:
+            if vad_speech_active(event, payload) or vad_speech_stopped(event, payload):
+                return {
+                    "action": "listen",
+                    "reason": "server_vad_utterance_active",
+                    "duration_ms": duration_ms,
+                    "overlap_speech_ms": session.overlap_speech_ms,
+                    "buffer_audio": True,
+                    "defer_runtime_append": False,
+                    "force_listen": True,
+                    "preserve_realtime_input": True,
+                }
+            session.reset_overlap_speech()
             return {
-                "action": "listen",
-                "reason": "server_vad_utterance_active",
+                "action": "drop",
+                "reason": "silence_or_noise",
                 "duration_ms": duration_ms,
                 "overlap_speech_ms": session.overlap_speech_ms,
-                "buffer_audio": True,
-                "defer_runtime_append": False,
-                "force_listen": True,
-                "preserve_realtime_input": True,
+                "buffer_audio": False,
             }
         return {
             "action": "barge_in",
@@ -260,6 +268,24 @@ def vad_speech_started(event: Mapping[str, object], payload: Mapping[str, object
         if isinstance(vad, Mapping) and isinstance(vad.get("speech_started"), bool):
             return bool(vad["speech_started"])
     return None
+
+
+def vad_speech_active(event: Mapping[str, object], payload: Mapping[str, object]) -> bool:
+    for source in (event, payload):
+        vad = source.get("vad")
+        if isinstance(vad, Mapping) and vad.get("speech_active") is True:
+            return True
+        if source.get("speech_active") is True:
+            return True
+    return False
+
+
+def vad_speech_stopped(event: Mapping[str, object], payload: Mapping[str, object]) -> bool:
+    for source in (event, payload):
+        vad = source.get("vad")
+        if isinstance(vad, Mapping) and vad.get("speech_stopped") is True:
+            return True
+    return False
 
 
 def event_requests_barge_in(event: Mapping[str, object]) -> bool:
@@ -420,6 +446,39 @@ def should_force_listen_for_auto_response_overlap(
     if event.get("force_barge_in") is True:
         return False
     return event.get("force_listen") is True or payload.get("force_listen") is True
+
+
+def _has_turn_detector_classification(event: dict[str, object], payload: dict[str, object]) -> bool:
+    """True after ``apply_turn_detection_result`` stamped a ``vad`` block on the chunk."""
+    for source in (event, payload):
+        vad = source.get("vad")
+        if isinstance(vad, dict):
+            return True
+    return False
+
+
+def is_vision_follow_observation(
+    session: DuplexEngineSession,
+    event: dict[str, object],
+    payload: dict[str, object],
+    *,
+    video_only: bool = False,
+) -> bool:
+    """True for an observation turn: frames with no PCM, or non-VAD silent+JPEG.
+
+    Detector-classified VAD mic chunks may carry a sticky JPEG; those are not
+    observations even when the detector (or RMS) says the PCM is silence.
+    """
+    frames = payload.get("video_frames") or event.get("video_frames")
+    if isinstance(frames, tuple):
+        frames = list(frames)
+    has_vision = isinstance(frames, list) and any(isinstance(frame, str) and frame for frame in frames)
+    if not (has_vision and session.capabilities.allows_video_without_audio()):
+        return False
+    has_pcm = bool(payload.get("audio") or event.get("audio"))
+    if video_only or not has_pcm:
+        return True
+    return not _has_turn_detector_classification(event, payload)
 
 
 def input_looks_like_speech(session: DuplexEngineSession, event: dict[str, object], payload: dict[str, object]) -> bool:

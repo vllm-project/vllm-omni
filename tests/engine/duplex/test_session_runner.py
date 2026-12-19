@@ -3692,86 +3692,130 @@ async def test_turn_mode_skips_silent_chunks() -> None:
         await close_harness(h)
 
 
+def _video_without_audio_caps(session) -> None:
+    session.capabilities = replace(
+        session.capabilities,
+        required_input_modalities=frozenset({"video"}),
+        optional_input_modalities=frozenset({"audio"}),
+    )
+
+
+def _vad_silent_mic_with_jpeg() -> commands.AppendAudio:
+    """Detector-classified silence: Silero stamped ``vad`` onto a sticky-JPEG mic chunk."""
+    return commands.AppendAudio(
+        audio=pcm_f32(160, value=0.0),
+        format="pcm_f32le",
+        sample_rate_hz=16000,
+        is_speech=False,
+        video_frames=("frame",),
+        hints={"vad": {"is_speech": False, "backend": "silero"}},
+    )
+
+
 @pytest.mark.asyncio
 async def test_turn_mode_keeps_silent_chunks_with_video_frames() -> None:
-    """Engine vision-follow buffers silent+frames; MiniCPM commit stays speech-gated."""
-    from dataclasses import replace
-
+    """Legacy non-VAD vision-follow: is_speech=false + silent PCM + JPEG still buffers."""
     h = await open_harness(auto_response=False)
     try:
-        h.session.capabilities = replace(
-            h.session.capabilities,
-            required_input_modalities=frozenset({"video"}),
-            optional_input_modalities=frozenset({"audio"}),
-        )
-        # Minimal 1x1 JPEG (base64) — wire validation only checks non-empty str.
-        frame = (
-            "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkS"
-            "Ew8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/2wBDAQkJ"
-            "CQwLDBgNDRgyIRwhMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIy"
-            "MjIyMjIyMjIyMjIyMjL/wAARCAABAAEDASIAAhEBAxEB/8QAFQABAQAAAAAAAAAA"
-            "AAAAAAAAAAj/xAAUEAEAAAAAAAAAAAAAAAAAAAAA/8QAFQEBAQAAAAAAAAAAAAAA"
-            "AAAAAAD/xAAUEQEAAAAAAAAAAAAAAAAAAAAA/9oADAMBAAIQAxAAAAGfAP/EABQQ"
-            "AQAAAAAAAAAAAAAAAAAAAAD/2gAIAQEAAQUCf//EABQRAQAAAAAAAAAAAAAAAAAA"
-            "AAD/2gAIAQMBAT8Bf//EABQRAQAAAAAAAAAAAAAAAAAAAAD/2gAIAQIBAT8Bf//E"
-            "ABQQAQAAAAAAAAAAAAAAAAAAAAD/2gAIAQEABj8Cf//EABQQAQAAAAAAAAAAAAAA"
-            "AAAAAAD/2gAIAQEAAT8hf//Z"
-        )
-        cmd = commands.AppendAudio(
-            audio=pcm_f32(160, value=0.0),
-            format="pcm_f32le",
-            sample_rate_hz=16000,
-            is_speech=False,
-            video_frames=(frame,),
-        )
-        events = await h.run(cmd)
-        assert "response.listen" not in types(events)
-        assert h.runner.model_state.audio_buffer.has_pending()
-        events = await h.run(commands.Commit(create_response=True))
-        # MiniCPM prepare_commit is speech-gated (no frames-only Stage0).
-        assert "input_audio_buffer.committed" in types(events), types(events)
-        assert h.port.submissions == []
-    finally:
-        await close_harness(h)
-
-
-@pytest.mark.asyncio
-async def test_turn_mode_keeps_silent_vision_while_response_in_progress() -> None:
-    """TTS still playing: vision-follow must buffer, not drop as silence_or_noise."""
-    from dataclasses import replace
-
-    h = await open_harness(auto_response=False)
-    try:
-        h.session.capabilities = replace(
-            h.session.capabilities,
-            required_input_modalities=frozenset({"video"}),
-            optional_input_modalities=frozenset({"audio"}),
-        )
-        h.session._response.active_response_id = "resp-tts"
-        frame = (
-            "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkS"
-            "Ew8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/2wBDAQkJ"
-            "CQwLDBgNDRgyIRwhMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIy"
-            "MjIyMjIyMjIyMjIyMjL/wAARCAABAAEDASIAAhEBAxEB/8QAFQABAQAAAAAAAAAA"
-            "AAAAAAAAAAj/xAAUEAEAAAAAAAAAAAAAAAAAAAAA/8QAFQEBAQAAAAAAAAAAAAAA"
-            "AAAAAAD/xAAUEQEAAAAAAAAAAAAAAAAAAAAA/9oADAMBAAIQAxAAAAGfAP/EABQQ"
-            "AQAAAAAAAAAAAAAAAAAAAAD/2gAIAQMBAT8Bf//EABQRAQAAAAAAAAAAAAAAAAAA"
-            "AAD/2gAIAQIBAT8Bf//EABQQAQAAAAAAAAAAAAAAAAAAAAD/2gAIAQEABj8Cf//E"
-            "ABQQAQAAAAAAAAAAAAAAAAAAAAD/2gAIAQEAAT8hf//Z"
-        )
+        _video_without_audio_caps(h.session)
         events = await h.run(
             commands.AppendAudio(
                 audio=pcm_f32(160, value=0.0),
                 format="pcm_f32le",
                 sample_rate_hz=16000,
                 is_speech=False,
-                video_frames=(frame,),
+                video_frames=("frame",),
             )
         )
-        listen_reasons = [
-            getattr(event, "details", {}) or {} for event in events if getattr(event, "type", None) == "response.listen"
-        ]
-        assert all(details.get("reason") != "silence_or_noise" for details in listen_reasons)
+        assert "response.listen" not in types(events)
+        assert h.runner.model_state.audio_buffer.has_pending()
+    finally:
+        await close_harness(h)
+
+
+@pytest.mark.asyncio
+async def test_turn_mode_keeps_video_only_chunks() -> None:
+    """Frames-only observations still buffer."""
+    h = await open_harness(auto_response=False)
+    try:
+        _video_without_audio_caps(h.session)
+        events = await h.run(
+            commands.AppendAudio(
+                format="pcm_f32le",
+                sample_rate_hz=16000,
+                video_frames=("frame",),
+            )
+        )
+        assert "response.listen" not in types(events)
+        assert h.runner.model_state.audio_buffer.has_pending()
+    finally:
+        await close_harness(h)
+
+
+@pytest.mark.asyncio
+async def test_turn_mode_drops_vad_mic_silence_with_sticky_jpeg() -> None:
+    """Detector-classified VAD silence plus a sticky JPEG is not vision-follow."""
+    h = await open_harness(auto_response=False)
+    try:
+        _video_without_audio_caps(h.session)
+        events = await h.run(_vad_silent_mic_with_jpeg())
+        listen = find(events, "response.listen")
+        assert listen.details["reason"] == "silence_or_noise"
+        assert not h.runner.model_state.audio_buffer.has_pending()
+    finally:
+        await close_harness(h)
+
+
+@pytest.mark.asyncio
+async def test_turn_mode_keeps_silent_vision_while_response_in_progress() -> None:
+    """TTS still playing: explicit is_speech=false + silent PCM + JPEG must buffer."""
+    h = await open_harness(auto_response=False)
+    try:
+        _video_without_audio_caps(h.session)
+        h.session._response.active_response_id = "resp-tts"
+        events = await h.run(
+            commands.AppendAudio(
+                audio=pcm_f32(160, value=0.0),
+                format="pcm_f32le",
+                sample_rate_hz=16000,
+                is_speech=False,
+                video_frames=("frame",),
+            )
+        )
+        reasons = []
+        for event in events:
+            details = getattr(event, "details", None) or {}
+            if isinstance(details, dict) and details.get("reason"):
+                reasons.append(details["reason"])
+        assert "silence_or_noise" not in reasons
+        assert h.runner.model_state.audio_buffer.has_pending()
+    finally:
+        await close_harness(h)
+
+
+@pytest.mark.asyncio
+async def test_turn_mode_drops_sticky_mic_silence_while_response_in_progress() -> None:
+    """TTS still playing: VAD mic silence plus a JPEG must drop, not accumulate as the next turn."""
+    h = await open_harness(auto_response=False)
+    try:
+        _video_without_audio_caps(h.session)
+        h.session._response.active_response_id = "resp-tts"
+        events = await h.run(_vad_silent_mic_with_jpeg())
+        reasons = []
+        for event in events:
+            details = getattr(event, "details", None) or {}
+            if isinstance(details, dict) and details.get("reason"):
+                reasons.append(details["reason"])
+        assert "silence_or_noise" in reasons
+        assert not h.runner.model_state.audio_buffer.has_pending()
+
+        events = await h.run(
+            commands.AppendAudio(
+                format="pcm_f32le",
+                sample_rate_hz=16000,
+                video_frames=("frame",),
+            )
+        )
         assert h.runner.model_state.audio_buffer.has_pending()
     finally:
         await close_harness(h)

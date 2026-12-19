@@ -896,6 +896,8 @@ test('AURA PTT profile sets duplex, is_speech append, commit on release, and she
   assert.equal(aura.clientCommit, false);
   assert.equal(aura.camera, true);
   assert.equal(aura.stickyCamera, true);
+  assert.equal(aura.requireVideoFrames, false);
+  assert.equal(aura.autoCamera, false);
   assert.equal(aura.cameraIntervalMs, 500);
   assert.equal(aura.visionFollowWhileSpeaking, true);
   assert.equal(aura.halfDuplex, false);
@@ -910,6 +912,20 @@ test('AURA PTT profile sets duplex, is_speech append, commit on release, and she
   const [update] = aura.initialMessages({}, 'Be brief');
   assert.equal(update.session.instructions, 'Be brief');
   assert.equal(update.session.extra_body.auto_response, true);
+});
+
+test('AURA VAD vision-follow commit is non-speech and speech committed still begins', () => {
+  const aura = profiles['aura-ptt']({ turnMode: 'vad' });
+  assert.equal(aura.requireVideoFrames, true);
+  assert.equal(aura.autoCamera, true);
+  assert.equal(profiles['aura-ptt']({ turnMode: 'semantic_vad' }).requireVideoFrames, true);
+  assert.deepEqual(plain(aura.commitMessages()), []);
+  assert.deepEqual(plain(aura.commitMessages({ visionFollow: true })), [
+    { type: 'input_audio_buffer.commit', create_response: true, is_speech: false },
+  ]);
+  assert.equal(aura.mapEvent({ type: 'input_audio_buffer.committed' }).kind, 'begin');
+  assert.equal(aura.mapEvent({ type: 'input_audio_buffer.speech_started' }).kind, 'interrupt');
+  assert.equal(aura.mapEvent({ type: 'input_audio_buffer.speech_started' }).userSpeech, true);
 });
 
 test('AURA does not open a second bubble for the same sentence after response.done', async () => {

@@ -2333,11 +2333,11 @@ class DuplexSessionRunner:
                 defer_append = False
         elif not auto_responds and not overlap_policy.input_looks_like_speech(self.session, event, payload):
             # Turn-mode only: skip silent chunks so they don't open a response.
-            # Vision-carrying silent appends must still buffer when the model
-            # allows video without required audio.
-            frames = payload.get("video_frames")
-            has_vision = isinstance(frames, list) and any(isinstance(frame, str) and frame for frame in frames)
-            if not (has_vision and session.capabilities.allows_video_without_audio()):
+            # Video-only observations still buffer. Silent PCM + JPEG is the
+            # legacy non-VAD vision-follow. A VAD detector chunk that only
+            # happens to carry a sticky JPEG is silence — otherwise TTS echo
+            # accumulates until the next VAD commit.
+            if not overlap_policy.is_vision_follow_observation(session, event, payload, video_only=video_only):
                 self.emit(
                     {
                         "type": "response.listen",

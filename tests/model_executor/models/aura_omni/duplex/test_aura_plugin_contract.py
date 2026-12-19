@@ -150,6 +150,57 @@ def test_commit_reservation_includes_video_bytes() -> None:
     assert not buf.has_reserved()
 
 
+def test_vision_only_commit_keeps_in_progress_speech_pcm() -> None:
+    buf = AuraPcmAppendBuffer()
+    pcm = np.zeros(1600, dtype="<f4").tobytes()
+    speech = {
+        "type": "audio",
+        "format": "pcm_f32le",
+        "sample_rate_hz": 16000,
+        "audio": base64.b64encode(pcm).decode("ascii"),
+        "is_speech": True,
+        "video_frames": ["c3BlZWNo"],
+    }
+    assert (
+        buf.prepare_append(
+            speech,
+            operation_id="s1",
+            chunk_period_ms=1000,
+            allow_emit=True,
+        )
+        is None
+    )
+    vision = {
+        "type": "audio",
+        "format": "pcm16",
+        "sample_rate_hz": 16000,
+        "is_speech": False,
+        "video_frames": ["dmlzaW9u"],
+    }
+    assert (
+        buf.prepare_append(
+            vision,
+            operation_id="v1",
+            chunk_period_ms=1000,
+            allow_emit=False,
+        )
+        is None
+    )
+    follow = buf.prepare_commit(operation_id="c1", chunk_period_ms=1000)
+    assert follow.payload is not None
+    assert follow.payload.get("is_speech") is False
+    assert follow.payload.get("video_frames") == ["dmlzaW9u"]
+    assert follow.payload.get("audio") == ""
+    assert buf.has_pending()
+    follow.commit()
+    spoken = buf.prepare_commit(operation_id="c2", chunk_period_ms=1000)
+    assert spoken.payload is not None
+    assert spoken.payload.get("is_speech") is True
+    assert base64.b64decode(str(spoken.payload["audio"])) == pcm
+    spoken.commit()
+    assert not buf.has_pending()
+
+
 def test_plan_append_commit_builds_stage0_prompt() -> None:
     plugin = AuraDuplexPlugin(_encode_audio)
     samples = np.zeros(800, dtype="<f4")
@@ -450,21 +501,21 @@ def test_session_history_caps_text_rounds_without_video_overflow() -> None:
     drop_session_history("hist-text-cap")
 
 
-def test_forty_sixth_clip_is_trimmed_before_it_enters_the_prompt() -> None:
+def test_thirty_third_clip_is_trimmed_before_it_enters_the_prompt() -> None:
     drop_session_history("hist-cap")
     history = get_or_create_session_history("hist-cap")
-    for index in range(45):
+    for index in range(32):
         history.begin_user_turn("", video=(f"clip-{index}",))
         history.commit_turn(SILENT_TEXT)
-    assert len(history.retained_videos()) == 45
-    history.begin_user_turn("", video=("clip-45",))
-    # Oldest 30 are gone before render. The prompt is those 15 plus this clip.
-    assert len(history.retained_videos()) == 15
-    assert history.retained_videos()[0] == ("clip-30",)
+    assert len(history.retained_videos()) == 32
+    history.begin_user_turn("", video=("clip-32",))
+    # Oldest 16 are gone before render. The prompt is those 16 plus this clip.
+    assert len(history.retained_videos()) == 16
+    assert history.retained_videos()[0] == ("clip-16",)
     history.commit_turn(SILENT_TEXT)
     kept = history.retained_videos()
-    assert len(kept) == 16
-    assert kept[-1] == ("clip-45",)
+    assert len(kept) == 17
+    assert kept[-1] == ("clip-32",)
     drop_session_history("hist-cap")
 
 

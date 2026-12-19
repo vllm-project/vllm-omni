@@ -11,7 +11,7 @@ import inspect
 import pytest
 
 from vllm_omni.engine.duplex import events as events_module
-from vllm_omni.engine.duplex.commands import CancelResponse, ClearOutputAudio, DeleteItem, TruncateItem
+from vllm_omni.engine.duplex.commands import CancelResponse, ClearOutputAudio, Commit, DeleteItem, TruncateItem
 from vllm_omni.engine.duplex.events import (
     REALTIME_ERROR_TYPES_BY_CODE,
     AudioDelta,
@@ -48,6 +48,7 @@ from vllm_omni.engine.duplex.realtime_events import (
     realtime_session_payload,
     resolve_cancel_response,
     resolve_clear_output_audio,
+    resolve_commit,
     resolve_delete_item,
     resolve_truncate_item,
     retrieve_item_events,
@@ -964,3 +965,19 @@ def test_completed_projections_release_buffers_and_reject_late_output(terminal):
     assert state.active_response_id == "active"
     project_internal_event(state, {"type": "response.done", "response_id": "active"})
     assert not state.response_states
+
+
+def test_non_speech_commit_does_not_stop_or_reset_vad() -> None:
+    state = RealtimeProjectionState(session_id="aura", model="aura")
+    state.input_audio_buffer_has_audio = True
+    state.input_speech_started = True
+    state.active_input_item_id = "item_speech"
+    resolved = resolve_commit(state, Commit(is_speech=False, create_response=True))
+    assert resolved.reset_vad is False
+    assert resolved.events == []
+    assert resolved.payload is not None
+    assert resolved.payload["is_speech"] is False
+    assert resolved.payload["realtime_item_id"] != "item_speech"
+    assert state.input_speech_started is True
+    assert state.active_input_item_id == "item_speech"
+    assert state.input_audio_buffer_has_audio is True
