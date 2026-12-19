@@ -188,7 +188,8 @@ class BagelRotaryEmbedding(nn.Module):
             B = position_ids.shape[0]
             inv_freq_expanded = self.inv_freq[None, None, :, None].float().expand(B, 3, -1, 1)
             position_ids_expanded = position_ids[:, :, None, :].float()
-            freqs = (inv_freq_expanded @ position_ids_expanded).transpose(2, 3)
+            with torch.autocast(device_type=x.device.type, enabled=False):
+                freqs = (inv_freq_expanded @ position_ids_expanded).transpose(2, 3)
             # ``freqs`` is (B, 3, S, head_dim/2); double along the last axis
             # to get the full ``head_dim`` rotary basis.
             emb = torch.cat((freqs, freqs), dim=-1)  # (B, 3, S, head_dim)
@@ -205,7 +206,8 @@ class BagelRotaryEmbedding(nn.Module):
 
         inv_freq_expanded = self.inv_freq[None, :, None].float().expand(position_ids.shape[0], -1, 1)
         position_ids_expanded = position_ids[:, None, :].float()
-        freqs = (inv_freq_expanded @ position_ids_expanded).transpose(1, 2)
+        with torch.autocast(device_type=x.device.type, enabled=False):
+            freqs = (inv_freq_expanded @ position_ids_expanded).transpose(1, 2)
         emb = torch.cat((freqs, freqs), dim=-1)
         cos = emb.cos() * self.attention_scaling
         sin = emb.sin() * self.attention_scaling
