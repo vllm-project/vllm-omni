@@ -1518,8 +1518,17 @@ def test_first_audio_requirement_survives_eos_only_if_audio_was_queued(first_was
     assert outputs["meta"]["first_audio"].tolist() == [first_was_valid]
 
 
-@pytest.mark.parametrize("accepted, reloaded", [([], False), (["r1"], False), (["r0", "r1"], False), ([], True)])
-def test_first_audio_marker_requires_accepted_delivery(monkeypatch, accepted, reloaded):
+@pytest.mark.parametrize(
+    "accepted, reloaded, prefill_error",
+    [
+        ([], False, False),
+        (["r1"], False, False),
+        (["r0", "r1"], False, False),
+        ([], True, False),
+        (["r1"], False, True),
+    ],
+)
+def test_first_audio_marker_requires_accepted_delivery(monkeypatch, accepted, reloaded, prefill_error):
     from contextlib import nullcontext
 
     from vllm_omni.worker.mixins import OmniWorkerMixin
@@ -1573,12 +1582,35 @@ def test_first_audio_marker_requires_accepted_delivery(monkeypatch, accepted, re
     outputs = _eager_outputs(2)
     outputs["meta"]["first_audio"] = torch.zeros(2, dtype=torch.bool)
 
+    if prefill_error:
+        state._preprocess_error = (torch.tensor([True, False]), {"r0": "invalid prompt"})
     state.post_sample(batch, torch.zeros(2, _EAGER_DIM), torch.tensor([[7], [8]]), outputs)
 
+    if not reloaded:
+        assert sender.submit.call_args.args[0] == (["r1"] if prefill_error else ["r0", "r1"])
     assert state._mtp_state.first_audio_requests == set(accepted)
     # A missing route must leave the normal codec path responsible for frame 0;
     # otherwise it skips the frame and the orchestrator waits forever for it.
     assert outputs["meta"]["first_audio"].tolist() == ["r0" in accepted, "r1" in accepted]
+
+
+def test_fused_first_audio_skips_failed_prefills():
+    from vllm_omni.worker_v2.streaming_audio import StreamingAudioBuffer
+
+    state = _make_mtp_state()
+    state.model.stream_sample_rate = 24000
+    state._preprocess_error = (torch.tensor([True, False]), {"r0": "invalid prompt"})
+    mtp = state._mtp_state
+    mtp._audio_buffer = StreamingAudioBuffer(samples_per_frame=2, chunk_frames=1)
+    failed, valid = mtp._audio_buffer.add("r0"), mtp._audio_buffer.add("r1")
+    sender = mtp.first_audio_sender = MagicMock()
+    sender.submit.return_value = ["r1"]
+    entries = [(0, 1, "r0", True), (1, 0, "r1", True)]
+    pcm = torch.tensor([[1.0, 2.0], [3.0, 4.0]])
+    mtp._send_stream_first_frames(entries, pcm, torch.tensor([True, True]), [0, 1])
+    assert sender.submit.call_args.args[0] == ["r1"]
+    torch.testing.assert_close(sender.submit.call_args.args[1], pcm[1:])
+    assert valid.direct_first_pending and not failed.direct_first_pending
 
 
 class _FakeEvent:

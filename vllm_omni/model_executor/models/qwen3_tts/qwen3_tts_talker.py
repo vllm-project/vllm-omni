@@ -71,6 +71,10 @@ _QWEN3_TTS_GPU_RESIDENT_BUFFER_KEYS = frozenset(
 )
 
 
+class _MissingReferenceEncoderError(ValueError):
+    pass
+
+
 def _materialize_span_scalars(
     values: Sequence[int],
     span_lengths: Sequence[int],
@@ -391,22 +395,16 @@ class Qwen3TTSTalkerForConditionalGeneration(nn.Module):
         )
         self._embedding_dtype = model_dtype
 
-        tokenizer_config = Qwen3TTSTokenizerV2Config.from_pretrained(
-            self.model_path,
-            subfolder="speech_tokenizer",
+        self.encoder: Qwen3TTSTokenizerV2Encoder | None = None
+        skip_reference_encoder = (
+            current_omni_platform.is_cuda()
+            and getattr(vllm_config.model_config, "stage_id", None) == 0
+            and getattr(self.config, "tts_model_type", None) == "custom_voice"
+            and self._silence_ban_frames == 0
+            and vllm_config.load_config.load_format != "dummy"
         )
-        self.encoder = Qwen3TTSTokenizerV2Encoder._from_config(
-            tokenizer_config.encoder_config,
-        )
-        self.encoder.eval()
-        self.encoder.to(dtype=torch.bfloat16)
-        self._encoder_valid_num_quantizers = int(tokenizer_config.encoder_valid_num_quantizers)
-        self._encoder_downsample_rate = int(tokenizer_config.encode_downsample_rate)
-
-        self._encoder_feature_extractor = AutoFeatureExtractor.from_pretrained(
-            self.model_path,
-            subfolder="speech_tokenizer",
-        )
+        if not skip_reference_encoder:
+            self._init_reference_encoder()
 
         self._speaker_cache = get_speaker_cache()
         raw_subtalker_sampling = getattr(vllm_config.model_config, "subtalker_sampling_params", None)
@@ -955,9 +953,13 @@ class Qwen3TTSTalkerForConditionalGeneration(nn.Module):
             # Subsequent chunks slice the buffer stored by the first round.
             is_first_prefill = not isinstance(prompt_embeds_buffer, torch.Tensor) or prompt_embeds_buffer.ndim != 2
             if is_first_prefill:
-                full_prompt_embeds, tailing_text_hidden, ref_code_len, ref_code = (
-                    self._prompt_builder.build_prompt_embeds(task_type=task_type, info_dict=info_dict)
-                )
+                try:
+                    full_prompt_embeds, tailing_text_hidden, ref_code_len, ref_code = (
+                        self._prompt_builder.build_prompt_embeds(task_type=task_type, info_dict=info_dict)
+                    )
+                except _MissingReferenceEncoderError as exc:
+                    input_ids.fill_(int(self.talker_config.codec_pad_id))
+                    return input_ids, tts_pad_embed.expand(span_len, -1), {"request_error": str(exc)}
                 prompt_embeds_buffer = full_prompt_embeds.detach().contiguous()
                 info_update: OmniPayload = {
                     "embed": {"prefill": prompt_embeds_buffer},
@@ -1457,7 +1459,22 @@ class Qwen3TTSTalkerForConditionalGeneration(nn.Module):
             live = set(self._batch_req_ids)
             self._req_x_vector_only = {k: v for k, v in self._req_x_vector_only.items() if k in live}
 
+    def _init_reference_encoder(self) -> None:
+        config = Qwen3TTSTokenizerV2Config.from_pretrained(self.model_path, subfolder="speech_tokenizer")
+        self.encoder = Qwen3TTSTokenizerV2Encoder._from_config(config.encoder_config)
+        self.encoder.eval()
+        self.encoder.to(dtype=torch.bfloat16)
+        self._encoder_valid_num_quantizers = int(config.encoder_valid_num_quantizers)
+        self._encoder_downsample_rate = int(config.encode_downsample_rate)
+        self._encoder_feature_extractor = AutoFeatureExtractor.from_pretrained(
+            self.model_path, subfolder="speech_tokenizer"
+        )
+
     def _encode_ref_audio_batch(self, wavs: list[np.ndarray], sr: int, *, device: torch.device) -> list[torch.Tensor]:
+        if self.encoder is None:
+            raise _MissingReferenceEncoderError(
+                "Qwen3-TTS CustomVoice does not support reference audio encoding. Use a Base checkpoint."
+            )
         fe = self._encoder_feature_extractor
         target_sr = int(fe.sampling_rate)
         if int(sr) != target_sr:
@@ -1486,8 +1503,7 @@ class Qwen3TTSTalkerForConditionalGeneration(nn.Module):
             for code, valid_len in zip(audio_codes, valid_code_lengths, strict=True)
         ]
 
-    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
-        self._prompt_builder._projected_token_cache.clear()
+    def _load_talker_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         # Consume talker weights, and conditionally consume speaker encoder
         # weights only if they are present in the checkpoint.
         speaker_weights: list[tuple[str, torch.Tensor]] = []
@@ -1511,6 +1527,12 @@ class Qwen3TTSTalkerForConditionalGeneration(nn.Module):
             # Some checkpoints do not include speaker_encoder weights; keep the
             # eagerly initialized module and satisfy the strict loader check.
             loaded |= {name for name, _ in self.named_parameters() if name.startswith("speaker_encoder.")}
+        return loaded
+
+    def _load_reference_encoder_weights(self) -> set[str]:
+        if self.encoder is None:
+            return set()
+
         # Load speech tokenizer encoder weights from speech_tokenizer/
         # subfolder.  Skip decoder weights — the Talker only uses the
         # encoder for ref_audio encoding.
@@ -1521,10 +1543,9 @@ class Qwen3TTSTalkerForConditionalGeneration(nn.Module):
             subfolder="speech_tokenizer",
         )
         subfolder_weights = model_loader._get_weights_iterator(source)
-        enc_loaded = AutoWeightsLoader(self).load_weights(
+        loaded = AutoWeightsLoader(self).load_weights(
             subfolder_weights, mapper=WeightsMapper(orig_to_new_prefix={"decoder.": None})
         )
-        loaded |= enc_loaded
 
         # AutoWeightsLoader only loads parameters; the encoder's VQ
         # codebook state (embed, embed_sum, cluster_usage, initialized)
@@ -1546,7 +1567,12 @@ class Qwen3TTSTalkerForConditionalGeneration(nn.Module):
 
         device = self.vllm_config.device_config.device
         self.encoder.to(device=device, dtype=torch.bfloat16)
+        return loaded
 
+    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        self._prompt_builder._projected_token_cache.clear()
+        loaded = self._load_talker_weights(weights)
+        loaded |= self._load_reference_encoder_weights()
         self._init_runtime_buffers()
         self._init_silence_mask()
 
