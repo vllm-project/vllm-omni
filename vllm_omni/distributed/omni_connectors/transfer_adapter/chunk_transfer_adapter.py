@@ -22,6 +22,7 @@ from vllm_omni.metrics.duplex_frame_timing import (
     frame_timing_clock,
     log_connector_get_event,
     log_connector_put_event,
+    put_stamp_of,
     stamp_chunk_put,
 )
 
@@ -633,15 +634,12 @@ class OmniChunkTransferAdapter(OmniTransferAdapterBase):
         # The producer's meta.put_t_ns stamp rides the chunk itself, so the
         # handoff age is measurable even when the two stages are different
         # processes; absent when the producer ran with the flag off.
-        received = result[0] if isinstance(result, tuple) and result else None
-        received_meta = received.get("meta") if isinstance(received, dict) else None
-        put_t_ns = received_meta.get("put_t_ns") if isinstance(received_meta, dict) else None
         log_connector_get_event(
             connector_get_key,
             stage_id,
             int(result[1]) if isinstance(result, tuple) else 0,
             get_t0,
-            put_t_ns if isinstance(put_t_ns, int) and not isinstance(put_t_ns, bool) else None,
+            put_stamp_of(result),
         )
 
         with self._receiver_state_lock:

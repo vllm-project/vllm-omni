@@ -27,6 +27,14 @@ from vllm_omni.distributed.omni_connectors.model_runner.omni_connector_runtime i
     should_accumulate_full_payload_output,
 )
 from vllm_omni.distributed.omni_connectors.utils.serialization import OmniSerializer
+from vllm_omni.metrics.duplex_frame_timing import (
+    duplex_frame_timing_enabled,
+    frame_timing_clock,
+    log_connector_get_event,
+    log_connector_put_event,
+    put_stamp_of,
+    stamp_chunk_put,
+)
 from vllm_omni.outputs import OmniConnectorOutput, OmniModelRunnerOutput, SchedulingMetadataUpdate
 from vllm_omni.worker.scheduling_metadata_adapter import DefaultSchedulingMetadataAdapter
 
@@ -297,13 +305,29 @@ class _OmniConnectorPayloadTransportMixin(_OmniConnectorRuntimeMixin):
         metadata: dict[str, Any] | None = None,
     ) -> Any:
         """Receive one ordinary async chunk on the local leader rank only."""
-        return self._recv_ordinary_stage_result(
+        get_t0 = frame_timing_clock()
+        result = self._recv_ordinary_stage_result(
             connector,
             from_stage,
             to_stage,
             connector_get_key,
             metadata,
         )
+        # One line per chunk actually read: a poll that found nothing, a
+        # missing key or a non-leader rank returns None and stays silent.
+        # The gate is checked first so the disabled path never inspects the
+        # result. The producer's meta.put_t_ns stamp rides the chunk itself,
+        # so the handoff age is measurable even when the two stages are
+        # different processes; absent when the producer ran with the flag off.
+        if duplex_frame_timing_enabled() and result is not None and connector_get_key is not None:
+            log_connector_get_event(
+                connector_get_key,
+                int(to_stage),
+                int(result[1]) if isinstance(result, tuple) else 0,
+                get_t0,
+                put_stamp_of(result),
+            )
+        return result
 
     @staticmethod
     def _snapshot_payload(payload: Any) -> Any:
@@ -1802,12 +1826,22 @@ class _OmniConnectorPayloadTransportMixin(_OmniConnectorRuntimeMixin):
                 self._decrement_pending_save_count(request_id)
                 return True
 
+        # Async-chunk timing hook: stamp the chunk right before it enters the
+        # connector, then log one line per put attempt. Full-payload stages
+        # share this send loop and stay silent (``_async_chunk`` is off).
+        is_chunk = getattr(self, "_async_chunk", False)
+        put_t0 = frame_timing_clock()
+        meta = getattr(payload_data, "meta", None) if is_chunk else None
+        if meta is not None:
+            stamp_chunk_put(meta)
         success, _size, _metadata = connector.put(
             from_stage=str(task["stage_id"]),
             to_stage=str(task["next_stage_id"]),
             put_key=put_key,
             data=payload_data,
         )
+        if is_chunk and isinstance(put_key, str):
+            log_connector_put_event(put_key, int(task["stage_id"]), success, _size, put_t0)
         logger.debug(
             "[Stage-%s] _send_single_request: put_key=%s success=%s size=%s",
             task["stage_id"],

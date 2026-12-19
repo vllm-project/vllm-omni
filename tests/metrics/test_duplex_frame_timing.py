@@ -7,7 +7,7 @@ import threading
 import time
 from collections import OrderedDict, defaultdict
 from contextlib import contextmanager
-from types import SimpleNamespace
+from types import MethodType, SimpleNamespace
 
 import pytest
 
@@ -23,6 +23,7 @@ from vllm_omni.metrics.duplex_frame_timing import (
     log_connector_get_event,
     log_frame_timing,
     log_stage1_decode_event,
+    put_stamp_of,
     stamp_chunk_put,
 )
 
@@ -290,7 +291,9 @@ def test_put_t_ns_msgpack_round_trip_is_mixed_version_compatible(
     assert b"put_t_ns" not in wire_off
     # Old producer, new consumer: the field is absent rather than zero, so
     # the receiver reports chunk_age_ms=na instead of a bogus age.
-    assert decoded_off.get("meta", {}).get("put_t_ns") is None
+    unstamped_meta = decoded_off.get("meta")
+    assert isinstance(unstamped_meta, dict)
+    assert unstamped_meta.get("put_t_ns") is None
 
 
 def test_append_event_reports_tick_period_with_default_fallback(
@@ -596,6 +599,165 @@ def test_connector_put_site_emits_and_stamps(
     # will report as its chunk_age_ms.
     (payload,) = put_payloads
     assert payload.meta.put_t_ns is not None
+
+
+def test_put_stamp_of_reads_the_stamp_like_the_consumer() -> None:
+    stamped = time.monotonic_ns()
+    assert put_stamp_of(({"meta": {"put_t_ns": stamped}}, 128, {})) == stamped
+    # No stamp, no meta, nothing received: each reads as an unknown age.
+    assert put_stamp_of(({"meta": {}}, 128, {})) is None
+    assert put_stamp_of(({"codes": [1]}, 128, {})) is None
+    assert put_stamp_of((None, 0, None)) is None
+    assert put_stamp_of(()) is None
+    assert put_stamp_of(None) is None
+    # bool is an int subclass; it is never a stamp.
+    assert put_stamp_of(({"meta": {"put_t_ns": True}}, 128, {})) is None
+
+
+def test_native_mrv2_connector_put_site_emits_and_stamps(
+    timing_enabled: None,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The native MRv2 data plane sends chunks from its own save loop; its
+    hook stamps the payload and logs the same line as the adapter's."""
+    from vllm_omni.data_entry_keys import MetaStruct, OmniPayloadStruct
+    from vllm_omni.distributed.omni_connectors.model_runner import omni_connector_payload_transport as transport
+
+    put_payloads: list[OmniPayloadStruct] = []
+
+    def _fake_put(**kwargs: object) -> tuple[bool, int, dict]:
+        put_payloads.append(kwargs["data"])
+        return True, 128, {}
+
+    runner = SimpleNamespace(
+        _omni_connector=SimpleNamespace(put=_fake_put),
+        _async_chunk=True,
+        _decrement_pending_save_count=lambda _request_id: None,
+    )
+    task = {
+        "stage_id": 0,
+        "next_stage_id": 1,
+        "put_key": "r1_0_0",
+        "data": OmniPayloadStruct(meta=MetaStruct()),
+        "request_id": "r1",
+        "completion": None,
+    }
+
+    with _capture_module_logs(caplog):
+        sent = transport._OmniConnectorPayloadTransportMixin._send_single_request(runner, task)
+
+    assert sent is True
+    (line,) = _lines(caplog)
+    assert line.startswith("DUPLEX_FRAME_TIMING event=connector_put t_ns=")
+    assert "key=r1_0_0" in line
+    assert "stage=0" in line
+    assert "ok=true" in line
+    assert "bytes=128" in line
+    # The outgoing chunk itself carries the put stamp the receiving process
+    # will report as its chunk_age_ms.
+    (payload,) = put_payloads
+    assert payload.meta.put_t_ns is not None
+
+    # A full-payload stage shares this send loop. Its put is not a chunk
+    # handoff: the payload goes out unstamped and no line is logged.
+    caplog.clear()
+    full_payload = OmniPayloadStruct(meta=MetaStruct())
+    runner._async_chunk = False
+    with _capture_module_logs(caplog):
+        sent = transport._OmniConnectorPayloadTransportMixin._send_single_request(runner, dict(task, data=full_payload))
+
+    assert sent is True
+    assert _lines(caplog) == []
+    assert full_payload.meta.put_t_ns is None
+
+
+def test_native_mrv2_connector_get_site_reports_chunk_age_from_put_stamp(
+    timing_enabled: None,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from vllm_omni.distributed.omni_connectors.model_runner import omni_connector_payload_transport as transport
+
+    put_t_ns = time.monotonic_ns() - 1_500_000
+    connector = SimpleNamespace(get=lambda *_args, **_kwargs: ({"meta": {"put_t_ns": put_t_ns}}, 128, {}))
+    mixin = transport._OmniConnectorPayloadTransportMixin
+
+    def _runner(*, leader: bool) -> SimpleNamespace:
+        runner = SimpleNamespace(
+            _stage_payload_broadcast_groups=lambda: (),
+            is_data_transfer_rank=lambda: leader,
+        )
+        # The real funnel decides whether a get happens at all, so bind it.
+        runner._recv_ordinary_stage_result = MethodType(mixin._recv_ordinary_stage_result, runner)
+        runner._get_stage_payload = MethodType(mixin._get_stage_payload, runner)
+        return runner
+
+    runner = _runner(leader=True)
+
+    with _capture_module_logs(caplog):
+        result = mixin._recv_async_chunk_result(runner, connector, "0", "1", "r1_0_0", None)
+
+    assert isinstance(result, tuple)
+    (line,) = _lines(caplog)
+    assert line.startswith("DUPLEX_FRAME_TIMING event=connector_get t_ns=")
+    assert "key=r1_0_0" in line
+    assert "stage=1" in line
+    assert "bytes=128" in line
+    age_ms = float(line.split("chunk_age_ms=")[1].split()[0])
+    # Host-clock monotonic stamp: the age is the 1.5 ms since the synthetic put.
+    assert age_ms == pytest.approx(1.5, abs=0.5)
+
+    # A poll that found nothing is not a handoff, and neither is a rank that
+    # only mirrors the leader's payload: no line for either.
+    caplog.clear()
+    empty_connector = SimpleNamespace(get=lambda *_args, **_kwargs: None)
+    # A TP group is what makes the rank matter; without one every rank leads.
+    follower = _runner(leader=False)
+    follower._stage_payload_broadcast_groups = lambda: (object(),)
+    with _capture_module_logs(caplog):
+        missed = mixin._recv_async_chunk_result(runner, empty_connector, "0", "1", "r1_0_0", None)
+        mirrored = mixin._recv_async_chunk_result(follower, connector, "0", "1", "r1_0_0", None)
+
+    assert missed is None
+    assert mirrored is None
+    assert _lines(caplog) == []
+
+
+def test_native_mrv2_connector_sites_are_free_when_disabled(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """With the flag off neither site may touch the host: upstream's own
+    mixin tests drive both from a host that carries no runner state."""
+    from vllm_omni.data_entry_keys import OmniPayloadStruct
+    from vllm_omni.distributed.omni_connectors.model_runner import omni_connector_payload_transport as transport
+
+    monkeypatch.setattr(duplex_frame_timing, "_DUPLEX_FRAME_TIMING_ENABLED", False)
+    mixin = transport._OmniConnectorPayloadTransportMixin
+    connector = SimpleNamespace(
+        get=lambda *_args, **_kwargs: ({"meta": {}}, 128, {}),
+        put=lambda **_kwargs: (True, 128, {}),
+    )
+    # No _stage_id or _async_chunk anywhere: the hooks never look for them.
+    receiver = SimpleNamespace(_stage_payload_broadcast_groups=lambda: ())
+    receiver._recv_ordinary_stage_result = MethodType(mixin._recv_ordinary_stage_result, receiver)
+    receiver._get_stage_payload = MethodType(mixin._get_stage_payload, receiver)
+    sender = SimpleNamespace(
+        _omni_connector=connector,
+        _decrement_pending_save_count=lambda _request_id: None,
+    )
+    payload = OmniPayloadStruct()
+
+    with _capture_module_logs(caplog):
+        received = mixin._recv_async_chunk_result(receiver, connector, "0", "1", "r1_0_0", None)
+        sent = mixin._send_single_request(
+            sender,
+            {"stage_id": 0, "next_stage_id": 1, "put_key": "r1_0_0", "data": payload, "request_id": "r1"},
+        )
+
+    assert isinstance(received, tuple)
+    assert sent is True
+    assert _lines(caplog) == []
+    assert payload.meta is None
 
 
 def test_stage1_decode_site_reports_frame_count(

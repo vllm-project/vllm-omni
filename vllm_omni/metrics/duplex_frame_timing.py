@@ -18,15 +18,18 @@ a dedicated ``log_*_event`` helper. The event schema (fields, gating, cadence
 state) lives in this module only: call sites are single calls, so a hook can
 follow its site across layer moves unchanged (the append and audio_emit hooks
 moved from the deleted serving-layer session runner / runtime bridge to the
-engine-resident session owner with the #7413 rework).
+engine-resident session owner with the #7413 rework, and the connector hooks
+sit at both async-chunk transports: the chunk transfer adapter and the native
+MRv2 connector transport, the default data plane since #10365 removed
+ModelRunner V1).
 
 - ``append`` (duplex session runner, engine): a tick-sized user frame was
   framed and reserved for the engine. Reports inter-append ``jitter_ms`` and
   input ``drift_ms`` against the tick budget.
-- ``connector_put`` (chunk transfer adapter, stage worker): chunk written
+- ``connector_put`` (connector transport, stage worker): chunk written
   into the inter-stage connector; ``wrap_ms`` is the ``connector.put`` wall
   time, and the site stamps ``meta.put_t_ns`` on the outgoing chunk.
-- ``connector_get`` (chunk transfer adapter, next stage worker): chunk read
+- ``connector_get`` (connector transport, next stage worker): chunk read
   out of the connector; ``wrap_ms`` is the ``connector.get`` wall time and
   ``chunk_age_ms`` the put→get age from the chunk's ``meta.put_t_ns`` stamp.
   Both stamps are host-scoped ``time.monotonic_ns()``, so the age is valid
@@ -248,6 +251,22 @@ def stamp_chunk_put(meta: Any) -> None:
     meta.put_t_ns = time.monotonic_ns()
 
 
+def put_stamp_of(result: Any) -> int | None:
+    """Return the ``meta.put_t_ns`` stamp of a received chunk, or ``None``.
+
+    ``result`` is the ``(payload, size, metadata)`` tuple a connector get
+    returns; the receive path decodes the payload to a plain dict, so the
+    stamp is read the way the consumer does (``meta.get("put_t_ns")``).
+    ``None`` when the producer ran with the flag off or without this field.
+    """
+    if not isinstance(result, tuple) or not result:
+        return None
+    received = result[0]
+    received_meta = received.get("meta") if isinstance(received, dict) else None
+    put_t_ns = received_meta.get("put_t_ns") if isinstance(received_meta, dict) else None
+    return put_t_ns if isinstance(put_t_ns, int) and not isinstance(put_t_ns, bool) else None
+
+
 def _tick_period_ms(tick_period_ms: float | None) -> float:
     return float(tick_period_ms) if tick_period_ms else DEFAULT_TICK_PERIOD_MS
 
@@ -326,7 +345,7 @@ def log_connector_put_event(
     size: object,
     started_at: float,
 ) -> None:
-    """Site hook (chunk transfer adapter): chunk written into the connector.
+    """Site hook (connector transport): chunk written into the connector.
     ``started_at`` is the ``frame_timing_clock()`` stamp taken before the
     put; the site stamps ``meta.put_t_ns`` separately via
     ``stamp_chunk_put()``."""
@@ -349,7 +368,7 @@ def log_connector_get_event(
     started_at: float,
     put_t_ns: int | None = None,
 ) -> None:
-    """Site hook (chunk transfer adapter): chunk read out of the connector.
+    """Site hook (connector transport): chunk read out of the connector.
     ``started_at`` is the ``frame_timing_clock()`` stamp taken before the
     get. ``put_t_ns`` is the chunk's ``meta.put_t_ns`` stamp, so
     ``chunk_age_ms`` is the put→get handoff age — valid across the producer
