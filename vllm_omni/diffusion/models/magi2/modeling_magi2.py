@@ -24,12 +24,15 @@ import torch.nn as nn
 from vllm_omni.diffusion.attention.backends.abstract import AttentionMetadata
 from vllm_omni.diffusion.attention.layer import Attention
 from vllm_omni.diffusion.utils.torch_utils import add_stored_gemm_outputs
+from vllm_omni.platforms import current_omni_platform
 
 from .attention import Magi2PackedAttentionKernel, VarlenHandler
 from .common_layers import (
     ElementWiseFourierEmbed,
+    MHCFusedPre,
     MHCTensorTuple,
     ModalityDispatcher,
+    env_flag,
     make_grouped_linear,
     swiglu7,
 )
@@ -42,6 +45,13 @@ from .layers import (
     apply_rotary_emb,
 )
 from .parallel import Magi2SequenceDispatcher
+
+
+def _has_npu_add_rms_norm_cast() -> bool:
+    """Resolve the vendor-op capability lazily so non-NPU hosts never import torch_npu."""
+    from .layers.npu.mhc import HAS_ADD_RMS_NORM_CAST
+
+    return HAS_ADD_RMS_NORM_CAST
 
 
 class Modality(IntEnum):
@@ -142,38 +152,36 @@ class Magi2Attention(nn.Module):
         hidden_states: torch.Tensor,
         rope: torch.Tensor,
         modality_dispatcher: ModalityDispatcher,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    ) -> tuple[tuple[torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor]:
         normalized = self.pre_norm(hidden_states, modality_dispatcher)
-        gates = self.linear_g(normalized, modality_dispatcher)
+        gates = self.linear_g(normalized, modality_dispatcher).view(-1, self.num_heads_q, 1)
         qkv = self.linear_qkv(normalized, modality_dispatcher)
+
         q, k, v = torch.split(qkv, (self.q_size, self.kv_size, self.kv_size), dim=-1)
         q = q.view(-1, self.num_heads_q, self.head_dim)
         k = k.view(-1, self.num_heads_kv, self.head_dim)
         v = v.view(-1, self.num_heads_kv, self.head_dim)
-        gates = gates.view(-1, self.num_heads_q, 1)
 
         q = self.q_norm(q, modality_dispatcher)
         k = self.k_norm(k, modality_dispatcher)
-        q = modality_dispatcher.inverse_permute(q).unsqueeze(0)
-        k = modality_dispatcher.inverse_permute(k).unsqueeze(0)
-        v = modality_dispatcher.inverse_permute(v).unsqueeze(0)
+        q = modality_dispatcher.inverse_permute(q)
+        k = modality_dispatcher.inverse_permute(k)
+        v = modality_dispatcher.inverse_permute(v)
+
         sin, cos = rope.tensor_split(2, dim=-1)
-        # The released implementation normalizes Q/K in fp32, applies RoPE,
-        # then converts Q/K/V to the checkpoint dtype at the attention
-        # boundary.  This conversion is also required by FlashAttention.
-        q = apply_rotary_emb(q, cos, sin).squeeze(0).to(self.config.params_dtype)
-        k = apply_rotary_emb(k, cos, sin).squeeze(0).to(self.config.params_dtype)
-        v = v.squeeze(0).to(self.config.params_dtype)
-        return q, k, v, gates
+        q = apply_rotary_emb(q.unsqueeze(0), cos, sin).squeeze(0).to(self.config.params_dtype)
+        k = apply_rotary_emb(k.unsqueeze(0), cos, sin).squeeze(0).to(self.config.params_dtype)
+        v = v.to(self.config.params_dtype)
+        return (q, k, v), gates
 
     def attend(
         self,
-        q: torch.Tensor,
-        k: torch.Tensor,
-        v: torch.Tensor,
+        qkv: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
         varlen_handler: VarlenHandler,
         cp_split_sizes: list[int] | torch.Tensor,
     ) -> torch.Tensor:
+        q, k, v = qkv
+
         return self.packed_attention(
             q,
             k,
@@ -495,25 +503,108 @@ class Magi2TransformerLayer(nn.Module):
             sinkhorn_iterations=self.config.mhc.sinkhorn_iterations,
             sinkhorn_epsilon=self.config.mhc.sinkhorn_epsilon,
         )
+        self.register_buffer("mhc_phi_scaled_mlp", None, persistent=False)
+        self.register_buffer("mhc_ones", None, persistent=False)
+        self._npu_add_rms_norm_cast = (
+            current_omni_platform.is_npu()
+            and _has_npu_add_rms_norm_cast()
+            and env_flag("MAGI2_NPU_ADD_RMS_NORM_CAST")
+        )
+
+        self._mhc_pre_op_ok = num_modality == 1
+        self._mhc_pre_op_phi: dict[str, torch.Tensor] = {}
+
+    def _apply(self, fn, recurse: bool = True):
+        """Invalidate derived buffers after any device/dtype move (e.g. offload)."""
+
+        self._clear_mhc_cache()
+        return super()._apply(fn, recurse)
+
+    def _clear_mhc_cache(self) -> None:
+        self.mhc_phi_scaled_mlp = None
+        self.mhc_ones = None
+        self._mhc_pre_op_phi.clear()
+
+    @torch.no_grad()
+    def _sync_phi_scaled(self) -> None:
+        phi = self.mhc_phi_fused_mlp
+        gamma = self.mhc_norm.weight.float() + 1.0
+        self.mhc_phi_scaled_mlp = (phi.float() * gamma.unsqueeze(-1)).contiguous()
+        self.mhc_ones = torch.ones(phi.shape[0], dtype=torch.bfloat16, device=phi.device)
+
+    def _phi_scaled(self, branch: str) -> torch.Tensor:
+        """Return the precomputed ``phi_fused * (mhc_norm.weight + 1)``."""
+
+        return getattr(self, f"mhc_phi_scaled_{branch}")
+
+    def _try_mhc_pre_op(self, streams: torch.Tensor, branch: str) -> MHCFusedPre | None:
+        """One-call fused mHC pre stage (``MAGI2_NPU_MHC_PRE=1``) or ``None``.
+
+        The op returns the pre-gated branch input plus the already-gated
+        post/residual gates, skipping ``apply_pre`` and the gating stage.
+        """
+        if not self._mhc_pre_op_ok or not env_flag("MAGI2_NPU_MHC_PRE"):
+            return None
+        try_pre_op = getattr(self.mhc_handler, "try_pre_op", None)
+        if try_pre_op is None:
+            return None
+        phi_t = self._mhc_pre_op_phi.get(branch)
+        if phi_t is None:
+            phi_t = getattr(self, f"mhc_phi_fused_{branch}").detach().t().contiguous()
+            self._mhc_pre_op_phi[branch] = phi_t
+        num_streams = self.config.mhc.num_streams
+        gamma = (self.mhc_norm.weight + 1.0).view(num_streams, self.config.hidden_size)
+        return try_pre_op(
+            streams,
+            phi=phi_t,
+            alphas=(
+                getattr(self, f"mhc_alpha_pre_{branch}"),
+                getattr(self, f"mhc_alpha_post_{branch}"),
+                getattr(self, f"mhc_alpha_res_{branch}"),
+            ),
+            biases=(
+                getattr(self, f"mhc_bias_pre_{branch}"),
+                getattr(self, f"mhc_bias_post_{branch}"),
+                getattr(self, f"mhc_bias_res_{branch}"),
+            ),
+            gamma=gamma,
+            norm_eps=self.mhc_norm.eps,
+        )
 
     def _branch_logits(
         self,
         streams: torch.Tensor,
         branch: str,
         dispatcher: ModalityDispatcher,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    ) -> MHCTensorTuple | MHCFusedPre:
+        fused = self._try_mhc_pre_op(streams, branch)
+        if fused is not None:
+            return fused
         return self.mhc_handler.compute_logits(
             self.mhc_handler.flatten(streams),
             partial(self.mhc_norm, modality_dispatcher=dispatcher),
             getattr(self, f"mhc_phi_fused_{branch}"),
         )
 
+    def _branch_logits_fused(
+        self,
+        x1: torch.Tensor,
+        x2: torch.Tensor,
+        branch: str,
+        eps: float,
+    ) -> tuple[MHCTensorTuple, torch.Tensor]:
+        """Logits from a fused add+RMSNorm plus the bf16 sum for the next stream."""
+
+        return self.mhc_handler.compute_logits_fused(x1, x2, self._phi_scaled(branch), eps, self.mhc_ones)
+
     def _branch_input(
         self,
         streams: torch.Tensor,
         branch: str,
-        logits: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+        logits: MHCTensorTuple | MHCFusedPre,
     ) -> torch.Tensor:
+        if isinstance(logits, MHCFusedPre):
+            return logits.branch_input
         pre_logits, _, _ = logits
         return self.mhc_handler.apply_pre(
             streams,
@@ -525,15 +616,20 @@ class Magi2TransformerLayer(nn.Module):
             out_dtype=streams.dtype,
         )
 
-    def _connect(
+    def _post_residual(
         self,
-        streams: torch.Tensor,
-        output: torch.Tensor,
         branch: str,
-        logits: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
-    ) -> torch.Tensor:
+        logits: MHCTensorTuple | MHCFusedPre,
+        out_dtype: torch.dtype,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if isinstance(logits, MHCFusedPre):
+            return self.mhc_handler.compute_post_residual_from_gates(
+                logits.post_coefficients,
+                logits.gated_residual,
+                out_dtype=out_dtype,
+            )
         _, post_logits, residual_logits = logits
-        post, residual = self.mhc_handler.compute_post_residual(
+        return self.mhc_handler.compute_post_residual(
             (
                 getattr(self, f"mhc_alpha_post_{branch}"),
                 getattr(self, f"mhc_bias_post_{branch}"),
@@ -544,9 +640,28 @@ class Magi2TransformerLayer(nn.Module):
                 getattr(self, f"mhc_bias_res_{branch}"),
                 residual_logits,
             ),
-            out_dtype=streams.dtype,
+            out_dtype=out_dtype,
         )
+
+    def _connect(
+        self,
+        streams: torch.Tensor,
+        output: torch.Tensor,
+        branch: str,
+        logits: MHCTensorTuple | MHCFusedPre,
+    ) -> torch.Tensor:
+        post, residual = self._post_residual(branch, logits, streams.dtype)
         return self.mhc_handler.hyper_connect(streams, output, post, residual)
+
+    def _connect_pair(
+        self,
+        streams: torch.Tensor,
+        output: torch.Tensor,
+        branch: str,
+        logits: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        post, residual = self._post_residual(branch, logits, streams.dtype)
+        return self.mhc_handler.hyper_connect_pair(streams, output, post, residual)
 
     # The layer forward is split into compile regions around the two eager
     # kernels: packed attention and the multi-head MoE.
@@ -556,24 +671,35 @@ class Magi2TransformerLayer(nn.Module):
         hidden_states: torch.Tensor,
         rope: torch.Tensor,
         modality_dispatcher: ModalityDispatcher,
-    ) -> tuple[torch.Tensor, MHCTensorTuple, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor, MHCTensorTuple | MHCFusedPre, torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor]:
         streams = hidden_states.reshape(hidden_states.shape[0], self.config.mhc.num_streams, self.config.hidden_size)
         attention_logits = self._branch_logits(streams, "attn", modality_dispatcher)
         attention_input = self._branch_input(streams, "attn", attention_logits)
-        q, k, v, gates = self.attention.project(attention_input, rope, modality_dispatcher)
-        return streams, attention_logits, q, k, v, gates
+        qkv, gates = self.attention.project(attention_input, rope, modality_dispatcher)
+        return streams, attention_logits, qkv, gates
 
     def _mlp_input(
         self,
         streams: torch.Tensor,
         attention: torch.Tensor,
         gates: torch.Tensor,
-        attention_logits: MHCTensorTuple,
+        attention_logits: MHCTensorTuple | MHCFusedPre,
         modality_dispatcher: ModalityDispatcher,
-    ) -> tuple[torch.Tensor, MHCTensorTuple, torch.Tensor]:
+    ) -> tuple[torch.Tensor, MHCTensorTuple | MHCFusedPre, torch.Tensor]:
         attention_output = self.attention.output(attention, gates, modality_dispatcher)
-        streams = self._connect(streams, attention_output, "attn", attention_logits)
-        mlp_logits = self._branch_logits(streams, "mlp", modality_dispatcher)
+        if (
+            self._npu_add_rms_norm_cast
+            and streams.device.type == "npu"
+            and not torch.compiler.is_compiling()
+            and streams.dtype == torch.bfloat16
+            and self.mhc_ones is not None
+            and self.mhc_norm.num_modality == 1
+        ):
+            mixed, branch = self._connect_pair(streams, attention_output, "attn", attention_logits)
+            mlp_logits, streams = self._branch_logits_fused(mixed, branch, "mlp", self.mhc_norm.eps)
+        else:
+            streams = self._connect(streams, attention_output, "attn", attention_logits)
+            mlp_logits = self._branch_logits(streams, "mlp", modality_dispatcher)
         return streams, mlp_logits, self._branch_input(streams, "mlp", mlp_logits)
 
     def _dense_output(
@@ -595,9 +721,9 @@ class Magi2TransformerLayer(nn.Module):
         streams: torch.Tensor,
         attention: torch.Tensor,
         gates: torch.Tensor,
-        attention_logits: MHCTensorTuple,
+        attention_logits: MHCTensorTuple | MHCFusedPre,
         modality_dispatcher: ModalityDispatcher,
-    ) -> tuple[torch.Tensor, MHCTensorTuple, torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor, MHCTensorTuple | MHCFusedPre, torch.Tensor, torch.Tensor]:
         streams, mlp_logits, mlp_input = self._mlp_input(
             streams, attention, gates, attention_logits, modality_dispatcher
         )
@@ -607,7 +733,7 @@ class Magi2TransformerLayer(nn.Module):
     def _moe_output(
         self,
         streams: torch.Tensor,
-        mlp_logits: MHCTensorTuple,
+        mlp_logits: MHCTensorTuple | MHCFusedPre,
         normalized: torch.Tensor,
         routed: torch.Tensor,
         modality_dispatcher: ModalityDispatcher,
@@ -624,8 +750,19 @@ class Magi2TransformerLayer(nn.Module):
         modality_dispatcher: ModalityDispatcher,
         cp_split_sizes: list[int] | torch.Tensor,
     ) -> torch.Tensor:
-        streams, attention_logits, q, k, v, gates = self._attention_input(hidden_states, rope, modality_dispatcher)
-        attention = self.attention.attend(q, k, v, varlen_handler, cp_split_sizes)
+        if (
+            self.mhc_norm.num_modality == 1
+            and self._npu_add_rms_norm_cast
+            and hidden_states.dtype == torch.bfloat16
+            and hidden_states.device.type == "npu"
+            and self.mhc_phi_fused_mlp.device == hidden_states.device
+            and self.mhc_norm.weight.device == hidden_states.device
+            and self.mhc_phi_scaled_mlp is None
+            and not torch.compiler.is_compiling()
+        ):
+            self._sync_phi_scaled()
+        streams, attention_logits, qkv, gates = self._attention_input(hidden_states, rope, modality_dispatcher)
+        attention = self.attention.attend(qkv, varlen_handler, cp_split_sizes)
         if not isinstance(self.mlp, Magi2MultiHeadMoELayer):
             return self._dense_output(streams, attention, gates, attention_logits, modality_dispatcher)
         streams, mlp_logits, normalized, routed = self._moe_input(
@@ -818,6 +955,8 @@ class Magi2PreviewTransformer(nn.Module):
         missing = set(targets) - loaded
         if missing:
             raise ValueError(f"MAGI-2 preview checkpoint is missing {len(missing)} weights: {sorted(missing)[:8]}")
+        for layer in self.block.layers:
+            layer._clear_mhc_cache()
         return loaded
 
 

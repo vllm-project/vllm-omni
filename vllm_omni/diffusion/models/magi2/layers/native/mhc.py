@@ -72,6 +72,44 @@ class MHCHandler:
             ).sum(0)
         else:
             fused = norm(flattened).to(self.dtype) @ phi_fused
+        return self._split_logits(fused)
+
+    def compute_logits_fused(
+        self,
+        x1: torch.Tensor,
+        x2: torch.Tensor,
+        phi_scaled: torch.Tensor,
+        eps: float,
+        ones: torch.Tensor,
+    ) -> tuple[MHCTensorTuple, torch.Tensor]:
+        """Portable add+RMSNorm+logits behind the NPU fused-kernel override.
+
+        ``phi_scaled`` carries the norm gamma, so this path applies a unit-gamma
+        RMSNorm and folds the gamma into the projection. ``ones`` is the NPU
+        unit-gamma buffer and is unused here. The rounded sum returned alongside
+        the logits lets callers reuse it as the next residual stream.
+        """
+
+        self._check_fused_operands(x1, x2, phi_scaled)
+        summed = x1 + x2
+        flat = summed.reshape(summed.shape[0], -1)
+        compute = flat.float()
+        inv_rms = torch.rsqrt(compute.pow(2).mean(dim=-1, keepdim=True) + eps)
+        normed = (compute * inv_rms).to(self.dtype)
+        return self._split_logits(normed @ phi_scaled), summed
+
+    def _check_fused_operands(
+        self,
+        x1: torch.Tensor,
+        x2: torch.Tensor,
+        phi_scaled: torch.Tensor,
+    ) -> None:
+        if x1.shape != x2.shape or x1.ndim < 2:
+            raise ValueError("fused mHC add expects two equal-shaped operands")
+        if phi_scaled.shape[0] != self.num_streams * self.hidden_size:
+            raise ValueError("invalid gamma-folded mHC projection")
+
+    def _split_logits(self, fused: torch.Tensor) -> MHCTensorTuple:
         pre, post, residual = torch.split(
             fused,
             (self.num_streams, self.num_streams, self.num_streams**2),
@@ -160,6 +198,20 @@ class MHCHandler:
         else:
             mix = _mhc_mix_fp32 if self.fp32_stream_contractions else _mhc_mix.forward_native
         return mix(residual_streams, branch_output, post_coefficients, residual_matrix)
+
+    def hyper_connect_pair(
+        self,
+        residual_streams: torch.Tensor,
+        branch_output: torch.Tensor,
+        post_coefficients: torch.Tensor,
+        residual_matrix: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Eager native mHC mix returning the two addends for fused add+RMSNorm."""
+
+        self._check_multi(residual_streams)
+        if branch_output.ndim != 2 or branch_output.shape[-1] != self.hidden_size:
+            raise ValueError("invalid mHC branch-output shape")
+        return _mhc_mix.forward_pair(residual_streams, branch_output, post_coefficients, residual_matrix)
 
     def _check_multi(self, tensor: torch.Tensor) -> None:
         expected = (self.num_streams, self.hidden_size)

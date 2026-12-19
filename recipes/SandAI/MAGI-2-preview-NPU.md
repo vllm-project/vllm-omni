@@ -26,6 +26,66 @@ below. It does not expand the qualification scope of the separate
 | Deployment | Four devices; TP=1, SP=4; BF16; `--enforce-eager` |
 | Refiner | The separate 1080p refiner is not included |
 
+## Optional Ascend optimizations
+
+Set the same environment variables on every worker before starting the server.
+All paths below default to off. Start with the resident BF16 eager profile
+above (TP1, DP1, CFG1, Ulysses SP4). Enable one path at a time and compare
+latency and generated video quality against the same revision with flags off.
+
+| Environment variable | Effect and prerequisites |
+| --- | --- |
+| `MAGI2_NPU_MHC_PRE=1` | Fuse four-stream projection and gating for single-modality BF16 layers. The transposed projection cache is allocated on first use. |
+| `MAGI2_NPU_MHC_SINKHORN=1` | Use the FP32 4×4 Sinkhorn operator with either PRE or ordinary gating. See the numerical checks below. |
+| `MAGI2_NPU_MHC_POST=1` | Fuse the four-stream residual mix independently of PRE and Sinkhorn. |
+| `MAGI2_NPU_ADD_RMS_NORM_CAST=1` | Fuse the single-modality BF16 MLP input when the runtime exposes the vendor operator. |
+| `MAGI2_NPU_RMS_NORM_BF16=1` | Use BF16 inputs for eligible BF16 RMSNorm outputs. The default uses FP32 inputs. |
+| `MAGI2_ULYSSES_OVERLAP_CHUNKS=2` | Overlap two QKV exchanges with attention. Each Q/K/V head count must be divisible by twice the Ulysses group size. |
+| `MAGI2_ULYSSES_OVERLAP_CHECK=1` | With overlap enabled, also run ordinary attention on the first call per layout. A mismatch on any rank selects ordinary attention for that layout. Allow memory for both outputs. |
+| `MAGI2_EP_CCU_SCHED=1` | Request CCU scheduling for overlapped exchanges only when Ulysses spans the full world. Subgroups use their original communicator. |
+
+**Sinkhorn accuracy trade-off.** Leave `MAGI2_NPU_MHC_SINKHORN` unset or
+set it to `0` to use eager normalization with the configured epsilon.
+Setting it to `1` opts into the Ascend operator for eligible inputs with
+finite epsilon in `[0, 1e-9]`, including the model default of `1e-12`.
+The operator runs with `eps=0` even when the configured epsilon is positive.
+Other epsilon values use the eager path.
+
+Set the switch consistently on every participating rank. The sampler
+accumulates non-finite output flags on device during each transformer
+forward. All participating ranks vote once before consuming the prediction,
+including ranks that used eager fallback. A NaN or infinity fails the
+request on all ranks before the schedulers advance. Intermediate values
+can be affected within the forward. Standalone calls without a step check
+retry non-finite operator outputs eagerly and fail if the retry is invalid.
+
+If input packing, the transformer or output type validation raises before
+the distributed vote, the failing worker exits without starting another
+collective. Setup and vote errors also retire the worker. Unpacking starts
+only after a successful vote. An unpacking error retires the worker before
+peers can be left waiting in the next step.
+The executor shuts down the replica. Restart it before serving again.
+A 60-second Python watchdog guards teardown only on failure. A completed
+vote reporting NaN or infinity rejects just that request.
+
+There is no near-zero denominator check. Finite outputs can differ
+substantially from eager on underflowing rows or columns. Leave the switch
+off if you require eager normalization.
+
+**Overlap validation.** The first check for each Ulysses group and layout
+starts a 60-second Python watchdog before the overlapped exchange. It covers
+the reference computation, group vote and cache update. A mismatch on any
+rank selects ordinary attention across the group. An exception during the
+distributed check retires the worker without starting a recovery collective.
+Restart the replica after a worker failure. The watchdog needs the Python
+GIL to run, so keep backend timeouts enabled. Validated layouts and runs
+with `MAGI2_ULYSSES_OVERLAP_CHECK` unset incur no watchdog or validation vote.
+
+If any rank cannot prepare CCU options, the group uses ordinary communication.
+If communicator creation fails, restart the replica after resolving the
+HCCL error or disabling CCU. The optional paths above are scoped to this
+resident profile. DP4 and DP2/SP2 AllGather offload are tested with flags off.
+
 ## References
 
 - [Official model card](https://huggingface.co/sand-ai/MAGI-2-preview)

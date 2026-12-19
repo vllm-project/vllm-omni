@@ -11,6 +11,10 @@ MagiCompiler and external Triton runtime dependencies.
 
 from __future__ import annotations
 
+from typing import NamedTuple
+
+import os
+
 import torch
 import torch.distributed as dist
 import torch.nn as nn
@@ -19,6 +23,19 @@ import torch.nn.functional as F
 from vllm_omni.diffusion.layers.swiglu7 import SwiGLU7
 
 from .parallel import Magi2ParallelGroup, get_magi2_tp_group
+
+
+def env_flag(name: str, default: str = "0") -> bool:
+    """Parse a MAGI2 opt-in environment switch (``1``/``true``/``yes``/``on``)."""
+    return os.environ.get(name, default).strip().lower() in ("1", "true", "yes", "on")
+
+
+SINKHORN_OP_MAX_EPSILON = 1e-9
+
+
+def sinkhorn_epsilon_supported(epsilon: float) -> bool:
+    return 0.0 <= epsilon <= SINKHORN_OP_MAX_EPSILON
+
 
 _swiglu7_op = SwiGLU7()
 
@@ -286,8 +303,24 @@ class ElementWiseFourierEmbed(nn.Module):
 MHCTensorTuple = tuple[torch.Tensor, torch.Tensor, torch.Tensor]
 
 
+class MHCFusedPre(NamedTuple):
+    """One-call ``torch_npu.npu_mhc_pre`` result, replacing the logits chain.
+
+    ``branch_input`` is the pre-gated stream mix that feeds the attention/MLP
+    projection. ``post_coefficients`` (fp32 ``[T, streams]``) and
+    ``gated_residual`` (fp32 ``[T, streams, streams]``, pre-Sinkhorn) carry the
+    post/residual gates computed by the same op call, so the eager gating stage
+    in ``compute_post_residual`` can be skipped.
+    """
+
+    branch_input: torch.Tensor
+    post_coefficients: torch.Tensor
+    gated_residual: torch.Tensor
+
+
 __all__ = [
     "ElementWiseFourierEmbed",
+    "MHCFusedPre",
     "Magi2GroupedLinear",
     "ModalityDispatcher",
     "make_grouped_linear",
