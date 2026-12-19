@@ -76,6 +76,10 @@ def _failing_norm_input(_module, _hidden_states):
 @pytest.mark.parametrize(("batch", "sequence"), [(1, 1), (1, 195), (2, 1797)])
 def test_h3_vae_qk_norm_rope_is_bit_exact(batch, sequence):
     device, operators = _selected_operators()
+    qk_norm_rope = operators.qk_norm_rope
+    if qk_norm_rope is None:
+        pytest.skip("This target keeps the eager QK RMSNorm + RoPE")
+        return
 
     torch.manual_seed(17)
     qkv = torch.randn(
@@ -93,7 +97,7 @@ def test_h3_vae_qk_norm_rope_is_bit_exact(batch, sequence):
     expected_q = _qk_reference(q, cos, sin)
     expected_k = _qk_reference(k, cos, sin)
     with torch.inference_mode():
-        actual = operators.qk_norm_rope(q, k, (cos, sin), 1e-5)
+        actual = qk_norm_rope(q, k, (cos, sin), 1e-5)
 
     assert actual is not None
     actual_q, actual_k = actual
@@ -327,6 +331,31 @@ def test_spatial_parallel_keeps_checkpoint_attention():
 
 
 @hardware_test(res=_ANY_GPU, num_cards=1)
+def test_h3_vae_install_keeps_eager_attention_without_qk_op(monkeypatch):
+    from vllm_omni.diffusion.models.minimax_h3.ops import vae as vae_ops
+    from vllm_omni.diffusion.models.minimax_h3.ops.vae.dispatch import H3VAEOperatorSet
+
+    operators = H3VAEOperatorSet(
+        supports=lambda _device: True,
+        qk_norm_rope=None,
+        scaled_residual=lambda *_args: None,
+    )
+    monkeypatch.setattr(vae_ops, "resolve_h3_vae_operators", lambda _device: operators)
+    decoder = _make_decoder()
+
+    assert vae_ops.install_h3_vae_optimizations(
+        decoder,
+        device=torch.device("meta"),
+    )
+
+    for block in decoder.transformer_blocks:
+        assert "forward" not in vars(block.attn)
+        assert not hasattr(block.attn, "_omni_qk_norm_rope")
+        assert block.ff.forward.__func__.__name__ == "_optimized_feed_forward"
+        assert block.forward.__func__.__name__ == "_optimized_transformer_block"
+        assert block._omni_scaled_residual is operators.scaled_residual
+
+
 def test_h3_vae_install_accepts_remote_integer_parallel_flag(monkeypatch):
     from vllm_omni.diffusion.models.minimax_h3.ops import vae as vae_ops
 
@@ -459,9 +488,11 @@ def test_h3_vae_dispatch_selects_supported_cuda_capabilities(monkeypatch):
 
     platform = Mock()
     platform.is_cuda.return_value = True
+    platform.is_rocm.return_value = False
     platform.is_available.return_value = True
     monkeypatch.setattr(dispatch, "HAS_TRITON", True)
     monkeypatch.setattr(dispatch, "current_omni_platform", platform)
+    monkeypatch.setattr(torch.version, "hip", None)
 
     for capability in (89, 90, 100, 103, 120):
         platform.get_device_capability.return_value.to_int.return_value = capability
@@ -470,3 +501,26 @@ def test_h3_vae_dispatch_selects_supported_cuda_capabilities(monkeypatch):
     for capability in (80, 101, 110, 121):
         platform.get_device_capability.return_value.to_int.return_value = capability
         assert dispatch.resolve_h3_vae_operators(torch.device("cuda:0")) is None
+
+
+@pytest.mark.parametrize(
+    ("arch", "selected"),
+    [("gfx1201", True), ("gfx1200", True), ("gfx1250", False), ("gfx1100", False), ("gfx942", False)],
+)
+def test_h3_vae_dispatch_selects_rocm_gfx12(monkeypatch, arch, selected):
+    from vllm_omni.diffusion.models.minimax_h3.ops.vae import dispatch
+
+    platform = Mock()
+    platform.is_cuda.return_value = False
+    platform.is_rocm.return_value = True
+    platform.is_available.return_value = True
+    monkeypatch.setattr(dispatch, "HAS_TRITON", True)
+    monkeypatch.setattr(dispatch, "current_omni_platform", platform)
+    monkeypatch.setattr(torch.version, "hip", "7.0")
+    props = Mock(gcnArchName=f"{arch}:sramecc-:xnack-")
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda _index: props)
+
+    operators = dispatch.resolve_h3_vae_operators(torch.device("cuda:0"))
+    assert (operators is not None) is selected
+    if selected:
+        assert operators.qk_norm_rope is None
