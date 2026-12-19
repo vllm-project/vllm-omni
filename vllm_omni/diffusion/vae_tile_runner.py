@@ -28,7 +28,7 @@ from vllm_omni.diffusion.vae_tile_admission import (
     select_batch_sizes,
 )
 from vllm_omni.diffusion.vae_tile_backend import EagerTileBackend, VaeTileBackend, packed_signature
-from vllm_omni.diffusion.vae_tile_runtime import CaptureAuthorization, DeviceSubmissionGate
+from vllm_omni.diffusion.vae_tile_runtime import CaptureAuthorization, DeviceSubmissionGate, _Registration
 
 
 @dataclass(frozen=True)
@@ -91,7 +91,7 @@ class VaeTileRunner:
         self._closed = False
         self._cleanup_failed = False
         self._budget_managed = False
-        self._gate: DeviceSubmissionGate | None = None
+        self._registration: _Registration | None = None
         self._prepared: _Prepared | None = None
         self.last_run: dict[str, Any] = {}
         self._replays = 0
@@ -99,18 +99,19 @@ class VaeTileRunner:
         if self.limits.batch_size != 1 and not contract.batching_safe:
             raise ValueError("K>1 requires contract.batching_safe=True")
 
-    def attach_gate(self, gate: DeviceSubmissionGate, *, generation: int | None = None) -> None:
+    def attach_gate(self, gate: DeviceSubmissionGate, *, generation: int | None = None) -> _Registration:
         """Bind once, before admission under the runtime's budget."""
         with self._exclusive():
             self.check_live()
             if generation is not None and self.generation != generation:
                 raise ValueError(f"Runner generation {self.generation} does not match runtime generation {generation}")
-            if self._gate is not None:
+            if self._registration is not None:
                 raise ValueError(f"Runner '{self.runner_id}' is already registered")
             if self._prepared is not None:
                 raise ValueError("Cannot register a prepared runner")
             self._budget_managed = True
-            self._gate = gate
+            self._registration = _Registration(gate)
+            return self._registration
 
     @contextmanager
     def _exclusive(self) -> Iterator[None]:
@@ -203,7 +204,10 @@ class VaeTileRunner:
     ) -> AdmissionReport:
         """Profile singletons first, then validate actual selected full and tail batches."""
         with self._exclusive():
-            authorization.require_active(self._gate)
+            registration = self._registration
+            authorization.require_active(registration.gate if registration is not None else None)
+            if registration is not None and registration.allocation != (authorization, budget):
+                raise RuntimeError("Registered runner preparation requires a runtime allocation")
             self.check_live()
             self._budget_managed = True
             self._release("prepare")
@@ -295,13 +299,13 @@ class VaeTileRunner:
         return self._execute_tensor(packed)
 
     def run(self, tasks: list[TileTask]) -> list[tuple[int, torch.Tensor]]:
-        gate = self._gate
-        lease = gate.lease() if gate is not None else nullcontext()
+        registration = self._registration
+        lease = registration.gate.lease() if registration is not None else nullcontext()
         with lease, self._exclusive():
             self.check_live()
-            if gate is not self._gate:
+            if registration is not self._registration:
                 raise VaeTileAdmissionError("Runner gate changed during submission")
-            if self._budget_managed and self._prepared is None:
+            if self._budget_managed and (self._prepared is None or (registration is not None and registration.revoked)):
                 raise VaeTileAdmissionError("Budget-managed tiles require successful admission")
             if len({t.tile_id for t in tasks}) != len(tasks):
                 raise ValueError("Duplicate tile IDs")
