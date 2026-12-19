@@ -57,9 +57,15 @@ logger = init_logger(__name__)
 @contextmanager
 def _minimax_h3_keyframe_encode_context(
     device: torch.device,
+    *,
+    cudnn_tf32: bool | None = None,
 ) -> Iterator[None]:
     if device.type != "cuda":
         yield
+        return
+    if cudnn_tf32 is not None:
+        with torch.backends.cudnn.flags(enabled=True, benchmark=False, deterministic=False, allow_tf32=cudnn_tf32):
+            yield
         return
 
     # Deterministic cuDNN algorithms can still use reduced-precision TF32.
@@ -366,6 +372,7 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
     """Adapter around the checkpoint's native parallel-tiled video VAE."""
 
     decode_dtype: torch.dtype = torch.float16
+    keyframe_encode_cudnn_tf32: bool | None = None
     _pixel_transform: Callable[[torch.Tensor], torch.Tensor] | None = None
     stack_decode_tiles: bool = True
     # Upper bound on the tiles one stacked decoder call takes, so a one-rank
@@ -385,10 +392,12 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
         decoder_source: str | Mapping[str, str] | None = None,
         lightvae_decoder_path: str | None = None,
         quantization_config: QuantizationConfig | None = None,
+        keyframe_encode_cudnn_tf32: bool | None = None,
         allow_decoder_compile: bool = False,
         stack_decode_tiles: bool = True,
     ) -> None:
         super().__init__()
+        self.keyframe_encode_cudnn_tf32 = keyframe_encode_cudnn_tf32
         self._device_target = device
         self.stack_decode_tiles = bool(stack_decode_tiles)
         self._pin_memory = pin_memory
@@ -1013,7 +1022,12 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
                 for device in devices:
                     with self.device_module.device(device):
                         self.device_module.manual_seed(MINIMAX_H3_KEYFRAME_ENCODE_SEED)
-                with _minimax_h3_keyframe_encode_context(parameter.device):
+                cudnn_tf32 = self.keyframe_encode_cudnn_tf32
+                with (
+                    _minimax_h3_keyframe_encode_context(parameter.device)
+                    if cudnn_tf32 is None
+                    else _minimax_h3_keyframe_encode_context(parameter.device, cudnn_tf32=cudnn_tf32)
+                ):
                     latent = self.model.encode_images(
                         image,
                         use_fp16_latent=True,
