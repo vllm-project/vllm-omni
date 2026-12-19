@@ -2345,7 +2345,7 @@ class MossAudioTokenizerModel(MossAudioTokenizerPreTrainedModel):
     tokens back into audio waveforms.
     """
 
-    def __init__(self, config: MossAudioTokenizerConfig):
+    def __init__(self, config: MossAudioTokenizerConfig, load_encoder: bool = True):
         super().__init__(config)
 
         self.config = config
@@ -2361,23 +2361,30 @@ class MossAudioTokenizerModel(MossAudioTokenizerPreTrainedModel):
             self.number_channels if self.enable_channel_interleave and self.number_channels > 1 else 1
         )
         current_frame_rate: float = float(self.sampling_rate * channel_interleave_factor)
-        self.encoder = nn.ModuleList()
-
-        for encoder_kwargs_i in config.encoder_kwargs:
-            encoder_kwargs_i = dict(encoder_kwargs_i)  # Make a copy
-            if encoder_kwargs_i["module_type"] == "PatchedPretransform":
-                self.encoder.append(MossAudioTokenizerPatchedPretransform(**encoder_kwargs_i, is_downsample=True))
-            elif encoder_kwargs_i["module_type"] == "Transformer":
-                context_duration = float(
-                    encoder_kwargs_i.pop("context_duration", self.causal_transformer_context_duration)
-                )
-                self.encoder.append(
-                    MossAudioTokenizerProjectedTransformer(
-                        **encoder_kwargs_i,
-                        context=int(round(current_frame_rate * context_duration)),
+        self.encoder: nn.ModuleList | None
+        if load_encoder:
+            encoder = nn.ModuleList()
+            for encoder_kwargs_i in config.encoder_kwargs:
+                encoder_kwargs_i = dict(encoder_kwargs_i)
+                if encoder_kwargs_i["module_type"] == "PatchedPretransform":
+                    encoder.append(MossAudioTokenizerPatchedPretransform(**encoder_kwargs_i, is_downsample=True))
+                elif encoder_kwargs_i["module_type"] == "Transformer":
+                    context_duration = float(
+                        encoder_kwargs_i.pop("context_duration", self.causal_transformer_context_duration)
                     )
-                )
-            current_frame_rate /= self.encoder[-1].downsample_ratio
+                    encoder.append(
+                        MossAudioTokenizerProjectedTransformer(
+                            **encoder_kwargs_i,
+                            context=int(round(current_frame_rate * context_duration)),
+                        )
+                    )
+                current_frame_rate /= encoder[-1].downsample_ratio
+            self.encoder = encoder
+        else:
+            self.encoder = None
+            for encoder_kwargs_i in config.encoder_kwargs:
+                if encoder_kwargs_i["module_type"] == "PatchedPretransform":
+                    current_frame_rate /= int(encoder_kwargs_i["patch_size"])
 
         # Build quantizer
         quantizer_kwargs = dict(config.quantizer_kwargs)
@@ -2863,6 +2870,8 @@ class MossAudioTokenizerModel(MossAudioTokenizerPreTrainedModel):
         input_values, input_lengths = self._flatten_channels_for_codec(input_values, input_lengths)
 
         # Encode
+        if self.encoder is None:
+            raise RuntimeError("MOSS Audio Tokenizer encoder is not loaded (load_encoder=False).")
         e, e_lengths = input_values, input_lengths
         for encoder_module in self.encoder:
             e, e_lengths = encoder_module(e, e_lengths)
@@ -3010,6 +3019,8 @@ class MossAudioTokenizerModel(MossAudioTokenizerPreTrainedModel):
                 codes_chunks: list[torch.Tensor] = []
                 hidden_chunks: list[torch.Tensor] = []
 
+                if self.encoder is None:
+                    raise RuntimeError("MOSS Audio Tokenizer encoder is not loaded (load_encoder=False).")
                 with ExitStack() as exit_stack:
                     for encoder_module in self.encoder:
                         if isinstance(encoder_module, StreamingModule):
