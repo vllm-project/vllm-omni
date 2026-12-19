@@ -1,0 +1,263 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+
+use std::collections::BTreeMap;
+
+use crate::core::Stage;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplicaView {
+    pub stage_id: u32,
+    pub input_addr: String,
+    pub up: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ClusterView {
+    replicas: Vec<ReplicaView>,
+    attached: BTreeMap<u32, BTreeMap<String, u32>>,
+}
+
+impl ClusterView {
+    pub fn new(
+        replicas: Vec<ReplicaView>,
+        attached: impl IntoIterator<Item = (u32, String, u32)>,
+    ) -> Self {
+        let mut by_stage: BTreeMap<u32, BTreeMap<String, u32>> = BTreeMap::new();
+        for (stage, addr, id) in attached {
+            by_stage.entry(stage).or_default().insert(addr, id);
+        }
+        Self {
+            replicas,
+            attached: by_stage,
+        }
+    }
+
+    fn serviceable(&self, stage: Stage) -> Vec<(&str, u32)> {
+        let Some(attached) = self.attached.get(&stage.id()) else {
+            return Vec::new();
+        };
+        self.replicas
+            .iter()
+            .filter(|r| r.stage_id == stage.id() && r.up)
+            .filter_map(|r| {
+                let addr = r.input_addr.as_str();
+                attached.get(addr).map(|&id| (addr, id))
+            })
+            .collect()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Route {
+    pub candidates: Vec<String>,
+    pub selected: Option<(String, u32)>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Router {
+    cursors: [usize; Stage::COUNT],
+    bindings: [BTreeMap<String, String>; Stage::COUNT],
+}
+
+impl Router {
+    pub fn with_cursors(cursors: impl IntoIterator<Item = (Stage, usize)>) -> Self {
+        let mut router = Self::default();
+        for (stage, cursor) in cursors {
+            router.cursors[stage.index()] = cursor;
+        }
+        router
+    }
+
+    pub fn route(&mut self, view: &ClusterView, stage: Stage, request: &str) -> Route {
+        let serviceable = view.serviceable(stage);
+        let candidates = serviceable.iter().map(|(a, _)| a.to_string()).collect();
+        let bindings = &mut self.bindings[stage.index()];
+
+        if let Some(bound) = bindings.get(request) {
+            if let Some(&(addr, id)) = serviceable.iter().find(|(a, _)| a == bound) {
+                let selected = Some((addr.to_string(), id));
+                return Route {
+                    candidates,
+                    selected,
+                };
+            }
+            bindings.remove(request);
+        }
+
+        if serviceable.is_empty() {
+            return Route {
+                candidates,
+                selected: None,
+            };
+        }
+        let n = serviceable.len();
+        let cursor = &mut self.cursors[stage.index()];
+        let idx = *cursor % n;
+        *cursor = (idx + 1) % n;
+
+        let (addr, id) = serviceable[idx];
+        bindings.insert(request.to_string(), addr.to_string());
+        Route {
+            candidates,
+            selected: Some((addr.to_string(), id)),
+        }
+    }
+
+    pub fn bind(&mut self, stage: Stage, request: &str, input_addr: &str) {
+        self.bindings[stage.index()].insert(request.to_string(), input_addr.to_string());
+    }
+
+    pub fn release(&mut self, request: &str) {
+        for bindings in &mut self.bindings {
+            bindings.remove(request);
+        }
+    }
+
+    #[cfg(test)]
+    pub fn binding(&self, stage: Stage, request: &str) -> Option<&str> {
+        self.bindings[stage.index()]
+            .get(request)
+            .map(String::as_str)
+    }
+
+    #[cfg(test)]
+    pub fn cursor(&self, stage: Stage) -> usize {
+        self.cursors[stage.index()]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rep(stage: u32, addr: &str, up: bool) -> ReplicaView {
+        ReplicaView {
+            stage_id: stage,
+            input_addr: addr.into(),
+            up,
+        }
+    }
+
+    fn view() -> ClusterView {
+        ClusterView::new(
+            vec![
+                rep(0, "a", true),
+                rep(0, "b", false),
+                rep(0, "c", true),
+                rep(0, "d", true),
+                rep(1, "x", true),
+            ],
+            [
+                (0, "a".into(), 10),
+                (0, "b".into(), 11),
+                (0, "c".into(), 12),
+                (1, "x".into(), 20),
+                (1, "d".into(), 21),
+            ],
+        )
+    }
+
+    #[test]
+    fn filters_down_and_unattached_and_preserves_order() {
+        let v = view();
+        assert_eq!(v.serviceable(Stage::Zero), vec![("a", 10), ("c", 12)]);
+        assert_eq!(v.serviceable(Stage::One), vec![("x", 20)]);
+    }
+
+    #[test]
+    fn round_robin_wraps_per_stage() {
+        let v = view();
+        let mut r = Router::with_cursors([(Stage::Zero, 5)]);
+        let picks: Vec<_> = ["r1", "r2", "r3"]
+            .iter()
+            .map(|id| r.route(&v, Stage::Zero, id).selected.unwrap().1)
+            .collect();
+        assert_eq!(picks, vec![12, 10, 12]);
+        assert_eq!(r.cursor(Stage::One), 0);
+        r.route(&v, Stage::One, "r1");
+        assert_eq!(r.cursor(Stage::One), 0);
+    }
+
+    #[test]
+    fn cursor_at_usize_max_does_not_overflow() {
+        let v = view();
+        let mut r = Router::with_cursors([(Stage::Zero, usize::MAX), (Stage::One, usize::MAX)]);
+        assert_eq!(r.route(&v, Stage::Zero, "r").selected.unwrap().1, 12);
+        assert_eq!(r.cursor(Stage::Zero), 0);
+        assert_eq!(r.route(&v, Stage::One, "r").selected.unwrap().1, 20);
+        assert_eq!(r.cursor(Stage::One), 0);
+    }
+
+    #[test]
+    fn seeded_binding_wins_and_stale_seed_is_evicted() {
+        let v = view();
+        let mut r = Router::default();
+        r.bind(Stage::Zero, "r", "c");
+        assert_eq!(
+            r.route(&v, Stage::Zero, "r").selected,
+            Some(("c".into(), 12))
+        );
+        assert_eq!(r.cursor(Stage::Zero), 0, "binding does not advance cursor");
+        r.bind(Stage::Zero, "s", "b");
+        assert_eq!(
+            r.route(&v, Stage::Zero, "s").selected,
+            Some(("a".into(), 10))
+        );
+        assert_eq!(r.binding(Stage::Zero, "s"), Some("a"));
+        assert_eq!(r.cursor(Stage::Zero), 1);
+        r.bind(Stage::Zero, "t", "zz");
+        let none = r.route(&ClusterView::default(), Stage::Zero, "t");
+        assert_eq!(none.selected, None);
+        assert_eq!(r.binding(Stage::Zero, "t"), None);
+    }
+
+    #[test]
+    fn binding_reused_without_advancing_cursor() {
+        let v = view();
+        let mut r = Router::default();
+        assert_eq!(r.route(&v, Stage::Zero, "r").selected.unwrap().0, "a");
+        assert_eq!(r.cursor(Stage::Zero), 1);
+        assert_eq!(r.route(&v, Stage::Zero, "r").selected.unwrap().0, "a");
+        assert_eq!(r.cursor(Stage::Zero), 1);
+    }
+
+    #[test]
+    fn stale_binding_dropped_and_reselected() {
+        let mut r = Router::default();
+        r.route(&view(), Stage::Zero, "r");
+        let v2 = ClusterView::new(
+            vec![rep(0, "a", false), rep(0, "c", true)],
+            [(0, "a".into(), 10), (0, "c".into(), 12)],
+        );
+        let route = r.route(&v2, Stage::Zero, "r");
+        assert_eq!(route.selected, Some(("c".into(), 12)));
+        assert_eq!(r.binding(Stage::Zero, "r"), Some("c"));
+    }
+
+    #[test]
+    fn empty_defers_without_binding_or_cursor_change() {
+        let mut r = Router::with_cursors([(Stage::Zero, 3)]);
+        let route = r.route(&ClusterView::default(), Stage::Zero, "r");
+        assert_eq!(
+            route,
+            Route {
+                candidates: vec![],
+                selected: None
+            }
+        );
+        assert_eq!(r.binding(Stage::Zero, "r"), None);
+        assert_eq!(r.cursor(Stage::Zero), 3);
+    }
+
+    #[test]
+    fn release_clears_all_stages() {
+        let v = view();
+        let mut r = Router::default();
+        r.route(&v, Stage::Zero, "r");
+        r.route(&v, Stage::One, "r");
+        r.release("r");
+        assert_eq!(r.binding(Stage::Zero, "r"), None);
+        assert_eq!(r.binding(Stage::One, "r"), None);
+    }
+}

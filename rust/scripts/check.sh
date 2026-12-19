@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+
+set -euo pipefail
+cd "$(dirname "$0")/.."
+unset OMNI_COMPARE_HEAD
+if [[ "${1:-}" == --offline ]]; then export CARGO_NET_OFFLINE=true; fi
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target}"
+cargo fmt --all -- --check
+cargo clippy --locked --workspace --all-features --all-targets -- -D warnings
+cargo test --locked --workspace --all-features
+cargo check --locked -p omni-coordinator --no-default-features
+tree=$(cargo tree --locked --edges normal --prefix none -p omni-orchestrator -p omni-wire-schema)
+if grep -E '^(pyo3|tokio|zmq|zeromq)(-| )' <<<"$tree"; then
+    echo "Unexpected runtime dependency in orchestration or schema" >&2
+    exit 1
+fi
+echo "PASS core dependency boundary"
+cargo build --locked --workspace --all-features --bins --examples
+python3 tests/check_replay.py "$CARGO_TARGET_DIR/debug/omni-replay"
+shopt -s nullglob
+traces=(tests/compat/fixtures/*.trace.json)
+if (("${#traces[@]}" == 0)); then echo "Missing replay fixtures" >&2; exit 1; fi
+for trace in "${traces[@]}"; do
+    "$CARGO_TARGET_DIR/debug/omni-replay" "$trace"
+done
+if [[ "${1:-}" == --offline ]]; then
+    echo "Offline checks only. Reference regeneration and live ZMQ interoperability skipped."
+    exit 0
+fi
+: "${OMNI_SRC:?Set OMNI_SRC to the pinned vllm-omni checkout or use --offline}"
+python3 tests/compat/gen_traces.py --check
+OMNI_COMPARE_HEAD=1 OMNI_SRC="$PWD/.." python3 tests/compat/gen_traces.py --check
+python3 tests/check_interleavings.py "$CARGO_TARGET_DIR/debug/omni-replay"
+OMNI_COMPAT_RUST=1 \
+OMNI_COMPAT_CODEC_CMD="\"$CARGO_TARGET_DIR/debug/examples/codec\"" \
+OMNI_COMPAT_REPLAY_CMD="\"$CARGO_TARGET_DIR/debug/omni-replay\"" \
+    python3 -m unittest discover -s tests/compat -v
+cargo test --locked -p omni-coordinator --features client --test python_interop -- --ignored --nocapture

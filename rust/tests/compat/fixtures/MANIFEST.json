@@ -1,0 +1,21 @@
+{
+  "fixtures_sha256": {
+    "bind_affinity.trace.json": "d36fc7f4bfe981d35171b07c28c7811ed1350f5073fa9b4700544e079e32cdfd",
+    "cancel_partial.trace.json": "c34fbaa61fedf98b9b2ba7f03e2e08f71075a3cb0b8a5609b6c0343c01fe914e",
+    "cancel_races.trace.json": "89b11e93ee46c332bc28149c41bcc441894cc3d0acfc8ce0947a1a416764c647",
+    "deferred.trace.json": "3e19f63a7187e13d3c4d773e0c966409db3964edd740cf7a12fc77190fd9f45f",
+    "replica_lost.trace.json": "11111dd02d6dfae42836c68115a95bf2918b82423745bf0870b4238b6f59e3f6",
+    "routing_round_robin.trace.json": "633f60e8c9d2041e500c032ef69d858cf6f135e9f1dc752475ff7c925c3e4f2d",
+    "stage_failure.trace.json": "39dc9c2475a567ebae329f68f2caf6b455eeaaf791e4707308508dc66d1f2e8f"
+  },
+  "generator": "tests/compat/gen_traces.py",
+  "pinned_commit": "1729151118ce95b3afc69bbd3cee8d4f0759d5b9",
+  "upstream_git_blobs": {
+    "vllm_omni/distributed/omni_coordinator/load_balancer.py": "9f21d0b97737637b49d6f0b49a3bac4c00bb8c64",
+    "vllm_omni/distributed/omni_coordinator/messages.py": "824475195f21edb24639be80562dd95312cedb53",
+    "vllm_omni/distributed/omni_coordinator/omni_coord_client_for_hub.py": "f4b6e5f80fe72b8ec703c320fa1afa94dd554a5d",
+    "vllm_omni/distributed/omni_coordinator/omni_coordinator.py": "2554c96079f3e5e621d5941bd2d8bc244bdb8195",
+    "vllm_omni/engine/orchestrator.py": "c18eafd076f2088549fb43764606e2506b8244c2",
+    "vllm_omni/engine/stage_pool.py": "d7ba90aa899945c7c6e2d403d4da621414c280dd"
+  }
+}
