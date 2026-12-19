@@ -1563,6 +1563,13 @@ class MiniMaxH3DiTModel(nn.Module):
         )
 
     @torch.compiler.disable
+    def _adaln_vote_modules(self) -> list[tuple[str, nn.Module]]:
+        modules: list[tuple[str, nn.Module]] = [
+            (block.adaln_proj._cache_name, block.adaln_proj.linear) for block in self.blocks
+        ]
+        modules.append((self.final_layer.adaln_proj._cache_name, self.final_layer.adaln_proj.linear))
+        return modules
+
     def _adaln_cache_key(self, unique_timesteps: torch.Tensor, t_emb: torch.Tensor) -> Any | None:
         """Name the step's timestep values instead of hashing its embedding.
 
@@ -2083,6 +2090,8 @@ class MiniMaxH3DiTModel(nn.Module):
         if getattr(self, "adaln_cache", None) is not None and self.adaln_cache.max_bytes > 0:
             key = adaln_step.digest if adaln_step is not None else self._adaln_cache_key(unique_timesteps, t_emb)
             self.adaln_cache.prepare(t_emb, key=key)
+            if not self.adaln_cache.online_checkpoint and get_tensor_model_parallel_world_size() > 1:
+                self.adaln_cache.prepare_batch_vote(self._adaln_vote_modules(), t_emb, scope=self)
 
         last_block = len(self.blocks) - 1
         handover = {}
