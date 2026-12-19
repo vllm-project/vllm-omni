@@ -222,7 +222,10 @@ def test_h3_forward_restores_rows_the_packed_padding_excludes(monkeypatch):
 def test_h3_forward_xpu_uses_ark_and_honours_packed_padding(monkeypatch, tile_size, sparsity):
     calls: dict[str, Any] = {}
 
-    def fake_block_sparse(q, k, v, block_map, block_sizes, softmax_scale, *, provider, precision, block_size):
+    def fake_block_sparse(
+        q, k, v, block_map, block_sizes, softmax_scale, *, provider, precision, block_size, prefix_blocks
+    ):
+        assert prefix_blocks == 1
         calls.update(
             q_shape=tuple(q.shape),
             block_size=block_size,
