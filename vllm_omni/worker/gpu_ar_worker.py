@@ -1,13 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
-import gc
 import os
 
 import torch
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.tracing import instrument
+from vllm.utils.gc_utils import freeze_gc_heap
 from vllm.utils.mem_utils import MemorySnapshot, format_gib
 from vllm.utils.torch_utils import set_random_seed
 from vllm.v1.utils import report_usage_stats
@@ -127,7 +127,7 @@ class GPUARWorker(OmniWorkerMixin, OmniGPUWorkerBase):
             set_random_seed(self.model_config.seed)
 
             # Now take memory snapshot after NCCL is initialized
-            gc.collect()
+            freeze_gc_heap()
             torch.accelerator.empty_cache()
 
             # take current memory snapshot
@@ -137,15 +137,16 @@ class GPUARWorker(OmniWorkerMixin, OmniGPUWorkerBase):
                 # _compile_or_warm_up_model's extensible-KV-cache sizing; take it
                 # here so the attribute always exists when the cache is enabled.
                 self.init_free_memory = current_platform.free_device_memory(self.device)
-            self.requested_memory = sharing_memory_request(
+            requested_memory = sharing_memory_request(
                 sharing_budget,
                 role="provider",
                 rank=self.rank,
                 kv_cache_bytes=self.cache_config.kv_cache_memory_bytes,
                 free_bytes=init_snapshot.free_memory,
             )
-            if self.requested_memory is None:
-                self.requested_memory = request_memory_tolerant(init_snapshot, self.cache_config)
+            if requested_memory is None:
+                requested_memory = request_memory_tolerant(init_snapshot, self.cache_config)
+            self.requested_memory = requested_memory
             logger.debug("worker init memory snapshot: %r", self.init_snapshot)
             logger.debug("worker requested memory: %sGiB", format_gib(self.requested_memory))
         else:

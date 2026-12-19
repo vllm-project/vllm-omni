@@ -8,6 +8,7 @@ import torch
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.tracing import instrument
+from vllm.utils.gc_utils import freeze_gc_heap, maybe_attach_gc_debug_callback
 from vllm.utils.mem_utils import MemorySnapshot, format_gib
 from vllm.utils.torch_utils import set_random_seed
 from vllm.v1.utils import report_usage_stats
@@ -87,7 +88,7 @@ class GPUGenerationWorker(OmniWorkerMixin, OmniGPUWorkerBase):
             set_random_seed(self.model_config.seed)
 
             # Now take memory snapshot after NCCL is initialized
-            gc.collect()
+            freeze_gc_heap()
             torch.accelerator.empty_cache()
 
             # take current memory snapshot
@@ -122,4 +123,8 @@ class GPUGenerationWorker(OmniWorkerMixin, OmniGPUWorkerBase):
         start = time.perf_counter()
         self.model_runner.profile_run()
         self._capture_auxiliary_graphs()
-        return CompilationTimes(language_model=time.perf_counter() - start, encoder=0.0)
+        elapsed = time.perf_counter() - start
+        gc.unfreeze()
+        freeze_gc_heap()
+        maybe_attach_gc_debug_callback()
+        return CompilationTimes(language_model=elapsed, encoder=0.0)
