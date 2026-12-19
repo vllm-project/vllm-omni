@@ -934,6 +934,7 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
             return
 
         while not self._pump_stop.is_set():
+            msg = None
             try:
                 msg = result_mq.dequeue(timeout=1.0)
             except TimeoutError:
@@ -987,26 +988,31 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
                         logger.exception("SHM unpack failed for batch %s", batch_id)
                     self._deliver_batch_split(per_req_map, msg.output, msg.error)
                 else:
-                    # Single-request result: unpack SHM first, then resolve or cache atomically.
-                    output_result: DiffusionOutput | None = None
-                    exc: Exception | None = None
-                    if msg.error:
-                        exc = RuntimeError(msg.error)
-                    else:
-                        try:
-                            unpack_diffusion_output_shm(msg.output)
-                            output_result = msg.output
-                        except Exception as e:
-                            logger.exception("SHM unpack failed in result pump")
-                            exc = e
+                    self._deliver_output_ready(msg)
 
-                    if batch_id:
-                        with self._futures_lock:
-                            if self._closed:
-                                # shutdown() cleared _completed_outputs while
-                                # we were unpacking; drop this delivery.
-                                continue
-                            self._finish_output(batch_id, output_result, exc)
+    def _deliver_output_ready(self, msg: AsyncDiffusionOutput) -> None:
+        """Unpack one single-request output, then resolve or cache it atomically.
+
+        A delivery that finishes unpacking after shutdown cleared the cache is
+        dropped.
+        """
+        output_result: DiffusionOutput | None = None
+        exc: Exception | None = None
+        if msg.error:
+            exc = RuntimeError(msg.error)
+        else:
+            try:
+                unpack_diffusion_output_shm(msg.output)
+                output_result = msg.output
+            except Exception as e:
+                logger.exception("SHM unpack failed in result pump")
+                exc = e
+
+        if msg.async_output_id:
+            with self._futures_lock:
+                if self._closed:
+                    return
+                self._finish_output(msg.async_output_id, output_result, exc)
 
     def _deliver_chunk_ready(self, msg: AsyncDiffusionOutput) -> None:
         """Unpack one in-flight chunk and notify the engine.
