@@ -441,7 +441,7 @@ class OmniEngineBase:
             for stage in resolution.stage_configs if resolution is not None else ():
                 diffusion = getattr(stage, "diffusion_config", None)
                 if diffusion is not None and Path(diffusion.model or self.model).is_file():
-                    model_class_name = header_configured_single_file(diffusion.model_class_name)
+                    model_class_name = model_class_name or header_configured_single_file(diffusion.model_class_name)
             if model_class_name is None:
                 model_class_name = resolve_model_class_name(self.model)
             if model_class_name is None:

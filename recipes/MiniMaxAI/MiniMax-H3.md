@@ -630,8 +630,9 @@ vllm-omni serve /models/10eros-max/10Eros_Max_h3_TURBO-hybrid_beta5.safetensors 
   --task-type fl2va \
   --custom-pipeline-args '{"base_model": "MiniMaxAI/MiniMax-H3", "base_revision": "42ed227ee7df40d41602854ae760620d6eb651fe"}' \
   --num-gpus 2 --tensor-parallel-size 2 --text-encoder-tp-size 2 \
-  --vae-patch-parallel-size 2 --vae-parallel-mode tile \
-  --enable-distributed-layerwise-offload --dlo-no-use-allgather --dlo-resident-layers 20
+  --vae-patch-parallel-size 2 --vae-parallel-mode tile --vae-use-tiling \
+  --enable-distributed-layerwise-offload --dlo-no-use-allgather --dlo-resident-layers 20 \
+  --enforce-eager
 ```
 
 - `--task-type` is required: `fl2va` serves T2VA and FL2VA from the file,

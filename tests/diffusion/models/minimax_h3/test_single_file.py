@@ -20,6 +20,7 @@ from vllm_omni.diffusion.model_loader.host_weight_plan import (
     build_checkpoint_binding_plan,
     build_checkpoint_mmap_plan,
 )
+from vllm_omni.diffusion.models.minimax_h3 import adaln_cache
 from vllm_omni.diffusion.models.minimax_h3 import minimax_h3_blocks as blocks
 from vllm_omni.diffusion.models.minimax_h3 import minimax_h3_transformer as h3
 from vllm_omni.diffusion.models.minimax_h3 import pipeline_minimax_h3 as pipeline_module
@@ -458,8 +459,15 @@ def test_single_file_rejects_incompatible_options_before_resolving_components(
 
 def test_single_file_ignores_dit_metadata_and_decoder_variants_in_base_tree(tmp_path, checkpoint_tensors, monkeypatch):
     root, config = _single_file_pipeline_inputs(
-        tmp_path, checkpoint_tensors, monkeypatch, quantization_config={"text_encoder": {"method": "fp8"}}
+        tmp_path,
+        checkpoint_tensors,
+        monkeypatch,
+        quantization_config={"text_encoder": {"method": "fp8"}},
+        cache_config={"minimax_h3_adaln_cache_path": str(tmp_path / "sidecar.safetensors")},
     )
+    sidecar_requests = []
+    monkeypatch.setattr(adaln_cache, "MiniMaxH3AdalnCache", lambda *args, **kwargs: sidecar_requests.append(kwargs))
+    monkeypatch.setattr("vllm.distributed.get_tensor_model_parallel_world_size", lambda: 1)
     (root / "transformer").mkdir()
     for name in ("nvfp4_weights.safetensors", "config.json"):
         (root / "transformer" / name).write_bytes(b"not read in single-file mode")
@@ -473,6 +481,7 @@ def test_single_file_ignores_dit_metadata_and_decoder_variants_in_base_tree(tmp_
     )
     pipeline = pipeline_module.MiniMaxH3Pipeline(od_config=config)
     assert video_vae_options["decoder_source"] is None
+    assert sidecar_requests == []
     assert [source.prefix for source in pipeline.weights_sources] == ["transformer."]
     assert pipeline.weights_sources[0].model_or_path == str(tmp_path)
     assert pipeline._base_schedule_for_task("fl2va") is None
@@ -505,6 +514,7 @@ def test_single_file_base_download_excludes_dense_dits(monkeypatch, tmp_path, pa
     shared = "FL2VA"
     for component in ("text_encoder", "video_vae", "audio_vae", "tokenizer", "processor"):
         assert any(fnmatch(f"{shared}/{component}/config.json", p) for p in patterns)
+    assert ("Ref2VA/model_index.json" in patterns) is (partition == "ref2va")
     assert captured["revision"] == "pinned-base-revision"
 
 

@@ -1833,7 +1833,7 @@ class MiniMaxH3Pipeline(
                     DiffusersPipelineLoader.ComponentSource(
                         model_or_path=str(encoder_model_path),
                         subfolder="text_encoder",
-                        revision=component_revision,
+                        revision=od_config.revision,
                         prefix="text_encoder.",
                         fall_back_to_pt=False,
                     )
