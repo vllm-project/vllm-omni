@@ -31,7 +31,9 @@ pytestmark = [pytest.mark.core_model, pytest.mark.diffusion]
 def test_half_split_qk_rope_dispatch(monkeypatch, platform, compiling, interleaved, tokens, dtype, strided, path):
     monkeypatch.setattr(ops, "HAS_TRITON", True)
     monkeypatch.setattr(
-        ops, "current_platform", SimpleNamespace(device_name=platform, is_cuda=lambda: platform == "cuda")
+        ops,
+        "current_platform",
+        SimpleNamespace(device_name=platform, is_cuda=lambda: platform == "cuda", is_rocm=lambda: False),
     )
     monkeypatch.setattr(ops, "current_omni_platform", SimpleNamespace(is_npu=lambda: False))
     monkeypatch.setattr(torch.compiler, "is_compiling", lambda: compiling)
