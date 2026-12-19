@@ -199,6 +199,17 @@ def editing_canvas_size(side: float, width: int, height: int) -> tuple[int, int]
     return max(1, int(width * scale / 16)) * 16, max(1, int(height * scale / 16)) * 16
 
 
+def avatar_reference_size(side: float, width: int, height: int) -> tuple[int, int]:
+    if width <= 0 or height <= 0:
+        raise ValueError(f"Avatar reference dimensions must be positive, got {width}x{height}")
+    scale = math.sqrt((side * side) / float(width * height))
+    out_width = max(1, round(width * scale / 16)) * 16
+    out_height = max(1, round(height * scale / 16)) * 16
+    if out_width * out_height > 2 * side * side:
+        raise ValueError(f"Avatar reference image aspect ratio ({width}x{height}) cannot fit the Backbone grid")
+    return out_width, out_height
+
+
 def load_image(
     path: str | Path,
     size: tuple[int, int] | None = None,
@@ -217,6 +228,13 @@ def load_image(
 def pil_to_tensor(image: Image.Image, size: tuple[int, int] | None, *, resample: Image.Resampling) -> torch.Tensor:
     rgb = np.asarray(image.convert("RGB").resize(size or image.size, resample), dtype=np.float32)
     return torch.from_numpy(rgb / 127.5 - 1).permute(2, 0, 1)[None, :, None]
+
+
+def load_avatar_reference(image: str | Path | Image.Image, size: tuple[int, int]) -> torch.Tensor:
+    image_context = nullcontext(image) if isinstance(image, Image.Image) else Image.open(image)
+    with image_context as source:
+        reference = ImageOps.exif_transpose(source)
+        return pil_to_tensor(reference, size, resample=Image.Resampling.BILINEAR)
 
 
 def load_editing_reference(image: str | Image.Image, size: tuple[int, int]) -> torch.Tensor:

@@ -3468,3 +3468,743 @@ def test_enable_vae_fast_path_rejects_non_bool(tmp_path, monkeypatch, bad_value)
                 model_config={"model_variant": "editing-mini", "enable_vae_fast_path": bad_value},
             )
         )
+
+
+def test_avatar_reference_size_and_loader(tmp_path):
+    from vllm_omni.diffusion.models.vidu_s3.conditioning import avatar_reference_size, load_avatar_reference
+
+    assert avatar_reference_size(512.0, 1024, 1024) == (512, 512)
+    assert avatar_reference_size(512.0, 1920, 1080) == (688, 384)
+    assert avatar_reference_size(384.0, 300, 400) == (336, 448)
+
+    with pytest.raises(ValueError, match="positive"):
+        avatar_reference_size(512.0, 0, 100)
+    with pytest.raises(ValueError, match="aspect ratio"):
+        avatar_reference_size(512.0, 100_000, 10)
+
+    rotated_path = tmp_path / "rotated.jpg"
+    img = Image.new("RGB", (64, 32), (255, 0, 0))
+    exif = Image.Exif()
+    exif[0x0112] = 6
+    img.save(rotated_path, format="JPEG", exif=exif)
+
+    from_disk = load_avatar_reference(rotated_path, (16, 32))
+    assert from_disk.shape == (1, 3, 1, 32, 16)
+    assert from_disk.min() >= -1.0 and from_disk.max() <= 1.0
+    from_pil = load_avatar_reference(Image.new("RGB", (32, 64), (255, 0, 0)), (16, 32))
+    assert from_pil.shape == (1, 3, 1, 32, 16)
+
+
+def test_parse_avatar_reference_timeline(tmp_path):
+    from vllm_omni.diffusion.models.vidu_s3.utils import AvatarReferenceChange, parse_avatar_reference_timeline
+
+    sub = tmp_path / "refs"
+    sub.mkdir()
+    img_a = sub / "a.png"
+    img_b = sub / "b.png"
+    Image.new("RGB", (32, 32)).save(img_a)
+    Image.new("RGB", (32, 32)).save(img_b)
+
+    tl_file = tmp_path / "timeline.json"
+    tl_file.write_text(
+        json.dumps(
+            [
+                {"start": 0.5, "images": ["refs/a.png"]},
+                {"start": 1.5, "images": ["refs/a.png", str(img_b)]},
+                {"start": 2.5, "images": []},
+                {"start": 5.0, "images": ["refs/b.png"]},
+            ]
+        )
+    )
+    changes = parse_avatar_reference_timeline(tl_file, duration=3.0)
+    assert changes == [
+        AvatarReferenceChange(0.5, (str(img_a.resolve()),)),
+        AvatarReferenceChange(1.5, (str(img_a.resolve()), str(img_b.resolve()))),
+        AvatarReferenceChange(2.5, ()),
+    ]
+
+    inline_json = json.dumps([{"start": 0.0, "images": [str(img_a)]}])
+    assert parse_avatar_reference_timeline(inline_json, duration=1.0) == [
+        AvatarReferenceChange(0.0, (str(img_a.resolve()),))
+    ]
+
+    binary_tl = tmp_path / "binary.bin"
+    binary_tl.write_bytes(b"\xff\xfe\x00\x80")
+    for bad, match in [
+        ([{"start": 0.0, "images": [], "extra": 1}], "exact keys"),
+        ([{"start": True, "images": []}], "number"),
+        ([{"start": -0.5, "images": []}], "non-negative"),
+        ([{"start": 1.0, "images": []}, {"start": 1.0, "images": []}], "strictly increasing"),
+        ([{"start": 0.0, "images": ["1", "2", "3", "4"]}], "at most 3"),
+        ([{"start": 0.0, "images": "not-a-list"}], "list"),
+        (tmp_path / "missing.json", "does not exist"),
+        (binary_tl, "not valid JSON"),
+    ]:
+        with pytest.raises(ValueError, match=match):
+            parse_avatar_reference_timeline(bad, duration=2.0)
+
+
+def test_avatar_build_payload_and_rollout_references(tmp_path, monkeypatch):
+    from vllm_omni.diffusion.models.vidu_s3.pipeline_vidu_s3 import ConditioningCache
+
+    ref1 = tmp_path / "ref1.png"
+    ref2 = tmp_path / "ref2.png"
+    Image.new("RGB", (64, 64), (255, 0, 0)).save(ref1)
+    Image.new("RGB", (96, 48), (0, 255, 0)).save(ref2)
+
+    cache = ConditioningCache(capacity=4)
+    batch = _batch(
+        tmp_path,
+        task="avatar",
+        num_frames=49,
+        extra_overrides={"reference_image_paths": [str(ref1), str(ref2)], "backbone_resolution": "384"},
+    )
+    payload = build_payload(batch, "avatar", cache=cache)
+    assert payload["reference_image_paths"] == [str(ref1.resolve()), str(ref2.resolve())]
+    assert payload["reference_sizes"] == [(64, 64), (96, 48)]
+    assert len(payload["digests"]["references"]) == 2
+
+    inline_req = OmniDiffusionRequest(
+        prompt={
+            "prompt": "talk",
+            "multi_modal_data": {
+                "image": Image.new("RGB", (64, 64)),
+                "audio": (torch.zeros(48_000), 48_000),
+                "reference_images": [Image.new("RGB", (64, 64))],
+            },
+        },
+        sampling_params=OmniDiffusionSamplingParams(num_frames=25, extra_args={"backbone_resolution": "384"}),
+        request_id="inline",
+    )
+    inline_payload = build_payload(DiffusionRequestBatch(requests=[inline_req]), "avatar", cache=cache)
+    assert len(inline_payload["reference_images"]) == 1
+    assert len(inline_payload["digests"]["references"]) == 1
+
+    with pytest.raises(OmniClientError, match="at most one"):
+        build_payload(
+            _batch(
+                tmp_path,
+                task="avatar",
+                extra_overrides={
+                    "reference_image_paths": [str(ref1)],
+                    "reference_timeline": [{"start": 0.0, "images": [str(ref2)]}],
+                },
+            ),
+            "avatar",
+        )
+    with pytest.raises(OmniClientError, match="0..3"):
+        build_payload(
+            _batch(tmp_path, task="avatar", extra_overrides={"reference_image_paths": [str(ref1)] * 4}),
+            "avatar",
+        )
+
+    extreme = tmp_path / "extreme.png"
+    Image.new("RGB", (100_000, 10)).save(extreme)
+    with pytest.raises(OmniClientError, match="aspect ratio"):
+        build_payload(
+            _batch(tmp_path, task="avatar", extra_overrides={"reference_image_paths": [str(extreme)]}),
+            "avatar",
+        )
+
+    with pytest.raises(OmniClientError, match="reference_timeline"):
+        build_payload(
+            _batch(
+                tmp_path,
+                task="editing",
+                extra_overrides={"reference_timeline": [{"start": 0.0, "images": [str(ref1)]}]},
+            ),
+            "editing",
+        )
+    editing_inline_ref_req = OmniDiffusionRequest(
+        prompt={
+            "prompt": "edit",
+            "multi_modal_data": {"reference_images": [Image.new("RGB", (32, 32))]},
+        },
+        sampling_params=OmniDiffusionSamplingParams(extra_args={"video_path": str(ref1)}),
+        request_id="edit-inline-refs",
+    )
+    with pytest.raises(OmniClientError, match="reference_images"):
+        build_payload(DiffusionRequestBatch(requests=[editing_inline_ref_req]), "editing")
+
+    monkeypatch.setattr(pipeline_vidu_s3, "get_local_device", lambda: torch.device("cpu"))
+    monkeypatch.setattr(pipeline_vidu_s3, "build_avatar_audio", lambda *_a, **_kw: torch.zeros(1, 65, 8 + 4 * 25))
+    monkeypatch.setattr(pipeline_vidu_s3, "load_request_audio", lambda *_a, **_kw: torch.zeros(1, 1, 96_000))
+    pipe = ViduS3Pipeline(od_config=_config_for(tmp_path, "avatar-mini"))
+    monkeypatch.setattr(
+        pipe,
+        "_encode_text",
+        lambda texts, _g: ([torch.ones(1, 2, 4) for _ in texts], [torch.ones(1, 2, dtype=torch.bool) for _ in texts]),
+    )
+    encoded_shapes: list[tuple[int, int]] = []
+
+    class _FakeVAE:
+        def encode(self, pixels, *, image=False):
+            assert image
+            h, w = pixels.shape[-2] // 16, pixels.shape[-1] // 16
+            encoded_shapes.append((h, w))
+            return torch.full((1, 48, 1, h, w), float(len(encoded_shapes)))
+
+    monkeypatch.setattr(pipe, "stage_model", lambda name: _FakeVAE() if name == "vae" else None)
+    monkeypatch.setattr(pipe, "release", lambda: None)
+
+    tl_batch = _batch(
+        tmp_path,
+        task="avatar",
+        num_frames=49,
+        extra_overrides={
+            "backbone_resolution": "384",
+            "reference_timeline": [
+                {"start": 0.5, "images": [str(ref1)]},
+                {"start": 1.5, "images": []},
+                {"start": 2.0, "images": [str(ref2)]},
+            ],
+        },
+    )
+    tl_payload = build_payload(tl_batch, "avatar", cache=pipe.conditioning)
+    rollout = pipe._prepare_rollout(tl_payload, SimpleNamespace(world_size=1, rank_in_group=0))
+    assert len(encoded_shapes) == 3
+
+    seen: list[tuple[str, tuple[torch.Tensor, ...], bool]] = []
+
+    def _infer(req, *, ar_kv=None):
+        del ar_kv
+        seen.append((req.mode, req.references, req.cache_references))
+        frames = 1 if req.mode == "prefill" else 3
+        return torch.zeros(1, 48, frames, req.resolution[0] // 16, req.resolution[1] // 16)
+
+    pipe.backbone = SimpleNamespace(infer=_infer, reset=lambda: None)
+    pipe.run_backbone(rollout=rollout)
+    assert [m for m, _, _ in seen] == ["prefill", "decode", "decode", "decode", "decode"]
+    assert all(flag is True for _, _, flag in seen)
+    assert seen[0][1] == ()
+    assert seen[1][1] == ()
+    assert len(seen[2][1]) == 1
+    assert seen[3][1] is seen[2][1]
+    assert seen[4][1] == ()
+
+    monkeypatch.setattr(
+        pipeline_vidu_s3,
+        "resolve_checkpoint",
+        lambda *_: ({"num_attention_heads": 32, "hidden_size": 128, "num_layers": 2}, None),
+    )
+    pipe.ar_grid_tokens = 16
+    pipe.avatar_cuda_graph = False
+    base_spec = pipe.ar_diffusion_kv_cache_spec()
+    pipe.avatar_cuda_graph = True
+    graph_spec = pipe.ar_diffusion_kv_cache_spec()
+    assert graph_spec.model_owned_state_bytes_per_session > base_spec.model_owned_state_bytes_per_session
+    pipe.avatar_cuda_graph = False
+    pipe.device = SimpleNamespace(type="musa")
+    musa_spec = pipe.ar_diffusion_kv_cache_spec()
+    expected_musa_delta = (
+        4
+        * 2
+        * 32
+        * 4
+        * (
+            (pipeline_vidu_s3.CACHE_FRAME_LIMITS["avatar"][1] + 3 + pipeline_vidu_s3.MAX_AVATAR_REFERENCES) * 16
+            + 25
+            + pipeline_vidu_s3.MAX_TEXT_TOKENS
+        )
+    )
+    assert musa_spec.model_owned_state_bytes_per_session - base_spec.model_owned_state_bytes_per_session == (
+        expected_musa_delta
+    )
+
+
+def test_dense_backbone_avatar_reference_kv_cache(monkeypatch):
+    from torch import nn
+
+    from vllm_omni.diffusion.models.vidu_s3 import dense_backbone as dense_mod
+    from vllm_omni.diffusion.models.vidu_s3.dense_backbone import KV, Conditions, ViduS3DenseBackbone
+    from vllm_omni.diffusion.models.vidu_s3.utils import ViduS3AvatarBackboneRequest
+
+    monkeypatch.setattr(dense_mod, "video_rotary", lambda *_a, **_kw: None)
+    monkeypatch.setattr(dense_mod, "temporal_rotary", lambda *_a, **_kw: None)
+
+    hidden, heads, head_dim = 16, 2, 8
+    channels, text_dim, dac_ch, speech_ch = 4, 4, 2, 2
+
+    class _SpyBlock(nn.Module):
+        def __init__(self, idx: int):
+            super().__init__()
+            self.idx = idx
+            self.fresh_ref_calls = 0
+            self.cached_ref_calls = 0
+
+        def forward(self, operation, *args, **kwargs):
+            return operation(*args, **kwargs)
+
+        def prepare_conditions(
+            self,
+            caption,
+            audio,
+            reference,
+            history,
+            audio_rope,
+            history_rope,
+            ref_rope,
+            reference_ids,
+            caption_counts,
+            caption_kv=None,
+            reference_kv=None,
+        ):
+            del history, audio_rope, history_rope, ref_rope, reference_ids, caption_counts
+            if reference_kv is not None:
+                assert reference is None
+                self.cached_ref_calls += 1
+                ref_kv = reference_kv
+            elif reference is not None:
+                self.fresh_ref_calls += 1
+                ref_kv = KV(
+                    torch.full((len(reference), heads, head_dim), float(self.idx + 1)),
+                    torch.full((len(reference), heads, head_dim), float(-(self.idx + 1))),
+                )
+            else:
+                ref_kv = None
+            ckv = caption_kv or KV(torch.ones(2, heads, head_dim), torch.ones(2, heads, head_dim))
+            akv = KV(torch.ones(len(audio), heads, head_dim), torch.ones(len(audio), heads, head_dim))
+            return caption, audio, reference, Conditions(ref_kv, akv, ckv), akv
+
+        def forward_avatar(self, video, step, condition, history, video_rope, history_rope, **_kwargs):
+            del step, history, video_rope, history_rope
+            kv = KV(torch.ones(len(video), heads, head_dim), torch.ones(len(video), heads, head_dim))
+            return video + (1.0 if condition.reference is not None else 0.0), kv
+
+    backbone = object.__new__(ViduS3DenseBackbone)
+    nn.Module.__init__(backbone)
+    backbone.task = "avatar"
+    backbone.device = torch.device("cpu")
+    backbone.dtype = torch.float32
+    backbone.cp_group = None
+    backbone.num_heads = heads
+    backbone.dac_channels = dac_ch
+    backbone.speech_channels = speech_ch
+    backbone.rope_interpolate_factor = 1.0
+    backbone.timesteps = (0.0, 1.0)
+    backbone.sink_chunks = 2
+    backbone.window_chunks = 4
+    backbone.avatar_graph = None
+    backbone.avatar_cond_graph = None
+    backbone.patch_embed = nn.Sequential(nn.Linear(channels, hidden, bias=False))
+    backbone.c_embed = nn.Module()
+    backbone.c_embed.y_proj = nn.Linear(text_dim, hidden, bias=False)
+    backbone.c_embed.y_embedding = torch.zeros(16, text_dim)
+    backbone.c_embed.forward = backbone.c_embed.y_proj.forward
+    backbone.a_embed = nn.Linear(dac_ch + speech_ch, hidden, bias=False)
+    backbone.vidu_blocks = nn.ModuleList([_SpyBlock(0), _SpyBlock(1)])
+    backbone.final_layer = lambda x, _step: x[:, :channels]
+    backbone.reset()
+
+    prompt1 = torch.ones(1, 2, text_dim)
+    prompt2 = torch.full((1, 2, text_dim), 2.0)
+    audio_ref = torch.zeros(1, dac_ch, 8 + 6 * 25)
+    speech_cond = torch.zeros(1, speech_ch, 8 + 6 * 25)
+    refs_a = (torch.ones(1, channels, 1, 2, 2),)
+    refs_b = (torch.ones(1, channels, 1, 1, 2), torch.ones(1, channels, 1, 1, 1))
+
+    backbone.infer(
+        ViduS3AvatarBackboneRequest(
+            resolution=(16, 16),
+            duration=3.0,
+            seed=1,
+            cond_video_latent=torch.zeros(1, channels, 1, 1, 1),
+            audio_ref=audio_ref,
+            speech_cond=speech_cond,
+            references=refs_a,
+            cache_references=True,
+            mode="prefill",
+            prompt=prompt1,
+        )
+    )
+    assert backbone.vidu_blocks[0].fresh_ref_calls == 1
+    assert backbone.avatar_reference_inputs is refs_a
+    assert len(backbone.avatar_reference_cache) == 2
+
+    cond_graph_calls = []
+
+    class _FakeCondGraph:
+        enabled = True
+
+        def __call__(self, **kwargs):
+            cond_graph_calls.append(kwargs)
+            n = len(kwargs["audio"])
+            k = torch.ones(2, n, heads, head_dim)
+            return k, k, k
+
+    backbone.avatar_cond_graph = _FakeCondGraph()
+    backbone._avatar_cond_static_bufs = ()
+    monkeypatch.setattr(backbone, "_prepare_avatar_cond_buffers", lambda _c, _ckv: (8, 2))
+    backbone.infer(
+        ViduS3AvatarBackboneRequest(
+            resolution=(16, 16),
+            duration=3.0,
+            seed=1,
+            audio_ref=audio_ref,
+            speech_cond=speech_cond,
+            references=refs_a,
+            cache_references=True,
+            mode="decode",
+            prompt=None,
+        )
+    )
+    assert len(cond_graph_calls) == 1
+    assert backbone.vidu_blocks[0].fresh_ref_calls == 1
+
+    backbone.avatar_cond_graph = None
+    backbone.infer(
+        ViduS3AvatarBackboneRequest(
+            resolution=(16, 16),
+            duration=3.0,
+            seed=1,
+            audio_ref=audio_ref,
+            speech_cond=speech_cond,
+            references=refs_a,
+            cache_references=True,
+            mode="decode",
+            prompt=prompt2,
+        )
+    )
+    assert backbone.vidu_blocks[0].fresh_ref_calls == 1
+    assert backbone.vidu_blocks[0].cached_ref_calls == 1
+
+    backbone.infer(
+        ViduS3AvatarBackboneRequest(
+            resolution=(16, 16),
+            duration=3.0,
+            seed=1,
+            audio_ref=audio_ref,
+            speech_cond=speech_cond,
+            references=refs_b,
+            cache_references=True,
+            mode="decode",
+            prompt=None,
+        )
+    )
+    assert backbone.vidu_blocks[0].fresh_ref_calls == 2
+    assert backbone.avatar_reference_inputs is refs_b
+    assert backbone.avatar_reference_cache[0].key.shape[0] == 3
+
+    backbone.infer(
+        ViduS3AvatarBackboneRequest(
+            resolution=(16, 16),
+            duration=3.0,
+            seed=1,
+            audio_ref=audio_ref,
+            speech_cond=speech_cond,
+            references=(),
+            cache_references=True,
+            mode="decode",
+            prompt=None,
+        )
+    )
+    assert backbone.avatar_reference_inputs is None
+    assert backbone.avatar_reference_cache == ()
+
+
+def test_moe_backbone_avatar_reference_kv_cache_on_prefill(monkeypatch):
+    from torch import nn
+
+    from vllm_omni.diffusion.models.vidu_s3 import moe_backbone as moe_mod
+    from vllm_omni.diffusion.models.vidu_s3.moe_backbone import ViduS3MoEBackbone
+    from vllm_omni.diffusion.models.vidu_s3.utils import ViduS3AvatarBackboneRequest
+
+    monkeypatch.setattr(moe_mod, "video_rotary", lambda *_a, **_kw: None)
+    monkeypatch.setattr(moe_mod, "temporal_rotary", lambda *_a, **_kw: None)
+
+    hidden, heads, head_dim = 16, 2, 8
+    channels, text_dim, dac_ch, speech_ch = 4, 4, 2, 2
+
+    class _SpyMoEBlock(nn.Module):
+        def __init__(self, idx: int):
+            super().__init__()
+            self.idx = idx
+            self.fresh_ref_calls = 0
+            self.cached_ref_calls = 0
+
+        def forward(self, operation, *args, **kwargs):
+            return operation(*args, **kwargs)
+
+        def avatar(
+            self,
+            x,
+            audio,
+            refs,
+            caption,
+            step,
+            pos,
+            history,
+            *,
+            caption_kv=None,
+            caption_pending=None,
+            reference_kv=None,
+            reference_pending=None,
+        ):
+            del step, pos, history
+            if caption_kv is None and caption_pending is not None:
+                caption_pending.append((torch.ones(2, heads, head_dim), torch.ones(2, heads, head_dim)))
+            if reference_kv is not None:
+                self.cached_ref_calls += 1
+            elif reference_pending is not None:
+                self.fresh_ref_calls += 1
+                reference_pending.append(
+                    (torch.full((len(refs), heads, head_dim), float(self.idx)), torch.ones(len(refs), heads, head_dim))
+                )
+            vk = torch.ones(len(x), heads, head_dim)
+            ak = torch.ones(len(audio), heads, head_dim)
+            return x, audio, refs, caption, (vk, vk, ak, ak)
+
+    backbone = object.__new__(ViduS3MoEBackbone)
+    nn.Module.__init__(backbone)
+    backbone.task = "avatar"
+    backbone.device = torch.device("cpu")
+    backbone.dtype = torch.float32
+    backbone.tp_group = None
+    backbone.num_heads = heads
+    backbone.dac_channels = dac_ch
+    backbone.speech_channels = speech_ch
+    backbone.rope_interpolate_factor = 1.0
+    backbone.timesteps = (0.0, 0.5, 1.0)
+    backbone.timestep_indices = {0.0: 0, 0.5: 1, 1.0: 2}
+    backbone.sink_frames = 4
+    backbone.cache_frames = 10
+    backbone.patch_embed = nn.Sequential(nn.Linear(channels, hidden, bias=False))
+    backbone.c_embed = nn.Module()
+    backbone.c_embed.y_proj = nn.Linear(text_dim, hidden, bias=False)
+    backbone.c_embed.y_embedding = torch.zeros(16, text_dim)
+    backbone.c_embed.forward = backbone.c_embed.y_proj.forward
+    backbone.a_embed = nn.Linear(dac_ch + speech_ch, hidden, bias=False)
+    backbone.vidu_blocks = nn.ModuleList([_SpyMoEBlock(0), _SpyMoEBlock(1)])
+    backbone.final_layer = lambda x, _step: x[:, :channels]
+    backbone.reset()
+
+    prompt = torch.ones(1, 2, text_dim)
+    audio_ref = torch.zeros(1, dac_ch, 8 + 3 * 25)
+    speech_cond = torch.zeros(1, speech_ch, 8 + 3 * 25)
+    refs_a = (torch.ones(1, channels, 1, 2, 2),)
+    refs_b = (torch.ones(1, channels, 1, 1, 2),)
+
+    backbone.infer(
+        ViduS3AvatarBackboneRequest(
+            resolution=(16, 16),
+            duration=1.5,
+            seed=1,
+            cond_video_latent=torch.zeros(1, channels, 1, 1, 1),
+            audio_ref=audio_ref,
+            speech_cond=speech_cond,
+            references=refs_a,
+            cache_references=True,
+            mode="prefill",
+            prompt=prompt,
+        )
+    )
+    assert backbone.vidu_blocks[0].fresh_ref_calls == 1
+    assert backbone.avatar_reference_inputs is refs_a
+    assert len(backbone.avatar_reference_cache) == 2
+
+    backbone.infer(
+        ViduS3AvatarBackboneRequest(
+            resolution=(16, 16),
+            duration=1.5,
+            seed=1,
+            audio_ref=audio_ref,
+            speech_cond=speech_cond,
+            references=refs_a,
+            cache_references=True,
+            mode="decode",
+            prompt=None,
+        )
+    )
+    assert backbone.vidu_blocks[0].fresh_ref_calls == 1
+    assert backbone.vidu_blocks[0].cached_ref_calls == 3
+
+    backbone.infer(
+        ViduS3AvatarBackboneRequest(
+            resolution=(16, 16),
+            duration=1.5,
+            seed=1,
+            audio_ref=audio_ref,
+            speech_cond=speech_cond,
+            references=refs_b,
+            cache_references=True,
+            mode="decode",
+            prompt=None,
+        )
+    )
+    assert backbone.vidu_blocks[0].fresh_ref_calls == 2
+    assert backbone.avatar_reference_inputs is refs_b
+
+    backbone.infer(
+        ViduS3AvatarBackboneRequest(
+            resolution=(16, 16),
+            duration=1.5,
+            seed=1,
+            audio_ref=audio_ref,
+            speech_cond=speech_cond,
+            references=(),
+            cache_references=True,
+            mode="decode",
+            prompt=None,
+        )
+    )
+    assert backbone.avatar_reference_inputs is None
+    assert backbone.avatar_reference_cache == []
+
+
+def test_avatar_reference_timeline_residency_and_lazy_encoding(tmp_path, monkeypatch):
+    from vllm_omni.diffusion.models.vidu_s3 import pipeline_vidu_s3
+    from vllm_omni.diffusion.models.vidu_s3.pipeline_vidu_s3 import ViduS3Pipeline, build_payload
+
+    monkeypatch.setattr(pipeline_vidu_s3, "get_local_device", lambda: torch.device("cpu"))
+    monkeypatch.setattr(pipeline_vidu_s3, "build_avatar_audio", lambda *_a, **_kw: torch.zeros(1, 65, 8 + 5 * 25))
+    monkeypatch.setattr(pipeline_vidu_s3, "load_request_audio", lambda *_a, **_kw: torch.zeros(1, 1, 120_000))
+
+    refs = []
+    for idx in range(6):
+        path = tmp_path / f"tl_ref_{idx}.png"
+        Image.new("RGB", (32, 32), (idx * 40, 20, 10)).save(path)
+        refs.append(path)
+
+    timeline = [
+        {"start": 0.0, "images": [str(refs[0]), str(refs[1])]},
+        {"start": 0.5, "images": [str(refs[2])]},
+        {"start": 1.0, "images": [str(refs[3]), str(refs[4]), str(refs[5])]},
+        {"start": 2.0, "images": []},
+    ]
+    tl_batch = _batch(
+        tmp_path,
+        task="avatar",
+        num_frames=61,
+        extra_overrides={"backbone_resolution": "384", "reference_timeline": timeline},
+    )
+    group = SimpleNamespace(world_size=1, rank_in_group=0)
+
+    class _FakeDeviceLatent:
+        def __init__(self, value: float, shape: tuple[int, ...]):
+            self.value = value
+            self.shape = shape
+            self.device = torch.device("meta")
+            self.cpu_moved = False
+
+        def detach(self):
+            return self
+
+        def cpu(self):
+            self.cpu_moved = True
+            return torch.full(self.shape, self.value, device="cpu")
+
+    resident_encodes: list[tuple[int, int]] = []
+    created_resident_latents: list[_FakeDeviceLatent] = []
+
+    class _ResidentVAE:
+        def reset_causal_state(self):
+            return None
+
+        def encode(self, pixels, *, image=False):
+            assert image
+            h, w = pixels.shape[-2] // 16, pixels.shape[-1] // 16
+            resident_encodes.append((h, w))
+            if len(resident_encodes) <= 2:
+                return torch.full((1, 48, 1, h, w), float(len(resident_encodes)))
+            latent = _FakeDeviceLatent(float(len(resident_encodes)), (1, 48, 1, h, w))
+            created_resident_latents.append(latent)
+            return latent
+
+    cfg_resident = _config_for(tmp_path, "avatar-mini")
+    cfg_resident.model_config["conditioning_cache_size"] = 2
+    pipe_resident = ViduS3Pipeline(od_config=cfg_resident)
+    pipe_resident.keep_models_resident = True
+    pipe_resident.resident_models["vae"] = _ResidentVAE()
+    monkeypatch.setattr(
+        pipe_resident,
+        "_encode_text",
+        lambda texts, _g: ([torch.ones(1, 2, 4) for _ in texts], [torch.ones(1, 2, dtype=torch.bool) for _ in texts]),
+    )
+    monkeypatch.setattr(pipe_resident, "release", lambda: None)
+
+    payload_resident = build_payload(tl_batch, "avatar", cache=pipe_resident.conditioning)
+    rollout_resident = pipe_resident._prepare_rollout(payload_resident, group)
+    assert len(resident_encodes) == 2
+    assert rollout_resident.ref_latents == ()
+    assert rollout_resident.ref_timeline_latents == []
+    assert len(rollout_resident.ref_timeline_specs) == 4
+
+    peak_live_refs = 0
+    encodes_by_call: list[int] = []
+    seen_resident: list[tuple[str, tuple[torch.Tensor, ...]]] = []
+
+    def _infer_resident(req, *, ar_kv=None):
+        nonlocal peak_live_refs
+        del ar_kv
+        live_now = len(rollout_resident.ref_latents) + sum(
+            len(entry) for entry in rollout_resident.ref_timeline_latents
+        )
+        peak_live_refs = max(peak_live_refs, live_now)
+        encodes_by_call.append(len(resident_encodes))
+        seen_resident.append((req.mode, req.references))
+        assert all(tensor.device.type == "cpu" for tensor in req.references)
+        frames = 1 if req.mode == "prefill" else 3
+        return torch.zeros(1, 48, frames, req.resolution[0] // 16, req.resolution[1] // 16)
+
+    pipe_resident.backbone = SimpleNamespace(infer=_infer_resident, reset=lambda: None)
+    pipe_resident.run_backbone(rollout=rollout_resident)
+
+    assert encodes_by_call == [4, 4, 5, 8, 8, 8]
+    assert peak_live_refs == 3
+    assert [len(refs_arg) for _, refs_arg in seen_resident] == [2, 2, 1, 3, 3, 0]
+    assert seen_resident[1][1] is seen_resident[0][1]
+    assert seen_resident[4][1] is seen_resident[3][1]
+    assert len(pipe_resident.conditioning.entries["avatar_reference"]) == 2
+    assert all(latent.cpu_moved for latent in created_resident_latents)
+    assert rollout_resident.ref_latents == ()
+    assert rollout_resident.ref_timeline_specs == []
+    assert rollout_resident.ref_timeline_latents == []
+
+    staged_encodes: list[tuple[int, int]] = []
+    created_staged_latents: list[_FakeDeviceLatent] = []
+
+    class _NonResidentVAE:
+        def encode(self, pixels, *, image=False):
+            assert image
+            h, w = pixels.shape[-2] // 16, pixels.shape[-1] // 16
+            staged_encodes.append((h, w))
+            if len(staged_encodes) <= 2:
+                return torch.full((1, 48, 1, h, w), float(len(staged_encodes)))
+            latent = _FakeDeviceLatent(float(len(staged_encodes)), (1, 48, 1, h, w))
+            created_staged_latents.append(latent)
+            return latent
+
+    staged_dir = tmp_path / "staged"
+    staged_dir.mkdir()
+    cfg_staged = _config_for(staged_dir, "avatar-mini")
+    cfg_staged.model_config["conditioning_cache_size"] = 2
+    pipe_staged = ViduS3Pipeline(od_config=cfg_staged)
+    monkeypatch.setattr(
+        pipe_staged,
+        "_encode_text",
+        lambda texts, _g: ([torch.ones(1, 2, 4) for _ in texts], [torch.ones(1, 2, dtype=torch.bool) for _ in texts]),
+    )
+    monkeypatch.setattr(pipe_staged, "stage_model", lambda name: _NonResidentVAE() if name == "vae" else None)
+    monkeypatch.setattr(pipe_staged, "release", lambda: None)
+
+    payload_staged = build_payload(tl_batch, "avatar", cache=pipe_staged.conditioning)
+    rollout_staged = pipe_staged._prepare_rollout(payload_staged, group)
+    assert len(staged_encodes) == 8
+    assert all(latent.cpu_moved for latent in created_staged_latents)
+    assert all(tensor.device.type == "cpu" for entry in rollout_staged.ref_timeline_latents for tensor in entry)
+    assert len(pipe_staged.conditioning.entries["avatar_reference"]) == 2
+
+    remaining_staged: list[int] = []
+
+    def _infer_staged(req, *, ar_kv=None):
+        del ar_kv
+        remaining_staged.append(sum(len(entry) for entry in rollout_staged.ref_timeline_latents))
+        assert all(tensor.device.type == "cpu" for tensor in req.references)
+        frames = 1 if req.mode == "prefill" else 3
+        return torch.zeros(1, 48, frames, req.resolution[0] // 16, req.resolution[1] // 16)
+
+    pipe_staged.backbone = SimpleNamespace(infer=_infer_staged, reset=lambda: None)
+    pipe_staged.run_backbone(rollout=rollout_staged)
+    assert remaining_staged == [4, 4, 3, 0, 0, 0]
+    assert rollout_staged.ref_latents == ()
+    assert rollout_staged.ref_timeline_latents == []

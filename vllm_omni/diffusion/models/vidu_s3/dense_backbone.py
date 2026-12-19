@@ -278,18 +278,35 @@ class ViduS3DenseBackbone(nn.Module):
         dac, audio = self.prepare_audio(request, chunk)
         if len(request.references) > 3:
             raise ValueError("Mini accepts at most three references")
-        refs, ref_grids = [], []
-        for ref in request.references:
-            if ref.ndim != 5 or ref.shape[:3] != (1, channels, 1):
-                raise ValueError(f"Reference must have shape [1,{channels},1,h,w]")
-            ref_grids.append(tuple(ref.shape[2:]))
-            refs.append(ref[0, :, 0].flatten(1).T.to(self.device, self.dtype))
-        ref_rope = video_rotary(ref_grids, 0, head_dim, self.device, mode="exp2", pinned=True) if refs else None
-        reference_ids = torch.tensor(
-            [index for index, shape in enumerate(ref_grids, 1) for _ in range(math.prod(shape))],
-            device=self.device,
-            dtype=torch.long,
-        )
+        cached_reference_kv: tuple[KV, ...] = ()
+        if (
+            request.cache_references
+            and request.references
+            and not prefill
+            and request.references is getattr(self, "avatar_reference_inputs", None)
+            and getattr(self, "avatar_reference_cache", ())
+        ):
+            cached_reference_kv = self.avatar_reference_cache
+            refs, ref_grids = [], []
+            ref_rope = None
+            reference_ids = None
+        else:
+            refs, ref_grids = [], []
+            for ref in request.references:
+                if ref.ndim != 5 or ref.shape[:3] != (1, channels, 1) or min(ref.shape[-2:]) < 1:
+                    raise ValueError(f"Reference must have shape [1,{channels},1,h,w]")
+                ref_grids.append(tuple(ref.shape[2:]))
+                refs.append(ref[0, :, 0].flatten(1).T.to(self.device, self.dtype))
+            ref_rope = video_rotary(ref_grids, 0, head_dim, self.device, mode="exp2", pinned=True) if refs else None
+            reference_ids = (
+                torch.tensor(
+                    [index for index, shape in enumerate(ref_grids, 1) for _ in range(math.prod(shape))],
+                    device=self.device,
+                    dtype=torch.long,
+                )
+                if refs
+                else None
+            )
 
         height, width = grid
         paged = None
@@ -343,7 +360,12 @@ class ViduS3DenseBackbone(nn.Module):
                 keep_alive=(self._avatar_cond_static_bufs,),
             )
             conditions = [
-                Conditions(None, KV(audio_k[i], audio_v[i]), caption_kv[i]) for i in range(len(self.vidu_blocks))
+                Conditions(
+                    cached_reference_kv[i] if cached_reference_kv else None,
+                    KV(audio_k[i], audio_v[i]),
+                    caption_kv[i],
+                )
+                for i in range(len(self.vidu_blocks))
             ]
             new_audio = [KV(raw_k[i], audio_v[i]) for i in range(len(self.vidu_blocks))]
         else:
@@ -365,6 +387,7 @@ class ViduS3DenseBackbone(nn.Module):
                     reference_ids,
                     caption_counts,
                     caption_kv=caption_kv[i] if caption_kv else None,
+                    reference_kv=cached_reference_kv[i] if cached_reference_kv else None,
                 )
                 conditions.append(condition)
                 new_audio.append(raw_audio)
@@ -375,7 +398,11 @@ class ViduS3DenseBackbone(nn.Module):
             video_history = tuple([part.video[i] for part in cache] for i in range(len(self.vidu_blocks)))
             curr_tokens = frames * height * width
             max_hist_frames = 1 + (self.sink_chunks + self.window_chunks - 1) * BODY_FRAMES
-            ref_tokens = sum(math.prod(g) for g in ref_grids)
+            ref_tokens = (
+                int(cached_reference_kv[0].key.shape[0])
+                if cached_reference_kv
+                else sum(math.prod(g) for g in ref_grids)
+            )
             max_cap = max(len(caption), 256)
             max_total = (max_hist_frames + BODY_FRAMES) * (height * width) + ref_tokens + BODY_AUDIO + max_cap
             prepared_kv, kv_sig = self._prepare_reusable_avatar_kv(
@@ -454,6 +481,15 @@ class ViduS3DenseBackbone(nn.Module):
         self.grid, self.prompt, self.generator = grid, caption, generator
         if not caption_kv:
             self.caption_kv = tuple(condition.caption for condition in conditions)
+        if request.cache_references and request.references:
+            if not cached_reference_kv:
+                self.avatar_reference_inputs = request.references
+                self.avatar_reference_cache = tuple(
+                    condition.reference for condition in conditions if condition.reference is not None
+                )
+        elif getattr(self, "avatar_reference_inputs", None) is not None:
+            self.avatar_reference_inputs = None
+            self.avatar_reference_cache = ()
         video = gather_sequence(
             video,
             sequence_counts(frames * height * width, self.cp_group),
@@ -818,6 +854,8 @@ class ViduS3DenseBackbone(nn.Module):
         self.chunk_index = 0
         self.grid = self.prompt = self.generator = None
         self.caption_kv: tuple[KV, ...] = ()
+        self.avatar_reference_inputs: tuple[Tensor, ...] | None = None
+        self.avatar_reference_cache: tuple[KV, ...] = ()
         self._avatar_cond_cap_ref = None
         self._active_prepared_kv = None
 
@@ -984,6 +1022,7 @@ class DenseAttention(nn.Module):
         reference_ids,
         caption_counts,
         caption_kv: KV | None = None,
+        reference_kv: KV | None = None,
     ):
         shape = (self.heads, 3, self.head_dim)
         caption_out = None
@@ -1013,8 +1052,8 @@ class DenseAttention(nn.Module):
         out = self.attend(aq[None], torch.cat(keys)[None], torch.cat(values)[None])[0]
         audio_out = self.a_proj(gather_heads(out, self.cp_group).flatten(1))
 
-        reference_out, ref_kv = None, None
-        if reference is not None:
+        reference_out, ref_kv = None, reference_kv
+        if ref_kv is None and reference is not None:
             ref_counts = sequence_counts(ref_rope.cos.shape[0], self.cp_group)
             rqkv = sequence_to_heads(self.x_qkv(reference).unflatten(-1, shape), ref_counts, self.cp_group)
             rq, rk, rv = rqkv.unbind(-2)
@@ -1312,17 +1351,17 @@ class DenseBlock(ViduS3BackboneBlock):
         reference_ids,
         caption_counts,
         caption_kv: KV | None = None,
+        reference_kv: KV | None = None,
     ):
         """Advance the caption, audio and reference streams by one block.
 
-        With *caption_kv*, this block's caption keys and values from an earlier
-        chunk with the same prompt, the caption stream is not recomputed and
-        ``caption`` is returned as it came.
+        With *caption_kv* or *reference_kv*, this block's cached keys and values
+        from an earlier chunk are reused without recomputing that stream.
         """
         cs, cg, cms, cmg = self.c_modulation.unbind(0)
         audio_attn_scale, ag, ams, amg = self.a_modulation.unbind(0)
         reference_input = None
-        if reference is not None:
+        if reference_kv is None and reference is not None:
             rs, rg, rms, rmg = self.x_modulation[0].unbind(0)
             reference_input = self.norm(reference) * rs
         cx, ax, rx, conditions, raw_audio = self.self_attention.prepare_conditions(
@@ -1336,13 +1375,14 @@ class DenseBlock(ViduS3BackboneBlock):
             reference_ids,
             caption_counts,
             caption_kv=caption_kv,
+            reference_kv=reference_kv,
         )
         if self.c_mlp is not None and caption_kv is None:
             caption = caption + self.norm(cx) * cg
             caption = caption + self.norm(self.c_mlp(self.norm(caption) * cms)) * cmg
         audio = audio + self.norm(ax) * ag
         audio = audio + self.norm(self.a_mlp(self.norm(audio) * ams)) * amg
-        if reference is not None:
+        if reference_kv is None and reference is not None:
             reference = reference + self.norm(rx) * rg
             reference = reference + self.norm(self.x_mlp(self.norm(reference) * rms)) * rmg
         return caption, audio, reference, conditions, raw_audio

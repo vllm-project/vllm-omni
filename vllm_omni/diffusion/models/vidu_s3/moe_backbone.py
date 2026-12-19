@@ -287,13 +287,20 @@ class ViduS3MoEBackbone(nn.Module):
                     raise ValueError(f"cond_video_latent must have shape [1,{channels},1,{grid[0]},{grid[1]}]")
                 head = head.detach().to(self.device, torch.float32)
             audio = self.prepare_audio(request, prefill)
-            refs = self.prepare_references(request.references, 3)
-            if request.cache_references and refs:
-                reference_cache = (
-                    self.avatar_reference_cache
-                    if not prefill and request.references is self.avatar_reference_inputs
-                    else []
-                )
+            reuse_refs = (
+                request.cache_references
+                and bool(request.references)
+                and not prefill
+                and request.references is self.avatar_reference_inputs
+                and bool(self.avatar_reference_cache)
+            )
+            if reuse_refs:
+                refs = ()
+                reference_cache = self.avatar_reference_cache
+            else:
+                refs = self.prepare_references(request.references, 3)
+                if request.cache_references and refs:
+                    reference_cache = []
         else:
             source = request.source_latent
             if source.ndim != 5 or source.shape[:2] != (1, channels) or min(source.shape[2:]) < 1:
@@ -331,6 +338,7 @@ class ViduS3MoEBackbone(nn.Module):
                 references=refs,
                 commit=True,
                 caption_cache=caption_cache,
+                reference_cache=reference_cache,
                 paged=paged,
             )
             video = head

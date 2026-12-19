@@ -599,3 +599,132 @@ def test_gelu_w4a8_linear_matches_eager_with_nan_smooth_tail(k: int, n: int, dty
 
     empty = layer.forward_gelu(x[:0])
     assert empty.shape == (0, n) and empty.dtype == dtype
+
+
+@torch.inference_mode()
+def test_avatar_backbone_cuda_graph_references_cache_and_swap():
+    from vllm_omni.diffusion.models.vidu_s3.dense_backbone import (
+        BODY_AUDIO,
+        HEAD_AUDIO,
+        DenseBlock,
+        FinalLayer,
+        ViduS3DenseBackbone,
+    )
+    from vllm_omni.diffusion.models.vidu_s3.layers import CaptionEmbedding, RMSNorm
+    from vllm_omni.diffusion.models.vidu_s3.utils import ViduS3AvatarBackboneRequest
+
+    device, dtype = torch.device("cuda", 0), torch.bfloat16
+    hidden, heads, channels, dac_channels, speech_channels, text_dim = 256, 4, 16, 16, 16, 32
+
+    def _build(seed: int) -> ViduS3DenseBackbone:
+        gen = torch.Generator().manual_seed(seed)
+        backbone = object.__new__(ViduS3DenseBackbone)
+        torch.nn.Module.__init__(backbone)
+        backbone.device = device
+        backbone.dtype = dtype
+        backbone.task = "avatar"
+        backbone.cp_group = None
+        backbone.num_heads = heads
+        backbone.dac_channels = dac_channels
+        backbone.speech_channels = speech_channels
+        backbone.rope_interpolate_factor = 1.0
+        backbone.timesteps = (0.0, 0.75, 0.953125, 1.0)
+        backbone.sink_chunks = 1
+        backbone.window_chunks = 2
+        backbone.avatar_graph = None
+        backbone.avatar_cond_graph = None
+        backbone._active_prepared_kv = None
+        backbone.patch_embed = torch.nn.Sequential(
+            torch.nn.Linear(channels, hidden, dtype=dtype), RMSNorm(hidden, dtype=dtype)
+        )
+        backbone.a_embed = torch.nn.Sequential(
+            torch.nn.Linear(dac_channels + speech_channels, hidden, dtype=dtype), RMSNorm(hidden, dtype=dtype)
+        )
+        backbone.c_embed = CaptionEmbedding(text_dim, hidden, 32, dtype=dtype, buffer_dtype=dtype)
+        block = DenseBlock(
+            hidden, heads, 512, avatar=True, last=False, quantized=False, dtype=dtype, reference_embeddings=4
+        )
+        block.register_buffer("x_modulation", torch.empty(4, 4, hidden, dtype=dtype), persistent=False)
+        block.register_buffer("a_modulation", torch.empty(4, hidden, dtype=dtype), persistent=False)
+        block.register_buffer("c_modulation", torch.empty(4, hidden, dtype=dtype), persistent=False)
+        final_layer = FinalLayer(hidden, channels, dtype=dtype)
+        final_layer.register_buffer("scale", torch.empty(4, hidden, dtype=dtype), persistent=False)
+        backbone.vidu_blocks = torch.nn.ModuleList([block])
+        backbone.final_layer = final_layer
+        _fill(backbone, gen)
+        backbone.to(device).eval()
+        backbone.reset()
+        return backbone
+
+    eager = _build(29)
+    graphed = _build(29)
+    graphed.enable_avatar_graph()
+
+    inp_gen = torch.Generator().manual_seed(41)
+    head_video = torch.randn((1, channels, 1, 2, 2), generator=inp_gen, dtype=torch.float32)
+    prompt_a = torch.randn((1, 5, text_dim), generator=inp_gen, dtype=dtype)
+    prompt_b = torch.randn((1, 7, text_dim), generator=inp_gen, dtype=dtype)
+    refs_two = (
+        torch.randn((1, channels, 1, 2, 2), generator=inp_gen, dtype=torch.float32),
+        torch.randn((1, channels, 1, 1, 3), generator=inp_gen, dtype=torch.float32),
+    )
+    refs_three = (
+        torch.randn((1, channels, 1, 2, 2), generator=inp_gen, dtype=torch.float32),
+        torch.randn((1, channels, 1, 2, 1), generator=inp_gen, dtype=torch.float32),
+        torch.randn((1, channels, 1, 1, 2), generator=inp_gen, dtype=torch.float32),
+    )
+    total_audio_steps = HEAD_AUDIO + 6 * BODY_AUDIO
+    dac_all = torch.randn((1, dac_channels, total_audio_steps), generator=inp_gen, dtype=dtype)
+    speech_all = torch.randn((1, speech_channels, total_audio_steps), generator=inp_gen, dtype=dtype)
+
+    prefill_base = dict(
+        mode="prefill",
+        cond_video_latent=head_video,
+        resolution=(32, 32),
+        seed=7,
+        prompt=prompt_a,
+        prompt_mask=None,
+        audio_ref=dac_all[:, :, :HEAD_AUDIO],
+        speech_cond=speech_all[:, :, :HEAD_AUDIO],
+        references=refs_two,
+    )
+    eager_head = eager.infer(ViduS3AvatarBackboneRequest(**prefill_base, cache_references=False))
+    graphed_head = graphed.infer(ViduS3AvatarBackboneRequest(**prefill_base, cache_references=True))
+    assert torch.allclose(graphed_head, eager_head, atol=1e-2, rtol=1e-2)
+    assert graphed.avatar_reference_inputs is refs_two
+    assert len(graphed.avatar_reference_cache) == 1
+
+    schedule = [
+        (None, refs_two),
+        (None, refs_two),
+        (prompt_b, refs_two),
+        (None, refs_three),
+        (None, refs_three),
+        (None, ()),
+    ]
+    for idx, (prompt, refs) in enumerate(schedule):
+        lo = HEAD_AUDIO + idx * BODY_AUDIO
+        hi = lo + BODY_AUDIO
+        base = dict(
+            mode="decode",
+            cond_video_latent=None,
+            resolution=(32, 32),
+            seed=7,
+            prompt=prompt,
+            prompt_mask=None,
+            audio_ref=dac_all[:, :, lo:hi],
+            speech_cond=speech_all[:, :, lo:hi],
+            references=refs,
+        )
+        e_out = eager.infer(ViduS3AvatarBackboneRequest(**base, cache_references=False))
+        g_out = graphed.infer(ViduS3AvatarBackboneRequest(**base, cache_references=True))
+        assert torch.allclose(g_out, e_out, atol=1e-2, rtol=1e-2)
+
+    assert graphed.avatar_reference_inputs is None
+    assert graphed.avatar_reference_cache == ()
+    assert graphed.avatar_graph.enabled is True
+    assert graphed.avatar_cond_graph.enabled is True
+    assert graphed.avatar_graph.eager_calls == 0
+    assert graphed.avatar_cond_graph.eager_calls == 0
+    assert graphed.avatar_cond_graph.replays == 4
+    assert graphed.avatar_graph.replays == 18
