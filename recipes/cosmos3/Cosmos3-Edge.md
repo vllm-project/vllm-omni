@@ -93,6 +93,22 @@ Action-conditioned generation uses the same shared pipeline — pass
 See the [Cosmos3-Nano action section](./Cosmos3-Nano.md) for request/response shapes. For a
 DROID-specialized policy model, use `nvidia/Cosmos3-Edge-Policy-DROID`.
 
+### Native LIBERO action schedules
+
+For a compatible LIBERO checkpoint, set `policy_profile` in `extra_params` to
+`libero10_native_nonstream_v1` for horizon-aware Euler (HAS) or
+`libero10_native_constant_v1` for constant Euler. Omitting the profile keeps
+the standard scheduler. Both profiles use one image, one output, 20 fps,
+guidance 1, ten steps and sixteen 10D actions. Set `action_mode="policy"`,
+`domain_name="libero"`, `action_chunk_size=16` and
+`native_frame_size=[height, width, content_height, content_width]`.
+Use `return_video=false` to skip video decoding.
+
+For position fraction q, HAS uses hit time h = 0.9 * (1 - q^0.6) and local
+time max(0, (t - h) / (1 - h)). Each action uses its own time embedding and
+Euler step size. Once the local time is zero, subsequent updates leave the
+action unchanged. Both schedules complete the full chunk.
+
 ## Verification
 
 ```bash

@@ -2426,6 +2426,7 @@ class Cosmos3VFMTransformer(nn.Module):
         action_latents: torch.Tensor | None = None,
         action_domain_ids: torch.Tensor | None = None,
         action_noisy_mask: torch.Tensor | None = None,
+        action_timesteps: torch.Tensor | None = None,
         action_start_frame_offset: int = 1,
         action_fps: float | None = None,
         sound_latents: torch.Tensor | None = None,
@@ -2458,6 +2459,7 @@ class Cosmos3VFMTransformer(nn.Module):
                 action_latents=action_latents,
                 action_domain_ids=action_domain_ids,
                 action_noisy_mask=action_noisy_mask,
+                action_timesteps=action_timesteps,
                 action_start_frame_offset=action_start_frame_offset,
                 action_fps=action_fps,
                 sound_latents=sound_latents,
@@ -2604,6 +2606,7 @@ class Cosmos3VFMTransformer(nn.Module):
         action_latents: torch.Tensor | None = None,
         action_domain_ids: torch.Tensor | None = None,
         action_noisy_mask: torch.Tensor | None = None,
+        action_timesteps: torch.Tensor | None = None,
         action_start_frame_offset: int = 1,
         action_fps: float | None = None,
         sound_latents: torch.Tensor | None = None,
@@ -2770,6 +2773,7 @@ class Cosmos3VFMTransformer(nn.Module):
         action_latents: torch.Tensor | None = None,
         action_domain_ids: torch.Tensor | None = None,
         action_noisy_mask: torch.Tensor | None = None,
+        action_timesteps: torch.Tensor | None = None,
         action_start_frame_offset: int = 1,
         action_fps: float | None = None,
         sound_latents: torch.Tensor | None = None,
@@ -2897,8 +2901,18 @@ class Cosmos3VFMTransformer(nn.Module):
                 hidden_video = hidden_video + time_embed.unsqueeze(1)
 
             if hidden_action is not None:
+                action_time_embed = time_embed.unsqueeze(1)
+                if action_timesteps is not None:
+                    if action_timesteps.shape != hidden_action.shape[:2]:
+                        raise ValueError("action_timesteps must have shape [B, T_action]")
+                    with torch.autocast(current_omni_platform.device_type, enabled=False):
+                        action_time_embed = (
+                            self.time_embedder((action_timesteps.reshape(-1) * self.timestep_scale).float())
+                            .reshape(*hidden_action.shape[:2], -1)
+                            .to(hidden_action.dtype)
+                        )
                 if action_noisy_mask is None:
-                    hidden_action = hidden_action + time_embed.unsqueeze(1)
+                    hidden_action = hidden_action + action_time_embed
                 else:
                     if action_noisy_mask.shape != (hidden_action.shape[0], hidden_action.shape[1], 1):
                         raise ValueError(
@@ -2906,7 +2920,7 @@ class Cosmos3VFMTransformer(nn.Module):
                             f"got {tuple(action_noisy_mask.shape)}."
                         )
                     action_noisy_mask = action_noisy_mask.to(dtype=hidden_action.dtype, device=hidden_action.device)
-                    hidden_action = hidden_action + time_embed.unsqueeze(1) * action_noisy_mask
+                    hidden_action = hidden_action + action_time_embed * action_noisy_mask
 
             if hidden_sound is not None:
                 hidden_sound = hidden_sound + time_embed.unsqueeze(1)

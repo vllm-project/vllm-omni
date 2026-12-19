@@ -3026,6 +3026,11 @@ class Cosmos3OmniDiffusersPipeline(
             res_tmpl = None
         requested_aspect_ratio = self._get_sp_param(sp, "aspect_ratio", None)
         prompt_aspect_ratio = _json_object_aspect_ratio(prompt)
+        if self._get_sp_param(sp, "policy_profile", None) in {
+            "libero10_native_nonstream_v1",
+            "libero10_native_constant_v1",
+        }:
+            aspect_ratio_override = prompt_aspect_ratio
         metadata_aspect_ratio = requested_aspect_ratio if requested_aspect_ratio is not None else prompt_aspect_ratio
         canvas_aspect_ratio = aspect_ratio_override or _aspect_ratio_for_dimensions(width, height)
         normalized_metadata_ratio = _normalize_aspect_ratio(metadata_aspect_ratio)
@@ -3470,6 +3475,7 @@ class Cosmos3OmniDiffusersPipeline(
         session_id: str | None = None,
         generator: torch.Generator | None = None,
         trajectory: dict[str, list] | None = None,
+        action_schedule: str | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, ...]:
         """Denoising loop with 3-mode CFG support (parallel, sequential, none).
 
@@ -3507,6 +3513,22 @@ class Cosmos3OmniDiffusersPipeline(
         cfg_parallel = self._cfg_parallel_active() and do_cfg
         pp_active = self._pp_parallel_active()
         step_scheduler = scheduler if scheduler is not None else self.scheduler
+        global_times = action_times = None
+        if action_schedule is not None:
+            if pp_active or do_cfg or sound_latents is not None:
+                raise ValueError("Native Euler actions require a single pipeline stage, guidance=1 and no audio")
+            if action_latents is None or action_schedule not in ("has_euler", "constant_euler"):
+                raise ValueError("Expected action latents and a supported Euler schedule")
+            global_times = torch.linspace(1, 0, len(timesteps) + 1, device=latents.device, dtype=torch.float32)
+            timesteps = global_times[:-1] * 1000
+            horizon = action_latents.shape[1]
+            action_times = global_times[:, None].expand(-1, horizon)
+            if action_schedule == "has_euler":
+                fraction = torch.arange(horizon, device=latents.device, dtype=torch.float32) / max(1, horizon - 1)
+                cutoff = (1 - fraction.pow(0.6)) * 0.9
+                action_times = ((global_times[:, None] - cutoff) / (1 - cutoff)).clamp_min(0)
+                shared_kwargs = dict(shared_kwargs)
+
         # Session-keyed UND K/V (RFC #4480); None => bespoke transformer-instance cache.
         kv_state = self._new_cosmos3_state(session_id)
         self._kv_reset_und(kv_state)
@@ -3646,7 +3668,12 @@ class Cosmos3OmniDiffusersPipeline(
                 action_pred = action_pred * action_velocity_mask
                 if raw_action_dim is not None and 0 < raw_action_dim < action_pred.shape[-1]:
                     action_pred[..., raw_action_dim:] = 0
-            if action_latents is None and sound_latents is None:
+            if global_times is not None:
+                dt = global_times[step_index + 1] - global_times[step_index]
+                latents = latents + dt * video_pred.float()
+                action_dt = (action_times[step_index + 1] - action_times[step_index])[None, :, None]
+                action_latents = action_latents + action_dt * action_pred.float()
+            elif action_latents is None and sound_latents is None:
                 latents = self._scheduler_step_via_pp_driver(
                     video_pred, t, latents, step_scheduler=step_scheduler, generator=generator
                 )
@@ -3829,6 +3856,8 @@ class Cosmos3OmniDiffusersPipeline(
                 # using the transformer-instance cache exactly as before.
                 for step_index, t in enumerate(self.progress_bar(timesteps)):
                     self._set_denoise_step_metadata(step_index, timesteps, step_scheduler)
+                    if action_schedule == "has_euler":
+                        shared_kwargs["action_timesteps"] = (action_times[step_index] * 1000).unsqueeze(0)
                     self._set_mixed_precision_step(step_index, len(timesteps))
                     timestep = t.unsqueeze(0)
                     self._begin_cache_evaluation(("cond",))
@@ -4816,6 +4845,36 @@ class Cosmos3OmniDiffusersPipeline(
         action_condition_latents = None
         raw_action_dim = None
         action_offset = 1
+        policy_profile = self._get_sp_param(sp, "policy_profile", None)
+        native_policy = policy_profile in {"libero10_native_nonstream_v1", "libero10_native_constant_v1"}
+        if policy_profile is not None and not native_policy:
+            raise ValueError(f"Unsupported Cosmos3 policy_profile: {policy_profile!r}")
+        return_video = bool(self._get_sp_param(sp, "return_video", True))
+        native_frame_size = self._get_sp_param(sp, "native_frame_size", None) if native_policy else None
+        if native_policy:
+            if int(sp.num_outputs_per_prompt or 1) != 1 or any(
+                tensor is not None and tensor.shape[0] != 1 for tensor in (image_tensor, action_video_tensor)
+            ):
+                raise ValueError("The native LIBERO profile requires batch size 1 and num_outputs_per_prompt=1")
+            if not action_enabled or action_mode != ACTION_MODE_POLICY or domain_id != 5:
+                raise ValueError("The native LIBERO profile requires LIBERO policy action mode")
+            if not isinstance(native_frame_size, (list, tuple)) or len(native_frame_size) != 4:
+                raise ValueError("The native LIBERO profile requires native_frame_size=[H,W,content_H,content_W]")
+            if list(native_frame_size[:2]) != [height, width]:
+                raise ValueError("native_frame_size canvas must match the request size")
+            if action_chunk_size != 16 or frame_rate != 20 or guidance_scale != 1:
+                raise ValueError("The native LIBERO profile requires 16 actions, 20 fps and guidance=1")
+            if num_inference_steps != 10 or self._get_sp_param(sp, "raw_action_dim", 10) != 10:
+                raise ValueError("The native LIBERO profile requires 10 denoising steps and raw_action_dim=10")
+            expected_schedule = "constant_euler" if policy_profile == "libero10_native_constant_v1" else "has_euler"
+            native_schedule = (
+                self._get_sp_param(sp, "action_time_schedule", expected_schedule),
+                self._get_sp_param(sp, "faster_formula", "paper_v3"),
+                self._get_sp_param(sp, "faster_alpha", 0.6),
+                self._get_sp_param(sp, "faster_u0", 0.9),
+            )
+            if native_schedule != (expected_schedule, "paper_v3", 0.6, 0.9):
+                raise ValueError(f"Native LIBERO profile requires {expected_schedule}, paper_v3, alpha=0.6, u0=0.9")
         if action_enabled:
             if action_video_tensor is not None and action_video_tensor.ndim == 4:
                 action_video_tensor = action_video_tensor.unsqueeze(0)
@@ -4840,10 +4899,15 @@ class Cosmos3OmniDiffusersPipeline(
                     )
                 image_tensor = action_video_tensor[:, :, 0]
 
-            raw_action_dim_param = self._get_sp_param(sp, "raw_action_dim", None)
+            raw_action_dim_param = self._get_sp_param(sp, "raw_action_dim", 10 if native_policy else None)
             raw_action_dim = int(raw_action_dim_param) if raw_action_dim_param is not None else None
             clean_action = None
             action_condition_indexes = None
+            if native_policy:
+                if action_video_tensor is not None:
+                    action_video_tensor = self._to_vae_device(action_video_tensor)
+                elif image_tensor is not None:
+                    image_tensor = self._to_vae_device(image_tensor)
             action_prepared = self._prepare_action_latents(
                 mode=action_mode,
                 action_chunk_size=action_chunk_size,
@@ -4857,6 +4921,8 @@ class Cosmos3OmniDiffusersPipeline(
             action_latents, action_velocity_mask, action_condition_latents, raw_action_dim = action_prepared
             action_offset = action_start_frame_offset(action_mode, action_chunk_size, num_frames)
 
+        if native_policy and action_video_tensor is None and image_tensor is not None:
+            action_video_tensor = image_tensor.unsqueeze(2)
         if action_enabled and action_video_tensor is not None:
             latents, velocity_mask, condition_latents = self._prepare_latents_action_video(
                 action_video_tensor,
@@ -4865,6 +4931,7 @@ class Cosmos3OmniDiffusersPipeline(
                 width,
                 num_frames,
                 generator,
+                image_size=native_frame_size,
                 latents=request_latents,
             )
             image_latent = condition_latents[:, :, 0:1]
@@ -4901,6 +4968,27 @@ class Cosmos3OmniDiffusersPipeline(
             velocity_mask = None
             image_latent = None
             condition_latents = None
+
+        if native_policy:
+            if latents.shape[0] != 1 or action_latents.shape[0] != 1:
+                raise ValueError("The native LIBERO profile requires batch size 1 for video and action latents")
+
+            def _native_noise(shape):
+                array = np.random.RandomState(seed % (2**32)).standard_normal(tuple(shape[1:])).astype(np.float32)
+                return torch.from_numpy(array).unsqueeze(0).to(self.device)
+
+            if request_latents is None:
+                latents = (
+                    velocity_mask.float() * _native_noise(latents.shape)
+                    + (1 - velocity_mask.float()) * condition_latents.float()
+                )
+            if sp.action_latents is None:
+                action_noise = _native_noise(action_latents.shape)
+                action_noise[..., raw_action_dim:] = 0
+                action_latents = (
+                    action_velocity_mask.float() * action_noise
+                    + (1 - action_velocity_mask.float()) * action_condition_latents.float()
+                )
 
         T_latent = latents.shape[2]
         H_latent = latents.shape[3]
@@ -4960,6 +5048,7 @@ class Cosmos3OmniDiffusersPipeline(
                 session_id=getattr(req, "request_id", None),
                 generator=generator,
                 trajectory=trajectory,
+                action_schedule=expected_schedule if native_policy else None,
             )
 
         if is_t2i and batch_size > 1 and self._can_batch_t2i_outputs():
@@ -4995,7 +5084,8 @@ class Cosmos3OmniDiffusersPipeline(
         if _is_rank_zero():
             logger.info("Decoding video...")
         decode_start = time.time()
-        video = self._decode_latents(latents)
+        action_only = native_policy and not return_video
+        video = None if action_only else self._decode_latents(latents)
         if _is_rank_zero():
             logger.info("Video decoded in %.2fs", time.time() - decode_start)
             if not sound_enabled:
@@ -5022,18 +5112,20 @@ class Cosmos3OmniDiffusersPipeline(
             if action_latents is None or raw_action_dim is None or domain_id is None:
                 raise ValueError("Cosmos3 action generation finished without action latents.")
             action = action_latents[:, :, :raw_action_dim].detach().cpu()
+            payload = {"actions": action}
+            if video is not None:
+                payload["video"] = video
             return DiffusionOutput(
                 output=_with_trajectory(
                     {
-                        "payload": {
-                            "video": video,
-                            "actions": action,
-                        },
+                        "payload": payload,
                         "metadata": {
+                            **({"common": {"action_only_output": action_only}} if native_policy else {}),
                             "actions": {
                                 "raw_action_dim": raw_action_dim,
                                 "action_mode": action_mode,
                                 "domain_id": domain_id,
+                                **({"policy_profile": policy_profile} if native_policy else {}),
                             },
                         },
                     },
