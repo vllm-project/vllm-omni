@@ -1,7 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
+from __future__ import annotations
+
+from collections.abc import Callable
 from importlib.util import find_spec
+from typing import TYPE_CHECKING, Literal
 
 import torch
 import torch.nn as nn
@@ -10,6 +14,9 @@ from vllm.logger import init_logger
 
 from vllm_omni.diffusion import envs
 from vllm_omni.diffusion.layers.custom_op import CustomOp
+
+if TYPE_CHECKING:
+    from vllm.distributed.parallel_state import GroupCoordinator
 
 logger = init_logger(__name__)
 
@@ -78,12 +85,37 @@ class LayerNorm(nn.LayerNorm, CustomOp):
 
 
 class RMSNorm(CustomOp):
-    def __init__(self, hidden_size: int, eps: float = 1e-6, dtype: torch.dtype | None = None) -> None:
+    def __new__(cls, *args, **kwargs) -> CustomOp:
+        # Projection mode requires the built-in arithmetic and TP options.
+        if kwargs.get("native_mode") == "projection":
+            return nn.Module.__new__(cls)
+        return super().__new__(cls, *args, **kwargs)
+
+    def __init__(
+        self,
+        hidden_size: int,
+        eps: float = 1e-6,
+        dtype: torch.dtype | None = None,
+        *,
+        use_fused_kernel: bool = True,
+        native_mode: Literal["standard", "projection"] = "standard",
+        tp_group: GroupCoordinator | None = None,
+    ) -> None:
+        self.use_fused_kernel = use_fused_kernel
+        self.native_mode = native_mode
+        self.tp_group = tp_group
+        self.tp_size = tp_group.world_size if tp_group is not None else 1
         super().__init__()
         weight_dtype = dtype or torch.get_default_dtype()
         self.weight = nn.Parameter(torch.ones(hidden_size, dtype=weight_dtype))
         self.hidden_size = hidden_size
         self.variance_epsilon = eps
+
+    def dispatch_forward(self) -> Callable:
+        forward = super().dispatch_forward()
+        if not self.use_fused_kernel or (self.native_mode == "projection" and forward != self.forward_npu):
+            return self.forward_native
+        return forward
 
     def _forward_fused(self, x: torch.Tensor) -> torch.Tensor:
         from vllm._custom_ops import rms_norm as fused_rms_norm
@@ -153,32 +185,37 @@ class RMSNorm(CustomOp):
         Mixed-dtype inputs use a separate addition with PyTorch's dtype
         promotion. Non-NPU tensors use the native path.
         """
-        if not _is_npu_tensor(x):
+        if not self.use_fused_kernel or not _is_npu_tensor(x):
             return self.forward_native(x, residual)
+        if self.native_mode == "projection" and (
+            self.tp_size > 1
+            or residual is not None
+            or x.dtype not in (torch.float16, torch.bfloat16, torch.float32)
+            or self.weight.dtype not in (x.dtype, torch.float32)
+        ):
+            return self.forward_native(x, residual)
+
         import torch_npu
 
-        if residual is not None:
-            if x.dtype == residual.dtype:
-                output, _, updated_residual = torch_npu.npu_add_rms_norm(
-                    x,
-                    residual,
-                    self.weight,
-                    self.variance_epsilon,
-                )
-                return output, updated_residual
-
-            # Materialize the promoted sum before normalization.
-            updated_residual = residual + x
-            output = torch_npu.npu_rms_norm(
-                updated_residual,
-                gamma=self.weight.to(updated_residual.dtype),
-                epsilon=self.variance_epsilon,
-            )[0]
+        if residual is None:
+            return torch_npu.npu_rms_norm(x, gamma=self.weight, epsilon=self.variance_epsilon)[0]
+        if x.dtype == residual.dtype:
+            output, _, updated_residual = torch_npu.npu_add_rms_norm(
+                x,
+                residual,
+                self.weight,
+                self.variance_epsilon,
+            )
             return output, updated_residual
 
-        output = torch_npu.npu_rms_norm(x, gamma=self.weight, epsilon=self.variance_epsilon)[0]
-
-        return output
+        # Materialize the promoted sum before normalization.
+        updated_residual = residual + x
+        output = torch_npu.npu_rms_norm(
+            updated_residual,
+            gamma=self.weight.to(updated_residual.dtype),
+            epsilon=self.variance_epsilon,
+        )[0]
+        return output, updated_residual
 
     def forward_native(
         self,
@@ -190,8 +227,17 @@ class RMSNorm(CustomOp):
             x = residual
         input_dtype = x.dtype
         x = x.to(torch.float32)
-        variance = x.pow(2).mean(-1, keepdim=True)
-        out = x * torch.rsqrt(variance + self.variance_epsilon)
-        out = self.weight.to(torch.float32) * out
+        if self.native_mode == "projection":
+            sum_of_squares = x.pow(2).sum(dim=-1, keepdim=True)
+            element_count = x.shape[-1]
+            if self.tp_size > 1 and self.tp_group is not None:
+                sum_of_squares = self.tp_group.all_reduce(sum_of_squares)
+                element_count *= self.tp_size
+            rms = torch.sqrt(sum_of_squares / element_count + self.variance_epsilon)
+            out = x / rms * self.weight.float()
+        else:
+            variance = x.pow(2).mean(-1, keepdim=True)
+            out = x * torch.rsqrt(variance + self.variance_epsilon)
+            out = self.weight.to(torch.float32) * out
         out = out.to(input_dtype)
         return (out, residual) if residual is not None else out
