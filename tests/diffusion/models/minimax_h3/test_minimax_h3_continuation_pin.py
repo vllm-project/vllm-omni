@@ -120,12 +120,14 @@ def test_unpinned_and_video_pinned_windows_keep_the_guides_and_audio(total):
             assert all(_same(call[key], value) for key, value in base.items())
 
 
-@pytest.mark.parametrize("pin", ["video", "all"])
+@pytest.mark.parametrize("pin", ["none", "video", "all"])
 @pytest.mark.parametrize("total", [124, 702])
 @pytest.mark.parametrize("end,overlap_audio_t,pinned_audio_t", [(124, 37, 36), (141, 37, 37), (158, 36, 36)])
 def test_pins_hold_every_tail_and_regenerate_the_partial_audio_latent(pin, total, end, overlap_audio_t, pinned_audio_t):
     prefix, windows, calls, outputs, video, audio = _windows(end, total, pin=pin)
-    kept = [window.pinned_audio_t if pin == "all" else window.overlap_audio_t for window in windows]
+    kept = [window.pinned_audio_t for window in windows]
+    guided = [window.pinned_audio_t if pin == "all" else window.overlap_audio_t for window in windows]
+    producers = [prefix.audio, *(sampled for _, sampled in outputs[:-1])]
     origin = _audio_t(prefix.start_frame)
     starts = [_audio_t(window.start) - origin + count for window, count in zip(windows, kept, strict=True)]
     starts.append(audio.shape[-1])
@@ -135,10 +137,15 @@ def test_pins_hold_every_tail_and_regenerate_the_partial_audio_latent(pin, total
     )
     for index, call in enumerate(calls):
         start, stop = starts[index : index + 2]
-        tail = audio[..., start - kept[index] : start]
-        assert call["guide_blocks"][0]["ref_audio_t"] == kept[index]
+        producer = producers[index]
+        tail = producer[..., producer.shape[-1] - windows[index].overlap_audio_t :][..., : guided[index]]
+        assert call["guide_blocks"][0]["ref_audio_t"] == guided[index]
         assert torch.equal(call["audio_condition"], minimax_h3_pack_audio_latent(tail))
+        assert torch.equal(audio[..., start - kept[index] : start], tail[..., : kept[index]])
         assert torch.equal(audio[..., start:stop], outputs[index][1][..., kept[index] : kept[index] + stop - start])
+        if pin == "none":
+            assert not EDIT_KEYS & set(call)
+            continue
 
         rows = 7 * TOKENS
         clean = call["video_edit_clean_rows"]
@@ -258,6 +265,21 @@ def test_continue_from_requests_carry_the_pin_and_refuse_conflicts():
     assert len(calls) == 1
 
 
+@pytest.mark.parametrize("pin", ["none", "video", "all"])
+@pytest.mark.parametrize("task", ["t2va", "ref2va"])
+def test_continue_from_samples_the_audio_latent_its_source_ends_inside(task, pin):
+    pipeline, calls, _ = _pipeline()
+    source = _clip(124, fill=7.0)
+    pipeline._latent_clip_cache.put("a", source)
+    extra = {"continue_from": "a", "latent_cache_key": "b", "continue_return_overlap": True, "continuation_pin": pin}
+    _run(pipeline, _conditioning(task, 124), extra)
+    (call,) = calls
+    audio = pipeline._latent_clip_cache.get("b").audio
+    assert audio.shape[-1] == call["audio_t"] == 207
+    assert torch.equal(audio[..., :36], source.audio[..., -37:-1])
+    assert torch.equal(audio[..., 36:], 100.0 + torch.arange(36, 207.0).expand(2, 32, -1))
+
+
 def _sampling(**extra):
     return OmniDiffusionSamplingParams(extra_args=extra, seed=1)
 
@@ -284,8 +306,9 @@ def test_step_execution_pins_the_continue_from_window():
     assert captured["audio_edit_clean_rows"] is None
 
 
-@pytest.mark.parametrize(("pin", "kept"), [("video", 37), ("all", 36)])
-def test_step_post_decode_regenerates_the_partial_audio_latent(pin, kept):
+@pytest.mark.parametrize("pin", ["none", "video", "all"])
+def test_step_post_decode_regenerates_the_partial_audio_latent(pin):
+    kept = 36
     pipeline, _, _ = _pipeline()
     pipeline._latent_clip_cache.put("a", _clip(124, fill=7.0))
     sampling = _sampling(continue_from="a", continuation_pin=pin)
@@ -301,9 +324,7 @@ def test_step_post_decode_regenerates_the_partial_audio_latent(pin, kept):
         raise RuntimeError("cached")
 
     pipeline._cache_clip_latents = cache
-    shape = {
-        key: context[key] for key in ("latent_t", "latent_h", "latent_w", "audio_t", "num_frames", "continuation_pin")
-    }
+    shape = {key: context[key] for key in ("latent_t", "latent_h", "latent_w", "audio_t", "num_frames")}
     shape.update(latent_continuation=context["latent_continuation"], latent_cache_key="b")
     with pytest.raises(RuntimeError, match="cached"):
         pipeline.post_decode(

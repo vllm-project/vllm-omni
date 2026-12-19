@@ -379,7 +379,7 @@ def diffuse_continuation(
         if video is None or audio is None:
             video, audio = sampled_video, sampled_audio
         else:
-            kept = window.pinned_audio_t if pin == "all" else window.overlap_audio_t
+            kept = window.pinned_audio_t
             video = torch.cat((video, sampled_video[:, :, overlap_v:].to(video.device)), dim=2)
             audio = audio[..., : audio.shape[-1] - window.overlap_audio_t + kept]
             audio = torch.cat((audio, sampled_audio[..., kept:].to(audio.device)), dim=-1)
