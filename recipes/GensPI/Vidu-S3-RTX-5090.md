@@ -7,7 +7,7 @@
 - Vendor: Shengshu Technology (Vidu)
 - Model: [`GensPI/Vidu-S3`](https://huggingface.co/GensPI/Vidu-S3)
 - Runtime: Native vLLM-Omni pipeline; no Vidu runtime import
-- Mode: Offline inference through `Omni`; one request at a time
+- Mode: Offline inference through `Omni` and optional Avatar Pro streaming, one request at a time
 - Hardware: NVIDIA GeForce RTX 5090 32 GiB
 - Recommended deployment: Mini on one GPU with the text encoder on a second GPU or the host; Pro on four GPUs with `tensor_parallel_size=4`
 - Maintainer: Community
@@ -257,7 +257,100 @@ omni = Omni(
 )
 ```
 
+### Optional Pro profile for four 32 GB cards
+
+This profile is experimental. The four-card experiments used vLLM
+0.35.0 and PyTorch 2.14.0+cu132 on driver 595.58.03. They used a
+[previous checkout](https://github.com/vllm-project/vllm-omni/commit/2e5f76165c4239f02e345430e63ccf2dfa2e52a1)
+with prototype changes. The integrated profile still needs a four-GPU run.
+
+On four SM120 CUDA devices, set `model_config["pro_tp4_32gb"] = True`
+to trade extra device and host memory for fewer weight transfers. It defaults
+to `False`. Use the shipped W4A8 Pro backbone, the INT8 refiner, eager
+execution, and one clip at a time. Leave `keep_models_resident` off and
+`stage_residency` at `auto` or `cpu_offload`. FP8, SM90 kernels and
+refiner CUDA graphs are incompatible with this profile.
+
+Offline, each rank retains up to 15.75 GiB of packed expert buffers and
+reuses the CPU modulation tables. Avatar also retains VAE weights and
+resets the codec's temporal state between uses. Each rank needs free
+memory for the active stage, workspaces and request data in addition to
+the retained weights. The profile keeps the existing INT8 expansion of
+the dense video projections. The MoE experts stay packed. Avatar splits
+MoE execution for the profiled three-frame body with 774 tokens per rank
+and top-8 routing. Other shapes use the regular MoE schedule.
+
+Use the [official assets](https://github.com/shengshu-ai/Vidu-S3/tree/8bbc0e7fa769264212d85b4ab2eb1d3572b6bf85/assets)
+and the snapshot above. For Pro, download `avatar-pro/*` and `editing-pro/*`
+in place of the Mini backbone folders. Set `VIDU_ASSETS` to the assets
+directory. From the repository root, run the same clip once per configuration,
+using a new engine each time.
+
+```bash
+export VIDU_ASSETS=/absolute/path/to/assets
+export CUDA_VISIBLE_DEVICES=0,1,2,3
+export VLLM_OMNI_DLO_DP_WAVE_TIMEOUT=2400
+bench=(python benchmarks/diffusion/bench_vidu_s3_pro.py --model "$VIDU_S3_ROOT" --assets "$VIDU_ASSETS")
+"${bench[@]}" --task avatar --frames 241 --output avatar.mp4
+"${bench[@]}" --task avatar --frames 241 --pro-tp4-32gb --output avatar-32gb.mp4
+"${bench[@]}" --task editing --frames 240 --output editing.mp4
+"${bench[@]}" --task editing --frames 240 --pro-tp4-32gb --output editing-32gb.mp4
+```
+
+The [benchmark](../../benchmarks/diffusion/bench_vidu_s3_pro.py) reports initialization,
+two warmups and four timed `Omni.generate` calls, plus SHA-256 for each
+MP4. After closing the engine it decodes each output, checks the frame count,
+24 fps timestamps and every frame's dimensions (768×1376 for Avatar and
+832×1248 for Editing), and verifies the Avatar audio track at 48 kHz.
+Short runs (`--frames 49` for Avatar or `--frames 48` for Editing)
+use one warmup and three timed calls. Compare the same checkpoint, inputs
+and file cache conditions. A fresh engine can still use cached file pages.
+
 ## Realtime WebSocket
+
+### Avatar Pro on four RTX 5090 GPUs
+
+The profile offloads each T5Gemma shard between prompt updates, retains
+up to 9 GiB of packed backbone experts per GPU, and reserves the largest
+remaining stage upload when sizing the KV cache. It keeps CPU copies of
+large immutable buffers and uploads them through two 4 MiB pinned slots
+per rank. Allow enough host memory for the offloaded stages on all four
+ranks. Streaming Editing Pro is outside this profile.
+
+Set `VIDU_S3_ROOT` and `VIDU_ASSETS` to absolute paths in both shells.
+Run from the repository root. Create a separate deployment file to keep
+the [default TP4 deployment](../../vllm_omni/deploy/vidu_s3_pro_realtime.yaml)
+unchanged.
+
+```bash
+python - <<'PY'
+from pathlib import Path
+import yaml
+
+config = yaml.safe_load(Path("vllm_omni/deploy/vidu_s3_pro_realtime.yaml").read_text())
+config["stages"][0]["model_config"].update(pro_tp4_32gb=True, stage_residency="cpu_offload")
+Path("vidu-pro-5090.yaml").write_text(yaml.safe_dump(config, sort_keys=False))
+PY
+vllm serve "$VIDU_S3_ROOT" --omni --served-model-name vidu-s3-pro \
+  --host 127.0.0.1 --port 8000 --deploy-config vidu-pro-5090.yaml \
+  --allowed-local-media-path "$VIDU_ASSETS" --stage-init-timeout 900 --init-timeout 1200
+```
+
+Once `/health` succeeds, run the streaming client in the other shell.
+
+```bash
+python examples/online_serving/streaming_video_generation/streaming_video_client.py \
+  --host 127.0.0.1 --port 8000 --model vidu-s3-pro --no-helios-distilled-preset \
+  --fps 24 --num-frames 61 --width 768 --height 1376 --seed 42 \
+  --prompt "$(cat "$VIDU_ASSETS/avatar_example_prompt.json")" \
+  --extra-params "$(python -c 'import json, os
+p = os.environ["VIDU_ASSETS"]
+print(json.dumps(dict(image_path=p+"/avatar_example_image.png", audio_path=p+"/avatar_example_audio.wav",
+                      backbone_resolution="512")))')" \
+  --output avatar-pro-61.mp4
+```
+
+### Mini
 
 See the [H200 realtime recipe](Vidu-S3-H200.md) for the validated single-H200
 Mini profiles. The default realtime command loads the Mini backbone and
@@ -271,6 +364,7 @@ Startup configuration uses `model_config`:
 | Field | Meaning |
 | --- | --- |
 | `model_variant` | Required backbone and task selection |
+| `pro_tp4_32gb` | Optional 32 GB TP4 profile for Pro offline and Avatar Pro streaming. Defaults to `false`. |
 | `text_encoder_device` | Non-TP text encoder placement; omit under TP4 |
 | `task_type` | Optional startup check matching the variant task |
 | `keep_models_resident` | Offline only: keep the VAE, backbone and refiner loaded between stages and requests; Mini defaults to whether every rank's card has room (CUDA only), Pro to `false`; an explicit `true` is kept after an out-of-memory error |
@@ -317,7 +411,7 @@ the Vidu S3-specific status and topology.
 | VAE parallelism | Mini: set `vae_patch_parallel_size` equal to `ulysses_degree` to shard encode and decode spatially over all ranks (the default 1 leaves it unsharded). Pro: always shards encode and decode over the four TP ranks; leave `vae_patch_parallel_size` at 1 | [VAE parallelism](../../docs/user_guide/diffusion/parallelism/vae_parallelism.md) |
 | CFG parallel, pipeline parallel, HSDP | Not supported; rejected at construction | [Feature matrix](../../docs/user_guide/diffusion_features.md) |
 | Batching and CUDA graphs | One request at a time, eager execution only | [Feature matrix](../../docs/user_guide/diffusion_features.md) |
-| Online serving | Realtime Mini profiles validated on H200 | [H200 realtime recipe](Vidu-S3-H200.md) |
+| Online serving | Optional Avatar Pro TP4 profile on RTX 5090, Mini on H200 | [Realtime WebSocket](#realtime-websocket) |
 | Stage residency | Optional whole-stage CPU offload for realtime profiles | [H200 deployment parameters](Vidu-S3-H200.md#deployment-parameters) |
 | Cache acceleration and LoRA | Not supported | [Feature matrix](../../docs/user_guide/diffusion_features.md) |
 | Quantization | Shipped pre-quantized (Mini INT8, Pro W4A8); online quantization knobs do not apply | [Quantization](../../docs/user_guide/diffusion_features.md#quantization-methods) |

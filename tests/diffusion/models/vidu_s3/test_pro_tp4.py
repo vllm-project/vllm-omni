@@ -1,0 +1,228 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+"""Check the production TP4 wire layouts and schedule on four CPU ranks."""
+
+from __future__ import annotations
+
+from datetime import timedelta
+
+import pytest
+import torch
+import torch.distributed as dist
+from torch import nn
+
+from vllm_omni.diffusion.models.vidu_s3.pro_tp4 import exchange_heads, gather_rows, rank_local, split_experts
+
+pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
+
+
+def _packets(rank, group):
+    for counts, groups in [((3, 3, 2, 2), 1), ((4,) * 4, 2)]:
+        width = 128
+        codes = torch.arange(sum(counts) * width).view(-1, width).remainder(251).to(torch.int8)
+        scales = torch.arange(sum(counts) * groups).float().view(-1, groups) / 17
+        audio = torch.full((1, 3, 64), rank, dtype=torch.bfloat16)
+        q, s, residual = gather_rows(
+            codes.split(counts)[rank], scales.split(counts)[rank], counts, group, audio=audio, source=2
+        )
+        assert torch.equal(q, codes)
+        assert torch.equal(s.view(torch.int32), scales.view(torch.int32))
+        assert torch.equal(residual, torch.full_like(audio, 2))
+
+    rows = 4
+    codes = torch.arange(16 * 512).view(16, 512).remainder(251).to(torch.int8)
+    scales = torch.arange(16 * 8).float().view(16, 8) / 19
+    q, s = exchange_heads(codes.chunk(4, 1)[rank].contiguous(), scales.chunk(4, 1)[rank], rows, group)
+    assert torch.equal(q, codes.chunk(4)[rank])
+    assert torch.equal(s, scales.chunk(4)[rank].t())
+
+
+def _moe(rank, group):
+    counts = (7, 6, 6, 6)
+    audio = torch.arange(sum(counts) * 8).float().view(-1, 8)
+    x = torch.arange(24 * 16).float().view(-1, 16)
+    weights = torch.arange(24).float()[:, None]
+    indices = torch.arange(24).flip(0)[:, None]
+
+    def compute(tokens, w, indices):
+        return tokens + w * 5 + indices * 7 + rank
+
+    reference = compute(x, weights, indices)
+    dist.all_reduce(reference, group=group)
+    for overlap in (False, True):
+        side = (audio.split(counts)[rank], counts, lambda full: full + rank) if overlap else None
+        local, partial = split_experts(compute, group, x, weights, indices, audio=side)
+        assert torch.equal(local, reference.chunk(4)[rank])
+        if overlap:
+            assert torch.equal(partial, audio + rank)
+        else:
+            assert partial is None
+
+
+@torch.no_grad()
+def _avatar(rank, group):
+    from vllm_omni.diffusion.models.vidu_s3 import moe_backbone as moe
+    from vllm_omni.diffusion.models.vidu_s3.utils import split_sequence
+
+    def rope(n):
+        return moe.RotaryPhases(torch.ones(n, 8), torch.zeros(n, 8), (16,))
+
+    def local(n):
+        return split_sequence(torch.randn(n, 64).bfloat16(), group)
+
+    def experts(x, weights, indices):
+        return (x.float() * weights[:, :1] + indices[:, :1] + rank).bfloat16()
+
+    torch.manual_seed(42)
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(moe, "Attention", lambda *args, **kwargs: None)
+        patch.setattr(moe, "apply_rotary", lambda x, *args, **kwargs: x)
+        block = moe.MoEBlock(
+            64,
+            4,
+            ffn=128,
+            condition_ffn=128,
+            num_experts=8,
+            expert_hidden_size=128,
+            top_k=8,
+            reference_embeddings=2,
+            avatar=True,
+            first=False,
+            last=False,
+            tp_group=group,
+            quantized=False,
+        )
+        block.precompute_adaln((torch.randn(1, 64).bfloat16(),))
+        block.x_mlp.router.expert_bias.zero_()
+        patch.setattr(block.x_mlp, "run_experts", experts)
+        pos = moe.AvatarPositions(
+            video=rope(24),
+            audio=rope(moe.BODY_AUDIO),
+            history_video=rope(0),
+            history_audio=rope(0),
+            references=rope(8),
+            reference_sizes=(8,),
+            reference_ids=torch.ones(8, dtype=torch.long),
+            caption_tokens=9,
+        )
+        x, a, refs, caption = local(24), local(moe.BODY_AUDIO), local(8), local(9)
+        ck: list[moe.AvatarCaptionKV] = []
+        rk: list[moe.AvatarReferenceKV] = []
+        vx, ax, rx, cx, _ = block.avatar(x, a, refs, caption, 0, pos, (), caption_pending=ck, reference_pending=rk)
+        assert (vx.shape, ax.shape, rx.shape, cx.shape) == (x.shape, a.shape, refs.shape, caption.shape)
+        pos = pos._replace(references=None)
+
+        def body():
+            return block.avatar(x, a, None, None, 0, pos, (), caption_kv=ck[0], reference_kv=rk[0])
+
+        regular = body()
+        block.self_attention.tp4_exchange = True
+        patch.setattr(block.x_mlp, "can_split", lambda x, counts: counts == (6,) * 4)
+        torch.testing.assert_close(body(), regular, rtol=0, atol=0)
+
+
+def _upload_errors(rank, group):
+    from contextlib import nullcontext
+    from unittest.mock import MagicMock
+
+    from vllm_omni.diffusion.models.vidu_s3 import pro_offload
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(torch.accelerator, "current_stream", lambda device: MagicMock())
+        patch.setattr(torch.accelerator, "device_index", lambda index: nullcontext())
+        patch.setattr(torch, "Stream", lambda device: MagicMock(device_index=0))
+
+        def copy(module, device):
+            if rank == 1:
+                raise RuntimeError("copy failed")
+
+        patch.setattr(pro_offload, "upload", copy)
+        with pytest.raises(RuntimeError, match="copy failed" if rank == 1 else "another TP rank"):
+            with pro_offload.overlap_upload(nn.Identity(), torch.device("cpu"), group):
+                dist.barrier(group=group)
+
+        patch.setattr(pro_offload, "upload", lambda module, device: None)
+        with pytest.raises(RuntimeError, match="preparation failed" if rank == 2 else "another TP rank"):
+            with pro_offload.overlap_upload(nn.Identity(), torch.device("cpu"), group):
+                dist.barrier(group=group)
+                if rank == 2:
+                    raise RuntimeError("preparation failed")
+
+
+def _stream_prompt_errors(rank, group):
+    from vllm_omni.diffusion.models.vidu_s3.pro_offload import StreamingStage, StreamingWeights
+
+    encoder = nn.Linear(2, 2)
+    backbone = StreamingStage(nn.Identity(), backbone=True)
+    refiner = StreamingStage(nn.Identity(), backbone=False)
+    weights = StreamingWeights(encoder, torch.device("cpu"), backbone, refiner, group)
+
+    def offload():
+        if rank == 3:
+            raise RuntimeError("prompt cleanup failed")
+        return encoder
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(encoder, "cpu", offload)
+        with pytest.raises(RuntimeError, match="prompt cleanup failed" if rank == 3 else "another TP rank"):
+            with weights.encode():
+                dist.barrier(group=group)
+    with weights.encode():
+        dist.barrier(group=group)
+
+
+def _worker(rank, rendezvous):
+    torch.set_num_threads(1)
+    dist.init_process_group("gloo", init_method=rendezvous, world_size=4, rank=rank, timeout=timedelta(seconds=60))
+    try:
+        _packets(rank, dist.group.WORLD)
+        _moe(rank, dist.group.WORLD)
+        _avatar(rank, dist.group.WORLD)
+        _upload_errors(rank, dist.group.WORLD)
+        _stream_prompt_errors(rank, dist.group.WORLD)
+        with pytest.raises(RuntimeError, match="bad owner" if rank == 2 else "another TP rank"):
+            with rank_local(dist.group.WORLD, "refiner audio"):
+                if rank == 2:
+                    raise RuntimeError("bad owner")
+        dist.barrier()
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.skipif(not dist.is_gloo_available(), reason="requires Gloo")
+def test_tp4_collectives(tmp_path):
+    torch.multiprocessing.spawn(_worker, args=((tmp_path / "rendezvous").as_uri(),), nprocs=4)
+
+
+@pytest.mark.parametrize("rank", [0, 1, 2, 3])
+def test_refiner_loads_local_heads_and_rotates_audio(tmp_path, monkeypatch, rank):
+    from safetensors.torch import save_file
+
+    from vllm_omni.diffusion.models.vidu_s3 import dense_refiner
+    from vllm_omni.diffusion.models.vidu_s3.weights import load_weights
+
+    monkeypatch.setattr(dist, "get_world_size", lambda group: 4)
+    monkeypatch.setattr(dist, "get_rank", lambda group: rank)
+    monkeypatch.setattr(dense_refiner, "Attention", lambda *args, **kwargs: nn.Identity())
+    model = nn.Module()
+    with torch.device("meta"):
+        model.vidu_blocks = nn.ModuleList(
+            dense_refiner.RefinerBlock(256, 4, 256, avatar=True, quantized=True, cp_group=object()) for _ in range(2)
+        )
+    state = {
+        name: torch.arange(t.numel()).reshape(t.shape).remainder(251).to(t.dtype)
+        for name, t in model.state_dict().items()
+    }
+    path = tmp_path / "model.safetensors"
+    save_file(state, str(path))
+    unused = [key for i, block in enumerate(model.vidu_blocks) for key in block.shard_avatar(i, rank)]
+    load_weights(model, path, unused_checkpoint_keys=unused)
+    for i, block in enumerate(model.vidu_blocks):
+        attention = block.self_attention
+        assert (block.a_mlp is not None) == (i == rank)
+        assert (attention.a_proj is not None) == (i == rank)
+        assert attention.audio_source == (0 if i else None)
+        for projection in ("x_qkv", "a_qkv"):
+            for key in ("weight", "weight_scale"):
+                full = state[f"vidu_blocks.{i}.self_attention.{projection}.{key}"]
+                assert torch.equal(getattr(getattr(attention, projection), key), full.chunk(4)[rank])
