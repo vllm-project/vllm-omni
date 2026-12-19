@@ -273,7 +273,7 @@ class QwenHistoryState:
     partial: HistoryFold | None = None
     compression_retry: CompressionRetry | None = None
     visual_retry: CompressionRetry | None = None
-    oversized_frame: tuple[int, int, int] | None = None
+    oversized_frame: Hashable | None = None
     source_costs: SourceTokenCache = field(default_factory=SourceTokenCache)
     limits: HistoryLimits = field(kw_only=True)
     camera_timestamps: bool = field(default=False, kw_only=True)

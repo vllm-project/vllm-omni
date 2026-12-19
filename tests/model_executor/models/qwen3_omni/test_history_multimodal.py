@@ -25,9 +25,9 @@ from vllm_omni.engine.duplex.visual_memory import EncodedVisualImage
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 
-def image_message(color="red"):
+def image_message(color="red", *, size=64):
     with BytesIO() as buffer:
-        Image.new("RGB", (64, 64), color).save(buffer, format="PNG")
+        Image.new("RGB", (size, size), color).save(buffer, format="PNG")
         url = "data:image/png;base64," + pybase64.b64encode(buffer.getvalue()).decode()
     return {"role": "user", "content": [{"type": "image_url", "image_url": {"url": url}}]}
 
@@ -294,6 +294,33 @@ async def test_session_image_admission_uses_plugin_limits(policy, limit):
         assert len(h.session.history) == limit
     finally:
         await h.manager.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tokens", [False, True])
+@pytest.mark.parametrize("limit", [{"max_visual_pixel_bytes": 524288}, {"max_visual_bytes": 1024}])
+async def test_oversized_first_frame_allows_preceding_dialogue(tokens, limit):
+    options = {"compression_trigger_tokens": 32, "dialogue_input_tokens_per_summary": 512} if tokens else {}
+    owner = runtime(recent_messages=1, max_images_per_summary=1, **options, **limit)
+    state = owner.create_state()
+    history = [*text_history(2), image_message(size=448), image_message(), image_message()]
+    sync_history(state, history)
+    request = await owner.prepare(state)
+    assert request is not None and request.model_source.end == 2
+    assert not request.prompt["multi_modal_data"].get("image")
+    assert owner.apply(state, request, completion("Earlier conversation."))
+
+    history.append(image_message())
+    sync_history(state, history)
+    assert await owner.prepare(state) is None
+    assert state.processed == 2 and state.visual.admitted == state.visual.covered == 0
+    assert not state.visual.omitted
+
+    history[2] = image_message("blue")
+    sync_history(state, history)
+    retry = await owner.prepare(state)
+    assert retry.prompt["multi_modal_data"]["image"][0].getpixel((0, 0)) == (0, 0, 255)
+    assert owner.apply(state, retry, completion("A blue square."))
 
 
 @pytest.mark.asyncio

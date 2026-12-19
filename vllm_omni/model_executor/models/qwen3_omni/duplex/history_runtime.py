@@ -819,18 +819,25 @@ class QwenHistoryRuntime:
             return replace(work, end=end, sources=work.sources[:end], source_tokens=None)
         return work
 
-    def _frame_context_key(self, state: QwenHistoryState) -> tuple[int, int, int]:
-        """The first pending frame, its rendered source position and available input tokens."""
+    def _frame_limit_key(self, state: QwenHistoryState, work: VisualWork) -> Hashable:
+        """Before admission, byte limits depend only on the original image part."""
+        if work.source is None:
+            return work.inputs[work.start].identity, self.limits.max_visual_bytes, self.limits.max_visual_pixel_bytes
         frame = state.visual.memory.pending[0]
         position = state.visual.inputs[int(frame.source_id)].message_index
         return frame.id, position, self.max_model_len - self.limits.max_visual_summary_tokens
 
+    def _block_frame(self, state: QwenHistoryState, work: VisualWork) -> PreparationOutcome:
+        state.oversized_frame = self._frame_limit_key(state, work)
+        state.media_revision += 1
+        state.token_plan = None
+        return PreparationOutcome.ADVANCED
+
     def _visual_blocked(self, state: QwenHistoryState, work: VisualWork) -> bool:
         return self._retry_exhausted(state, work) or (
             state.oversized_frame is not None
-            and work.source is not None
-            and work.source.kind == "frames"
-            and state.oversized_frame == self._frame_context_key(state)
+            and (work.source is None or work.source.kind == "frames")
+            and state.oversized_frame == self._frame_limit_key(state, work)
         )
 
     def _propose(self, state: QwenHistoryState) -> HistoryPlan | None:
@@ -974,7 +981,7 @@ class QwenHistoryRuntime:
             if not visual.matches(work):
                 return PreparationOutcome.STALE
             if not images:
-                return PreparationOutcome.DEFERRED
+                return self._block_frame(state, work)
             visual.memory.append_batch(
                 [(str(index), image, 0) for index, image in enumerate(images, work.start) if image is not None]
             )
@@ -1013,10 +1020,7 @@ class QwenHistoryRuntime:
             return PreparationOutcome.STALE
         if result is None:
             if source.kind == "frames":
-                state.oversized_frame = self._frame_context_key(state)
-                state.media_revision += 1
-                state.token_plan = None
-                return PreparationOutcome.ADVANCED
+                return self._block_frame(state, work)
             if self._promote_visual_note(state, work):
                 return PreparationOutcome.ADVANCED
             return PreparationOutcome.DEFERRED
@@ -1156,8 +1160,10 @@ class QwenHistoryRuntime:
     ) -> HistoryWork | VisualWork | None:
         """Apply image retention without parking a ready dialogue behind an old frame."""
         visual = self._visual_work(state, visual_end)
-        if visual is None or self._visual_blocked(state, visual):
+        if visual is None:
             return dialogue
+        if self._visual_blocked(state, visual):
+            return self._independent_dialogue(state, dialogue) if dialogue is not None else None
         if visual.source is not None:
             return visual  # Pending images and note merges already own their evidence.
         recent_end = await self._recent_visual_end(state, candidate, max(candidate.end, visual_end))
