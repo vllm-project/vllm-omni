@@ -1493,14 +1493,27 @@ class FlashAttentionImpl(AttentionImpl[AttentionMetadata]):
         value: torch.Tensor,
         attn_metadata: AttentionMetadata | None = None,
     ) -> torch.Tensor:
+        extra = attn_metadata.extra if attn_metadata else {}
+        weights_folded = bool(extra.get("laser_input_scale_folded", False))
+
         # Piecewise block-causal attention takes precedence, mirroring
         # ``forward_cuda``: the caller emitted ``full_attn_spans`` instead of a
         # mask, so the generic mask handling below cannot express it.
         if attn_metadata is not None and attn_metadata.full_attn_spans is not None:
+            if weights_folded:
+                raise RuntimeError(
+                    "laser_input_scale_folded=True is not supported on piecewise NPU attention; "
+                    "refusing silent fallback with uncompensated Q/K scale."
+                )
             return self._forward_piecewise_npu(query, key, value, attn_metadata)
 
         attention_mask = attn_metadata.attn_mask if attn_metadata else None
         if self.causal:
+            if weights_folded:
+                raise RuntimeError(
+                    "laser_input_scale_folded=True is not supported on causal NPU attention; "
+                    "refusing silent fallback with uncompensated Q/K scale."
+                )
             if attention_mask is None:
                 # The compressed upper-triangular mask with sparse_mode=3
                 # applies FlashAttention's bottom-right causal alignment when
@@ -1551,15 +1564,24 @@ class FlashAttentionImpl(AttentionImpl[AttentionMetadata]):
         #   - when MINDIE_SD_FA_TYPE=ascend_laser_attention: prefix K/V
         #     slicing via mindiesd attention_forward (so the env-selected op
         #     type is honored; the TND varlen op cannot be).
-        extra = attn_metadata.extra if attn_metadata else {}
         if extra.get("npu_attn_varlen", False):
             query_ranges = _packed_query_ranges(attn_metadata)
             if os.environ.get("MINDIE_SD_FA_TYPE") == "ascend_laser_attention":
                 out = self._forward_prefix_kv_slice_npu(query, key, value, extra, query_ranges=query_ranges)
             else:
+                if weights_folded:
+                    raise RuntimeError(
+                        "laser_input_scale_folded=True requires MINDIE_SD_FA_TYPE=ascend_laser_attention; "
+                        "refusing silent fallback to packed varlen attention with uncompensated Q/K scale."
+                    )
                 out = self._forward_varlen_packed_npu(query, key, value, extra, query_ranges=query_ranges)
             if out is not None:
                 return out
+        if weights_folded:
+            raise RuntimeError(
+                "laser_input_scale_folded=True requires the NPU prefix-KV-slice LaserAttention path, "
+                "but the packed contract was not satisfied; refusing silent fallback with uncompensated Q/K scale."
+            )
         if attention_mask is None and extra.get("npu_attn_varlen", False):
             # Models skip mask construction when this opt-in is set
             # (FlashAttentionBackend.supports_packed_mask_free). The packed
@@ -1822,7 +1844,18 @@ class FlashAttentionImpl(AttentionImpl[AttentionMetadata]):
         else:
             input_scale = 1.0
         preserve_input_range = input_scale > 1
-        if preserve_input_range:
+        # When the caller already folded exact power-of-two 1/input_scale and
+        # input_scale into q_norm, k_norm, V projection, and out_proj weights,
+        # skip the 4 per-layer full-tensor HBM scaling passes while keeping the
+        # compensating kernel softmax scale factor (input_scale ** 2).
+        raw_folded = bool(extra.get("laser_input_scale_folded", False))
+        if raw_folded and not preserve_input_range:
+            raise RuntimeError(
+                "laser_input_scale_folded=True requires laser_input_scale > 1; "
+                f"got laser_input_scale={input_scale_raw!r}."
+            )
+        weights_folded = preserve_input_range and raw_folded
+        if preserve_input_range and not weights_folded:
             query = query / input_scale
             key = key / input_scale
             value = value / input_scale
@@ -1831,7 +1864,7 @@ class FlashAttentionImpl(AttentionImpl[AttentionMetadata]):
             scale *= input_scale**2
 
         def _postprocess(out: torch.Tensor) -> torch.Tensor:
-            return out * input_scale if preserve_input_range else out
+            return out * input_scale if (preserve_input_range and not weights_folded) else out
 
         return _postprocess(
             attention_forward(

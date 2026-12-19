@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import os
 from collections.abc import Mapping, Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass
@@ -73,6 +74,7 @@ MINIMAX_H3_ADALN_MODALITY_NUM = 3
 # 256 is a power of two, so pre-dividing q/k/v and the compensating
 # kernel-scale/output multiplies are exact in floating point.
 MINIMAX_H3_LASER_INPUT_SCALE = 256.0
+_LASER_FOLD_ALLOWED_DTYPES = (torch.bfloat16, torch.float32)
 
 
 # Packed multi-request forwards require the attention backend to actually
@@ -209,6 +211,12 @@ class MiniMaxH3Attention(nn.Module):
     vsa_tile_size: int = 64
     vsa_ref_policy: str | None = None
     vsa_ref_keep_rate: float | None = None
+    # Class-level defaults keep folding disabled on instances that bypass
+    # __init__ (e.g., object.__new__ stubs) or return early for StrategyAttention.
+    _allow_laser_weight_fold: bool = False
+    _laser_input_scale_folded: bool = False
+    _laser_fold_checked: bool = False
+    _laser_folded_weight_ptrs: tuple[tuple[int, int], ...] | None = None
 
     def __init__(
         self,
@@ -220,6 +228,7 @@ class MiniMaxH3Attention(nn.Module):
         role_category: str | None = None,
         operation: AttentionOperation | None = None,
         skip_sequence_parallel: bool = False,
+        allow_laser_weight_fold: bool = True,
     ) -> None:
         super().__init__()
         self.total_num_heads = arch.num_attention_heads
@@ -299,6 +308,197 @@ class MiniMaxH3Attention(nn.Module):
                 parameter.is_checkpoint_optional = impl.config.zero_init
                 parameter.is_checkpoint_required = not impl.config.zero_init
         self.attention.add_schedule_candidate_check(self._sla_candidate_check)
+        self._allow_laser_weight_fold: bool = bool(allow_laser_weight_fold)
+        self._laser_input_scale_folded: bool = False
+        self._laser_fold_checked: bool = False
+        self._laser_folded_weight_ptrs: tuple[tuple[int, int], ...] | None = None
+
+    def disable_laser_weight_fold(self) -> None:
+        """Disable LaserAttention weight folding (e.g., when a block offloader reloads weights)."""
+        if self._laser_input_scale_folded:
+            raise RuntimeError(
+                f"{self._prefix}: cannot disable LaserAttention weight folding after weights were already folded."
+            )
+        self._allow_laser_weight_fold = False
+
+    def _current_laser_weight_ptrs(self) -> tuple[tuple[int, int], ...]:
+        return tuple(
+            (id(w), int(w.data_ptr()))
+            for w in (
+                self.q_norm.weight,
+                self.k_norm.weight,
+                self.qkv_proj.weight,
+                self.out_proj.weight,
+            )
+        )
+
+    def _attention_supports_fixed_laser_prefix_path(self) -> bool:
+        """Return True only when this layer is pinned to NPU FLASH_ATTN without ring/SP/schedule switching."""
+        attn = getattr(self, "attention", None)
+        if attn is None or isinstance(attn, StrategyAttention):
+            return False
+        if (
+            getattr(attn, "_schedule_configured", False)
+            or getattr(attn, "use_ring", False)
+            or getattr(attn, "causal", False)
+            or getattr(attn, "_has_custom_attention", False)
+            or getattr(attn, "_scheduler_paged_kv", False)
+            or getattr(attn, "_has_spec_quantization", False)
+            or getattr(attn, "_explicit_cross_contract", False)
+        ):
+            return False
+        parallel_strategy = getattr(attn, "parallel_strategy", None)
+        if parallel_strategy is not None and (
+            getattr(parallel_strategy, "enabled", False) or getattr(parallel_strategy, "name", "none") != "none"
+        ):
+            return False
+        backend = getattr(attn, "attn_backend", None)
+        if backend is None or backend.get_name() != "FLASH_ATTN":
+            return False
+        effective_attention = getattr(attn, "effective_attention", None)
+        if callable(effective_attention):
+            _, effective_backend, _ = effective_attention()
+            if effective_backend is None or effective_backend.get_name() != "FLASH_ATTN":
+                return False
+        return True
+
+    def _fold_laser_input_scale(self, input_scale: float = MINIMAX_H3_LASER_INPUT_SCALE) -> bool:
+        """Fold ``MINIMAX_H3_LASER_INPUT_SCALE`` (256.0 = 2^8) into eligible BF16/FP32 weights once.
+
+        Absorbs ``1 / 256`` into ``q_norm.weight``, ``k_norm.weight``, and the V
+        slice of ``qkv_proj.weight``, and ``256`` into ``out_proj.weight``.
+        Restricted to BF16/FP32 weights (FP16 is rejected to avoid subnormal
+        underflow on V weights) and to fixed non-offloaded NPU FLASH_ATTN layers
+        pinned to the ``ascend_laser_attention`` prefix-KV-slice path.
+        """
+        scale = float(input_scale)
+        if scale != MINIMAX_H3_LASER_INPUT_SCALE:
+            return False
+        if self._laser_input_scale_folded:
+            return True
+        if not self._allow_laser_weight_fold:
+            return False
+        if not self._attention_supports_fixed_laser_prefix_path():
+            return False
+        # Fake MXFP4 subclasses UnquantizedLinearMethod but quantizes activations in apply().
+        from vllm_omni.quantization.mxfp4_fake_config import MXFP4FakeLinearMethod
+
+        if (
+            self.vdn is not None
+            or self.to_gate_compress is not None
+            or getattr(self, "sla_module", None) is not None
+            or isinstance(self.qkv_proj, BaseLayerWithLoRA)
+            or isinstance(self.out_proj, BaseLayerWithLoRA)
+            or not isinstance(getattr(self.qkv_proj, "quant_method", None), UnquantizedLinearMethod)
+            or not isinstance(getattr(self.out_proj, "quant_method", None), UnquantizedLinearMethod)
+            or isinstance(getattr(self.qkv_proj, "quant_method", None), MXFP4FakeLinearMethod)
+            or isinstance(getattr(self.out_proj, "quant_method", None), MXFP4FakeLinearMethod)
+            or getattr(self.qkv_proj, "bias", None) is not None
+            or getattr(self.out_proj, "bias", None) is not None
+            or getattr(self.q_norm, "weight", None) is None
+            or getattr(self.k_norm, "weight", None) is None
+        ):
+            return False
+
+        weights = (
+            self.q_norm.weight,
+            self.k_norm.weight,
+            self.qkv_proj.weight,
+            self.out_proj.weight,
+        )
+        if any(w.numel() == 0 or w.dtype not in _LASER_FOLD_ALLOWED_DTYPES for w in weights):
+            return False
+
+        v_start = (self.num_heads + self.num_kv_heads) * self.head_dim
+        expected_qkv_rows = (self.num_heads + 2 * self.num_kv_heads) * self.head_dim
+        if self.qkv_proj.weight.shape[0] != expected_qkv_rows or v_start >= expected_qkv_rows:
+            return False
+
+        inv_scale = 1.0 / scale
+        with torch.no_grad():
+            self.q_norm.weight.data.mul_(inv_scale)
+            self.k_norm.weight.data.mul_(inv_scale)
+            self.qkv_proj.weight.data[v_start:].mul_(inv_scale)
+            self.out_proj.weight.data.mul_(scale)
+        self._laser_input_scale_folded = True
+        self._laser_folded_weight_ptrs = self._current_laser_weight_ptrs()
+        return True
+
+    @torch.compiler.disable
+    def _maybe_fold_laser_input_scale(
+        self,
+        x: torch.Tensor,
+        *,
+        num_requests: int = 1,
+        sp_seq_lens: list[int] | None = None,
+        reference_kv_state: MiniMaxH3ReferenceKVTier2State | None = None,
+        reference_kv_compact: bool = False,
+        reference_isolation: MiniMaxH3ReferenceIsolation | None = None,
+        vdn_window: VDNLayout | None = None,
+        attention_layout: int | None = None,
+    ) -> None:
+        if self._laser_fold_checked:
+            return
+        self._laser_fold_checked = True
+        if (
+            self._allow_laser_weight_fold
+            and x.device.type == "npu"
+            and x.dtype in _LASER_FOLD_ALLOWED_DTYPES
+            and os.environ.get("VLLM_OMNI_MINIMAX_H3_LASER_WEIGHT_FOLD", "0") == "1"
+            and os.environ.get("MINDIE_SD_FA_TYPE", "") == "ascend_laser_attention"
+            and "blocks." in self._prefix
+            and "refiner" not in self._prefix
+            and num_requests == 1
+            and sp_seq_lens is None
+            and reference_kv_state is None
+            and not reference_kv_compact
+            and reference_isolation is None
+            and vdn_window is None
+            and attention_layout is None
+        ):
+            self._fold_laser_input_scale(MINIMAX_H3_LASER_INPUT_SCALE)
+
+    def _assert_folded_laser_contract(
+        self,
+        *,
+        backend: type[AttentionBackend] | None,
+        strategy: bool,
+        use_ring: bool,
+        num_requests: int,
+        gate_compress: torch.Tensor | None,
+        reference_kv_state: MiniMaxH3ReferenceKVTier2State | None,
+        reference_kv_compact: bool,
+        reference_isolation: MiniMaxH3ReferenceIsolation | None,
+        vdn_window: VDNLayout | None,
+        attention_layout: int | None,
+    ) -> None:
+        if (
+            os.environ.get("MINDIE_SD_FA_TYPE", "") != "ascend_laser_attention"
+            or strategy
+            or use_ring
+            or backend is None
+            or backend.get_name() != "FLASH_ATTN"
+            or num_requests != 1
+            or gate_compress is not None
+            or reference_kv_state is not None
+            or reference_kv_compact
+            or reference_isolation is not None
+            or vdn_window is not None
+            or attention_layout is not None
+        ):
+            raise RuntimeError(
+                f"{self._prefix}: LaserAttention weights were folded for 2^8 prefix-KV-slice execution, "
+                "but this call violates the fixed FLASH_ATTN ascend_laser_attention contract; "
+                "refusing silent fallback with uncompensated Q/K scale."
+            )
+        if (
+            self._laser_folded_weight_ptrs is not None
+            and self._current_laser_weight_ptrs() != self._laser_folded_weight_ptrs
+        ):
+            raise RuntimeError(
+                f"{self._prefix}: attention weight tensors were replaced/reloaded after LaserAttention "
+                "weight folding; refusing to run with mismatched folded flag."
+            )
 
     def configure_enrc_partitions(self) -> None:
         """Resolve the send layout once, outside the per-step SP context."""
@@ -449,6 +649,19 @@ class MiniMaxH3Attention(nn.Module):
         # the candidate the layer dispatches to, and the packed layout below
         # must match that backend rather than the baseline.
         backend = attention.attn_backend if strategy else attention.effective_attention()[1]
+        if self._laser_input_scale_folded:
+            self._assert_folded_laser_contract(
+                backend=backend,
+                strategy=strategy,
+                use_ring=use_ring,
+                num_requests=num_requests,
+                gate_compress=gate_compress,
+                reference_kv_state=reference_kv_state,
+                reference_kv_compact=reference_kv_compact,
+                reference_isolation=reference_isolation,
+                vdn_window=vdn_window,
+                attention_layout=attention_layout,
+            )
         if getattr(self, "sla_module", None) is not None and (
             reference_kv_state is not None
             or reference_kv_compact
@@ -486,6 +699,12 @@ class MiniMaxH3Attention(nn.Module):
             if used_kv < kv_total and not no_mask and not use_ring:
                 attn_mask = torch.arange(kv_total, device=q.device)[None] < used_kv
 
+        if self._laser_input_scale_folded and attn_mask is not None:
+            raise RuntimeError(
+                f"{self._prefix}: LaserAttention weights were folded for mask-free 2^8 prefix-KV-slice "
+                "execution, but an explicit attn_mask was constructed; refusing silent fallback."
+            )
+
         extra: dict[str, Any] = {
             "cu_seqlens_q": cu_seqlens,
             "cu_seqlens_k": kv_cu_seqlens,
@@ -496,6 +715,7 @@ class MiniMaxH3Attention(nn.Module):
             "protected_kv_prefix": 0,
             "npu_attn_varlen": not use_ring,
             "laser_input_scale": MINIMAX_H3_LASER_INPUT_SCALE,
+            **({"laser_input_scale_folded": True} if self._laser_input_scale_folded else {}),
             **({"vsa_h3_sparsity": self.vsa_sparsity} if self.vsa_sparsity is not None else {}),
             "vsa_h3_tile_size": self.vsa_tile_size,
             "vsa_h3_ref_policy": self.vsa_ref_policy,
@@ -605,6 +825,17 @@ class MiniMaxH3Attention(nn.Module):
         so cu_seqlens retains global packed-document semantics. The inverse
         all-to-all restores the row shard before the output projection.
         """
+        if not self._laser_fold_checked:
+            self._maybe_fold_laser_input_scale(
+                x,
+                num_requests=num_requests,
+                sp_seq_lens=sp_seq_lens,
+                reference_kv_state=reference_kv_state,
+                reference_kv_compact=reference_kv_compact,
+                reference_isolation=reference_isolation,
+                vdn_window=vdn_window,
+                attention_layout=attention_layout,
+            )
         total = x.shape[0]
         if reference_kv_compact:
             if reference_kv_state is None or reference_kv_layer_index is None:
@@ -877,6 +1108,7 @@ class MiniMaxH3DiTBlock(nn.Module):
         adaln_cache: MiniMaxH3RuntimeAdalnCache | None = None,
         operation: AttentionOperation | None = None,
         attention_cls: type[MiniMaxH3Attention] = MiniMaxH3Attention,
+        allow_laser_weight_fold: bool = True,
     ) -> None:
         super().__init__()
         self.layer_index = int(layer_index)
@@ -894,6 +1126,7 @@ class MiniMaxH3DiTBlock(nn.Module):
             operation=operation,
             role="minimax_h3.dit",
             role_category="self",
+            allow_laser_weight_fold=allow_laser_weight_fold,
         )
         # Startup checks for attention schedule candidates. Only DiT blocks see
         # padded packed documents and can carry a VSA gate. The token refiner's
