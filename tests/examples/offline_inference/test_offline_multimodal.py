@@ -8,6 +8,7 @@ from unittest.mock import Mock
 import pytest
 import soundfile as sf
 import torch
+from vllm import SamplingParams
 from vllm.outputs import CompletionOutput
 
 from vllm_omni.entrypoints import offline_multimodal
@@ -70,7 +71,7 @@ def test_profile_covers_all_request_outputs(model, profile_args, stages, enabled
         assert rate == 24000
         torch.testing.assert_close(torch.from_numpy(samples), waveform)
 
-    engine = Mock(spec=offline_multimodal.Omni, num_stages=2 if model == "minicpmo" else 3)
+    engine = Mock(spec=offline_multimodal.Omni, num_stages=3, default_sampling_params_list=[SamplingParams()] * 3)
     engine.generate.side_effect = generate
     engine.stop_profile.side_effect = check_saved_outputs
     monkeypatch.setattr(offline_multimodal, "Omni", Mock(return_value=engine))
@@ -108,7 +109,7 @@ def test_profile_covers_all_request_outputs(model, profile_args, stages, enabled
             0.9,
             [2150],
         ),
-        ("minicpmo", "openbmb/MiniCPM-o-4_5", [], {"trust_remote_code": True}, [2048, 1], 0.0, None),
+        ("minicpmo", "openbmb/MiniCPM-o-4_5", [], {"trust_remote_code": True}, [2048, 4096, 65536], 0.0, None),
     ],
     ids=["qwen2.5", "qwen3", "minicpmo"],
 )
@@ -145,7 +146,11 @@ def test_batched_text_keeps_model_defaults(
         argv.extend(engine_flags)
     monkeypatch.setattr(sys, "argv", argv)
     num_stages = 1 if thinker_only else len(budgets)
-    engine = Mock(spec=offline_multimodal.Omni, num_stages=num_stages)
+    engine = Mock(
+        spec=offline_multimodal.Omni,
+        num_stages=num_stages,
+        default_sampling_params_list=[SamplingParams(max_tokens=budget) for budget in budgets[:num_stages]],
+    )
     engine.generate.return_value = []
     factory = Mock(return_value=engine)
     monkeypatch.setattr(offline_multimodal, "Omni", factory)
