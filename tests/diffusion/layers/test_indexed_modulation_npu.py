@@ -127,15 +127,16 @@ def test_op_matches_the_whole_row_kernel_across_row_chunks(monkeypatch) -> None:
     assert torch.equal(modulated_out, expected_modulated)
 
 
+@pytest.mark.parametrize("part", ["Ascend910_9382", "Ascend910B4"])
 @pytest.mark.parametrize(
     ("hidden", "tiled_calls", "whole_row_calls"),
     [(_TILED_HIDDEN, 1, 0), (2 * im._NPU_TILED_BLOCK, 0, 1), (1536, 0, 1)],
 )
 def test_op_dispatches_the_tiled_kernel_only_for_three_tiles(
-    mocker, hidden: int, tiled_calls: int, whole_row_calls: int
+    mocker, part: str, hidden: int, tiled_calls: int, whole_row_calls: int
 ) -> None:
     """Only a hidden size of three tiles on a measured part launches the tiled kernel."""
-    mocker.patch.object(torch.npu, "get_device_name", return_value="Ascend910_9382")
+    mocker.patch.object(torch.npu, "get_device_name", return_value=part)
     whole_row = mocker.patch.object(im, "_indexed_gate_rms_norm_scale_shift_kernel")
     tiled = mocker.patch.object(im, "_indexed_gate_rms_norm_scale_shift_npu_kernel")
     _op(_inputs(37, hidden))
@@ -154,12 +155,13 @@ def test_other_hidden_sizes_match_the_whole_row_kernel() -> None:
 
 
 def test_soc_gate_selects_only_the_measured_part(mocker) -> None:
-    """The tiled kernel is allowed on the measured part and on no other part."""
+    """The tiled kernel is allowed on the measured parts and on no other part."""
     device = torch.device("npu:0")
-    im._NPU_TILED_SOC_VERIFIED.clear()
-    mocker.patch.object(torch.npu, "get_device_name", return_value="Ascend910_9382")
-    assert im._npu_tiled_soc_verified(device)
-    for name in ("Ascend910C", "Ascend910_93", "Ascend910B3", "Ascend310P3", ""):
+    for name in ("Ascend910_9382", "Ascend910B4"):
+        im._NPU_TILED_SOC_VERIFIED.clear()
+        mocker.patch.object(torch.npu, "get_device_name", return_value=name)
+        assert im._npu_tiled_soc_verified(device)
+    for name in ("Ascend910C", "Ascend910_93", "Ascend910B", "Ascend910B3", "Ascend310P3", ""):
         im._NPU_TILED_SOC_VERIFIED.clear()
         mocker.patch.object(torch.npu, "get_device_name", return_value=name)
         assert not im._npu_tiled_soc_verified(device)
