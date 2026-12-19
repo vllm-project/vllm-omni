@@ -26,11 +26,19 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 
-def supports_avatar_acceleration(device: torch.device) -> bool:
-    """Match the Ascend model validated with both accelerated Avatar variants."""
+def supports_avatar_acceleration(device: torch.device, *, variant: str) -> bool:
+    """Limit offline Avatar acceleration to supported Ascend devices."""
     import torch_npu
 
-    return torch_npu.npu.get_device_name(device).startswith("Ascend910B4")
+    name = torch_npu.npu.get_device_name(device)
+    return name.startswith("Ascend910B4") or (name == "Ascend910_9382" and variant == "mini")
+
+
+def needs_native_cpu_dac(device: torch.device) -> bool:
+    """The A3 host's oneDNN dilated Conv1d can corrupt even silent DAC inputs."""
+    import torch_npu
+
+    return torch_npu.npu.get_device_name(device) == "Ascend910_9382"
 
 
 @contextmanager

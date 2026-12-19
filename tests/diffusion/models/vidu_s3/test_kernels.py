@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
+import sys
 from itertools import accumulate
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -11,7 +13,7 @@ from tests.helpers.mark import hardware_marks
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion]
 
 _ASCEND = [
-    pytest.param("a2", marks=hardware_marks(res={"npu": "A2"}, num_cards=1)),
+    pytest.param("npu", marks=[*hardware_marks(res={"npu": "A2"}), *hardware_marks(res={"npu": "A3"})]),
     pytest.param("a5", marks=hardware_marks(res={"npu": "A5"}, num_cards=1)),
 ]
 _CUDA = pytest.param("cuda", marks=hardware_marks(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1))
@@ -22,7 +24,7 @@ _shared_devices = pytest.mark.parametrize("device", [*_ASCEND, _CUDA], indirect=
 
 @pytest.fixture
 def device(request: pytest.FixtureRequest) -> torch.device:
-    if request.param in ("a2", "a5"):
+    if request.param in ("npu", "a5"):
         pytest.importorskip("torch_npu")
         if not torch.npu.is_available():
             pytest.skip("Requires an Ascend NPU")
@@ -30,7 +32,8 @@ def device(request: pytest.FixtureRequest) -> torch.device:
 
         device = torch.device("npu", 0)
         if is_a5(device) != (request.param == "a5"):
-            pytest.skip(f"Requires {request.param.upper()} hardware")
+            required = "A5" if request.param == "a5" else "A2 or A3"
+            pytest.skip(f"Requires Ascend {required} hardware")
         return device
     if not torch.cuda.is_available():
         pytest.skip("Requires a CUDA or ROCm GPU")
@@ -85,6 +88,14 @@ def test_vidu_attention_noncausal(device: torch.device) -> None:
     expected = torch.nn.functional.scaled_dot_product_attention(q, k, v)
     actual = vidu_attention(q.to(device), k.to(device), v.to(device)).cpu()
     torch.testing.assert_close(actual, expected, atol=0.005, rtol=0.02)
+    if device.type == "npu":
+        from vllm_omni.diffusion.models.vidu_s3.utils import ascend_avatar_acceleration
+        from vllm_omni.platforms.npu.models.vidu_s3 import fast_runtime_settings, supports_avatar_acceleration
+
+        if supports_avatar_acceleration(device, variant="mini"):
+            with ascend_avatar_acceleration(), fast_runtime_settings():
+                accelerated = vidu_attention(q.to(device), k.to(device), v.to(device)).cpu()
+            torch.testing.assert_close(accelerated, expected, atol=0.005, rtol=0.02)
 
 
 @pytest.mark.parametrize("device", _ASCEND, indirect=True)
@@ -165,6 +176,51 @@ def test_vidu_fused_rotary_rounds_the_sine_term_before_fma(device: torch.device)
     phases = RotaryPhases(cos.to(device), sin.to(device), (2,))
     actual = apply_rotary(x.to(device), phases, fused=True)
     torch.testing.assert_close(actual.cpu(), expected, rtol=0.0, atol=0.0)
+
+
+@pytest.mark.cpu
+@pytest.mark.parametrize(
+    ("name", "variant", "enabled"),
+    [
+        ("Ascend910B4", "mini", True),
+        ("Ascend910B4", "pro", True),
+        ("Ascend910_9382", "mini", True),
+        ("Ascend910_9382", "pro", False),
+        ("Ascend910_9381", "mini", False),
+        ("Ascend910B2", "mini", False),
+    ],
+)
+def test_vidu_ascend_avatar_acceleration(monkeypatch, name: str, variant: str, enabled: bool) -> None:
+    from vllm_omni.platforms.npu.models.vidu_s3 import supports_avatar_acceleration
+
+    npu = SimpleNamespace(get_device_name=lambda device: name)
+    monkeypatch.setitem(sys.modules, "torch_npu", SimpleNamespace(npu=npu))
+    assert supports_avatar_acceleration(torch.device("privateuseone", 0), variant=variant) is enabled
+
+
+@pytest.mark.parametrize("device", _ASCEND, indirect=True)
+@pytest.mark.parametrize("group_size", [64, 128])
+def test_vidu_ascend_avatar_native_int8(device: torch.device, group_size: int) -> None:
+    from vllm_omni.diffusion.models.vidu_s3.layers import Int8Linear
+    from vllm_omni.diffusion.models.vidu_s3.utils import ascend_avatar_acceleration
+    from vllm_omni.platforms.npu.models.vidu_s3 import fast_runtime_settings, supports_avatar_acceleration
+
+    if not supports_avatar_acceleration(device, variant="mini"):
+        pytest.skip("Requires an Ascend device with Avatar acceleration")
+    generator = torch.Generator().manual_seed(57)
+    layer = Int8Linear(512, 256, group_size=group_size)
+    layer.weight.random_(-127, 128, generator=generator)
+    layer.weight_scale.uniform_(0.001, 0.01, generator=generator)
+    x = torch.randn(2, 17, 512, generator=generator, dtype=torch.bfloat16)
+    scales = layer.weight_scale.bfloat16().repeat_interleave(group_size, dim=-1)
+    expected = torch.nn.functional.linear(x.float(), (layer.weight * scales).float()).bfloat16()
+    layer.to(device)
+    with ascend_avatar_acceleration(), fast_runtime_settings():
+        actual = layer(x.to(device)).cpu()
+        repeated = layer(x.to(device)).cpu()
+    assert layer._native_weight_scale is not None
+    torch.testing.assert_close(actual, expected, atol=0.0625, rtol=0.01)
+    torch.testing.assert_close(repeated, actual, atol=0, rtol=0)
 
 
 @pytest.mark.cpu

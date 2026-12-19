@@ -345,7 +345,7 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         if self.task == "avatar" and self.device.type == "npu" and not od_config.step_execution:
             from vllm_omni.platforms.npu.models.vidu_s3 import supports_avatar_acceleration
 
-            self.ascend_avatar_fast = supports_avatar_acceleration(self.device)
+            self.ascend_avatar_fast = supports_avatar_acceleration(self.device, variant=self.variant)
         self.loaded = False
         resident = cfg.get("keep_models_resident", None if self.variant == "mini" else False)
         if resident is not None and not isinstance(resident, bool):
@@ -491,9 +491,12 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
     def _load_avatar_audio(self) -> None:
         device = torch.device("cpu")
         speech_first = False
+        use_native_cpu_convolutions = False
         if self.device.type == "npu":
             from vllm_omni.platforms.npu import is_a5
+            from vllm_omni.platforms.npu.models.vidu_s3 import needs_native_cpu_dac
 
+            use_native_cpu_convolutions = needs_native_cpu_dac(self.device)
             if self.ascend_avatar_fast or (self.enable_a5_dac and is_a5(self.device)):
                 device = self.text_encoder_device
                 speech_first = same_device(device, self.device)
@@ -503,13 +506,17 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         def load_dac() -> None:
             path = self.model_root / "audio_vae"
             try:
-                self.audio_vae = DacAudioVAE(path, device=device)
+                self.audio_vae = DacAudioVAE(
+                    path, device=device, use_native_cpu_convolutions=use_native_cpu_convolutions
+                )
                 return
             except RuntimeError as exc:
                 if device.type != "npu" or not out_of_memory(exc):
                     raise
                 logger.warning("Vidu S3 ran out of memory loading DAC on %s, loading on CPU", device)
-            self.audio_vae = DacAudioVAE(path, device=torch.device("cpu"))
+            self.audio_vae = DacAudioVAE(
+                path, device=torch.device("cpu"), use_native_cpu_convolutions=use_native_cpu_convolutions
+            )
 
         def load_speech() -> None:
             local_w2v = self.model_root / "local" / "wav2vec"

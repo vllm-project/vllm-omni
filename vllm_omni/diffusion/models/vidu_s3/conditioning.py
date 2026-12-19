@@ -657,12 +657,15 @@ class DacAudioVAE(nn.Module):
         path: str,
         device: str | int | list[int] = "cpu",
         dtype: str | torch.dtype = "fp32",
+        *,
+        use_native_cpu_convolutions: bool = False,
     ) -> None:
         super().__init__()
         if isinstance(device, (list, tuple)):
             device = device[0]
         self.device = resolve_gpu_device(device)
         self.dtype = DTYPES[dtype.lower()] if isinstance(dtype, str) else dtype
+        self.use_native_cpu_convolutions = use_native_cpu_convolutions
 
         config_path = Path(path) / "config.json"
         weights_path = Path(path) / "model.safetensors"
@@ -713,13 +716,13 @@ class DacAudioVAE(nn.Module):
             raise ValueError(f"audio must be [C, L] or [B, C, L], got {tuple(audio.shape)}")
         if audio.shape[1] != self.io_channels:
             raise ValueError(f"audio must have {self.io_channels} channels, got {audio.shape[1]}")
-        native_convolutions = (
-            torch.backends.cudnn.flags(
+        native_convolutions = nullcontext()
+        if current_omni_platform is not None and current_omni_platform.is_rocm():
+            native_convolutions = torch.backends.cudnn.flags(
                 enabled=False, benchmark=None, benchmark_limit=None, deterministic=None, allow_tf32=None
             )
-            if current_omni_platform is not None and current_omni_platform.is_rocm()
-            else nullcontext()
-        )
+        elif self.use_native_cpu_convolutions and self.device.type == "cpu":
+            native_convolutions = torch.backends.mkldnn.flags(enabled=False)
         with native_convolutions:
             latents = self.encoder(audio.to(self.encoder.proj_out.weight)).chunk(2, dim=1)[0]
         if self.norm_latents:
