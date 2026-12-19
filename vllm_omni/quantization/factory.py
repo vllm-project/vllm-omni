@@ -122,6 +122,13 @@ def _build_int8(**kw: Any) -> QuantizationConfig:
     return DiffusionInt8Config(**kw)
 
 
+def _build_hif8(**kw: Any) -> QuantizationConfig:
+    """Lazy import for HiF8 diffusion config (NPU only)."""
+    from .hif8_config import DiffusionHif8Config
+
+    return DiffusionHif8Config(**kw)
+
+
 def _build_convrot_int8(**kw: Any) -> QuantizationConfig:
     """Lazy import for ConvRot rotated W8A8 diffusion config (CUDA only)."""
     from .convrot_config import DiffusionConvRotInt8Config
@@ -224,6 +231,7 @@ def _build_torchao_float8_weight_only(**kw: Any) -> QuantizationConfig:
 _OVERRIDES: dict[str, Callable[..., QuantizationConfig]] = {
     "fp8": _build_fp8,
     "int8": _build_int8,
+    "hif8": _build_hif8,
     "convrot_int8": _build_convrot_int8,
     "convrot_int4": _build_convrot_int4,
     "bitsandbytes": _build_bitsandbytes,
