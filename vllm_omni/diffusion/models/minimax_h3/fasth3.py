@@ -634,11 +634,15 @@ class FastH3WeightFusion(MiniMaxH3WeightFusion):
         if partition == "ref2va":
             raise ValueError("FastH3 preview v1 distills T2VA only, so it cannot serve a Ref2VA partition")
         offload_strategy = resolve_offload_strategy(od_config)
-        if offload_strategy in (OffloadStrategy.LAYER_WISE, OffloadStrategy.DISTRIBUTED_LAYER_WISE):
-            # Layerwise host-weight paths can install the transformer without
-            # going through load_weights(), which is where the fusion and its
-            # completeness check live. Dense model-level CPU offload is
-            # installed only after ordinary loading and is therefore compatible.
+        if offload_strategy in (
+            OffloadStrategy.LAYER_WISE,
+            OffloadStrategy.DISTRIBUTED_LAYER_WISE,
+            OffloadStrategy.SUBMODULE,
+        ):
+            # Layerwise and submodule host-weight paths can install the
+            # transformer without going through load_weights(), which is where
+            # the fusion and its completeness check live. Dense model-level CPU
+            # offload is installed only after ordinary loading and is compatible.
             remedy = (
                 "Serve VSA without offload."
                 if self.requires_vsa

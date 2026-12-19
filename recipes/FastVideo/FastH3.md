@@ -107,11 +107,12 @@ Choose the compatibility alias when the additional VAE staging is required for
 capacity; the two forms are not residency-equivalent.
 
 Model-level CPU offload uses the ordinary checkpoint loader, completes FastH3
-fusion and validation, and only then installs the offloader. Layer-mode
-configurations, including the legacy `--enable-layerwise-offload` and
-`--enable-distributed-layerwise-offload` aliases, continue to fail fast because
-their loading paths can bypass the fusion. VSA plus model-level CPU offload is
-also rejected until that combination receives its own device-level validation.
+fusion and validation, and only then installs the offloader. Layer-mode and
+submodule configurations, including `--enable-layerwise-offload`,
+`--enable-distributed-layerwise-offload`, and `--enable-submodule-offload`,
+continue to fail fast because their loading paths can bypass the fusion. VSA
+plus model-level CPU offload is also rejected until that combination receives
+its own device-level validation.
 
 When model-level CPU offload loads the base parameters on CPU, FastH3 computes
 each delta on the accelerator and copies the fused result back to the CPU
@@ -197,8 +198,9 @@ perceptual-quality parity with base H3.
 
 ## VSA adapter variants
 
-Use a server command without model-level or layerwise CPU offload. Do not
-retain `--enable-cpu-offload`, either layerwise-offload alias, or
+Use a server command without CPU offload. Do not retain
+`--enable-cpu-offload`, `--enable-layerwise-offload`,
+`--enable-distributed-layerwise-offload`, `--enable-submodule-offload`, or
 `--diffusion-offload-config` from an offloaded recipe.
 
 For a VSA adapter variant, download that variant's adapter file, install the

@@ -51,6 +51,7 @@ class _OffloadConfig:
     enable_cpu_offload: bool = False
     enable_layerwise_offload: bool = False
     enable_distributed_layerwise_offload: bool = False
+    enable_submodule_offload: bool = False
     diffusion_attention_backend: str = ""
     parallel_config: object | None = None
     diffusion_offload_config: dict[str, object] | None = None
@@ -492,6 +493,7 @@ def test_model_cpu_offload_remains_dense_only(offload_kwargs, tmp_path):
     [
         pytest.param(_OffloadConfig(enable_layerwise_offload=True), id="layerwise"),
         pytest.param(_OffloadConfig(enable_distributed_layerwise_offload=True), id="distributed-layerwise"),
+        pytest.param(_OffloadConfig(enable_submodule_offload=True), id="submodule"),
         pytest.param(
             _OffloadConfig(diffusion_offload_config={"mode": "layer", "components": ["dit"]}),
             id="compact-layerwise",
