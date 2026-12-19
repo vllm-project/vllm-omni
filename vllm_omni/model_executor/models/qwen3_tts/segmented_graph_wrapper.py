@@ -610,7 +610,7 @@ class CUDAGraphDecoderWrapper:
         caches: dict = {}
         static_input = torch.zeros(batch_size, self.num_quantizers, size, dtype=dtype, device=device)
         with torch.no_grad():
-            _ = self.decoder._decode_icl_first_chunk(static_input, caches, self.prefix_length)
+            _ = self.decoder._decode_icl_first_chunk(static_input, caches, self.prefix_length, suffix_only=True)
         torch.accelerator.synchronize(device)
 
         config = self.decoder.config
@@ -643,6 +643,7 @@ class CUDAGraphDecoderWrapper:
                     prefix_hidden_mask=prefix_hidden_mask,
                     prefix_attention_mask=prefix_attention_mask,
                     suffix_attention_mask=suffix_attention_mask,
+                    suffix_only=True,
                 )
 
         self.icl_prefix_states[batch_size] = {

@@ -1104,6 +1104,7 @@ class Qwen3TTSTokenizerV2Decoder(Qwen3TTSTokenizerV2DecoderPreTrainedModel):
         prefix_hidden_mask=None,
         prefix_attention_mask=None,
         suffix_attention_mask=None,
+        suffix_only: bool = False,
     ):
         # The CUDA graph path may left-pad a shorter request prefix to the
         # captured sliding-window length.  Keep the decoder's physical layout
@@ -1155,6 +1156,11 @@ class Qwen3TTSTokenizerV2Decoder(Qwen3TTSTokenizerV2DecoderPreTrainedModel):
         caches.update({"past_key_values": prefix_cache})
         caches.update({"prefix_hidden": prefix_hidden})
 
+        if suffix_only and self._time_major_stack is not None:
+            frames = codes.shape[-1] - prefix_frames
+            context = hidden[:, -(frames + _DOWNSTREAM_CONTEXT_FRAME) :]
+            wav = self._time_major_stack(context, full_frames=hidden.shape[1])
+            return wav[..., -frames * self.total_upsample :].clamp(min=-1, max=1)
         return self._conv_decode(hidden).clamp(min=-1, max=1)
 
     def _decode_xvec_first_chunk(self, codes: torch.Tensor, caches: dict) -> torch.Tensor:
