@@ -38,6 +38,7 @@ from vllm_omni.protocol.realtime.audio import convert_input_audio_to_pcm_f32
 from vllm_omni.protocol.realtime.errors import RealtimeProtocolError
 from vllm_omni.protocol.realtime.formats import (
     is_supported_realtime_input_format,
+    native_input_sample_rate,
     parse_realtime_audio_format,
 )
 from vllm_omni.protocol.realtime.items import validate_realtime_video_frames
@@ -225,9 +226,18 @@ def decode_audio_append(
     fmt, format_rate = parse_realtime_audio_format(
         event.get("format") or event.get("input_audio_format") or defaults.input_audio_format
     )
-    sample_rate_hz = (
-        event.get("sample_rate_hz") or event.get("sample_rate") or format_rate or defaults.input_sample_rate_hz
-    )
+    sample_rate_hz = event.get("sample_rate_hz") or event.get("sample_rate")
+    if sample_rate_hz is None:
+        sample_rate_hz = format_rate
+    if sample_rate_hz is None:
+        # The session rate only applies to an append that uses the session's own
+        # input encoding. An append that overrides the format without a rate
+        # falls back to that format's native rate (8 kHz for G.711, else 16 kHz),
+        # so a rate declared for another encoding never leaks into it.
+        if isinstance(fmt, str) and fmt == defaults.input_audio_format:
+            sample_rate_hz = defaults.input_sample_rate_hz
+        else:
+            sample_rate_hz = native_input_sample_rate(fmt)
     if not is_supported_realtime_input_format(fmt):
         raise RealtimeProtocolError(
             f"Unsupported input_audio_format: {fmt}",
