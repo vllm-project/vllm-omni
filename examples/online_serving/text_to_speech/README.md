@@ -905,6 +905,8 @@ Three model variants exposed via separate checkpoints:
 | Base | `Qwen/Qwen3-TTS-12Hz-1.7B-Base` | Voice cloning from a reference audio |
 
 Each variant ships smaller `0.6B` companions where available.
+The [single-L4 recipe](https://github.com/vllm-project/vllm-omni/blob/main/recipes/Qwen/Qwen3-TTS-L4.md)
+covers WAV generation and streaming latency for 0.6B CustomVoice on vLLM-Omni 0.34.0.
 
 For the three 1.7B variants on a single Ascend 910B3 64GB, see the
 [Ascend 910B3 recipe](https://github.com/vllm-project/vllm-omni/blob/main/recipes/Qwen/Qwen3-TTS-Ascend910B3.md).
