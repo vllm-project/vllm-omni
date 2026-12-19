@@ -83,27 +83,34 @@ uses [DeepSymm](https://github.com/intel/DeepSymm) through
   `precision="fp8_mixed"` by default, or `precision="fp8_mixed_hmt"` when
   `hmt=true`, and forwards the per-rank `valid_kv_lens` derived from
   `valid_kv_length`.
+- Explicit `SAGE_ATTN_3` with `variant="pure"` runs with
+  `precision="mxfp4"` by default, or `precision="mxfp4_hmt"` when `hmt=true`,
+  and forwards the per-rank `valid_kv_lens` derived from `valid_kv_length`.
+  DeepSymm's `ring_attn_ipc_forward` does not accept a `bf16_scores` argument,
+  so pure-MXFP4 Ring SP uses DeepSymm's native MXFP4 score format/default;
+  `AttentionSpec.sage.bf16_scores` is not forwarded on this path.
 - Non-Sage/dense layers use `precision="bf16"` when DeepSymm is available and
   the inputs are supported; otherwise the existing PyTorch SDPA XPU Ring
   fallback is used.
 - Explicit `SAGE_ATTN` and `SAGE_ATTN_3` Ring SP require DeepSymm. Missing
   `deep_symm` or ring symbols raise an error instead of silently falling back.
-- `SAGE_ATTN_3` Ring SP currently supports only `variant="hybrid"`; other V3
-  variants are rejected.
+- `SAGE_ATTN_3` Ring SP supports `variant="hybrid"` and `variant="pure"`;
+  `phhybrid` is not yet supported and is rejected.
 
 DeepSymm Ring SP constraints:
 
 - Targets Intel Xe3P and single-node XPU peer IPC; inference-only and
   non-causal.
-- `SAGE_ATTN` MXFP8 and `SAGE_ATTN_3` Hybrid (`fp8_mixed` / `fp8_mixed_hmt`)
-  require BF16 Q/K/V, batch size `1`, MHA (`Q` heads equal `KV` heads), head
-  dimension `128`, and the default softmax scale. Dropout, sliding window,
-  softcap, ALiBi, and attention masks are unsupported.
+- `SAGE_ATTN` MXFP8, `SAGE_ATTN_3` Hybrid (`fp8_mixed` / `fp8_mixed_hmt`), and
+  `SAGE_ATTN_3` Pure-MXFP4 (`mxfp4` / `mxfp4_hmt`) require BF16 Q/K/V, batch
+  size `1`, MHA (`Q` heads equal `KV` heads), head dimension `128`, and the
+  default softmax scale. Dropout, sliding window, softcap, ALiBi, and attention
+  masks are unsupported.
 - `SAGE_ATTN_3` Ring SP requires local `Q` and image `K/V` lengths to match.
   With front joint folding, local `Q` length must equal local image `K/V`
   length plus the joint length. Rectangular `Sq != Skv` inputs and head
-  dimension `256`, which single-card `SAGE_ATTN_3` supports, are not supported
-  by the DeepSymm prepared-MX ring path.
+  dimension `256`, which single-card Hybrid supports, are not supported by the
+  DeepSymm prepared-MX ring path.
 - `valid_kv_length` is partitioned across ring ranks for non-causal attention
   and is rejected with causal attention.
 - Front joint prefixes (`joint_strategy="front"`) are folded once into the
@@ -136,6 +143,16 @@ vllm-omni serve <model> --ring 4 \
 Set `hmt` to `true` to use `precision="fp8_mixed_hmt"` or to `false` to use
 `precision="fp8_mixed"`.
 
+Select `SAGE_ATTN_3` Pure-MXFP4 with Ring SP:
+
+```bash
+vllm-omni serve <model> --ring 4 \
+  --diffusion-attention-config '{"default": {"backend": "SAGE_ATTN_3", "sage": {"variant": "pure", "hmt": true}}}'
+```
+
+Set `hmt` to `true` to use `precision="mxfp4_hmt"` or to `false` to use
+`precision="mxfp4"`.
+
 `--ring` is equivalent to `--ring-degree`. DeepSymm transport settings are read
 before `deep_symm.ring_attn` is imported:
 
@@ -157,12 +174,8 @@ On Intel XPU:
 
 - **Intel Xe3P**: `SAGE_ATTN_3` uses [DeepKLOX](https://github.com/intel/DeepKLOX)
   SageAttention V3 with two selectable variants:
-  - **Hybrid** (`variant="hybrid"`, the default; `deepklox.sageattn_v3_hybrid`):
-    MXFP4 Q/K and MXFP8 P/V, with head dimensions `128` or `256` (subject to
-    the head dimensions compiled into the installed DeepKLOX build).
-  - **Pure-MXFP4** (`variant="pure"`; `deepklox.sageattn_v3`): MXFP4 Q/K and
-    MXFP4 P/V, with head dimension `128` only. An optional `bf16_scores` flag
-    (default `false`) selects BF16 score accumulation instead of FP32 scores.
+    - **Hybrid** (`variant="hybrid"`, the default; `deepklox.sageattn_v3_hybrid`): MXFP4 Q/K and MXFP8 P/V, with head dimensions `128` or `256` (subject to the head dimensions compiled into the installed DeepKLOX build).
+    - **Pure-MXFP4** (`variant="pure"`; `deepklox.sageattn_v3`): MXFP4 Q/K and MXFP4 P/V, with head dimension `128` only. An optional `bf16_scores` flag (default `false`) selects BF16 score accumulation instead of FP32 scores.
 
   Both variants accept BF16 inputs with batch size `1`, MHA
   (`num_heads == num_kv_heads`), and non-causal attention, and support
@@ -250,7 +263,10 @@ explicitly to DeepKLOX.
 
 For multi-card Ring SP on Intel Xe3P, `SAGE_ATTN_3` Hybrid uses DeepSymm with
 `precision="fp8_mixed"` (`hmt=false`) or `precision="fp8_mixed_hmt"`
-(`hmt=true`). See
+(`hmt=true`), and `SAGE_ATTN_3` Pure-MXFP4 uses `precision="mxfp4"`
+(`hmt=false`) or `precision="mxfp4_hmt"` (`hmt=true`). Ring pure-MXFP4 uses
+DeepSymm's native MXFP4 score format/default; `bf16_scores` is not forwarded
+because `ring_attn_ipc_forward` does not accept it. See
 [Intel XPU (Xe3P) Ring Sequence Parallelism](#intel-xpu-xe3p-ring-sequence-parallelism)
 for Ring SP usage and constraints.
 

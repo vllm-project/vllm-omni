@@ -18,8 +18,8 @@ import torch
 _DEEPSYMM_RING_MODULE = "deep_symm.ring_attn"
 _DEEPSYMM_NATIVE_RING_SYMBOLS = ("ring_attn_ipc_get_handle", "ring_attn_ipc_p2p_copy_wait")
 _VALID_QK_ROTATIONS = ("auto", "rh128", "none")
-_VALID_SAGE_V3_RING_VARIANTS = ("hybrid",)
-_PREPARED_MX_RING_PRECISIONS = ("mxfp8", "fp8_mixed", "fp8_mixed_hmt")
+_VALID_SAGE_V3_RING_VARIANTS = ("hybrid", "pure")
+_PREPARED_MX_RING_PRECISIONS = ("mxfp8", "fp8_mixed", "fp8_mixed_hmt", "mxfp4", "mxfp4_hmt")
 _RING_PRECISIONS = ("bf16", *_PREPARED_MX_RING_PRECISIONS)
 
 DeepsymmRingForward = Callable[..., Any]
@@ -77,7 +77,28 @@ def _resolve_ring_process_group(process_group_key: int) -> object | None:
     return entry
 
 
-def resolve_deepsymm_precision(backend_pref: str | None, *, hmt: bool = False) -> str:
+def _normalize_sage_v3_ring_variant(variant: object) -> str:
+    if not isinstance(variant, str) or variant.lower() not in _VALID_SAGE_V3_RING_VARIANTS:
+        raise ValueError(
+            f"SAGE_ATTN_3 ring: unsupported sage_variant={variant!r}; "
+            f"Ring SP currently supports only {list(_VALID_SAGE_V3_RING_VARIANTS)} "
+            "(phhybrid is not yet supported)."
+        )
+    return variant.lower()
+
+
+def _sage_attn3_ring_precision(variant: str, hmt: bool) -> str:
+    if variant == "pure":
+        return "mxfp4_hmt" if hmt else "mxfp4"
+    return "fp8_mixed_hmt" if hmt else "fp8_mixed"
+
+
+def resolve_deepsymm_precision(
+    backend_pref: str | None,
+    *,
+    hmt: bool = False,
+    variant: str = "hybrid",
+) -> str:
     """Map an attention backend preference to a DeepSymm ring precision."""
     if backend_pref is None:
         return "bf16"
@@ -87,7 +108,7 @@ def resolve_deepsymm_precision(backend_pref: str | None, *, hmt: bool = False) -
     if backend == "sage_attn_3":
         if not isinstance(hmt, bool):
             raise ValueError(f"SAGE_ATTN_3 ring: sage_hmt must be a boolean, got {hmt!r}.")
-        return "fp8_mixed_hmt" if hmt else "fp8_mixed"
+        return _sage_attn3_ring_precision(_normalize_sage_v3_ring_variant(variant), hmt)
     return "bf16"
 
 
@@ -117,22 +138,24 @@ def resolve_deepsymm_ring_config(
     backend_kwargs: Mapping[str, Any] | None = None,
     attn_spec: object | None = None,
 ) -> DeepsymmRingConfig:
-    """Map the selected backend and per-layer Sage options to DeepSymm ring options."""
+    """Map the selected backend and per-layer Sage options to DeepSymm ring options.
+
+    DeepSymm's ``ring_attn_ipc_forward`` does not accept a ``bf16_scores`` argument,
+    so pure-MXFP4 Ring SP uses DeepSymm's native MXFP4 score format.
+    """
     backend = backend_pref.lower() if backend_pref is not None else None
     if backend == "sage_attn_3":
         default_variant, default_hmt = _sage_v3_spec_defaults(attn_spec)
         kwargs = dict(backend_kwargs or {})
-        variant = kwargs.get("sage_variant", default_variant)
-        if not isinstance(variant, str) or variant.lower() not in _VALID_SAGE_V3_RING_VARIANTS:
-            raise ValueError(
-                f"SAGE_ATTN_3 ring: unsupported sage_variant={variant!r}; "
-                f"Ring SP currently supports only {list(_VALID_SAGE_V3_RING_VARIANTS)} "
-                "(pure and phhybrid are not yet supported)."
-            )
+        variant = _normalize_sage_v3_ring_variant(kwargs.get("sage_variant", default_variant))
         hmt = kwargs.get("sage_hmt", default_hmt)
         if not isinstance(hmt, bool):
             raise ValueError(f"SAGE_ATTN_3 ring: sage_hmt must be a boolean, got {hmt!r}.")
-        return DeepsymmRingConfig(precision=resolve_deepsymm_precision("SAGE_ATTN_3", hmt=hmt))
+        if "sage_bf16_scores" in kwargs and not isinstance(kwargs["sage_bf16_scores"], bool):
+            raise ValueError(
+                f"SAGE_ATTN_3 ring: sage_bf16_scores must be a boolean, got {kwargs['sage_bf16_scores']!r}."
+            )
+        return DeepsymmRingConfig(precision=_sage_attn3_ring_precision(variant, hmt))
 
     precision = resolve_deepsymm_precision(backend)
     if precision != "mxfp8":

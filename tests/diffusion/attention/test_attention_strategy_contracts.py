@@ -303,6 +303,10 @@ def test_ring_strategy_rejects_presets_the_ring_runner_cannot_execute(local_atte
         ),
         ("SAGE_ATTN_3", "SAGE_ATTN_3"),
         ("SAGE_ATTN_3", {"backend": "SAGE_ATTN_3", "sage": {"variant": "hybrid", "hmt": True}}),
+        (
+            "SAGE_ATTN_3",
+            {"backend": "SAGE_ATTN_3", "sage": {"variant": "pure", "hmt": True, "bf16_scores": True}},
+        ),
     ],
 )
 def test_ring_strategy_admits_sage_attn(local_attention, monkeypatch, backend, preset):
@@ -326,18 +330,25 @@ def test_ring_strategy_admits_sage_attn(local_attention, monkeypatch, backend, p
             assert executor.ring_runner.backend_kwargs["sage_smooth_v"] is False
             assert executor.ring_runner.backend_kwargs["sage_rotation_seed"] == 7
         else:
-            assert executor.ring_runner.backend_kwargs == {"sage_variant": "hybrid", "sage_hmt": True}
+            sage_options = preset["sage"]
+            expected_kwargs = {
+                "sage_variant": sage_options["variant"],
+                "sage_hmt": sage_options["hmt"],
+            }
+            if sage_options["variant"] == "pure":
+                expected_kwargs["sage_bf16_scores"] = sage_options.get("bf16_scores", False)
+            assert executor.ring_runner.backend_kwargs == expected_kwargs
         assert executor.attn_spec.sage is not None
 
 
-@pytest.mark.parametrize("variant", ["pure", "phhybrid"])
-def test_ring_strategy_rejects_non_hybrid_sage_attn3_variants(variant):
+@pytest.mark.parametrize(("variant", "allowed"), [("hybrid", True), ("pure", True), ("phhybrid", False)])
+def test_ring_strategy_sage_attn3_variant_gate(variant, allowed):
     from vllm_omni.diffusion.data import AttentionSpec, SageAttnSpec
 
     spec = AttentionSpec(backend="SAGE_ATTN_3", sage=SageAttnSpec(variant="hybrid"))
     assert spec.sage is not None
     spec.sage.variant = variant
-    assert layer_mod._ring_attention_spec_allowed(spec) is False
+    assert layer_mod._ring_attention_spec_allowed(spec) is allowed
 
 
 def test_strategy_admits_pure_tp():
