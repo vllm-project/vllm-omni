@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+from textwrap import dedent
+
 import pytest
 import torch
 import torch.nn as nn
@@ -20,6 +22,56 @@ from vllm_omni.diffusion.models.minimax_h3.ops.vae.audio_fast import (
 from vllm_omni.diffusion.models.minimax_h3.vae import MiniMaxH3AudioVAE, _AudioVAEDeterminismContext
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
+
+
+@pytest.mark.parametrize("script_available", [False, True])
+def test_audio_vae_loads_dac_activations_with_optional_torchscript(tmp_path, monkeypatch, script_available):
+    scripted = []
+
+    def script(fn):
+        scripted.append(fn.__name__)
+        return fn
+
+    if script_available:
+        monkeypatch.setattr(torch.jit, "script", script, raising=False)
+    else:
+        monkeypatch.delattr(torch.jit, "script", raising=False)
+
+    for filename, name, operation in (
+        ("dac_activations.py", "snakebeta", "x + 1"),
+        ("dac_audio_vae.py", "snake", "x * 2"),
+    ):
+        (tmp_path / filename).write_text(
+            f"import torch\n\n@torch.jit.script\ndef {name}(x):\n    return {operation}\n",
+            encoding="utf-8",
+        )
+    (tmp_path / "minimax_h3_audio_vae.py").write_text(
+        dedent("""\
+            from torch import nn
+            from .dac_activations import snakebeta
+            from .dac_audio_vae import snake
+
+            class MiniMaxH3AudioVAE(nn.Module):
+                @classmethod
+                def from_pretrained(cls, path):
+                    model = cls()
+                    model.checkpoint_path = path
+                    return model
+
+                def forward(self, x):
+                    return snake(snakebeta(x))
+            """),
+        encoding="utf-8",
+    )
+    config = {"auto_map": {"AutoModel": "minimax_h3_audio_vae.MiniMaxH3AudioVAE"}}
+    model = vae_module._load_remote_component(str(tmp_path), config, trust_remote_code=True)
+
+    torch.testing.assert_close(model(torch.tensor([2.0])), torch.tensor([6.0]))
+    assert model.checkpoint_path == str(tmp_path)
+    assert scripted == (["snakebeta", "snake"] if script_available else [])
+    assert hasattr(torch.jit, "script") is script_available
+    for filename in ("dac_activations.py", "dac_audio_vae.py"):
+        assert "@torch.jit.script" in (tmp_path / filename).read_text(encoding="utf-8")
 
 
 def _graph_executor_optimize() -> bool:
