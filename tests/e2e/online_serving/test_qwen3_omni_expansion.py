@@ -9,11 +9,13 @@ import os
 import pytest
 
 from tests.helpers.backend_logs import assert_mm_encoder_backend
+from tests.helpers.hardware import get_runtime_resource_label
 from tests.helpers.mark import hardware_test
 from tests.helpers.media import generate_synthetic_audio, generate_synthetic_image, generate_synthetic_video
 from tests.helpers.runtime import OmniServerParams, dummy_messages_from_mix_data
 from tests.helpers.stage_config import get_deploy_config_path, modify_stage_config
 from vllm_omni.benchmarks.data_modules.seed_tts_dataset import SEED_TTS_DEFAULT_OMNI_SYSTEM_PROMPT
+from vllm_omni.platforms import current_omni_platform
 
 pytestmark = [pytest.mark.full_model, pytest.mark.omni]
 
@@ -56,7 +58,19 @@ def get_batch_token_config(default_path):
     return modify_stage_config(
         default_path,
         updates={
-            "stages": {0: {"max_num_batched_tokens": 2048}, 1: {"max_num_batched_tokens": 2048}},
+            "stages": {
+                0: {
+                    "max_num_batched_tokens": 2048,
+                    # H100 only: vLLM 0.36 RC0 left less than the 6 GiB of KV cache needed
+                    # for a 65536-token context. Stage 2 shares this GPU and reserves 6%.
+                    **(
+                        {"gpu_memory_utilization.cuda": 0.93}
+                        if current_omni_platform.is_cuda() and get_runtime_resource_label() == "H100"
+                        else {}
+                    ),
+                },
+                1: {"max_num_batched_tokens": 2048},
+            },
         },
     )
 

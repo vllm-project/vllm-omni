@@ -2619,7 +2619,16 @@ async def test_real_renderer_preserves_exact_recoverable_capacity_rejection(mock
             raise AssertionError("completion rendering does not use chat messages")
 
     renderer = object.__new__(CpuRenderer)
-    renderer.model_config = mocker.Mock(spec=ModelConfig, max_model_len=20, encoder_config={}, is_encoder_decoder=False)
+    # `default_cmpl_tok_params` reads `runner_type` to decide whether output
+    # tokens share the budget; a generative stage leaves `max_output_tokens`
+    # unbounded, so the 20-token limit is the input bound this test asserts.
+    renderer.model_config = mocker.Mock(
+        spec=ModelConfig,
+        max_model_len=20,
+        encoder_config={},
+        is_encoder_decoder=False,
+        runner_type="generate",
+    )
     renderer.mm_processor = None
     renderer.tokenizer = TextTokenizer()
     processor = mocker.Mock(spec=InputProcessor, model_config=renderer.model_config, renderer=renderer)

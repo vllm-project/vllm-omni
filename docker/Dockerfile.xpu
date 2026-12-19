@@ -1,5 +1,5 @@
-# Target vLLM release: v0.35.0 at commit
-# 4cc0dd4cb95e7cbe783e2532778520cfda95b914, the same identity the CUDA and ROCm
+# Target vLLM release: v0.36.0rc1 at commit
+# 89a179d9749db0b58f34f7e2fc4e230d5a7051de, the same identity the CUDA and ROCm
 # builds use. Keep VLLM_VERSION and VLLM_COMMIT aligned with the target vLLM
 # release on every rebase, here and in .buildkite/intel/pipeline-intel.yml.
 #
@@ -20,7 +20,7 @@
 #
 # .buildkite/intel/scripts/run-xpu-test.sh automates that pull-then-build fallback.
 ARG VLLM_BASE_IMAGE=vllm/vllm-openai-xpu
-ARG VLLM_VERSION=v0.35.0
+ARG VLLM_VERSION=v0.36.0rc1
 ARG VLLM_BASE=${VLLM_BASE_IMAGE}:${VLLM_VERSION}
 
 FROM ${VLLM_BASE} AS vllm-omni
@@ -41,7 +41,7 @@ COPY . .
 ENV VLLM_OMNI_TARGET_DEVICE=xpu
 
 ARG VLLM_VERSION
-ARG VLLM_COMMIT=4cc0dd4cb95e7cbe783e2532778520cfda95b914
+ARG VLLM_COMMIT=89a179d9749db0b58f34f7e2fc4e230d5a7051de
 
 # Keep the base's vLLM, XPU Torch and Triton: they are listed at the versions
 # the base ships so the resolver checks Omni's requirements against them.

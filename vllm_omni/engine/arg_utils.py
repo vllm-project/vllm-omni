@@ -208,7 +208,7 @@ def register_omni_models_to_vllm():
 
 
 def _build_lmcache_connector_config(lmcache_config: dict) -> dict:
-    """Build a single LMCacheConnectorV1 config from omni_kv_config."""
+    """Build a single LMCache connector config from omni_kv_config."""
     lmcache_extra: dict = {}
     if isinstance(lmcache_config, dict):
         for key, value in lmcache_config.items():
@@ -219,7 +219,12 @@ def _build_lmcache_connector_config(lmcache_config: dict) -> dict:
     lmcache_extra.setdefault("lmcache.enable_hidden_state_cache", True)
     _warn_if_hidden_state_pool_undersized(lmcache_extra)
     return {
+        # Same connector name as upstream's registry entry, resolved through omni's
+        # module path: the wrapper answers lmcache's "was this request resumed from
+        # preemption?" check for the vLLM versions that dropped
+        # CachedRequestData.resumed_req_ids. See vllm_omni.engine.lmcache_connector.
         "kv_connector": "LMCacheConnectorV1",
+        "kv_connector_module_path": "vllm_omni.engine.lmcache_connector",
         "kv_role": "kv_both",
         "kv_connector_extra_config": lmcache_extra,
     }
@@ -311,6 +316,7 @@ def _map_offload_config(args: "OmniEngineArgs") -> None:
         kv_role = kv_store.get("kv_role", "kv_both")
         args.kv_transfer_config = KVTransferConfig(
             kv_connector=entry["kv_connector"],
+            kv_connector_module_path=entry.get("kv_connector_module_path"),
             kv_connector_extra_config=entry.get("kv_connector_extra_config", {}),
             kv_role=kv_role,
         )
