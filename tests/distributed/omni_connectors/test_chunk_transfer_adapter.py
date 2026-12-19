@@ -21,7 +21,7 @@ from tests.helpers.omni_scheduler import bind_omits_transfer_helpers
 from vllm_omni.core.sched.duplex_stage_work import set_request_perf_chunk
 from vllm_omni.core.sched.omni_ar_scheduler import OmniARScheduler
 from vllm_omni.core.sched.omni_generation_scheduler import OmniGenerationScheduler
-from vllm_omni.core.sched.omni_scheduler_mixin import OmniSchedulerMixin
+from vllm_omni.core.sched.omni_scheduler_mixin import OmniSchedulerMixin, _OmniWaitingQueue
 from vllm_omni.data_entry_keys import CodesStruct, MetaStruct, OmniPayload, OmniPayloadStruct
 from vllm_omni.distributed.omni_connectors.adapter import construct_next_stage_streaming_input_prompt
 from vllm_omni.distributed.omni_connectors.connectors.shm_connector import SharedMemoryConnector
@@ -4117,3 +4117,118 @@ def test_save_async_boundary_holds_generation_without_request_counter(build_adap
 
     assert len(adapter._pending_save_reqs) == queued_before + 1
     assert adapter._pending_save_reqs[-1]["request"] is follow_up
+
+
+@pytest.mark.parametrize("window", [0, 8])
+@pytest.mark.parametrize("policy", [SchedulingPolicy.FCFS, SchedulingPolicy.PRIORITY])
+def test_chunk_partition_preserves_queue_policy_and_ready_state(build_adapter, window, policy):
+    adapter, _ = build_adapter(stage_id=1, model_mode="generation", max_num_seqs=8, active_stream_window=window)
+    waiting = create_request_queue(policy)
+    requests = [
+        Request(f"w{i}", [1], SamplingParams(max_tokens=1), pooling_params=None, priority=3 - i) for i in range(4)
+    ]
+    for request in requests:
+        waiting.add_request(request)
+    ordered = list(waiting)
+    ready, pending, arrived, exhausted = ordered
+    adapter.requests_with_ready_chunks.add(ready.request_id)
+    arrived.status = RequestStatus.WAITING_FOR_CHUNK
+    adapter._finished_load_reqs.add(arrived.request_id)
+    adapter._waiting_since[arrived.request_id] = 1
+    adapter.upstream_exhausted_requests.add(exhausted.request_id)
+    adapter.load_async = Mock()
+
+    adapter.process_pending_chunks(waiting, [])
+
+    assert list(waiting) == [ready, arrived, exhausted]
+    assert list(adapter.waiting_for_chunk_waiting_requests) == [pending]
+    assert pending.status == RequestStatus.WAITING_FOR_CHUNK
+    assert arrived.status == RequestStatus.WAITING
+    assert adapter.requests_with_ready_chunks == {ready.request_id, arrived.request_id}
+    assert not adapter._finished_load_reqs
+    assert set(adapter._waiting_since) == {pending.request_id}
+    adapter.load_async.assert_called_once_with(pending)
+    adapter.restore_queues(waiting, [])
+    assert list(waiting) == (ordered if policy == SchedulingPolicy.PRIORITY else [ready, arrived, exhausted, pending])
+
+
+@pytest.mark.parametrize("window", [0, 8])
+def test_running_chunk_partition_bulk_parking_and_replaced_prompts(build_adapter, window):
+    class RunningQueue(list):
+        def remove(self, request):
+            pytest.fail("per-request scan of the running queue")
+
+    adapter, _ = build_adapter(stage_id=1, model_mode="generation", max_num_seqs=8, active_stream_window=window)
+    waiting = create_request_queue(SchedulingPolicy.FCFS)
+    running = RunningQueue(_req(f"r{i}", RequestStatus.RUNNING) for i in range(6))
+    first, parked, replaced, second, pending, last = running
+    adapter.requests_with_ready_chunks.update(req.request_id for req in (first, replaced, second, last))
+    adapter.replaced_streaming_prompt_ids.add(replaced.request_id)
+    adapter.load_async = Mock()
+    adapter.process_pending_chunks(waiting, running)
+    assert running == [first, second, last]
+    assert list(waiting) == [replaced]
+    assert replaced.status == RequestStatus.WAITING
+    assert list(adapter.waiting_for_chunk_running_requests) == [parked, pending]
+    assert adapter.load_async.call_args_list == [call(parked), call(pending)]
+    adapter.restore_queues(waiting, running)
+    assert running == [first, second, last, parked, pending]
+
+
+def test_window_preserves_held_running_restore_order(build_adapter):
+    class RunningQueue(list):
+        def pop(self, index=-1):
+            pytest.fail("per-request indexed deletion")
+
+    adapter, _ = build_adapter(stage_id=1, model_mode="generation", max_num_seqs=4, active_stream_window=2)
+    waiting = create_request_queue(SchedulingPolicy.FCFS)
+    running = RunningQueue(_req(f"r{i}", RequestStatus.RUNNING) for i in range(4))
+    first, second, third, fourth = running
+    adapter._active_streams.update({second.request_id: second, fourth.request_id: fourth})
+    adapter.requests_with_ready_chunks.update({second.request_id, fourth.request_id})
+    adapter.process_pending_chunks(waiting, running)
+    assert running == [second, fourth]
+    assert list(adapter._held_non_active) == [third, first]
+    adapter.restore_queues(waiting, running)
+    assert running == [second, fourth, third, first]
+
+
+@pytest.mark.parametrize("window", [0, 8])
+@pytest.mark.parametrize("policy", [SchedulingPolicy.FCFS, SchedulingPolicy.PRIORITY])
+def test_chunk_parking_across_scheduler_waiting_queues(build_adapter, mocker, policy, window):
+    adapter, _ = build_adapter(stage_id=1, model_mode="generation", max_num_seqs=8, active_stream_window=window)
+    scheduler = VLLMScheduler.__new__(VLLMScheduler)
+    scheduler.connector = None
+    scheduler.waiting = create_request_queue(policy)
+    scheduler.kv_holding_waiting = create_request_queue(policy)
+    scheduler.deferred_waiting = set()
+    waiting = _OmniWaitingQueue(scheduler)
+    batch_remove = mocker.spy(waiting, "remove_requests")
+    items = [Request(str(i), [1, 2], SamplingParams(max_tokens=1), pooling_params=None, priority=i) for i in range(6)]
+    kv_ready, kv_pending, remote, fresh_ready, fresh_pending, grammar = items
+    kv_ready.num_computed_tokens = kv_pending.num_computed_tokens = 1
+    remote.status = RequestStatus.WAITING_FOR_REMOTE_KVS
+    grammar.status = RequestStatus.WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR
+    for request in items:
+        waiting.add_request(request)
+    scheduler.requests = {request.request_id: request for request in items}
+    scheduler.deferred_waiting.update([kv_pending, fresh_pending])
+    adapter.requests_with_ready_chunks.update([kv_ready.request_id, fresh_ready.request_id])
+    adapter.load_async = Mock()
+
+    adapter.process_pending_chunks(waiting, [], scheduler_requests=scheduler.requests)
+
+    assert list(scheduler.kv_holding_waiting) == [kv_ready, remote]
+    assert list(scheduler.waiting) == [fresh_ready, grammar]
+    assert scheduler.deferred_waiting == {remote, grammar}
+    assert list(waiting) == [kv_ready, fresh_ready]
+    assert adapter.load_async.call_args_list == [call(kv_pending), call(fresh_pending)]
+    assert list(adapter.waiting_for_chunk_waiting_requests) == [kv_pending, fresh_pending]
+    batch_remove.assert_called_once_with([kv_pending, fresh_pending])
+    del scheduler.requests[fresh_pending.request_id]
+    adapter.restore_queues(waiting, [], scheduler_requests=scheduler.requests)
+    assert list(waiting) == [kv_ready, kv_pending, fresh_ready]
+    assert scheduler.deferred_waiting == {remote, grammar}
+    assert list(scheduler.waiting) == [fresh_ready, grammar]
+    assert kv_pending in scheduler.kv_holding_waiting
+    assert fresh_pending.request_id not in adapter._waiting_since
