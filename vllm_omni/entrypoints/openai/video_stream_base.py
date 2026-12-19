@@ -45,6 +45,7 @@ from fastapi import WebSocket, WebSocketDisconnect
 from pydantic import BaseModel, Field, ValidationError
 from vllm.logger import init_logger
 from vllm.multimodal.image import open_image
+from vllm.sampling_params import RequestOutputKind
 
 from vllm_omni.entrypoints.openai import video_stream_envs
 from vllm_omni.entrypoints.openai.stage_params import to_sampling_params_list
@@ -985,6 +986,10 @@ class OmniStreamingVideoHandler:
             # Default and explicit sampling parameters use DELTA audio outputs.
             audio_chunks_drained = 0
             previous_text = ""
+            # Omitted params become DELTA in AsyncOmni.generate. Explicit
+            # params were coerced to DELTA before this turn. A stage that is
+            # still CUMULATIVE keeps snapshot prefix-stripping.
+            text_is_delta = self._streaming_text_is_delta(sampling_kwargs.get("sampling_params_list"))
             interrupted = False
             frames_consumed_sent = False
             t_start = _time.monotonic()
@@ -1081,6 +1086,7 @@ class OmniStreamingVideoHandler:
                         delta_text, previous_text = self._extract_text_delta(
                             output,
                             previous_text,
+                            is_delta=text_is_delta,
                         )
                         if delta_text:
                             if t_first_text is None:
@@ -1288,11 +1294,43 @@ class OmniStreamingVideoHandler:
         return resp.audio_data
 
     @staticmethod
+    def _streaming_text_is_delta(sampling_params_list: list[Any] | None) -> bool:
+        """Whether this turn's text chunks are incremental pieces.
+
+        ``AsyncOmni.generate`` coerces omitted sampling params to
+        ``RequestOutputKind.DELTA`` (``allow_delta_coercion=True``). Explicit
+        params are coerced the same way, before ``generate``, when this
+        WebSocket streams. vLLM then puts only the new characters in
+        ``CompletionOutput.text``.
+
+        A stage that is still ``CUMULATIVE`` sends the full text so far.
+        Those snapshots still need prefix stripping. ``FINAL_ONLY`` emits one
+        complete string, which appends correctly when nothing preceded it.
+        """
+        if not sampling_params_list:
+            return True
+        for params in sampling_params_list:
+            if getattr(params, "output_kind", None) == RequestOutputKind.CUMULATIVE:
+                return False
+        return True
+
+    @staticmethod
     def _extract_text_delta(
         result: OmniRequestOutput,
         previous_text: str,
+        *,
+        is_delta: bool,
     ) -> tuple[str, str]:
-        """Extract incremental text delta from OmniRequestOutput."""
+        """Return ``(new text, updated accumulated text)``.
+
+        In ``DELTA`` mode each chunk is already only the new piece. A chunk
+        that starts with, or equals, the previous piece is still new text:
+        prefix stripping drops a repeated word such as ``" very"`` then
+        ``" very"``, and it also truncates a later delta that merely shares
+        that prefix (``" a"`` then ``" apple"``).
+
+        ``is_delta=False`` keeps prefix stripping for cumulative snapshots.
+        """
         if result.final_output_type != "text":
             return "", previous_text
 
@@ -1308,6 +1346,8 @@ class OmniStreamingVideoHandler:
         if not isinstance(text, str) or not text:
             return "", previous_text
 
+        if is_delta:
+            return text, previous_text + text
         if text.startswith(previous_text):
             return text[len(previous_text) :], text
         return text, text
