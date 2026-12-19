@@ -6,10 +6,23 @@ using either backend in production.
 
 ## `SAGE_ATTN`
 
-`SAGE_ATTN` uses SageAttention 2.2 with INT8-quantized attention and FP16
-accumulation.
+On CUDA, `SAGE_ATTN` uses SageAttention 2.2 with INT8-quantized attention and
+FP16 accumulation.
+
+On Intel XPU:
+
+- **Intel Xe3P**: `SAGE_ATTN` uses [DeepKLOX](https://github.com/intel/DeepKLOX)
+  SageAttention V2 **MXFP8** (`deepklox.sageattn(precision="mxfp8")`) with
+  native BF16/FP16 I/O, GQA, causal and non-causal attention, `valid_kv_length`
+  prefix slicing, and full `torch.compile` support via an opaque custom op.
+  Supported head sizes are `64`, `128`, and `256` (subject to the head sizes
+  compiled into the installed DeepKLOX build).
+- **Intel Xe2 (Arc B-series)**: `SAGE_ATTN` continues to use `auto-round-lib`
+  (`auto_round_kernel.sagev1`).
 
 ### Installation
+
+#### CUDA
 
 Install SageAttention into the same environment as vLLM-Omni:
 
@@ -26,11 +39,94 @@ Verify the installation:
 python -c "import sageattention; print(sageattention.__file__)"
 ```
 
-Select it globally:
+#### Intel XPU (Xe3P)
+
+Install [DeepKLOX](https://github.com/intel/DeepKLOX) with SageAttention V2
+enabled into the same environment as vLLM-Omni, then verify:
+
+```bash
+python -c "import deepklox; print(deepklox.__file__, hasattr(deepklox._C, 'sageattn_v2'))"
+```
+
+#### Intel XPU (Xe2)
+
+```bash
+pip install auto-round-lib
+```
+
+### Usage
+
+Select `SAGE_ATTN` globally:
 
 ```bash
 vllm-omni serve <model> --diffusion-attention-backend SAGE_ATTN
 ```
+
+On Intel XPU (Xe3P), you can tune MXFP8 numerics through `AttentionSpec.sage`
+(`qk_rotation`: `"auto"`, `"rh128"`, or `"none"`; `smooth_v`: `true`/`false`;
+`rotation_seed`: integer):
+
+```bash
+vllm-omni serve <model> \
+  --diffusion-attention-config '{"default": {"backend": "SAGE_ATTN", "sage": {"qk_rotation": "auto", "smooth_v": true}}}'
+```
+
+### Intel XPU (Xe3P) Ring Sequence Parallelism
+
+Multi-card Ring SP (`--ring` / `--ring-degree` greater than `1`) on Intel Xe3P
+uses [DeepSymm](https://github.com/intel/DeepSymm) through
+`deep_symm.ring_attn.ring_attn_ipc_forward`:
+
+- Explicit `SAGE_ATTN` runs with `precision="mxfp8"` and forwards `smooth_v`,
+  `qk_rotation`, and `rotation_seed` from `AttentionSpec.sage`.
+- Non-Sage/dense layers use `precision="bf16"` when DeepSymm is available and
+  the inputs are supported; otherwise the existing PyTorch SDPA XPU Ring
+  fallback is used.
+- Explicit `SAGE_ATTN` Ring SP requires DeepSymm. Missing `deep_symm` or ring
+  symbols raise an error instead of silently falling back.
+- `SAGE_ATTN_3` Ring SP variants are not supported yet.
+
+DeepSymm Ring SP constraints:
+
+- Targets Intel Xe3P and single-node XPU peer IPC; inference-only and
+  non-causal.
+- `SAGE_ATTN` MXFP8 requires BF16 Q/K/V, batch size `1`, MHA (`Q` heads equal
+  `KV` heads), head dimension `128`, and the default softmax scale. Dropout,
+  sliding window, softcap, ALiBi, and attention masks are unsupported.
+- `valid_kv_length` is partitioned across ring ranks for non-causal attention
+  and is rejected with causal attention.
+- Front joint prefixes (`joint_strategy="front"`) are folded once into the
+  padded K/V ring blocks, so each query attends to the joint prefix exactly
+  once. Joint K/V must be replicated (`joint_sharded=False`);
+  `joint_strategy="rear"` is rejected for DeepSymm.
+
+Build DeepSymm with ring attention enabled (`DEEPSYMM_ENABLE_RING_ATTN=1`)
+and install it into the same environment as vLLM-Omni, then verify the public
+API:
+
+```bash
+python -c "from deep_symm.ring_attn import ring_attn_ipc_forward, ring_attn_ipc_clear_cache; print('ok')"
+```
+
+Select `SAGE_ATTN` with Ring SP:
+
+```bash
+vllm-omni serve <model> --ring 4 \
+  --diffusion-attention-config '{"default": {"backend": "SAGE_ATTN", "sage": {"qk_rotation": "auto", "smooth_v": true, "rotation_seed": 42}}}'
+```
+
+`--ring` is equivalent to `--ring-degree`. DeepSymm transport settings are read
+before `deep_symm.ring_attn` is imported:
+
+- `IPC_CE_WRITE=1` (default) uses producer-initiated writes; set `IPC_CE_WRITE=0`
+  for receiver-initiated reads.
+- `DEEPSYMM_RING_IPC_TIMEOUT_MS` sets the positive control-path timeout.
+- `DEEPSYMM_RING_RUN_ID` adds a launch-specific ID to IPC names.
+
+When DeepSymm Ring is loaded, `DiffusionWorker.sleep` and
+`DiffusionWorker.shutdown` call `ring_attn_ipc_clear_cache()` on all ranks
+before process-group teardown so cached IPC mappings are released between
+requests and across sleep/wake cycles.
 
 ## `SAGE_ATTN_3`
 

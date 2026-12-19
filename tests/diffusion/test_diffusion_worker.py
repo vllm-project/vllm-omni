@@ -10,6 +10,10 @@ This module tests the DiffusionWorker implementation:
 - shutdown: Releasing collective resources before process groups
 """
 
+import sys
+import types
+from types import SimpleNamespace
+
 import pytest
 import torch
 from pytest_mock import MockerFixture
@@ -333,6 +337,64 @@ class TestDiffusionWorkerShutdown:
         destroy = mocker.patch("vllm_omni.diffusion.worker.diffusion_worker.destroy_distributed_env")
         worker.shutdown()
         destroy.assert_called_once_with()
+
+    def test_clears_deepsymm_ring_cache_before_process_groups(self, mocker: MockerFixture, monkeypatch):
+        worker = DiffusionWorker.__new__(DiffusionWorker)
+        worker.model_runner = None
+        events = []
+        ring_module = types.ModuleType("deep_symm.ring_attn")
+        setattr(ring_module, "ring_attn_ipc_clear_cache", lambda: events.append("deepsymm"))
+        monkeypatch.setitem(sys.modules, "deep_symm.ring_attn", ring_module)
+        mocker.patch(
+            "vllm_omni.diffusion.distributed.a2a_permute.clear_a2a_permute_workspaces",
+            side_effect=lambda: events.append("workspace"),
+        )
+        mocker.patch(
+            "vllm_omni.diffusion.worker.diffusion_worker.destroy_distributed_env",
+            side_effect=lambda: events.append("process_groups"),
+        )
+
+        worker.shutdown()
+
+        assert events == ["workspace", "deepsymm", "process_groups"]
+
+    def test_shutdown_continues_when_deepsymm_cleanup_fails(self, mocker: MockerFixture):
+        worker = DiffusionWorker.__new__(DiffusionWorker)
+        worker.model_runner = None
+        mocker.patch(
+            "vllm_omni.diffusion.worker.diffusion_worker.clear_deepsymm_ring_cache_if_imported",
+            side_effect=RuntimeError("deepsymm cleanup failed"),
+        )
+        destroy = mocker.patch("vllm_omni.diffusion.worker.diffusion_worker.destroy_distributed_env")
+
+        worker.shutdown()
+
+        destroy.assert_called_once_with()
+
+
+@pytest.mark.cpu
+class TestDiffusionWorkerSleepDeepSymmTeardown:
+    def test_sleep_clears_deepsymm_ring_cache(self, mocker: MockerFixture):
+        worker = DiffusionWorker.__new__(DiffusionWorker)
+        worker.rank = 0
+        worker.model_runner = None
+        worker.od_config = SimpleNamespace(kv_transfer_config=None)
+        worker._sleep_saved_buffers = {}
+        allocator = mocker.Mock()
+        allocator.get_current_usage.return_value = 0
+        mocker.patch(
+            "vllm_omni.diffusion.worker.diffusion_worker._get_mem_allocator_instance",
+            return_value=allocator,
+        )
+        platform = mocker.patch("vllm_omni.diffusion.worker.diffusion_worker.current_omni_platform")
+        platform.get_free_memory.side_effect = [1, 2]
+        platform.get_device_total_memory.return_value = 10
+        clear = mocker.patch("vllm_omni.diffusion.worker.diffusion_worker.clear_deepsymm_ring_cache_if_imported")
+
+        assert worker.sleep(level=1) == 0
+
+        clear.assert_called_once_with()
+        allocator.sleep.assert_called_once_with(offload_tags=("weights",))
 
 
 @hardware_test(res={"cuda": "L4", "xpu": "B60"}, num_cards=1)
