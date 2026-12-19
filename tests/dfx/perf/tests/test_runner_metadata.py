@@ -787,6 +787,15 @@ def test_num_warmups_preserves_explicit_zero():
     assert _resolve_num_warmups({"num_warmups": 0}, default=4) == 0
 
 
+def test_tts_sweeps_report_streaming_metrics() -> None:
+    cases = json.loads(Path(__file__).with_name("test_tts.json").read_text(encoding="utf-8"))
+    for case in cases:
+        for sweep in case["benchmark_params"]:
+            metrics = sweep["percentile-metrics"].split(",")
+            assert metrics.count("audio_icl") == 1
+            assert metrics.count("audio_underrun") == 1
+
+
 def test_voxtral_and_chatterbox_perf_cases_are_removed():
     config_path = Path(__file__).with_name("test_tts.json")
     names = {case["test_name"] for case in json.loads(config_path.read_text(encoding="utf-8"))}

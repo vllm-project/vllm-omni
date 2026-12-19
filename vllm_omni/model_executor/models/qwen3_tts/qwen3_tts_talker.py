@@ -19,9 +19,11 @@ from vllm.logger import init_logger
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
 from vllm.model_executor.model_loader.default_loader import DefaultModelLoader
+from vllm.model_executor.model_loader.reload.types import WeightReloadValidator
 from vllm.model_executor.models.qwen3 import Qwen3Model
 from vllm.model_executor.models.utils import AutoWeightsLoader, PPMissingLayer, WeightsMapper, maybe_prefix
 from vllm.multimodal.audio import AudioResampler
+from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 
 from vllm_omni.data_entry_keys import OmniPayload, unflatten_payload
@@ -149,7 +151,7 @@ class Qwen3TTSTalkerResizeMLP(nn.Module):
 # ---------------------------------------------------------------------------
 
 
-class Qwen3TTSTalkerForConditionalGeneration(nn.Module):
+class Qwen3TTSTalkerForConditionalGeneration(nn.Module, WeightReloadValidator):
     """vLLM-AR talker with step-wise layer-0 codec decoding."""
 
     hf_to_vllm_mapper = WeightsMapper(
@@ -195,7 +197,7 @@ class Qwen3TTSTalkerForConditionalGeneration(nn.Module):
             apply_qwen3_tts_patches()
 
         self.vllm_config = vllm_config
-        self.model_path = vllm_config.model_config.model
+        model_path = vllm_config.model_config.model
         self.config: Qwen3TTSConfig = vllm_config.model_config.hf_config  # type: ignore[assignment]
         self.talker_config: Qwen3TTSTalkerConfig = self.config.talker_config
 
@@ -254,6 +256,7 @@ class Qwen3TTSTalkerForConditionalGeneration(nn.Module):
         self.stream_ref_context_frames = stream_ref_context_frames(vllm_config) if self.stream_decode else 0
         self.has_talker_mtp = True
         self.stream_decoder = None
+        self.stream_graph_batch_sizes: list[int] = []
         self.stream_graphs = None
         self.stream_prime_graphs = None
         # Power-of-two frame counts below the priming chunk: see prime_stream_decoder.
@@ -392,7 +395,7 @@ class Qwen3TTSTalkerForConditionalGeneration(nn.Module):
         self._embedding_dtype = model_dtype
 
         tokenizer_config = Qwen3TTSTokenizerV2Config.from_pretrained(
-            self.model_path,
+            model_path,
             subfolder="speech_tokenizer",
         )
         self.encoder = Qwen3TTSTokenizerV2Encoder._from_config(
@@ -404,10 +407,11 @@ class Qwen3TTSTalkerForConditionalGeneration(nn.Module):
         self._encoder_downsample_rate = int(tokenizer_config.encode_downsample_rate)
 
         self._encoder_feature_extractor = AutoFeatureExtractor.from_pretrained(
-            self.model_path,
+            model_path,
             subfolder="speech_tokenizer",
         )
 
+        self.has_speaker_weights = False
         self._speaker_cache = get_speaker_cache()
         raw_subtalker_sampling = getattr(vllm_config.model_config, "subtalker_sampling_params", None)
         self._subtalker_sampling_params: dict[str, Any] = (
@@ -427,7 +431,7 @@ class Qwen3TTSTalkerForConditionalGeneration(nn.Module):
         self._prompt_builder = Qwen3TTSPromptEmbedsBuilder(
             config=self.config,
             talker_config=self.talker_config,
-            model_path=self.model_path,
+            model_path=model_path,
             text_embedding=self.text_embedding,
             text_projection=self.text_projection,
             codec_embed=self.embed_input_ids,
@@ -1474,20 +1478,48 @@ class Qwen3TTSTalkerForConditionalGeneration(nn.Module):
         valid_code_lengths = [(int(wav.size) + downsample - 1) // downsample for wav in wavs]
 
         with torch.inference_mode():
-            encoded = self.encoder.encode(
-                input_values=input_values.unsqueeze(1),
-                num_quantizers=self._encoder_valid_num_quantizers,
-                return_dict=True,
+            inp_3d = input_values.unsqueeze(1)
+            runner = getattr(self, "mimi_graph_runner", None)
+            graph_codes = (
+                runner.maybe_encode(inp_3d, self._encoder_valid_num_quantizers) if runner is not None else None
             )
-
-        audio_codes = encoded.audio_codes[:, : self._encoder_valid_num_quantizers]
+            if graph_codes is not None:
+                audio_codes = graph_codes
+            else:
+                encoded = self.encoder.encode(
+                    input_values=inp_3d,
+                    num_quantizers=self._encoder_valid_num_quantizers,
+                    return_dict=True,
+                )
+                audio_codes = encoded.audio_codes[:, : self._encoder_valid_num_quantizers]
         return [
             code[:, : int(valid_len)].transpose(0, 1).to(dtype=torch.long).contiguous()
             for code, valid_len in zip(audio_codes, valid_code_lengths, strict=True)
         ]
 
+    def invalidate_reference_state(self) -> None:
+        from transformers.models.mimi.modeling_mimi import MimiEuclideanCodebook
+
+        self._prompt_builder.speaker_graph_runner = None
+        old_mimi_runner = getattr(self, "mimi_graph_runner", None)
+        if old_mimi_runner is not None:
+            old_mimi_runner.close()
+        self.mimi_graph_runner = None
+        self._prompt_builder.clear_weight_caches()
+        for module in self.encoder.modules():
+            if isinstance(module, MimiEuclideanCodebook) and hasattr(module, "_embed"):
+                module._embed = None
+
+    def validate_weight_reload(self) -> None:
+        self.invalidate_reference_state()
+
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
-        self._prompt_builder._projected_token_cache.clear()
+        self.invalidate_reference_state()
+        if self.stream_decode:
+            self.stream_graphs = None
+            self.stream_prime_graphs = None
+            self.stream_prime_pieces.clear()
+            self.stream_decoder = None
         # Consume talker weights, and conditionally consume speaker encoder
         # weights only if they are present in the checkpoint.
         speaker_weights: list[tuple[str, torch.Tensor]] = []
@@ -1515,8 +1547,9 @@ class Qwen3TTSTalkerForConditionalGeneration(nn.Module):
         # subfolder.  Skip decoder weights — the Talker only uses the
         # encoder for ref_audio encoding.
         model_loader = DefaultModelLoader(self.vllm_config.load_config)
+        model_path = self.vllm_config.model_config.model
         source = DefaultModelLoader.Source(
-            model_or_path=self.model_path,
+            model_or_path=model_path,
             revision=self.vllm_config.model_config.revision,
             subfolder="speech_tokenizer",
         )
@@ -1531,12 +1564,7 @@ class Qwen3TTSTalkerForConditionalGeneration(nn.Module):
         # are registered as buffers. Load them from the checkpoint
         # directly so the quantizer produces correct codes.
         encoder_buffers = dict(self.encoder.named_buffers())
-        source2 = DefaultModelLoader.Source(
-            model_or_path=self.model_path,
-            revision=self.vllm_config.model_config.revision,
-            subfolder="speech_tokenizer",
-        )
-        for name, tensor in model_loader._get_weights_iterator(source2):
+        for name, tensor in model_loader._get_weights_iterator(source):
             if not name.startswith("encoder."):
                 continue
             buf_name = name[len("encoder.") :]
@@ -1545,20 +1573,13 @@ class Qwen3TTSTalkerForConditionalGeneration(nn.Module):
                 loaded.add(name)
 
         device = self.vllm_config.device_config.device
-        self.encoder.to(device=device, dtype=torch.bfloat16)
-
-        self._init_runtime_buffers()
-        self._init_silence_mask()
+        self.encoder.to(device=device, dtype=torch.bfloat16).eval()
 
         logger.info("Loaded %d weights for Qwen3TTSTalkerForConditionalGeneration", len(loaded))
-        self._build_stacked_codec_embed()
-        # The table costs ~0.6 GB at 1.7B and is used by the fused MRv2 prefill path.
-        if self.stream_decode:
-            self._prompt_builder.build_projected_text_table()
         if talker_first_audio_enabled(self.vllm_config):
             from .first_frame_decoder import Qwen3TTSFirstFrameDecoder
 
-            self.first_frame_decoder = Qwen3TTSFirstFrameDecoder(self.model_path)
+            self.first_frame_decoder = Qwen3TTSFirstFrameDecoder(model_path)
             decoder_loaded = self.first_frame_decoder.load(self.vllm_config)
             loaded = set(loaded) | {f"first_frame_decoder.{name}" for name in decoder_loaded}
         elif self.stream_decode:
@@ -1567,14 +1588,81 @@ class Qwen3TTSTalkerForConditionalGeneration(nn.Module):
             from .first_frame_decoder import Qwen3TTSFirstFrameDecoder
             from .tokenizer_12hz.streaming_decoder import StreamingCodecDecoder
 
-            holder = Qwen3TTSFirstFrameDecoder(self.model_path)
+            holder = Qwen3TTSFirstFrameDecoder(model_path)
             decoder_loaded = holder.load(self.vllm_config)
             loaded = set(loaded) | {f"stream_decoder.{name}" for name in decoder_loaded}
             slots = int(self.vllm_config.scheduler_config.max_num_seqs)
             self.stream_decoder = StreamingCodecDecoder(holder.decoder, num_slots=slots, dtype=torch.bfloat16)
             self.stream_sample_rate = int(holder.sample_rate)
             logger.info("Qwen3-TTS Talker stream decode enabled (%d slots)", slots)
+
+        self.has_speaker_weights = bool(speaker_weights)
         return loaded
+
+    @torch.no_grad()
+    def process_weights_after_loading(self) -> None:
+        self._init_runtime_buffers()
+        self._init_silence_mask()
+        self._build_stacked_codec_embed()
+        if self.stream_decode:
+            self._prompt_builder.build_projected_text_table()
+            if self.stream_graph_batch_sizes:
+                self.capture_stream_decode_graphs(self.stream_graph_batch_sizes)
+        self.capture_reference_graphs(self.vllm_config.device_config.device)
+
+    def capture_reference_graphs(self, device: torch.device) -> None:
+        if self.vllm_config.model_config.enforce_eager or self.config.tts_model_type != "base":
+            return
+
+        if device.type == "npu":
+            from vllm_omni.platforms.npu.layers.mimi_encoder_graph import (
+                NPUMimiEncoderGraphRunner,
+            )
+
+            with torch.inference_mode():
+                self.mimi_graph_runner = NPUMimiEncoderGraphRunner.capture(self.encoder)
+            return
+
+        if device.type != "cuda" or not current_platform.is_cuda():
+            return
+
+        try:
+            from .mimi_encoder_graph import CUDAMimiEncoderGraphRunner
+
+            runner = CUDAMimiEncoderGraphRunner(
+                self.encoder,
+                device=device,
+                dtype=torch.bfloat16,
+                downsample_rate=self._encoder_downsample_rate,
+                num_quantizers=self._encoder_valid_num_quantizers,
+            )
+            runner.capture()
+            if runner.captured:
+                self.mimi_graph_runner = runner
+            else:
+                runner.close()
+        except (ImportError, RuntimeError, AttributeError, TypeError, ValueError) as exc:
+            self.mimi_graph_runner = None
+            logger.warning("Mimi reference encoder graph capture failed; falling back to eager: %s", exc)
+
+        if not self.has_speaker_weights:
+            return
+
+        try:
+            from .speaker_encoder_graph import ECAPASpeakerGraphRunner
+
+            spk_dtype = self._prompt_builder._embedding_dtype
+            self.speaker_encoder.to(device=device, dtype=spk_dtype).eval()
+            mel_dim = self.config.speaker_encoder_config.mel_dim
+            speaker_runner = ECAPASpeakerGraphRunner(
+                self.speaker_encoder, device=device, dtype=spk_dtype, mel_dim=mel_dim
+            )
+            speaker_runner.capture()
+            if speaker_runner.captured:
+                self._prompt_builder.speaker_graph_runner = speaker_runner
+        except (ImportError, RuntimeError, AttributeError, TypeError, ValueError) as exc:
+            self._prompt_builder.speaker_graph_runner = None
+            logger.warning("ECAPA speaker graph capture failed; falling back to eager: %s", exc)
 
     def capture_stream_decode_graphs(self, batch_sizes: list[int]) -> None:
         if self.stream_decoder is None or self.stream_graphs is not None:
@@ -1605,6 +1693,7 @@ class Qwen3TTSTalkerForConditionalGeneration(nn.Module):
                         self.stream_decoder, prime_sizes(piece), frames=piece, pool=self.stream_prime_graphs.pool
                     )
                     piece //= 2
+        self.stream_graph_batch_sizes = self.stream_graphs.sizes
         logger.info("Captured Talker stream decode graphs for batch sizes %s", self.stream_graphs.sizes)
         if self.stream_prime_graphs is not None:
             logger.info(
@@ -1663,10 +1752,17 @@ class Qwen3TTSTalkerForConditionalGeneration(nn.Module):
         embeds = self.code_predictor.get_input_embeddings()
         if not embeds:
             return
-        w = embeds[0].weight
-        self._stacked_codec_embed = torch.stack([e.weight.detach() for e in embeds], dim=0).to(
-            device=w.device, dtype=w.dtype
-        )
+        weights = [embed.weight.detach() for embed in embeds]
+        stacked = self._stacked_codec_embed
+        if stacked is None:
+            self._stacked_codec_embed = torch.stack(weights)
+            return
+
+        if stacked.shape != (len(weights), *weights[0].shape) or any(
+            weight.device != stacked.device or weight.dtype != stacked.dtype for weight in weights
+        ):
+            raise RuntimeError("Changing codec embedding shape, dtype or device requires a model restart")
+        torch.stack(weights, out=stacked)
 
     @torch.no_grad()
     def _init_silence_mask(self) -> None:
