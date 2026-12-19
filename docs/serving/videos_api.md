@@ -545,6 +545,15 @@ curl -s http://localhost:8091/v1/videos \
   loosely, so a Ref2VA continuation can start with a visible cut. Prefer T2VA
   or FL2VA continuations, which need the FL2VA partition (or a combined
   service).
+- `continuation_clock` (default `global`) sets where the window sits on the AV
+  timeline. `global` places it at its frame on the chain's timeline (a temporal
+  RoPE offset of `start * 5 / 3`); `window` starts the request's media
+  positions at zero, as for a standalone clip, while the hidden overlap, its
+  guide and the cached chain timeline stay the same. The offset moves the
+  target, every audio row, video references, latent guides and frame-indexed
+  guides together, so the two clocks differ only in the target's RoPE distance
+  to the text and to static image references. `window` requires
+  `continue_from` and cannot be combined with `long_video_mode=continuation`.
 - The returned length is the requested length rounded to whole 17-frame groups
   (`124` requests return 119 frames), because the hidden overlap occupies the
   first `17n+5` frames of the sampled window.

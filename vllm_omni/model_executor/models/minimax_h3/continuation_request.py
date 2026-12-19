@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from vllm_omni.errors import OmniClientError
+from vllm_omni.model_executor.models.minimax_h3.long_video import resolve_long_video_mode
 
 CONTINUE_FROM = "continue_from"
 CONTINUE_OVERLAP_FRAMES = "continue_overlap_frames"
@@ -52,3 +53,22 @@ def continuation_output_frames(requested_frames: int) -> int:
 def window_frame_index(index: int, overlap_frames: int) -> int:
     """Map an output frame index to the window; negative indices already count from the shared end."""
     return index + overlap_frames if index >= 0 else index
+
+
+CONTINUATION_CLOCK = "continuation_clock"
+CONTINUATION_CLOCKS = ("global", "window")
+
+
+def resolve_continuation_clock(extra: Mapping[str, Any], task: str) -> str:
+    clock = extra.get(CONTINUATION_CLOCK, "global")
+    if not isinstance(clock, str) or clock not in CONTINUATION_CLOCKS:
+        raise OmniClientError(f"MiniMax H3 continuation_clock must be one of {', '.join(CONTINUATION_CLOCKS)}")
+    if clock == "window":
+        if resolve_long_video_mode(extra, task) == "continuation":
+            raise OmniClientError(
+                "MiniMax H3 continuation_clock=window applies to continue_from requests, "
+                "not to long_video_mode=continuation"
+            )
+        if resolve_continuation_request(extra) is None:
+            raise OmniClientError("MiniMax H3 continuation_clock=window requires continue_from")
+    return clock
