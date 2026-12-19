@@ -149,6 +149,7 @@ from vllm_omni.engine.duplex.session.tool_calls import (
 from vllm_omni.engine.duplex.turn_detection import (
     TurnDetectionResult,
 )
+from vllm_omni.metrics.duplex_frame_timing import log_append_event
 from vllm_omni.metrics.stats import StageRequestStats
 from vllm_omni.protocol.duplex import CONVERTIBLE_INPUT_FORMATS, convert_input_audio_with_rate
 from vllm_omni.protocol.duplex.action_records import STATUS_TRUNCATED_CLOSE, STATUS_TRUNCATED_INTERRUPTION
@@ -2429,6 +2430,12 @@ class DuplexSessionRunner:
         if pcm_reservation.byte_count == 0:
             session.release_input_bytes(input_bytes)
         append_payload = pcm_reservation.payload
+        log_append_event(
+            session.session_id,
+            session.epoch,
+            pcm_reservation.byte_count,
+            session.capabilities.chunk_period_ms,
+        )
         await self._start_append(append_payload, final=False, pcm_reservation=pcm_reservation)
         if allow_emit:
             # Submit every eligible whole unit on either clock. Leaving a
