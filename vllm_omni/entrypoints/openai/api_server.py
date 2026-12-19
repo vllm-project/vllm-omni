@@ -29,7 +29,7 @@ import torch
 import uvloop
 import vllm.envs as envs
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile, WebSocket
-from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response, StreamingResponse
 from PIL import Image
 from starlette.datastructures import State
 from starlette.types import ASGIApp, Receive, Scope, Send
@@ -211,7 +211,13 @@ from vllm_omni.entrypoints.openai.stage_params import (
     get_default_sampling_params_list,
     resolve_diffusion_sampling_params,
 )
-from vllm_omni.entrypoints.openai.storage import STORAGE_MANAGER, FileStorageHandle
+from vllm_omni.entrypoints.openai.storage import (
+    STORAGE_MANAGER,
+    BackendLease,
+    FileStorageHandle,
+    StreamStorageHandle,
+    UrlStorageHandle,
+)
 from vllm_omni.entrypoints.openai.stores import VIDEO_STORE, VIDEO_TASKS
 from vllm_omni.entrypoints.openai.utils import get_stage_type
 from vllm_omni.entrypoints.openai.video.bodies.helpers import (
@@ -241,6 +247,7 @@ from vllm_omni.entrypoints.openai.video.generation.helpers import (
     _status_code_for_video_failure,
     validate_latent_continuation_source,
     video_response_from_request,
+    watch_remote_cancel,
 )
 from vllm_omni.entrypoints.openai.video.proxy_ingress import live_proxy_spec
 from vllm_omni.entrypoints.openai.video.segmentation.helpers import (
@@ -276,6 +283,8 @@ logger = init_logger(__name__)
 router = APIRouter()
 
 VIDEO_ABORT_TIMEOUT_S = ABORT_TIMEOUT_S
+_ORPHAN_RECONCILE_INTERVAL_SECONDS = 15.0
+_JOB_RECORD_PRUNE_INTERVAL_SECONDS = 300.0
 
 profiler_router = APIRouter()
 
@@ -536,6 +545,105 @@ async def omni_run_server_worker(
         # Start background processes
         await STORAGE_MANAGER.start(on_expire=VIDEO_STORE.remove_many)
         server_lifecycle.push_async_callback(STORAGE_MANAGER.stop)
+        # TTL sweeping is destructive, so it only runs on the maintenance
+        # leader. Start the task paused; ownership callbacks toggle it.
+        if hasattr(STORAGE_MANAGER, "set_sweeper_active"):
+            STORAGE_MANAGER.set_sweeper_active(False)
+
+        if hasattr(STORAGE_MANAGER, "record_get"):
+            # Register this API worker and heartbeat while it serves. Multiple
+            # API workers (e.g. --api-server-count > 1) can then share job
+            # records and each job's owner is known to the maintenance leader.
+            await VIDEO_STORE.start()
+            server_lifecycle.push_async_callback(VIDEO_STORE.stop)
+
+            maintenance_task: asyncio.Task[None] | None = None
+            maintenance_generation = 0
+            storage_lease: BackendLease | None = None
+
+            async def _reconcile_orphans_once(*, active_only: bool = False) -> None:
+                # Jobs with a live owner worker (or a local task) are skipped.
+                reconcile = getattr(VIDEO_STORE, "reconcile_orphans", None)
+                if reconcile is None:
+                    return
+                skip = await VIDEO_TASKS.keys()
+                if active_only:
+                    await reconcile(skip=skip, active_only=True)
+                else:
+                    await reconcile(skip=skip)
+
+            async def _maintenance_loop(generation: int) -> None:
+                next_prune = asyncio.get_running_loop().time() + _JOB_RECORD_PRUNE_INTERVAL_SECONDS
+                while True:
+                    await asyncio.sleep(_ORPHAN_RECONCILE_INTERVAL_SECONDS)
+                    lease = storage_lease
+                    if lease is None or not lease.held or generation != maintenance_generation:
+                        return
+                    try:
+                        await _reconcile_orphans_once(active_only=True)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:
+                        logger.exception("Periodic video orphan reconciliation failed")
+                    now = asyncio.get_running_loop().time()
+                    if now >= next_prune:
+                        prune = getattr(VIDEO_STORE, "prune_expired_jobs", None)
+                        if prune is not None:
+                            try:
+                                await prune()
+                            except asyncio.CancelledError:
+                                raise
+                            except Exception:
+                                logger.exception("Periodic video job record pruning failed")
+                        next_prune = now + _JOB_RECORD_PRUNE_INTERVAL_SECONDS
+
+            async def _become_maintenance_owner() -> None:
+                nonlocal maintenance_task, maintenance_generation
+                lease = storage_lease
+                if lease is None or not lease.held:
+                    return
+                maintenance_generation += 1
+                generation = maintenance_generation
+                await _reconcile_orphans_once(active_only=False)
+                lease = storage_lease
+                if lease is None or not lease.held or generation != maintenance_generation:
+                    return
+                if hasattr(STORAGE_MANAGER, "set_sweeper_active"):
+                    STORAGE_MANAGER.set_sweeper_active(True)
+                if maintenance_task is None or maintenance_task.done():
+                    maintenance_task = asyncio.create_task(_maintenance_loop(generation))
+
+            async def _lose_maintenance_ownership() -> None:
+                nonlocal maintenance_task, maintenance_generation
+                maintenance_generation += 1
+                if hasattr(STORAGE_MANAGER, "set_sweeper_active"):
+                    STORAGE_MANAGER.set_sweeper_active(False)
+                if maintenance_task is not None:
+                    task = maintenance_task
+                    maintenance_task = None
+                    task.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await task
+
+            storage_lease = BackendLease(
+                STORAGE_MANAGER,
+                on_acquired=_become_maintenance_owner,
+                on_lost=_lose_maintenance_ownership,
+            )
+            acquired = await storage_lease.acquire()
+            app.state.storage_lease = storage_lease
+            # Start the renewal heartbeat before running recovery so a slow
+            # reconciliation cannot let the lease expire while it runs.
+            await storage_lease.start()
+            if acquired:
+                await _become_maintenance_owner()
+            else:
+                logger.warning(
+                    "Storage prefix is owned by another live API process; "
+                    "skipping maintenance (TTL sweep/recovery) until the lease is available."
+                )
+            server_lifecycle.push_async_callback(storage_lease.release)
+            server_lifecycle.push_async_callback(_lose_maintenance_ownership)
 
         # Conditionally register profiler endpoints based on stage YAML configs
         stage_configs = engine_client.stage_configs if hasattr(engine_client, "stage_configs") else None
@@ -1905,13 +2013,6 @@ def _reject_process_local_state_with_multiple_api_workers(raw_request: Request, 
                 "the operation uses process-local frontend state"
             ),
         )
-
-
-async def _require_single_api_video_store(raw_request: Request) -> None:
-    # VIDEO_STORE and VIDEO_TASKS are process-local, including reads and
-    # cancellation. Keep this independent of the temporary diffusion launch
-    # restriction: enabling multi-API diffusion alone cannot make jobs shared.
-    _reject_process_local_state_with_multiple_api_workers(raw_request, "Asynchronous video jobs")
 
 
 @router.post(
@@ -3423,7 +3524,6 @@ async def estimate_video_bodies(
 
 @router.post(
     "/v1/videos",
-    dependencies=[Depends(_require_single_api_video_store)],
     responses={
         HTTPStatus.OK.value: {"model": VideoResponse},
         HTTPStatus.BAD_REQUEST.value: {"model": ErrorResponse},
@@ -3448,6 +3548,7 @@ async def create_video(
 
     Accepts multipart form-data (see ``_parse_video_form`` for parameters),
     persists a queued job record, and starts generation in the background.
+
     """
     (
         request,
@@ -3466,6 +3567,14 @@ async def create_video(
         continue_from = await validate_latent_continuation_source(handler, request)
         ref = video_response_from_request(effective_model_name, request, handler.resolve_video_params(request))
         ref.remixed_from_video_id = continue_from
+        try:
+            await VIDEO_STORE.register_job_owner(ref.id)
+        except Exception as exc:
+            logger.exception("Failed to persist video job ownership for %s", ref.id)
+            raise HTTPException(
+                status_code=HTTPStatus.SERVICE_UNAVAILABLE.value,
+                detail="Failed to persist video job metadata; please retry.",
+            ) from exc
         await VIDEO_STORE.upsert(ref.id, ref)
         task = asyncio.create_task(
             _run_video_generation_job(
@@ -3482,6 +3591,8 @@ async def create_video(
         )
         # A task cancelled before its first step never enters its finally block.
         task.add_done_callback(lambda _: resources.cleanup())
+        watcher = asyncio.create_task(watch_remote_cancel(ref.id, task, handler))
+        task.add_done_callback(lambda _: watcher.cancel())
         await VIDEO_TASKS.upsert(ref.id, task)
     except BaseException:
         if task is not None:
@@ -3490,7 +3601,10 @@ async def create_video(
                 await task
         resources.cleanup()
         if ref is not None:
-            await VIDEO_STORE.pop(ref.id)
+            with suppress(Exception):
+                await VIDEO_STORE.pop(ref.id)
+            with suppress(Exception):
+                await VIDEO_STORE.clear_job_controls(ref.id)
         raise
     return ref
 
@@ -3588,7 +3702,7 @@ async def create_video_sync(
     )
 
 
-@router.get("/v1/videos", response_model=VideoListResponse, dependencies=[Depends(_require_single_api_video_store)])
+@router.get("/v1/videos", response_model=VideoListResponse)
 async def list_videos(
     after: str | None = None,
     limit: int | None = Query(None, ge=0, le=100),
@@ -3625,7 +3739,7 @@ async def list_videos(
     return VideoListResponse(data=jobs, has_more=has_more, first_id=first_id, last_id=last_id)
 
 
-@router.get("/v1/videos/{video_id}", response_model=None, dependencies=[Depends(_require_single_api_video_store)])
+@router.get("/v1/videos/{video_id}", response_model=None)
 async def retrieve_video(video_id: str) -> VideoResponse | JSONResponse:
     """Retrieve metadata for a previously created video job.
 
@@ -3653,12 +3767,14 @@ async def retrieve_video(video_id: str) -> VideoResponse | JSONResponse:
     return job
 
 
-@router.delete("/v1/videos/{video_id}", dependencies=[Depends(_require_single_api_video_store)])
+@router.delete("/v1/videos/{video_id}")
 async def delete_video(video_id: str, raw_request: Request) -> VideoDeleteResponse:
     """Delete a stored video job and any generated output.
 
     In-flight jobs get a bounded engine abort, then frontend cancel. The job
-    is re-read afterwards so a completed save is not orphaned.
+    is re-read afterwards so a completed save is not orphaned. With multiple
+    API workers, cancellation is requested through the job's shared cancel
+    record and the owning worker cancels its local task.
 
     Args:
         video_id: Identifier of the video job to delete.
@@ -3675,18 +3791,20 @@ async def delete_video(video_id: str, raw_request: Request) -> VideoDeleteRespon
         raise HTTPException(status_code=404, detail="Video not found")
 
     if job.status in (VideoGenerationStatus.QUEUED, VideoGenerationStatus.IN_PROGRESS):
-        handler = raw_request.app.state.openai_serving_video
-        try:
-            await asyncio.wait_for(handler.abort_request(video_id), timeout=VIDEO_ABORT_TIMEOUT_S)
-        except asyncio.TimeoutError:
-            logger.warning(
-                "Timed out aborting video request %s after %.1fs; "
-                "engine abort is best-effort until the current batch drains",
-                video_id,
-                VIDEO_ABORT_TIMEOUT_S,
-            )
-        except Exception:
-            logger.exception("Failed to abort in-flight video request %s", video_id)
+        handler = getattr(raw_request.app.state, "openai_serving_video", None)
+        if handler is not None:
+            try:
+                await asyncio.wait_for(handler.abort_request(video_id), timeout=VIDEO_ABORT_TIMEOUT_S)
+            except asyncio.TimeoutError:
+                logger.warning(
+                    "Timed out aborting video request %s after %.1fs; "
+                    "engine abort is best-effort until the current batch drains",
+                    video_id,
+                    VIDEO_ABORT_TIMEOUT_S,
+                )
+            except Exception:
+                logger.exception("Failed to abort in-flight video request %s", video_id)
+
         task = await VIDEO_TASKS.get(video_id)
         if task is not None:
             task.cancel()
@@ -3699,12 +3817,45 @@ async def delete_video(video_id: str, raw_request: Request) -> VideoDeleteRespon
                 if not task.cancelled():
                     raise
 
-        job = await VIDEO_STORE.get(video_id)
-        if job is None:
-            return VideoDeleteResponse(id=video_id, deleted=True)
-        if job.status in (VideoGenerationStatus.QUEUED, VideoGenerationStatus.IN_PROGRESS):
-            await VIDEO_STORE.pop(video_id)
-            return VideoDeleteResponse(id=job.id, deleted=True)
+            job = await VIDEO_STORE.get(video_id)
+            if job is None:
+                return VideoDeleteResponse(id=video_id, deleted=True)
+            if job.status in (VideoGenerationStatus.QUEUED, VideoGenerationStatus.IN_PROGRESS):
+                await _cleanup_video(video_id)
+                await VIDEO_STORE.pop(video_id)
+                return VideoDeleteResponse(id=job.id, deleted=True)
+        else:
+            owner, owner_known = await VIDEO_STORE.job_owner(video_id)
+            if not owner_known:
+                raise HTTPException(
+                    status_code=HTTPStatus.SERVICE_UNAVAILABLE.value,
+                    detail="Unable to determine the worker owning this video job; please retry.",
+                )
+            owner_alive = owner is not None and await VIDEO_STORE.is_worker_alive(owner)
+            if not owner_alive:
+                # The owning worker is gone: clean up the orphaned job directly.
+                await _cleanup_video(video_id)
+                await VIDEO_STORE.pop(video_id)
+                return VideoDeleteResponse(id=job.id, deleted=True)
+            # The task runs in another live API worker: request cancellation
+            # through the shared control record and wait for that worker to
+            # finish its normal cancellation cleanup.
+            if not await VIDEO_STORE.request_cancel(video_id):
+                raise HTTPException(
+                    status_code=HTTPStatus.SERVICE_UNAVAILABLE.value,
+                    detail="Failed to request video job cancellation; please retry.",
+                )
+            deadline = asyncio.get_running_loop().time() + VIDEO_ABORT_TIMEOUT_S + VIDEO_DELETE_TIMEOUT_S
+            while asyncio.get_running_loop().time() < deadline:
+                await asyncio.sleep(0.2)
+                latest = await VIDEO_STORE.get(video_id)
+                if latest is None:
+                    return VideoDeleteResponse(id=video_id, deleted=True)
+                if latest.status not in (VideoGenerationStatus.QUEUED, VideoGenerationStatus.IN_PROGRESS):
+                    await _cleanup_video(video_id)
+                    await VIDEO_STORE.pop(video_id)
+                    return VideoDeleteResponse(id=job.id, deleted=True)
+            raise HTTPException(status_code=409, detail="Cancellation in progress. Please try again later.")
 
     if job.status is VideoGenerationStatus.FAILED:
         # Partial artifacts may exist before their descriptors are published.
@@ -3715,14 +3866,14 @@ async def delete_video(video_id: str, raw_request: Request) -> VideoDeleteRespon
     if job.file_name is None:
         raise HTTPException(status_code=409, detail="Video output not yet available. Please try again later.")
 
-    if job.lidar is not None:
-        await STORAGE_MANAGER.delete(_lidar_storage_key(video_id))
+    # Always try to remove both payloads; delete() is idempotent when absent.
+    await STORAGE_MANAGER.delete(_lidar_storage_key(video_id))
     await STORAGE_MANAGER.delete(video_id)
     await VIDEO_STORE.pop(video_id)
     return VideoDeleteResponse(id=job.id, deleted=True)
 
 
-@router.get("/v1/videos/{video_id}/content", dependencies=[Depends(_require_single_api_video_store)])
+@router.get("/v1/videos/{video_id}/content")
 async def download_video(video_id: str, variant: Literal["video", "lidar"] = "video") -> Response:
     """Download a generated file for a completed video job.
 
@@ -3732,11 +3883,13 @@ async def download_video(video_id: str, variant: Literal["video", "lidar"] = "vi
             MP4; ``lidar`` is the numeric LiDAR file of a joint generation job.
 
     Returns:
-        A ``FileResponse`` streaming the requested file from local storage.
+        A ``FileResponse`` for local storage, a ``RedirectResponse`` to a
+        presigned object-store URL, or a ``StreamingResponse`` that proxies the
+        artifact from the storage backend.
 
     Raises:
         HTTPException: If the job does not exist, failed, is still in progress,
-        has no asset of that variant, or the file is missing from disk.
+        has no asset of that variant, or the file is missing from storage.
     """
     job = await VIDEO_STORE.get(video_id)
     if job is None:
@@ -3758,12 +3911,22 @@ async def download_video(video_id: str, variant: Literal["video", "lidar"] = "vi
 
     file_handle = await STORAGE_MANAGER.open(storage_key)
     if file_handle is None:
-        raise HTTPException(status_code=404, detail=f"Generated {variant} file not found on disk")
-    if not isinstance(file_handle, FileStorageHandle):
-        raise HTTPException(
-            status_code=500, detail=f"Server generated an unsupported file storage handle for file id {video_id}"
+        raise HTTPException(status_code=404, detail=f"Generated {variant} file not found in storage")
+    if isinstance(file_handle, FileStorageHandle):
+        return FileResponse(path=file_handle.path, media_type=media_type, filename=file_name)
+    if isinstance(file_handle, UrlStorageHandle):
+        # Presigned URL: let the client fetch the object from the object store.
+        return RedirectResponse(url=file_handle.url, status_code=HTTPStatus.FOUND.value)
+    if isinstance(file_handle, StreamStorageHandle):
+        return StreamingResponse(
+            STORAGE_MANAGER.iter_chunks(storage_key),
+            media_type=media_type,
+            headers={"content-disposition": f'attachment; filename="{file_name}"'},
         )
-    return FileResponse(path=file_handle.path, media_type=media_type, filename=file_name)
+
+    raise HTTPException(
+        status_code=500, detail=f"Server generated an unsupported file storage handle for file id {video_id}"
+    )
 
 
 @profiler_router.post("/start_profile")

@@ -2464,3 +2464,19 @@ source_file_dependencies:
     - *qwen3_tts
     - *stable_audio
     - tests/dfx/reliability/invalid_param_test/
+
+  storage_s3_integration:
+    - requirements/common.txt
+    - vllm_omni/entrypoints/openai/storage/
+    - vllm_omni/entrypoints/openai/stores.py
+    - vllm_omni/entrypoints/openai/api_server.py
+    - vllm_omni/entrypoints/openai/video/generation/helpers.py
+    - vllm_omni/entrypoints/openai/video/paths.py
+    - vllm_omni/config/server_settings.py
+    - vllm_omni/config/environment_variable_inventory.py
+    - docs/serving/videos_api.md
+    - docs/configuration/environment_variables.md
+    - tests/entrypoints/openai_api/test_storage_s3_integration.py
+    - tests/entrypoints/openai_api/test_storage_manager.py
+    - tests/entrypoints/openai_api/test_video_store.py
+    - .buildkite/cuda/scripts/run_s3_integration.sh

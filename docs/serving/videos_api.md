@@ -158,6 +158,15 @@ and content endpoints return 404. A record may remain visible between its
 `expires_at` timestamp and the next sweep. If file deletion fails, its metadata
 is retained and deletion is retried on a later sweep.
 
+The sweeper expires an artifact using the object's `last_modified` timestamp when
+the storage backend exposes one, and otherwise falls back to reading `expires_at`
+from the job record. Job records without a remaining artifact (for example failed
+orphan records kept for history) are also expired after their TTL and removed.
+
+Even when `VLLM_OMNI_SERVER_STORAGE__FILE_TTL` is unset, the maintenance leader
+retains terminal (`completed` / `failed`) job records and their artifacts for
+seven days by default, then removes them so persisted history stays bounded.
+
 ## Examples
 
 ### Image-to-Video
@@ -717,8 +726,66 @@ stored:
 export VLLM_OMNI_SERVER_STORAGE__PATH=/var/tmp/vllm-omni-videos
 ```
 
+Two object families live under that root:
+
+```text
+artifacts/{video_id}        # the generated video payload
+meta/{video_id}.json        # the job record (status, created_at, expires_at, ...)
+```
+
+Because the job record is persisted, `GET /v1/videos/{video_id}` and
+`GET /v1/videos` keep returning jobs after a server restart. Jobs whose owning
+API worker is gone are reported as `failed` by the maintenance leader, and any
+partially written artifact for them is removed. If the process died after saving
+the final artifact but before writing the completion record, the artifact is
+kept and the job is promoted to `completed` instead of being deleted.
+
+Multiple API workers can share one storage root, including the workers started
+by `--api-server-count > 1`. Each job stores its owning worker id in an internal
+control record; every worker refreshes a presence heartbeat while it serves.
+`GET`, `list`, `content`, and `DELETE` may go to any worker; deletion of an
+in-flight job is forwarded through a shared cancel record and the owning worker
+cancels its local generation task. Destructive maintenance (TTL sweeping and
+orphan recovery) runs only on the single maintenance leader, elected through a
+compare-and-swap `.owner` lease record; other workers keep the sweeper paused
+and take over automatically once the lease goes stale.
+
 > `VLLM_OMNI_STORAGE_PATH` is deprecated and will be removed in a future release;
 > use `VLLM_OMNI_SERVER_STORAGE__PATH` instead.
+
+### S3-compatible object storage
+
+```bash
+export VLLM_OMNI_SERVER_STORAGE__TYPE=s3
+export VLLM_OMNI_SERVER_STORAGE__BUCKET=vllm-omni-videos
+export VLLM_OMNI_SERVER_STORAGE__REGION=us-east-1
+# MinIO / self-hosted S3-compatible endpoint; omit for AWS S3.
+export VLLM_OMNI_SERVER_STORAGE__ENDPOINT_URL=http://minio:9000
+export VLLM_OMNI_SERVER_STORAGE__PREFIX=omni
+# Redirect /v1/videos/{id}/content to a presigned URL (default), or stream the
+# artifact through the API server instead.
+export VLLM_OMNI_SERVER_STORAGE__PRESIGN=true
+export VLLM_OMNI_SERVER_STORAGE__PRESIGN_EXPIRES=3600
+export VLLM_OMNI_SERVER_STORAGE__PROXY=false
+```
+
+Credentials are never part of the server configuration: the standard provider
+chain (`AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`, `~/.aws/credentials`, IAM
+roles) is used. With presigning enabled, `/v1/videos/{id}/content` answers with a
+302 redirect to the object store; `VLLM_OMNI_SERVER_STORAGE__PROXY=true` keeps the
+bytes flowing through the API server instead.
+
+To verify a real S3-compatible endpoint (AWS S3, MinIO, Ceph, ...), run the
+env-gated integration test against an existing bucket. It creates and removes
+objects under a unique prefix; credentials come from the standard provider chain:
+
+```bash
+VLLM_OMNI_TEST_S3_BUCKET=vllm-omni-videos \
+VLLM_OMNI_TEST_S3_REGION=us-east-1 \
+pytest tests/entrypoints/openai_api/test_storage_s3_integration.py -q
+```
+
+Set `VLLM_OMNI_TEST_S3_ENDPOINT_URL` for non-AWS endpoints.
 
 ## Model-Specific Examples
 
