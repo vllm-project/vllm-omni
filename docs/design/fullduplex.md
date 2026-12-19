@@ -40,6 +40,11 @@ turn-based stack free of duplex code, and exposes the same session to three
 consumers: the OpenAI Realtime WebSocket route, the in-process Python API and
 the model plugins.
 
+Frame-locked plugins may declare `input_audio_channels` when their engine-side
+PCM is interleaved multi-channel audio. The input clock counts scalar samples
+per channel, while the model's append buffer validates complete channel frames;
+the default remains mono for existing speech plugins.
+
 ## Runtime process placement
 
 The optional process runtime isolates the orchestrator from the frontend GIL
@@ -440,7 +445,7 @@ and combines repeated observations across frames into one memory.
 Configure the policy in a deployment overlay:
 
 ```yaml
-base_config: /path/to/vllm-omni/vllm_omni/deploy/qwen3_omni_duplex_mrv2.yaml
+base_config: /path/to/vllm-omni/vllm_omni/deploy/qwen3_omni_duplex.yaml
 duplex_session:
   model_custom_options:
     history_policy: incremental
@@ -465,7 +470,7 @@ selection/compression interface. They independently replace message-count
 triggering and batching:
 
 ```yaml
-base_config: /path/to/vllm-omni/vllm_omni/deploy/qwen3_omni_duplex_mrv2.yaml
+base_config: /path/to/vllm-omni/vllm_omni/deploy/qwen3_omni_duplex.yaml
 duplex_session:
   model_custom_options:
     history_policy: incremental
@@ -580,7 +585,8 @@ memory derived from them. The visual preparation store has its own configurable
 image count, encoded PNG byte and decoded pixel byte bounds. These are not
 process RSS limits.
 
-`bounded_recent` and `incremental` accept text/audio/images and reject tools.
+`bounded_recent` and `incremental` accept text/audio/images and declared tools.
+See [tool result retention](#tool-result-retention) for the lifetime of settled calls.
 `full_history` and `recent` retain the original image/tool rendering path.
 
 ## Architecture
@@ -827,6 +833,9 @@ vllm_omni/
   advance the epoch, and tracked tasks re-check the epoch after each `await`.
   Native MiniCPM interruption retains the request and epoch; an ordered
   control unit and model-turn filtering isolate cancelled output instead.
+- A closed WebSocket detected while sending a control reply follows the same
+  disconnect path as a failed read. Once the client has its resume token,
+  a resumable session can reconnect during the engine lease grace period.
 - **Resume identity** is `(session_id, resume_token, expected_lease_generation)`:
   the token belongs to the attachment registry, the lease generation is the
   engine-side compare-and-swap.
@@ -993,10 +1002,12 @@ for queue updates and the final validity check before delivery.
   (`on_stage_output` enqueues an internal item; it does not mutate the session
   inline), timers (silence continuation, bounded auto-response, the input
   clock's timeout check) and internal items (deferred overlap promotion,
-  VAD-synthesized commits; in an input-clocked session also the
-  `StageProgress` record queued behind each stage output, the marker of an
-  input refused at admission, and the settling of an append task). The
-  mailbox worker processes items one at a time.
+  VAD-synthesized commits and markers of refused input in input-clocked
+  sessions). Both input-clocked sessions and sessions requesting unit receipts
+  queue stage progress behind output and settle append tasks on the mailbox.
+  The default clock observer accounts for synthetic silence in stage order
+  without advancing client audio time or awaiting response continuation.
+  The mailbox worker processes items one at a time.
 - **Slow work is not awaited inline.** An `AppendAudio` handler reserves
   bytes, then schedules a tracked append task on the per-session append tail:
   the task awaits `_offload(decode/resample/VAD)` on a dedicated
@@ -1018,6 +1029,34 @@ for queue updates and the final validity check before delivery.
   resumable responses also defer video-only commits. If response creation is
   disabled on the commit, a later explicit `response.create` must drain the
   held prefixes before submitting the terminal payload.
+- **Input acceptance and consumption are distinct.** A native commit with
+  `processing_required: true` acknowledges queue acceptance. The model carries
+  the committed input item identity through Stage0; after that unit finishes,
+  the session publishes `input.processed` with the same item and epoch and its
+  listen decision. The Thinker-only pipeline classifies the acknowledgement
+  on the session mailbox using the text projector's current token position.
+  Multi-stage routing also bounds each decision to tokens produced since the
+  previous Stage0 segment ended, including length stops. The terminal scheduler
+  output supplies the generation token count before the request is reset.
+  An earlier unit's listen cannot acknowledge the new input. Unattributed errors
+  after commit can settle a failed sample at the full drain deadline.
+  In a mixed prefill/decode batch, each row publishes its input identity only
+  when that row finishes prefill. The orchestrator retains the first nonempty identity through the
+  segment's terminal decode and clears it at the boundary. Intermediate
+  snapshots carry only the identity. For a speaking unit the benchmark waits
+  for the response belonging to its model turn to finish. If that response is
+  already bound when Stage0 acknowledges the input, the acknowledgement carries
+  its stable response ID. A response reserved during a resident interruption
+  acquires its model turn when Stage0 confirms the interruption. A standalone tool
+  call carries the same epoch and model turn ID on its response. Sage classifies
+  a delegate with an empty query as a listen. A turn that ends
+  without output, including at the continuation limit, emits a terminal listen
+  with the same epoch and turn ID. A later padding
+  unit's listen can arrive while that response is still in the Talker.
+  Models opt in through `supports_input_processing_ack`; commits without a
+  distinct submitted item do not advertise the barrier. This includes deferred
+  commits that can still be coalesced behind an active response. Cancellation fences
+  consumption events by epoch like other session outputs.
 - **Coalesced camera commits.** Single-terminal models such as JoyAI combine
   frames from retained camera commits in capture order. The newest commit
   owns the response while earlier committed frames remain available to model
@@ -1033,16 +1072,72 @@ for queue updates and the final validity check before delivery.
 - **Native MiniCPM interruption retains the Thinker.** For automatic resumable
   sessions, `response.cancel`, `output_audio_buffer.clear`, explicit barge-in
   and overlap-policy barge-in stop the response and invalidate its queued
-  audio immediately. Through the existing append tail, the plugin inserts
-  `<|turn_eos|><|listen|></unit>` to close the preceding unit, replacing its
+  audio immediately. While a response is running, `silence_continuation_max_lead_units`
+  (adaptive default `2` once `playback.ack` is observed; `0` or `false` disables)
+  bounds how many unacknowledged audio units synthetic silence continuation may
+  run ahead of client playback. Once a session sends `playback.ack`, the
+  adaptive cap remains active for the rest of the session, so clients that opt
+  into ACKs must keep advancing `playback.ack` during active playback (or set
+  `0` / `false` if they only acknowledge at `response.done`). Each unit with
+  outstanding PCM consumes one
+  slot, even when it produces less audio than one input chunk period. Once
+  playback catches up, clearing a partial
+  real input also lets a deferred silence continuation resume.
+  On interruption, `ModelChannel` resolves `rollback_after_seq` from the
+  per-unit audio span ledger against `playback.ack`. The rollback boundary
+  stays after the last unit with any acknowledged audio, or any emitted audio
+  before the first acknowledgement. A hard truncate retains its cutoff for the
+  latest response even after generation ends and its playback cursor is released.
+  The native truncate signal uses the same validation and playback update as
+  the Realtime item command. Beyond the most recent 128 submissions, settled
+  audio-producing units retain their input sequence and playback span, alongside the first
+  synthetic boundary in a silent stretch. Real LISTENs in that stretch add no
+  rollback points. The session compacts its ledger as stage results settle, even
+  when the client stops sending inputs. The next submission carries all newly
+  settled idle ranges. The scheduler and worker release their checkpoints
+  whether eviction precedes or follows that submission.
+  Each unit enters the ledger before stage
+  submission so early outputs can identify it. A failed submission removes
+  its entry. When PCM arrives before the Stage-0 decisions, the session matches
+  segments to SPEAK decisions in order. An interruption during that interval
+  preserves the latest input that could have
+  produced heard PCM, using segment order and the inputs submitted when each
+  segment started. Each accepted interruption retires the
+  preceding playback ledger. Units carried from an earlier epoch remain
+  eligible for window eviction but cannot be rolled back by the new epoch.
+  When trailing Stage-0 units exist after `rollback_after_seq`, the MiniCPM scheduler window policy
+  rolls back the unplayed tail in place via
+  `MiniCPMO45DuplexWindowManager.truncate_tail_blocks` (or falls back to
+  `replace_streaming_prompt` when the duplex window manager is absent): unplayed
+  `silence_continuation` units and their generated assistant speech leave KV and
+  repetition-penalty history outright, including synthetic units that decided LISTEN.
+  Both window modes retain the sampling boundary for evicted units that playback
+  can still roll back. In-place compaction ends at a unit the worker has already
+  closed. A header sharing a KV page with the first unit, eviction of the
+  unit currently being finalized, and placement of a carried window all use
+  prompt replacement. A barge-in after the audio has drained can still remove
+  silent synthetic units belonging to the completed response.
+  If a context window already folded an
+  unheard unit into its previous-text prefix, the scheduler replaces the
+  prompt and the worker restores the sampling history before that unit.
+  Unplayed real media units still in the window replay
+  from their cached Stage-0 pure input embeddings closed with `<|listen|></unit>`
+  (`input_length + 2`) without re-running audio or vision encoders. If the worker
+  lacks the planned inputs or their sampling-history boundary, it fails the
+  affected request. Through the
+  existing append tail, the plugin inserts
+  `<|turn_eos|><|listen|></unit>` to close the preceding kept unit, replacing its
   uncomputed speech terminator, then opens an empty `<unit>` with forced LISTEN.
   Stage 0 uses its own EOS token ID, so audio-only sessions can interrupt
   without an orchestrator tokenizer. EOS must close the interrupted speech
   unit. Placing it in the new control unit can make the model continue the
   cancelled answer after a follow-up. Window accounting includes EOS in the
-  closed unit rather than the new control unit. No request is aborted,
-  no epoch is advanced, and no system/reference prefix or retained history is
-  replayed. Buffered and already submitted input remains owned by that stream.
+  closed unit. A successful interruption keeps the request and epoch. In-place
+  truncation reuses the cached system and reference prefix and retained history.
+  Prompt replacement rebuilds that prefix and the retained units from cached
+  embeddings. A new epoch that inherits a window also inherits its accepted
+  sampling history as the rollback point for the first input. Buffered and
+  already submitted input remains owned by the stream.
   Stage 0 confirms the marked control when its segment stops on LISTEN, even
   if the previous segment reached its length limit immediately after turn EOS.
   This routing decision advances the bridge and releases output suppression
@@ -1088,9 +1183,11 @@ for queue updates and the final validity check before delivery.
   reason `interruption_control_failed`. This retires the epoch and queued
   input before allowing new replies; it does not wait indefinitely for LISTEN.
   `input.cancel`, manual response sessions, context invalidation and
-  teardown retain destructive cancellation. Other plugins must explicitly opt
-  in via `interruption_payload`; MiniCPM-derived tool plugins retain their
-  epoch cancellation contract.
+  teardown retain destructive cancellation. Plugins opt into ordered interruption
+  via `interruption_payload`. Only the `duplex_interruption` control enables the
+  per-unit playback ledger. Fish Audio uses `resident_interruption` to stop
+  downstream audio without tracking units for KV rollback. MiniCPM-derived tool
+  plugins retain their epoch cancellation contract.
 - **Tool calls settle once, and the epoch settles them.** A function call the
   runtime exposes to the client (`response.function_call_arguments.done`) is
   recorded in a session-owned ledger before it is emitted, and its
@@ -1471,6 +1568,12 @@ policy that used to be two separately configured objects:
 | engine policy | `configure_sampling_params(runtime_config, defaults)`, `plan_append(...) -> DuplexAppendPlan` (the resumable Stage0 prompt for one unit), `decide_output(...) -> DuplexOutputDecision \| None` (e.g. the listen decision on a finished Stage0 segment) |
 | session policy | `capabilities(max_sessions)`, `validate_client_extra_body`, `prepare_runtime_config(config, model_config)` (server-owned runtime keys, reference audio resolution), `runtime_config_for_update`, `parse_function_call` (recognize one call), `runtime_config_for_function_output` (feed an accepted result back into that model), `note_published_function_call` (plugin stores history length at publish), `has_pending_tool_followup` (plugin still has a tool result to answer), `extra_prompt_config`, `runtime_patch_for_submitted_prompt`, `runtime_config_after_response` (keep or drop a result after the response ends), `runtime_config_after_model_output` (consumption acknowledgement), `create_session_state() -> DuplexModelSessionState`, `data_plane: DuplexDataPlane` (projects raw stage outputs into internal events), `data_plane_context(...)` |
 
+Action capture is the one plugin hook aimed at trainers rather than
+serving: a model that declares `supports_action_capture` also overrides
+`action_capture_stage_ids()` with the stages whose per-step deliveries carry
+capture payloads. The contract, the ledger and the retrieval surface are
+specified in [Duplex Action Capture](feature/duplex_action_capture.md).
+
 A duplex tool call uses one client sequence. The client supplies tools, receives one function call, runs the function, and sends `function_call_output`. The server does not execute the function. Each model plugin implements both hooks. A recognized call is published through `model_channel._expose_function_call`. Before the plugin sees a `function_call_output`, the session copies `name` and `arguments` from the call origin recorded at publish. Conversation history is not admission authority. The client item stays `call_id` and `output`. Qwen3-Omni `parse_function_call` reads a Hermes `<tool_call>` and returns `{call_id, name, arguments}` without retaining them. One Thinker chunk can carry more than one completed call; each is emitted. `note_published_function_call` stores that call's history length in the Qwen runtime. `runtime_config_for_function_output` reads `name` and `arguments` from the preparation item, refuses when either is absent, and appends one `{history_len, messages}` entry there. The stored length wins over the length at result time. Tool pairs stay out of `session.history`. `has_pending_tool_followup` is how the runner learns that a bare `response.create` may open `{"type":"conversation"}`. `plan_append` splices each turn after the history it was accepted against, and `runtime_patch_for_submitted_prompt` holds those turns aside after the append is accepted. The pair stays owned by that response until playback stores its text. The next prompt puts a still-inflight pair back on the waiting list before the usual splice, and the pair keeps that response id so the playback ACK can drop it once the assistant text is stored. A cancel, a playback clear before any audio is committed, or `realtime_response_conversation: none` stores no text and puts the pair back with that response id. A failure before playback can store the answer puts the pair back without the id, so the retry can own it. `tool_choice: none` is rejected. A result whose published anchor has left the prompt window is refused instead of being attached to the latest question. `runtime_config_after_response` is that step. Nemotron VoiceChat `parse_function_call` reads the data-plane function-channel event, and `runtime_config_for_function_output` places the result on a later frame of the request that is still open. The session call book is #8758.
 
 The application-side `DuplexToolRunner` must consume events before generation
@@ -1582,7 +1685,13 @@ replays separately, `prepare_commit_prefix`) names the modalities its
 clocked sessions do accept in `input_clock_input_modalities`; the session
 is then created without the others (`apply_input_clock_capabilities`), so
 the modality check refuses them (`invalid_input_modality`). MiniCPM-o 4.5
-opts in, for audio: its Code2Wav stage streams across unit boundaries, so
+accepts optional frames alongside audio for automatic streaming only.
+Manual and deferred commits can combine several audio units, so clocked
+sessions reject video on those paths. The runner rejects
+frame-only appends with a processed `rejected` acknowledgement, keeping
+independent vision units out of the input clock. Clients align at most one
+frame group with each model unit; queued groups are consumed in append order.
+Its Code2Wav stage streams across unit boundaries, so
 its `unit_output_complete` waits for the Talker segment end and the Code2Wav
 output of the chunk that flushes the unit's remaining codes
 (`tts_is_last_chunk`). The orchestrator reads each stage's stream
@@ -1708,12 +1817,32 @@ Opening a forced response permits the model to speak or listen. Its initial
 listen decision is preserved and closes the response without audio; only an
 already-speaking turn uses the normal listen-to-TTS continuation rewrite.
 
+By default an open turn keeps that continuation rewrite. A MiniCPM-o session may
+opt in to model-driven yielding with
+`extra_body={"allow_speech_interruption": true}` (default `false`): a sampled
+`<|listen|>` on a unit that carries the user's speech (`is_speech`) is then kept,
+ends the turn and, in automatic-response sessions, closes the active response
+instead of scheduling another continuation, after any speech the unit still
+carries has drained, whether or not the unit also holds an earlier
+`<|turn_eos|>`; an engine-forced listen never
+does. Silent units, including the engine's silence continuations, keep the
+rewrite. This is the yield path for
+`overlap_policy: "listen_only"` sessions and RL rollouts where user speech streams
+into Stage 0 mid-turn. It is distinct from Sage-Interaction's
+`duplex_allow_speech_interruption`, which keeps the listen unconditionally. The
+opt-in is fixed when the session opens; a `session.update` that changes it is
+rejected with `allow_speech_interruption_update_unsupported`.
+
 `<|turn_eos|>` does not terminate the input unit. The Thinker continues until
 a chunk terminator, and the Talker receives all forwarded tokens and their
 hidden states before that boundary, including any text after an intermediate
 EOS. Such text or a later speak decision reopens the turn. The bridge and
 Talker therefore report `turn_end` only when the final condition token is
-`<|turn_eos|>`, not merely when EOS occurs somewhere in the unit. For example,
+`<|turn_eos|>`, or when the unit ends in a kept `<|listen|>` flagged
+`duplex_speech_yield` by an opted-in session, not merely when EOS occurs
+somewhere in the unit. A yielding unit that still carries speech is always
+handed to the Talker, with or without an earlier `<|turn_eos|>`, and the
+response closes after it drains. For example,
 `<|speak|><|turn_eos|><|speak|>green<|chunk_eos|>` delivers `green` and keeps the
 response open. Async lookahead after the actual chunk terminator is excluded.
 
@@ -1747,6 +1876,32 @@ This also applies to the `minicpmo_4_5_duplex_h200.yaml` profile. Packed encodin
 vision CUDA graphs and the fused scaled softmax remain enabled in that profile.
 Selecting SDPA explicitly allows fused encoder layers, but can change BF16 vision
 outputs and requires rechecking long-video recognition for the workload.
+
+On Ascend, the default MiniCPM-o 4.5 duplex deployment prepares compatible
+camera frames in an affinity-aware CPU pool when the three native MRv2 stages
+share one 910B1 device and each stage has one replica. The two CPU pools share a
+budget of up to eight workers, bounded by process CPU affinity and the
+visible Linux cgroup CPU quota.
+The MiniCPM-o plugin authorizes the path after checking the resolved placement.
+The Thinker checks the device after receiving that decision. Operators can set
+`_minicpmo_colocated_npu_duplex: false` in the Thinker stage's `additional_config`
+to disable this preparation path. A Thinker-only or headless launch has no
+placement decision for the full local pipeline.
+It matches ready results by session, epoch, append sequence, and frame payload.
+An unfinished prefetch falls back to ordinary frame preparation.
+The frame path qualifies BF16 preprocessing per layout against the checkpoint processor.
+The same deployment encodes compatible, ready audio units in pairs through Whisper SDPA.
+It keeps each session's native KV cache so a unit can go back to the single-session path at any time.
+
+The stock Thinker profile on this 910B1 placement uses FULL graphs and prefill
+buckets of 80, 96, 160, 240, 320 and 400 tokens. Explicit CLI compilation
+overrides, eager execution, custom prefill buckets, and turn deployments keep
+their resolved graph settings.
+
+Entirely zero PCM windows use the guarded log-mel shortcut, with
+nonzero windows still processed by the checkpoint. The Thinker can pass prompt
+IDs as a little-endian byte snapshot. The Talker accepts both packed snapshots
+and legacy lists.
 
 MiniCPM-o deployments select `TRITON_ATTN` for CUDA stage 0, including the
 standalone 2-GPU, 3-GPU and 8x4090 layouts and inherited replica and turn-mode
@@ -1828,19 +1983,25 @@ can expose function tokens. Model-local postprocess feedback alone does not
 expose a client tool call. Forced feedback remains queued until an eligible
 frame's postprocess consumes it once.
 
-Inside a call, Nemotron decodes back to back. The thinker publishes
-`nvc_function_fast_path` on frames decoded while its function head is inside a
-tool call, using the current frame's function decision before MRv2 sampling
-commits the call state. The session's plugin reports `fast_path_active` only
+Inside a call, and while a tool response is injected, Nemotron decodes back to
+back. The thinker publishes `nvc_function_fast_path` on frames decoded while its
+function head is inside a tool call, using the current frame's function decision
+before MRv2 sampling commits the call state (value 1), and on frames that
+inject a forced tool-response token (value 2). The session's plugin reports
+`fast_path_active` only
 for continuation scheduling. When synthetic silence continuation is permitted,
 the session then
 answers each such frame with its own silence unit at once instead of waiting for
 the client's next 80 ms unit. One token per append still holds; only the frame
-that feeds it changes. Client appends that arrive meanwhile are dropped and
-are never buffered, appended or replayed. Disabling
+that feeds it changes. Client appends that arrive meanwhile, including during
+a response injection, are dropped and are never buffered, appended or replayed.
+Disabling
 `silence_continuation`, using the input clock, or failing to schedule the next
 synthetic unit preserves client-paced decoding instead. Session updates invalidate
 queued fast appends, including an off/on update before that append runs.
+The model's acknowledgement of a consumed tool-response batch also replaces
+the runtime config, so it is applied before the frame's fast-path state is
+recorded and does not invalidate the next fast append.
 Stage-2 suppression follows each originating Stage-0 acoustic frame, not the
 current scheduling flag: delayed call audio remains silent after `EOTC`, while
 earlier speech still plays during a call. Suppressed frames still count toward
@@ -1849,6 +2010,10 @@ call's frames. Fast steps do not
 count against the response continuation limit: the plugin caps them
 (`_FAST_PATH_MAX_STEPS`, like NVIDIA's `MAX_TOOL_TOKENS`) and the frame that
 decodes `EOTC` clears the flag, after which client-paced continuation resumes.
+Injection frames do not count toward that cap, since the queued response bounds
+them; the first frame after the response clears their flag. Client audio is
+therefore dropped for the whole injection of a long tool response, bounded by
+the `_MAX_PENDING_FUNCTION_RESPONSE_BATCHES` (8) pending batches.
 A finished or failed call request ends the fast path even when its last frame
 still carried the flag, so the session returns to appending client frames.
 
@@ -2151,3 +2316,28 @@ placeholder out of vocoder input; it does not close the resumable request.
 This filtering does not execute delegated work or supply the external Venus
 memory runtime. The [Realtime-Venus recipe](gh-file:recipes/inclusionAI/Realtime-Venus.md)
 defines the currently exposed serving scope and validation limitations.
+
+## Tool result retention
+
+Keep admission and recall separate. The call ledger validates an output once.
+Replaying accepted evidence must never create a pending call, run the tool,
+or emit another result event. History stays local to one session.
+
+| Path | When evidence becomes historical | How the next input is constructed |
+| --- | --- | --- |
+| Qwen incremental and bounded recent | A response commits a tool pair | Keep up to eight completed pairs outside the summary. Render the schema and active pairs on foreground requests. Drop optional summaries, visual memory and then oldest evidence if the current input plus reserved output would overflow. |
+| JoyAI delegation | The existing ledger has recorded an answer | On a query with dialogue memory, include the last eight answered records as reference data. Keep pending delivery and chunk reuse independent. |
+| Venus native window | The source unit leaves the window | Rebuild after the preserved prefix with at most eight whole result frames and 1024 tokens total. The scheduler accounts for the change in archive length. Stage 0 reconstructs embeddings from session-local token IDs. |
+
+Venus uses explicit replacement instead of page reanchoring to retain noncontiguous
+evidence. This trades additional prefill for exact replay. The low watermark
+is evaluated before adding newly archived frames. No cross-session storage or
+retrieval of evicted results is provided. MiniCPM-o shares window code but
+does not advertise native tools.
+
+Run `tests/engine/duplex/test_tool_result_after_history_compression.py` to
+verify that the first of two results survives a committed summary or window
+replacement. This verifies model input only. The online tests separately check
+what the model says. Use isolated servers and capture window replay or summary
+commit logs alongside transcripts. Elapsed streaming time alone cannot prove
+that compression ran.
