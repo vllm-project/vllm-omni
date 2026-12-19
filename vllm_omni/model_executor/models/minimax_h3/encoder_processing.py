@@ -765,7 +765,6 @@ def prepare_encoder_inputs(
     if task == "fl2va":
         condition_labels.extend(("image", index) for index in range(1, len(images) + 1))
     elif task == "ref2va":
-        condition_labels.extend(("image", index) for index in range(1, len(images) + 1))
         prepared_videos: list[dict[str, Any]] = []
         if videos:
             with tempfile.TemporaryDirectory(prefix="minimax_h3_encoder_") as workdir:
@@ -851,6 +850,7 @@ def prepare_encoder_inputs(
                 audio_index += 1
                 condition_labels.append(("audio", audio_index))
             condition_labels.append(("video", video_index))
+        condition_labels.extend(("image", index) for index in range(1, len(images) + 1))
         for _ in [] if lock_audio else audio_values:
             audio_index += 1
             condition_labels.append(("audio", audio_index))
@@ -1133,7 +1133,8 @@ def encode_media(
     ref_blocks: list[dict[str, Any]] = []
     image_shapes = visual_shapes[: len(media.images)]
     video_shapes = visual_shapes[len(media.images) :]
-    ref_blocks.extend({"kind": "image", "latent_h": shape[1], "latent_w": shape[2]} for shape in image_shapes)
+    visual_shapes = video_shapes + image_shapes
+    visual_rows = visual_rows[len(media.images) :] + visual_rows[: len(media.images)]
     embedded_lengths = iter(audio_lengths[:embedded_audio_count])
     for shape, embedded in zip(video_shapes, media.video_audios, strict=True):
         ref_audio_t = int(next(embedded_lengths)) if embedded is not None else 0
@@ -1146,6 +1147,7 @@ def encode_media(
                 "latent_w": shape[2],
             }
         )
+    ref_blocks.extend({"kind": "image", "latent_h": shape[1], "latent_w": shape[2]} for shape in image_shapes)
     ref_blocks.extend(
         {
             "kind": "audio",

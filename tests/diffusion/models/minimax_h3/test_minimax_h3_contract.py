@@ -3890,7 +3890,7 @@ def test_ref2va_video_soundtrack_does_not_consume_standalone_audio_budget():
     )
 
     assert context["audio_condition_lengths"] == [94, 600]
-    assert [block["kind"] for block in context["ref_blocks"]] == ["image", "video_audio", "audio"]
+    assert [block["kind"] for block in context["ref_blocks"]] == ["video_audio", "image", "audio"]
     torch.testing.assert_close(context["audio_condition"], torch.cat([embedded, standalone]))
 
 

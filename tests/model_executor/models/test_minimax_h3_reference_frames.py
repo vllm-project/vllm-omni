@@ -537,7 +537,7 @@ def test_encoder_inputs_are_identical_to_the_legacy_path(
         assert len(legacy_loads) == (len(videos) if raw == "0" else 0), raw
         assert _ffmpeg_children() == []
     assert digests["0"]["video_audios"][0] is not None
-    assert digests["0"]["condition_labels"] == [("image", 1), ("image", 2), *video_labels, ("audio", 2)]
+    assert digests["0"]["condition_labels"] == [*video_labels, ("image", 1), ("image", 2), ("audio", 2)]
     assert all(digest == digests["0"] for digest in digests.values())
 
 

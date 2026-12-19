@@ -1790,6 +1790,116 @@ def test_multi_video_generation_preserves_uploaded_files_until_generation(
     assert engine.captured_sampling_params_list[0].extra_args["duration"] == 15.0
 
 
+def _h3_reference_png(red: int) -> bytes:
+    buf = io.BytesIO()
+    Image.new("RGB", (256, 256), color=(red, 0, 0)).save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def _prepare_captured_h3_references(monkeypatch, engine):
+    import torch
+
+    from vllm_omni.model_executor.models.minimax_h3 import encoder_processing
+
+    multi_modal_data = engine.captured_prompt["multi_modal_data"]
+    video_bytes = dict(zip(multi_modal_data.get("video") or [], engine.captured_reference_video_bytes or []))
+    monkeypatch.setattr(
+        encoder_processing,
+        "prepare_reference_videos",
+        lambda videos, **kwargs: [
+            {"original_path": path, "prepared_path": path, "input_has_audio": False, "duration_seconds": 5.0}
+            for path in videos
+        ],
+    )
+    monkeypatch.setattr(
+        encoder_processing,
+        "load_video_frames",
+        lambda path: np.full((4, 8, 8, 3), video_bytes[path][-1], dtype=np.uint8),
+    )
+    monkeypatch.setattr(
+        encoder_processing,
+        "sample_reference_video_frames",
+        lambda path, decoded_frames: {"block_timestamps": [0.0], "frames": [decoded_frames[0]]},
+    )
+    monkeypatch.setattr(encoder_processing, "validate_reference_audio_files", lambda value: None)
+    monkeypatch.setattr(
+        encoder_processing,
+        "_load_audios",
+        lambda value: [
+            (torch.full((3 * 16_000,), 0.5), 16_000) for _ in ([value] if isinstance(value, str) else value)
+        ],
+    )
+    sampling = OmniDiffusionSamplingParams(height=64, width=64, fps=24, num_frames=107, extra_args={"task": "ref2va"})
+    return encoder_processing.prepare_encoder_inputs(
+        {"prompt": "p", "multi_modal_data": multi_modal_data}, sampling, task="ref2va"
+    )
+
+
+@pytest.mark.parametrize(
+    ("uploads", "labels"),
+    [
+        (["image-1", "video-1"], [("video", 1), ("image", 1)]),
+        (["video-1", "image-1"], [("video", 1), ("image", 1)]),
+        (["image-1", "video-1", "image-2", "video-2"], [("video", 1), ("video", 2), ("image", 1), ("image", 2)]),
+        (["video-1", "image-1", "video-2", "image-2"], [("video", 1), ("video", 2), ("image", 1), ("image", 2)]),
+        (
+            ["audio-1", "image-1", "video-1"],
+            [("video", 1), ("image", 1), ("audio", 1)],
+        ),
+    ],
+)
+def test_h3_multipart_references_pack_videos_first(test_client, mocker: MockerFixture, monkeypatch, uploads, labels):
+    mocker.patch("vllm_omni.entrypoints.openai.serving_video._encode_video_bytes", return_value=b"fake-video")
+    engine = test_client.app.state.openai_serving_video._engine_client
+    engine.model_class_name = "MiniMaxH3Pipeline"
+    files = {
+        "image-1": ("one.png", _h3_reference_png(10), "image/png"),
+        "image-2": ("two.png", _h3_reference_png(20), "image/png"),
+        "video-1": ("one.mp4", b"video-1", "video/mp4"),
+        "video-2": ("two.mp4", b"video-2", "video/mp4"),
+        "audio-1": ("voice.wav", b"audio-1", "audio/wav"),
+    }
+    response = test_client.post(
+        "/v1/videos/sync",
+        data={"prompt": "Use the references.", "extra_params": json.dumps({"task": "ref2va"})},
+        files=[("input_references", files[name]) for name in uploads],
+    )
+
+    assert response.status_code == 200
+    prepared = _prepare_captured_h3_references(monkeypatch, engine)
+    assert prepared.condition_labels == labels
+    assert [frames[0, 0, 0, 0] for frames, _ in prepared.qwen_videos] == [
+        ord(name[-1]) for name in uploads if name.startswith("video")
+    ]
+    assert [image.getpixel((0, 0))[0] for image in prepared.images] == [
+        10 * int(name[-1]) for name in uploads if name.startswith("image")
+    ]
+
+
+def test_h3_typed_references_pack_videos_first(test_client, mocker: MockerFixture, monkeypatch):
+    mocker.patch("vllm_omni.entrypoints.openai.serving_video._encode_video_bytes", return_value=b"fake-video")
+    engine = test_client.app.state.openai_serving_video._engine_client
+    engine.model_class_name = "MiniMaxH3Pipeline"
+    images = [
+        {"image_url": "data:image/png;base64," + base64.b64encode(_h3_reference_png(red)).decode()} for red in (10, 20)
+    ]
+    response = test_client.post(
+        "/v1/videos/sync",
+        data={
+            "prompt": "Use the references.",
+            "image_reference": json.dumps(images),
+            "video_reference": json.dumps({"video_url": _make_test_video_data_url((32, 24), 2)}),
+            "audio_reference": json.dumps([{"audio_url": "data:audio/mp3;base64,ZmFrZQ=="}]),
+            "extra_params": json.dumps({"task": "ref2va"}),
+        },
+    )
+
+    assert response.status_code == 200
+    prepared = _prepare_captured_h3_references(monkeypatch, engine)
+    assert prepared.condition_labels == [("video", 1), ("image", 1), ("image", 2), ("audio", 1)]
+    assert [image.getpixel((0, 0))[0] for image in prepared.images] == [10, 20]
+
+
 def test_mixed_reference_capability_uses_model_metadata_when_config_defaults_false(test_client):
     handler = test_client.app.state.openai_serving_video
     handler._engine_client.model_class_name = None

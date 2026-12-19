@@ -160,9 +160,9 @@ def _collective_worker(rank, rendezvous, backend):
             else None
         )
         conditioning = model._encode_local_media(media)
-        assert [block["kind"] for block in conditioning.ref_blocks] == ["image", "video", "audio"]
+        assert [block["kind"] for block in conditioning.ref_blocks] == ["video", "image", "audio"]
         torch.testing.assert_close(
-            conditioning.visual_condition.cpu(), torch.cat([torch.ones(1, 96), torch.full((1, 96), 2.0)])
+            conditioning.visual_condition.cpu(), torch.cat([torch.full((1, 96), 2.0), torch.ones(1, 96)])
         )
         torch.testing.assert_close(conditioning.audio_condition.cpu(), torch.full((160, 32), 3.0))
         assert conditioning.audio_condition_lengths == (80,)
