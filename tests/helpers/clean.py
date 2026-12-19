@@ -282,7 +282,10 @@ def cleanup_test_environment(*, shutdown_ray: bool = False, wait_for_device_memo
         except AttributeError:
             logger.warning("torch._C._host_emptyCache() only available in Pytorch >=2.5")
 
-    num_devices = current_omni_platform.device_count()
+    # get_device_count() is 0 on UnspecifiedOmniPlatform, while the inherited
+    # device_count() falls back to torch.cpu.device_count() == 1 and would
+    # wait on device(0), which raises TypeError there (#12354).
+    num_devices = current_omni_platform.get_device_count()
     if num_devices > 0 and wait_for_device_memory:
         try:
             wait_for_gpu_memory_to_clear(
