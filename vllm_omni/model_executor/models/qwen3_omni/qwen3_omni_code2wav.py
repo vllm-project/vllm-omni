@@ -235,6 +235,12 @@ class Qwen3OmniMoeCode2Wav(nn.Module, Qwen3OmniNestedSupportsQuant):
         )
         if fused_snake:
             use_fused_snake(self.decoder)
+        self._npu_upsample = current_omni_platform.is_npu() and (extra or {}).get("codec_npu_upsample") is True
+        if self._npu_upsample:
+            from vllm_omni.platforms.npu.layers.codec_upsample import TrimmedUpsampler
+
+            for block in self.decoder[1:-2]:
+                block.block[1] = TrimmedUpsampler(block.block[1])
         self._time_major_conv = time_major_conv and fused_snake
         if time_major_conv and not fused_snake:
             logger.warning("codec_time_major_conv is CUDA-only; keeping the reference Code2Wav decoder")
@@ -283,6 +289,13 @@ class Qwen3OmniMoeCode2Wav(nn.Module, Qwen3OmniNestedSupportsQuant):
             capability.major,
             capability.minor,
         )
+
+    def pack_npu_upsamplers(self) -> None:
+        """Refresh matrices only after releasing graphs that hold the previous addresses."""
+        if self._npu_upsample:
+            for block in self.decoder[1:-2]:
+                block.block[1].pack_weights()
+            logger.info("Code2Wav NPU packed transposed convolutions")
 
     def precompute_snake_caches(self):
         """Precompute exp(alpha) and 1/(exp(beta)+eps) for all SnakeBeta modules."""
@@ -335,6 +348,7 @@ class Qwen3OmniMoeCode2Wav(nn.Module, Qwen3OmniNestedSupportsQuant):
         extra_capture_sizes: Iterable[int] = (),
         streaming_batch_sizes: Iterable[int] = (),
         npu_graph_shapes: Iterable[tuple[int, int]] = (),
+        npu_replay_shapes: list[list[int]] | None = None,
     ):
         """Enable CUDA graph acceleration (same pattern as Qwen3-TTS Code2Wav).
 
@@ -344,8 +358,9 @@ class Qwen3OmniMoeCode2Wav(nn.Module, Qwen3OmniNestedSupportsQuant):
         captures multi-row graphs for every bucket up to one streaming window
         (chunk + left context); a streaming batch is then decoded as a few
         length groups (``plan_decode_groups``) instead of one eager call
-        padded to its longest row. On NPU only ``npu_graph_shapes`` are
-        captured, exactly and before serving; other shapes run eagerly.
+        padded to its longest row. NPU captures ``npu_graph_shapes`` at startup
+        for exact replay by default. Explicit ``npu_replay_shapes`` replace that
+        capture list and enable grouping and right padding for streaming.
         """
         from vllm_omni.model_executor.models.qwen3_tts.cuda_graph_decoder_wrapper import (
             CUDAGraphDecoderWrapper,
@@ -362,11 +377,14 @@ class Qwen3OmniMoeCode2Wav(nn.Module, Qwen3OmniNestedSupportsQuant):
             prepare_code2wav_graph_runtime()
             shapes = list(npu_graph_shapes)
             npu_wrapper = NPUGraphDecoderWrapper(self, self.config.num_quantizers)
+            if npu_replay_shapes is not None:
+                shapes = npu_wrapper.plan_padded_shapes(shapes, npu_replay_shapes)
+                logger.info("Code2Wav NPU replay plan: %s", npu_replay_shapes)
             npu_wrapper.warmup(device, shapes)
             self._cudagraph_wrapper = npu_wrapper
             self._cudagraph_enabled = True
             logger.info(
-                "Code2Wav NPUGraph captured %d exact shapes before serving: %s; other shapes run eagerly.",
+                "Code2Wav NPUGraph captured %d shapes before serving: %s; uncovered shapes run eagerly.",
                 len(shapes),
                 shapes,
             )
@@ -630,7 +648,10 @@ class Qwen3OmniMoeCode2Wav(nn.Module, Qwen3OmniNestedSupportsQuant):
         batch, width = int(codes.shape[0]), int(codes.shape[-1])
         graphs = self._cudagraph_wrapper if self._cudagraph_enabled else None
         batch_sizes = getattr(self, "_streaming_batch_sizes", None)
-        if graphs is not None and batch_sizes and batch > 1:
+        plan_groups = getattr(graphs, "plan_streaming_groups", None)
+        if plan_groups is not None and batch > 1 and len(code_seq_lens) == batch:
+            groups = plan_groups(code_seq_lens, width)
+        elif graphs is not None and batch_sizes and batch > 1:
             groups = plan_decode_groups(
                 code_seq_lens, graphs._get_padded_size, lambda size: batch_sizes.get(size, (1,))
             )

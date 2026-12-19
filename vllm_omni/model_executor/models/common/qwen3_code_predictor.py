@@ -20,6 +20,7 @@ from __future__ import annotations
 import dataclasses
 import time
 from collections.abc import Iterable, Sequence
+from typing import TYPE_CHECKING
 
 import torch
 import torch.nn as nn
@@ -34,6 +35,9 @@ from vllm_omni.diffusion.layers.custom_op import CustomOp
 from vllm_omni.model_executor.models.common.qwen3_config import parse_bool_config, stage_options
 from vllm_omni.platforms import current_omni_platform
 from vllm_omni.utils.torch_compile import log_torch_compile_stats
+
+if TYPE_CHECKING:
+    from vllm_omni.platforms.npu.models.frame_kv import FrameKVGraphs
 
 logger = init_logger(__name__)
 
@@ -781,6 +785,8 @@ class CodePredictorWrapper(nn.Module):
     """
 
     _kv_cache_enabled: bool = False
+    _npu_kv_graphs: FrameKVGraphs | None = None
+    _npu_static_mask: bool = False
     _fused_sampling_enabled: bool = False
     # Plain-branch compile budget: 1 static bsz==1 graph + 1 dynamic graph
     # reused for every bsz>1 bucket. Shared by _compile_cache_size_limit()
@@ -850,6 +856,17 @@ class CodePredictorWrapper(nn.Module):
         self._fused_sampling_enabled = self._parse_bool_config(prefix_graph_cfg.get("code_predictor_fused_sampling"))
         prefix_graphs_requested = self._parse_bool_config(prefix_graph_cfg.get("code_predictor_prefix_graphs"))
         is_npu = current_omni_platform.is_npu()
+        self._npu_frame_kv = (
+            is_npu
+            and wrapper_config.use_cuda_graphs
+            and wrapper_config.return_proj_buf
+            and not wrapper_config.use_projection
+            and wrapper_config.sampling_mode == "stored"
+            and prefix_graph_cfg.get("code_predictor_npu_frame_kv") is True
+        )
+        self._npu_static_mask = self._npu_frame_kv or (
+            is_npu and prefix_graph_cfg.get("code_predictor_npu_static_mask") is True
+        )
         native_gqa = prefix_graph_cfg.get("code_predictor_npu_native_gqa", False)
         if not isinstance(native_gqa, bool):
             raise ValueError("code_predictor_npu_native_gqa must be a boolean")
@@ -968,7 +985,17 @@ class CodePredictorWrapper(nn.Module):
             # NPU or other platforms without Inductor support
             self._compiled_model_fwd = self.model.forward
 
-            if current_omni_platform.is_npu() and self._wrapper_config.use_cuda_graphs:
+            if self._npu_frame_kv and self._model_dtype == torch.bfloat16:
+                from vllm_omni.platforms.npu.models.frame_kv import FrameKVGraphs
+
+                self._kv_cache_enabled = True
+                self._compiled_kv_fwd = self.model.forward_cached
+                self._bucket_sizes = self._batch_bucket_sizes()
+                device = next(self.model.parameters()).device
+                self._ensure_buffers(device, self._model_dtype, max(self._bucket_sizes))
+                self._ensure_kv_steps(device)
+                self._npu_kv_graphs = FrameKVGraphs(self)
+            elif current_omni_platform.is_npu() and self._wrapper_config.use_cuda_graphs:
                 # For NPU, use eager + NPU graphs (no torch.compile)
                 self._warmup_buckets()
                 self._capture_npu_graphs()
@@ -1448,7 +1475,7 @@ class CodePredictorWrapper(nn.Module):
         generators: Sequence[torch.Generator | None] | None = None,
         sample_uniforms: torch.Tensor | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
-        """Predict residual codebooks 1..G-1 autoregressively via re-prefill."""
+        """Predict codebooks 1..G-1 by re-prefilling or reusing K/V within this frame."""
         bsz = int(layer0_code.shape[0])
         num_groups = self._num_groups
         self._validate_sampling_inputs(bsz, generators, sample_uniforms)
@@ -1462,6 +1489,17 @@ class CodePredictorWrapper(nn.Module):
 
         padded_bsz = self._padded_bsz(bsz)
         self._ensure_buffers(device, dtype, padded_bsz)
+        if self._npu_kv_graphs is not None:
+            result = self._npu_kv_graphs.replay(
+                padded_bsz,
+                (self._top_k, self._top_p, self._do_sample),
+                layer0_code,
+                layer0_embed,
+                last_talker_hidden,
+                sample_uniforms,
+            )
+            if result is not None:
+                return result
 
         proj_buf = self._proj_buf
         projection = self.small_to_mtp_projection
@@ -1552,7 +1590,10 @@ class CodePredictorWrapper(nn.Module):
                     sorted_probs = F.softmax(sorted_logits, dim=-1, dtype=torch.float32)
                     cumulative_probs = sorted_probs.cumsum(dim=-1)
                     remove_mask = (cumulative_probs - sorted_probs) >= s_top_p
-                    sorted_logits[remove_mask] = float("-inf")
+                    if self._npu_static_mask:
+                        sorted_logits.masked_fill_(remove_mask, float("-inf"))
+                    else:
+                        sorted_logits[remove_mask] = float("-inf")
                     logits = sorted_logits.scatter(1, sorted_idx, sorted_logits)
                 step_uniforms = sample_uniforms[:, step - 1, :] if sample_uniforms is not None else None
                 code = self._sample_codes_gumbel(logits, generator=sample_generator, uniforms=step_uniforms)

@@ -298,6 +298,52 @@ streaming graph plan. Talker and Code2Wav share a device in the default NPU
 deployment, so graph-count limits alone do not provide a memory budget for
 these longer non-streaming windows (#10090).
 
+## Ascend streaming profile
+
+`qwen3_omni_moe_npu_optimized.yaml` targets BF16 streaming on three Ascend
+devices. It inherits the `[1, 2, 4, 8, 16, 25]` codec ramp and enables Thinker
+prefix caching and `FULL_AND_PIECEWISE` graphs for both Thinker and Talker.
+The Talker captures decode and MTP graphs for batches of
+`[1, 2, 4, 8, 16, 32, 48, 64]` requests. For example, a batch of 61 requests
+can replay the 64-request MTP graph, which includes the predictor computation.
+The predictor's standalone graphs still cover up to 16 rows.
+
+Mixed prefill and decode steps are bucketed by total tokens. For example,
+60 requests with 111 scheduled tokens can use the 128-token piecewise graph.
+The profile extends the prefill list beyond 64 to 96, 128, 160, 192, 256 and
+384 tokens. Larger mixed steps run eagerly.
+
+Extra captures increase startup work and memory usage. Recheck audio quality,
+first-packet latency and throughput for your own traffic.
+
+The NPU connector's `extra` settings control the speech stages.
+
+- `code_predictor_npu_frame_kv` reuses keys and values across residual
+  codebooks within one frame. Each frame starts with cleared state.
+  The BF16 predictor captures private graphs for buckets up to 16 rows.
+  Larger buckets, changed sampling settings and outer graph capture use
+  the incremental forward directly. Frame graphs require the static top-p
+  mask and implicitly enable `code_predictor_npu_static_mask`.
+- `code_predictor_npu_cache_uniforms` reuses FP32 draws for repeated
+  seed and offset pairs on the same stream. It advances each request's
+  generator and holds at most 30 MiB per Talker. Distinct seeds may yield
+  few hits. Unseeded requests follow the regular sampling path.
+- `codec_npu_upsample` packs the trimmed transposed convolutions after
+  weight loading and evaluates adjacent samples with matrix multiplication.
+- `codec_npu_replay_shapes` lists up to 32 unique `[rows, frames]` pairs.
+  The streaming decoder groups rows by window length to minimize the total
+  padded frame count plus a 70-frame penalty per replay to account for stacking
+  and launch overhead on 910B1. The planner sorts rows by length and finds
+  the cheapest way to cover each prefix. Each candidate graph takes as many
+  of the longest rows as it can hold because removing rows cannot increase
+  the cost of covering the rest. For example, 17 full windows can use the
+  existing 1-row and 16-row graphs. Each group
+  uses the smallest covering area. The decoder removes extra rows and trailing
+  samples and restores request order. If any window exceeds the captured
+  widths, the entire batch follows the original eager fallback.
+  Omit this list for exact-shape capture. Adjust it when reducing the batch
+  or window limits. Changing BF16 execution shapes can change audio samples.
+
 ## Ascend prefix cache
 
 The default Thinker prefix cache is enabled on CUDA only. On NPU, cold/hit

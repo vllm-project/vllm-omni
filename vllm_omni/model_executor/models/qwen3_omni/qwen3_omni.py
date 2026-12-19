@@ -428,6 +428,9 @@ class Qwen3OmniMoeForConditionalGeneration(
             # shapes so enabling that graph does not change any RNG stream.
             self.mtp_sample_uniforms = True
             self.mtp_sample_uniforms_preserve_eager_stream = True
+            self.mtp_cache_seeded_uniforms = (
+                self._get_codec_connector_extra().get("code_predictor_npu_cache_uniforms") is True
+            )
             self.mtp_fused_seeded_uniforms = (
                 self._get_codec_connector_extra().get("code_predictor_fused_seeded_uniforms") is True
             )
@@ -2178,6 +2181,7 @@ class Qwen3OmniMoeForConditionalGeneration(
             extra_capture_sizes=self._get_codec_ramp_windows() if streaming else (),
             streaming_batch_sizes=streaming_batch_sizes,
             npu_graph_shapes=self._plan_npu_code2wav_graph_shapes(streaming) if current_omni_platform.is_npu() else (),
+            npu_replay_shapes=(self._get_codec_connector_extra().get("codec_npu_replay_shapes") if streaming else None),
         )
 
         stream = getattr(self, "codec_stream", None)
@@ -2240,6 +2244,8 @@ class Qwen3OmniMoeForConditionalGeneration(
             stream.reset()
         self._code2wav_capture_pending = False
         try:
+            if getattr(self.code2wav, "_npu_upsample", False):
+                self.code2wav.pack_npu_upsamplers()
             self.code2wav.precompute_snake_caches()
         except Exception:
             if self._code2wav_warmup_done or current_omni_platform.is_npu():
