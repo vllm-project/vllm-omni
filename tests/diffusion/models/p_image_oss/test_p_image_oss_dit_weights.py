@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import socket
 from collections.abc import Iterator
-from types import SimpleNamespace
 
 import pytest
 import torch
@@ -24,6 +23,7 @@ from vllm.distributed import (
     initialize_model_parallel,
 )
 
+from vllm_omni.diffusion.data import DiffusionParallelConfig, OmniDiffusionConfig, TransformerConfig
 from vllm_omni.diffusion.models.minimax_h3.minimax_h3_transformer import MiniMaxH3DiTModel
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
@@ -126,9 +126,9 @@ def _single_rank_tp():
 
 
 def _build_dit() -> MiniMaxH3DiTModel:
-    od_config = SimpleNamespace(
-        tf_model_config=dict(_CONFIG),
-        parallel_config=SimpleNamespace(ulysses_degree=1, use_hsdp=False, hsdp_shard_layers=-1),
+    od_config = OmniDiffusionConfig(
+        tf_model_config=TransformerConfig.from_dict(_CONFIG),
+        parallel_config=DiffusionParallelConfig(),
     )
     with set_current_vllm_config(VllmConfig()), torch.device("meta"):
         return MiniMaxH3DiTModel(od_config)

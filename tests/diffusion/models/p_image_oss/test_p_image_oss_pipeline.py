@@ -26,7 +26,10 @@ from vllm_omni.diffusion.models.p_image_oss.pipeline_p_image_oss import (
     p_image_oss_packed_layout,
     p_image_oss_resolve_size,
 )
+from vllm_omni.diffusion.request import OmniDiffusionRequest
+from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
 from vllm_omni.errors import OmniClientError
+from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 
@@ -121,9 +124,11 @@ def test_denoise_matches_reference_loop(num_steps: int) -> None:
     torch.testing.assert_close(actual, _reference_loop(video, audio, num_steps), rtol=0, atol=0)
 
 
-def _request(prompt, *, dummy: bool = False, **sampling):
-    params = {"num_inference_steps": None, "guidance_scale": None, "num_outputs_per_prompt": 1, **sampling}
-    return SimpleNamespace(prompts=[prompt], sampling_params=SimpleNamespace(**params), is_dummy_run=lambda: dummy)
+def _request(prompt, **sampling) -> DiffusionRequestBatch:
+    params = OmniDiffusionSamplingParams(**sampling)
+    return DiffusionRequestBatch(
+        requests=[OmniDiffusionRequest(prompt=prompt, sampling_params=params, request_id="req")]
+    )
 
 
 @pytest.mark.parametrize(
@@ -152,10 +157,10 @@ def test_parse_request_rejects_unsupported_inputs(prompt, sampling: dict, messag
     ],
 )
 def test_resolve_size(sampling: dict, expected: tuple[int, int]) -> None:
-    assert p_image_oss_resolve_size(SimpleNamespace(**sampling)) == expected
+    assert p_image_oss_resolve_size(OmniDiffusionSamplingParams(**sampling)) == expected
 
 
 @pytest.mark.parametrize(("height", "width"), [(1000, 1024), (1024, 0), (16, 1024), (-32, 1024)])
 def test_resolve_size_rejects_off_grid_sizes(height: int, width: int) -> None:
     with pytest.raises(OmniClientError, match="multiple of 32"):
-        p_image_oss_resolve_size(SimpleNamespace(height=height, width=width))
+        p_image_oss_resolve_size(OmniDiffusionSamplingParams(height=height, width=width))
