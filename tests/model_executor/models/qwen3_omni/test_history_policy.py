@@ -183,10 +183,13 @@ def test_active_tool_history_order(policy, clipped, late):
     bound = plugin.bind_inflight_response(submitted, response_id="second")
     if late:
         settled = plugin.runtime_config_after_response(bound, committed=True, response_id="second")
-        assert [turn["messages"] for turn in settled["qwen_completed_tools"]] == [second["messages"]]
+        (exchange,) = settled.tool_exchanges
+        assert (exchange.call.call_id, exchange.output) == ("b", "rain")
+        assert not settled.runtime_config.get("qwen_tool_turns_inflight")
         return
     settled = plugin.runtime_config_after_response(bound, committed=True, response_id="first")
-    assert settled["qwen_tool_turns_inflight"] == [dict(second, response_id="second")]
+    assert settled.runtime_config["qwen_tool_turns_inflight"] == [dict(second, response_id="second")]
+    assert [step.call.call_id for step in settled.tool_exchanges] == ["a"]
 
 
 def text_history(n=20):

@@ -38,7 +38,7 @@ from vllm_omni.engine.duplex.config import (
     ResponseCreateOptions,
     effective_function_call_retry_policy,
 )
-from vllm_omni.engine.duplex.contracts import DuplexFence
+from vllm_omni.engine.duplex.contracts import DuplexFence, DuplexToolExchange
 from vllm_omni.engine.duplex.events import TurnEvent
 from vllm_omni.engine.duplex.session.action_ledger import ActionLedgerError, SessionActionLedger
 from vllm_omni.engine.duplex.session.context_ledger import DuplexContextLedger
@@ -154,6 +154,7 @@ class HistorySource:
     # It outlives disposable playback bookkeeping.
     hard_cutoff_ms: int | None = None
     time_s: float = 0.0
+    tool_exchanges: tuple[DuplexToolExchange, ...] = ()
 
 
 @dataclass
@@ -536,6 +537,18 @@ class DuplexEngineSession:
         messages = self._visible_history_messages()
         return len(messages), self._history_source(messages[-1]).source_id if messages else None
 
+    def commit_response_tools(self, response_id: str, exchanges: tuple[DuplexToolExchange, ...]) -> None:
+        """Version the stored answer with the tool steps that produced it."""
+        answer = self._conversation.item_ids.get(f"item_{response_id}")
+        if answer is None or answer.get("role") != "assistant":
+            return
+        source = self._history_source(answer)
+        live = {item.source_id for item in self._conversation.sources.values()}
+        tools = tuple(step for step in exchanges if step.source_id is None or step.source_id in live)
+        if tools and tools != source.tool_exchanges:
+            source.tool_exchanges = tools
+            self._track_history_message(answer, changed=True)
+
     def history_for_prompt(self) -> tuple[tuple[dict[str, object], ...], tuple[str | None, ...]]:
         """Capture aligned prompt history/IDs, preserving nested media identity.
 
@@ -561,6 +574,7 @@ class DuplexEngineSession:
             source_ids=tuple(source.source_id for source in sources),
             source_revisions=tuple(source.revision for source in sources),
             source_times_s=tuple(source.time_s for source in sources),
+            tool_exchanges=tuple(source.tool_exchanges for source in sources),
             history_revision=self.history_revision,
         )
 
@@ -605,6 +619,8 @@ class DuplexEngineSession:
                 changed = True
             if not changed:
                 return
+            if message.get("role") != "assistant":
+                source.tool_exchanges = ()
             source.revision += 1
         if message.get("role") != "user":
             self._conversation.unanswered_user_source_ids.discard(source.source_id)
@@ -616,6 +632,14 @@ class DuplexEngineSession:
             self._conversation.unanswered_user_source_ids.discard(source.source_id)
             del self._conversation.sources[id(message)]
             self._conversation.revision += 1
+            # An answer may have arrived several turns after the original input.
+            # Recreating its public item ID must not revive those results.
+            for owner in self._conversation.sources.values():
+                if owner.tool_exchanges:
+                    kept = tuple(step for step in owner.tool_exchanges if step.source_id != source.source_id)
+                    if len(kept) != len(owner.tool_exchanges):
+                        owner.tool_exchanges = kept
+                        self._track_history_message(owner.message, changed=True)
 
     def _history_item_metadata_changed(self, item_id: str) -> None:
         message = self._conversation.item_ids.get(item_id)

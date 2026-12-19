@@ -36,6 +36,7 @@ from vllm_omni.engine.duplex.contracts import (
     DuplexFence,
     DuplexOutputContext,
     DuplexOutputDecision,
+    DuplexToolExchange,
     ToolCallAbandonReason,
     abandoned_tool_call_notice,
 )
@@ -46,12 +47,21 @@ if TYPE_CHECKING:
     from vllm_omni.config.omni_config import StageConfigType
     from vllm_omni.config.stage_config import DuplexSessionRuntimeConfig, PipelineConfig
     from vllm_omni.engine.duplex.session.context_ledger import DuplexContextLedger
+    from vllm_omni.engine.duplex.session.engine_session import DuplexEngineSession
     from vllm_omni.engine.duplex.session.history_calibration import HistoryCalibrationPolicy
     from vllm_omni.engine.duplex.session.history_snapshot import DuplexHistorySnapshot
     from vllm_omni.engine.duplex.session.tool_calls import ToolCallAbandonment, ToolCallOrigin, ToolCallSettlement
 
 
 logger = init_logger(__name__)
+
+
+@dataclass(frozen=True)
+class DuplexResponseCommit:
+    """Settle the runtime and attach tool steps to the same stored answer."""
+
+    runtime_config: dict[str, object]
+    tool_exchanges: tuple[DuplexToolExchange, ...]
 
 
 class DuplexRuntimeConfigError(ValueError):
@@ -1257,14 +1267,16 @@ class DuplexModelPlugin(ABC):
         awaiting_playback: bool = False,
         response_id: str | None = None,
         release_owner: bool = False,
-    ) -> dict[str, object] | None:
+    ) -> dict[str, object] | DuplexResponseCommit | None:
         """Adjust runtime after a response ends.
 
         ``committed`` is false when the response was cancelled or failed before
         its text was stored. ``awaiting_playback`` means audio was produced and
-        a later playback ACK may still store that text. ``release_owner`` means
-        that response failed before any playback ACK can store the answer, so a
-        retry may take the tool pair. The default keeps the runtime unchanged.
+        a later playback ACK may still store that text. ``release_owner`` lets
+        the next response take the pair after a failure or a tool-only step
+        with no possible playback commit. Return ``DuplexResponseCommit`` to
+        record tool steps alongside a stored answer. The default keeps the
+        runtime unchanged.
         """
         del runtime_config, committed, awaiting_playback, response_id, release_owner
         return None
@@ -1378,7 +1390,7 @@ class DuplexModelPlugin(ABC):
 
 def settle_response_runtime(
     plugin: object,
-    session: object,
+    session: DuplexEngineSession,
     *,
     committed: bool,
     awaiting_playback: bool = False,
@@ -1403,6 +1415,11 @@ def settle_response_runtime(
         response_id=response_id,
         release_owner=release_owner,
     )
+    if isinstance(updated, DuplexResponseCommit):
+        if not committed or response_id is None:
+            raise ValueError("Tool history requires a committed response")
+        session.commit_response_tools(response_id, updated.tool_exchanges)
+        updated = updated.runtime_config
     if updated is not None:
         replace(updated)
 
@@ -1487,6 +1504,7 @@ __all__ = [
     "DuplexUnitOutputs",
     "DuplexModelPlugin",
     "DuplexModelSessionState",
+    "DuplexResponseCommit",
     "DuplexRuntimeConfigError",
     "EncodeAudio",
     "PcmAppendBuffer",

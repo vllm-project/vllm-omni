@@ -144,8 +144,10 @@ def is_camera_observation(message: Message) -> bool:
 
 
 def has_unanswered_user_input(history: Sequence[Message]) -> bool:
-    """Find pending user input across system updates, until an assistant reply."""
+    """A function invocation or result still requires an assistant answer."""
     for message in reversed(history):
+        if message.get("role") == "tool" or message.get("tool_calls"):
+            return True
         if message.get("role") == "assistant":
             return False
         if message.get("role") == "user" and not is_camera_observation(message):
@@ -161,7 +163,7 @@ def turn_ranges(history: Sequence[Message]) -> list[tuple[int, int]]:
         role = message.get("role")
         if not starts or (role in {"user", "system"} and not unanswered):
             starts.append(i)
-        if role == "user" and not is_camera_observation(message):
+        if role == "tool" or message.get("tool_calls") or (role == "user" and not is_camera_observation(message)):
             unanswered = True
         elif role == "assistant":
             unanswered = False

@@ -5,6 +5,8 @@
 
 from dataclasses import dataclass
 
+from vllm_omni.engine.duplex.contracts import DuplexToolExchange
+
 
 def _copy_containers(value: object) -> object:
     # History contains protocol dictionaries/lists and immutable text/media
@@ -38,3 +40,6 @@ class DuplexHistorySnapshot:
     source_revisions: tuple[int, ...]
     history_revision: int
     source_times_s: tuple[float, ...] = ()
+    # Each entry precedes its answer in model dialogue. The client conversation
+    # and the Session positions used for media bindings stay unchanged.
+    tool_exchanges: tuple[tuple[DuplexToolExchange, ...], ...] = ()

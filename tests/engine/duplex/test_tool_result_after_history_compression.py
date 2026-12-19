@@ -1,12 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Issue #181: finished tool evidence must survive real history mutation.
+"""Exercise each model’s tool history policy across real history mutation.
 
 The stage ports substitute deterministic model outputs. Compression and the
 next model input are built by the real plugins. The summary deliberately omits
 all numbers so it cannot leak the expected answer.
 """
 
+import json
 from dataclasses import dataclass
 from types import SimpleNamespace
 
@@ -91,7 +92,8 @@ def summary_observation(h, before):
     return Observation("\n".join(before), after)
 
 
-async def qwen_observation(monkeypatch):
+@pytest.mark.asyncio
+async def test_qwen_tools_follow_the_owning_dialogue_through_compression(monkeypatch):
     from vllm_omni.model_executor.models.qwen3_omni.duplex.history_runtime import QwenHistoryRuntime
 
     bind = QwenHistoryRuntime.bind
@@ -123,7 +125,46 @@ async def qwen_observation(monkeypatch):
         await h.run(CreateResponse())
         foreground = h.port.submissions[-1]
         assert foreground.context.request_id != submission.context.request_id
-        return summary_observation(h, before)
+        observation = summary_observation(h, before)
+        batch = submission.prompt["prompt"]
+        assert batch.index("Lookup 1:") < batch.index(FIRST) < batch.index("Inventory is 73.")
+        assert batch.index("Inventory is 73.") < batch.index("Lookup 2:") < batch.index(SECOND)
+        assert batch.count("lookup_inventory") == 2
+        for result, _ in LOOKUPS:
+            assert result in observation.before and batch.count(result) == 1
+            assert result not in observation.after
+        assert "tool_calls" not in observation.after
+    finally:
+        await h.manager.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("policy", ["incremental", "bounded_recent"])
+async def test_qwen_multiple_calls_share_one_answer_and_clip_with_it(policy):
+    h = await open_qwen(extra_body={"function_call_interrupt_policy": "keep"})
+    try:
+        owner = h.runner.plugin._history_runtime = runtime(policy, max_model_len=8192, recent_messages=32)
+        await h.run(user_message("Compare stock."))
+        for i in range(9):
+            await _publish_call(h, f"stock-{i}", name="stock", arguments=json.dumps({"product": i}))
+            await accept_result(h, f"stock-{i}", f"stock-result-{i}")
+        await h.run(CreateResponse())
+        await finish_answer(h, "stock-result-0", "Nine items.")
+        assert [m["role"] for m in h.session.history] == ["user", "assistant"]
+        await h.run(user_message("Which item?"))
+        await h.run(CreateResponse())
+        messages = json.loads(h.port.submissions[-1].prompt["prompt"])
+        assert [m["role"] for m in messages] == ["user"] + ["assistant", "tool"] * 9 + ["assistant", "user"]
+        for i in range(9):
+            call, result = messages[1 + 2 * i : 3 + 2 * i]
+            assert call["tool_calls"][0]["id"] == result["tool_call_id"] == f"stock-{i}"
+            assert result["content"] == f"stock-result-{i}"
+
+        state = h.runner.model_state.history_policy_state
+        owner.max_model_len = 256
+        clipped = owner.build_foreground(owner.foreground(state, {}), h.session.runtime_config, 32)
+        assert "Which item?" in clipped["prompt"]
+        assert "stock-result-" not in clipped["prompt"] and "Nine items." not in clipped["prompt"]
     finally:
         await h.manager.shutdown()
 
@@ -223,8 +264,8 @@ async def venus_observation(_monkeypatch):
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "observe_compression",
-    [qwen_observation, joyai_observation, venus_observation],
-    ids=["qwen3-omni", "joyai", "realtime-venus"],
+    [joyai_observation, venus_observation],
+    ids=["joyai", "realtime-venus"],
 )
 async def test_completed_tool_result_is_visible_after_history_compression(observe_compression, monkeypatch):
     observation = await observe_compression(monkeypatch)

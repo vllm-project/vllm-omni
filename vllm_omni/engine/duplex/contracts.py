@@ -342,6 +342,8 @@ __all__ = [
     "DuplexStageRequestContext",
     "DuplexStageSubmission",
     "DuplexStageSubmissionResult",
+    "DuplexToolCall",
+    "DuplexToolExchange",
     "duplex_data_plane_request_info",
     "duplex_ephemeral_stage_request_id",
     "duplex_turn_id_from_request_id",
@@ -352,6 +354,24 @@ __all__ = [
     "duplex_same_turn_request_ids",
     "duplex_session_id_from_request_id",
 ]
+
+
+@dataclass(frozen=True, slots=True)
+class DuplexToolCall:
+    """A function invocation as issued, including its original JSON arguments."""
+
+    call_id: str
+    name: str
+    arguments: str
+
+
+@dataclass(frozen=True, slots=True)
+class DuplexToolExchange:
+    """One call and result consumed by a committed assistant answer."""
+
+    call: DuplexToolCall
+    output: str
+    source_id: int | None = None
 
 
 class ToolCallAbandonReason(str, Enum):

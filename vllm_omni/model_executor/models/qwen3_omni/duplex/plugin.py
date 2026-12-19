@@ -25,6 +25,8 @@ from vllm.sampling_params import RequestOutputKind
 from vllm_omni.engine.duplex.config import DuplexCapabilities, DuplexContextViewPolicy, DuplexSessionConfig
 from vllm_omni.engine.duplex.contracts import (
     DuplexAppendPlan,
+    DuplexToolCall,
+    DuplexToolExchange,
     ToolCallAbandonReason,
     duplex_resource_request_belongs_to_session,
 )
@@ -35,6 +37,7 @@ from vllm_omni.engine.duplex.plugin import (
     DuplexDataPlane,
     DuplexInputCapacityError,
     DuplexModelPlugin,
+    DuplexResponseCommit,
     DuplexRuntimeConfigError,
 )
 from vllm_omni.model_executor.models.qwen3_omni.duplex.history_policy import (
@@ -42,7 +45,11 @@ from vllm_omni.model_executor.models.qwen3_omni.duplex.history_policy import (
     RECENT_MESSAGE_WINDOW,
     RECENT_PROMPT_IMAGES,
 )
-from vllm_omni.model_executor.models.qwen3_omni.duplex.history_prompt import format_qwen_history
+from vllm_omni.model_executor.models.qwen3_omni.duplex.history_prompt import (
+    dialogue_call,
+    format_qwen_history,
+    tool_messages,
+)
 from vllm_omni.model_executor.models.qwen3_omni.duplex.history_runtime import (
     HISTORY_PROMPT,
     QwenHistoryRuntime,
@@ -85,19 +92,7 @@ def _tool_turn(history_len: int, call_id: str, name: str, arguments: str, output
     """One call and its tool message, spliced after ``history_len`` messages."""
     return {
         "history_len": history_len,
-        "messages": [
-            {
-                "role": "assistant",
-                "tool_calls": [
-                    {
-                        "id": call_id,
-                        "type": "function",
-                        "function": {"name": name, "arguments": arguments},
-                    }
-                ],
-            },
-            {"role": "tool", "tool_call_id": call_id, "content": output},
-        ],
+        "messages": tool_messages(DuplexToolCall(call_id, name, arguments), output),
     }
 
 
@@ -648,8 +643,6 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
         tools = config.extra_body.get("realtime_tools")
         if isinstance(tools, list):
             updated["qwen_tools"] = tools
-        if "qwen_completed_tools" in current:
-            updated["qwen_completed_tools"] = current["qwen_completed_tools"]
         turns = current.get("qwen_tool_turns")
         if isinstance(turns, list):
             updated["qwen_tool_turns"] = turns
@@ -883,8 +876,8 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
         awaiting_playback: bool = False,
         response_id: str | None = None,
         release_owner: bool = False,
-    ) -> dict[str, object] | None:
-        """Drop a submitted tool pair only when that response stored its text.
+    ) -> dict[str, object] | DuplexResponseCommit | None:
+        """Settle a submitted tool pair only when that response stored its text.
 
         The pair stays inflight while playback can still store the answer.
         ``committed`` is false for cancel, failure, or
@@ -926,13 +919,16 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
             updated.pop("qwen_tool_response_id", None)
         if committed:
             updated["qwen_tool_turns"] = [turn for turn in waiting if turn not in tagged_waiting]
-        if committed and self._history_runtime.uses_budgeted_renderer:
-            completed = list(runtime_config.get("qwen_completed_tools", ()))
-            for turn in [*owned, *tagged_waiting]:
-                if not turn.get("notice") and turn not in completed:
-                    completed.append(turn)
-            if completed:
-                updated["qwen_completed_tools"] = completed[-8:]
+            if self._history_runtime.uses_budgeted_renderer:
+                exchanges = []
+                for turn in [*owned, *tagged_waiting]:
+                    if turn.get("notice"):
+                        continue
+                    invocation, result = turn["messages"]
+                    call = dialogue_call(invocation["tool_calls"][0])
+                    exchanges.append(DuplexToolExchange(call, result["content"], turn.get("source_id")))
+                if exchanges:
+                    return DuplexResponseCommit(updated, tuple(exchanges))
         elif not committed and owned:
             restored = []
             for turn in owned:
@@ -1093,7 +1089,12 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
         # The cache holds the source-filtered submission, including partial
         # deletion. Only genuinely unbound input needs an anonymous fallback.
         current = {} if current_is_in_history else payload
-        prompt = self._history_runtime.foreground(memory, current, state.audio_history)
+        followup = any(
+            not turn.get("notice") and turn.get("source_id") in memory.snapshot.source_ids
+            for turn in _tool_turns(config, "qwen_tool_turns")
+            if memory.snapshot is not None
+        )
+        prompt = self._history_runtime.foreground(memory, current, state.audio_history, tool_followup=followup)
         logger.debug("Qwen history memory counts=%s retained_audio_bytes=%d", dict(memory.counts), memory.audio_bytes)
         return {**config, HISTORY_PROMPT: prompt}
 

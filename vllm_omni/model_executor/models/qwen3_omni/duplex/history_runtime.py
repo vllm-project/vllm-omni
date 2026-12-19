@@ -38,6 +38,7 @@ from vllm_omni.model_executor.models.qwen3_omni.duplex.history_prompt import (
     HistoryPrompt,
     PromptGroup,
     compose_foreground,
+    dialogue_call,
 )
 from vllm_omni.model_executor.models.qwen3_omni.duplex.history_state import (
     AudioEntry,
@@ -154,7 +155,7 @@ class QwenHistoryRuntime:
 
     @staticmethod
     def validate_history(history: Sequence[Message]) -> None:
-        """Reject unsupported media/tools instead of silently discarding them."""
+        """Check media and structured tool fields before scheduling a worker."""
         for message in history:
             content = message.get("content")
             if isinstance(content, list) and any(
@@ -163,15 +164,28 @@ class QwenHistoryRuntime:
                 raise DuplexRuntimeConfigError(
                     "Qwen history accepts text, audio and image_url; send video frames as input_image items"
                 )
-            if message.get("role") in {"tool", "function"} or message.get("tool_calls"):
-                raise DuplexRuntimeConfigError("Experimental Qwen history policies do not support tools")
+            if message.get("role") == "function":
+                raise DuplexRuntimeConfigError("Qwen history expects tool messages with a tool_call_id")
+            call_id = message.get("tool_call_id")
+            if message.get("role") == "tool" and (not isinstance(call_id, str) or not call_id):
+                raise DuplexRuntimeConfigError("Qwen tool results require a tool_call_id")
+            if calls := message.get("tool_calls"):
+                if message.get("role") != "assistant" or not isinstance(calls, list):
+                    raise DuplexRuntimeConfigError("Qwen expects an assistant message with a list of tool calls")
+                for call in calls:
+                    dialogue_call(call)
 
     def create_state(self) -> QwenHistoryState:
         """Install deployment limits before any history admission or planning."""
         return QwenHistoryState(limits=self.limits, camera_timestamps=self.camera_timestamps)
 
     def foreground(
-        self, state: QwenHistoryState, payload: Mapping[str, object], available_audio: Sequence[AudioEntry] = ()
+        self,
+        state: QwenHistoryState,
+        payload: Mapping[str, object],
+        available_audio: Sequence[AudioEntry] = (),
+        *,
+        tool_followup: bool = False,
     ) -> HistoryPrompt:
         """Preserve the complete current turn or raise an explicit input error.
 
@@ -219,7 +233,8 @@ class QwenHistoryRuntime:
                 raise DuplexRuntimeConfigError("Current input contains unavailable audio without a transcript")
             if group is not None and group.messages:
                 groups.append(group)
-        if state.history and last != len(state.history):
+        only_tools = tool_followup and current_start == len(state.history)
+        if state.history and last != len(state.history) and not only_tools:
             raise ValueError("History policy must preserve the current turn")
         if submitted and not current_contents:
             audio_message = {"role": "user", "content": [{"type": "audio"}]}
@@ -235,6 +250,11 @@ class QwenHistoryRuntime:
                 )
             else:
                 groups.append(PromptGroup((audio_message,), (encoded,), positions=(len(state.history),)))
+        elif only_tools:
+            # The result is the entire current turn. Its messages are spliced
+            # at render time. Older answers must remain optional, even when
+            # there are no unsummarized originals left.
+            groups.append(PromptGroup((), ()))
         if not groups:
             raise DuplexRuntimeConfigError("No usable current input for Qwen history policy")
         return HistoryPrompt.from_state(state, groups)
@@ -384,7 +404,7 @@ class QwenHistoryRuntime:
                     if present or turn.get("response_id"):
                         inflight.append(turn)
             prompt, count = self._render(
-                *compose_foreground(runtime, groups, summary, visual, evidence=evidence, visible=visible), tools=tools
+                *compose_foreground(runtime, groups, summary, visual, visible=visible), tools=tools
             )
             if active:
                 prompt["_qwen_tool_turns_inflight"] = inflight
@@ -392,7 +412,6 @@ class QwenHistoryRuntime:
 
         groups = [context.groups[-1]]
         summary = context.summary
-        evidence = list(runtime.get("qwen_completed_tools", ()))
         visual = list(context.visual_summaries)
         prompt, count = render(groups, summary, visual)
         if count + output_tokens > self.max_model_len and summary:
@@ -400,9 +419,6 @@ class QwenHistoryRuntime:
             prompt, count = render(groups, summary, visual)
         while count + output_tokens > self.max_model_len and visual:
             visual.pop(0)
-            prompt, count = render(groups, summary, visual)
-        while count + output_tokens > self.max_model_len and evidence:
-            evidence.pop(0)
             prompt, count = render(groups, summary, visual)
         if count + output_tokens > self.max_model_len:
             raise DuplexInputCapacityError("Current input and reserved output exceed Qwen context capacity")
@@ -605,11 +621,11 @@ class QwenHistoryRuntime:
             return prompt, count, temperature, work
         lines, spans = [], []
         offset = 0
-        for index, message in enumerate(group.messages, work.start + 1):
-            text = "\n".join(part["text"] for part in message["content"] if part["type"] == "text")
+        for index, message in enumerate(group.compression_sources(visual_notes=False), work.start + 1):
+            text = "\n".join(part for part in message.quoted_content() if isinstance(part, str))
             if not text:
                 continue
-            label = f"[{index}] {message['role']}: "
+            label = f"[{index}] {message.role}: "
             line = label + text
             spans.append((offset, offset + len(label), offset + len(line), label))
             lines.append(line)

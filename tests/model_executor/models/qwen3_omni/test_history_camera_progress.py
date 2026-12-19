@@ -9,7 +9,7 @@ import pytest
 import pytest_asyncio
 
 from tests.engine.duplex.test_session_auxiliary import auxiliary_submissions, wait_until
-from tests.model_executor.models.qwen3_omni.test_duplex_plugin import _publish_call, open_qwen
+from tests.model_executor.models.qwen3_omni.test_duplex_plugin import _publish_call, open_qwen, tts_output
 from tests.model_executor.models.qwen3_omni.test_history_multimodal import image_message
 from tests.model_executor.models.qwen3_omni.test_history_policy import completion, runtime, sync_history
 from vllm_omni.engine.duplex.commands import CreateItem, CreateResponse, Heartbeat
@@ -323,5 +323,47 @@ async def test_pending_tool_result_survives_camera_compression(monkeypatch):
         (inflight,) = h.session.runtime_config["qwen_tool_turns_inflight"]
         assert inflight["response_id"] == h.session.active_response_id
         assert inflight["source_id"] == waiting["source_id"]
+    finally:
+        await h.manager.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_late_tool_result_after_all_dialogue_compressed():
+    h = await open_qwen(
+        modalities=["text"],
+        playback_commit_policy="commit_all_on_done",
+        extra_body={"function_call_interrupt_policy": "keep"},
+    )
+    try:
+        h.runner.plugin._history_runtime = runtime(max_model_len=8192, recent_messages=1)
+        h.runner.plugin.supports_auxiliary_requests = True
+        await append_camera(h, 0)
+        await _publish_call(h, "call-red", name="lookup", arguments='{"key":"red"}')
+        item = {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "How are you?"}]}
+        await h.run(CreateItem(item=normalize_conversation_item(item)))
+        await h.run(CreateResponse())
+        rid = h.port.submissions[-1].context.request_id
+        await h.deliver_and_settle(tts_output(rid, samples=0, text="Fine.", finished=True), stage_id=0)
+        await h.deliver_and_settle(tts_output(rid, samples=0, text="", finished=True), stage_id=2)
+
+        state = h.runner.model_state.history_policy_state
+        for i in range(2):
+            if state.processed == len(h.session.history):
+                break
+            await wait_until(lambda: len(auxiliary_submissions(h)) > i)
+            await deliver_summary(h, auxiliary_submissions(h)[i], "The frame was red. The user said hello.")
+        assert state.processed == len(h.session.history) == 3
+        assert state.summary and state.visual.covered == 1
+
+        result = {"type": "function_call_output", "call_id": "call-red", "output": "code-73"}
+        await h.run(CreateItem(item=normalize_conversation_item(result)))
+        assert h.runner.tool_calls.record("call-red").state is ToolCallState.ACCEPTED
+        (waiting,) = h.session.runtime_config["qwen_tool_turns"]
+        assert waiting["source_id"] in state.snapshot.source_ids
+        previous = len(h.port.submissions)
+        events = await h.run(CreateResponse())
+        assert not [(e.code, e.message) for e in events if e.type == "error"]
+        assert len(h.port.submissions) == previous + 1
+        assert h.port.submissions[-1].prompt["prompt"].count("code-73") == 1
     finally:
         await h.manager.shutdown()

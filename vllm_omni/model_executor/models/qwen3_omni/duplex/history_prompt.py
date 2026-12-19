@@ -3,7 +3,7 @@
 """Project original Session evidence into foreground or compression prompts.
 
 Media stay local to the group that owns their ordering. Extension policies
-see only detached text and batch-local references. No token counting, memory
+see detached dialogue and batch-local references. No token counting, memory
 publication or model execution occurs here.
 """
 
@@ -12,6 +12,8 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
+from vllm_omni.engine.duplex.contracts import DuplexToolCall, DuplexToolExchange
+from vllm_omni.engine.duplex.plugin import DuplexRuntimeConfigError
 from vllm_omni.engine.duplex.session.visual_history import VisualInput
 from vllm_omni.engine.duplex.visual_memory import EncodedVisualImage, VisualFrame, VisualSummary
 from vllm_omni.model_executor.models.qwen3_omni.duplex.history_policy import (
@@ -26,7 +28,50 @@ from vllm_omni.model_executor.models.qwen3_omni.duplex.history_state import (
     Message,
     QwenHistoryState,
     has_audio,
+    turn_ranges,
 )
+
+
+def tool_messages(call: DuplexToolCall, output: str) -> list[dict]:
+    """Use the same template representation before and after playback commits."""
+    function = {"name": call.name, "arguments": call.arguments}
+    return [
+        {"role": "assistant", "tool_calls": [{"id": call.call_id, "type": "function", "function": function}]},
+        {"role": "tool", "tool_call_id": call.call_id, "content": output},
+    ]
+
+
+def dialogue_call(call: object) -> DuplexToolCall:
+    if not isinstance(call, Mapping) or not isinstance(function := call.get("function"), Mapping):
+        raise DuplexRuntimeConfigError("Qwen tool calls require a function")
+    call_id, name, arguments = call.get("id"), function.get("name"), function.get("arguments")
+    if (
+        not isinstance(call_id, str)
+        or not call_id
+        or not isinstance(name, str)
+        or not name
+        or not isinstance(arguments, str)
+    ):
+        raise DuplexRuntimeConfigError("Qwen tool calls require an id, function name and JSON argument string")
+    return DuplexToolCall(call_id, name, arguments)
+
+
+def _tool_steps(state: QwenHistoryState, start: int, end: int) -> dict[int, list[DuplexToolExchange]]:
+    """Keep publication order within a turn, even across intervening user items."""
+    snapshot = state.snapshot
+    if snapshot is None or not any(snapshot.tool_exchanges[start:end]):
+        return {}
+    steps: dict[int, list[DuplexToolExchange]] = {}
+    for left, right in turn_ranges(state.history[start:end]):
+        positions: dict[int, int] = {}
+        for answer in range(start + left, start + right):
+            for exchange in snapshot.tool_exchanges[answer]:
+                # A result from an earlier turn belongs with the answer using it,
+                # even when that turn has already been summarized.
+                before = positions.get(exchange.source_id, answer) if exchange.source_id is not None else answer
+                steps.setdefault(before, []).append(exchange)
+            positions[snapshot.source_ids[answer]] = answer + 1
+    return steps
 
 
 def _camera_seconds(message: Message) -> str:
@@ -80,9 +125,17 @@ class PromptGroup:
         made a previously summarized or omitted image current again.
         """
         messages, audio, seen, images = [], [], set(), []
-        positions = []
+        positions: list[int] = []
+        steps = _tool_steps(state, start, end)
         for index, message in enumerate(state.history[start:end], start):
+            for exchange in steps.get(index, ()):
+                messages.extend(tool_messages(exchange.call, exchange.output))
+                positions.extend((index, index))
             if not preserve_images and state.covered_camera(index):
+                continue
+            if message.get("role") == "tool" or message.get("tool_calls"):
+                messages.append(dict(message))
+                positions.append(index)
                 continue
             parts = []
             text = text_of(message)
@@ -157,7 +210,11 @@ class PromptGroup:
         audio_index = image_index = 0
         for message in self.messages:
             content: list[str | CompressionAudioRef | CompressionImageRef] = []
-            for part in message["content"]:
+            parts = message.get("content") or ()
+            if isinstance(parts, str):
+                content.append(parts)
+                parts = ()
+            for part in parts:
                 if part["type"] == "audio":
                     content.append(CompressionAudioRef(audio_index))
                     audio_index += 1
@@ -166,7 +223,15 @@ class PromptGroup:
                     image_index += 1
                 else:
                     content.append(part["text"])
-            batch.append(CompressionMessage(message["role"], tuple(content), is_visual_note=visual_notes))
+            batch.append(
+                CompressionMessage(
+                    message["role"],
+                    tuple(content),
+                    is_visual_note=visual_notes,
+                    tool_calls=tuple(dialogue_call(call) for call in message.get("tool_calls") or ()),
+                    tool_call_id=message.get("tool_call_id"),
+                )
+            )
         return tuple(batch)
 
     def bind_compression(self, compression: CompressionPrompt) -> list[dict]:
@@ -282,15 +347,12 @@ def compose_foreground(
     summary: str,
     visual: Sequence[str],
     *,
-    evidence: Sequence[dict] = (),
     visible: Sequence[dict] | None = None,
 ) -> tuple[list[dict], list[str], list[str | EncodedVisualImage]]:
     """Compose system instructions, memory and selected whole turns."""
     messages = []
     if runtime.get("instructions"):
         messages.append({"role": "system", "content": runtime["instructions"]})
-    for turn in evidence:
-        messages.extend(turn["messages"])
     if summary:
         messages.append(
             {

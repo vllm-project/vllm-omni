@@ -2316,6 +2316,9 @@ class ModelChannel:
             committed=committed,
             awaiting_playback=awaiting_playback and not committed,
             response_id=response_id if isinstance(response_id, str) else None,
+            # A tool-only step has no stored text or future playback ACK.
+            # Let the next response own the results it still needs to answer.
+            release_owner=should_commit and not committed and not awaiting_playback,
         )
         return committed
 

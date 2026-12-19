@@ -467,8 +467,10 @@ PCM binding, Qwen processing, actual token limits and committing valid results;
 extension does not implement a second model-execution loop.
 
 Compression builders run in the joined CPU preparation worker on frozen
-`CompressionMessage` values. Text, batch-local `CompressionAudioRef` and
-`CompressionImageRef` indices replace borrowed Session objects and media. Every
+`CompressionMessage` values. Each step carries its role, text, batch-local
+`CompressionAudioRef` and `CompressionImageRef` indices, and any function calls
+or tool result ID. The default builder quotes the call ID, function name,
+arguments and matching result as source data for the summarizer. Every media
 reference must appear once in source order within its modality in the returned
 `CompressionPrompt`. The same compression hooks construct and parse visual
 summaries. `compress_visual_history=False` disables visual summarization;
@@ -609,8 +611,9 @@ cannot advance source coverage.
 Qwen formats the original messages retained by the history policy in the same
 way as `full_history`. Consecutive user items form one message, with media
 before text in the final user turn. For example, two camera frames followed
-by a question share one user message. An assistant reply, even an empty one,
-separates turns. Dialogue and visual summaries remain separate reference
+by a question share one user message. An assistant answer, even an empty one,
+separates turns. Function calls and results keep the question open until the
+answer arrives. Dialogue and visual summaries remain separate reference
 messages before the original items, so the template cannot concatenate a
 summary directly with the current question. This formatting only affects
 model input. Session records and the order of images and audio stay intact.
@@ -1826,7 +1829,34 @@ serving: a model that declares `supports_action_capture` also overrides
 capture payloads. The contract, the ledger and the retrieval surface are
 specified in [Duplex Action Capture](feature/duplex_action_capture.md).
 
-A duplex tool call uses one client sequence. The client supplies tools, receives one function call, runs the function, and sends `function_call_output`. The server does not execute the function. Each model plugin implements both hooks. A recognized call is published through `model_channel._expose_function_call`. Before the plugin sees a `function_call_output`, the session copies `name` and `arguments` from the call origin recorded at publish. Conversation history is not admission authority. The client item stays `call_id` and `output`. Qwen3-Omni `parse_function_call` reads a Hermes `<tool_call>` and returns `{call_id, name, arguments}` without retaining them. One Thinker chunk can carry more than one completed call; each is emitted. `note_published_function_call` stores that call's history length in the Qwen runtime. `runtime_config_for_function_output` reads `name` and `arguments` from the preparation item, refuses when either is absent, and appends one `{history_len, messages}` entry there. The stored length wins over the length at result time. Tool pairs stay out of `session.history`. `has_pending_tool_followup` is how the runner learns that a bare `response.create` may open `{"type":"conversation"}`. `plan_append` splices each turn after the history it was accepted against, and `runtime_patch_for_submitted_prompt` holds those turns aside after the append is accepted. The pair stays owned by that response until playback stores its text. The next prompt puts a still-inflight pair back on the waiting list before the usual splice, and the pair keeps that response id so the playback ACK can drop it once the assistant text is stored. A cancel, a playback clear before any audio is committed, or `realtime_response_conversation: none` stores no text and puts the pair back with that response id. A failure before playback can store the answer puts the pair back without the id, so the retry can own it. `tool_choice: none` is rejected. A result whose published anchor has left the prompt window is refused instead of being attached to the latest question. `runtime_config_after_response` is that step. Nemotron VoiceChat `parse_function_call` reads the data-plane function-channel event, and `runtime_config_for_function_output` places the result on a later frame of the request that is still open. The session call book is #8758.
+The client supplies tools, receives calls, runs each function and sends
+`function_call_output` with `call_id` and `output`. The server publishes
+recognized calls through `model_channel._expose_function_call`. The Session
+call book (#8758) validates each output and supplies the original `name` and
+`arguments` to the plugin.
+
+Qwen3-Omni `parse_function_call` reads Hermes `<tool_call>` tags. A Thinker
+chunk can publish multiple calls. `note_published_function_call` records the
+history length and source identity for each call. On a result,
+`runtime_config_for_function_output` requires the original name and arguments
+and queues the pair at its publication position. `has_pending_tool_followup`
+lets a bare `response.create` open a conversation request. `plan_append`
+splices the pairs into the prompt, and `runtime_patch_for_submitted_prompt`
+assigns them to the accepted response. Qwen rejects `tool_choice: none`.
+Policies with a fixed tool anchor window reject expired calls.
+
+`runtime_config_after_response` settles the pairs when the answer commits.
+A response waiting for playback can still own a pair when another response
+starts. Cancellation, clearing playback before committing audio and
+`realtime_response_conversation: none` return the pair to the waiting list
+with its response ID. A late playback acknowledgement can settle that pair.
+If a failure prevents playback from ever committing the answer, the retry can
+take ownership. See [Tool result retention](#tool-result-retention) for how
+completed calls participate in Qwen dialogue.
+
+Nemotron VoiceChat `parse_function_call` reads the data-plane function-channel
+event. Its `runtime_config_for_function_output` places the result on a later
+frame of the request that is still open.
 
 The application-side `DuplexToolRunner` must consume events before generation
 starts. It delivers tool output independently of generation, but only requests
@@ -2577,7 +2607,7 @@ or emit another result event. History stays local to one session.
 
 | Path | When evidence becomes historical | How the next input is constructed |
 | --- | --- | --- |
-| Qwen incremental and bounded recent | A response commits a tool pair | Keep up to eight completed pairs outside the summary. Render the schema and active pairs on foreground requests. Drop optional summaries, visual memory and then oldest evidence if the current input plus reserved output would overflow. |
+| Qwen incremental and bounded recent | The answer that used the result enters history | Replay the call and result as dialogue steps in that turn. Count their tokens when fitting or compressing the turn. |
 | JoyAI delegation | The existing ledger has recorded an answer | On a query with dialogue memory, include the last eight answered records as reference data. Keep pending delivery and chunk reuse independent. |
 | Venus native window | The source unit leaves the window | Rebuild after the preserved prefix with at most eight whole result frames and 1024 tokens total. The scheduler accounts for the change in archive length. Stage 0 reconstructs embeddings from session-local token IDs. |
 
@@ -2585,9 +2615,27 @@ For Qwen incremental and bounded recent, an active tool result stays tied to
 the Session source ID recorded when the call was published. A summarized or
 clipped frame can still be a valid source. Qwen inserts the call and result
 before any later original messages, even when the frame itself is absent.
-Deleting the source prevents replay against a different message at the same
-position. A capacity rejection leaves the result waiting for a successful
-foreground submission.
+Even if compression has covered every original message, a pending result
+can start a follow-up. A capacity rejection leaves the result available for
+retry. A response that only calls another function passes the results on to
+the next response.
+
+When the answer commits, including on playback acknowledgement, the Session
+attaches the calls and results to that answer's source. The snapshot keeps
+the original message indices and client-visible `session.history` unchanged.
+Within the turn, Qwen replays each pair after its originating message using
+`assistant.tool_calls` and `role=tool`. A result from an earlier turn stays
+with the answer that consumed it. Deleting the answer or originating item
+removes the corresponding steps and invalidates affected summaries.
+
+For example, an answer based on nine lookups retains all nine pairs while its
+turn fits. Clipping the turn removes all nine from the prompt. With
+`incremental`, the summarizer sees those pairs together with the question and
+answer. Once the summary commits, later prompts use the summary, which can
+omit exact values. There is no separate count limit for completed Qwen tool
+results. The Session retains source records, so their memory use can grow
+with the conversation. `full_history` and `recent` keep their existing
+original-message selection.
 
 Venus uses explicit replacement instead of page reanchoring to retain noncontiguous
 evidence. This trades additional prefill for exact replay. The low watermark
@@ -2596,8 +2644,9 @@ retrieval of evicted results is provided. MiniCPM-o shares window code but
 does not advertise native tools.
 
 Run `tests/engine/duplex/test_tool_result_after_history_compression.py` to
-verify that the first of two results survives a committed summary or window
-replacement. This verifies model input only. The online tests separately check
+check that Qwen consumes both results during compression and uses the committed
+summary afterwards. The JoyAI and Venus cases check replay after a history
+change. These tests verify model input only. The online tests separately check
 what the model says. Use isolated servers and capture window replay or summary
 commit logs alongside transcripts. Elapsed streaming time alone cannot prove
 that compression ran.
