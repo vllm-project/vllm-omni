@@ -84,6 +84,20 @@ def test_mixed_shapes_share_one_grow_only_workspace(fake_runtime):
     assert len(ulysses_ce_overlap._RUNNERS) == 1
 
 
+def test_grow_during_capture_preserves_workspace(fake_runtime, monkeypatch):
+    _, events = fake_runtime
+    runner = _configure((384, 56, 7))
+    first = runner.alloc
+    events.clear()
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+
+    with pytest.raises(RuntimeError, match="cannot grow"):
+        _configure((768, 56, 7))
+
+    assert events == []
+    assert runner.alloc is first
+
+
 def test_views_fit_in_the_workspace_after_the_flags(fake_runtime):
     runner = _configure((384, 56, 7))
     _configure((128, 16, 4))
