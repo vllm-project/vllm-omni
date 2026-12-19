@@ -378,7 +378,7 @@ def test_context_manager_advances_generation_when_body_raises():
     assert runtime.gate.closed_reason is None
 
 
-def test_reprepare_after_generation_change_needs_a_new_authorized_window():
+def test_reprepare_after_generation_change_needs_a_new_authorized_window(mocker):
     runtime = VaeTileRuntime()
     backend = ControlledBackend()
     runner = _runner(backend)
@@ -386,15 +386,22 @@ def test_reprepare_after_generation_change_needs_a_new_authorized_window():
     runtime.set_budget(VaeTileBudget(10**9))
     runtime.prepare()
     assert runner.prepared_report is not None
+    pack = mocker.spy(runner, "pack")
+    with pytest.raises(VaeTileAdmissionError):
+        runner.run(_tiles(5))
     with runtime.weight_mutation("wake_up"):
         pass
     assert runner.prepared_report is None
-    runner.run(_tiles(4))
-    assert runner.last_run["fallback_reason"] == "unprepared"
+    with pytest.raises(VaeTileAdmissionError):
+        runner.run(_tiles(5))
+    with pytest.raises(VaeTileAdmissionError):
+        runner.run(_tiles(4))
+    pack.assert_not_called()
     assert backend.measure_calls == 1
     runtime.prepare()
     assert runner.prepared_report is not None
     assert backend.measure_calls == 2
+    assert len(runner.run(_tiles(4))) == 4
 
 
 def test_unregister_closes_the_runner():
@@ -430,11 +437,14 @@ def test_live_runners_share_one_budget_across_repeated_preparation():
 @pytest.mark.parametrize("method", ["synchronize", "release"])
 def test_failed_invalidation_permanently_rejects_stale_work(monkeypatch, method):
     runtime = VaeTileRuntime(margin_ratio=0.0, margin_bytes=0)
-    backend = ControlledBackend()
+    first_backend = ControlledBackend(cost=lambda x: SignatureCost(300, 0))
+    first = _runner(first_backend, identity="first")
+    backend = ControlledBackend(cost=lambda x: SignatureCost(700, 0))
     runner = _runner(backend)
+    runtime.register(first, lambda: [_tiles(1)])
     runtime.register(runner, lambda: [_tiles(1)])
-    runtime.set_budget(VaeTileBudget(10**9))
-    runtime.prepare()
+    runtime.set_budget(VaeTileBudget(1000))
+    assert len(runtime.prepare()["prepared"]) == 2
 
     def fail(*args):
         raise RuntimeError("device cleanup failed")
@@ -447,6 +457,12 @@ def test_failed_invalidation_permanently_rejects_stale_work(monkeypatch, method)
     assert runner.generation == runtime.generation
     with pytest.raises(RuntimeError, match="unavailable"):
         runner.run(_tiles(1))
+    first_backend.cost = lambda x: SignatureCost(800, 0)
+    with pytest.raises(RuntimeError, match="unavailable"):
+        runtime.prepare()
+    assert first_backend.measure_calls == 1
+    with pytest.raises(VaeTileAdmissionError):
+        first.run(_tiles(1))
 
 
 @pytest.mark.parametrize("close_all", [False, True])
