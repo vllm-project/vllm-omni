@@ -258,6 +258,21 @@ def test_prepare_reports_unadmittable_runner_without_blocking_others(mocker):
     assert runtime.gate.closed_reason is None
 
 
+def test_registration_requires_admission_before_first_run(mocker):
+    runtime = VaeTileRuntime()
+    runner = _runner(ControlledBackend())
+    forward = mocker.spy(runner, "execute_fn")
+    runtime.register(runner, lambda: [_tiles(1)])
+    runtime.set_budget(VaeTileBudget(10**9))
+
+    with pytest.raises(VaeTileAdmissionError, match="successful admission"):
+        runner.run(_tiles(1))
+    forward.assert_not_called()
+
+    runtime.prepare()
+    assert len(runner.run(_tiles(1))) == 1
+
+
 def test_register_validates_generation_and_uniqueness():
     runtime = VaeTileRuntime()
     runner = _runner(ControlledBackend())
@@ -363,6 +378,10 @@ def test_mutation_across_calls_advances_even_if_the_write_failed():
     assert runtime.end_weight_mutation(closure) == 1
     assert runner.generation == 1
     assert not runtime.mutation_open
+    with pytest.raises(VaeTileAdmissionError):
+        runner.run(_tiles(2))
+    runtime.set_budget(VaeTileBudget(10**9))
+    runtime.prepare()
     assert len(runner.run(_tiles(2))) == 2
 
 
@@ -478,6 +497,8 @@ def test_retirement_drains_decode_and_prevents_new_submissions(close_all):
 
     runner = _runner(ControlledBackend(), execute_fn=decode)
     runtime.register(runner, lambda: [_tiles(1)])
+    runtime.set_budget(VaeTileBudget(10**9))
+    runtime.prepare()
     with ThreadPoolExecutor(max_workers=2) as pool:
         active = pool.submit(runner.run, _tiles(1))
         try:

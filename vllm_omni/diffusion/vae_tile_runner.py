@@ -101,6 +101,7 @@ class VaeTileRunner:
 
     def attach_gate(self, gate: DeviceSubmissionGate) -> None:
         """Route ``run()`` through the Worker's submission gate (see ``VaeTileRuntime``)."""
+        self._budget_managed = True
         self._gate = gate
 
     @contextmanager
