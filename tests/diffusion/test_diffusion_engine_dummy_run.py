@@ -33,6 +33,7 @@ def test_observation_conditioned_startup_skips_generic_warmup(model_class_name: 
     engine.run_startup_warmup()
 
     engine.add_req_and_wait_for_response.assert_not_called()
+    # A skipped warmup enqueues no dummy device work, so no drain barrier runs.
     engine.collective_rpc.assert_not_called()
     engine.close.assert_not_called()
 
@@ -50,6 +51,7 @@ def test_dummy_run_uses_enough_steps_for_execution_mode(
     )()
     engine.step_execution = step_execution
     engine.pre_process_func = None
+    engine.collective_rpc = Mock()
     captured_requests = []
 
     monkeypatch.setattr(
@@ -71,6 +73,67 @@ def test_dummy_run_uses_enough_steps_for_execution_mode(
 
     assert len(captured_requests) == 1
     assert captured_requests[0].sampling_params.num_inference_steps == 2
+    engine.collective_rpc.assert_called_once_with("synchronize_device", timeout=None, kwargs={"timeout": None})
+
+
+def test_dummy_run_skipped_when_no_frames_does_not_drain(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A skipped warmup enqueues no device work, so no drain barrier runs."""
+    engine = DiffusionEngine.__new__(DiffusionEngine)
+    engine.od_config = type(
+        "Config",
+        (),
+        {"model_class_name": "mock_model", "diffusion_load_format": "default"},
+    )()
+    engine.step_execution = False
+    engine.pre_process_func = None
+    engine.collective_rpc = Mock()
+    engine.add_req_and_wait_for_response = Mock(side_effect=AssertionError("no dummy request expected"))
+
+    monkeypatch.setattr(
+        "vllm_omni.diffusion.diffusion_engine.supports_multimodal_input",
+        lambda od_config: (False, False),
+    )
+    monkeypatch.setattr(
+        "vllm_omni.diffusion.diffusion_engine.get_dummy_run_num_frames",
+        lambda model_class_name, supports_audio_input: 0,
+    )
+
+    engine._dummy_run()
+
+    engine.add_req_and_wait_for_response.assert_not_called()
+    engine.collective_rpc.assert_not_called()
+
+
+def test_dummy_run_failure_does_not_drain(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A failed dummy run aborts startup, so draining is pointless."""
+    engine = DiffusionEngine.__new__(DiffusionEngine)
+    engine.od_config = type(
+        "Config",
+        (),
+        {"model_class_name": "mock_model", "diffusion_load_format": "default"},
+    )()
+    engine.step_execution = False
+    engine.pre_process_func = None
+    engine.collective_rpc = Mock()
+
+    monkeypatch.setattr(
+        "vllm_omni.diffusion.diffusion_engine.supports_multimodal_input",
+        lambda od_config: (False, False),
+    )
+    monkeypatch.setattr(
+        "vllm_omni.diffusion.diffusion_engine.get_dummy_run_num_frames",
+        lambda model_class_name, supports_audio_input: 1,
+    )
+    engine.add_req_and_wait_for_response = Mock(return_value=type("Output", (), {"error": "boom"})())
+
+    with pytest.raises(RuntimeError, match="Dummy run failed: boom"):
+        engine._dummy_run()
+
+    engine.collective_rpc.assert_not_called()
 
 
 def test_startup_runs_vae_warmup_after_generic_dummy():
