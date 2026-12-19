@@ -2075,6 +2075,7 @@ def load_omni_transfer_config_for_model(
     config parser.
     """
     from vllm_omni.distributed.omni_connectors import load_omni_transfer_config
+    from vllm_omni.distributed.omni_connectors.utils.initialization import ConnectorConflictError
 
     try:
         if config_path is None:
@@ -2083,6 +2084,10 @@ def load_omni_transfer_config_for_model(
 
         resolved_dict = resolve_deploy_yaml(config_path)
         return load_omni_transfer_config(config_dict=resolved_dict, deployment_scope=deployment_scope)
+    except ConnectorConflictError:
+        # A conflicting edge declaration must fail startup loudly instead of
+        # degrading to a transfer-config-less launch.
+        raise
     except Exception as e:
         logger.warning("[stage_init] Failed to load transfer config: %s", e)
         return None
