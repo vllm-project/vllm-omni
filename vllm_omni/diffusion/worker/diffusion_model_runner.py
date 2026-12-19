@@ -72,6 +72,7 @@ from vllm_omni.diffusion.models.interface import (
     SupportsInteractionApply,
     SupportsSamplingStep,
     adopt_request_scoped_cache_dit,
+    allows_streaming_step_execution,
     is_request_scoped_cache_dit_enabled,
     supports_chunk_step_grouping,
     supports_interaction_apply,
@@ -471,6 +472,23 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
 
         self._validate_service_attention_schedule()
 
+    def _configure_step_execution(self) -> None:
+        if (
+            self.od_config.streaming_output
+            and not self.od_config.step_execution
+            and allows_streaming_step_execution(self.pipeline)
+        ):
+            logger.warning("streaming_output=True enables step execution for a step-capable pipeline.")
+            self.od_config.step_execution = True
+
+        if self.od_config.step_execution and not self._supports_step_mode():
+            raise ValueError(
+                "step_execution=True requires a pipeline implementing "
+                "prepare_encode(), denoise_step(), post_decode(), and either "
+                "step_scheduler() or denoise_step_updates_state=True; "
+                f"{self.od_config.model_class_name} does not support that contract."
+            )
+
     def _load_model_unified(
         self,
         memory_pools: MemoryPools | None = None,
@@ -530,18 +548,7 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
         self.model_memory_usage = int(m.consumed_memory)
 
         try:
-            if self.od_config.streaming_output and not self.od_config.step_execution and self._supports_step_mode():
-                logger.warning("streaming_output=True enables step execution for a step-capable pipeline.")
-                self.od_config.step_execution = True
-
-            if self.od_config.step_execution and not self._supports_step_mode():
-                raise ValueError(
-                    "step_execution=True requires a pipeline implementing "
-                    "prepare_encode(), denoise_step(), post_decode(), and either "
-                    "step_scheduler() or denoise_step_updates_state=True; "
-                    f"{self.od_config.model_class_name} does not support that contract."
-                )
-
+            self._configure_step_execution()
             self._install_runtime_services(enable_pec, pec_size)
             handle.mark_in_service()
         except BaseException:
@@ -668,17 +675,8 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
             self._execution_runtime = worker_runtime(self.pipeline)
         warn_if_denoise_graph_unsupported(self.od_config, self.pipeline)
 
-        if self.od_config.streaming_output and not self.od_config.step_execution and self._supports_step_mode():
-            logger.warning("streaming_output=True enables step execution for a step-capable pipeline.")
-            self.od_config.step_execution = True
+        self._configure_step_execution()
 
-        if self.od_config.step_execution and not self._supports_step_mode():
-            raise ValueError(
-                "step_execution=True requires a pipeline implementing "
-                "prepare_encode(), denoise_step(), post_decode(), and either "
-                "step_scheduler() or denoise_step_updates_state=True; "
-                f"{self.od_config.model_class_name} does not support that contract."
-            )
         from vllm_omni.diffusion.attention.strategy import (
             iter_attention_strategy_runners,
             validate_pipeline_attention_strategy,
