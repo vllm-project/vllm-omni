@@ -90,7 +90,7 @@ class AudexAdapter(ARTTSAdapter):
         if cfg_scale is not None:
             try:
                 cfg_value = float(cfg_scale)
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 return (
                     f"extra_params.cfg_scale must be a number in "
                     f"[{AUDEX_CFG_SCALE_MIN}, {AUDEX_CFG_SCALE_MAX}]; got {cfg_scale!r}."
