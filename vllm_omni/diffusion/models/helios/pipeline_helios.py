@@ -23,7 +23,7 @@ from typing_extensions import override
 from vllm.model_executor.models.utils import AutoWeightsLoader
 from vllm.utils.math_utils import round_down
 
-from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
+from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig, resolve_vae_dtype
 from vllm_omni.diffusion.distributed.cfg_parallel import CFGParallelMixin
 from vllm_omni.diffusion.distributed.utils import get_local_device
 from vllm_omni.diffusion.interaction.mixin import InteractionMixin
@@ -362,11 +362,17 @@ class HeliosPipeline(
         # that ``embed_tokens`` shares ``shared.weight`` as intended.
         text_enc_cfg = AutoConfig.from_pretrained(model, subfolder="text_encoder", local_files_only=local_files_only)
         text_enc_cfg.tie_word_embeddings = True
+        # Resolve the VAE dtype before any heavy from_pretrained call, so an
+        # invalid value fails fast instead of after loading the text encoder.
+        vae_dtype = resolve_vae_dtype(getattr(od_config, "vae_dtype", None))
         self.text_encoder = UMT5EncoderModel.from_pretrained(
             model, subfolder="text_encoder", config=text_enc_cfg, torch_dtype=dtype, local_files_only=local_files_only
         ).to(self.device)
         self.vae = AutoencoderKLWan.from_pretrained(
-            model, subfolder="vae", torch_dtype=torch.float32, local_files_only=local_files_only
+            model,
+            subfolder="vae",
+            torch_dtype=vae_dtype,
+            local_files_only=local_files_only,
         ).to(self.device)
 
         transformer_config = load_transformer_config(model, "transformer", local_files_only)
