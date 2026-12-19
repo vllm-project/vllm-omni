@@ -368,6 +368,9 @@ def test_two_card_deploy_inherits_common_npu_settings(monkeypatch, deploy_name, 
     thinker_options = thinker.yaml_engine_args["additional_config"]
     assert thinker_options["encoder_max_npu_graphs"] == 4
     assert thinker.yaml_engine_args["hf_overrides"]["rope_parameters"]["rope_type"] == "yarn"
+    speculation = thinker.yaml_engine_args["speculative_config"]
+    assert speculation["num_speculative_tokens"] == (15 if mode == "turn" else 7)
+    assert speculation["prompt_lookup_max"] == (4 if mode == "turn" else 1)
     if mode == "turn":
         assert thinker_options["per_request_rope"] is False
         assert talker.yaml_engine_args["additional_config"]["replica_routing_policy"] == "alternate"
@@ -384,6 +387,10 @@ def test_two_card_deploy_inherits_common_npu_settings(monkeypatch, deploy_name, 
     assert [stage.yaml_engine_args["max_num_seqs"] for stage in stages] == [16, 16, 32]
     extra = config.connectors["connector_of_shared_memory"]["extra"]
     assert extra["token2wav_n_timesteps"] == 5
+    assert extra["cfm_npu_float16"] is (mode == "turn")
+    assert extra.get("cfm_attention_copy_max_bytes", 0) == (64 * 2**20 if mode == "turn" else 0)
+    assert extra.get("flow_reference_max_codec_frames", 0) == (50 if mode == "turn" else 0)
+    assert extra.get("flow_cache_suffix_frames", 100) == (50 if mode == "turn" else 100)
     assert (extra["micro_batch_size"], extra["secondary_vocoder_micro_batch_size"]) == (8, 4)
     assert extra["secondary_vocoder_tight_memory"] is True
     assert (extra["token2wav_setup_cache_size"], extra["token2wav_setup_host_cache_size"]) == (64, 512)
@@ -402,10 +409,14 @@ def test_two_card_deploy_inherits_common_npu_settings(monkeypatch, deploy_name, 
     }
     assert extra.keys().isdisjoint(coalescing)
     vocoder_options = vocoder.yaml_engine_args["additional_config"]
-    assert vocoder_options["replica_routing_policy"] == "adaptive_secondary"
+    assert extra["codec_chunk_frames"] == 32
     if mode == "turn":
-        assert vocoder_options["code2wav_secondary_max_inflight"] == 12
-    assert {key: vocoder_options[key] for key in coalescing} == coalescing
+        assert vocoder_options == {"replica_routing_policy": "reference"}
+    else:
+        assert vocoder_options["replica_routing_policy"] == "adaptive_secondary"
+        assert "code2wav_primary_weight" not in vocoder_options
+        assert "code2wav_secondary_max_inflight" not in vocoder_options
+        assert {key: vocoder_options[key] for key in coalescing} == coalescing
 
 
 @pytest.mark.parametrize(

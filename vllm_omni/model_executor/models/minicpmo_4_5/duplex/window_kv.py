@@ -117,6 +117,8 @@ from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
 import torch
+from vllm.logger import init_logger
+from vllm.platforms import current_platform
 from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheLayerConfig, ManagerConfig
 
@@ -161,6 +163,9 @@ if TYPE_CHECKING:
 #: Default block size for sliding window on CUDA. Hardware like Ascend NPU may
 #: use larger page sizes (e.g. 128).
 DUPLEX_WINDOW_BLOCK_SIZE = 16
+
+
+logger = init_logger(__name__)
 
 
 def duplex_stage0_session_id(request_id: str) -> str | None:
@@ -652,6 +657,140 @@ def rotate_cached_keys(
     return int(positions.numel())
 
 
+def _kept_intervals(
+    gaps: list[tuple[int, int]],
+    prefix: int,
+    end: int,
+) -> list[tuple[int, int]]:
+    """Intervals of ``[prefix, end)`` that survive ``gaps``, in order."""
+    kept: list[tuple[int, int]] = []
+    cursor = int(prefix)
+    for a, b in gaps:
+        if a > cursor:
+            kept.append((cursor, int(a)))
+        cursor = int(b)
+    if cursor < int(end):
+        kept.append((cursor, int(end)))
+    return kept
+
+
+def _gaps_from_kept(kept: list[tuple[int, int]], prefix: int, tail: int) -> list[tuple[int, int]]:
+    """Drop intervals left over once ``kept`` is held and the tail runs to ``tail``.
+
+    The inverse of :func:`_kept_intervals`, so a plan expressed as kept spans
+    is turned into the same gap list the basic planner yields.
+    """
+    spans = sorted((max(int(a), int(prefix)), min(int(b), int(tail))) for a, b in kept)
+    spans = [(a, b) for a, b in spans if b > a]
+    gaps: list[tuple[int, int]] = []
+    cursor = int(prefix)
+    for a, b in spans:
+        if b <= cursor:
+            continue
+        if a > cursor:
+            gaps.append((cursor, a))
+        cursor = max(cursor, b)
+    if cursor < int(tail):
+        gaps.append((cursor, int(tail)))
+    return gaps
+
+
+def _fit_spans(
+    keep: list[tuple[int, int]],
+    budget: int,
+    head: tuple[int, int] | None = None,
+) -> list[tuple[int, int]]:
+    """Keep whole spans in order while the running total stays within ``budget``.
+
+    A span that would push the total past the budget is skipped rather than
+    truncated, so every retained interval still ends on a unit boundary.
+    """
+    floor = head[1] if head is not None else None
+    clipped: list[tuple[int, int]] = []
+    for a, b in keep:
+        a, b = int(a), int(b)
+        if floor is not None:
+            a = max(a, floor)
+        if b > a:
+            clipped.append((a, b))
+    out: list[tuple[int, int]] = []
+    used = 0
+    if head is not None:
+        used = head[1] - head[0]
+        out.append(head)
+    for a, b in clipped:
+        if used + (b - a) <= int(budget):
+            out.append((a, b))
+            used += b - a
+    return sorted(out)
+
+
+def _aligned_span_gaps(
+    basic_plan: PositionReanchor | None,
+    units: list[dict[str, Any]],
+    *,
+    prefix: int,
+    computed: int,
+    projected: int,
+    low: int,
+    high: int,
+    block_size: int,
+) -> list[tuple[int, int]]:
+    """Align the recent tail to Basic while preserving whole units within the watermark."""
+    from .dual_span import BUDGET, choose_gaps
+    from .window_plan import align_up, cdiv
+
+    starts = [int(prefix)]
+    for unit in units:
+        starts.append(starts[-1] + max(0, int(unit.get("length", 0))))
+    if len(starts) < 3:
+        return []
+
+    block = max(1, int(block_size))
+    sink_end = cdiv(int(prefix), block) * block
+    drop_needed = int(projected) - int(low)
+    if drop_needed <= 0:
+        return []
+    moved_from = basic_plan.moved_from if basic_plan is not None else sink_end + align_up(drop_needed, block)
+    if moved_from >= int(projected):
+        return []
+
+    # Whole-unit tail nearest the basic plan's moved_from.
+    tail = int(prefix)
+    for index in range(1, len(starts) - 1):
+        if abs(starts[index] - moved_from) < abs(tail - moved_from) and starts[index] < int(computed):
+            tail = starts[index]
+    if tail <= int(prefix):
+        return []
+
+    dual = choose_gaps(list(units), int(prefix), int(computed), int(projected), int(low))
+    if not dual:
+        return []
+    end = dual[-1][1]
+    spans = _kept_intervals(dual, prefix, end)
+    # Extend a selected opening run by one complete unit when it starts
+    # immediately after the first frame. Keep the original recent tail on
+    # the first trim only, then return to the aligned boundary.
+    head = None
+    if (
+        spans
+        and units[0].get("input_seq") == 1
+        and units[1].get("input_seq") == 2
+        and units[-1].get("input_seq") == len(units)
+        and spans[0][0] == starts[1]
+        and spans[0][1] - prefix <= BUDGET
+    ):
+        head = (prefix, starts[1])
+        tail = end
+    spans = [(a, min(b, tail)) for a, b in spans if a < tail]
+    kept = _fit_spans(spans, BUDGET, head)
+    aligned = _gaps_from_kept(kept, int(prefix), tail)
+    # Earlier runs can consume more than the slack between the watermarks.
+    if projected - sum(b - a for a, b in aligned) > high:
+        return dual
+    return aligned
+
+
 class MiniCPMO45DuplexWindowPolicy:
     """Model-side retention policy and watermark geometry calculation."""
 
@@ -678,6 +817,8 @@ class MiniCPMO45DuplexWindowPolicy:
         if not isinstance(window, dict):
             return None
         mode = window.get("sliding_window_mode", "off")
+        if runtime_config.get("duplex_preserve_tool_frames"):
+            return None
         if mode != "basic":
             # Only basic mode uses zero-copy KV reuse with in-place Re-RoPE.
             # Context mode relies on previous-text accumulation and partial forward,
@@ -776,7 +917,23 @@ class MiniCPMO45SchedulerWindowPolicy:
             unit_tokens=unit_tokens,
             segment_output_ids=segment_output_ids,
         )
-        if plan is None:
+        info = getattr(update, "model_intermediate_buffer", None) or {}
+        duplex = info.get("duplex") if isinstance(info, dict) else None
+        if not isinstance(duplex, dict) or duplex.get("data_plane") is not True:
+            return None
+        runtime = duplex.get("runtime_config")
+        if not isinstance(runtime, dict):
+            return None
+        window = runtime.get("duplex_window_config")
+        if not isinstance(window, dict):
+            return None
+        dual = (
+            window.get("basic_dual_span")
+            and not runtime.get("duplex_preserve_tool_frames")
+            and window.get("sliding_window_mode") == "basic"
+            and current_platform.is_cuda()
+        )
+        if plan is None and not dual:
             return None
 
         duplex_mgr = cls.find_duplex_window_manager(scheduler)
@@ -798,10 +955,59 @@ class MiniCPMO45SchedulerWindowPolicy:
                 if isinstance(rope, dict) and rope.get("rope_type", rope.get("type", "default")) != "default":
                     return None
 
-        # Free and compact blocks via explicit request-local sink boundary on KV manager.
-        # Rejection before state mutation: if compaction returns 0, no state is changed.
+        gaps = []
+        closed: dict[str, Any] = {}
+        projected = session.num_computed_tokens + len(update.prompt_token_ids) if dual else 0
+        # The ledger can balance even if the first unit includes the system prefix.
+        prefix = runtime.get("duplex_first_append_context_tokens")
+        if dual and isinstance(prefix, int) and prefix >= 0 and projected > window["basic_window_high_tokens"]:
+            from .dual_span import choose_gaps, score_unit
+
+            units = list(getattr(session, "_minicpmo45_window_units", ()))
+            boundary = session.num_prompt_tokens + len(segment_output_ids or ()) + stage0_unit_closure_tokens(duplex)
+            start = getattr(session, "_minicpmo45_window_open_start", None)
+            length = boundary - (prefix if start is None else start)
+            blocks = duplex_mgr.req_to_blocks.get(session.request_id, ())
+            needed = (session.num_computed_tokens + block_size - 1) // block_size
+            attention = getattr(getattr(scheduler, "vllm_config", None), "attention_config", None)
+            backend = getattr(getattr(attention, "backend", None), "name", None)
+            if (
+                length > 0
+                and duplex.get("seq", 0) > 1
+                and backend in {"FLASH_ATTN", "TRITON_ATTN"}
+                and getattr(cache_config, "cache_dtype", "auto") in {"auto", "float16", "bfloat16"}
+                and 0 < needed <= len(blocks)
+                and all(getattr(b, "ref_cnt", 0) == 1 and not getattr(b, "is_null", False) for b in blocks[:needed])
+                and prefix + sum(u["length"] for u in units) + length == boundary
+            ):
+                score_unit(session, closed)
+                everything = [*units, dict(closed, length=length)]
+                gaps = _aligned_span_gaps(
+                    plan,
+                    everything,
+                    prefix=prefix,
+                    computed=session.num_computed_tokens,
+                    projected=projected,
+                    low=window["basic_window_low_tokens"],
+                    high=window["basic_window_high_tokens"],
+                    block_size=block_size,
+                )
+                if not gaps:
+                    gaps = choose_gaps(
+                        everything,
+                        prefix,
+                        session.num_computed_tokens,
+                        projected,
+                        window["basic_window_low_tokens"],
+                    )
+        if gaps:
+            plan = PositionReanchor(sum(b - a for a, b in gaps), gaps[-1][1], 0)
+        if plan is None:
+            return None
         gap_blocks = plan.delta // block_size
-        if hasattr(duplex_mgr, "compact_request_blocks"):
+        if gaps:
+            freed_tokens = plan.delta
+        elif hasattr(duplex_mgr, "compact_request_blocks"):
             freed_tokens = duplex_mgr.compact_request_blocks(
                 session.request_id,
                 sink_blocks=plan.sink_blocks,
@@ -823,12 +1029,19 @@ class MiniCPMO45SchedulerWindowPolicy:
             if getattr(session, "prompt_token_ids", None) is not None
             else int(getattr(session, "num_prompt_tokens", 0) or old_computed)
         )
+
+        def compact(tokens: list[int]) -> list[int]:
+            result = list(tokens)
+            for a, b in reversed(gaps or [(sink_end, moved_from)]):
+                del result[a:b]
+            return result
+
         if getattr(session, "prompt_token_ids", None) is not None and len(session.prompt_token_ids) >= moved_from:
-            session.prompt_token_ids = session.prompt_token_ids[:sink_end] + session.prompt_token_ids[moved_from:]
+            session.prompt_token_ids = compact(session.prompt_token_ids)
             session.num_prompt_tokens = len(session.prompt_token_ids)
 
         if getattr(session, "_all_token_ids", None) is not None and len(session._all_token_ids) >= moved_from:
-            session._all_token_ids = session._all_token_ids[:sink_end] + session._all_token_ids[moved_from:]
+            session._all_token_ids = compact(session._all_token_ids)
 
         session.num_computed_tokens -= freed_tokens
 
@@ -887,42 +1100,53 @@ class MiniCPMO45SchedulerWindowPolicy:
             rec["input_length"] = max(0, old_prompt_tokens - int(open_start))
             units.append(rec)
 
-        # Prune units dropped by compaction
-        drop_start = max(0, plan.sink_end - preserve_len)
-        drop_end = drop_start + freed_tokens
+            if dual:
+                from .dual_span import score_unit
 
-        new_units: list[dict[str, Any]] = []
-        evicted_units: list[dict[str, Any]] = []
-        curr_offset = 0
-        for u in units:
-            u_len = int(u.get("length", 0))
-            u_start = curr_offset
-            u_end = curr_offset + u_len
-            curr_offset = u_end
+                score_unit(session, units[-1])
+        if gaps:
+            from .dual_span import partition_units
 
-            local_drop_start = max(0, drop_start - u_start)
-            local_drop_end = min(u_len, drop_end - u_start)
+            duplex["stage0_reanchor"]["span_gaps"] = gaps
+            logger.info("MiniCPM-o dual-span trim: gaps=%d dropped=%d", len(gaps), freed_tokens)
+            new_units, evicted_units = partition_units(units, [u["length"] for u in units], preserve_len, gaps)
+        else:
+            # Prune units dropped by compaction
+            drop_start = max(0, plan.sink_end - preserve_len)
+            drop_end = drop_start + freed_tokens
 
-            if local_drop_start >= local_drop_end:
-                new_units.append(u)
-            elif local_drop_start == 0 and local_drop_end == u_len:
-                evicted_units.append(u)
-            else:
-                new_len = u_len - (local_drop_end - local_drop_start)
-                gen_ids = u.get("generated_token_ids", [])
-                kept_gen_ids = gen_ids if local_drop_end < u_len else []
-                tail_dropped = local_drop_end == u_len
-                sliced_rec: dict[str, object] = {
-                    "length": new_len,
-                    "generated_token_ids": kept_gen_ids,
-                    "partial_fragment" if tail_dropped else "partial_head": True,
-                }
-                if isinstance(u.get("seq"), int):
-                    sliced_rec["seq"] = int(u["seq"])
-                if not tail_dropped:
-                    sliced_rec["turn_closed"] = bool(u.get("turn_closed", False))
-                    sliced_rec["is_interruption"] = bool(u.get("is_interruption", False))
-                new_units.append(sliced_rec)
+            new_units = []
+            evicted_units = []
+            curr_offset = 0
+            for u in units:
+                u_len = int(u.get("length", 0))
+                u_start = curr_offset
+                u_end = curr_offset + u_len
+                curr_offset = u_end
+
+                local_drop_start = max(0, drop_start - u_start)
+                local_drop_end = min(u_len, drop_end - u_start)
+
+                if local_drop_start >= local_drop_end:
+                    new_units.append(u)
+                elif local_drop_start == 0 and local_drop_end == u_len:
+                    evicted_units.append(u)
+                else:
+                    new_len = u_len - (local_drop_end - local_drop_start)
+                    gen_ids = u.get("generated_token_ids", [])
+                    kept_gen_ids = gen_ids if local_drop_end < u_len else []
+                    tail_dropped = local_drop_end == u_len
+                    sliced_rec: dict[str, object] = {
+                        "length": new_len,
+                        "generated_token_ids": kept_gen_ids,
+                        "partial_fragment" if tail_dropped else "partial_head": True,
+                    }
+                    if isinstance(u.get("seq"), int):
+                        sliced_rec["seq"] = int(u["seq"])
+                    if not tail_dropped:
+                        sliced_rec["turn_closed"] = bool(u.get("turn_closed", False))
+                        sliced_rec["is_interruption"] = bool(u.get("is_interruption", False))
+                    new_units.append(sliced_rec)
         floor = duplex.get("playback_rollback_floor_seq")
         idle_ranges = duplex.get("playback_rollback_idle_ranges", [])
         record_window_eviction(session, evicted_units, seq if floor is None else floor, idle_ranges)
@@ -932,7 +1156,7 @@ class MiniCPMO45SchedulerWindowPolicy:
                 playback_rollback_idle_ranges=idle_ranges,
             )
         session._minicpmo45_window_units = new_units
-        session._minicpmo45_reanchor_sink_end = plan.sink_end
+        session._minicpmo45_reanchor_sink_end = preserve_len if gaps else plan.sink_end
 
         # Rebase open_start into compacted coordinates
         if seq > 1:
@@ -1019,12 +1243,20 @@ class MiniCPMO45SchedulerWindowPolicy:
                 "generated_token_ids": [t for t in active_ids if t not in special],
             }
         )
+        if backend_text:
+            from vllm_omni.model_executor.models.minicpmo_4_5.duplex.policy import accepted_tool_spans
+
+            lengths = tuple(cfg.get("duplex_tool_frame_lengths", ()))
+            spans = accepted_tool_spans(request.num_prompt_tokens - start, lengths, 0, rows)
+            if spans:
+                units[-1]["tool_lengths"] = tuple(end - first for first, end in spans)
         request._minicpmo45_settled = {
             "seq": seq,
             "units": units,
             "previous": list(getattr(request, "_minicpmo45_window_previous_token_ids", ())),
             "start": start,
             "rows": rows,
+            "archive_lengths": list(getattr(request, "_duplex_archived_tool_lengths", ())),
             "tail": [*active_ids, *tail],
             "turn": turn,
             "close_on_next_input": parked and not ended,
@@ -1080,7 +1312,8 @@ class MiniCPMO45SchedulerWindowPolicy:
         close_before_text = window["close_on_next_input"] and opens_from_text and bool(units)
         close_on_next_input = window["close_on_next_input"] and not opens_from_text
         extra = carried + previous_len + int(close_before_text or close_on_next_input)
-        length = request.num_prompt_tokens + extra
+        archived_lengths = list(window.get("archive_lengths", ()))
+        length = request.num_prompt_tokens + extra + sum(archived_lengths)
         config = cfg["duplex_window_config"]
         # If the next prefill crosses the same window watermark as an ordinary
         # append, evict whole oldest units before admission.
@@ -1090,17 +1323,27 @@ class MiniCPMO45SchedulerWindowPolicy:
             if length > high:
                 cap = min(cap, int(config.get("basic_window_low_tokens", high)))
         max_units = int(config.get("context_max_units", len(units))) if mode == "context" else len(units)
+        from vllm_omni.model_executor.models.minicpmo_4_5.duplex.policy import retained_tool_lengths
+
         skipped = 0
         while mode != "off" and units and (length > cap or len(units) > max_units):
             unit = units.pop(0)
             skipped += 1
             carried -= unit["length"]
+            if unit.get("tool_lengths"):
+                archived_lengths = retained_tool_lengths([*archived_lengths, *unit["tool_lengths"]])
             if mode == "context":
                 limit = max(0, int(config.get("context_previous_max_tokens", 500)))
                 previous = (previous + unit["generated_token_ids"])[-limit:] if limit else []
                 previous_len = len(marker) + len(previous) if previous else 0
             close_before_text = close_before_text and bool(units)
-            length = request.num_prompt_tokens + carried + previous_len + int(close_before_text or close_on_next_input)
+            length = (
+                request.num_prompt_tokens
+                + carried
+                + previous_len
+                + sum(archived_lengths)
+                + int(close_before_text or close_on_next_input)
+            )
         if length > max_prompt_len:
             return length
         prompt_ids = [cfg["duplex_scheduler_token_id"]] * length
@@ -1114,6 +1357,8 @@ class MiniCPMO45SchedulerWindowPolicy:
         if close_before_text:
             units[-1] = {**units[-1], "length": units[-1]["length"] + 1}
             carried += 1
+        request._duplex_archived_tool_lengths = archived_lengths
+        carried += sum(archived_lengths)
         request._minicpmo45_window_units = [carried_unit_record(unit) for unit in units]
         request._minicpmo45_window_previous_token_ids = list(previous)
         request._minicpmo45_window_previous_len = previous_len
@@ -1743,7 +1988,9 @@ class MiniCPMO45DuplexWorkerHelper:
         req_id: str,
         req_idx: int,
         group_idx: int = 0,
-    ) -> list[int]:
+        *,
+        on_device: bool = False,
+    ) -> list[int] | torch.Tensor:
         """Resolve the flat block ID table for a specific KV cache group of a request.
 
         In production, req_state.block_ids is a tuple of lists, one per KV cache group.
@@ -1766,7 +2013,8 @@ class MiniCPMO45DuplexWorkerHelper:
             slot = req_states.req_id_to_index.get(req_id)
             if slot is not None:
                 num_blocks = int(block_tables.num_blocks.np[group_idx, slot])
-                return block_tables.block_tables[group_idx].gpu[slot, :num_blocks].tolist()
+                row = block_tables.block_tables[group_idx].gpu[slot, :num_blocks]
+                return row if on_device else row.tolist()
         # Fallback to input_batch block_table
         bt = getattr(getattr(runner, "input_batch", None), "block_table", None)
         if bt is not None:
@@ -1878,30 +2126,52 @@ class MiniCPMO45DuplexWorkerHelper:
                 if getattr(req_state, "mrope_position_delta", None) is not None:
                     req_state.mrope_position_delta = max(0, req_state.mrope_position_delta - plan.delta)
 
-            positions = torch.arange(plan.moved_from, old_computed, dtype=torch.long, device=runner.device)
-            if mrope_pos is None:
-                assert_uniform_position_shift(positions, plan.moved_from)
+            if gaps := reanchor.get("span_gaps"):
+                from ..ops.relocate_kv import relocate_packed_kv
 
-            if positions.numel() > 0 and hasattr(runner, "kv_caches") and runner.kv_caches:
                 block_size, head_dim, inv_freq = cls.get_reanchor_parameters(runner)
-                kv_groups = getattr(runner, "kv_cache_group_ids", None)
-                # Layers share their KV group's table; on MRv2 each lookup is a device read.
-                group_block_ids: dict[int, list[int]] = {}
-                for layer_idx, kv_cache in enumerate(runner.kv_caches):
-                    group_idx = kv_groups[layer_idx] if (kv_groups and layer_idx < len(kv_groups)) else 0
-                    layer_block_ids = group_block_ids.get(group_idx)
-                    if layer_block_ids is None:
-                        layer_block_ids = cls.resolve_group_block_ids(runner, req_id, req_idx, group_idx=group_idx)
-                        group_block_ids[group_idx] = layer_block_ids
-                    rotate_cached_keys(
-                        kv_cache,
-                        block_ids=layer_block_ids,
-                        positions=positions,
-                        plan=plan,
-                        inv_freq=inv_freq,
-                        block_size=block_size,
-                        head_dim=head_dim,
+                ids = cls.resolve_group_block_ids(runner, req_id, req_idx, on_device=True)
+                if (
+                    mrope_pos is not None
+                    or old_computed > block_size * len(ids)
+                    or not runner.kv_caches
+                    or any(c.ndim != 4 or c.shape[2] != block_size for c in runner.kv_caches)
+                ):
+                    raise RuntimeError("Invalid dual-span KV table or position encoding")
+                table = torch.as_tensor(ids, dtype=torch.long, device=runner.device)
+                shift = 0
+                for i, (a, b) in enumerate(gaps):
+                    shift += b - a
+                    end = gaps[i + 1][0] if i + 1 < len(gaps) else old_computed
+                    relocate_packed_kv(
+                        runner.kv_caches, table, b, b - shift, end - b, head_dim or 2 * inv_freq.numel(), inv_freq
                     )
+                if req_states is not None:
+                    req_states.num_computed_tokens.gpu[slot].fill_(old_computed - plan.delta)
+            else:
+                positions = torch.arange(plan.moved_from, old_computed, dtype=torch.long, device=runner.device)
+                if mrope_pos is None:
+                    assert_uniform_position_shift(positions, plan.moved_from)
+
+                if positions.numel() > 0 and hasattr(runner, "kv_caches") and runner.kv_caches:
+                    block_size, head_dim, inv_freq = cls.get_reanchor_parameters(runner)
+                    kv_groups = getattr(runner, "kv_cache_group_ids", None)
+                    group_block_ids: dict[int, list[int]] = {}
+                    for layer_idx, kv_cache in enumerate(runner.kv_caches):
+                        group_idx = kv_groups[layer_idx] if (kv_groups and layer_idx < len(kv_groups)) else 0
+                        layer_block_ids = group_block_ids.get(group_idx)
+                        if layer_block_ids is None:
+                            layer_block_ids = cls.resolve_group_block_ids(runner, req_id, req_idx, group_idx=group_idx)
+                            group_block_ids[group_idx] = layer_block_ids
+                        rotate_cached_keys(
+                            kv_cache,
+                            block_ids=layer_block_ids,
+                            positions=positions,
+                            plan=plan,
+                            inv_freq=inv_freq,
+                            block_size=block_size,
+                            head_dim=head_dim,
+                        )
 
             # Evict worker-held unit history so state.window_units remains bounded
             model = getattr(runner, "model", None)

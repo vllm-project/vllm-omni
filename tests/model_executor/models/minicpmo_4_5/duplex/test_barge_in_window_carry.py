@@ -26,7 +26,7 @@ from vllm.v1.request import Request, RequestStatus, StreamingUpdate
 
 from tests.model_executor.models.minicpmo_4_5.helpers import stage0_vision_runtime
 from vllm_omni.core.sched.omni_ar_scheduler import OmniARScheduler
-from vllm_omni.core.sched.window_policy import WindowOperation
+from vllm_omni.core.sched.window_policy import WindowCut, WindowOperation
 from vllm_omni.engine.duplex.contracts import DuplexFence
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.plugin import (
     _apply_first_append_context_tokens,
@@ -1316,6 +1316,7 @@ def test_cancel_at_text_prefill_boundary(backend, forced):
     duplex["payload"] = {"force_listen": forced}
     if backend:
         duplex["runtime_config"][APPEND_TEXT_TOKEN_IDS_KEY] = [20, 21]
+        duplex["runtime_config"]["duplex_tool_frame_lengths"] = [2]
     else:
         duplex["payload"].update(type="text", text_token_ids=[20, 21])
     policy.prepare_admission(old, 4096)
@@ -1324,8 +1325,10 @@ def test_cancel_at_text_prefill_boundary(backend, forced):
     old.num_computed_tokens = old.num_prompt_tokens - 1
     policy.observe_progress(old)
     assert old._minicpmo45_settled["tail"] == [LISTEN, UNIT_END]
+    assert "tool_lengths" not in old._minicpmo45_settled["units"][-1]
     old.num_computed_tokens += 1
     policy.observe_progress(old)
+    assert old._minicpmo45_settled["units"][-1].get("tool_lengths", ()) == ((2,) if backend else ())
     turn_open = backend or not forced
     cut = old._minicpmo45_settled
     assert cut["turn"].pending_speech_context
@@ -1695,7 +1698,7 @@ def test_preempted_mixed_span_keeps_generated_rows_after_the_prompt(surplus, in_
     state.pending_window_unit.seq = 3
     state.pending_window_unit.history_before = []
     if not in_place_control:
-        state.replay_inputs = {2: ([], 0, [], torch.zeros(0, 4))}
+        state.replay_inputs = {2: ([], 0, [], torch.zeros(0, 4), (), [])}
     helper.take_staged_prefill = lambda *args: {
         "success": True,
         "inputs_embeds": torch.cat(_unit_of([14, 15]).embeds),
@@ -1727,7 +1730,6 @@ def test_preempted_mixed_span_keeps_generated_rows_after_the_prompt(surplus, in_
     expected = [10, 11, 12, 13] + [99] * surplus + [14, 15, 16, 17]
     assert ids.tolist() == expected
     assert embeds[:, 0].tolist() == expected
-
     helper.unit_token_id = 1
     helper.unit_end_token_id = 2
     helper.turn_eos_token_id = 3
@@ -1988,3 +1990,151 @@ def test_tail_rollback_falls_back_to_replace_when_computed_tokens_below_cut_pos(
     assert update.model_intermediate_buffer["meta"]["replace_streaming_prompt"] is True
     assert session.num_computed_tokens == 0
     duplex_mgr._remove_blocks_in_range.assert_not_called()
+
+
+@pytest.mark.parametrize("close_before_text", [False, True])
+def test_eviction_after_interruption_preserves_tool_frame(close_before_text):
+    helper = _worker()
+    helper.turn_eos_token_id = 77
+    helper._embed_token = lambda token: torch.full((1, 4), float(token))
+    unit = _unit_of([20, 21, 22, 23, 24])
+    unit.tool_frames = [[21, 22]]
+    helper._replay_windows = {"new": _MiniCPMO45CarriedWindow.pack([unit])}
+    state = _state()
+    plan = {
+        "replace": True,
+        "mode": "basic",
+        "replay_cut": "new",
+        "carried_units": 1,
+        "carried_unit_lengths": [5],
+        "close_before_text": close_before_text,
+        "replacement_prompt_len": 8 + int(close_before_text),
+    }
+    helper._window_replacement_parts(state, plan)
+    pieces, ids = helper._window_replacement_parts(
+        state, {"replace": True, "mode": "basic", "drop_units": 1, "replacement_prompt_len": 5}
+    )
+    assert ids == [1, 2, 3, 21, 22]
+    assert torch.cat(pieces)[-2:, 0].tolist() == [21, 22]
+
+
+@pytest.mark.parametrize("rows, expected", [(2, []), (3, [21, 22]), (4, [21, 22]), (5, [21, 22, 23, 24])])
+def test_keep_cut_then_evict_replays_only_complete_backend_frames(rows, expected):
+    helper = _worker()
+    helper._replay_windows = {}
+    helper._replay_sources = {}
+    source = _state()
+    ids = [20, 21, 22, 23, 24]
+    tensor = torch.cat(_unit_of(ids).embeds)
+    source.replay_inputs[2] = ([], 3, ids, tensor, (2, 2), [])
+    cut = WindowCut(2, 3, rows, (), (LISTEN, UNIT_END))
+    helper.apply_carry_ops([WindowOperation("keep", "s", "old", cut)], lambda _: source, lambda _: None)
+    state = _state()
+    helper._window_replacement_parts(
+        state,
+        {
+            "replace": True,
+            "mode": "basic",
+            "replay_cut": "old",
+            "carried_units": 1,
+            "carried_unit_lengths": [rows + 2],
+        },
+    )
+    _, rebuilt = helper._window_replacement_parts(
+        state,
+        {
+            "replace": True,
+            "mode": "basic",
+            "drop_units": 1,
+            "replacement_prompt_len": len(expected),
+        },
+    )
+    assert rebuilt == expected
+
+
+def _interrupt_and_admit(sched, old, request_id, mode, *, budget):
+    policy = sched._window_policy
+    old.num_computed_tokens = old.num_prompt_tokens
+    policy.observe_progress(old)
+    policy.before_finish(sched.requests, [old.request_id], aborted=True)
+    new = _new_request(request_id)
+    first = _first_input(new, mode)
+    first["runtime_config"]["duplex_window_config"].update(
+        context_max_units=0, basic_window_high_tokens=budget + 1, basic_window_low_tokens=budget
+    )
+    policy.prepare_admission(new, 4096)
+    return new, first
+
+
+def _replay_admission(policy, old, new, ids, lengths, archive, *, unpacked=False):
+    ops = policy.on_schedule(
+        {new.request_id: new}, SimpleNamespace(finished_req_ids={old.request_id}, scheduled_new_reqs=[])
+    )
+    helper = _worker()
+    helper._replay_windows = {}
+    helper._replay_sources = {}
+    source = _state(context_prefix_embeds=_unit(1, 3).embeds, context_prefix_token_ids=[1, 2, 3])
+    tensor = torch.cat(_unit_of(ids).embeds)
+    source.replay_inputs[1] = ([], 3, ids, tensor.double() if unpacked else tensor, lengths, archive)
+    helper.apply_carry_ops(ops, lambda _: source, lambda _: None)
+    return helper
+
+
+@pytest.mark.parametrize("mode", ["basic", "context"])
+@pytest.mark.parametrize("unpacked", [False, True])
+def test_admission_eviction_replays_complete_result_from_cut(mode, unpacked):
+    sched = _scheduler()
+    policy = sched._window_policy
+    old = _new_request(_stage0_id("archive", 0))
+    cfg = _first_input(old, mode)["runtime_config"]
+    cfg[APPEND_TEXT_TOKEN_IDS_KEY] = [21, 22]
+    cfg["duplex_tool_frame_lengths"] = [2]
+    policy.prepare_admission(old, 4096)
+    _start(sched, old)
+    new, first = _interrupt_and_admit(sched, old, _stage0_id("archive", 1), mode, budget=11)
+    plan = first["stage0_window"]
+    assert plan["evicted_at_cut"] == 1 and plan["carried_units"] == 0
+    assert new._duplex_archived_tool_lengths == [2]
+    assert new.num_prompt_tokens == 11 and first["open_input_start"] == 5
+    ids = [7, 8, 9, 10, 21, 22]
+    helper = _replay_admission(policy, old, new, ids, (2,), [], unpacked=unpacked)
+    assert (helper._replay_windows[old.request_id].units is not None) == unpacked
+    state = _state(pending_window_unit=_unit(40, 6))
+    _, rebuilt = helper._window_replacement_parts(state, plan)
+    assert rebuilt == [1, 2, 3, 21, 22, *range(40, 46)]
+
+    _start(sched, new)
+    third, incoming = _interrupt_and_admit(sched, new, _stage0_id("archive", 2), mode, budget=11)
+    assert third.num_prompt_tokens == 11 and incoming["open_input_start"] == 5
+    assert third._duplex_archived_tool_lengths == [2]
+    ops = policy.on_schedule(
+        {third.request_id: third}, SimpleNamespace(finished_req_ids={new.request_id}, scheduled_new_reqs=[])
+    )
+    ids = rebuilt[5:]
+    state.replay_inputs[1] = ([], 5, ids, torch.cat(_unit_of(ids).embeds), (), list(state.archived_tools))
+    helper.apply_carry_ops(ops, lambda _: state, lambda _: None)
+    restored = _state(pending_window_unit=_unit(60, 6))
+    _, replay = helper._window_replacement_parts(restored, incoming["stage0_window"])
+    assert replay == [1, 2, 3, 21, 22, *range(60, 66)]
+
+
+@pytest.mark.parametrize("mode", ["basic", "context"])
+def test_admission_bounds_batched_results_individually(mode):
+    sched = _scheduler()
+    policy = sched._window_policy
+    old = _new_request(_stage0_id("batch", 0))
+    cfg = _first_input(old, mode)["runtime_config"]
+    cfg[APPEND_TEXT_TOKEN_IDS_KEY] = [21, 22, 23]
+    cfg["duplex_tool_frame_lengths"] = [1, 2]
+    policy.prepare_admission(old, 4096)
+    _start(sched, old)
+    old._duplex_archived_tool_lengths = [1] * 7
+    new, first = _interrupt_and_admit(sched, old, _stage0_id("batch", 1), mode, budget=18)
+    assert new._duplex_archived_tool_lengths == [1] * 7 + [2]
+    assert new.num_prompt_tokens == 18 and first["open_input_start"] == 12
+    ids = [7, 8, 9, 21, 22, 23]
+    helper = _replay_admission(policy, old, new, ids, (1, 2), [[i] for i in range(10, 17)])
+    state = _state(pending_window_unit=_unit(40, 6))
+    _, rebuilt = helper._window_replacement_parts(state, first["stage0_window"])
+    assert state.archived_tools == [[i] for i in range(11, 17)] + [[21], [22, 23]]
+    assert rebuilt == [1, 2, 3, *range(11, 17), 21, 22, 23, *range(40, 46)]

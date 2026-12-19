@@ -531,6 +531,10 @@ class DuplexEngineSession:
         placeholders = {id(message) for message in self._conversation.history_item_placeholders.values()}
         return tuple(message for message in self._conversation.messages if id(message) not in placeholders)
 
+    def tool_history_anchor(self) -> tuple[int, int | None]:
+        messages = self._visible_history_messages()
+        return len(messages), self._history_source(messages[-1]).source_id if messages else None
+
     def history_for_prompt(self) -> tuple[tuple[dict[str, object], ...], tuple[str | None, ...]]:
         """Capture aligned prompt history/IDs, preserving nested media identity.
 

@@ -831,7 +831,15 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
                     tensor = tensor.clone()
                 state.pending_window_unit.embeds = [tensor]
                 state.pending_window_unit.token_ids = ids
-                state.replay_inputs[seq] = (list(state.window_units), start, ids, tensor)
+                lengths = tuple(duplex.get("runtime_config", {}).get("duplex_tool_frame_lengths", ()))
+                state.replay_inputs[seq] = (
+                    list(state.window_units),
+                    start,
+                    ids,
+                    tensor,
+                    lengths,
+                    list(state.archived_tools),
+                )
                 state.replay_samples[seq] = (list(state.generated_tokens), [])
                 if len(state.replay_samples) > 2:
                     del state.replay_samples[min(state.replay_samples)]
@@ -998,6 +1006,9 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
             "track_playback_history": "playback_rollback_floor_seq" in duplex,
             "stage0_window": window if isinstance(window, dict) else None,
             "text_token_ids": text_token_ids if isinstance(text_token_ids, list) else None,
+            "tool_frame_lengths": tuple(runtime_config.get("duplex_tool_frame_lengths", ()))
+            if isinstance(runtime_config, dict)
+            else (),
             "prepend_text_token_ids": prepend_ids,
         }
 

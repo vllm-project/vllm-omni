@@ -52,13 +52,13 @@ steps:
     depends_on: upload-ready-pipeline
     steps:
 
-      - label: "Diffusion · Attention & Utils Test · Single-GPU"
+      - label: "Diffusion · Attention, Utils & LoRA Test · Single-GPU"
         cancel_on_build_failing: true
         timeout_in_minutes: 20
         commands:
           - uv pip install --system --no-deps 'fastvideo-kernel==0.3.4'
           - python3 -c 'from fastvideo_kernel.block_sparse_attn import block_sparse_attn_triton'
-          - pytest -s -v tests/diffusion/attention/ tests/diffusion/utils/ -m 'core_model and cuda and L4 and cards_1' --run-level "core_model"
+          - pytest -s -v tests/diffusion/attention/ tests/diffusion/utils/ tests/diffusion/lora/ -m 'core_model and cuda and L4 and cards_1' --run-level "core_model"
         mirror_hardwares: l4_1
 
       - label: "Diffusion · Attention & Model Test with H100"

@@ -1105,6 +1105,7 @@ class DeployConfig:
     pipeline_parallel_size: int | None = None
     custom_voice_dir: str | None = None
     weight_transfer_config: dict[str, Any] | None = None
+    lingbot_explicit_topology: bool = False
 
 
 _STAGE_RESERVED_KEYS = frozenset(
@@ -1447,6 +1448,11 @@ def resolve_deploy_yaml(
     base_path = raw_dict.pop("base_config", None)
     if base_path is None:
         _normalize_deploy_overlay(raw_dict, raw_dict.get("pipeline"))
+        if raw_dict.get("pipeline") == "lingbot_world" and _DEPLOY_DIR not in Path(path).resolve().parents:
+            from vllm_omni.config.lingbot_world import declares_topology
+
+            if declares_topology([raw_dict, *(raw_dict.get("stages") or ())]):
+                raw_dict["lingbot_explicit_topology"] = True
         return raw_dict
 
     # Resolve relative to the overlay file's directory
@@ -1468,6 +1474,11 @@ def resolve_deploy_yaml(
     merged_platforms = _merge_platforms(base_dict.get("platforms"), raw_dict.get("platforms"))
     if merged_platforms is not None:
         merged["platforms"] = merged_platforms
+    if merged.get("pipeline") == "lingbot_world":
+        from vllm_omni.config.lingbot_world import declares_topology
+
+        if declares_topology([raw_dict, *(raw_dict.get("stages") or ())]):
+            merged["lingbot_explicit_topology"] = True
 
     return merged
 
@@ -1510,6 +1521,7 @@ def load_deploy_config(path: str | Path) -> DeployConfig:
         "stages": stages,
         "platforms": raw_dict.get("platforms", None),
         "pipeline": raw_dict.get("pipeline", None),
+        "lingbot_explicit_topology": bool(raw_dict.get("lingbot_explicit_topology", False)),
     }
     # Pipeline-wide engine settings: only set if explicitly present in YAML
     # so the DeployConfig dataclass defaults take effect otherwise.
@@ -1638,6 +1650,9 @@ def _resolve_platform_engine_defaults(shared: dict, overrides: dict) -> dict:
 def _apply_platform_overrides(
     deploy: DeployConfig,
     platform: str | None = None,
+    *,
+    cli_overrides: dict[str, Any] | None = None,
+    allow_auto_lingbot_profile: bool = True,
 ) -> DeployConfig:
     """Merge platform-specific overrides into deploy config."""
     if platform is None:
@@ -1664,16 +1679,35 @@ def _apply_platform_overrides(
     if platform_section is not None and "model_runner" in platform_section:
         _warn_retired_model_runner(f"platforms.{platform}")
     platform_stages = platform_section.get("stages", []) if platform_section else []
+    lingbot_profile_start = len(platform_stages)
+    if deploy.pipeline == "lingbot_world" and deploy.platforms:
+        from vllm_omni.config.lingbot_world import declares_topology, rejects_fast_path, select_profile
+
+        stage_0_overrides = [_extract_platform_overrides(ps).overrides for ps in platform_stages if ps["stage_id"] == 0]
+        allow_auto = allow_auto_lingbot_profile and not (
+            deploy.lingbot_explicit_topology
+            or declares_topology(platform_stages)
+            or rejects_fast_path(deploy, stage_0_overrides, cli_overrides, platform)
+        )
+        platform_stages = [
+            *platform_stages,
+            *select_profile(deploy.platforms, platform, cli_overrides, allow_auto=allow_auto),
+        ]
     base_by_id = {s.stage_id: s for s in deploy.stages}
 
     sources = getattr(deploy, "_speculation_sources", {})
     effective = {sid: sources.get((None, sid)) for sid in base_by_id}
     object.__setattr__(deploy, "_effective_speculation_sources", effective)
-    for ps in platform_stages:
+    for index, ps in enumerate(platform_stages):
         base = base_by_id.get(ps["stage_id"])
         if base is None:
             continue
         po = _extract_platform_overrides(ps)
+        if index >= lingbot_profile_start:
+            inherited_model = base.engine_extras.get("model_config")
+            profile_model = po.overrides.get("model_config")
+            if isinstance(inherited_model, dict) and isinstance(profile_model, dict):
+                po.overrides["model_config"] = _get_recursively_merged_dict(inherited_model, profile_model)
         _validate_gpu_memory_utilization_mapping(po.overrides.get("gpu_memory_utilization"), stage_id=base.stage_id)
         resolved_defaults = _resolve_platform_engine_defaults(base.engine_extras, po.overrides)
         if "speculative_config" in po.overrides or "speculative_config" in (po.overrides.get("engine_extras") or {}):
@@ -2111,9 +2145,14 @@ def validate_stage_async_chunk_edges(pipeline: PipelineConfig, deploy: DeployCon
 def merge_pipeline_deploy(
     pipeline: PipelineConfig,
     deploy: DeployConfig,
+    *,
+    cli_overrides: dict[str, Any] | None = None,
+    allow_auto_lingbot_profile: bool = True,
 ) -> list[StageConfig]:
     """Merge pipeline + deploy + platform overrides → list[StageConfig]."""
-    deploy = _apply_platform_overrides(deploy)
+    deploy = _apply_platform_overrides(
+        deploy, cli_overrides=cli_overrides, allow_auto_lingbot_profile=allow_auto_lingbot_profile
+    )
     deploy_by_id = {s.stage_id: s for s in deploy.stages}
 
     # NOTE: The CLI override is applied to the Deployconfig for async chunk prior
