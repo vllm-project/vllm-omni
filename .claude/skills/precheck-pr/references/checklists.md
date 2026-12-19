@@ -84,12 +84,20 @@ Judgment calls that don't grep cleanly — apply them while reading the diff, no
 
 ### Full (adds)
 
-- [ ] **Regression test exists:** `git diff --name-only` includes at least one `tests/` file
+- [ ] **Regression test exists:** the Step 1 diff includes at least one `tests/` file
 - [ ] **Regression test reproduces the original error:** the test would fail on main, pass on this branch
 - [ ] **Fix matches root cause exactly:** no "fix the symptom + something else" — if the root cause is dtype, the fix is dtype, not dtype + reformatting
 - [ ] **No silent failure risk:** no bare `except: pass`, no `try: ... except: return None`, no empty fallback added. See the broad-except pattern in [code-quality.md](code-quality.md#2-broad-exception-swallow) for the full severity rule (⚠ any new broad catch; ✗ for a swallow on a fail-fast path).
 - [ ] **Upstream pattern match:** the fix follows the same pattern as existing code for similar cases (grep for analogous `from_pretrained` calls, etc.)
 - [ ] **Environment documented:** torch/transformers/vllm versions listed if the bug is version-dependent
+
+---
+
+## Pytest evidence
+
+Match the command and selected tests to the revision and changed path.
+Verify that the relevant assertions ran. Report skips and deselections
+that leave gaps, even when the summary shows no failures.
 
 ---
 
@@ -111,7 +119,7 @@ Judgment calls that don't grep cleanly — apply them while reading the diff, no
 - [ ] **VRAM measured:** peak GPU memory before and after
 - [ ] **Benchmark script checked in:** under `tests/` or `examples/`, runnable by reviewer
 - [ ] **Exact command line in PR:** not pseudocode, not "run the benchmark"
-- [ ] **Pytest summary included:** `36 passed, 3 skipped, 17 warnings in 2897.66s` — proves the whole suite passes
+- [ ] Check [pytest evidence](#pytest-evidence).
 - [ ] **Config changes documented:** if `max_num_seqs`, `gpu_memory_utilization`, or deploy YAML changed, old and new values stated with reasoning
 
 ---
@@ -120,7 +128,7 @@ Judgment calls that don't grep cleanly — apply them while reading the diff, no
 
 ### Quick
 
-- [ ] **PR body file list matches `git diff --name-only`:** every file path in the description exists in the diff
+- [ ] **PR body file list matches the Step 1 diff:** every file path in the description exists in the diff
 - [ ] **Registry entries match claimed count:** count `_OMNI_MODELS` or `_DIFFUSION_MODELS` entries added vs claimed in body
 - [ ] **Pipeline config `custom_process_input_func` paths resolve:** each referenced module.function exists
 - [ ] **`__init__.py` exports match registry:** each registered class appears in `__init__.py` and `__all__`
@@ -140,13 +148,21 @@ Judgment calls that don't grep cleanly — apply them while reading the diff, no
 - [ ] **Accuracy:** at least one test compares output against reference; audio = valid WAV at correct sample rate; determinism verified if seed claimed. ⚠ if missing and not explicitly deferred to a follow-up PR or RFC section; — if explicitly deferred (the deferral target SHOULD be linked in the PR body).
 - [ ] **Performance:** hardware, software versions, warmup, and metrics (RTF, VRAM, RPS, latency) stated. ⚠ if missing and not explicitly deferred; — if explicitly deferred.
 - [ ] **Benchmark settings:** model config (TP, PP, max_model_len, enforce_eager, quant), runtime config (batch, input/output spec), environment versions
-- [ ] **Benchmark script checked in + exact command line + pytest summary**
+- [ ] **Benchmark script checked in with the exact command line**
+- [ ] Check [pytest evidence](#pytest-evidence).
 
 ---
 
 ## Diffusion Model PRs
 
-Diffusion models live under `vllm_omni/diffusion/`. In addition to the New Model checklist above, verify:
+Use the [diffusion review questions](diffusion-review.md) for the behavior
+affected by the diff, including configuration changes outside
+`vllm_omni/diffusion/`. For existing models, check the integration items
+below where the change affects them.
+
+### Model and pipeline integration
+
+For new diffusion models, apply the New Model checklist above and verify:
 
 - [ ] **Transformer adapter follows contract:** inherits from `nn.Module`, implements `load_weights()`, uses `vllm_omni.diffusion.attention.layer.Attention`
 - [ ] **Pipeline has both offline and online paths:** `forward()` for batch generation, streaming path for online serving
