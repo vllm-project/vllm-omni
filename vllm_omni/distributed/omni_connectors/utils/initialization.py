@@ -450,7 +450,10 @@ def load_omni_transfer_config(
     for spec in connectors.values():
         if spec.name == "SharedMemoryConnector":
             spec.extra.setdefault("wakeup_scope", wakeup_scope)
-    config = OmniTransferConfig(connectors=connectors)
+    default_connector = (
+        ConnectorSpec(name="SharedMemoryConnector", extra={"wakeup_scope": wakeup_scope}) if not connectors else None
+    )
+    config = OmniTransferConfig(connectors=connectors, default_connector=default_connector)
 
     logger.info(f"Loaded OmniTransferConfig with {len(connectors)} connector configurations")
     return config
