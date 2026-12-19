@@ -46,7 +46,7 @@ It does not claim:
 - server-side VAD (the client commits).
 
 Stage1 prefix caching is on. The thinker sets `uses_native_kv_cache_only`,
-and the deploy profiles set `mamba_cache_mode: align`, so a hit restores both
+so a prefix hit restores both
 the attention KV and the GDN state through vLLM's own cache. The omni
 single-group output cache stays off: hybrid attention has more than one KV
 group, and Stage1 only needs the text.
