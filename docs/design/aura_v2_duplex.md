@@ -46,8 +46,8 @@ It does not claim:
 - server-side VAD (the client commits).
 
 Stage1 prefix caching is on. The thinker sets `uses_native_kv_cache_only`,
-so a prefix hit restores both
-the attention KV and the GDN state through vLLM's own cache. The omni
+so a prefix hit restores both the attention KV and the GDN state through
+vLLM's own cache. The omni
 single-group output cache stays off: hybrid attention has more than one KV
 group, and Stage1 only needs the text.
 
@@ -152,7 +152,9 @@ process. Each finished turn commits the assistant text (silent turns commit
 `<|silent|>`); a user turn that carried frames keeps them and renders one video
 placeholder. Tool results are appended as `<tool_response>` user turns before
 the follow-up. When the history passes 45 video turns, the oldest 30 are
-dropped, matching the reference gateway's trim.
+dropped, matching the reference gateway's trim. Each deploy profile sets
+Stage1 `limit_mm_per_prompt.video` to 45 to admit the entire retained
+history, including the current clip.
 
 ## Startup warmup
 

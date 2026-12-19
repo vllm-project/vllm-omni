@@ -185,7 +185,7 @@ def test_aura_v2_thinker_admits_video_history_through_pruning(deploy_name):
     sizes = []
     for _ in range(history.max_video_rounds + 1):
         history.begin_user_turn("", video=object())
-        clip_count = len(history.retained_videos()) + 1  # Includes the current turn's clip.
+        clip_count = len(history.retained_videos()) + 1
         info.validate_num_items("video", clip_count)
         sizes.append(clip_count)
         history.commit_turn("<|silent|>")

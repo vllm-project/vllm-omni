@@ -1,4 +1,3 @@
-# Experimental AURA v2 Thinker profile. Other stages inherit the two-GPU baseline.
 base_config: aura_omni_v2_2gpu.yaml
 stages:
   - stage_id: 1

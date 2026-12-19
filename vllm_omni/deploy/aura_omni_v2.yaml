@@ -68,7 +68,6 @@ stages:
     devices: "0"
     model: aurateam/AURA_2
     model_arch: AuraQwen3_5ForConditionalGeneration
-    # Stage1 retains up to 45 video clips including the current turn.
     limit_mm_per_prompt: {video: 45}
     logits_processors:
       - "vllm_omni.model_executor.models.aura_omni.two_token_logits:AuraTwoTokenLogitsProcessor"
