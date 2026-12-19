@@ -79,6 +79,7 @@ steps:
           - >-
             pytest -s -v
             tests/diffusion/layers/test_activation.py
+            tests/diffusion/quantization/test_convrot_npu.py
             tests/diffusion/quantization/test_ascend_online_moe.py
             tests/diffusion/models/minimax_h3/test_minimax_h3_modulation.py
             tests/diffusion/models/vidu_s3/test_kernels.py

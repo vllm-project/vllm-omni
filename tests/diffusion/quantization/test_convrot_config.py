@@ -14,6 +14,7 @@ from vllm_omni.quantization import build_quant_config
 from vllm_omni.quantization.convrot_config import (
     ConvRotInt4OnlineLinearMethod,
     ConvRotInt8OnlineLinearMethod,
+    NPUConvRotInt8OnlineLinearMethod,
     pack_int4,
     quantize_int4,
     regular_hadamard,
@@ -22,6 +23,7 @@ from vllm_omni.quantization.convrot_config import (
     unpack_int4,
 )
 from vllm_omni.quantization.factory import SUPPORTED_QUANTIZATION_METHODS
+from vllm_omni.quantization.int8_config import NPUInt8OnlineLinearMethod
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 
@@ -102,8 +104,7 @@ def test_factory_builds_both_methods():
 
 def test_layers_route_to_int4_int8_or_unquantized(mocker: MockerFixture, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(current_omni_platform, "is_cuda", lambda: True)
-    for cls in (ConvRotInt8OnlineLinearMethod, ConvRotInt4OnlineLinearMethod):
-        mocker.patch.object(cls, "__init__", lambda self, quant_config: None)
+    init_kernel = mocker.patch("vllm_omni.quantization.int8_config.init_int8_linear_kernel")
     layer = mocker.Mock(spec=LinearBase)
     config = build_quant_config(
         {"method": "convrot_int4", "ignored_layers": ["proj_out"], "int8_layers": ["attn.to_out"]}
@@ -121,10 +122,42 @@ def test_layers_route_to_int4_int8_or_unquantized(mocker: MockerFixture, monkeyp
     subtree.int8_layers = ["attn.v_proj"]
     assert isinstance(subtree.get_quant_method(layer, "blocks.0.attn.qkv_proj"), ConvRotInt8OnlineLinearMethod)
     assert config.get_quant_method(torch.nn.Module(), "norm") is None
-    assert isinstance(build_quant_config("convrot_int8").get_quant_method(layer, "x"), ConvRotInt8OnlineLinearMethod)
+    method = build_quant_config("convrot_int8").get_quant_method(layer, "x")
+    assert isinstance(method, ConvRotInt8OnlineLinearMethod)
+    assert method.int8_linear is init_kernel.return_value
     monkeypatch.setattr(current_omni_platform, "is_cuda", lambda: False)
     with pytest.raises(NotImplementedError, match="CUDA"):
         config.get_quant_method(layer, "blocks.0.ff.net.2")
+
+
+def test_int8_routes_to_the_npu_kernel_method_on_ascend(mocker: MockerFixture, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(current_omni_platform, "is_npu", lambda: True)
+    monkeypatch.setattr(current_omni_platform, "is_cuda", lambda: False)
+    layer = mocker.Mock(spec=LinearBase)
+
+    assert isinstance(
+        build_quant_config("convrot_int8").get_quant_method(layer, "blocks.0.ff.net.2"),
+        NPUConvRotInt8OnlineLinearMethod,
+    )
+    int8_slice = build_quant_config({"method": "convrot_int4", "int8_layers": ["attn.to_out"]})
+    assert isinstance(int8_slice.get_quant_method(layer, "blocks.0.attn.to_out"), NPUConvRotInt8OnlineLinearMethod)
+
+    with pytest.raises(NotImplementedError, match="INT4"):
+        build_quant_config("convrot_int4").get_quant_method(layer, "blocks.0.ff.net.2")
+
+
+def test_convrot_int8_rejects_unsupported_platforms(mocker: MockerFixture, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(current_omni_platform, "is_npu", lambda: False)
+    monkeypatch.setattr(current_omni_platform, "is_cuda", lambda: False)
+    with pytest.raises(NotImplementedError, match="CUDA and Ascend NPU"):
+        build_quant_config("convrot_int8").get_quant_method(mocker.Mock(spec=LinearBase), "blocks.0.ff.net.2")
+
+
+def test_npu_convrot_int8_constructs_without_a_device():
+    config = build_quant_config({"method": "convrot_int8", "rotation_group_size": 64})
+    method = NPUConvRotInt8OnlineLinearMethod(config)
+    assert isinstance(method, NPUInt8OnlineLinearMethod)
+    assert method.rotation_group_size == config.rotation_group_size
 
 
 @cuda_available
