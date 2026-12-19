@@ -33,6 +33,7 @@ from vllm.distributed.device_communicators.shm_broadcast import MessageQueue
 from vllm.distributed.parallel_state import get_ep_group, get_tp_group
 from vllm.logger import configure_logging, init_logger
 from vllm.profiler.wrapper import CudaProfilerWrapper, WorkerProfiler
+from vllm.utils.gc_utils import freeze_gc_heap
 from vllm.utils.import_utils import resolve_obj_by_qualname
 from vllm.utils.mem_utils import GiB_bytes, MemorySnapshot, format_gib, memory_profiling
 from vllm.utils.system_utils import decorate_logs, set_process_title
@@ -159,6 +160,32 @@ def _cleanup_after_execution_error(exc: Exception) -> None:
         current_omni_platform.empty_cache()
     except Exception:
         logger.warning("Failed to release device memory after an execution error", exc_info=True)
+
+
+_gc_freeze_lock = threading.Lock()
+_gc_freeze_depth = 0
+
+
+@contextmanager
+def _freeze_gc_during_startup() -> Iterator[None]:
+    """Freeze the startup heap for a diffusion init, load, or profiling scope.
+
+    Uses a lock and depth counter so nested scopes and concurrent inline
+    stage-initialization threads keep the heap frozen until the outermost
+    scope exits.
+    """
+    global _gc_freeze_depth
+    with _gc_freeze_lock:
+        if _gc_freeze_depth == 0:
+            freeze_gc_heap()
+        _gc_freeze_depth += 1
+    try:
+        yield
+    finally:
+        with _gc_freeze_lock:
+            _gc_freeze_depth -= 1
+            if _gc_freeze_depth == 0:
+                gc.unfreeze()
 
 
 def _all_gather_rank_values(value: Any) -> list[Any]:
@@ -509,33 +536,34 @@ class DiffusionWorker:
         self._borrowed_world = BorrowedWorld() if first_owner and inherited_group else None
         device_initialized = False
         try:
-            world_context: AbstractContextManager = self._borrowed_world or nullcontext()
-            with world_context:
-                from vllm_omni.diffusion.diffusion_engine import DiffusionEngine
+            from vllm_omni.diffusion.diffusion_engine import DiffusionEngine
 
-                self.init_device()
-            device_initialized = True
+            with _freeze_gc_during_startup():
+                world_context: AbstractContextManager = self._borrowed_world or nullcontext()
+                with world_context:
+                    self.init_device()
+                device_initialized = True
 
-            model_runner_cls = DiffusionEngine.resolve_model_runner_class(
-                engine_backend=getattr(self.od_config, "engine_backend", None),
-                diffusion_model_runner_cls=getattr(self.od_config, "diffusion_model_runner_cls", None),
-            )
-            self.model_runner = model_runner_cls(
-                vllm_config=self.vllm_config,
-                od_config=self.od_config,
-                device=self.device,
-            )
-            self.profiler: WorkerProfiler | None = self._create_profiler()
-            if not skip_load_model:
-                self.load_model(load_format=self.od_config.diffusion_load_format)
-                self._init_weight_transfer_engine()
-                # MoE LoRA wrappers are built eagerly here, and constructing a
-                # ``CustomOp`` (e.g. ``FusedMoEModularMethod``) dispatches its
-                # forward, which reads the compilation config from the current
-                # ``VllmConfig``. Publish it for the duration, as the other
-                # model-touching init steps do.
-                with set_current_vllm_config(self.vllm_config):
-                    self.init_lora_manager()
+                model_runner_cls = DiffusionEngine.resolve_model_runner_class(
+                    engine_backend=getattr(self.od_config, "engine_backend", None),
+                    diffusion_model_runner_cls=getattr(self.od_config, "diffusion_model_runner_cls", None),
+                )
+                self.model_runner = model_runner_cls(
+                    vllm_config=self.vllm_config,
+                    od_config=self.od_config,
+                    device=self.device,
+                )
+                self.profiler: WorkerProfiler | None = self._create_profiler()
+                if not skip_load_model:
+                    self.load_model(load_format=self.od_config.diffusion_load_format)
+                    self._init_weight_transfer_engine()
+                    # MoE LoRA wrappers are built eagerly here, and constructing a
+                    # ``CustomOp`` (e.g. ``FusedMoEModularMethod``) dispatches its
+                    # forward, which reads the compilation config from the current
+                    # ``VllmConfig``. Publish it for the duration, as the other
+                    # model-touching init steps do.
+                    with set_current_vllm_config(self.vllm_config):
+                        self.init_lora_manager()
         except BaseException:
             created_group = self._owns_world and torch.distributed.is_initialized()
             created_parallel = self._owns_parallel and model_parallel_is_initialized()
@@ -853,6 +881,7 @@ class DiffusionWorker:
             else nullcontext()
         )
         with (
+            _freeze_gc_during_startup(),
             set_forward_context(vllm_config=self.vllm_config, omni_diffusion_config=self.od_config),
             set_current_vllm_config(self.vllm_config),
             cutlass_fp8_context,
@@ -956,10 +985,13 @@ class DiffusionWorker:
                 )
                 return int(override)
 
-            with memory_profiling(
-                self.init_snapshot,
-                weights_memory=self.model_runner.model_memory_usage,
-            ) as profile_result:
+            with (
+                _freeze_gc_during_startup(),
+                memory_profiling(
+                    self.init_snapshot,
+                    weights_memory=self.model_runner.model_memory_usage,
+                ) as profile_result,
+            ):
                 self.model_runner.profile_run(profile_requests)
 
             current_omni_platform.empty_cache()
