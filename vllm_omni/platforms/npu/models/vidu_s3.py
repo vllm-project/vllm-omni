@@ -8,7 +8,6 @@ import hashlib
 import json
 import math
 from collections.abc import Iterator
-from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -33,20 +32,21 @@ def supports_avatar_acceleration(device: torch.device) -> bool:
     return torch_npu.npu.get_device_name(device).startswith("Ascend910B4")
 
 
-@contextmanager
-def fast_runtime_settings() -> Iterator[None]:
-    """Use ACLNN kernels for this request and restore the TorchNPU process settings."""
+def _is_910b(device: torch.device) -> bool:
+    if device.type != "npu":
+        return False
     import torch_npu
 
-    with ExitStack() as restore:
-        # TorchNPU exposes the internal-format flag via a write-only property.
-        if torch_npu._C._npu_getOption("ALLOW_INTERNAL_FORMAT") != b"disable":
-            restore.callback(setattr, torch.npu.config, "allow_internal_format", True)
-            torch.npu.config.allow_internal_format = False
-        if not torch.npu.is_jit_compile_false():
-            restore.callback(torch.npu.set_compile_mode, jit_compile=True)
-            torch.npu.set_compile_mode(jit_compile=False)
-        yield
+    return str(torch_npu.npu.get_device_name(device)).startswith("Ascend910B")
+
+
+def configure_runtime_settings() -> None:
+    """Disable TorchNPU internal formats and JIT compilation for Vidu S3 workers."""
+    import torch_npu
+
+    torch_npu.npu.config.allow_internal_format = False
+    if not torch_npu.npu.is_jit_compile_false():
+        torch_npu.npu.set_compile_mode(jit_compile=False)
 
 
 def fused_swiglu(projected: Tensor) -> Tensor:
@@ -137,22 +137,9 @@ def groupwise_int8_linear(
     return result.to(flat.dtype)
 
 
-def fused_attention_bnsd(query: Tensor, key: Tensor, value: Tensor, *, fast: bool = False) -> Tensor:
+def fused_attention_bnsd(query: Tensor, key: Tensor, value: Tensor) -> Tensor:
     """Run unmasked BNSD attention with the Ascend fused operator."""
     import torch_npu
-
-    if fast and query.dtype == torch.bfloat16 and max(query.shape[-2], key.shape[-2]) <= 65535:
-        return torch_npu.npu_fused_infer_attention_score(
-            query.contiguous(),
-            key.contiguous(),
-            value.contiguous(),
-            num_heads=query.shape[1],
-            num_key_value_heads=key.shape[1],
-            input_layout="BNSD",
-            scale=query.shape[-1] ** -0.5,
-            pre_tokens=65535,
-            next_tokens=65535,
-        )[0]
 
     return torch_npu.npu_fusion_attention(
         query.contiguous(),
@@ -372,17 +359,44 @@ def shuffle_weighted_sum(
     output.copy_(total)
 
 
-def native_int8_linear(x: Tensor, weight: Tensor, scale: Tensor, group_size: int) -> Tensor:
+def prepare_native_int8_weights(model: nn.Module, device: torch.device) -> None:
+    """Pretranspose eligible groupwise INT8 layers for 910B weight-quantized matmul."""
+    if not _is_910b(device):
+        return
+    from vllm_omni.diffusion.models.vidu_s3.layers import Int8Linear
+
+    for module in model.modules():
+        if (
+            isinstance(module, Int8Linear)
+            and module._native_weight_scale is None
+            and module.weight is not None
+            and module.weight_scale is not None
+            and module.group_size in (64, 128)
+            and module.weight.shape[0] % 32 == 0
+        ):
+            module._native_weight_t = module.weight.T.contiguous()
+            module._native_weight_scale = module.weight_scale.T.contiguous().bfloat16()
+            module.weight = None
+            module.weight_scale = None
+
+
+def native_int8_linear(x: Tensor, weight_t: Tensor, scale: Tensor, group_size: int) -> Tensor:
     """Use BF16 activations with pretransposed groupwise INT8 weights."""
+    if not x.numel():
+        return torch.empty((*x.shape[:-1], weight_t.shape[-1]), device=x.device, dtype=x.dtype)
     import torch_npu
 
     flat = x.reshape(-1, x.shape[-1]).bfloat16().contiguous()
-    output = torch_npu.npu_weight_quant_batchmatmul(flat, weight, scale, antiquant_group_size=group_size)
-    return output.reshape(*x.shape[:-1], weight.shape[-1]).to(x.dtype)
+    output = torch_npu.npu_weight_quant_batchmatmul(flat, weight_t, scale, antiquant_group_size=group_size)
+    return output.reshape(*x.shape[:-1], weight_t.shape[-1]).to(x.dtype)
 
 
-def load_native_w4_cache(model: nn.Module, checkpoint: Path, *, tp_rank: int, tp_size: int) -> None:
-    """Use the checkpoint's optional Ascend G16 cache when present."""
+def load_native_w4_cache(
+    model: nn.Module, checkpoint: Path, *, tp_rank: int, tp_size: int, device: torch.device
+) -> None:
+    """Use the checkpoint's optional Ascend G16 cache when present on 910B."""
+    if not _is_910b(device):
+        return
     root = checkpoint.parent / "ascend_g16"
     manifest_path = root / "manifest.json"
     if not manifest_path.is_file():

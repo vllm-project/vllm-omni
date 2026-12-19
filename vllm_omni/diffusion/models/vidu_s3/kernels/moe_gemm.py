@@ -371,6 +371,10 @@ def grouped_w4a8_linear(
     gather: bool = False,
 ) -> Tensor:
     """Apply contiguous K128/G16 expert weights with routing returned by dispatch."""
+    if weight.dtype == torch.int32 and x.device.type == "npu":
+        from vllm_omni.platforms.npu.models.vidu_s3 import native_g16_moe
+
+        return native_g16_moe(x, weight, group_scale, channel_scale, inv_smooth, routing, gather=gather)
     if (
         x.ndim != 2
         or (x.device.type != "npu" and not is_gpu_tensor(x))
@@ -592,4 +596,22 @@ def grouped_int8_weight_linear(
             num_stages=3,
             enable_fp_fusion=False,
         )
+    return output
+
+
+def grouped_bf16_linear(x: Tensor, weight: Tensor, routing: ExpertRouting, *, gather: bool = False) -> Tensor:
+    """Execute routed BF16 expert projections with backend dispatch."""
+    if gather:
+        x = x.index_select(0, routing.token_indices.long())
+    if not x.shape[0]:
+        return x.new_empty((0, weight.shape[-1]))
+    if x.device.type == "npu":
+        from vllm_omni.platforms.npu.models.vidu_s3 import grouped_bf16_linear as npu_grouped_bf16_linear
+
+        return npu_grouped_bf16_linear(x, weight, routing.row_offsets)
+    offsets = routing.row_offsets.tolist()
+    output = x.new_empty((x.shape[0], weight.shape[-1]))
+    for expert, (start, end) in enumerate(zip(offsets, offsets[1:])):
+        if start < end:
+            output[start:end] = x[start:end] @ weight[expert]
     return output

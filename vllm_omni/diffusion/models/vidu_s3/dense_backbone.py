@@ -17,6 +17,7 @@ from vllm_omni.diffusion.cuda_graph import GraphedForward
 from vllm_omni.experimental.ar_diffusion.kv_cache.segmented import ARDiffusionSegmentedKVState
 from vllm_omni.platforms import current_omni_platform
 
+from .kernels.gemm import prepare_quantized_weights
 from .kernels.rope import RotaryPhases, apply_rotary, temporal_rotary, video_rotary
 from .kv_history import BODY_AUDIO, BODY_FRAMES, CACHE_FRAME_LIMITS, HEAD_AUDIO, ViduS3PagedHistory
 from .layers import (
@@ -27,13 +28,12 @@ from .layers import (
     RMSNorm,
     TimestepEmbedding,
     ViduS3BackboneBlock,
-    move_adaln_to_device,
+    precompute_adaln,
     vidu_attention,
 )
 from .utils import (
     ViduS3AvatarBackboneRequest,
     ViduS3EditingBackboneRequest,
-    ascend_fast_mode,
     gather_heads,
     gather_sequence,
     heads_to_sequence,
@@ -224,19 +224,12 @@ class ViduS3DenseBackbone(nn.Module):
                 f"vidu_blocks.{index}.{name}" for index in range(depth) for name in audio_parameters
             )
         load_weights(self, self.path, unused_checkpoint_keys=unused_checkpoint_keys)
-        precompute_device = self.device if ascend_fast_mode(self.device) else torch.device("cpu")
-        if precompute_device.type == "npu":
-            move_adaln_to_device(self.device, self.timestep_embed, (*self.vidu_blocks, self.final_layer))
-        with torch.no_grad(), torch.autocast("cpu", enabled=False):
-            embeddings = tuple(
-                self.timestep_embed(torch.tensor([time], dtype=self.dtype, device=precompute_device))
-                for time in self.timesteps
-            )
-            for block in self.vidu_blocks:
-                block.precompute_adaln(embeddings)
-            self.final_layer.precompute_adaln(embeddings)
+        prepare_quantized_weights(self, self.device)
+        precompute_device = precompute_adaln(
+            self.device, self.timestep_embed, (*self.vidu_blocks, self.final_layer), self.timesteps, dtype=self.dtype
+        )
         self.timestep_embed = None
-        self.to(self.device, non_blocking=precompute_device.type == "npu").eval().requires_grad_(False)
+        self.to(self.device, non_blocking=precompute_device.type != "cpu").eval().requires_grad_(False)
         self.reset()
 
     @torch.inference_mode()

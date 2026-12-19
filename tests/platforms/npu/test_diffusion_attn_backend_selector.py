@@ -249,3 +249,45 @@ def test_supports_diffusion_dense_flash_attention_tracks_mindiesd_on_non_310p(
     )
 
     assert platform_cls.supports_diffusion_dense_flash_attention() is available
+
+
+@pytest.mark.parametrize(("model_class_name", "expected_calls"), [("ViduS3Pipeline", 1), ("WanPipeline", 0)])
+def test_init_diffusion_model_runner_runtime_gates_vidu_s3(
+    monkeypatch: pytest.MonkeyPatch,
+    model_class_name: str,
+    expected_calls: int,
+):
+    platform_cls = _load_platform_module(monkeypatch, is_310p=False)
+    configured: list[str] = []
+    _install_fake_module(
+        monkeypatch,
+        "vllm_ascend.ascend_forward_context",
+        set_mc2_mask=lambda *a, **k: None,
+        set_mc2_tokens_capacity=lambda *a, **k: None,
+    )
+    _install_fake_module(
+        monkeypatch,
+        "vllm_omni.platforms.npu._310p",
+        is_310p=lambda device=None: False,
+        disable_internal_format=lambda: None,
+        disable_jit_compile=lambda: None,
+    )
+    _install_fake_module(
+        monkeypatch,
+        "vllm_omni.platforms.npu.models",
+    )
+    _install_fake_module(
+        monkeypatch,
+        "vllm_omni.platforms.npu.models.minimax_h3",
+        apply_minimax_h3_qwen3vl_patch=lambda: None,
+        apply_minimax_h3_qwen3vl_sdpa_patch=lambda: None,
+        apply_minimax_h3_qwen3vl_swiglu_patch=lambda: None,
+    )
+    _install_fake_module(
+        monkeypatch,
+        "vllm_omni.platforms.npu.models.vidu_s3",
+        configure_runtime_settings=lambda: configured.append("called"),
+    )
+    od_config = SimpleNamespace(model_class_name=model_class_name, max_num_seqs=1)
+    platform_cls.init_diffusion_model_runner_runtime(SimpleNamespace(), od_config, SimpleNamespace(type="npu"))
+    assert len(configured) == expected_calls

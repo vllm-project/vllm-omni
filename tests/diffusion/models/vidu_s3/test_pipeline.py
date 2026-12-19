@@ -1329,48 +1329,24 @@ def test_an_inline_image_digest_follows_its_pixels():
 
 
 @pytest.mark.parametrize(
-    ("device", "ascend_avatar_fast", "streams"),
-    [("cuda", False, True), ("npu", False, False), ("npu", True, True)],
+    ("device_type", "variant"), [("cuda", "avatar-mini"), ("npu", "editing-mini"), ("npu", "avatar-pro")]
 )
-def test_ascend_streams_the_mp4_only_on_the_accelerated_avatar_path(
-    tmp_path, monkeypatch, device, ascend_avatar_fast, streams
-):
-    pipeline = ViduS3Pipeline(od_config=_config_for(tmp_path, "editing-mini"))
-    pipeline.device = SimpleNamespace(type=device)
-    pipeline.ascend_avatar_fast = ascend_avatar_fast
-    built: list[tuple[str, int | None, int | None]] = []
+def test_offline_mp4_uses_chunked_encoder(tmp_path, monkeypatch, device_type, variant):
+    parallel = DiffusionParallelConfig(tensor_parallel_size=4) if variant.endswith("-pro") else None
+    pipeline = ViduS3Pipeline(od_config=_config_for(tmp_path, variant, parallel=parallel))
+    pipeline.device = _DeviceDouble(device_type, 0)
+    built: list[tuple[int | None, int | None]] = []
 
-    def encoder(kind: str):
-        def build(**settings):
-            built.append((kind, settings.get("width"), settings.get("height")))
-            return _EncoderDouble()
+    def _build_encoder(**settings):
+        built.append((settings.get("width"), settings.get("height")))
+        return _EncoderDouble()
 
-        return build
-
-    monkeypatch.setattr(pipeline_vidu_s3, "ChunkedMP4Encoder", encoder("chunked"))
-    monkeypatch.setattr(pipeline_vidu_s3, "BufferedMP4Encoder", encoder("buffered"))
+    monkeypatch.setattr(pipeline_vidu_s3, "ChunkedMP4Encoder", _build_encoder)
     monkeypatch.setattr(pipeline, "refine_and_decode", lambda **kwargs: None)
     rollout = _rollout(True)
     rollout.cond = torch.zeros(1, 4, 1, 2, 3)
     assert pipeline.refine_to_mp4(windows=[], rollout=rollout) == b"mp4"
-    assert built == [("chunked", 96, 64) if streams else ("buffered", None, None)]
-
-
-@pytest.mark.parametrize("with_audio", [False, True])
-def test_the_buffered_mp4_is_the_single_mux_of_every_window(with_audio):
-    pytest.importorskip("av")
-    from vllm_omni.diffusion.utils.media_utils import mux_video_audio_bytes
-
-    generator = torch.Generator().manual_seed(0)
-    video = torch.rand((1, 3, 13, 32, 48), generator=generator) * 2.4 - 1.2
-    audio = (torch.rand((2, 26_000), generator=generator) - 0.5).numpy() if with_audio else None
-    encoder = pipeline_vidu_s3.BufferedMP4Encoder(
-        fps=24, crf="18", audio_waveform=audio, audio_sample_rate=48_000 if with_audio else None
-    )
-    for start, end in ((0, 1), (1, 7), (7, 13)):
-        encoder.push(pipeline_vidu_s3.rgb24_frames(video[:, :, start:end]).numpy())
-    frames = video[0].permute(1, 2, 3, 0).clamp(-1.0, 1.0).mul(127.5).add(127.5).byte().numpy()
-    assert encoder.finish() == mux_video_audio_bytes(frames, audio, fps=24, audio_sample_rate=48_000, crf="18")
+    assert built == [(96, 64)]
 
 
 def test_vidu_s3_default_attention_backend_metadata():
@@ -2208,19 +2184,22 @@ def test_refiner_autotune_is_local_to_cuda_pro(tmp_path, monkeypatch, variant, c
     pipe.checkpoint = SimpleNamespace(refiner="ref", refiner_precision="int8")
     calls = []
 
-    def record(x, weight, scale, *, autotune, **kwargs):
-        calls.append(autotune)
-        return x.new_empty((len(x), weight.shape[0]))
+    def record(kind):
+        def _record(x, weight, scale, *, autotune, **kwargs):
+            calls.append((kind, autotune))
+            return x.new_empty((len(x), weight.shape[0]))
 
-    monkeypatch.setattr(layers, "is_gpu_tensor", lambda x: True)
-    monkeypatch.setattr(gemm, "int8_linear", record)
-    monkeypatch.setattr(gemm, "swiglu_int8_linear", record)
+        return _record
+
+    monkeypatch.setattr(layers, "swiglu_int8_supported", lambda x: True)
+    monkeypatch.setattr(gemm, "int8_linear", record("int8"))
+    monkeypatch.setattr(gemm, "swiglu_int8_linear", record("swiglu_int8"))
     x = torch.empty(128, 128)
     pipe.load_refiner().mlp(x)
     # A separate Mini MLP in the same process must still use fixed tiles.
     layers.GatedMLP(128, 128, quantized=True)(x)
     enabled = variant == "pro" and cuda
-    assert calls == [enabled, enabled, False, False]
+    assert calls == [("int8", enabled), ("swiglu_int8", enabled), ("int8", False), ("swiglu_int8", False)]
 
 
 def test_int8_linear_enable_fp8_linear_and_validation():
@@ -2492,7 +2471,6 @@ def test_avatar_audio_vae_stays_off_gpu_until_audio_encoding(avatar_audio_pipeli
     assert pipeline.audio_vae.device == torch.device("cpu")
 
     pipeline.loaded = False
-    pipeline.ascend_avatar_fast = False
     pipeline.device = _DeviceDouble("musa", 0)
     pipeline.text_encoder_device = _DeviceDouble("musa", None)
     pipeline.ensure_loaded()
@@ -2501,7 +2479,6 @@ def test_avatar_audio_vae_stays_off_gpu_until_audio_encoding(avatar_audio_pipeli
     assert pipeline.audio_vae.moves == [pipeline.device, torch.device("cpu")]
 
     pipeline.loaded = False
-    pipeline.ascend_avatar_fast = False
     pipeline.device = _DeviceDouble("musa", 0)
     pipeline.text_encoder_device = _DeviceDouble("musa", 1)
     pipeline.ensure_loaded()
@@ -2732,7 +2709,6 @@ def test_avatar_a5_dac_config(avatar_audio_pipeline, tmp_path, monkeypatch, vari
         config.model_config["enable_a5_dac"] = enabled
     pipeline = ViduS3Pipeline(od_config=config)
     pipeline.device = pipeline.text_encoder_device = _DeviceDouble("npu", 0)
-    pipeline.ascend_avatar_fast = False
     monkeypatch.setattr("vllm_omni.platforms.npu.is_a5", lambda device: True)
     pipeline._load_avatar_audio()
     assert recorded["dac_device"] == (torch.device("cpu") if enabled is False else pipeline.device)
@@ -2889,6 +2865,70 @@ def test_resolve_avatar_dac_device(monkeypatch, gen_type, gen_idx, te_type, te_i
     resolved = pipeline_vidu_s3.resolve_avatar_dac_device(device=gen, text_encoder_device=te, dac_device=override)
     want = override if expected == "override" else (te if expected == "te" else torch.device("cpu"))
     assert resolved == want
+
+
+@pytest.mark.parametrize(
+    ("device_name", "expects_native"),
+    [("Ascend910B4", True), ("Ascend910B2", True), ("Ascend950DT", False), ("Ascend910_9391", False)],
+)
+def test_npu_int8_dispatch(tmp_path, monkeypatch, device_name, expects_native):
+    import sys
+
+    from vllm_omni.diffusion.models.vidu_s3.kernels import gemm
+    from vllm_omni.diffusion.models.vidu_s3.layers import Int8Linear
+    from vllm_omni.platforms.npu.models import vidu_s3 as npu_vidu_s3
+
+    called: list[str] = []
+
+    def _native(flat, w, s, *, antiquant_group_size):
+        called.append("native")
+        assert w.is_contiguous() and s.is_contiguous() and s.dtype == torch.bfloat16
+        return torch.zeros(flat.shape[0], w.shape[-1], dtype=torch.bfloat16)
+
+    def _fallback(x, w, ws, **_kwargs):
+        called.append("gemm")
+        return torch.zeros((*x.shape[:-1], w.shape[0]), dtype=x.dtype)
+
+    fake_torch_npu = SimpleNamespace(
+        npu=SimpleNamespace(get_device_name=lambda d: device_name),
+        npu_weight_quant_batchmatmul=_native,
+    )
+    monkeypatch.setitem(sys.modules, "torch_npu", fake_torch_npu)
+    monkeypatch.setattr(gemm, "int8_linear", _fallback)
+
+    container = torch.nn.Module()
+    layer = Int8Linear(128, 64, group_size=64, bias=False)
+    ineligible = Int8Linear(128, 16, group_size=64, bias=False)
+    container.add_module("eligible", layer)
+    container.add_module("ineligible", ineligible)
+
+    before_bytes = sum(t.nbytes for t in layer.buffers())
+    npu_vidu_s3.prepare_native_int8_weights(container, _DeviceDouble("npu", 0))
+    if expects_native:
+        assert layer._native_weight_t is not None and layer._native_weight_t.shape == (128, 64)
+        assert layer._native_weight_scale is not None and layer._native_weight_scale.shape == (2, 64)
+        assert layer.weight is None and layer.weight_scale is None
+        assert sum(t.nbytes for t in layer.buffers()) < before_bytes
+        layer.to("cpu")
+        assert layer._native_weight_t.is_contiguous()
+        assert layer(torch.zeros((0, 128), dtype=torch.bfloat16)).shape == (0, 64)
+    else:
+        assert layer._native_weight_t is None and layer._native_weight_scale is None
+    assert ineligible._native_weight_scale is None
+
+    layer(torch.zeros((2, 128), dtype=torch.bfloat16))
+    assert called == ["native" if expects_native else "gemm"]
+
+    ckpt = tmp_path / "model.safetensors.index.json"
+    ckpt.write_text("{}")
+    cache_dir = tmp_path / "ascend_g16"
+    cache_dir.mkdir()
+    (cache_dir / "manifest.json").write_text('{"schema": 0, "source_index_sha256": ""}')
+    if expects_native:
+        with pytest.raises(ValueError, match="Vidu G16 cache"):
+            npu_vidu_s3.load_native_w4_cache(layer, ckpt, tp_rank=0, tp_size=1, device=_DeviceDouble("npu", 0))
+    else:
+        npu_vidu_s3.load_native_w4_cache(layer, ckpt, tp_rank=0, tp_size=1, device=_DeviceDouble("npu", 0))
 
 
 @pytest.mark.parametrize(("free", "stage"), [(0, False), (None, False), (100 + 8 + 3, False), (100 + 8 + 4, True)])
@@ -3625,3 +3665,42 @@ def test_enable_vae_fast_path_rejects_non_bool(tmp_path, monkeypatch, bad_value)
                 model_config={"model_variant": "editing-mini", "enable_vae_fast_path": bad_value},
             )
         )
+
+
+def test_vidu_s3_npu_runtime_settings_does_not_mutate_in_ensure_loaded(avatar_audio_pipeline, monkeypatch):
+    import sys
+
+    from vllm_omni.platforms.npu.models import vidu_s3 as npu_vidu_s3
+
+    jit_calls: list[bool] = []
+    config = SimpleNamespace(allow_internal_format=True)
+    jit_false = False
+    fake_torch_npu = SimpleNamespace(
+        npu=SimpleNamespace(
+            config=config,
+            is_jit_compile_false=lambda: jit_false,
+            set_compile_mode=lambda *, jit_compile: jit_calls.append(jit_compile),
+        )
+    )
+    monkeypatch.setitem(sys.modules, "torch_npu", fake_torch_npu)
+
+    npu_vidu_s3.configure_runtime_settings()
+    assert config.allow_internal_format is False and jit_calls == [False]
+    jit_false = True
+    npu_vidu_s3.configure_runtime_settings()
+    assert jit_calls == [False]
+
+    configured: list[str] = []
+    monkeypatch.setattr(npu_vidu_s3, "configure_runtime_settings", lambda: configured.append("called"))
+    pipeline, _ = avatar_audio_pipeline
+    pipeline.loaded = False
+    pipeline.device = pipeline.text_encoder_device = _DeviceDouble("npu", 0)
+    monkeypatch.setattr(pipeline_vidu_s3, "current_omni_platform", _FakePlatform(npu=True))
+
+    def _fail_validate():
+        raise FileNotFoundError("missing")
+
+    monkeypatch.setattr(pipeline.checkpoint, "validate", _fail_validate)
+    with pytest.raises(FileNotFoundError, match="missing"):
+        pipeline.ensure_loaded()
+    assert configured == []

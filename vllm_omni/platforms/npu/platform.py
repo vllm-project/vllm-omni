@@ -368,6 +368,10 @@ class NPUOmniPlatform(OmniPlatform, NPUPlatform):
                 logger.info("310P: serving %s in float16 instead of bfloat16", od_config.model_class_name)
                 od_config.dtype = torch.float16
             logger.info("310P: %s runs with dtype=%s", od_config.model_class_name, od_config.dtype)
+        elif od_config.model_class_name == "ViduS3Pipeline":
+            from vllm_omni.platforms.npu.models.vidu_s3 import configure_runtime_settings
+
+            configure_runtime_settings()
 
         # These patches import the MiniMax encoder package, whose __init__ loads
         # pipeline_minimax_h3 → diffusion.data. Doing that during platform

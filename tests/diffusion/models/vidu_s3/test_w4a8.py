@@ -270,6 +270,7 @@ def test_ascend_g16_cache_loads_column_sharded_tp4_x_qkv(tmp_path, monkeypatch):
     """Read a legacy rank-major G16 cache using the current Pro attention layout."""
     import hashlib
     import json
+    import sys
     from types import SimpleNamespace
 
     from vllm_omni.diffusion.models.vidu_s3 import moe_backbone
@@ -300,6 +301,11 @@ def test_ascend_g16_cache_loads_column_sharded_tp4_x_qkv(tmp_path, monkeypatch):
         "weights": {"x_qkv.weight": entry},
     }
     (cache / "manifest.json").write_text(json.dumps(manifest))
-    load_native_w4_cache(attention, index, tp_rank=2, tp_size=4)
+    monkeypatch.setitem(
+        sys.modules,
+        "torch_npu",
+        SimpleNamespace(npu=SimpleNamespace(get_device_name=lambda d: "Ascend910B4")),
+    )
+    load_native_w4_cache(attention, index, tp_rank=2, tp_size=4, device=SimpleNamespace(type="npu"))
     assert attention.x_qkv.weight.dtype == torch.int32
     assert torch.equal(attention.x_qkv.weight, packed[2:3])
