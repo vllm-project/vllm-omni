@@ -36,6 +36,7 @@ from vllm_omni.platforms import current_omni_platform
 from .chunked_decode import decode_h3_chunks
 from .ops import install_h3_vae_encoder_fusion, install_h3_vae_optimizations
 from .packed_tokens import minimax_h3_patchify_video_latent
+from .vae_compile import install_compiled_rope_output_guard
 from .vae_mxfp8 import install_h3_vae_mxfp8, resolve_h3_vae_mxfp8
 from .vae_temporal import install_temporal_stream_patches
 
@@ -444,11 +445,13 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
             self.remote.to(device=initial_device)
         decoder = getattr(self.remote.model, "decoder", None)
         # LiteVAE retains native transformer blocks and has a separate validation scope.
-        if decoder is not None and decoder_path is None and (device.type != "npu" or lightvae_decoder_path is None):
-            install_h3_vae_optimizations(
-                decoder,
-                device=device,
-            )
+        if decoder is not None and (device.type != "npu" or lightvae_decoder_path is None):
+            install_compiled_rope_output_guard(decoder)
+            if decoder_path is None:
+                install_h3_vae_optimizations(
+                    decoder,
+                    device=device,
+                )
         if decoder_quant is not None:
             install_h3_vae_mxfp8(decoder, decoder_quant, device=device, load_device=initial_device)
             self.remote.to(device=initial_device)
