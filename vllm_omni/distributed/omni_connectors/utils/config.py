@@ -17,6 +17,31 @@ TRANSFER_ENGINE_CONNECTOR_NAMES = frozenset(
     }
 )
 
+MOONCAKE_COMPLETION_PROTOCOLS = frozenset({"tcp", "rdma"})
+
+
+def validate_mooncake_completion_config(config: dict[str, Any]) -> int:
+    """Return the declared capability, rejecting incompatible TCP/RDMA options.
+
+    Raises ValueError before native initialization; importing this validator
+    does not load the Mooncake SDK. Stage preflight and direct construction
+    share the same local capability requirement.
+    """
+    protocol = config.get("protocol", "rdma")
+    try:
+        capability = int(config.get("native_tcp_proto_version", 0))
+    except (TypeError, ValueError) as exc:
+        raise ValueError("native_tcp_proto_version must be an integer") from exc
+    if protocol.lower() in MOONCAKE_COMPLETION_PROTOCOLS and capability != 2:
+        raise ValueError(
+            f"Mooncake protocol {protocol!r} requires native_tcp_proto_version=2 before startup; "
+            "verify acknowledged TCP completion in the installed SDK/build on both endpoints, "
+            "then set native_tcp_proto_version: 2 in the connector's extra configuration. "
+            "This declaration does not enable or upgrade the native protocol."
+        )
+    return capability
+
+
 # Connector `extra` keys that are unique per launch (see `load_omni_transfer_config`),
 # but don't affect the model graph, and are therefore excluded from the compile cache key.
 PER_LAUNCH_EXTRA_KEYS = frozenset({"wakeup_scope"})
