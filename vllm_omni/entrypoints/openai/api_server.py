@@ -19,7 +19,7 @@ import signal
 import socket
 import time
 from argparse import Namespace
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterable
 from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from http import HTTPStatus
 from pathlib import Path
@@ -1042,6 +1042,47 @@ def _init_chat_services(
     state.online_renderer.warmup()
 
 
+def _init_decisions_services(
+    engine_client: EngineClient,
+    state: State,
+    args: Namespace,
+    request_logger: RequestLogger | None,
+    supported_tasks: Iterable[str],
+    default_chat_template_kwargs: dict[str, Any],
+) -> None:
+    """Expose vLLM's structured decisions API for Qwen-Audio-Jev models."""
+    state.openai_serving_decisions = None
+    state.serving_structured_decisions = None
+    if state.vllm_config is None:
+        return
+    model_config = getattr(engine_client, "model_config", None)
+    if getattr(model_config, "architecture", None) != "JevForAudioDecision":
+        return
+    try:
+        from vllm.entrypoints.generate.structured_decisions.api_router import (
+            init_structured_decisions_state,
+        )
+    except ImportError:
+        logger.info("vLLM structured decisions API is unavailable; skipping decisions services")
+        return
+    try:
+        from vllm_omni.model_executor.models.qwen_audio_jev.decision import (
+            register_jev_decision_strategy,
+        )
+    except ImportError:
+        logger.info("Qwen-Audio-Jev structured decision reader is unavailable")
+        return
+    register_jev_decision_strategy()
+    init_structured_decisions_state(
+        engine_client,
+        state,
+        args,
+        request_logger,
+        tuple(sorted(supported_tasks)),
+        default_chat_template_kwargs,
+    )
+
+
 class _UnsupportedAnthropicMessages:
     """Reject Anthropic Messages API calls on servers without an LLM stage.
 
@@ -1326,6 +1367,15 @@ async def omni_init_app_state(
         # Both multi-stage Images APIs delegate to the chat service.
         enable_chat=bool(supported_tasks & {"generate", "x2i"}),
         enable_batch=True,
+    )
+
+    _init_decisions_services(
+        engine_client,
+        state,
+        args,
+        request_logger,
+        supported_tasks,
+        default_chat_template_kwargs,
     )
 
     state.openai_serving_responses = (
