@@ -805,6 +805,7 @@ class OmniBase(PDDisaggregationMixin):
             metrics=response_metrics,
             stage_durations=stage_durations,
             peak_memory_mb=peak_memory_mb,
+            peak_memory_allocated_mb=getattr(engine_outputs, "peak_memory_allocated_mb", 0.0),
         )
 
     def shutdown(self, timeout: float | None = None) -> None:

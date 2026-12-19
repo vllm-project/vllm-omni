@@ -379,20 +379,19 @@ class _InterruptingStepPipeline(_StepPipeline):
 
 
 class _FakePeakMemoryPlatform:
-    def __init__(self, reserved_mb: list[float]):
-        self._reserved_mb = reserved_mb
+    def __init__(self, reserved_mb: list[float], allocated_mb: list[float]):
+        self._reserved_mb = iter(reserved_mb)
+        self._allocated_mb = iter(allocated_mb)
         self.reset_calls = 0
 
     def reset_peak_memory_stats(self):
         self.reset_calls += 1
 
     def max_memory_reserved(self):
-        index = min(self.reset_calls - 1, len(self._reserved_mb) - 1)
-        return int(self._reserved_mb[index] * 1024**2)
+        return int(next(self._reserved_mb) * 1024**2)
 
     def max_memory_allocated(self):
-        index = min(self.reset_calls - 1, len(self._reserved_mb) - 1)
-        return int((self._reserved_mb[index] - 100) * 1024**2)
+        return int(next(self._allocated_mb) * 1024**2)
 
     def is_available(self) -> bool:
         return True
@@ -1421,6 +1420,7 @@ class TestRunner:
         assert output.finished is True
         assert output.result is not None
         assert output.result.peak_memory_mb == 2
+        assert output.result.peak_memory_allocated_mb == 1
         assert output.result.stage_durations == {
             "QwenImagePipeline.text_encoder.forward": 1.0,
             "QwenImagePipeline.diffuse": 4.0,
@@ -1431,7 +1431,7 @@ class TestRunner:
     def test_carries_peak_memory_across_stepwise_request_lifecycle(self, monkeypatch):
         runner = _make_runner()
         req = _make_step_request()
-        fake_platform = _FakePeakMemoryPlatform([1500.0, 1200.0])
+        fake_platform = _FakePeakMemoryPlatform([1500.0, 1200.0], [1400.0, 1100.0])
         monkeypatch.setattr(model_runner_module, "set_forward_context", _noop_forward_context)
         monkeypatch.setattr(model_runner_module, "current_omni_platform", fake_platform)
 
@@ -1445,6 +1445,53 @@ class TestRunner:
         assert second_output.finished is True
         assert second_output.result is not None
         assert second_output.result.peak_memory_mb == pytest.approx(1500.0)
+        assert second_output.result.peak_memory_allocated_mb == pytest.approx(1400.0)
+        assert fake_platform.reset_calls == 1
+
+    def test_stepwise_late_admission_shares_allocator_peak_window(self, monkeypatch):
+        runner = _make_runner()
+        step_memory_mib = iter([(1500, 1400), (1200, 1100), (1300, 1000)])
+        window_samples = []
+        denoise_step = runner.pipeline.denoise_step
+
+        def denoise_with_memory_sample(input_batch, **kwargs):
+            window_samples.append(next(step_memory_mib))
+            return denoise_step(input_batch, **kwargs)
+
+        fake_platform = SimpleNamespace(
+            is_available=lambda: True,
+            reset_peak_memory_stats=MagicMock(side_effect=window_samples.clear),
+            max_memory_reserved=lambda: max(reserved for reserved, _ in window_samples) * 1024**2,
+            max_memory_allocated=lambda: max(allocated for _, allocated in window_samples) * 1024**2,
+        )
+        monkeypatch.setattr(runner.pipeline, "denoise_step", denoise_with_memory_sample)
+        monkeypatch.setattr(model_runner_module, "set_forward_context", _noop_forward_context)
+        monkeypatch.setattr(model_runner_module, "current_omni_platform", fake_platform)
+
+        first = runner.execute_stepwise(_make_scheduler_output(_make_step_request()))
+        assert not first.get_request_output("req-1").finished
+        fake_platform.reset_peak_memory_stats.assert_called_once()
+
+        second = runner.execute_stepwise(
+            DiffusionSchedulerOutput(
+                step_id=1,
+                scheduled_new_reqs=[NewRequestData(request_id="req-2", req=_make_engine_request("req-2"))],
+                scheduled_cached_reqs=CachedRequestData(request_ids=["req-1"]),
+                finished_req_ids=set(),
+                num_running_reqs=2,
+                num_waiting_reqs=0,
+            )
+        )
+        assert not second.get_request_output("req-2").finished
+        third = runner.execute_stepwise(_make_cached_scheduler_output(request_id="req-2", step_id=2))
+
+        fake_platform.reset_peak_memory_stats.assert_called_once()
+        for output in (second.get_request_output("req-1"), third.get_request_output("req-2")):
+            assert output.finished
+            assert output.result is not None
+            assert output.result.error is None
+            assert output.result.peak_memory_mb == 1500.0
+            assert output.result.peak_memory_allocated_mb == 1400.0
 
     def test_rejects_multi_request_step_batch(self):
         runner = _make_runner()

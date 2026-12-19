@@ -147,6 +147,7 @@ class StepRequestState:
 
     # Peak device memory observed while this request is active in step mode.
     peak_memory_mb: float = 0.0
+    peak_memory_allocated_mb: float = 0.0
 
     # ── Properties ──
 
