@@ -56,6 +56,7 @@ from vllm_omni.diffusion.models.wan2_2.pipeline_wan2_2 import (
     resolve_wan_sample_solver,
     retrieve_latents,
 )
+from vllm_omni.diffusion.models.wan2_2.ti2v_modulation import ti2v_indexed_adaln_enabled
 from vllm_omni.diffusion.models.wan2_2.wan2_2_transformer import WanTransformer3DModel
 from vllm_omni.diffusion.postprocess import interpolate_video_tensor
 from vllm_omni.diffusion.profiler.diffusion_pipeline_profiler import DiffusionPipelineProfilerMixin
@@ -227,6 +228,7 @@ class Wan22I2VPipeline(
     ):
         super().__init__()
         self.od_config = od_config
+        self.ti2v_indexed_adaln = ti2v_indexed_adaln_enabled(od_config)
 
         self.device = get_local_device()
         dtype = getattr(od_config, "dtype", torch.bfloat16)
@@ -393,6 +395,10 @@ class Wan22I2VPipeline(
         # Checks a bound attention schedule against the actual sequence and returns its length; None
         # without a schedule, so unscheduled runs publish no total.
         total_steps = begin_scheduled_denoise(len(timesteps))
+        ti2v_kwargs = {}
+        if self.expand_timesteps and getattr(self, "ti2v_indexed_adaln", False):
+            ti2v_kwargs["ti2v_indexed_adaln"] = True
+            logger.info("Wan TI2V indexed AdaLN enabled, using two representative timesteps per sample.")
         with self.progress_bar(total=len(timesteps)) as pbar, clear_scheduled_denoise_step_on_exit(total_steps):
             for step_idx, t in enumerate(timesteps):
                 self._current_timestep = t
@@ -423,6 +429,7 @@ class Wan22I2VPipeline(
                 do_true_cfg = current_guidance_scale > 1.0 and negative_prompt_embeds is not None
                 # Prepare kwargs for positive and negative predictions
                 positive_kwargs = {
+                    **ti2v_kwargs,
                     "hidden_states": latent_model_input,
                     "timestep": timestep,
                     "encoder_hidden_states": prompt_embeds,
@@ -433,6 +440,7 @@ class Wan22I2VPipeline(
                 }
                 if do_true_cfg:
                     negative_kwargs = {
+                        **ti2v_kwargs,
                         "hidden_states": latent_model_input,
                         "timestep": timestep,
                         "encoder_hidden_states": negative_prompt_embeds,
