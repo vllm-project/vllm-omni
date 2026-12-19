@@ -1546,6 +1546,31 @@ class Qwen3TTSTalkerForConditionalGeneration(nn.Module):
 
         device = self.vllm_config.device_config.device
         self.encoder.to(device=device, dtype=torch.bfloat16)
+        self.speaker_encoder.to(device=device, dtype=self._embedding_dtype)
+
+        from vllm_omni.platforms import current_omni_platform
+
+        if (
+            self.config.tts_model_type == "base"
+            and current_omni_platform.is_cuda()
+            and torch.device(device).type == "cuda"
+            and not getattr(self.vllm_config.model_config, "enforce_eager", False)
+        ):
+            from vllm_omni.model_executor.models.common.audio_encoder_cuda_graph import (
+                JointMimiECAPACudaGraphRunner,
+            )
+
+            ref_sr = int(getattr(self.config.speaker_encoder_config, "sample_rate", 24000))
+            if int(self._encoder_feature_extractor.sampling_rate) == ref_sr:
+                self._ref_encoder_runner = JointMimiECAPACudaGraphRunner(
+                    self.encoder,
+                    self.speaker_encoder,
+                    sample_rate=ref_sr,
+                    codec_hop=self._encoder_downsample_rate,
+                    num_quantizers=self._encoder_valid_num_quantizers,
+                )
+                self._ref_encoder_runner.capture()
+                self._prompt_builder._ref_encoder_runner = self._ref_encoder_runner
 
         self._init_runtime_buffers()
         self._init_silence_mask()
