@@ -35,7 +35,7 @@ one expert batch.
 | Navigation | One instruction, for example `Turn right in 30m` |
 | Ego history | 20 poses at 10 Hz ending at t0, in the ego frame at t0: `ego_history_xyz` `(20, 3)`, `ego_history_rot` `(20, 3, 3)` |
 | Output | Stage 0: the reasoning tokens. Stage 1: `actions`, `(64, 3)` ego positions at 10 Hz in the same frame |
-| Deployment | BF16, TP=1, both stages on one GPU, eager ([`alpamayo2_edge.yaml`](../../vllm_omni/deploy/alpamayo2_edge.yaml)) |
+| Deployment | BF16, TP=1, both stages on one GPU, eager expert ([`alpamayo2_edge.yaml`](../../vllm_omni/deploy/alpamayo2_edge.yaml)) |
 
 ## References
 
@@ -202,6 +202,28 @@ trajectory = policy.infer(
 print(trajectory.shape)
 ```
 
+### Reasoning-stage compilation and CUDA graphs
+
+By default, stage 0 allows vLLM to compile the reasoning model and capture
+CUDA graphs for supported shapes. The trajectory expert (stage 1) stays
+eager. Compilation and capture can increase startup time and memory use.
+Small numerical differences can change sampled reasoning and trajectories
+even with a fixed seed. Check trajectory quality on representative inputs.
+
+For short runs or comparisons with the original eager configuration,
+override stage 0 when starting the server.
+
+```bash
+vllm serve nvidia/Alpamayo2-Edge --omni --port 8091 \
+  --stage-overrides '{"0": {"enforce_eager": true}}'
+```
+
+For offline inference, replace the `Omni` constructor in the example:
+
+```python
+omni = Omni(model=MODEL, stage_overrides={"0": {"enforce_eager": True}})
+```
+
 ## Verification
 
 The offline script ends with its check: one `(64, 3)` trajectory of finite
@@ -216,7 +238,7 @@ position is a plausible distance ahead of the ego vehicle for the scene
 Bounded runs, not a benchmark:
 
 - Checkpoint `nvidia/Alpamayo2-Edge` at revision `b92b6aa3`, BF16, the
-  deploy config above, both stages on 1x H100 NVL 94 GB (host CPU AMD EPYC
+  original eager configuration, both stages on 1x H100 NVL 94 GB (host CPU AMD EPYC
   7313P), vLLM 0.34.0, vLLM-Omni `main` at `f0e6d4ec7` plus this change.
 - Workload: the first 24 events of PhysicalAI-AV
   `splits/challenging_scenarios.parquet`, loaded with the
@@ -243,7 +265,7 @@ Bounded runs, not a benchmark:
   | vLLM-Omni, six submitted together | 0.82 s | 1.16 s | 19.0 GiB |
 
   vLLM-Omni's memory includes stage 0's 4.5 GiB KV cache.
-- Both stages run eagerly at small batch sizes, so timing depends on the host
+- These measurements used eager execution in both stages. Timing depends on the host
   CPU as well as the GPU.
 
 ## Notes
@@ -277,5 +299,5 @@ Bounded runs, not a benchmark:
 | Offline inference | Supported | This recipe |
 | Online serving | Supported (OpenPI) | [OpenPI API](../../docs/serving/openpi_api.md) |
 | Tensor parallelism | Not supported (TP=1) | [Stage configs](../../docs/configuration/stage_configs.md) |
-| CUDA graphs | Not supported (eager) | [Stage configs](../../docs/configuration/stage_configs.md) |
+| CUDA graphs | Stage 0 only, for supported shapes | [Stage configs](../../docs/configuration/stage_configs.md) |
 | Quantization | Not supported (BF16) | [Quantization](../../docs/user_guide/quantization/overview.md) |
