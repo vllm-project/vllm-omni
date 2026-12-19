@@ -203,6 +203,7 @@ def _norm(size: int, *, eps: float, dtype: torch.dtype = _BF16_DTYPE) -> RMSNorm
 
 
 class MiniMaxH3Attention(nn.Module):
+    enrc_partitions: int = 1
     # Full sparse checkpoints pin a ratio; legacy adapters use backend top-k.
     vsa_sparsity: float | None = None
     vsa_tile_size: int = 64
@@ -298,6 +299,20 @@ class MiniMaxH3Attention(nn.Module):
                 parameter.is_checkpoint_optional = impl.config.zero_init
                 parameter.is_checkpoint_required = not impl.config.zero_init
         self.attention.add_schedule_candidate_check(self._sla_candidate_check)
+
+    def configure_enrc_partitions(self) -> None:
+        """Resolve the send layout once, outside the per-step SP context."""
+        attention = self.attention
+        if isinstance(attention, StrategyAttention) or attention.attn_backend.get_name() != "FLASH_ATTN":
+            return
+        partitions = getattr(attention.parallel_strategy, "qkv_head_partitions", 1)
+        if (
+            partitions > 1
+            and self.num_heads % partitions == 0
+            and self.num_kv_heads % partitions == 0
+            and attention._effective_kv_cache_dtype() is None
+        ):
+            self.enrc_partitions = partitions
 
     def _sla_candidate_check(self, record: ScheduleCandidate) -> str | None:
         if self.sla_module is not None or record.backend_cls.get_name() == "SLA_ATTN":
@@ -486,6 +501,10 @@ class MiniMaxH3Attention(nn.Module):
             "vsa_h3_ref_policy": self.vsa_ref_policy,
             "vsa_h3_ref_keep_rate": self.vsa_ref_keep_rate,
         }
+        if q.ndim == 4:
+            extra["qkv_head_partitions"] = q.shape[0]
+        else:
+            q, k, v = q.unsqueeze(0), k.unsqueeze(0), v.unsqueeze(0)
         if gate_compress is not None:
             extra["gate_compress"] = gate_compress.unsqueeze(0)
         ascend_vsa = current_omni_platform.is_npu() and resolve_fasth3_ascend_attention()[0] is not None
@@ -523,12 +542,7 @@ class MiniMaxH3Attention(nn.Module):
             extra=extra,
             video_layout=video_layout,
         )
-        return attention(
-            q.unsqueeze(0),
-            k.unsqueeze(0),
-            v.unsqueeze(0),
-            metadata,
-        ).squeeze(0)
+        return attention(q, k, v, metadata).squeeze(0)
 
     def _project_qkv(
         self, x: torch.Tensor, rope_table: torch.Tensor | None, vdn_window: VDNLayout | None = None
@@ -554,6 +568,7 @@ class MiniMaxH3Attention(nn.Module):
             num_heads=self.num_heads,
             num_kv_heads=self.num_kv_heads,
             head_dim=self.head_dim,
+            num_head_partitions=self.enrc_partitions,
         )
         if self.vdn is not None and q_raw is None:
             packed = qkv.unflatten(-1, (-1, self.head_dim))
@@ -629,7 +644,7 @@ class MiniMaxH3Attention(nn.Module):
             # Before Ulysses, q contains only this rank's row shard. The
             # backend receives the global sequence after all-to-all, so carry
             # its Python length explicitly instead of inferring it from q.
-            packed_total=packed_total if packed_total is not None else q.shape[0],
+            packed_total=packed_total if packed_total is not None else total,
             num_requests=num_requests,
             video_layout=video_layout,
             vsa_prefix_segments=vsa_prefix_segments,

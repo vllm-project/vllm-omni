@@ -16,6 +16,7 @@ Covers:
 
 from __future__ import annotations
 
+from copy import deepcopy
 from types import SimpleNamespace
 
 import numpy as np
@@ -1709,6 +1710,8 @@ def test_dual_span_preserves_the_same_units_on_scheduler_and_worker(monkeypatch,
         assert policy.apply_session_window(scheduler, session, update) is None
         assert manager.compact_request_blocks.call_count == 2
         assert "stage0_reanchor" not in duplex
+    session._minicpmo45_window_units[10]["tool_lengths"] = (2,)
+    protected, append = deepcopy((session, update))
     duplex.update(playback_rollback_floor_seq=19, playback_rollback_idle_ranges=[(22, 23)])
     plan = policy.apply_session_window(scheduler, session, update)
     assert plan is not None
@@ -1739,6 +1742,22 @@ def test_dual_span_preserves_the_same_units_on_scheduler_and_worker(monkeypatch,
         context_embeds=[torch.zeros(prefix, 8)],
         window_units=[make_unit(seq, i, 100, 98) for seq, i in enumerate(range(prefix, size, 100), 1)],
     )
+    tool_start = prefix + 1000
+    assert any(a <= tool_start and tool_start + 100 <= b for a, b in command["span_gaps"])
+    guarded = append.model_intermediate_buffer["duplex"]
+    guarded["runtime_config"]["duplex_preserve_tool_frames"] = True
+    assert policy.apply_session_window(scheduler, protected, append) is None
+    assert "stage0_reanchor" not in guarded
+    assert prepare_stage0_window(protected, append, segment_output_ids=[])
+    worker = deepcopy(state)
+    frame = worker.window_units[10].token_ids[96:98]
+    worker.window_units[10].tool_frames = [frame]
+    worker.pending_window_unit = make_unit(81, size, 48, 48)
+    _, rebuilt = rt._window_replacement_parts(worker, guarded["stage0_window"])
+    assert len(rebuilt) == len(append.prompt_token_ids)
+    assert rebuilt[prefix : prefix + 2] == frame
+    assert all(rebuilt.count(token) == 1 for token in frame)
+
     rt._evict_window_units_for_reanchor(state, command)
     ids = [token for u in state.window_units for token in u.token_ids]
     assert ids[:-2] == session.prompt_token_ids[prefix:]
