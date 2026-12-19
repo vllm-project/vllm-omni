@@ -1730,10 +1730,12 @@ class ModelChannel:
                 await self._close_from_runtime("tool_call_lifecycle")
             return
         try:
+            history_len, source_id = session.tool_history_anchor()
             updated_runtime = self._ctx.plugin.note_published_function_call(
                 session.runtime_config,
                 call_id=call_id,
-                history_len=len(session.history),
+                history_len=history_len,
+                source_id=source_id,
             )
         except Exception:
             # The call is already in the ledger and the client has not seen it.

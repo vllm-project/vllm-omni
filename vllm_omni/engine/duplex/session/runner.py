@@ -93,6 +93,7 @@ from vllm_omni.engine.duplex.events import (
 from vllm_omni.engine.duplex.plugin import (
     DuplexModelPlugin,
     DuplexModelSessionState,
+    DuplexUnitDecision,
     PcmAppendReservation,
     settle_response_runtime,
 )
@@ -132,6 +133,7 @@ from vllm_omni.engine.duplex.session.input_clock import (
     PendingAck,
     StageProgress,
     unit_max_age_s,
+    unit_receipts_enabled,
     unit_timeout_s,
 )
 from vllm_omni.engine.duplex.session.lease import DuplexLeaseActivity
@@ -400,18 +402,20 @@ class DuplexSessionRunner:
         )
         self._resident_stage0_segments = 0
         self._resident_tts_drained_at_turn: int | None = 0
-        #: Unit tracking of an input-clocked session (``extra_body.clock == "input"``,
-        #: fixed at session creation); ``None`` for every other session.
-        self._input_clock: InputClock | None = None
-        if input_clocked(session.config.extra_body):
-            self._input_clock = InputClock(
+        clocked = input_clocked(session.config.extra_body)
+        self._unit_tracker: InputClock | None = None
+        if clocked or unit_receipts_enabled(session.config.extra_body):
+            clock_options = session.config.extra_body if clocked else None
+            self._unit_tracker = InputClock(
+                receipts_only=not clocked,
                 emit=self._emit_events,
                 plugin=plugin,
                 runtime_config=self._input_clock_runtime_config,
-                unit_timeout_s=unit_timeout_s(session.config.extra_body),
-                unit_max_age_s=unit_max_age_s(session.config.extra_body),
+                unit_timeout_s=unit_timeout_s(clock_options),
+                unit_max_age_s=unit_max_age_s(clock_options),
                 clock=session._clock,
             )
+        self._input_clock = self._unit_tracker if clocked else None
         #: Acknowledgement owed for the client input being handled right now.
         self._current_input_ack: PendingAck | None = None
         #: Acknowledgements of the clocked inputs on the mailbox, in admission order.
@@ -705,7 +709,7 @@ class DuplexSessionRunner:
     def _on_input_clock_expire(self) -> None:
         """Run the queued timeout check: settle the units that are due and re-arm the timer while units are open."""
         self._input_clock_expire_queued = False
-        clock = self._input_clock
+        clock = self._unit_tracker
         if clock is None or self.run.closing or self.session.state == DuplexSessionState.CLOSED:
             return
         clock.expire()
@@ -758,7 +762,7 @@ class DuplexSessionRunner:
     def _on_input_clock_settle(self, task: asyncio.Task[bool]) -> None:
         """An append task ended: settle its unit if it never reached Stage 0."""
         unit = self._input_clock_appends.pop(task, None)
-        clock = self._input_clock
+        clock = self._unit_tracker
         if unit is None or clock is None:
             return
         if task.cancelled():
@@ -769,7 +773,7 @@ class DuplexSessionRunner:
 
     def _settle_cancelled_units(self, reason: str) -> None:
         """After a cancel: settle the appends it called off, the cancelled epochs' units, a dropped deferred turn."""
-        clock = self._input_clock
+        clock = self._unit_tracker
         if clock is None:
             return
         for task, unit in list(self._input_clock_appends.items()):
@@ -800,7 +804,7 @@ class DuplexSessionRunner:
 
     def _close_input_clock(self, reason: str) -> None:
         """Teardown: acknowledge every owed input (``aborted`` units) before the terminal event."""
-        clock = self._input_clock
+        clock = self._unit_tracker
         if clock is not None:
             clock.close(reason)
 
@@ -811,8 +815,11 @@ class DuplexSessionRunner:
         acknowledgement the record releases follows them. Waits (bounded) for
         a response continuation the output's handler spawned, see below.
         """
-        clock = self._input_clock
+        clock = self._unit_tracker
         if clock is None:
+            return
+        if self._input_clock is None:
+            clock.on_stage_progress(progress)
             return
         # The output's handler may have spawned the response continuation,
         # which can end the response (``response.done``) on its first step;
@@ -859,7 +866,7 @@ class DuplexSessionRunner:
         context: DuplexOutputContext,
     ) -> StageProgress | None:
         """The unit-progress record a stage output owes the input clock, or None."""
-        clock = self._input_clock
+        clock = self._unit_tracker
         if clock is None:
             return None
         clock.note_progress(context.identity.fence.epoch)
@@ -871,18 +878,18 @@ class DuplexSessionRunner:
         final = stage_id >= final_stage_id
         if not (context.segment_finished or final or decision is not None):
             return None
-        # A decision, or a segment end of a stage before the final one: the plugin may classify it.
-        classified = decision is not None or (context.segment_finished and not final)
+        unit_decision = None
+        if decision is not None or (context.segment_finished and not final):
+            unit_decision = clock.unit_decision(stage_id=stage_id, decision=decision, output=output, context=context)
+        elif stage_id == 0 and final and self.plugin.data_plane.final_stage0_is_listen(output):
+            # Projection advances the Thinker's token cursor, so read the outcome first.
+            unit_decision = DuplexUnitDecision(label="listen")
         return StageProgress(
             stage_id=stage_id,
             final_stage_id=final_stage_id,
             epoch=context.identity.fence.epoch,
             segment_finished=context.segment_finished,
-            decision=(
-                clock.unit_decision(stage_id=stage_id, decision=decision, output=output, context=context)
-                if classified
-                else None
-            ),
+            decision=unit_decision,
             output=output if final else None,
             context=context if final else None,
         )
@@ -2344,6 +2351,11 @@ class DuplexSessionRunner:
                 return
         if overlap_policy.should_force_listen_for_auto_response_overlap(event, payload, auto_responds=auto_responds):
             payload["force_listen"] = True
+        if self._input_clock is not None and video_frames and (defer_append or not auto_responds):
+            self._refuse_append(
+                "invalid_input_modality", "Clocked video requires automatic streaming input", event, reset_detector=True
+            )
+            return
         if not buffer_overlap_audio:
             await self._maybe_commit_vad_turn(vad_result)
             return
@@ -2352,13 +2364,16 @@ class DuplexSessionRunner:
             self.session, event, payload
         )
         raw_audio_bytes = helpers.audio_payload_size_bytes(payload)
+        input_bytes = raw_audio_bytes
+        if raw_audio_bytes and video_frames:
+            input_bytes += model_state.audio_buffer.joint_frame_bytes(video_frames)
         pending_before = model_state.audio_buffer.pending_byte_count
         limit = int(self.manager.runtime_config.max_pending_input_bytes_per_session) + queued_tail_bytes
-        # No await between releasing this segment's charge and reserving PCM bytes.
+        # No await between releasing this segment's charge and reserving retained media.
         if release_queued_input is not None:
             release_queued_input()
         try:
-            if not session.reserve_input_bytes(raw_audio_bytes, limit=limit):
+            if not session.reserve_input_bytes(input_bytes, limit=limit):
                 self._refuse_append(
                     "input_backpressure",
                     "Duplex session pending input exceeds server limit",
@@ -2376,7 +2391,7 @@ class DuplexSessionRunner:
                 allow_emit=allow_emit,
             )
         except ValueError as exc:
-            session.release_input_bytes(raw_audio_bytes)
+            session.release_input_bytes(input_bytes)
             self._refuse_append("bad_event", str(exc), event, reset_detector=True)
             return
         # Only audio the buffer actually took counts as input for the next commit.
@@ -2385,9 +2400,9 @@ class DuplexSessionRunner:
         if pcm_reservation is None or pcm_reservation.payload is None:
             # Buffered appends emit no payload. Transactional buffers also
             # return a reservation so a rejected mutation can be rolled back.
-            # Undo the speculative audio reserve and re-apply the exact pending
+            # Undo the speculative media reserve and re-apply the exact pending
             # delta so retained video frames are counted (and later released).
-            session.release_input_bytes(raw_audio_bytes)
+            session.release_input_bytes(input_bytes)
             pending_delta = model_state.audio_buffer.pending_byte_count - pending_before
             if pending_delta > 0 and not session.reserve_input_bytes(pending_delta, limit=limit):
                 if pcm_reservation is not None:
@@ -2413,7 +2428,7 @@ class DuplexSessionRunner:
             await self._maybe_commit_vad_turn(vad_result)
             return
         if pcm_reservation.byte_count == 0:
-            session.release_input_bytes(raw_audio_bytes)
+            session.release_input_bytes(input_bytes)
         append_payload = pcm_reservation.payload
         log_append_event(
             session.session_id,
@@ -2554,7 +2569,7 @@ class DuplexSessionRunner:
             self._wake_memory()
 
         on_append_accepted = _accepted
-        clock = self._input_clock
+        clock = self._unit_tracker
         clock_unit: InputClockUnit | None = None
         if clock is not None:
             inner_accepted = on_append_accepted
@@ -2645,7 +2660,11 @@ class DuplexSessionRunner:
             # deferred committed turn claims the slot reserved for it. Created
             # only now, right before the task that settles it exists.
             clock_unit = clock.new_unit(
-                input_us=self._unit_input_us(payload, pcm_reservation, retained_committed_payload),
+                input_us=(
+                    0
+                    if silence_continuation and self._input_clock is None
+                    else self._unit_input_us(payload, pcm_reservation, retained_committed_payload)
+                ),
                 epoch=append_epoch,
                 turn=operation_id if final else None,
                 # A deferred turn the end of a response submits belongs to no client input.
@@ -2686,10 +2705,14 @@ class DuplexSessionRunner:
             return Fraction(0)
         model_state = self.model_state
         if pcm_reservation is not None:
-            byte_count = pcm_reservation.byte_count
+            byte_count = pcm_reservation.byte_count - model_state.audio_buffer.joint_frame_bytes(
+                payload.get("video_frames")
+            )
         elif retained_committed_payload is not None and model_state.committed_audio_reserved_bytes > 0:
             # The committed payload is padded to a whole unit; count the client's audio only.
-            byte_count = model_state.committed_audio_reserved_bytes
+            byte_count = model_state.committed_audio_reserved_bytes - model_state.audio_buffer.joint_frame_bytes(
+                retained_committed_payload.get("video_frames")
+            )
         else:
             byte_count = helpers.audio_payload_size_bytes(retained_committed_payload or payload)
         return Fraction(
