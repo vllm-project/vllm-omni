@@ -666,9 +666,10 @@ vllm-omni serve /models/10eros-max/10Eros_Max_h3_TURBO-hybrid_beta5.safetensors 
   `default`. Request LoRA adapters are rejected per request. The
   [disaggregated deployments](MiniMax-H3-Disaggregated.md) need a component
   tree.
-- Validated with one replica on NVIDIA L40S 46 GB with TP2 +
-  distributed layerwise offload (the command above) and with one GPU using
-  `--num-gpus 1 --enforce-eager --diffusion-offload-config
+- Validated with one replica on NVIDIA L40S 46 GB, using a local copy of the
+  pinned base as `base_model`: TP2 + distributed layerwise offload (the
+  command above) and one GPU with `--num-gpus 1 --enforce-eager
+  --diffusion-offload-config
   '{"mode":"layer","components":["dit","text_encoder"]}'`.
 
 ## AMD ROCm (gfx942 / gfx950)
