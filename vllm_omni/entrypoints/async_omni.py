@@ -139,8 +139,10 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
 
     def __init__(self, model: str = "", *args: Any, **kwargs: Any) -> None:
         tts_max_instructions_length = kwargs.get("tts_max_instructions_length", None)
+        tts_streaming_idle_timeout = kwargs.get("tts_streaming_idle_timeout", None)
         AsyncOmniBase.__init__(self, *args, model=model, **kwargs)
         self.tts_max_instructions_length = tts_max_instructions_length
+        self.tts_streaming_idle_timeout = tts_streaming_idle_timeout
         self._pause_cond: asyncio.Condition = asyncio.Condition()
         self._paused: bool = False
         # In-flight EngineCore submits (non-streaming add_request, or each
@@ -285,7 +287,7 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
     async def _idle_switch(self, *, wake: bool, timer: asyncio.TimerHandle | None = None) -> None:
         started = time.monotonic()
         try:
-            async with asyncio.timeout(_idle_control_timeout_s()):
+            async with asyncio.timeout(_idle_control_timeout_s()):  # type: ignore[attr-defined]
                 self._check_idle_available()
                 if wake:
                     await self.wake_up()

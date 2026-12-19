@@ -106,6 +106,17 @@ def _nonneg_finite_float(value: str) -> float:
     return parsed
 
 
+def _nonneg_nonzero_finite_float(value: str) -> float:
+    """Argparse type for finite, non-negative floats (rejects nan/inf and zero)."""
+    try:
+        parsed = float(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"invalid float value: {value!r}") from exc
+    if not math.isfinite(parsed) or parsed <= 0:
+        raise argparse.ArgumentTypeError(f"must be a finite non-negative non-zero number, got {value!r}")
+    return parsed
+
+
 def _json_object(value: str) -> dict[str, object]:
     try:
         parsed = json.loads(value)
@@ -1436,7 +1447,15 @@ class OmniServeCommand(CLISubcommand):
             default=None,
             help="Maximum length for TTS voice style instructions (overrides the pipeline default, default: 500).",
         )
-
+        omni_config_group.add_argument(
+            "--tts-streaming-idle-timeout",
+            type=_nonneg_nonzero_finite_float,
+            default=None,
+            help=(
+                "Idle timeout sets the max length of time in seconds to wait"
+                "between messages for the audio streaming endpoint"
+            ),
+        )
         # Disable safety guardrails for this server (currently only applicable for Cosmos3 and PAN2)
         # TODO: drop once --model-config-override lands (3/N config refactor)
         omni_config_group.add_argument(
