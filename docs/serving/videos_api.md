@@ -700,13 +700,21 @@ chunk larger than 256 MiB is admitted only when the ring is otherwise empty,
 so supported chunk shapes cannot deadlock.
 
 `preencode_mp4` applies to the complete-MP4 response paths only. The
-`/v1/realtime/video` WebSocket endpoint rejects it, because that path already
-overlaps encoding through its own incremental fragmented-MP4 encoder. Wan also
+`/v1/realtime/video` WebSocket endpoint rejects it in a request and ignores it
+as a deployment default, because that path already overlaps encoding through
+its own incremental fragmented-MP4 encoder. Wan also
 rejects it together with `enable_frame_interpolation`, which needs the decoded
 frames the pre-encoded path no longer materializes.
 
-Support is per model: MiniMax-H3 and Wan 2.2 (T2V, I2V, and S2V) implement it,
-and other models ignore the flag and take the full-decode path.
+Support is per model: MiniMax-H3, Wan 2.2 (T2V, I2V, and S2V), and
+Cosmos3-Nano-Sim-Bimanual implement it, and other models ignore the flag and
+take the full-decode path. Cosmos3-Nano-Sim-Bimanual applies it only to fresh
+full-video requests with guardrails off. On such a request it transfers and
+encodes each decoded chunk separately and rejects `preencode_batch_frames`,
+also as a deployment default. Its worker encodes with `fps` and
+`video_codec_options` from the sampling parameters, so with a stage default
+for either, or with `enable_device_postprocess`, the file can differ from the
+one without the flag.
 
 ## Storage
 
