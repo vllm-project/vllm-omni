@@ -431,8 +431,18 @@ def indexed_scale_shift_(
     indices: torch.Tensor,
 ) -> torch.Tensor:
     """Apply indexed scale/shift in-place to a disposable contiguous input."""
-    if x.device.type in ("cpu", "mps"):
+    if x.is_cpu:
         x.copy_((x * (1.0 + scale.index_select(0, indices)) + shift.index_select(0, indices)).to(x.dtype))
+        return x
+    if x.device.type == "mps":
+        gain = 1.0 + scale.float()
+        rows_per_chunk = 4096
+        for start in range(0, x.shape[0], rows_per_chunk):
+            row_slice = slice(start, start + rows_per_chunk)
+            target = x[row_slice]
+            chunk_indices = indices[row_slice]
+            bias = shift.index_select(0, chunk_indices)
+            torch.addcmul(bias, target, gain.index_select(0, chunk_indices), out=target)
         return x
     rows, hidden_size = x.shape
     if rows == 0:
@@ -464,8 +474,10 @@ def _indexed_gate_impl(
     indices: torch.Tensor,
 ) -> torch.Tensor:
     """Return ``x + gate[indices] * other`` without indexed temporaries."""
-    if x.device.type in ("cpu", "mps"):
+    if x.is_cpu:
         return (x + gate.index_select(0, indices) * other).to(x.dtype)
+    if x.device.type == "mps":
+        return torch.addcmul(x, gate.index_select(0, indices), other).to(x.dtype)
 
     rows, hidden_size = x.shape
     if rows == 0:
@@ -597,12 +609,7 @@ def _indexed_gate_rms_norm_scale_shift_impl(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Fuse gated residual, the following RMSNorm, and AdaLN affine."""
     if residual.device.type in ("cpu", "mps"):
-        if residual.device.type == "mps":
-            residual_out = torch.addcmul(residual.float(), gate.float().index_select(0, indices), branch.float()).to(
-                residual.dtype
-            )
-        else:
-            residual_out = (residual + gate.index_select(0, indices) * branch).to(residual.dtype)
+        residual_out = _indexed_gate_impl(residual, gate, branch, indices)
         modulated_out = _torch_rms_norm_indexed_scale_shift(residual_out, weight, shift, scale, indices, eps)
         return residual_out, modulated_out
     rows, hidden_size = residual.shape
