@@ -636,9 +636,9 @@ _NO_CACHE_ACCELERATION = {
     "Cosmos3NanoSimTransferPipeline",
     "TaoMateH3Pipeline",
     "TaoMateR1Pipeline",
+    "PH3ImageModularPipeline",
     # PDD release: one fused output head per step, nothing to cache or skip.
     "MiniMaxH3ImagePipeline",
-    "PH3ImageModularPipeline",
     "CausVidWanPipeline",
     "PhysisWanPipeline",
     "PhysisH3Pipeline",
