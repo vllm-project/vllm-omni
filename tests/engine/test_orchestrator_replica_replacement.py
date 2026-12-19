@@ -1,0 +1,113 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+"""A reused replica slot must not inherit the previous client's events."""
+
+import asyncio
+from unittest.mock import AsyncMock, Mock
+
+import pytest
+from vllm.v1.engine import EngineCoreOutputs
+from vllm.v1.engine.exceptions import EngineDeadError
+
+from vllm_omni.engine.orchestrator import Orchestrator
+from vllm_omni.engine.stage_pool import StagePool
+
+pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stage_type", ["llm", "diffusion"])
+@pytest.mark.parametrize(
+    ("when", "event"),
+    [("queued", "output"), ("queued", "death"), ("queued", "error"), ("processing", "output"), ("processing", "death")],
+)
+async def test_reused_slot_drops_old_client_events(stage_type: str, when: str, event: str) -> None:
+    """Swap before dispatch or during processing, without relying on sleep ordering."""
+    pool = StagePool(0, [])
+    old = Mock(stage_type=stage_type)
+    new = Mock(stage_type=stage_type)
+    pool.add_client("old", old, replica_id=0)
+    pool.bind_request_to_replica("old-request", 0)
+    orch = Orchestrator.__new__(Orchestrator)
+    orch.stage_pools = [pool]
+    orch.num_stages = 1
+    orch._shutdown_event = asyncio.Event()
+    orch._orch_monitor = Mock()
+    orch._record_dispatch_residence = Mock()
+    orch._finish_raw_terminal_requests = AsyncMock()
+    orch._absorb_diffusion_metrics = Mock(return_value=False)
+    orch._handle_dead_replica = AsyncMock(side_effect=lambda *_: orch._shutdown_event.set())
+    stale = EngineCoreOutputs(finished_requests={"old-request"})
+    fresh = EngineCoreOutputs(finished_requests={"new-request"})
+    routed = []
+
+    def replace():
+        assert pool.release_replica_bindings(0) == ["old-request"]
+        assert pool.remove_client("old") is old
+        pool.add_client("new", new, replica_id=0)
+        pool.bind_request_to_replica("new-request", 0)
+        if event == "error":
+            raise RuntimeError("old reader failed")
+        if event == "death":
+            raise EngineDeadError("old replica failed")
+
+    def read_old():
+        if when == "queued":
+            replace()
+        return stale
+
+    async def read_once(read):
+        batch = read()
+        if batch is None:
+            await asyncio.Event().wait()
+        return batch
+
+    # The first read finishes in the reader task itself. In the error cases
+    # that task is already done by the time membership is reconciled.
+    for client, read in ((old, read_old), (new, lambda: fresh)):
+        batches = iter([read])
+        client.get_diffusion_output_nowait.side_effect = lambda it=batches: next(it, lambda: None)()
+        client.get_output_async.side_effect = lambda c=client: read_once(c.get_diffusion_output_nowait)
+
+    async def process(batch):
+        if batch is stale and when == "processing":
+            replace()
+        return batch
+
+    async def process_llm(stage, replica, batch, terminal):
+        return [await process(batch)]
+
+    async def route(stage, replica, outputs):
+        routed.extend(outputs)
+        if fresh in outputs:
+            orch._shutdown_event.set()
+
+    pool.process_diffusion_output = process
+    pool.record_output_timestamps = Mock()
+    orch._process_llm_stage_outputs = process_llm
+    orch._handle_processed_outputs = route
+    await asyncio.wait_for(orch._orchestration_loop_event_driven(), timeout=3)
+    orch._handle_dead_replica.assert_not_awaited()
+    assert routed == [fresh]
+    assert pool.get_bound_client("new-request") is new
+    assert pool.membership_listener is None
+    orch._finish_raw_terminal_requests.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stage_type", ["llm", "diffusion"])
+async def test_current_reader_error_still_propagates(stage_type: str) -> None:
+    pool = StagePool(0, [])
+    client = Mock(stage_type=stage_type)
+    client.get_output_async = AsyncMock(side_effect=RuntimeError("current reader failed"))
+    client.get_diffusion_output_nowait.side_effect = RuntimeError("current reader failed")
+    pool.add_client("current", client, replica_id=0)
+    orch = Orchestrator.__new__(Orchestrator)
+    orch.stage_pools = [pool]
+    orch.num_stages = 1
+    orch._shutdown_event = asyncio.Event()
+    orch._orch_monitor = Mock()
+
+    with pytest.raises(RuntimeError, match="current reader failed"):
+        await asyncio.wait_for(orch._orchestration_loop_event_driven(), timeout=3)
+    assert pool.membership_listener is None

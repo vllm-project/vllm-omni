@@ -1686,7 +1686,7 @@ class OrchestratorBase:
         task churn) is removed. Diffusion stages keep their nowait-poll contract
         via a per-pool poller task feeding the same queue.
         """
-        ready_q: asyncio.Queue[tuple[float, str, int, int, Any]] = asyncio.Queue()
+        ready_q: asyncio.Queue[tuple[float, str, int, int, Any, Any]] = asyncio.Queue()
         readers: dict[tuple[int, int], tuple[asyncio.Task, Any]] = {}
         pollers: dict[int, asyncio.Task] = {}
         reaped: list[asyncio.Task] = []
@@ -1705,33 +1705,36 @@ class OrchestratorBase:
                     if raw_outputs is None:
                         await asyncio.sleep(0.001)
                         continue
-                    await ready_q.put((_time.perf_counter(), "llm", stage_id, replica_id, raw_outputs))
+                    await ready_q.put((_time.perf_counter(), "llm", stage_id, replica_id, client, raw_outputs))
                     self._orch_monitor.set_dispatch_queue_size(ready_q.qsize())
             except asyncio.CancelledError:
                 raise
             except BaseException as e:  # noqa: BLE001 - routed to the dispatcher
-                await ready_q.put((_time.perf_counter(), "error", stage_id, replica_id, e))
+                await ready_q.put((_time.perf_counter(), "error", stage_id, replica_id, client, e))
 
         async def _diffusion_poller(stage_id: int, pool: StagePool) -> None:
             try:
                 while not self._shutdown_event.is_set():
                     got = False
                     for replica_id in pool.available_replica_ids():
+                        client = pool.clients[replica_id]
                         try:
                             output = pool.poll_diffusion_output(replica_id)
-                        except EngineDeadError as e:
-                            await ready_q.put((_time.perf_counter(), "error", stage_id, replica_id, e))
+                        except Exception as e:  # noqa: BLE001 - preserve the failing client for dispatch
+                            await ready_q.put((_time.perf_counter(), "error", stage_id, replica_id, client, e))
+                            if not isinstance(e, EngineDeadError):
+                                return
                             continue
                         if output is None:
                             continue
-                        await ready_q.put((_time.perf_counter(), "diffusion", stage_id, replica_id, output))
+                        await ready_q.put((_time.perf_counter(), "diffusion", stage_id, replica_id, client, output))
                         self._orch_monitor.set_dispatch_queue_size(ready_q.qsize())
                         got = True
                     await asyncio.sleep(0 if got else 0.001)
             except asyncio.CancelledError:
                 raise
             except BaseException as e:  # noqa: BLE001 - routed to the dispatcher
-                await ready_q.put((_time.perf_counter(), "error", stage_id, -1, e))
+                await ready_q.put((_time.perf_counter(), "error", stage_id, -1, None, e))
 
         def _reconcile_readers() -> None:
             """Track available replicas: spawn/reap LLM readers and diffusion pollers.
@@ -1770,27 +1773,14 @@ class OrchestratorBase:
                     key = (stage_id, replica_id)
                     live.add(key)
                     existing = readers.get(key)
-                    if existing is None:
-                        readers[key] = (
-                            asyncio.create_task(
-                                _llm_replica_reader(stage_id, replica_id, client),
-                                name=f"orch-reader-s{stage_id}r{replica_id}",
-                            ),
-                            client,
-                        )
-                        continue
-                    if existing[0].done():
-                        # The reader exited, which means it already queued its
-                        # failure. Leave the slot alone until the dispatcher
-                        # handles that error and evicts the replica; respawning
-                        # now just re-raises the same error against the same
-                        # dead client and queues a duplicate eviction.
-                        continue
-                    if existing[1] is client:
-                        continue
-                    # Client swapped underneath us: retire the old reader.
-                    existing[0].cancel()
-                    reaped.append(existing[0])
+                    if existing is not None:
+                        # A finished reader has already queued its failure. Never
+                        # restart it for that client, but a replacement needs its
+                        # own reader even when the old task is already done.
+                        if existing[1] is client:
+                            continue
+                        existing[0].cancel()
+                        reaped.append(existing[0])
                     readers[key] = (
                         asyncio.create_task(
                             _llm_replica_reader(stage_id, replica_id, client),
@@ -1865,13 +1855,23 @@ class OrchestratorBase:
                     if not done:
                         self._orch_monitor.note_loop(idle=True)
                     continue
-                enqueued_at, kind, stage_id, replica_id, payload = pending_get.result()
+                enqueued_at, kind, stage_id, replica_id, source, payload = pending_get.result()
                 pending_get = None
                 dispatch_wait_ms = max((_time.perf_counter() - enqueued_at) * 1000.0, 0.0)
                 # Record the queue after dequeue so the gauge reflects work
                 # still waiting for dispatch rather than producer-side depth.
                 self._orch_monitor.set_dispatch_queue_size(ready_q.qsize())
 
+                # Membership can change while an event waits behind another
+                # request. A slot number alone does not identify its producer.
+                pool = self.stage_pools[stage_id]
+                if replica_id >= 0 and pool.clients[replica_id] is not source:
+                    if kind == "error":
+                        logger.debug(
+                            "Ignoring stale reader error for stage %s replica %s: %r", stage_id, replica_id, payload
+                        )
+                    _reconcile_readers()
+                    continue
                 if kind == "error":
                     # replica_id < 0 means the failure was raised by a poller
                     # task itself rather than attributed to one replica, so
@@ -1885,7 +1885,7 @@ class OrchestratorBase:
                         # next scheduled tick. Skip a replica already evicted by
                         # an earlier error from the same slot -- evict_replica()
                         # would shut a None client down a second time.
-                        if replica_id in self.stage_pools[stage_id].live_replica_ids():
+                        if source is not None and pool.clients[replica_id] is source:
                             await self._handle_dead_replica(stage_id, replica_id, payload)
                         _reconcile_readers()
                         continue
@@ -1902,7 +1902,6 @@ class OrchestratorBase:
                 raw_terminal_request_ids: set[str] = set()
                 try:
                     if kind == "diffusion":
-                        pool = self.stage_pools[stage_id]
                         if self._absorb_diffusion_metrics(stage_id, replica_id, payload):
                             self._orch_monitor.note_loop(idle=False)
                             continue
@@ -1917,7 +1916,7 @@ class OrchestratorBase:
                 except asyncio.CancelledError:
                     raise
                 except EngineDeadError as e:
-                    if replica_id in self.stage_pools[stage_id].live_replica_ids():
+                    if source is not None and pool.clients[replica_id] is source:
                         await self._handle_dead_replica(stage_id, replica_id, e)
                     _reconcile_readers()
                     continue
@@ -1930,6 +1929,10 @@ class OrchestratorBase:
                         replica_id,
                     )
                     raise
+                # Processing may itself have yielded to a detach and reattach.
+                if pool.clients[replica_id] is not source:
+                    _reconcile_readers()
+                    continue
 
                 self._record_dispatch_residence(
                     stage_id,
