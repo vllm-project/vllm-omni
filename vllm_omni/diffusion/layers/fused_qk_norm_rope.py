@@ -359,25 +359,33 @@ if HAS_TRITON:
         offsets = in_row * in_stride_t + heads[:, None] * in_stride_h + dims[None, :] * in_stride_d
         x = tl.load(in_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
         weight = tl.load(weight_ptr + dims, mask=dim_mask, other=0.0).to(tl.float32)
+        hpp: tl.constexpr = heads.shape[0]
+        padded_dim: tl.constexpr = dims.shape[0]
         if cuda_rms_norm:
-            # Match vLLM CUDA's vector accumulation and ordered lane reduction.
+            # Match vLLM CUDA's 16x8 vector accumulation and ordered pairwise
+            # reduction (distances 1, 2, 4, 8) using the already-loaded `x`
+            # via register-level `tl.split` instead of 8 strided reloads and
+            # `tl.gather` / masked `tl.sum` round-trips.
             tl.static_assert(head_dim == 128 and rotary_half == 64 and interleaved)
-            hpp: tl.constexpr = heads.shape[0]
-            groups = tl.arange(0, 16)
-            head_mask = tl.gather(mask, tl.full((hpp, 1), 0, tl.int32), axis=1)
-            row = in_row * in_stride_t + heads[:, None] * in_stride_h
-            acc = tl.full((hpp, 16), 0, tl.float32)
-            for element in tl.static_range(8):
-                xv = tl.load(
-                    in_ptr + row + (groups * 8 + element)[None, :] * in_stride_d, mask=head_mask, other=0.0
-                ).to(tl.float32)
-                acc = tl.fma(xv, xv, acc)
-            for step in tl.static_range(4):
-                distance = 1 << step
-                indices = tl.broadcast_to(((groups + distance) & 15)[None, :], (hpp, 16))
-                other = tl.gather(acc, indices, axis=1)
-                acc = tl.where((groups + distance)[None, :] < 16, acc + other, acc)
-            total = tl.sum(tl.where(groups[None, :] == 0, acc, 0.0), axis=1)
+            e, o = tl.split(tl.reshape(x, (hpp, 16, 4, 2)))
+            e0, e1 = tl.split(tl.reshape(e, (hpp, 16, 2, 2)))
+            o0, o1 = tl.split(tl.reshape(o, (hpp, 16, 2, 2)))
+            v0, v4 = tl.split(e0)
+            v2, v6 = tl.split(e1)
+            v1, v5 = tl.split(o0)
+            v3, v7 = tl.split(o1)
+            acc = tl.fma(v0, v0, tl.full((hpp, 16), 0, tl.float32))
+            acc = tl.fma(v1, v1, acc)
+            acc = tl.fma(v2, v2, acc)
+            acc = tl.fma(v3, v3, acc)
+            acc = tl.fma(v4, v4, acc)
+            acc = tl.fma(v5, v5, acc)
+            acc = tl.fma(v6, v6, acc)
+            acc = tl.fma(v7, v7, acc)
+            s = tl.sum(tl.reshape(acc, (hpp, 8, 2)), axis=2)
+            s = tl.sum(tl.reshape(s, (hpp, 4, 2)), axis=2)
+            s = tl.sum(tl.reshape(s, (hpp, 2, 2)), axis=2)
+            total = tl.sum(s, axis=1)
             inv_rms = tl.rsqrt(total / head_dim + eps)
         else:
             inv_rms = tl.rsqrt(tl.sum(x * x, axis=1) / head_dim + eps)
@@ -385,7 +393,8 @@ if HAS_TRITON:
 
         rotary_dim = rotary_half * 2
         if interleaved:
-            pair_dims = tl.where(dims < rotary_dim, dims ^ 1, dims)
+            even, odd = tl.split(tl.reshape(normalized, (hpp, padded_dim // 2, 2)))
+            pair_normalized = tl.reshape(tl.join(odd, even), (hpp, padded_dim))
             freq_dims = tl.where(dims < rotary_dim, dims // 2, 0)
             is_first = (dims % 2) == 0
         else:
@@ -400,10 +409,10 @@ if HAS_TRITON:
                 tl.where(dims < rotary_dim, dims - rotary_half, 0),
             )
             is_first = dims < rotary_half
-        pair_offsets = in_row * in_stride_t + heads[:, None] * in_stride_h + pair_dims[None, :] * in_stride_d
-        pair_x = tl.load(in_ptr + pair_offsets, mask=mask, other=0.0).to(tl.float32)
-        pair_weight = tl.load(weight_ptr + pair_dims, mask=pair_dims < head_dim, other=0.0).to(tl.float32)
-        pair_normalized = (pair_x * inv_rms[:, None] * pair_weight[None, :]).to(tl.bfloat16)
+            pair_offsets = in_row * in_stride_t + heads[:, None] * in_stride_h + pair_dims[None, :] * in_stride_d
+            pair_x = tl.load(in_ptr + pair_offsets, mask=mask, other=0.0).to(tl.float32)
+            pair_weight = tl.load(weight_ptr + pair_dims, mask=pair_dims < head_dim, other=0.0).to(tl.float32)
+            pair_normalized = (pair_x * inv_rms[:, None] * pair_weight[None, :]).to(tl.bfloat16)
         table_offsets = out_row * rope_stride_t + freq_dims
         cos = tl.load(rope_table_ptr + table_offsets).to(tl.float32)
         sin = tl.load(rope_table_ptr + table_offsets + rotary_half).to(tl.float32)
