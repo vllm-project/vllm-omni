@@ -60,8 +60,6 @@ def _conditioning_layout(
     pooled_name = f"{prefix}pooled_prompt_embeds"
     embeds = DiffusionRequestBatch.get_prompt_field(prompt, embeds_name)
     if embeds is None:
-        # The two CLIP encoders have a fixed length for this model. Only the
-        # T5 padding length can vary between text requests.
         return ("text", max_sequence_length)
 
     pooled = DiffusionRequestBatch.get_prompt_field(prompt, pooled_name)
@@ -69,9 +67,6 @@ def _conditioning_layout(
         raise OmniClientError(f"SD3 step execution requires nonempty 2D {embeds_name}.")
     if not isinstance(pooled, torch.Tensor) or pooled.ndim != 1 or not pooled.numel():
         raise OmniClientError(f"SD3 step execution requires nonempty 1D {pooled_name} with {embeds_name}.")
-    # The collator adds the leading request dimension. The trailing shapes,
-    # dtypes must agree. The step worker moves the conditions to its device,
-    # including when the engine reconstructed admission inputs on the CPU.
     return (
         "embeds",
         tuple(embeds.shape),
