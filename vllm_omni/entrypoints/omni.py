@@ -235,6 +235,6 @@ class Omni(OmniBase):
         self.engine.abort(request_ids)
         for req_id in request_ids:
             self._record_request_failure_once(req_id, reason="client_abort")
-            self.request_states.pop(req_id, None)
+            self._drop_request_state(req_id)
         if self.log_stats:
             logger.info("[Omni] Aborted request(s) %s", ",".join(request_ids))
