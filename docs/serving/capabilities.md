@@ -235,8 +235,10 @@ this option preserves the model's declared inputs. SeedVR2 supports
 ordinary V2V but excludes all three edit fields. Regenerate H3
 requires one clip uploaded as `source_video` for refinement and rejects both
 noise masks. Its `video` and `source_video` entries describe the same clip.
-The realtime video route excludes all three fields and retains its
-single-image input limit.
+The realtime video route excludes all three fields. TaoMate-R1 accepts
+1 to 9 ordered images in `image_reference` over HTTP and WebSocket. These
+are references and do not pin the first frame. The model generates video
+with synchronized audio at 24 fps. Dimensions depend on the deployment.
 HTTP and realtime routes continue to exclude native `last_frame` input.
 
 An overall `unknown` video profile can still report known input support,
@@ -249,7 +251,7 @@ promote the overall mode to `supported`. Missing role declarations stay unknown.
 | --- | --- |
 | `chat` | Declared text/media requirements and response modalities are preserved. Unspecified optional inputs and reference counts stay unknown; an image output does not imply an image-edit input contract. |
 | `image_generation` | The image route accepts positive dimensions and output format; it has no image/mask/separate-reference mapping. Declared model limits cannot be widened by the route. |
-| `video_generation` | HTTP reference roles remain separate from the WebSocket's single-image input. Neither route maps native Wan `last_image`, so the optional offline last-frame role is excluded on these routes. MAGI-2 declares 125 frames, 12.5 fps, 10 seconds and its two native resolution modes. Joint audio output remains in `outputs`; optional audio remains in `constraints.optional_outputs`. |
+| `video_generation` | The realtime WebSocket accepts image references only. Neither route maps native Wan `last_image`, so the optional offline last-frame role is excluded on these routes. MAGI-2 declares 125 frames, 12.5 fps, 10 seconds and its two native resolution modes. Joint audio output remains in `outputs`; optional audio remains in `constraints.optional_outputs`. |
 | `speech` | Each TTS adapter owns its accepted reference, voice and instruction facts beside its request builder. Qwen language enums reflect actual input validation; the generic default language list is not promoted for other adapters. |
 | `speech` music/caption profiles | MiniMax Music3/YuE2 require lyrics and style instructions, accept an empty or `default` voice placeholder, and exclude ordinary TTS reference controls. Audex TTA takes captions. MOSS variants separately expose reference cloning, sound-effect descriptions or voice-design instructions. |
 | `audio_generation` | The diffusion audio handler maps a text caption and optional negative prompt. It has no lyrics/instruction pair, voice or reference-media mapping. |

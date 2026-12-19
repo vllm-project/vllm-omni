@@ -788,6 +788,39 @@ async def test_video_http_discovery_uses_real_handler_edit_gate(
 
 
 @pytest.mark.asyncio
+async def test_taomate_r1_routes_preserve_ordered_image_reference_limits(mocker, monkeypatch, tmp_path):
+    from vllm_omni.config.pipeline_registry import resolve_pipeline_config
+
+    metadata = get_diffusion_model_metadata("TaoMateR1Pipeline")
+    assert resolve_pipeline_config("taomate_r1").serving_capabilities is metadata.serving_capabilities
+    app, engine = await build_video_capability_test_app(mocker, monkeypatch, tmp_path, "TaoMateR1Pipeline")
+    try:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://test") as client:
+            response = await client.get("/v1/omni/capabilities")
+        assert response.status_code == 200
+        operation = response.json()["models"][0]["operations"]["video_generation"]
+        profiles = {profile["id"]: profile for profile in operation["profiles"]}
+        assert profiles["text_to_video"]["support"] == profiles["video_to_video"]["support"] == "unsupported"
+        profile = profiles["image_to_video"]
+        assert profile["support"] == "supported"
+        assert profile["required_inputs"] == ["text", "image"]
+        assert profile["outputs"] == ["video", "audio"]
+        routes = {route["path"]: route["request"] for route in profile["routes"]}
+        for path in ("/v1/videos", "/v1/videos/sync", "/v1/realtime/video"):
+            inputs = routes[path]["inputs"]
+            assert inputs["image"] == {"support": "supported", "min_count": 1, "max_count": 9}
+            for role in ("first_frame", "last_frame", "video", "audio"):
+                assert inputs[role] == {"support": "unsupported", "max_count": 0}
+            parameters = routes[path]["parameters"]
+            assert parameters["fps"]["enum"] == [24]
+            assert parameters["num_frames"]["minimum"] == 6
+            assert parameters["width"]["support"] == parameters["height"]["support"] == "unknown"
+    finally:
+        app.state.openai_serving_video.shutdown()
+    engine.generate.assert_not_called()
+
+
+@pytest.mark.asyncio
 async def test_pan2_video_routes_preserve_first_frame_limits(mocker, monkeypatch, tmp_path):
     app, engine = await build_initialized_test_app(mocker, monkeypatch, tmp_path, "PAN2ModularPipeline")
     try:

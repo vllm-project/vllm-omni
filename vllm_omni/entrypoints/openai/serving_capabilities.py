@@ -131,6 +131,21 @@ def _supports_video_refinement(handler: object) -> bool:
     return any(item.refinement_output_sizes for item in metadata)
 
 
+def _realtime_image_limit(diffusion_config: object, stages: Sequence[object]) -> int:
+    """Read the ordered image limit from the same model metadata as the streaming handler."""
+    from vllm_omni.diffusion.model_metadata import get_diffusion_model_metadata
+    from vllm_omni.entrypoints.openai.serving_video import _stage_diffusion_model_class_name
+
+    names = [getattr(diffusion_config, "model_class_name", None)]
+    names.extend(_stage_diffusion_model_class_name(stage) for stage in stages)
+    for name in names:
+        if isinstance(name, str):
+            metadata = get_diffusion_model_metadata(name)
+            if metadata.image_only_references:
+                return metadata.max_multimodal_image_inputs or 1
+    return 1
+
+
 def _route_request(
     profile: CapabilityProfile,
     path: str,
@@ -203,7 +218,8 @@ def _route_request(
         if path == "/v1/realtime/video":
             if "image" in inputs:
                 image = inputs["image"]
-                maximum = min(image.max_count, 1) if image.max_count is not None else 1
+                limit = image_limit or 1
+                maximum = min(image.max_count, limit) if image.max_count is not None else limit
                 inputs["image"] = image.model_copy(update={"max_count": maximum})
             for role in ("video", "audio", *edit_roles):
                 inputs[role] = InputConstraint(support="unsupported", max_count=0)
@@ -336,7 +352,9 @@ class OmniServingCapabilities:
         from vllm_omni.entrypoints.openai.images.helpers import _max_edit_input_images_from_config
 
         diffusion_config = _get_diffusion_od_config_from_state(state, engine_client)
-        image_limit = _max_edit_input_images_from_config(diffusion_config)
+        edit_limit = _max_edit_input_images_from_config(diffusion_config)
+        streaming = get_route_handler(state, "/v1/realtime/video")
+        realtime_limit = _realtime_image_limit(diffusion_config, getattr(streaming, "_stage_configs", None) or ())
         native_diffusion = not uses_diffusers_adapter(diffusion_config)
         self._engine = engine
         geometry = _initialized_image_geometry(engine)
@@ -362,7 +380,7 @@ class OmniServingCapabilities:
                                 stage_count=len(image_stages) if route.path.startswith("/v1/images/") else len(stages),
                                 state=state,
                                 geometry=geometry,
-                                image_limit=image_limit,
+                                image_limit=realtime_limit if route.path == "/v1/realtime/video" else edit_limit,
                                 native_diffusion=native_diffusion,
                             ),
                         )

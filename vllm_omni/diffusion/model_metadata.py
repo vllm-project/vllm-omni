@@ -112,6 +112,7 @@ HUNYUAN_IMAGE3_MAX_INPUT_IMAGES = 3
 # Boogu-Image editing (TI2I) supports a single reference image for now.
 BOOGU_IMAGE_MAX_INPUT_IMAGES = 1
 FLUX3_MAX_INPUT_IMAGES = 10
+_TAOMATE_R1_MAX_IMAGES = 9
 
 _WAN_I2V_CAPABILITIES = declare_capabilities(
     replace(
@@ -471,9 +472,35 @@ _DIFFUSION_MODEL_METADATA: dict[str, DiffusionModelMetadata] = {
     "TaoMateR1Pipeline": DiffusionModelMetadata(
         image_only_references=True,
         supports_multimodal_inputs=True,
-        max_multimodal_image_inputs=9,
+        max_multimodal_image_inputs=_TAOMATE_R1_MAX_IMAGES,
         final_output_type="video",
         attention_mask_free=True,
+        serving_capabilities=declare_capabilities(
+            replace(
+                IMAGE_TO_VIDEO,
+                outputs=("video", "audio"),
+                request=RequestConstraints(
+                    inputs={
+                        "text": InputConstraint(support="supported", min_count=1),
+                        "image": InputConstraint(support="supported", min_count=1, max_count=_TAOMATE_R1_MAX_IMAGES),
+                        "first_frame": InputConstraint(support="unsupported", max_count=0),
+                        "audio": InputConstraint(support="unsupported", max_count=0),
+                        "video": InputConstraint(support="unsupported", max_count=0),
+                    },
+                    parameters={
+                        "fps": ParameterConstraint(support="supported", type="number", enum=(24,)),
+                        "num_frames": ParameterConstraint(support="supported", type="integer", minimum=6),
+                        "width": ParameterConstraint(support="unknown", type="integer"),
+                        "height": ParameterConstraint(support="unknown", type="integer"),
+                    },
+                ),
+            ),
+            sources=(
+                "vllm_omni/diffusion/models/taomate_r1/conditioning.py",
+                "vllm_omni/diffusion/models/taomate_r1/chunks.py",
+                "vllm_omni/diffusion/models/taomate_r1/pipeline.py",
+            ),
+        ),
     ),
     "InvokerRenderPipeline": DiffusionModelMetadata(
         supports_multimodal_inputs=True,
