@@ -340,10 +340,77 @@ class TestAttentionSpec:
         defaults = AttentionSpec(backend="SAGE_ATTN_3", sage={"variant": "pure"}).backend_kwargs()
         assert defaults == {"sage_variant": "pure", "sage_hmt": False, "sage_bf16_scores": False}
 
+    def test_sage_v3_phhybrid_defaults_serialized_for_sage_attn3(self):
+        spec = AttentionSpec(backend="SAGE_ATTN_3", sage={"variant": "phhybrid"})
+        assert spec.sage is not None
+        assert spec.sage.outlier_heads == 1
+        assert spec.sage.main_head_method == "fp8"
+        assert spec.sage.outlier_mode == "k"
+        assert spec.sage.fallback_backend == "bf16"
+        assert spec.backend_kwargs() == {
+            "sage_variant": "phhybrid",
+            "sage_hmt": False,
+            "sage_bf16_scores": False,
+            "sage_outlier_heads": 1,
+            "sage_main_head_method": "fp8",
+            "sage_outlier_mode": "k",
+            "sage_fallback_backend": "bf16",
+            "sage_qk_rotation": "auto",
+            "sage_smooth_v": True,
+            "sage_rotation_seed": 42,
+        }
+
+    def test_sage_v3_phhybrid_serialized_with_overrides(self):
+        spec = AttentionSpec(
+            backend="SAGE_ATTN_3",
+            sage={
+                "variant": "PHHYBRID",
+                "hmt": True,
+                "bf16_scores": True,
+                "outlier_heads": 2,
+                "main_head_method": "V3_PURE",
+                "outlier_mode": "Q+K",
+                "fallback_backend": "MXFP8",
+                "qk_rotation": "NONE",
+                "smooth_v": False,
+                "rotation_seed": 7,
+            },
+        )
+        assert spec.sage is not None
+        assert spec.sage.variant == "phhybrid"
+        assert spec.sage.outlier_heads == 2
+        assert spec.sage.main_head_method == "v3_pure"
+        assert spec.sage.outlier_mode == "q+k"
+        assert spec.sage.fallback_backend == "mxfp8"
+        assert spec.backend_kwargs() == {
+            "sage_variant": "phhybrid",
+            "sage_hmt": True,
+            "sage_bf16_scores": True,
+            "sage_outlier_heads": 2,
+            "sage_main_head_method": "v3_pure",
+            "sage_outlier_mode": "q+k",
+            "sage_fallback_backend": "mxfp8",
+            "sage_qk_rotation": "none",
+            "sage_smooth_v": False,
+            "sage_rotation_seed": 7,
+        }
+
     def test_sage_serialization_filters_backend_specific_fields(self):
+        phhybrid_fields = {
+            "outlier_heads": 2,
+            "main_head_method": "v3_hybrid",
+            "outlier_mode": "q+k",
+            "fallback_backend": "mxfp8",
+        }
         v2 = AttentionSpec(
             backend="SAGE_ATTN",
-            sage={"qk_rotation": "none", "hmt": True, "variant": "hybrid", "bf16_scores": True},
+            sage={
+                "qk_rotation": "none",
+                "hmt": True,
+                "variant": "hybrid",
+                "bf16_scores": True,
+                **phhybrid_fields,
+            },
         ).backend_kwargs()
         assert v2 == {"sage_qk_rotation": "none", "sage_smooth_v": True, "sage_rotation_seed": 42}
         v3 = AttentionSpec(
@@ -354,11 +421,17 @@ class TestAttentionSpec:
                 "rotation_seed": 7,
                 "hmt": True,
                 "bf16_scores": True,
+                **phhybrid_fields,
             },
         ).backend_kwargs()
         assert v3 == {"sage_variant": "hybrid", "sage_hmt": True}
+        pure = AttentionSpec(
+            backend="SAGE_ATTN_3",
+            sage={"variant": "pure", "hmt": True, "bf16_scores": True, **phhybrid_fields},
+        ).backend_kwargs()
+        assert pure == {"sage_variant": "pure", "sage_hmt": True, "sage_bf16_scores": True}
 
-    @pytest.mark.parametrize("variant", ["phhybrid", "unknown", 123, None])
+    @pytest.mark.parametrize("variant", ["unknown", 123, None])
     def test_sage_v3_invalid_variant(self, variant):
         with pytest.raises(ValueError):
             AttentionSpec(backend="SAGE_ATTN_3", sage={"variant": variant})
@@ -372,6 +445,47 @@ class TestAttentionSpec:
     def test_sage_v3_invalid_bf16_scores(self, bf16_scores):
         with pytest.raises(ValueError):
             AttentionSpec(backend="SAGE_ATTN_3", sage={"variant": "pure", "bf16_scores": bf16_scores})
+
+    @pytest.mark.parametrize("outlier_heads", [0, 1, 3])
+    def test_sage_v3_phhybrid_valid_outlier_heads(self, outlier_heads):
+        spec = AttentionSpec(
+            backend="SAGE_ATTN_3",
+            sage={"variant": "phhybrid", "outlier_heads": outlier_heads},
+        )
+        assert spec.sage is not None
+        assert spec.sage.outlier_heads == outlier_heads
+
+    @pytest.mark.parametrize("outlier_heads", [-1, True, False, "1", 1.5, None])
+    def test_sage_v3_phhybrid_invalid_outlier_heads(self, outlier_heads):
+        with pytest.raises(ValueError, match="outlier_heads"):
+            AttentionSpec(
+                backend="SAGE_ATTN_3",
+                sage={"variant": "phhybrid", "outlier_heads": outlier_heads},
+            )
+
+    @pytest.mark.parametrize("main_head_method", ["bf16", "v3", "unknown", 1, None])
+    def test_sage_v3_phhybrid_invalid_main_head_method(self, main_head_method):
+        with pytest.raises(ValueError, match="main_head_method"):
+            AttentionSpec(
+                backend="SAGE_ATTN_3",
+                sage={"variant": "phhybrid", "main_head_method": main_head_method},
+            )
+
+    @pytest.mark.parametrize("outlier_mode", ["a", "qk+q", "", 1, None])
+    def test_sage_v3_phhybrid_invalid_outlier_mode(self, outlier_mode):
+        with pytest.raises(ValueError, match="outlier_mode"):
+            AttentionSpec(
+                backend="SAGE_ATTN_3",
+                sage={"variant": "phhybrid", "outlier_mode": outlier_mode},
+            )
+
+    @pytest.mark.parametrize("fallback_backend", ["fp8", "bf16_mxfp8", "", 1, None])
+    def test_sage_v3_phhybrid_invalid_fallback_backend(self, fallback_backend):
+        with pytest.raises(ValueError, match="fallback_backend"):
+            AttentionSpec(
+                backend="SAGE_ATTN_3",
+                sage={"variant": "phhybrid", "fallback_backend": fallback_backend},
+            )
 
     def test_block_sparse_defaults_applied_when_backend_selected(self):
         spec = AttentionSpec(backend="RAINFUSION_ATTN")
@@ -683,6 +797,35 @@ class TestAttentionConfig:
             "sage_variant": "pure",
             "sage_hmt": True,
             "sage_bf16_scores": True,
+        }
+
+    @pytest.mark.parametrize("nested", [False, True])
+    def test_sage_v3_phhybrid_config_in_per_role_mapping(self, nested):
+        spec = {
+            "backend": "SAGE_ATTN_3",
+            "sage": {
+                "variant": "phhybrid",
+                "hmt": True,
+                "bf16_scores": True,
+                "outlier_heads": 2,
+                "main_head_method": "v3_hybrid",
+                "outlier_mode": "qk",
+                "fallback_backend": "mxfp8",
+            },
+        }
+        roles: dict[str, Any] = {"wan": {"self": spec}} if nested else {"wan.self": spec}
+        config = AttentionConfig(per_role=roles)
+        assert config.per_role["wan.self"].backend_kwargs() == {
+            "sage_variant": "phhybrid",
+            "sage_hmt": True,
+            "sage_bf16_scores": True,
+            "sage_outlier_heads": 2,
+            "sage_main_head_method": "v3_hybrid",
+            "sage_outlier_mode": "qk",
+            "sage_fallback_backend": "mxfp8",
+            "sage_qk_rotation": "auto",
+            "sage_smooth_v": True,
+            "sage_rotation_seed": 42,
         }
 
     def test_constructor_normalizes_auto_to_unset(self):

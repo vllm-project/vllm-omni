@@ -2684,11 +2684,21 @@ class SageAttnSpec:
 
     - ``variant``: SageAttention V3 variant. ``"hybrid"`` runs MXFP4 Q/K +
       MXFP8 P/V (``head_dim`` 128 or 256); ``"pure"`` runs MXFP4 Q/K + MXFP4
-      P/V (``head_dim=128``).
-    - ``hmt``: Apply Hadamard rotation to Q/K before MXFP4 quantization
+      P/V (``head_dim=128``); ``"phhybrid"`` runs the opt-in per-head hybrid
+      path (``head_dim=128``).
+    - ``hmt``: Apply Hadamard rotation to Q/K before quantization
       (default ``False``; supported for ``head_dim=128`` by the kernel).
-    - ``bf16_scores``: Pure-MXFP4 only. Accumulate BF16 scores in the V3
-      kernel instead of FP32 scores (default ``False``).
+    - ``bf16_scores``: Accumulate BF16 scores in the V3 kernel for ``"pure"``
+      or for the main heads of ``"phhybrid"`` (default ``False``).
+    - ``outlier_heads``: Number of outlier heads kept on the fallback path
+      for ``"phhybrid"`` (default ``1``; non-negative).
+    - ``main_head_method``: Main-head engine for ``"phhybrid"``: ``"fp8"``,
+      ``"v3_pure"``, or ``"v3_hybrid"`` (default ``"fp8"``).
+    - ``outlier_mode``: Outlier-head selection metric for ``"phhybrid"``:
+      ``"k"``, ``"q"``, ``"qk"``, or ``"q+k"`` (default ``"k"``).
+    - ``fallback_backend``: Outlier-head engine for ``"phhybrid"``:
+      ``"bf16"`` or ``"mxfp8"`` (default ``"bf16"``). ``"mxfp8"`` reuses
+      ``qk_rotation``, ``smooth_v``, and ``rotation_seed``.
 
     Fields that do not apply to the selected backend are not serialized by
     :meth:`AttentionSpec.backend_kwargs`.
@@ -2700,9 +2710,16 @@ class SageAttnSpec:
     variant: str = "hybrid"
     hmt: bool = False
     bf16_scores: bool = False
+    outlier_heads: int = 1
+    main_head_method: str = "fp8"
+    outlier_mode: str = "k"
+    fallback_backend: str = "bf16"
 
     _VALID_QK_ROTATIONS = frozenset({"auto", "rh128", "none"})
-    _VALID_VARIANTS = frozenset({"hybrid", "pure"})
+    _VALID_VARIANTS = frozenset({"hybrid", "pure", "phhybrid"})
+    _VALID_MAIN_HEAD_METHODS = frozenset({"fp8", "v3_pure", "v3_hybrid"})
+    _VALID_OUTLIER_MODES = frozenset({"k", "q", "qk", "q+k"})
+    _VALID_FALLBACK_BACKENDS = frozenset({"bf16", "mxfp8"})
 
     def __post_init__(self) -> None:
         if not isinstance(self.qk_rotation, str):
@@ -2729,6 +2746,44 @@ class SageAttnSpec:
             raise ValueError(f"sage.hmt must be a boolean; got {self.hmt!r}.")
         if not isinstance(self.bf16_scores, bool):
             raise ValueError(f"sage.bf16_scores must be a boolean; got {self.bf16_scores!r}.")
+        if isinstance(self.outlier_heads, bool) or not isinstance(self.outlier_heads, int):
+            raise ValueError(f"sage.outlier_heads must be an integer; got {self.outlier_heads!r}.")
+        if self.outlier_heads < 0:
+            raise ValueError(f"sage.outlier_heads must be non-negative; got {self.outlier_heads!r}.")
+        if not isinstance(self.main_head_method, str):
+            raise ValueError(
+                f"sage.main_head_method must be one of {sorted(self._VALID_MAIN_HEAD_METHODS)}; "
+                f"got {self.main_head_method!r}."
+            )
+        main_head_method = self.main_head_method.lower()
+        if main_head_method not in self._VALID_MAIN_HEAD_METHODS:
+            raise ValueError(
+                f"sage.main_head_method={self.main_head_method!r} unsupported; "
+                f"use one of {sorted(self._VALID_MAIN_HEAD_METHODS)}."
+            )
+        self.main_head_method = main_head_method
+        if not isinstance(self.outlier_mode, str):
+            raise ValueError(
+                f"sage.outlier_mode must be one of {sorted(self._VALID_OUTLIER_MODES)}; got {self.outlier_mode!r}."
+            )
+        outlier_mode = self.outlier_mode.lower()
+        if outlier_mode not in self._VALID_OUTLIER_MODES:
+            raise ValueError(
+                f"sage.outlier_mode={self.outlier_mode!r} unsupported; use one of {sorted(self._VALID_OUTLIER_MODES)}."
+            )
+        self.outlier_mode = outlier_mode
+        if not isinstance(self.fallback_backend, str):
+            raise ValueError(
+                f"sage.fallback_backend must be one of {sorted(self._VALID_FALLBACK_BACKENDS)}; "
+                f"got {self.fallback_backend!r}."
+            )
+        fallback_backend = self.fallback_backend.lower()
+        if fallback_backend not in self._VALID_FALLBACK_BACKENDS:
+            raise ValueError(
+                f"sage.fallback_backend={self.fallback_backend!r} unsupported; "
+                f"use one of {sorted(self._VALID_FALLBACK_BACKENDS)}."
+            )
+        self.fallback_backend = fallback_backend
 
 
 @dataclass
@@ -3023,6 +3078,15 @@ class AttentionSpec:
                 kw["sage_hmt"] = sg.hmt
                 if sg.variant == "pure":
                     kw["sage_bf16_scores"] = sg.bf16_scores
+                elif sg.variant == "phhybrid":
+                    kw["sage_bf16_scores"] = sg.bf16_scores
+                    kw["sage_outlier_heads"] = sg.outlier_heads
+                    kw["sage_main_head_method"] = sg.main_head_method
+                    kw["sage_outlier_mode"] = sg.outlier_mode
+                    kw["sage_fallback_backend"] = sg.fallback_backend
+                    kw["sage_qk_rotation"] = sg.qk_rotation
+                    kw["sage_smooth_v"] = sg.smooth_v
+                    kw["sage_rotation_seed"] = sg.rotation_seed
         if self.block_sparse is not None:
             bs = self.block_sparse
             kw["sparsity"] = bs.sparsity
