@@ -1483,7 +1483,10 @@ def fused_qkv_split_norm_rope(
     """Split QKV and apply Q/K norm and RoPE. The fallback also returns its raw Q/K views."""
     packed = qkv.unflatten(-1, (-1, head_dim))
     head_counts = [num_heads, num_kv_heads, num_kv_heads]
-    if current_omni_platform.is_npu():
+    if current_omni_platform.is_npu() and not (
+        qkv.device.type == "npu"
+        and torch.npu.get_device_name(qkv.device).lower().startswith(("ascend910_93", "ascend910c"))
+    ):
         try:
             from mindiesd.fused_ops import eagle_split_norm_rope_concat
         except ImportError:
