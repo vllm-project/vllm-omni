@@ -107,6 +107,7 @@ class PromptGroup:
     audio: tuple[str, ...]
     images: tuple[str | EncodedVisualImage, ...] = ()
     positions: tuple[int, ...] = ()
+    tool_continuations: tuple[tuple[int, int], ...] = ()
 
     @classmethod
     def from_history(
@@ -127,11 +128,14 @@ class PromptGroup:
         """
         messages, audio, seen, images = [], [], set(), []
         positions: list[int] = []
+        continuations: dict[int, int] = {}
         steps = _tool_steps(state, start, end)
         for index, message in enumerate(state.history[start:end], start):
             for position, exchange in steps.get(index, ()):
                 messages.extend(tool_messages(exchange.call, exchange.output))
                 positions.extend((position, position))
+                if exchange.source_id is not None:
+                    continuations[exchange.source_id] = position + 1
             if not preserve_images and state.covered_camera(index):
                 continue
             if message.get("role") == "tool" or message.get("tool_calls"):
@@ -182,7 +186,7 @@ class PromptGroup:
                 parts.append({"type": "text", "text": text})
             positions.append(index)
             messages.append({"role": message.get("role", "user"), "content": parts})
-        return cls(tuple(messages), tuple(audio), tuple(images), tuple(positions))
+        return cls(tuple(messages), tuple(audio), tuple(images), tuple(positions), tuple(continuations.items()))
 
     @classmethod
     def from_visual(

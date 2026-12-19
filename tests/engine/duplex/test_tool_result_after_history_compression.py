@@ -170,13 +170,20 @@ async def test_qwen_multiple_calls_share_one_answer_and_clip_with_it(policy):
 
 
 @pytest.mark.asyncio
-async def test_qwen_split_results_keep_the_same_order_across_playback():
+@pytest.mark.parametrize("intervening_turn", [False, True])
+async def test_qwen_split_results_keep_the_same_order_across_playback(intervening_turn):
     h = await open_qwen(extra_body={"function_call_interrupt_policy": "keep"})
     try:
         h.runner.plugin._history_runtime = runtime(max_model_len=8192, recent_messages=32)
         await h.run(user_message("Compare stock."))
         for i in range(2):
             await _publish_call(h, f"stock-{i}", name="stock", arguments=json.dumps({"product": i}))
+        if intervening_turn:
+            await h.run(CreateResponse())
+            await finish_answer(h, "Compare stock.", "Checking.")
+            await h.run(user_message("What time is it?"))
+            await h.run(CreateResponse())
+            await finish_answer(h, "What time is it?", "Noon.")
         for i in range(2):
             await accept_result(h, f"stock-{i}", f"stock-result-{i}")
             await h.run(CreateResponse())

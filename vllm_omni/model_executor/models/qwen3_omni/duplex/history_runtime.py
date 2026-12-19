@@ -241,11 +241,11 @@ class QwenHistoryRuntime:
             if groups and current_start < len(state.history):
                 current = groups.pop()
                 groups.append(
-                    PromptGroup(
-                        (*current.messages, audio_message),
-                        (*current.audio, encoded),
-                        current.images,
-                        (*current.positions, len(state.history)),
+                    replace(
+                        current,
+                        messages=(*current.messages, audio_message),
+                        audio=(*current.audio, encoded),
+                        positions=(*current.positions, len(state.history)),
                     )
                 )
             else:
@@ -378,6 +378,8 @@ class QwenHistoryRuntime:
 
         if active:
             positions = {source: i for i, source in enumerate(context.source_ids, 1)}
+            for group in context.groups:
+                positions.update(group.tool_continuations)
             active = [
                 dict(turn, history_len=positions.get(turn["source_id"], 0)) if "source_id" in turn else turn
                 for turn in active
