@@ -754,6 +754,45 @@ async def test_video_refinement_requires_a_source_without_noise_masks(mocker, mo
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("multistage", [False, True])
+async def test_h3_http_discovery_declares_continuation_geometry(mocker, monkeypatch, tmp_path, multistage):
+    app, engine = await build_video_capability_test_app(
+        mocker, monkeypatch, tmp_path, "MiniMaxH3Pipeline", "t2va", multistage
+    )
+    grid = {"step": 17, "offset": 5}
+    expected = {
+        "support": "supported",
+        "fps": 24.0,
+        "frame_grid": grid,
+        "min_seconds": 4.0,
+        "max_seconds": 15.0,
+        "max_frames": 362,
+        "max_timeline_seconds": 300.0,
+        "continue_from_grid": {"step": 17, "offset": 0},
+        "overlap_grid": grid,
+        "default_overlap_frames": 22,
+        "audio_grid_frames": 3,
+        "pin_modes": ["none", "video", "all"],
+        "return_overlap": "supported",
+        "continue_into": "unknown",
+        "latent_store": {"capacity": 16, "persistent": False},
+    }
+    try:
+        assert app.state.openai_serving_video.supports_latent_continuation is True
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://test") as client:
+            response = await client.get("/v1/omni/capabilities")
+        assert response.status_code == 200
+        for profile in response.json()["models"][0]["operations"]["video_generation"]["profiles"]:
+            assert profile["request"]["continuation"] == expected
+            routes = {route["path"]: route["request"] for route in profile["routes"]}
+            assert routes["/v1/videos"]["continuation"] == routes["/v1/videos/sync"]["continuation"] == expected
+            assert "continuation" not in routes["/v1/realtime/video"]
+    finally:
+        app.state.openai_serving_video.shutdown()
+    engine.generate.assert_not_called()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "architecture,profile_id,first_frame",
     [

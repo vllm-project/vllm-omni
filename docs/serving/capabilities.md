@@ -106,6 +106,7 @@ HTTP route and a disabled WebSocket profile.
 | `parameters.<name>` | Optional `support`, scalar `type`, `enum`, inclusive `minimum`/`maximum`, and `step`. These describe accepted inputs, not quality recommendations. |
 | `parameters.<name>.enum_normalization` | Optional string-enum comparison rule: `lower`, `title`, or `strip_lower`, matching the adapter's Python string normalization. Missing means exact comparison. |
 | `mask` | Native mask semantics and its relationship to source images. See below. |
+| `continuation` | Geometry for chaining video requests with `continue_from`. See [video continuation](#video-continuation). |
 | `max_output_pixels` | Optional deployment limit from `--max-generated-image-size`, not a universal model resolution limit. |
 
 Apply `enum_normalization` to the supplied string and each enum candidate only
@@ -244,6 +245,74 @@ HTTP and realtime routes continue to exclude native `last_frame` input.
 An overall `unknown` video profile can still report known input support,
 exclusions, and counts. Those facts survive route projection; they do not
 promote the overall mode to `supported`. Missing role declarations stay unknown.
+
+### Video continuation
+
+`request.continuation` lets a client plan clip lengths before it chains
+`/v1/videos` requests with `extra_params.continue_from`. MiniMax-H3 declares it
+on its three video profiles; a missing block is unknown. With the default
+serving options, the H3 block is:
+
+```json
+{
+  "support": "supported",
+  "fps": 24.0,
+  "frame_grid": { "step": 17, "offset": 5 },
+  "min_seconds": 4.0,
+  "max_seconds": 15.0,
+  "max_frames": 362,
+  "max_timeline_seconds": 300.0,
+  "continue_from_grid": { "step": 17, "offset": 0 },
+  "overlap_grid": { "step": 17, "offset": 5 },
+  "default_overlap_frames": 22,
+  "audio_grid_frames": 3,
+  "pin_modes": ["none", "video", "all"],
+  "return_overlap": "supported",
+  "continue_into": "unknown",
+  "latent_store": { "capacity": 16, "persistent": false }
+}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `support` | Whether a request can name a completed `/v1/videos` job in `continue_from`. |
+| `fps` | The fixed output frame rate. |
+| `frame_grid` | Sampled windows are `step * n + offset` frames long. A requested length is snapped up to the grid. |
+| `min_seconds`, `max_seconds` | Inclusive limits on a duration requested in seconds. A requested `num_frames` must last at least `min_seconds` and must not exceed `max_frames`. |
+| `max_frames` | The longest sampled window, the first grid length at or above `max_seconds * fps`. |
+| `max_timeline_seconds` | Limit on a chain's global timeline, from its first frame to the end of its last window. |
+| `continue_from_grid` | Lengths a `continue_from` request returns. Another requested length is snapped up to `frame_grid` and returns that length less `frame_grid.offset`. |
+| `overlap_grid`, `default_overlap_frames` | Accepted values of `extra_params.continue_overlap_frames`, and its default. |
+| `audio_grid_frames` | The shortest frame span holding a whole number of audio latents: 3 frames and 5 latents for H3. Boundaries off this grid round to the nearest latent. |
+| `pin_modes` | Accepted overlap pinning modes. `none` guides the overlap with the source latents without pinning it. |
+| `return_overlap` | Whether a `continue_from` request can return its overlap frames instead of trimming them. |
+| `continue_into` | Whether a request can also name the clip that follows it. |
+| `latent_store` | `capacity` is the number of finished clips each DiT worker keeps, evicting the least recently used. `persistent` tells whether they survive a restart. |
+
+A plain request's `num_frames`, snapped up to `frame_grid`, is the sampled
+window. A `continue_from` request's `num_frames` counts the frames it returns.
+The returned clip excludes the overlap, whose frames repeat the end of the
+source, so a request for a length on `continue_from_grid` returns exactly that
+many frames. The sampled window of overlap plus returned frames must not exceed
+`max_frames`. With the H3 defaults, a 102-frame request samples a 124-frame
+window and returns 102 frames; the longest continuation returns 340 frames.
+
+The capacity is read from `--additional-config '{"latent_cache_clips": N}'`,
+not from the current store. `0` disables the store, so `support` becomes
+`unsupported`. `persistent` is `true` when `latent_cache_dir` in
+`--additional-config` names a directory and the capacity is not `0`.
+With `--kv-isolate`, `pin_modes` is `["none"]` and `continue_into` is
+`unsupported`; step execution also makes `continue_into` `unsupported`.
+Otherwise `continue_into` is `unknown`: the server refuses it with an
+Open-H3-Regenerate adapter, a fused FastH3 Preview adapter or FastH3 V2
+weights, and tells them apart only while it loads them. A client can still send
+`continue_into` and handle the refusal. Stages that disagree on any of these
+leave the field unknown.
+`/v1/videos` and `/v1/videos/sync` carry the same block, although only an
+asynchronous job can be continued later. Both report `unsupported` when the
+handler does not accept `continue_from`, or when the server runs more than one
+API worker: jobs are process-local, so `/v1/videos` is then disabled and no job
+can be named. The realtime video route leaves continuation unknown.
 
 ### Other operation families
 

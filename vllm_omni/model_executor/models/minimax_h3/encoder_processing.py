@@ -31,6 +31,8 @@ from vllm_omni.model_executor.models.minimax_h3.continuation_request import (
     window_frame_index,
 )
 from vllm_omni.model_executor.models.minimax_h3.long_video import (
+    MINIMAX_H3_FPS,
+    MINIMAX_H3_MIN_OUTPUT_SECONDS,
     check_continuation_conditions,
     max_output_seconds,
     resolve_long_video_mode,
@@ -60,10 +62,6 @@ from vllm_omni.model_executor.models.minimax_h3.timeline_guides import (
 )
 
 logger = init_logger(__name__)
-
-MINIMAX_H3_FPS = 24
-MINIMAX_H3_MIN_OUTPUT_SECONDS = 4.0
-MINIMAX_H3_MAX_OUTPUT_SECONDS = 15.0
 
 
 def _items(value: Any) -> list[Any]:

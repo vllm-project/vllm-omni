@@ -99,11 +99,49 @@ class MaskConstraint(RequestFact):
 
 
 @validated_dataclass(frozen=True)
+class FrameGrid(RequestFact):
+    step: int = Field(gt=0)
+    offset: int = Field(default=0, ge=0)
+
+
+@validated_dataclass(frozen=True)
+class LatentStore(RequestFact):
+    capacity: int | None = Field(default=None, ge=0)
+    persistent: bool | None = None
+
+
+@validated_dataclass(frozen=True)
+class ContinuationConstraint(RequestFact):
+    support: RequestSupport = "unknown"
+    fps: float | None = Field(default=None, gt=0)
+    frame_grid: FrameGrid | None = None
+    min_seconds: float | None = Field(default=None, gt=0)
+    max_seconds: float | None = Field(default=None, gt=0)
+    max_frames: int | None = Field(default=None, gt=0)
+    max_timeline_seconds: float | None = Field(default=None, gt=0)
+    continue_from_grid: FrameGrid | None = None
+    overlap_grid: FrameGrid | None = None
+    default_overlap_frames: int | None = Field(default=None, gt=0)
+    audio_grid_frames: int | None = Field(default=None, gt=0)
+    pin_modes: tuple[str, ...] | None = None
+    return_overlap: RequestSupport = "unknown"
+    continue_into: RequestSupport = "unknown"
+    latent_store: LatentStore = Field(default_factory=LatentStore)
+
+    @model_validator(mode="after")
+    def ordered_seconds(self) -> "ContinuationConstraint":
+        if self.min_seconds is not None and self.max_seconds is not None and self.min_seconds > self.max_seconds:
+            raise ValueError("min_seconds must not exceed max_seconds")
+        return self
+
+
+@validated_dataclass(frozen=True)
 class RequestConstraints(RequestFact):
     inputs: dict[str, InputConstraint] = Field(default_factory=dict)
     required_any_of: tuple[tuple[str, ...], ...] = ()
     parameters: dict[str, ParameterConstraint] = Field(default_factory=dict)
     mask: MaskConstraint | None = None
+    continuation: ContinuationConstraint | None = None
     max_output_pixels: int | None = Field(default=None, gt=0)
 
 

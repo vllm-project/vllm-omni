@@ -13,6 +13,7 @@ from typing import Literal, cast
 
 from fastapi import FastAPI
 from fastapi.routing import APIRoute, APIWebSocketRoute
+from starlette.datastructures import State
 from vllm.logger import init_logger
 
 from vllm_omni.config.endpoint_policy import EndpointRestriction, route_requires_full_pipeline
@@ -151,7 +152,7 @@ def _route_request(
     path: str,
     *,
     stage_count: int,
-    state: object,
+    state: State,
     geometry: ImageGeometry,
     image_limit: int | None,
     native_diffusion: bool,
@@ -167,7 +168,7 @@ def _route_request(
     else:
         request = profile.request
     inputs, parameters = dict(request.inputs), dict(request.parameters)
-    mask = request.mask
+    mask, continuation = request.mask, request.continuation
     if path in {"/v1/images/generations", "/v1/images/edits"}:
         route_parameters = {
             "width": ParameterConstraint(support="supported", type="integer", minimum=1),
@@ -223,11 +224,16 @@ def _route_request(
                 inputs["image"] = image.model_copy(update={"max_count": maximum})
             for role in ("video", "audio", *edit_roles):
                 inputs[role] = InputConstraint(support="unsupported", max_count=0)
+            continuation = None
         elif getattr(handler, "supports_latent_mask_editing", None) is False:
             for role in edit_roles:
                 if role == "source_video" and role in inputs and _supports_video_refinement(handler):
                     continue
                 inputs[role] = InputConstraint(support="unsupported", max_count=0)
+        if continuation is not None and (
+            getattr(handler, "supports_latent_continuation", None) is False or single_api_exposure(state) == "disabled"
+        ):
+            continuation = continuation.model_copy(update={"support": "unsupported"})
     elif path == "/v1/audio/speech":
         parameters["response_format"] = ParameterConstraint(
             support="supported", type="string", enum=("wav", "pcm", "flac", "mp3", "opus")
@@ -242,7 +248,9 @@ def _route_request(
     elif path == "/v1/audio/generate":
         for role in ("audio", "reference_audio", "reference_text", "voice", "image", "video", "instructions"):
             inputs[role] = InputConstraint(support="unsupported", max_count=0)
-    return request.model_copy(update={"inputs": inputs, "parameters": parameters, "mask": mask})
+    return request.model_copy(
+        update={"inputs": inputs, "parameters": parameters, "mask": mask, "continuation": continuation}
+    )
 
 
 class OmniServingCapabilities:

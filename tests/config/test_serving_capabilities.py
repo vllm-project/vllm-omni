@@ -2,9 +2,11 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Model contracts are explicit and owned by deployable pipeline definitions."""
 
+import itertools
 import json
 from dataclasses import asdict, replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from transformers import Qwen3OmniMoeConfig, Qwen3OmniMoeThinkerConfig
@@ -15,13 +17,22 @@ from vllm_omni.config.stage_config import DeployConfig, StageConfig
 from vllm_omni.diffusion.capability_resolvers import MINIMAX_H3_CAPABILITIES, resolve_minimax_h3_capabilities
 from vllm_omni.diffusion.model_metadata import get_diffusion_model_metadata
 from vllm_omni.diffusion.registry import _DIFFUSION_MODELS
+from vllm_omni.errors import OmniClientError
 from vllm_omni.model_executor.models.audex.pipeline import (
     AUDEX_THINKER_ONLY_PIPELINE,
     AUDEX_TTA_PIPELINE,
     AUDEX_TTS_PIPELINE,
 )
 from vllm_omni.model_executor.models.mammoth_moda2.pipeline import MAMMOTH_MODA2_PIPELINE
+from vllm_omni.model_executor.models.minimax_h3.continuation_request import (
+    CONTINUE_INTO,
+    DEFAULT_LATENT_CACHE_CLIPS,
+    LATENT_CACHE_CLIPS_CONFIG,
+    LATENT_CACHE_DIR_CONFIG,
+    resolve_continuation_request,
+)
 from vllm_omni.model_executor.models.minimax_music3.pipeline import MINIMAX_MUSIC3_PIPELINE
+from vllm_omni.request_capabilities import LatentStore
 from vllm_omni.serving_capabilities import (
     OPERATIONS,
     TEXT_TO_IMAGE,
@@ -438,6 +449,188 @@ def test_h3_native_and_modular_models_share_pipeline_declaration():
         assert (
             get_diffusion_model_metadata(architecture).serving_capabilities is MINIMAX_H3_PIPELINE.serving_capabilities
         )
+
+
+def _h3_continuations(declaration):
+    return [profile.request.continuation for profile in declaration.get("video_generation").profiles]
+
+
+def _h3_stages(config_format, options):
+    from vllm_omni.config.config_factory import StageConfigFactory
+    from vllm_omni.model_executor.models.minimax_h3.pipeline import MINIMAX_H3_PIPELINE
+
+    if config_format == "structured_native":
+        return VllmOmniConfig.from_pipeline_config(
+            MINIMAX_H3_PIPELINE,
+            user_deploy_config=DeployConfig(),
+            cli_overrides={"model": "local-checkpoint", **options},
+        ).stage_configs
+    if config_format == "structured_generic":
+        return StageConfigFactory.create_typed_default_diffusion(
+            "local-checkpoint", {"model_class_name": "MiniMaxH3Pipeline", **options}
+        ).stage_configs
+    return [StageConfig(0, "diffusion", yaml_engine_args=options).to_omegaconf()]
+
+
+def test_h3_continuation_geometry_describes_the_request_validator():
+    from vllm_omni.diffusion.models.minimax_h3.time_request import MINIMAX_H3_SHAPE_PLANNER
+    from vllm_omni.model_executor.models.minimax_h3.encoder_processing import resolve_minimax_h3_shape
+
+    continuations = _h3_continuations(MINIMAX_H3_CAPABILITIES)
+    assert len(continuations) == 3 and all(item == continuations[0] for item in continuations)
+    continuation = continuations[0]
+    assert continuation.support == "supported"
+    grid, fps, overlap = continuation.frame_grid, continuation.fps, continuation.default_overlap_frames
+    longest = continuation.max_frames
+    assert longest == next(
+        frames for frames in itertools.count(grid.offset, grid.step) if frames >= continuation.max_seconds * fps
+    )
+
+    def window(num_frames, **extra):
+        sampling = SimpleNamespace(
+            fps=fps, num_frames=num_frames, height=768, width=1344, extra_args={"aspect_ratio": "16:9", **extra}
+        )
+        try:
+            return resolve_minimax_h3_shape("t2va", sampling, None)[2]
+        except OmniClientError:
+            return None
+
+    assert {window(frames) for frames in range(2, 2 * longest)} - {None} == {
+        frames for frames in range(grid.offset, longest + 1, grid.step) if frames >= continuation.min_seconds * fps
+    }
+    new = continuation.continue_from_grid
+    for frames in range(2, 2 * longest):
+        returned = next(n for n in itertools.count(grid.offset, grid.step) if n >= frames) - grid.offset
+        assert returned % new.step == new.offset
+        legal = frames >= continuation.min_seconds * fps and overlap + returned <= longest
+        assert window(frames, continue_from="clip") == (overlap + returned if legal else None)
+
+    accepted = set()
+    for frames in range(-2 * grid.step, 4 * grid.step):
+        try:
+            resolve_continuation_request({"continue_from": "clip", "continue_overlap_frames": frames})
+        except OmniClientError:
+            continue
+        accepted.add(frames)
+    assert accepted == set(range(continuation.overlap_grid.offset, 4 * grid.step, continuation.overlap_grid.step))
+    assert overlap in accepted
+    rate = MINIMAX_H3_SHAPE_PLANNER.audio_latent_t(1.0)
+    assert continuation.audio_grid_frames == min(
+        frames for frames in range(1, int(fps) + 1) if frames * rate % fps == 0
+    )
+
+
+@pytest.mark.parametrize(
+    "clips,capacity,support",
+    [(None, DEFAULT_LATENT_CACHE_CLIPS, "supported"), (4, 4, "supported"), (0, 0, "unsupported")],
+)
+@pytest.mark.parametrize("config_format", ["legacy", "structured_native", "structured_generic"])
+def test_h3_continuation_store_follows_the_resolved_latent_cache_size(clips, capacity, support, config_format):
+    options: dict[str, object] = {"task_type": "t2va"}
+    if clips is not None:
+        options["additional_config"] = {LATENT_CACHE_CLIPS_CONFIG: clips}
+    stages = _h3_stages(config_format, options)
+    for continuation in _h3_continuations(resolve_minimax_h3_capabilities(MINIMAX_H3_CAPABILITIES, stages)):
+        assert continuation.support == support
+        assert continuation.latent_store == LatentStore(capacity=capacity, persistent=False)
+
+
+def test_h3_conflicting_latent_cache_sizes_leave_capacity_unknown():
+    stages = [{"diffusion_config": {"additional_config": {LATENT_CACHE_CLIPS_CONFIG: clips}}} for clips in (4, 8)]
+    for continuation in _h3_continuations(resolve_minimax_h3_capabilities(MINIMAX_H3_CAPABILITIES, stages)):
+        assert continuation.support == "supported"
+        assert continuation.latent_store == LatentStore(persistent=False)
+
+
+@pytest.mark.parametrize(
+    "config,persistent",
+    [
+        ({}, False),
+        ({LATENT_CACHE_DIR_CONFIG: "/latents"}, True),
+        ({LATENT_CACHE_DIR_CONFIG: "/latents", LATENT_CACHE_CLIPS_CONFIG: 0}, False),
+        ({LATENT_CACHE_DIR_CONFIG: "latents"}, None),
+    ],
+)
+@pytest.mark.parametrize("config_format", ["legacy", "structured_native", "structured_generic"])
+def test_h3_continuation_store_is_persistent_with_a_latent_cache_dir(config_format, config, persistent):
+    stages = _h3_stages(config_format, {"task_type": "t2va", "additional_config": config})
+    for continuation in _h3_continuations(resolve_minimax_h3_capabilities(MINIMAX_H3_CAPABILITIES, stages)):
+        assert continuation.latent_store.persistent is persistent
+
+
+@pytest.mark.parametrize(
+    "mode,pin_modes,continue_into",
+    [
+        ({}, ("none", "video", "all"), "unknown"),
+        ({"step_execution": True}, ("none", "video", "all"), "unsupported"),
+        ({"kv_isolate": True}, ("none",), "unsupported"),
+    ],
+)
+@pytest.mark.parametrize("config_format", ["legacy", "structured_native", "structured_generic"])
+def test_h3_continuation_options_follow_the_execution_mode(config_format, mode, pin_modes, continue_into):
+    stages = _h3_stages(config_format, {"task_type": "t2va", **mode})
+    for continuation in _h3_continuations(resolve_minimax_h3_capabilities(MINIMAX_H3_CAPABILITIES, stages)):
+        assert (continuation.pin_modes, continuation.return_overlap, continuation.continue_into) == (
+            pin_modes,
+            "supported",
+            continue_into,
+        )
+
+
+@pytest.mark.parametrize(
+    "config_format,options",
+    [
+        *(
+            (config_format, {"lora_path": path})
+            for config_format in ("legacy", "structured_native", "structured_generic")
+            for path in ("/adapters/h3.safetensors", ["/adapters/h3.safetensors"])
+        ),
+        ("legacy", {"model_class_name": "MiniMaxH3ModularPipeline"}),
+        ("structured_generic", {"model_class_name": "MiniMaxH3ModularPipeline"}),
+    ],
+)
+def test_h3_weights_read_at_load_leave_continue_into_unknown(config_format, options):
+    stages = _h3_stages(config_format, {"task_type": "t2va", **options})
+    for continuation in _h3_continuations(resolve_minimax_h3_capabilities(MINIMAX_H3_CAPABILITIES, stages)):
+        assert (continuation.pin_modes, continuation.continue_into) == (("none", "video", "all"), "unknown")
+    stages = _h3_stages(config_format, {"task_type": "t2va", "step_execution": True, **options})
+    for continuation in _h3_continuations(resolve_minimax_h3_capabilities(MINIMAX_H3_CAPABILITIES, stages)):
+        assert continuation.continue_into == "unsupported"
+
+
+def test_h3_fasth3_checkpoint_on_the_split_pipeline_leaves_continue_into_unknown(tmp_path):
+    from vllm_omni.model_executor.models.minimax_h3.checkpoint import is_minimax_h3_modular
+
+    for name in ("modular_model_index.json", "fastvideo_inference.json"):
+        (tmp_path / name).write_text("{}")
+    assert is_minimax_h3_modular(str(tmp_path))
+    stages = _h3_stages("structured_native", {"task_type": "t2va", "model": str(tmp_path)})
+    for continuation in _h3_continuations(resolve_minimax_h3_capabilities(MINIMAX_H3_CAPABILITIES, stages)):
+        assert (continuation.pin_modes, continuation.continue_into) == (("none", "video", "all"), "unknown")
+
+
+def test_h3_conflicting_execution_modes_leave_the_options_unknown():
+    stages = [{"diffusion_config": {"kv_isolate": flag, "step_execution": flag}} for flag in (False, True)]
+    for continuation in _h3_continuations(resolve_minimax_h3_capabilities(MINIMAX_H3_CAPABILITIES, stages)):
+        assert (continuation.pin_modes, continuation.continue_into) == (None, "unknown")
+
+
+def test_h3_declared_continuation_options_are_the_ones_the_model_accepts():
+    from vllm_omni.diffusion.models.minimax_h3.continuation import (
+        resolve_continuation_pin,
+        resolve_continue_return_overlap,
+    )
+
+    continuation = _h3_continuations(MINIMAX_H3_CAPABILITIES)[0]
+    chained = {"continue_from": "clip"}
+    for pin in continuation.pin_modes:
+        assert resolve_continuation_pin({**chained, "continuation_pin": pin}, continuation=None) == pin
+    with pytest.raises(OmniClientError, match="continuation_pin must be one of"):
+        resolve_continuation_pin({**chained, "continuation_pin": "audio"}, continuation=None)
+    assert continuation.return_overlap == "supported"
+    assert resolve_continue_return_overlap({**chained, "continue_return_overlap": True}) is True
+    assert continuation.continue_into == "unknown"
+    assert resolve_continuation_request({CONTINUE_INTO: "clip"}, CONTINUE_INTO).source == "clip"
 
 
 def test_cosmos_common_modes_and_worker_only_scheduler_limits():

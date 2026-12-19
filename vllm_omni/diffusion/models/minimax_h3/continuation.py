@@ -17,6 +17,7 @@ from vllm.logger import init_logger
 
 from vllm_omni.errors import OmniClientError
 from vllm_omni.model_executor.models.minimax_h3.continuation_request import (
+    CONTINUATION_PINS,
     CONTINUE_INTO,
     resolve_continuation_request,
 )
@@ -101,9 +102,6 @@ def resolve_continuation(extra: Mapping[str, Any], *, task: str, step_execution:
     if not 107 <= window <= 345 or overlap >= window:
         raise OmniClientError("MiniMax H3 continuation window must be 107..345 frames and exceed its overlap")
     return window, overlap
-
-
-CONTINUATION_PINS = ("none", "video", "all")
 
 
 def resolve_continuation_pin(extra: Mapping[str, Any], *, continuation: tuple[int, int] | None) -> str:

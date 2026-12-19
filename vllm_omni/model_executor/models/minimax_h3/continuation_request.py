@@ -26,10 +26,14 @@ CONTINUE_FROM = "continue_from"
 CONTINUE_INTO = "continue_into"
 CONTINUE_OVERLAP_FRAMES = "continue_overlap_frames"
 DEFAULT_CONTINUE_OVERLAP_FRAMES = 22
+CONTINUATION_PINS = ("none", "video", "all")
+LATENT_CACHE_CLIPS_CONFIG = "latent_cache_clips"
+DEFAULT_LATENT_CACHE_CLIPS = 16
 LATENT_CACHE_DIR_CONFIG = "latent_cache_dir"
 # The hidden overlap sits on the 17n+5 grid, so the new frames after it come in
 # whole 17-frame groups of five latents each.
-_NEW_FRAME_GROUP = 17
+NEW_FRAME_GROUP = 17
+FRAME_GRID_OFFSET = 5
 _PERSISTED_KEY = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
 
 
@@ -46,7 +50,12 @@ def resolve_continuation_request(extra: Mapping[str, Any], key: str = CONTINUE_F
     if not isinstance(source, str) or not source:
         raise OmniClientError(f"MiniMax H3 {key} must be a non-empty video id")
     overlap = extra.get(CONTINUE_OVERLAP_FRAMES, DEFAULT_CONTINUE_OVERLAP_FRAMES)
-    if isinstance(overlap, bool) or not isinstance(overlap, int) or overlap < 5 or overlap % 17 != 5:
+    if (
+        isinstance(overlap, bool)
+        or not isinstance(overlap, int)
+        or overlap < FRAME_GRID_OFFSET
+        or overlap % NEW_FRAME_GROUP != FRAME_GRID_OFFSET
+    ):
         raise OmniClientError("MiniMax H3 continue_overlap_frames must be an integer on the 17n+5 frame grid")
     return ContinuationRequest(source, overlap)
 
@@ -72,7 +81,7 @@ def persisted_clip_path(directory: Path | None, key: object, suffix: str = ".pt"
 
 def continuation_output_frames(requested_frames: int) -> int:
     """The returned clip length nearest to the request: whole groups after the hidden overlap."""
-    return _NEW_FRAME_GROUP * max(1, round(requested_frames / _NEW_FRAME_GROUP))
+    return NEW_FRAME_GROUP * max(1, round(requested_frames / NEW_FRAME_GROUP))
 
 
 def window_frame_index(index: int, overlap_frames: int) -> int:

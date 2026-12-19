@@ -22,6 +22,8 @@ from vllm_omni.entrypoints.openai.tts_adapters.minimax_music3 import MiniMaxMusi
 from vllm_omni.entrypoints.openai.tts_adapters.qwen3_tts import Qwen3TTSAdapter
 from vllm_omni.entrypoints.openai.tts_adapters.yue2 import Yue2Adapter
 from vllm_omni.request_capabilities import (
+    ContinuationConstraint,
+    FrameGrid,
     ImageGeometry,
     InputConstraint,
     ParameterConstraint,
@@ -198,6 +200,31 @@ def test_unknown_realtime_video_keeps_input_evidence_and_transport_limits(image_
     assert request.inputs["first_frame"].support == "unknown"
     for role in ("video", "audio", "last_frame", "source_video", "video_noise_mask", "audio_noise_mask"):
         assert request.inputs[role] == InputConstraint(support="unsupported", max_count=0)
+
+
+@pytest.mark.parametrize("api_server_count", [None, 1, 2])
+@pytest.mark.parametrize("flag", [True, False, None])
+def test_video_continuation_needs_handler_support_and_one_api_worker(flag, api_server_count):
+    profile = _profile("MiniMaxH3Pipeline", "video_generation", "image_to_video")
+    declared = profile.request.continuation
+    handler = SimpleNamespace(supports_latent_continuation=flag)
+    state = SimpleNamespace(openai_serving_video=handler, api_server_count=api_server_count)
+    unsupported = flag is False or api_server_count == 2
+    expected = declared.model_copy(update={"support": "unsupported"}) if unsupported else declared
+    for path in ("/v1/videos", "/v1/videos/sync"):
+        assert _route(profile, path, state=state).continuation == expected
+    assert _route(profile, "/v1/realtime/video", state=state).continuation is None
+    assert profile.request.continuation is declared
+    assert _route(_profile("WanPipeline", "video_generation", "text_to_video"), "/v1/videos").continuation is None
+
+
+def test_continuation_facts_round_trip_and_reject_invalid_geometry():
+    declared = _profile("MiniMaxH3Pipeline", "video_generation", "text_to_video").request.continuation
+    assert ContinuationConstraint.model_validate(json.loads(json.dumps(asdict(declared)))) == declared
+    with pytest.raises(ValidationError):
+        ContinuationConstraint(min_seconds=2.0, max_seconds=1.0)
+    with pytest.raises(ValidationError):
+        FrameGrid(step=0, offset=5)
 
 
 def test_unknown_nonvideo_projection_is_unchanged():

@@ -33,7 +33,12 @@ import torch.distributed as dist
 from vllm.logger import init_logger
 
 from vllm_omni.errors import OmniClientError
-from vllm_omni.model_executor.models.minimax_h3.continuation_request import ContinuationRequest, persisted_clip_path
+from vllm_omni.model_executor.models.minimax_h3.continuation_request import (
+    DEFAULT_LATENT_CACHE_CLIPS,
+    LATENT_CACHE_CLIPS_CONFIG,
+    ContinuationRequest,
+    persisted_clip_path,
+)
 from vllm_omni.model_executor.models.minimax_h3.long_video import MINIMAX_H3_MAX_CONTINUATION_SECONDS
 
 from .continuation import LatentPrefix, LatentSuffix, _audio_t, _video_t
@@ -41,9 +46,6 @@ from .continuation import LatentPrefix, LatentSuffix, _audio_t, _video_t
 logger = init_logger(__name__)
 
 LATENT_CACHE_KEY = "latent_cache_key"
-# ``--additional-config`` key for the cache size in clips; 0 disables it.
-LATENT_CACHE_CLIPS_CONFIG = "latent_cache_clips"
-DEFAULT_LATENT_CACHE_CLIPS = 16
 _FORMAT = 1
 _VIDEO_CHANNELS = 24
 _AUDIO_CHANNELS = 32
