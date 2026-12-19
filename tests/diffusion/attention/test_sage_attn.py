@@ -31,6 +31,9 @@ def isolated_compiler_cache():
 
 @pytest.fixture
 def sage_backend(monkeypatch):
+    from vllm_omni.platforms import current_omni_platform
+
+    monkeypatch.setattr(current_omni_platform, "is_xpu", lambda: False)
     package = types.ModuleType("sageattention")
     package.__spec__ = ModuleSpec("sageattention", loader=None)
     setattr(package, "sageattn", lambda *args, **kwargs: pytest.fail("unexpected Sage kernel call"))
@@ -391,3 +394,188 @@ def test_sage_strategy_constructs_and_preserves_mask_rejection(sage_backend, mon
     else:
         package.sageattn = lambda q, k, v, **kwargs: q + k + v
         torch.testing.assert_close(impl.forward_cuda(q, q, q), 3 * q)
+
+
+@pytest.fixture
+def xpu_deepklox_sage_backend(sage_backend, monkeypatch):
+    backend, _ = sage_backend
+    pkg = types.ModuleType("deepklox")
+    pkg.__spec__ = ModuleSpec("deepklox", loader=None)
+    setattr(pkg, "sageattn", lambda *args, **kwargs: pytest.fail("unexpected DeepKLOX Sage kernel call"))
+    c_mod = types.ModuleType("deepklox._C")
+    setattr(c_mod, "sageattn_v2", lambda *args, **kwargs: None)
+    setattr(pkg, "_C", c_mod)
+    monkeypatch.setitem(sys.modules, "deepklox", pkg)
+    monkeypatch.setattr(backend, "xpu_deepklox_sageattn", getattr(pkg, "sageattn"))
+    monkeypatch.setattr(backend, "_sage_xpu_kernel_variant", lambda query: backend._XPU_DEEPKLOX_SAGE_V2_KERNEL_VARIANT)
+    monkeypatch.setattr(backend.SageAttentionImpl, "_should_use_xpu_deepklox", lambda self, query: True)
+    return backend, pkg
+
+
+@pytest.mark.parametrize("head_size", [64, 128, 256])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("causal", [False, True])
+def test_xpu_deepklox_sage_v2_mxfp8_dispatch_and_compile(xpu_deepklox_sage_backend, tmp_path, head_size, dtype, causal):
+    backend, pkg = xpu_deepklox_sage_backend
+    marker = tmp_path / "deepklox_kernel"
+    marker.write_text("loaded")
+    calls = []
+
+    def kernel(
+        q,
+        k,
+        v,
+        *,
+        tensor_layout,
+        is_causal,
+        sm_scale,
+        smooth_k,
+        precision,
+        return_lse,
+        smooth_v,
+        qk_rotation,
+        rotation_seed,
+    ):
+        assert marker.read_text() == "loaded"
+        # DeepKLOX requires exact canonical NHD strides (S*H*D, H*D, D, 1).
+        for tensor in (q, k, v):
+            _, s, h, d = tensor.shape
+            assert tensor.stride() == (s * h * d, h * d, d, 1)
+        assert q.dtype == dtype and k.dtype == dtype and v.dtype == dtype
+        calls.append(
+            (tensor_layout, is_causal, sm_scale, smooth_k, precision, return_lse, smooth_v, qk_rotation, rotation_seed)
+        )
+        # Exercise GQA expansion when kv heads < q heads.
+        repeat = q.shape[2] // k.shape[2]
+        k_rep = k.repeat_interleave(repeat, dim=2)
+        v_rep = v.repeat_interleave(repeat, dim=2)
+        return _reference_attention_nhd(q, k_rep, v_rep, is_causal=is_causal, scale=sm_scale)
+
+    pkg.sageattn = kernel
+    scale = 0.17
+    qk_rotation = "rh128" if head_size == 128 else "auto"
+    impl = backend.SageAttentionImpl(
+        num_heads=4,
+        head_size=head_size,
+        softmax_scale=scale,
+        causal=causal,
+        num_kv_heads=2,
+        backend_kwargs={
+            "sage_qk_rotation": qk_rotation,
+            "sage_smooth_v": False,
+            "sage_rotation_seed": 99,
+        },
+    )
+    # Transposed Q exercises non-canonical NHD stride packing; B=1 sliced K/V
+    # exercises exact dim-0 stride packing even when is_contiguous() is True.
+    q = torch.randn(1, 4, 8, head_size, dtype=dtype).transpose(1, 2)
+    k = torch.randn(1, 12, 2, head_size, dtype=dtype)[:, :8]
+    v = torch.randn(1, 12, 2, head_size, dtype=dtype)[:, :8]
+    assert k.is_contiguous() and k.stride(0) == 12 * 2 * head_size
+
+    expected = impl.forward_xpu(q, k, v)
+    compiled = torch.compile(impl.forward_xpu, fullgraph=True)
+    actual = compiled(q, k, v)
+
+    assert actual.dtype == dtype
+    assert actual.is_contiguous()
+    torch.testing.assert_close(actual, expected)
+    assert calls == [("NHD", causal, scale, False, "mxfp8", False, False, qk_rotation, 99)] * 2
+
+    if head_size == 128 and dtype == torch.bfloat16 and not causal:
+        checks = torch.library.opcheck(
+            backend._xpu_deepklox_sage_attention_op.default,
+            (q, k, v, causal, scale, False, qk_rotation, 99),
+            test_utils=("test_schema", "test_faketensor"),
+        )
+        assert all(value == "SUCCESS" for value in checks.values())
+
+
+def test_xpu_deepklox_sage_v2_valid_kv_prefix_packs_strides(xpu_deepklox_sage_backend):
+    backend, pkg = xpu_deepklox_sage_backend
+    seen_kv_lens = []
+
+    def kernel(q, k, v, **kwargs):
+        for tensor in (q, k, v):
+            _, s, h, d = tensor.shape
+            assert tensor.stride() == (s * h * d, h * d, d, 1)
+        seen_kv_lens.append((k.shape[1], v.shape[1]))
+        return _reference_attention_nhd(q, k, v, is_causal=kwargs["is_causal"], scale=kwargs["sm_scale"])
+
+    pkg.sageattn = kernel
+    torch.manual_seed(0)
+    q, k, v = [torch.randn(1, 12, 4, 64, dtype=torch.bfloat16) for _ in range(3)]
+    impl = backend.SageAttentionImpl(4, 64, 0.125)
+    metadata = AttentionMetadata(extra={"valid_kv_length": 9})
+
+    output = impl.forward_xpu(q, k, v, metadata)
+    assert seen_kv_lens == [(9, 9)]
+    key_padding_mask = (torch.arange(12) < 9)[None, None, None, :]
+    expected = _reference_attention_nhd(q, k, v, is_causal=False, scale=0.125, attn_mask=key_padding_mask)
+    torch.testing.assert_close(output, expected)
+
+
+def test_xpu_deepklox_sage_v2_validation_and_missing_dep(xpu_deepklox_sage_backend, monkeypatch):
+    backend, _ = xpu_deepklox_sage_backend
+
+    with pytest.raises(ValueError, match="requires head_size=128"):
+        backend.SageAttentionImpl(4, 64, 0.125, backend_kwargs={"sage_qk_rotation": "rh128"})
+
+    impl = backend.SageAttentionImpl(4, 64, 0.125)
+    q_f32, k_f32, v_f32 = [torch.randn(1, 8, 4, 64, dtype=torch.float32) for _ in range(3)]
+    with pytest.raises(ValueError, match="float16 or bfloat16"):
+        impl.forward_xpu(q_f32, k_f32, v_f32)
+
+    q_96, k_96, v_96 = [torch.randn(1, 8, 4, 96, dtype=torch.bfloat16) for _ in range(3)]
+    with pytest.raises(ValueError, match=r"supports head sizes \[64, 128, 256\]"):
+        impl.forward_xpu(q_96, k_96, v_96)
+
+    q_gqa = torch.randn(1, 8, 5, 64, dtype=torch.bfloat16)
+    k_gqa = torch.randn(1, 8, 2, 64, dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="multiple of KV heads"):
+        impl.forward_xpu(q_gqa, k_gqa, k_gqa)
+
+    monkeypatch.setattr(backend, "xpu_deepklox_sageattn", None)
+    q_bf16, k_bf16, v_bf16 = [torch.randn(1, 8, 4, 64, dtype=torch.bfloat16) for _ in range(3)]
+    result = impl.resolve_execution_path(ExecutionContext(platform="xpu"), q_bf16, k_bf16, v_bf16, None)
+    assert result.support.status is SupportStatus.UNSUPPORTED
+    assert "deepklox" in result.support.reason
+    with pytest.raises(ImportError, match="requires DeepKLOX"):
+        impl.forward_xpu(q_bf16, k_bf16, v_bf16)
+
+
+@pytest.mark.parametrize("head_size", [64, 128, 256])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("causal", [False, True])
+def test_xpu_deepklox_sage_v2_execution_path_contract(xpu_deepklox_sage_backend, head_size, dtype, causal):
+    backend, _ = xpu_deepklox_sage_backend
+    impl = backend.SageAttentionImpl(4, head_size, 0.17, causal=causal, num_kv_heads=2)
+    q = torch.empty(1, 12, 4, head_size, dtype=dtype)
+    k = torch.empty(1, 12, 2, head_size, dtype=dtype)
+    v = torch.empty(1, 12, 2, head_size, dtype=dtype)
+    context = ExecutionContext(platform="xpu", require_fullgraph=True)
+
+    result = impl.resolve_execution_path(context, q, k, v, None)
+    assert result.backend == "SAGE_ATTN" and result.path == "sage_dense"
+    assert result.kernel_variant == backend._XPU_DEEPKLOX_SAGE_V2_KERNEL_VARIANT
+    assert result.support.status is SupportStatus.SUPPORTED
+    assert result.compilation_mode is CompilationMode.CUSTOM_OP
+    assert result.requested_support(context).status is SupportStatus.SUPPORTED
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"paged_kv": True},
+        {"parallel_strategy": ParallelStrategy.ULYSSES},
+        {"parallel_strategy": ParallelStrategy.RING},
+        {"outer_boundaries": frozenset({OuterBoundary.HSDP})},
+    ],
+)
+def test_xpu_deepklox_sage_v2_unmigrated_contexts(xpu_deepklox_sage_backend, change):
+    backend, _ = xpu_deepklox_sage_backend
+    impl = backend.SageAttentionImpl(4, 128, 0.17)
+    context = replace(ExecutionContext(platform="xpu", require_fullgraph=True), **change)
+    result = impl.resolve_execution_path(context, *_contract_inputs(head_size=128), None)
+    assert result.support.status is SupportStatus.UNMIGRATED
+    assert result.requested_support(context).status is SupportStatus.UNSUPPORTED

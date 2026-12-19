@@ -263,6 +263,116 @@ class TestAttentionSpec:
         with pytest.raises(ValueError):
             AttentionSpec(backend="SPARGE_ATTN", sparge=sparge)
 
+    def test_sage_serialized_with_overrides(self):
+        spec = AttentionSpec(
+            backend="SAGE_ATTN",
+            sage={
+                "qk_rotation": "rh128",
+                "smooth_v": False,
+                "rotation_seed": 7,
+            },
+        )
+        assert spec.backend_kwargs() == {
+            "sage_qk_rotation": "rh128",
+            "sage_smooth_v": False,
+            "sage_rotation_seed": 7,
+        }
+
+    def test_sage_defaults_are_applied_by_backend(self):
+        spec = AttentionSpec(backend="SAGE_ATTN")
+        assert spec.sage is None
+        assert spec.backend_kwargs() is None
+        assert AttentionSpec(backend="SAGE_ATTN", sage={}).backend_kwargs() == {
+            "sage_qk_rotation": "auto",
+            "sage_smooth_v": True,
+            "sage_rotation_seed": 42,
+        }
+
+    def test_sage_rejected_for_other_backend(self):
+        with pytest.raises(ValueError, match="only supported by the SAGE_ATTN"):
+            AttentionSpec(backend="TORCH_SDPA", sage={"smooth_v": False})
+
+    @pytest.mark.parametrize(
+        "sage",
+        [
+            {"qk_rotation": "fp8"},
+            {"qk_rotation": 123},
+            {"smooth_v": "true"},
+            {"smooth_v": 1},
+            {"rotation_seed": True},
+            {"rotation_seed": "42"},
+            {"rotation_seed": 1.5},
+        ],
+    )
+    def test_sage_invalid_values(self, sage):
+        with pytest.raises(ValueError):
+            AttentionSpec(backend="SAGE_ATTN", sage=sage)
+
+    def test_sage_v3_defaults_serialized_for_sage_attn3(self):
+        spec = AttentionSpec(backend="SAGE_ATTN_3")
+        assert spec.sage is None
+        assert spec.backend_kwargs() is None
+        assert AttentionSpec(backend="SAGE_ATTN_3", sage={}).backend_kwargs() == {
+            "sage_variant": "hybrid",
+            "sage_hmt": False,
+        }
+
+    def test_sage_v3_serialized_with_overrides(self):
+        spec = AttentionSpec(backend="SAGE_ATTN_3", sage={"variant": "HYBRID", "hmt": True})
+        assert spec.sage is not None
+        assert spec.sage.variant == "hybrid"
+        assert spec.sage.bf16_scores is False
+        assert spec.backend_kwargs() == {"sage_variant": "hybrid", "sage_hmt": True}
+
+    def test_sage_v3_pure_serializes_bf16_scores(self):
+        spec = AttentionSpec(
+            backend="SAGE_ATTN_3",
+            sage={"variant": "PURE", "hmt": True, "bf16_scores": True},
+        )
+        assert spec.sage is not None
+        assert spec.sage.variant == "pure"
+        assert spec.sage.bf16_scores is True
+        assert spec.backend_kwargs() == {
+            "sage_variant": "pure",
+            "sage_hmt": True,
+            "sage_bf16_scores": True,
+        }
+        defaults = AttentionSpec(backend="SAGE_ATTN_3", sage={"variant": "pure"}).backend_kwargs()
+        assert defaults == {"sage_variant": "pure", "sage_hmt": False, "sage_bf16_scores": False}
+
+    def test_sage_serialization_filters_backend_specific_fields(self):
+        v2 = AttentionSpec(
+            backend="SAGE_ATTN",
+            sage={"qk_rotation": "none", "hmt": True, "variant": "hybrid", "bf16_scores": True},
+        ).backend_kwargs()
+        assert v2 == {"sage_qk_rotation": "none", "sage_smooth_v": True, "sage_rotation_seed": 42}
+        v3 = AttentionSpec(
+            backend="SAGE_ATTN_3",
+            sage={
+                "qk_rotation": "rh128",
+                "smooth_v": False,
+                "rotation_seed": 7,
+                "hmt": True,
+                "bf16_scores": True,
+            },
+        ).backend_kwargs()
+        assert v3 == {"sage_variant": "hybrid", "sage_hmt": True}
+
+    @pytest.mark.parametrize("variant", ["phhybrid", "unknown", 123, None])
+    def test_sage_v3_invalid_variant(self, variant):
+        with pytest.raises(ValueError):
+            AttentionSpec(backend="SAGE_ATTN_3", sage={"variant": variant})
+
+    @pytest.mark.parametrize("hmt", ["true", 1, None])
+    def test_sage_v3_invalid_hmt(self, hmt):
+        with pytest.raises(ValueError):
+            AttentionSpec(backend="SAGE_ATTN_3", sage={"hmt": hmt})
+
+    @pytest.mark.parametrize("bf16_scores", ["true", 1, None])
+    def test_sage_v3_invalid_bf16_scores(self, bf16_scores):
+        with pytest.raises(ValueError):
+            AttentionSpec(backend="SAGE_ATTN_3", sage={"variant": "pure", "bf16_scores": bf16_scores})
+
     def test_block_sparse_defaults_applied_when_backend_selected(self):
         spec = AttentionSpec(backend="RAINFUSION_ATTN")
         assert spec.block_sparse.sparsity == 0.8
@@ -549,6 +659,31 @@ class TestAttentionConfig:
         roles: dict[str, Any] = {"wan": {"self": spec}} if nested else {"wan.self": spec}
         config = AttentionConfig(per_role=roles)
         assert config.per_role["wan.self"].backend_kwargs() == {"sparge_topk": 0.25}
+
+    @pytest.mark.parametrize("nested", [False, True])
+    def test_sage_config_in_per_role_mapping(self, nested):
+        spec = {"backend": "SAGE_ATTN", "sage": {"qk_rotation": "none", "smooth_v": False, "rotation_seed": 11}}
+        roles: dict[str, Any] = {"wan": {"self": spec}} if nested else {"wan.self": spec}
+        config = AttentionConfig(per_role=roles)
+        assert config.per_role["wan.self"].backend_kwargs() == {
+            "sage_qk_rotation": "none",
+            "sage_smooth_v": False,
+            "sage_rotation_seed": 11,
+        }
+
+    @pytest.mark.parametrize("nested", [False, True])
+    def test_sage_v3_config_in_per_role_mapping(self, nested):
+        spec = {
+            "backend": "SAGE_ATTN_3",
+            "sage": {"variant": "pure", "hmt": True, "bf16_scores": True},
+        }
+        roles: dict[str, Any] = {"wan": {"self": spec}} if nested else {"wan.self": spec}
+        config = AttentionConfig(per_role=roles)
+        assert config.per_role["wan.self"].backend_kwargs() == {
+            "sage_variant": "pure",
+            "sage_hmt": True,
+            "sage_bf16_scores": True,
+        }
 
     def test_constructor_normalizes_auto_to_unset(self):
         config = AttentionConfig(
