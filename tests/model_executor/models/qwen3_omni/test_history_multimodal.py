@@ -20,6 +20,7 @@ from tests.model_executor.models.qwen3_omni.test_history_policy import (
 )
 from vllm_omni.engine.duplex.plugin import DuplexInputCapacityError
 from vllm_omni.engine.duplex.session.visual_history import VisualWork
+from vllm_omni.engine.duplex.visual_memory import EncodedVisualImage
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -162,7 +163,7 @@ async def test_visual_failure_retains_sources_edit_revokes_and_append_does_not()
 
 
 @pytest.mark.asyncio
-async def test_visual_capacity_shrinks_batch_without_retiring_unprocessed_frames():
+async def test_shrinking_visual_batch_preserves_unprocessed_frames_without_redecoding(mocker):
     owner = runtime(max_dialogue_summary_tokens=64, recent_messages=2)
     state = owner.create_state()
     owner.processor.image_tokens = 1000
@@ -177,8 +178,11 @@ async def test_visual_capacity_shrinks_batch_without_retiring_unprocessed_frames
             *text_history(4),
         ],
     )
+    decode = mocker.spy(EncodedVisualImage, "decode")
     first = await owner.prepare(state)
-    assert len(first.prompt["multi_modal_data"]["image"]) == 1
+    assert decode.call_count == len({id(call.args[0]) for call in decode.call_args_list})
+    (frame,) = first.prompt["multi_modal_data"]["image"]
+    assert frame.getpixel((0, 0)) == (255, 0, 0)
     assert len(state.visual.memory.pending) == 2
     assert owner.apply(state, first, completion("red object"))
     assert state.visual.covered == 1 and len(state.visual.memory.pending) == 1

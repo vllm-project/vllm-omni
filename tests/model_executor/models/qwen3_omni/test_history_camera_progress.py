@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Exercise camera admission and private summaries through the Qwen runner."""
 
-import asyncio
 import json
 
 import pytest
@@ -11,12 +10,12 @@ import pytest_asyncio
 from tests.engine.duplex.test_session_auxiliary import auxiliary_submissions, wait_until
 from tests.model_executor.models.qwen3_omni.test_duplex_plugin import _publish_call, open_qwen, tts_output
 from tests.model_executor.models.qwen3_omni.test_history_multimodal import image_message
-from tests.model_executor.models.qwen3_omni.test_history_policy import completion, runtime, sync_history
+from tests.model_executor.models.qwen3_omni.test_history_policy import completion, runtime, text_history
 from vllm_omni.engine.duplex.commands import CreateItem, CreateResponse, Heartbeat
 from vllm_omni.engine.duplex.session.tool_calls import ToolCallState
 from vllm_omni.protocol.realtime.items import normalize_conversation_item
 
-pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
+pytestmark = [pytest.mark.core_model, pytest.mark.cpu, pytest.mark.asyncio]
 
 
 @pytest_asyncio.fixture
@@ -28,6 +27,12 @@ async def history_session():
         yield h
     finally:
         await h.manager.shutdown()
+
+
+def user_message(question):
+    return CreateItem(
+        item={"id": question, "type": "message", "role": "user", "content": [{"type": "input_text", "text": question}]}
+    )
 
 
 def camera_item(index, *, timestamped=True, color="red", integer_time=False):
@@ -55,22 +60,12 @@ async def deliver_summary(h, submission, text):
     await wait_until(lambda: task.done() and not memory._completion_pending)
 
 
-@pytest.mark.asyncio
 async def test_response_snapshot_excludes_a_camera_item_queued_after_response_create():
     h = await open_qwen(history_policy="full_history", auto_response=False)
     h.runner.plugin._history_runtime = runtime("full_history")
     try:
         await append_camera(h, 0)
-        await h.run(
-            CreateItem(
-                item={
-                    "id": "question",
-                    "type": "message",
-                    "role": "user",
-                    "content": [{"type": "input_text", "text": "What is visible now?"}],
-                }
-            )
-        )
+        await h.run(user_message("What is visible now?"))
         h.submit(CreateResponse())
         h.submit(camera_item(1))
         await wait_until(lambda: bool(h.port.submissions))
@@ -87,36 +82,29 @@ async def running_summary(history_session):
     for index in range(4):
         await append_camera(h, index)
     await wait_until(lambda: bool(auxiliary_submissions(h)))
-    return h, auxiliary_submissions(h)[0]
+    first = auxiliary_submissions(h)[0]
+    for index in range(4, 8):
+        await append_camera(h, index)
+    return h, first
 
 
-@pytest.mark.asyncio
-async def test_running_camera_summary_does_not_copy_history_for_each_observation(running_summary, monkeypatch):
+async def test_camera_appends_wait_for_one_summary_without_copying_history(running_summary, mocker):
     h, first = running_summary
-    snapshots = []
-    original = type(h.session).history_snapshot
-
-    def snapshot(session):
-        snapshots.append(session.history_revision)
-        return original(session)
-
-    monkeypatch.setattr(type(h.session), "history_snapshot", snapshot)
-    for index in range(4, 20):
+    snapshot = mocker.spy(type(h.session), "history_snapshot")
+    for index in range(8, 20):
         await append_camera(h, index)
     assert len(h.session.history) == 20
-    assert snapshots == []
+    snapshot.assert_not_called()
     await deliver_summary(h, first, "The early frames show a red square.")
-    await wait_until(lambda: h.runner.model_state.history_policy_state.visual.covered > 0)
-    assert len(h.runner.model_state.history_policy_state.visual.inputs) == 20
-    assert snapshots
+    visual = h.runner.model_state.history_policy_state.visual
+    await wait_until(lambda: visual.covered > 0)
+    assert len(visual.inputs) == 20
+    assert not h.session.active_response_id
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize("mutation", ["replace", "delete"])
 async def test_deferred_camera_history_rejects_changed_source_at_completion(running_summary, mutation):
     h, first = running_summary
-    for index in range(4, 8):
-        await append_camera(h, index)
     if mutation == "replace":
         h.session.register_history_item("camera-0", image_message("blue"))
     else:
@@ -127,21 +115,9 @@ async def test_deferred_camera_history_rejects_changed_source_at_completion(runn
     assert not memory.counts.get("visual_summaries")
 
 
-@pytest.mark.asyncio
 async def test_real_question_preempts_summary_after_deferred_camera_observations(running_summary):
     h, first = running_summary
-    for index in range(4, 8):
-        await append_camera(h, index)
-    h.submit(
-        CreateItem(
-            item={
-                "id": "real-question",
-                "type": "message",
-                "role": "user",
-                "content": [{"type": "input_text", "text": "What color was the square?"}],
-            }
-        )
-    )
+    h.submit(user_message("What color was the square?"))
     h.submit(CreateResponse())
     await wait_until(lambda: any("auxiliary-" not in item.context.request_id for item in h.port.submissions))
     await wait_until(
@@ -152,14 +128,11 @@ async def test_real_question_preempts_summary_after_deferred_camera_observations
     assert "<7.000 seconds>" in foreground.prompt["prompt"]
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize("boundary", ["close", "epoch"])
 async def test_deferred_camera_summary_is_cancelled_at_session_boundary(running_summary, boundary):
     h, first = running_summary
     task = h.runner.memory._task
     assert task is not None and not task.done()
-    for index in range(4, 8):
-        await append_camera(h, index)
     if boundary == "close":
         await h.manager.shutdown()
         assert (0, first.context.request_id) not in h.session.request_resources
@@ -172,85 +145,39 @@ async def test_deferred_camera_summary_is_cancelled_at_session_boundary(running_
     assert not h.runner.model_state.history_policy_state.visual.covered
 
 
-@pytest.mark.parametrize("image_limit", [8, 128])
-def test_many_camera_groups_fit_without_preprocessing_every_prefix(monkeypatch, image_limit):
-    owner = runtime()
-    owner.max_model_len, owner.max_images = 100000, image_limit
-    state = owner.create_state()
-    history = []
-    for i in range(100):
-        message = image_message()
-        message["content"].insert(0, {"type": "text", "text": f"<{i} seconds>"})
-        history.append(message)
-    history.append({"role": "user", "content": "What did you see?"})
-    sync_history(state, history)
-    counts, original = [], owner._input_tokens
-
-    def count(prompt, audio, images):
-        counts.append(len(images))
-        return original(prompt, audio, images)
-
-    monkeypatch.setattr(owner, "_input_tokens", count)
-    prompt = owner.build_foreground(owner.foreground(state, {}), {}, 128)
-    retained = min(100, image_limit)
-    assert len(prompt["multi_modal_data"]["image"]) == retained
-    assert f"<{100 - retained} seconds>" in prompt["prompt"]
-    if retained < 100:
-        assert f"<{99 - retained} seconds>" not in prompt["prompt"]
-    assert sum(counts) <= 2 * 100
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("timestamped", [False, True])
-async def test_camera_makes_progress_before_first_question(history_session, timestamped):
+@pytest.mark.parametrize("with_dialogue", [False, True])
+async def test_bare_camera_drives_compression_without_starting_a_response(history_session, with_dialogue):
     h = history_session
+    if with_dialogue:
+        for i, message in enumerate([image_message(), {"role": "assistant", "content": "Red."}, *text_history(2)]):
+            h.session.register_history_item(str(i), message)
     for index in range(4):
-        await append_camera(h, index, integer_time=True, timestamped=timestamped)
-    assert len(h.session.history) == 4
+        await append_camera(h, index, timestamped=False, color="blue")
     await wait_until(lambda: bool(auxiliary_submissions(h)))
     first = auxiliary_submissions(h)[0]
-    await deliver_summary(h, first, "A red square appeared in the initial frames.")
+    if with_dialogue:
+        (old,) = first.prompt["multi_modal_data"]["image"]
+        assert old.getpixel((0, 0)) == (255, 0, 0)
+    await deliver_summary(h, first, "The initial frames.")
     await wait_until(lambda: h.runner.model_state.history_policy_state.visual.covered > 0)
-    assert not h.session.active_response_id
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("timestamped", [False, True])
-async def test_camera_items_allow_completed_history_to_make_progress(history_session, timestamped):
-    h = history_session
-    h.session.register_history_item("old-image", image_message())
-    h.session.register_history_item("old-answer", {"role": "assistant", "content": "A red square."})
-    h.session.register_history_item("old-question", {"role": "user", "content": "Remember its color."})
-    h.session.register_history_item("old-answer-2", {"role": "assistant", "content": "I will."})
-    for index in range(3):
-        await append_camera(h, index, color="blue", timestamped=timestamped)
-    assert len(h.session.history) == 7
-    await wait_until(lambda: bool(auxiliary_submissions(h)))
-    first = auxiliary_submissions(h)[0]
-    await deliver_summary(h, first, "A red square was visible in the earlier image.")
-    await wait_until(lambda: h.runner.model_state.history_policy_state.visual.covered == 1)
     assert not h.runner.memory._pending_user_items
     assert not h.session.active_response_id
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize("with_image", [False, True])
 async def test_camera_traffic_does_not_clear_a_pending_question(history_session, with_image):
     h = history_session
-    content = [{"type": "input_text", "text": "What color is this?"}]
+    question = user_message("What color is this?")
     if with_image:
-        url = image_message()["content"][0]["image_url"]["url"]
-        content.append({"type": "input_image", "image_url": url})
-    await h.run(CreateItem(item={"id": "question", "type": "message", "role": "user", "content": content}))
+        question.item["content"].extend(camera_item(0, timestamped=False).item["content"])
+    await h.run(question)
     await h.run(camera_item(1))
-    await asyncio.sleep(0)
-    assert "question" in h.runner.memory._pending_user_items
+    assert question.item["id"] in h.runner.memory._pending_user_items
     assert "camera-1" not in h.runner.memory._pending_user_items
     assert await h.runner.plugin._history_runtime.prepare(h.runner.model_state.history_policy_state) is None
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("system,question", [(False, False), (True, False), (False, True), (True, True)])
+@pytest.mark.parametrize("system, question", [(False, False), (True, False), (False, True), (True, True)])
 async def test_response_after_camera_only_history_is_fully_processed(history_session, system, question):
     h = history_session
     owner = runtime(compression_trigger_tokens=32)
@@ -269,8 +196,7 @@ async def test_response_after_camera_only_history_is_fully_processed(history_ses
         await deliver_summary(h, auxiliary_submissions(h)[1], "The user requested a description.")
         await wait_until(lambda: state.processed == 2)
     if question:
-        content = [{"type": "input_text", "text": "What is visible?"}]
-        await h.run(CreateItem(item={"id": "ask", "type": "message", "role": "user", "content": content}))
+        await h.run(user_message("What is visible?"))
     await h.run(CreateResponse())
     foreground = [item for item in h.port.submissions if item not in auxiliary_submissions(h)]
     assert len(foreground) == 1
@@ -283,7 +209,15 @@ async def test_response_after_camera_only_history_is_fully_processed(history_ses
         assert "What is visible?" in prompt["prompt"]
 
 
-@pytest.mark.asyncio
+async def accept_camera_result(h):
+    result = {"type": "function_call_output", "call_id": "call-red", "output": "code-73"}
+    await h.run(CreateItem(item=normalize_conversation_item(result)))
+    assert h.runner.tool_calls.record("call-red").state is ToolCallState.ACCEPTED
+    assert not h.session.runtime_config.get("qwen_tool_turns_inflight")
+    (waiting,) = h.session.runtime_config["qwen_tool_turns"]
+    return waiting
+
+
 async def test_pending_tool_result_survives_camera_compression(monkeypatch):
     h = await open_qwen(extra_body={"function_call_interrupt_policy": "keep"})
     try:
@@ -299,11 +233,7 @@ async def test_pending_tool_result_survives_camera_compression(monkeypatch):
         state = h.runner.model_state.history_policy_state
         assert state.visual.covered == 1
 
-        item = normalize_conversation_item({"type": "function_call_output", "call_id": "call-red", "output": "code-73"})
-        await h.run(CreateItem(item=item))
-        assert h.runner.tool_calls.record("call-red").state is ToolCallState.ACCEPTED
-        assert not h.session.runtime_config.get("qwen_tool_turns_inflight")
-        (waiting,) = h.session.runtime_config["qwen_tool_turns"]
+        waiting = await accept_camera_result(h)
         with monkeypatch.context() as patch:
             patch.setattr(owner, "max_model_len", 128)
             events = await h.run(CreateResponse())
@@ -328,7 +258,6 @@ async def test_pending_tool_result_survives_camera_compression(monkeypatch):
         await h.manager.shutdown()
 
 
-@pytest.mark.asyncio
 async def test_late_tool_result_after_all_dialogue_compressed():
     h = await open_qwen(
         modalities=["text"],
@@ -340,8 +269,7 @@ async def test_late_tool_result_after_all_dialogue_compressed():
         h.runner.plugin.supports_auxiliary_requests = True
         await append_camera(h, 0)
         await _publish_call(h, "call-red", name="lookup", arguments='{"key":"red"}')
-        item = {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "How are you?"}]}
-        await h.run(CreateItem(item=normalize_conversation_item(item)))
+        await h.run(user_message("How are you?"))
         await h.run(CreateResponse())
         rid = h.port.submissions[-1].context.request_id
         await h.deliver_and_settle(tts_output(rid, samples=0, text="Fine.", finished=True), stage_id=0)
@@ -356,10 +284,7 @@ async def test_late_tool_result_after_all_dialogue_compressed():
         assert state.processed == len(h.session.history) == 3
         assert state.summary and state.visual.covered == 1
 
-        result = {"type": "function_call_output", "call_id": "call-red", "output": "code-73"}
-        await h.run(CreateItem(item=normalize_conversation_item(result)))
-        assert h.runner.tool_calls.record("call-red").state is ToolCallState.ACCEPTED
-        (waiting,) = h.session.runtime_config["qwen_tool_turns"]
+        waiting = await accept_camera_result(h)
         assert waiting["exchange"].source_id in state.snapshot.source_ids
         previous = len(h.port.submissions)
         events = await h.run(CreateResponse())

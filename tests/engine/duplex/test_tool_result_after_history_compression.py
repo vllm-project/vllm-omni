@@ -21,9 +21,9 @@ from tests.model_executor.models.joyai_vl_interaction.test_duplex_memory import 
 from tests.model_executor.models.joyai_vl_interaction.test_duplex_plugin import observe
 from tests.model_executor.models.minicpmo_4_5.helpers import stage0_vision_runtime
 from tests.model_executor.models.qwen3_omni.test_duplex_plugin import _publish_call, open_qwen
-from tests.model_executor.models.qwen3_omni.test_history_camera_progress import camera_item
+from tests.model_executor.models.qwen3_omni.test_history_camera_progress import camera_item, user_message
 from tests.model_executor.models.qwen3_omni.test_history_policy import runtime, sync_history
-from vllm_omni.engine.duplex.commands import AckPlayback, CreateItem, CreateResponse, DeleteItem
+from vllm_omni.engine.duplex.commands import AckPlayback, CreateResponse, DeleteItem
 from vllm_omni.engine.duplex.session.tool_calls import ToolCallState
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.plugin import _tokenizer_key
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.stage0 import _MiniCPMO45Stage0SessionState
@@ -42,12 +42,6 @@ SUMMARY = "Two gadget inventory lookups were completed."
 class Observation:
     before: str
     after: str
-
-
-def user_message(question):
-    return CreateItem(
-        item={"id": question, "type": "message", "role": "user", "content": [{"type": "input_text", "text": question}]}
-    )
 
 
 def append_filler(session):
@@ -200,79 +194,51 @@ async def test_qwen_tool_source_excludes_frames_after_submission(deleted):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "questions, first, second",
+    "calls_by_turn, answered, batches, expected",
     [
-        (2, (0, 1), (2,)),
-        (2, (1, 0), (2,)),
-        (2, (0,), (1,)),
-        (2, (1,), (0,)),
-        (3, (0, 2), (1,)),
-        (3, (2,), (1, 0)),
+        pytest.param(((0, 1),), False, ((0,), (1,)), (0, 1), id="same-turn"),
+        pytest.param(((0, 1), ()), True, ((0,), (1,)), (0, 1), id="intervening-dialogue"),
+        pytest.param(((0,), (1,)), False, ((1,), (0,)), (1, 0), id="older-result-last"),
+        pytest.param(((0,), (1,)), True, ((0,), (1,)), (0, 1), id="both-delayed"),
+        pytest.param(((0,), (1, 2)), False, ((1, 0), (2,)), (0, 1, 2), id="same-batch-reversed"),
+        pytest.param(((0,), (1, 2)), True, ((0, 1), (2,)), (0, 1, 2), id="split-last-turn"),
+        pytest.param(((0,), (1,), (2,)), False, ((0, 2), (1,)), (0, 2, 1), id="middle-result-last"),
+        pytest.param(((0,), (1,), (2,)), True, ((2,), (1, 0)), (2, 0, 1), id="reverse-delivery"),
     ],
 )
-@pytest.mark.parametrize("answered", [False, True])
-async def test_qwen_cross_turn_tools_keep_prompt_order_through_playback_and_compression(
-    questions, first, second, answered
-):
+async def test_qwen_tool_order_through_playback_and_compression(calls_by_turn, answered, batches, expected):
     h = await open_qwen(auto_response=False, extra_body={"function_call_interrupt_policy": "keep"})
     try:
         owner = h.runner.plugin._history_runtime = runtime(max_model_len=8192, recent_messages=1)
-        for i in range(questions):
-            await h.run(user_message(f"Lookup {i}."))
-            await _publish_call(h, f"stock-{i}", name="stock", arguments=json.dumps({"item": i}))
-            if i == 1 and questions == 2 and 2 in second:
-                await _publish_call(h, "stock-2", name="stock", arguments='{"item": 2}')
-            if i < questions - 1 or answered:
+        for turn, calls in enumerate(calls_by_turn):
+            question = f"Lookup {turn}."
+            await h.run(user_message(question))
+            for i in calls:
+                await _publish_call(h, f"stock-{i}", name="stock", arguments=json.dumps({"item": i}))
+            if turn < len(calls_by_turn) - 1 or answered:
                 await h.run(CreateResponse())
-                await finish_answer(h, f"Lookup {i}.", f"Checking {i}.")
+                await finish_answer(h, question, f"Checking {turn}.")
 
         def tool_ids(prompt):
             return [m["tool_call_id"] for m in json.loads(prompt) if m["role"] == "tool"]
 
-        expected: list[str] = []
-        for batch in (first, second):
+        ids = [f"stock-{i}" for i in expected]
+        received = 0
+        for batch in batches:
             for i in batch:
                 await accept_result(h, f"stock-{i}", f"stock-result-{i}")
             await h.run(CreateResponse())
             active = await finish_answer(h, f"stock-result-{batch[0]}", "Stock checked.")
-            expected.extend(f"stock-{i}" for i in sorted(batch))
-            assert tool_ids(active) == expected
+            received += len(batch)
+            assert tool_ids(active) == ids[:received]
         await h.run(user_message("Compare again."))
         await h.run(CreateResponse())
-        assert tool_ids(h.port.submissions[-1].prompt["prompt"]) == expected
+        assert tool_ids(h.port.submissions[-1].prompt["prompt"]) == ids
         state = owner.create_state()
         sync_history(state, h.session.history, session=h.session)
         summary = (await owner.prepare(state)).prompt["prompt"]
-        offsets = [summary.index(f"stock-result-{i}") for batch in (first, second) for i in sorted(batch)]
+        offsets = [summary.index(f"stock-result-{i}") for i in expected]
         assert offsets == sorted(offsets)
-    finally:
-        await h.manager.shutdown()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("intervening_turn", [False, True])
-async def test_qwen_split_results_keep_the_same_order_across_playback(intervening_turn):
-    h = await open_qwen(extra_body={"function_call_interrupt_policy": "keep"})
-    try:
-        h.runner.plugin._history_runtime = runtime(max_model_len=8192, recent_messages=32)
-        await h.run(user_message("Compare stock."))
-        for i in range(2):
-            await _publish_call(h, f"stock-{i}", name="stock", arguments=json.dumps({"product": i}))
-        if intervening_turn:
-            await h.run(CreateResponse())
-            await finish_answer(h, "Compare stock.", "Checking.")
-            await h.run(user_message("What time is it?"))
-            await h.run(CreateResponse())
-            await finish_answer(h, "What time is it?", "Noon.")
-        for i in range(2):
-            await accept_result(h, f"stock-{i}", f"stock-result-{i}")
-            await h.run(CreateResponse())
-            prompt = await finish_answer(h, f"stock-result-{i}", f"Answer {i}.")
-        await h.run(user_message("Compare again."))
-        await h.run(CreateResponse())
-        for rendered in (prompt, h.port.submissions[-1].prompt["prompt"]):
-            results = [m["tool_call_id"] for m in json.loads(rendered) if m["role"] == "tool"]
-            assert results == ["stock-0", "stock-1"]
     finally:
         await h.manager.shutdown()
 

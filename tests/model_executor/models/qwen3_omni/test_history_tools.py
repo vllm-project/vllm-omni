@@ -109,6 +109,18 @@ async def test_tool_labels_alone_do_not_replace_memory_or_consume_the_turn(label
     assert state.summary == memory and state.processed == len(state.history)
 
 
+async def fold_turn(owner, state):
+    prompts = []
+    for _ in range(20):
+        request = await owner.prepare(state)
+        assert request.model_source.end == len(state.history)
+        prompts.append(request.prompt["prompt"])
+        assert owner.apply(state, request, completion("Both sunny."))
+        if state.processed == len(state.history):
+            return prompts
+    pytest.fail("Tool turn never finished folding")
+
+
 @pytest.mark.asyncio
 async def test_tool_output_triggers_compression_and_survives_folding():
     owner = runtime(compression_trigger_tokens=256, dialogue_input_tokens_per_summary=160)
@@ -117,15 +129,8 @@ async def test_tool_output_triggers_compression_and_survives_folding():
     sync_history(state, [*dialogue(), answer])
     assert await owner.prepare(state) is None
     sync_history(state, [*dialogue("first-result " + "A" * 1800 + " RESULT_TAIL"), answer])
-    prompts = []
-    for _ in range(20):
-        request = await owner.prepare(state)
-        assert request is not None
-        prompts.append(request.prompt["prompt"])
-        assert owner.apply(state, request, completion("Both sunny."))
-        if state.processed:
-            break
-    assert len(prompts) > 1 and state.processed == len(state.history)
+    prompts = await fold_turn(owner, state)
+    assert len(prompts) > 1
     transcript = "\n".join(prompts)
     for expected in ["weather", "Paris", "call-a", "RESULT_TAIL", "call-b", "Tokyo", "second-result"]:
         assert expected in transcript
@@ -154,19 +159,9 @@ async def test_late_tool_answer_replans_only_the_extended_turn(progress):
     assert state.processed == 2 and state.summary == "Earlier memory."
     assert state.partial is None and state.compression_retry is None
     assert not owner.apply(state, first, completion("Stale memory."))
-    restarted = await owner.prepare(state)
-    assert restarted.model_source.end == len(history)
-    assert "Conversation excerpt 0:" in restarted.prompt["prompt"]
-    assert "Earlier memory." in restarted.prompt["prompt"]
-    assert owner.apply(state, restarted, completion("Fresh memory."))
-    for _ in range(20):
-        request = await owner.prepare(state)
-        assert request is not None
-        assert owner.apply(state, request, completion("Updated memory."))
-        if state.processed == len(history):
-            assert "Late answer." in request.prompt["prompt"]
-            break
-    assert state.processed == len(history)
+    prompts = await fold_turn(owner, state)
+    assert "Conversation excerpt 0:" in prompts[0] and "Earlier memory." in prompts[0]
+    assert "Late answer." in prompts[-1]
 
 
 @pytest.mark.asyncio

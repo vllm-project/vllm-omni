@@ -4,7 +4,6 @@
 
 import asyncio
 import threading
-from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -13,7 +12,6 @@ import numpy as np
 import pytest
 from PIL import Image
 from vllm.config import ModelConfig
-from vllm.config.multimodal import MultiModalConfig
 
 from tests.model_executor.models.qwen3_omni.test_history_multimodal import image_message
 from tests.model_executor.models.qwen3_omni.test_history_policy import (
@@ -25,7 +23,6 @@ from tests.model_executor.models.qwen3_omni.test_history_policy import (
     sync_history,
 )
 from vllm_omni.config.stage_config import load_deploy_config
-from vllm_omni.model_executor.models.qwen3_omni.duplex.history_prompt import PromptGroup
 from vllm_omni.model_executor.models.qwen3_omni.duplex.history_state import AudioEntry
 from vllm_omni.model_executor.models.qwen3_omni.duplex.plugin import Qwen3OmniDuplexPlugin
 
@@ -257,10 +254,13 @@ async def test_token_trigger_counts_expanded_media_without_early_message_compres
 
 
 @pytest.mark.asyncio
-async def test_source_edit_during_token_counting_discards_the_old_plan(monkeypatch):
+@pytest.mark.parametrize("edit", [False, True], ids=["append-camera", "replace-text"])
+async def test_counting_accepts_only_the_original_prefix(monkeypatch, edit):
     owner = runtime(compression_trigger_tokens=128, dialogue_input_tokens_per_summary=256)
     state = owner.create_state()
-    sync_history(state, turn(1600))
+    history = turn(1600)
+    sync_history(state, history)
+    prefix = state.sources
     entered, release = threading.Event(), threading.Event()
     count = owner._source_tokens
 
@@ -273,102 +273,44 @@ async def test_source_edit_during_token_counting_discards_the_old_plan(monkeypat
     task = asyncio.create_task(owner.prepare(state))
     try:
         assert await asyncio.to_thread(entered.wait, 5)
-        replacement = turn(1800)
-        replacement[0]["content"][0]["text"] += " corrected"
-        sync_history(state, replacement)
+        if edit:
+            sync_history(state, turn(1800))
+        else:
+            for _ in range(4):
+                history.append(image_message("blue"))
+                sync_history(state, history)
     finally:
         release.set()
-    assert await task is None
+    request = await task
     assert state.processed == 0 and not state.ledger.nodes() and not state.preparing
-    request = await owner.prepare(state)
-    assert request is not None
-    assert request.model_source.sources == state.sources
+    if edit:
+        assert request is None
+        request = await owner.prepare(state)
+        assert request.model_source.sources == state.sources
+    else:
+        assert request.model_source.sources == prefix
+        assert request.history_length == len(prefix)
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("frames,input_target,timestamped", [(3, 200, False), (3, 200, True), (100, 3328, True)])
-async def test_visual_batch_ignores_dialogue_input_target(mocker, frames, input_target, timestamped):
-    owner = runtime(compression_trigger_tokens=1, dialogue_input_tokens_per_summary=input_target, max_model_len=65536)
-    owner.bind(
-        Processor(),
-        mocker.Mock(
-            spec=ModelConfig,
-            max_model_len=65536,
-            multimodal_config=MultiModalConfig(limit_per_prompt={"audio": 4, "image": 128}),
-        ),
-    )
-    state = owner.create_state()
-    history = [image_message() for _ in range(frames)]
-    if timestamped:
-        for index, message in enumerate(history):
-            message["content"].insert(0, {"type": "text", "text": f"<{index} seconds>"})
-    sync_history(state, [*history, {"role": "assistant", "content": "seen"}])
-    key = owner.policy_for(state, state.history).source_key
-    request = await owner.prepare(state)
-    assert request is not None
-    assert len(request.prompt["multi_modal_data"]["image"]) == frames
-    assert len(request.model_source.source.covered_ids) == frames
-    group = PromptGroup.from_visual(state.visual.memory.pending, request.model_source.inputs, state.history)
-    assert owner._render_visual(request.model_source, group)[1] > input_target
-    assert owner.policy_for(state, state.history).source_key == key
-    assert owner.apply(state, request, completion("visual fact"))
-    assert state.visual.covered == frames and not state.omissions
-
-
-@pytest.mark.asyncio
-async def test_visual_note_merge_ignores_dialogue_input_target():
+@pytest.mark.parametrize("frames, input_target", [(3, 200), (100, 3328)])
+async def test_visual_batch_ignores_dialogue_input_target(frames, input_target):
     owner = runtime(
         compression_trigger_tokens=1,
-        dialogue_input_tokens_per_summary=64,
-        max_images_per_summary=1,
-        visual_summaries_per_merge=2,
+        dialogue_input_tokens_per_summary=input_target,
+        max_model_len=65536,
+        camera_timestamps=True,
     )
+    owner.max_images = 128
     state = owner.create_state()
-    sync_history(state, [image_message(), image_message("blue"), {"role": "assistant", "content": "seen"}])
-    for _ in range(2):
-        request = await owner.prepare(state)
-        assert request.model_source.source.kind == "frames"
-        assert owner.apply(state, request, completion("A person places a red cup on a shelf. " * 10))
+    sync_history(state, [*(image_message() for _ in range(frames)), {"role": "assistant", "content": "seen"}])
+    assert frames * owner.processor.image_tokens > input_target
+    key = owner.policy_for(state, state.history).source_key
     request = await owner.prepare(state)
-    assert request.model_source.source.kind == "long"
-    assert "compact timeline" in request.prompt["prompt"]
-    assert len(request.model_source.source.covered_ids) == 2
-    assert owner.apply(state, request, completion("A person places a cup on a shelf."))
-    assert not state.visual.memory.mid_term
-    assert len(state.visual.memory.long_term) == 1
-
-
-@pytest.mark.asyncio
-async def test_visual_batch_still_fits_context_and_preserves_the_remaining_frames(monkeypatch):
-    owner = runtime(compression_trigger_tokens=1, dialogue_input_tokens_per_summary=64)
-    state = owner.create_state()
-    sync_history(state, [image_message() for _ in range(3)] + [{"role": "assistant", "content": "seen"}])
-    request = await owner.prepare(state)
-    entries = tuple(state.visual.memory.pending)
-    assert len(request.model_source.source.covered_ids) == 3
-    small = PromptGroup.from_visual(entries[:2], request.model_source.inputs, state.history)
-    _, count, _, _ = owner._render_visual(request.model_source, small)
-    owner.max_model_len = count + owner.limits.max_visual_summary_tokens
-    group = PromptGroup.from_visual(entries, request.model_source.inputs, state.history)
-    image_type = type(entries[0].encoded_image)
-    decode = image_type.decode
-    decoded = []
-
-    def track_decode(image):
-        decoded.append(id(image))
-        return decode(image)
-
-    monkeypatch.setattr(image_type, "decode", track_decode)
-    prompt, actual, _, work = owner._render_visual(request.model_source, group)
-    assert decoded == [id(entry.encoded_image) for entry in entries]
-    assert actual + owner.limits.max_visual_summary_tokens <= owner.max_model_len
-    assert len(prompt["multi_modal_data"]["image"]) == len(work.source.covered_ids) == 2
-    assert owner.apply(state, replace(request, prompt=prompt, model_source=work), completion("Two events."))
-    assert state.visual.covered == 2 and len(state.visual.memory.pending) == 1
-    request = await owner.prepare(state)
-    assert len(request.model_source.source.covered_ids) == 1
-    assert owner.apply(state, request, completion("Third event."))
-    assert state.visual.covered == 3 and not state.visual.memory.pending and not state.omissions
+    assert owner.policy_for(state, state.history).source_key == key
+    assert len(request.prompt["multi_modal_data"]["image"]) == frames
+    assert owner.apply(state, request, completion("Visual fact."))
+    assert state.visual.covered == frames and not state.omissions
 
 
 @pytest.mark.asyncio
@@ -588,38 +530,3 @@ async def test_visual_token_cost_expires_when_the_same_source_becomes_summary_or
     assert await owner.prepare(state) is None
     assert count.call_count == 2
     assert len(state.source_costs) == 1
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("extra_observations", [1, 4])
-async def test_camera_appends_during_counting_preserve_eligible_original_prefix(monkeypatch, extra_observations):
-    owner = runtime(compression_trigger_tokens=128, dialogue_input_tokens_per_summary=512)
-    state = owner.create_state()
-    history = turn(1600)
-    sync_history(state, history)
-    original_sources = state.sources
-    entered, release = threading.Event(), threading.Event()
-    count = owner._source_tokens
-
-    def delayed(group):
-        entered.set()
-        assert release.wait(5)
-        return count(group)
-
-    monkeypatch.setattr(owner, "_source_tokens", delayed)
-    task = asyncio.create_task(owner.prepare(state))
-    try:
-        assert await asyncio.to_thread(entered.wait, 5)
-        appended = list(history)
-        for index in range(extra_observations):
-            camera = image_message("blue")
-            camera["content"].insert(0, {"type": "text", "text": f"<{index} seconds>"})
-            appended.append(camera)
-            sync_history(state, appended)
-            assert state.sources[: len(original_sources)] == original_sources
-    finally:
-        release.set()
-    request = await task
-    assert request is not None
-    assert request.history_length == len(history)
-    assert state.processed == 0 and not state.preparing

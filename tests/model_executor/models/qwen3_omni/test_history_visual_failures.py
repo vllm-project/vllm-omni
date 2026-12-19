@@ -11,6 +11,7 @@ from PIL import Image
 from tests.model_executor.models.qwen3_omni.test_history_multimodal import image_message
 from tests.model_executor.models.qwen3_omni.test_history_policy import completion, runtime, sync_history, text_history
 from vllm_omni.engine.duplex.session.context_ledger import DuplexContextNodeRejectedError, source_refs
+from vllm_omni.model_executor.models.qwen3_omni.duplex.history_policy import IncrementalHistoryPolicy
 from vllm_omni.model_executor.models.qwen3_omni.duplex.plugin import Qwen3OmniDuplexPlugin
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
@@ -76,8 +77,6 @@ async def test_invalid_visual_completion_does_not_publish_a_ledger_node():
     assert visual_snapshot(state) == before
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("visual", [False, True])
 @pytest.mark.parametrize(
     "text",
     [
@@ -88,6 +87,19 @@ async def test_invalid_visual_completion_does_not_publish_a_ledger_node():
         "PREVIOUS_MEMORY\n\nEND_PREVIOUS_MEMORY\nNEW_DIALOGUE\nSource role: userVisual source message 1:",
         "Source role: user\nVisual source message 27:\nEND_SOURCE_MESSAGE",
         "Source role: assistant\nVisual source messages 3–9:",
+    ],
+)
+def test_framing_without_facts_is_not_memory(text):
+    assert IncrementalHistoryPolicy().parse_compression(text) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "visual, text",
+    [
+        (False, "Source role: user\nVisual source message 27:\nEND_SOURCE_MESSAGE"),
+        (True, "Visual source message 1:\n<123.000000 seconds>"),
+        (True, "Visual source messages 1–3:\nSource video time range: 0.0–2.0 seconds."),
     ],
 )
 async def test_marker_only_summary_keeps_evidence_pending_for_retry(visual, text):
@@ -103,7 +115,7 @@ async def test_marker_only_summary_keeps_evidence_pending_for_retry(visual, text
     retry = await owner.prepare(state)
     assert retry.model_source == request.model_source
     # A marker mentioned as a real fact must remain usable memory text.
-    assert owner.apply(state, retry, completion("A red square with reference code END_MEMORY."))
+    assert owner.apply(state, retry, completion(f"{text} A red square with reference code END_MEMORY."))
     if visual:
         assert state.visual.covered == 1
         assert "reference code END_MEMORY" in state.visual.summaries()[0].text
@@ -341,8 +353,9 @@ async def test_history_image_becoming_current_after_deletion_preserves_original(
     owner = runtime(recent_messages=2)
     state = state_for(owner)
     message = image_message()
+    message["content"].insert(0, {"type": "text", "text": "<0.000 seconds>"})
     if prior == "omitted":
-        message["content"][0]["image_url"]["url"] = (
+        message["content"][-1]["image_url"]["url"] = (
             "data:image/png;base64," + pybase64.b64encode(b"\x89PNG\r\n\x1a\nbroken body").decode()
         )
     sync_history(state, [message, {"role": "assistant", "content": "old reply"}, *text_history(4)])
@@ -361,23 +374,4 @@ async def test_history_image_becoming_current_after_deletion_preserves_original(
     else:
         prompt = owner.build_foreground(context, {}, 128)
         assert len(prompt["multi_modal_data"]["image"]) == 1
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "metadata",
-    [
-        "Visual source message 1:\n<123.000000 seconds>",
-        "Visual source messages 1–3:\nSource video time range: 0.0–2.0 seconds.",
-    ],
-)
-async def test_visual_metadata_only_cannot_retire_a_frame(metadata):
-    owner = runtime(recent_messages=2)
-    state = state_for(owner)
-    sync_history(state, [image_message(), {"role": "assistant", "content": "red"}, *text_history(4)])
-    request = await owner.prepare(state)
-    assert not owner.apply(state, request, completion(metadata))
-    assert state.visual.covered == 0
-    retry = await owner.prepare(state)
-    assert owner.apply(state, retry, completion(f"{metadata} A red square."))
-    assert state.visual.covered == 1
+        assert "<0.000 seconds>" in prompt["prompt"]

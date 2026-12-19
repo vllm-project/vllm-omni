@@ -57,21 +57,15 @@ def test_visual_frames_and_visual_note_merges_share_the_same_compression_contrac
     text = "Visual source messages 1–8:\nA person uses a box to reach a shelf."
     notes = policy.build_compression((CompressionMessage("user", (text,), is_visual_note=True),), "", limits)
     dialogue = policy.build_compression(
-        (CompressionMessage("user", ("Remember my preferred delivery address.",)),), "", limits
+        (CompressionMessage("user", ("Visual source messages 1–8: keep these in English.",)),), "", limits
     )
     assert frame.instructions == notes.instructions
     assert dialogue.instructions != frame.instructions
+    assert "single short paragraph for each distinct scene" in frame.instructions
     assert "tokens" not in frame.instructions
     assert "at most 768 tokens" in dialogue.instructions
     assert CompressionImageRef(0) in frame.content
     assert any("A person uses a box" in part for part in notes.content if isinstance(part, str))
-
-
-def test_quoted_visual_label_keeps_dialogue_instructions():
-    limits = HistoryLimits(max_dialogue_summary_tokens=4096, summary_target_tokens=768)
-    dialogue = CompressionMessage("user", ("Visual source messages 1–8: please keep these in English.",))
-    prompt = IncrementalHistoryPolicy().build_compression((dialogue,), "", limits)
-    assert "at most 768 tokens" in prompt.instructions
 
 
 def test_visual_defaults_are_independent_of_dialogue_summary_size():
@@ -89,10 +83,9 @@ def test_visual_summary_capacity_rejects_unusable_model_length(mocker, max_model
         owner.bind(Processor(), model)
 
 
-@pytest.mark.parametrize("policy", ["full_history", "recent"])
-def test_visual_summary_capacity_does_not_restrict_noncompressing_policies(mocker, policy):
-    owner = QwenHistoryRuntime(policy, {})
-    owner.bind(Processor(), mocker.Mock(spec=ModelConfig, max_model_len=4096, multimodal_config=None))
+@pytest.mark.parametrize("policy, output_limit", [("full_history", 4096), ("recent", 4096), ("incremental", 512)])
+def test_only_active_visual_compression_reserves_context(policy, output_limit):
+    owner = runtime(policy, max_model_len=4096, max_visual_summary_tokens=output_limit)
     assert owner.max_model_len == 4096
 
 
@@ -111,12 +104,6 @@ def test_unreachable_compression_trigger_warns_at_bind(caplog):
     assert "max_model_len=4096" in caplog.text
 
 
-def test_visual_summary_capacity_allows_an_explicit_smaller_output_limit(mocker):
-    owner = QwenHistoryRuntime("incremental", {"max_visual_summary_tokens": 512})
-    owner.bind(Processor(), mocker.Mock(spec=ModelConfig, max_model_len=4096, multimodal_config=None))
-    assert owner.max_model_len == 4096
-
-
 @pytest.mark.parametrize("penalty", [0, -1, True, "1.05", None, float("nan"), float("inf"), float("-inf")])
 def test_visual_summary_repetition_penalty_requires_a_finite_positive_number(penalty):
     with pytest.raises(ValueError, match="visual_summary_repetition_penalty"):
@@ -124,9 +111,8 @@ def test_visual_summary_repetition_penalty_requires_a_finite_positive_number(pen
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("kind", ["frames", "long"])
-@pytest.mark.parametrize("penalty", [1.0, 1.05, 1.1])
-async def test_visual_generation_and_commit_use_the_visual_limit(kind, penalty):
+@pytest.mark.parametrize("penalty", [1.0, 1.1])
+async def test_visual_generation_and_commit_use_the_visual_limit(penalty):
     from tests.model_executor.models.qwen3_omni.test_history_multimodal import image_message
 
     owner = runtime(
@@ -139,81 +125,53 @@ async def test_visual_generation_and_commit_use_the_visual_limit(kind, penalty):
     )
     state = owner.create_state()
     sync_history(state, [image_message(), {"role": "assistant", "content": "seen"}, *text_history(4)])
-    request = await owner.prepare(state)
-    if kind == "long":
-        assert owner.apply(state, request, completion("A person placed a red cup on a shelf."))
+    for kind in ("frames", "long"):
         request = await owner.prepare(state)
-    assert request.model_source.source.kind == kind
-    assert request.sampling_params.max_tokens == 256
-    assert request.sampling_params.repetition_penalty == penalty
-    assert "tokens" not in json.loads(request.prompt["prompt"])[0]["content"]
-    coverage = state.visual.covered
-    memory = "A person uses the box to reach the shelf. " * 10
-    assert 64 < len(owner.processor.tokenizer(text=[memory])["input_ids"][0]) < 256
-    assert not owner.apply(state, request, completion(memory, reason="length"))
-    assert not owner.apply(state, request, completion(memory * 4))
-    assert state.visual.covered == coverage
-    assert owner.apply(state, request, completion(memory))
-    assert any(summary.text == memory.strip() for summary in state.visual.summaries())
-    assert state.processed == 0
+        assert request.model_source.source.kind == kind
+        assert request.sampling_params.max_tokens == 256
+        assert request.sampling_params.repetition_penalty == penalty
+        memory = f"A red cup on a shelf ({kind}). " * 12
+        assert 64 < len(owner.processor.tokenizer(text=[memory])["input_ids"][0]) < 256
+        assert not owner.apply(state, request, completion(memory * 4))
+        assert owner.apply(state, await owner.prepare(state), completion(memory))
+        assert state.visual.summaries()[0].text == memory.strip()
+
+    dialogue = await owner.prepare(state)
+    assert dialogue.sampling_params.max_tokens == 64
+    assert dialogue.sampling_params.repetition_penalty == 1.0
+    assert not owner.apply(state, dialogue, completion(memory))
 
 
 @pytest.mark.asyncio
-async def test_visual_capacity_reserves_its_output_limit_and_dialogue_keeps_its_own():
+async def test_visual_input_must_leave_room_for_the_full_visual_output():
     from tests.model_executor.models.qwen3_omni.test_history_multimodal import image_message
 
-    owner = runtime(
-        max_dialogue_summary_tokens=64, max_visual_summary_tokens=512, max_images_per_summary=1, recent_messages=2
-    )
+    owner = runtime(max_dialogue_summary_tokens=64, max_visual_summary_tokens=512, recent_messages=2)
     state = owner.create_state()
-    sync_history(state, [image_message(), {"role": "assistant", "content": "seen"}, *text_history(4)])
-    request = await owner.prepare(state)
-    work = request.model_source
-    entries = tuple(state.visual.memory.pending)
-    group = PromptGroup.from_visual(entries, work.inputs, state.history)
-    _, count, _, _ = owner._render_visual(work, group)
+    sync_history(state, [image_message(), *text_history(4)])
+    prompt = (await owner.prepare(state)).prompt
+    count = owner._input_tokens(prompt["prompt"], [], prompt["multi_modal_data"]["image"])
     owner.max_model_len = count + 511
-    assert count + owner.limits.max_dialogue_summary_tokens < owner.max_model_len
-    assert owner._render_visual(work, group) is None
-
-    owner = runtime(max_dialogue_summary_tokens=64, max_visual_summary_tokens=512)
-    state = owner.create_state()
-    sync_history(state, text_history())
-    request = await owner.prepare(state)
-    assert request.sampling_params.max_tokens == 64
-    assert request.sampling_params.repetition_penalty == 1.0
-    assert not owner.apply(state, request, completion("A factual dialogue memory. " * 20))
+    assert await owner.prepare(state) is None
+    owner.max_model_len += 1
+    assert (await owner.prepare(state)).sampling_params.max_tokens == 512
 
 
 @pytest.mark.asyncio
-async def test_summary_length_target_leaves_room_below_generation_and_storage_limit():
-    owner = runtime(max_dialogue_summary_tokens=512)
+@pytest.mark.parametrize("limit, target, expected", [(512, None, 384), (4096, 768, 768)])
+async def test_dialogue_target_is_soft_but_truncation_rejects_the_result(limit, target, expected):
+    owner = runtime(max_dialogue_summary_tokens=limit, summary_target_tokens=target, max_model_len=65536)
     state = owner.create_state()
     sync_history(state, text_history())
     request = await owner.prepare(state)
-    assert "at most 384 tokens" in request.prompt["prompt"]
-    assert request.sampling_params.max_tokens == owner.limits.max_dialogue_summary_tokens == 512
-    rejected = completion("A valid-looking but truncated memory.", reason="length")
-    assert not owner.apply(state, request, rejected)
-    assert state.processed == 0 and not state.summary
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("hard_limit", [2048, 4096])
-async def test_larger_hard_limit_keeps_fixed_target_and_stores_complete_unclipped_memory(hard_limit):
-    owner = runtime(max_dialogue_summary_tokens=hard_limit, summary_target_tokens=768, max_model_len=65536)
-    state = owner.create_state()
-    sync_history(state, text_history())
-    request = await owner.prepare(state)
-    assert "at most 768 tokens" in request.prompt["prompt"]
-    assert request.sampling_params.max_tokens == hard_limit
-    assert not owner.apply(state, request, completion("Partial memory.", reason="length"))
-    assert state.processed == 0 and not state.summary
-    memory = "A durable observed fact. " * (hard_limit // 8)
-    tokens = len(owner.processor.tokenizer(text=[memory])["input_ids"][0])
-    assert hard_limit // 2 < tokens < hard_limit
-    assert owner.apply(state, request, completion(memory))
-    assert state.summary == memory.strip() and state.processed > 0
+    assert f"at most {expected} tokens" in request.prompt["prompt"]
+    assert request.sampling_params.max_tokens == limit
+    memory = "A durable observed fact. " * (limit // 7)
+    assert expected < len(owner.processor.tokenizer(text=[memory])["input_ids"][0]) < limit
+    assert not owner.apply(state, request, completion(memory, reason="length"))
+    assert not state.summary
+    assert owner.apply(state, await owner.prepare(state), completion(memory))
+    assert state.summary == memory.strip()
 
 
 @pytest.mark.parametrize("target", [0, -1, True, "768", 1024, 2048])

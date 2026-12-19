@@ -12,7 +12,7 @@ from vllm_omni.engine.duplex.config import DuplexContextViewPolicy, DuplexSessio
 from vllm_omni.engine.duplex.session.context_ledger import DuplexContextLevel, source_refs
 from vllm_omni.engine.duplex.session.engine_session import DuplexEngineSession
 
-pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
+pytestmark = [pytest.mark.core_model, pytest.mark.cpu, pytest.mark.asyncio]
 
 
 def setup_history(messages, *, owner):
@@ -24,6 +24,13 @@ def setup_history(messages, *, owner):
     return state, session
 
 
+async def publish(owner, state, *notes):
+    for note in notes:
+        request = await owner.prepare(state)
+        assert request is not None
+        assert owner.apply(state, request, completion(note))
+
+
 def refresh(state, session):
     sync_history(state, session.history, session=session)
 
@@ -32,7 +39,6 @@ def summaries(session):
     return tuple(n for n in session.context_ledger.nodes() if n.level is DuplexContextLevel.SUMMARY)
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize("mutation", ["edit", "delete_recreate", "truncate"])
 async def test_rolling_summary_inherits_earliest_sources_and_rejects_late_result(mutation):
     owner = runtime(recent_messages=2, chunk_messages=2)
@@ -72,7 +78,6 @@ async def test_rolling_summary_inherits_earliest_sources_and_rejects_late_result
     assert not owner.apply(state, pending, completion("stale rolling result"))
 
 
-@pytest.mark.asyncio
 async def test_append_preserves_pending_sources_and_ledger_is_summary_authority():
     owner = runtime(recent_messages=2, chunk_messages=2)
     state, session = setup_history(text_history(6), owner=owner)
@@ -92,7 +97,6 @@ async def test_append_preserves_pending_sources_and_ledger_is_summary_authority(
     assert owner.foreground(state, {}).summary == ""
 
 
-@pytest.mark.asyncio
 async def test_omitted_audio_is_not_claimed_as_summary_evidence():
     from tests.model_executor.models.qwen3_omni.test_history_policy import audio_message
 
@@ -109,7 +113,6 @@ async def test_omitted_audio_is_not_claimed_as_summary_evidence():
     assert node.sources == source_refs(session.history_snapshot(), *session.history_snapshot().source_ids[2:4])
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize("mutation", ["caption", "delete"])
 async def test_visual_merge_inherits_sources_l1_coexists_and_old_nodes_are_cleaned(mutation):
     owner = runtime(
@@ -150,7 +153,6 @@ async def test_visual_merge_inherits_sources_l1_coexists_and_old_nodes_are_clean
     assert frame.getpixel((0, 0)) == ((0, 128, 0) if mutation == "caption" else (255, 255, 0))
 
 
-@pytest.mark.asyncio
 async def test_mailbox_checks_current_snapshot_before_registering_result():
     from tests.model_executor.models.joyai_vl_interaction.test_duplex_memory import start_summary, summary_output
     from tests.model_executor.models.qwen3_omni.test_duplex_plugin import open_qwen
@@ -174,7 +176,6 @@ async def test_mailbox_checks_current_snapshot_before_registering_result():
         await h.manager.shutdown()
 
 
-@pytest.mark.asyncio
 async def test_foreground_refreshes_ledger_before_reading_summary():
     from tests.model_executor.models.qwen3_omni.test_duplex_plugin import open_qwen
     from vllm_omni.engine.duplex.commands import CreateItem, CreateResponse
@@ -210,7 +211,6 @@ async def test_foreground_refreshes_ledger_before_reading_summary():
         await h.manager.shutdown()
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize("mutation", ["edit", "delete"])
 @pytest.mark.parametrize("merged", [False, True])
 async def test_visual_edit_only_rebuilds_dependent_frames(mutation, merged):
@@ -219,13 +219,9 @@ async def test_visual_edit_only_rebuilds_dependent_frames(mutation, merged):
     frames = [image_message() for _ in range(width * 3)]
     state, session = setup_history([*frames, *text_history(2)], owner=owner)
     for index in range(3):
-        for _ in range(width // 2):
-            request = await owner.prepare(state)
-            assert owner.apply(state, request, completion(f"observations {index}"))
         if merged:
-            request = await owner.prepare(state)
-            assert request.model_source.source.kind == "long"
-            assert owner.apply(state, request, completion(f"observations {index}"))
+            await publish(owner, state, "first pair", "second pair")
+        await publish(owner, state, f"observations {index}")
     left, middle, right = summaries(session)
     if mutation == "edit":
         session.register_history_item(str(width), image_message("green"))
@@ -234,20 +230,12 @@ async def test_visual_edit_only_rebuilds_dependent_frames(mutation, merged):
     refresh(state, session)
     assert summaries(session) == (left, right)
     assert not session.context_ledger.valid(middle.node_id)
-    context = owner.foreground(state, {})
-    assert "observations 0" in context.visual_summaries[0].text
-    assert "observations 2" in context.visual_summaries[1].text
     missing = width - int(mutation == "delete")
-    assert len(context.repairs) == missing
-    assert not any(group.images for group in context.groups)
-    actual = owner.build_foreground(context, {}, 64)
+    actual = owner.build_foreground(owner.foreground(state, {}), {}, 64)
     assert len(actual["multi_modal_data"]["image"]) == missing
     assert actual["prompt"].index("observations 0") < actual["prompt"].index("Visual source message")
     assert actual["prompt"].rindex("Visual source message") < actual["prompt"].index("observations 2")
-    assert (
-        f"{2 * width + 1 - int(mutation == 'delete')}–{3 * width - int(mutation == 'delete')}"
-        in context.visual_summaries[1].text
-    )
+    assert f"{width + missing + 1}–{2 * width + missing}" in actual["prompt"]
     while missing:
         repair = await owner.prepare(state)
         size = len(repair.prompt["multi_modal_data"]["image"])
@@ -259,21 +247,18 @@ async def test_visual_edit_only_rebuilds_dependent_frames(mutation, merged):
         assert merge.model_source.source.kind == "long"
         assert "observations 2" not in merge.prompt["prompt"]
         assert owner.apply(state, merge, completion("repaired observations"))
-    context = owner.foreground(state, {})
-    assert not context.repairs and not any(group.images for group in context.groups)
-    assert "repaired observations" in context.visual_summaries[1].text
-    assert "observations 2" in context.visual_summaries[2].text
+    repaired = owner.build_foreground(owner.foreground(state, {}), {}, 64)
+    assert not repaired["multi_modal_data"].get("image")
+    text = repaired["prompt"]
+    assert text.index("observations 0") < text.index("repaired observations") < text.index("observations 2")
 
 
-@pytest.mark.asyncio
 async def test_edit_during_merge_preserves_surviving_labels_and_rejects_stale_work():
     owner = runtime(recent_messages=1, max_images_per_summary=1, visual_summaries_per_merge=2)
     state, session = setup_history(
         [*text_history(2), image_message(), image_message("blue"), *text_history(2)], owner=owner
     )
-    for note in ("red cup", "blue cup"):
-        request = await owner.prepare(state)
-        assert owner.apply(state, request, completion(note))
+    await publish(owner, state, "red cup", "blue cup")
     stale = await owner.prepare(state)
     assert stale.model_source.source.kind == "long"
     session.register_history_item("0", image_message("green"))
@@ -291,33 +276,29 @@ async def test_edit_during_merge_preserves_surviving_labels_and_rejects_stale_wo
     assert "Green cup" in earlier.text and "Red then blue" in later.text
 
 
-@pytest.mark.asyncio
 async def test_repair_earlier_than_long_memory_limit_keeps_newer_note():
     owner = runtime(
         recent_messages=1, max_images_per_summary=1, visual_summaries_per_merge=1, max_long_term_visual_summaries=1
     )
     state, session = setup_history([*text_history(2), image_message("blue"), *text_history(2)], owner=owner)
-    for text in ("blue cup", "later blue cup"):
-        assert owner.apply(state, await owner.prepare(state), completion(text))
+    await publish(owner, state, "blue cup", "later blue cup")
     (newer,) = summaries(session)
     session.register_history_item("0", image_message("green"))
     refresh(state, session)
-    for text in ("green cup", "earlier green cup"):
-        assert owner.apply(state, await owner.prepare(state), completion(text))
+    await publish(owner, state, "green cup", "earlier green cup")
     assert summaries(session) == (newer,)
     (note,) = state.visual.summaries()
     assert note.text == "later blue cup"
     assert state.visual.covered == 2
 
 
-@pytest.mark.asyncio
 async def test_merge_spans_the_last_source_when_repair_is_inside_a_surviving_note():
     owner = runtime(recent_messages=1, max_images_per_summary=2, visual_summaries_per_merge=2)
     state, session = setup_history(
         [image_message(), {"role": "system", "content": "update"}, image_message("blue"), *text_history(2)],
         owner=owner,
     )
-    assert owner.apply(state, await owner.prepare(state), completion("Red then blue."))
+    await publish(owner, state, "Red then blue.")
     session.register_history_item("1", image_message("green"))
     refresh(state, session)
     repair = await owner.prepare(state)
@@ -332,13 +313,12 @@ async def test_merge_spans_the_last_source_when_repair_is_inside_a_surviving_not
     assert state.visual.covered == 3
 
 
-@pytest.mark.asyncio
 async def test_edit_preserves_unrelated_decode_failure_until_bad_source_is_replaced():
     owner = runtime(recent_messages=1)
     bad = image_message()
     bad["content"][0]["image_url"]["url"] = "data:image/png;base64,YnJva2Vu"
     state, session = setup_history([image_message(), bad, image_message("blue"), *text_history(2)], owner=owner)
-    assert owner.apply(state, await owner.prepare(state), completion("Red and blue."))
+    await publish(owner, state, "Red and blue.")
     session.delete_history_item("0")
     refresh(state, session)
     prompt = owner.build_foreground(owner.foreground(state, {}), {}, 64)
@@ -351,13 +331,11 @@ async def test_edit_preserves_unrelated_decode_failure_until_bad_source_is_repla
     assert len(prompt["multi_modal_data"]["image"]) == 2
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize("mutation", ["delete", "edit"])
 async def test_camera_repair_preserves_independent_dialogue(mutation):
     owner = runtime(recent_messages=2, chunk_messages=4)
     state, session = setup_history([image_message(), image_message(), *text_history(8)], owner=owner)
-    assert owner.apply(state, await owner.prepare(state), completion("Two red frames."))
-    assert owner.apply(state, await owner.prepare(state), completion("Remember the budget."))
+    await publish(owner, state, "Two red frames.", "Remember the budget.")
     node = session.context_ledger.get(state.summary_node_id)
     assert node.sources == state.sources[2:4]
     pending = await owner.prepare(state)
@@ -384,7 +362,6 @@ async def test_camera_repair_preserves_independent_dialogue(mutation):
     )
 
 
-@pytest.mark.asyncio
 async def test_revoked_note_restores_image_without_replaying_summarized_question():
     owner = runtime(recent_messages=2, chunk_messages=4)
     question = image_message("blue")
@@ -392,8 +369,7 @@ async def test_revoked_note_restores_image_without_replaying_summarized_question
     state, session = setup_history(
         [image_message(), question, {"role": "assistant", "content": "Blue."}, *text_history(2)], owner=owner
     )
-    assert owner.apply(state, await owner.prepare(state), completion("Two colors."))
-    assert owner.apply(state, await owner.prepare(state), completion("The answer was blue."))
+    await publish(owner, state, "Two colors.", "The answer was blue.")
     session.delete_history_item("0")
     refresh(state, session)
     prompt = owner.build_foreground(owner.foreground(state, {}), {}, 128)
@@ -406,7 +382,6 @@ async def test_revoked_note_restores_image_without_replaying_summarized_question
     assert state.processed == 2 and state.summary == "The answer was blue."
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize(("deleted", "shared_message"), [(0, False), (2, False), (0, True)])
 async def test_recovered_frame_keeps_visual_order_and_stays_out_of_current_question(deleted, shared_message):
     owner = runtime(recent_messages=1, chunk_messages=8, max_images_per_summary=2)
@@ -415,8 +390,7 @@ async def test_recovered_frame_keeps_visual_order_and_stays_out_of_current_quest
     if shared_message:
         frames[1]["content"].extend(frames.pop(2)["content"])
     state, session = setup_history([*frames, *text_history(2)], owner=owner)
-    for text in ("Orange then red.", "Blue twice.", "Remember the number four."):
-        assert owner.apply(state, await owner.prepare(state), completion(text))
+    await publish(owner, state, "Orange then red.", "Blue twice.", "Remember the number four.")
     question = "What color did you last see?"
     session.register_history_item("question", {"role": "user", "content": question})
     session.delete_history_item(str(deleted))
@@ -442,16 +416,14 @@ async def test_recovered_frame_keeps_visual_order_and_stays_out_of_current_quest
     assert json.loads(clipped["prompt"]) == [messages[0], retained, messages[-1]]
 
 
-@pytest.mark.asyncio
 async def test_deleting_unrelated_frames_does_not_reopen_retired_visual_sources():
     owner = runtime(
         recent_messages=6, max_images_per_summary=1, visual_summaries_per_merge=1, max_long_term_visual_summaries=1
     )
-    history = [image_message("red"), image_message("blue"), *text_history(2)]
+    history = [image_message(), image_message("blue"), *text_history(2)]
     history.extend(image_message("green") for _ in range(4))
     state, session = setup_history([*history, *text_history(2)], owner=owner)
-    for text in ("Red.", "Red.", "Blue.", "Blue.", "Remember the number four."):
-        assert owner.apply(state, await owner.prepare(state), completion(text))
+    await publish(owner, state, "Red.", "Red.", "Blue.", "Blue.", "Remember the number four.")
     notes = summaries(session)
     for index in range(4, 8):
         session.delete_history_item(str(index))
@@ -471,7 +443,6 @@ async def test_deleting_unrelated_frames_does_not_reopen_retired_visual_sources(
     assert frame.getpixel((0, 0)) == (128, 0, 128)
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize(("advance", "earlier_dialogue"), [(False, False), (True, False), (True, True)])
 async def test_reopened_camera_is_historical_even_when_dialogue_cursor_precedes_it(advance, earlier_dialogue):
     owner = runtime(recent_messages=1, chunk_messages=8, max_images_per_summary=2)
@@ -479,14 +450,13 @@ async def test_reopened_camera_is_historical_even_when_dialogue_cursor_precedes_
     first_frame = len(history)
     history.extend(image_message(c) for c in ("orange", "red", "blue", "blue", "green"))
     state, session = setup_history(history, owner=owner)
-    for text in ("Orange then red.", "Blue twice."):
-        assert owner.apply(state, await owner.prepare(state), completion(text))
+    await publish(owner, state, "Orange then red.", "Blue twice.")
     if advance:
         request = await owner.prepare(state)
         if earlier_dialogue:
             assert owner.apply(state, request, completion("Earlier text."))
         else:
-            assert request is None
+            assert request is None and not state.summary
         assert state.processed == first_frame + 4
 
     question = "What is visible now?"
@@ -507,7 +477,6 @@ async def test_reopened_camera_is_historical_even_when_dialogue_cursor_precedes_
     assert len(updated["multi_modal_data"]["image"]) == 1
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize("note_limit", [1, 2])
 @pytest.mark.parametrize("image_limit", [1, 8])
 async def test_revised_camera_stays_historical_after_note_retirement(note_limit, image_limit):
@@ -524,9 +493,8 @@ async def test_revised_camera_stays_historical_after_note_retirement(note_limit,
     ]
     frames = [image_message(color) for color in ("red", "blue", "green")]
     state, session = setup_history([*dialogue, *frames], owner=owner)
-    for text in ("Red.", "Red.", "Blue.", "Blue."):
-        assert owner.apply(state, await owner.prepare(state), completion(text))
-    assert len(state.visual.memory.long_term) == note_limit and state.processed == 0
+    await publish(owner, state, "Red.", "Red.", "Blue.", "Blue.")
+    assert len(state.visual.summaries()) == note_limit
 
     question = "What is visible now, and what was my number?"
     session.register_history_item("2", image_message("purple"))
