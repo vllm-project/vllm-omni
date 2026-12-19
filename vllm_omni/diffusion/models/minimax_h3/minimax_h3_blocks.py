@@ -263,6 +263,7 @@ class MiniMaxH3Attention(nn.Module):
         self.vdn: VDNH3HybridAttention | None = None
         self._prefix = prefix
         from .attention.fastvideo_h3 import MiniMaxH3VSAImpl
+        from .attention.flash_h3 import MiniMaxH3FlashAttentionImpl
 
         if role == "self" and prefix.startswith("blocks."):
             role = "minimax_h3.dit"
@@ -282,7 +283,7 @@ class MiniMaxH3Attention(nn.Module):
             role_category=role_category,
             skip_sequence_parallel=skip_sequence_parallel,
             prefix=prefix,
-            impl_overrides={"FASTVIDEO_VSA": MiniMaxH3VSAImpl},
+            impl_overrides={"FASTVIDEO_VSA": MiniMaxH3VSAImpl, "FLASH_ATTN": MiniMaxH3FlashAttentionImpl},
         )
         self.sla_module: nn.Module | None = None
         if isinstance(self.attention, StrategyAttention):
