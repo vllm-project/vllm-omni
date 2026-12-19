@@ -545,6 +545,55 @@ curl -s http://localhost:8091/v1/videos \
   loosely, so a Ref2VA continuation can start with a visible cut. Prefer T2VA
   or FL2VA continuations, which need the FL2VA partition (or a combined
   service).
+- `continuation_pin` (default `none`) also holds the hidden overlap rows of the
+  sampled window to the cached tail: at every denoising step their x0
+  prediction is replaced by the cached latents. `video` holds the video rows and
+  leaves the overlap audio to the guide; `all` holds the audio rows too, except
+  a last overlap audio latent that runs past the overlap's final frame, which
+  the window regenerates. It requires `continue_from`, `continue_into` or
+  `long_video_mode=continuation`, cannot be combined with latent-mask editing
+  or `--kv-isolate`, and `all` cannot be combined with `audio_mode=lock_source`.
+- `continue_return_overlap: true` returns the hidden overlap instead of
+  trimming it: the clip starts with the `continue_overlap_frames` frames that
+  repeat the end of the previous clip, with their audio (`124` requests return
+  141 frames), so a client can cut from one clip to the next inside the
+  overlap. Those frames are decoded from the cached tail latents as part of
+  this clip, not copied from the previous clip. The cached latents do not
+  change, and frame-addressed inputs still count from the first new frame. It
+  requires `continue_from`; with long-video windows it returns the overlap in
+  front of the first window. The second request above, with the video overlap
+  held and returned (141 frames):
+
+  ```bash
+  curl -s http://localhost:8091/v1/videos \
+    -F 'prompt=At the top, the keeper lights the lamp and the beam sweeps the sea.' \
+    -F 'num_frames=124' \
+    -F "extra_params={\"continue_from\":\"$first\",\"continuation_pin\":\"video\",\"continue_return_overlap\":true}"
+  ```
+
+- `continue_into` regenerates one clip of a chain in place. Repeat the replaced
+  clip's request (its `continue_from`, or none for a chain's first clip, its
+  length and `continue_overlap_frames`) with `continue_into` set to the id of
+  the job that continued it. The last `continue_overlap_frames` frames of the
+  sampled window then reproduce that job's hidden overlap: its cached latents
+  ride as a second AV timeline guide at that frame, the window's video rows
+  there are held to them at every step as with `continuation_pin` (the audio
+  rows too with `continuation_pin=all`), and the clip ends with exactly those
+  latents, so the next job can be continued from the new clip unchanged. The
+  returned clip keeps those last frames. The next job must be a completed job
+  of this server on the same canvas, continued with the same
+  `continue_overlap_frames`, that starts where the window's last overlap starts
+  on the chain's timeline.
+  The window minus the overlap must be a multiple of 3 frames and longer than
+  any hidden overlap, so that new frames separate the two overlaps (with the
+  default overlap and up to 15 seconds: a first clip of 124, 175, 226, 277 or
+  328 frames, or a `continue_from` clip of 102, 153, 204, 255 or 306 frames). It
+  samples one window in request execution and cannot be combined with
+  `long_video_mode=continuation`, step execution, control, `keep_steps`,
+  `latent_refine`, regenerate, latent-mask editing, `audio_mode=lock_source` or
+  `--kv-isolate`, and FastH3 V2 and Preview weights refuse it, as they refuse
+  timeline guides. With `continue_return_overlap`, the clip also starts with its
+  hidden overlap, so it returns both overlaps.
 - The returned length is the requested length rounded to whole 17-frame groups
   (`124` requests return 119 frames), because the hidden overlap occupies the
   first `17n+5` frames of the sampled window.
@@ -552,13 +601,28 @@ curl -s http://localhost:8091/v1/videos \
   longer than the source clip. Use the source clip's canvas; a different `size`
   is rejected, since latents cannot change size.
 - The source must be a completed job of this server. `/v1/videos/sync` can
-  continue such a job, but its own output is not addressable. With
-  `num_outputs_per_prompt > 1`, the first output is the one a later request
-  continues. A chain may span up to 300 seconds of global timeline.
+  continue such a job, but its own output is neither addressable nor cached.
+  With `num_outputs_per_prompt > 1`, the first output is the one a later
+  request continues. A chain may span up to 300 seconds of global timeline.
 - Latents live in each DiT worker process, in an LRU of 16 clips; serve with
   `--additional-config '{"latent_cache_clips": N}'` to change it (`0` disables
   it). They are lost on restart and not shared across data-parallel replicas.
   A missing or evicted source returns 400; regenerate it or start a new chain.
+- To keep sources across evictions and restarts, set an absolute
+  `latent_cache_dir` in `--additional-config`. Rank 0 writes each cached clip to
+  `<dir>/<job id>.pt`, and every DiT rank reloads a clip it no longer holds
+  from there. Each completed `POST /v1/videos` job is marked with
+  `<dir>/<job id>.done`; a job that fails or is cancelled removes its `.pt`.
+  `DELETE` removes both files. For an id the server no
+  longer holds, such as one from before a restart, it removes them only when
+  `<id>.done` exists and returns 404 otherwise. After a restart, an id is
+  accepted as `continue_from` or `continue_into` only when both files exist.
+  The API server and every DiT rank must see the same directory. When storage
+  expiration (`VLLM_OMNI_SERVER_STORAGE__FILE_TTL`) deletes a video, both files
+  go with it; nothing else prunes the directory. The server refuses to start
+  with `latent_cache_dir` under rank-local data parallelism
+  (`data_parallel_size > 1` with `hsdp_data_parallel` or an allgather layerwise
+  offload), where each DP rank runs its own request.
 
 ### MiniMax H3 Early-Only Video Conditioning (`keep_steps`)
 
