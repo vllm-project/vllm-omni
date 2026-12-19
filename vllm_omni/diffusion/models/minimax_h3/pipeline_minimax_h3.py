@@ -773,6 +773,72 @@ def _publish_any_rank_exception(exc: Exception | None) -> None:
     _raise_published_exception(info, source_rank=source_rank)
 
 
+_DIT_SHAPE_HEADER_LEN = 5
+_ENCODER_SHAPE_HEADER_LEN = 8
+
+
+def _dit_world_cpu_group(device_group: dist.ProcessGroup | None) -> dist.ProcessGroup | None:
+    """Return the DiT world coordinator's CPU group for ``device_group``, or ``None``."""
+    try:
+        coordinator = get_world_group()
+    except AssertionError:
+        return None
+    cpu_group = getattr(coordinator, "cpu_group", None)
+    if cpu_group is not None and (
+        device_group is getattr(coordinator, "device_group", None) or device_group is cpu_group
+    ):
+        return cpu_group
+    return None
+
+
+def _broadcast_int_header(
+    values: Sequence[int] | None,
+    length: int,
+    *,
+    src: int,
+    device_group: dist.ProcessGroup | None,
+    cpu_group: dist.ProcessGroup | None,
+    device: torch.device,
+) -> list[int]:
+    """Broadcast a fixed-length host-built integer header over ``cpu_group`` when available."""
+    if values is not None and len(values) != length:
+        raise ValueError(f"expected {length} header values, got {len(values)}")
+    use_cpu = cpu_group is not None
+    target_device = torch.device("cpu") if use_cpu else device
+    header = (
+        torch.zeros(length, dtype=torch.long, device=target_device)
+        if values is None
+        else torch.tensor([int(v) for v in values], dtype=torch.long, device=target_device)
+    )
+    dist.broadcast(header, src=src, group=cpu_group if use_cpu else device_group)
+    return [int(v) for v in (header.tolist() if use_cpu else header.cpu().tolist())]
+
+
+def _broadcast_shape(
+    shape: Sequence[int] | None,
+    meta_len: int,
+    *,
+    src: int,
+    device_group: dist.ProcessGroup | None,
+    cpu_group: dist.ProcessGroup | None,
+    device: torch.device,
+) -> tuple[int, ...]:
+    """Broadcast ``[ndim, *shape, 0...]`` (``meta_len`` ints) from ``src``."""
+    values: list[int] | None = None
+    if shape is not None:
+        ndim = len(shape)
+        if ndim + 1 > meta_len:
+            raise RuntimeError(
+                f"cannot broadcast a {ndim}-D tensor: the shape header holds at most {meta_len - 1} dimensions"
+            )
+        values = [ndim, *(int(d) for d in shape)] + [0] * (meta_len - 1 - ndim)
+    received = _broadcast_int_header(
+        values, meta_len, src=src, device_group=device_group, cpu_group=cpu_group, device=device
+    )
+    ndim = received[0]
+    return tuple(received[1 : ndim + 1])
+
+
 def _broadcast_tensor(
     tensor: torch.Tensor | None,
     *,
@@ -785,19 +851,21 @@ def _broadcast_tensor(
             raise ValueError("source tensor is required for single-rank execution")
         return tensor.to(device=device, dtype=dtype)
 
-    shape = torch.zeros(5, dtype=torch.long, device=device)
+    if rank == 0 and tensor is None:
+        raise ValueError("rank 0 must provide a tensor to broadcast")
+    cpu_group = (
+        _dit_world_cpu_group(group) if not current_omni_platform.supports_device_int_header_broadcast() else None
+    )
+    tensor_shape = _broadcast_shape(
+        tuple(tensor.shape) if rank == 0 and tensor is not None else None,
+        _DIT_SHAPE_HEADER_LEN,
+        src=0,
+        device_group=group,
+        cpu_group=cpu_group,
+        device=device,
+    )
     if rank == 0:
-        if tensor is None:
-            raise ValueError("rank 0 must provide a tensor to broadcast")
-        shape[0] = tensor.ndim
-        shape[1 : tensor.ndim + 1] = torch.tensor(
-            tensor.shape,
-            device=device,
-        )
-    dist.broadcast(shape, src=0, group=group)
-    ndim = int(shape[0].item())
-    tensor_shape = tuple(int(v) for v in shape[1 : ndim + 1].tolist())
-    if rank == 0:
+        assert tensor is not None
         output = tensor.to(device=device, dtype=dtype).contiguous()
     else:
         output = torch.empty(tensor_shape, device=device, dtype=dtype)
@@ -2345,16 +2413,24 @@ class MiniMaxH3Pipeline(
                 raise ValueError("source tensor is required for single-rank execution")
             return tensor.to(device=device, dtype=dtype)
 
-        shape = torch.zeros(8, dtype=torch.long, device=device)
+        is_src = group.rank_in_group == 0
+        if is_src and tensor is None:
+            raise ValueError("encoder rank 0 must provide a tensor to broadcast")
+        cpu_group = (
+            getattr(group, "cpu_group", None)
+            if not current_omni_platform.supports_device_int_header_broadcast()
+            else None
+        )
+        tensor_shape = _broadcast_shape(
+            tuple(tensor.shape) if is_src and tensor is not None else None,
+            _ENCODER_SHAPE_HEADER_LEN,
+            src=group.ranks[0],
+            device_group=group.device_group,
+            cpu_group=cpu_group,
+            device=device,
+        )
         if group.rank_in_group == 0:
-            if tensor is None:
-                raise ValueError("encoder rank 0 must provide a tensor to broadcast")
-            shape[0] = tensor.ndim
-            shape[1 : tensor.ndim + 1] = torch.tensor(tensor.shape, device=device)
-        torch.distributed.broadcast(shape, src=group.ranks[0], group=group.device_group)
-        ndim = int(shape[0].item())
-        tensor_shape = tuple(int(value) for value in shape[1 : ndim + 1].tolist())
-        if group.rank_in_group == 0:
+            assert tensor is not None
             output = tensor.to(device=device, dtype=dtype).contiguous()
         else:
             output = torch.empty(tensor_shape, device=device, dtype=dtype)
@@ -2385,18 +2461,27 @@ class MiniMaxH3Pipeline(
                 raise ValueError("encoder rank 0 must produce input ids")
             return ids.to(device=device, dtype=torch.long)
 
-        mask = torch.zeros(len(keys), dtype=torch.long, device=device)
-        if group.rank_in_group == 0:
-            for index, key in enumerate(keys):
-                mask[index] = 1 if key in vision_kwargs else 0
-        torch.distributed.broadcast(mask, src=group.ranks[0], group=group.device_group)
+        is_src = group.rank_in_group == 0
+        cpu_group = (
+            getattr(group, "cpu_group", None)
+            if not current_omni_platform.supports_device_int_header_broadcast()
+            else None
+        )
+        mask_values = _broadcast_int_header(
+            [1 if key in vision_kwargs else 0 for key in keys] if is_src else None,
+            len(keys),
+            src=group.ranks[0],
+            device_group=group.device_group,
+            cpu_group=cpu_group,
+            device=device,
+        )
 
         if group.rank_in_group == 0:
             ids = self._encoder_group_broadcast_tensor(ids, dtype=torch.long, device=device)
         else:
             ids = self._encoder_group_broadcast_tensor(None, dtype=torch.long, device=device)
         for index, key in enumerate(keys):
-            if mask[index].item() == 0:
+            if mask_values[index] == 0:
                 continue
             source = vision_kwargs.get(key) if group.rank_in_group == 0 else None
             vision_kwargs[key] = self._encoder_group_broadcast_tensor(

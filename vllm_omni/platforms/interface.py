@@ -486,6 +486,17 @@ class OmniPlatform(Platform):
         return True
 
     @classmethod
+    def supports_device_int_header_broadcast(cls) -> bool:
+        """Whether small integer shape and mask headers may be built on the
+        execution device and broadcast over the device process group.
+
+        Defaults to True, keeping the device-side header path unchanged on all
+        in-tree platforms. Platforms that return False build each header on CPU
+        and broadcast it over the group's ``cpu_group`` when available (or as a
+        single host-built tensor over ``device_group`` otherwise)."""
+        return True
+
+    @classmethod
     def set_device_control_env_var(cls, devices: str | int | None) -> None:
         import os
 
