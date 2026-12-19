@@ -20,7 +20,11 @@ import torch
 
 from tests.helpers.mark import hardware_test
 from vllm_omni.diffusion.attention.backends.abstract import AttentionMetadata, QueryRange
-from vllm_omni.diffusion.attention.backends.flash_attn import FA4SparseAdapter, FlashAttentionImpl
+from vllm_omni.diffusion.attention.backends.flash_attn import (
+    FA4SparseAdapter,
+    FlashAttentionImpl,
+    validate_fa4_sparse_capability,
+)
 from vllm_omni.diffusion.attention.backends.sdpa import SDPAImpl
 from vllm_omni.diffusion.attention.backends.utils import fa  # noqa: E402
 from vllm_omni.diffusion.attention.capabilities import CompilationMode, ExecutionContext, SupportStatus
@@ -58,6 +62,78 @@ def test_sparse_fa4_value_error_preserves_cause_and_configuration(monkeypatch, m
     )
     assert caught.value.__cause__ is original
     kernel.assert_called_once()
+
+
+@pytest.mark.cpu
+@pytest.mark.parametrize(
+    "capability,dependency_version",
+    [
+        ((8, 9), "4.0.0b33"),
+        ((8, 9), "4.0.0b41"),
+        ((8, 6), "4.0.0b33"),
+        ((12, 0), "4.0.0b33"),
+        ((12, 1), "4.0.0b41"),
+    ],
+)
+def test_fa4_sparse_rejects_silent_dense_arch_with_old_release(capability, dependency_version):
+    with pytest.raises(ValueError, match="silently ignore block_sparse_tensors"):
+        validate_fa4_sparse_capability(dependency_version, capability)
+
+
+@pytest.mark.cpu
+@pytest.mark.parametrize(
+    "capability,dependency_version",
+    [
+        ((8, 9), "4.0.0b42"),
+        ((12, 0), "4.0.0b42"),
+        ((12, 1), "4.0.0"),
+        ((9, 0), "4.0.0b33"),
+        ((10, 0), "4.0.0b33"),
+        ((10, 3), "4.0.0b33"),
+        (None, "4.0.0b33"),
+    ],
+)
+def test_fa4_sparse_allows_fixed_release_or_unaffected_arch(capability, dependency_version):
+    validate_fa4_sparse_capability(dependency_version, capability)
+
+
+@pytest.mark.cpu
+@pytest.mark.parametrize("dependency_version", ["4.0.0b33", "4.0.0b41"])
+def test_fa4_sparse_prepare_rejects_silent_dense_arch(monkeypatch, dependency_version):
+    monkeypatch.setattr(
+        FA4SparseAdapter, "_load_api", staticmethod(lambda: (None, None, dependency_version))
+    )
+    monkeypatch.setattr(current_omni_platform, "get_device_capability", lambda device_id=0: (8, 9))
+    adapter = FA4SparseAdapter()
+
+    with pytest.raises(ValueError, match="SM 8.x"):
+        adapter.prepare("auto", 128, 2, 2, torch.device("cuda", 0), (64, 64))
+
+
+@pytest.mark.cpu
+def test_fa4_sparse_prepare_allows_fixed_release_on_silent_dense_arch(monkeypatch):
+    monkeypatch.setattr(FA4SparseAdapter, "_load_api", staticmethod(lambda: (None, None, "4.0.0b42")))
+    monkeypatch.setattr(current_omni_platform, "get_device_capability", lambda device_id=0: (8, 9))
+    adapter = FA4SparseAdapter()
+
+    adapter.prepare("auto", 128, 2, 2, torch.device("cuda", 0), (64, 64))
+
+    assert adapter.dependency_version == "4.0.0b42"
+
+
+@pytest.mark.cpu
+def test_fa4_sparse_run_rejects_silent_dense_arch_before_kernel_launch(monkeypatch):
+    kernel = Mock()
+    monkeypatch.setattr(
+        FA4SparseAdapter, "_load_api", staticmethod(lambda: (kernel, dict, "4.0.0b33"))
+    )
+    monkeypatch.setattr(current_omni_platform, "get_device_capability", lambda device_id=0: (12, 0))
+    query = SimpleNamespace(device=torch.device("cuda", 0))
+
+    with pytest.raises(ValueError, match="SM 12.x"):
+        FA4SparseAdapter._run(query, query, query, None, 1.0, (64, 64), None)
+
+    kernel.assert_not_called()
 
 
 def test_fa4_dense_dispatch_is_opaque_to_compile(monkeypatch):
