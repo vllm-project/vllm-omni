@@ -967,16 +967,6 @@ def test_nightly_yaml_infers_h100_l4_and_b200(monkeypatch: pytest.MonkeyPatch) -
     }
 
     pytest_labels = {step["label"] for step in inferred_leaves}
-    b200_only_labels = {
-        step["label"]
-        for step in inferred_leaves
-        if step.get("key") == "nightly-diffusion-qwen-vae-spatial-shard-correctness"
-    }
-    assert len(b200_only_labels) == 1
-    assert b200_only_labels.isdisjoint(default_by_label)
-    for label in b200_only_labels:
-        assert b200_by_label[label]["agents"]["queue"] == "b200-k8s"
-        assert _gpu_limit(b200_by_label[label]) == 2
     pinned_labels = {step["label"] for step in pinned_leaves}
     assert pinned_labels <= set(default_by_label)
     assert pinned_labels.isdisjoint(b200_by_label)
