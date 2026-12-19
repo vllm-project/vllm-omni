@@ -1497,6 +1497,17 @@ source_file_dependencies:
     - vllm_omni/model_executor/stage_input_processors/step_audio2.py
     - vllm_omni/outputs/
 
+  tts_step_audio_r11_weekly:
+    - *test_infrastructure
+    - *omni_runtime
+    - tests/e2e/online_serving/test_step_audio_r11.py
+    - tests/helpers/media.py
+    - vllm_omni/deploy/step_audio_2_async_chunk.yaml
+    - vllm_omni/deploy/step_audio_r11.yaml
+    - vllm_omni/model_executor/models/step_audio2/
+    - vllm_omni/model_executor/stage_input_processors/step_audio2.py
+    - vllm_omni/transformers_utils/chat_templates/step_audio2.jinja
+
   tts_ming_weekly:
     - .buildkite/amd/scripts/run-rocm-full-model-nightly.sh
     - tests/assets/

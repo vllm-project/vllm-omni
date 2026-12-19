@@ -169,6 +169,17 @@ steps:
             exit $$failed
         mirror_hardwares: l4_1
 
+  - group: ":microphone: Step-Audio R1.1 Weekly Test"
+    depends_on: upload-weekly-pipeline
+    if: build.env("NON_CRITICAL") == "1" || build.pull_request.labels includes "weekly-test"
+    steps:
+      - label: "TTS · Step-Audio R1.1 · B200"
+        source_file_dependencies: tts_step_audio_r11_weekly
+        timeout_in_minutes: 30
+        commands:
+          - pytest -sv tests/e2e/online_serving/test_step_audio_r11.py -m "slow and B200 and tts" --run-level full_model
+        mirror_hardwares: b200_1
+
   # Retain the Ming/GLM offline cases and the Breeze lane.
   # Legacy V1 online cases and IndexTTS2 L4 coverage await owner migration.
   - group: ":microphone: Ming GLM and Breeze Weekly Test"
