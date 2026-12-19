@@ -263,6 +263,279 @@ def invoke_fused_moe_bf16(
 
 
 @triton.jit
+def _grouped_gemm_bf16_sorted_kernel(
+    X,
+    W,
+    Z,
+    P,
+    Routes,
+    Experts,
+    Total,
+    Y,
+    S: tl.constexpr,
+    H: tl.constexpr,
+    E: tl.constexpr,
+    K: tl.constexpr,
+    D: tl.constexpr,
+    DE: tl.constexpr,
+    CAP: tl.constexpr,
+    XS: tl.constexpr,
+    XH: tl.constexpr,
+    XD: tl.constexpr,
+    PH: tl.constexpr,
+    PS: tl.constexpr,
+    PK: tl.constexpr,
+    WE: tl.constexpr,
+    WI: tl.constexpr,
+    WN: tl.constexpr,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+    BK: tl.constexpr,
+    GM: tl.constexpr,
+    GATE: tl.constexpr,
+):
+    """Grouped BF16 GEMM writing/reading a contiguous sorted-padded intermediate."""
+    N: tl.constexpr = 2 * DE if GATE else D
+    KK: tl.constexpr = D if GATE else DE
+    EVEN_K: tl.constexpr = KK % BK == 0
+    EVEN_N: tl.constexpr = N % BN == 0
+    NM: tl.constexpr = CAP // BM
+    NN: tl.constexpr = triton.cdiv(N, BN)
+    pid = tl.program_id(0)
+    first = pid // (GM * NN) * GM
+    group_m = tl.minimum(NM - first, GM)
+    mi = first + pid % (GM * NN) % group_m
+    ni = pid % (GM * NN) // group_m
+    if mi * BM >= tl.load(Total):
+        return
+    rows = mi * BM + tl.arange(0, BM)
+    routes = tl.load(Routes + rows)
+    valid = routes < S * H * K
+    expert = tl.load(Experts + mi).to(tl.int64)
+    ns = tl.max_contiguous(tl.multiple_of(ni * BN + tl.arange(0, BN), BN), BN)
+    ks = tl.max_contiguous(tl.multiple_of(tl.arange(0, BK), BK), BK)
+    head = routes // (S * K)
+    token = routes // K % S
+    if GATE:
+        ap = X + token[:, None].to(tl.int64) * XS + head[:, None].to(tl.int64) * XH + ks[None, :] * XD
+    else:
+        ap = Z + rows[:, None].to(tl.int64) * DE + ks[None, :]
+    bp = W + expert * WE + ks[:, None].to(tl.int64) * WI + ns[None, :].to(tl.int64) * WN
+    acc = tl.zeros((BM, BN), tl.float32)
+    for inner in range(triton.cdiv(KK, BK)):
+        if EVEN_K:
+            a = tl.load(ap, valid[:, None], other=0)
+        else:
+            a = tl.load(ap, valid[:, None] & (inner * BK + ks < KK)[None, :], other=0)
+        if EVEN_K and EVEN_N:
+            b = tl.load(bp)
+        elif EVEN_K:
+            b = tl.load(bp, (ns < N)[None, :], other=0)
+        elif EVEN_N:
+            b = tl.load(bp, (inner * BK + ks < KK)[:, None], other=0)
+        else:
+            b = tl.load(bp, (inner * BK + ks < KK)[:, None] & (ns < N)[None, :], other=0)
+        acc = tl.dot(a, b, acc)
+        ap += BK * (XD if GATE else 1)
+        bp += BK * WI
+    if GATE:
+        gate, up = tl.split(tl.reshape(acc, (BM, BN // 2, 2)))
+        g = tl.minimum(gate, 7.0)
+        u = tl.maximum(tl.minimum(up, 7.0), -7.0)
+        hidden = (g * tl.sigmoid(1.702 * g) * (u + 1.0)).to(tl.bfloat16)
+        nc = ni * (BN // 2) + tl.arange(0, BN // 2)
+        tl.store(
+            Z + rows[:, None].to(tl.int64) * DE + nc[None, :],
+            hidden,
+            valid[:, None] & (nc < DE)[None, :],
+        )
+    else:
+        choice = (routes % K).to(tl.int64)
+        prob = tl.load(
+            P + head.to(tl.int64) * PH + token.to(tl.int64) * PS + choice * PK,
+            valid,
+            other=0,
+        ).to(tl.float32)
+        dest = ((token.to(tl.int64) * H + head.to(tl.int64)) * K + choice) * D
+        tl.store(
+            Y + dest[:, None] + ns[None, :],
+            (acc * prob[:, None]).to(tl.bfloat16),
+            valid[:, None] & (ns < D)[None, :],
+        )
+
+
+@triton.jit
+def _reduce_bf16_routes_kernel(R, Y, T: tl.constexpr, K: tl.constexpr, D: tl.constexpr, B: tl.constexpr):
+    """Deterministically sum ``K`` weighted route outputs per ``[token, head]`` in FP32."""
+    pos = tl.program_id(0).to(tl.int64) * B + tl.arange(0, B).to(tl.int64)
+    token, d = pos // D, pos % D
+    acc = tl.zeros((B,), dtype=tl.float32)
+    for choice in tl.static_range(K):
+        acc += tl.load(R + (token * K + choice) * D + d, token < T, other=0).to(tl.float32)
+    tl.store(Y + pos, acc.to(tl.bfloat16), token < T)
+
+
+_RESOLVED_SORTED_BF16_CONFIG: dict[tuple[torch.device, int, int, int, bool], tuple[int, int, int, int]] = {}
+
+
+def _sorted_bf16_candidates(bn: int, bk: int, num_warps: int, num_stages: int) -> tuple[tuple[int, int, int, int], ...]:
+    candidates: list[tuple[int, int, int, int]] = [(bn, bk, num_warps, num_stages)]
+    if bn >= 256:
+        candidates.append((256, min(bk, 32), min(num_warps, 8), 2))
+    if bn >= 256 or bk >= 64:
+        candidates.append((min(bn, 128), min(bk, 64), 4, 2))
+    candidates.append((min(bn, 128), min(bk, 32), 4, 2))
+    return tuple(dict.fromkeys(candidates))
+
+
+def invoke_fused_moe_bf16_sorted(
+    x: torch.Tensor,
+    w: torch.Tensor,
+    z: torch.Tensor,
+    probabilities: torch.Tensor,
+    routes: torch.Tensor,
+    experts: torch.Tensor,
+    total_padded: torch.Tensor,
+    routed_output: torch.Tensor,
+    *,
+    num_tokens: int,
+    num_heads: int,
+    num_experts: int,
+    top_k: int,
+    d_head: int,
+    d_expert: int,
+    capacity: int,
+    bm: int,
+    bn: int,
+    bk: int,
+    gm: int,
+    num_warps: int,
+    num_stages: int,
+    fuse_swiglu: bool,
+) -> None:
+    """Launch the contiguous-sorted-intermediate BF16 grouped GEMM kernel."""
+    if x.dtype != torch.bfloat16 or w.dtype != torch.bfloat16 or z.dtype != torch.bfloat16:
+        raise ValueError("invoke_fused_moe_bf16_sorted requires BF16 tensors")
+    if routed_output.dtype != torch.bfloat16:
+        raise ValueError("invoke_fused_moe_bf16_sorted requires BF16 routed_output")
+    if x.ndim != 3 or w.ndim != 3 or z.ndim != 2 or probabilities.ndim != 3 or routed_output.ndim != 2:
+        raise ValueError("invoke_fused_moe_bf16_sorted expects 3D x/w/probabilities and 2D z/routed_output")
+    if not isinstance(fuse_swiglu, bool):
+        raise ValueError("fuse_swiglu must be a bool")
+    if any(
+        type(val) is not int or val < 1
+        for val in (num_tokens, num_heads, num_experts, top_k, d_head, d_expert, capacity)
+    ):
+        raise ValueError("invoke_fused_moe_bf16_sorted dimensions must be positive integers")
+    if x.shape != (num_tokens, num_heads, d_head) or probabilities.shape != (num_heads, num_tokens, top_k):
+        raise ValueError(
+            "x must have shape (num_tokens, num_heads, d_head) and probabilities (num_heads, num_tokens, top_k)"
+        )
+    if not probabilities.is_floating_point():
+        raise ValueError("probabilities must be a floating-point tensor")
+    expected_w_shape = (
+        (num_heads * num_experts, 2 * d_expert, d_head)
+        if fuse_swiglu
+        else (
+            num_heads * num_experts,
+            d_head,
+            d_expert,
+        )
+    )
+    if w.shape != expected_w_shape:
+        raise ValueError(f"weight shape {tuple(w.shape)} does not match expected {expected_w_shape}")
+    if z.shape != (capacity, d_expert) or routed_output.shape != (num_tokens * num_heads * top_k, d_head):
+        raise ValueError("z or routed_output shape does not match routed GEMM layout")
+    if not z.is_contiguous() or not routed_output.is_contiguous():
+        raise ValueError("sorted intermediate and routed output must be contiguous")
+    for name, tensor in (("routes", routes), ("experts", experts)):
+        if tensor.ndim != 1 or not tensor.is_contiguous() or tensor.dtype not in (torch.int32, torch.int64):
+            raise ValueError(f"{name} must be a contiguous 1D integer tensor")
+    if total_padded.numel() != 1 or total_padded.dtype not in (torch.int32, torch.int64):
+        raise ValueError("total_padded must contain one integer")
+    if any(t.device != x.device for t in (w, z, probabilities, routes, experts, total_padded, routed_output)):
+        raise ValueError("invoke_fused_moe_bf16_sorted tensors must share a device")
+    if bm not in (16, 32, 64, 128) or bn not in (64, 128, 256, 512) or bk not in (16, 32, 64, 128):
+        raise ValueError("invalid MAGI-2 sorted BF16 MoE tile dimensions")
+    if gm not in (8, 16) or num_warps not in (4, 8, 16, 32) or num_stages not in (1, 2, 3, 4):
+        raise ValueError("invalid MAGI-2 sorted BF16 MoE launch parameters")
+    if capacity % bm or routes.numel() < capacity or experts.numel() < capacity // bm:
+        raise ValueError("capacity must be block aligned and backed by routes/experts buffers")
+    n_out = 2 * d_expert if fuse_swiglu else d_head
+    cache_key = (x.device, d_head, d_expert, bm, fuse_swiglu)
+    candidates = _sorted_bf16_candidates(bn, bk, num_warps, num_stages)
+    resolved = _RESOLVED_SORTED_BF16_CONFIG.get(cache_key)
+    if resolved is not None and resolved in candidates:
+        candidates = candidates[candidates.index(resolved) :]
+    out_of_resources = getattr(getattr(getattr(triton, "runtime", None), "errors", None), "OutOfResources", None)
+    for idx, (cand_bn, cand_bk, cand_warps, cand_stages) in enumerate(candidates):
+        grid = (capacity // bm * triton.cdiv(n_out, cand_bn),)
+        try:
+            _grouped_gemm_bf16_sorted_kernel[grid](
+                x,
+                w,
+                z,
+                probabilities,
+                routes,
+                experts,
+                total_padded,
+                routed_output,
+                num_tokens,
+                num_heads,
+                num_experts,
+                top_k,
+                d_head,
+                d_expert,
+                capacity,
+                *x.stride(),
+                *probabilities.stride(),
+                w.stride(0),
+                w.stride(2),
+                w.stride(1),
+                bm,
+                cand_bn,
+                cand_bk,
+                gm,
+                fuse_swiglu,
+                num_warps=cand_warps,
+                num_stages=cand_stages,
+            )
+        except Exception as exc:
+            if out_of_resources is not None and isinstance(exc, out_of_resources) and idx + 1 < len(candidates):
+                continue
+            raise
+        _RESOLVED_SORTED_BF16_CONFIG[cache_key] = (cand_bn, cand_bk, cand_warps, cand_stages)
+        return
+
+
+def invoke_reduce_bf16_routes(
+    routed_output: torch.Tensor,
+    output: torch.Tensor,
+    *,
+    num_tokens: int,
+    num_heads: int,
+    top_k: int,
+    d_head: int,
+    block_size: int,
+    num_warps: int,
+) -> None:
+    """Reduce ``[S * H * K, D]`` route outputs to ``[S, H, D]`` in FP32."""
+    total_heads = num_tokens * num_heads
+    if total_heads == 0:
+        return
+    grid = (triton.cdiv(total_heads * d_head, block_size),)
+    _reduce_bf16_routes_kernel[grid](
+        routed_output,
+        output,
+        total_heads,
+        top_k,
+        d_head,
+        block_size,
+        num_warps=num_warps,
+    )
+
+
+@triton.jit
 def _route_gather_kernel(
     order_ptr,
     probs_ptr,
