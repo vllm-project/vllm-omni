@@ -164,28 +164,89 @@ def _cleanup_after_execution_error(exc: Exception) -> None:
 
 _gc_freeze_lock = threading.Lock()
 _gc_freeze_depth = 0
+_gc_freeze_probe: list[object] | None = None
+
+
+def _is_gc_object_frozen(target: object) -> bool:
+    """Return whether ``target`` resides in CPython's permanent GC generation.
+
+    Args:
+        target: GC-tracked container to inspect (such as ``gc.__dict__`` or a
+            post-freeze probe list).
+
+    Returns:
+        ``True`` when ``target`` is tracked by the cyclic GC and absent from
+        active generations ``0..2``, ``False`` otherwise. On Python 3.12+,
+        ``gc.get_freeze_count()`` can be non-zero before ``gc.freeze()`` due to
+        immortal bootstrap objects, so active-generation membership provides a
+        version-independent check.
+    """
+    if gc.get_freeze_count() == 0 or not gc.is_tracked(target):
+        return False
+    return not any(obj is target for gen in (0, 1, 2) for obj in gc.get_objects(gen))
 
 
 @contextmanager
 def _freeze_gc_during_startup() -> Iterator[None]:
     """Freeze the startup heap for a diffusion init, load, or profiling scope.
 
-    Uses a lock and depth counter so nested scopes and concurrent inline
-    stage-initialization threads keep the heap frozen until the outermost
-    scope exits.
+    Yields:
+        ``None`` while holding a reference-counted startup freeze scope.
+
+    Notes:
+        Nested scopes and concurrent inline stage-initialization threads share
+        ``_gc_freeze_depth`` under ``_gc_freeze_lock`` so only the outermost
+        scope toggles GC state. If a co-located worker (e.g. ``GPUARWorker`` or
+        ``GPUGenerationWorker`` in a ``uni`` host) already froze the heap
+        before entry, or freezes it while this scope is active, that persistent
+        serving freeze is left intact on exit without trapping new diffusion
+        reference cycles in the permanent generation.
     """
-    global _gc_freeze_depth
-    with _gc_freeze_lock:
-        if _gc_freeze_depth == 0:
-            freeze_gc_heap()
-        _gc_freeze_depth += 1
+    global _gc_freeze_depth, _gc_freeze_probe
+    entered = False
     try:
+        with _gc_freeze_lock:
+            was_outermost = _gc_freeze_depth == 0
+            _gc_freeze_depth, entered = _gc_freeze_depth + 1, True
+            if was_outermost:
+                _gc_freeze_probe = None
+                if not _is_gc_object_frozen(gc.__dict__):
+                    gc.collect()
+                    if not _is_gc_object_frozen(gc.__dict__):
+                        pre_probe: list[object] = []
+                        try:
+                            freeze_gc_heap()
+                        except BaseException:
+                            if _is_gc_object_frozen(pre_probe):
+                                gc.unfreeze()
+                            raise
+                        _gc_freeze_probe = []
         yield
     finally:
-        with _gc_freeze_lock:
-            _gc_freeze_depth -= 1
-            if _gc_freeze_depth == 0:
-                gc.unfreeze()
+        if entered:
+            deferred_exc: BaseException | None = None
+            while True:
+                try:
+                    _gc_freeze_lock.acquire()
+                    break
+                except BaseException as exc:
+                    deferred_exc = exc
+            try:
+                _gc_freeze_depth -= 1
+                if _gc_freeze_depth == 0:
+                    probe = _gc_freeze_probe
+                    _gc_freeze_probe = None
+                    if probe is not None:
+                        should_unfreeze = True
+                        try:
+                            should_unfreeze = not _is_gc_object_frozen(probe)
+                        finally:
+                            if should_unfreeze:
+                                gc.unfreeze()
+            finally:
+                _gc_freeze_lock.release()
+                if deferred_exc is not None:
+                    raise deferred_exc
 
 
 def _all_gather_rank_values(value: Any) -> list[Any]:

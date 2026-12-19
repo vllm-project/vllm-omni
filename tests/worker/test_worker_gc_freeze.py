@@ -39,6 +39,7 @@ def restore_gc_freeze() -> Iterator[int]:
         yield gc.get_freeze_count()
     finally:
         gc.unfreeze()
+        gc.collect()
 
 
 class _CycleNode:
@@ -353,6 +354,93 @@ def test_diffusion_startup_gc_scope_nestable_concurrent_and_safe_on_errors(
             assert gc.get_freeze_count() > restore_gc_freeze
             raise SystemExit(1)
     assert gc.get_freeze_count() == 0
+
+
+def test_diffusion_startup_gc_scope_preserves_prior_colocated_worker_freeze(
+    restore_gc_freeze: int,
+) -> None:
+    """Prior uni-host AR/generation freezes stay intact while new diffusion cycles remain collectable."""
+    from vllm.utils.gc_utils import freeze_gc_heap
+
+    from vllm_omni.diffusion.worker.diffusion_worker import (
+        _freeze_gc_during_startup,
+        _is_gc_object_frozen,
+    )
+
+    ar_holder, ar_ref = _make_cycle_pair()
+    freeze_gc_heap()
+    frozen_by_ar = gc.get_freeze_count()
+    assert frozen_by_ar > restore_gc_freeze
+    assert _is_gc_object_frozen(gc.__dict__)
+
+    with _freeze_gc_during_startup():
+        diff_holder, diff_ref = _make_cycle_pair()
+        with _freeze_gc_during_startup():
+            assert _is_gc_object_frozen(gc.__dict__)
+
+    assert _is_gc_object_frozen(gc.__dict__)
+    assert gc.get_freeze_count() >= frozen_by_ar
+
+    with pytest.raises(RuntimeError, match="diffusion init failed"):
+        with _freeze_gc_during_startup():
+            raise RuntimeError("diffusion init failed")
+    assert _is_gc_object_frozen(gc.__dict__)
+
+    del ar_holder
+    del diff_holder
+    gc.collect()
+    assert ar_ref() is not None
+    assert diff_ref() is None
+
+    gc.unfreeze()
+    gc.collect()
+    assert ar_ref() is None
+    assert not _is_gc_object_frozen(gc.__dict__)
+
+
+def test_diffusion_startup_gc_scope_preserves_concurrent_freeze_and_interrupted_exit(
+    monkeypatch: pytest.MonkeyPatch,
+    restore_gc_freeze: int,
+) -> None:
+    """Concurrent uni-host freezes stay intact and interrupted exit checks still unfreeze owned scopes."""
+    from vllm.utils.gc_utils import freeze_gc_heap
+
+    from vllm_omni.diffusion.worker.diffusion_worker import (
+        _freeze_gc_during_startup,
+        _is_gc_object_frozen,
+    )
+
+    del restore_gc_freeze
+    with _freeze_gc_during_startup():
+        gc.unfreeze()
+        concurrent_ar_holder, concurrent_ar_ref = _make_cycle_pair()
+        freeze_gc_heap()
+        del concurrent_ar_holder
+
+    assert _is_gc_object_frozen(gc.__dict__)
+    gc.collect()
+    assert concurrent_ar_ref() is not None
+
+    gc.unfreeze()
+    gc.collect()
+    assert concurrent_ar_ref() is None
+
+    real_is_frozen = diffusion_worker_module._is_gc_object_frozen
+    calls = 0
+
+    def interrupt_on_exit_probe(target: object) -> bool:
+        nonlocal calls
+        calls += 1
+        if target is not gc.__dict__:
+            raise KeyboardInterrupt("interrupted during exit probe")
+        return real_is_frozen(target)
+
+    monkeypatch.setattr(diffusion_worker_module, "_is_gc_object_frozen", interrupt_on_exit_probe)
+    with pytest.raises(KeyboardInterrupt, match="interrupted during exit probe"):
+        with _freeze_gc_during_startup():
+            assert calls == 2
+    assert gc.get_freeze_count() == 0
+    assert not real_is_frozen(gc.__dict__)
 
 
 @pytest.mark.parametrize("fail_during_init", [False, True])
