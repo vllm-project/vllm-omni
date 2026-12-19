@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+
 import os
 import sys
 from pathlib import Path
@@ -5,6 +8,7 @@ from pathlib import Path
 import pytest
 import torch
 
+from tests.helpers.mark import hardware_test
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 
 # ruff: noqa: E402
@@ -24,6 +28,8 @@ models = [os.environ.get("MICRO_WORLD_T2W_MODEL", "amd/Micro-World-T2W")]
 # ── Unit tests ───────────────────────────────────────────────────────────
 
 
+@pytest.mark.core_model
+@pytest.mark.cpu
 def test_micro_world_t2w_action_module():
     """Test ActionModule produces correct output shapes."""
     from vllm_omni.diffusion.models.micro_world.action_module import ActionModule
@@ -42,6 +48,8 @@ def test_micro_world_t2w_action_module():
     assert out.shape == (1, 21, 1536)
 
 
+@pytest.mark.core_model
+@pytest.mark.cpu
 def test_micro_world_t2w_registry():
     """Test both pipelines are registered in all registries."""
     from vllm_omni.diffusion.registry import (
@@ -61,6 +69,8 @@ def test_micro_world_t2w_registry():
 # ── Correlation / regression tests ───────────────────────────────────────
 
 
+@pytest.mark.core_model
+@pytest.mark.cpu
 def test_action_module_sensitivity():
     """Different actions must produce different outputs (action signal is not ignored)."""
     from vllm_omni.diffusion.models.micro_world.action_module import ActionModule
@@ -88,6 +98,8 @@ def test_action_module_sensitivity():
     assert mse > 1e-6, f"Walk and still outputs are too similar (MSE={mse:.8f}). Actions may be silently ignored."
 
 
+@pytest.mark.core_model
+@pytest.mark.cpu
 def test_action_module_mouse_sensitivity():
     """Different mouse inputs must produce different outputs."""
     from vllm_omni.diffusion.models.micro_world.action_module import ActionModule
@@ -118,6 +130,9 @@ def test_action_module_mouse_sensitivity():
 # ── E2E generation tests ─────────────────────────────────────────────────
 
 
+@pytest.mark.full_model
+@pytest.mark.diffusion
+@hardware_test(res={"cuda": "H100"}, num_cards=1)
 @pytest.mark.parametrize("model_name", models)
 def test_micro_world_t2w_generation(model_name: str):
     """E2E test: generate action-controlled video via Omni entrypoint."""

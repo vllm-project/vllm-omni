@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 # Modifications Copyright(C) 2025 Advanced Micro Devices, Inc. All rights reserved.
 """
 AMD Micro-World Text-to-World (T2W) pipeline.
@@ -13,9 +13,9 @@ from __future__ import annotations
 import json
 import logging
 import os
-import re
 from typing import Any
 
+import regex as re
 import torch
 from diffusers.utils.torch_utils import randn_tensor
 from torch import nn
@@ -46,9 +46,9 @@ def load_transformer_config(model_path: str, subfolder: str = "transformer", loc
                 return json.load(f)
     else:
         try:
-            from huggingface_hub import hf_hub_download
+            from vllm_omni.transformers_utils.repo_utils import hf_api
 
-            config_path = hf_hub_download(repo_id=model_path, filename=f"{subfolder}/config.json")
+            config_path = hf_api().hf_hub_download(repo_id=model_path, filename=f"{subfolder}/config.json")
             with open(config_path) as f:
                 return json.load(f)
         except Exception:
@@ -291,7 +291,7 @@ class MicroWorldT2WPipeline(nn.Module, CFGParallelMixin, ProgressBarMixin, Diffu
             # Block-level patterns: blocks_N_<type_attn>_<qkvo|0|2>
             # Replace structural underscores with dots, keeping attention
             # subtype names like self_attn / cross_attn intact.
-            import re
+            import regex as re
 
             m = re.match(r"^(blocks|action_blocks)_(\d+)_(.+)$", name)
             if not m:

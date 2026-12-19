@@ -17,7 +17,7 @@ itself); pass `--draw-hud` to enable it.
 The examples default to the consolidated Hugging Face repository
 `AMD/Micro-World`:
 
-```
+```bash
 python examples/offline_inference/micro_world/text_to_world.py \
   --output micro_world_t2w_output.mp4
 
@@ -42,13 +42,15 @@ at `~/.cache/huggingface/vllm-omni/micro_world`.
 
 The example defaults reproduce the AMD reference run (same prompt, action_list,
 seed=43, 30 steps, guidance=3.0, flow_shift=3.0):
-```
+
+```bash
 python examples/offline_inference/micro_world/text_to_world.py \
   --output micro_world_t2w_output.mp4
 ```
 
 Override prompt/actions/seed:
-```
+
+```bash
 python examples/offline_inference/micro_world/text_to_world.py \
   --prompt "Exploring an ancient jungle ruin in first person perspective." \
   --actions "strafe_left+look_right" --seed 42
@@ -56,7 +58,8 @@ python examples/offline_inference/micro_world/text_to_world.py \
 
 Custom action list (Micro-World reference format —
 `[[end_frame, "w s a d shift ctrl _ mouse_y mouse_x"], ..., "space_frames"]`):
-```
+
+```bash
 python examples/offline_inference/micro_world/text_to_world.py \
   --action-list '[[20, "1 0 0 0 0 0 0 0 0"], [40, "0 1 0 0 0 0 0 0 5"], "30 60"]'
 ```
@@ -69,14 +72,16 @@ Add `--draw-hud` to overlay the WASD + mouse-cursor HUD onto each output frame
 The example defaults reproduce the AMD reference run for I2W
 (`street_night.jpg` + walk-down action sequence, seed=43, 30 steps,
 guidance=6.0, flow_shift=3.0):
-```
+
+```bash
 python examples/offline_inference/micro_world/image_to_world.py \
   --image street_night.jpg \
   --output micro_world_i2w_output.mp4
 ```
 
 Override image / prompt / actions:
-```
+
+```bash
 python examples/offline_inference/micro_world/image_to_world.py \
   --image my_scene.jpg \
   --prompt "First-person walk through a forest path." \

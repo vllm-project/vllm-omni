@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 # Modifications Copyright(C) 2025 Advanced Micro Devices, Inc. All rights reserved.
 """
 AMD Micro-World Image-to-World (I2W) pipeline.
@@ -51,9 +51,9 @@ def load_transformer_config(model_path: str, subfolder: str = "transformer", loc
                 return json.load(f)
     else:
         try:
-            from huggingface_hub import hf_hub_download
+            from vllm_omni.transformers_utils.repo_utils import hf_api
 
-            config_path = hf_hub_download(repo_id=model_path, filename=f"{subfolder}/config.json")
+            config_path = hf_api().hf_hub_download(repo_id=model_path, filename=f"{subfolder}/config.json")
             with open(config_path) as f:
                 return json.load(f)
         except Exception:
@@ -312,9 +312,9 @@ class MicroWorldI2WPipeline(
         return loaded
 
     def _merge_lora(self, lora_path: str, multiplier: float = 1.0) -> None:
-        import re
         from collections import defaultdict
 
+        import regex as re
         from safetensors.torch import load_file
 
         state_dict = load_file(lora_path)

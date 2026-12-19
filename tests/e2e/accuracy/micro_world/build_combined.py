@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+
 """Build Micro-World T2W and I2W "combined" model directories.
 
 Downloads the AMD Micro-World transformer+LoRA from the consolidated

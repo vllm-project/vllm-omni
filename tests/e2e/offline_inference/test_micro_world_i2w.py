@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+
 import os
 import sys
 from pathlib import Path
@@ -6,6 +9,7 @@ import pytest
 import torch
 from PIL import Image
 
+from tests.helpers.mark import hardware_marks
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 
 # ruff: noqa: E402
@@ -18,6 +22,8 @@ from vllm_omni.outputs import OmniRequestOutput
 from vllm_omni.platforms import current_omni_platform
 
 os.environ["VLLM_WORKER_MULTIPROC_METHOD"] = "spawn"
+
+pytestmark = [pytest.mark.diffusion, pytest.mark.full_model, *hardware_marks(res={"cuda": "H100"}, num_cards=1)]
 
 models = [os.environ.get("MICRO_WORLD_I2W_MODEL", "amd/Micro-World-I2W")]
 

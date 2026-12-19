@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 # Modifications Copyright(C) 2025 Advanced Micro Devices, Inc. All rights reserved.
 """
 Optimized transformer models for AMD Micro-World (T2W and I2W variants).

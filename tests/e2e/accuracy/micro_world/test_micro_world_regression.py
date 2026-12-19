@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+
 """Regression tests for Micro-World T2W and I2W pipelines.
 
 Each test regenerates a small fixed-config video and compares its per-frame
@@ -28,14 +31,15 @@ REPO_ROOT = Path(__file__).resolve().parents[4]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from tests.helpers.mark import hardware_marks
 from vllm_omni import Omni
-from vllm_omni.inputs.data import OmniDiffusionSamplingParams
+from vllm_omni.inputs.data import OmniDiffusionSamplingParams, OmniTextPrompt
 from vllm_omni.outputs import OmniRequestOutput
 from vllm_omni.platforms import current_omni_platform
 
 os.environ["VLLM_WORKER_MULTIPROC_METHOD"] = "spawn"
 
-pytestmark = [pytest.mark.diffusion, pytest.mark.full_model]
+pytestmark = [pytest.mark.diffusion, pytest.mark.full_model, *hardware_marks(res={"cuda": "H100"}, num_cards=1)]
 
 HEIGHT = 352
 WIDTH = 640
@@ -132,6 +136,7 @@ def _run(
         stage_init_timeout=3000,
         init_timeout=3000,
     )
+    prompts: str | OmniTextPrompt
     if image is not None:
         prompts = {"prompt": prompt, "multi_modal_data": {"image": image}}
     else:
