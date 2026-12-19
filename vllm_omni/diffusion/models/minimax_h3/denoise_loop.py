@@ -337,10 +337,15 @@ class MiniMaxH3DenoiseBranch:
         can name the step without hashing the embedding on the host.
         """
         audio_timestep = t_audio if self.locked_audio_rows is None else 1.0
-        sources = (t_video, t_video, imgvid_cond_timestep, audio_timestep, audio_ref_cond_timestep)
+        distinct_roles = (t_video, imgvid_cond_timestep, audio_timestep, audio_ref_cond_timestep)
+        sources = (t_video, *distinct_roles)
         values = torch.tensor([float(value) for value in sources], dtype=torch.float32).tolist()
         unique = sorted({values[group] for group in self.timestep_groups_present})
         lookup = [unique.index(value) if value in unique else 0 for value in values]
+        if current_omni_platform.prefers_static_timestep_table() and unique:
+            pad_width = len(distinct_roles)
+            if len(unique) < pad_width:
+                unique.extend([unique[-1]] * (pad_width - len(unique)))
         unique_dev = self._upload(torch.tensor(unique, dtype=torch.float32))
         lookup_dev = self._upload(torch.tensor(lookup, dtype=torch.long))
         setattr(unique_dev, "_h3_host_key", repr(unique))
@@ -521,10 +526,7 @@ def minimax_h3_denoise_loop(
     if len(sigmas_video) < 2:
         raise ValueError("sigma schedules need at least 2 entries")
     positive.prepare_reference_kv_sp_padding(model)
-    # Keep CUDA/CPU on the reference path: its accuracy CI compares the
-    # generated video against the official artifact. The table reuse is an
-    # Ascend-specific performance optimization and must not alter that path.
-    if current_omni_platform.is_npu():
+    if current_omni_platform.prefers_precomputed_rope_table():
         positive.prepare_rope_table(model)
     video_rows, audio_rows = minimax_h3_prepare_denoise_rows(
         positive=positive,
@@ -563,7 +565,7 @@ def minimax_h3_denoise_loop(
             audio_update.sum()
         ):
             raise ValueError("keep_steps branches must share the same audio row layout")
-        if current_omni_platform.is_npu():
+        if current_omni_platform.prefers_precomputed_rope_table():
             base.prepare_rope_table(model)
     reference_isolation = None
     if reference_isolation_enabled(getattr(model, "od_config", None)):

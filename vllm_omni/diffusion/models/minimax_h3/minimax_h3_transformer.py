@@ -361,7 +361,11 @@ def _sequence_parallel_local_span(
         is_forward_context_available,
     )
 
-    if not hooks_applied or not is_forward_context_available():
+    if (
+        not hooks_applied
+        or not current_omni_platform.supports_zero_size_collectives()
+        or not is_forward_context_available()
+    ):
         return 0, seq_len
     if get_ulysses_mode(default="strict") != "strict":
         return 0, seq_len
@@ -966,10 +970,11 @@ class MiniMaxH3DiTModel(nn.Module):
         arch = MiniMaxH3DiTArchConfig.from_mapping(config_mapping)
         self.arch = arch
         cache_config = getattr(od_config, "cache_config", {})
+        default_adaln_cache = current_omni_platform.prefers_exact_projection_cache()
         enabled = (
-            cache_config.get("minimax_h3_adaln_cache", True)
+            cache_config.get("minimax_h3_adaln_cache", default_adaln_cache)
             if isinstance(cache_config, Mapping)
-            else getattr(cache_config, "minimax_h3_adaln_cache", True)
+            else getattr(cache_config, "minimax_h3_adaln_cache", default_adaln_cache)
         )
         if type(enabled) is not bool:
             raise ValueError("minimax_h3_adaln_cache must be a boolean")

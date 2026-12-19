@@ -226,7 +226,7 @@ def test_denoise_branch_prepares_rope_table_once_per_npu_run(monkeypatch: pytest
         minimax_h3_denoise_loop,
     )
 
-    monkeypatch.setattr(denoise_loop.current_omni_platform, "is_npu", lambda: True)
+    monkeypatch.setattr(denoise_loop.current_omni_platform, "prefers_precomputed_rope_table", lambda: True)
 
     packed = {
         "seq_len": torch.tensor(3),
@@ -288,7 +288,7 @@ def test_denoise_branch_keeps_rope_construction_on_the_reference_path_off_npu(
         minimax_h3_denoise_loop,
     )
 
-    monkeypatch.setattr(denoise_loop.current_omni_platform, "is_npu", lambda: False)
+    monkeypatch.setattr(denoise_loop.current_omni_platform, "prefers_precomputed_rope_table", lambda: False)
     packed = {
         "seq_len": torch.tensor(3),
         "img_pos": torch.tensor([1]),
