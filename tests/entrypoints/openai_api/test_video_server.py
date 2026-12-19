@@ -36,6 +36,7 @@ from vllm_omni.entrypoints.openai import api_server, video_api_utils
 from vllm_omni.entrypoints.openai.api_server import router
 from vllm_omni.entrypoints.openai.protocol.videos import (
     StreamingPacingConfig,
+    VideoError,
     VideoGenerationRequest,
     VideoGenerationStatus,
     VideoParams,
@@ -3518,6 +3519,13 @@ def test_failed_generation_awaits_storage_cleanup(test_client, isolated_video_ba
     failed = _wait_for_status(test_client, video_id, VideoGenerationStatus.FAILED.value)
     assert failed["error"]["code"] == 500
     assert "GPU exploded" in failed["error"]["message"]
+
+    retrieve = test_client.get(f"/v1/videos/{video_id}")
+    assert retrieve.status_code == 200
+    assert retrieve.json()["status"] == VideoGenerationStatus.FAILED.value
+    assert retrieve.json()["error"]["code"] == 500
+    assert test_client.get(f"/v1/videos/{video_id}/content").status_code == 422
+
     # The LiDAR sidecar key is removed too, whether or not the job produced one.
     assert [c.args for c in delete_spy.call_args_list] == [(video_id,), (f"{video_id}.lidar.safetensors",)]
 
@@ -3549,7 +3557,44 @@ def test_failed_async_latent_edit_cleans_source_upload(test_client, mocker: Mock
     _wait_until(lambda: not Path(captured_path[0]).exists())
 
 
-def test_async_guardrail_error_returns_400_on_retrieve(test_client, mocker: MockerFixture):
+def test_async_engine_error_returns_200_on_retrieve(test_client, mocker: MockerFixture):
+    mocker.patch.object(
+        OmniOpenAIServingVideo,
+        "generate_video_bytes",
+        side_effect=api_server.EngineGenerateError("engine generation failed"),
+    )
+    response = test_client.post("/v1/videos", data={"prompt": "engine failure"})
+    assert response.status_code == 200
+    video_id = response.json()["id"]
+    _wait_for_status(test_client, video_id, VideoGenerationStatus.FAILED.value)
+    retrieve = test_client.get(f"/v1/videos/{video_id}")
+    assert retrieve.status_code == 200
+    assert retrieve.json()["status"] == VideoGenerationStatus.FAILED.value
+    assert retrieve.json()["error"]["code"] == 500
+    assert "engine generation failed" in retrieve.json()["error"]["message"]
+    assert test_client.get(f"/v1/videos/{video_id}/content").status_code == 422
+
+
+def test_retrieve_preserves_string_error_code(test_client):
+    job = VideoResponse(
+        model="test-model",
+        prompt="failed job",
+        status=VideoGenerationStatus.FAILED,
+        error=VideoError(code="EngineGenerateError", message="worker failed"),
+    )
+    asyncio.run(api_server.VIDEO_STORE.upsert(job.id, job))
+    response = test_client.get(f"/v1/videos/{job.id}")
+    assert response.status_code == 200
+    assert response.json()["error"] == {"code": "EngineGenerateError", "message": "worker failed"}
+
+
+def test_retrieve_video_openapi_response_model(test_client):
+    schema = test_client.app.openapi()
+    response = schema["paths"]["/v1/videos/{video_id}"]["get"]["responses"]["200"]
+    assert response["content"]["application/json"]["schema"]["$ref"] == "#/components/schemas/VideoResponse"
+
+
+def test_async_guardrail_error_returns_200_on_retrieve(test_client, mocker: MockerFixture):
     mocker.patch.object(
         OmniOpenAIServingVideo,
         "generate_video_bytes",
@@ -3564,7 +3609,8 @@ def test_async_guardrail_error_returns_400_on_retrieve(test_client, mocker: Mock
     assert failed["error"]["message"] == "Input was blocked by Cosmos3 guardrails."
 
     retrieve = test_client.get(f"/v1/videos/{video_id}")
-    assert retrieve.status_code == 400
+    assert retrieve.status_code == 200
+    assert retrieve.json()["status"] == VideoGenerationStatus.FAILED.value
     assert retrieve.json()["error"]["code"] == 400
 
 

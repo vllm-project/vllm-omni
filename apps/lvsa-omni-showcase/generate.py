@@ -68,7 +68,7 @@ def main():
         time.sleep(args.poll_interval)
         r = requests.get(f"{base}/v1/videos/{vid}", timeout=60)
         if r.status_code != 200:
-            # retrieve_video returns a non-200 JSON when the job has FAILED
+            # A non-200 response indicates the status lookup itself failed.
             raise SystemExit(f"[lvsa-app] job failed: {r.text}")
         st = r.json()
         status = st.get("status")
