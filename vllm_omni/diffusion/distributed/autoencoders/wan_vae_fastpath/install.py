@@ -419,7 +419,9 @@ def install_wan_vae_encoder_fastpath(
     """Install on the residual, patchified Wan encoder or an explicitly enabled unpatched Wan encoder.
 
     State and layouts are independent of the decoder installation. Spatial
-    sharding only replaces decoder modules, so it does not exclude this path.
+    sharding replaces decoder modules in place and builds its encode copy with
+    :func:`reference_forward_copy`, which leaves these forwards behind; for now
+    spatial-shard encode still stands aside once this path is installed.
     """
     from . import encoder_forwards as ef
 
