@@ -138,7 +138,7 @@ class OmniTorchProfilerWrapper(WorkerProfiler):
         return max(profiler_config.wait_iterations + profiler_config.warmup_iterations - 1, 0)
 
     @override
-    def _profiler_step(self) -> bool:
+    def _profiler_step(self) -> bool:  # type: ignore[misc]
         """Advance the schedule when one is configured.
 
         Warmup steps record nothing and do not count toward max_iterations,
@@ -218,7 +218,6 @@ class OmniTorchProfilerWrapper(WorkerProfiler):
         Args:
             filename: Base filename without extension or rank suffix.
                       e.g. "stage_0_llm_1234567890"
-                      Can also be a full path (e.g. from diffusion engine).
         """
         self._trace_filename = filename
         self._session_dir = None
@@ -232,11 +231,9 @@ class OmniTorchProfilerWrapper(WorkerProfiler):
 
         ts = datetime.now().strftime("%Y%m%d-%H%M%S")
         base_name = self._trace_filename or self._worker_name
-
-        parent_dir = os.path.dirname(base_name) or self._trace_dir
-        session_name = f"{ts}_{os.path.basename(base_name)}"
-        os.makedirs(parent_dir, exist_ok=True)
-        path = os.path.join(parent_dir, session_name)
+        os.makedirs(self._trace_dir, exist_ok=True)
+        session_name = f"{ts}_{base_name}"
+        path = os.path.join(self._trace_dir, session_name)
         try:
             os.mkdir(path)
         except FileExistsError:
