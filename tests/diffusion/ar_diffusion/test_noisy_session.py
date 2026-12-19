@@ -153,6 +153,7 @@ def _bare_noisy_runner() -> ARDiffusionModelRunner:
     runner._ar_diffusion_noisy_kv_capability = SimpleNamespace(bind_ar_diffusion_noisy_kv=lambda state: _NullCM(state))
     runner._ar_diffusion_kv_cache_spec = None
     runner._sessions = OrderedDict()
+    runner._pending_cleanup = {}
     runner._session_capacity = 0
     runner._perf_e2e_times = []
     runner._stepwise_chunk_started = {}
