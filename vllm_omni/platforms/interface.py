@@ -284,6 +284,11 @@ class OmniPlatform(Platform):
         raise NotImplementedError
 
     @classmethod
+    def get_gfx_arch(cls) -> str | None:
+        """Return ``"gfx942"`` or ``"gfx950"`` on those ROCm GPUs, else None."""
+        return None
+
+    @classmethod
     def supports_talker_mtp_graph_capture(cls) -> bool:
         """Whether a model may capture its dedicated talker MTP graph."""
         return True
