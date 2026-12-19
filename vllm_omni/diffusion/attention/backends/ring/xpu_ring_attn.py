@@ -18,7 +18,9 @@ import torch
 _DEEPSYMM_RING_MODULE = "deep_symm.ring_attn"
 _DEEPSYMM_NATIVE_RING_SYMBOLS = ("ring_attn_ipc_get_handle", "ring_attn_ipc_p2p_copy_wait")
 _VALID_QK_ROTATIONS = ("auto", "rh128", "none")
-_RING_PRECISIONS = ("bf16", "mxfp8")
+_VALID_SAGE_V3_RING_VARIANTS = ("hybrid",)
+_PREPARED_MX_RING_PRECISIONS = ("mxfp8", "fp8_mixed", "fp8_mixed_hmt")
+_RING_PRECISIONS = ("bf16", *_PREPARED_MX_RING_PRECISIONS)
 
 DeepsymmRingForward = Callable[..., Any]
 
@@ -75,9 +77,17 @@ def _resolve_ring_process_group(process_group_key: int) -> object | None:
     return entry
 
 
-def resolve_deepsymm_precision(backend_pref: str | None) -> str:
-    if backend_pref is not None and backend_pref.lower() == "sage_attn":
+def resolve_deepsymm_precision(backend_pref: str | None, *, hmt: bool = False) -> str:
+    """Map an attention backend preference to a DeepSymm ring precision."""
+    if backend_pref is None:
+        return "bf16"
+    backend = backend_pref.lower()
+    if backend == "sage_attn":
         return "mxfp8"
+    if backend == "sage_attn_3":
+        if not isinstance(hmt, bool):
+            raise ValueError(f"SAGE_ATTN_3 ring: sage_hmt must be a boolean, got {hmt!r}.")
+        return "fp8_mixed_hmt" if hmt else "fp8_mixed"
     return "bf16"
 
 
@@ -92,13 +102,39 @@ def _sage_spec_defaults(attn_spec: object | None) -> tuple[str, bool, int]:
     )
 
 
+def _sage_v3_spec_defaults(attn_spec: object | None) -> tuple[str, bool]:
+    sage_spec = getattr(attn_spec, "sage", attn_spec)
+    if sage_spec is None:
+        return "hybrid", False
+    return (
+        cast(str, getattr(sage_spec, "variant", "hybrid")),
+        cast(bool, getattr(sage_spec, "hmt", False)),
+    )
+
+
 def resolve_deepsymm_ring_config(
     backend_pref: str | None,
     backend_kwargs: Mapping[str, Any] | None = None,
     attn_spec: object | None = None,
 ) -> DeepsymmRingConfig:
     """Map the selected backend and per-layer Sage options to DeepSymm ring options."""
-    precision = resolve_deepsymm_precision(backend_pref)
+    backend = backend_pref.lower() if backend_pref is not None else None
+    if backend == "sage_attn_3":
+        default_variant, default_hmt = _sage_v3_spec_defaults(attn_spec)
+        kwargs = dict(backend_kwargs or {})
+        variant = kwargs.get("sage_variant", default_variant)
+        if not isinstance(variant, str) or variant.lower() not in _VALID_SAGE_V3_RING_VARIANTS:
+            raise ValueError(
+                f"SAGE_ATTN_3 ring: unsupported sage_variant={variant!r}; "
+                f"Ring SP currently supports only {list(_VALID_SAGE_V3_RING_VARIANTS)} "
+                "(pure and phhybrid are not yet supported)."
+            )
+        hmt = kwargs.get("sage_hmt", default_hmt)
+        if not isinstance(hmt, bool):
+            raise ValueError(f"SAGE_ATTN_3 ring: sage_hmt must be a boolean, got {hmt!r}.")
+        return DeepsymmRingConfig(precision=resolve_deepsymm_precision("SAGE_ATTN_3", hmt=hmt))
+
+    precision = resolve_deepsymm_precision(backend)
     if precision != "mxfp8":
         return DeepsymmRingConfig(precision=precision)
 
@@ -275,13 +311,13 @@ def deepsymm_support_error(
         return f"invalid ring topology rank={ring_rank}, world={ring_world_size}"
 
     head_dim = query.shape[3]
-    if precision == "mxfp8":
+    if precision in _PREPARED_MX_RING_PRECISIONS:
         if query.shape[0] != 1:
-            return "mxfp8 requires batch size 1"
+            return f"{precision} requires batch size 1"
         if query.shape[2] != key.shape[2]:
-            return "mxfp8 requires MHA (number of Q heads must equal KV heads)"
+            return f"{precision} requires MHA (number of Q heads must equal KV heads)"
         if head_dim != 128:
-            return f"mxfp8 requires head_dim=128, got {head_dim}"
+            return f"{precision} requires head_dim=128, got {head_dim}"
     elif head_dim not in (64, 128):
         return f"bf16 supports head_dim 64 or 128, got {head_dim}"
 

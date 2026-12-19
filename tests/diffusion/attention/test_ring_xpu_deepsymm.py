@@ -82,6 +82,62 @@ def test_ring_precision_mapping_and_sage_options():
     assert xpu_ring_attn.resolve_deepsymm_precision("sdpa") == "bf16"
 
 
+@pytest.mark.parametrize(("hmt", "expected_precision"), [(False, "fp8_mixed"), (True, "fp8_mixed_hmt")])
+def test_ring_sage_attn3_precision_mapping(hmt, expected_precision):
+    spec = AttentionSpec(
+        backend="SAGE_ATTN_3",
+        sage=SageAttnSpec(variant="hybrid", hmt=hmt),
+    )
+
+    config = xpu_ring_attn.resolve_deepsymm_ring_config(
+        "SAGE_ATTN_3",
+        backend_kwargs=spec.backend_kwargs(),
+        attn_spec=spec,
+    )
+    assert config == xpu_ring_attn.DeepsymmRingConfig(precision=expected_precision)
+    fallback = xpu_ring_attn.resolve_deepsymm_ring_config("SAGE_ATTN_3", attn_spec=spec)
+    assert fallback.precision == expected_precision
+    assert xpu_ring_attn.resolve_deepsymm_precision("SAGE_ATTN_3", hmt=hmt) == expected_precision
+
+
+def test_ring_sage_attn3_backend_kwargs_override_spec_and_defaults():
+    spec = AttentionSpec(
+        backend="SAGE_ATTN_3",
+        sage=SageAttnSpec(variant="hybrid", hmt=False),
+    )
+    config = xpu_ring_attn.resolve_deepsymm_ring_config(
+        "SAGE_ATTN_3",
+        backend_kwargs={"sage_variant": "HYBRID", "sage_hmt": True},
+        attn_spec=spec,
+    )
+    assert config.precision == "fp8_mixed_hmt"
+    assert xpu_ring_attn.resolve_deepsymm_ring_config("SAGE_ATTN_3").precision == "fp8_mixed"
+
+
+@pytest.mark.parametrize("variant", ["pure", "phhybrid", "invalid", 123])
+def test_ring_sage_attn3_rejects_unsupported_variants(variant):
+    with pytest.raises(ValueError, match="unsupported sage_variant"):
+        xpu_ring_attn.resolve_deepsymm_ring_config(
+            "SAGE_ATTN_3",
+            backend_kwargs={"sage_variant": variant},
+        )
+
+
+def test_ring_sage_attn3_rejects_unsupported_spec_variant():
+    spec = SimpleNamespace(sage=SimpleNamespace(variant="pure", hmt=False))
+    with pytest.raises(ValueError, match="unsupported sage_variant"):
+        xpu_ring_attn.resolve_deepsymm_ring_config("SAGE_ATTN_3", attn_spec=spec)
+
+
+@pytest.mark.parametrize("hmt", ["true", 1, None])
+def test_ring_sage_attn3_rejects_non_bool_hmt(hmt):
+    with pytest.raises(ValueError, match="sage_hmt must be a boolean"):
+        xpu_ring_attn.resolve_deepsymm_ring_config(
+            "SAGE_ATTN_3",
+            backend_kwargs={"sage_hmt": hmt},
+        )
+
+
 def test_attention_passes_sage_kwargs_and_spec_to_ring_runner(monkeypatch):
     spec = AttentionSpec(
         backend="SAGE_ATTN",
@@ -110,6 +166,35 @@ def test_attention_passes_sage_kwargs_and_spec_to_ring_runner(monkeypatch):
     assert runner.backend_kwargs["sage_qk_rotation"] == "none"
     assert runner.backend_kwargs["sage_smooth_v"] is False
     assert runner.backend_kwargs["sage_rotation_seed"] == 9
+    assert runner.attn_spec is spec
+
+
+def test_attention_passes_sage_attn3_spec_to_ring_runner(monkeypatch):
+    spec = AttentionSpec(
+        backend="SAGE_ATTN_3",
+        sage=SageAttnSpec(variant="hybrid", hmt=True),
+    )
+    config = SimpleNamespace(
+        diffusion_attention_config=AttentionConfig(default=spec),
+        parallel_config=SimpleNamespace(ring_degree=2),
+        diffusion_kv_cache_dtype=None,
+        diffusion_kv_mode=DiffusionKVCacheMode.DENSE_LEGACY,
+    )
+    sp_group = _sp_group()
+    monkeypatch.setattr(
+        layer_mod,
+        "get_attn_backend_for_role",
+        lambda **kwargs: (SDPABackend, kwargs["attention_config"].default),
+    )
+    monkeypatch.setattr(layer_mod, "build_parallel_attention_strategy", lambda **kwargs: NoParallelAttention())
+    monkeypatch.setattr(layer_mod, "get_sp_group", lambda: sp_group)
+
+    with set_current_diffusion_config(config):
+        attention = layer_mod.Attention(num_heads=2, head_size=128, causal=False, softmax_scale=128**-0.5)
+
+    runner = attention.ring_runner
+    assert runner is not None
+    assert runner.backend_kwargs == {"sage_variant": "hybrid", "sage_hmt": True}
     assert runner.attn_spec is spec
 
 
@@ -237,7 +322,8 @@ def test_front_joint_prefix_folding_rejects_rear_and_bad_shapes():
         )
 
 
-def test_deepsymm_call_receives_exact_folded_kv_and_valid_lengths(xpu_ring):
+@pytest.mark.parametrize("precision", ["mxfp8", "fp8_mixed", "fp8_mixed_hmt"])
+def test_deepsymm_call_receives_exact_folded_kv_and_valid_lengths(xpu_ring, precision):
     captured: dict[str, Any] = {}
 
     def fake_forward(**kwargs):
@@ -259,7 +345,7 @@ def test_deepsymm_call_receives_exact_folded_kv_and_valid_lengths(xpu_ring):
             valid_kv_length=9,
             ring_rank=rank,
             ring_world_size=3,
-            precision="mxfp8",
+            precision=precision,
             softmax_scale=128**-0.5,
             joint_strategy="front",
             joint_sharded=False,
@@ -268,10 +354,16 @@ def test_deepsymm_call_receives_exact_folded_kv_and_valid_lengths(xpu_ring):
             rotation_seed=11,
         )
         assert output.shape == query.shape
-        assert captured["precision"] == "mxfp8"
-        assert captured["smooth_v"] is False
-        assert captured["qk_rotation"] == "none"
-        assert captured["rotation_seed"] == 11
+        assert captured["precision"] == precision
+        if precision == "mxfp8":
+            assert captured["smooth_v"] is False
+            assert captured["qk_rotation"] == "none"
+            assert captured["rotation_seed"] == 11
+        else:
+            assert "smooth_v" not in captured
+            assert "qk_rotation" not in captured
+            assert "rotation_seed" not in captured
+            assert "hmt" not in captured
         assert captured["causal"] is False
         assert captured["return_softmax_lse"] is False
         assert captured["joint_strategy"] == "front"
@@ -328,7 +420,88 @@ def test_ring_sage_xpu_dispatches_mxfp8_and_forwards_sage_options(monkeypatch, x
     assert "joint_tensor_value" not in captured
 
 
-def test_ring_sage_xpu_rejects_causal_without_falling_back(monkeypatch, xpu_ring):
+@pytest.mark.parametrize(("hmt", "expected_precision"), [(False, "fp8_mixed"), (True, "fp8_mixed_hmt")])
+def test_ring_sage_attn3_xpu_dispatches_hybrid(monkeypatch, xpu_ring, hmt, expected_precision):
+    captured: dict[str, Any] = {}
+
+    def fake_forward(**kwargs):
+        captured.update(kwargs)
+        return torch.full_like(kwargs["q"], 7.0)
+
+    _install_fake_deepsymm(monkeypatch, fake_forward)
+    sp_group = _sp_group(world=2, rank=0)
+    spec = AttentionSpec(
+        backend="SAGE_ATTN_3",
+        sage=SageAttnSpec(variant="hybrid", hmt=hmt),
+    )
+    strategy = RingParallelAttention(
+        sp_group,
+        attn_backend_pref="SAGE_ATTN_3",
+        attn_backend_explicit=True,
+        backend_kwargs=spec.backend_kwargs(),
+        attn_spec=spec,
+    )
+    query = torch.randn(1, 8, 2, 128, dtype=torch.bfloat16)
+    metadata = AttentionMetadata(extra={"valid_kv_length": 12})
+
+    output = strategy.run_attention(query, query, query, metadata, softmax_scale=None, causal=False)
+
+    assert output.shape == query.shape
+    assert captured["process_group"] is sp_group.ring_group
+    assert captured["precision"] == expected_precision
+    assert captured["valid_kv_lens"] == [8, 4]
+    assert captured["causal"] is False
+    assert captured["return_softmax_lse"] is False
+    for unsupported_key in ("smooth_v", "qk_rotation", "rotation_seed", "hmt"):
+        assert unsupported_key not in captured
+
+
+def test_ring_sage_attn3_xpu_folds_front_joint_prefix(monkeypatch, xpu_ring):
+    captured: dict[str, Any] = {}
+
+    def fake_forward(**kwargs):
+        captured.update(kwargs)
+        return torch.full_like(kwargs["q"], 4.0)
+
+    _install_fake_deepsymm(monkeypatch, fake_forward)
+    spec = AttentionSpec(
+        backend="SAGE_ATTN_3",
+        sage=SageAttnSpec(variant="hybrid", hmt=False),
+    )
+    strategy = RingParallelAttention(
+        _sp_group(world=3, rank=0),
+        attn_backend_pref="SAGE_ATTN_3",
+        attn_backend_explicit=True,
+        backend_kwargs=spec.backend_kwargs(),
+        attn_spec=spec,
+    )
+    local_keys, local_values, joint_key, joint_value = _joint_folding_inputs(image_len=4, joint_len=3, world=3)
+    image_query = torch.zeros(1, 4, 2, 128, dtype=torch.bfloat16)
+    joint_query = torch.zeros(1, 3, 2, 128, dtype=torch.bfloat16)
+    metadata = AttentionMetadata(
+        joint_query=joint_query,
+        joint_key=joint_key,
+        joint_value=joint_value,
+        joint_strategy="front",
+        extra={"valid_kv_length": 9},
+    )
+
+    query, key, value, prepared_metadata, _ = strategy.pre_attention(
+        image_query, local_keys[0], local_values[0], metadata
+    )
+    output = strategy.run_attention(query, key, value, prepared_metadata)
+
+    assert output.shape == query.shape
+    assert captured["precision"] == "fp8_mixed"
+    assert captured["valid_kv_lens"] == [7, 4, 1]
+    assert captured["k"].shape == (1, 7, 2, 128)
+    torch.testing.assert_close(captured["k"][:, :4], local_keys[0][:, :4])
+    torch.testing.assert_close(captured["k"][:, 4:7], joint_key)
+    assert not captured["k"][:, 7:].any()
+
+
+@pytest.mark.parametrize("backend", ["SAGE_ATTN", "SAGE_ATTN_3"])
+def test_ring_sage_xpu_rejects_causal_without_falling_back(monkeypatch, xpu_ring, backend):
     forward_calls = []
 
     def fake_forward(**kwargs):
@@ -339,7 +512,7 @@ def test_ring_sage_xpu_rejects_causal_without_falling_back(monkeypatch, xpu_ring
     monkeypatch.setattr(ring_pytorch_attn, "ring_pytorch_attn_func", lambda *a, **k: pytest.fail("unexpected SDPA"))
     strategy = RingParallelAttention(
         _sp_group(),
-        attn_backend_pref="SAGE_ATTN",
+        attn_backend_pref=backend,
         attn_backend_explicit=True,
     )
     query = torch.randn(1, 8, 2, 128, dtype=torch.bfloat16)
@@ -349,11 +522,12 @@ def test_ring_sage_xpu_rejects_causal_without_falling_back(monkeypatch, xpu_ring
     assert not forward_calls
 
 
-def test_ring_sage_xpu_rejects_causal_with_valid_kv_length(monkeypatch, xpu_ring):
+@pytest.mark.parametrize("backend", ["SAGE_ATTN", "SAGE_ATTN_3"])
+def test_ring_sage_xpu_rejects_causal_with_valid_kv_length(monkeypatch, xpu_ring, backend):
     _install_fake_deepsymm(monkeypatch, lambda **kwargs: pytest.fail("unexpected DeepSymm call"))
     strategy = RingParallelAttention(
         _sp_group(),
-        attn_backend_pref="SAGE_ATTN",
+        attn_backend_pref=backend,
         attn_backend_explicit=True,
     )
     query = torch.randn(1, 8, 2, 128, dtype=torch.bfloat16)
@@ -363,13 +537,14 @@ def test_ring_sage_xpu_rejects_causal_with_valid_kv_length(monkeypatch, xpu_ring
         strategy.run_attention(query, query, query, metadata, causal=True)
 
 
-def test_ring_sage_xpu_missing_deepsymm_raises_import_error(monkeypatch, xpu_ring):
+@pytest.mark.parametrize("backend", ["SAGE_ATTN", "SAGE_ATTN_3"])
+def test_ring_sage_xpu_missing_deepsymm_raises_import_error(monkeypatch, xpu_ring, backend):
     monkeypatch.setitem(sys.modules, "deep_symm", None)
     monkeypatch.delitem(sys.modules, "deep_symm.ring_attn", raising=False)
     monkeypatch.setattr(ring_pytorch_attn, "ring_pytorch_attn_func", lambda *a, **k: pytest.fail("unexpected SDPA"))
     strategy = RingParallelAttention(
         _sp_group(),
-        attn_backend_pref="SAGE_ATTN",
+        attn_backend_pref=backend,
         attn_backend_explicit=True,
     )
     query = torch.randn(1, 8, 2, 128, dtype=torch.bfloat16)
@@ -378,7 +553,8 @@ def test_ring_sage_xpu_missing_deepsymm_raises_import_error(monkeypatch, xpu_rin
         strategy.run_attention(query, query, query, None)
 
 
-def test_ring_sage_xpu_missing_ring_symbol_raises_import_error(monkeypatch, xpu_ring):
+@pytest.mark.parametrize("backend", ["SAGE_ATTN", "SAGE_ATTN_3"])
+def test_ring_sage_xpu_missing_ring_symbol_raises_import_error(monkeypatch, xpu_ring, backend):
     ring_module = types.ModuleType("deep_symm.ring_attn")
     parent = types.ModuleType("deep_symm")
     setattr(parent, "ring_attn", ring_module)
@@ -386,7 +562,7 @@ def test_ring_sage_xpu_missing_ring_symbol_raises_import_error(monkeypatch, xpu_
     monkeypatch.setitem(sys.modules, "deep_symm.ring_attn", ring_module)
     strategy = RingParallelAttention(
         _sp_group(),
-        attn_backend_pref="SAGE_ATTN",
+        attn_backend_pref=backend,
         attn_backend_explicit=True,
     )
     query = torch.randn(1, 8, 2, 128, dtype=torch.bfloat16)
@@ -395,7 +571,8 @@ def test_ring_sage_xpu_missing_ring_symbol_raises_import_error(monkeypatch, xpu_
         strategy.run_attention(query, query, query, None)
 
 
-def test_ring_sage_xpu_missing_native_ring_symbols_raises_import_error(monkeypatch, xpu_ring):
+@pytest.mark.parametrize("backend", ["SAGE_ATTN", "SAGE_ATTN_3"])
+def test_ring_sage_xpu_missing_native_ring_symbols_raises_import_error(monkeypatch, xpu_ring, backend):
     native_module = types.ModuleType("deep_symm._C")
     ring_module = types.ModuleType("deep_symm.ring_attn")
     setattr(ring_module, "ring_attn_ipc_forward", lambda **kwargs: kwargs["q"])
@@ -407,7 +584,7 @@ def test_ring_sage_xpu_missing_native_ring_symbols_raises_import_error(monkeypat
     monkeypatch.setitem(sys.modules, "deep_symm._C", native_module)
     strategy = RingParallelAttention(
         _sp_group(),
-        attn_backend_pref="SAGE_ATTN",
+        attn_backend_pref=backend,
         attn_backend_explicit=True,
     )
     query = torch.randn(1, 8, 2, 128, dtype=torch.bfloat16)
@@ -416,7 +593,8 @@ def test_ring_sage_xpu_missing_native_ring_symbols_raises_import_error(monkeypat
         strategy.run_attention(query, query, query, None)
 
 
-def test_ring_xpu_requires_xe3p_for_deepsymm(monkeypatch, xpu_ring):
+@pytest.mark.parametrize("backend", ["SAGE_ATTN", "SAGE_ATTN_3"])
+def test_ring_xpu_requires_xe3p_for_deepsymm(monkeypatch, xpu_ring, backend):
     monkeypatch.setattr(xpu_ring_attn, "is_xe3p_xpu_ring", lambda: False)
     monkeypatch.setattr(
         xpu_ring_attn,
@@ -425,13 +603,72 @@ def test_ring_xpu_requires_xe3p_for_deepsymm(monkeypatch, xpu_ring):
     )
     strategy = RingParallelAttention(
         _sp_group(),
-        attn_backend_pref="SAGE_ATTN",
+        attn_backend_pref=backend,
         attn_backend_explicit=True,
     )
     query = torch.randn(1, 8, 2, 128, dtype=torch.bfloat16)
 
     with pytest.raises(ValueError, match="requires an Xe3P device"):
         strategy.run_attention(query, query, query, None)
+
+
+@pytest.mark.parametrize(
+    ("case", "match"),
+    [
+        ("batch", "batch size 1"),
+        ("gqa", "requires MHA"),
+        ("head_dim", "head_dim=128"),
+        ("q_len", "local Q and K/V lengths to match"),
+        ("mask", "attention masks are not supported"),
+        ("softmax_scale", "default softmax scale"),
+        ("variant", "unsupported sage_variant"),
+    ],
+)
+def test_ring_sage_attn3_xpu_rejects_unsupported_inputs_without_falling_back(monkeypatch, xpu_ring, case, match):
+    _install_fake_deepsymm(monkeypatch, lambda **kwargs: pytest.fail("unexpected DeepSymm call"))
+    monkeypatch.setattr(ring_pytorch_attn, "ring_pytorch_attn_func", lambda *a, **k: pytest.fail("unexpected SDPA"))
+    backend_kwargs = {"sage_variant": "pure"} if case == "variant" else None
+    strategy = RingParallelAttention(
+        _sp_group(),
+        attn_backend_pref="SAGE_ATTN_3",
+        attn_backend_explicit=True,
+        backend_kwargs=backend_kwargs,
+    )
+    batch = 2 if case == "batch" else 1
+    q_heads = 4 if case == "gqa" else 2
+    head_dim = 64 if case == "head_dim" else 128
+    q_len = 7 if case == "q_len" else 8
+    query = torch.randn(batch, q_len, q_heads, head_dim, dtype=torch.bfloat16)
+    key = torch.randn(batch, 8, 2, head_dim, dtype=torch.bfloat16)
+    value = torch.randn_like(key)
+    metadata = AttentionMetadata(attn_mask=torch.zeros(1, 1, 8, 8)) if case == "mask" else None
+    softmax_scale = 0.5 if case == "softmax_scale" else None
+
+    with pytest.raises(ValueError, match=match):
+        strategy.run_attention(query, key, value, metadata, softmax_scale=softmax_scale)
+
+
+def test_ring_auto_sage_attn3_xpu_falls_back_to_sdpa_when_deepsymm_missing(monkeypatch, xpu_ring):
+    monkeypatch.setitem(sys.modules, "deep_symm", None)
+    monkeypatch.delitem(sys.modules, "deep_symm.ring_attn", raising=False)
+    sdpa_calls: list[torch.Tensor] = []
+
+    def fake_sdpa(query, *args, **kwargs):
+        sdpa_calls.append(query)
+        return torch.full_like(query, 6.0)
+
+    monkeypatch.setattr(ring_pytorch_attn, "ring_pytorch_attn_func", fake_sdpa)
+    strategy = RingParallelAttention(
+        _sp_group(),
+        attn_backend_pref="SAGE_ATTN_3",
+        attn_backend_explicit=False,
+    )
+    query = torch.randn(1, 8, 2, 128, dtype=torch.bfloat16)
+
+    output = strategy.run_attention(query, query, query, None)
+
+    torch.testing.assert_close(output, torch.full_like(query, 6.0))
+    assert len(sdpa_calls) == 1
 
 
 def test_ring_dense_xpu_uses_bf16_deepsymm(monkeypatch, xpu_ring):
@@ -520,7 +757,8 @@ def test_ring_non_xpu_paths_do_not_probe_deepsymm(monkeypatch):
     torch.testing.assert_close(output, torch.full_like(query, 9.0))
 
 
-def test_ring_explicit_sage_on_non_xpu_keeps_existing_rejection(monkeypatch):
+@pytest.mark.parametrize("backend", ["SAGE_ATTN", "SAGE_ATTN_3"])
+def test_ring_explicit_sage_on_non_xpu_keeps_existing_rejection(monkeypatch, backend):
     monkeypatch.setattr(
         xpu_ring_attn,
         "probe_deepsymm_ring_api",
@@ -529,7 +767,7 @@ def test_ring_explicit_sage_on_non_xpu_keeps_existing_rejection(monkeypatch):
     monkeypatch.setattr(ring_pytorch_attn, "ring_pytorch_attn_func", lambda *a, **k: pytest.fail("unexpected SDPA"))
     strategy = RingParallelAttention(
         _sp_group(),
-        attn_backend_pref="SAGE_ATTN",
+        attn_backend_pref=backend,
         attn_backend_explicit=True,
     )
     query = torch.randn(1, 8, 2, 128, dtype=torch.bfloat16)
@@ -538,28 +776,58 @@ def test_ring_explicit_sage_on_non_xpu_keeps_existing_rejection(monkeypatch):
         strategy.run_attention(query, query, query, None)
 
 
-@pytest.mark.parametrize("backend", ["FLASH_ATTN", "SAGE_ATTN"])
-def test_ring_xpu_deepsymm_preserves_fullgraph_compile(monkeypatch, xpu_ring, backend):
-    def fake_forward(**kwargs):
-        return kwargs["q"] + 1.0
-
-    _install_fake_deepsymm(monkeypatch, fake_forward)
-    spec = (
-        AttentionSpec(
-            backend="SAGE_ATTN",
-            sage=SageAttnSpec(qk_rotation="none", smooth_v=False, rotation_seed=7),
-        )
-        if backend == "SAGE_ATTN"
-        else None
+@pytest.mark.parametrize("backend", ["SAGE_ATTN", "SAGE_ATTN_3"])
+def test_ring_auto_sage_on_non_xpu_falls_back_to_sdpa(monkeypatch, backend):
+    monkeypatch.setattr(
+        xpu_ring_attn,
+        "probe_deepsymm_ring_api",
+        lambda: pytest.fail("non-XPU ring must not probe DeepSymm"),
+    )
+    monkeypatch.setattr(
+        ring_pytorch_attn,
+        "ring_pytorch_attn_func",
+        lambda query, *args, **kwargs: torch.full_like(query, 8.0),
     )
     strategy = RingParallelAttention(
         _sp_group(),
         attn_backend_pref=backend,
-        attn_backend_explicit=backend == "SAGE_ATTN",
+        attn_backend_explicit=False,
+    )
+    query = torch.randn(1, 8, 2, 128, dtype=torch.bfloat16)
+
+    output = strategy.run_attention(query, query, query, None)
+
+    torch.testing.assert_close(output, torch.full_like(query, 8.0))
+
+
+@pytest.mark.parametrize(
+    ("backend", "hmt"),
+    [("FLASH_ATTN", False), ("SAGE_ATTN", False), ("SAGE_ATTN_3", False), ("SAGE_ATTN_3", True)],
+)
+def test_ring_xpu_deepsymm_preserves_fullgraph_compile(monkeypatch, xpu_ring, backend, hmt):
+    def fake_forward(**kwargs):
+        return kwargs["q"] + 1.0
+
+    _install_fake_deepsymm(monkeypatch, fake_forward)
+    spec: AttentionSpec | None = None
+    if backend == "SAGE_ATTN":
+        spec = AttentionSpec(
+            backend="SAGE_ATTN",
+            sage=SageAttnSpec(qk_rotation="none", smooth_v=False, rotation_seed=7),
+        )
+    elif backend == "SAGE_ATTN_3":
+        spec = AttentionSpec(
+            backend="SAGE_ATTN_3",
+            sage=SageAttnSpec(variant="hybrid", hmt=hmt),
+        )
+    strategy = RingParallelAttention(
+        _sp_group(),
+        attn_backend_pref=backend,
+        attn_backend_explicit=backend != "FLASH_ATTN",
         backend_kwargs=spec.backend_kwargs() if spec is not None else None,
         attn_spec=spec,
     )
-    head_dim = 128 if backend == "SAGE_ATTN" else 64
+    head_dim = 64 if backend == "FLASH_ATTN" else 128
     query = torch.randn(1, 8, 2, head_dim, dtype=torch.bfloat16)
     key = torch.randn_like(query)
     value = torch.randn_like(query)

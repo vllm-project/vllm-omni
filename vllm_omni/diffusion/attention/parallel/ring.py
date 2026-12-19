@@ -182,20 +182,21 @@ class RingParallelAttention:
         has_joint_attn_mask: bool,
         softmax_scale: float,
         causal: bool,
-        is_sage: bool,
+        fail_fast: bool,
     ) -> torch.Tensor | None:
         config = xpu_ring_attn.resolve_deepsymm_ring_config(
             self.attn_backend_pref,
             backend_kwargs=self.backend_kwargs,
             attn_spec=self.attn_spec,
         )
+        backend_label = self.attn_backend_pref or "SageAttention"
         if not xpu_ring_attn.is_xe3p_xpu_ring():
-            if is_sage:
-                raise ValueError("SAGE_ATTN Ring SP on XPU uses DeepSymm and requires an Xe3P device.")
+            if fail_fast:
+                raise ValueError(f"{backend_label} Ring SP on XPU uses DeepSymm and requires an Xe3P device.")
             return None
         deepsymm_available, import_error = xpu_ring_attn.deepsymm_ring_api_status()
         if not deepsymm_available:
-            if is_sage:
+            if fail_fast:
                 raise ImportError(import_error)
             return None
         ring_world_size, ring_rank = self._ring_topology()
@@ -217,8 +218,10 @@ class RingParallelAttention:
             has_joint_attn_mask=has_joint_attn_mask,
         )
         if support_error is not None:
-            if is_sage:
-                raise ValueError(f"SAGE_ATTN Ring SP on XPU with DeepSymm does not support this input: {support_error}")
+            if fail_fast:
+                raise ValueError(
+                    f"{backend_label} Ring SP on XPU with DeepSymm does not support this input: {support_error}"
+                )
             logger.debug("XPU Ring SP falling back to TORCH_SDPA: %s", support_error)
             return None
         return xpu_ring_attn.dispatch_deepsymm_ring_attention(
@@ -304,14 +307,13 @@ class RingParallelAttention:
             "cudnn_attn",
             "flashinfer_attn",
             "trtllm_attn",
-            "sage_attn_3",
             "flash_attn_hub",
             "flash_attn_3_hub",
         }
         if backend_pref in _sdpa_prefs:
             return _run_sdpa()
         is_xpu = xpu_ring_attn.is_xpu_ring_tensor(query)
-        if backend_pref == "sage_attn":
+        if backend_pref in {"sage_attn", "sage_attn_3"}:
             if not is_xpu:
                 if self.attn_backend_explicit:
                     raise ValueError(
@@ -319,6 +321,7 @@ class RingParallelAttention:
                         "has no implementation for that backend. Select TORCH_SDPA/FLASH_ATTN or use Ulysses SP."
                     )
                 return _run_sdpa()
+            fail_fast = backend_pref == "sage_attn" or self.attn_backend_explicit
             result = self._run_xpu_deepsymm(
                 query=query,
                 key=key,
@@ -332,10 +335,11 @@ class RingParallelAttention:
                 has_joint_attn_mask=has_joint_attn_mask,
                 softmax_scale=softmax_scale,
                 causal=causal,
-                is_sage=True,
+                fail_fast=fail_fast,
             )
-            assert result is not None
-            return result
+            if result is not None:
+                return result
+            return _run_sdpa()
         if backend_pref in _non_ring_prefs:
             if self.attn_backend_explicit:
                 raise ValueError(
@@ -366,7 +370,7 @@ class RingParallelAttention:
                 has_joint_attn_mask=has_joint_attn_mask,
                 softmax_scale=softmax_scale,
                 causal=causal,
-                is_sage=False,
+                fail_fast=False,
             )
             if result is not None:
                 return result

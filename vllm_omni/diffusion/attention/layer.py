@@ -123,8 +123,8 @@ def _attention_identity(
 def _ring_attention_spec_allowed(spec: object) -> bool:
     """Whether a strategy preset is valid for the Ring SP runner.
 
-    ``SAGE_ATTN`` carries typed SageAttention options that the XPU DeepSymm
-    ring runner consumes, while ``SAGE_ATTN_3`` ring support remains disabled.
+    ``SAGE_ATTN`` and ``SAGE_ATTN_3`` hybrid presets carry typed SageAttention
+    options that the XPU DeepSymm ring runner consumes.
     """
     if not isinstance(spec, AttentionSpec):
         return False
@@ -133,6 +133,13 @@ def _ring_attention_spec_allowed(spec: object) -> bool:
         return spec == AttentionSpec(backend=spec.backend)
     if backend == "SAGE_ATTN":
         return spec == AttentionSpec(backend=spec.backend, sage=spec.sage)
+    if backend == "SAGE_ATTN_3":
+        if spec != AttentionSpec(backend=spec.backend, sage=spec.sage):
+            return False
+        if spec.sage is None:
+            return True
+        variant = getattr(spec.sage, "variant", None)
+        return isinstance(variant, str) and variant.lower() == "hybrid"
     return False
 
 
@@ -691,7 +698,7 @@ class Attention(nn.Module):
                     if not _ring_attention_spec_allowed(spec):
                         raise ValueError(
                             "Ring attention strategies require a plain TORCH_SDPA or FLASH_ATTN preset, "
-                            "or a SAGE_ATTN preset"
+                            "a SAGE_ATTN preset, or a SAGE_ATTN_3 hybrid preset"
                         )
                 validate_strategy_attention(
                     spec,
