@@ -55,10 +55,16 @@ def download_weights_from_hf_specific(
     local_only = huggingface_hub.constants.HF_HUB_OFFLINE
     download_kwargs = {"tqdm_class": DisabledTqdm} if not envs.VLLM_USE_MODELSCOPE else {}
 
-    logger.info("Using model weights format %s", allow_patterns)
+    logger.info("Waiting for the weight download lock for %s (patterns %s)", model_name_or_path, allow_patterns)
     # Use file lock to prevent multiple processes from
     # downloading the same model weights at the same time.
+    lock_start = time.perf_counter()
     with get_lock(model_name_or_path, cache_dir):
+        logger.info(
+            "Acquired weight download lock for %s after %.3f seconds, starting snapshot download",
+            model_name_or_path,
+            time.perf_counter() - lock_start,
+        )
         start_time = time.perf_counter()
         if require_all:
             hf_folder = snapshot_download(
@@ -86,12 +92,7 @@ def download_weights_from_hf_specific(
                 if any(Path(hf_folder).glob(allow_pattern)):
                     break
         time_taken = time.perf_counter() - start_time
-        if time_taken > 0.5:
-            logger.info(
-                "Time spent downloading weights for %s: %.6f seconds",
-                model_name_or_path,
-                time_taken,
-            )
+        logger.info("Time spent downloading weights for %s: %.6f seconds", model_name_or_path, time_taken)
     return hf_folder
 
 

@@ -3,7 +3,13 @@
 
 from __future__ import annotations
 
+import json
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pybase64 as base64
 import pytest
+from websockets.exceptions import ConnectionClosedOK
 
 from vllm_omni.benchmarks.duplex_session_metrics import (
     apply_session_stats_to_request_metrics,
@@ -14,6 +20,7 @@ from vllm_omni.benchmarks.duplex_session_metrics import (
     session_stats_turn_metrics,
     union_ns,
 )
+from vllm_omni.clients import duplex, realtime
 from vllm_omni.clients.duplex import EventCollector
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu, pytest.mark.benchmark]
@@ -55,25 +62,6 @@ def _turn(collector: EventCollector, response_id: str, created_at_s: float, *, t
     collector.add({"type": "response.done", "response": {"id": response_id}}, received_at_s=created_at_s + 1.0)
 
 
-def test_client_latency_includes_what_the_server_ttft_leaves_out():
-    # The server stamps TTFT after it built the prompt and submitted it, so its
-    # 50 ms hides the 250 ms the client waited after response.created.
-    collector = EventCollector()
-    _turn(collector, "r1", 10.0, text_s=0.3, audio_s=0.4)
-
-    bundle = collect_duplex_session_metrics(collector, stream_start=9.0, session_id="s")
-
-    (metric,) = bundle.request_metrics
-    assert (metric["ttft_ms"], metric["ttfp_ms"]) == (50.0, 150.0)
-    assert metric["client_ttft_ms"] == 300.0
-    assert metric["response_created_to_first_audio_ms"] == 400.0
-    assert "client_ttfp_ms" not in metric
-    assert "prompt preparation" in metric["measurement_origin"]["client_ttft"]
-    assert metric["measurement_origin"]["ttft"] == "accepted native-append start"
-    assert bundle.session_metrics["client_ttft_ms"]["mean"] == 300.0
-    assert "client_ttfp_ms" not in bundle.session_metrics
-
-
 def test_client_append_ttfp_is_not_mixed_with_created_ttfp():
     collector = EventCollector()
     collector.note_client_append({"sent_at_s": 9.6, "event_id": "append-last"})
@@ -101,9 +89,9 @@ def test_client_latency_is_absent_for_a_response_without_output():
 def test_response_latency_counts_every_response_once_across_sessions():
     # One session has three responses, the other one. A mean of session means
     # would weigh the lone response like the other three together.
-    rows: list[dict[str, object]] = [{"ttft_ms": 10.0, "client_ttft_ms": 100.0, "client_rtf": 0.5}] * 3
-    rows.append({"ttft_ms": 50.0, "client_ttft_ms": 500.0, "client_rtf": 0.7})
-    rows.append({"ttft_ms": None, "client_ttft_ms": float("nan"), "ttfp_ms": True, "client_rtf": True})
+    rows: list[dict[str, object]] = [{"ttft_ms": 10.0, "client_rtf": 0.5}] * 3
+    rows.append({"ttft_ms": 50.0, "client_rtf": 0.7})
+    rows.append({"ttft_ms": None, "ttfp_ms": True, "client_rtf": True})
 
     metrics = duplex_response_latency_metrics(rows)
 
@@ -112,10 +100,6 @@ def test_response_latency_counts_every_response_once_across_sessions():
         "mean_duplex_response_ttft_ms": 20.0,
         "median_duplex_response_ttft_ms": 10.0,
         "p99_duplex_response_ttft_ms": 50.0,
-        "num_duplex_client_ttft_ms_samples": 4,
-        "mean_duplex_client_ttft_ms": 200.0,
-        "median_duplex_client_ttft_ms": 100.0,
-        "p99_duplex_client_ttft_ms": 500.0,
         "num_duplex_client_rtf_samples": 4,
         "mean_duplex_client_rtf": 0.55,
         "median_duplex_client_rtf": 0.5,
@@ -164,7 +148,7 @@ def test_report_and_console_expose_the_flat_latency_keys(capsys):
     print_duplex_response_latency_metrics(duplex_response_latency_metrics(bundle.request_metrics))
     printed = capsys.readouterr().out
     assert "Duplex Per-Response Latency" in printed
-    assert "Mean client TTFT (ms):" in printed and "300.00" in printed
+    assert "Mean server TTFT (ms):" in printed and "50.00" in printed
     assert "Mean client append TTFP" not in printed
     assert "Mean client append RTF" not in printed
     print_duplex_response_latency_metrics({})
@@ -194,6 +178,45 @@ def _stats_chunk(seq, submitted, done, spans_by_stage, *, complete=True, truncat
             for stage_id, spans in spans_by_stage.items()
         ],
     }
+
+
+def test_native_unit_deadlines_pool_units_and_ignore_drain_padding():
+    from vllm_omni.benchmarks.duplex_session_metrics import collect_unit_metrics, duplex_stream_metrics
+
+    collector = EventCollector()
+    for i in range(4):
+        collector.note_client_append({"event_id": str(i), "sent_at_s": 10.0 + i})
+
+    def receipt(end_ms, decision, at):
+        collector.add(
+            {"type": "input_audio_buffer.processed", "units": [{"end_ms": end_ms, "decision": decision}]},
+            received_at_s=at,
+        )
+
+    receipt(1000, "listen", 10.25)
+    receipt(1000, "listen", 10.5)
+    receipt(2000, "speak", 12.25)
+    receipt(3000, "timed_out", 13)
+    receipt(4000, "listen", 13.9)
+    row = collect_unit_metrics(collector, expected=3, period_ms=1000, success=True)
+    assert row == {
+        "unit_lags_s": [0.25, 1.25],
+        "units_expected": 3,
+        "units_completed": 2,
+        "units_on_time": 1,
+        "units_missed": 2,
+        "sessions_failed": 0,
+    }
+    failed = collect_unit_metrics(collector, expected=1, period_ms=1000, success=False)
+    assert duplex_stream_metrics([failed])["unit_lag_s"]["p90"] is None
+    summary = duplex_stream_metrics([row, failed])
+    assert summary["unit_lag_s"]["p90"] == pytest.approx(1.15)
+    assert summary["unit_miss_rate"] == 3 / 4
+    assert summary["sessions_failed"] == 1
+    assert summary["units_completed"] == 2
+    assert summary["units_on_time"] == 1
+    assert summary["units_on_time"] + summary["units_missed"] == summary["units_expected"]
+    assert "unit_lag_s" not in duplex_stream_metrics([{}])
 
 
 def test_union_ns_counts_overlap_once() -> None:
@@ -358,3 +381,181 @@ def test_response_without_declared_modalities_keeps_the_audio_default():
 
     assert bundle.session_metrics["audio_turn_count"] == 1
     assert "text_turn_count" not in bundle.session_metrics
+
+
+@pytest.mark.asyncio
+async def test_real_time_factor_uses_received_pcm_and_pools_responses(monkeypatch, capsys):
+    client = realtime.RealtimeDuplexClient("ws://localhost")
+    collector = client.events
+    collector.output_sample_rate_hz = 16_000
+    frames = []
+    times = []
+    for rid in ("a", "b", "single"):
+        frames.append(json.dumps({"type": "response.created", "response": {"id": rid}}))
+        times.append(10.0)
+
+    def packet(rid, at, samples):
+        data = base64.b64encode(bytes(2 * samples)).decode()
+        frames.append(json.dumps({"type": "response.output_audio.delta", "response_id": rid, "delta": data}))
+        times.append(at)
+
+    packet("a", 11.0, 8000)
+    packet("b", 11.0, 4000)
+    packet("single", 11.1, 4000)
+    packet("a", 11.125, 0)
+    packet("b", 11.25, 8000)
+    packet("a", 11.25, 8000)
+    packet("a", 11.5, 160)
+    client._ws = SimpleNamespace(recv=AsyncMock(side_effect=[*frames, ConnectionClosedOK(None, None)]))
+    monkeypatch.setattr(realtime, "time", SimpleNamespace(monotonic=iter(times).__next__))
+    processed_times = [t + i * 0.001 for i, t in enumerate(times)]
+    monkeypatch.setattr(duplex, "time", SimpleNamespace(monotonic=iter(processed_times).__next__))
+    await client._read_events()
+    assert collector.event_received_at_s == processed_times
+
+    def rows(enabled):
+        return collect_duplex_session_metrics(
+            collector, stream_start=10.0, session_id="s", measure_real_time_factor=enabled
+        ).request_metrics
+
+    a, b, single = rows(True)
+    assert (a["first_audio_from_stream_start_s"], a["last_audio_from_stream_start_s"]) == (1, 1.5)
+    assert a["audio_before_last_packet_s"] == 1
+    assert a["real_time_factor"] == 0.5
+    assert b["real_time_factor"] == 1
+    assert single["real_time_factor"] is None
+    stats = duplex_response_latency_metrics([a, b, single])
+    assert stats["real_time_factor"] == pytest.approx({"count": 2, "p50": 0.75, "p90": 0.95, "p99": 0.995, "max": 1})
+    assert duplex_response_latency_metrics([single])["real_time_factor"] == {
+        "count": 0,
+        "p50": None,
+        "p90": None,
+        "p99": None,
+        "max": None,
+    }
+    print_duplex_response_latency_metrics(stats)
+    assert "Audio Delivery RTF P90: 0.9500 (2 replies)" in capsys.readouterr().out
+    legacy = rows(False)
+    assert "real_time_factor" not in duplex_response_latency_metrics(legacy)
+    assert [{k: row[k] for k in original} for row, original in zip(rows(True), legacy, strict=True)] == legacy
+
+
+@pytest.mark.parametrize("silent_reply", [False, True])
+def test_server_vad_without_audio_preserves_legacy_turn_counts(silent_reply):
+    collector = EventCollector()
+    if silent_reply:
+        collector.add({"type": "response.created", "response": {"id": "s"}})
+        collector.add({"type": "response.done", "response": {"id": "s"}})
+    legacy = collect_duplex_session_metrics(collector, stream_start=0.0, session_id="empty")
+    bundle = collect_duplex_session_metrics(
+        collector, stream_start=0.0, session_id="empty", measure_real_time_factor=True
+    )
+    assert bundle.session_metrics["audio_turn_count"] == legacy.session_metrics["audio_turn_count"] == 0
+    assert bundle.request_metrics == legacy.request_metrics == []
+    report = build_duplex_metrics_report(
+        request_metrics=bundle.request_metrics, session_metrics=[bundle.session_metrics]
+    )
+    assert report["real_time_factor_coverage"]["replies"] == int(silent_reply)
+    assert report["real_time_factor"]["count"] == 0
+    assert report["real_time_factor"]["p90"] is None
+
+
+@pytest.mark.parametrize("created", [0.5, 1.0])
+def test_rtf_counts_only_pooled_replies_and_uses_negotiated_rate(created):
+    collector = EventCollector()
+    collector.add({"type": "response.created", "response": {"id": "r"}}, received_at_s=created)
+    for i in range(2):
+        event = {
+            "type": "response.output_audio.delta",
+            "response_id": "r",
+            "delta": base64.b64encode(bytes(16000)).decode(),
+        }
+        if i:
+            event["sample_rate_hz"] = 16000
+        collector.add(event, received_at_s=2.0 + i * 0.25)
+    collector.add({"type": "response.done", "response": {"id": "r", "status": "cancelled"}}, received_at_s=3.0)
+    bundle = collect_duplex_session_metrics(collector, stream_start=1.0, session_id="s", measure_real_time_factor=True)
+    report = build_duplex_metrics_report(
+        request_metrics=bundle.request_metrics, session_metrics=[bundle.session_metrics]
+    )
+    coverage = report["real_time_factor_coverage"]
+    assert coverage["interrupted"] == 1
+    assert coverage["measured"] == report["real_time_factor"]["count"] == int(created >= 1.0)
+    assert report["real_time_factor"]["p90"] == (0.5 if created >= 1.0 else None)
+
+
+@pytest.mark.parametrize(
+    ("clip_us", "arrivals", "expected_lags", "missed"),
+    [
+        (2_500_000, [101.16, 103.0, 103.1], [0.2, 1.08, 0.6], 1),
+        (2_500_000, [101.16, 102.12], [0.2, 0.2], 1),
+        (2_000_000, [101.96, 102.92], [1.0, 1.0], 0),
+        (1_999_937, [101.16, 102.12], [0.2, 0.120063], 0),  # One 16 kHz sample trimmed for commit.
+        (500_000, [100.8], [0.3], 0),
+    ],
+)
+def test_wall_clock_unit_deadlines(clip_us, arrivals, expected_lags, missed):
+    from vllm_omni.benchmarks.duplex_session_metrics import collect_unit_metrics, duplex_stream_metrics
+
+    collector = EventCollector()
+    for index, offset in enumerate(range(0, clip_us, 80_000)):
+        collector.note_client_append({"event_id": str(index), "sent_at_s": 100 + offset / 1e6})
+    collector.commit_sent_at_s = 100 + clip_us / 1e6
+    for n, at in enumerate(arrivals, 1):
+        collector.add(
+            {
+                "type": "input_audio_buffer.unit_done",
+                "audio_end_us": min(n * 1_000_000, clip_us),
+                "decision": "speak" if n == 2 else "listen",
+            },
+            received_at_s=at,
+        )
+    expected = (clip_us + 999_999) // 1_000_000
+    row = collect_unit_metrics(
+        collector, expected=expected, period_ms=1000, packet_ms=80, clip_end_us=clip_us, success=True
+    )
+    assert row["unit_lags_s"] == pytest.approx(expected_lags)
+    assert row["units_missed"] == missed
+    summary = duplex_stream_metrics([row])
+    assert summary["unit_miss_rate"] == missed / expected
+    if len(arrivals) == 3:
+        assert summary["unit_lag_s"]["p90"] == pytest.approx(0.984)
+
+
+@pytest.mark.parametrize("packet_ms", [1000, 80])
+def test_wall_clock_drain_cannot_complete_discarded_clip_tail(packet_ms):
+    from vllm_omni.benchmarks.duplex_session_metrics import collect_unit_metrics, duplex_stream_metrics
+
+    collector = EventCollector()
+    for offset in range(0, 2500, packet_ms):
+        collector.note_client_append({"event_id": str(offset), "sent_at_s": offset / 1000})
+    collector.commit_sent_at_s = 2.5
+    # The silent 0.5 s tail was discarded. Only the drain advances audio time to 3 s.
+    for index in range(6):
+        collector.note_client_append({"event_id": f"drain-{index}", "sent_at_s": 2.5 + index})
+    for end_us, at in [(1_000_000, 1.0), (2_000_000, 2.0), (3_000_000, 2.6)]:
+        collector.add(
+            {"type": "input_audio_buffer.unit_done", "audio_end_us": end_us, "decision": "listen"}, received_at_s=at
+        )
+    row = collect_unit_metrics(
+        collector, expected=3, period_ms=1000, packet_ms=packet_ms, clip_end_us=2_500_000, success=True
+    )
+    assert row["units_completed"] == 2
+    assert "unit_timing_errors" not in row
+    assert duplex_stream_metrics([row])["unit_miss_rate"] == 1 / 3
+
+
+def test_wall_clock_bad_receipt_cannot_be_replaced_by_duplicate_or_drain():
+    from vllm_omni.benchmarks.duplex_session_metrics import collect_unit_metrics, duplex_stream_metrics
+
+    collector = EventCollector()
+    collector.note_client_append({"event_id": "a", "sent_at_s": 1.0})
+    for end_us, at in [(1_000_000, 0.5), (1_000_000, 1.5), (2_000_000, 2.5)]:
+        collector.add(
+            {"type": "input_audio_buffer.unit_done", "audio_end_us": end_us, "decision": "listen"}, received_at_s=at
+        )
+    row = collect_unit_metrics(
+        collector, expected=1, period_ms=1000, packet_ms=1000, clip_end_us=1_000_000, success=True
+    )
+    assert row["units_missed"] == 1
+    assert duplex_stream_metrics([row])["unit_timing_errors"] == 1
