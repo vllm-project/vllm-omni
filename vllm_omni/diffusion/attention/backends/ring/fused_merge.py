@@ -3,9 +3,14 @@
 
 """Inference-only CUDA fusion of the Ring output and log-sum-exp update."""
 
+from functools import cache
+
 import torch
 from vllm.platforms import current_platform
+from vllm.platforms.interface import DeviceCapability
 from vllm.triton_utils import HAS_TRITON, tl, tldevice, triton
+
+from vllm_omni.platforms import current_omni_platform
 
 if HAS_TRITON and torch.version.hip is None and current_platform.is_cuda():
 
@@ -66,6 +71,11 @@ if HAS_TRITON and torch.version.hip is None and current_platform.is_cuda():
         tl.store(merged_lse_ptr + merged_lse_offset, merged_lse, valid_row)
 
 
+@cache
+def _is_sm80(device_index: int) -> bool:
+    return current_omni_platform.get_device_capability(device_index) == DeviceCapability(8, 0)
+
+
 def try_fused_ring_merge(
     out: torch.Tensor,
     lse: torch.Tensor,
@@ -93,7 +103,8 @@ def try_fused_ring_merge(
     tensors = (out, lse, block_out, block_lse)
     if not all(t.is_cuda and t.device == out.device and t.layout == torch.strided for t in tensors):
         return None
-    if out.device.index != torch.accelerator.current_device_index():
+    device_index = out.device.index
+    if device_index is None or device_index != torch.accelerator.current_device_index():
         return None
     if (
         out.dtype != torch.float32
@@ -115,6 +126,7 @@ def try_fused_ring_merge(
     batch, sequence, heads, head_dim = out.shape
     rows = batch * sequence * heads
     block_rows = 4
+    num_warps = 1 if head_dim == 128 and rows >= 16_384 and _is_sm80(device_index) else 4
     _ring_merge_kernel[(triton.cdiv(rows, block_rows),)](
         out,
         lse,
@@ -134,7 +146,7 @@ def try_fused_ring_merge(
         merged_lse.stride(),
         block_rows=block_rows,
         block_dim=triton.next_power_of_2(head_dim),
-        num_warps=4,
+        num_warps=num_warps,
         enable_fp_fusion=False,
     )
     return merged_out, merged_lse
