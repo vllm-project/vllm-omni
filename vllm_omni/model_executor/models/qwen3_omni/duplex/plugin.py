@@ -64,6 +64,7 @@ from vllm_omni.model_executor.models.qwen3_omni.duplex.session import QwenDuplex
 from vllm_omni.model_executor.models.qwen3_omni.duplex.tools_utils import (
     ThinkerToolCursor,
     chat_template_tools,
+    ordered_tool_turns,
     splice_tool_turns,
 )
 from vllm_omni.utils.speakers import (
@@ -681,7 +682,7 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
         history_len: int,
         source_id: int | None = None,
     ) -> dict[str, object]:
-        """Remember the history length at ``function_call.done`` for this call."""
+        """Remember the originating history position and stable source for this call."""
         updated = dict(runtime_config)
         anchors = updated.get("qwen_call_anchors")
         copied = dict(anchors) if isinstance(anchors, Mapping) else {}
@@ -931,7 +932,8 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
         if committed:
             updated["qwen_tool_turns"] = [turn for turn in waiting if turn not in tagged_waiting]
             if self._history_runtime.uses_budgeted_renderer:
-                exchanges = tuple(turn["exchange"] for turn in [*owned, *tagged_waiting] if not turn.get("notice"))
+                ordered = ordered_tool_turns([*owned, *tagged_waiting])
+                exchanges = tuple(turn["exchange"] for turn in ordered if not turn.get("notice"))
                 if exchanges:
                     return DuplexResponseCommit(updated, exchanges)
         elif not committed and owned:
@@ -978,7 +980,7 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
         """Accept a tool result for the next Qwen prompt.
 
         Each accepted result is one ``qwen_tool_turns`` entry. Its
-        ``history_len`` is the length stored when the call was published.
+        ``history_len`` is the history position recorded for the originating request.
         ``history_len`` here is only the fallback for a result whose call was
         not published through this plugin. The next prompt splices that pair
         after the messages that existed then. A bare ``response.create`` opens

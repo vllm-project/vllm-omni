@@ -27,8 +27,13 @@ _parser = Hermes2ProToolParser(cast(object, object()))
 _PARSE_REQUEST = cast(ChatCompletionRequest, object())
 
 
+def ordered_tool_turns(turns: list[dict]) -> list[dict]:
+    """Order by prompt position, preserving delivery order at the same position."""
+    return sorted(turns, key=lambda turn: turn["history_len"])
+
+
 def splice_tool_turns(messages, waiting):
-    pending = sorted(waiting, key=lambda turn: turn["history_len"])
+    pending = ordered_tool_turns(waiting)
     spliced = []
     for message in messages:
         src = message.get("_src")

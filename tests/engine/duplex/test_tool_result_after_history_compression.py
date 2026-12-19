@@ -21,8 +21,9 @@ from tests.model_executor.models.joyai_vl_interaction.test_duplex_memory import 
 from tests.model_executor.models.joyai_vl_interaction.test_duplex_plugin import observe
 from tests.model_executor.models.minicpmo_4_5.helpers import stage0_vision_runtime
 from tests.model_executor.models.qwen3_omni.test_duplex_plugin import _publish_call, open_qwen
-from tests.model_executor.models.qwen3_omni.test_history_policy import runtime
-from vllm_omni.engine.duplex.commands import AckPlayback, CreateItem, CreateResponse
+from tests.model_executor.models.qwen3_omni.test_history_camera_progress import camera_item
+from tests.model_executor.models.qwen3_omni.test_history_policy import runtime, sync_history
+from vllm_omni.engine.duplex.commands import AckPlayback, CreateItem, CreateResponse, DeleteItem
 from vllm_omni.engine.duplex.session.tool_calls import ToolCallState
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.plugin import _tokenizer_key
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.stage0 import _MiniCPMO45Stage0SessionState
@@ -164,6 +165,74 @@ async def test_qwen_multiple_calls_share_one_answer_and_clip_with_it():
         clipped = owner.build_foreground(owner.foreground(state, {}), h.session.runtime_config, 32)
         assert "Which item?" in clipped["prompt"]
         assert "stock-result-" not in clipped["prompt"] and "Nine items." not in clipped["prompt"]
+    finally:
+        await h.manager.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("deleted", ["camera-7", "Paris?"])
+async def test_qwen_tool_source_excludes_frames_after_submission(deleted):
+    h = await open_qwen(auto_response=False, extra_body={"function_call_interrupt_policy": "keep"})
+    try:
+        h.runner.plugin._history_runtime = runtime(max_model_len=8192, recent_messages=32)
+        await h.run(user_message("Paris?"))
+        await h.run(CreateResponse())
+        submitted = h.port.submissions[-1]
+        assert "Paris?" in submitted.prompt["prompt"] and "image" not in submitted.prompt["prompt"]
+        await h.run(camera_item(7, timestamped=False))
+        output = '<tool_call>{"name":"lookup","arguments":{"city":"Paris"}}</tool_call>'
+        request_id = submitted.context.request_id
+        await h.deliver_and_settle(tts_output(request_id, samples=0, text=output, finished=True), stage_id=0)
+        await h.deliver_and_settle(tts_output(request_id, samples=0, finished=True), stage_id=2)
+        [call] = [e for e in h.events if e.type == "response.function_call_arguments.done"]
+        await accept_result(h, call.call_id, "code-739")
+        await h.run(CreateResponse())
+        prompt = await finish_answer(h, "code-739", "Sunny.")
+        assert prompt.index("Paris?") < prompt.index("code-739") < prompt.index("image")
+        await h.run(DeleteItem(item_id=deleted))
+        await h.run(user_message("What code?"))
+        await h.run(CreateResponse())
+        assert ("code-739" in h.port.submissions[-1].prompt["prompt"]) == (deleted == "camera-7")
+        assert not joy_tools.error_codes(h.events)
+    finally:
+        await h.manager.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("answered", [False, True])
+async def test_qwen_cross_turn_tools_keep_prompt_order_through_playback_and_compression(reverse, answered):
+    h = await open_qwen(auto_response=False, extra_body={"function_call_interrupt_policy": "keep"})
+    try:
+        owner = h.runner.plugin._history_runtime = runtime(max_model_len=8192, recent_messages=1)
+        for i in range(2):
+            await h.run(user_message(f"Lookup {i}."))
+            await _publish_call(h, f"stock-{i}", name="stock", arguments=json.dumps({"item": i}))
+            if i == 1:
+                await _publish_call(h, "stock-2", name="stock", arguments='{"item": 2}')
+            if i == 0 or answered:
+                await h.run(CreateResponse())
+                await finish_answer(h, f"Lookup {i}.", f"Checking {i}.")
+        for i in (1, 0) if reverse else (0, 1):
+            await accept_result(h, f"stock-{i}", f"stock-result-{i}")
+        await h.run(CreateResponse())
+        active = await finish_answer(h, "stock-result-0", "Both are in stock.")
+        assert [m["tool_call_id"] for m in json.loads(active) if m["role"] == "tool"] == ["stock-0", "stock-1"]
+        await accept_result(h, "stock-2", "stock-result-2")
+        await h.run(CreateResponse())
+        late = await finish_answer(h, "stock-result-2", "Third result.")
+        await h.run(user_message("Compare again."))
+        await h.run(CreateResponse())
+        for prompt in (late, h.port.submissions[-1].prompt["prompt"]):
+            assert [m["tool_call_id"] for m in json.loads(prompt) if m["role"] == "tool"] == [
+                "stock-0",
+                "stock-1",
+                "stock-2",
+            ]
+        state = owner.create_state()
+        sync_history(state, h.session.history, session=h.session)
+        summary = (await owner.prepare(state)).prompt["prompt"]
+        assert summary.index("stock-result-0") < summary.index("stock-result-1") < summary.index("stock-result-2")
     finally:
         await h.manager.shutdown()
 

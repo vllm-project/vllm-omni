@@ -59,7 +59,11 @@ def dialogue_call(call: object) -> DuplexToolCall:
 
 
 def _tool_steps(state: QwenHistoryState, start: int, end: int) -> dict[int, list[tuple[int, DuplexToolExchange]]]:
-    """Keep publication order within a turn, even across intervening user items."""
+    """Replay each answer's pairs in prompt order within the turn that consumed them.
+
+    A call from another turn falls back to the answer. Later pairs in that
+    answer and subsequent results for the same source must stay behind it.
+    """
     snapshot = state.snapshot
     if snapshot is None or not any(snapshot.tool_exchanges[start:end]):
         return {}
@@ -67,12 +71,14 @@ def _tool_steps(state: QwenHistoryState, start: int, end: int) -> dict[int, list
     for left, right in turn_ranges(state.history[start:end]):
         positions: dict[int, int] = {}
         for answer in range(start + left, start + right):
+            position = start + left
             for exchange in snapshot.tool_exchanges[answer]:
-                origin = positions.get(exchange.source_id) if exchange.source_id is not None else None
-                if origin is None:
-                    steps.setdefault(answer, []).append((answer, exchange))
-                else:
-                    steps.setdefault(origin + 1, []).append((origin, exchange))
+                source = exchange.source_id
+                origin = positions.get(source, answer) if source is not None else answer
+                position = max(position, origin)
+                steps.setdefault(min(position + 1, answer), []).append((position, exchange))
+                if source is not None:
+                    positions[source] = position
             positions[snapshot.source_ids[answer]] = answer
     return steps
 

@@ -1841,7 +1841,7 @@ policy that used to be two separately configured objects:
 | Half | Members |
 | --- | --- |
 | engine policy | `configure_sampling_params(runtime_config, defaults)`, `plan_append(...) -> DuplexAppendPlan` (the resumable Stage0 prompt for one unit), `decide_output(...) -> DuplexOutputDecision \| None` (e.g. the listen decision on a finished Stage0 segment) |
-| session policy | `capabilities(max_sessions)`, `validate_client_extra_body`, `prepare_runtime_config(config, model_config)` (server-owned runtime keys, reference audio resolution), `runtime_config_for_update`, `parse_function_call` (recognize one call), `runtime_config_for_function_output` (feed an accepted result back into that model), `note_published_function_call` (plugin stores history length at publish), `has_pending_tool_followup` (plugin still has a tool result to answer), `extra_prompt_config`, `runtime_patch_for_submitted_prompt`, `runtime_config_after_response` (keep or drop a result after the response ends), `runtime_config_after_model_output` (consumption acknowledgement), `create_session_state() -> DuplexModelSessionState`, `data_plane: DuplexDataPlane` (projects raw stage outputs into internal events), `data_plane_context(...)` |
+| session policy | `capabilities(max_sessions)`, `validate_client_extra_body`, `prepare_runtime_config(config, model_config)` (server-owned runtime keys, reference audio resolution), `runtime_config_for_update`, `parse_function_call` (recognize one call), `runtime_config_for_function_output` (feed an accepted result back into that model), `note_published_function_call` (plugin records the originating input), `has_pending_tool_followup` (plugin still has a tool result to answer), `extra_prompt_config`, `runtime_patch_for_submitted_prompt`, `runtime_config_after_response` (keep or drop a result after the response ends), `runtime_config_after_model_output` (consumption acknowledgement), `create_session_state() -> DuplexModelSessionState`, `data_plane: DuplexDataPlane` (projects raw stage outputs into internal events), `data_plane_context(...)` |
 
 Action capture is the one plugin hook aimed at trainers rather than
 serving: a model that declares `supports_action_capture` also overrides
@@ -1857,9 +1857,10 @@ call book (#8758) validates each output and supplies the original `name` and
 
 Qwen3-Omni `parse_function_call` reads Hermes `<tool_call>` tags. A Thinker
 chunk can publish multiple calls. `note_published_function_call` records the
-history length and source identity for each call. On a result,
+history position for each call. With `incremental`, it also records the
+source ID from the submitted request. On a result,
 `runtime_config_for_function_output` requires the original name and arguments
-and queues the pair at its publication position. `has_pending_tool_followup`
+and queues the pair at its originating position. `has_pending_tool_followup`
 lets a bare `response.create` open a conversation request. `plan_append`
 splices the pairs into the prompt, and `runtime_patch_for_submitted_prompt`
 assigns them to the accepted response. Qwen rejects `tool_choice: none`.
@@ -2631,9 +2632,11 @@ or emit another result event. History stays local to one session.
 | JoyAI delegation | The existing ledger has recorded an answer | On a query with dialogue memory, include the last eight answered records as reference data. Keep pending delivery and chunk reuse independent. |
 | Venus native window | The source unit leaves the window | Rebuild after the preserved prefix with at most eight whole result frames and 1024 tokens total. The scheduler accounts for the change in archive length. Stage 0 reconstructs embeddings from session-local token IDs. |
 
-For Qwen incremental, an active tool result stays tied to
-the Session source ID recorded when the call was published. A summarized or
-clipped frame can still be a valid source. Qwen inserts the call and result
+For Qwen incremental, each request retains the last Session source ID in
+its input snapshot. If the request asks about Paris and a camera frame
+arrives before the model calls a weather tool, the question still owns the
+call. Deleting that frame keeps the result. Deleting the question removes it.
+A summarized or clipped frame can still be a valid source. Qwen inserts the call and result
 before any later original messages, even when the frame itself is absent.
 A pending result can supply the entire current input, even after compression
 covers every original message. In that case every earlier turn is optional
@@ -2644,12 +2647,19 @@ the next response.
 When the answer commits, including on playback acknowledgement, the Session
 attaches the calls and results to that answer's source. The snapshot keeps
 the original message indices and client-visible `session.history` unchanged.
-Within the turn, Qwen replays each pair after its originating message using
-`assistant.tool_calls` and `role=tool`. When two results for one input trigger
-separate responses, the already committed pair stays ahead of the newly
-delivered pair through playback and compression. A result from an earlier turn stays
-with the answer that consumed it. Deleting the answer or originating item
-removes the corresponding steps and invalidates affected summaries.
+Qwen orders pairs by their prompt positions, keeping delivery order for
+ties. It replays them as `assistant.tool_calls` and `role=tool` after their
+originating messages within the turn. A result from an earlier turn stays
+with the answer that consumed it. Later pairs used by that answer stay
+behind it through playback, subsequent tool responses and compression.
+Deleting the answer or originating item removes the corresponding steps
+and invalidates affected summaries.
+
+A late tool response can extend the last dialogue turn while the summarizer
+is folding it in parts. A private excerpt, pending request or retry remains
+valid only while its sources match and its end is still a turn boundary.
+When the turn grows, Qwen restarts that work from the last published
+dialogue progress. Appending a separate question preserves the earlier fold.
 
 For example, an answer based on nine lookups retains all nine pairs while its
 turn fits. Clipping the turn removes all nine from the prompt. With

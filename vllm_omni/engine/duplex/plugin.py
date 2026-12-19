@@ -1210,12 +1210,10 @@ class DuplexModelPlugin(ABC):
         history_len: int,
         source_id: int | None = None,
     ) -> dict[str, object] | None:
-        """Record where this call sat in session history when it was published.
+        """Record the source of a published call for later result insertion.
 
-        The session calls this from ``function_call.done``, before a later user
-        turn can grow the history. A plugin that splices the result back into
-        that history stores the length in its own runtime. The default keeps
-        nothing.
+        A non-resumable request with a history snapshot supplies its submitted
+        position and source ID. Other calls use the live history at publication.
         """
         del runtime_config, call_id, history_len
         return None

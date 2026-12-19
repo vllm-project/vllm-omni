@@ -132,6 +132,44 @@ async def test_tool_output_triggers_compression_and_survives_folding():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("progress", ["inflight", "partial", "retry"])
+async def test_late_tool_answer_replans_only_the_extended_turn(progress):
+    owner = runtime(compression_trigger_tokens=256, dialogue_input_tokens_per_summary=160)
+    state = owner.create_state()
+    history = [{"role": "user", "content": "Earlier."}, {"role": "assistant", "content": "Done."}]
+    sync_history(state, history)
+    state.advance(owner.work(state), summary="Earlier memory.")
+    history.extend([*dialogue("first-result " + "A" * 1800), {"role": "assistant", "content": "Checking."}])
+    sync_history(state, history)
+    first = await owner.prepare(state)
+    assert not first.model_source.complete
+    if progress == "partial":
+        assert owner.apply(state, first, completion("Partial memory."))
+        assert state.partial is not None
+    elif progress == "retry":
+        assert not owner.apply(state, first, completion("Truncated.", "length"))
+        assert state.compression_retry is not None
+    history.append({"role": "assistant", "content": "Late answer."})
+    sync_history(state, history)
+    assert state.processed == 2 and state.summary == "Earlier memory."
+    assert state.partial is None and state.compression_retry is None
+    assert not owner.apply(state, first, completion("Stale memory."))
+    restarted = await owner.prepare(state)
+    assert restarted.model_source.end == len(history)
+    assert "Conversation excerpt 0:" in restarted.prompt["prompt"]
+    assert "Earlier memory." in restarted.prompt["prompt"]
+    assert owner.apply(state, restarted, completion("Fresh memory."))
+    for _ in range(20):
+        request = await owner.prepare(state)
+        assert request is not None
+        assert owner.apply(state, request, completion("Updated memory."))
+        if state.processed == len(history):
+            assert "Late answer." in request.prompt["prompt"]
+            break
+    assert state.processed == len(history)
+
+
+@pytest.mark.asyncio
 async def test_each_tool_only_response_passes_its_results_to_the_final_answer():
     h = await open_qwen(
         modalities=["text"],

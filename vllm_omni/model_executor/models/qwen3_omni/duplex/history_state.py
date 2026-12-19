@@ -9,6 +9,7 @@ material and work identified by source revisions, never the mutable state.
 from __future__ import annotations
 
 import hashlib
+from bisect import bisect_left
 from collections import Counter, deque
 from collections.abc import Hashable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -401,6 +402,14 @@ class QwenHistoryState:
         self.scanned = ()
         self.counts["invalidations"] += 1
 
+    def is_turn_end(self, end: int) -> bool:
+        """An appended answer can extend a turn without revising any existing message."""
+        index = bisect_left(self.turns, end, key=lambda turn: turn[1])
+        return index < len(self.turns) and self.turns[index][1] == end
+
+    def _matches_dialogue_prefix(self, end: int, sources: tuple[DuplexSourceRef, ...]) -> bool:
+        return self.is_turn_end(end) and self.sources[:end] == sources
+
     def reconcile(self, history: Sequence[Message]) -> None:
         """Update Qwen progress using public source IDs and revisions.
 
@@ -411,19 +420,19 @@ class QwenHistoryState:
             raise RuntimeError("Bind the current Session history context before Qwen history hooks")
         self.policy_cache_key = None
         self.cached_plan = None
+        self.history = self.timed_history(history)
+        self.turns = tuple(turn_ranges(self.history))
         retry = self.compression_retry
-        if retry is not None and retry.sources and self.sources[: len(retry.sources)] != retry.sources:
+        if retry is not None and retry.sources and not self._matches_dialogue_prefix(len(retry.sources), retry.sources):
             self.compression_retry = None
         changed = self.sources[: self.processed] != self.scanned
         invalid = self.summary_node_id is not None and not self.ledger.valid(self.summary_node_id)
         if changed or invalid:
             self._restore_progress(history)
-        if self.partial is not None and self.sources[: self.partial.end] != self.partial.sources:
+        if self.partial is not None and not self._matches_dialogue_prefix(self.partial.end, self.partial.sources):
             self.partial = None
             self.generation += 1
             self.counts["partial_invalidations"] += 1
-        self.history = self.timed_history(history)
-        self.turns = tuple(turn_ranges(self.history))
         self.visual.reconcile(self.history, self.snapshot, self.ledger)
         self.prune_source_costs()
         previous = {id(audio.payload): audio for audio in self.audio}
@@ -517,7 +526,7 @@ class QwenHistoryState:
             and work.previous_summary == self.summary
             and work.previous_partial == self.partial
             and len(history) >= work.end
-            and self.sources[: work.end] == work.sources
+            and self._matches_dialogue_prefix(work.end, work.sources)
         )
 
     def advance(self, work: HistoryWork, *, summary: str | None = None, omission: str | None = None) -> None:

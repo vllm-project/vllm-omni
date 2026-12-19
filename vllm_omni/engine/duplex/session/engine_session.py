@@ -201,6 +201,7 @@ class DuplexRequestResource:
     fence: DuplexFence
     submitted: bool = False
     input_audio_part: dict[str, object] | None = field(default=None, repr=False)
+    tool_history_anchor: tuple[int, int | None] | None = None
 
 
 @dataclass
@@ -533,7 +534,12 @@ class DuplexEngineSession:
         placeholders = {id(message) for message in self._conversation.history_item_placeholders.values()}
         return tuple(message for message in self._conversation.messages if id(message) not in placeholders)
 
-    def tool_history_anchor(self) -> tuple[int, int | None]:
+    def tool_history_anchor(self, request_id: str | None = None) -> tuple[int, int | None]:
+        """Use the submitted history for calls from a snapshot-backed request."""
+        if request_id is not None:
+            for resource in self.request_resources.values():
+                if resource.request_id == request_id and resource.tool_history_anchor is not None:
+                    return resource.tool_history_anchor
         messages = self._visible_history_messages()
         return len(messages), self._history_source(messages[-1]).source_id if messages else None
 

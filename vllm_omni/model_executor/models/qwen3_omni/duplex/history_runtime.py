@@ -483,8 +483,7 @@ class QwenHistoryRuntime:
         start, end = batch
         if state.partial is not None:
             end = state.partial.end
-        boundaries = {b for _, b in state.turns}
-        if start != state.processed or not start < end <= len(state.history) or end not in boundaries:
+        if start != state.processed or not start < end <= len(state.history) or not state.is_turn_end(end):
             raise ValueError("History policy selected an invalid compression range")
         return HistoryWork(
             start, end, state.sources[:end], state.generation, state.summary, state.summary_node_id, state.partial
