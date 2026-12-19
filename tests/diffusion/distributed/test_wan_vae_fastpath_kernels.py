@@ -1546,3 +1546,88 @@ def test_xpu_channels_last_decode_is_close_to_lossless(monkeypatch) -> None:
     assert fused and all(fused), fused
     psnr = 10 * torch.log10(expected.abs().max() ** 2 / (actual - expected).pow(2).mean())
     assert psnr > 40, f"PSNR {psnr.item():.1f} dB"
+
+
+@pytest.mark.skipif(DEVICE != "cuda" or not torch.backends.cudnn.is_available(), reason="CUDA cuDNN probe cache")
+@torch.no_grad()
+@pytest.mark.parametrize("dtype", LOW_PRECISION)
+@pytest.mark.parametrize("deferred", [False, True])
+def test_spatial_probe_reuse_preserves_layer_outputs(monkeypatch, dtype: torch.dtype, deferred: bool) -> None:
+    """Sharing a comparison cannot share actual weights, bias, history or output."""
+    monkeypatch.setattr(torch.backends.cudnn, "benchmark", False)
+    torch.manual_seed(17)
+    cfg = fp.FastPathConfig()
+    chunk = torch.randn(1, 32, 2, 8, 12, device=DEVICE, dtype=dtype)
+    probe = fp._equal_on_random_operands
+    calls = []
+
+    def counted(*args):
+        calls.append(1)
+        return probe(*args)
+
+    monkeypatch.setattr(fp, "_equal_on_random_operands", counted)
+    for _ in range(3):
+        conv = WanCausalConv3d(32, 32, 3, padding=1).to(device=DEVICE, dtype=dtype)
+        setattr(conv, fp.CFG_ATTR, cfg)
+        history = torch.randn_like(chunk)
+        expected = WanCausalConv3d.forward(conv, chunk, history)
+        cache = [history]
+        actual = fp._run_cached_causal_conv(conv, chunk, cache, 0, return_bias=deferred)
+        if deferred:
+            actual, bias = actual
+            assert bias is not None
+            actual = actual + bias.view(1, -1, 1, 1, 1)
+        assert _bits_equal(actual, expected)
+        assert _bits_equal(cache[0], chunk)
+    assert len(calls) == (1 if deferred else 3)
+
+
+@pytest.mark.skipif(DEVICE != "cuda" or not torch.backends.cudnn.is_available(), reason="CUDA cuDNN probe cache")
+@torch.no_grad()
+def test_spatial_probe_cache_scope_and_fallback(monkeypatch) -> None:
+    """A decline is retried, a mismatch is reusable and a changed backend is rechecked."""
+    import copy
+    import gc
+    import weakref
+
+    monkeypatch.setattr(torch.backends.cudnn, "benchmark", False)
+    cfg = fp.FastPathConfig()
+    conv = WanCausalConv3d(32, 32, 3, padding=1).to(device=DEVICE, dtype=torch.float16)
+    setattr(conv, fp.CFG_ATTR, cfg)
+    x = torch.randn(1, 32, 2, 8, 12, device=DEVICE, dtype=torch.float16)
+    seen = []
+
+    def reject(*args):
+        seen.append(1)
+        return None if len(seen) == 1 else False
+
+    monkeypatch.setattr(fp, "_equal_on_random_operands", reject)
+
+    def check(tensor):
+        key = fp._conv_verdict_key(conv, tensor, 0)
+        return fp._probe_spatial_padding(conv, tensor, None, key)
+
+    assert check(x) is None
+    assert check(x) is False
+    assert check(x) is False
+    assert len(seen) == 2
+    with monkeypatch.context() as m:
+        m.setattr(fp, "_probe_fits", lambda *args: False)
+        assert check(x) is None
+    assert check(x.contiguous(memory_format=torch.channels_last_3d)) is False
+    assert len(seen) == 3
+    with monkeypatch.context() as m:
+        m.setattr(torch.backends.cudnn, "benchmark", True)
+        assert check(x) is False
+        assert check(x) is False
+    assert len(seen) == 5
+    with torch.autocast("cuda", dtype=torch.float16):
+        assert check(x) is False
+    assert len(seen) == 6
+    token = weakref.ref(cfg.probe_scope)
+    setattr(conv, fp.CFG_ATTR, copy.deepcopy(cfg))
+    del cfg
+    gc.collect()
+    assert token() is None
+    assert check(x) is False
+    assert len(seen) == 7
