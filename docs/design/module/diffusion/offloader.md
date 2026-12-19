@@ -53,6 +53,13 @@ declare both cache and physical-free-memory bounds, release conservatively
 when telemetry is unavailable, and force release on failure or memory
 pressure. It MUST NOT replace unconditional executor shutdown cleanup.
 
+`BoundedAllocatorCache` defaults to a cache limit of 25% of device capacity
+and a free-memory minimum of 5%. Owners may set `max_cached_bytes` and
+`min_free_bytes` to override the corresponding fractions. The opt-in
+[MiniMax-H3 pre-decode policy](../../../../recipes/MiniMaxAI/MiniMax-H3-NPU.md#experimental-pre-decode-allocator-cache-retention)
+uses 8 GiB and 16 GiB respectively and checks both bounds on every ordinary
+decode entry.
+
 ## Safe-change guide
 
 Test enabled and disabled paths, repeated execution, asynchronous transfer,
