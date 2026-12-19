@@ -17,6 +17,7 @@ from vllm.v1.worker.gpu.sample.output import SamplerOutput, SamplingMaskTensors
 from vllm.v1.worker.gpu.sample.prompt_logprob import PromptLogprobsWorker
 
 import vllm_omni.worker_v2.omni_ar_model_runner as omni_ar_model_runner
+from vllm_omni.core.sched.omni_scheduling_coordinator import uses_native_qwen3_omni_resumable
 from vllm_omni.model_executor.output_snapshot import PackedOutputSnapshot
 from vllm_omni.worker_v2.omni_ar_model_runner import OmniARModelRunner, OmniAsyncOutput
 from vllm_omni.worker_v2.output_snapshot import pack_output_snapshot
@@ -1952,10 +1953,9 @@ def test_stream_history_allocates_only_for_scheduled_requests():
         pytest.param("dspark", True, True, True, False, "turn", False, id="dspark-with-shared-aux"),
     ],
 )
-@pytest.mark.parametrize("model_type", ["qwen3_omni_moe", "qwen3_omni_moe_thinker"])
 @pytest.mark.cpu
 def test_scheduler_speculative_payload_gate(
-    method, aux, async_chunk, payload_model, data_plane, session_mode, expected, model_type
+    method, aux, async_chunk, payload_model, data_plane, session_mode, expected
 ):
     runner = object.__new__(OmniARModelRunner)
     runner.speculative_config = None if method is None else SimpleNamespace(method=method)
@@ -1963,12 +1963,26 @@ def test_scheduler_speculative_payload_gate(
     runner.model = SimpleNamespace(extract_aux_hidden_states=lambda output: None)
     if payload_model:
         runner.model.supports_speculative_payload = True
-    runner.model_config = SimpleNamespace(
-        async_chunk=async_chunk,
-        use_v2_model_runner=True,
-        supports_native_mrv2_data_plane=data_plane,
-        session_mode=session_mode,
-        hf_config=SimpleNamespace(model_type=model_type),
-    )
+    model_types = ("qwen3_omni_moe", "qwen3_omni_moe_thinker") if data_plane else ("qwen3_omni_moe",)
     runner._omni_data_plane = object() if data_plane else None
-    assert runner._uses_scheduler_speculative_payload() is expected
+    for model_type in model_types:
+        runner.model_config = SimpleNamespace(
+            async_chunk=async_chunk,
+            use_v2_model_runner=True,
+            supports_native_mrv2_data_plane=data_plane,
+            session_mode=session_mode,
+            hf_config=SimpleNamespace(model_type=model_type),
+        )
+        assert runner._uses_scheduler_speculative_payload() is expected
+
+
+@pytest.mark.cpu
+def test_native_qwen3_omni_resumable_rejects_unrelated_model():
+    config = SimpleNamespace(
+        async_chunk=True,
+        use_v2_model_runner=True,
+        supports_native_mrv2_data_plane=True,
+        session_mode="turn",
+        hf_config=SimpleNamespace(model_type="unrelated_model"),
+    )
+    assert uses_native_qwen3_omni_resumable(config) is False
