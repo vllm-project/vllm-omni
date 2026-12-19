@@ -1,9 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 # Minimal eager-only VibeVoice deployment.
-# Model initialization fails on Model Runner V2. The offline decoder requires
-# V1 post-sampling hooks.
-# Checkpoint: vibevoice/VibeVoice-1.5B-hf (native HF schema, single speaker).
+# Checkpoint: vibevoice/VibeVoice-1.5B-hf (native HF schema, up to four speakers).
 async_chunk: false
 dtype: bfloat16
 enable_prefix_caching: false
