@@ -2,15 +2,16 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """One single-host MiniCPM-o duplex E worker and its combined P/D consumer.
 
-Only the parent and its exec'd child hold the anonymous control socket. Encoder
-outputs share a same-device CUDA IPC buffer when available. The tmpfs EC
-connector handles larger batches and systems without CUDA IPC.
+The foreground and speculative vision channels have independent CUDA IPC
+slots. Each side records a completion event before handing a slot to its
+peer. The receiving stream waits on the GPU, keeping the host free.
 """
 
 from __future__ import annotations
 
 import json
 import os
+import select
 import shutil
 import socket
 import subprocess
@@ -21,7 +22,7 @@ import time
 import traceback
 import weakref
 from concurrent.futures import Future, ThreadPoolExecutor
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass, field
 from math import prod
 from pathlib import Path
@@ -119,7 +120,7 @@ _IPC_BUFFER_BYTES = 16 * 1024 * 1024
 
 @contextmanager
 def _cuda_ipc_buffer(device, *, handle=None):
-    """Own or map a dedicated allocation; only the synchronous RPC may access it."""
+    """Own or map one channel's dedicated allocation."""
     from vllm.distributed.device_communicators.cuda_wrapper import CudaRTLibrary, cudaIpcMemHandle_t
 
     lib = CudaRTLibrary()
@@ -149,7 +150,7 @@ def _cuda_ipc_buffer(device, *, handle=None):
         yield buffer, handle
 
 
-def _stage_vision_inputs(frames, buffer, stream):
+def _stage_vision_inputs(frames, buffer):
     """Copy host patches into the idle output slot before handing it to the encoder."""
     pixels, layout = tree_flatten([frame["pixel_values"] for frame in frames])
     if not pixels or not all(isinstance(t, torch.Tensor) and t.device.type == "cpu" for t in pixels):
@@ -160,12 +161,8 @@ def _stage_vision_inputs(frames, buffer, stream):
     shapes = [t.shape for t in pixels]
     sizes = [t.numel() for t in pixels]
     views = buffer.view(dtype)[: sum(sizes)].split(sizes)
-    try:
-        with stream:
-            for view, pixel in zip(views, pixels, strict=True):
-                view.view(pixel.shape).copy_(pixel, non_blocking=True)
-    finally:
-        stream.synchronize()
+    for view, pixel in zip(views, pixels, strict=True):
+        view.view(pixel.shape).copy_(pixel, non_blocking=True)
     return str(dtype).removeprefix("torch."), shapes, treespec_dumps(layout), [f["tgt_sizes"] for f in frames]
 
 
@@ -193,7 +190,6 @@ def _publish(connector, output, ipc_buffer=None):
         shape = (sum(t.shape[0] for t in tensors), *first.shape[1:])
         packed = ipc_buffer[:nbytes].view(first.dtype).view(shape)
         torch.cat(tensors, out=packed)
-        torch.accelerator.current_stream(ipc_buffer.device).synchronize()
         return {"dtype": str(first.dtype).removeprefix("torch."), "shape": shape}, layout, rows
     packed = torch.cat(tensors).contiguous()
     if connector is None:
@@ -216,8 +212,8 @@ def _consume(connector, directory, descriptor, ipc_buffer=None, *, device=None):
         dtype = getattr(torch, location["dtype"])
         shape = location["shape"]
         count = prod(shape)
+        # Window replay can outlive the slot. Keep the one ownership copy on the transfer stream.
         packed = ipc_buffer.view(dtype)[:count].view(shape).clone()
-        torch.accelerator.current_stream(ipc_buffer.device).synchronize()
     elif isinstance(location, torch.Tensor):
         packed = location.to(device)
     else:
@@ -234,7 +230,7 @@ def _load_ec_batch(connector, directory, key, rows):
     try:
         connector.start_load_caches(cache)
         return cache[key]
-    except (KeyError, OSError, SafetensorError) as exc:
+    except (KeyError, OSError, SafetensorError, torch.OutOfMemoryError) as exc:
         logger.exception("MiniCPM-o failed to read encoder embeddings")
         raise EncoderRequestError("Failed to read MiniCPM-o encoder embeddings") from exc
     finally:
@@ -242,8 +238,119 @@ def _load_ec_batch(connector, directory, key, rows):
         shutil.rmtree(Path(directory) / key, ignore_errors=True)
 
 
-def _close_worker(channel, process, resources):
-    channel.close()
+@dataclass
+class _IpcSlot:
+    """One writer at a time. A socket handoff always follows an event record."""
+
+    buffer: torch.Tensor
+    sent: torch.cuda.Event
+    received: torch.cuda.Event
+    stream: torch.Stream
+
+    @classmethod
+    def open(cls, resources: ExitStack, device: torch.device, exchange):
+        local = resources.enter_context(ExitStack())
+        buffer, handle = local.enter_context(_cuda_ipc_buffer(device))
+        if buffer is not None:
+            events = torch.get_device_module(device).Event
+            try:
+                sent = events(interprocess=True)
+                token = sent.ipc_handle()
+            except RuntimeError as exc:
+                logger.warning("CUDA IPC events unavailable, using EC: %s", exc)
+            else:
+                peer = exchange(("open_ipc", (handle, token)))
+                if peer is not None:
+                    # A failed import after the child mapped the buffer must tear
+                    # down both peers, never free a live mapping unilaterally.
+                    received = events.from_ipc_handle(device, peer)
+                    stream = torch.Stream(device=device)
+                    local.callback(stream.synchronize)
+                    return cls(buffer, sent, received, stream)
+        local.close()
+        return None
+
+    @classmethod
+    def accept(cls, resources: ExitStack, device, payload):
+        handle, token = payload
+        local = resources.enter_context(ExitStack())
+        buffer, _ = local.enter_context(_cuda_ipc_buffer(device, handle=handle))
+        if buffer is not None:
+            events = torch.get_device_module(device).Event
+            try:
+                received = events.from_ipc_handle(device, token)
+                sent = events(interprocess=True)
+                reply = sent.ipc_handle()
+            except RuntimeError as exc:
+                logger.warning("Could not import CUDA IPC events, using EC: %s", exc)
+            else:
+                stream = torch.accelerator.current_stream(buffer.device)
+                local.callback(stream.synchronize)
+                return cls(buffer, sent, received, stream), reply
+        local.close()
+        return None, None
+
+
+class _Channel:
+    """An ordered request/reply channel with independent timeout and slot ownership."""
+
+    def __init__(self, sock: socket.socket, directory: str):
+        self.sock = sock
+        self.lock = threading.RLock()
+        self.consumer = _connector(directory, "ec_consumer")
+        self.directory = directory
+        self.slot: _IpcSlot | None = None
+
+    def exchange(self, message: object, *, one_way: bool = False):
+        deadline = time.monotonic() + (_RELEASE_TIMEOUT_S if one_way else _RPC_TIMEOUT_S)
+        _send(self.sock, message, deadline)
+        if one_way:
+            return None
+        ok, result = _receive(self.sock, deadline)
+        if self.slot is not None:
+            # Even a failed request can have queued reads of the camera input.
+            self.slot.received.wait(self.slot.stream)
+        if not ok:
+            logger.error("MiniCPM-o encoder request failed:\n%s", result)
+            raise EncoderRequestError("MiniCPM-o encoder request failed")
+        return result
+
+    def call(self, operation, payload, device):
+        with self.lock:
+            if self.sock.fileno() < 0:
+                raise OSError("MiniCPM-o encoder channel is closed")
+            slot = self.slot
+            if slot is not None:
+                with slot.stream:
+                    if operation == "vision":
+                        descriptor = _stage_vision_inputs(payload, slot.buffer)
+                        if descriptor is not None:
+                            operation, payload = "vision_ipc", descriptor
+                            logger.info_once("MiniCPM-o encoder sending vision patches via CUDA IPC")
+                    # Ordered after the previous ownership copy and this request's input.
+                    slot.sent.record()
+            result = self.exchange((operation, payload))
+            if slot is None or not isinstance(result[0], dict):
+                return _consume(self.consumer, self.directory, result, device=device)
+            owner = torch.accelerator.current_stream(slot.buffer.device)
+            with slot.stream:
+                output = _consume(self.consumer, self.directory, result, slot.buffer)
+            owner.wait_stream(slot.stream)
+            for tensor in tree_flatten(output)[0]:
+                if tensor is not None:
+                    tensor.record_stream(owner)
+            return output
+
+
+def _close_worker(channels, process, resources):
+    # Wake blocked readers before waiting for their locks. Neither slot may
+    # be unmapped while the other host thread is still enqueueing work.
+    for channel in channels:
+        with suppress(OSError):
+            channel.sock.shutdown(socket.SHUT_RDWR)
+    for channel in channels:
+        with channel.lock:
+            channel.sock.close()
     try:
         process.wait(timeout=5)
     except subprocess.TimeoutExpired:
@@ -265,141 +372,27 @@ def _ec_temp_dir():
 class _PendingFrame:
     frame: BatchFeature | dict
     discarded: threading.Event
+    ready: torch.Event | None = None
     result: Future[list[torch.Tensor] | None] = field(default_factory=Future)
 
 
-class EncoderConsumerRuntime(MiniCPMO45Stage0DuplexRuntime):
+class _EarlyVisionRuntime(MiniCPMO45Stage0DuplexRuntime):
+    """Run stateless packed vision early on a dedicated stream in the Thinker context."""
+
     _reuse_running_vision = True
 
-    def __init__(self, stage_model, **kwargs):
-        from vllm.platforms import current_platform
-
-        from vllm_omni.platforms import current_omni_platform
-
-        super().__init__(stage_model, **kwargs)
-        self._lock = threading.RLock()
-        resources = ExitStack()
-        self._directory = resources.enter_context(_ec_temp_dir())
-        self._consumer = _connector(self._directory, "ec_consumer")
-        self._ipc_buffer = None
-        self._vision_executor: ThreadPoolExecutor | None = None
+    def _init_vision(self, dtype: torch.dtype, *, background: bool = True) -> None:
         self._vision_queue: list[_PendingFrame] = []
         self._vision_queue_lock = threading.Lock()
-        self._channel, child = socket.socketpair()
-        with child:
-            self._process = subprocess.Popen(
-                [sys.executable, "-m", __name__, str(child.fileno())], pass_fds=(child.fileno(),)
-            )
-        self._finalize = weakref.finalize(self, _close_worker, self._channel, self._process, resources)
-        try:
-            mc = stage_model.vllm_config.model_config
-            device_index = current_platform.current_device()
-            config = self.thinker.config
-            self._batch_audio, self._audio_graph, producer_gpu = self._exchange(
-                _EncoderSettings(
-                    model_path=self.model_path,
-                    revision=mc.revision,
-                    cache_dir=stage_model.vllm_config.load_config.download_dir,
-                    storage=self._directory,
-                    hf_config=config.to_dict(),
-                    vision_attention=getattr(mc, "_attn_implementation", None)
-                    or config.vision_config._attn_implementation,
-                    audio_attention=config.audio_config._attn_implementation,
-                    dtype=str(mc.dtype).removeprefix("torch."),
-                    eager=mc.enforce_eager,
-                    sessions=self.thinker._duplex_max_sessions,
-                    image_limit=mc.multimodal_config.get_limit_per_prompt("image"),
-                    extra=stage_model.vllm_config.additional_config,
-                    device_index=device_index,
-                ),
-            )
-            gpu = str(cuda_get_device_properties(device_index, ("uuid",), init_cuda=True)[0])
-            if gpu != producer_gpu:
-                raise RuntimeError(f"MiniCPM-o encoder and PD must share a GPU: {producer_gpu} vs {gpu}")
-            device = torch.device(current_omni_platform.device_type, device_index)
-            ipc_resources = resources.enter_context(ExitStack())
-            ipc_buffer, handle = ipc_resources.enter_context(_cuda_ipc_buffer(device))
-            if ipc_buffer is not None:
-                if self._exchange(("open_ipc", handle)):
-                    self._ipc_buffer = ipc_buffer
-                    self._input_stream = torch.Stream(device=ipc_buffer.device)
-                    if mc.dtype == torch.bfloat16:
-                        from .vision_bf16 import BF16VisionFrameProcessor
+        self._vision_executor: ThreadPoolExecutor | None = None
+        if dtype == torch.bfloat16:
+            from .vision_bf16 import BF16VisionFrameProcessor
 
-                        self._bf16_vision_processor = BF16VisionFrameProcessor.try_create(self.processor)
-                    if self._vision_prefetch_workers and getattr(self.thinker, "vision_packed_encode", False):
-                        self._vision_stream = torch.Stream(device=device)
-                        self._vision_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="minicpmo-vision")
-                        resources.callback(self._vision_executor.shutdown, wait=False)
-                    logger.info("MiniCPM-o encoder using CUDA IPC for embedding batches")
-                else:
-                    ipc_resources.close()
-            free_mem, total_mem = current_omni_platform.get_device_memory(device)
-            logger.info(
-                "MiniCPM-o EC consumer pid=%d connected to encoder producer pid=%d GPU=%s (free %.2f / %.2f GiB)",
-                os.getpid(),
-                self._process.pid,
-                gpu,
-                free_mem / (1024**3),
-                total_mem / (1024**3),
-            )
-        except BaseException:
-            self.close()
-            raise
-
-    def close(self):
-        with self._lock:
-            self._finalize()
-
-    def _exchange(self, message: object, *, one_way: bool = False):
-        deadline = time.monotonic() + (_RELEASE_TIMEOUT_S if one_way else _RPC_TIMEOUT_S)
-        try:
-            _send(self._channel, message, deadline)
-            if one_way:
-                return None
-            ok, result = _receive(self._channel, deadline)
-        except (OSError, EOFError):
-            self.close()
-            raise
-        if not ok:
-            logger.error("MiniCPM-o encoder request failed:\n%s", result)
-            raise EncoderRequestError("MiniCPM-o encoder request failed")
-        return result
-
-    def _call(self, operation, payload):
-        with self._lock:
-            if self._channel.fileno() < 0:
-                raise OSError("MiniCPM-o encoder channel is closed")
-            if operation == "vision" and self._ipc_buffer is not None:
-                descriptor = _stage_vision_inputs(payload, self._ipc_buffer, self._input_stream)
-                if descriptor is not None:
-                    operation, payload = "vision_ipc", descriptor
-                    logger.info_once("MiniCPM-o encoder sending vision patches via CUDA IPC")
-            result = self._exchange((operation, payload))
-            return _consume(self._consumer, self._directory, result, self._ipc_buffer, device=self.device)
-
-    def build_audio_cuda_graph(self):
-        return self._audio_graph
-
-    def batches_audio_encoder(self):
-        return self._batch_audio
-
-    def _stage_audio_embeddings_batch(self, requests, *, streams=None):
-        units = [
-            (
-                None if r.state is None else r.state.session_id,
-                int(getattr(r.batch_feature, "chunk_idx", 0)),
-                {k: r.batch_feature[k] for k in ("audio_features", "audio_feature_lens")},
-            )
-            for r in requests
-        ]
-        return self._call("audio", units)
-
-    def _stage_audio_embeddings(self, batch_feature, *, state=None):
-        return self._stage_audio_embeddings_batch([_MiniCPMO45AudioEncodeRequest(batch_feature, state)])[0]
-
-    def _stage_ref_audio_embeddings(self, ref_audio, *, state=None):
-        return self._call("reference", ref_audio)
+            self._bf16_vision_processor = BF16VisionFrameProcessor.try_create(self.processor)
+        if background and self._vision_prefetch_workers and getattr(self.thinker, "vision_packed_encode", False):
+            self._vision_stream = torch.Stream(device=self.device)
+            self._vision_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="minicpmo-vision")
+            weakref.finalize(self, self._vision_executor.shutdown, wait=False)
 
     def _prepare_early_vision_payload(self, frames, discarded):
         """Overlap stateless vision with the Thinker, keeping audio history on the scheduled path."""
@@ -427,17 +420,18 @@ class EncoderConsumerRuntime(MiniCPMO45Stage0DuplexRuntime):
             return
         try:
             with self._vision_stream:
-                encoded = self._encode_frames([item.frame for item in active])
-                self._vision_stream.synchronize()
+                encoded = self._encode_frames([item.frame for item in active], early=True)
+                ready = self._vision_stream.record_event()
             if encoded is not None and len(encoded) != len(active):
                 raise RuntimeError("MiniCPM-o encoder returned an incomplete vision batch")
         except EncoderRequestError:
-            encoded = None
+            ready = encoded = None
         except Exception as exc:
             for item in active:
                 item.result.set_exception(exc)
             return
         for item, blocks in zip(active, encoded or [None] * len(active), strict=True):
+            item.ready = ready
             item.result.set_result(blocks)
 
     def _encode_processed_vision_batch(self, processed):
@@ -449,6 +443,8 @@ class EncoderConsumerRuntime(MiniCPMO45Stage0DuplexRuntime):
             if isinstance(item, _PendingFrame):
                 if not item.result.cancel():
                     blocks = item.result.result()
+                    if blocks and item.ready is not None:
+                        item.ready.wait()
                 item = item.frame
             if blocks is None:
                 missing.append(item)
@@ -465,21 +461,155 @@ class EncoderConsumerRuntime(MiniCPMO45Stage0DuplexRuntime):
         results = iter(encoded)
         return [next(results) if blocks is None else blocks for blocks in slots]
 
-    def _encode_frames(self, processed):
+
+class StreamEncoderRuntime(_EarlyVisionRuntime):
+    def __init__(self, stage_model, **kwargs):
+        super().__init__(stage_model, **kwargs)
+        self._vision_lock = threading.Lock()
+        self._init_vision(stage_model.vllm_config.model_config.dtype)
+
+    def _encode_frames(self, processed, *, early=False):
+        if self._vision_executor is None or early:
+            with self._vision_lock:
+                return MiniCPMO45Stage0DuplexRuntime._encode_processed_vision_batch(self, processed)
+        # Both scheduled misses and early jobs use the same stream, including
+        # resampler cache updates. Only the caller consuming a result waits.
+        with self._vision_lock:
+            owner = torch.accelerator.current_stream(self.device)
+            with self._vision_stream:
+                blocks = MiniCPMO45Stage0DuplexRuntime._encode_processed_vision_batch(self, processed)
+            if blocks:
+                owner.wait_stream(self._vision_stream)
+                for frame in blocks:
+                    for block in frame:
+                        block.record_stream(owner)
+            return blocks
+
+    def multimodal_embeddings(self, inputs):
+        if self._vision_executor is None:
+            return self.thinker.get_multimodal_embeddings(**inputs)
+        # Profiling and chat share the resampler's position cache with duplex vision.
+        with self._vision_lock:
+            owner = torch.accelerator.current_stream(self.device)
+            owner.wait_stream(self._vision_stream)
+            try:
+                return self.thinker.get_multimodal_embeddings(**inputs)
+            finally:
+                self._vision_stream.wait_stream(owner)
+
+
+class EncoderConsumerRuntime(_EarlyVisionRuntime):
+    def __init__(self, stage_model, **kwargs):
+        from vllm.platforms import current_platform
+
+        from vllm_omni.platforms import current_omni_platform
+
+        super().__init__(stage_model, **kwargs)
+        resources = ExitStack()
+        directory = resources.enter_context(_ec_temp_dir())
+        self._vision_executor = None
+        main, child = socket.socketpair()
+        early, child_early = socket.socketpair()
+        self._main = _Channel(main, directory)
+        self._early = _Channel(early, directory)
+        with child, child_early:
+            fds = (child.fileno(), child_early.fileno())
+            self._process = subprocess.Popen([sys.executable, "-m", __name__, *map(str, fds)], pass_fds=fds)
+        self._finalize = weakref.finalize(self, _close_worker, (self._main, self._early), self._process, resources)
+        try:
+            mc = stage_model.vllm_config.model_config
+            device_index = current_platform.current_device()
+            config = self.thinker.config
+            self._batch_audio, self._audio_graph, producer_gpu = self._main.exchange(
+                _EncoderSettings(
+                    model_path=self.model_path,
+                    revision=mc.revision,
+                    cache_dir=stage_model.vllm_config.load_config.download_dir,
+                    storage=directory,
+                    hf_config=config.to_dict(),
+                    vision_attention=getattr(mc, "_attn_implementation", None)
+                    or config.vision_config._attn_implementation,
+                    audio_attention=config.audio_config._attn_implementation,
+                    dtype=str(mc.dtype).removeprefix("torch."),
+                    eager=mc.enforce_eager,
+                    sessions=self.thinker._duplex_max_sessions,
+                    image_limit=mc.multimodal_config.get_limit_per_prompt("image"),
+                    extra=stage_model.vllm_config.additional_config,
+                    device_index=device_index,
+                ),
+            )
+            gpu = str(cuda_get_device_properties(device_index, ("uuid",), init_cuda=True)[0])
+            if gpu != producer_gpu:
+                raise RuntimeError(f"MiniCPM-o encoder and PD must share a GPU: {producer_gpu} vs {gpu}")
+            device = torch.device(current_omni_platform.device_type, device_index)
+            self._main.slot = _IpcSlot.open(resources, device, self._main.exchange)
+            if self._main.slot is not None:
+                logger.info("MiniCPM-o encoder using CUDA IPC for embedding batches")
+                if self._vision_prefetch_workers and self.thinker.vision_packed_encode:
+                    self._early.slot = _IpcSlot.open(resources, device, self._early.exchange)
+                self._init_vision(mc.dtype, background=self._early.slot is not None)
+            free_mem, total_mem = current_omni_platform.get_device_memory(device)
+            logger.info(
+                "MiniCPM-o EC consumer pid=%d connected to encoder producer pid=%d GPU=%s (free %.2f / %.2f GiB)",
+                os.getpid(),
+                self._process.pid,
+                gpu,
+                free_mem / (1024**3),
+                total_mem / (1024**3),
+            )
+        except BaseException:
+            self.close()
+            raise
+
+    def close(self):
+        self._finalize()
+
+    def _call(self, operation, payload, *, early=False):
+        channel = self._early if early else self._main
+        try:
+            return channel.call(operation, payload, self.device)
+        except (OSError, EOFError):
+            self.close()
+            raise
+
+    def build_audio_cuda_graph(self):
+        return self._audio_graph
+
+    def batches_audio_encoder(self):
+        return self._batch_audio
+
+    def _stage_audio_embeddings_batch(self, requests, *, streams=None):
+        units = [
+            (
+                None if r.state is None else r.state.session_id,
+                int(getattr(r.batch_feature, "chunk_idx", 0)),
+                {k: r.batch_feature[k] for k in ("audio_features", "audio_feature_lens")},
+            )
+            for r in requests
+        ]
+        return self._call("audio", units)
+
+    def _stage_audio_embeddings(self, batch_feature, *, state=None):
+        return self._stage_audio_embeddings_batch([_MiniCPMO45AudioEncodeRequest(batch_feature, state)])[0]
+
+    def _stage_ref_audio_embeddings(self, ref_audio, *, state=None):
+        return self._call("reference", ref_audio)
+
+    def _encode_frames(self, processed, *, early=False):
         frames = [{k: frame[k] for k in ("pixel_values", "tgt_sizes")} for frame in processed]
-        return self._call("vision", frames)
+        return self._call("vision", frames, early=early)
 
     def multimodal_embeddings(self, inputs):
         return self._call("multimodal", inputs)
 
     def release_encoder_state(self, session_id):
-        with self._lock:
-            if self._channel.fileno() < 0:
-                return
-            try:
-                self._exchange(("release", session_id), one_way=True)
-            except OSError:
-                logger.warning("Failed to release MiniCPM-o encoder state for session %s", session_id, exc_info=True)
+        try:
+            with self._main.lock:
+                if self._main.sock.fileno() >= 0:
+                    self._main.exchange(("release", session_id), one_way=True)
+        except OSError:
+            self.close()
+            logger.warning("Failed to release MiniCPM-o encoder state for session %s", session_id, exc_info=True)
 
 
 class _ProducerRuntime(MiniCPMO45Stage0DuplexRuntime):
@@ -539,7 +669,7 @@ def _weights(model_path, revision=None, cache_dir=None):
                     yield name, handle.get_tensor(name)
 
 
-def _serve(channel, *, device=None):
+def _serve(channel, early, *, device=None):
     from vllm.platforms import current_platform
 
     from vllm_omni.platforms import current_omni_platform
@@ -586,47 +716,51 @@ def _serve(channel, *, device=None):
         else None
     )
     _send(channel, (True, (runtime.batches_audio_encoder(), graph, gpu)))
-    _serve_loop(channel, runtime, connector, device)
+    _serve_loop(channel, runtime, connector, device, early)
 
 
-def _serve_loop(channel, runtime, connector, device):
+def _serve_loop(channel, runtime, connector, device, early=None):
     with ExitStack() as resources:
-        ipc_buffer = None
+        slots = {}
         seen = set()
         while True:
-            operation, payload = _receive(channel)
+            # Prefer scheduled audio and control traffic if both sockets are ready.
+            peer = channel if early is None else select.select([channel, early], [], [])[0][0]
+            operation, payload = _receive(peer)
             if operation == "open_ipc":
-                ipc_buffer, _ = resources.enter_context(_cuda_ipc_buffer(device, handle=payload))
-                result = ipc_buffer is not None
-            elif operation == "release":
+                slots[peer], handle = _IpcSlot.accept(resources, device, payload)
+                _send(peer, (True, handle))
+                continue
+            if operation == "release":
                 runtime.sessions.pop(payload, None)
                 continue
-            else:
-                if operation not in seen:
-                    logger.info("MiniCPM-o EC producer pid=%d serving %s", os.getpid(), operation)
-                    seen.add(operation)
-                uses_input_slot = operation == "vision_ipc"
-                if uses_input_slot:
-                    operation, payload = "vision", _mapped_vision_inputs(payload, ipc_buffer)
-                try:
-                    output = runtime.dispatch(operation, payload)
-                    result = _publish(None if operation == "multimodal" else connector, output, ipc_buffer)
-                except (KeyError, ValueError, OSError, SafetensorError, torch.OutOfMemoryError):
-                    if uses_input_slot:
-                        torch.accelerator.current_stream(ipc_buffer.device).synchronize()
-                    if operation == "audio":
-                        for session_id, _, _ in payload:
-                            runtime.sessions.pop(session_id, None)
-                    _send(channel, (False, traceback.format_exc()))
-                    continue
-                if uses_input_slot and not isinstance(result[0], dict):
-                    torch.accelerator.current_stream(ipc_buffer.device).synchronize()
-            _send(channel, (True, result))
+            if operation not in seen:
+                logger.info("MiniCPM-o EC producer pid=%d serving %s", os.getpid(), operation)
+                seen.add(operation)
+            slot = slots.get(peer)
+            buffer = slot.buffer if slot else None
+            if slot:
+                slot.received.wait()
+            try:
+                if operation == "vision_ipc":
+                    operation, payload = "vision", _mapped_vision_inputs(payload, buffer)
+                output = runtime.dispatch(operation, payload)
+                result = _publish(None if operation == "multimodal" else connector, output, buffer)
+                reply = (True, result)
+            except (KeyError, ValueError, OSError, SafetensorError, torch.OutOfMemoryError):
+                if operation == "audio":
+                    for session_id, _, _ in payload:
+                        runtime.sessions.pop(session_id, None)
+                reply = (False, traceback.format_exc())
+            if slot:
+                slot.sent.record()
+            _send(peer, reply)
 
 
 if __name__ == "__main__":
-    with socket.socket(fileno=int(sys.argv[1])) as channel, torch.inference_mode():
-        try:
-            _serve(channel)
-        except (EOFError, BrokenPipeError, ConnectionResetError):
-            pass
+    with socket.socket(fileno=int(sys.argv[1])) as channel, socket.socket(fileno=int(sys.argv[2])) as early:
+        with torch.inference_mode():
+            try:
+                _serve(channel, early)
+            except (EOFError, BrokenPipeError, ConnectionResetError):
+                pass

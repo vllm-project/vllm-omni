@@ -397,7 +397,11 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
             # processor is CPU preprocessing, so keep its tensors on the CPU.
             with torch.device("cpu"):
                 helper = self._duplex_data_plane_helper()
-            if self._colocated_npu_duplex or getattr(self.thinker, "uses_encoder_worker", False) is True:
+            if (
+                self._colocated_npu_duplex
+                or getattr(self.thinker, "uses_encoder_worker", False) is True
+                or getattr(self.thinker, "uses_encoder_stream", False) is True
+            ):
                 self.early_input_prefetch = helper.prefetch_vision_cpu
 
     @property
@@ -1008,6 +1012,10 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
             from .duplex.encoder_instance import EncoderConsumerRuntime
 
             runtime = EncoderConsumerRuntime
+        elif getattr(self.thinker, "uses_encoder_stream", False) is True:
+            from .duplex.encoder_instance import StreamEncoderRuntime
+
+            runtime = StreamEncoderRuntime
         helper = runtime(
             self,
             model_path=model_path,
@@ -1050,7 +1058,10 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
         self._num_aux_hidden_states = len(stored)
 
     def get_multimodal_embeddings(self, **kwargs):
-        if self.thinker is not None and getattr(self.thinker, "uses_encoder_worker", False) is True:
+        if (
+            getattr(self.thinker, "uses_encoder_worker", False) is True
+            or getattr(self.thinker, "uses_encoder_stream", False) is True
+        ):
             return self._duplex_data_plane_helper().multimodal_embeddings(kwargs)
         # Delegate to the active stage submodule when it implements MM encoding.
         mm_fn = getattr(self.model, "get_multimodal_embeddings", None)

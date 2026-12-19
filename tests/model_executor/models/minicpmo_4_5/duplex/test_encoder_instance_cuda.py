@@ -2,74 +2,119 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 import socket
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from multiprocessing import get_context
+from threading import Event, Lock
 
 import pytest
 import torch
 
 from tests.helpers.mark import hardware_marks
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.encoder_instance import (
-    _consume,
-    _cuda_ipc_buffer,
-    _mapped_vision_inputs,
-    _publish,
-    _receive,
-    _send,
-    _stage_vision_inputs,
+    StreamEncoderRuntime,
+    _Channel,
+    _IpcSlot,
+    _serve_loop,
+)
+from vllm_omni.model_executor.models.minicpmo_4_5.duplex.stage0 import (
+    EncoderRequestError,
+    MiniCPMO45Stage0DuplexRuntime,
 )
 
 pytestmark = [pytest.mark.core_model, *hardware_marks(res={"cuda": "L4"}, num_cards=1)]
 
 
-def _produce(channel):
+class _EchoEncoder:
+    def dispatch(self, operation, frames):
+        assert operation == "vision"
+        (first, empty), (second,) = (f["pixel_values"][0] for f in frames)
+        assert empty.shape == (0, 7) and second.shape == (5, 1)
+        if not frames[0]["tgt_sizes"]:
+            # A failed call can have pending GPU reads of the input.
+            first.square()
+            raise ValueError("bad frame")
+        assert frames[0]["tgt_sizes"][0].tolist() == [[1, 2], [0, 7]]
+        rows = first + second
+        return ([rows, rows[:0]], None)
+
+
+def _produce(channel, early):
     device = torch.device("cuda", 0)
-    with channel, torch.Stream(device=device), _cuda_ipc_buffer(device, handle=_receive(channel)) as (buffer, _):
-        for value in [17, 31]:
-            frames = _mapped_vision_inputs(_receive(channel), buffer)
-            (first, empty), (second,) = (f["pixel_values"][0] for f in frames)
-            assert empty.shape == (0, 7) and second.shape == (5, 1)
-            assert frames[0]["tgt_sizes"][0].tolist() == [[1, 2], [0, 7]]
-            assert torch.equal(second, torch.full_like(second, value + 1))
-            rows = first + second
-            _send(channel, _publish(None, ([rows, rows[:0]], None), buffer))
-            assert _receive(channel) == b"consumed"
-            _send(channel, _publish(None, (rows,), buffer[:1]))
+    with channel, early, torch.Stream(device=device):
+        try:
+            _serve_loop(channel, _EchoEncoder(), None, device, early)
+        except EOFError:
+            pass
 
 
-def test_ipc_encoder_outputs_survive_buffer_reuse_and_child_exit():
+def test_ipc_encoder_outputs_survive_buffer_reuse_and_child_exit(tmp_path):
     if torch.version.cuda is None or not torch.accelerator.is_available():
         pytest.skip("Requires a visible NVIDIA GPU")
     ctx = get_context("spawn")
-    consumer, producer = socket.socketpair()
-    child = ctx.Process(target=_produce, args=(producer,))
+    main, child_main = socket.socketpair()
+    early, child_early = socket.socketpair()
+    child = ctx.Process(target=_produce, args=(child_main, child_early))
     device = torch.device("cuda", 0)
     outputs = []
-    with consumer, torch.Stream(device=device), _cuda_ipc_buffer(device) as (buffer, handle):
+    with ExitStack() as resources, torch.Stream(device=device):
         child.start()
-        producer.close()
+        child_main.close()
+        child_early.close()
         try:
-            consumer.settimeout(90)
-            _send(consumer, handle)
-            copy_stream = torch.Stream(device=device)
-            for value in [17, 31]:
+            channels = [_Channel(sock, str(tmp_path)) for sock in (main, early)]
+            for channel in channels:
+                channel.slot = _IpcSlot.open(resources, device, channel.exchange)
+                assert channel.slot is not None
+            for value in range(16):
                 first = torch.arange(35, dtype=torch.bfloat16).view(7, 5).T
                 inputs = [
                     {"pixel_values": [[first, first[:0]]], "tgt_sizes": [torch.tensor([[1, 2], [0, 7]])]},
                     {"pixel_values": [[torch.full((5, 1), value + 1, dtype=first.dtype)]], "tgt_sizes": []},
                 ]
-                _send(consumer, _stage_vision_inputs(inputs, buffer, copy_stream))
-                frames, missing = _consume(None, None, _receive(consumer), buffer)
+                channel = channels[value % 2]
+                if value == 4:
+                    with pytest.raises(EncoderRequestError):
+                        channel.call("vision", [dict(inputs[0], tgt_sizes=[]), inputs[1]], device)
+                frames, missing = channel.call("vision", inputs, device)
                 assert missing is None and frames[1].shape == (0, 7)
-                outputs.append(frames[0])
-                _send(consumer, b"consumed")
-                (chat,) = _consume(None, None, _receive(consumer), buffer, device=device)
-                torch.testing.assert_close(chat, frames[0], atol=0, rtol=0)
+                # Consume on the caller stream before the next reuse, without a host barrier.
+                outputs.append((frames[0], frames[0] + 1))
+            main.close()
+            early.close()
             child.join(30)
             assert child.exitcode == 0
+            for value, (result, incremented) in enumerate(outputs):
+                expected = torch.arange(35, dtype=torch.bfloat16).view(7, 5).T + value + 1
+                torch.testing.assert_close(result.cpu(), expected, atol=0, rtol=0)
+                torch.testing.assert_close(incremented.cpu(), expected + 1, atol=0, rtol=0)
         finally:
+            main.close()
+            early.close()
             if child.is_alive():
                 child.kill()
                 child.join()
-    for result, value in zip(outputs, [17, 31], strict=True):
-        assert result.device == device and result.dtype == torch.bfloat16
-        torch.testing.assert_close(result.cpu(), torch.arange(35, dtype=torch.bfloat16).view(7, 5).T + value + 1)
+
+
+def test_stream_encoder_hands_early_and_scheduled_frames_to_caller(monkeypatch):
+    if torch.version.cuda is None or not torch.accelerator.is_available():
+        pytest.skip("Requires a visible NVIDIA GPU")
+    runtime = StreamEncoderRuntime.__new__(StreamEncoderRuntime)
+    runtime.device = torch.device("cuda", 0)
+    runtime._vision_stream = torch.Stream(device=runtime.device)
+    runtime._vision_lock = Lock()
+    runtime._vision_queue_lock = Lock()
+    runtime._vision_queue = []
+    runtime._vision_prefetch_chunk_size = lambda: 2
+    runtime._prepare_vision_payload = list
+
+    def encode(self, frames):
+        assert torch.accelerator.current_stream(self.device) == self._vision_stream
+        return [[torch.full((2048,), frame, device=self.device)] for frame in frames]
+
+    monkeypatch.setattr(MiniCPMO45Stage0DuplexRuntime, "_encode_processed_vision_batch", encode)
+    with ThreadPoolExecutor(max_workers=1) as runtime._vision_executor, torch.Stream(device=runtime.device):
+        early = runtime._prepare_early_vision_payload((7,), Event())
+        early[0].result.result(timeout=30)
+        (first,), (second,) = runtime._encode_processed_vision_batch([*early, 8])
+        assert torch.equal((first + second).cpu(), torch.full((2048,), 15))

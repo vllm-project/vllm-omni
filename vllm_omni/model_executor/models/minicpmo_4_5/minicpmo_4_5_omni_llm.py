@@ -3361,8 +3361,8 @@ class MiniCPMO45OmniLLMForConditionalGeneration(
     """
 
     def validate_weight_reload(self) -> None:
-        if self.uses_encoder_worker:
-            raise RuntimeError("MiniCPM-o with a separate encoder requires a restart to reload weights")
+        if self.uses_encoder_worker or getattr(self, "uses_encoder_stream", False) is True:
+            raise RuntimeError("MiniCPM-o with a separate encoder or stream requires a restart to reload weights")
 
     @classmethod
     def get_placeholder_str(cls, modality: str, i: int) -> str | None:
@@ -3395,6 +3395,13 @@ class MiniCPMO45OmniLLMForConditionalGeneration(
             )
         )
         self.uses_encoder_worker = consumer
+        self.uses_encoder_stream = (
+            getattr(config, "duplex_encoder_instance", False) == "stream"
+            and not encoder_only
+            and getattr(model_config, "session_mode", "turn") == "duplex"
+            and current_omni_platform.is_cuda()
+            and vllm_config.parallel_config.tensor_parallel_size == 1
+        )
         self.config = config
         self._duplex_max_sessions = int(getattr(vllm_config.model_config, "duplex_max_sessions", 1) or 1)
         self._enforce_eager = bool(vllm_config.model_config.enforce_eager)
@@ -3474,6 +3481,9 @@ class MiniCPMO45OmniLLMForConditionalGeneration(
         if self.vpm is not None:
             self.vpm.fused_layers = bool(getattr(config, "vision_fused_layers", False))
         self.vision_packed_encode, self.vision_cuda_graph = _vision_encode_paths(config, encoder_graphs=encoder_graphs)
+        if self.uses_encoder_stream:
+            # Background capture cannot share the Thinker's CUDA graph pool.
+            self.vision_packed_encode, self.vision_cuda_graph = True, False
         self._vision_graph_encoder: VisionGraphEncoder | None = None
 
         # Initialize audio encoder (APM) and audio projection

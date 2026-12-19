@@ -190,10 +190,19 @@ process on the same GPU, replace the deployment path above with
 Thinker and a standard Hugging Face safetensors checkpoint loaded with
 `auto` or `safetensors`. Other configurations keep the in-process encoders.
 
-Allow space in `/dev/shm` for one embedding batch when CUDA IPC is unavailable
-or an output exceeds the 16 MiB device buffer. If the worker cannot create a
+Scheduled work and speculative vision each use up to 16 MiB of CUDA IPC
+memory. Allow space in `/dev/shm` for embedding batches if IPC memory or
+events are unavailable or a batch exceeds its slot. If the worker cannot create a
 directory there, it uses the system temporary directory. To change weights
 with a separate encoder, restart the deployment. Live weight reload is disabled.
+
+To prefetch vision without a second CUDA context, use
+`vllm_omni/deploy/minicpmo_4_5_duplex_stream.yaml`. This single-rank CUDA
+profile sets `duplex_encoder_instance: stream`. It keeps both towers in the
+Thinker, runs packed vision eagerly on a dedicated stream, and preserves
+scheduled audio history. Restart the deployment to change weights. The
+separate-process profile can benefit from an administrator-configured NVIDIA
+MPS service. Neither profile starts or changes an MPS service.
 
 Stream a mono, PCM16, 16 kHz WAV file with the provided client:
 
