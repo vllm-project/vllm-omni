@@ -766,6 +766,11 @@ class Qwen3TTSPromptEmbedsBuilder:
         """
         if isinstance(ref_audio, str):
             return self.load_audio_to_np(ref_audio)
+        return self.decode_inline_ref_audio(ref_audio)
+
+    @staticmethod
+    def decode_inline_ref_audio(ref_audio: object) -> tuple[np.ndarray, int]:
+        """The non-path part of :meth:`normalize_ref_audio`: no I/O or model state, so stage 0 runs it too."""
 
         def _is_sr(x: object) -> bool:
             try:
@@ -1408,10 +1413,10 @@ class Qwen3TTSPromptEmbedsBuilder:
                 return fast
 
         # Text ids for assistant template (always).
-        tok = self.get_text_tokenizer()
         dev = self._device()
         input_ids = coerce_token_ids(info_dict.pop(PRECOMPUTED_TEXT_IDS_KEY, None), device=dev)
         if input_ids is None:
+            tok = self.get_text_tokenizer()
             input_ids = to_device_nonblocking(
                 tok(build_assistant_text(text), return_tensors="pt", padding=False)["input_ids"], dev
             )
@@ -1423,6 +1428,7 @@ class Qwen3TTSPromptEmbedsBuilder:
         instruct = (info_dict.get("instruct") or [""])[0]
         instruct_embed = None
         if isinstance(instruct, str) and instruct.strip():
+            tok = self.get_text_tokenizer()
             instruct_ids = tok(build_instruct_text(instruct), return_tensors="pt", padding=False)["input_ids"].to(
                 device=input_ids.device
             )
@@ -1738,6 +1744,7 @@ class Qwen3TTSPromptEmbedsBuilder:
                     if (not isinstance(ref_text, str) or not ref_text.strip()) and voice_clone_prompt is not None:
                         ref_text = _as_singleton(voice_clone_prompt.get("ref_text"))
                     if isinstance(ref_text, str) and ref_text.strip():
+                        tok = self.get_text_tokenizer()
                         ref_ids = tok(
                             build_ref_text(ref_text),
                             return_tensors="pt",

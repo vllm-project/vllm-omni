@@ -23,11 +23,7 @@ from typing import Any, cast
 import torch
 from vllm.logger import init_logger
 from vllm.v1.core.kv_cache_manager import KVCacheManager
-from vllm.v1.kv_cache_interface import (
-    KVCacheConfig,
-    KVCacheGroupSpec,
-    KVCacheSpec,
-)
+from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup
 from vllm.v1.request import RequestStatus
 
 from vllm_omni.diffusion.diffusion_kv.layout import build_kv_cache_tensor
@@ -69,7 +65,7 @@ def _required_managed_blocks(
     capacity: int,
     *,
     num_local_kv_branches: int,
-    segmented: SegmentedStaging | None,
+    segmented: ARDiffusionSegmentedKVSpec | None,
     block_size: int,
     resident_frames: int,
     blocks_per_frame: int,
@@ -204,7 +200,7 @@ def compute_num_blocks(
 
 
 def build_kv_manager(
-    spec: KVCacheSpec,
+    spec: ChunkWindowSpec,
     layer_names: Sequence[str],
     num_blocks: int,
     max_model_len: int,
@@ -214,14 +210,15 @@ def build_kv_manager(
     """Build a ``KVCacheManager`` with a single KV cache group for ``spec``.
 
     Args:
-        spec: The KV cache spec for the group (e.g. a ``ChunkWindowSpec``).
+        spec: The chunk-window KV cache spec for the group.
         layer_names: Attention layers sharing this group's block table.
         num_blocks: Total physical blocks in the pool.
         max_model_len: Upper bound on a request's sequence length.
         enable_caching: Cross-request prefix caching (Phase 3); off in Phase 1.
     """
     layer_names = list(layer_names)
-    group = KVCacheGroupSpec(layer_names=layer_names, kv_cache_spec=spec)
+    layer_config = ChunkWindowManager.layer_config(spec, sliding_window=spec.sliding_window)
+    group = KVCacheGroup.from_layers(dict.fromkeys(layer_names, layer_config))
     tensors = [build_kv_cache_tensor(spec, num_blocks, layer_names)]
     config = KVCacheConfig(
         num_blocks=num_blocks,
@@ -589,7 +586,7 @@ class ARDiffusionKVCache(KVCacheLifecycle[ARDiffusionRequestAdapter]):
             if segmented is None:
                 raise
             error = exc
-        if segmented is not None and not self._agree_staging_allocation(error is None):
+        if segmented is not None and not self.agree_segmented_allocation(error is None):
             self._kv_pools.clear()
             self._k_pools.clear()
             self._v_pools.clear()
@@ -632,6 +629,10 @@ class ARDiffusionKVCache(KVCacheLifecycle[ARDiffusionRequestAdapter]):
             layers.append(pair)
         return layers
 
+    def agree_segmented_allocation(self, successful: bool) -> bool:
+        """Return whether every sequence-parallel rank admitted the allocation."""
+        return self._agree_staging_allocation(successful)
+
     def ensure_segmented_staging(self, kv_branch: str, tokens: int) -> None:
         """Grow unpinned conditioning storage outside capture after admission.
 
@@ -658,7 +659,7 @@ class ARDiffusionKVCache(KVCacheLifecycle[ARDiffusionRequestAdapter]):
         fits = self.memory_budget_bytes + delta_bytes <= self.available_memory_bytes
         if self.device.type != "cpu":
             fits = fits and new_bytes <= current_omni_platform.get_free_memory(self.device)
-        if not self._agree_staging_allocation(fits):
+        if not self.agree_segmented_allocation(fits):
             raise RuntimeError("AR-Diffusion memory budget cannot fit expanded segmented KV staging")
         replacement = None
         error: Exception | None = None
@@ -666,7 +667,7 @@ class ARDiffusionKVCache(KVCacheLifecycle[ARDiffusionRequestAdapter]):
             replacement = self._allocate_segmented_staging(new_capacity)
         except Exception as exc:
             error = exc
-        if not self._agree_staging_allocation(error is None):
+        if not self.agree_segmented_allocation(error is None):
             del replacement
             raise RuntimeError("AR-Diffusion segmented KV staging allocation failed on a worker") from error
         assert replacement is not None

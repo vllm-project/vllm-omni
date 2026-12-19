@@ -38,6 +38,7 @@ def _step_payload(mocker, step: int, inputs: list[tuple[int, int]], num_rejected
     hidden = torch.stack([torch.full((4,), _value(step, t, p)) for t, p in inputs])
     batch = mocker.Mock(spec=InputBatch)
     batch.query_start_loc_np = np.array([0, n])
+    batch.num_computed_tokens_np = np.array([inputs[0][1]], dtype=np.int32)
     batch.num_scheduled_tokens = np.array([n])
     batch.num_reqs = 1
     batch.num_tokens_after_padding = n

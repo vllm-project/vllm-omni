@@ -261,6 +261,30 @@ def _async_output(req_ids=("req-0",), **overrides) -> OmniAsyncOutput:
     return OmniAsyncOutput(**(kwargs | overrides))
 
 
+@pytest.mark.parametrize(
+    "reason,expected",
+    [
+        ("stage failure", {"bad-a": "stage failure", "bad-b": "stage failure"}),
+        ({"bad-a": "missing audio", "bad-b": "empty decode"}, {"bad-a": "missing audio", "bad-b": "empty decode"}),
+        ({"bad-a": "missing audio"}, {"bad-a": "missing audio", "bad-b": "Model preprocess failed for this request"}),
+    ],
+)
+@pytest.mark.cpu
+def test_async_output_applies_per_request_failure_reasons(monkeypatch, reason, expected) -> None:
+    monkeypatch.setattr(torch.cuda, "set_stream", lambda _stream: None)
+    flags = torch.tensor([True, True, False])
+    sampler_output = SamplerOutput(
+        torch.tensor([[123], [124], [125]]), None, None, torch.tensor([1, 1, 1]), torch.tensor([0, 0, 0])
+    )
+    pending = _async_output(
+        req_ids=("bad-a", "bad-b", "good"), sampler_output=sampler_output, request_errors=(flags, reason)
+    )
+
+    output = pending.get_output()
+    assert output.request_errors == expected
+    assert output.sampled_token_ids == [[], [], [125]]
+
+
 @pytest.mark.parametrize("compact_width", [1, 2])
 @pytest.mark.cpu
 def test_async_output_blocking_event_preserves_masks_and_aux_output(monkeypatch, compact_width) -> None:
@@ -1096,6 +1120,9 @@ def test_async_output_slices_request_payloads_with_graph_padding(
     batch.num_scheduled_tokens = np.array(lengths)
     batch.num_reqs = len(lengths)
     batch.num_tokens_after_padding = padded_total
+    # Real InputBatch field (upstream default: zeros); the async output slices
+    # it into _num_computed_tokens_np on non-async-chunk paths.
+    batch.num_computed_tokens_np = np.zeros(len(lengths), dtype=np.int32)
     output = _async_output(
         req_ids=[f"req-{i}" for i in range(len(lengths))],
         sampler_output=SamplerOutput(
@@ -1143,6 +1170,7 @@ def test_gepard_sparse_audio_routes_by_request_id_without_hidden_fallback(monkey
     batch.num_scheduled_tokens = np.array([1, 1])
     batch.num_reqs = 2
     batch.num_tokens_after_padding = 2
+    batch.num_computed_tokens_np = np.zeros(2, dtype=np.int32)
 
     output = _async_output(
         req_ids=["req-a", "req-b"],
@@ -1224,6 +1252,7 @@ def test_async_output_drops_rejected_draft_rows(monkeypatch, mocker, async_chunk
     batch.num_scheduled_tokens = np.array([4, 4])
     batch.num_reqs = 2
     batch.num_tokens_after_padding = 8
+    batch.num_computed_tokens_np = np.zeros(2, dtype=np.int32)
     output = _async_output(
         req_ids=["req-0", "req-1"],
         sampler_output=SamplerOutput(
@@ -1264,6 +1293,7 @@ def test_rejected_rows_trim_latent_and_ledger_together_and_spare_prefill(monkeyp
     batch.num_scheduled_tokens = np.array([3, 4])
     batch.num_reqs = 2
     batch.num_tokens_after_padding = 8
+    batch.num_computed_tokens_np = np.zeros(2, dtype=np.int32)
     output = _async_output(
         req_ids=["prefill", "verify"],
         sampler_output=SamplerOutput(
@@ -1916,6 +1946,8 @@ def test_stream_history_allocates_only_for_scheduled_requests():
         pytest.param("ngram", False, True, True, False, "turn", False, id="ngram"),
         pytest.param("draft_model", False, True, True, False, "turn", False, id="draft_model"),
         pytest.param(None, False, True, True, False, "turn", False, id="no-speculation"),
+        pytest.param(None, True, True, True, False, "turn", False, id="shared-aux-without-speculation"),
+        pytest.param("dspark", True, True, True, False, "turn", False, id="dspark-with-shared-aux"),
     ],
 )
 @pytest.mark.cpu
@@ -1923,9 +1955,7 @@ def test_scheduler_speculative_payload_gate(
     method, aux, async_chunk, payload_model, data_plane, session_mode, expected
 ):
     runner = object.__new__(OmniARModelRunner)
-    runner.speculative_config = (
-        None if method is None else SimpleNamespace(method=method, use_dflash=lambda: method == "dflash")
-    )
+    runner.speculative_config = None if method is None else SimpleNamespace(method=method)
     runner.use_aux_hidden_state_outputs = aux
     runner.model = SimpleNamespace(extract_aux_hidden_states=lambda output: None)
     if payload_model:
