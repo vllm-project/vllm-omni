@@ -444,6 +444,47 @@ class TestCacheDiTBackend:
         assert call_args[1]["num_inference_steps"] == num_inference_steps
         assert "cache_config" not in call_args[1]
 
+    @pytest.mark.parametrize("force_refresh_step_hint", [None, 2])
+    @patch("vllm_omni.diffusion.cache.cachedit.backend.BlockAdapter")
+    @patch("vllm_omni.diffusion.cache.cachedit.backend.cache_dit")
+    def test_refresh_clears_stale_scm_mask_for_unsupported_step_counts(
+        self, mock_cache_dit, mock_block_adapter, force_refresh_step_hint
+    ):
+        """Refreshing to an SCM-unsupported schedule must not retain the
+        previous schedule's steps_computation_mask."""
+        mock_pipeline = Mock()
+        mock_pipeline.__class__.__name__ = "DiTPipeline"
+        mock_transformer = Mock()
+        mock_pipeline.transformer = mock_transformer
+        mock_transformer._cache_dit_adapter_config = CacheDiTAdapterConfig(
+            block_forward_patterns={
+                "layers": ForwardPattern.Pattern_0,
+            },
+        )
+        cache_config = SimpleNamespace(
+            steps_computation_mask=[1, 0, 1, 0, 1, 0, 1, 0],
+            steps_computation_policy="static",
+        )
+        mock_transformer._context_names = ["ctx"]
+        mock_transformer._context_manager.get_context.return_value.cache_config = cache_config
+
+        mock_cache_dit.enable_cache = Mock()
+        mock_cache_dit.refresh_context = Mock()
+        mock_cache_dit.steps_mask = cache_dit.steps_mask
+
+        config = DiffusionCacheConfig(
+            scm_steps_mask_policy="fast",
+            force_refresh_step_hint=force_refresh_step_hint,
+        )
+        backend = CacheDiTBackend(config)
+        backend.enable(mock_pipeline)
+
+        backend.refresh(mock_pipeline, num_inference_steps=3)
+
+        mock_cache_dit.refresh_context.assert_called_once()
+        assert cache_config.steps_computation_mask is None
+        assert cache_config.steps_computation_policy == "dynamic"
+
 
 class TestTeaCacheBackend:
     """Test TeaCacheBackend implementation."""
