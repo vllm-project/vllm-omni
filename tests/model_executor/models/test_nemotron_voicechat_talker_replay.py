@@ -43,6 +43,7 @@ def _codes_for_step(step: int) -> torch.Tensor:
 
 def _make_talker(step: int, rows_through_step: int):
     talker = object.__new__(NemotronVoiceChatTalkerForConditionalGeneration)
+    torch.nn.Module.__init__(talker)
     talker._dtype = torch.float32
     talker._use_native_backbone = True
     talker.tts = SimpleNamespace(tts_model=object())
