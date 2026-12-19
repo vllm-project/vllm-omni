@@ -663,8 +663,10 @@ failed batch. Editing or deleting any captured source clears that feedback at
 history reconciliation; an unrelated append after the captured prefix does not
 reset the failed batch or its attempt limit. Dialogue and visual work have
 independent retry budgets. If a frame batch stalls, complete dialogue turns
-before the first unresolved image can still be summarized. A question that
-needs that image waits. If a dialogue batch stalls, older images remain
+before the first unresolved image can still be summarized. This also applies
+when a single frame plus the reserved visual output exceeds the model context.
+That frame stays pending without spending a generation attempt. A question
+that needs the image waits. If a dialogue batch stalls, older images remain
 eligible under image pressure, outside the recent-message window, or when
 original tokens exceed the shared trigger. The current input stays protected.
 
@@ -815,8 +817,13 @@ deleting one frame from a two-frame note revokes the note and makes the other
 frame available again. If the deleted frame was a standalone observation
 excluded from a dialogue summary, Qwen keeps the dialogue summary and locates
 its last covered message in the updated history. Until the new visual note
-commits, the foreground can include the remaining image without repeating
-summarized dialogue. Changes to dialogue evidence still revoke its summary.
+commits, the foreground can show the remaining image as a separate visual
+memory in source order, with its message position and any camera timestamp.
+The current question stays separate. When space is tight, Qwen drops these
+recovered images before trimming recent turns. Retiring a long-term note at
+the retention limit keeps its unchanged images covered across later edits.
+Changing a source revision makes its new images eligible again. Changes to
+dialogue evidence still revoke its summary.
 Cancellation joins decoding and rendering before another preparation can own
 the materials.
 

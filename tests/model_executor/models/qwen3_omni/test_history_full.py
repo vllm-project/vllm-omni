@@ -831,13 +831,17 @@ def test_camera_question_uses_full_history_layout_before_compression(previous_an
 
 
 def test_compressed_memory_stays_separate_from_current_frame_and_question():
+    from vllm_omni.model_executor.models.qwen3_omni.duplex.history_prompt import VisualEvidence
+
     owner = runtime(camera_timestamps=True)
     state = owner.create_state()
     history = [image_message(), {"role": "user", "content": "What is the score?"}]
     bind_history(state, history)
     state.reconcile(history)
     context = replace(
-        owner.foreground(state, {}), summary="Player A served.", visual_summaries=("Score 15.", "Score 30.")
+        owner.foreground(state, {}),
+        summary="Player A served.",
+        visual_summaries=(VisualEvidence(0, "Score 15."), VisualEvidence(1, "Score 30.")),
     )
     messages = json.loads(owner.build_foreground(context, {}, 64)["prompt"])
     assert len(messages) == 4

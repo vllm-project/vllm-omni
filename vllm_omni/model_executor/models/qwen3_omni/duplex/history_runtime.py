@@ -228,8 +228,6 @@ class QwenHistoryRuntime:
             valid.add((current_start, len(state.history)))
         valid.update((state.processed, end) for start, end in turns if start < state.processed < end)
         selected = self.policy.select(state, self.limits)
-        first = selected[0][0] if selected else current_start
-        groups.extend(PromptGroup.visual_repairs(state, min(state.processed, first)))
         for start, end in selected:
             if (start, end) not in valid or start < last:
                 raise ValueError("History policy selected invalid or unordered turn ranges")
@@ -401,10 +399,18 @@ class QwenHistoryRuntime:
                 for turn in active
             ]
 
-        def render(groups: Sequence[PromptGroup], summary: str, visual: Sequence[str]) -> tuple[dict, int]:
+        summary = context.summary
+        notes = list(context.visual_summaries)
+        repairs = context.repairs
+
+        def render(trim: int) -> tuple[dict, int]:
+            selected = groups[max(0, trim - len(repairs)) :]
+            visual = notes
+            if trim < len(repairs):
+                visual = sorted((*notes, *repairs[trim:]), key=lambda item: item.first_image)
             visible = None
             if active:
-                sources = {position for group in groups for position in group.positions}
+                sources = {position for group in selected for position in group.positions}
                 visible = []
                 inflight = []
                 for turn in active:
@@ -420,7 +426,7 @@ class QwenHistoryRuntime:
                     if present or turn.get("response_id"):
                         inflight.append(turn)
             prompt, count = self._render(
-                *compose_foreground(runtime, groups, summary, visual, visible=visible), tools=tools
+                *compose_foreground(runtime, selected, summary, visual, visible=visible), tools=tools
             )
             if active:
                 prompt["_qwen_tool_turns_inflight"] = inflight
@@ -428,21 +434,18 @@ class QwenHistoryRuntime:
 
         # Fit mandatory input first. Tool exchanges are spliced by render()
         # even when there are no mandatory original messages.
-        trimmed = len(context.history)
-        summary = context.summary
-        visual = list(context.visual_summaries)
-        mandatory = groups[trimmed:]
-        prompt, count = render(mandatory, summary, visual)
+        trimmed = len(repairs) + len(context.history)
+        prompt, count = render(trimmed)
         if count + output_tokens > self.max_model_len and summary:
             summary = ""
-            prompt, count = render(mandatory, summary, visual)
-        while count + output_tokens > self.max_model_len and visual:
-            visual.pop(0)
-            prompt, count = render(mandatory, summary, visual)
+            prompt, count = render(trimmed)
+        while count + output_tokens > self.max_model_len and notes:
+            notes.pop(0)
+            prompt, count = render(trimmed)
         if count + output_tokens > self.max_model_len:
             raise DuplexInputCapacityError("Current input and reserved output exceed Qwen context capacity")
         if trimmed:
-            candidate, count = render(groups, summary, visual)
+            candidate, count = render(0)
             if count + output_tokens <= self.max_model_len:
                 trimmed, prompt = 0, candidate
             else:
@@ -450,7 +453,7 @@ class QwenHistoryRuntime:
                 lower = 0
                 while trimmed - lower > 1:
                     start = (lower + trimmed) // 2
-                    candidate, count = render(groups[start:], summary, visual)
+                    candidate, count = render(start)
                     if count + output_tokens <= self.max_model_len:
                         trimmed, prompt = start, candidate
                     else:
@@ -814,6 +817,20 @@ class QwenHistoryRuntime:
             return replace(work, end=end, sources=work.sources[:end], source_tokens=None)
         return work
 
+    def _frame_context_key(self, state: QwenHistoryState) -> tuple[int, int, int]:
+        """The first pending frame, its rendered source position and available input tokens."""
+        frame = state.visual.memory.pending[0]
+        position = state.visual.inputs[int(frame.source_id)].message_index
+        return frame.id, position, self.max_model_len - self.limits.max_visual_summary_tokens
+
+    def _visual_blocked(self, state: QwenHistoryState, work: VisualWork) -> bool:
+        return self._retry_exhausted(state, work) or (
+            state.oversized_frame is not None
+            and work.source is not None
+            and work.source.kind == "frames"
+            and state.oversized_frame == self._frame_context_key(state)
+        )
+
     def _propose(self, state: QwenHistoryState) -> HistoryPlan | None:
         """Use the same pre-measurement decision for scheduling and preparation."""
         fitted = self._token_plan(state)
@@ -828,7 +845,7 @@ class QwenHistoryRuntime:
                 dialogue = None
             required_end = dialogue.end if dialogue else self.limits.message_cutoff(len(state.history))
         visual = self._visual_work(state, required_end)
-        if visual is not None and self._retry_exhausted(state, visual):
+        if visual is not None and self._visual_blocked(state, visual):
             if dialogue is None or stalled:
                 return None
             visual = None
@@ -848,8 +865,8 @@ class QwenHistoryRuntime:
             return None
         return HistoryPlan(self._planning_key(state, selected), selected, dialogue)
 
-    def _plan_key(self, state: QwenHistoryState, revision: int) -> tuple[object, int, int, int, bool]:
-        return self, revision, state.generation, state.media_revision, bool(state.preparing)
+    def _plan_key(self, state: QwenHistoryState, revision: int) -> tuple[object, int, int, int, bool, int]:
+        return self, revision, state.generation, state.media_revision, bool(state.preparing), self.max_model_len
 
     def _plan(self, state: QwenHistoryState) -> HistoryPlan | None:
         """Share selection between the scheduler and preparation for one snapshot."""
@@ -976,14 +993,16 @@ class QwenHistoryRuntime:
                 visual.inputs[: visual.admitted],
                 visual.memory.frame_source(min(self.max_images, visual.memory.chunk_frames)),
             )
-        assert work.source is not None
+        source = work.source
+        assert source is not None
         retry = self._retry_for(state, work)
         if retry is not None and retry.visual_items is not None:
-            work = replace(work, source=replace(work.source, covered_ids=work.source.covered_ids[: retry.visual_items]))
-        count = len(work.source.covered_ids)
+            source = replace(source, covered_ids=source.covered_ids[: retry.visual_items])
+            work = replace(work, source=source)
+        count = len(source.covered_ids)
         entries = tuple(
             visual.memory.pending[:count]
-            if work.source.kind == "frames"
+            if source.kind == "frames"
             else visual.resolved(visual.memory.mid_term[:count])
         )
         group = PromptGroup.from_visual(entries, work.inputs, state.history)
@@ -991,6 +1010,11 @@ class QwenHistoryRuntime:
         if not visual.matches(work):
             return PreparationOutcome.STALE
         if result is None:
+            if source.kind == "frames":
+                state.oversized_frame = self._frame_context_key(state)
+                state.media_revision += 1
+                state.token_plan = None
+                return PreparationOutcome.ADVANCED
             if self._promote_visual_note(state, work):
                 return PreparationOutcome.ADVANCED
             return PreparationOutcome.DEFERRED
@@ -1131,7 +1155,7 @@ class QwenHistoryRuntime:
     ) -> HistoryWork | VisualWork | None:
         """Apply image retention without parking a ready dialogue behind an old frame."""
         visual = self._visual_work(state, visual_end)
-        if visual is None or self._retry_exhausted(state, visual):
+        if visual is None or self._visual_blocked(state, visual):
             return dialogue
         if visual.source is not None:
             return visual  # Pending images and note merges already own their evidence.

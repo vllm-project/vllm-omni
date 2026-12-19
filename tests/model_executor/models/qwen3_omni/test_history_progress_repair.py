@@ -426,3 +426,29 @@ async def test_stalled_dialogue_allows_images_outside_recent_message_window():
     assert owner.apply(state, request, completion("A red cup."))
     assert state.compression_retry == retry and state.processed == 0
     assert await owner.prepare(state) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tokens", [False, True])
+async def test_frame_over_context_limit_only_blocks_dependent_dialogue(tokens):
+    options = {"compression_trigger_tokens": 32, "dialogue_input_tokens_per_summary": 512} if tokens else {}
+    owner = runtime(max_model_len=4096, max_visual_summary_tokens=4000, **options)
+    state = state_for(owner)
+    history = [*text_history(4), image_message(), *text_history(12)]
+    sync_history(state, history)
+    assert owner.policy_for(state, history, 1) is not None
+    request = await owner.prepare(state)
+    assert request is not None and request.model_source.end == 4
+    assert not request.prompt["multi_modal_data"].get("image")
+    assert owner.apply(state, request, completion("Earlier conversation."))
+    assert state.processed == 4 and state.visual.covered == 0
+    assert len(state.visual.memory.pending) == 1 and state.visual_retry is None
+    assert owner.policy_for(state, history, 1) is None
+    assert await owner.prepare(state) is None
+
+    owner.max_model_len = 8192
+    assert owner.policy_for(state, history, 1) is not None
+    retry = await owner.prepare(state)
+    assert retry.model_source.source.kind == "frames"
+    assert owner.apply(state, retry, completion("A red square."))
+    assert state.visual.covered == 1

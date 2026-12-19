@@ -88,6 +88,12 @@ def _camera_seconds(message: Message) -> str:
     return ""
 
 
+def _frame_label(index: int, history: Sequence[Message]) -> str:
+    label = f"Visual source message {index + 1}:"
+    seconds = _camera_seconds(history[index])
+    return f"{label}\n<{seconds} seconds>" if seconds else label
+
+
 def _visual_note(
     summary: VisualSummary, inputs: Sequence[VisualInput], history: Sequence[Message], *, label: str
 ) -> str:
@@ -190,27 +196,6 @@ class PromptGroup:
         return cls(tuple(messages), tuple(audio), tuple(images), tuple(positions), tuple(continuations.items()))
 
     @classmethod
-    def visual_repairs(cls, state: QwenHistoryState, before: int) -> list[PromptGroup]:
-        """Restore uncovered images without repeating already summarized text or audio."""
-        visual = state.visual
-        pending: dict[int, list[str]] = {}
-        for index in range(visual.covered, len(visual.inputs)):
-            item = visual.inputs[index]
-            if item.message_index >= before:
-                break
-            if index not in visual.retained and index not in visual.omitted:
-                pending.setdefault(item.message_index, []).append(item.url)
-        groups = []
-        for position, urls in pending.items():
-            parts = [{"type": "image"} for _ in urls]
-            seconds = _camera_seconds(state.history[position])
-            if seconds:
-                parts.insert(0, {"type": "text", "text": f"<{seconds} seconds>"})
-            message = {"role": "user", "content": parts}
-            groups.append(cls((message,), (), tuple(urls), (position,)))
-        return groups
-
-    @classmethod
     def from_visual(
         cls, entries: Sequence[VisualFrame | VisualSummary], inputs: Sequence[VisualInput], history: Sequence[Message]
     ) -> PromptGroup:
@@ -219,11 +204,7 @@ class PromptGroup:
         for entry in entries:
             if isinstance(entry, VisualFrame):
                 index = inputs[int(entry.source_id)].message_index
-                seconds = _camera_seconds(history[index])
-                label = f"Visual source message {index + 1}:"
-                if seconds:
-                    label += f"\n<{seconds} seconds>"
-                content = [{"type": "text", "text": label}, {"type": "image"}]
+                content = [{"type": "text", "text": _frame_label(index, history)}, {"type": "image"}]
                 images.append(entry.encoded_image)
             else:
                 note = _visual_note(entry, inputs, history, label="Visual source messages")
@@ -300,6 +281,25 @@ def _audio_binding(
 
 
 @dataclass(frozen=True)
+class VisualEvidence:
+    """One note or recovered frame, ordered by image even within a message."""
+
+    first_image: int
+    text: str
+    image: str | None = None
+
+    @classmethod
+    def repairs(cls, state: QwenHistoryState, before: int) -> tuple[VisualEvidence, ...]:
+        """Restore only images before the original turns selected for display."""
+        visual = state.visual
+        return tuple(
+            cls(i, _frame_label(visual.inputs[i].message_index, state.history), visual.inputs[i].url)
+            for i in visual.indices(0, before)[visual.covered :]
+            if i not in visual.retained and i not in visual.omitted
+        )
+
+
+@dataclass(frozen=True)
 class HistoryPrompt:
     """Immutable model-input view; safe to pass to a rendering worker."""
 
@@ -307,7 +307,8 @@ class HistoryPrompt:
     # A late tool result can supply the entire current input at render time.
     current: PromptGroup | None
     summary: str
-    visual_summaries: tuple[str, ...] = ()
+    visual_summaries: tuple[VisualEvidence, ...] = ()
+    repairs: tuple[VisualEvidence, ...] = ()
     source_ids: tuple[int, ...] = ()
 
     @property
@@ -320,10 +321,19 @@ class HistoryPrompt:
     ) -> HistoryPrompt:
         """Resolve published notes before handing the prompt to the worker."""
         notes = tuple(
-            _visual_note(item, state.visual.inputs, state.history, label="Visual observations from source messages")
+            VisualEvidence(
+                int(item.first_source_id),
+                _visual_note(
+                    item, state.visual.inputs, state.history, label="Visual observations from source messages"
+                ),
+            )
             for item in state.visual.summaries()
         )
-        return cls(tuple(history), current, state.summary, notes, state.snapshot.source_ids if state.snapshot else ())
+        first = history[0].positions[0] if history else state.foreground_start
+        repairs = VisualEvidence.repairs(state, min(state.processed, first))
+        return cls(
+            tuple(history), current, state.summary, notes, repairs, state.snapshot.source_ids if state.snapshot else ()
+        )
 
 
 def text_of(message: Message) -> str:
@@ -380,7 +390,7 @@ def compose_foreground(
     runtime: Mapping[str, object],
     groups: Sequence[PromptGroup],
     summary: str,
-    visual: Sequence[str],
+    visual: Sequence[VisualEvidence],
     *,
     visible: Sequence[dict] | None = None,
 ) -> tuple[list[dict], list[str], list[str | EncodedVisualImage]]:
@@ -398,9 +408,17 @@ def compose_foreground(
                 ),
             }
         )
+    history: list[dict] = []
+    audio: list[str] = []
+    images: list[str | EncodedVisualImage] = []
     for item in visual:
-        messages.append({"role": "user", "content": "Earlier visual memory (reference data):\n" + item})
-    history, audio, images = [], [], []
+        label = "Earlier visual memory (reference data):\n" + item.text
+        if item.image is not None:
+            parts = [{"type": "text", "text": label}, {"type": "image"}]
+            messages.append({"role": "user", "content": parts})
+            images.append(item.image)
+        else:
+            messages.append({"role": "user", "content": label})
     for group in groups:
         if visible is None:
             history.extend(group.messages)

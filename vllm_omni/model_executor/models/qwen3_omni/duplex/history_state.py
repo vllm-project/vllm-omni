@@ -285,13 +285,14 @@ class QwenHistoryState:
     counts: Counter[str] = field(default_factory=Counter)
     preparing: dict[int, RetainedAudio] = field(default_factory=dict)
     media_revision: int = 0
-    policy_cache_key: tuple[object, int, int, int, bool] | None = None
+    policy_cache_key: tuple[object, int, int, int, bool, int] | None = None
     cached_plan: HistoryPlan | None = None
     # Keep scheduling identity stable when token fitting narrows the proposal.
     token_plan: tuple[Hashable, HistoryWork | VisualWork] | None = None
     partial: HistoryFold | None = None
     compression_retry: CompressionRetry | None = None
     visual_retry: CompressionRetry | None = None
+    oversized_frame: tuple[int, int, int] | None = None
     source_costs: SourceTokenCache = field(default_factory=SourceTokenCache)
     limits: HistoryLimits = field(kw_only=True)
     camera_timestamps: bool = field(default=False, kw_only=True)
@@ -557,6 +558,7 @@ class QwenHistoryState:
             if not self.visual.apply(work, text=memory, token_count=tokens):
                 return False
             self.visual_retry = None
+            self.oversized_frame = None
             self.media_revision += 1
             self.counts["visual_summaries"] += 1
         else:

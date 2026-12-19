@@ -97,28 +97,30 @@ class SessionVisualHistory:
         """Drop stale work and remap surviving notes by source revision and image part."""
         positions = {item.identity: i for i, item in enumerate(inputs)}
 
-        retained = set()
+        # Retired notes have no ledger entry, but their unchanged images are
+        # still covered. Only revoking a live note reopens its other members.
+        covered = {item.identity for i, item in enumerate(self.inputs) if self.is_covered(i)}
         for tier in (self.memory.long_term, self.memory.mid_term):
             kept = []
             for note in tier:
                 record = self.nodes[note.last_id]
                 if not ledger.valid(record.node_id) or any(key not in positions for key in record.members):
+                    covered.difference_update(record.members)
                     ledger.remove(self.nodes.pop(note.last_id).node_id)
                     continue
                 indices = [positions[key] for key in record.members]
                 kept.append(replace(note, first_source_id=str(min(indices)), last_source_id=str(max(indices))))
-                retained.update(indices)
             tier[:] = kept
         self.memory.generation += 1
         self.memory.pending.clear()
         omitted = {self.inputs[i].identity for i in self.omitted}
         self.omitted = {positions[key] for key in omitted if key in positions}
-        self.retained = retained | self.omitted
+        self.retained = {positions[key] for key in covered if key in positions} | self.omitted
         self.covered = self.admitted = 0
         self.advance_retained()
 
     def advance_retained(self) -> None:
-        """Rejoin an already published span without decoding it or submitting a request."""
+        """Rejoin an already processed span without decoding it or submitting a request."""
         if self.memory.pending:
             return
         while self.admitted in self.retained:

@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Qwen L2 lifecycle against real Session source identity and shared authority."""
 
+import json
+
 import pytest
 
 from tests.model_executor.models.qwen3_omni.test_history_multimodal import image_message
@@ -132,7 +134,7 @@ async def test_visual_merge_inherits_sources_l1_coexists_and_old_nodes_are_clean
         assert set(node.sources) == set(source_refs(session.history_snapshot(), *expected))
         assert not state.visual.memory.long_term[0].text  # No second authoritative summary string.
     assert l1_ids <= {n.node_id for n in session.context_ledger.nodes()}
-    assert "visual long 1" in owner.foreground(state, {}).visual_summaries[0]
+    assert "visual long 1" in owner.foreground(state, {}).visual_summaries[0].text
     if mutation == "caption":
         # Identical pixels with a changed caption still revoke derived memory.
         changed = image_message("green")
@@ -142,7 +144,10 @@ async def test_visual_merge_inherits_sources_l1_coexists_and_old_nodes_are_clean
         session.delete_history_item("4")
     refresh(state, session)
     assert not summaries(session) and not state.visual.summaries()
-    assert state.visual.covered == 0
+    assert state.visual.covered == 2
+    repair = await owner.prepare(state)
+    (frame,) = repair.prompt["multi_modal_data"]["image"]
+    assert frame.getpixel((0, 0)) == ((0, 128, 0) if mutation == "caption" else (255, 255, 0))
 
 
 @pytest.mark.asyncio
@@ -230,13 +235,13 @@ async def test_visual_edit_only_rebuilds_dependent_frames(mutation, merged):
     assert summaries(session) == (left, right)
     assert not session.context_ledger.valid(middle.node_id)
     context = owner.foreground(state, {})
-    assert "observations 0" in context.visual_summaries[0]
-    assert "observations 2" in context.visual_summaries[1]
+    assert "observations 0" in context.visual_summaries[0].text
+    assert "observations 2" in context.visual_summaries[1].text
     missing = width - int(mutation == "delete")
     assert sum(len(group.images) for group in context.groups) == missing
     assert (
         f"{2 * width + 1 - int(mutation == 'delete')}–{3 * width - int(mutation == 'delete')}"
-        in context.visual_summaries[1]
+        in context.visual_summaries[1].text
     )
     while missing:
         repair = await owner.prepare(state)
@@ -251,8 +256,8 @@ async def test_visual_edit_only_rebuilds_dependent_frames(mutation, merged):
         assert owner.apply(state, merge, completion("repaired observations"))
     context = owner.foreground(state, {})
     assert not any(group.images for group in context.groups)
-    assert "repaired observations" in context.visual_summaries[1]
-    assert "observations 2" in context.visual_summaries[2]
+    assert "repaired observations" in context.visual_summaries[1].text
+    assert "observations 2" in context.visual_summaries[2].text
 
 
 @pytest.mark.asyncio
@@ -278,7 +283,7 @@ async def test_edit_during_merge_preserves_surviving_labels_and_rejects_stale_wo
     assert owner.apply(state, repair, completion("Green cup."))
     assert state.visual.covered == 3
     earlier, later = owner.foreground(state, {}).visual_summaries
-    assert "Green cup" in earlier and "Red then blue" in later
+    assert "Green cup" in earlier.text and "Red then blue" in later.text
 
 
 @pytest.mark.asyncio
@@ -316,7 +321,7 @@ async def test_merge_spans_the_last_source_when_repair_is_inside_a_surviving_not
     merge = await owner.prepare(state)
     assert merge.model_source.source.kind == "long"
     assert owner.apply(state, merge, completion("Red, green, blue."))
-    assert "1–3" in owner.foreground(state, {}).visual_summaries[0]
+    assert "1–3" in owner.foreground(state, {}).visual_summaries[0].text
     session.register_history_item("3", image_message("yellow"))
     refresh(state, session)
     assert state.visual.covered == 3
@@ -361,7 +366,7 @@ async def test_camera_repair_preserves_independent_dialogue(mutation):
     assert not owner.apply(state, pending, completion("Stale."))
     view = owner.foreground(state, {})
     assert view.summary == "Remember the budget."
-    assert sum(len(group.images) for group in view.groups) == 2 - int(mutation == "delete")
+    assert len(view.repairs) == 2 - int(mutation == "delete")
     repair = await owner.prepare(state)
     assert len(repair.prompt["multi_modal_data"]["image"]) == 2 - int(mutation == "delete")
     assert owner.apply(state, repair, completion("Updated frames."))
@@ -394,3 +399,68 @@ async def test_revoked_note_restores_image_without_replaying_summarized_question
     assert owner.apply(state, request, completion("Only blue."))
     assert await owner.prepare(state) is None
     assert state.processed == 2 and state.summary == "The answer was blue."
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("deleted", "shared_message"), [(0, False), (2, False), (0, True)])
+async def test_recovered_frame_keeps_visual_order_and_stays_out_of_current_question(deleted, shared_message):
+    owner = runtime(recent_messages=1, chunk_messages=8, max_images_per_summary=2)
+    frames = [image_message(color) for color in ("orange", "red", "blue", "blue")]
+    frames[deleted + 1]["content"].insert(0, {"type": "text", "text": "<1.234 seconds>"})
+    if shared_message:
+        frames[1]["content"].extend(frames.pop(2)["content"])
+    state, session = setup_history([*frames, *text_history(2)], owner=owner)
+    for text in ("Orange then red.", "Blue twice.", "Remember the number four."):
+        assert owner.apply(state, await owner.prepare(state), completion(text))
+    question = "What color did you last see?"
+    session.register_history_item("question", {"role": "user", "content": question})
+    session.delete_history_item(str(deleted))
+    refresh(state, session)
+    context = owner.foreground(state, {})
+    prompt = owner.build_foreground(context, {}, 64)
+    (image,) = prompt["multi_modal_data"]["image"]
+    assert image.getpixel((0, 0)) == ((255, 0, 0) if deleted == 0 else (0, 0, 255))
+    messages = json.loads(prompt["prompt"])
+    assert messages[-1] == {"role": "user", "content": [{"type": "text", "text": question}]}
+    assert messages[0]["content"].endswith("Remember the number four.")
+    first, second = messages[1:-1]
+    repaired, retained = (first, second) if deleted == 0 else (second, first)
+    note = "Blue twice." if deleted == 0 else "Orange then red."
+    assert isinstance(retained["content"], str) and retained["content"].endswith(note)
+    label, part = repaired["content"]
+    assert f"Visual source message {deleted + 1}:" in label["text"] and "<1.234 seconds>" in label["text"]
+    assert part == {"type": "image"}
+
+    owner.processor.image_tokens = owner.max_model_len
+    clipped = owner.build_foreground(context, {}, 64)
+    assert not clipped["multi_modal_data"].get("image")
+    assert json.loads(clipped["prompt"]) == [messages[0], retained, messages[-1]]
+
+
+@pytest.mark.asyncio
+async def test_deleting_unrelated_frames_does_not_reopen_retired_visual_sources():
+    owner = runtime(
+        recent_messages=6, max_images_per_summary=1, visual_summaries_per_merge=1, max_long_term_visual_summaries=1
+    )
+    history = [image_message("red"), image_message("blue"), *text_history(2)]
+    history.extend(image_message("green") for _ in range(4))
+    state, session = setup_history([*history, *text_history(2)], owner=owner)
+    for text in ("Red.", "Red.", "Blue.", "Blue.", "Remember the number four."):
+        assert owner.apply(state, await owner.prepare(state), completion(text))
+    notes = summaries(session)
+    for index in range(4, 8):
+        session.delete_history_item(str(index))
+    refresh(state, session)
+    assert summaries(session) == notes
+    prompt = owner.build_foreground(owner.foreground(state, {}), {}, 64)
+    assert "Blue." in prompt["prompt"] and "Red." not in prompt["prompt"]
+    assert not prompt["multi_modal_data"].get("image")
+    assert owner.policy_for(state, session.history, session.history_revision) is None
+    assert await owner.prepare(state) is None
+
+    session.register_history_item("0", image_message("purple"))
+    refresh(state, session)
+    assert summaries(session) == notes
+    repair = await owner.prepare(state)
+    (frame,) = repair.prompt["multi_modal_data"]["image"]
+    assert frame.getpixel((0, 0)) == (128, 0, 128)
