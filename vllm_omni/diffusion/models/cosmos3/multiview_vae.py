@@ -19,6 +19,7 @@ from typing import Any
 
 import torch
 
+from vllm_omni.diffusion.postprocess.device_reduction import reduce_video_to_uint8_frames
 from vllm_omni.model_extras.cosmos3_lidar import load_lidar_frames, required_lidar_sweeps
 
 from .transfer import IMAGE_EXTENSIONS, _pil_to_uint8_rgb, media_to_uint8_cthw, resize_center_crop_uint8_cthw
@@ -147,21 +148,34 @@ class MultiviewVaeMixin:
         height: int,
         width: int,
         return_lidar: bool,
+        uint8_frames: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor | None] | None:
         """Decode every camera, and the LiDAR when ``return_lidar``, onto the output rank.
 
-        The output rank gets the camera-major video clamped to [-1, 1] and the
-        float32 LiDAR, both on the CPU. Other ranks get None.
+        The output rank gets the camera-major video and the float32 LiDAR, both
+        on the CPU. Other ranks get None. The video is [1, 3, V*F, H, W] in the
+        VAE dtype clamped to [-1, 1], or with ``uint8_frames`` display-ready
+        uint8 [1, V*F, H, W, 3] that each owner rank converts before transport.
         """
         latents = final_targets[0]
         latent_frames = latents.shape[2] // num_views
+        if uint8_frames:
+            view_shape, video_dtype, frame_dim = (1, num_frames, height, width, 3), torch.uint8, 1
+        else:
+            view_shape, video_dtype, frame_dim = (1, 3, num_frames, height, width), self.vae.dtype, 2
+
+        def decode_view(view: torch.Tensor) -> torch.Tensor:
+            """Decode one camera into the transported representation."""
+            decoded = self._decode_latents(view)
+            return reduce_video_to_uint8_frames(decoded, preserve_input_dtype=True) if uint8_frames else decoded
+
         tasks = [
             VaeTask(
                 f"view/{index}",
                 _CAMERA_DECODE_COST * num_frames * height * width,
-                (1, 3, num_frames, height, width),
-                self.vae.dtype,
-                run=lambda _, view=latents.narrow(2, index * latent_frames, latent_frames): self._decode_latents(view),
+                view_shape,
+                video_dtype,
+                run=lambda _, view=latents.narrow(2, index * latent_frames, latent_frames): decode_view(view),
             )
             for index in range(num_views)
         ]
@@ -187,13 +201,17 @@ class MultiviewVaeMixin:
             return None
         # Pinned host memory lets transported results copy asynchronously.
         pin = scheduler.distributed
-        video = torch.empty((1, 3, num_views * num_frames, height, width), dtype=self.vae.dtype, pin_memory=pin)
-        outputs = {f"view/{index}": video.narrow(2, index * num_frames, num_frames) for index in range(num_views)}
+        video_shape = list(view_shape)
+        video_shape[frame_dim] = num_views * num_frames
+        video = torch.empty(video_shape, dtype=video_dtype, pin_memory=pin)
+        outputs = {
+            f"view/{index}": video.narrow(frame_dim, index * num_frames, num_frames) for index in range(num_views)
+        }
         lidar = None
         if return_lidar:
             lidar = outputs["lidar"] = torch.empty(lidar_shape, dtype=torch.float32, pin_memory=pin)
         scheduler.run_to_output(tasks, outputs)
-        return video.clamp_(-1, 1), lidar
+        return (video if uint8_frames else video.clamp_(-1, 1)), lidar
 
     def _encode_lidar_condition(
         self, lidar_request: Mapping[str, Any], num_sweeps: int, target_shape: Sequence[int]

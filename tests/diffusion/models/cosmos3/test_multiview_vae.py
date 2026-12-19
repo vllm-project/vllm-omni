@@ -292,3 +292,53 @@ def test_single_rank_decode_matches_original() -> None:
         [camera], num_views=2, num_frames=NUM_FRAMES, height=HEIGHT, width=WIDTH, return_lidar=False
     )
     assert torch.equal(video, expected) and lidar is None
+
+
+def _finite_bfloat16_values() -> torch.Tensor:
+    """Every finite bfloat16 value, in bit-pattern order."""
+    values = torch.arange(-(2**15), 2**15, dtype=torch.int32).to(torch.int16).view(torch.bfloat16)
+    return values[torch.isfinite(values.float())]
+
+
+def test_single_rank_decode_uint8_frames_match_float_transport_bytes() -> None:
+    from vllm_omni.diffusion.models.cosmos3.pipeline_cosmos3_multiview import get_cosmos3_multiview_post_process_func
+    from vllm_omni.entrypoints.openai.video_api_utils import _coerce_video_to_uint8_frames
+
+    pipeline = _single_rank_pipeline()
+    view_shape = (1, 3, NUM_FRAMES, HEIGHT, WIDTH)
+    view_values = NUM_FRAMES * HEIGHT * WIDTH * 3
+    values = _finite_bfloat16_values()
+    assert len(values) == 2**16 - 2**8 and 2 * view_values >= len(values)
+    values = values.repeat(2)[: 2 * view_values].reshape(2, *view_shape)
+    pipeline._decode_latents = lambda latents: values[int(latents.flatten()[0])].clone()
+    camera = torch.arange(2.0).repeat_interleave(LATENT_FRAMES).view(1, 1, -1, 1, 1).expand(1, 3, -1, 4, 6)
+    lidar_latents = torch.randn(1, 2, 3, 8, 100, generator=torch.Generator().manual_seed(0))
+    postprocess = get_cosmos3_multiview_post_process_func(SimpleNamespace(model_config={"guardrails": False}))
+    metadata = {"multiview": {"cameras": ["front", "rear"], "frames_per_view": NUM_FRAMES}}
+
+    def decode(uint8_frames: bool) -> tuple[torch.Tensor, torch.Tensor, np.ndarray]:
+        """Decode both cameras and return the transported video, the LiDAR and the frames given to the encoder."""
+        video, lidar = pipeline._decode_outputs(
+            [camera, lidar_latents],
+            num_views=2,
+            num_frames=NUM_FRAMES,
+            height=HEIGHT,
+            width=WIDTH,
+            return_lidar=True,
+            uint8_frames=uint8_frames,
+        )
+        processed = postprocess({"payload": {"video": video, "lidar": lidar}, "metadata": metadata})
+        return video, lidar, _coerce_video_to_uint8_frames(processed["payload"]["video"][0])
+
+    float_video, float_lidar, float_frames = decode(uint8_frames=False)
+    uint8_video, uint8_lidar, uint8_frames = decode(uint8_frames=True)
+
+    assert float_video.dtype == torch.bfloat16 and tuple(float_video.shape) == (1, 3, 2 * NUM_FRAMES, HEIGHT, WIDTH)
+    assert uint8_video.dtype == torch.uint8 and tuple(uint8_video.shape) == (1, 2 * NUM_FRAMES, HEIGHT, WIDTH, 3)
+    assert uint8_video.device.type == "cpu" and uint8_video.is_contiguous()
+    assert uint8_video.nbytes * 2 == float_video.nbytes
+    assert len(np.unique(float_frames)) == 256
+    np.testing.assert_array_equal(uint8_frames, float_frames)
+    assert np.shares_memory(uint8_frames, uint8_video.numpy())
+    assert uint8_lidar.dtype == torch.float32 and torch.equal(uint8_lidar, float_lidar)
+    assert torch.equal(uint8_lidar, pipeline.lidar_decoder(lidar_latents))
