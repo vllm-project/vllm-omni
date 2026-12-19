@@ -90,13 +90,6 @@ class GepardAdapter(ARTTSAdapter):
         if request.word_timestamps:
             return "Gepard does not support 'word_timestamps'; there is no forced-aligner stage in this pipeline"
 
-        fmt = (request.response_format or "").lower()
-        if fmt == "opus":
-            return (
-                "Gepard does not support 'response_format'='opus'; "
-                "native 22.05 kHz is not an Opus sample rate (8000, 12000, 16000, 24000, 48000)"
-            )
-
         if request.max_new_tokens is not None:
             if request.max_new_tokens < self.max_new_tokens_min or request.max_new_tokens > self.max_new_tokens_max:
                 return f"max_new_tokens must be between {self.max_new_tokens_min} and {self.max_new_tokens_max} frames"
