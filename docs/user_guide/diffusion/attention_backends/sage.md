@@ -6,10 +6,23 @@ using either backend in production.
 
 ## `SAGE_ATTN`
 
-`SAGE_ATTN` uses SageAttention 2.2 with INT8-quantized attention and FP16
-accumulation.
+On CUDA, `SAGE_ATTN` uses SageAttention 2.2 with INT8-quantized attention and
+FP16 accumulation.
+
+On Intel XPU:
+
+- **Intel Xe3P**: `SAGE_ATTN` uses [DeepKLOX](https://github.com/intel/DeepKLOX)
+  SageAttention V2 **MXFP8** (`deepklox.sageattn(precision="mxfp8")`) with
+  native BF16/FP16 I/O, GQA, causal and non-causal attention, `valid_kv_length`
+  prefix slicing, and full `torch.compile` support via an opaque custom op.
+  Supported head sizes are `64`, `128`, and `256` (subject to the head sizes
+  compiled into the installed DeepKLOX build).
+- **Intel Xe2 (Arc B-series)**: `SAGE_ATTN` continues to use `auto-round-lib`
+  (`auto_round_kernel.sagev1`).
 
 ### Installation
+
+#### CUDA
 
 Install SageAttention into the same environment as vLLM-Omni:
 
@@ -26,10 +39,36 @@ Verify the installation:
 python -c "import sageattention; print(sageattention.__file__)"
 ```
 
-Select it globally:
+#### Intel XPU (Xe3P)
+
+Install [DeepKLOX](https://github.com/intel/DeepKLOX) with SageAttention V2
+enabled into the same environment as vLLM-Omni, then verify:
+
+```bash
+python -c "import deepklox; print(deepklox.__file__, hasattr(deepklox._C, 'sageattn_v2'))"
+```
+
+#### Intel XPU (Xe2)
+
+```bash
+pip install auto-round-lib
+```
+
+### Usage
+
+Select `SAGE_ATTN` globally:
 
 ```bash
 vllm-omni serve <model> --diffusion-attention-backend SAGE_ATTN
+```
+
+On Intel XPU (Xe3P), you can tune MXFP8 numerics through `AttentionSpec.sage`
+(`qk_rotation`: `"auto"`, `"rh128"`, or `"none"`; `smooth_v`: `true`/`false`;
+`rotation_seed`: integer):
+
+```bash
+vllm-omni serve <model> \
+  --diffusion-attention-config '{"default": {"backend": "SAGE_ATTN", "sage": {"qk_rotation": "auto", "smooth_v": true}}}'
 ```
 
 ## `SAGE_ATTN_3`
