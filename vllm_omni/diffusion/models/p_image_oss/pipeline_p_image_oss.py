@@ -50,6 +50,7 @@ from vllm_omni.errors import OmniClientError
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 from vllm_omni.model_executor.model_loader.weight_utils import download_weights_from_hf_specific
 from vllm_omni.platforms import current_omni_platform
+from vllm_omni.quantization import resolve_component_quant_config
 
 from .text_connector import PImageOSSTextConnector
 from .text_encoder import PImageOSSQwen3VLEncoder
@@ -169,7 +170,9 @@ class PImageOSSPipeline(nn.Module, ProgressBarMixin):
             )
             for subfolder in ("transformer", "text_encoder", "text_connector")
         ]
-        self.transformer = MiniMaxH3DiTModel(od_config)
+        self.transformer = MiniMaxH3DiTModel(
+            od_config, quant_config=resolve_component_quant_config(od_config.quantization_config, "transformer")
+        )
         self.tokenizer = Qwen2TokenizerFast.from_pretrained(str(root), subfolder="tokenizer", local_files_only=True)
         self.text_encoder = PImageOSSQwen3VLEncoder(
             str(root / "text_encoder"),
