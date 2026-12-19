@@ -10,6 +10,7 @@ from vllm_omni.config.stage_config import (
     StagePipelineConfig,
 )
 from vllm_omni.diffusion.capability_resolvers import MINIMAX_H3_CAPABILITIES, MINIMAX_H3_CAPABILITIES_RESOLVER
+from vllm_omni.serving_capabilities import declare_capabilities
 
 _PROCESSOR = "vllm_omni.model_executor.stage_input_processors.minimax_h3"
 _CHECKPOINT = "vllm_omni.model_executor.models.minimax_h3.checkpoint"
@@ -90,6 +91,10 @@ MINIMAX_H3_DECODE_PIPELINE = replace(
 
 MINIMAX_H3_S0_ONLY_PIPELINE = PipelineConfig(
     model_type="minimax_h3_s0_only",
+    serving_capabilities=declare_capabilities(
+        sources=("vllm_omni/model_executor/models/minimax_h3/pipeline.py",),
+        unsupported_reason="outside_standard_operations",
+    ),
     default_deploy_config_name="minimax_h3_s0_only.yaml",
     stage_cli_aliases={"text_encoder_tp_size": (0, "tensor_parallel_size")},
     model_arch="MiniMaxH3StandaloneEncoder",

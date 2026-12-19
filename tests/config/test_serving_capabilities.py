@@ -108,6 +108,15 @@ def test_specialized_video_inputs_do_not_advertise_standard_generation(architect
         assert resolve_pipeline_config(pipeline).serving_capabilities is declaration
 
 
+def test_minimax_h3_standalone_encoder_only_returns_latents():
+    pipeline = resolve_pipeline_config("minimax_h3_s0_only")
+    assert [stage.final_output_type for stage in pipeline.stages] == ["latent"]
+    for operation in pipeline.serving_capabilities.operations:
+        assert operation.support == "unsupported"
+        assert operation.reason_code == "outside_standard_operations"
+    assert resolve_pipeline_config("minimax_h3_disaggregated").serving_capabilities is MINIMAX_H3_CAPABILITIES
+
+
 def test_kyutai_aura_requires_both_portrait_and_speech():
     metadata = get_diffusion_model_metadata("KyutaiAuraPipeline")
     declaration = metadata.serving_capabilities
