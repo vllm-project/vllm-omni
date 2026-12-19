@@ -25,6 +25,7 @@ class SchedulingMetadataUpdate:
     duplex_perf_chunk: tuple[int, int] | None = None
     segment_finished: bool = False
     replace_prompt: bool = False
+    terminal_without_input: bool = False
 
 
 @dataclass
