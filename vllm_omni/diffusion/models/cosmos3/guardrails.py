@@ -164,6 +164,12 @@ def check_text_safety(prompt: str) -> None:
 
 
 def check_video_safety(video_tensor: torch.Tensor) -> torch.Tensor:
+    """Run the video guardrail on a [C, T, H, W] or [B, C, T, H, W] video in [-1, 1].
+
+    The guardrail gets uint8 frames. The result is float32 in [-1, 1] on the
+    device of the input, which is left unchanged. Without a loaded guardrail
+    the input is returned as is.
+    """
     if _video_guardrail is None:
         return video_tensor
 
@@ -172,12 +178,15 @@ def check_video_safety(video_tensor: torch.Tensor) -> torch.Tensor:
     samples = v if v.dim() == 5 else v.unsqueeze(0)
     results = []
     for sample in samples:
-        sample = sample.clamp(-1, 1) * 0.5 + 0.5
-        frames_np = (sample.permute(1, 2, 3, 0).numpy() * 255).round().astype(np.uint8)
+        frames = sample.clamp(-1, 1).mul_(0.5).add_(0.5).mul_(255).round_().to(torch.uint8)
 
-        frames_np = _video_guardrail(frames_np)
+        frames_np = _video_guardrail(frames.permute(1, 2, 3, 0).numpy())
+        if not frames_np.flags.writeable or any(s < 0 or s % frames_np.itemsize for s in frames_np.strides):
+            frames_np = frames_np.copy()
 
         # Convert back to [-1, 1] to match the VAE output range.
-        results.append((torch.from_numpy(frames_np.copy()).float() / 127.5 - 1.0).permute(3, 0, 1, 2))
+        results.append(
+            torch.from_numpy(frames_np).to(torch.float32, copy=True).div_(127.5).sub_(1.0).permute(3, 0, 1, 2)
+        )
     result = torch.stack(results) if video_tensor.dim() == 5 else results[0]
     return result.to(video_tensor.device)
