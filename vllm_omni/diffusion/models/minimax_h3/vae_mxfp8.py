@@ -52,7 +52,7 @@ def resolve_h3_vae_mxfp8(config: QuantizationConfig | None, device: torch.device
         return None
     method = decoder_config.get_name()
     if method != "mxfp8":
-        raise ValueError(f"video_vae only supports online MXFP8, got {method!r}")
+        raise ValueError(f"video_vae supports only online FP8 or MXFP8, got {method!r}")
     if any(prefix.startswith("video_vae.") for prefix in components):
         raise ValueError("video_vae MXFP8 does not support child overrides (video_vae.*)")
     if device.type != "npu" or not is_a5(device):
