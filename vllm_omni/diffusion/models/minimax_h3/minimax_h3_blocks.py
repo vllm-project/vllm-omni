@@ -22,6 +22,7 @@ from vllm.model_executor.layers.linear import (
 
 from vllm_omni.diffusion.attention.backends.abstract import (
     AttentionBackend,
+    AttentionImpl,
     AttentionMetadata,
     PackedPaddingMetadata,
     VideoTokenLayout,
@@ -31,6 +32,7 @@ from vllm_omni.diffusion.attention.backends.vdnh3_attn import VDNLayout
 from vllm_omni.diffusion.attention.fasth3_ascend import resolve_fasth3_ascend_attention
 from vllm_omni.diffusion.attention.layer import Attention, ScheduleCandidate, StrategyAttention, build_attention
 from vllm_omni.diffusion.attention.strategy import AttentionOperation
+from vllm_omni.diffusion.config import get_current_diffusion_config_or_none
 from vllm_omni.diffusion.forward_context import get_forward_context, is_forward_context_available
 from vllm_omni.diffusion.kv_offload_config import REFERENCE_ISOLATION
 from vllm_omni.diffusion.layers.activation import SiluAndMul
@@ -63,6 +65,10 @@ _FP32_DTYPE = torch.float32
 # video/text/audio tokens (padding is clamped to 0 before the embedding
 # lookup and masked out afterwards).
 MINIMAX_H3_ADALN_MODALITY_NUM = 3
+
+# Opt-in boolean ``additional_config`` key for the ROCm SP8 tile-first
+# (perm210) AITER schedule. It stays off until an end-to-end A/B qualifies it.
+MINIMAX_H3_ROCM_PERM210_CONFIG = "minimax_h3_rocm_perm210"
 
 
 # Opt-in fp16-range protection for the NPU ascend_laser_attention kernel
@@ -269,6 +275,33 @@ class MiniMaxH3Attention(nn.Module):
             if role_category is None:
                 role_category = "self"
 
+        cfg = get_current_diffusion_config_or_none()
+        perm210_enabled = False
+        if cfg is not None:
+            perm210_enabled = (getattr(cfg, "additional_config", None) or {}).get(MINIMAX_H3_ROCM_PERM210_CONFIG, False)
+            if not isinstance(perm210_enabled, bool):
+                raise ValueError(f"MiniMax H3 additional_config.{MINIMAX_H3_ROCM_PERM210_CONFIG} must be a boolean")
+        # Attention strategies build their own per-layout executors; like SLA
+        # and Ring, the qualified perm210 schedule stays on the fixed path.
+        attention_config = getattr(cfg, "diffusion_attention_config", None)
+        perm210_sp8 = (
+            perm210_enabled
+            and getattr(attention_config, "strategy", None) is None
+            and current_omni_platform.is_rocm()
+            and not skip_sequence_parallel
+            and self.num_heads == 56
+            and self.head_dim == 128
+            and cfg is not None
+            and cfg.parallel_config.ulysses_degree == 8
+            and cfg.parallel_config.ring_degree == cfg.parallel_config.allgather_degree == 1
+            and cfg.parallel_config.ulysses_mode == "strict"
+        )
+        impl_overrides: dict[str, type[AttentionImpl]] = {"FASTVIDEO_VSA": MiniMaxH3VSAImpl}
+        if perm210_sp8:
+            from .attention.perm210 import MiniMaxH3TileFirstFlashImpl
+
+            impl_overrides["FLASH_ATTN"] = MiniMaxH3TileFirstFlashImpl
+
         self.attention = build_attention(
             operation=operation,
             num_heads=self.num_heads,
@@ -282,7 +315,7 @@ class MiniMaxH3Attention(nn.Module):
             role_category=role_category,
             skip_sequence_parallel=skip_sequence_parallel,
             prefix=prefix,
-            impl_overrides={"FASTVIDEO_VSA": MiniMaxH3VSAImpl},
+            impl_overrides=impl_overrides,
         )
         self.sla_module: nn.Module | None = None
         if isinstance(self.attention, StrategyAttention):
