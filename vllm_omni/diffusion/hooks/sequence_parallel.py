@@ -420,7 +420,9 @@ class SequenceParallelSplitHook(ModelHook):
                 shard = sp_shard(x, sp_input.split_dim, validate=False)
             # contiguous() may be a no-op for a single-batch sequence slice;
             # clone explicitly to release its full (possibly padded) backing.
-            if sp_input.clone_shard:
+            from vllm_omni.platforms import current_omni_platform
+
+            if sp_input.clone_shard or not current_omni_platform.supports_strided_sp_shards():
                 from vllm_omni.diffusion.distributed.parallel_state import get_sequence_parallel_world_size
 
                 if get_sequence_parallel_world_size() > 1:
