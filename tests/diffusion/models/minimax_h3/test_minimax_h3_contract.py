@@ -826,7 +826,8 @@ def test_pipeline_loads_task_selected_components_with_encoder_ownership(
             created["dit"].append((args, kwargs))
 
     class CustomDiT(FakeDiT):
-        pass
+        def __init__(self, od_config, quant_config=None, *, diffusers_weights=None):
+            super().__init__(od_config, quant_config=quant_config, diffusers_weights=diffusers_weights)
 
     class CustomPipeline(pipeline_module.MiniMaxH3Pipeline):
         _transformer_cls = CustomDiT
@@ -935,6 +936,7 @@ def test_pipeline_loads_task_selected_components_with_encoder_ownership(
         assert pipeline.default_video_shift == 10 and pipeline.default_audio_shift == 2
     assert len(created["dit"]) == expected_dits
     assert all(kwargs["diffusers_weights"] is False for _, kwargs in created["dit"])
+    assert all("grouped_qkv_weights" not in kwargs for _, kwargs in created["dit"])
     for partition_name, (_, kwargs) in zip(source_partitions, created["dit"], strict=True):
         quant_config = kwargs["quant_config"]
         from vllm_omni.diffusion.models.minimax_h3.qat import h3_quantization_lora_error

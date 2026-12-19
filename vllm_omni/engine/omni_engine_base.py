@@ -34,6 +34,7 @@ from vllm_omni.config.stage_config import (
 )
 from vllm_omni.config.weight_sharing import WeightSharingConfig
 from vllm_omni.diffusion.model_metadata import get_diffusion_model_metadata
+from vllm_omni.diffusion.registry import header_configured_single_file
 from vllm_omni.engine.arg_utils import is_frontend_only
 from vllm_omni.engine.async_engine_utils import (
     SHUTDOWN_ENQUEUE_TIMEOUT_S,
@@ -435,7 +436,14 @@ class OmniEngineBase:
             from vllm_omni.diffusion.data import resolve_model_class_name
             from vllm_omni.diffusion.model_metadata import get_diffusion_model_metadata
 
-            model_class_name = resolve_model_class_name(self.model)
+            model_class_name = None
+            resolution: OmniConfigResolution | None = getattr(self, "_config_resolution", None)
+            for stage in resolution.stage_configs if resolution is not None else ():
+                diffusion = getattr(stage, "diffusion_config", None)
+                if diffusion is not None and Path(diffusion.model or self.model).is_file():
+                    model_class_name = model_class_name or header_configured_single_file(diffusion.model_class_name)
+            if model_class_name is None:
+                model_class_name = resolve_model_class_name(self.model)
             if model_class_name is None:
                 # use registered diffusers cls name as fallback
                 model_class_name = getattr(self.pipeline_config, "diffusers_class_name", None)
