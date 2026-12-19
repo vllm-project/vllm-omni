@@ -716,12 +716,355 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
         else:
             logger.warning("Pipeline %s does not support loading distilled LoRA weights.", model.__class__.__name__)
 
+    @staticmethod
+    def _all_gather_loader_objects(value: Any) -> list[Any]:
+        """Gather small control-plane metadata across ranks, preferring Gloo CPU group when available."""
+        world_size = torch.distributed.get_world_size()
+        gathered: list[Any] = [None] * world_size
+        group = None
+        try:
+            from vllm.distributed.parallel_state import get_world_group
+
+            world_group = get_world_group()
+            cpu_group = getattr(world_group, "cpu_group", None)
+            if cpu_group is not None and torch.distributed.get_world_size(cpu_group) == world_size:
+                group = cpu_group
+        except Exception:
+            group = None
+        torch.distributed.all_gather_object(gathered, value, group=group)
+        return gathered
+
+    @staticmethod
+    def _prefix_tensor_signature(
+        model: nn.Module,
+        prefix: str,
+    ) -> tuple[tuple[str, str, tuple[int, ...], str], ...] | None:
+        """Return canonical (kind, name, shape, dtype) signature for non-meta, non-DTensor tensors matching prefix."""
+        entries: list[tuple[str, str, tuple[int, ...], str]] = []
+        for kind, named_tensors in (
+            ("param", sorted(model.named_parameters(), key=lambda item: item[0])),
+            ("buffer", sorted(model.named_buffers(), key=lambda item: item[0])),
+        ):
+            for name, tensor in named_tensors:
+                if prefix and not name.startswith(prefix):
+                    continue
+                if tensor.numel() == 0:
+                    continue
+                if tensor.device.type == "meta" or hasattr(tensor, "_local_tensor"):
+                    return None
+                entries.append((kind, name, tuple(tensor.shape), str(tensor.dtype)))
+        return tuple(entries) if entries else None
+
+    @staticmethod
+    def _resolve_broadcast_device(
+        device: torch.device | None,
+        target_device: torch.device,
+    ) -> torch.device:
+        if device is not None and device.type != "cpu":
+            return device
+        if target_device.type != "cpu":
+            return target_device
+        if torch.distributed.is_initialized() and torch.distributed.get_backend() != "gloo":
+            from vllm_omni.platforms import current_omni_platform
+
+            return torch.device(current_omni_platform.get_torch_device())
+        return target_device
+
+    def _is_prefix_replicated_for_broadcast(
+        self,
+        model: nn.Module,
+        prefix: str,
+    ) -> bool:
+        """Return False if any module or parameter under prefix uses per-rank sharding."""
+        sp_size = max(
+            int(getattr(self.parallel_config, attr, 1) or 1)
+            for attr in ("sequence_parallel_size", "ulysses_degree", "ring_degree")
+        )
+        root_name = prefix.rstrip(".")
+        for name, mod in model.named_modules():
+            if prefix and name != root_name and not name.startswith(prefix):
+                continue
+            if int(getattr(mod, "tp_size", 1) or 1) > 1 or int(getattr(mod, "ep_size", 1) or 1) > 1:
+                return False
+            ep_group = getattr(mod, "ep_group", None)
+            if ep_group is not None and int(getattr(ep_group, "world_size", 1) or 1) > 1:
+                return False
+            if sp_size > 1 and bool(getattr(mod, "_EP_SHARDED_SUFFIXES", ())):
+                return False
+        for name, param in model.named_parameters():
+            if prefix and not name.startswith(prefix):
+                continue
+            if getattr(param, "checkpoint_weight_transform", None) is not None:
+                return False
+        return True
+
+    def _plan_non_hsdp_broadcast(
+        self,
+        model: nn.Module,
+        modules: PipelineModules,
+        candidate_sources: Sequence["ComponentSource"],
+        *,
+        load_format: str,
+        offload_after_quant: bool,
+        startup_merge: bool,
+        has_host_weight_plan: bool,
+    ) -> tuple[dict[str, tuple[tuple[str, str, tuple[int, ...], str], ...]], bool, bool] | None:
+        """Decide which replicated components can be loaded on rank 0 and broadcast on the non-HSDP path.
+
+        Returns ``(expected_sigs, has_distilled_lora, any_has_component_validator)`` when broadcast is active,
+        or ``None`` to fall back to ordinary per-rank loading.
+        """
+        if not bool(self.od_config.enable_broadcast_weight_load):
+            return None
+        if not torch.distributed.is_initialized() or torch.distributed.get_world_size() <= 1:
+            return None
+
+        rank = torch.distributed.get_rank()
+        if load_format != "default":
+            logger.warning(
+                "Worker %d: enable_broadcast_weight_load is only supported for load_format='default' "
+                "on the non-HSDP path (got %r); falling back to per-rank weight loading",
+                rank,
+                load_format,
+            )
+            return None
+
+        if startup_merge:
+            logger.warning(
+                "Worker %d: enable_broadcast_weight_load is skipped when lora_application='startup-merge'; "
+                "falling back to per-rank weight loading",
+                rank,
+            )
+            return None
+
+        tp_size = int(getattr(self.parallel_config, "tensor_parallel_size", 1) or 1)
+        pp_size = int(getattr(self.parallel_config, "pipeline_parallel_size", 1) or 1)
+        ep_enabled = bool(getattr(self.parallel_config, "enable_expert_parallel", False))
+        te_tp_size = int(getattr(self.parallel_config, "text_encoder_tp_size", 1) or 1)
+        if tp_size > 1 or pp_size > 1 or ep_enabled:
+            logger.warning(
+                "Worker %d: enable_broadcast_weight_load is skipped on the non-HSDP path because weights "
+                "are sharded across ranks (tensor_parallel_size=%d, pipeline_parallel_size=%d, "
+                "enable_expert_parallel=%s); falling back to per-rank weight loading",
+                rank,
+                tp_size,
+                pp_size,
+                ep_enabled,
+            )
+            return None
+
+        local_has_online_quant = (
+            offload_after_quant
+            or self._has_online_quant(model)
+            or (self.quant_config is not None and not getattr(self.quant_config, "is_checkpoint_quantized", False))
+        )
+        local_whole_load_adapters = any(
+            getattr(model, attr, None) is not None for attr in ("_fasth3", "_vdn", "_regenerate")
+        ) or bool(getattr(model, "lora_is_fused", False))
+        local_has_component_validator = any(
+            callable(getattr(mod, "validate_loaded_weights", None)) for mod in model.modules()
+        )
+
+        local_sigs: dict[str, tuple[tuple[str, str, tuple[int, ...], str], ...]] = {}
+        local_all_prefixes = tuple(source.prefix for source in candidate_sources)
+        if candidate_sources:
+            encoder_names = set(modules.encoder_names) if te_tp_size > 1 else set()
+            for source in candidate_sources:
+                prefix = source.prefix
+                if prefix == "" and (has_host_weight_plan or te_tp_size > 1):
+                    continue
+                if te_tp_size > 1 and (
+                    prefix.rstrip(".") in encoder_names or any(prefix.startswith(f"{enc}.") for enc in encoder_names)
+                ):
+                    continue
+                if not self._is_prefix_replicated_for_broadcast(model, prefix):
+                    continue
+                sig = self._prefix_tensor_signature(model, prefix)
+                if sig is not None:
+                    local_sigs[prefix] = sig
+        elif not has_host_weight_plan and te_tp_size == 1:
+            if self._is_prefix_replicated_for_broadcast(model, ""):
+                sig = self._prefix_tensor_signature(model, "")
+                if sig is not None:
+                    local_sigs[""] = sig
+
+        gathered = self._all_gather_loader_objects(
+            (
+                has_host_weight_plan,
+                local_has_online_quant,
+                local_whole_load_adapters,
+                local_has_component_validator,
+                local_all_prefixes,
+                local_sigs,
+            )
+        )
+        if any(item[1] for item in gathered):
+            logger.info(
+                "Worker %d: Online quantization detected; falling back to ordinary per-rank weight loading",
+                rank,
+            )
+            return None
+
+        if not all(item[0] == has_host_weight_plan for item in gathered):
+            logger.warning(
+                "Worker %d: Host-weight plan state differs across ranks; falling back to per-rank weight loading",
+                rank,
+            )
+            return None
+
+        if any(item[2] for item in gathered):
+            logger.warning(
+                "Worker %d: enable_broadcast_weight_load is skipped because a stream-fused whole-load adapter "
+                "requires per-rank checkpoint streaming; falling back to per-rank weight loading",
+                rank,
+            )
+            return None
+
+        rank0_sigs = gathered[0][5]
+        common_prefixes = {
+            prefix for prefix, sig in rank0_sigs.items() if all(item[5].get(prefix) == sig for item in gathered[1:])
+        }
+        if not common_prefixes:
+            has_any_ordinary_work = (not has_host_weight_plan) or any(bool(item[4]) for item in gathered)
+            if has_any_ordinary_work:
+                logger.warning(
+                    "Worker %d: enable_broadcast_weight_load found no replicated non-meta weight sources "
+                    "eligible for broadcast on the non-HSDP path (text_encoder_tp_size=%d); "
+                    "falling back to per-rank weight loading",
+                    rank,
+                    te_tp_size,
+                )
+            return None
+
+        covers_all_sources = all(all(prefix in common_prefixes for prefix in item[4]) for item in gathered)
+        any_has_component_validator = any(item[3] for item in gathered)
+        if not covers_all_sources and any_has_component_validator:
+            logger.warning(
+                "Worker %d: enable_broadcast_weight_load is skipped for partial-source broadcast because "
+                "the pipeline enforces whole-model load validation; falling back to per-rank weight loading",
+                rank,
+            )
+            return None
+
+        lora_backend = self.od_config.lora_backend
+        has_distilled_lora = (
+            (not has_host_weight_plan)
+            and lora_backend in (LoRABackend.DISTILL, "distill")
+            and bool(self.od_config.lora_path)
+        )
+        if has_distilled_lora and not covers_all_sources:
+            logger.warning(
+                "Worker %d: enable_broadcast_weight_load is skipped on the non-HSDP path when distilled LoRA "
+                "is active with partially sharded components; falling back to per-rank weight loading",
+                rank,
+            )
+            return None
+
+        expected_sigs = {prefix: rank0_sigs[prefix] for prefix in sorted(common_prefixes)}
+        return expected_sigs, has_distilled_lora, any_has_component_validator
+
+    def _execute_non_hsdp_broadcast_load(
+        self,
+        model: nn.Module,
+        broadcast_plan: tuple[dict[str, tuple[tuple[str, str, tuple[int, ...], str], ...]], bool, bool],
+        candidate_sources: Sequence["ComponentSource"],
+        *,
+        broadcast_device: torch.device,
+        rank0_load_fn: Callable[[], None],
+        planned_weights: Iterable[str] = (),
+        has_host_weight_plan: bool,
+    ) -> None:
+        """Load on rank 0, verify layout/error state across ranks, then broadcast stable prefixes."""
+        expected_sigs, has_distilled_lora, any_has_component_validator = broadcast_plan
+        rank = torch.distributed.get_rank()
+        rank0_exc: BaseException | None = None
+        load_error: str | None = None
+        changed_prefixes: tuple[str, ...] = ()
+
+        if rank == 0:
+            try:
+                rank0_load_fn()
+            except BaseException as exc:
+                rank0_exc = exc
+                load_error = f"{type(exc).__name__}: {exc}"
+            else:
+                changed_prefixes = tuple(
+                    sorted(
+                        prefix
+                        for prefix, expected_sig in expected_sigs.items()
+                        if self._prefix_tensor_signature(model, prefix) != expected_sig
+                    )
+                )
+
+        handoff = self._all_gather_loader_objects((load_error, changed_prefixes) if rank == 0 else None)[0]
+        r0_error, r0_changed_prefixes = handoff
+        if r0_error is not None:
+            if rank0_exc is not None:
+                raise rank0_exc
+            raise RuntimeError(f"Rank 0 failed during broadcast weight load: {r0_error}")
+
+        changed_set = set(r0_changed_prefixes)
+        broadcast_prefixes = tuple(sorted(prefix for prefix in expected_sigs if prefix not in changed_set))
+        if changed_set and any_has_component_validator and broadcast_prefixes:
+            broadcast_prefixes = ()
+        if changed_set:
+            logger.warning(
+                "Worker %d: Post-load tensor layout changed on rank 0 for prefix(es) %s; "
+                "falling back to native per-rank loading on peers",
+                rank,
+                list(r0_changed_prefixes),
+            )
+
+        broadcast_set = set(broadcast_prefixes)
+        active_only_prefixes: tuple[str, ...] | None = None
+        if broadcast_prefixes:
+            active_only_prefixes = None if "" in broadcast_set else broadcast_prefixes
+            self._broadcast_model_weights(
+                model,
+                target_device=broadcast_device,
+                src_rank=0,
+                only_prefixes=active_only_prefixes,
+            )
+
+        if rank != 0:
+            if not broadcast_prefixes:
+                if has_host_weight_plan:
+                    self.load_weights(
+                        model,
+                        sources=candidate_sources,
+                        planned_weights=planned_weights,
+                    )
+                else:
+                    self.load_weights(model)
+                    self._maybe_fuse_distilled_lora(model)
+            else:
+                peer_sources = tuple(source for source in candidate_sources if source.prefix not in broadcast_set)
+                if peer_sources:
+                    skipped_weights = set(planned_weights)
+                    skipped_weights.update(
+                        name
+                        for name, _ in model.named_parameters()
+                        if active_only_prefixes is None or name.startswith(active_only_prefixes)
+                    )
+                    self.load_weights(
+                        model,
+                        sources=peer_sources,
+                        planned_weights=skipped_weights,
+                    )
+                else:
+                    if has_distilled_lora and hasattr(model, "load_lora_weights"):
+                        setattr(model, "lora_is_fused", True)
+                    post_load = getattr(model, "post_load_weights", None)
+                    if callable(post_load):
+                        post_load()
+
     def _broadcast_model_weights(
         self,
         model: nn.Module,
         target_device: torch.device,
         src_rank: int = 0,
         bucket_cap_bytes: int = 256 * 1024 * 1024,
+        only_prefixes: tuple[str, ...] | None = None,
     ) -> None:
         """Broadcast model parameters and buffers from src_rank to all other ranks using coalesced bucketing."""
         if not torch.distributed.is_initialized() or torch.distributed.get_world_size() <= 1:
@@ -732,17 +1075,25 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
         backend = torch.distributed.get_backend()
         is_cpu_backend = backend == "gloo"
 
+        scope_desc = "full model" if only_prefixes is None else f"prefixes {list(only_prefixes)}"
         logger.info(
-            "Worker %d: %s full model weights via %s across %d ranks",
+            "Worker %d: %s %s weights via %s across %d ranks",
             rank,
             "Broadcasting" if rank == src_rank else "Receiving",
+            scope_desc,
             backend,
             world_size,
         )
         t0 = time.perf_counter()
 
-        all_tensors = [p.data for _, p in model.named_parameters() if p.numel() > 0] + [
-            b.data for _, b in model.named_buffers() if b.numel() > 0
+        all_tensors = [
+            p.data
+            for name, p in sorted(model.named_parameters(), key=lambda item: item[0])
+            if p.numel() > 0 and p.device.type != "meta" and (only_prefixes is None or name.startswith(only_prefixes))
+        ] + [
+            b.data
+            for name, b in sorted(model.named_buffers(), key=lambda item: item[0])
+            if b.numel() > 0 and b.device.type != "meta" and (only_prefixes is None or name.startswith(only_prefixes))
         ]
         if not all_tensors:
             return
@@ -784,6 +1135,20 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
                         t.copy_(flat_cpu[offset : offset + n].view_as(t))
                         offset += n
                 del flat_cpu
+            elif all(t.device == target_device for t in bucket):
+                if rank == src_rank:
+                    dev_flat = torch.cat([t.detach().reshape(-1) for t in bucket])
+                    torch.distributed.broadcast(dev_flat, src=src_rank)
+                    del dev_flat
+                else:
+                    dev_flat = torch.empty(tot_numel, dtype=dtype, device=target_device)
+                    torch.distributed.broadcast(dev_flat, src=src_rank)
+                    offset = 0
+                    for t in bucket:
+                        n = t.numel()
+                        t.copy_(dev_flat[offset : offset + n].view_as(t))
+                        offset += n
+                    del dev_flat
             else:
                 if rank == src_rank:
                     flat_cpu = torch.cat([t.detach().to("cpu").reshape(-1) for t in bucket])
@@ -1084,16 +1449,40 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
                         for source in weight_sources
                         if source.prefix not in host_weight_plan.planned_source_prefixes
                     )
+                    broadcast_plan = self._plan_non_hsdp_broadcast(
+                        model,
+                        modules,
+                        ordinary_sources,
+                        load_format=load_format,
+                        offload_after_quant=offload_after_quant,
+                        startup_merge=startup_merge,
+                        has_host_weight_plan=True,
+                    )
                     if ordinary_sources:
                         logger.info(
                             "Loading %d component weight source(s) outside the DLO host-weight plan",
                             len(ordinary_sources),
                         )
-                        self.load_weights(
-                            model,
-                            sources=ordinary_sources,
-                            planned_weights=host_weight_plan.bindings,
-                        )
+                        if broadcast_plan is not None:
+                            self._execute_non_hsdp_broadcast_load(
+                                model,
+                                broadcast_plan,
+                                ordinary_sources,
+                                broadcast_device=self._resolve_broadcast_device(device, target_device),
+                                rank0_load_fn=lambda: self.load_weights(
+                                    model,
+                                    sources=ordinary_sources,
+                                    planned_weights=host_weight_plan.bindings,
+                                ),
+                                planned_weights=host_weight_plan.bindings,
+                                has_host_weight_plan=True,
+                            )
+                        else:
+                            self.load_weights(
+                                model,
+                                sources=ordinary_sources,
+                                planned_weights=host_weight_plan.bindings,
+                            )
                         ordinary_roots = [
                             name
                             for name in dict.fromkeys(source.prefix.rstrip(".") for source in ordinary_sources)
@@ -1130,14 +1519,37 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
                                 "Online quantization will return each of %d layers to CPU as it is quantized",
                                 marked,
                             )
-                    if load_format == "diffusers":
+                    broadcast_plan = self._plan_non_hsdp_broadcast(
+                        model,
+                        modules,
+                        weight_sources,
+                        load_format=load_format,
+                        offload_after_quant=offload_after_quant,
+                        startup_merge=startup_merge,
+                        has_host_weight_plan=False,
+                    )
+                    if broadcast_plan is not None:
+
+                        def _load_rank0() -> None:
+                            self.load_weights(model)
+                            self._maybe_fuse_distilled_lora(model)
+
+                        self._execute_non_hsdp_broadcast_load(
+                            model,
+                            broadcast_plan,
+                            weight_sources,
+                            broadcast_device=self._resolve_broadcast_device(device, target_device),
+                            rank0_load_fn=_load_rank0,
+                            has_host_weight_plan=False,
+                        )
+                    elif load_format == "diffusers":
                         cast(DiffusersAdapterPipeline, model).load_weights()
                     else:
                         if offload_after_quant:
                             self.load_weights(model, stream_online_quant_to_cpu=True)
                         else:
                             self.load_weights(model)
-                    self._maybe_fuse_distilled_lora(model)
+                        self._maybe_fuse_distilled_lora(model)
                     self._process_weights_after_loading(model, post_load_device or target_device)
 
                 # A warm final-layout hit has already completed all

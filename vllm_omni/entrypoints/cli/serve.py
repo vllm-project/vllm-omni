@@ -1193,7 +1193,10 @@ class OmniServeCommand(CLISubcommand):
             action="store_true",
             dest="enable_broadcast_weight_load",
             default=False,
-            help="Enable Rank-0 shared weight broadcast across workers for HSDP (default: disabled).",
+            help=(
+                "Enable Rank-0 shared weight broadcast across workers for replicated multi-rank loading "
+                "(default: disabled)."
+            ),
         )
         omni_config_group.add_argument(
             "--num-weight-load-threads",
