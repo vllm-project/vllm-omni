@@ -6,6 +6,7 @@ Validates that tensor-only payloads survive msgspec encode/decode and that
 non-tensor values fail decoding (enforcing the wire invariant).
 """
 
+import numpy as np
 import pytest
 import torch
 from vllm.v1.serial_utils import MsgpackDecoder, MsgpackEncoder
@@ -51,6 +52,26 @@ def test_empty_multimodal_roundtrip():
     )
     decoded = _roundtrip(OmniEngineCoreOutputs(outputs=[eco]))
     assert decoded.outputs[0].multimodal_output is None
+
+
+@pytest.mark.parametrize(
+    "routes",
+    [
+        pytest.param(np.arange(8, dtype=np.uint8).reshape(2, 2, 2), id="uint8"),
+        pytest.param(np.arange(256, 264, dtype=np.uint16).reshape(2, 2, 2), id="uint16"),
+        pytest.param(np.empty((0, 2, 2), dtype=np.uint8), id="empty"),
+        pytest.param(None, id="disabled"),
+    ],
+)
+def test_routed_experts_msgpack_roundtrip(routes: np.ndarray | None) -> None:
+    eco = OmniEngineCoreOutput(request_id="routed", new_token_ids=[7], routed_experts=routes)
+    [decoded] = _roundtrip(OmniEngineCoreOutputs(outputs=[eco])).outputs
+    assert decoded.request_id == "routed"
+    assert decoded.new_token_ids == [7]
+    if routes is None:
+        assert decoded.routed_experts is None
+    else:
+        np.testing.assert_array_equal(decoded.routed_experts, routes, strict=True)
 
 
 def test_multiple_tensor_keys_roundtrip():
