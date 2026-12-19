@@ -395,8 +395,6 @@ class QwenHistoryRuntime:
         groups = context.groups
         if active:
             positions = {source: i for i, source in enumerate(context.source_ids, 1)}
-            for group in groups:
-                positions.update(group.tool_continuations)
             active = [
                 dict(turn, history_len=positions.get(source_id, 0))
                 if (source_id := turn["exchange"].source_id) is not None

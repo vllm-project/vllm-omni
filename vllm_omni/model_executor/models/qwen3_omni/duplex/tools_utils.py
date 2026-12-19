@@ -32,13 +32,14 @@ def ordered_tool_turns(turns: list[dict]) -> list[dict]:
     return sorted(turns, key=lambda turn: turn["history_len"])
 
 
-def splice_tool_turns(messages, waiting):
+def splice_tool_turns(messages, waiting, *, earliest: int = 0):
+    """Insert a sorted batch after any tool results already committed to history."""
     pending = ordered_tool_turns(waiting)
     spliced = []
     for message in messages:
         src = message.get("_src")
         src_index = src if isinstance(src, int) else 10**9
-        while pending and pending[0]["history_len"] <= src_index:
+        while pending and src_index >= earliest and pending[0]["history_len"] <= src_index:
             spliced.extend(pending.pop(0)["messages"])
         cleaned = {key: value for key, value in message.items() if key != "_src"}
         spliced.append(cleaned)

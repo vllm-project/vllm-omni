@@ -61,8 +61,8 @@ def dialogue_call(call: object) -> DuplexToolCall:
 def _tool_steps(state: QwenHistoryState, start: int, end: int) -> dict[int, list[tuple[int, DuplexToolExchange]]]:
     """Replay each answer's pairs in prompt order within the turn that consumed them.
 
-    A call from another turn falls back to the answer. Later pairs in that
-    answer and subsequent results for the same source must stay behind it.
+    Calls from earlier turns fall back to the answer. Keep each following
+    pair behind the previous one, including across separate answers.
     """
     snapshot = state.snapshot
     if snapshot is None or not any(snapshot.tool_exchanges[start:end]):
@@ -70,15 +70,13 @@ def _tool_steps(state: QwenHistoryState, start: int, end: int) -> dict[int, list
     steps: dict[int, list[tuple[int, DuplexToolExchange]]] = {}
     for left, right in turn_ranges(state.history[start:end]):
         positions: dict[int, int] = {}
+        position = start + left
         for answer in range(start + left, start + right):
-            position = start + left
             for exchange in snapshot.tool_exchanges[answer]:
                 source = exchange.source_id
                 origin = positions.get(source, answer) if source is not None else answer
                 position = max(position, origin)
                 steps.setdefault(min(position + 1, answer), []).append((position, exchange))
-                if source is not None:
-                    positions[source] = position
             positions[snapshot.source_ids[answer]] = answer
     return steps
 
@@ -121,7 +119,7 @@ class PromptGroup:
     audio: tuple[str, ...]
     images: tuple[str | EncodedVisualImage, ...] = ()
     positions: tuple[int, ...] = ()
-    tool_continuations: tuple[tuple[int, int], ...] = ()
+    next_tool_position: int = 0
 
     @classmethod
     def from_history(
@@ -143,14 +141,13 @@ class PromptGroup:
         """
         messages, audio, seen, images = [], [], set(), []
         positions: list[int] = []
-        continuations: dict[int, int] = {}
+        next_tool_position = 0
         steps = _tool_steps(state, start, end)
         for index, message in enumerate(state.history[start:end], start):
             for position, exchange in steps.get(index, ()):
                 messages.extend(tool_messages(exchange))
                 positions.extend((position, position))
-                if exchange.source_id is not None:
-                    continuations[exchange.source_id] = position + 1
+                next_tool_position = position + 1
             if not preserve_images and state.covered_camera(index):
                 continue
             if message.get("role") == "tool" or message.get("tool_calls"):
@@ -205,7 +202,7 @@ class PromptGroup:
                 parts.append({"type": "text", "text": text})
             positions.append(index)
             messages.append({"role": message.get("role", "user"), "content": parts})
-        return cls(tuple(messages), tuple(audio), tuple(images), tuple(positions), tuple(continuations.items()))
+        return cls(tuple(messages), tuple(audio), tuple(images), tuple(positions), next_tool_position)
 
     @classmethod
     def from_visual(
@@ -447,7 +444,8 @@ def compose_foreground(
     if visible is not None:
         from .tools_utils import splice_tool_turns
 
-        history = splice_tool_turns(history, visible)
+        earliest = max((group.next_tool_position for group in groups), default=0)
+        history = splice_tool_turns(history, visible, earliest=earliest)
     if runtime.get("initial_user_text"):
         history.append({"role": "user", "content": runtime["initial_user_text"]})
     messages.extend(format_qwen_history(history) if visible is None else history)

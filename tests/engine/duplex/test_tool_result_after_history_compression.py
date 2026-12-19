@@ -199,40 +199,52 @@ async def test_qwen_tool_source_excludes_frames_after_submission(deleted):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize(
+    "questions, first, second",
+    [
+        (2, (0, 1), (2,)),
+        (2, (1, 0), (2,)),
+        (2, (0,), (1,)),
+        (2, (1,), (0,)),
+        (3, (0, 2), (1,)),
+        (3, (2,), (1, 0)),
+    ],
+)
 @pytest.mark.parametrize("answered", [False, True])
-async def test_qwen_cross_turn_tools_keep_prompt_order_through_playback_and_compression(reverse, answered):
+async def test_qwen_cross_turn_tools_keep_prompt_order_through_playback_and_compression(
+    questions, first, second, answered
+):
     h = await open_qwen(auto_response=False, extra_body={"function_call_interrupt_policy": "keep"})
     try:
         owner = h.runner.plugin._history_runtime = runtime(max_model_len=8192, recent_messages=1)
-        for i in range(2):
+        for i in range(questions):
             await h.run(user_message(f"Lookup {i}."))
             await _publish_call(h, f"stock-{i}", name="stock", arguments=json.dumps({"item": i}))
-            if i == 1:
+            if i == 1 and questions == 2 and 2 in second:
                 await _publish_call(h, "stock-2", name="stock", arguments='{"item": 2}')
-            if i == 0 or answered:
+            if i < questions - 1 or answered:
                 await h.run(CreateResponse())
                 await finish_answer(h, f"Lookup {i}.", f"Checking {i}.")
-        for i in (1, 0) if reverse else (0, 1):
-            await accept_result(h, f"stock-{i}", f"stock-result-{i}")
-        await h.run(CreateResponse())
-        active = await finish_answer(h, "stock-result-0", "Both are in stock.")
-        assert [m["tool_call_id"] for m in json.loads(active) if m["role"] == "tool"] == ["stock-0", "stock-1"]
-        await accept_result(h, "stock-2", "stock-result-2")
-        await h.run(CreateResponse())
-        late = await finish_answer(h, "stock-result-2", "Third result.")
+
+        def tool_ids(prompt):
+            return [m["tool_call_id"] for m in json.loads(prompt) if m["role"] == "tool"]
+
+        expected: list[str] = []
+        for batch in (first, second):
+            for i in batch:
+                await accept_result(h, f"stock-{i}", f"stock-result-{i}")
+            await h.run(CreateResponse())
+            active = await finish_answer(h, f"stock-result-{batch[0]}", "Stock checked.")
+            expected.extend(f"stock-{i}" for i in sorted(batch))
+            assert tool_ids(active) == expected
         await h.run(user_message("Compare again."))
         await h.run(CreateResponse())
-        for prompt in (late, h.port.submissions[-1].prompt["prompt"]):
-            assert [m["tool_call_id"] for m in json.loads(prompt) if m["role"] == "tool"] == [
-                "stock-0",
-                "stock-1",
-                "stock-2",
-            ]
+        assert tool_ids(h.port.submissions[-1].prompt["prompt"]) == expected
         state = owner.create_state()
         sync_history(state, h.session.history, session=h.session)
         summary = (await owner.prepare(state)).prompt["prompt"]
-        assert summary.index("stock-result-0") < summary.index("stock-result-1") < summary.index("stock-result-2")
+        offsets = [summary.index(f"stock-result-{i}") for batch in (first, second) for i in sorted(batch)]
+        assert offsets == sorted(offsets)
     finally:
         await h.manager.shutdown()
 

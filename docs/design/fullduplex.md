@@ -2650,8 +2650,9 @@ the original message indices and client-visible `session.history` unchanged.
 Qwen orders pairs by their prompt positions, keeping delivery order for
 ties. It replays them as `assistant.tool_calls` and `role=tool` after their
 originating messages within the turn. A result from an earlier turn stays
-with the answer that consumed it. Later pairs used by that answer stay
-behind it through playback, subsequent tool responses and compression.
+with the answer that consumed it. When results trigger separate answers,
+each new batch follows the previously committed results, even if it came
+from an earlier question. Playback and compression preserve that order.
 Deleting the answer or originating item removes the corresponding steps
 and invalidates affected summaries.
 
