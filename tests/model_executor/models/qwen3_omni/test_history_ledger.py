@@ -238,7 +238,12 @@ async def test_visual_edit_only_rebuilds_dependent_frames(mutation, merged):
     assert "observations 0" in context.visual_summaries[0].text
     assert "observations 2" in context.visual_summaries[1].text
     missing = width - int(mutation == "delete")
-    assert sum(len(group.images) for group in context.groups) == missing
+    assert len(context.repairs) == missing
+    assert not any(group.images for group in context.groups)
+    actual = owner.build_foreground(context, {}, 64)
+    assert len(actual["multi_modal_data"]["image"]) == missing
+    assert actual["prompt"].index("observations 0") < actual["prompt"].index("Visual source message")
+    assert actual["prompt"].rindex("Visual source message") < actual["prompt"].index("observations 2")
     assert (
         f"{2 * width + 1 - int(mutation == 'delete')}–{3 * width - int(mutation == 'delete')}"
         in context.visual_summaries[1].text
@@ -255,7 +260,7 @@ async def test_visual_edit_only_rebuilds_dependent_frames(mutation, merged):
         assert "observations 2" not in merge.prompt["prompt"]
         assert owner.apply(state, merge, completion("repaired observations"))
     context = owner.foreground(state, {})
-    assert not any(group.images for group in context.groups)
+    assert not context.repairs and not any(group.images for group in context.groups)
     assert "repaired observations" in context.visual_summaries[1].text
     assert "observations 2" in context.visual_summaries[2].text
 
@@ -464,3 +469,39 @@ async def test_deleting_unrelated_frames_does_not_reopen_retired_visual_sources(
     repair = await owner.prepare(state)
     (frame,) = repair.prompt["multi_modal_data"]["image"]
     assert frame.getpixel((0, 0)) == (128, 0, 128)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("advance", "earlier_dialogue"), [(False, False), (True, False), (True, True)])
+async def test_reopened_camera_is_historical_even_when_dialogue_cursor_precedes_it(advance, earlier_dialogue):
+    owner = runtime(recent_messages=1, chunk_messages=8, max_images_per_summary=2)
+    history = text_history(2) if earlier_dialogue else []
+    first_frame = len(history)
+    history.extend(image_message(c) for c in ("orange", "red", "blue", "blue", "green"))
+    state, session = setup_history(history, owner=owner)
+    for text in ("Orange then red.", "Blue twice."):
+        assert owner.apply(state, await owner.prepare(state), completion(text))
+    if advance:
+        request = await owner.prepare(state)
+        if earlier_dialogue:
+            assert owner.apply(state, request, completion("Earlier text."))
+        else:
+            assert request is None
+        assert state.processed == first_frame + 4
+
+    question = "What is visible now?"
+    session.register_history_item("q", {"role": "user", "content": question})
+    session.delete_history_item(str(first_frame))
+    refresh(state, session)
+    assert state.processed == first_frame
+    prompt = owner.build_foreground(owner.foreground(state, {}), {}, 64)
+    messages = json.loads(prompt["prompt"])
+    assert messages[-1]["content"] == [{"type": "image"}, {"type": "text", "text": question}]
+    assert "Blue twice." in messages[-2]["content"]
+    assert "Earlier visual memory" in messages[-3]["content"][0]["text"]
+    assert [im.getpixel((0, 0)) for im in prompt["multi_modal_data"]["image"]] == [(255, 0, 0), (0, 128, 0)]
+    repair = await owner.prepare(state)
+    assert owner.apply(state, repair, completion("Previously red."))
+    updated = owner.build_foreground(owner.foreground(state, {}), {}, 64)
+    assert updated["prompt"].index("Previously red.") < updated["prompt"].index("Blue twice.")
+    assert len(updated["multi_modal_data"]["image"]) == 1

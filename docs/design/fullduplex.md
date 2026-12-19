@@ -819,7 +819,9 @@ excluded from a dialogue summary, Qwen keeps the dialogue summary and locates
 its last covered message in the updated history. Until the new visual note
 commits, the foreground can show the remaining image as a separate visual
 memory in source order, with its message position and any camera timestamp.
-The current question stays separate. When space is tight, Qwen drops these
+Reopened camera observations stay separate from the current question even
+if no dialogue summary covers their position. The latest camera frame still
+accompanies a question about the current scene. When space is tight, Qwen drops these
 recovered images before trimming recent turns. Retiring a long-term note at
 the retention limit keeps its unchanged images covered across later edits.
 Changing a source revision makes its new images eligible again. Changes to

@@ -64,6 +64,7 @@ class SessionVisualHistory:
     covered: int = 0
     omitted: set[int] = field(default_factory=set)
     retained: set[int] = field(default_factory=set)
+    reopened: set[int] = field(default_factory=set)
     # VisualMemory holds frame/batch metadata. Text is read
     # exclusively from these Session ledger nodes, keyed by last frame ID.
     nodes: dict[int, VisualNote] = field(default_factory=dict)
@@ -94,17 +95,16 @@ class SessionVisualHistory:
         self.inputs = inputs
 
     def _rebase(self, inputs: tuple[VisualInput, ...], ledger: DuplexContextLedger) -> None:
-        """Drop stale work and remap surviving notes by source revision and image part."""
+        """Preserve retired coverage and reopen only sources of revoked notes."""
         positions = {item.identity: i for i, item in enumerate(inputs)}
-
-        # Retired notes have no ledger entry, but their unchanged images are
-        # still covered. Only revoking a live note reopens its other members.
+        revoked = {self.inputs[i].source.source_id for i in self.reopened}
         covered = {item.identity for i, item in enumerate(self.inputs) if self.is_covered(i)}
         for tier in (self.memory.long_term, self.memory.mid_term):
             kept = []
             for note in tier:
                 record = self.nodes[note.last_id]
                 if not ledger.valid(record.node_id) or any(key not in positions for key in record.members):
+                    revoked.update(source.source_id for source, _ in record.members)
                     covered.difference_update(record.members)
                     ledger.remove(self.nodes.pop(note.last_id).node_id)
                     continue
@@ -116,11 +116,16 @@ class SessionVisualHistory:
         omitted = {self.inputs[i].identity for i in self.omitted}
         self.omitted = {positions[key] for key in omitted if key in positions}
         self.retained = {positions[key] for key in covered if key in positions} | self.omitted
+        self.reopened = {
+            i for i, item in enumerate(inputs) if i not in self.retained and item.source.source_id in revoked
+        }
         self.covered = self.admitted = 0
         self.advance_retained()
 
     def advance_retained(self) -> None:
         """Rejoin an already processed span without decoding it or submitting a request."""
+        if self.reopened:
+            self.reopened = {i for i in self.reopened if i >= self.covered and i not in self.omitted}
         if self.memory.pending:
             return
         while self.admitted in self.retained:

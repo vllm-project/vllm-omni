@@ -28,6 +28,7 @@ from vllm_omni.model_executor.models.qwen3_omni.duplex.history_state import (
     Message,
     QwenHistoryState,
     has_audio,
+    is_camera_observation,
     turn_ranges,
 )
 
@@ -125,6 +126,7 @@ class PromptGroup:
         available_audio: Sequence[AudioEntry] = (),
         *,
         preserve_images: bool = False,
+        separate_cameras: frozenset[int] = frozenset(),
     ) -> PromptGroup | None:
         """Render a source range using retained or still-live foreground media.
 
@@ -170,6 +172,8 @@ class PromptGroup:
                 isinstance(part, dict) and part.get("type") == "image_url" for part in content
             )
             for part_index, part in enumerate(content if isinstance(content, list) else ()):
+                if index in separate_cameras and not state.visual.omitted_image(index, part_index):
+                    continue
                 if isinstance(part, dict) and part.get("type") == "image_url":
                     if not preserve_images and state.visual.omitted_image(index, part_index):
                         parts.append(
@@ -189,6 +193,8 @@ class PromptGroup:
                     parts.append({"type": "text", "text": str(part.get("text", ""))})
                 elif contains_images and isinstance(part, dict) and part.get("type") == "audio_url" and transcript:
                     parts.append({"type": "text", "text": transcript})
+            if index in separate_cameras and not parts:
+                continue
             if text and not contains_images:
                 parts.append({"type": "text", "text": text})
             positions.append(index)
@@ -289,13 +295,17 @@ class VisualEvidence:
     image: str | None = None
 
     @classmethod
-    def repairs(cls, state: QwenHistoryState, before: int) -> tuple[VisualEvidence, ...]:
-        """Restore only images before the original turns selected for display."""
+    def repairs(cls, state: QwenHistoryState, first: int, current: int) -> tuple[VisualEvidence, ...]:
+        """Keep revoked camera observations separate even if the dialogue cursor moved back."""
         visual = state.visual
+        indices = set(visual.indices(0, min(state.processed, first))[visual.covered :])
+        for position in {visual.inputs[i].message_index for i in visual.reopened}:
+            if position < current and is_camera_observation(state.history[position]):
+                indices.update(visual.indices(position, position + 1))
         return tuple(
             cls(i, _frame_label(visual.inputs[i].message_index, state.history), visual.inputs[i].url)
-            for i in visual.indices(0, before)[visual.covered :]
-            if i not in visual.retained and i not in visual.omitted
+            for i in sorted(indices)
+            if not visual.is_covered(i) and i not in visual.omitted
         )
 
 
@@ -317,7 +327,11 @@ class HistoryPrompt:
 
     @classmethod
     def from_state(
-        cls, state: QwenHistoryState, history: Sequence[PromptGroup], current: PromptGroup | None
+        cls,
+        state: QwenHistoryState,
+        history: Sequence[PromptGroup],
+        current: PromptGroup | None,
+        repairs: tuple[VisualEvidence, ...],
     ) -> HistoryPrompt:
         """Resolve published notes before handing the prompt to the worker."""
         notes = tuple(
@@ -329,8 +343,6 @@ class HistoryPrompt:
             )
             for item in state.visual.summaries()
         )
-        first = history[0].positions[0] if history else state.foreground_start
-        repairs = VisualEvidence.repairs(state, min(state.processed, first))
         return cls(
             tuple(history), current, state.summary, notes, repairs, state.snapshot.source_ids if state.snapshot else ()
         )

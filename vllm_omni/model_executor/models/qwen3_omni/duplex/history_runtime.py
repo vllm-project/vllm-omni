@@ -38,6 +38,7 @@ from vllm_omni.model_executor.models.qwen3_omni.duplex.history_policy import (
 from vllm_omni.model_executor.models.qwen3_omni.duplex.history_prompt import (
     HistoryPrompt,
     PromptGroup,
+    VisualEvidence,
     compose_foreground,
     dialogue_call,
     tool_messages,
@@ -228,6 +229,9 @@ class QwenHistoryRuntime:
             valid.add((current_start, len(state.history)))
         valid.update((state.processed, end) for start, end in turns if start < state.processed < end)
         selected = self.policy.select(state, self.limits)
+        first = selected[0][0] if selected else current_start
+        repairs = VisualEvidence.repairs(state, first, current_start)
+        separate_cameras = frozenset(state.visual.inputs[item.first_image].message_index for item in repairs)
         for start, end in selected:
             if (start, end) not in valid or start < last:
                 raise ValueError("History policy selected invalid or unordered turn ranges")
@@ -239,6 +243,7 @@ class QwenHistoryRuntime:
                 end,
                 sources,
                 preserve_images=is_current,
+                separate_cameras=separate_cameras,
             )
             if group is None and is_current:
                 raise DuplexRuntimeConfigError("Current input contains unavailable audio without a transcript")
@@ -262,10 +267,10 @@ class QwenHistoryRuntime:
             else:
                 groups.append(PromptGroup((audio_message,), (encoded,), positions=(len(state.history),)))
         if only_tools and not submitted:
-            return HistoryPrompt.from_state(state, groups, None)
+            return HistoryPrompt.from_state(state, groups, None, repairs)
         if not groups:
             raise DuplexRuntimeConfigError("No usable current input for Qwen history policy")
-        return HistoryPrompt.from_state(state, groups[:-1], groups[-1])
+        return HistoryPrompt.from_state(state, groups[:-1], groups[-1], repairs)
 
     @staticmethod
     def _decode_image(value: str | EncodedVisualImage | Image.Image) -> Image.Image:
