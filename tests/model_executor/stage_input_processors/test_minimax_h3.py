@@ -358,11 +358,16 @@ def test_encoder2diffusion_keeps_latent_edit_media_for_dit_vae_encoder() -> None
     }
 
 
-def test_encoder2diffusion_regenerate_handoff_passes_prepare_encoder_inputs(monkeypatch, tmp_path) -> None:
+@pytest.mark.parametrize("connector", [False, True], ids=["inline", "connector"])
+def test_encoder2diffusion_regenerate_handoff_passes_prepare_encoder_inputs(
+    monkeypatch, tmp_path, connector
+) -> None:
     # The original #12048 failure: a legal regenerate request (t2va, one
     # source_video draft, no source_audio, no noise masks) lost its draft in
     # the encoder handoff, so the DiT stage's prepare_encoder_inputs() call
-    # rejected it. The handed-off prompt must survive that call end to end.
+    # rejected it. The handed-off prompt must survive that call end to end,
+    # both with the inline multimodal_output and on the connector path where
+    # a successful send omits it.
     from vllm_omni.model_executor.models.minimax_h3 import encoder_processing as processing
 
     latent_t, audio_t = 7, 37
@@ -380,11 +385,8 @@ def test_encoder2diffusion_regenerate_handoff_passes_prepare_encoder_inputs(monk
     monkeypatch.setattr(processing, "load_video_audio", lambda *_args, **_kwargs: (torch.zeros(3_200), 32_000))
 
     prompt = {"prompt": "regenerate this draft", "multi_modal_data": {"source_video": "draft.mp4"}}
-    source = SimpleNamespace(
-        finished=True,
-        request_id="request-1",
-        outputs=[SimpleNamespace(multimodal_output=flatten_payload(_encoder_output()))],
-    )
+    output = SimpleNamespace() if connector else SimpleNamespace(multimodal_output=flatten_payload(_encoder_output()))
+    source = SimpleNamespace(finished=True, request_id="request-1", outputs=[output])
 
     result = encoder2diffusion([source], prompt)
 
