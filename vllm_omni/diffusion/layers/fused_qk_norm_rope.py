@@ -1490,7 +1490,26 @@ def fused_qkv_split_norm_rope(
             pass
         else:
             rotary_dim = rope_table.shape[-1]
-            cos, sin = rope_table.reshape(qkv.shape[0], 2, rotary_dim // 2).transpose(0, 1).contiguous().unbind(0)
+            seq_len = qkv.shape[0]
+            cos = sin = None
+            table_version: int | None = None
+            if not torch.is_inference(rope_table):
+                table_version = rope_table._version
+                cached_cs = getattr(rope_table, "_eagle_cos_sin_cache", None)
+                if (
+                    cached_cs is not None
+                    and cached_cs[0] == table_version
+                    and cached_cs[1] == seq_len
+                    and cached_cs[2] == rotary_dim
+                ):
+                    cos, sin = cached_cs[3], cached_cs[4]
+            if cos is None or sin is None:
+                cos, sin = rope_table.reshape(seq_len, 2, rotary_dim // 2).transpose(0, 1).contiguous().unbind(0)
+                if table_version is not None and not torch.compiler.is_compiling():
+                    try:
+                        rope_table._eagle_cos_sin_cache = (table_version, seq_len, rotary_dim, cos, sin)
+                    except (AttributeError, RuntimeError):
+                        pass
             q, k, v = eagle_split_norm_rope_concat(
                 packed,
                 q_weight,
