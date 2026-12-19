@@ -9,9 +9,10 @@ import hashlib
 import json
 import math
 import os
+import sys
 import time
 import weakref
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
 from dataclasses import fields, replace
@@ -110,6 +111,7 @@ from vllm_omni.model_executor.models.minimax_h3.encoder_processing import (
     PreparedEncoderInputs,
     continuation_inherits_source_canvas,
     encode_media,
+    normalize_reference_items,
     prepare_encoder_inputs,
 )
 from vllm_omni.model_executor.models.minimax_h3.long_video import (
@@ -909,6 +911,8 @@ class MiniMaxH3Pipeline(
         "post_decode",
     ]
     dummy_run_num_frames: ClassVar[int] = 0
+    supports_dormant_vision_mmap = True
+
     # Resolved from --task-type and the checkpoint during construction; the FL2VA default keeps
     # partially constructed pipelines on the released text-to-video path.
     partition: str = "fl2va"
@@ -1311,6 +1315,7 @@ class MiniMaxH3Pipeline(
         *,
         od_config: OmniDiffusionConfig,
         prefix: str = "",
+        prepare_mmap_source: Callable[[DiffusersPipelineLoader.ComponentSource], dict[str, str]] | None = None,
     ) -> None:
         del prefix
         super().__init__()
@@ -1327,6 +1332,12 @@ class MiniMaxH3Pipeline(
         if not isinstance(file_backed, bool):
             raise ValueError("minimax_h3_file_backed_offload must be a boolean")
         self._file_backed_offload = file_backed
+        mmap_requested = additional_config.get("minimax_h3_dormant_vision_mmap", False)
+        if not isinstance(mmap_requested, bool):
+            raise ValueError("minimax_h3_dormant_vision_mmap must be a boolean")
+        if mmap_requested and file_backed:
+            raise ValueError("MiniMax H3 vision mmap is incompatible with file-backed offload")
+        self._t2va_only = False
         if (
             service_schedule is not None
             and service_schedule.default
@@ -1359,6 +1370,29 @@ class MiniMaxH3Pipeline(
         self.load_text_encoder = od_config.model_loaded.get("text_encoder", True)
         self.load_vae_encoder = od_config.model_loaded.get("vae_encoder", True)
         self.load_vae_decoder = od_config.model_loaded.get("vae_decoder", True)
+        if mmap_requested:
+            if type(self) is not MiniMaxH3Pipeline or prepare_mmap_source is None:
+                raise ValueError("MiniMax H3 vision mmap requires the default MiniMaxH3Pipeline loader")
+            if sys.platform != "linux" or self.device.type != "npu":
+                raise ValueError("MiniMax H3 vision mmap requires a Linux NPU")
+            if not self.load_text_encoder:
+                raise ValueError("MiniMax H3 vision mmap requires a local text encoder")
+            if (
+                not self.load_vae_encoder
+                or not self.load_vae_decoder
+                or getattr(od_config, "stage_id", 0)
+                or getattr(od_config, "stage_input_payload_keys", ())
+                or getattr(od_config, "stage_input_optional_payload_keys", ())
+                or getattr(od_config, "stage_output_payload_keys", ())
+            ):
+                raise ValueError("MiniMax H3 vision mmap requires single-stage deployment with local VAEs")
+            if self.parallel_config.use_hsdp:
+                raise ValueError("MiniMax H3 vision mmap is incompatible with HSDP")
+            resolved = resolve_offload(od_config)
+            if resolved.uses_allgather(TEXT_ENCODER_COMPONENT):
+                raise ValueError("MiniMax H3 vision mmap is incompatible with text encoder AllGather")
+            if resolved.strategy is OffloadStrategy.NONE or not resolved.offloads(TEXT_ENCODER_COMPONENT):
+                raise ValueError("MiniMax H3 vision mmap requires text encoder CPU offload")
         if not self.load_vae_decoder and self.load_vae_encoder:
             raise ValueError(
                 "MiniMax H3 external decoding requires vae_encoder=false and external encoder conditioning"
@@ -1514,6 +1548,11 @@ class MiniMaxH3Pipeline(
         supported_tasks = {str(task).lower() for task in release.get("tasks", [])}
         if not supported_tasks:
             supported_tasks = {"ref2va"} if partition == "ref2va" else {"t2va", "fl2va"}
+        if mmap_requested:
+            if self.partition != "fl2va" or "t2va" not in supported_tasks:
+                raise ValueError("MiniMax H3 vision mmap requires the FL2VA partition with t2va support")
+            # Only the local request resolver can enforce this narrower contract.
+            self._t2va_only = True
         ref2va_model_path = None
         if self.partition == "combined":
             ref2va_model_path = model_root / "Ref2VA"
@@ -1744,6 +1783,8 @@ class MiniMaxH3Pipeline(
         self._dit_rank = rank
         if self.load_text_encoder:
             text_encoder_tp_size = int(self.parallel_config.text_encoder_tp_size)
+            if self._t2va_only and text_encoder_tp_size != dit_world:
+                raise ValueError("MiniMax H3 vision mmap requires a local text encoder on every DiT rank")
             if text_encoder_tp_size < 1:
                 raise ValueError(f"text_encoder_tp_size must be >= 1, got {text_encoder_tp_size}")
             if text_encoder_tp_size > dit_world:
@@ -1759,26 +1800,7 @@ class MiniMaxH3Pipeline(
                 )
             self.text_encoder_tp_size = text_encoder_tp_size
             self.text_encoder_group = self._build_text_encoder_group(text_encoder_tp_size)
-            with torch.device("meta") if file_backed else nullcontext():
-                self.text_encoder = MiniMaxH3Qwen3VLEncoder(
-                    os.path.join(encoder_model_path, "text_encoder"),
-                    device=self.device,
-                    load_model=rank < text_encoder_tp_size,
-                    encoder_group=self.text_encoder_group,
-                    quant_config=self._record_component_quantization(
-                        "text_encoder", _resolve_minimax_h3_text_encoder_quant_config(od_config.quantization_config)
-                    ),
-                )
-            if rank < text_encoder_tp_size:
-                self.weights_sources.append(
-                    DiffusersPipelineLoader.ComponentSource(
-                        model_or_path=str(encoder_model_path),
-                        subfolder="text_encoder",
-                        revision=od_config.revision,
-                        prefix="text_encoder.",
-                        fall_back_to_pt=False,
-                    )
-                )
+            self._init_text_encoder(encoder_model_path, rank, prepare_mmap_source)
         else:
             self.text_encoder_tp_size = 0
             self.text_encoder_group = None
@@ -1914,6 +1936,58 @@ class MiniMaxH3Pipeline(
                 "it needs a distributed layerwise selection"
             )
         return resolved
+
+    def _init_text_encoder(
+        self,
+        encoder_model_path: Path,
+        rank: int,
+        prepare_mmap_source: Callable[[DiffusersPipelineLoader.ComponentSource], dict[str, str]] | None,
+    ) -> None:
+        od_config = self.od_config
+        source = DiffusersPipelineLoader.ComponentSource(
+            model_or_path=str(encoder_model_path),
+            subfolder="text_encoder",
+            revision=od_config.revision,
+            prefix="text_encoder.",
+            fall_back_to_pt=False,
+        )
+        load_model = rank < self.text_encoder_tp_size
+        vision_shards = None
+        if self._t2va_only:
+            if not load_model or prepare_mmap_source is None:
+                raise ValueError("MiniMax H3 vision mmap requires a local text encoder and default loader")
+            vision_shards = prepare_mmap_source(source)
+            if not vision_shards:
+                raise ValueError("MiniMax H3 vision mmap requires indexed safetensors shards")
+        with torch.device("meta") if self._file_backed_offload else nullcontext():
+            self.text_encoder = MiniMaxH3Qwen3VLEncoder(
+                os.path.join(encoder_model_path, "text_encoder"),
+                device=self.device,
+                load_model=load_model,
+                encoder_group=self.text_encoder_group,
+                vision_mmap_shards=vision_shards,
+                quant_config=self._record_component_quantization(
+                    "text_encoder", _resolve_minimax_h3_text_encoder_quant_config(od_config.quantization_config)
+                ),
+            )
+        if vision_shards:
+            owned = self.text_encoder.vision_mmap_owned_keys
+            source.excluded_weight_names = owned
+            if rank == 0:
+                logger.info(
+                    "MiniMax H3 dormant vision mmap activated for %d weights", len(source.excluded_weight_names)
+                )
+            encoder_block_attrs = dict(self._offload_plan.encoder_block_attrs)
+            encoder_block_attrs["text_encoder"] = ("text_model.layers",)
+            self._offload_plan = replace(self._offload_plan, encoder_block_attrs=encoder_block_attrs)
+        if load_model:
+            self.weights_sources.append(source)
+
+    def close_checkpoint_mappings(self) -> None:
+        vision = getattr(getattr(self, "text_encoder", None), "vision", None)
+        backing = getattr(vision, "mmap_blocks", None)
+        if backing is not None:
+            backing.close()
 
     def prepare_file_backed_offload(self) -> None:
         """Claim checkpoint sources after their manifests have been validated."""
@@ -2275,20 +2349,27 @@ class MiniMaxH3Pipeline(
         native_spec: NativeDistilledLoRASpec | None = None,
     ) -> str:
         multi_modal_data = multi_modal_data or {}
+        # Only reference images and videos feed the vision tower. Locked driving
+        # audio, source_video edits, and timeline_guides use codec conditioning.
+        has_images = bool(normalize_reference_items(multi_modal_data.get("image")))
+        has_videos = bool(normalize_reference_items(multi_modal_data.get("video")))
+        t2va_only = getattr(self, "_t2va_only", False)
+        if t2va_only and (has_images or has_videos):
+            raise OmniClientError("MiniMax H3 vision mmap deployment cannot serve reference images or videos")
         if requested is None:
             # A Ref2VA-only startup has no FL2VA transformer; preserve its
             # historical implicit default even for image-only references.
             if self.partition == "ref2va":
                 requested = "ref2va"
-            elif multi_modal_data.get("video") is not None or (
-                multi_modal_data.get("audio") is not None and audio_mode != "lock_source"
-            ):
+            elif has_videos or (multi_modal_data.get("audio") is not None and audio_mode != "lock_source"):
                 requested = "ref2va"
-            elif multi_modal_data.get("image") is not None:
+            elif has_images:
                 requested = "fl2va"
             else:
                 requested = "t2va"
         task = str(requested).lower()
+        if t2va_only and task != "t2va":
+            raise OmniClientError("MiniMax H3 vision mmap accepts only t2va requests")
         if task not in self.supported_tasks:
             raise OmniClientError(
                 f"checkpoint partition {self.partition!r} supports {sorted(self.supported_tasks)}, got task={task!r}"
@@ -3736,6 +3817,10 @@ class MiniMaxH3Pipeline(
             try:
                 if prepared is None:
                     raise ValueError("rank 0 must prepare MiniMax H3 text inputs")
+                if (prepared.images or prepared.qwen_videos) and getattr(
+                    getattr(self, "text_encoder", None), "uses_vision_mmap", False
+                ):
+                    raise OmniClientError("MiniMax H3 text-only vision mmap deployment cannot encode media")
                 if cache is not None:
                     if self._text_encoder_uses_distributed_layerwise_offload():
                         cache.record_bypass()

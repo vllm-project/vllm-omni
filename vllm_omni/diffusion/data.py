@@ -20,6 +20,7 @@ from PIL import Image
 from pydantic import model_validator
 from typing_extensions import Self
 from vllm.config import KernelConfig
+from vllm.config.load import SafetensorsLoadStrategy
 from vllm.config.utils import config
 from vllm.logger import init_logger
 from vllm.model_executor.layers.quantization.base_config import (
@@ -1274,7 +1275,8 @@ class OmniDiffusionConfig:
     # recaptures, trading the reuse across requests for lower peak memory.
     diffusion_graph_release_after_denoise: bool = False
 
-    # Parallel weight loading (for faster diffusion model startup)
+    # Checkpoint loading
+    safetensors_load_strategy: SafetensorsLoadStrategy | None = None
     enable_multithread_weight_load: bool = True
     enable_broadcast_weight_load: bool = False
     num_weight_load_threads: int = 4

@@ -647,7 +647,7 @@ class MiniMaxH3Qwen3VLVisionBlock(nn.Module):
 class MiniMaxH3Qwen3VLVisionModel(nn.Module):
     """Qwen3-VL vision tower (patch embed + blocks + merger + DeepStack)."""
 
-    def __init__(self, config: Any) -> None:
+    def __init__(self, config: Any, *, mmap_shards: dict[str, str] | None = None) -> None:
         super().__init__()
         self.config = config
         self.spatial_merge_size = config.spatial_merge_size
@@ -661,7 +661,20 @@ class MiniMaxH3Qwen3VLVisionModel(nn.Module):
         head_dim = config.hidden_size // config.num_heads
         self.rotary_pos_emb = MiniMaxH3Qwen3VLVisionRotaryEmbedding(head_dim // 2)
 
-        self.blocks = nn.ModuleList([MiniMaxH3Qwen3VLVisionBlock(config=config) for _ in range(config.depth)])
+        self.mmap_blocks = None
+        if mmap_shards:
+            from .npu.memory_npu import DormantVisionBlocks
+
+            with torch.device("meta"):
+                blocks = nn.ModuleList(MiniMaxH3Qwen3VLVisionBlock(config) for _ in range(config.depth))
+                blocks.to(dtype=torch.bfloat16)
+            self.mmap_blocks = DormantVisionBlocks(mmap_shards, blocks)
+        # Checkpoint-backed blocks are deliberately outside module state.
+        # state_dict() is partial in this mode; serving restores the backing
+        # from the resolved checkpoint and loads registered weights separately.
+        self.blocks = nn.ModuleList()
+        if self.mmap_blocks is None:
+            self.blocks.extend(MiniMaxH3Qwen3VLVisionBlock(config) for _ in range(config.depth))
         self.merger = MiniMaxH3Qwen3VLVisionPatchMerger(config=config, use_postshuffle_norm=False)
         self.deepstack_visual_indexes = config.deepstack_visual_indexes
         self.deepstack_merger_list = nn.ModuleList(
@@ -756,6 +769,8 @@ class MiniMaxH3Qwen3VLVisionModel(nn.Module):
         hidden_states: torch.Tensor,
         grid_thw: torch.Tensor,
     ) -> tuple[torch.Tensor, list[torch.Tensor]]:
+        if getattr(self, "mmap_blocks", None) is not None:
+            raise RuntimeError("MiniMax H3 dormant vision mmap backing does not support vision forward")
         hidden_states = self.patch_embed(hidden_states)
         pos_embeds = self.fast_pos_embed_interpolate(grid_thw)
         hidden_states = hidden_states + pos_embeds
@@ -1144,6 +1159,7 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
         load_model: bool,
         encoder_group: Any | None = None,
         quant_config: QuantizationConfig | None = None,
+        vision_mmap_shards: dict[str, str] | None = None,
     ) -> None:
         super().__init__()
         self.device_target = device
@@ -1194,7 +1210,10 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
             self.quant_config = quant_config
         _validate_encoder_quant_config(quant_config)
         dtype = torch.bfloat16
-        self.vision = MiniMaxH3Qwen3VLVisionModel(config.vision_config)
+        self.vision = MiniMaxH3Qwen3VLVisionModel(
+            config.vision_config,
+            mmap_shards=vision_mmap_shards,
+        )
         self.vision.to(dtype=dtype)
         self.text_model = MiniMaxH3Qwen3VLTextModel(
             encoder_group,
@@ -1214,6 +1233,15 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
     @property
     def is_loaded(self) -> bool:
         return hasattr(self, "text_model")
+
+    @property
+    def uses_vision_mmap(self) -> bool:
+        return getattr(getattr(self, "vision", None), "mmap_blocks", None) is not None
+
+    @property
+    def vision_mmap_owned_keys(self) -> frozenset[str]:
+        backing = getattr(getattr(self, "vision", None), "mmap_blocks", None)
+        return backing.owned_keys if backing is not None else frozenset()
 
     @property
     def tp_size(self) -> int:
@@ -1275,7 +1303,10 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
                 if param_name in params:
                     expected_fused_shards[param_name] = sources
         loaded_fused_shards: dict[str, set[str | int]] = {name: set() for name in expected_fused_shards}
+        mmap_owned_keys = self.vision_mmap_owned_keys
         for name, tensor in weights:
+            if name in mmap_owned_keys:
+                continue
             if name in serialized_map:
                 param_name = serialized_map[name]
                 parameter = params[param_name]
@@ -1511,6 +1542,9 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
             raise ValueError("pixel_values_videos and video_grid_thw must be provided together")
         if next(self.parameters()).device.type != self.device_target.type:
             raise RuntimeError("call load_to_device() before encode_ids()")
+
+        if (pixel_values is not None or pixel_values_videos is not None) and self.uses_vision_mmap:
+            raise ValueError("MiniMax H3 text-only vision mmap deployment cannot encode media")
 
         cudnn_sdp_enabled = torch.backends.cuda.cudnn_sdp_enabled()
         torch.backends.cuda.enable_cudnn_sdp(self.cudnn_sdp)

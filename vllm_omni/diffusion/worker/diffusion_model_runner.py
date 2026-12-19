@@ -67,7 +67,7 @@ from vllm_omni.diffusion.graph import warn_if_denoise_graph_unsupported
 from vllm_omni.diffusion.interaction.coordinator import InteractionCoordinator
 from vllm_omni.diffusion.interaction.types import InteractionPayload
 from vllm_omni.diffusion.mixfusion.scheduling import fits_chunk_budget
-from vllm_omni.diffusion.model_loader.diffusers_loader import DiffusersPipelineLoader
+from vllm_omni.diffusion.model_loader.diffusers_loader import DiffusersPipelineLoader, validate_mmap_load_format
 from vllm_omni.diffusion.models.interface import (
     SupportsInteractionApply,
     SupportsSamplingStep,
@@ -580,6 +580,7 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
         shared_group = getattr(self.od_config, "weight_sharing", None)
         if shared_group is not None and load_format not in (None, "default"):
             raise ValueError(f"shared-backbone loading requires load_format='default', got {load_format!r}")
+        validate_mmap_load_format(self.od_config, load_format)
         if load_format == "dummy":
             return
 
