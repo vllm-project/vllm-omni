@@ -9,6 +9,7 @@ from vllm.config import VllmConfig
 from vllm.model_executor.model_loader.default_loader import DefaultModelLoader
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 
+from vllm_omni.model_executor.models.breeze_tts_2.compile_utils import compile_breeze
 from vllm_omni.model_executor.models.qwen3_tts.tokenizer_12hz.configuration_qwen3_tts_tokenizer_v2 import (
     Qwen3TTSTokenizerV2Config,
 )
@@ -54,7 +55,7 @@ class BreezeReferenceEncoder(nn.Module):
         self.num_quantizers = config.encoder_valid_num_quantizers
         # Reference convolutions have large temporary workspaces. Compile
         # without a graph's permanently reserved workspace for every length.
-        self._compiled_encode = torch.compile(
+        self._compiled_encode = compile_breeze(
             self._encode_impl,
             fullgraph=True,
             dynamic=True,
