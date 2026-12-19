@@ -6,6 +6,7 @@ import json
 import os
 import tempfile
 from collections.abc import Callable
+from copy import copy
 from dataclasses import dataclass, field, fields
 from typing import Any, Literal, cast
 
@@ -712,7 +713,26 @@ class OmniEngineArgs(EngineArgs):
 
         # Build the vLLM config first, then use it to create the Omni config.
         try:
-            model_config = super().create_model_config()
+            quant = self.quantization_config
+            if (
+                self.model_arch == "HunyuanImage3ForCausalMM"
+                and self.model_stage == "AR"
+                and current_omni_platform.is_npu()
+                and self.quantization is None
+                and quant is not None
+                and quant.moe is not None
+                and quant.moe.weight is not None
+                and quant.linear is None
+                and not quant.targets
+            ):
+                args = copy(self)
+                args.quantization_config = None
+                model_config = EngineArgs.create_model_config(args)
+                if model_config.quantization is not None:
+                    raise ValueError("Ascend online MoE requires floating-point checkpoint weights")
+                model_config.quantization_config = quant
+            else:
+                model_config = super().create_model_config()
         finally:
             # Clean up temp config dir if we created one
             if hasattr(self, "_temp_config_dir"):
