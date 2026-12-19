@@ -201,3 +201,50 @@ config = OmniDiffusionConfig(
 configurations require FlashInfer 0.6.16rc1 or newer. The shared quantization
 schema is also consumed by TRTLLM, but each backend validates its own allowed
 fields and values; see [TRTLLM SAGE quantization](trtllm.md#sage-quantization).
+
+
+## Opt-in joint Q/K preparation on Ascend
+
+`VLLM_OMNI_NPU_JOINT_QK_ROPE=1` selects an experimental single-launch Q/K
+RMSNorm plus half-split RoPE implementation for the packed QKV entry point.
+It runs before the optional Eagle provider, so the MiniMax-H3 caller can reach
+it even when MindIE-SD is installed. The default is0 and preserves the existing
+Eagle/native route. It changes Q/K preparation only, not attention selection,
+masking, V, token counts or dense attention computation.
+
+The contract is BF16 Q/K and weights,128 head dimensions,96 rotary dimensions,
+a BF16 packed table, and at least128 tokens. Q and K may have different head
+counts and noncontiguous packed row/head strides; inner strides must be1.
+Storage spans and rounded tail-tile index arithmetic must fit the supported
+integer range. Short sequences, FP32 tables and unsupported layouts decline
+before launch and use the original provider. A launch/device error propagates;
+it is not retried through a different implementation.
+
+The kernel shares table reads across Q/K within each program. Token count,
+head counts, table stride and Q/K strides are runtime arguments marked
+`do_not_specialize`; this avoids baking exact token counts into this kernel's
+signature. The backend can still compile for other changing properties.
+Variance uses all128 FP32 values, normalized values round to BF16 before
+rotation, and the32 nonrotary dimensions retain those normalized values.
+This differs from independent per-tensor Q/K fusion and does not introduce a
+new attention-layout or FIAS path.
+
+Hardware validation requires a compatible A2/A3 TorchNPU and Triton-Ascend stack.
+From an installed development checkout, run the A3 correctness cases:
+
+```bash
+python -m pytest tests/platforms/npu/test_joint_qk_rope.py -q -m npu
+```
+
+To compare the actual packed provider with the opt-in path, including Q/K
+allocation and preparation, use the balanced original/joint/joint/original
+measurement. Both variants are warmed outside the event interval:
+
+```bash
+python benchmarks/diffusion/benchmark_npu_joint_qk_rope.py --tokens 4096 16464 16528 --heads 28 --kv-heads 28 --repeats 20
+```
+
+The benchmark first compares both outputs with `atol=rtol=1e-2`, then prints
+all four event measurements. These are local BF16 diagnostic tolerances, not a
+model-quality threshold. No speedup, compiler resource use, exact equality,
+A2/A3 device pass or model CLIP/PSNR result is asserted by this change.
