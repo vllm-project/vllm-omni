@@ -173,8 +173,8 @@ _STREAMING = {"non_streaming_mode": [False]}
 _REJECTED_LEADS = {
     "malformed": (_prompt(["Hello."], text_lead=["two"], **_STREAMING), "integer >= 0"),
     "bool": (_prompt(["Hello."], text_lead=[True], **_STREAMING), "integer >= 0"),
-    # CustomVoice defaults to the non-streaming prompt, which has no lead.
-    "default-mode": (_prompt(["Hello."], text_lead=[2]), "non_streaming_mode=false"),
+    # Explicit non_streaming_mode=True has no lead.
+    "non-streaming-mode": (_prompt(["Hello."], non_streaming_mode=[True], text_lead=[2]), "non_streaming_mode=false"),
     "voice-design": (_prompt(["Hi."], "VoiceDesign", text_lead=[2], **_STREAMING), "only valid for CustomVoice"),
     "past-precomputed-ids": (_prompt(["Hi."], text_lead=[5], **_STREAMING, **_LEAD_IDS), "exceeds the text's 3"),
     # Model Runner V2 lays the buffer over additional_information.

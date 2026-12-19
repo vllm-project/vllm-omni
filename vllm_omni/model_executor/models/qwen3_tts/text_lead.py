@@ -32,16 +32,17 @@ def _first(value: object) -> object:
 
 
 def non_streaming_mode(info: Mapping[str, Any], task_type: str) -> bool:
-    """The request's prompt mode; unset follows the official defaults (CustomVoice/VoiceDesign: on, Base: off).
+    """The request's prompt mode; unset defaults to streaming text-step mode (False) for all tasks.
 
     An input stream (``input_stream``) always uses the streaming layout.
     """
+    del task_type
     if "input_stream" in info:
         return False
     value = _first(info.get("non_streaming_mode"))
     if isinstance(value, bool):
         return value
-    return task_type in ("CustomVoice", "VoiceDesign")
+    return False
 
 
 def text_lead(info: Mapping[str, Any] | None) -> int:

@@ -88,8 +88,8 @@ def test_adapters_that_refuse_unused_fields_refuse_a_text_lead(adapter_cls, fiel
         ("CustomVoice", {"text_lead": None}, None),
         ("CustomVoice", {"text_lead": 0}, None),
         ("CustomVoice", {"text_lead": 2, "non_streaming_mode": False}, None),
-        # CustomVoice defaults to the non-streaming prompt, which has no lead.
-        ("CustomVoice", {"text_lead": 2}, "non_streaming_mode=false"),
+        # CustomVoice defaults to streaming prompt mode, so text_lead is accepted when non_streaming_mode is omitted.
+        ("CustomVoice", {"text_lead": 2}, None),
         ("CustomVoice", {"text_lead": 2, "non_streaming_mode": True}, "non_streaming_mode=false"),
         ("Base", {"text_lead": 2, "non_streaming_mode": False}, "only valid for CustomVoice"),
         ("VoiceDesign", {"text_lead": 2, "non_streaming_mode": False}, "only valid for CustomVoice"),
@@ -187,7 +187,6 @@ def test_an_offline_whole_text_request_learns_its_text_lead_is_too_long_before_i
 @pytest.mark.parametrize(
     ("info", "message"),
     [
-        ({"task_type": "CustomVoice"}, "non_streaming_mode=false"),
         ({"task_type": "CustomVoice", "non_streaming_mode": True}, "non_streaming_mode=false"),
         ({"task_type": "VoiceDesign", "non_streaming_mode": False, "instruct": "calm"}, "only valid for CustomVoice"),
     ],
