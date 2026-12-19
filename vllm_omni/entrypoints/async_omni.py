@@ -127,6 +127,8 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
     """
 
     engine: AsyncOmniEngine
+    _sleep_done: asyncio.Event | None = None
+    _ar_sleep_task: asyncio.Task[None] | None = None
     _idle_timeout_s: float | None = None
     _idle_loop: asyncio.AbstractEventLoop | None = None
     _idle_timer: asyncio.TimerHandle | None = None
@@ -285,7 +287,7 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
     async def _idle_switch(self, *, wake: bool, timer: asyncio.TimerHandle | None = None) -> None:
         started = time.monotonic()
         try:
-            async with asyncio.timeout(_idle_control_timeout_s()):
+            async with asyncio.timeout(_idle_control_timeout_s()):  # type: ignore[attr-defined]
                 self._check_idle_available()
                 if wake:
                     await self.wake_up()
@@ -1625,6 +1627,18 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
         for stage_id in diffusion_stage_ids:
             validate_diffusion_stage_sleep(self.engine.stage_configs[stage_id])
 
+        if self._sleep_done is not None or self._ar_sleep_task is not None:
+            raise RuntimeError("A sleep operation is already in progress")
+        done = self._sleep_done = asyncio.Event()
+        try:
+            return await self._sleep_stages(ar_stage_ids, diffusion_stage_ids, level, mode)
+        finally:
+            self._sleep_done = None
+            done.set()
+
+    async def _sleep_stages(
+        self, ar_stage_ids: list[int], diffusion_stage_ids: list[int], level: int, mode: PauseMode
+    ) -> list[OmniACK]:
         # Block admission before any sleep RPC so generate() waits on
         # _pause_cond during the drain/offload window. Wait until generate()
         # coroutines that already passed the pause check have submitted (or
@@ -1653,11 +1667,16 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
                 level,
                 mode,
             )
-            await self._engine_core_rpc(
-                "sleep",
-                stage_ids=ar_stage_ids,
-                args=(level, mode),
-            )
+            if self._idle_timeout_s is not None:
+                # Automatic transitions own their task identity and timeout.
+                await self._sleep_ar(ar_stage_ids, level, mode, sleep_tags)
+            else:
+                # Cancelling the caller cannot stop the executor thread or
+                # remote RPC. Keep its result ordered ahead of recovery.
+                task = asyncio.create_task(self._sleep_ar(ar_stage_ids, level, mode, sleep_tags))
+                self._ar_sleep_task = task
+                task.add_done_callback(self._finish_ar_sleep)
+                await asyncio.shield(task)
             # EngineCore.sleep has no OmniACK handshake; emit stage-level SUCCESS
             # markers so callers/tests that count ACKs keep a stable API.
             task_id = f"engine_core-sleep-{uuid.uuid4().hex[:8]}"
@@ -1671,10 +1690,6 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
                 )
                 for sid in ar_stage_ids
             )
-            self._record_stage_sleep(ar_stage_ids, sleep_tags)
-            if level == 2 and not ar_level2_wake_enabled():
-                self._level2_sleeping = True
-
         if diffusion_stage_ids:
             acks: list[OmniACK] = []
             try:
@@ -1689,6 +1704,35 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
             final_acks.extend(acks)
 
         return final_acks
+
+    def _finish_ar_sleep(self, task: asyncio.Task[None]) -> None:
+        self._ar_sleep_task = None
+        # The caller may already have been cancelled when the RPC failed.
+        if not task.cancelled() and (error := task.exception()) is not None:
+            logger.warning("AR sleep failed: %s", error)
+
+    async def _sleep_ar(self, stage_ids: list[int], level: int, mode: PauseMode, tags: list[str]) -> None:
+        targets = stage_ids
+        try:
+            await self._engine_core_rpc("sleep", stage_ids=stage_ids, args=(level, mode))
+        except Exception:
+            # An aggregate failure alone cannot tell us which replicas slept.
+            # Only a complete set of explicit False replies proves a stage warm.
+            targets = list(stage_ids)
+            for sid in stage_ids:
+                try:
+                    states = await self._engine_core_rpc("ar_sleep_status", stage_ids=[sid], timeout=5.0)
+                except Exception as error:
+                    logger.warning("Cannot confirm sleep state of AR stage %s: %s", sid, error)
+                    continue
+                if states and all(state is False for state in states):
+                    targets.remove(sid)
+            raise
+        finally:
+            if targets:
+                self._record_stage_sleep(targets, tags)
+                if level == 2 and not ar_level2_wake_enabled():
+                    self._level2_sleeping = True
 
     async def _sleep_diffusion(self, stage_ids: list[int], level: int) -> list[OmniACK]:
         """Worker-level sleep RPC for diffusion stages only."""
@@ -1753,6 +1797,12 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
         self._check_idle_lifecycle()
         self._final_output_handler()
 
+        if self._sleep_done is not None:
+            await self._sleep_done.wait()
+        if self._ar_sleep_task is not None:
+            # A cancelled caller can leave the AR RPC running.
+            await asyncio.wait({self._ar_sleep_task})
+
         if getattr(self, "_level2_sleeping", False):
             raise NotImplementedError(
                 "wake_up() after sleep(level=2) is not yet implemented: weights were "
@@ -1766,6 +1816,10 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
         target_stage_ids = ar_stage_ids + diffusion_stage_ids
         _current_tags = self._sleeping_tags_for_stages(target_stage_ids)
         per_stage = getattr(self, "_stage_sleeping_tags", None) or {}
+        if per_stage:
+            # A partial sleep can leave other requested stages fully warm.
+            ar_stage_ids = [sid for sid in ar_stage_ids if sid in per_stage]
+            diffusion_stage_ids = [sid for sid in diffusion_stage_ids if sid in per_stage]
         if not _current_tags and not per_stage:
             _current_tags = set(getattr(self, "_sleeping_tags", set()))
         if tags is None:

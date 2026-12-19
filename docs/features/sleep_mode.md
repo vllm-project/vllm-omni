@@ -35,6 +35,19 @@ Omni Sleep Mode is optimized for high-performance computing backends:
 * **Memory Considerations**: System RAM must be sufficient to hold offloaded weights during sleep.
 * **TP Support**: Tensor Parallel groups synchronize sleep/wake transitions across all workers.
 
+### Recovering an interrupted AR sleep
+
+Cancelling a manual `AsyncOmni.sleep()` call leaves a dispatched AR sleep RPC running.
+On a live engine, `wake_up()` waits for sleep to finish recording both AR and diffusion
+state, including any remaining AR RPC. If sleep failed, stages whose
+replicas all report awake need no wake RPC. After level 1, wake any remaining targets and
+call `resume_generation()` explicitly to reopen admission, even if wake returned no ACKs.
+
+Use level 1 for recoverable offload. After level 2, a sleeping replica or an unavailable
+status check can mean weights were discarded. In that case the default wake restriction
+still applies and the engine may need to be restarted. Fatal worker errors also require
+engine recovery.
+
 ### Quiescing a busy diffusion stage: `pause_generation(mode="keep")`
 
 `sleep()` on a diffusion stage is a worker-level RPC: it offloads memory but does not stop the

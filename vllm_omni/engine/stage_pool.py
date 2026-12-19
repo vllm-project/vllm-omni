@@ -2416,6 +2416,13 @@ class StagePool:
                 "error": f"stage {self.stage_id} replica {replica_id} is not attached",
             }
         try:
+            if self.stage_type != "diffusion" and method == "ar_sleep_status":
+                # The public is_sleeping collective is worker-facing. Recovery
+                # needs EngineCore's view, including scheduler pause state.
+                probe = getattr(client, "is_sleeping_async", None)
+                if not callable(probe):
+                    return {"supported": False, "error": "EngineCore sleep status unavailable"}
+                return await asyncio.wait_for(probe(), timeout=timeout)
             if self.stage_type != "diffusion" and method in self._ENGINE_CORE_CONTROL_ASYNC_METHODS:
                 client_method = getattr(client, f"{method}_async", None)
                 if callable(client_method):

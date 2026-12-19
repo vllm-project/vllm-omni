@@ -67,6 +67,22 @@ def test_collective_rpc_unrelated_async_helper_uses_collective_path():
 
 
 @pytest.mark.cpu
+def test_ar_sleep_status_uses_engine_core_without_worker_fallback():
+    async def run() -> None:
+        probe = AsyncMock(return_value=False)
+        pool, client = _make_pool(is_sleeping_async=probe)
+        assert await pool.collective_rpc(0, "ar_sleep_status", timeout=1) is False
+        probe.assert_awaited_once_with()
+        probe.side_effect = RuntimeError("unavailable")
+        assert (await pool.collective_rpc(0, "ar_sleep_status"))["supported"] is False
+        del client.is_sleeping_async
+        assert (await pool.collective_rpc(0, "ar_sleep_status"))["supported"] is False
+        client.collective_rpc_async.assert_not_awaited()
+
+    asyncio.run(run())
+
+
+@pytest.mark.cpu
 def test_collective_rpc_control_helper_honors_timeout():
     async def run() -> None:
         async def slow_sleep(*_args, **_kwargs):

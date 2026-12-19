@@ -255,6 +255,13 @@ each affected offline or serving entrypoint. Sleep must wait for in-flight
 `generate()` admission before EngineCore offload; `wake_up` does not resume
 admission — callers must `resume_generation()`. Sleeping tags are tracked per
 stage so `wake_up(stage_ids=[0])` does not skip a later `wake_up(stage_ids=[1])`.
+Keep the manual AR sleep RPC alive across caller cancellation. Wake waits for
+the full sleep operation, including diffusion acknowledgements and any AR
+RPC left running by cancellation, before reading the per-stage tags. On failure, omit a stage
+only when every responding EngineCore explicitly reports it awake and at least
+one reply was received. Unknown state retains the recovery targets and the
+level-2 restriction if weights may have been discarded. Automatic idle sleep
+keeps its own transition task and timeout.
 Streaming input pumps take an admission slot immediately before each EngineCore
 ADD or update, not while waiting for the next client chunk. Frontend abort
 keeps `request_states` until `generate()` consumes the terminal output.
