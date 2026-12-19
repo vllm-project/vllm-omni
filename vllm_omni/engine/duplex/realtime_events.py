@@ -39,6 +39,7 @@ from vllm_omni.engine.duplex.commands import (
     DeleteItem,
     TruncateItem,
 )
+from vllm_omni.engine.duplex.config import DuplexConfigError
 from vllm_omni.engine.duplex.events import (
     AudioDelta,
     AudioDone,
@@ -81,7 +82,9 @@ from vllm_omni.engine.duplex.events import (
 )
 from vllm_omni.engine.duplex.realtime_commands import build_append_audio
 from vllm_omni.protocol.duplex import (
+    PCM16OutputStream,
     RealtimeInputDefaults,
+    RealtimeProtocolError,
     apply_realtime_session_defaults,
     convert_output_audio,
     copy_realtime_input_hints,
@@ -110,6 +113,7 @@ def _int_or(value: object, default: int = 0) -> int:
 @dataclass(slots=True)
 class _ResponseProjection:
     item_id: str
+    pcm16_stream: PCM16OutputStream = field(default_factory=PCM16OutputStream)
     transcript_parts: list[str] = field(default_factory=list)
     text_parts: list[str] = field(default_factory=list)
     audio_duration_ms: int | None = None
@@ -175,7 +179,10 @@ class RealtimeProjectionState:
     # ---- session defaults ----
 
     def apply_session_defaults(self, session_payload: Mapping[str, object]) -> None:
-        self.defaults = apply_realtime_session_defaults(self.defaults, session_payload)
+        try:
+            self.defaults = apply_realtime_session_defaults(self.defaults, session_payload, validate_output_rate=True)
+        except RealtimeProtocolError as exc:
+            raise DuplexConfigError(str(exc), code=exc.code) from exc
 
     @property
     def input_audio_format(self) -> str:
@@ -546,6 +553,33 @@ def _response_speak_metadata(event: Mapping[str, object]) -> dict[str, object]:
     return {key: event[key] for key in ("session_id", "epoch", "model_speak", "vllm_omni") if key in event}
 
 
+def _flush_pcm16(
+    projection: _ResponseProjection, response_id: object, event: Mapping[str, object]
+) -> list[DuplexEvent]:
+    resampler = projection.pcm16_stream.resampler
+    if resampler is None:
+        return []
+    tail = projection.pcm16_stream.flush()
+    if not tail:
+        return []
+    projection.audio_delta_emitted = True
+    metadata = {key: event[key] for key in ("session_id", "epoch", "playback") if key in event}
+    if projection.audio_duration_ms is not None:
+        metadata["audio_duration_ms"] = projection.audio_duration_ms
+    rid = _str_or_none(response_id)
+    return [
+        AudioDelta(
+            response_id=rid,
+            item_id=projection.item_id,
+            delta=tail,
+            format=projection.pcm16_stream.target_fmt,
+            sample_rate_hz=resampler.target_rate,
+            metadata=metadata or None,
+        ),
+        TranscriptDelta(response_id=rid, item_id=projection.item_id),
+    ]
+
+
 def _realtime_audio_delta_events(
     state: RealtimeProjectionState,
     event: Mapping[str, object],
@@ -555,20 +589,30 @@ def _realtime_audio_delta_events(
     item_id = _response_item_id(state, response_id)
     fmt, format_rate = parse_realtime_audio_format(event.get("format", "wav"))
     source_fmt = realtime_output_format(fmt)
-    source_sample_rate_hz = event.get("sample_rate_hz") or format_rate
-    target_sample_rate_hz = (
-        state.output_sample_rate_hz if state.output_audio_format in {"g711_ulaw", "g711_alaw"} else None
-    )
+    rate = event.get("sample_rate_hz") or format_rate
+    source_sample_rate_hz = int(rate) if isinstance(rate, int | float) else None
+    projection = _response_state(state, response_id)
+    events: list[DuplexEvent] = []
+    if projection is not None:
+        if projection.pcm16_stream.needs_flush(
+            source_fmt, source_sample_rate_hz, state.output_audio_format, state.output_sample_rate_hz
+        ):
+            events.extend(_flush_pcm16(projection, response_id, event))
+        _remember_response_audio_metadata(state, response_id, event)
     audio, fmt, converted_sample_rate_hz = convert_output_audio(
         audio,
         source_fmt=source_fmt,
         target_fmt=state.output_audio_format,
-        source_sample_rate_hz=(int(source_sample_rate_hz) if isinstance(source_sample_rate_hz, int | float) else None),
-        target_sample_rate_hz=target_sample_rate_hz,
+        source_sample_rate_hz=source_sample_rate_hz,
+        target_sample_rate_hz=state.output_sample_rate_hz,
+        pcm16_stream=projection.pcm16_stream if projection is not None else None,
+        final=event.get("end_of_turn") is True,
     )
+    if not audio:
+        return events
     sample_rate_hz = (
         converted_sample_rate_hz
-        if fmt in {"g711_ulaw", "g711_alaw"}
+        if fmt in {"g711_ulaw", "g711_alaw", "pcm16"}
         else event.get("sample_rate_hz") or format_rate or state.output_sample_rate_hz
     )
     metadata: dict[str, object] = {}
@@ -581,11 +625,8 @@ def _realtime_audio_delta_events(
     marks = event.get("audio_text_marks")
     if isinstance(marks, list):
         metadata["audio_text_marks"] = marks
-    projection = _response_state(state, response_id)
     if projection is not None:
         projection.audio_delta_emitted = True
-        _remember_response_audio_metadata(state, response_id, event)
-    events: list[DuplexEvent] = []
     if projection is not None and not projection.speak_emitted and metadata.get("model_speak") is True:
         projection.speak_emitted = True
         events.append(
@@ -604,9 +645,7 @@ def _realtime_audio_delta_events(
     return events
 
 
-def _realtime_audio_done_events(
-    state: RealtimeProjectionState, event: Mapping[str, object], response_id: object
-) -> list[DuplexEvent]:
+def _realtime_audio_done_events(state: RealtimeProjectionState, response_id: object) -> list[DuplexEvent]:
     item_id = _response_item_id(state, response_id)
     projection = _response_state(state, response_id)
     transcript = projection.transcript if projection is not None else ""
@@ -665,6 +704,11 @@ def _realtime_response_terminal_events(
     transcript = projection.transcript if projection is not None else ""
     rid = _str_or_none(response_id)
     events: list[DuplexEvent] = []
+    has_stream = projection is not None and projection.pcm16_stream.resampler is not None
+    if projection is not None and has_stream and status not in ("cancelled", "failed"):
+        events.extend(_flush_pcm16(projection, response_id, event))
+    if event.get("type") != "response.output_item.done" or has_stream:
+        events.extend(_realtime_audio_done_events(state, response_id))
     if projection is not None and projection.audio_part_added and not projection.audio_part_done:
         projection.audio_part_done = True
         events.append(
@@ -811,22 +855,28 @@ def realtime_session_payload(state: RealtimeProjectionState, session: object) ->
     payload.setdefault("output_audio_format", state.output_audio_format)
     payload.setdefault("modalities", payload.get("modalities") or ["text", "audio"])
     payload.setdefault("output_modalities", payload.get("output_modalities") or payload.get("modalities"))
-    payload.setdefault(
-        "audio",
-        {
+    audio = payload.get("audio")
+    if not isinstance(audio, Mapping):
+        audio = {
             "input": {
                 "format": realtime_audio_format_object(
                     state.input_audio_format, sample_rate_hz=state.input_sample_rate_hz
                 ),
                 "sample_rate_hz": state.input_sample_rate_hz,
             },
-            "output": {
-                "format": realtime_audio_format_object(
-                    state.output_audio_format, sample_rate_hz=state.output_sample_rate_hz
-                ),
-            },
-        },
-    )
+        }
+    raw_output = audio.get("output")
+    output = dict(raw_output) if isinstance(raw_output, Mapping) else {}
+    rate = state.output_sample_rate_hz
+    rate_keys = output.keys() & {"sample_rate_hz", "sample_rate"}
+    if "format" in output or not rate_keys:
+        output["format"] = realtime_audio_format_object(state.output_audio_format, sample_rate_hz=rate)
+    for key in rate_keys:
+        if rate is None:
+            del output[key]
+        else:
+            output[key] = rate
+    payload["audio"] = {**audio, "output": output}
     payload.setdefault("turn_detection", payload.get("turn_detection"))
     payload.setdefault("input_audio_transcription", payload.get("input_audio_transcription"))
     payload.setdefault("tracing", payload.get("tracing"))
@@ -941,7 +991,7 @@ def _project(state: RealtimeProjectionState, event: dict[str, object]) -> list[D
             events.extend(_realtime_audio_delta_events(state, event, response_id, audio))
         text = event.get("text")
         has_text = isinstance(text, str) and bool(text)
-        has_audio_delta = isinstance(audio, str) and bool(audio)
+        has_audio_delta = bool(events) and isinstance(events[-1], AudioDelta)
         if has_text:
             _append_response_transcript(state, response_id, cast("str", text))
         # Keep the audio.delta + transcript.delta pair invariant even for
@@ -956,7 +1006,6 @@ def _project(state: RealtimeProjectionState, event: dict[str, object]) -> list[D
                 )
             )
         if event.get("end_of_turn") is True:
-            events.extend(_realtime_audio_done_events(state, event, response_id))
             events.extend(
                 _realtime_response_terminal_events(
                     state,
@@ -992,12 +1041,9 @@ def _project(state: RealtimeProjectionState, event: dict[str, object]) -> list[D
             if isinstance(event.get("status_details"), dict)
             else None
         )
-        return [
-            *_realtime_audio_done_events(state, event, response_id),
-            *_realtime_response_terminal_events(
-                state, event, response_id, status=status, status_details=status_details
-            ),
-        ]
+        return _realtime_response_terminal_events(
+            state, event, response_id, status=status, status_details=status_details
+        )
     if event_type == "input.transcribed":
         transcript = event.get("transcript")
         if not isinstance(transcript, str) or not transcript.strip():
@@ -1094,7 +1140,6 @@ def _project(state: RealtimeProjectionState, event: dict[str, object]) -> list[D
             item_id = _response_item_id(state, response_id)
             committed_audio_ms = max(0, int(committed_ms))
             _record_item_truncation_cursor(state, item_id, 0, committed_audio_ms)
-        events.extend(_realtime_audio_done_events(state, event, response_id))
         events.extend(
             _realtime_response_terminal_events(
                 state,
