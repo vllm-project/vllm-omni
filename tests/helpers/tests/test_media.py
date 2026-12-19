@@ -5,7 +5,8 @@ import sys
 from concurrent.futures.process import BrokenProcessPool
 from contextlib import nullcontext
 from multiprocessing.context import BaseContext
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
+from unittest.mock import patch
 
 import numpy as np
 import pytest
@@ -14,6 +15,41 @@ import soundfile as sf
 from tests.helpers import media
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
+
+FAKE_WHISPER_DEVICE = "fake_device:0"
+
+
+def _assert_whisper_worker_uses_parent_device_without_omni() -> None:
+    """Ensure that the spawned child process doesn't need to import omni."""
+    activated_devices: list[str] = []
+    # Fake device module, which we will patch to torch to keep things device agnostic
+    device_module = SimpleNamespace(
+        set_device=activated_devices.append,
+        memory_reserved=lambda index: 2 * 1024**3 if index == 0 else 0,
+    )
+
+    # Define a fake model into the Whisper package to keep this small and atomic
+    class FakeModel:
+        def transcribe(self, *_args, **_kwargs):
+            return {"text": "London"}
+
+    whisper_module = ModuleType("whisper")
+    setattr(whisper_module, "load_model", lambda _size, device=None: FakeModel())
+
+    # Run the fake transcription and ensure we see the right patched info
+    # Note that we also patch the serialize download util to avoid touching the real disk lock
+    with (
+        patch.object(media.torch, "get_device_module", return_value=device_module),
+        patch.object(media, "_serialize_whisper_model_download", return_value=nullcontext()),
+        patch.dict(sys.modules, {"whisper": whisper_module}),
+    ):
+        result = media._whisper_transcribe_in_current_process("unused.wav")
+    assert result == ("London", FAKE_WHISPER_DEVICE, 2.0)
+    assert activated_devices == [FAKE_WHISPER_DEVICE]
+
+    # Ensure that nothing from Omni is imported, since this is slow
+    omni_modules = sorted(name for name in sys.modules if name.partition(".")[0] == "vllm_omni")
+    assert not omni_modules, "spawned worker imports vllm_omni modules"
 
 
 def test_preprocess_text_normalizes_spoken_kilohertz():
@@ -38,12 +74,8 @@ def _stub_transcribe(monkeypatch) -> dict:
         "whisper",
         SimpleNamespace(load_model=lambda size, device=None: FakeModel()),
     )
-    # Keep the unit test off the accelerator probe so it stays hermetic.
-    monkeypatch.setitem(
-        sys.modules,
-        "vllm_omni.platforms",
-        SimpleNamespace(current_omni_platform=SimpleNamespace(is_available=lambda: False)),
-    )
+    # The worker doesn't do any probing, and just sets the device, so it should not import omni
+    monkeypatch.setitem(sys.modules, "vllm_omni", None)
     monkeypatch.setattr(media, "_serialize_whisper_model_download", lambda _model_size: nullcontext())
     return captured
 
@@ -70,7 +102,7 @@ def test_transcribe_defaults_to_auto_language(monkeypatch):
 def test_transcribe_uses_seeded_temperature_fallback_when_requested(monkeypatch):
     captured = _stub_transcribe(monkeypatch)
     seeds: list[int] = []
-    monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(manual_seed=seeds.append))
+    monkeypatch.setattr(media.torch, "manual_seed", seeds.append)
 
     media._whisper_transcribe_in_current_process(
         "/tmp/does-not-matter.wav",
@@ -125,6 +157,7 @@ def _patch_executors(monkeypatch, outcomes_per_executor=()) -> list[_FakeExecuto
         return executor
 
     monkeypatch.setattr(media.concurrent.futures, "ProcessPoolExecutor", factory)
+    monkeypatch.setattr(media, "_select_whisper_device", lambda: FAKE_WHISPER_DEVICE)
     return created
 
 
@@ -133,12 +166,12 @@ def _reset_transcriber_singletons():
     """The worker and its model cache are module-level state; do not leak them across tests."""
     media.release_audio_transcriber()
     media._WHISPER_MODELS.clear()
-    media._WHISPER_LOADED_DEVICE = None
+    media._WHISPER_LOADED_DEVICE = "cpu"
     media._TRANSCRIBER_RESERVED_GIB = 0.0
     yield
     media.release_audio_transcriber()
     media._WHISPER_MODELS.clear()
-    media._WHISPER_LOADED_DEVICE = None
+    media._WHISPER_LOADED_DEVICE = "cpu"
     media._TRANSCRIBER_RESERVED_GIB = 0.0
 
 
@@ -168,7 +201,6 @@ def test_select_whisper_device_by_available_memory(
         get_device_count=lambda: len(free_memory_by_device),
         get_torch_device=lambda index: f"cuda:{index}",
         get_free_memory=get_free_memory,
-        set_device=lambda device: None,
     )
     monkeypatch.setitem(
         sys.modules,
@@ -224,9 +256,22 @@ def test_parent_reuses_one_spawned_worker_across_calls(monkeypatch):
     assert len(created) == 1
     assert len(created[0].submitted) == 2
     assert created[0].init_kwargs["max_workers"] == 1
+    assert created[0].init_kwargs["initializer"] is media._init_whisper_worker
+    assert created[0].init_kwargs["initargs"] == (FAKE_WHISPER_DEVICE,)
     mp_context = created[0].init_kwargs["mp_context"]
     assert isinstance(mp_context, BaseContext)
     assert mp_context.get_start_method() == "spawn"
+
+
+def test_spawned_whisper_worker_uses_parent_device_without_omni(monkeypatch):
+    """Ensure that _whisper_transcribe_in_current_process doesn't import omni."""
+    # Unset backend autoload since we use a fake device name to avoid confusion
+    monkeypatch.setattr(media, "_select_whisper_device", lambda: FAKE_WHISPER_DEVICE)
+    monkeypatch.delenv("TORCH_DEVICE_BACKEND_AUTOLOAD", raising=False)
+
+    # Run the patched wrapper around transcribe in proc that validates omni isn't needed
+    transcriber = media._get_transcriber()
+    transcriber.submit(_assert_whisper_worker_uses_parent_device_without_omni).result(timeout=60)
 
 
 def test_release_forces_a_new_process_pool(monkeypatch):
@@ -253,11 +298,6 @@ def test_worker_loads_each_model_size_once(monkeypatch):
         return FakeModel()
 
     monkeypatch.setitem(sys.modules, "whisper", SimpleNamespace(load_model=load_model))
-    monkeypatch.setitem(
-        sys.modules,
-        "vllm_omni.platforms",
-        SimpleNamespace(current_omni_platform=SimpleNamespace(is_available=lambda: False)),
-    )
     monkeypatch.setattr(media, "_serialize_whisper_model_download", lambda model_size: nullcontext())
 
     media._whisper_transcribe_in_current_process("/tmp/a.wav", "small")
@@ -385,25 +425,13 @@ def test_whisper_unknown_size_uses_measured_reserved(monkeypatch):
     assert media.whisper_resident_vram_gib() == pytest.approx(3.0)
 
 
-def test_later_whisper_sizes_reuse_the_first_selected_device(monkeypatch):
-    selected: list[str] = []
+def test_disabled_backend_autoload_is_explained(monkeypatch):
+    """Ensure disabling backend autoload & passing a device that's OOT/not a torch attr raises"""
+    monkeypatch.setattr(media, "torch", SimpleNamespace())
+    monkeypatch.setenv("TORCH_DEVICE_BACKEND_AUTOLOAD", "0")
 
-    def fake_model(_size, device=None):
-        return SimpleNamespace(transcribe=lambda *_a, **_k: {"text": "x"})
-
-    def select_device() -> str:
-        selected.append("cuda:1")
-        return "cuda:1"
-
-    monkeypatch.setattr(media, "_select_whisper_device", select_device)
-    monkeypatch.setitem(sys.modules, "whisper", SimpleNamespace(load_model=fake_model))
-    monkeypatch.setattr(media, "_serialize_whisper_model_download", lambda model_size: nullcontext())
-
-    text, device, _reserved = media._whisper_transcribe_in_current_process("/tmp/a.wav", "small")
-    assert (text, device) == ("x", "cuda:1")
-    media._whisper_transcribe_in_current_process("/tmp/b.wav", "large-v3")
-    assert selected == ["cuda:1"]
-    assert media._WHISPER_LOADED_DEVICE == "cuda:1"
+    with pytest.raises(RuntimeError, match="TORCH_DEVICE_BACKEND_AUTOLOAD"):
+        media._activate_whisper_device("unregistered:0")
 
 
 def test_cleanup_whisper_allowance_is_zero_on_cpu(monkeypatch):
