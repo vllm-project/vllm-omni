@@ -20,6 +20,9 @@ logger = init_logger(__name__)
 class GlmTTSAdapter(ARTTSAdapter):
     stage_keys = frozenset({"glm_tts"})
     name = "glm_tts"
+    # The default budget scales with text length, so a length finish means
+    # generation reached the budget before the model ended the speech.
+    reports_length_truncation = True
 
     def __init__(self, ctx) -> None:
         super().__init__(ctx)
