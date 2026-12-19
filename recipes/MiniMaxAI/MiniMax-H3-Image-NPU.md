@@ -103,10 +103,14 @@ best aligned with the reference.
 
 ## Checkpoint
 
-The repository does **not** contain the text encoder. `model_index.json`
-names `MiniMaxAI/MiniMax-H3`, subfolder `text_encoder` (about 62 GiB). Fetch
-the image release and either let the loader download the encoder, or reuse a
-MiniMax-H3 checkpoint that is already on the host:
+The published release already ships a complete `text_encoder/` (14 BF16
+shards plus tokenizer/processor config, the same Qwen3-VL weights
+`MiniMax-H3` uses). `_resolve_text_encoder_root`
+(`vllm_omni/diffusion/models/minimax_h3/pipeline_minimax_h3_image.py:585-603`)
+checks `<MODEL>/text_encoder/` first and only falls back to the external
+`MiniMaxAI/MiniMax-H3` repository `model_index.json` still names when that
+directory is absent. A full `modelscope download` or `hf download` of the
+image repo needs no extra step:
 
 ```bash
 export MODEL=/path/to/MiniMax-H3-Image
@@ -114,9 +118,14 @@ export MODEL=/path/to/MiniMax-H3-Image
 # ModelScope (CN networks). `--max-workers` uses a hyphen.
 modelscope download --model MiniMax/MiniMax-H3-Image \
   --local_dir "${MODEL}" --max-workers 8
+```
 
-# Reuse the H3 video checkpoint's text encoder instead of downloading 62 GiB.
-# The pipeline prefers <MODEL>/text_encoder/ when it exists.
+The symlink below is only for a partial download that skipped
+`text_encoder/` to avoid a second ~62 GiB copy when a MiniMax-H3 checkout is
+already on the host:
+
+```bash
+# Only if text_encoder/ was excluded from the download above.
 ln -sfn /path/to/MiniMax-H3/FL2VA/text_encoder "${MODEL}/text_encoder"
 ```
 
@@ -130,7 +139,7 @@ MiniMax-H3-Image/
 ├── processor/  tokenizer/          # Qwen3-VL tokenizer and processor
 ├── transformer/                    # DiT, 12 shards, BF16, about 61.7 GiB
 ├── vae/                            # image VAE, FP32, about 2.2 GiB
-└── text_encoder -> ...             # reused Qwen3-VL (optional symlink)
+└── text_encoder/                   # bundled Qwen3-VL, 14 shards, about 62 GiB
 ```
 
 ## Environment
@@ -318,6 +327,8 @@ vllm serve "${MODEL}" --omni \
 Text-to-image:
 
 ```bash
+set -o pipefail
+
 curl -fsS http://127.0.0.1:18089/v1/images/generations \
   -H 'Content-Type: application/json' \
   -d '{
@@ -333,6 +344,7 @@ Image editing with one reference image:
 
 ```bash
 ASSETS=/path/to/MiniMax-H3-Image/examples
+set -o pipefail
 
 curl -fsS http://127.0.0.1:18089/v1/images/edits \
   -F 'model=MiniMaxAI/MiniMax-H3-Image' \
@@ -344,7 +356,9 @@ curl -fsS http://127.0.0.1:18089/v1/images/edits \
   | jq -er '.data[0].b64_json' | base64 -d > edit-4096.png
 ```
 
-`prompt=<file` reads the prompt from a file with the shell's redirect syntax.
+`prompt=<file` reads the prompt from a file: `<` inside a quoted `-F` value
+is curl's own form syntax for reading a field from a file, not a shell
+redirect (the value is a quoted argument, so the shell never sees a bare `<`).
 Repeat `-F image=@...` for up to nine references, in the order the prompt
 names them.
 
