@@ -79,12 +79,8 @@ On Intel XPU:
 
 - **Intel Xe3P**: `SAGE_ATTN_3` uses [DeepKLOX](https://github.com/intel/DeepKLOX)
   SageAttention V3 with two selectable variants:
-  - **Hybrid** (`variant="hybrid"`, the default; `deepklox.sageattn_v3_hybrid`):
-    MXFP4 Q/K and MXFP8 P/V, with head dimensions `128` or `256` (subject to
-    the head dimensions compiled into the installed DeepKLOX build).
-  - **Pure-MXFP4** (`variant="pure"`; `deepklox.sageattn_v3`): MXFP4 Q/K and
-    MXFP4 P/V, with head dimension `128` only. An optional `bf16_scores` flag
-    (default `false`) selects BF16 score accumulation instead of FP32 scores.
+    - **Hybrid** (`variant="hybrid"`, the default; `deepklox.sageattn_v3_hybrid`): MXFP4 Q/K and MXFP8 P/V, with head dimensions `128` or `256` (subject to the head dimensions compiled into the installed DeepKLOX build).
+    - **Pure-MXFP4** (`variant="pure"`; `deepklox.sageattn_v3`): MXFP4 Q/K and MXFP4 P/V, with head dimension `128` only. An optional `bf16_scores` flag (default `false`) selects BF16 score accumulation instead of FP32 scores.
 
   Both variants accept BF16 inputs with batch size `1`, MHA
   (`num_heads == num_kv_heads`), and non-causal attention, and support
