@@ -77,8 +77,8 @@ class PImageOSSQwen3VLEncoder(MiniMaxH3Qwen3VLEncoder):
     """MiniMax-H3's Qwen3-VL encoder wrapper, loading P-Image-OSS's text encoder.
 
     ``encode_ids`` returns ``[len(hidden_state_indices), num_tokens, hidden]``,
-    the stacked hidden states the text connector reads. Without text-encoder TP
-    the encoder runs on a single-rank group.
+    the stacked hidden states the text connector reads. The encoder always runs
+    on a single-rank group; text-encoder TP is not supported.
     """
 
     def __init__(
@@ -86,14 +86,10 @@ class PImageOSSQwen3VLEncoder(MiniMaxH3Qwen3VLEncoder):
         model_path: str,
         *,
         device: torch.device,
-        load_model: bool,
         hidden_state_indices: Sequence[int],
-        encoder_group: Any | None = None,
     ) -> None:
-        encoder_group = encoder_group or _SingleRankEncoderGroup(rank=0)
+        encoder_group = _SingleRankEncoderGroup(rank=0)
         super().__init__(model_path, device=device, load_model=False, encoder_group=encoder_group)
-        if not load_model:
-            return
 
         from transformers import Qwen3VLConfig
 

@@ -152,7 +152,6 @@ class PImageOSSPipeline(nn.Module, ProgressBarMixin):
         root = Path(model) if os.path.isdir(model) else self._download_root(model, od_config.revision)
         index = json.loads((root / "modular_model_index.json").read_text(encoding="utf-8"))
         self.sigmas = [float(sigma) for sigma in index["sample_sigmas"]]
-        MiniMaxH3Scheduler().set_timesteps(sigmas=self.sigmas)
         self.num_steps = len(self.sigmas) - 1
         connector_config = json.loads((root / "text_connector" / "config.json").read_text(encoding="utf-8"))
         hidden_state_indices = tuple(int(index) for index in connector_config["hidden_state_indices"])
@@ -174,7 +173,6 @@ class PImageOSSPipeline(nn.Module, ProgressBarMixin):
         self.text_encoder = PImageOSSQwen3VLEncoder(
             str(root / "text_encoder"),
             device=self.device,
-            load_model=True,
             hidden_state_indices=hidden_state_indices,
         )
         self.text_connector = PImageOSSTextConnector(

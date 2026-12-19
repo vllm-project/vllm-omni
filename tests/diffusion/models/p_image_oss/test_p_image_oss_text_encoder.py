@@ -69,7 +69,6 @@ def _build_encoder(monkeypatch: pytest.MonkeyPatch, config: Qwen3VLConfig) -> PI
     return PImageOSSQwen3VLEncoder(
         "unused",
         device=torch.device("cpu"),
-        load_model=True,
         hidden_state_indices=_INDICES,
     )
 
@@ -127,6 +126,5 @@ def test_rejects_indices_outside_the_layer_stack(monkeypatch, indices):
         PImageOSSQwen3VLEncoder(
             "unused",
             device=torch.device("cpu"),
-            load_model=True,
             hidden_state_indices=indices,
         )
