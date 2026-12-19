@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
+from itertools import pairwise
 from typing import Any
 
 import torch
@@ -12,6 +13,11 @@ from vllm_omni.diffusion.distributed.autoencoders.distributed_vae_executor impor
     DistributedVaeMixin,
     GridSpec,
     TileTask,
+)
+from vllm_omni.diffusion.distributed.autoencoders.spatial_tiling import (
+    merge_spatial_tiles,
+    split_spatial_tiles,
+    split_tile_frames,
 )
 from vllm_omni.diffusion.models.qwen_image_21.autoencoder_kl_qwenimage21 import (
     AutoencoderKLQwenImage21,
@@ -31,7 +37,7 @@ class DistributedAutoencoderKLQwenImage21(AutoencoderKLQwenImage21, DistributedV
 
     def tile_split(self, z: torch.Tensor) -> tuple[list[TileTask], GridSpec]:
         # mostly copy from AutoencoderKLQwenImage21.tiled_decode
-        _, _, num_frames, height, width = z.shape
+        _, _, _, height, width = z.shape
         sample_height = height * self.spatial_compression_ratio
         sample_width = width * self.spatial_compression_ratio
 
@@ -52,29 +58,14 @@ class DistributedAutoencoderKLQwenImage21(AutoencoderKLQwenImage21, DistributedV
         # Decoded cells contributed by one latent cell, before unpatchify.
         cells_per_latent = self.spatial_compression_ratio // (self.config.patch_size or 1)
         overlap_height = [
-            (starts_height[n] + tile_latent_min_height - starts_height[n + 1]) * cells_per_latent
-            for n in range(len(starts_height) - 1)
+            (start + tile_latent_min_height - following) * cells_per_latent
+            for start, following in pairwise(starts_height)
         ]
         overlap_width = [
-            (starts_width[n] + tile_latent_min_width - starts_width[n + 1]) * cells_per_latent
-            for n in range(len(starts_width) - 1)
+            (start + tile_latent_min_width - following) * cells_per_latent
+            for start, following in pairwise(starts_width)
         ]
 
-        tiletask_list: list[TileTask] = []
-        for i_index, i in enumerate(starts_height):
-            for j_index, j in enumerate(starts_width):
-                time_list = []
-                for k in range(num_frames):
-                    tile = z[:, :, k : k + 1, i : i + tile_latent_min_height, j : j + tile_latent_min_width]
-                    time_list.append(tile)
-                tiletask_list.append(
-                    TileTask(
-                        len(tiletask_list),
-                        (i_index, j_index),
-                        time_list,
-                        workload=time_list[0].shape[3] * time_list[0].shape[4],
-                    )
-                )
         tile_spec = {
             "sample_height": sample_height,
             "sample_width": sample_width,
@@ -84,13 +75,15 @@ class DistributedAutoencoderKLQwenImage21(AutoencoderKLQwenImage21, DistributedV
             "overlap_height": overlap_height,
             "overlap_width": overlap_width,
         }
-        grid_spec = GridSpec(
-            split_dims=(3, 4),
-            grid_shape=(len(starts_height), len(starts_width)),
+        tasks, grid_spec = split_spatial_tiles(
+            z,
+            tile_size=(tile_latent_min_height, tile_latent_min_width),
+            starts=(starts_height, starts_width),
             tile_spec=tile_spec,
             output_dtype=self.dtype,
         )
-        return tiletask_list, grid_spec
+        split_tile_frames(tasks)
+        return tasks, grid_spec
 
     def tile_exec(self, task: TileTask) -> torch.Tensor:
         """Decode a single latent tile into RGB space."""
@@ -106,37 +99,26 @@ class DistributedAutoencoderKLQwenImage21(AutoencoderKLQwenImage21, DistributedV
 
     def tile_merge(self, coord_tensor_map: dict[tuple[int, ...], torch.Tensor], grid_spec: GridSpec) -> torch.Tensor:
         """Merge decoded tiles into a full image."""
-        grid_h, grid_w = grid_spec.grid_shape
         self.clear_cache()
+        spec = grid_spec.tile_spec
 
-        starts_height = grid_spec.tile_spec["starts_height"]
-        starts_width = grid_spec.tile_spec["starts_width"]
-        cells_per_latent = grid_spec.tile_spec["cells_per_latent"]
-        overlap_height = grid_spec.tile_spec["overlap_height"]
-        overlap_width = grid_spec.tile_spec["overlap_width"]
+        def keep_sizes(starts: list[int], output_size: int) -> list[int]:
+            edges = [start * spec["cells_per_latent"] for start in starts]
+            edges.append(output_size)
+            return [end - start for start, end in pairwise(edges)]
 
-        result_rows = []
-        for i in range(grid_h):
-            result_row = []
-            for j in range(grid_w):
-                tile = coord_tensor_map[(i, j)]
-                if i > 0:
-                    tile = self.blend_v(coord_tensor_map[(i - 1, j)], tile, overlap_height[i - 1])
-                if j > 0:
-                    tile = self.blend_h(coord_tensor_map[(i, j - 1)], tile, overlap_width[j - 1])
-                # A tile contributes up to the start of the next one; the trailing
-                # tile contributes the rest and is trimmed by the final crop.
-                keep_h = (
-                    (starts_height[i + 1] - starts_height[i]) * cells_per_latent if i + 1 < grid_h else tile.shape[-2]
-                )
-                keep_w = (
-                    (starts_width[j + 1] - starts_width[j]) * cells_per_latent if j + 1 < grid_w else tile.shape[-1]
-                )
-                result_row.append(tile[:, :, :, :keep_h, :keep_w])
-            result_rows.append(torch.cat(result_row, dim=-1))
-        dec = torch.cat(result_rows, dim=3)[
-            :, :, :, : grid_spec.tile_spec["sample_height"], : grid_spec.tile_spec["sample_width"]
-        ]
+        dec = merge_spatial_tiles(
+            coord_tensor_map,
+            grid_spec.grid_shape,
+            blend_v=self.blend_v,
+            blend_h=self.blend_h,
+            blend_extent=(spec["overlap_height"], spec["overlap_width"]),
+            keep_size=(
+                keep_sizes(spec["starts_height"], spec["sample_height"]),
+                keep_sizes(spec["starts_width"], spec["sample_width"]),
+            ),
+            output_size=(spec["sample_height"], spec["sample_width"]),
+        )
 
         if self.config.patch_size is not None:
             dec = _unpatchify(dec, patch_size=self.config.patch_size)

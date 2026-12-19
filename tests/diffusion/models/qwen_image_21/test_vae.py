@@ -119,7 +119,12 @@ def test_tiled_decode_output_shape_and_closeness():
     assert tiled.min() >= -1.0 and tiled.max() <= 1.0
 
 
-def test_distributed_tile_hooks_match_tiled_decode():
+@pytest.mark.parametrize(
+    ("latent_hw", "grid_hw"),
+    [((16, 16), (3, 3)), ((17, 19), (3, 3)), ((6, 17), (1, 3)), ((7, 6), (1, 1))],
+)
+@pytest.mark.parametrize("frames", [1, 3])
+def test_distributed_tile_hooks_match_tiled_decode(latent_hw, grid_hw, frames):
     """tile_split -> tile_exec -> tile_merge must reproduce tiled_decode exactly."""
     torch.manual_seed(0)
     vae = _make_vae()
@@ -138,18 +143,17 @@ def test_distributed_tile_hooks_match_tiled_decode():
     )
     distributed.load_state_dict(vae.state_dict())
 
-    z = torch.randn(1, 4, 1, 16, 16)
+    z = torch.randn(1, 4, frames, *latent_hw)
     with torch.no_grad():
         tiled = vae.tiled_decode(z, return_dict=False)[0]
 
         tasks, grid_spec = DistributedAutoencoderKLQwenImage21.tile_split(distributed, z)
-        # 16x16 latent, 8x8 latent tiles, stride 6 -> _tile_starts spreads the
-        # 8-cell span evenly: [0, 4, 8], so still 3 stops per axis.
-        assert len(tasks) == 9
-        assert grid_spec.grid_shape == (3, 3)
+        assert len(tasks) == math.prod(grid_hw)
+        assert grid_spec.grid_shape == grid_hw
         assert grid_spec.split_dims == (3, 4)
-        # Every tile carries all frames (T=1 for images).
-        assert all(len(task.tensor) == z.shape[2] for task in tasks)
+        for task in tasks:
+            assert len(task.tensor) == frames
+            assert all(frame.untyped_storage().data_ptr() == z.untyped_storage().data_ptr() for frame in task.tensor)
 
         coord_tensor_map = {task.grid_coord: distributed.tile_exec(task) for task in tasks}
         merged = distributed.tile_merge(coord_tensor_map, grid_spec)

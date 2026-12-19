@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
-from typing import Any
+from typing import Any, cast
 
 import torch
 from diffusers import AutoencoderKLLTX2Video
@@ -15,6 +15,7 @@ from vllm_omni.diffusion.distributed.autoencoders.distributed_vae_executor impor
     GridSpec,
     TileTask,
 )
+from vllm_omni.diffusion.distributed.autoencoders.spatial_tiling import merge_spatial_tiles, split_spatial_tiles
 
 logger = init_logger(__name__)
 
@@ -84,62 +85,36 @@ class DistributedAutoencoderKLLTX2Video(AutoencoderKLLTX2Video, DistributedVaeMi
         self.distributed_executor = LTX2VaeExecutor()
 
     def tile_split(self, z: torch.Tensor) -> tuple[list[TileTask], GridSpec]:
-        _, _, num_frames, height, width = z.shape
-        sample_height = height * self.spatial_compression_ratio
-        sample_width = width * self.spatial_compression_ratio
-
-        tile_latent_min_height = self.tile_sample_min_height // self.spatial_compression_ratio
-        tile_latent_min_width = self.tile_sample_min_width // self.spatial_compression_ratio
-        tile_latent_stride_height = self.tile_sample_stride_height // self.spatial_compression_ratio
-        tile_latent_stride_width = self.tile_sample_stride_width // self.spatial_compression_ratio
-        sample_num_frames = (num_frames - 1) * self.temporal_compression_ratio + 1
-        output_channels = int(getattr(getattr(self, "config", None), "out_channels", 3))
-
-        tiletask_list = []
-        tile_output_shapes = {}
-        for i in range(0, height, tile_latent_stride_height):
-            for j in range(0, width, tile_latent_stride_width):
-                tile = z[:, :, :num_frames, i : i + tile_latent_min_height, j : j + tile_latent_min_width]
-                tile_id = len(tiletask_list)
-                tile_output_shapes[tile_id] = (
-                    z.shape[0],
-                    output_channels,
-                    sample_num_frames,
-                    tile.shape[3] * self.spatial_compression_ratio,
-                    tile.shape[4] * self.spatial_compression_ratio,
-                )
-                tiletask_list.append(
-                    TileTask(
-                        tile_id,
-                        (i // tile_latent_stride_height, j // tile_latent_stride_width),
-                        tile,
-                        workload=tile.shape[2] * tile.shape[3] * tile.shape[4],
-                    )
-                )
-
-        tile_spec = {
-            "sample_height": sample_height,
-            "sample_width": sample_width,
-            "blend_height": self.tile_sample_min_height - self.tile_sample_stride_height,
-            "blend_width": self.tile_sample_min_width - self.tile_sample_stride_width,
-            "tile_sample_stride_height": self.tile_sample_stride_height,
-            "tile_sample_stride_width": self.tile_sample_stride_width,
-            "max_tile_output_shape": (
-                z.shape[0],
-                output_channels,
-                sample_num_frames,
-                self.tile_sample_min_height,
-                self.tile_sample_min_width,
-            ),
-            "tile_output_shapes": tile_output_shapes,
-        }
-        grid_spec = GridSpec(
-            split_dims=(3, 4),
-            grid_shape=(tiletask_list[-1].grid_coord[0] + 1, tiletask_list[-1].grid_coord[1] + 1),
-            tile_spec=tile_spec,
+        batch_size, _, num_frames, height, width = z.shape
+        ratio = self.spatial_compression_ratio
+        tasks, grid_spec = split_spatial_tiles(
+            z,
+            tile_size=(self.tile_sample_min_height // ratio, self.tile_sample_min_width // ratio),
+            stride=(self.tile_sample_stride_height // ratio, self.tile_sample_stride_width // ratio),
+            tile_spec={
+                "sample_height": height * ratio,
+                "sample_width": width * ratio,
+                "blend_height": self.tile_sample_min_height - self.tile_sample_stride_height,
+                "blend_width": self.tile_sample_min_width - self.tile_sample_stride_width,
+                "tile_sample_stride_height": self.tile_sample_stride_height,
+                "tile_sample_stride_width": self.tile_sample_stride_width,
+            },
             output_dtype=self.dtype,
         )
-        return tiletask_list, grid_spec
+
+        output_channels = int(getattr(getattr(self, "config", None), "out_channels", 3))
+        output_frames = (num_frames - 1) * self.temporal_compression_ratio + 1
+        output_prefix = (batch_size, output_channels, output_frames)
+        tile_output_shapes = {}
+        for task in tasks:
+            tile_height, tile_width = cast(torch.Tensor, task.tensor).shape[-2:]
+            task.workload *= num_frames
+            tile_output_shapes[task.tile_id] = (*output_prefix, tile_height * ratio, tile_width * ratio)
+        grid_spec.tile_spec.update(
+            max_tile_output_shape=(*output_prefix, self.tile_sample_min_height, self.tile_sample_min_width),
+            tile_output_shapes=tile_output_shapes,
+        )
+        return tasks, grid_spec
 
     def tile_exec(
         self,
@@ -152,35 +127,19 @@ class DistributedAutoencoderKLLTX2Video(AutoencoderKLLTX2Video, DistributedVaeMi
         return self.decoder(task.tensor, temb, causal=causal)
 
     def tile_merge(self, coord_tensor_map: dict[tuple[int, ...], torch.Tensor], grid_spec: GridSpec) -> torch.Tensor:
-        grid_h, grid_w = grid_spec.grid_shape
-        result_rows = []
-
         if hasattr(self, "clear_cache"):
             self.clear_cache()
 
-        for i in range(grid_h):
-            result_row = []
-            for j in range(grid_w):
-                tile = coord_tensor_map[(i, j)]
-                if i > 0:
-                    tile = self.blend_v(coord_tensor_map[(i - 1, j)], tile, grid_spec.tile_spec["blend_height"])
-                if j > 0:
-                    tile = self.blend_h(coord_tensor_map[(i, j - 1)], tile, grid_spec.tile_spec["blend_width"])
-                result_row.append(
-                    tile[
-                        :,
-                        :,
-                        :,
-                        : grid_spec.tile_spec["tile_sample_stride_height"],
-                        : grid_spec.tile_spec["tile_sample_stride_width"],
-                    ]
-                )
-            result_rows.append(torch.cat(result_row, dim=-1))
-
-        dec = torch.cat(result_rows, dim=3)[
-            :, :, :, : grid_spec.tile_spec["sample_height"], : grid_spec.tile_spec["sample_width"]
-        ]
-        return dec
+        spec = grid_spec.tile_spec
+        return merge_spatial_tiles(
+            coord_tensor_map,
+            grid_spec.grid_shape,
+            blend_v=self.blend_v,
+            blend_h=self.blend_h,
+            blend_extent=(spec["blend_height"], spec["blend_width"]),
+            keep_size=(spec["tile_sample_stride_height"], spec["tile_sample_stride_width"]),
+            output_size=(spec["sample_height"], spec["sample_width"]),
+        )
 
     def tiled_decode(
         self,
