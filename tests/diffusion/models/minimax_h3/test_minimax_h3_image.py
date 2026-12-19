@@ -663,6 +663,97 @@ def test_offloaded_text_encoder_is_released_after_the_encode(monkeypatch, offloa
     assert pipe.text_encoder.calls == (["load", "encode", "offload"] if offloaded else ["load", "encode"])
 
 
+class _HookableRecordingEncoder(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.weight = torch.nn.Parameter(torch.zeros(1))
+        self.calls: list[str] = []
+
+    def load_to_device(self):
+        self.calls.append("load")
+
+    def offload_to_cpu(self):
+        self.calls.append("offload")
+
+    def encode_ids(self, ids, **vision):
+        self.calls.append("encode")
+        return torch.zeros(ids.shape[0], 4, dtype=torch.bfloat16)
+
+    def forward(self, ids, **vision):
+        self.calls.append("forward")
+        return self.encode_ids(ids, **vision)
+
+
+def test_encode_text_triggers_sequential_offload_hook(monkeypatch):
+    from vllm_omni.diffusion.offloader import (
+        OffloadConfig,
+        OffloadStrategy,
+        has_sequential_offload_hook,
+        sequential_backend,
+    )
+    from vllm_omni.diffusion.offloader.sequential_backend import (
+        ModelLevelOffloadBackend,
+        SequentialOffloadHook,
+    )
+
+    pipe = h3i.MiniMaxH3ImagePipeline.__new__(h3i.MiniMaxH3ImagePipeline)
+    torch.nn.Module.__init__(pipe)
+    pipe.transformer = torch.nn.Linear(2, 2)
+    pipe.text_encoder = _HookableRecordingEncoder()
+    pipe.tokenizer = None
+    pipe._dit_rank = 0
+    pipe.text_encoder_tp_size = 1
+    pipe.device = torch.device("cpu")
+    monkeypatch.setattr(
+        h3i, "minimax_h3_image_presentation", lambda *a, **k: (torch.zeros(5, dtype=torch.long), torch.zeros(5), 3)
+    )
+    monkeypatch.setattr(h3i, "_broadcast_tensor", lambda tensor, **k: tensor)
+    monkeypatch.setattr(h3i.MiniMaxH3ImagePipeline, "_uses_manual_component_offload", lambda self, c: False)
+    monkeypatch.setattr(sequential_backend.current_omni_platform, "synchronize", lambda: None)
+    monkeypatch.setattr(sequential_backend.current_omni_platform, "get_free_memory", lambda: 0)
+
+    backend = ModelLevelOffloadBackend(
+        config=OffloadConfig(strategy=OffloadStrategy.MODEL_LEVEL, pin_cpu_memory=False),
+        device=torch.device("cpu"),
+    )
+    backend.enable(pipe)
+    assert getattr(pipe, "_model_cpu_offload_modules", None) is None
+    assert has_sequential_offload_hook(pipe.text_encoder)
+
+    events = pipe.text_encoder.calls
+    orig_to_cpu = SequentialOffloadHook._to_cpu
+    orig_to_gpu = SequentialOffloadHook._to_gpu
+
+    def _module_name(module: torch.nn.Module) -> str:
+        if module is pipe.transformer:
+            return "transformer"
+        if module is pipe.text_encoder:
+            return "text_encoder"
+        return type(module).__name__
+
+    def _recording_to_cpu(self, module: torch.nn.Module) -> None:
+        events.append(f"evict:{_module_name(module)}")
+        orig_to_cpu(self, module)
+
+    def _recording_to_gpu(self, module: torch.nn.Module) -> None:
+        events.append(f"load_to_device:{_module_name(module)}")
+        orig_to_gpu(self, module)
+
+    monkeypatch.setattr(SequentialOffloadHook, "_to_cpu", _recording_to_cpu)
+    monkeypatch.setattr(SequentialOffloadHook, "_to_gpu", _recording_to_gpu)
+
+    hidden, _ = pipe._encode_text("a prompt", [])
+    assert hidden.shape == (3, 4)
+    assert events == ["evict:transformer", "load_to_device:text_encoder", "forward", "encode"]
+
+    backend.disable()
+    assert not has_sequential_offload_hook(pipe.text_encoder)
+    events.clear()
+    hidden, _ = pipe._encode_text("a prompt", [])
+    assert hidden.shape == (3, 4)
+    assert events == ["load", "encode"]
+
+
 def test_reference_limit_matches_model_metadata():
     from vllm_omni.diffusion.model_metadata import get_diffusion_model_metadata
 
