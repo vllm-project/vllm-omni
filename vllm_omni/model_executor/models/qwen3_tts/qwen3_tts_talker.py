@@ -260,6 +260,16 @@ class Qwen3TTSTalkerForConditionalGeneration(nn.Module):
         self.stream_prime_pieces: dict[int, Any] = {}
         self.stream_sample_rate = 0
         self.stream_chunk_frames = 25
+        raw_ramp = extra.get("stream_chunk_ramp")
+        if isinstance(raw_ramp, (list, tuple)) and raw_ramp:
+            self.stream_chunk_ramp: tuple[int, ...] = tuple(int(x) for x in raw_ramp if int(x) > 0)
+        else:
+            self.stream_chunk_ramp = ()
+        if self.stream_first_audio and self.stream_chunk_ramp and self.stream_chunk_ramp[0] != 1:
+            raise ValueError(
+                "stream_chunk_ramp[0] must be 1 when talker_stream_first_audio is enabled, "
+                f"got {self.stream_chunk_ramp}"
+            )
         # The runners bypass only the outer whole-MTP graph when explicit
         # generators are present, so seeded requests can still share one raw
         # batched MTP call with independent per-row streams.
@@ -787,10 +797,10 @@ class Qwen3TTSTalkerForConditionalGeneration(nn.Module):
             },
         }
         if self.stream_decoder is not None:
-            # Filled per sampled row by the runner's eager MTP; token-major so
-            # each request's slice is its frames of this step.
+            # Sentinel placeholder replaced with compact [bsz, spf] PCM by
+            # MTPState._decode_stream so prefill steps avoid copying [num_tokens, spf].
             spf = int(self.stream_decoder.spf)
-            mm["model_outputs"] = torch.zeros((num_tokens, spf), dtype=torch.float32, device=hidden.device)
+            mm["model_outputs"] = torch.empty((0, spf), dtype=torch.float32, device=hidden.device)
             sr = torch.tensor(self.stream_sample_rate, dtype=torch.int32)
             mm["sr"] = [sr] * len(info_dicts)
         # Ref codes are stored by a first prefill and published by the output
