@@ -3,6 +3,7 @@
 
 """Checkpoint projection loading must avoid CPU QR and fail closed."""
 
+from collections import OrderedDict
 from dataclasses import dataclass, field
 
 import pytest
@@ -104,6 +105,7 @@ def _talker_loading(
     talker.config = _TalkerConfig()
     talker.vllm_config = _VllmConfig()
     talker._dtype = torch.float32
+    talker._cas_cache = OrderedDict()
     talker._speaker_name = "Aria"
     talker._use_native_backbone = False
     talker._native_guidance = False
