@@ -87,3 +87,26 @@ MINIMAX_H3_DECODE_PIPELINE = replace(
         ),
     ),
 )
+
+MINIMAX_H3_S0_ONLY_PIPELINE = PipelineConfig(
+    model_type="minimax_h3_s0_only",
+    default_deploy_config_name="minimax_h3_s0_only.yaml",
+    stage_cli_aliases={"text_encoder_tp_size": (0, "tensor_parallel_size")},
+    model_arch="MiniMaxH3StandaloneEncoder",
+    stages=(
+        replace(
+            MINIMAX_H3_PIPELINE.stages[0],
+            model_arch="MiniMaxH3StandaloneEncoder",
+            prompt_transform_func=f"{_PROCESSOR}.prepare_standalone_encoder_prompt",
+            custom_process_next_stage_input_func=None,
+            # Publish only the client keys the encoder declares
+            # (``omni_client_multimodal_output_keys``) through MRv2's
+            # client-key-only path: there is no downstream stage, so the
+            # pooler/inter-stage copy would only be serialized and discarded.
+            # The public output type remains ``latent``.
+            engine_output_type="text",
+            final_output=True,
+            final_output_type="latent",
+        ),
+    ),
+)
