@@ -600,16 +600,20 @@ curl -s http://localhost:8091/v1/videos/sync \
   pinned distilled sigma schedule (including FastH3) are rejected as well.
 - Interleaving images and videos in the upload list does not change the
   internal type-grouped order: the server splits `input_references` by media
-  kind and the encoder packs all image references before the video reference.
-  References of the same kind keep their upload order, which is what
-  `Picture 1`/`Video 1` in the prompt refer to.
-- Measured on Atlas 800I A2 (910B3, TP4), a 20-step Ref2VA request with one
-  image and one proxy video finished in 981.9 s instead of 1176.4 s (-16.5%)
+  kind and the encoder packs the video reference before all image references,
+  as for every Ref2VA request. References of the same kind keep their upload
+  order, which is what `Picture 1`/`Video 1` in the prompt refer to. The switch
+  locates the image rows by kind, so the layout after the switch is the same
+  image-only layout.
+- Measured on Atlas 800I A2 (910B3, TP4) while image references were still
+  packed ahead of the video, a 20-step Ref2VA request with one image and one
+  proxy video finished in 981.9 s instead of 1176.4 s (-16.5%)
   with an identical per-card memory profile; per-step time drops ≈24% after
   the switch.
-- `keep_steps=5` is the validated value for 20-step Ref2VA. Smaller values
-  still follow the macro timeline but can lose fine contact details: at
-  `keep_steps=3` the same benchmark kept the walk → stop → sit → groom
+- `keep_steps=5` is the value validated for 20-step Ref2VA under that
+  earlier order; it has not been re-validated with the video packed first.
+  Smaller values still follow the macro timeline but can lose fine contact
+  details: at `keep_steps=3` the same benchmark kept the walk → stop → sit → groom
   structure yet misplaced the tongue during the paw-lick close-up. The two
   measured points (keep_steps=3 and keep_steps=5) differ by only 4.3% in
   engine time, so there is little reason to go below 5.

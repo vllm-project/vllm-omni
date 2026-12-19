@@ -2928,16 +2928,9 @@ class MiniMaxH3Pipeline(
         base_branch = None
         base_cond_rows = None
         if keep_steps is not None:
-            # CodeVideoModel-style early-only video conditioning: build the
-            # image-only packed layout used after the leading keep_steps steps.
-            # Every visual condition draws its own noise from the same seed
-            # (see condition_noise.py), so slicing the image-row prefix of the
-            # full anchor reproduces an image-only anchor bit for bit.
             if task != "ref2va":
                 raise ValueError("keep_steps requires task ref2va")
             if guide_blocks:
-                # Guide rows pack ahead of the reference rows, so the prefix
-                # slice below would not isolate the image rows.
                 raise ValueError("keep_steps does not support timeline guides")
             if control_rows is not None:
                 # Control rows ride the branch's static kwargs and are indexed
@@ -2948,15 +2941,18 @@ class MiniMaxH3Pipeline(
             kinds = [str(block.get("kind")) for block in (ref_blocks or [])]
             n_images = kinds.count("image")
             if (
-                kinds != ["image"] * n_images + ["video"]
+                sorted(kinds) != ["image"] * n_images + ["video"]
                 or not visual_condition_shapes
                 or len(visual_condition_shapes) != len(kinds)
             ):
                 raise ValueError("keep_steps expects image reference(s) plus exactly one silent video reference")
-            image_shapes = [tuple(int(v) for v in shape) for shape in visual_condition_shapes[:n_images]]
-            shape_image_rows = sum(
-                int(shape[0]) * (int(shape[1]) // 2) * (int(shape[2]) // 2) for shape in image_shapes
-            )
+            video_index = kinds.index("video")
+            shapes = [tuple(int(v) for v in shape) for shape in visual_condition_shapes]
+            condition_rows = [shape[0] * (shape[1] // 2) * (shape[2] // 2) for shape in shapes]
+            image_shapes = [shape for kind, shape in zip(kinds, shapes) if kind == "image"]
+            video_start = sum(condition_rows[:video_index])
+            video_stop = video_start + condition_rows[video_index]
+            shape_image_rows = sum(condition_rows) - condition_rows[video_index]
             if visual_anchor is None or int(visual_anchor.shape[0]) <= shape_image_rows:
                 raise ValueError("keep_steps found no video reference rows to drop")
             base_ref_blocks = [
@@ -2985,14 +2981,12 @@ class MiniMaxH3Pipeline(
                 raise ValueError("base branch target row count differs from the full branch")
             if int(base_branch.audio_pos.shape[0]) != int(branch.audio_pos.shape[0]):
                 raise ValueError("keep_steps branches must share the same audio row layout")
-            # The anchor prefix must cover exactly the base layout's condition
-            # rows; derive the count from the layout and cross-check it against
-            # the shape arithmetic so a future packing change fails loudly
-            # instead of slicing the wrong prefix.
             base_image_rows = int((~base_branch.update_mask).sum())
             if base_image_rows != shape_image_rows:
                 raise ValueError("keep_steps image row count disagrees with the packed layout; the packer changed")
-            base_cond_rows = visual_anchor[:base_image_rows].to(device=self.device, dtype=torch.float32)
+            base_cond_rows = torch.cat((visual_anchor[:video_start], visual_anchor[video_stop:])).to(
+                device=self.device, dtype=torch.float32
+            )
 
         if locked_audio_rows is not None:
             expected = (2 * audio_t, 32)
@@ -3932,10 +3926,11 @@ class MiniMaxH3Pipeline(
         self,
         media: MiniMaxH3EncoderMediaInput,
     ) -> tuple[tuple[int, int, int], ...]:
-        shapes = [(1, int(image.shape[0]) // 16, int(image.shape[1]) // 16) for image in media.images]
+        shapes: list[tuple[int, int, int]] = []
         for video in media.videos:
             frames = np.asarray(video.detach().cpu().to(torch.uint8).contiguous().numpy())
             shapes.append(self.video_vae.predict_video_latent_shape(frames))
+        shapes.extend((1, int(image.shape[0]) // 16, int(image.shape[1]) // 16) for image in media.images)
         return tuple(shapes)
 
     def _normalize_keep_steps(
@@ -4631,12 +4626,9 @@ class MiniMaxH3Pipeline(
             if conditioning.audio_condition is not None or extra.get("audio_mode", "native") == "lock_source":
                 raise OmniClientError("MiniMax H3 keep_steps does not support audio references in this revision")
             if conditioning.guide_blocks:
-                # Guide rows pack ahead of the reference rows, so the
-                # image-row prefix slice that builds the base branch anchor
-                # would not isolate the image rows.
                 raise OmniClientError("MiniMax H3 keep_steps does not support timeline guides")
             kinds = [str(block.get("kind")) for block in conditioning.ref_blocks]
-            if kinds != ["image"] * kinds.count("image") + ["video"]:
+            if sorted(kinds) != ["image"] * kinds.count("image") + ["video"]:
                 raise OmniClientError(
                     "MiniMax H3 keep_steps expects image reference(s) plus exactly one silent video reference"
                 )

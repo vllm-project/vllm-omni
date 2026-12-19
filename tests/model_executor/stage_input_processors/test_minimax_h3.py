@@ -298,6 +298,41 @@ def test_prepare_ref2va_uses_separate_embedded_and_standalone_audio_budgets(monk
         assert media.audios[0][0].shape[-1] == 8 * sample_rate
 
 
+@pytest.mark.parametrize(
+    "request_order", [("image", "video", "audio"), ("video", "image", "audio"), ("audio", "image", "video")]
+)
+@pytest.mark.parametrize(
+    ("audio_mode", "labels"),
+    [
+        ("native", [("audio", 1), ("video", 1), ("image", 1), ("image", 2), ("audio", 2)]),
+        ("lock_source", [("audio", 1), ("video", 1), ("image", 1), ("image", 2)]),
+    ],
+)
+def test_prepare_ref2va_packs_videos_before_images(monkeypatch, request_order, audio_mode, labels):
+    from vllm_omni.model_executor.models.minimax_h3.encoder import MiniMaxH3Encoder
+
+    _mock_ref2va_video_with_audio(monkeypatch, duration_seconds=8.0)
+    references = {
+        "image": [Image.new("RGB", (256, 256), "red"), Image.new("RGB", (256, 256), "green")],
+        "video": "original.mp4",
+        "audio": (torch.full((8 * 16_000,), 0.5), 16_000),
+    }
+    multi_modal_data = {kind: references[kind] for kind in request_order}
+    sampling = OmniDiffusionSamplingParams(
+        height=256, width=448, num_frames=240, extra_args={"task": "ref2va", "audio_mode": audio_mode}
+    )
+
+    transformed = prepare_encoder_prompt({"prompt": "hello", "multi_modal_data": multi_modal_data}, [sampling])
+
+    assert transformed["mm_processor_kwargs"][MINIMAX_H3_CONDITION_LABELS_KEY] == labels
+    assert [image.getpixel((0, 0)) for image in transformed["multi_modal_data"]["image"]] == [(255, 0, 0), (0, 128, 0)]
+    info = deserialize_additional_information(serialize_additional_information(transformed["additional_information"]))
+    media = MiniMaxH3Encoder._media_input(info)
+    assert [tuple(image[0, 0].tolist()) for image in media.images] == [(255, 0, 0), (0, 128, 0)]
+    assert len(media.videos) == 1 and media.video_audios[0] is not None
+    assert len(media.audios) == 1
+
+
 def _encoder_output() -> dict:
     return MiniMaxH3EncoderConditioning(
         hidden_states=torch.randn(3, 5120, dtype=torch.bfloat16),
