@@ -294,6 +294,37 @@ uses each shard's global token offset, including shards that split a frame. Only
 `ulysses_mode="strict"` is supported; `advanced_uaa`, Ring, and AllGather-KV modes
 remain unsupported for this model.
 
+### LingBot SM90 serving profile
+
+`lingbot_world_v2_stepwise.yaml` selects eager BF16 with one visible GPU.
+The same file enables `lingbot_sp_fast_path` for two or four visible SM90 GPUs
+with SageAttention and Gluon. CI pins `lingbot_profile` in the stage overrides
+so the runtime, accuracy capture and benchmark metadata use the same settings.
+
+Explicit topology takes precedence over automatic selection. Device assignments,
+parallel settings and parallel strategies set in the deploy YAML, including a
+`base_config` overlay, or on the command line are preserved as written. On CUDA,
+automatic selection falls back to eager BF16 if the NVML capability lookup
+fails or FlashAttention resolves to FA2. An SM90 profile requires FA3 or FA4
+and effective 160-token KV pages at startup. It fails with an explicit error if
+either is incompatible, instead of reducing the page size or changing profile.
+
+The optimized implementation uses Ulysses. It exchanges quantized hidden tokens before
+projecting each rank's QKV heads. The cache manager still owns the original
+BF16 pages and selects the full visible window. The compiled attention operator
+receives the valid length separately from capacity. The two steady layouts
+(28,088 and 28,096 tokens) use temporary SageAttention operands. Window growth
+uses standard paged attention. Four probes precede the clean writeback.
+
+The session owns up to four camera projection entries. All ranks must agree
+on a bitwise match of the local camera tokens. Rotary tables remain specific
+to the current frame offset. The first VAE decode initializes the temporal
+history one latent at a time. Later calls decode all three latents together
+and retain the causal history. All ranks participate in the spatial collectives
+before rank zero sends the RGB chunk through the local result queue.
+See the [SM90 recipe](https://github.com/vllm-project/vllm-omni/blob/main/recipes/Robbyant/LingBot-World-2.0.md#experimental-sm90-serving)
+for constraints and dependencies.
+
 ## NPU host lengths
 
 On NPU, LingBot passes the singleton forward's valid query and KV lengths
