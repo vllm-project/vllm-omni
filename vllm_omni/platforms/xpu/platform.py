@@ -121,13 +121,14 @@ class XPUOmniPlatform(OmniPlatform, XPUPlatform):
                         "with a SageAttention V3 variant enabled, or select a different backend."
                     ) from e
                 if not any(
-                    _deepklox_exposes_symbol(deepklox_mod, symbol) for symbol in ("sageattn_v3_hybrid", "sageattn_v3")
+                    _deepklox_exposes_symbol(deepklox_mod, symbol)
+                    for symbol in ("sageattn_v3_hybrid", "sageattn_v3", "sageattn_phhybrid")
                 ):
                     raise ImportError(
                         "SAGE_ATTN_3 was explicitly selected on Intel XPU (Xe3P), but the installed "
                         "deepklox package does not expose a SageAttention V3 entry point "
-                        "(sageattn_v3_hybrid or sageattn_v3). Rebuild DeepKLOX with a SageAttention "
-                        "V3 variant enabled, or select a different backend."
+                        "(sageattn_v3_hybrid, sageattn_v3, or sageattn_phhybrid). Rebuild DeepKLOX "
+                        "with a SageAttention V3 variant enabled, or select a different backend."
                     )
                 if head_size > 0 and head_size not in _XPU_XE3P_SAGE_V3_HEAD_SIZES:
                     raise ValueError(

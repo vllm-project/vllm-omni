@@ -173,22 +173,40 @@ On CUDA, `SAGE_ATTN_3` uses the SageAttention3 Blackwell implementation.
 On Intel XPU:
 
 - **Intel Xe3P**: `SAGE_ATTN_3` uses [DeepKLOX](https://github.com/intel/DeepKLOX)
-  SageAttention V3 with two selectable variants:
-    - **Hybrid** (`variant="hybrid"`, the default; `deepklox.sageattn_v3_hybrid`): MXFP4 Q/K and MXFP8 P/V, with head dimensions `128` or `256` (subject to the head dimensions compiled into the installed DeepKLOX build).
-    - **Pure-MXFP4** (`variant="pure"`; `deepklox.sageattn_v3`): MXFP4 Q/K and MXFP4 P/V, with head dimension `128` only. An optional `bf16_scores` flag (default `false`) selects BF16 score accumulation instead of FP32 scores.
+  SageAttention V3 with three selectable variants:
+    - **Hybrid** (`variant="hybrid"`, the default; `deepklox.sageattn_v3_hybrid`):
+      MXFP4 Q/K and MXFP8 P/V, with head dimensions `128` or `256` (subject to
+      the head dimensions compiled into the installed DeepKLOX build).
+    - **Pure-MXFP4** (`variant="pure"`; `deepklox.sageattn_v3`): MXFP4 Q/K and
+      MXFP4 P/V, with head dimension `128` only. An optional `bf16_scores` flag
+      (default `false`) selects BF16 score accumulation instead of FP32 scores.
+    - **Per-head hybrid (opt-in)** (`variant="phhybrid"`; `deepklox.sageattn_phhybrid`):
+      keeps `outlier_heads` selected heads on a BF16 or MXFP8 fallback path and
+      runs the remaining heads with FP8, V3 Hybrid, or V3 Pure attention, with
+      head dimension `128` only. `main_head_method` selects `"fp8"` (default),
+      `"v3_pure"`, or `"v3_hybrid"`; `outlier_mode` selects the ranking metric
+      (`"k"` default, `"q"`, `"qk"`, or `"q+k"`); and `fallback_backend` selects
+      `"bf16"` (default) or `"mxfp8"`. The MXFP8 fallback reuses `qk_rotation`
+      (`"auto"` maps to `"rh128"` for `head_dim=128`), `smooth_v`, and
+      `rotation_seed`. `hmt` and `bf16_scores` apply to the main heads.
 
-  Both variants accept BF16 inputs with batch size `1`, MHA
-  (`num_heads == num_kv_heads`), and non-causal attention, and support
-  rectangular `Sq != Skv` inputs and full `torch.compile` support via opaque
-  custom ops. `attn_mask` and dropout are not supported.
+  All variants accept BF16 inputs with batch size `1`, MHA
+  (`num_heads == num_kv_heads`), and non-causal attention, and provide full
+  `torch.compile` support via opaque custom ops. `attn_mask` and dropout are
+  not supported. Per-head hybrid requires `0 <= outlier_heads < num_heads` and
+  at most `128` heads. It supports rectangular `Sq != Skv` inputs only with
+  `fallback_backend="bf16"`; `fallback_backend="mxfp8"` requires self-attention
+  (`Sq == Skv`) and fails with a clear error otherwise. Hybrid and Pure-MXFP4
+  support rectangular `Sq != Skv` inputs.
 - **Intel Xe2 (Arc B-series)**: `SAGE_ATTN_3` is not supported; use
   `SAGE_ATTN`.
 
 The backend advertises prefix K/V slicing so models can pass tail-padded K/V
 tensors with `valid_kv_length` metadata instead of materializing an attention
 mask. On Intel Xe3P, Hybrid forwards `valid_kv_length` natively to DeepKLOX;
-Pure-MXFP4 slices K/V to the valid prefix before dispatching to
-`deepklox.sageattn_v3`.
+Pure-MXFP4 and per-head hybrid slice K/V to the valid prefix before dispatch.
+For per-head hybrid, the `Sq == Skv` requirement for `fallback_backend="mxfp8"`
+is evaluated after that prefix slicing.
 
 ### Installation
 
@@ -209,20 +227,43 @@ python -c "import sageattn3; print(sageattn3.__file__)"
 #### Intel XPU (Xe3P)
 
 Install [DeepKLOX](https://github.com/intel/DeepKLOX) with SageAttention V3
-enabled into the same environment as vLLM-Omni (V3 variants are enabled by
-default in DeepKLOX SageAttention builds), then verify:
+enabled into the same environment as vLLM-Omni (Hybrid and Pure-MXFP4 are
+enabled by default in DeepKLOX SageAttention builds), then verify:
 
 ```bash
 python -c "import deepklox; print(deepklox.__file__, hasattr(deepklox._C, 'sageattn_v3_hybrid'))"
 python -c "import deepklox; print(deepklox.__file__, hasattr(deepklox._C, 'sageattn_v3'))"
+python -c "import deepklox; print(deepklox.__file__, hasattr(deepklox._C, 'sageattn_phhybrid'))"
 python -c "import deepklox; print(callable(getattr(deepklox, 'sageattn_v3_hybrid', None)))"
 python -c "import deepklox; print(callable(getattr(deepklox, 'sageattn_v3', None)))"
+python -c "import deepklox; print(callable(getattr(deepklox, 'sageattn_phhybrid', None)))"
 ```
 
 A DeepKLOX build that exposes at least one V3 entry point
-(`sageattn_v3_hybrid` or `sageattn_v3` with its matching `_C` symbol) can be
-selected with `SAGE_ATTN_3`. Selecting a variant that is not present in the
-installed DeepKLOX build fails fast when the attention backend is initialized.
+(`sageattn_v3_hybrid`, `sageattn_v3`, or `sageattn_phhybrid` with its matching
+`_C` symbol) can be selected with `SAGE_ATTN_3`. Selecting a variant that is not
+present in the installed DeepKLOX build fails fast when the attention backend
+is initialized.
+
+Per-head hybrid is opt-in and requires `DEEPKLOX_SAGEATTN_PHYBRID=1` in
+addition to `DEEPKLOX_ENABLED_KERNELS=sageattn`:
+
+```bash
+DEEPKLOX_ENABLED_KERNELS=sageattn DEEPKLOX_SAGEATTN_PHYBRID=1 \
+  uv pip install --no-build-isolation -e .
+```
+
+Additional dependencies depend on the selected options:
+
+- `fallback_backend="mxfp8"` requires SageAttention V2 MXFP8 with `head_dim=128`
+  and BF16 inputs (`DEEPKLOX_SAGEATTN_V2=1`,
+  `DEEPKLOX_SAGEATTN_V2_BACKENDS=mxfp8`, `DEEPKLOX_SAGEATTN_V2_HEAD_DIMS=128`,
+  and `DEEPKLOX_SAGEATTN_DTYPES=bf16`).
+- `main_head_method="v3_pure"` requires V3 Pure-MXFP4 (`DEEPKLOX_SAGEATTN_V3=1`);
+  `main_head_method="v3_hybrid"` requires V3 Hybrid
+  (`DEEPKLOX_SAGEATTN_V3_HYBRID=1`).
+- `main_head_method="fp8"` and `fallback_backend="bf16"` require no extra V2/V3
+  main-head or fallback builds beyond the per-head hybrid entry itself.
 
 #### Intel XPU (Xe2)
 
@@ -254,11 +295,19 @@ vllm-omni serve <model> \
   --diffusion-attention-config '{"default": {"backend": "SAGE_ATTN_3", "sage": {"variant": "pure", "hmt": true, "bf16_scores": true}}}'
 ```
 
-`variant` supports `"hybrid"` (default) and `"pure"`. `hmt` enables the fused
-Hadamard rotation of Q and K before MXFP4 quantization for `head_dim=128`; the
-kernel disables it for other head dimensions. `bf16_scores` applies to
-`"pure"` only: `true` accumulates BF16 scores and runs the BF16 probability
-producer, while `false` keeps FP32 scores. The value is always passed
+Per-head hybrid (BF16 or MXFP8 outlier heads + FP8, V3 Hybrid, or V3 Pure main
+heads; `head_dim=128`):
+
+```bash
+vllm-omni serve <model> \
+  --diffusion-attention-config '{"default": {"backend": "SAGE_ATTN_3", "sage": {"variant": "phhybrid", "outlier_heads": 2, "main_head_method": "v3_hybrid", "hmt": true, "outlier_mode": "k", "fallback_backend": "mxfp8", "qk_rotation": "auto", "smooth_v": true, "rotation_seed": 42}}}'
+```
+
+`variant` supports `"hybrid"` (default), `"pure"`, and `"phhybrid"`. `hmt`
+enables the fused Hadamard rotation of Q and K before main-head quantization for
+`head_dim=128`; the kernel disables it for other head dimensions. `bf16_scores`
+applies to `"pure"` and to the main heads of `"phhybrid"`: `true` accumulates
+BF16 scores, while `false` keeps FP32 scores. Both values are always passed
 explicitly to DeepKLOX.
 
 For multi-card Ring SP on Intel Xe3P, `SAGE_ATTN_3` Hybrid uses DeepSymm with
@@ -269,6 +318,13 @@ DeepSymm's native MXFP4 score format/default; `bf16_scores` is not forwarded
 because `ring_attn_ipc_forward` does not accept it. See
 [Intel XPU (Xe3P) Ring Sequence Parallelism](#intel-xpu-xe3p-ring-sequence-parallelism)
 for Ring SP usage and constraints.
+
+For `"phhybrid"`, `outlier_heads` (default `1`) selects how many heads use the
+fallback path, `main_head_method` selects `"fp8"` (default), `"v3_pure"`, or
+`"v3_hybrid"`, `outlier_mode` selects `"k"` (default), `"q"`, `"qk"`, or
+`"q+k"`, and `fallback_backend` selects `"bf16"` (default) or `"mxfp8"`.
+`qk_rotation`, `smooth_v`, and `rotation_seed` configure the MXFP8 fallback;
+`"auto"` maps to `"rh128"` for `head_dim=128`.
 
 On CUDA, `SAGE_ATTN_3` requires an importable `sageattn3` and a
 Blackwell-class GPU. Its kernel assumes the query-head count equals the
