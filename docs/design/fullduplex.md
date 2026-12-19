@@ -2341,3 +2341,33 @@ replacement. This verifies model input only. The online tests separately check
 what the model says. Use isolated servers and capture window replay or summary
 commit logs alongside transcripts. Elapsed streaming time alone cannot prove
 that compression ran.
+
+## Independent early CPU frame preparation
+
+MiniCPM-o Stage 0 accepts the boolean additional-config option
+`minicpmo_duplex_early_cpu_preprocessing` (default `false`). In native duplex,
+the option enables the existing append-admission CPU frame prefetch hook and
+its CPU-budgeted worker pools even when the encoders remain in the Thinker.
+This does not move GPU encoder work to the CPU or change the unit payload,
+session ownership or language KV placement. Prepared frames remain keyed by
+session, epoch and append sequence. Pending or mismatched futures use the
+existing scheduled fallback, and the pending-work bound remains unchanged.
+Existing platform-specific prefetch activation remains available without the
+option. Turn mode does not register this duplex hook.
+
+## Local P/D phase rotation
+
+The boolean Stage 0 additional-config option
+`minicpmo_duplex_split_prefill_decode` defaults to `false`. It applies only
+to the MiniCPM-o 4.5 native-duplex Thinker. When enabled, ready prefill and
+decode requests run in separate local scheduler steps. Model weights and
+language KV and the audio/vision encoders remain in the same Thinker worker.
+CPU frame preprocessing and local P/D rotation are independent options.
+
+The scheduler alternates runnable prefill and decode work when both exist;
+otherwise it serves the available phase. It respects upstream prefill
+throttling, pause state, KV admission capacity and asynchronous output
+placeholders. Temporary holds are restored after scheduling, including on
+failure. This introduces no separate encoder worker, KV transfer or encoder
+staging policy. Validate BusyRTF, client latency, throughput and correction
+quality together; a lower recorded BusyRTF alone is not a serving speedup.

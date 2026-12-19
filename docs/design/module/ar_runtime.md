@@ -141,6 +141,20 @@ native kernels explicitly. AR workers also warm the existing fused-MoE prefill
 batch sizes on the V2 runner before CUDA graph capture and JIT
 monitoring. These startup passes leave EPLB load recording disabled.
 
+## MiniCPM-o native duplex phase rotation
+
+The opt-in boolean `minicpmo_duplex_split_prefill_decode` schedules ready
+MiniCPM-o 4.5 duplex Thinker prefill and decode requests in separate local
+steps. It defaults to false and does not apply to turn mode or other stages.
+Admission and preemption replay count as prefill, including a one-token
+append. A decode-only step closes new admission so a grammar becoming ready
+during booking cannot introduce a prefill. Pause state, upstream prefill
+throttling, full-input KV capacity and pending async output placeholders
+still constrain scheduling. Deferred requests retain queue and KV ownership;
+the scheduler restores their eligibility and admission limits in `finally`.
+See [the duplex design](../fullduplex.md#local-pd-phase-rotation) and the
+regressions in `tests/core/sched/test_ar_generation_coalescing.py`.
+
 ## Full-payload input scheduling
 
 For a downstream, non-async stage with `requires_full_payload_input`,

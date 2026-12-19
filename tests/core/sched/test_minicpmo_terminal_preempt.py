@@ -121,7 +121,7 @@ def test_overlapping_recompute_chunks_after_preemption(monkeypatch):
     request.next_decode_eligible_step = 0
     held = scheduler._hold_minicpmo45_terminal_steps()
     assert held == [(request, 0)] and request.next_decode_eligible_step == ar_sched_mod._HELD_DECODE_STEP
-    scheduler._release_minicpmo45_terminal_holds(held)
+    scheduler._release_step_holds(held)
     assert request.next_decode_eligible_step == 0
 
     _deliver(scheduler, request, 2, [999], _rows([11, 12], 2))
