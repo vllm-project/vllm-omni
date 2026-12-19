@@ -152,16 +152,51 @@ def physical_storage_numel(tensor: torch.Tensor) -> int:
     return 1 + sum((size - 1) * stride for size, stride in zip(tensor.shape, tensor.stride()))
 
 
+def _has_broadcast_stride(tensor: torch.Tensor) -> bool:
+    return any(stride == 0 and size > 1 for size, stride in zip(tensor.shape, tensor.stride()))
+
+
+def copy_into_physical_storage(
+    storage: torch.Tensor,
+    source: torch.Tensor,
+    *,
+    non_blocking: bool = False,
+) -> None:
+    """Copy ``source`` into flat ``storage`` while avoiding stride-0 overlap errors."""
+    if source.numel() == 0:
+        return
+    if _has_broadcast_stride(source):
+        slices = tuple(
+            slice(0, 1) if (stride == 0 and size > 1) else slice(None)
+            for size, stride in zip(source.shape, source.stride())
+        )
+        unique_source = source[slices]
+        torch.as_strided(
+            storage,
+            size=unique_source.shape,
+            stride=unique_source.stride(),
+        ).copy_(unique_source, non_blocking=non_blocking)
+        return
+    torch.as_strided(
+        storage,
+        size=source.shape,
+        stride=source.stride(),
+    ).copy_(source, non_blocking=non_blocking)
+
+
 def flatten_physical_storage(
     tensor: torch.Tensor,
     storage_numel: int | None = None,
+    *,
+    device: torch.device | str | None = None,
 ) -> torch.Tensor:
     """Pack a possibly strided tensor in physical storage order."""
-    if tensor.is_contiguous():
+    target_device = tensor.device if device is None else torch.device(device)
+    if tensor.is_contiguous() and target_device == tensor.device:
         return tensor.flatten()
     storage_numel = physical_storage_numel(tensor) if storage_numel is None else storage_numel
-    storage = zeros_for_storage(storage_numel, tensor.dtype, device=tensor.device)
-    torch.as_strided(storage, size=tensor.shape, stride=tensor.stride()).copy_(tensor)
+    storage = zeros_for_storage(storage_numel, tensor.dtype, device=target_device)
+    copy_into_physical_storage(storage, tensor)
     return storage
 
 
@@ -286,6 +321,11 @@ def restore_tensor_storage(
     device: torch.device | str,
 ) -> None:
     """Detach ``target`` from an offloader-owned backing with a real copy."""
+    if not value.is_contiguous() and _has_broadcast_stride(value):
+        storage = flatten_physical_storage(value, device=device)
+        restored = torch.as_strided(storage, size=value.shape, stride=value.stride())
+        set_tensor_storage(target, restored)
+        return
     restored = torch.empty_strided(
         value.shape,
         value.stride(),
