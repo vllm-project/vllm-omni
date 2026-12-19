@@ -85,6 +85,50 @@ class _Qwen3TTSPromptEmbedsBuilder310P(prompt_embeds_builder.Qwen3TTSPromptEmbed
 
     _mel_spectrogram_on_cpu = True
 
+    def extract_speaker_embedding(self, wav: np.ndarray, sr: int) -> torch.Tensor:
+        """Mel spectrogram via fft_ops on the model device; CPU fallback if
+        fft_ops is unavailable."""
+        try:
+            from vllm_omni.platforms.npu._310p import fft_ops
+        except ImportError:
+            return super().extract_speaker_embedding(wav, sr)
+
+        dev = self._device()
+        dtype = self._embedding_dtype
+        try:
+            spk_param = next(self._speaker_encoder.parameters())
+            if spk_param.device != dev or spk_param.dtype != dtype:
+                self._speaker_encoder.to(device=dev, dtype=dtype)
+        except StopIteration:
+            pass
+        target_sr = int(getattr(self._config.speaker_encoder_config, "sample_rate", 24000))
+        if sr != target_sr:
+            resampler = self._get_resampler(int(sr), target_sr)
+            wav = resampler.resample(wav.astype(np.float32), orig_sr=int(sr))
+            sr = target_sr
+
+        wav_tensor = torch.from_numpy(wav).to(device=dev, dtype=torch.float32).unsqueeze(0)
+        mel_basis = prompt_embeds_builder._cached_mel_filter_bank(24000, 1024, 128, 0, 12000).to(dev)
+        window = fft_ops.hann_window(1024, device=dev)
+        padding = (1024 - 256) // 2
+        y = torch.nn.functional.pad(wav_tensor.unsqueeze(1), (padding, padding), mode="reflect").squeeze(1)
+        spec = fft_ops.stft(
+            y,
+            n_fft=1024,
+            hop_length=256,
+            win_length=1024,
+            window=window,
+            center=False,
+            pad_mode="reflect",
+            normalized=False,
+            onesided=True,
+        )
+        spec = torch.sqrt(torch.view_as_real(spec).pow(2).sum(-1) + 1e-9)
+        mel_spec = prompt_embeds_builder._dynamic_range_compression(torch.matmul(mel_basis, spec))
+        mels = mel_spec.transpose(1, 2)
+        spk = self._speaker_encoder(mels.to(device=dev, dtype=dtype))[0]
+        return spk.to(dtype=dtype)
+
 
 # ===================================================================
 #  Code2Wav layer patches

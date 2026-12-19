@@ -25,6 +25,11 @@ class OmniNPUWorkerBase(NPUWorker):
 
         self.use_v2_model_runner = True
 
+        if is_310p():
+            from vllm_omni.platforms.npu._310p.patch import apply_model_patches
+
+            apply_model_patches(self.vllm_config.model_config)
+
         # Replace vllm-ascend's profiler with OmniProfiler
         profiler_config = self.vllm_config.profiler_config
         if profiler_config and profiler_config.profiler == "torch":
