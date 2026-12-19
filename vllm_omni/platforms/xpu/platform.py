@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
+import importlib
 from collections.abc import Callable, Sequence
 
 import torch
@@ -15,6 +16,14 @@ from vllm_omni.platforms.xpu.patch import apply_patches
 from vllm_omni.platforms.xpu.utils import supports_xpu_graph
 
 logger = init_logger(__name__)
+
+_XPU_XE3P_MIN_MAJOR_VERSION = 35
+_XPU_XE3P_SAGE_V2_HEAD_SIZES = (64, 128, 256)
+_XPU_XE3P_SAGE_V3_HEAD_SIZES = (128, 256)
+
+
+def _deepklox_exposes_symbol(module: object, symbol: str) -> bool:
+    return callable(getattr(module, symbol, None)) and hasattr(getattr(module, "_C", None), symbol)
 
 
 class XPUOmniPlatform(OmniPlatform, XPUPlatform):
@@ -39,6 +48,28 @@ class XPUOmniPlatform(OmniPlatform, XPUPlatform):
         return "vllm_omni.platforms.xpu.worker.xpu_generation_worker.XPUGenerationWorker"
 
     @classmethod
+    def _is_xe3p_capability(cls, capability: dict | None) -> bool:
+        if not isinstance(capability, dict):
+            return False
+        version = capability.get("version")
+        if isinstance(version, str) and version:
+            major_str = version.split(".", 1)[0]
+            if major_str.isdigit():
+                return int(major_str) >= _XPU_XE3P_MIN_MAJOR_VERSION
+        return False
+
+    @classmethod
+    def is_xe3p(cls, device_id: int | None = None) -> bool:
+        """Return whether the target XPU device is Intel Xe3P (e.g. CRI)."""
+        try:
+            capability = (
+                torch.xpu.get_device_capability() if device_id is None else torch.xpu.get_device_capability(device_id)
+            )
+        except Exception:
+            return False
+        return cls._is_xe3p_capability(capability)
+
+    @classmethod
     def get_diffusion_attn_backend_cls(
         cls,
         selected_backend: str | None,
@@ -52,6 +83,59 @@ class XPUOmniPlatform(OmniPlatform, XPUPlatform):
 
         if selected_backend is not None:
             backend_upper = selected_backend.upper()
+            if backend_upper == "SAGE_ATTN" and cls._is_xe3p_capability(compute_capability):
+                try:
+                    deepklox_mod = importlib.import_module("deepklox")
+                except ImportError as e:
+                    raise ImportError(
+                        "SAGE_ATTN was explicitly selected on Intel XPU (Xe3P), but the deepklox "
+                        "package is not available. Install DeepKLOX (https://github.com/intel/DeepKLOX) "
+                        "with SageAttention V2 enabled, or select a different backend."
+                    ) from e
+                if not callable(getattr(deepklox_mod, "sageattn", None)) or not hasattr(
+                    getattr(deepklox_mod, "_C", None), "sageattn_v2"
+                ):
+                    raise ImportError(
+                        "SAGE_ATTN was explicitly selected on Intel XPU (Xe3P), but the installed "
+                        "deepklox package does not expose SageAttention V2 (sageattn_v2). "
+                        "Rebuild DeepKLOX with SageAttention V2 enabled, or select a different backend."
+                    )
+                if head_size > 0 and head_size not in _XPU_XE3P_SAGE_V2_HEAD_SIZES:
+                    raise ValueError(
+                        f"SAGE_ATTN was explicitly selected on Intel XPU (Xe3P) but head_size={head_size} "
+                        f"is unsupported. Supported head sizes: {list(_XPU_XE3P_SAGE_V2_HEAD_SIZES)}. "
+                        "Select TORCH_SDPA or another backend."
+                    )
+            if backend_upper == "SAGE_ATTN_3":
+                if not cls._is_xe3p_capability(compute_capability):
+                    raise ValueError(
+                        "SAGE_ATTN_3 was explicitly selected on Intel XPU, but it requires an Xe3P device. "
+                        "Select TORCH_SDPA, FLASH_ATTN, or another backend."
+                    )
+                try:
+                    deepklox_mod = importlib.import_module("deepklox")
+                except ImportError as e:
+                    raise ImportError(
+                        "SAGE_ATTN_3 was explicitly selected on Intel XPU (Xe3P), but the deepklox "
+                        "package is not available. Install DeepKLOX (https://github.com/intel/DeepKLOX) "
+                        "with a SageAttention V3 variant enabled, or select a different backend."
+                    ) from e
+                if not any(
+                    _deepklox_exposes_symbol(deepklox_mod, symbol)
+                    for symbol in ("sageattn_v3_hybrid", "sageattn_v3", "sageattn_phhybrid")
+                ):
+                    raise ImportError(
+                        "SAGE_ATTN_3 was explicitly selected on Intel XPU (Xe3P), but the installed "
+                        "deepklox package does not expose a SageAttention V3 entry point "
+                        "(sageattn_v3_hybrid, sageattn_v3, or sageattn_phhybrid). Rebuild DeepKLOX "
+                        "with a SageAttention V3 variant enabled, or select a different backend."
+                    )
+                if head_size > 0 and head_size not in _XPU_XE3P_SAGE_V3_HEAD_SIZES:
+                    raise ValueError(
+                        f"SAGE_ATTN_3 was explicitly selected on Intel XPU (Xe3P) but head_size={head_size} "
+                        f"is unsupported. Supported head sizes: {list(_XPU_XE3P_SAGE_V3_HEAD_SIZES)}. "
+                        "Select TORCH_SDPA or another backend."
+                    )
             cls.validate_diffusion_attn_backend(backend_upper)
             if backend_upper in ("FLASH_ATTN_HUB", "FLASH_ATTN_3_HUB"):
                 logger.warning(
