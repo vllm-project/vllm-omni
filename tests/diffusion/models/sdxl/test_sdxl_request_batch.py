@@ -11,6 +11,7 @@ import torch
 from torch import nn
 
 from vllm_omni.diffusion.data import DiffusionOutput
+from vllm_omni.diffusion.models.sdxl import pipeline_sdxl
 from vllm_omni.diffusion.models.sdxl.pipeline_sdxl import StableDiffusionXLPipeline
 from vllm_omni.diffusion.request import OmniDiffusionRequest
 from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
@@ -85,7 +86,7 @@ def _make_pipeline(recorder: dict) -> StableDiffusionXLPipeline:
     def _encode_prompt(prompt, num_images_per_prompt=1):
         recorder.setdefault("encoded_prompts", []).append(prompt)
         n = (1 if isinstance(prompt, str) else len(prompt)) * num_images_per_prompt
-        return torch.zeros(n, 77, 2048), torch.zeros(n, 1280)
+        return torch.ones(n, 77, 2048), torch.ones(n, 1280)
 
     def _diffuse(latents, **kwargs):
         recorder["diffuse_batch"] = latents.shape[0]
@@ -102,6 +103,8 @@ def _make_batch(
     prompts: list[str],
     latents: list[torch.Tensor] | None = None,
     guidance_scale: float | None = 1.0,
+    negative_prompts: list[str | None] | None = None,
+    num_outputs_per_prompt: int = 1,
 ) -> DiffusionRequestBatch:
     requests = []
     for idx, prompt in enumerate(prompts):
@@ -110,13 +113,18 @@ def _make_batch(
             width=WIDTH,
             num_inference_steps=2,
             guidance_scale=guidance_scale,
+            num_outputs_per_prompt=num_outputs_per_prompt,
         )
         if latents is not None:
             sampling.latents = latents[idx]
+        request_prompt = {"prompt": prompt}
+        negative_prompt = negative_prompts[idx] if negative_prompts is not None else None
+        if negative_prompt is not None:
+            request_prompt["negative_prompt"] = negative_prompt
         requests.append(
             OmniDiffusionRequest(
                 request_id=f"req-{idx}",
-                prompt={"prompt": prompt},
+                prompt=request_prompt,
                 sampling_params=sampling,
             )
         )
@@ -213,3 +221,100 @@ def test_explicit_guidance_scale_is_preserved() -> None:
     assert pipeline.guidance_scale == 7.5
     assert recorder["diffuse_kwargs"]["do_cfg"] is True
     assert recorder["diffuse_kwargs"]["guidance_scale"] == 7.5
+
+
+def _negative_embeds(recorder: dict) -> tuple[torch.Tensor, torch.Tensor]:
+    kwargs = recorder["diffuse_kwargs"]
+    return kwargs["negative_prompt_embeds"], kwargs["negative_added_cond_kwargs"]["text_embeds"]
+
+
+def test_omitted_negative_prompt_uses_zero_embeddings() -> None:
+    """Matches diffusers: no negative prompt + force_zeros_for_empty_prompt -> zero uncond embeddings."""
+    recorder: dict = {}
+    pipeline = _make_pipeline(recorder)
+
+    pipeline.forward(_make_batch(["a cat"], guidance_scale=5.0))
+
+    neg_embeds, neg_pooled = _negative_embeds(recorder)
+    assert torch.count_nonzero(neg_embeds) == 0
+    assert torch.count_nonzero(neg_pooled) == 0
+    # Only the positive prompt is encoded; "" is never encoded as the negative.
+    assert recorder["encoded_prompts"] == [["a cat"]]
+
+
+def test_explicit_empty_negative_prompt_is_encoded() -> None:
+    recorder: dict = {}
+    pipeline = _make_pipeline(recorder)
+
+    pipeline.forward(_make_batch(["a cat"], guidance_scale=5.0, negative_prompts=[""]))
+
+    neg_embeds, neg_pooled = _negative_embeds(recorder)
+    assert recorder["encoded_prompts"] == [["a cat"], [""]]
+    assert torch.all(neg_embeds == 1) and torch.all(neg_pooled == 1)
+
+
+def test_omitted_negative_prompt_is_encoded_when_force_zeros_is_off() -> None:
+    recorder: dict = {}
+    pipeline = _make_pipeline(recorder)
+    pipeline.force_zeros_for_empty_prompt = False
+
+    pipeline.forward(_make_batch(["a cat"], guidance_scale=5.0))
+
+    assert recorder["encoded_prompts"] == [["a cat"], [""]]
+    neg_embeds, _ = _negative_embeds(recorder)
+    assert torch.all(neg_embeds == 1)
+
+
+def test_mixed_request_batch_zeroes_only_requests_without_negative_prompt() -> None:
+    recorder: dict = {}
+    pipeline = _make_pipeline(recorder)
+    batch = _make_batch(
+        ["a cat", "a dog"],
+        guidance_scale=5.0,
+        negative_prompts=[None, "blurry"],
+        num_outputs_per_prompt=2,
+    )
+
+    pipeline.forward(batch)
+
+    neg_embeds, neg_pooled = _negative_embeds(recorder)
+    assert recorder["encoded_prompts"][1] == ["", "blurry"]
+    # Rows 0-1 belong to request 0 (no negative prompt), rows 2-3 to request 1.
+    assert neg_embeds.shape[0] == 4
+    assert torch.count_nonzero(neg_embeds[:2]) == 0 and torch.count_nonzero(neg_pooled[:2]) == 0
+    assert torch.all(neg_embeds[2:] == 1) and torch.all(neg_pooled[2:] == 1)
+
+
+def test_no_negative_branch_without_cfg() -> None:
+    recorder: dict = {}
+    pipeline = _make_pipeline(recorder)
+
+    pipeline.forward(_make_batch(["a cat"], guidance_scale=1.0))
+
+    assert recorder["encoded_prompts"] == [["a cat"]]
+    assert recorder["diffuse_kwargs"]["negative_prompt_embeds"] is None
+
+
+@pytest.mark.parametrize(
+    ("model_index", "expected"),
+    [
+        ({"force_zeros_for_empty_prompt": False}, False),
+        ({"force_zeros_for_empty_prompt": True}, True),
+        ({}, True),
+        (None, True),
+    ],
+)
+def test_resolve_force_zeros_for_empty_prompt(monkeypatch, model_index, expected) -> None:
+    """A missing key or file defaults to True, as in diffusers; an explicit False is honored."""
+    monkeypatch.setattr(pipeline_sdxl, "get_hf_file_to_dict", lambda *_args, **_kwargs: model_index)
+
+    assert pipeline_sdxl.resolve_force_zeros_for_empty_prompt("stabilityai/stable-diffusion-xl-base-1.0") is expected
+
+
+def test_resolve_force_zeros_for_empty_prompt_survives_lookup_failure(monkeypatch) -> None:
+    def _raise(*_args, **_kwargs):
+        raise OSError("model_index.json not reachable")
+
+    monkeypatch.setattr(pipeline_sdxl, "get_hf_file_to_dict", _raise)
+
+    assert pipeline_sdxl.resolve_force_zeros_for_empty_prompt("/local/sdxl") is True
