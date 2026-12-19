@@ -1,0 +1,33 @@
+name: CPU compatibility
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'rust/**'
+      - '.github/workflows/rust-control-plane.yml'
+  pull_request:
+    paths:
+      - 'rust/**'
+      - '.github/workflows/rust-control-plane.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  replay:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: rust
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Prepare CPU reference
+        run: |
+          rustup component add clippy rustfmt
+          python3 -m pip install -r tests/requirements.txt
+          scripts/fetch-reference.sh "$RUNNER_TEMP/omni"
+      - name: Run acceptance suite
+        run: OMNI_SRC="$RUNNER_TEMP/omni" scripts/check.sh

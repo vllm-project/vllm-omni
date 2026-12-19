@@ -1,0 +1,79 @@
+# vLLM-Omni control-plane prototype
+
+This standalone Cargo workspace explores a [control-plane validation proposal](https://github.com/amy-why-3459/vllm-omni-rust-design/issues/1) related to [the Rust architecture RFC](https://github.com/vllm-project/vllm-omni/issues/12344).
+It answers a narrow question. Given the same routing snapshot, local clients and events,
+does Rust reproduce the expected actions for a two-stage request?
+
+```text
+Python Coordinator ── ZMQ PUB / JSON ──► Rust subscriber ──► snapshot cache
+
+Pinned Python methods + synthetic requests ──► traces with reference actions
+                                                    │
+                     Rust replay CLI ◄──────────────┘
+                            │
+                     compare each step
+```
+
+The two paths are deliberately separate. Playback never opens a socket. The live
+test subscribes to a local Python Coordinator and never sends inference requests.
+No GPU, model weights, PyO3 bindings or production configuration changes are required.
+
+Python remains the sole executor. The workspace is outside the Python package and does not change installation, serving, or wheel builds. See the [engine orchestration](../docs/design/module/engine_orchestration.md) and [stage runtime](../docs/design/module/stage_runtime.md) contracts for the live behavior.
+
+## Try a recorded request
+
+With stable Rust and Cargo installed, run from this directory.
+
+```bash
+cargo run --locked -p omni-orchestrator --bin omni-replay -- \
+    tests/compat/fixtures/routing_round_robin.trace.json
+```
+
+A match prints the step and action counts. A mismatch identifies the step and
+the first differing action, then exits with status 1. Input and argument errors
+that prevent reading the file return 2. The checked-in compatibility cases are synthetic. The CLI also accepts a [sanitized local inference trace](tests/inference/README.md).
+
+## Reproduce the reference checks
+
+Use Linux, Python 3.12, Git, and stable Rust with Clippy and rustfmt.
+The reference fetch creates a new sparse checkout at
+`1729151118ce95b3afc69bbd3cee8d4f0759d5b9`. No full vLLM installation is needed.
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+python3 -m pip install -r tests/requirements.txt
+export OMNI_SRC="$(mktemp -d)/omni-reference"
+scripts/fetch-reference.sh "$OMNI_SRC"
+scripts/check.sh
+```
+
+Reuse an existing checkout of the pinned revision by setting `OMNI_SRC` and
+skipping the fetch. Use a trusted source tree because the suite executes Python
+from it. The live test binds ephemeral TCP ports on the loopback interface.
+
+After the Cargo dependencies have been cached, `scripts/check.sh --offline`
+runs the Rust checks, CLI rejection tests and committed replays without fetching
+the Python source or running the live Python Coordinator test. Rust socket tests
+still require TCP loopback. The full suite also regenerates the
+reference in memory, checks the fixtures, and runs the opt-in ZMQ test explicitly. It separately regenerates the same seven scenarios using the parent checkout at HEAD. The comparison fails if the traced decisions change or the Python source files differ from their committed blobs.
+
+CI runs on pull requests touching the workspace or its workflow, and on matching
+pushes to `main`. After Python-only changes, use the manual workflow or run the
+suite locally to check for drift.
+
+## Where to review
+
+- [Replay contract and assumptions](docs/prototype-contract.md)
+- [Snapshot codec and replay format](rust-common/crates/omni-wire-schema/src)
+- [Read-only coordinator client](rust-frontend/crates/omni-coordinator/src/client)
+- [Request state and routing](rust-frontend/crates/omni-orchestrator/src)
+- [Python reference generator and fixtures](tests/compat)
+
+## Limits
+
+The harness runs selected pinned Python methods with stand-ins for the surrounding
+engine. It does not measure inference performance. A live trial needs separate review and distributed inference evidence. See the [opt-in local capture](tests/inference/README.md) for the narrower one-replica check. The subscriber observes freshness
+at receive time. A future service must continuously poll and rebuild its subscriber
+after prolonged stalls. A local digest or receipt counter cannot detect publisher
+restarts or order two publishers.
