@@ -524,7 +524,9 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
         # current decode (or None): the equal-shape gather checks local tiles
         # against this prediction, not merely against each other.
         self._tile_gather_expected_hw: tuple[int, int] | None = None
-        if self._tile_gather_reuse_enabled():
+        if self._equal_shape_typed_tile_gather_enabled():
+            self._install_equal_shape_tile_gather()
+        elif self._tile_gather_reuse_enabled():
             self._install_persistent_tile_gather()
 
     def _build_residency_stagers(self, device: torch.device) -> None:
@@ -661,6 +663,135 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
         package = self.remote.__class__.__module__.rsplit(".", 1)[0]
         parallel_module = importlib.import_module(f"{package}.parallel")
         return parallel_module.get_parallel_state()
+
+    def _equal_shape_typed_tile_gather_enabled(self) -> bool:
+        """Whether tiled VAE gathers must use an equal-shape typed ``all_gather``."""
+
+        return not current_omni_platform.supports_var_shape_tile_gather()
+
+    def _install_equal_shape_tile_gather(self) -> None:
+        """Route tiled-VAE gathers through an equal-shape typed ``all_gather``.
+
+        Platforms whose ``supports_var_shape_tile_gather()`` returns False
+        cannot run the checkpoint's variable-shape tile gather and should not
+        bitcast a ``uint8`` byte workspace. Short ranks pad their local tile
+        stack with zeros to ``ceil(num_tiles / sp_size)`` in the tiles' own
+        dtype, gather equal-shape typed tensors with ``dist.all_gather``, and
+        unpack them in round-robin order.
+        """
+
+        self._checkpoint_tile_gather = self.model._all_gather_tiled_results
+        self.model._all_gather_tiled_results = self._equal_shape_tile_gather
+        logger.info(
+            "[H3_VAE_GATHER] equal-shape typed tile gather installed device=%s",
+            self._device_target.type,
+        )
+
+    def _equal_shape_tile_gather(
+        self,
+        tasks: list[torch.Tensor],
+        num_tiles: int,
+    ) -> list[torch.Tensor]:
+        """Equal-shape typed ``all_gather`` for tiled VAE encode and decode.
+
+        When ``_tile_gather_grid_uniform`` is False (for example non-uniform
+        decoder grids or encoder-side gathers), all ranks exchange a fixed-size
+        shape header before stacking so every rank raises ``ValueError``
+        together if tile shapes or round-robin counts disagree. On the
+        geometry-proven uniform-grid path a count or shape mismatch raises
+        ``ValueError`` on the detecting rank only, while peer ranks block in
+        ``dist.all_gather`` until the group timeout.
+        """
+
+        state = self._native_parallel_state()
+        group = state["sp_process_group"]
+        sp_size = int(state["sp_size"])
+        sp_rank = int(state["sp_rank"])
+
+        if not tasks:
+            raise ValueError(f"Found empty tasks on sp rank {sp_rank}")
+
+        max_tasks = -(-num_tiles // sp_size)
+        expected = -(-(num_tiles - sp_rank) // sp_size)
+        expected_hw = self._tile_gather_expected_hw
+        local_shape_ok = all(t.shape == tasks[0].shape for t in tasks[1:]) and (
+            expected_hw is None or all(tuple(t.shape[-2:]) == tuple(expected_hw) for t in tasks)
+        )
+
+        if self._tile_gather_grid_uniform:
+            if len(tasks) != expected:
+                raise ValueError(
+                    f"sp rank {sp_rank} holds {len(tasks)} tiles but round-robin "
+                    f"ownership of {num_tiles} tiles across {sp_size} ranks gives it "
+                    f"{expected}"
+                )
+            if not local_shape_ok:
+                raise ValueError(
+                    f"geometry predicted an equal-shape tile grid of spatial size "
+                    f"{expected_hw}, but sp rank {sp_rank} holds tiles of shapes "
+                    f"{[tuple(t.shape) for t in tasks]} (num_tiles={num_tiles}, sp_size={sp_size})"
+                )
+        else:
+            max_ndim = 8
+            first_shape = tuple(int(dim) for dim in tasks[0].shape)
+            if len(first_shape) > max_ndim:
+                raise ValueError(
+                    f"equal-shape typed tile gather supports at most {max_ndim}-D tiles, "
+                    f"got shape {first_shape} on sp rank {sp_rank}"
+                )
+            header_values = [
+                1 if local_shape_ok else 0,
+                len(tasks),
+                len(first_shape),
+                *first_shape,
+                *([0] * (max_ndim - len(first_shape))),
+            ]
+            header = torch.tensor(header_values, dtype=torch.long, device=tasks[0].device)
+            if sp_size > 1:
+                headers = [torch.empty_like(header) for _ in range(sp_size)]
+                dist.all_gather(headers, header, group=group)
+            else:
+                headers = [header]
+
+            rank_shapes: list[tuple[int, ...]] = []
+            mismatches: list[str] = []
+            for rank, rank_header in enumerate(headers):
+                values = [int(v) for v in rank_header.tolist()]
+                rank_uniform, rank_count, rank_ndim = values[0], values[1], values[2]
+                rank_expected = -(-(num_tiles - rank) // sp_size)
+                rank_shape = tuple(values[3 : 3 + rank_ndim])
+                rank_shapes.append(rank_shape)
+                if rank_count != rank_expected:
+                    mismatches.append(f"rank {rank} count={rank_count} (expected {rank_expected})")
+                if not rank_uniform:
+                    mismatches.append(f"rank {rank} has non-uniform local tiles")
+            if any(shape != rank_shapes[0] for shape in rank_shapes[1:]):
+                mismatches.append(f"per-rank tile shapes={rank_shapes}")
+            if mismatches:
+                raise ValueError(
+                    f"equal-shape typed tile gather requires uniform tile shapes and "
+                    f"round-robin tile counts across all {sp_size} ranks "
+                    f"(num_tiles={num_tiles}): {'; '.join(mismatches)}"
+                )
+
+        if len(tasks) < max_tasks:
+            pad = [torch.zeros_like(tasks[0]) for _ in range(max_tasks - len(tasks))]
+            stacked = torch.stack(tasks + pad, dim=0).contiguous()
+        else:
+            stacked = torch.stack(tasks, dim=0).contiguous()
+
+        if sp_size > 1:
+            gathered = [torch.empty_like(stacked) for _ in range(sp_size)]
+            dist.all_gather(gathered, stacked, group=group)
+        else:
+            gathered = [stacked]
+
+        results: list[torch.Tensor] = [None] * num_tiles  # type: ignore[list-item]
+        for rank in range(sp_size):
+            num_rank_tasks = -(-(num_tiles - rank) // sp_size)
+            for k in range(num_rank_tasks):
+                results[k * sp_size + rank] = gathered[rank][k]
+        return results
 
     def _tile_gather_reuse_enabled(self) -> bool:
         """Whether this device needs the tiled-VAE gather address kept stable.
@@ -989,6 +1120,21 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
     def is_distributed_enabled(self) -> bool:
         return self.parallel_size > 1 and dist.is_initialized()
 
+    def _keyframe_device_context(self, device: torch.device) -> AbstractContextManager[None]:
+        """Select ``device`` for keyframe RNG reseeding.
+
+        Uses ``self.device_module.device(device)`` by default so in-tree
+        platforms keep their existing behavior. Platforms whose
+        ``supports_device_module_context()`` returns False switch to
+        ``torch.accelerator.device_index(device.index)`` without probing
+        ``self.device_module.device``.
+        """
+        if current_omni_platform.supports_device_module_context():
+            return self.device_module.device(device)
+        if device.type == "cpu":
+            return nullcontext()
+        return torch.accelerator.device_index(device.index)
+
     @torch.inference_mode()
     def encode_image(self, image: Image.Image) -> torch.Tensor:
         if getattr(self, "decode_only", False):
@@ -1011,7 +1157,7 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
             ):
                 torch.default_generator.manual_seed(MINIMAX_H3_KEYFRAME_ENCODE_SEED)
                 for device in devices:
-                    with self.device_module.device(device):
+                    with self._keyframe_device_context(device):
                         self.device_module.manual_seed(MINIMAX_H3_KEYFRAME_ENCODE_SEED)
                 with _minimax_h3_keyframe_encode_context(parameter.device):
                     latent = self.model.encode_images(
@@ -1185,7 +1331,7 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
             with tiling_context, torch.random.fork_rng(devices=devices, device_type=parameter.device.type):
                 torch.default_generator.manual_seed(MINIMAX_H3_KEYFRAME_ENCODE_SEED)
                 for device in devices:
-                    with self.device_module.device(device):
+                    with self._keyframe_device_context(device):
                         self.device_module.manual_seed(MINIMAX_H3_KEYFRAME_ENCODE_SEED)
                 prepared = None
                 if isinstance(frames, (np.ndarray, torch.Tensor)) and not _legacy_encode_prep_enabled():

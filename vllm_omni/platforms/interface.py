@@ -486,6 +486,19 @@ class OmniPlatform(Platform):
         return True
 
     @classmethod
+    def supports_device_module_context(cls) -> bool:
+        """Whether ``torch.get_device_module().device(device)`` may be used as a
+        device-selection context manager. Platforms that return False use
+        ``torch.accelerator.device_index(device.index)`` instead."""
+        return True
+
+    @classmethod
+    def supports_var_shape_tile_gather(cls) -> bool:
+        """Whether tiled VAE gathers may use variable-shape collectives;
+        False selects an equal-shape typed gather."""
+        return True
+
+    @classmethod
     def set_device_control_env_var(cls, devices: str | int | None) -> None:
         import os
 
