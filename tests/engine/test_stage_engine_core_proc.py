@@ -72,7 +72,8 @@ def test_shutdown_survives_repeated_termination_signal(
     config.model_config = None
     config.logging_config = None
     process = multiprocessing.get_context("fork").Process(
-        target=StageEngineCoreProc.run_stage_core, kwargs={"vllm_config": config, "omni_stage_id": 0}
+        target=StageEngineCoreProc.run_stage_core,
+        kwargs={"vllm_config": config, "omni_stage_id": 0, "local_client": True},
     )
     process.start()
     try:
@@ -92,6 +93,55 @@ def test_shutdown_survives_repeated_termination_signal(
                 owned.parent.rmdir()
             except FileNotFoundError:
                 pass
+        process.close()
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Requires Linux fork and device file locks")
+@pytest.mark.parametrize("local_client", [False, True], ids=["headless", "local"])
+def test_headless_device_lock_covers_only_engine_initialization(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mocker: MockerFixture, local_client: bool
+) -> None:
+    """Only a headless child should lock its own DP slice, and only until READY."""
+    from vllm_omni.engine import stage_engine_core_proc as module
+    from vllm_omni.engine import stage_phase_lock
+    from vllm_omni.platforms import current_omni_platform
+
+    monkeypatch.setenv(current_omni_platform.device_control_env_var, "4,7")
+    monkeypatch.setattr(stage_phase_lock, "device_init_lock_path", lambda device, _: str(tmp_path / str(device)))
+    other = stage_phase_lock.DevicePhaseLock([4], timeout_s=0)
+    peer = stage_phase_lock.DevicePhaseLock([7], timeout_s=0)
+
+    def construct(self: StageEngineCoreProc, **kwargs: object) -> None:
+        assert kwargs["local_client"] is local_client
+        with other.exclusive():
+            if local_client:
+                with peer.exclusive():
+                    pass
+            else:
+                with pytest.raises(stage_phase_lock.DeviceLockTimeoutError), peer.shared():
+                    pass
+
+    def run(self: StageEngineCoreProc) -> None:
+        with peer.exclusive():
+            (tmp_path / "running").touch()
+
+    mocker.patch.object(StageEngineCoreProc, "__init__", construct)
+    mocker.patch.object(StageEngineCoreProc, "run_busy_loop", run)
+    mocker.patch.object(StageEngineCoreProc, "shutdown")
+    mocker.patch.object(module, "maybe_register_config_serialize_by_value")
+    process = multiprocessing.get_context("fork").Process(
+        target=StageEngineCoreProc.run_stage_core,
+        kwargs={"vllm_config": VllmConfig(), "local_client": local_client, "local_dp_rank": 1},
+    )
+    process.start()
+    try:
+        process.join(timeout=15)
+        assert process.exitcode == 0
+        assert (tmp_path / "running").exists()
+    finally:
+        if process.is_alive():
+            process.kill()
+            process.join(timeout=5)
         process.close()
 
 

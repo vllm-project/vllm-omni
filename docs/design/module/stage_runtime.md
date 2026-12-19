@@ -87,6 +87,15 @@ attach locally after readiness and take ownership of the engine resources;
 there is no additional API subprocess. Diffusion and remote attachment retain
 their backend-specific initialization.
 
+For serial EngineCore startup, the local launcher holds the device locks
+until the engine reports readiness. A `--headless` process registers with
+the head, which receives the readiness handshake. Each headless EngineCore
+child therefore takes the same exclusive locks on its local device slice
+during construction. This keeps weight loading and warmup out of a
+co-located stage's KV profiling window. Stages on disjoint devices can
+still initialize concurrently. Processes sharing a GPU must share readable
+device lock files under `/tmp`.
+
 For local multi-API serving, the parent runtime owns and launches each stage
 engine once. It supplies a distinct input/output channel for every API
 frontend and stage replica; frontend workers attach clients to those engines
