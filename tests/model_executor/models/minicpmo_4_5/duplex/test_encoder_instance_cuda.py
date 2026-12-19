@@ -31,7 +31,6 @@ class _EchoEncoder:
         (first, empty), (second,) = (f["pixel_values"][0] for f in frames)
         assert empty.shape == (0, 7) and second.shape == (5, 1)
         if not frames[0]["tgt_sizes"]:
-            # A failed call can have pending GPU reads of the input.
             first.square()
             raise ValueError("bad frame")
         assert frames[0]["tgt_sizes"][0].tolist() == [[1, 2], [0, 7]]
@@ -78,7 +77,6 @@ def test_ipc_encoder_outputs_survive_buffer_reuse_and_child_exit(tmp_path):
                         channel.call("vision", [dict(inputs[0], tgt_sizes=[]), inputs[1]], device)
                 frames, missing = channel.call("vision", inputs, device)
                 assert missing is None and frames[1].shape == (0, 7)
-                # Consume on the caller stream before the next reuse, without a host barrier.
                 outputs.append((frames[0], frames[0] + 1))
             main.close()
             early.close()
@@ -102,19 +100,39 @@ def test_stream_encoder_hands_early_and_scheduled_frames_to_caller(monkeypatch):
     runtime = StreamEncoderRuntime.__new__(StreamEncoderRuntime)
     runtime.device = torch.device("cuda", 0)
     runtime._vision_stream = torch.Stream(device=runtime.device)
-    runtime._vision_lock = Lock()
+    waiting = Event()
+    lock = Lock()
+
+    class ObservedLock:
+        def __enter__(self):
+            if lock.locked():
+                waiting.set()
+            lock.acquire()
+
+        def __exit__(self, *args):
+            lock.release()
+
+    runtime._vision_lock = ObservedLock()
     runtime._vision_queue_lock = Lock()
     runtime._vision_queue = []
     runtime._vision_prefetch_chunk_size = lambda: 2
     runtime._prepare_vision_payload = list
 
+    early = []
+
     def encode(self, frames):
         assert torch.accelerator.current_stream(self.device) == self._vision_stream
+        if frames == [8]:
+            early.extend(self._prepare_early_vision_payload((7,), Event()))
+            assert waiting.wait(timeout=30)
         return [[torch.full((2048,), frame, device=self.device)] for frame in frames]
 
     monkeypatch.setattr(MiniCPMO45Stage0DuplexRuntime, "_encode_processed_vision_batch", encode)
     with ThreadPoolExecutor(max_workers=1) as runtime._vision_executor, torch.Stream(device=runtime.device):
-        early = runtime._prepare_early_vision_payload((7,), Event())
+        caller = torch.accelerator.current_stream(runtime.device)
+        ((second,),) = runtime._encode_processed_vision_batch([8])
+        assert torch.accelerator.current_stream(runtime.device) == caller
         early[0].result.result(timeout=30)
-        (first,), (second,) = runtime._encode_processed_vision_batch([*early, 8])
+        ((first,),) = runtime._encode_processed_vision_batch(early)
+        assert torch.accelerator.current_stream(runtime.device) == caller
         assert torch.equal((first + second).cpu(), torch.full((2048,), 15))

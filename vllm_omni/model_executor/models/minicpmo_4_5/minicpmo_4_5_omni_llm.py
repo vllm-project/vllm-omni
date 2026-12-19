@@ -3482,7 +3482,6 @@ class MiniCPMO45OmniLLMForConditionalGeneration(
             self.vpm.fused_layers = bool(getattr(config, "vision_fused_layers", False))
         self.vision_packed_encode, self.vision_cuda_graph = _vision_encode_paths(config, encoder_graphs=encoder_graphs)
         if self.uses_encoder_stream:
-            # Background capture cannot share the Thinker's CUDA graph pool.
             self.vision_packed_encode, self.vision_cuda_graph = True, False
         self._vision_graph_encoder: VisionGraphEncoder | None = None
 
