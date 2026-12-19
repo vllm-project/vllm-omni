@@ -118,13 +118,13 @@ frames are not observation messages.
 
 ## Sessions and Reset
 
-- The API layer's current-session and first-call counters are scoped to each
-  WebSocket connection.
-- `session_id` identifies model-side state across observations on that
-  connection. If omitted, it defaults to `default`.
-- The first inference for a session is sent to the model with `reset=true`.
-- Changing `session_id`, or sending the `reset` command, causes the next
-  inference to start with `reset=true`.
+- Each WebSocket connection tracks its own sessions. Omitting `session_id`
+  reuses the current session, or starts `default` if none exists.
+- A session sends `reset=true` to the policy until inference first returns
+  valid actions. Later requests for that session use `reset=false`, even
+  after an intervening error or a request for another session.
+- The `reset` command clears all sessions on the connection. Both reset and
+  disconnect release sessions even if their first inference failed.
 - The policy pipeline owns observation transforms and persistent model state,
   normally keyed by `session_id`; the API layer forwards the raw observation
   dictionary.
