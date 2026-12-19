@@ -24,6 +24,10 @@ import anyio
 import msgspec
 from vllm import TokensPrompt
 from vllm.config.profiler import validate_profile_iteration_bounds
+from vllm.distributed.weight_transfer.base import (
+    WeightTransferInitRequest,
+    WeightTransferUpdateRequest,
+)
 from vllm.engine.protocol import EngineClient, StreamingInput
 from vllm.logger import init_logger
 from vllm.lora.request import LoRARequest
@@ -2003,12 +2007,16 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
                 raise RuntimeError(f"{method} failed on a stage: {result.get('error', result)}")
         return results
 
-    async def init_weight_transfer_engine(self, init_info: dict) -> None:
+    async def init_weight_transfer_engine(self, init_request: WeightTransferInitRequest | dict) -> None:
         """Initialize weight transfer mechanism across all stages.
 
         Args:
-            init_info: Backend-specific initialization information
+            init_request: Upstream ``WeightTransferInitRequest`` carrying the
+                backend-specific handshake, or the raw ``init_info`` dict the
+                omni HTTP routes forward (their body's ``init_info`` value).
+                Both shapes reach the stage RPC as the raw dict payload.
         """
+        init_info = init_request.init_info if isinstance(init_request, WeightTransferInitRequest) else init_request
         await self._weight_transfer_rpc("init_weight_transfer_engine", (init_info,))
         logger.info("[%s] Weight transfer engine initialized", self._name)
 
@@ -2028,12 +2036,16 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
             await self._weight_transfer_rpc("start_weight_update_with_id", (update_id,))
         logger.info("[%s] Weight update session started", self._name)
 
-    async def update_weights(self, update_info: dict) -> None:
+    async def update_weights(self, request: WeightTransferUpdateRequest | dict | list) -> None:
         """Send weight update chunk to all stages.
 
         Args:
-            update_info: Backend-specific update information containing weight data
+            request: Upstream ``WeightTransferUpdateRequest`` carrying the
+                backend-specific payload (dict or list of dicts), or the raw
+                ``update_info`` payload the omni HTTP routes forward. Both
+                shapes reach the stage RPC as the raw payload.
         """
+        update_info = request.update_info if isinstance(request, WeightTransferUpdateRequest) else request
         await self._weight_transfer_rpc("update_weights", (update_info,))
         logger.debug("[%s] Weight chunk forwarded to stages", self._name)
 
