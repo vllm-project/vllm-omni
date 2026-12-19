@@ -20,6 +20,7 @@ LONGEVITY:
 
 from __future__ import annotations
 
+import math
 from typing import Any
 
 from vllm_omni.lora.request import LoRARequest
@@ -91,7 +92,8 @@ def parse_lora_request(lora_body: Any) -> tuple[LoRARequest | None, float | None
     """Parse a request-level LoRA object into a LoRARequest and optional scale.
 
     Raises:
-        ValueError: If the object shape is invalid or required fields are missing.
+        ValueError: If the object shape is invalid, required fields are missing,
+            or a numeric field cannot be parsed.
     """
     if lora_body is None:
         return None, None
@@ -112,14 +114,29 @@ def parse_lora_request(lora_body: Any) -> tuple[LoRARequest | None, float | None
     lora_int_id = lora_body.get("int_id")
     if lora_int_id is None:
         lora_int_id = lora_body.get("lora_int_id")
-    if lora_int_id is None and lora_path:
-        lora_int_id = stable_lora_int_id(str(lora_path))
 
     if not lora_name or not lora_path:
         raise ValueError("Invalid lora object: both name and path are required.")
 
-    scale = float(lora_scale) if lora_scale is not None else None
-    return LoRARequest(str(lora_name), int(lora_int_id), str(lora_path)), scale
+    if lora_int_id is None:
+        lora_int_id = stable_lora_int_id(str(lora_path))
+
+    if lora_scale is not None:
+        try:
+            scale = float(lora_scale)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError(f"Invalid lora scale: expected a finite number, got {lora_scale!r}.") from exc
+        if not math.isfinite(scale):
+            raise ValueError(f"Invalid lora scale: expected a finite number, got {lora_scale!r}.")
+    else:
+        scale = None
+    if isinstance(lora_int_id, bool) or (isinstance(lora_int_id, float) and not lora_int_id.is_integer()):
+        raise ValueError(f"Invalid lora int_id: expected an integer, got {lora_int_id!r}.")
+    try:
+        int_id = int(lora_int_id)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(f"Invalid lora int_id: expected an integer, got {lora_int_id!r}.") from exc
+    return LoRARequest(str(lora_name), int_id, str(lora_path)), scale
 
 
 def parse_lora_requests(
