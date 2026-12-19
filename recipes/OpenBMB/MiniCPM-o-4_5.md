@@ -193,6 +193,16 @@ completed Thinker payload to the Talker. The Talker
 streams codec chunks to Code2Wav. Model Runner V2 is the only supported runner
 with vLLM 0.34.
 
+For streaming chat with audio output, the opt-in
+[`minicpmo_4_5_turn_chunked.yaml`](../../vllm_omni/deploy/minicpmo_4_5_turn_chunked.yaml)
+starts the Talker on the first 10 reply tokens instead of the completed reply,
+so first audio no longer grows with the reply length. The early start needs the
+reply's `<|tts_bos|>`: send `"chat_template_kwargs": {"use_tts_template": true}`
+with the request, or the whole reply waits for the Thinker. It also drops the
+Talker's 50-code floor for every request, non-streaming ones included, so short
+replies sound different from `minicpmo_4_5_turn.yaml`. See
+[the chunked handoff](../../docs/design/minicpm_o45_turn_performance.md#turn-mode-chunked-talker-handoff).
+
 With speculation enabled, the Thinker reuses only native KV blocks. Removing
 stage-0 speculation also enables caching of Thinker outputs when prefix caching
 is on. To disable both caches, set stage 0 `enable_prefix_caching: false` under

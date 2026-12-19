@@ -304,6 +304,44 @@ continues producing its existing lists. Each decode owns its storage, and the
 packed snapshot cannot be changed by later producer mutations. Transport
 microbenchmarks alone do not establish service throughput or speech quality.
 
+## Turn-mode chunked Talker handoff
+
+`minicpmo_4_5_turn.yaml` hands the Talker the whole reply when the Thinker
+finishes, so first audio grows with the reply length. The opt-in
+`minicpmo_4_5_turn_chunked.yaml` selects the `minicpmo_4_5_turn_chunked`
+pipeline, whose Talker bridge `llm2tts_chunked` follows HF
+`streaming_generate`: every 10 reply tokens with Thinker rows become one Talker
+condition ending in `<audio_bos>`, and the rest of the reply becomes the last
+condition, closed with `<text_eos><audio_bos>`. The Talker keeps one resumable
+request: it stops at each block's EOS and continues from its KV cache when the
+next block arrives, with the repetition-penalty window carried over. The
+profile sets the Talker's `min_tokens` to 0 for every request, since the
+reference sets no per-block floor and a block may end on its first codec.
+
+When the Thinker finishes, the orchestrator sends the closing block and then
+the terminal (`resumable=False`) update. The closing block carries
+`turn_chunk_close`. If the Talker has already stopped on it when the terminal
+update arrives, the scheduler ends the request as a stop, so Code2Wav still
+gets the codes it has not been sent yet.
+
+After a block is appended the request buffer holds only the newest condition,
+so a recompute preemption could not rebuild the earlier blocks. The Talker
+stage declares `recompute_preemption="fail"` and a preempted request ends with
+an error.
+
+The Talker context only grows within the request, so the bridge bounds it: each
+open block counts its condition, a cap of 20 codes per reply token (0.8 s of
+speech at 25 Hz) that the Talker enforces, and the step that samples its EOS. Once the bound has no room
+for another block plus a closing one, the rest of the reply waits for the
+closing block, whose text is cut to what fits. A reply too long for the Talker
+context then ends with truncated audio, as a whole-reply condition does.
+
+This applies to streaming chat completions with audio output. The Thinker then
+reports DELTA outputs, and the orchestrator forwards each one to a bridge that
+sets `accepts_partial_source_outputs`. Non-streaming requests keep the
+whole-reply handoff. Audio differs from the default profile, since each block
+is conditioned on part of the reply, as in the reference streaming path.
+
 ## Thinker speculative decoding
 
 The MRv2 Thinker accepts a stage-0 `speculative_config` whose drafter reads

@@ -36,6 +36,7 @@ ASYNC_CHUNK_PREWARM_NS = "_async_chunk_prewarm"
 # Last-sentence Talker unpark: the next 2150 is Code2Wav's request terminal.
 # Duplex sentence TTS stamps this; independent Qwen3-TTS never does.
 JOYAI_FINISH_ON_NEXT_STOP_KEY = "joyai_finish_on_next_stop"
+TURN_CHUNK_CLOSE_KEY = "turn_chunk_close"
 
 
 def payload_flag_is_set(info: object, key: str) -> bool:

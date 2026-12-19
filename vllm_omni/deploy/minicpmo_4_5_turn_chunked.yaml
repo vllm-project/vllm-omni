@@ -1,0 +1,7 @@
+base_config: minicpmo_4_5_turn.yaml
+pipeline: minicpmo_4_5_turn_chunked
+
+stages:
+  - stage_id: 1
+    default_sampling_params:
+      min_tokens: 0
