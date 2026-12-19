@@ -19,6 +19,7 @@ from vllm_omni.diffusion.attention.backends.fastvideo_vsa import (
 from vllm_omni.diffusion.attention.backends.registry import (
     DiffusionAttentionBackendEnum,
 )
+from vllm_omni.platforms import current_omni_platform
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 
@@ -256,6 +257,54 @@ def test_sdpa_fallback_never_attends_the_structural_padding(monkeypatch):
     assert baseline.shape == query.shape
     torch.testing.assert_close(baseline[:, :valid], perturbed[:, :valid])
     assert torch.count_nonzero(baseline[:, valid:]) == 0
+
+
+@pytest.mark.parametrize(
+    ("cuda", "npu", "expected"),
+    [(True, False, True), (False, True, True), (False, False, False)],
+    ids=["cuda", "npu", "other"],
+)
+def test_packed_mask_free_gate_covers_the_platforms_that_honour_it(monkeypatch, cuda, npu, expected):
+    # MiniMax-H3 builds a key mask unless this gate is on, and this backend
+    # refuses masks. With the gate off on NPU every padded request fails.
+    monkeypatch.setattr(current_omni_platform, "is_xpu", lambda: False)
+    monkeypatch.setattr(current_omni_platform, "is_cuda", lambda: cuda)
+    monkeypatch.setattr(current_omni_platform, "is_npu", lambda: npu)
+    assert FastVideoVSABackend.supports_packed_mask_free() is expected
+
+
+def test_the_npu_provider_is_refused_without_an_npu_forward(monkeypatch):
+    """``_supports_tile64_provider`` cannot carry this check.
+
+    It means the implementation has explicit block routing, not that it has an
+    NPU one. ``PAN2VSA2Impl`` sets it and defines only ``forward_cuda``, so
+    without this guard a PAN2 deployment on Ascend could name the provider,
+    clear config validation, inherit the base ``forward_npu`` and run dense SDPA
+    with nothing saying the named provider was ignored.
+    """
+
+    class _BlockRoutedButNotOnNPU(FastVideoVSAImpl):
+        _supports_tile64_provider = True
+
+    with pytest.raises(ValueError, match="overrides forward_npu"):
+        _BlockRoutedButNotOnNPU(
+            num_heads=2,
+            head_size=128,
+            softmax_scale=128**-0.5,
+            backend_kwargs={"provider": "npu", "topk": 1},
+        )
+
+
+def test_validate_available_admits_an_ascend_part_without_the_tile64_operator(monkeypatch):
+    """Admission must not depend on an operator two of the three routes skip.
+
+    This is the assertion #11859 shipped as
+    ``test_ascend_startup_only_requires_mindiesd_for_explicit_mode``; it is
+    repeated here because it is this backend's contract, and because the guard
+    that broke it lived in this file.
+    """
+    monkeypatch.setattr(current_omni_platform, "is_npu", lambda: True)
+    FastVideoVSABackend.validate_available()
 
 
 @pytest.mark.parametrize("device", ["xpu", "npu"])

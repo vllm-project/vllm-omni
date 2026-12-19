@@ -119,6 +119,10 @@ class FastVideoVSABackend(AttentionBackend):
         # FastVideo accepts variable-sized edge blocks. This lets packed
         # [real, pad] inputs run on their valid prefix without materializing an
         # attention mask; the implementation restores the ignored pad rows.
+        # CUDA FastVideo, the XPU ARK path, the XPU SDPA fallback and the Ascend
+        # NPU route honour packed_padding. The remaining platforms still hand the
+        # tensors straight to SDPA, which reads attn_mask and nothing else, so pad
+        # rows would be attended as real keys there.
         if current_omni_platform.is_npu():
             return True
         if current_omni_platform.is_xpu():
@@ -182,16 +186,32 @@ class FastVideoVSAImpl(AttentionImpl):
 
         self.provider = backend_kwargs.get("provider", "auto")
         self.precision = backend_kwargs.get("precision", "bf16")
-        if self.provider not in ("auto", "fastvideo", "flashinfer", "cudnn", "triton", "xpu") or self.precision not in (
+        if self.provider not in (
+            "auto",
+            "fastvideo",
+            "flashinfer",
+            "cudnn",
+            "triton",
+            "xpu",
+            "npu",
+        ) or self.precision not in (
             "bf16",
             "sage",
         ):
-            raise ValueError("VSA requires provider auto/fastvideo/flashinfer/cudnn/triton/xpu and precision bf16/sage")
-        if self.provider in ("cudnn", "triton", "xpu") and not self._supports_tile64_provider:
+            raise ValueError(
+                "VSA requires provider auto/fastvideo/flashinfer/cudnn/triton/xpu/npu and precision bf16/sage"
+            )
+        if self.provider in ("cudnn", "triton", "xpu", "npu") and not self._supports_tile64_provider:
             raise ValueError(f"{self.provider} VSA requires an implementation with explicit block routing")
+        if self.provider == "npu" and type(self).forward_npu is FastVideoVSAImpl.forward_npu:
+            # _supports_tile64_provider says the implementation has explicit
+            # block routing, not that it has an NPU one. A subclass that sets it
+            # and leaves forward_npu inherited would take the named provider and
+            # quietly run dense SDPA instead, with nothing in the log saying so.
+            raise ValueError("npu VSA requires an implementation that overrides forward_npu")
         if self.provider == "auto" and not self._supports_tile64_provider:
             self.provider = "fastvideo"
-        if self.precision == "sage" and self.provider in ("fastvideo", "cudnn", "triton", "xpu"):
+        if self.precision == "sage" and self.provider in ("fastvideo", "cudnn", "triton", "xpu", "npu"):
             raise ValueError("Sage VSA requires the FlashInfer provider")
         if self.provider == "flashinfer":
             from vllm_omni.diffusion.attention.ops.flashinfer_block_sparse import require_flashinfer_sparse
@@ -248,6 +268,9 @@ class FastVideoVSAImpl(AttentionImpl):
         padding mask, so on this path there is nothing to stop SDPA attending
         the structural pad rows as real keys. Slice to the valid prefix instead
         and leave the pad rows zeroed, exactly as the VSA path does.
+
+        ``forward_sdpa`` is the SDPA entry point to run; it defaults to the
+        platform dispatch.
         """
         logger.warning_once("FASTVIDEO_VSA falling back to SDPA: %s", reason)
         forward_sdpa = self.sdpa_fallback.forward if forward_sdpa is None else forward_sdpa
