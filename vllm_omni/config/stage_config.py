@@ -637,6 +637,7 @@ class PipelineConfig:
     deploy_config_key_aliases: dict[str, str] = field(default_factory=dict)
     stage_deploy_config_key_aliases: dict[int, dict[str, str]] = field(default_factory=dict)
     startup_lora_stage_id: int | None = None
+    supports_transcription: bool = False
 
     def __post_init__(self) -> None:
         errors = self.get_validation_errors()
