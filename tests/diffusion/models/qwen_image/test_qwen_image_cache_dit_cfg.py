@@ -1,12 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
+import inspect
 from unittest.mock import patch
 
 import pytest
 import torch
 from torch import nn
 
+from vllm_omni.diffusion.models.qwen_image.cfg_parallel import QwenImageCFGParallelMixin
 from vllm_omni.diffusion.models.qwen_image.pipeline_qwen_image import QwenImagePipeline
 from vllm_omni.diffusion.models.qwen_image.pipeline_qwen_image_edit import QwenImageEditPipeline
 from vllm_omni.diffusion.models.qwen_image.pipeline_qwen_image_edit_plus import QwenImageEditPlusPipeline
@@ -67,27 +69,11 @@ def _pipeline(pipeline_class: type) -> nn.Module:
         pipeline.prepare_latents = lambda *args, **kwargs: (latents, latents)
     pipeline.prepare_timesteps = lambda *args, **kwargs: (torch.tensor([1.0, 0.5]), 2)
     pipeline.scheduler = None
-
-    def stop(*args, **kwargs):
-        raise _StopBeforeDenoisingError
-
-    pipeline.diffuse = stop
     return pipeline
 
 
-@pytest.mark.parametrize(
-    "pipeline_class",
-    [QwenImagePipeline, QwenImageEditPipeline, QwenImageEditPlusPipeline, QwenImageLayeredPipeline],
-)
-@pytest.mark.parametrize(
-    ("negative_prompt", "enable_separate_cfg"),
-    [pytest.param(" ", True, id="cfg"), pytest.param(None, False, id="no-cfg")],
-)
-def test_each_request_sets_cache_dit_separate_cfg(
-    pipeline_class: type, negative_prompt: str | None, enable_separate_cfg: bool
-):
-    pipeline = _pipeline(pipeline_class)
-    request = DiffusionRequestBatch(
+def _request(pipeline_class: type, negative_prompt: str | None) -> DiffusionRequestBatch:
+    return DiffusionRequestBatch(
         requests=[
             OmniDiffusionRequest(
                 prompt={
@@ -103,14 +89,31 @@ def test_each_request_sets_cache_dit_separate_cfg(
         ]
     )
 
+
+@pytest.mark.parametrize(
+    "pipeline_class",
+    [QwenImagePipeline, QwenImageEditPipeline, QwenImageEditPlusPipeline, QwenImageLayeredPipeline],
+)
+def test_each_request_sets_cache_dit_separate_cfg(pipeline_class: type):
+    pipeline = _pipeline(pipeline_class)
+    diffuse_signature = inspect.signature(QwenImageCFGParallelMixin.diffuse)
+    denoising_cfg: list[bool] = []
+
+    def stop(*args, **kwargs):
+        denoising_cfg.append(diffuse_signature.bind(pipeline, *args, **kwargs).arguments["do_true_cfg"])
+        raise _StopBeforeDenoisingError
+
+    pipeline.diffuse = stop
+
     with (
         patch("vllm_omni.diffusion.cache.cachedit.backend.BlockAdapter.is_cached", return_value=True),
         patch("vllm_omni.diffusion.cache.cachedit.backend.cache_dit.refresh_context") as refresh_context,
         patch(f"{pipeline_class.__module__}.retrieve_timesteps", return_value=(torch.tensor([1.0, 0.5]), 2)),
-        pytest.raises(_StopBeforeDenoisingError),
     ):
-        pipeline.forward(request)
+        for negative_prompt in (" ", None, " "):
+            with pytest.raises(_StopBeforeDenoisingError):
+                pipeline.forward(_request(pipeline_class, negative_prompt))
 
-    refresh_context.assert_called_once()
-    assert refresh_context.call_args.args == (pipeline.transformer,)
-    assert refresh_context.call_args.kwargs["cache_config"].enable_separate_cfg is enable_separate_cfg
+    assert all(call.args == (pipeline.transformer,) for call in refresh_context.call_args_list)
+    cache_cfg = [call.kwargs["cache_config"].enable_separate_cfg for call in refresh_context.call_args_list]
+    assert cache_cfg == denoising_cfg == [True, False, True]
