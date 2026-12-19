@@ -575,16 +575,12 @@ class Magi2Pipeline(
         # process-wide PyTorch mode once instead of mutating it per request;
         # warn-only avoids rejecting otherwise valid third-party CUDA kernels.
         torch.use_deterministic_algorithms(self.deterministic, warn_only=True)
-        dp_size = int(getattr(od_config.parallel_config, "data_parallel_size", 1) or 1)
-        self._parallel_group = get_magi2_replica_group(dp_size)
-        self._is_output_rank = self._parallel_group.rank == 0
-        self._text_encoder_tp = int(getattr(od_config.parallel_config, "text_encoder_tp_size", 1) or 1)
+        self._init_parallel_groups(od_config)
         self._offload_aux_after_use = True
         self._dit_can_offload = not (
             should_offload_component(od_config, DIT_COMPONENT) or od_config.parallel_config.use_hsdp
         )
         self._dit_needs_restore = False
-        self._distributed_video_decode = int(od_config.parallel_config.vae_patch_parallel_size) > 1
 
         # Importing here keeps config-only model detection light.  The class is
         # an in-tree implementation; there is no dynamic remote-code import.
@@ -592,10 +588,6 @@ class Magi2Pipeline(
 
         MAGI2_PREVIEW_CONFIG.validate()
         resolved_offload = resolve_offload(od_config)
-        self._conditioning_cpu_group = self._parallel_group.cpu_group
-        # Cross-replica offload and VAE collectives need the whole wave to succeed.
-        if dp_size > 1 and dist.is_initialized() and (resolved_offload.any_allgather or self._distributed_video_decode):
-            self._conditioning_cpu_group = get_world_group().cpu_group
         mmap_dlo = (
             resolved_offload.strategy is OffloadStrategy.DISTRIBUTED_LAYER_WISE
             and resolved_offload.uses_allgather(DIT_COMPONENT)
@@ -704,6 +696,21 @@ class Magi2Pipeline(
             enable_diffusion_pipeline_profiler=bool(getattr(od_config, "enable_diffusion_pipeline_profiler", False)),
         )
 
+    def _init_parallel_groups(self, od_config: OmniDiffusionConfig) -> None:
+        parallel = od_config.parallel_config
+        dp_size = parallel.data_parallel_size or 1
+        self._parallel_group = get_magi2_replica_group(dp_size)
+        self._is_output_rank = self._parallel_group.rank == 0
+        self._text_encoder_tp = parallel.text_encoder_tp_size
+        self._distributed_video_decode = parallel.vae_patch_parallel_size > 1
+        self._conditioning_completion_group = self._parallel_group.cpu_group
+        if (
+            dp_size > 1
+            and dist.is_initialized()
+            and (resolve_offload(od_config).any_allgather or self._distributed_video_decode)
+        ):
+            self._conditioning_completion_group = get_world_group().cpu_group
+
     @property
     def vae(self) -> nn.Module:
         """Expose TurboVAE through the shared distributed-VAE contract."""
@@ -760,7 +767,6 @@ class Magi2Pipeline(
             self._dit_needs_restore = False
 
     def _stage_dit_on_cpu(self, stage: ExitStack) -> None:
-        # Register recovery before the transfer because a failed move can leave DiT split across devices.
         stage.callback(self._restore_dit)
         self._dit_needs_restore = True
         self.transformer.to("cpu")
@@ -770,7 +776,8 @@ class Magi2Pipeline(
     def _conditioning_free_bytes(device: torch.device) -> int | None:
         try:
             return current_omni_platform.get_free_memory(device)
-        except NotImplementedError:
+        except (AttributeError, RuntimeError, ValueError):
+            logger.debug("MAGI-2 free memory unavailable on %s, using default DiT placement", device, exc_info=True)
             return None
 
     def _stage_text_encoder(self, stage: ExitStack, workspace_bytes: int) -> None:
@@ -786,7 +793,6 @@ class Magi2Pipeline(
             current_omni_platform.empty_cache()
             free = self._conditioning_free_bytes(device)
 
-        # Without telemetry, retain the upstream TP1/TP>1 placement defaults.
         needs_room = self._text_encoder_tp == 1 if free is None else free < required
         if not needs_room:
             try:
@@ -796,13 +802,11 @@ class Magi2Pipeline(
                 pass
 
         self._stage_dit_on_cpu(stage)
-        free = self._conditioning_free_bytes(device)
-        logger.info("MAGI-2 staged DiT on %s: free=%s, encoder budget=%d bytes", device, free, required)
-        # The budget guides placement. Try the allocation even when the estimate exceeds free memory.
+        logger.debug("MAGI-2 staged DiT from %s to CPU, encoder budget=%d bytes", device, required)
         stage.enter_context(self._component_on_device(self.text_encoder))
 
-    def _sync_conditioning(self, name: str) -> AbstractContextManager[None]:
-        group = self._conditioning_cpu_group
+    @staticmethod
+    def _sync_conditioning(name: str, group: dist.ProcessGroup | None) -> AbstractContextManager[None]:
         if group is None:
             return nullcontext()
         return sync_stage_errors(name, group, torch.empty((), dtype=torch.int32, device="cpu"))
@@ -859,17 +863,17 @@ class Magi2Pipeline(
 
     def _encode_tp_prompts(self, prompts: tuple[str, ...]) -> tuple[torch.Tensor, ...]:
         encoder = cast(Magi2Qwen35TextEncoder, self.text_encoder.module)
-        with self._sync_conditioning("MAGI-2 encoder completion"), ExitStack() as stage:
-            with self._sync_conditioning("MAGI-2 encoder setup"):
+        group = self._parallel_group.cpu_group
+        with ExitStack() as stage:
+            with self._sync_conditioning("MAGI-2 encoder setup", group):
                 inputs = tuple(encoder.tokenize(prompt) for prompt in prompts)
                 self._stage_text_encoder(stage, encoder.estimate_workspace_bytes(inputs))
                 device_inputs = tuple(encoder.prepare_tokens(tokens) for tokens in inputs)
 
             encoded = []
             for index, tokens in enumerate(device_inputs):
-                # Agree before the next prompt's TP collectives. The final agreement also covers teardown.
                 phase = (
-                    self._sync_conditioning("MAGI-2 encoder prompt")
+                    self._sync_conditioning("MAGI-2 encoder prompt", group)
                     if index + 1 < len(device_inputs)
                     else nullcontext()
                 )
@@ -878,10 +882,9 @@ class Magi2Pipeline(
             return tuple(encoded)
 
     def _encode_prompts(self, prompts: tuple[str, ...]) -> tuple[torch.Tensor, ...]:
-        if self._text_encoder_tp > 1:
-            # Encoder TP produces a full embedding on each rank in its group.
-            return self._encode_tp_prompts(prompts)
-        with self._sync_conditioning("MAGI-2 text conditioning"):
+        with self._sync_conditioning("MAGI-2 text conditioning", self._conditioning_completion_group):
+            if self._text_encoder_tp > 1:
+                return self._encode_tp_prompts(prompts)
             encoded = self._encode_local_prompts(prompts) if self._is_output_rank else (None,) * len(prompts)
         return tuple(self._broadcast_tensor(value) for value in encoded)
 
@@ -943,8 +946,6 @@ class Magi2Pipeline(
     ) -> torch.Tensor:
         special: torch.Tensor | None = None
         if self._is_output_rank:
-            # Figure pooling uses the tokenizer and the retained embedding, so
-            # Qwen weights can stay offloaded.
             special = self.text_encoder.module.pool_figure_tokens(
                 prompt,
                 ["<Figure 1>"],

@@ -3,9 +3,9 @@
 
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from dataclasses import dataclass, field
-from threading import Barrier
+from datetime import timedelta
 from types import MethodType, SimpleNamespace
 from typing import Any
 from unittest.mock import Mock
@@ -13,11 +13,13 @@ from unittest.mock import Mock
 import numpy as np
 import pytest
 import torch
+import torch.distributed as dist
 import torch.nn as nn
 from PIL import Image
 from transformers import BatchEncoding
 
 from vllm_omni.diffusion.data import OmniDiffusionConfig, resolve_model_class_name
+from vllm_omni.diffusion.distributed import parallel_state
 from vllm_omni.diffusion.model_metadata import get_diffusion_model_metadata
 from vllm_omni.diffusion.models.magi2.conditioning import Magi2Qwen35TextEncoder
 from vllm_omni.diffusion.models.magi2.pipeline_magi2 import (
@@ -594,7 +596,7 @@ def _offload_pipeline(monkeypatch):
     return pipeline, stagers
 
 
-def _conditioning_pipeline(monkeypatch):
+def _conditioning_pipeline(monkeypatch, **topology):
     pipe, stagers = _offload_pipeline(monkeypatch)
     encoder = Magi2Qwen35TextEncoder.__new__(Magi2Qwen35TextEncoder)
     nn.Module.__init__(encoder)
@@ -612,11 +614,9 @@ def _conditioning_pipeline(monkeypatch):
     encoder.tokenizer = tokenize
     pipe.text_encoder.module = encoder
     pipe._text_encoder_weight_bytes = encoder.weight_storage_bytes()
-    pipe._conditioning_cpu_group = None
+    pipe._init_parallel_groups(_topology_config(**topology))
     pipe.device_str = "cuda:0"
     pipe.dtype = torch.float32
-    pipe._is_output_rank = True
-    pipe._text_encoder_tp = 1
     pipe._dit_can_offload = True
     pipe._dit_needs_restore = False
     pipe._offload_aux_after_use = True
@@ -668,48 +668,135 @@ def test_text_conditioning_placement_and_release_order(monkeypatch, available, f
     assert events == expected.split()
 
 
-@pytest.mark.parametrize("failed_tokens", [2, 1], ids=["first-prompt", "final-prompt"])
-def test_encoder_tp_agrees_on_forward_failure_before_next_work(monkeypatch, failed_tokens):
-    ranks = [_conditioning_pipeline(monkeypatch) for _ in range(2)]
-    token_gate = Barrier(2, timeout=5)
-    status_gate = Barrier(2, timeout=5)
-    statuses = []
+@pytest.mark.parametrize("error", [NotImplementedError, AttributeError, RuntimeError, ValueError])
+@pytest.mark.parametrize("tp_size", [1, 2])
+def test_unavailable_memory_keeps_default_placement(monkeypatch, error, tp_size):
+    pipe, _, stager = _conditioning_pipeline(monkeypatch)
+    pipe._text_encoder_tp = tp_size
+    move = Mock()
+    monkeypatch.setattr(pipe.transformer, "to", move)
+    monkeypatch.setattr("vllm_omni.platforms.current_omni_platform.get_free_memory", Mock(side_effect=error))
 
-    def all_reduce(status, *, group, op):
-        statuses.append(status.item())
-        status_gate.wait()
-        status.fill_(max(statuses))
-        if status_gate.wait() == 0:
-            statuses.clear()
-        status_gate.wait()
+    with ExitStack() as stage:
+        pipe._stage_text_encoder(stage, workspace_bytes=0)
 
-    monkeypatch.setattr(torch.distributed, "all_reduce", all_reduce)
-    monkeypatch.setattr("vllm_omni.platforms.current_omni_platform.get_free_memory", Mock(return_value=3 * 1024**3))
+    stager.load.assert_called_once()
+    stager.offload.assert_called_once()
+    assert [call.args[0] for call in move.call_args_list] == (["cpu", pipe.device_str] if tp_size == 1 else [])
 
-    def run(rank):
-        pipe, encoder, stager = ranks[rank]
-        pipe._text_encoder_tp = 2
-        pipe._conditioning_cpu_group = status_gate
-        seen = []
-        failing_request = True
 
-        def forward(input_ids, **kwargs):
-            seen.append(input_ids.numel())
-            token_gate.wait()
-            if failing_request and rank == 0 and input_ids.numel() == failed_tokens:
-                raise torch.OutOfMemoryError("after the final collective in this prompt")
-            return SimpleNamespace(last_hidden_state=input_ids.float())
+def _check_encoder_tp_failures(rank, monkeypatch, *, coupled):
+    tp_size = 2 if coupled else 4
+    pipe, encoder, stager = _conditioning_pipeline(
+        monkeypatch,
+        data_parallel_size=2 if coupled else 1,
+        sequence_parallel_size=tp_size,
+        ulysses_degree=tp_size,
+        text_encoder_tp_size=tp_size,
+        enable_distributed_layerwise_offload=coupled,
+    )
+    pipe._dit_can_offload = not coupled
+    monkeypatch.setattr("vllm_omni.platforms.current_omni_platform.get_free_memory", Mock(return_value=0))
+    prompts = ("positive", "negative")
+    seen: list[str] = []
 
-        encoder.text_model.forward = forward
-        with pytest.raises(torch.OutOfMemoryError):
-            pipe._encode_prompts(("positive", "negative"))
-        assert seen == ([2] if failed_tokens == 2 else [2, 1])
-        stager.offload.assert_called_once()
-        failing_request = False
-        assert len(pipe._encode_prompts(("positive", "negative"))) == 2
+    def forward(input_ids, **kwargs):
+        prompt = "positive" if input_ids.numel() == 2 else "negative"
+        seen.append(prompt)
+        hidden = input_ids.float()
+        dist.all_reduce(hidden, group=pipe._parallel_group.group)
+        if failure == prompt:
+            raise torch.OutOfMemoryError("encoder forward")
+        return SimpleNamespace(last_hidden_state=hidden)
 
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        list(pool.map(run, range(2)))
+    def move(device):
+        if failure == "restore" and device == pipe.device_str:
+            raise RuntimeError("DiT restore")
+
+    encoder.text_model.forward = forward
+    monkeypatch.setattr(pipe.transformer, "to", move)
+    phases = ["setup", *prompts, "release"]
+    if not coupled:
+        phases.append("restore")
+    for phase in phases:
+        failure = phase if rank == 0 else None
+        seen.clear()
+        stager.reset_mock()
+        stager.load.side_effect = RuntimeError("Qwen load") if failure == "setup" else None
+        stager.offload.side_effect = RuntimeError("Qwen release") if failure == "release" else None
+        error = torch.OutOfMemoryError if phase in prompts else RuntimeError
+        with pytest.raises(error, match="MAGI-2 text conditioning failed"):
+            pipe._encode_prompts(prompts)
+        expected = {"setup": [], "positive": ["positive"]}.get(phase, list(prompts))
+        assert seen == (list(prompts) if coupled and rank >= 2 else expected)
+        assert stager.offload.call_count == (0 if failure == "setup" else 1)
+        assert pipe._dit_needs_restore == (failure == "restore")
+        failure = None
+        stager.reset_mock(side_effect=True)
+        positive, negative = pipe._encode_prompts(prompts)
+        assert positive.tolist() == [[tp_size, tp_size]]
+        assert negative.tolist() == [[0.0]]
+        assert not pipe._dit_needs_restore
+
+
+def _check_dp_conditioning(rank):
+    pipe, _ = _pipeline()
+    pipe.device_str = "cpu"
+    for allgather, vae_size in ((True, 1), (False, 4), (False, 1)):
+        config = _topology_config(
+            data_parallel_size=2,
+            sequence_parallel_size=2,
+            ulysses_degree=2,
+            enable_distributed_layerwise_offload=True,
+            dlo_use_allgather=allgather,
+            vae_patch_parallel_size=vae_size,
+        )
+        _validate_native_topology(config)
+        pipe._init_parallel_groups(config)
+        coupled = allgather or vae_size > 1
+        group = parallel_state.get_world_group() if coupled else parallel_state.get_sp_group()
+        assert pipe._conditioning_completion_group is group.cpu_group
+        pipe._encode_local_prompts = Mock(return_value=(torch.tensor(rank),))
+        if rank == 0:
+            pipe._encode_local_prompts.side_effect = torch.OutOfMemoryError("Qwen")
+        if coupled or rank < 2:
+            with pytest.raises(torch.OutOfMemoryError, match="MAGI-2 text conditioning"):
+                pipe.encode_prompt("prompt")
+        else:
+            assert pipe.encode_prompt("prompt").item() == 2
+        pipe._encode_local_prompts.side_effect = None
+        assert pipe.encode_prompt("retry").item() == rank // 2 * 2
+
+
+def _conditioning_worker(rank, init_file):
+    dist.init_process_group(
+        "gloo", init_method=f"file://{init_file}", rank=rank, world_size=4, timeout=timedelta(seconds=60)
+    )
+    try:
+        parallel_state._WORLD = parallel_state.init_world_group(list(range(4)), 0, "gloo")
+        replicas = [[0, 1], [2, 3]]
+        ulysses, ring, allgather = parallel_state.set_seq_parallel_pg(2, 1, rank, 4, sp_group_ranks=replicas)
+        parallel_state._SP = parallel_state.init_model_parallel_group(
+            replicas,
+            0,
+            "gloo",
+            parallel_mode="sequence",
+            ulysses_group=ulysses,
+            ring_group=ring,
+            allgather_group=allgather,
+        )
+        _check_dp_conditioning(rank)
+        for coupled in (False, True):
+            with pytest.MonkeyPatch.context() as monkeypatch:
+                _check_encoder_tp_failures(rank, monkeypatch, coupled=coupled)
+    finally:
+        parallel_state.destroy_model_parallel()
+        parallel_state.destroy_distributed_environment()
+
+
+@pytest.mark.parallel
+def test_conditioning_real_process_groups(tmp_path):
+    torch.multiprocessing.spawn(_conditioning_worker, args=(str(tmp_path / "rendezvous"),), nprocs=4)
 
 
 class _FakeLayerwiseHook:

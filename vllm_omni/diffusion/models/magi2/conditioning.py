@@ -300,11 +300,11 @@ class Magi2Qwen35TextEncoder(nn.Module):
     def estimate_workspace_bytes(self, inputs: tuple[BatchEncoding, ...]) -> int:
         lengths = [tokens["input_ids"].numel() for tokens in inputs]
         config = self.text_model.config
-        # Only one prompt holds every layer's hidden state at a time.
-        # Earlier prompts retain their output embeddings.
-        hidden_tokens = max(lengths, default=0) * config.num_hidden_layers + sum(lengths)
-        hidden_bytes = hidden_tokens * config.hidden_size * self.text_model.embed_tokens.weight.element_size()
-        return hidden_bytes + 2 * 1024**3  # Heuristic allowance for kernel and collective buffers.
+        peak_layer_tokens = max(lengths, default=0) * config.num_hidden_layers
+        retained_tokens = sum(lengths)
+        bytes_per_token = config.hidden_size * self.text_model.embed_tokens.weight.element_size()
+        temporary_buffer_bytes = 2 * 1024**3
+        return (peak_layer_tokens + retained_tokens) * bytes_per_token + temporary_buffer_bytes
 
     def weight_storage_bytes(self) -> int:
         """Count unique parameter and buffer storage before staging packs it."""
