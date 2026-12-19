@@ -8,7 +8,7 @@ MiniMax-H3 encoder returns only its last unnormalized layer, so these
 subclasses add the capture and the final norm and inherit everything else:
 the decoder layers, tensor parallelism, block offload and strict loading.
 
-PR 1 is text-to-image only: the vision tower is not built and image inputs are
+Text-to-image only: the vision tower is not built and image inputs are
 rejected.
 """
 
@@ -57,19 +57,18 @@ class PImageOSSQwen3VLTextModel(MiniMaxH3Qwen3VLTextModel):
         inputs_embeds: torch.Tensor,
         positions: torch.Tensor,
     ) -> list[torch.Tensor]:
+        """Run every layer without deepstack inputs; the last index is taken after the final norm."""
         wanted = set(self.hidden_state_indices)
         hidden_states = inputs_embeds
         captured = {0: hidden_states}
         position_embeddings = self.rotary_emb(hidden_states, positions)
         offloader = self.block_offloader
-        # Same layer loop as MiniMaxH3Qwen3VLTextModel.forward, without deepstack (image inputs).
         with offloader.run() if offloader is not None else nullcontext():
             for layer_idx, decoder_layer in enumerate(self.layers):
                 with offloader.layer(layer_idx) if offloader is not None else nullcontext(decoder_layer) as layer:
                     hidden_states = layer(hidden_states, position_embeddings=position_embeddings)
                 if layer_idx + 1 in wanted:
                     captured[layer_idx + 1] = hidden_states
-        # HF reports the last entry after the final norm, not the raw last layer.
         captured[self.num_layers] = self.norm(hidden_states)
         return [captured[index] for index in self.hidden_state_indices]
 
@@ -78,7 +77,8 @@ class PImageOSSQwen3VLEncoder(MiniMaxH3Qwen3VLEncoder):
     """MiniMax-H3's Qwen3-VL encoder wrapper, loading P-Image-OSS's text encoder.
 
     ``encode_ids`` returns ``[len(hidden_state_indices), num_tokens, hidden]``,
-    the stacked hidden states the text connector reads.
+    the stacked hidden states the text connector reads. Without text-encoder TP
+    the encoder runs on a single-rank group.
     """
 
     def __init__(
@@ -90,7 +90,6 @@ class PImageOSSQwen3VLEncoder(MiniMaxH3Qwen3VLEncoder):
         hidden_state_indices: Sequence[int],
         encoder_group: Any | None = None,
     ) -> None:
-        # Without text-encoder TP every rank holds the whole encoder.
         encoder_group = encoder_group or _SingleRankEncoderGroup(rank=0)
         super().__init__(model_path, device=device, load_model=False, encoder_group=encoder_group)
         if not load_model:
@@ -110,6 +109,7 @@ class PImageOSSQwen3VLEncoder(MiniMaxH3Qwen3VLEncoder):
         self.text_model.to(dtype=torch.bfloat16)
 
     def _map_weight_name(self, name: str) -> tuple[str, str | int | None] | None:
+        """Add the final norm and skip the vision tower, which text-to-image does not build."""
         if name == "model.language_model.norm.weight":
             return ("text_model.norm.weight", None)
         if name.startswith("model.visual."):
@@ -125,11 +125,11 @@ class PImageOSSQwen3VLEncoder(MiniMaxH3Qwen3VLEncoder):
         pixel_values_videos: torch.Tensor | None = None,
         video_grid_thw: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        """Text-only encode with M-RoPE positions equal to the token index on all three axes."""
         if any(x is not None for x in (pixel_values, image_grid_thw, pixel_values_videos, video_grid_thw)):
             raise NotImplementedError("P-Image-OSS image inputs are not supported yet")
         ids = input_ids.to(self.device_target, torch.long)[None]
         inputs_embeds = self.text_model.embed_tokens(ids)
-        # Text-only M-RoPE: all three position axes are the token index.
         positions = torch.arange(ids.shape[1], device=ids.device).view(1, 1, -1).expand(3, 1, -1)
         hidden_states = self.text_model(inputs_embeds, positions)
         return torch.stack([h[0] for h in hidden_states])

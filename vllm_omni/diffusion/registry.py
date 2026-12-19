@@ -166,7 +166,6 @@ _DIFFUSION_MODELS = {
         "pipeline_minimax_h3_image",
         "MiniMaxH3ImagePipeline",
     ),
-    # P-Image-OSS checkpoints are Modular Diffusers repositories: `modular_model_index.json` declares this class.
     "PH3ImageModularPipeline": (
         "p_image_oss",
         "pipeline_p_image_oss",
@@ -639,7 +638,6 @@ _NO_CACHE_ACCELERATION = {
     "TaoMateR1Pipeline",
     # PDD release: one fused output head per step, nothing to cache or skip.
     "MiniMaxH3ImagePipeline",
-    # Eight-step distilled grid: step skipping garbles rendered text.
     "PH3ImageModularPipeline",
     "CausVidWanPipeline",
     "PhysisWanPipeline",

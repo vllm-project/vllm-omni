@@ -31,7 +31,6 @@ pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 _NUM_LAYERS = 50
 _NUM_REFINER_LAYERS = 2
 
-# transformer/config.json of PrunaAI/P-Image-OSS at revision e6030847.
 _CONFIG: dict[str, object] = {
     "_class_name": "MiniMaxH3Transformer3DModel",
     "attention_head_dim": 128,
@@ -54,8 +53,6 @@ _CONFIG: dict[str, object] = {
     "time_embed_hidden_dim": 5376,
 }
 
-# The checkpoint's 638 tensors, read from the safetensors headers at the same
-# revision and grouped by repeated block. Shapes are (out, in) as stored.
 _TOP_LEVEL = {
     "audio_proj_in.bias": ((5376,), torch.float32),
     "audio_proj_in.weight": ((5376, 32), torch.float32),

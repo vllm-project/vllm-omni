@@ -45,9 +45,6 @@ _TINY_CONFIG = {
     "latents_std": torch.linspace(0.5, 3.0, 24).tolist(),
 }
 
-# vae/diffusion_pytorch_model.safetensors of PrunaAI/P-Image-OSS: the 585
-# decoder-side tensors (all BF16). The 118 encoder.* and quant_conv.* tensors
-# are not loaded.
 _TOP_LEVEL = {
     "post_quant_conv.weight": (24, 24, 1, 1, 1),
     "post_quant_conv.bias": (24,),
@@ -127,13 +124,10 @@ def test_decoder_is_h3_video_decoder_but_for_the_frame_position(monkeypatch: pyt
     with torch.no_grad():
         expected = h3(latents)
         actual = decoder(latents)
-        # The one-frame grid of the H3 decoder puts the frame at 0.
         monkeypatch.setattr(vae_module, "FRAME_POSITION", 0.0)
         at_h3_position = decoder(latents)
 
     torch.testing.assert_close(at_h3_position, expected, rtol=0, atol=0)
-    # RoPE is relative, so the frame offset only moves patches against the
-    # register tokens at position 0: a small but real change.
     assert (actual - expected).abs().max() > 1e-5
 
 
@@ -157,7 +151,6 @@ def test_bf16_build_keeps_reference_float32_parts() -> None:
     fp32 = {"decoder.proj_out.weight", "decoder.proj_out.bias"}
     for name, param in vae.named_parameters():
         assert param.dtype == (torch.float32 if name in fp32 else torch.bfloat16), name
-    # RoPE frequencies, latent statistics and pixel statistics are float32 buffers.
     for name, buffer in vae.named_buffers():
         assert buffer.dtype == torch.float32, name
 

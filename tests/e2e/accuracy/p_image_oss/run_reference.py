@@ -38,7 +38,6 @@ def main():
     subprocess.run(["nvidia-smi", "--query-gpu=name,driver_version", "--format=csv"], check=False)
 
     index = json.loads((model / "modular_model_index.json").read_text())
-    # vLLM-Omni renders the prompt as written; the upsampler is not part of this comparison.
     index = {name: spec for name, spec in index.items() if not name.startswith("prompt_upsampler")}
     for name, spec in index.items():
         if name.startswith("_") or not isinstance(spec, list) or len(spec) != 3 or not isinstance(spec[2], dict):
@@ -49,7 +48,6 @@ def main():
             source["pretrained_model_name_or_path"] = str(model)
     manager = ComponentsManager()
     manager.enable_auto_cpu_offload(device="cuda:0")
-    # Resolve every component from the shared snapshot and keep the Hub cache immutable.
     with TemporaryDirectory() as directory:
         (Path(directory) / "modular_model_index.json").write_text(json.dumps(index))
         blocks = ModularPipeline.from_pretrained(directory).blocks
@@ -63,7 +61,6 @@ def main():
         pipe.load_components(dtype=torch.bfloat16, local_files_only=True)
         case = request["case"]
         width, height = map(int, case["size"].split("x"))
-        # The same CPU generator as the native request's generator_device="cpu".
         generator = torch.Generator(device="cpu").manual_seed(case["seed"])
         image = pipe(prompt=case["prompt"], height=height, width=width, generator=generator, output="images")[0]
         assert image.size == (width, height)

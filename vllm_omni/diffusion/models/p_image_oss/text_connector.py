@@ -14,14 +14,14 @@ from collections.abc import Sequence
 import torch
 import torch.nn as nn
 
-# The released checkpoint stores every connector tensor in float32, and the
-# reference runs the connector in float32. Pipelines are built under the
-# serving dtype (bf16), so every parameter pins its dtype explicitly.
 _FP32 = torch.float32
 
 
 class PImageOSSTextConnector(nn.Module):
     """Concatenate, standardize, project and destandardize the encoder's hidden states.
+
+    Every parameter is float32, as stored in the checkpoint and run by the
+    reference, even when the pipeline is built under bf16.
 
     Args:
         hidden_state_indices: Which text-encoder hidden states are read, in the

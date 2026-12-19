@@ -16,8 +16,6 @@ _TEXT_HIDDEN = 8
 _OUT = 6
 _TOKENS = 4
 
-# text_connector/diffusion_pytorch_model.safetensors of PrunaAI/P-Image-OSS at
-# revision e6030847: every tensor is float32.
 _CHECKPOINT = {
     "input_mean": (12800,),
     "input_std": (12800,),

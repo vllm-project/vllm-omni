@@ -63,8 +63,6 @@ EXCLUDED_MODELS = [
     # Decoder-only stage consumes upstream latents; covered by H3 decoder
     # handoff tests and real-checkpoint disaggregated E2E validation.
     "MiniMaxH3DecoderPipeline",
-    # Needs the full P-Image-OSS checkpoint (MiniMax-H3 DiT); covered by
-    # tests/diffusion/models/p_image_oss.
     "PH3ImageModularPipeline",
     "StableAudioPipeline",
     # Loads a single upstream model.safetensors + T5Gemma, no diffusers tiny

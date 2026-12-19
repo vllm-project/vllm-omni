@@ -33,7 +33,6 @@ from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 
-# modular_model_index.json sample_sigmas of PrunaAI/P-Image-OSS.
 _SIGMAS = [1.0, 0.984753, 0.967905, 0.951688, 0.925372, 0.881923, 0.810083, 0.528718, 0.0]
 _TEXT_LEN = 7
 _LATENT_H, _LATENT_W = 6, 10
@@ -87,7 +86,6 @@ class _FakeDiT(nn.Module):
     def forward(self, *, x, audio_x, unique_timesteps, inverse_indices, img_pos_info, audio_pos_info, **_):
         row_t = unique_timesteps[inverse_indices]
         img, audio = img_pos_info["position_ids"], audio_pos_info["position_ids"]
-        # Every row of a text-to-image step carries the step's timestep.
         assert torch.equal(row_t, row_t[:1].expand_as(row_t))
         return _velocities(x[0, img], audio_x[0, audio], row_t[0])
 

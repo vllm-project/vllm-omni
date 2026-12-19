@@ -60,18 +60,15 @@ logger = init_logger(__name__)
 
 _LATENT_CHANNELS = 24
 _PATCH = (1, 2, 2)
-# Audio latents per channel and channels the DiT denoises next to the image.
 _NUM_AUDIO_LATENTS = 2
 _AUDIO_CHANNELS = 2
-# Generated sides must survive the 16x VAE and the 2x DiT patch.
 _PIXEL_GRID = 32
-# The reference pipeline's default; the model works best near 8 megapixels.
 _DEFAULT_SIZE = 2912
 
 
 def get_p_image_oss_post_process_func(od_config: OmniDiffusionConfig):
+    """The reference's image processor; decoded pixels are already in ``[0, 1]``."""
     del od_config
-    # The reference pipeline's processor: pixels are already in [0, 1].
     image_processor = VaeImageProcessor(vae_scale_factor=16, do_normalize=False)
 
     def post_process_func(
@@ -121,11 +118,12 @@ def p_image_oss_packed_layout(text_len: int, latent_h: int, latent_w: int) -> di
 def p_image_oss_resolve_size(sampling: OmniDiffusionSamplingParams) -> tuple[int, int]:
     """The ``(height, width)`` to generate, in pixels.
 
-    The DiT needs both sides to be positive multiples of ``_PIXEL_GRID``;
-    ``_DEFAULT_SIZE`` applies to a side the request leaves out.
+    Both sides must be positive multiples of ``_PIXEL_GRID`` (the 16x VAE times
+    the 2x DiT patch). Off-grid sizes raise instead of being rounded as the
+    reference does, so the caller gets exactly the requested size or an error.
+    ``_DEFAULT_SIZE``, the reference default near 8 megapixels, applies to a
+    side the request leaves out.
     """
-    # Off-grid sizes are rejected rather than rounded as the reference does:
-    # the caller gets exactly the size it asked for, or an error.
     sides = []
     for name in ("height", "width"):
         value = getattr(sampling, name)
@@ -154,7 +152,6 @@ class PImageOSSPipeline(nn.Module, ProgressBarMixin):
         root = Path(model) if os.path.isdir(model) else self._download_root(model, od_config.revision)
         index = json.loads((root / "modular_model_index.json").read_text(encoding="utf-8"))
         self.sigmas = [float(sigma) for sigma in index["sample_sigmas"]]
-        # Validates the grid: strictly decreasing and ending at 0.
         MiniMaxH3Scheduler().set_timesteps(sigmas=self.sigmas)
         self.num_steps = len(self.sigmas) - 1
         connector_config = json.loads((root / "text_connector" / "config.json").read_text(encoding="utf-8"))
@@ -197,16 +194,22 @@ class PImageOSSPipeline(nn.Module, ProgressBarMixin):
 
     @staticmethod
     def _download_root(model: str, revision: str | None) -> Path:
+        """Download the configs, tokenizer, connector and VAE that ``__init__`` reads directly."""
         patterns = ["modular_model_index.json", "tokenizer/*", "text_encoder/config.json", "text_connector/*", "vae/*"]
         return Path(download_weights_from_hf_specific(model, None, patterns, revision=revision, require_all=True))
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        """Load the DiT, text encoder and connector; ``PImageOSSVAE.from_pretrained`` loaded the VAE."""
         loaded = AutoWeightsLoader(self).load_weights(weights)
         self.transformer.post_load_weights()
-        # The VAE decoder is loaded by PImageOSSVAE.from_pretrained.
         return loaded | {f"vae.{name}" for name, _ in self.vae.named_parameters()}
 
     def _parse_request(self, request: DiffusionRequestBatch) -> dict[str, Any]:
+        """Validate one text-to-image request and resolve its generation settings.
+
+        The startup dummy run skips the step and guidance checks and runs a
+        prefix of the sigma grid.
+        """
         if len(request.prompts) != 1:
             raise OmniClientError("P-Image-OSS generates one image per request")
         raw = request.prompts[0]
@@ -227,7 +230,6 @@ class PImageOSSPipeline(nn.Module, ProgressBarMixin):
             raise OmniClientError("P-Image-OSS produces exactly one image per request")
         steps = sampling.num_inference_steps
         if request.is_dummy_run():
-            # Startup warmup runs a prefix of the grid with generic settings.
             run_steps = min(max(1, int(steps or 1)), self.num_steps)
         else:
             if getattr(sampling, "guidance_scale_provided", False) and sampling.guidance_scale not in (None, 1, 1.0):
@@ -251,11 +253,10 @@ class PImageOSSPipeline(nn.Module, ProgressBarMixin):
         }
 
     def _encode_prompt(self, prompt: str) -> torch.Tensor:
-        """The ``[num_tokens, 5120]`` BF16 text rows of the DiT."""
+        """The ``[num_tokens, 5120]`` text rows of the DiT: float32 connector output cast to bf16."""
         ids = self.tokenizer(prompt, add_special_tokens=False)["input_ids"]
         hidden_states = self.text_encoder.encode_ids(torch.tensor(ids, dtype=torch.long))
         embeds = self.text_connector(list(hidden_states.to(self.device)))
-        # The reference hands the connector's FP32 output to the DiT in BF16.
         return embeds.to(torch.bfloat16)
 
     def _denoise(
@@ -268,12 +269,12 @@ class PImageOSSPipeline(nn.Module, ProgressBarMixin):
         latent_w: int,
         num_steps: int,
     ) -> torch.Tensor:
+        """Run the eta-0 Euler sampler; image and audio rows each step with their own scheduler."""
         packed = p_image_oss_packed_layout(int(text_embeds.shape[0]), latent_h, latent_w)
         branch = MiniMaxH3DenoiseBranch(
             packed=packed, text_embeddings=text_embeds, token_tags=packed["token_tags"], device=self.device
         )
         branch.prepare_rope_table(self.transformer)
-        # The reference steps the image and the audio rows with one scheduler each.
         video_scheduler, audio_scheduler = MiniMaxH3Scheduler(), MiniMaxH3Scheduler()
         video_scheduler.set_timesteps(sigmas=self.sigmas, device=self.device)
         audio_scheduler.set_timesteps(sigmas=self.sigmas, device=self.device)
@@ -298,6 +299,7 @@ class PImageOSSPipeline(nn.Module, ProgressBarMixin):
 
     @torch.no_grad()
     def forward(self, request: DiffusionRequestBatch) -> DiffusionOutput:
+        """Generate one image, or its latent when ``output_type`` is ``latent``."""
         check_request_cancellation()
         parsed = self._parse_request(request)
         latent_h, latent_w = parsed["height"] // 16, parsed["width"] // 16

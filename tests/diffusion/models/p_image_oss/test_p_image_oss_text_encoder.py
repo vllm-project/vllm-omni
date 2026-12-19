@@ -15,8 +15,6 @@ from vllm_omni.diffusion.models.p_image_oss.text_encoder import PImageOSSQwen3VL
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 
 _LAYERS = 5
-# Two middle layers, the last raw layer and the final normed state, as P reads
-# (13, 19, 25, 31, 36) of 36. Index 4 vs 5 checks the norm is applied only last.
 _INDICES = (1, 3, 4, _LAYERS)
 
 
@@ -78,7 +76,6 @@ def _build_encoder(monkeypatch: pytest.MonkeyPatch, config: Qwen3VLConfig) -> PI
 
 def _checkpoint(reference: Qwen3VLTextModel) -> list[tuple[str, torch.Tensor]]:
     weights = [(f"model.language_model.{name}", t.to(torch.bfloat16)) for name, t in reference.state_dict().items()]
-    # The released text encoder also ships the vision tower, which PR 1 drops.
     weights.append(("model.visual.patch_embed.proj.weight", torch.zeros(1)))
     return weights
 
@@ -88,7 +85,6 @@ def test_captured_states_match_hf_output_hidden_states(monkeypatch):
     reference = _reference_model(config)
     encoder = _build_encoder(monkeypatch, config)
     encoder.load_weights(_checkpoint(reference))
-    # Compare in float32 so the check isolates layer indexing from bf16 rounding.
     encoder.text_model.to(torch.float32)
     reference.load_state_dict({k: v.to(torch.bfloat16).float() for k, v in reference.state_dict().items()})
     input_ids = torch.tensor([3, 17, 5, 42, 9, 11])

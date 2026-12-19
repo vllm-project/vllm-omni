@@ -25,10 +25,7 @@ from vllm_omni.diffusion.models.minimax_h3.image_vae import (
     _split_tiles,
 )
 
-# Rotary time coordinate of the decoded frame: frame 0 of the 7-frame grid
-# the decoder was trained on, not the 1-frame grid's 0.
 FRAME_POSITION = 2.0 * (0.5 / 7) - 1.0
-# Decode tiling of the reference VAE, in pixels.
 _TILE_SIZE = 256
 _TILE_OVERLAP_MIN = 64
 _IMAGENET_MEAN = (0.485, 0.456, 0.406)
@@ -37,7 +34,12 @@ _DECODER_PREFIXES = ("decoder.", "post_quant_conv.")
 
 
 class PImageOSSViTDecoder(MiniMaxH3VideoViTDecoder3d):
-    """MiniMax-H3's video ViT decoder for one frame: no temporal patch, fixed frame position."""
+    """MiniMax-H3's video ViT decoder for one frame: no temporal patch, fixed frame position.
+
+    The frame sits at ``FRAME_POSITION``, frame 0 of the 7-frame grid the decoder
+    was trained on, not at 0 as on a 1-frame grid. ``proj_out`` is float32 and
+    the other blocks follow the build dtype, as in the reference.
+    """
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         batch_size, num_channels, _, height, width = hidden_states.shape
@@ -62,7 +64,6 @@ class PImageOSSViTDecoder(MiniMaxH3VideoViTDecoder3d):
         for block in self.transformer_blocks:
             hidden_states = block(hidden_states, rotary_emb)
 
-        # `proj_out` is float32 and the rest of the decoder is not.
         hidden_states = self.norm_out(hidden_states).to(self.proj_out.weight.dtype)
         hidden_states = self.proj_out(hidden_states)[:, :num_patches]
 
@@ -96,8 +97,6 @@ class PImageOSSVAE(nn.Module):
             rope_dim_ratio=float(config["decoder_rope_dim_ratio"]),
             norm_eps=float(config["decoder_norm_eps"]),
         )
-        # The reference keeps the output projection in float32; the rest
-        # follows the build dtype.
         self.decoder.proj_out.float()
 
         fp32 = torch.float32
@@ -110,7 +109,7 @@ class PImageOSSVAE(nn.Module):
 
     @classmethod
     def from_pretrained(cls, path: str | Path) -> PImageOSSVAE:
-        """Build on CPU and load the decoder tensors; the encoder tensors are not read."""
+        """Build the decoder and load its tensors; the encoder tensors are not read."""
         path = Path(path)
         model = cls(json.loads((path / "config.json").read_text(encoding="utf-8")))
         with safe_open(str(path / "diffusion_pytorch_model.safetensors"), framework="pt") as f:
