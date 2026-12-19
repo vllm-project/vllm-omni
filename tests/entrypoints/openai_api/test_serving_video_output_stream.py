@@ -2376,3 +2376,44 @@ async def test_video_abort_passes_deadline_to_rpc_waiter(mocker: MockerFixture):
     transport._router.unregister.assert_called_once()
     message = transport._request_queue.put.call_args.args[0]
     assert message.request_ids == ["internal"]
+
+
+@pytest.mark.parametrize(
+    ("shape", "as_tensor", "expected"),
+    [
+        ((3, 8, 16, 16), False, 8),
+        ((4, 8, 16, 16), False, 8),
+        ((3, 8, 16, 16), True, 8),
+        ((16, 16, 3), False, 1),
+        ((8, 16, 16, 3), False, 8),
+        ((8, 16, 16, 3), True, 8),
+        ((3, 16, 16, 3), False, 3),
+        ((8, 3, 16, 16), False, 8),
+        ((0, 4, 4, 3), False, 0),
+        ((3, 0, 16, 16), False, 0),
+        ((0, 16, 3), False, 0),
+    ],
+)
+def test_num_video_frames_handles_channel_first_and_single_frame(
+    shape: tuple[int, ...], as_tensor: bool, expected: int
+):
+    import torch
+
+    from vllm_omni.entrypoints.openai.video_api_utils import _coerce_video_to_uint8_frames
+
+    video = torch.zeros(shape, dtype=torch.uint8) if as_tensor else np.zeros(shape, dtype=np.uint8)
+    assert OmniStreamingVideoOutputHandler._num_video_frames(video) == expected
+    if expected > 0:
+        assert len(_coerce_video_to_uint8_frames(video)) == expected
+
+
+@pytest.mark.parametrize(("shape", "expected"), [((3, 8, 16, 16), 8), ((16, 16, 3), 1), ((8, 16, 16, 3), 8)])
+def test_encode_generation_result_reports_actual_frames_for_chw_and_single_frame(shape: tuple[int, ...], expected: int):
+    handler = OmniStreamingVideoOutputHandler(None)
+    encoder = SimpleNamespace(encode=lambda *_args, **_kwargs: b"chunk")
+    video = np.zeros(shape, dtype=np.uint8)
+    result = SimpleNamespace(images=[], multimodal_output={"video": video})
+
+    _, metadata = next(handler._encode_generation_result(result, "req", encoder))
+
+    assert metadata["num_frames"] == expected
