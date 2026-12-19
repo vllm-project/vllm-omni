@@ -1,23 +1,25 @@
 #!/bin/bash
 # SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 #
 # Publish Docker images from ECR staging to DockerHub.
 #
-# Usage:
-#   publish-release-images.sh            # release mode (default)
-#   publish-release-images.sh release
-#   publish-release-images.sh nightly
-#   publish-release-images.sh {release|nightly} xpu   # vllm/vllm-omni-xpu, x86_64 only
-#
-# Release tags: latest, v<version>
-# Nightly tags: nightly, nightly-<commit>
-
 set -euo pipefail
 
 MODE="${1:-release}"
 VARIANT="${2:-}"
 
-DOCKERHUB_REPO="vllm/vllm-omni${VARIANT:+-$VARIANT}"
+if [ "${VARIANT}" = "cu135" ]; then
+  if [ "${MODE}" != "nightly" ]; then
+    echo "The cu135 variant supports nightly publication only"
+    exit 2
+  fi
+  DOCKERHUB_REPO="vllm/vllm-omni"
+  NIGHTLY_TAG="cu135-nightly"
+else
+  DOCKERHUB_REPO="vllm/vllm-omni${VARIANT:+-$VARIANT}"
+  NIGHTLY_TAG="nightly"
+fi
 ECR_REPO="public.ecr.aws/q9t5s3a7/vllm-omni-release-repo"
 COMMIT="$BUILDKITE_COMMIT"
 PRIMARY_TAGS=()
@@ -34,11 +36,11 @@ case "${MODE}" in
     ;;
   nightly)
     # Commit-pinned manifest reuses nightly-{x86_64,aarch64} arch images.
-    PRIMARY_TAGS=("nightly")
-    EXTRA_MANIFEST_TAGS=("nightly-${COMMIT}")
+    PRIMARY_TAGS=("${NIGHTLY_TAG}")
+    EXTRA_MANIFEST_TAGS=("${NIGHTLY_TAG}-${COMMIT}")
     ;;
   *)
-    echo "Usage: $0 {release|nightly}"
+    echo "Usage: $0 {release|nightly} [xpu|cu135] (cu135 supports nightly only)"
     exit 2
     ;;
 esac
@@ -55,8 +57,7 @@ echo "========================================"
 aws ecr-public get-login-password --region us-east-1 | \
   docker login --username AWS --password-stdin public.ecr.aws/q9t5s3a7
 
-# A variant image has one architecture, so it gets plain tags, no manifest.
-if [ -n "${VARIANT}" ]; then
+if [ -n "${VARIANT}" ] && [ "${VARIANT}" != "cu135" ]; then
   SRC="${ECR_REPO}:${COMMIT}-${VARIANT}"
   docker pull "${SRC}"
   for tag in "${PRIMARY_TAGS[@]}" ${EXTRA_MANIFEST_TAGS[@]+"${EXTRA_MANIFEST_TAGS[@]}"}; do
@@ -67,8 +68,8 @@ if [ -n "${VARIANT}" ]; then
   exit 0
 fi
 
-SRC_X86="${ECR_REPO}:${COMMIT}-x86_64"
-SRC_ARM="${ECR_REPO}:${COMMIT}-aarch64"
+SRC_X86="${ECR_REPO}:${COMMIT}-x86_64${VARIANT:+-$VARIANT}"
+SRC_ARM="${ECR_REPO}:${COMMIT}-aarch64${VARIANT:+-$VARIANT}"
 
 docker pull "${SRC_X86}"
 docker pull "${SRC_ARM}"
