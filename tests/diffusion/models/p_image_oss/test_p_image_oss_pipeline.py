@@ -139,6 +139,7 @@ def _request(prompt, **sampling) -> DiffusionRequestBatch:
         ("a cat", {"num_inference_steps": 20}, "num_inference_steps must be 8"),
         ("a cat", {"guidance_scale": 4.0, "guidance_scale_provided": True}, "guidance_scale"),
         ("a cat", {"num_outputs_per_prompt": 2}, "one image"),
+        ("a cat", {"sigmas": [1.0, 0.5, 0.0]}, "sigmas must be omitted"),
     ],
 )
 def test_parse_request_rejects_unsupported_inputs(prompt, sampling: dict, message: str) -> None:

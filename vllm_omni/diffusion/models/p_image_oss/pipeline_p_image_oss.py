@@ -237,6 +237,8 @@ class PImageOSSPipeline(nn.Module, ProgressBarMixin):
                     f"P-Image-OSS samples a fixed {self.num_steps}-step grid, "
                     f"so num_inference_steps must be {self.num_steps} or omitted, got {steps!r}"
                 )
+            if sampling.sigmas is not None:
+                raise OmniClientError("P-Image-OSS samples the checkpoint's fixed sigma grid: sigmas must be omitted")
             run_steps = self.num_steps
         height, width = p_image_oss_resolve_size(sampling)
         device = sampling.generator_device or current_omni_platform.device_type
