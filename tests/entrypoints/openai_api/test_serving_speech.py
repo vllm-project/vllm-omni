@@ -79,6 +79,7 @@ from vllm_omni.entrypoints.openai.tts_adapters.base import (
 )
 from vllm_omni.entrypoints.openai.tts_adapters.capabilities import load_supported_speakers
 from vllm_omni.entrypoints.openai.tts_adapters.ming_tts import MingTTSAdapter
+from vllm_omni.entrypoints.openai.tts_adapters.miso_tts import MisoTTSAdapter
 from vllm_omni.entrypoints.openai.tts_adapters.moss_tts import MossTTSAdapter
 from vllm_omni.entrypoints.openai.tts_adapters.omnivoice import OmniVoiceAdapter
 from vllm_omni.entrypoints.openai.tts_adapters.qwen3_tts import Qwen3TTSAdapter
@@ -2047,6 +2048,66 @@ class TestTTSMethods:
 
         yield server
         server.shutdown()
+
+    @pytest.fixture
+    def miso_speech_server(self, speech_server, mocker):
+        server = speech_server
+        server._tts_model_type = "miso_tts"
+        server._tts_tokenizer = mocker.Mock()
+        server._tts_tokenizer.encode.return_value = [1, 2]
+        server.engine_client.model_config = SimpleNamespace(model="miso-test", async_chunk=True)
+        server.engine_client.default_sampling_params_list = [
+            SamplingParams(max_tokens=1125, seed=42, temperature=0.2, top_k=17),
+            SamplingParams(temperature=0),
+        ]
+        server._adapter = MisoTTSAdapter(SpeechServingContext(server=server, engine_client=server.engine_client))
+        server.engine_client.generate = mocker.Mock(return_value="generator")
+        return server
+
+    @pytest.mark.parametrize(
+        "request_fields, expected",
+        [
+            ({}, {"seed": [42], "temperature": [0.2], "topk": [17]}),
+            (
+                {"seed": 0, "temperature": 0.7, "extra_params": {"top_k": 9}},
+                {"seed": [0], "temperature": [0.7], "topk": [9]},
+            ),
+            ({"temperature": 0.001}, {"seed": [42], "temperature": [0.01], "topk": [17]}),
+            (
+                {"extra_params": {"temperature": None, "top_k": None}},
+                {"seed": [42], "temperature": [0.2], "topk": [17]},
+            ),
+        ],
+    )
+    def test_miso_effective_sampling_reaches_model_metadata(self, miso_speech_server, request_fields, expected):
+        server = miso_speech_server
+        request = OpenAICreateSpeechRequest(input="Hello world.", **request_fields)
+        original = request.model_dump()
+        asyncio.run(server._prepare_speech_generation(request))
+        submitted = server.engine_client.generate.call_args.kwargs
+        info = submitted["prompt"]["additional_information"]
+        for name, value in expected.items():
+            assert info[name] == value
+        params = submitted["sampling_params_list"][0]
+        assert params.seed == expected["seed"][0]
+        assert params.temperature == expected["temperature"][0]
+        assert params.top_k == expected["topk"][0]
+        assert request.model_dump() == original
+        defaults = server.engine_client.default_sampling_params_list
+        assert (defaults[0].seed, defaults[0].temperature, defaults[0].top_k) == (42, 0.2, 17)
+        assert defaults[1].temperature == 0
+
+    def test_miso_zero_default_temperature_rejected_before_engine(self, miso_speech_server):
+        server = miso_speech_server
+        server.engine_client.default_sampling_params_list[0] = SamplingParams(temperature=0)
+        with pytest.raises(ValueError, match=r"stage 0 default_sampling_params\.temperature"):
+            asyncio.run(server._prepare_speech_generation(OpenAICreateSpeechRequest(input="Hello world.")))
+        server.engine_client.generate.assert_not_called()
+
+        asyncio.run(server._prepare_speech_generation(OpenAICreateSpeechRequest(input="Hello world.", temperature=0.7)))
+        assert server.engine_client.generate.call_args.kwargs["prompt"]["additional_information"]["temperature"] == [
+            0.7
+        ]
 
     def test_diffusion_audio_encode_speed_uses_diffusion_adapter(self, mocker: MockerFixture):
         """Pure-diffusion speech uses its adapter's speed capability."""
