@@ -13,9 +13,11 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from vllm.outputs import CompletionOutput, RequestOutput
 
 from vllm_omni.model_executor.stage_input_processors.qwen2_5_omni import (
     thinker2talker_full_payload,
+    thinker2talker_token_only,
 )
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
@@ -133,6 +135,35 @@ def test_cached_request_state_without_status_reconciles_length_cap():
     assert payload is not None
     assert payload["ids"]["output"] == output[:-1]
     assert payload["hidden_states"]["output"].shape[0] == len(output) - 1
+
+
+def _thinker_output(request_id: str, prompt_token_ids: list[int], token_ids: list[int]) -> RequestOutput:
+    completion = CompletionOutput(index=0, text="", token_ids=token_ids, cumulative_logprob=None, logprobs=None)
+    completion.cumulative_token_ids = list(token_ids)
+    return RequestOutput(
+        request_id=request_id,
+        prompt=None,
+        prompt_token_ids=prompt_token_ids,
+        prompt_logprobs=None,
+        outputs=[completion],
+        finished=True,
+    )
+
+
+def test_single_token_reply_has_no_talker_handoff():
+    """The only sampled token has no decode row, so no Talker request is built."""
+    prompt = [1, 2, 3]
+    request = _make_request(prompt, [10], status_name="FINISHED_LENGTH_CAPPED")
+    hidden = torch.arange(3 * 4, dtype=torch.float32).reshape(3, 4)
+
+    payload = thinker2talker_full_payload(transfer_manager=None, pooling_output={"hidden": hidden}, request=request)
+
+    assert payload is None
+
+    thinker_outputs = [_thinker_output("r1", prompt, [10]), _thinker_output("r2", prompt, [10, 11])]
+    talker_inputs = thinker2talker_token_only(thinker_outputs, prompt=[{}, {}])
+
+    assert [len(talker_input["prompt_token_ids"]) for talker_input in talker_inputs] == [len(prompt) + 2]
 
 
 def test_missing_hidden_returns_none():

@@ -173,6 +173,10 @@ def thinker2talker_token_only(
     Consumer-wait gating is driven by
     ``requires_full_payload_input=True`` in the pipeline topology
     (see the mixin ``should_accumulate_full_payload_output`` docstring).
+
+    A Thinker reply of at most one token gets no Talker input: its only
+    sampled token has no hidden-state row, so there is no speech
+    conditioning and the request finishes after the Thinker.
     """
     thinker_outputs = source_outputs
     talker_inputs = []
@@ -183,6 +187,8 @@ def thinker2talker_token_only(
     }
 
     for i, thinker_output in enumerate(thinker_outputs):
+        if len(thinker_output.outputs[0].cumulative_token_ids) <= 1:
+            continue
         prompt_token_ids = thinker_output.prompt_token_ids
         talker_inputs.append(
             OmniTokensPrompt(
@@ -271,6 +277,8 @@ def thinker2talker_full_payload(
 
     prompt_token_ids = _ensure_list(getattr(request, "prompt_token_ids", None))
     output_token_ids = _ensure_list(getattr(request, "output_token_ids", None))
+    if len(output_token_ids) <= 1:
+        return None
     all_token_ids = _ensure_list(getattr(request, "all_token_ids", None) or [])
     if not all_token_ids:
         all_token_ids = list(prompt_token_ids) + list(output_token_ids)
