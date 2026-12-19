@@ -204,6 +204,7 @@ from .npu.lora import (
     NativeDistilledLoRASpec,
     load_minimax_h3_native_distilled_lora,
 )
+from .npu.memory_npu import should_stage_language_tower_on_cpu
 from .packed_sequence import (
     MINIMAX_H3_MAX_PAD_SEQ_LEN,
     MINIMAX_H3_SEQ_ALIGN,
@@ -1759,14 +1760,21 @@ class MiniMaxH3Pipeline(
                 )
             self.text_encoder_tp_size = text_encoder_tp_size
             self.text_encoder_group = self._build_text_encoder_group(text_encoder_tp_size)
+            text_encoder_quant_config = _resolve_minimax_h3_text_encoder_quant_config(od_config.quantization_config)
             with torch.device("meta") if file_backed else nullcontext():
                 self.text_encoder = MiniMaxH3Qwen3VLEncoder(
                     os.path.join(encoder_model_path, "text_encoder"),
                     device=self.device,
                     load_model=rank < text_encoder_tp_size,
                     encoder_group=self.text_encoder_group,
-                    quant_config=self._record_component_quantization(
-                        "text_encoder", _resolve_minimax_h3_text_encoder_quant_config(od_config.quantization_config)
+                    quant_config=self._record_component_quantization("text_encoder", text_encoder_quant_config),
+                    init_language_tower_on_cpu=should_stage_language_tower_on_cpu(
+                        od_config,
+                        device_type=self.device.type,
+                        modular=modular,
+                        partition=self.partition,
+                        transformer_quant=transformer_quant_config,
+                        text_encoder_quant=text_encoder_quant_config,
                     ),
                 )
             if rank < text_encoder_tp_size:

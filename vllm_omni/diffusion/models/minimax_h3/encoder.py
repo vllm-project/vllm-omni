@@ -1128,6 +1128,11 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
     ranks (by default the first ``text_encoder_tp_size`` DiT ranks).  Only
     ranks inside the group load weights; other ranks construct a parameter-free
     stub that never runs the forward.
+
+    The internal constructor option ``init_language_tower_on_cpu`` defaults to
+    false. It builds only the BF16 text model on CPU, leaving vision placement
+    and the runtime target device unchanged. Explicit or checkpoint-derived
+    text quantization keeps the original construction device.
     """
 
     quant_config: QuantizationConfig | None = None
@@ -1144,6 +1149,7 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
         load_model: bool,
         encoder_group: Any | None = None,
         quant_config: QuantizationConfig | None = None,
+        init_language_tower_on_cpu: bool = False,
     ) -> None:
         super().__init__()
         self.device_target = device
@@ -1196,15 +1202,16 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
         dtype = torch.bfloat16
         self.vision = MiniMaxH3Qwen3VLVisionModel(config.vision_config)
         self.vision.to(dtype=dtype)
-        self.text_model = MiniMaxH3Qwen3VLTextModel(
-            encoder_group,
-            config.text_config,
-            MINIMAX_H3_QWEN3VL_SELECTED_LM_LAYER,
-            dtype,
-            quant_config=quant_config,
-        )
-        if not isinstance(quant_config, FastH3NVFP4Config):
-            self.text_model.to(dtype=dtype)
+        with torch.device("cpu") if init_language_tower_on_cpu and quant_config is None else nullcontext():
+            self.text_model = MiniMaxH3Qwen3VLTextModel(
+                encoder_group,
+                config.text_config,
+                MINIMAX_H3_QWEN3VL_SELECTED_LM_LAYER,
+                dtype,
+                quant_config=quant_config,
+            )
+            if not isinstance(quant_config, FastH3NVFP4Config):
+                self.text_model.to(dtype=dtype)
         logger.info(
             "MiniMax H3 Qwen3-VL encoder: %d retained decoder layers, text_encoder_tp_size=%d, vision replicated",
             MINIMAX_H3_QWEN3VL_SELECTED_LM_LAYER,

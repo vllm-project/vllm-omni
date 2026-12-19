@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Serialized AutoRound MXFP4 loading for the MiniMax-H3 text encoder."""
+"""Checkpoint loading and initial device placement for the MiniMax-H3 text encoder."""
 
 from __future__ import annotations
 
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -105,16 +106,15 @@ def _tiny_qwen3_vl_config() -> Qwen3VLConfig:
         num_position_embeddings=16,
         out_hidden_size=_HIDDEN,
     )
-    config = Qwen3VLConfig(
+    return Qwen3VLConfig(
         text_config=text_config.to_dict(),
         vision_config=vision_config.to_dict(),
     )
-    setattr(config, "quantization_config", _mx_quant_config())
-    return config
 
 
 def _build_encoder(monkeypatch: pytest.MonkeyPatch) -> MiniMaxH3Qwen3VLEncoder:
     config = _tiny_qwen3_vl_config()
+    config.quantization_config = _mx_quant_config()
     monkeypatch.setattr(
         Qwen3VLConfig,
         "from_pretrained",
@@ -127,6 +127,62 @@ def _build_encoder(monkeypatch: pytest.MonkeyPatch) -> MiniMaxH3Qwen3VLEncoder:
         load_model=True,
         encoder_group=_SingleRankGroup(),
     )
+
+
+@pytest.mark.parametrize(
+    ("stage_on_cpu", "quantization", "text_device"),
+    [
+        (False, None, "meta"),
+        (True, None, "cpu"),
+        (True, "int8", "meta"),
+        (True, "mxfp4", "meta"),
+        (True, "nvfp4", "meta"),
+    ],
+)
+def test_language_tower_initial_device(monkeypatch, tmp_path, stage_on_cpu, quantization, text_device):
+    from vllm_omni.quantization import build_quant_config
+
+    config = _tiny_qwen3_vl_config()
+    explicit_quant = None
+    if quantization == "int8":
+        explicit_quant = build_quant_config("int8")
+        monkeypatch.setattr(explicit_quant, "get_quant_method", lambda layer, prefix: UnquantizedLinearMethod())
+    elif quantization == "mxfp4":
+        config.quantization_config = _mx_quant_config()
+    elif quantization == "nvfp4":
+        from vllm_omni.diffusion.models.minimax_h3 import vae_nvfp4
+
+        monkeypatch.setattr(vae_nvfp4, "require_nvfp4_linear", lambda device: None)
+        config.quantization_config = {
+            "quant_method": "nvfp4",
+            "activation_scheme": "dynamic",
+            "fmt": "e2m1",
+            "group_size": 16,
+            "scale_fmt": "e4m3",
+            "scale_layout": "128x4",
+        }
+        (tmp_path / "config.json").write_text(json.dumps({"quantization_config": config.quantization_config}))
+        (tmp_path / "model.safetensors.index.json").write_text(json.dumps({"weight_map": {}}))
+    monkeypatch.setattr(Qwen3VLConfig, "from_pretrained", lambda *args, **kwargs: config)
+
+    with torch.device("meta"):
+        encoder = MiniMaxH3Qwen3VLEncoder(
+            str(tmp_path),
+            device=torch.device("meta"),
+            quant_config=explicit_quant,
+            load_model=True,
+            encoder_group=_SingleRankGroup(),
+            init_language_tower_on_cpu=stage_on_cpu,
+        )
+
+    assert (encoder.quant_config is None) is (quantization is None)
+    assert {p.device.type for p in encoder.text_model.parameters()} == {text_device}
+    assert {p.device.type for p in encoder.vision.parameters()} == {"meta"}
+    assert encoder.vision.rotary_pos_emb._inv_freq.device.type == "cpu"
+    assert encoder.vision.rotary_pos_emb._inv_freq.dtype == torch.float32
+    assert encoder.device_target == torch.device("meta")
+    if text_device == "cpu":
+        assert {p.dtype for p in encoder.text_model.parameters()} == {torch.bfloat16}
 
 
 def _mxfp4_shard(
