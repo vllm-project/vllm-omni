@@ -694,6 +694,16 @@ class DuplexModelPlugin(ABC):
         del request_id, output_metadata
         return False
 
+    def ack_path_active(self, request_id: str, output_metadata: Mapping[str, object]) -> bool:
+        """Whether this decoded Stage-0 frame needs another paced silence unit.
+
+        Unlike the tool-call fast path, this continuation is paced and must
+        yield to real client input. Models with model-owned waiting speech
+        override it; default is off.
+        """
+        del request_id, output_metadata
+        return False
+
     def startup_warmup_turn(self) -> dict[str, object] | None:
         """One spoken warmup append, or None to keep the shared probe.
 
@@ -1195,6 +1205,7 @@ class DuplexModelPlugin(ABC):
         call_id: str,
         history_len: int,
         source_id: int | None = None,
+        name: str | None = None,
     ) -> dict[str, object] | None:
         """Record where this call sat in session history when it was published.
 
@@ -1202,8 +1213,12 @@ class DuplexModelPlugin(ABC):
         turn can grow the history. A plugin that splices the result back into
         that history stores the length in its own runtime. The default keeps
         nothing.
+
+        ``name`` is the tool the call targets. It is passed so a model that
+        speaks a client-declared on-hold message can pick that tool's phrase;
+        plugins that do not do that ignore it.
         """
-        del runtime_config, call_id, history_len
+        del runtime_config, call_id, history_len, source_id, name
         return None
 
     def has_pending_tool_followup(self, runtime_config: Mapping[str, object]) -> bool:
@@ -1344,6 +1359,8 @@ class DuplexModelPlugin(ABC):
         self,
         config: DuplexSessionConfig,
         current: Mapping[str, object],
+        *,
+        pending_call_ids: frozenset[str] | None = None,
     ) -> dict[str, object] | None:
         """Answer what a cancelled epoch does to an accepted-but-unconsumed result.
 
@@ -1358,7 +1375,9 @@ class DuplexModelPlugin(ABC):
         through ``runtime_config_after_response`` when the response is cancelled
         or cleared before its text is stored, and a later ``response.create``
         may answer it in the new epoch. This hook does not drop that pair.
-        The epoch bump still cancels pending ledger calls.
+        The epoch bump still cancels pending ledger calls. When the owner keeps
+        calls across an epoch advance, ``pending_call_ids`` names the calls the
+        ledger has reconciled into that new epoch.
 
         Returning a config must not reset a monotonic cursor the worker keys
         its "already consumed" watermark on -- only the queue itself is retired.
@@ -1368,7 +1387,7 @@ class DuplexModelPlugin(ABC):
         queue ends the session rather than let the cancelled generation's result
         be spoken in the new epoch.
         """
-        del config, current
+        del config, current, pending_call_ids
         return None
 
 

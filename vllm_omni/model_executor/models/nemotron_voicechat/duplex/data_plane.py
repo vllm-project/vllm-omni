@@ -378,6 +378,7 @@ class NemotronVoiceChatDataPlaneSession(DuplexDataPlane):
                     "data_plane_request_id": request_id,
                     "error_code": "nemotron_function_call_parse_error",
                     "error": str(exc),
+                    "function_call_rejected": True,
                 }
                 return
             for index, call in enumerate(calls):

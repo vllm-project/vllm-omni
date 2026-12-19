@@ -13,6 +13,7 @@ from vllm_omni.model_executor.models.nemotron_voicechat.duplex.data_plane import
 from vllm_omni.model_executor.models.nemotron_voicechat.nemotron_voicechat_thinker import (
     NemotronVoiceChatThinkerForConditionalGeneration as Thinker,
 )
+from vllm_omni.model_executor.models.nemotron_voicechat.runtime_info import FAST_PATH_RESPONSE
 from vllm_omni.utils.mm_outputs import build_mm_cpu
 from vllm_omni.worker_v2.omni_ar_model_runner import OmniARModelRunner, _client_multimodal_output_keys
 
@@ -79,6 +80,62 @@ def test_multi_request_projection_keeps_each_local_row():
             hidden[index : index + 1], request_id=request_id, multimodal_outputs=envelope.multimodal_outputs
         )
         assert int(output["nvc_prev_function_token"]) == index
+
+
+def test_forced_response_does_not_charge_a_pending_call_ack_budget():
+    thinker = thinker_shell()
+    thinker._sessions["one"].update(
+        nvc_text_pad_id=12,
+        nvc_function_sotc_id=0,
+        nvc_function_eotc_id=1,
+        forced_function_token=42,
+        forced_function_tokens=[42],
+        nvc_tool_ack_queues={"call_b": [101, 102]},
+        nvc_tool_ack_order=["call_b"],
+        sampling_frame_eligible=True,
+    )
+    hidden = torch.tensor([[0.0, 1.0]])
+    envelope = thinker.make_omni_output(
+        hidden,
+        model_intermediate_buffer=[{"request_id": "one"}],
+        request_token_spans=[(0, 1)],
+    )
+
+    assert int(envelope.multimodal_outputs["nvc_function_fast_path"][0]) == FAST_PATH_RESPONSE
+    assert "nvc_ack_continuation" not in envelope.multimodal_outputs
+
+    thinker._sessions["one"].pop("forced_function_token")
+    thinker._sessions["one"]["forced_function_tokens"] = []
+    hidden = torch.tensor([[0.0, 1.0]])
+    envelope = thinker.make_omni_output(
+        hidden,
+        model_intermediate_buffer=[{"request_id": "one"}],
+        request_token_spans=[(0, 1)],
+    )
+    assert "nvc_function_fast_path" not in envelope.multimodal_outputs
+    assert int(envelope.multimodal_outputs["nvc_ack_continuation"][0]) == 1
+
+
+def test_ack_continuation_survives_the_client_payload_split():
+    thinker = thinker_shell()
+    thinker._sessions["one"].update(
+        nvc_text_pad_id=12,
+        nvc_function_sotc_id=0,
+        nvc_function_eotc_id=1,
+        nvc_tool_ack_queues={"call": [101, 102]},
+        nvc_tool_ack_order=["call"],
+        sampling_frame_eligible=True,
+    )
+    hidden = torch.tensor([[0.0, 1.0]])
+    envelope = thinker.make_omni_output(
+        hidden,
+        model_intermediate_buffer=[{"request_id": "one"}],
+        request_token_spans=[(0, 1)],
+    )
+    assert int(envelope.multimodal_outputs["nvc_ack_continuation"][0]) == 1
+
+    payload = request_payload(envelope, ["one"], [(0, 1)], 0)
+    assert int(payload["nvc_ack_continuation"]) == 1
 
 
 def test_intermediate_prefill_does_not_publish_or_consume_a_forced_token():
