@@ -27,27 +27,6 @@ _parser = Hermes2ProToolParser(cast(object, object()))
 _PARSE_REQUEST = cast(ChatCompletionRequest, object())
 
 
-def ordered_tool_turns(turns: list[dict]) -> list[dict]:
-    """Order by prompt position, preserving delivery order at the same position."""
-    return sorted(turns, key=lambda turn: turn["history_len"])
-
-
-def splice_tool_turns(messages, waiting, *, earliest: int = 0):
-    """Insert a sorted batch after any tool results already committed to history."""
-    pending = ordered_tool_turns(waiting)
-    spliced = []
-    for message in messages:
-        src = message.get("_src")
-        src_index = src if isinstance(src, int) else 10**9
-        while pending and src_index >= earliest and pending[0]["history_len"] <= src_index:
-            spliced.extend(pending.pop(0)["messages"])
-        cleaned = {key: value for key, value in message.items() if key != "_src"}
-        spliced.append(cleaned)
-    for turn in pending:
-        spliced.extend(turn["messages"])
-    return spliced
-
-
 def chat_template_tools(tools: object) -> list[dict[str, object]]:
     """Map Realtime ``tools`` objects onto the chat-template shape.
 

@@ -347,14 +347,14 @@ class HistoryBehavior:
             raise ValueError("audio_retention must be original or bounded")
 
 
-def original_turn_ranges(history: Sequence[Message]) -> list[tuple[int, int]]:
+def original_turn_ranges(history: Sequence[Message]) -> tuple[tuple[int, int], ...]:
     """Keep original system/tool boundaries and assistant-only source groups."""
     starts = []
     for index, message in enumerate(history):
         role = message.get("role")
         if not starts or role == "system" or (role == "user" and history[index - 1].get("role") != "user"):
             starts.append(index)
-    return list(zip(starts, [*starts[1:], len(history)]))
+    return tuple(zip(starts, [*starts[1:], len(history)]))
 
 
 class QwenHistoryPolicy(ABC):
@@ -425,7 +425,7 @@ class FullHistoryPolicy(QwenHistoryPolicy):
 
     def select(self, state: QwenHistoryState, limits: HistoryLimits) -> list[tuple[int, int]]:
         """Select all original groups, including leading assistant records."""
-        return original_turn_ranges(state.history)
+        return list(state.turns)
 
 
 class RecentHistoryPolicy(FullHistoryPolicy):
@@ -445,7 +445,7 @@ class RecentHistoryPolicy(FullHistoryPolicy):
         floor = len(state.history) - window if window is not None else -1
         return [
             (start, end)
-            for start, end in original_turn_ranges(state.history)
+            for start, end in state.turns
             if end > floor and state.history[start].get("role") != "assistant"
         ]
 

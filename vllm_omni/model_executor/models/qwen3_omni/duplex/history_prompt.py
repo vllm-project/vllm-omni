@@ -10,6 +10,7 @@ publication or model execution occurs here.
 from __future__ import annotations
 
 from bisect import bisect_right
+from collections import deque
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
@@ -33,6 +34,22 @@ from vllm_omni.model_executor.models.qwen3_omni.duplex.history_state import (
 )
 
 
+def tool_turns(config: Mapping[str, object], key: str | None = None) -> list[dict]:
+    """Read staged exchanges in prompt order, with in-flight results first."""
+    turns = []
+    for name in (key,) if key else ("qwen_tool_turns_inflight", "qwen_tool_turns"):
+        raw = config.get(name)
+        if isinstance(raw, list):
+            turns.extend(
+                turn
+                for turn in raw
+                if isinstance(turn, dict)
+                and isinstance(turn.get("history_len"), int)
+                and isinstance(turn.get("exchange"), DuplexToolExchange)
+            )
+    return turns
+
+
 def tool_messages(exchange: DuplexToolExchange) -> list[dict]:
     """Use the same template representation before and after playback commits."""
     call = exchange.call
@@ -41,6 +58,27 @@ def tool_messages(exchange: DuplexToolExchange) -> list[dict]:
         {"role": "assistant", "tool_calls": [{"id": call.call_id, "type": "function", "function": function}]},
         {"role": "tool", "tool_call_id": call.call_id, "content": exchange.output},
     ]
+
+
+def ordered_tool_turns(turns: Sequence[dict]) -> list[dict]:
+    """Order by prompt position, preserving delivery order at the same position."""
+    return sorted(turns, key=lambda turn: turn["history_len"])
+
+
+def splice_tool_turns(messages: Sequence[dict], waiting: Sequence[dict], *, earliest: int = 0) -> list[dict]:
+    """Insert a sorted batch after any tool results already committed to history."""
+    pending = deque(ordered_tool_turns(waiting))
+    spliced = []
+    for message in messages:
+        src = message.get("_src")
+        src_index = src if isinstance(src, int) else 10**9
+        while pending and src_index >= earliest and pending[0]["history_len"] <= src_index:
+            spliced.extend(tool_messages(pending.popleft()["exchange"]))
+        cleaned = {key: value for key, value in message.items() if key != "_src"}
+        spliced.append(cleaned)
+    for turn in pending:
+        spliced.extend(tool_messages(turn["exchange"]))
+    return spliced
 
 
 def dialogue_call(call: object) -> DuplexToolCall:
@@ -446,8 +484,6 @@ def compose_foreground(
         audio.extend(group.audio)
         images.extend(group.images)
     if visible is not None:
-        from .tools_utils import splice_tool_turns
-
         earliest = max((group.next_tool_position for group in groups), default=0)
         history = splice_tool_turns(history, visible, earliest=earliest)
     if runtime.get("initial_user_text"):

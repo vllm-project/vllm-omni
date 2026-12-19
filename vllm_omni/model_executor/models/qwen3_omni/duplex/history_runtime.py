@@ -41,7 +41,7 @@ from vllm_omni.model_executor.models.qwen3_omni.duplex.history_prompt import (
     VisualEvidence,
     compose_foreground,
     dialogue_call,
-    tool_messages,
+    tool_turns,
 )
 from vllm_omni.model_executor.models.qwen3_omni.duplex.history_state import (
     AudioEntry,
@@ -153,8 +153,9 @@ class QwenHistoryRuntime:
     def select_original(self, state: QwenHistoryState, history: Sequence[Message]) -> list[tuple[int, int]]:
         """Run original-history selection on the Session owner without copying media."""
         state.history = tuple(history)
+        state.turns = original_turn_ranges(history)
+        valid, last = set(state.turns), 0
         selected = self.policy.select(state, self.limits)
-        valid, last = set(original_turn_ranges(history)), 0
         for start, end in selected:
             if (start, end) not in valid or start < last:
                 raise ValueError("History policy selected invalid or unordered original groups")
@@ -389,7 +390,7 @@ class QwenHistoryRuntime:
         from .tools_utils import chat_template_tools
 
         tools = chat_template_tools(runtime.get("qwen_tools"))
-        active = [turn for key in ("qwen_tool_turns_inflight", "qwen_tool_turns") for turn in runtime.get(key, ())]
+        active = tool_turns(runtime)
 
         groups = context.groups
         if active:
@@ -424,7 +425,7 @@ class QwenHistoryRuntime:
                     else:
                         present = turn["history_len"] - 1 in sources
                     if present:
-                        visible.append({"history_len": turn["history_len"], "messages": tool_messages(exchange)})
+                        visible.append(turn)
                     if present or turn.get("response_id"):
                         inflight.append(turn)
             prompt, count = self._render(
@@ -974,7 +975,9 @@ class QwenHistoryRuntime:
                 return PreparationOutcome.STALE
             if not images:
                 return PreparationOutcome.DEFERRED
-            visual.memory.check_capacity([image for image in images if image is not None])
+            visual.memory.append_batch(
+                [(str(index), image, 0) for index, image in enumerate(images, work.start) if image is not None]
+            )
             for index, image in enumerate(images, work.start):
                 if image is None:
                     visual.omitted.add(index)
@@ -982,8 +985,6 @@ class QwenHistoryRuntime:
                     logger.warning(
                         "Skipping undecodable Qwen visual history source_id=%d", work.inputs[index].source.source_id
                     )
-                else:
-                    visual.memory.append(source_id=str(index), image=image, token_count=0)
             visual.admitted += len(images)
             state.media_revision += 1
             if not visual.memory.pending:

@@ -47,7 +47,9 @@ from vllm_omni.model_executor.models.qwen3_omni.duplex.history_policy import (
 )
 from vllm_omni.model_executor.models.qwen3_omni.duplex.history_prompt import (
     format_qwen_history,
-    tool_messages,
+    ordered_tool_turns,
+    splice_tool_turns,
+    tool_turns,
 )
 from vllm_omni.model_executor.models.qwen3_omni.duplex.history_runtime import (
     HISTORY_PROMPT,
@@ -64,8 +66,6 @@ from vllm_omni.model_executor.models.qwen3_omni.duplex.session import QwenDuplex
 from vllm_omni.model_executor.models.qwen3_omni.duplex.tools_utils import (
     ThinkerToolCursor,
     chat_template_tools,
-    ordered_tool_turns,
-    splice_tool_turns,
 )
 from vllm_omni.utils.speakers import (
     get_supported_speakers,
@@ -95,13 +95,9 @@ def _tool_turn(
     arguments: str,
     output: str,
     source_id: int | None = None,
-    *,
-    original_messages: bool = False,
 ) -> dict[str, object]:
     """Keep the exchange independent of its mutable position and response owner."""
     exchange = DuplexToolExchange(DuplexToolCall(call_id, name, arguments), output, source_id)
-    if original_messages:
-        return {"history_len": history_len, "messages": tool_messages(exchange)}
     return {"history_len": history_len, "exchange": exchange}
 
 
@@ -143,10 +139,6 @@ def _split_call_anchors(
     return kept, expired
 
 
-def _prune_call_anchors(anchors: Mapping[str, object], *, history_len: int) -> dict[str, int]:
-    return _split_call_anchors(anchors, history_len=history_len)[0]
-
-
 _EXPIRED_CALL_LIMIT = 64
 
 
@@ -163,51 +155,6 @@ def _remember_expired(updated: dict[str, object], expired_ids: list[str]) -> Non
     updated["qwen_expired_call_ids"] = kept
 
 
-def _tool_turns(runtime_config: Mapping[str, object], key: str) -> list[dict[str, object]]:
-    raw = runtime_config.get(key)
-    if not isinstance(raw, list):
-        return []
-    return [turn for turn in raw if isinstance(turn, dict)]
-
-
-def _call_ids_of(turns: object) -> list[str]:
-    if not isinstance(turns, list):
-        return []
-    found: list[str] = []
-    for turn in turns:
-        if not isinstance(turn, dict):
-            continue
-        call_id = _tool_call_id(turn)
-        if call_id and call_id not in found:
-            found.append(call_id)
-    return found
-
-
-def _tool_call_id(turn: Mapping[str, object]) -> str | None:
-    exchange = turn.get("exchange")
-    if isinstance(exchange, DuplexToolExchange):
-        return exchange.call.call_id
-    messages = turn.get("messages")
-    if not isinstance(messages, list):
-        return None
-    for message in messages:
-        if not isinstance(message, dict):
-            continue
-        call_id = message.get("tool_call_id")
-        if isinstance(call_id, str) and call_id:
-            return call_id
-        calls = message.get("tool_calls")
-        if not isinstance(calls, list):
-            continue
-        for call in calls:
-            if not isinstance(call, dict):
-                continue
-            nested = call.get("id")
-            if isinstance(nested, str) and nested:
-                return nested
-    return None
-
-
 def _with_response_owner(turn: dict[str, object], owner: object) -> dict[str, object]:
     if isinstance(owner, str) and owner:
         if turn.get("response_id") == owner:
@@ -216,27 +163,6 @@ def _with_response_owner(turn: dict[str, object], owner: object) -> dict[str, ob
     if "response_id" not in turn:
         return turn
     return {key: value for key, value in turn.items() if key != "response_id"}
-
-
-def _current_turns_by_call_id(runtime_config: Mapping[str, object]) -> dict[str, dict[str, object]]:
-    found: dict[str, dict[str, object]] = {}
-    # Waiting overwrites inflight. A failure puts the pair back there with no owner.
-    for key in ("qwen_tool_turns_inflight", "qwen_tool_turns"):
-        for turn in _tool_turns(runtime_config, key):
-            call_id = _tool_call_id(turn)
-            if call_id:
-                found[call_id] = turn
-    return found
-
-
-def _live_tool_response_ids(runtime_config: Mapping[str, object]) -> set[str]:
-    live: set[str] = set()
-    for key in ("qwen_tool_turns", "qwen_tool_turns_inflight"):
-        for turn in _tool_turns(runtime_config, key):
-            owner = turn.get("response_id")
-            if isinstance(owner, str) and owner:
-                live.add(owner)
-    return live
 
 
 class QwenDataPlane(DuplexDataPlane):
@@ -697,7 +623,7 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
 
     def has_pending_tool_followup(self, runtime_config: Mapping[str, object]) -> bool:
         # A notice waits for the next user turn; it is not an answer to speak.
-        return any(not turn.get("notice") for turn in _tool_turns(runtime_config, "qwen_tool_turns"))
+        return any(not turn.get("notice") for turn in tool_turns(runtime_config, "qwen_tool_turns"))
 
     def extra_prompt_config(self, runtime_config: Mapping[str, object]) -> Mapping[str, object]:
         extra: dict[str, object] = {}
@@ -741,8 +667,8 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
         This does not decide whether a result may be accepted. ``None`` means
         the patch already matches the live runtime.
         """
-        current_by_call = _current_turns_by_call_id(current)
-        live_response_ids = _live_tool_response_ids(current)
+        # Waiting overwrites inflight. A failure puts the pair back there with no owner.
+        current_by_call = {turn["exchange"].call.call_id: turn for turn in tool_turns(current)}
         result = dict(updated)
         changed = False
         dropped_raw = result.pop("_qwen_dropped_tool_call_ids", None)
@@ -753,32 +679,19 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
         )
         seen_call_ids: set[str] = set()
         for key in ("qwen_tool_turns", "qwen_tool_turns_inflight"):
-            raw = result.get(key)
-            if not isinstance(raw, list):
-                continue
-            kept: list[object] = []
+            kept = []
             key_changed = False
-            for turn in raw:
-                if not isinstance(turn, dict):
-                    kept.append(turn)
-                    continue
-                call_id = _tool_call_id(turn)
-                owner = turn.get("response_id")
-                if call_id:
-                    seen_call_ids.add(call_id)
-                    current_turn = current_by_call.get(call_id)
-                    if current_turn is None and isinstance(owner, str) and owner:
-                        key_changed = True
-                        continue
-                    if current_turn is not None:
-                        adopted = _with_response_owner(turn, current_turn.get("response_id"))
-                        if adopted is not turn:
-                            key_changed = True
-                        kept.append(adopted)
-                        continue
-                elif isinstance(owner, str) and owner and owner not in live_response_ids:
+            for turn in tool_turns(result, key):
+                call_id = turn["exchange"].call.call_id
+                seen_call_ids.add(call_id)
+                current_turn = current_by_call.get(call_id)
+                if current_turn is None and turn.get("response_id"):
                     key_changed = True
                     continue
+                if current_turn is not None:
+                    adopted = _with_response_owner(turn, current_turn.get("response_id"))
+                    key_changed |= adopted is not turn
+                    turn = adopted
                 kept.append(turn)
             if not key_changed:
                 continue
@@ -788,9 +701,9 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
             else:
                 result.pop(key, None)
         carried: list[dict[str, object]] = []
-        for turn in _tool_turns(current, "qwen_tool_turns"):
-            call_id = _tool_call_id(turn)
-            if call_id and call_id not in seen_call_ids and call_id not in dropped_ids:
+        for turn in tool_turns(current, "qwen_tool_turns"):
+            call_id = turn["exchange"].call.call_id
+            if call_id not in seen_call_ids and call_id not in dropped_ids:
                 carried.append(turn)
         if carried:
             changed = True
@@ -847,7 +760,11 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
                     result.pop("qwen_expired_call_ids", None)
         if changed:
             owner = result.get("qwen_tool_response_id")
-            if isinstance(owner, str) and owner and owner not in _live_tool_response_ids(result):
+            if (
+                isinstance(owner, str)
+                and owner
+                and not any(turn.get("response_id") == owner for turn in tool_turns(result))
+            ):
                 result.pop("qwen_tool_response_id", None)
         return result if changed else None
 
@@ -897,17 +814,13 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
         back. A settlement for a different response leaves this pair alone.
         The pair is not in ``session.history``.
         """
-        inflight_raw = runtime_config.get("qwen_tool_turns_inflight")
-        inflight = inflight_raw if isinstance(inflight_raw, list) else []
-        waiting_raw = runtime_config.get("qwen_tool_turns")
-        waiting = [turn for turn in waiting_raw if isinstance(turn, dict)] if isinstance(waiting_raw, list) else []
+        inflight = tool_turns(runtime_config, "qwen_tool_turns_inflight")
+        waiting = tool_turns(runtime_config, "qwen_tool_turns")
         if awaiting_playback and not committed:
             return None
         owner = runtime_config.get("qwen_tool_response_id")
 
-        def _owns(turn: object) -> bool:
-            if not isinstance(turn, dict):
-                return False
+        def _owns(turn: dict) -> bool:
             turn_owner = turn.get("response_id")
             if isinstance(response_id, str) and isinstance(turn_owner, str):
                 return turn_owner == response_id
@@ -916,7 +829,7 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
             return True
 
         owned = [turn for turn in inflight if _owns(turn)]
-        rest = [turn for turn in inflight if isinstance(turn, dict) and not _owns(turn)]
+        rest = [turn for turn in inflight if not _owns(turn)]
         # Only a pair that already names this response. A new result has no id yet.
         tagged_waiting = [
             turn for turn in waiting if isinstance(response_id, str) and turn.get("response_id") == response_id
@@ -939,8 +852,6 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
         elif not committed and owned:
             restored = []
             for turn in owned:
-                if not isinstance(turn, dict):
-                    continue
                 if release_owner:
                     restored.append({key: value for key, value in turn.items() if key != "response_id"})
                 else:
@@ -1015,23 +926,14 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
         receipt_len = history_len if isinstance(history_len, int) else None
         history_len = _anchored_history_len(current, item, history_len)
         updated = dict(current)
-        turns = [turn for turn in updated.get("qwen_tool_turns", []) if isinstance(turn, dict)]
+        turns = tool_turns(updated, "qwen_tool_turns")
         source_id = None
         sources = updated.get("qwen_call_sources")
         if isinstance(sources, Mapping) and call_id in sources:
             remaining = dict(sources)
             source_id = remaining.pop(call_id)
             updated["qwen_call_sources"] = remaining
-        turn = _tool_turn(
-            history_len,
-            call_id,
-            name,
-            arguments,
-            output,
-            source_id,
-            original_messages=self._history_runtime.behavior.original_messages,
-        )
-        turns.append(turn)
+        turns.append(_tool_turn(history_len, call_id, name, arguments, output, source_id))
         updated["qwen_tool_turns"] = turns
         anchors = updated.get("qwen_call_anchors")
         if isinstance(anchors, Mapping):
@@ -1069,8 +971,8 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
             return None
         call_id = abandonment.origin.call_id
         updated["qwen_tool_turns"] = [
-            {**turn, "notice": True} if _tool_call_id(turn) == call_id else turn
-            for turn in _tool_turns(updated, "qwen_tool_turns")
+            {**turn, "notice": True} if turn["exchange"].call.call_id == call_id else turn
+            for turn in tool_turns(updated, "qwen_tool_turns")
         ]
         return updated
 
@@ -1106,10 +1008,8 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
         # deletion. Only genuinely unbound input needs an anonymous fallback.
         current = {} if current_is_in_history else payload
         followup = any(
-            not turn.get("notice")
-            and isinstance(exchange := turn.get("exchange"), DuplexToolExchange)
-            and exchange.source_id in memory.snapshot.source_ids
-            for turn in _tool_turns(config, "qwen_tool_turns")
+            not turn.get("notice") and turn["exchange"].source_id in memory.snapshot.source_ids
+            for turn in tool_turns(config, "qwen_tool_turns")
             if memory.snapshot is not None
         )
         prompt = self._history_runtime.foreground(memory, current, state.audio_history, tool_followup=followup)
@@ -1182,15 +1082,7 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
         else:
             # Legacy submissions concatenate commits since the last tool or
             # assistant boundary when they carry no explicit source metadata.
-            lengths = []
-            for key in ("qwen_tool_turns", "qwen_tool_turns_inflight"):
-                turns = config.get(key)
-                if isinstance(turns, list):
-                    lengths.extend(
-                        turn["history_len"]
-                        for turn in turns
-                        if isinstance(turn, dict) and isinstance(turn.get("history_len"), int)
-                    )
+            lengths = [turn["history_len"] for turn in tool_turns(config)]
             start = unanswered_turn_start(history, lower_bound=max(lengths, default=0))
             pending = [
                 message["content"]
@@ -1383,34 +1275,13 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
         return [{"type": "audio"}], audio
 
     @staticmethod
-    def _collect_tool_turns(raw: object) -> list[dict[str, object]]:
-        turns: list[dict[str, object]] = []
-        if not isinstance(raw, list):
-            return turns
-        for turn in raw:
-            if not isinstance(turn, dict):
-                continue
-            history_len = turn.get("history_len")
-            pair = turn.get("messages")
-            if not isinstance(history_len, int) or not isinstance(pair, list):
-                continue
-            item: dict[str, object] = {"history_len": history_len, "messages": pair}
-            if turn.get("notice"):
-                item["notice"] = True
-            response_id = turn.get("response_id")
-            if isinstance(response_id, str) and response_id:
-                item["response_id"] = response_id
-            turns.append(item)
-        return turns
-
-    @staticmethod
     def _record_tool_turns(prompt, active):
         """Stage tool ownership updates for a successful prompt submission."""
         if not active:
             return
         prompt["_qwen_tool_turns_remaining"] = []
-        kept = set(_call_ids_of(prompt["_qwen_tool_turns_inflight"]))
-        dropped = [call_id for call_id in _call_ids_of(active) if call_id not in kept]
+        kept = {turn["exchange"].call.call_id for turn in prompt["_qwen_tool_turns_inflight"]}
+        dropped = [turn["exchange"].call.call_id for turn in active if turn["exchange"].call.call_id not in kept]
         if dropped:
             prompt["_qwen_dropped_tool_call_ids"] = dropped
 
@@ -1427,10 +1298,7 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
             raise DuplexRuntimeConfigError("Qwen generation requires a committed audio turn")
         if HISTORY_PROMPT in session_config:
             output_tokens = getattr(sampling_params, "max_tokens", None) or 2048
-            active = [
-                *_tool_turns(runtime_config, "qwen_tool_turns_inflight"),
-                *_tool_turns(runtime_config, "qwen_tool_turns"),
-            ]
+            active = tool_turns(runtime_config)
             prompt = self._history_runtime.build_foreground(
                 session_config[HISTORY_PROMPT], runtime_config, output_tokens
             )
@@ -1458,8 +1326,8 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
         # history yet. Put it back on the waiting list so this prompt uses the
         # same splice. The response id stays, so that response's ACK can drop it.
         folded = [
-            *self._collect_tool_turns(runtime_config.get("qwen_tool_turns_inflight")),
-            *self._collect_tool_turns(session_config.get("qwen_tool_turns")),
+            *tool_turns(runtime_config, "qwen_tool_turns_inflight"),
+            *tool_turns(session_config, "qwen_tool_turns"),
         ]
         history = list(history)
         earliest = min((m["_src"] for m in history if isinstance(m.get("_src"), int)), default=None)
