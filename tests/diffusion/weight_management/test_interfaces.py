@@ -334,7 +334,6 @@ def test_startup_context_fields_and_frozen():
         memory_pools=_FakeMemoryPools(),
         policy=None,
         compile_enabled=False,
-        faults=None,
     )
     assert [field.name for field in dataclasses.fields(StartupContext)] == [
         "od_config",
@@ -348,7 +347,6 @@ def test_startup_context_fields_and_frozen():
         "memory_pools",
         "policy",
         "compile_enabled",
-        "faults",
     ]
     with pytest.raises(dataclasses.FrozenInstanceError):
         context.rank = 1

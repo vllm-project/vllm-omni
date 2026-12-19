@@ -21,8 +21,20 @@ by ``add_omni_args``.
 import argparse
 import math
 from pathlib import Path
+from typing import Any
+
+from vllm_omni.benchmarks.http_utils import RedactedApiKey as _RedactedApiKey
+from vllm_omni.benchmarks.http_utils import redacted_api_key as _redacted_api_key
 
 _DEFAULT_OMNIINTERACT_NUM_PROMPTS = 3
+
+
+def _redact_c3_api_keys(args: argparse.Namespace) -> None:
+    for attr in ("c3_asr_api_key", "c3_judge_api_key"):
+        if hasattr(args, attr):
+            val = getattr(args, attr)
+            if isinstance(val, str):
+                setattr(args, attr, _RedactedApiKey(val))
 
 
 def _positive_finite_float(value: str) -> float:
@@ -320,6 +332,24 @@ def add_diffusion_cli_args(parser: argparse.ArgumentParser) -> None:
     )
 
 
+def add_long_video_cli_args(parser: argparse.ArgumentParser) -> None:
+    group = parser.add_argument_group("Continuous visual-session QA")
+    group.add_argument(
+        "--long-video-media-root", type=Path, help="Override the automatically resolved video directory."
+    )
+    group.add_argument("--long-video-annotation-sha256", help="Require an exact annotation-file revision.")
+    group.add_argument("--long-video-ids", nargs="+", help="Original question IDs (not video IDs).")
+    group.add_argument("--long-video-fps", type=_positive_finite_float, default=1.0)
+    group.add_argument("--long-video-max-edge", type=int, default=336)
+    group.add_argument(
+        "--long-video-timeout-s",
+        type=_positive_finite_float,
+        default=180.0,
+        help="Timeout for each observation or question, excluding paced playback.",
+    )
+    group.add_argument("--long-video-output-dir", type=Path, default=Path("long-video-output"))
+
+
 def add_daily_omni_cli_args(parser: argparse.ArgumentParser) -> None:
     """Add CLI arguments specific to the Daily-Omni dataset."""
     group = parser.add_argument_group("Daily-Omni Dataset Options")
@@ -540,8 +570,11 @@ def add_seed_tts_cli_args(parser: argparse.ArgumentParser) -> None:
 _OMNI_BENCH_DATASET_CHOICES = (
     "realtime-video",
     "daily-omni",
+    "c3",
     "omniinteract",
     "omni-duplex-eval",
+    "ovo-bench",
+    "videomme-streaming",
     "seed-tts",
     "seed-tts-text",
     "seed-tts-design",
@@ -580,8 +613,9 @@ def update_omni_help(parser: argparse.ArgumentParser) -> None:
     for action in parser._actions:
         if action.dest == "num_prompts":
             action.help = (
-                f"{action.help} OmniInteract uses {_DEFAULT_OMNIINTERACT_NUM_PROMPTS} and Omni-DuplexEval uses 3 "
-                "when this option is omitted; 0 selects all available cases for either dataset."
+                f"{action.help} OmniInteract uses {_DEFAULT_OMNIINTERACT_NUM_PROMPTS}, Omni-DuplexEval uses 3, "
+                "and C3 selects all matching instances when this option is omitted; "
+                "0 selects all available cases for those datasets."
             )
         if action.dest == "percentile_metrics":
             action.help = (
@@ -732,10 +766,303 @@ def _preprocess_realtime_video_args(args: argparse.Namespace) -> None:
             raise ValueError("Semantic evaluation requires evaluator root, Python and requirements lock")
 
 
+def _add_c3_scoring_cli_args(
+    target: Any,
+    *,
+    flag_prefix: str = "--c3-",
+    include_live_judge_args: bool = True,
+) -> None:
+    """Register shared C3 judge and manual-annotation CLI options for online ``serve`` and offline ``c3`` commands."""
+    target.add_argument(
+        f"{flag_prefix}judge-config",
+        dest="c3_judge_config",
+        type=_existing_file,
+        default=None,
+        help="Path to a JSON file defining one or more C3 LLM judge endpoints (for single- or multi-judge runs).",
+    )
+    if include_live_judge_args:
+        target.add_argument(
+            f"{flag_prefix}judge-name",
+            dest="c3_judge_name",
+            type=str,
+            default="c3_judge",
+            help=f"Roster identifier for the single CLI-configured judge (when {flag_prefix}judge-config is unset).",
+        )
+        target.add_argument(
+            f"{flag_prefix}judge-base-url",
+            dest="c3_judge_base_url",
+            type=str,
+            default="http://127.0.0.1:30000/v1",
+            help="Base URL of an OpenAI-compatible judge server (e.g. Qwen3-235B-A22B-Instruct-2507).",
+        )
+        target.add_argument(
+            f"{flag_prefix}judge-model",
+            dest="c3_judge_model",
+            type=str,
+            default=None,
+            help=f"Model identifier exposed by {flag_prefix}judge-base-url.",
+        )
+        target.add_argument(
+            f"{flag_prefix}judge-api-key",
+            dest="c3_judge_api_key",
+            type=_redacted_api_key,
+            default=_RedactedApiKey("EMPTY"),
+            help=f"Bearer API key for {flag_prefix}judge-base-url (redacted in startup logs).",
+        )
+        target.add_argument(
+            f"{flag_prefix}judge-profile",
+            dest="c3_judge_profile",
+            choices=("auto", "standard", "qwen3"),
+            default="auto",
+            help="Chat template profile for the C3 judge endpoint ('auto', 'standard', or 'qwen3').",
+        )
+        target.add_argument(
+            f"{flag_prefix}judge-enable-thinking",
+            dest="c3_judge_enable_thinking",
+            choices=("auto", "true", "false"),
+            default="auto",
+            help="Explicitly toggle judge reasoning via chat_template_kwargs.enable_thinking (Qwen3 judges).",
+        )
+        target.add_argument(
+            f"{flag_prefix}judge-max-tokens",
+            dest="c3_judge_max_tokens",
+            type=_positive_int,
+            default=2048,
+            help="Maximum completion tokens per C3 judge request.",
+        )
+        target.add_argument(
+            f"{flag_prefix}judge-timeout-s",
+            dest="c3_judge_timeout_s",
+            type=_positive_finite_float,
+            default=180.0,
+            help="HTTP timeout in seconds per C3 judge request.",
+        )
+        target.add_argument(
+            f"{flag_prefix}eval-workers",
+            dest="c3_eval_workers",
+            type=_positive_int,
+            default=8,
+            help="Maximum concurrent judge requests for the CLI-configured C3 judge.",
+        )
+    target.add_argument(
+        f"{flag_prefix}manual-annotations",
+        dest="c3_manual_annotations",
+        type=_existing_file,
+        default=None,
+        help="Optional validated JSON file of human listening verdicts for the 4 manual speech-generation subtasks.",
+    )
+
+
+def _validate_c3_scoring_cli_args(
+    args: argparse.Namespace,
+    *,
+    flag_prefix: str = "--c3-",
+    require_scorer: bool = False,
+    caller_label: str = "C3 evaluation (--c3-evaluate)",
+) -> None:
+    """Validate shared C3 judge/manual-annotation CLI flags and redact API keys on ``args``."""
+    _redact_c3_api_keys(args)
+    if getattr(args, "c3_judge_config", None) and getattr(args, "c3_judge_model", None):
+        raise ValueError(f"Pass either {flag_prefix}judge-config or {flag_prefix}judge-model, not both")
+    if getattr(args, "c3_judge_profile", "auto") == "standard" and (
+        getattr(args, "c3_judge_enable_thinking", "auto") != "auto"
+    ):
+        raise ValueError(
+            f"{flag_prefix}judge-enable-thinking cannot be set when {flag_prefix}judge-profile is 'standard'"
+        )
+    if require_scorer and not (
+        getattr(args, "c3_judge_config", None)
+        or getattr(args, "c3_judge_model", None)
+        or getattr(args, "c3_manual_annotations", None)
+    ):
+        raise ValueError(
+            f"{caller_label} requires {flag_prefix}judge-model, "
+            f"{flag_prefix}judge-config, or {flag_prefix}manual-annotations"
+        )
+
+
+def add_c3_cli_args(parser: argparse.ArgumentParser) -> None:
+    """Add CLI arguments specific to the C3 spoken-dialogue benchmark."""
+    group = parser.add_argument_group("C3 Spoken Dialogue Benchmark Options")
+    group.add_argument(
+        "--c3-language",
+        choices=("all", "english", "chinese"),
+        default="all",
+        help="Language split to evaluate: 'all' (bilingual EN + ZH), 'english', or 'chinese'.",
+    )
+    group.add_argument(
+        "--c3-scope",
+        choices=("automatic", "single_turn", "full", "partial"),
+        default="automatic",
+        help=(
+            "Evaluation scope: 'automatic' (default, all 21 LLM-judged subtasks, 1,045 instances), "
+            "'single_turn' (19 single-turn automatic subtasks, 973 instances), 'full' (all 25 subtasks, "
+            "1,079 instances including 4 manual speech-generation subtasks), or 'partial' (explicit subset "
+            "via --c3-mini / --c3-categories / --c3-max-instances-per-subtask / --num-prompts)."
+        ),
+    )
+    group.add_argument(
+        "--c3-mini",
+        action="store_true",
+        help="Run only the official C3 mini development subset (2 instances per subtask).",
+    )
+    group.add_argument(
+        "--c3-categories",
+        nargs="+",
+        default=None,
+        help=(
+            "Filter to specific C3 subtask category paths "
+            "(space- or comma-separated, e.g. /ambiguity/phonological/pause)."
+        ),
+    )
+    group.add_argument(
+        "--c3-max-instances-per-subtask",
+        type=_positive_int,
+        default=None,
+        help="Cap the number of loaded instances per C3 subtask for quick smoke checks.",
+    )
+    group.add_argument(
+        "--c3-model-profile",
+        choices=("auto", "standard", "minicpm_o", "qwen3_omni"),
+        default="auto",
+        help=(
+            "Chat template profile for the served omni model. 'auto' detects MiniCPM-o and Qwen3-Omni from "
+            "the served model identifier; 'standard' sends no model-specific chat_template_kwargs."
+        ),
+    )
+    group.add_argument(
+        "--c3-enable-thinking",
+        choices=("auto", "true", "false"),
+        default="auto",
+        help="Explicitly toggle model reasoning via chat_template_kwargs.enable_thinking (MiniCPM-o / Qwen3-Omni).",
+    )
+    group.add_argument(
+        "--c3-modalities",
+        type=str,
+        default="text",
+        help=(
+            "Comma-separated output modalities requested from /v1/chat/completions "
+            "(e.g. 'text' or 'text,audio'; 'none' omits the modalities field). "
+            "Manual speech-generation subtasks automatically upgrade to 'text,audio'."
+        ),
+    )
+    group.add_argument(
+        "--c3-audio-wire-format",
+        choices=("audio_url", "input_audio"),
+        default="audio_url",
+        help="OpenAI multimodal message format for C3 user audio turns ('audio_url' data URI or 'input_audio').",
+    )
+    group.add_argument(
+        "--c3-system-prompt",
+        type=str,
+        default=None,
+        help="Optional system message prepended to each C3 dialogue.",
+    )
+    group.add_argument(
+        "--c3-max-tokens",
+        type=_positive_int,
+        default=4096,
+        help="Default max_tokens per C3 dialogue turn when --output-len is not specified.",
+    )
+    group.add_argument(
+        "--c3-output-dir",
+        type=Path,
+        default=None,
+        help="Directory to save C3 predictions, retained audio, judge ledgers, RESULTS.md, and c3_results.json.",
+    )
+    group.add_argument(
+        "--c3-no-retain-audio",
+        action="store_true",
+        help="Do not persist generated audio replies under <c3-output-dir>/generated_audio/.",
+    )
+    group.add_argument(
+        "--c3-allow-truncated",
+        action="store_true",
+        help="Allow turns with finish_reason='length' instead of marking them as failed generations.",
+    )
+    group.add_argument(
+        "--c3-no-strict-checksums",
+        action="store_true",
+        help="Allow custom or synthetic local C3 dataset fixtures that do not match the pinned SHA256SUMS digest.",
+    )
+    group.add_argument(
+        "--c3-asr-base-url",
+        type=str,
+        default=None,
+        help="Optional OpenAI-compatible /v1/audio/transcriptions base URL for audio-only model replies.",
+    )
+    group.add_argument(
+        "--c3-asr-model",
+        type=str,
+        default="Qwen/Qwen3-ASR-1.7B",
+        help="Model name sent to --c3-asr-base-url when transcribing audio-only model replies.",
+    )
+    group.add_argument(
+        "--c3-asr-api-key",
+        type=_redacted_api_key,
+        default=_RedactedApiKey("EMPTY"),
+        help="Bearer API key for --c3-asr-base-url (redacted in startup logs).",
+    )
+    group.add_argument(
+        "--c3-evaluate",
+        action="store_true",
+        help="Run post-timing C3 LLM judge scoring (and/or manual annotation scoring) and report C3 accuracy.",
+    )
+    _add_c3_scoring_cli_args(group, flag_prefix="--c3-", include_live_judge_args=True)
+
+
+def _preprocess_c3_args(args: argparse.Namespace) -> None:
+    _redact_c3_api_keys(args)
+    if getattr(args, "backend", None) != "openai-chat-omni":
+        raise ValueError("C3 requires --backend openai-chat-omni")
+    endpoint = str(getattr(args, "endpoint", "") or "").rstrip("/")
+    if not endpoint.endswith("/chat/completions"):
+        raise ValueError("C3 requires a chat/completions --endpoint (e.g. /v1/chat/completions)")
+    if getattr(args, "ignore_eos", False):
+        raise ValueError("C3 does not support --ignore-eos")
+    if getattr(args, "profile", False):
+        raise ValueError("C3 does not support --profile")
+    if float(getattr(args, "probe_request_rate", 0.0) or 0.0) > 0:
+        raise ValueError("C3 does not support --probe-request-rate")
+
+    explicit = getattr(args, "explicit_keys", ())
+    if "num_prompts" not in explicit:
+        args.num_prompts = 0
+    if int(getattr(args, "num_prompts", 0) or 0) < 0:
+        raise ValueError("C3 --num-prompts must be non-negative (0 selects all matching instances)")
+    if "disable_shuffle" not in explicit and "seed" not in explicit:
+        args.disable_shuffle = True
+
+    if getattr(args, "c3_scope", "automatic") == "partial" and not (
+        getattr(args, "c3_mini", False)
+        or getattr(args, "c3_categories", None)
+        or getattr(args, "c3_max_instances_per_subtask", None)
+        or int(getattr(args, "num_prompts", 0) or 0) > 0
+    ):
+        raise ValueError(
+            "--c3-scope partial requires at least one subset selector "
+            "(--c3-mini, --c3-categories, --c3-max-instances-per-subtask, or positive --num-prompts)"
+        )
+
+    if (
+        getattr(args, "c3_model_profile", "auto") == "standard"
+        and getattr(args, "c3_enable_thinking", "auto") != "auto"
+    ):
+        raise ValueError("--c3-enable-thinking cannot be set when --c3-model-profile is 'standard'")
+    _validate_c3_scoring_cli_args(
+        args,
+        flag_prefix="--c3-",
+        require_scorer=bool(getattr(args, "c3_evaluate", False)),
+        caller_label="C3 evaluation (--c3-evaluate)",
+    )
+
+
 def add_omni_args(parser: argparse.ArgumentParser) -> None:
     """Register all vLLM-Omni serving benchmark arguments."""
     add_daily_omni_cli_args(parser)
+    add_c3_cli_args(parser)
     add_videomme_cli_args(parser)
+    add_long_video_cli_args(parser)
     add_omniinteract_cli_args(parser)
     add_duplex_eval_cli_args(parser)
     add_duplex_cli_args(parser)
@@ -754,6 +1081,7 @@ def add_omni_args(parser: argparse.ArgumentParser) -> None:
 
 def preprocess_serve_args(args: argparse.Namespace) -> None:
     """Apply serving benchmark CLI transformations after parsing."""
+    _redact_c3_api_keys(args)
     if (
         getattr(args, "backend", None) == "realtime-video"
         or getattr(args, "dataset_name", None) == "realtime-video"
@@ -761,6 +1089,22 @@ def preprocess_serve_args(args: argparse.Namespace) -> None:
         or getattr(args, "realtime_video_candidate", None)
     ):
         _preprocess_realtime_video_args(args)
+    if getattr(args, "dataset_name", None) == "c3":
+        _preprocess_c3_args(args)
+    if getattr(args, "dataset_name", None) in {"ovo-bench", "videomme-streaming"}:
+        if args.backend != "openai-realtime-duplex" or args.endpoint != "/v1/realtime":
+            raise ValueError("Visual-session QA requires --backend openai-realtime-duplex --endpoint /v1/realtime")
+        if not 0 < args.long_video_fps <= 4 or not 32 <= args.long_video_max_edge <= 1024:
+            raise ValueError("Visual-session QA requires 0 < FPS <= 4 and 32 <= max edge <= 1024")
+        if args.num_prompts < 0:
+            raise ValueError("--num-prompts must be non-negative (0 selects all)")
+        if args.max_concurrency is None:
+            args.max_concurrency = 1
+        elif args.max_concurrency <= 0:
+            raise ValueError("--max-concurrency must be positive")
+        for name in ("ignore_eos", "profile", "skip_tokenizer_init", "probe_request_rate"):
+            if getattr(args, name, False):
+                raise ValueError(f"Visual-session QA does not support --{name.replace('_', '-')}")
     if getattr(args, "dataset_name", None) == "omni-duplex-eval":
         if (args.backend, args.endpoint) not in {
             ("openai-realtime-duplex", "/v1/realtime"),

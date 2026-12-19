@@ -375,7 +375,7 @@ def build_app(
     speech_input: bool = False,
     tool_executor: ToolExecutor | None = None,
 ) -> FastAPI:
-    if profile not in {"minicpm-native", "qwen3-turn", "aura-ptt", "joyai-turn"}:
+    if profile not in {"minicpm-native", "qwen3-turn", "aura-ptt", "joyai-turn", "fish-realtime", "personaplex-native"}:
         raise ValueError(f"Unknown profile: {profile}")
     if turn_mode not in {"manual", "vad", "semantic_vad"}:
         raise ValueError(f"Unknown turn mode: {turn_mode}")
@@ -387,7 +387,15 @@ def build_app(
         raise ValueError("AURA profile does not accept --ref-audio")
     if profile == "joyai-turn" and ref_audio:
         raise ValueError("JoyAI profile does not accept --ref-audio")
-    ws_backend = ws_backend or ("ws://127.0.0.1:8091" if profile == "qwen3-turn" else "ws://127.0.0.1:8099")
+    if profile == "fish-realtime" and ref_audio:
+        raise ValueError("Fish Realtime profile does not accept --ref-audio")
+    if profile == "personaplex-native" and ref_audio:
+        raise ValueError("PersonaPlex uses its bundled voice prompt")
+    ws_backend = ws_backend or (
+        "ws://127.0.0.1:8091"
+        if profile in {"qwen3-turn", "fish-realtime", "personaplex-native"}
+        else "ws://127.0.0.1:8099"
+    )
     model = (
         model
         or {
@@ -395,6 +403,8 @@ def build_app(
             "aura-ptt": "aurateam/AURA",
             "joyai-turn": "jdopensource/JoyAI-VL-Interaction-Preview",
             "qwen3-turn": "Qwen/Qwen3-Omni-30B-A3B-Instruct",
+            "fish-realtime": "fishaudio/realtime1-mini-thinker",
+            "personaplex-native": "nvidia/personaplex-7b-v1",
         }[profile]
     )
     app = FastAPI(title="Omni Realtime Web UI")
@@ -452,6 +462,7 @@ def build_app(
             async with websockets.connect(
                 backend_url,
                 max_size=64 * 1024 * 1024,
+                proxy=None,
             ) as backend:
                 tool_followups = {
                     "count": 0,
@@ -511,7 +522,9 @@ def main(default_profile: str = "minicpm-native", tool_executor: ToolExecutor | 
     parser.add_argument("--host", default="0.0.0.0")
     parser.add_argument("--port", type=int, default=7862)
     parser.add_argument(
-        "--profile", choices=("minicpm-native", "qwen3-turn", "aura-ptt", "joyai-turn"), default=default_profile
+        "--profile",
+        choices=("minicpm-native", "qwen3-turn", "aura-ptt", "joyai-turn", "fish-realtime", "personaplex-native"),
+        default=default_profile,
     )
     parser.add_argument("--ws-backend", "--backend", dest="ws_backend")
     mode = parser.add_mutually_exclusive_group()
