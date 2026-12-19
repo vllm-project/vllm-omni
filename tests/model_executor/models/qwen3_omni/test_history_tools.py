@@ -11,7 +11,6 @@ from tests.model_executor.models.qwen3_omni.test_history_policy import completio
 from vllm_omni.engine.duplex.commands import AckPlayback, CancelResponse, CreateItem, CreateResponse
 from vllm_omni.engine.duplex.plugin import DuplexRuntimeConfigError
 from vllm_omni.model_executor.models.qwen3_omni.duplex.history_prompt import PromptGroup, tool_messages
-from vllm_omni.model_executor.models.qwen3_omni.duplex.history_state import completed_history_end, turn_ranges
 from vllm_omni.model_executor.models.qwen3_omni.duplex.plugin import _tool_turn
 from vllm_omni.protocol.realtime.items import normalize_conversation_item
 
@@ -29,12 +28,12 @@ def dialogue(result="first-result"):
 
 def test_tool_steps_do_not_finish_a_user_turn():
     messages = dialogue()
-    for end in range(1, len(messages) + 1):
-        assert completed_history_end(messages[:end]) == 0
-        assert turn_ranges(messages[:end]) == [(0, end)]
+    state = runtime().create_state()
     messages.append({"role": "assistant", "content": "Both are sunny."})
-    assert completed_history_end(messages) == len(messages)
-    assert turn_ranges(messages) == [(0, len(messages))]
+    for end in range(1, len(messages) + 1):
+        sync_history(state, messages[:end])
+        assert state.turns == ((0, end),)
+        assert state.completed_end == state.foreground_start == (end if end == len(messages) else 0)
 
 
 def test_tool_fields_survive_foreground_and_compression_selection():

@@ -15,7 +15,6 @@ from vllm_omni.engine.duplex.session.context_ledger import (
     DuplexContextLedger,
     DuplexContextNodeRejectedError,
     DuplexSourceRef,
-    source_refs,
 )
 from vllm_omni.engine.duplex.session.history_snapshot import DuplexHistorySnapshot
 from vllm_omni.engine.duplex.visual_memory import VisualMemory, VisualMemorySource, VisualSummary
@@ -68,14 +67,15 @@ class SessionVisualHistory:
     # VisualMemory holds frame/batch metadata. Text is read
     # exclusively from these Session ledger nodes, keyed by last frame ID.
     nodes: dict[int, VisualNote] = field(default_factory=dict)
-    snapshot: DuplexHistorySnapshot | None = None
     ledger: DuplexContextLedger | None = None
 
     def reconcile(
-        self, history: Sequence[Mapping[str, object]], snapshot: DuplexHistorySnapshot, ledger: DuplexContextLedger
+        self,
+        history: Sequence[Mapping[str, object]],
+        refs: Sequence[DuplexSourceRef],
+        ledger: DuplexContextLedger,
     ) -> None:
-        self.snapshot, self.ledger = snapshot, ledger
-        refs = source_refs(snapshot, *snapshot.source_ids)
+        self.ledger = ledger
         inputs = tuple(
             VisualInput(index, part_index, part["image_url"]["url"], refs[index])
             for index, message in enumerate(history)
@@ -215,10 +215,10 @@ class SessionVisualHistory:
         notes = [*self.memory.long_term, *self.memory.mid_term]
         return self.resolved(sorted(notes, key=lambda note: int(note.first_source_id)))
 
-    def apply(self, work: VisualWork, *, text: str, token_count: int) -> bool:
+    def apply(self, work: VisualWork, snapshot: DuplexHistorySnapshot, *, text: str, token_count: int) -> bool:
         if work.source is None or not self.matches(work):
             return False
-        assert self.ledger is not None and self.snapshot is not None
+        assert self.ledger is not None
         count = len(work.source.covered_ids)
         covered = self.covered
         sources: tuple[DuplexSourceRef, ...] = ()
@@ -244,7 +244,7 @@ class SessionVisualHistory:
             return False
         try:
             node = self.ledger.replace_summary(
-                self.snapshot, sources=sources, replaces=replaces, message={"role": "system", "content": text}
+                snapshot, sources=sources, replaces=replaces, message={"role": "system", "content": text}
             )
         except DuplexContextNodeRejectedError:
             return False

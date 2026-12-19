@@ -144,42 +144,19 @@ def is_camera_observation(message: Message) -> bool:
     return image
 
 
+def _awaits_answer(message: Message) -> bool:
+    role = message.get("role")
+    return role == "tool" or bool(message.get("tool_calls")) or (role == "user" and not is_camera_observation(message))
+
+
 def has_unanswered_user_input(history: Sequence[Message]) -> bool:
-    """A function invocation or result still requires an assistant answer."""
+    """Check original-history policies without building a compression index."""
     for message in reversed(history):
-        if message.get("role") == "tool" or message.get("tool_calls"):
+        if _awaits_answer(message):
             return True
         if message.get("role") == "assistant":
             return False
-        if message.get("role") == "user" and not is_camera_observation(message):
-            return True
     return False
-
-
-def turn_ranges(history: Sequence[Message]) -> list[tuple[int, int]]:
-    """Keep unanswered user items and intervening system updates in one turn."""
-    starts = []
-    unanswered = False
-    for i, message in enumerate(history):
-        role = message.get("role")
-        if not starts or (role in {"user", "system"} and not unanswered):
-            starts.append(i)
-        if role == "tool" or message.get("tool_calls") or (role == "user" and not is_camera_observation(message)):
-            unanswered = True
-        elif role == "assistant":
-            unanswered = False
-    return list(zip(starts, [*starts[1:], len(history)]))
-
-
-def completed_history_end(history: Sequence[Message]) -> int:
-    """Protect the pending question, including its latest preceding camera frame.
-
-    A client can send an image followed by a separate question. System updates
-    between the two items do not constitute a reply.
-    """
-    if not has_unanswered_user_input(history):
-        return len(history)
-    return _include_preceding_camera(history, turn_ranges(history)[-1][0])
 
 
 def _include_preceding_camera(history: Sequence[Message], start: int) -> int:
@@ -282,6 +259,9 @@ class QwenHistoryState:
     # A borrowed Session view, not another accumulated transcript.
     history: tuple[Message, ...] = ()
     turns: tuple[tuple[int, int], ...] = field(default=(), init=False)
+    completed_end: int = field(default=0, init=False)
+    foreground_start: int = field(default=0, init=False)
+    _indexed_snapshot: DuplexHistorySnapshot | None = field(default=None, init=False, repr=False)
     omissions: deque[tuple[int, int, str]] = field(default_factory=lambda: deque(maxlen=64))
     counts: Counter[str] = field(default_factory=Counter)
     preparing: dict[int, RetainedAudio] = field(default_factory=dict)
@@ -319,13 +299,22 @@ class QwenHistoryState:
         """Dialogue progress in Session positions, independent of image admission."""
         return len(self.scanned)
 
-    @property
-    def foreground_start(self) -> int:
-        """First mandatory message, including a camera-only request awaiting a reply."""
-        start = self.turns[-1][0] if self.turns else 0
-        if not has_unanswered_user_input(self.history[start:]):
-            start = len(self.history)
-        return _include_preceding_camera(self.history, start)
+    def _index_turns(self) -> None:
+        """A bare camera frame can be compressed but remains mandatory for a response."""
+        starts = []
+        unanswered = False
+        for i, message in enumerate(self.history):
+            role = message.get("role")
+            if not starts or (role in {"user", "system"} and not unanswered):
+                starts.append(i)
+            if _awaits_answer(message):
+                unanswered = True
+            elif role == "assistant":
+                unanswered = False
+        end = len(self.history)
+        self.turns = tuple(zip(starts, [*starts[1:], end]))
+        self.foreground_start = _include_preceding_camera(self.history, starts[-1] if unanswered else end)
+        self.completed_end = self.foreground_start if unanswered else end
 
     def foreground_turns(self, processed: int = 0) -> list[tuple[int, int]]:
         """Keep the pending input together even if compression already passed it."""
@@ -350,13 +339,14 @@ class QwenHistoryState:
         """Bind authority refreshed by the Session owner before plugin hooks."""
         if self.ledger is not None and self.ledger is not ledger:
             raise ValueError("Qwen history state cannot move between Session ledgers")
-        if self.snapshot is not snapshot:
+        if self.snapshot is None or self.snapshot.history_revision != snapshot.history_revision:
             self.sources = source_refs(snapshot, *snapshot.source_ids)
         self.snapshot, self.ledger = snapshot, ledger
         if (self.summary_node_id is not None and not ledger.valid(self.summary_node_id)) or any(
             not ledger.valid(note.node_id) for note in self.visual.nodes.values()
         ):
             self.policy_cache_key = None
+            self._indexed_snapshot = None
 
     def timed_history(self, history: Sequence[Message]) -> tuple[Message, ...]:
         """Decorate standalone camera items only in the Qwen model view.
@@ -381,7 +371,7 @@ class QwenHistoryState:
             result.append(message)
         return tuple(result)
 
-    def _restore_progress(self, history: Sequence[Message]) -> None:
+    def _restore_progress(self) -> None:
         """Rebuild the cursor from surviving dialogue evidence after a prefix change."""
         assert self.ledger is not None
         node = self.ledger.get(self.summary_node_id) if self.summary_node_id is not None else None
@@ -394,7 +384,9 @@ class QwenHistoryState:
             # A new dialogue item inside the published prefix needs a fresh
             # fold. Independent camera edits are repaired by visual memory.
             previous = set(self.scanned)
-            if all(ref in previous or is_camera_observation(history[i]) for i, ref in enumerate(self.sources[:end])):
+            if all(
+                ref in previous or is_camera_observation(self.history[i]) for i, ref in enumerate(self.sources[:end])
+            ):
                 self.scanned = self.sources[:end]
                 return
             self.ledger.remove(node.node_id)
@@ -420,27 +412,39 @@ class QwenHistoryState:
             raise RuntimeError("Bind the current Session history context before Qwen history hooks")
         self.policy_cache_key = None
         self.cached_plan = None
+        if self._indexed_snapshot is self.snapshot:
+            return
         self.history = self.timed_history(history)
-        self.turns = tuple(turn_ranges(self.history))
+        if self._indexed_snapshot is None or self._indexed_snapshot.history_revision != self.snapshot.history_revision:
+            self._index_turns()
+            self._reconcile_sources()
+        if self.audio:
+            previous = {id(audio.payload): audio for audio in self.audio}
+            entries = live_audio_bindings(
+                [(a.contents, a.payload) for a in self.audio], history, self.snapshot.item_ids
+            )
+            self.audio = [
+                previous.get(id(payload)) or RetainedAudio.from_payload(contents, payload)
+                for contents, payload in entries
+            ]
+            self.trim_audio(self.limits)
+        self._indexed_snapshot = self.snapshot
+
+    def _reconcile_sources(self) -> None:
+        assert self.ledger is not None
         retry = self.compression_retry
         if retry is not None and retry.sources and not self._matches_dialogue_prefix(len(retry.sources), retry.sources):
             self.compression_retry = None
         changed = self.sources[: self.processed] != self.scanned
         invalid = self.summary_node_id is not None and not self.ledger.valid(self.summary_node_id)
         if changed or invalid:
-            self._restore_progress(history)
+            self._restore_progress()
         if self.partial is not None and not self._matches_dialogue_prefix(self.partial.end, self.partial.sources):
             self.partial = None
             self.generation += 1
             self.counts["partial_invalidations"] += 1
-        self.visual.reconcile(self.history, self.snapshot, self.ledger)
+        self.visual.reconcile(self.history, self.sources, self.ledger)
         self.prune_source_costs()
-        previous = {id(audio.payload): audio for audio in self.audio}
-        entries = live_audio_bindings([(a.contents, a.payload) for a in self.audio], history, self.snapshot.item_ids)
-        self.audio = [
-            previous.get(id(payload)) or RetainedAudio.from_payload(contents, payload) for contents, payload in entries
-        ]
-        self.trim_audio(self.limits)
 
     def covered_camera(self, index: int) -> bool:
         """Only a fully summarized standalone observation can disappear as a unit."""
@@ -564,7 +568,8 @@ class QwenHistoryState:
     def publish(self, work: HistoryWork | VisualWork, memory: str, tokens: int) -> bool:
         """Commit validated output on the owner loop. Partial text stays private."""
         if isinstance(work, VisualWork):
-            if not self.visual.apply(work, text=memory, token_count=tokens):
+            assert self.snapshot is not None
+            if not self.visual.apply(work, self.snapshot, text=memory, token_count=tokens):
                 return False
             self.visual_retry = None
             self.oversized_frame = None

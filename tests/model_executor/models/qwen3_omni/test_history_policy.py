@@ -379,6 +379,22 @@ def test_no_pending_work_is_cached_and_new_runtime_revalidates(mocker):
     assert reconcile.call_count == 1
 
 
+def test_equal_audio_item_replacement_does_not_reuse_old_pcm():
+    owner = runtime()
+    state = owner.create_state()
+    first, payload = audio_message(0)
+    sync_history(state, [first])
+    state.retain([((first["content"],), payload)], owner.limits)
+    assert state.audio_for(first) is not None
+    revision = state.snapshot.history_revision
+    replacement, _ = audio_message(0)
+    sync_history(state, [replacement])
+    assert state.snapshot.history_revision == revision
+    assert not state.audio
+    state.retain([((replacement["content"],), payload)], owner.limits)
+    assert owner.foreground(state, {}).current.audio == (payload["audio"],)
+
+
 def test_unchanged_history_reconsiders_new_media_pressure():
     plugin = Qwen3OmniDuplexPlugin(lambda *args: "")
     _, payload = audio_message(0)

@@ -73,7 +73,7 @@ async def test_invalid_visual_completion_does_not_publish_a_ledger_node():
     sync_history(state, [image_message(), {"role": "assistant", "content": "red"}, *text_history(4)])
     request = await owner.prepare(state)
     before = visual_snapshot(state)
-    assert not state.visual.apply(request.model_source, text="invalid token count", token_count=0)
+    assert not state.publish(request.model_source, "invalid token count", 0)
     assert visual_snapshot(state) == before
 
 

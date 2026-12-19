@@ -9,6 +9,7 @@ publication or model execution occurs here.
 
 from __future__ import annotations
 
+from bisect import bisect_right
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
@@ -29,7 +30,6 @@ from vllm_omni.model_executor.models.qwen3_omni.duplex.history_state import (
     QwenHistoryState,
     has_audio,
     is_camera_observation,
-    turn_ranges,
 )
 
 
@@ -68,10 +68,14 @@ def _tool_steps(state: QwenHistoryState, start: int, end: int) -> dict[int, list
     if snapshot is None or not any(snapshot.tool_exchanges[start:end]):
         return {}
     steps: dict[int, list[tuple[int, DuplexToolExchange]]] = {}
-    for left, right in turn_ranges(state.history[start:end]):
+    first = bisect_right(state.turns, start, key=lambda turn: turn[1])
+    for i in range(first, len(state.turns)):
+        left, right = state.turns[i]
+        if left >= end:
+            break
         positions: dict[int, int] = {}
-        position = start + left
-        for answer in range(start + left, start + right):
+        position = max(start, left)
+        for answer in range(position, min(end, right)):
             for exchange in snapshot.tool_exchanges[answer]:
                 source = exchange.source_id
                 origin = positions.get(source, answer) if source is not None else answer

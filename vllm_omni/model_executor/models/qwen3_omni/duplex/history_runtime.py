@@ -51,7 +51,6 @@ from vllm_omni.model_executor.models.qwen3_omni.duplex.history_state import (
     Message,
     QwenHistoryState,
     RetainedAudio,
-    completed_history_end,
     has_audio,
     has_unanswered_user_input,
     is_camera_observation,
@@ -160,7 +159,7 @@ class QwenHistoryRuntime:
             if (start, end) not in valid or start < last:
                 raise ValueError("History policy selected invalid or unordered original groups")
             last = end
-        if has_unanswered_user_input(history) and last != len(history):
+        if last != len(history) and has_unanswered_user_input(history):
             raise ValueError("History policy must preserve the current turn")
         return selected
 
@@ -727,7 +726,7 @@ class QwenHistoryRuntime:
     ) -> VisualWork | None:
         if not self.policy.compress_visual_history or self.max_images <= 0:
             return None
-        completed_end = completed_history_end(state.history)
+        completed_end = state.completed_end
         if recent_end is not None:
             uncovered = state.visual.uncovered_inputs()
             pressure_end = (

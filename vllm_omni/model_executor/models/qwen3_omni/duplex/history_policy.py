@@ -25,7 +25,6 @@ from vllm_omni.model_executor.models.qwen3_omni.duplex.history_state import (
     HistoryWork,
     Message,
     QwenHistoryState,
-    completed_history_end,
     has_audio,
     is_camera_observation,
 )
@@ -513,13 +512,14 @@ class IncrementalHistoryPolicy(QwenHistoryPolicy):
         # Token targets need model rendering in a CPU worker. Offer completed
         # candidates here; the runtime measures and narrows this range before
         # submitting any summary, including when the history is below target.
-        cutoff = max(limits.message_cutoff(len(history)), audio_pressure_cutoff(state, limits, max_audio))
-        completed_end = completed_history_end(history)
+        cutoff = limits.message_cutoff(len(history))
+        if limits.compression_trigger_tokens is None:
+            cutoff = max(cutoff, audio_pressure_cutoff(state, limits, max_audio))
         end = state.processed
         for start, stop in state.turns:
             if stop <= state.processed:
                 continue
-            if start >= cutoff or stop > completed_end:
+            if start >= cutoff or stop > state.completed_end:
                 break
             if end > state.processed and limits.exceeds_message_batch(stop - state.processed):
                 break
