@@ -928,6 +928,11 @@ by `GET /v1/audio/voices`. Valid precomputed voices can be used in
 For VoxCPM2, an explicit `ref_audio` overrides an uploaded or precomputed
 `voice`. Such requests do not reuse the named voice's conditioning cache;
 requests without an explicit reference retain the normal named-voice cache.
+When an uploaded VoxCPM2 voice has a stored `ref_text`, requests that omit
+`ref_text` use it for continuation conditioning; a request `ref_text` takes
+precedence, and a blank request `ref_text` also falls back to the stored one.
+To keep reference-only conditioning, upload the voice without `ref_text`.
+Reference-only and continuation prompts are cached separately.
 
 **Configuration (environment variables):**
 

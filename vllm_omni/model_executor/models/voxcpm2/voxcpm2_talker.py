@@ -1335,6 +1335,30 @@ class VoxCPM2TalkerForConditionalGeneration(nn.Module):
             cloned[key] = value.clone() if isinstance(value, torch.Tensor) else value
         return cloned
 
+    def _voice_cache_key(
+        self, voice_name: str, created_at: int, ref_audio: object, prompt_audio: object, prompt_text: object
+    ) -> tuple[str, str, int]:
+        """Key a named voice's prompt cache by prompt layout.
+
+        Reference-only prompts keep the base key shared with precomputed
+        profiles; prompts with a transcript get their own entries, so a cached
+        reference prompt is never reused for a continuation request.
+        """
+        model_type = "voxcpm2"
+        if prompt_audio is not None and prompt_text is not None:
+            model_type = "voxcpm2.ref_continuation" if ref_audio is not None else "voxcpm2.continuation"
+        return self._speaker_cache.make_cache_key(voice_name, model_type=model_type, created_at=created_at)
+
+    def _store_voice_prompt_cache(self, key: tuple[str, str, int], prompt_cache: dict[str, Any]) -> None:
+        keep_on_device = getattr(self, "_mrv2_model_state", None) is not None
+        self._speaker_cache.put(
+            key,
+            {
+                name: (value.clone() if keep_on_device else value.cpu()) if isinstance(value, torch.Tensor) else value
+                for name, value in prompt_cache.items()
+            },
+        )
+
     def _load_custom_voice_profiles(self) -> None:
         """Preload offline VoxCPM2 prompt caches into the shared speaker cache."""
         custom_voice_dir = getattr(self.config, "custom_voice_dir", None)
@@ -4154,9 +4178,7 @@ class VoxCPM2TalkerForConditionalGeneration(nn.Module):
             if isinstance(voice_name, list):
                 voice_name = voice_name[0] if voice_name else None
             if voice_name:
-                key = self._speaker_cache.make_cache_key(
-                    voice_name, model_type="voxcpm2", created_at=int(data.get("voice_created_at") or 0)
-                )
+                key = self._voice_cache_key(voice_name, int(data.get("voice_created_at") or 0), ref, prompt, text)
                 if self._speaker_cache.get(key) is not None:
                     # The normal per-request path reuses this cache entry and
                     # gives it precedence over freshly supplied audio.
@@ -4372,24 +4394,22 @@ class VoxCPM2TalkerForConditionalGeneration(nn.Module):
             if isinstance(voice_name, list):
                 voice_name = voice_name[0] if voice_name else None
             _created_at = int(info_dict.get("voice_created_at") or 0)
+            voice_cache_key = (
+                self._voice_cache_key(voice_name, _created_at, ref_audio, prompt_audio, prompt_text)
+                if voice_name
+                else None
+            )
 
-            if (
-                prepared_prefill is not None
-                and voice_name
-                and state.prompt_cache.get("mode") == "reference"
-                and "ref_audio_feat" in state.prompt_cache
-            ):
-                key = self._speaker_cache.make_cache_key(voice_name, model_type="voxcpm2", created_at=_created_at)
-                self._speaker_cache.put(key, {"ref_audio_feat": state.prompt_cache["ref_audio_feat"].clone()})
+            if prepared_prefill is not None and voice_cache_key is not None:
+                self._store_voice_prompt_cache(voice_cache_key, state.prompt_cache)
 
-            if state.prompt_cache is None and voice_name:
-                _cache_key = self._speaker_cache.make_cache_key(
-                    voice_name, model_type="voxcpm2", created_at=_created_at
-                )
-                cached = self._speaker_cache.get(_cache_key)
+            if state.prompt_cache is None and voice_cache_key is not None:
+                cached = self._speaker_cache.get(voice_cache_key)
                 if cached is not None:
                     if "mode" in cached:
                         state.prompt_cache = self._clone_prompt_cache(cached)
+                        if prompt_audio is not None and prompt_text is not None:
+                            state.prompt_cache["prompt_text"] = prompt_text
                     elif "ref_audio_feat" in cached:
                         state.prompt_cache = {
                             "mode": "reference",
@@ -4410,22 +4430,8 @@ class VoxCPM2TalkerForConditionalGeneration(nn.Module):
                     prompt_audio=prompt_audio,
                     prompt_text=prompt_text,
                 )
-                if (
-                    voice_name
-                    and state.prompt_cache is not None
-                    and state.prompt_cache.get("mode") == "reference"
-                    and "ref_audio_feat" in state.prompt_cache
-                ):
-                    _key = self._speaker_cache.make_cache_key(voice_name, model_type="voxcpm2", created_at=_created_at)
-                    cached_feat = state.prompt_cache["ref_audio_feat"]
-                    self._speaker_cache.put(
-                        _key,
-                        {
-                            "ref_audio_feat": cached_feat.clone()
-                            if getattr(self, "_mrv2_model_state", None) is not None
-                            else cached_feat.cpu()
-                        },
-                    )
+                if voice_cache_key is not None and state.prompt_cache is not None:
+                    self._store_voice_prompt_cache(voice_cache_key, state.prompt_cache)
                     logger.debug("Speaker cache STORE for VoxCPM2 speaker '%s'", voice_name)
             if state.prefill_embeds is None or state.prefill_masks is None:
                 inputs = self._build_prefill_inputs(token_ids, dev, state=state)
