@@ -98,6 +98,7 @@ class DiffusionFp8Config(OnlineQuantizationConfig):
         weight_block_size: list[int] | None = None,
         store_dtype: str | None = None,
         online_block_size: int | None = None,
+        wan_bf16_v_blocks: list[int] | Literal["all"] | None = None,
     ) -> None:
         if is_checkpoint_fp8_serialized:
             raise ValueError("Serialized FP8 checkpoints require upstream Fp8Config")
@@ -107,6 +108,15 @@ class DiffusionFp8Config(OnlineQuantizationConfig):
             raise ValueError("Block-wise FP8 quantization requires a serialized checkpoint or fp8_per_block")
         if store_dtype is not None:
             raise ValueError("Online FP8 quantization does not support store_dtype")
+        if wan_bf16_v_blocks is None:
+            wan_bf16_v_blocks = []
+        if wan_bf16_v_blocks != "all" and (
+            not isinstance(wan_bf16_v_blocks, list) or any(type(i) is not int or i < 0 for i in wan_bf16_v_blocks)
+        ):
+            raise ValueError("wan_bf16_v_blocks must be 'all' or a list of non-negative block indices")
+        if wan_bf16_v_blocks and online_block_size is not None:
+            raise ValueError("wan_bf16_v_blocks requires per-tensor online FP8")
+        self.wan_bf16_v_blocks = "all" if wan_bf16_v_blocks == "all" else list(wan_bf16_v_blocks)
 
         block_weight_key: QuantKey | None = None
         block_activation_key: QuantKey | None = None
