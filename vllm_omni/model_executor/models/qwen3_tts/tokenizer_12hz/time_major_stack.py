@@ -81,33 +81,59 @@ class TimeMajorConvStack:
         self.conv_out = _Conv(decoder.decoder[-1])
 
     @staticmethod
-    def _convnext(x: torch.Tensor, block) -> torch.Tensor:
+    def _convnext(x: torch.Tensor, block, full_rows: int) -> torch.Tensor:
         dw = block.dwconv.conv
         k, t = dw.kernel_size[0], x.shape[1]
         xp = torch.nn.functional.pad(x, (0, 0, k - 1, 0))
         weight = dw.weight[:, 0, :].float()
         h = dw.bias.float() + sum(xp[:, j : j + t].float() * weight[:, j] for j in range(k))
-        h = block.pwconv2(block.act(block.pwconv1(block.norm(h.to(x.dtype)))))
+        h = block.act(block.pwconv1(block.norm(h.to(x.dtype))))
+        if full_rows > t:
+            h = torch.nn.functional.pad(h, (0, 0, full_rows - t, 0))
+            h = block.pwconv2(h)[:, -t:]
+        else:
+            h = block.pwconv2(h)
         return x + block.gamma * h
 
-    def __call__(self, hidden: torch.Tensor) -> torch.Tensor:
+    def _tail_lengths(self, samples: int) -> list[int]:
+        """Work back from the last PCM samples to the input of each residual stack."""
+        needed = samples + (self.conv_out.kernel_size - 1) * self.conv_out.dilation
+        lengths = []
+        for _, trans, residuals in reversed(self.blocks):
+            for _, conv1, _, conv2 in residuals:
+                needed += (conv1.kernel_size - 1) * conv1.dilation + (conv2.kernel_size - 1) * conv2.dilation
+            lengths.append(needed)
+            needed = (needed + trans.kernel_size - 1) // trans.stride
+        return lengths[::-1]
+
+    def __call__(
+        self, hidden: torch.Tensor, *, full_frames: int | None = None, output_samples: int | None = None
+    ) -> torch.Tensor:
         """``hidden`` ``[B, T, latent]`` -> unclamped waveform ``[B, 1, samples]``.
 
         ``samples`` is ``T * upsample``, less the left trims of the transposed convs.
+        Pass output_samples to synthesize only the requested tail.
         """
         bsz = hidden.shape[0]
+        if full_frames is None:
+            full_frames = hidden.shape[1]
 
         def snake(x, params):
             return snake_im2col(x, 1, snake=params).view(x.shape)
 
         for trans, block in self.upsample:
             t = hidden.shape[1]
-            hidden = self._convnext(trans(hidden.reshape(bsz * t, -1), bsz, t), block)
+            full_frames = full_frames * trans.stride - trans.left_trim
+            hidden = self._convnext(trans(hidden.reshape(bsz * t, -1), bsz, t), block, full_frames)
         hidden = self.conv_in(hidden)
-        for block_snake, trans, residuals in self.blocks:
+        lengths = self._tail_lengths(output_samples) if output_samples is not None else None
+        for index, (block_snake, trans, residuals) in enumerate(self.blocks):
             t = hidden.shape[1]
             hidden = trans(snake_im2col(hidden, 1, snake=block_snake), bsz, t)
+            if lengths is not None and hidden.shape[1] > lengths[index]:
+                hidden = hidden[:, -lengths[index] :].contiguous()
             for act1, conv1, act2, conv2 in residuals:
                 hidden = conv2(snake(conv1(snake(hidden, act1)), act2), residual=hidden)
         wav = self.conv_out(snake(hidden, self.snake_out))
-        return wav.view(bsz, 1, -1)
+        wav = wav.view(bsz, 1, -1)
+        return wav if output_samples is None else wav[..., -output_samples:]
