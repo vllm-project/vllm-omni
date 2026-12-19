@@ -263,6 +263,51 @@ class TestAttentionSpec:
         with pytest.raises(ValueError):
             AttentionSpec(backend="SPARGE_ATTN", sparge=sparge)
 
+    def test_sage_serialized_with_overrides(self):
+        spec = AttentionSpec(
+            backend="SAGE_ATTN",
+            sage={
+                "qk_rotation": "rh128",
+                "smooth_v": False,
+                "rotation_seed": 7,
+            },
+        )
+        assert spec.backend_kwargs() == {
+            "sage_qk_rotation": "rh128",
+            "sage_smooth_v": False,
+            "sage_rotation_seed": 7,
+        }
+
+    def test_sage_defaults_are_applied_by_backend(self):
+        spec = AttentionSpec(backend="SAGE_ATTN")
+        assert spec.sage is None
+        assert spec.backend_kwargs() is None
+        assert AttentionSpec(backend="SAGE_ATTN", sage={}).backend_kwargs() == {
+            "sage_qk_rotation": "auto",
+            "sage_smooth_v": True,
+            "sage_rotation_seed": 42,
+        }
+
+    def test_sage_rejected_for_other_backend(self):
+        with pytest.raises(ValueError, match="only supported by the SAGE_ATTN"):
+            AttentionSpec(backend="TORCH_SDPA", sage={"smooth_v": False})
+
+    @pytest.mark.parametrize(
+        "sage",
+        [
+            {"qk_rotation": "fp8"},
+            {"qk_rotation": 123},
+            {"smooth_v": "true"},
+            {"smooth_v": 1},
+            {"rotation_seed": True},
+            {"rotation_seed": "42"},
+            {"rotation_seed": 1.5},
+        ],
+    )
+    def test_sage_invalid_values(self, sage):
+        with pytest.raises(ValueError):
+            AttentionSpec(backend="SAGE_ATTN", sage=sage)
+
     def test_block_sparse_defaults_applied_when_backend_selected(self):
         spec = AttentionSpec(backend="RAINFUSION_ATTN")
         assert spec.block_sparse.sparsity == 0.8
@@ -549,6 +594,17 @@ class TestAttentionConfig:
         roles: dict[str, Any] = {"wan": {"self": spec}} if nested else {"wan.self": spec}
         config = AttentionConfig(per_role=roles)
         assert config.per_role["wan.self"].backend_kwargs() == {"sparge_topk": 0.25}
+
+    @pytest.mark.parametrize("nested", [False, True])
+    def test_sage_config_in_per_role_mapping(self, nested):
+        spec = {"backend": "SAGE_ATTN", "sage": {"qk_rotation": "none", "smooth_v": False, "rotation_seed": 11}}
+        roles: dict[str, Any] = {"wan": {"self": spec}} if nested else {"wan.self": spec}
+        config = AttentionConfig(per_role=roles)
+        assert config.per_role["wan.self"].backend_kwargs() == {
+            "sage_qk_rotation": "none",
+            "sage_smooth_v": False,
+            "sage_rotation_seed": 11,
+        }
 
     def test_constructor_normalizes_auto_to_unset(self):
         config = AttentionConfig(

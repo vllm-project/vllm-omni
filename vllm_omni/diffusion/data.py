@@ -2666,6 +2666,44 @@ class AttnQuantSpec:
 
 
 @dataclass
+class SageAttnSpec:
+    """Typed controls for SageAttention (``SAGE_ATTN``).
+
+    On Intel XPU (Xe3P) via DeepKLOX, ``SAGE_ATTN`` runs SageAttention V2
+    MXFP8 (``precision="mxfp8"``):
+
+    - ``qk_rotation``: Q/K Hadamard rotation mode (``"auto"``, ``"rh128"``,
+      or ``"none"``). ``"auto"`` enables fused ``"rh128"`` for ``head_dim=128``
+      on Xe3P and disables it for other head dimensions.
+    - ``smooth_v``: Subtract per-channel V mean before MXFP8 quantization and
+      restore it on output (default ``True``).
+    - ``rotation_seed``: Deterministic sign seed for ``qk_rotation`` (default ``42``).
+    """
+
+    qk_rotation: str = "auto"
+    smooth_v: bool = True
+    rotation_seed: int = 42
+
+    _VALID_QK_ROTATIONS = frozenset({"auto", "rh128", "none"})
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.qk_rotation, str):
+            raise ValueError(
+                f"sage.qk_rotation must be one of {sorted(self._VALID_QK_ROTATIONS)}; got {self.qk_rotation!r}."
+            )
+        qk_rotation = self.qk_rotation.lower()
+        if qk_rotation not in self._VALID_QK_ROTATIONS:
+            raise ValueError(
+                f"sage.qk_rotation={self.qk_rotation!r} unsupported; use one of {sorted(self._VALID_QK_ROTATIONS)}."
+            )
+        self.qk_rotation = qk_rotation
+        if not isinstance(self.smooth_v, bool):
+            raise ValueError(f"sage.smooth_v must be a boolean; got {self.smooth_v!r}.")
+        if isinstance(self.rotation_seed, bool) or not isinstance(self.rotation_seed, int):
+            raise ValueError(f"sage.rotation_seed must be an integer; got {self.rotation_seed!r}.")
+
+
+@dataclass
 class SpargeAttnSpec:
     """Typed controls for SPARGE INT8 sparse attention on XPU.
 
@@ -2809,6 +2847,7 @@ class AttentionSpec:
     fastvideo_vsa_provider: str = "auto"
     fastvideo_vsa_precision: str = "bf16"
     sparge: SpargeAttnSpec | None = None
+    sage: SageAttnSpec | None = None
     block_sparse: BlockSparseSpec | None = None
     sla: SLASpec | None = None
     skip_calibration: dict | None = field(default=None, repr=False)
@@ -2819,6 +2858,7 @@ class AttentionSpec:
         self.skip_softmax = self._coerce(self.skip_softmax, SkipSoftmaxSpec, "skip_softmax")
         self.quant = self._coerce(self.quant, AttnQuantSpec, "quant")
         self.sparge = self._coerce(self.sparge, SpargeAttnSpec, "sparge")
+        self.sage = self._coerce(self.sage, SageAttnSpec, "sage")
         self.block_sparse = self._coerce(self.block_sparse, BlockSparseSpec, "block_sparse")
         self.sla = self._coerce(self.sla, SLASpec, "sla")
         if self.backend.upper() == "SLA_ATTN":
@@ -2874,6 +2914,11 @@ class AttentionSpec:
             raise ValueError(
                 f"sparge is only supported by the SPARGE_ATTN backend, but backend={self.backend!r}. "
                 "Remove sparge or set backend to SPARGE_ATTN."
+            )
+        if self.sage is not None and self.backend.upper() != "SAGE_ATTN":
+            raise ValueError(
+                f"sage is only supported by the SAGE_ATTN backend, but backend={self.backend!r}. "
+                "Remove sage or set backend to SAGE_ATTN."
             )
         if self.backend.upper() in BLOCK_SPARSE_BACKENDS:
             # Selecting the backend is the opt-in; without an explicit block the
@@ -2938,6 +2983,11 @@ class AttentionSpec:
                 kw["sparge_k_block_tokens"] = sp.k_block_tokens
             if sp.q_tile_override is not None:
                 kw["sparge_q_tile_override"] = sp.q_tile_override
+        if self.sage is not None:
+            sg = self.sage
+            kw["sage_qk_rotation"] = sg.qk_rotation
+            kw["sage_smooth_v"] = sg.smooth_v
+            kw["sage_rotation_seed"] = sg.rotation_seed
         if self.block_sparse is not None:
             bs = self.block_sparse
             kw["sparsity"] = bs.sparsity
@@ -3139,6 +3189,7 @@ class AttentionConfig:
             "fastvideo_vsa_provider",
             "fastvideo_vsa_precision",
             "sparge",
+            "sage",
             "block_sparse",
             "sla",
             "name",
