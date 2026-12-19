@@ -3,6 +3,7 @@
 
 """Unit tests for the independent LTX audio-only Transformer."""
 
+from collections.abc import Iterator
 from types import SimpleNamespace
 
 import pytest
@@ -24,7 +25,7 @@ pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 
 
 @pytest.fixture(scope="module", autouse=True)
-def _init_tensor_parallel() -> None:
+def _init_tensor_parallel() -> Iterator[None]:
     """Initialize and tear down the real single-rank vLLM TP group once."""
     from vllm.distributed.parallel_state import (
         cleanup_dist_env_and_memory,
@@ -456,3 +457,22 @@ def test_ltx_audio_weight_loader_ignores_video_weights_and_loads_audio_weights(m
 
     assert loaded == {"audio_proj_in.weight"}
     torch.testing.assert_close(model.audio_proj_in.weight, replacement)
+
+
+def test_ltx_audio_regional_compile_disables_nonstandard_norms_idempotently():
+    norm = nn.Identity()
+    block = SimpleNamespace(
+        audio_norm1=norm,
+        audio_norm2=norm,
+        audio_norm3=norm,
+        audio_attn1=SimpleNamespace(norm_q=norm, norm_k=norm),
+        audio_attn2=SimpleNamespace(norm_q=norm, norm_k=norm),
+    )
+    model = SimpleNamespace(transformer_blocks=[block])
+
+    LTX2AudioTransformerModel.prepare_regional_compile(model)
+    disabled_forward = norm.forward
+    LTX2AudioTransformerModel.prepare_regional_compile(model)
+
+    assert getattr(disabled_forward, "_torchdynamo_disable", False)
+    assert norm.forward == disabled_forward

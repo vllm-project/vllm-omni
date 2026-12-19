@@ -74,7 +74,7 @@ def test_ltx_t2a_public_contract_is_audio_only():
 
 
 def test_ltx_t2a_setup_compile_prepares_norms_before_regional_compile(monkeypatch):
-    calls = []
+    calls: list[object] = []
     transformer = SimpleNamespace(prepare_regional_compile=lambda: calls.append("prepare"))
     pipe = object.__new__(LTX2TextToAudioPipeline)
     object.__setattr__(pipe, "transformer", transformer)
@@ -89,6 +89,17 @@ def test_ltx_t2a_setup_compile_prepares_norms_before_regional_compile(monkeypatc
 
     assert calls == ["prepare", (transformer, {"dynamic": True, "options": {"emulate_precision_casts": True}})]
     assert pipe.transformer == "compiled"
+
+
+def test_ltx_t2a_setup_compile_delegates_to_audio_graph_compile_when_enabled():
+    calls: list[str] = []
+    pipe = object.__new__(LTX2TextToAudioPipeline)
+    object.__setattr__(pipe, "audio_graph_runner", object())
+    object.__setattr__(pipe, "setup_audio_cuda_graph_compile", lambda: calls.append("graph_compile"))
+
+    pipe.setup_compile()
+
+    assert calls == ["graph_compile"]
 
 
 @pytest.mark.parametrize(
@@ -402,7 +413,7 @@ def test_ltx_t2a_checkpoint_metadata_selects_profile(tmp_path, monkeypatch):
     assert pipe.model_version == "2.5"
     assert pipe.component_profile is LTX25_T2A_COMPONENT_PROFILE
     assert pipe.pipeline_recipe is LTX25_T2A_RECIPE
-    assert not hasattr(pipe, "audio_graph_runner")
+    assert pipe.audio_graph_runner is None
 
 
 @pytest.mark.parametrize("cache_backend", ["cache_dit", "tea_cache"])
@@ -432,6 +443,56 @@ def test_ltx_t2a_foundation_rejects_distributed_execution(tp_size, sp_size):
         r"TP/SP execution is not supported for audio-only T2A",
     ):
         LTX2TextToAudioPipeline(od_config=od_config)
+
+
+@pytest.mark.parametrize("enforce_eager", [False, True])
+def test_ltx_t2a_runtime_owns_configured_audio_graph_runner(tmp_path, monkeypatch, enforce_eager):
+    from vllm_omni.diffusion.models.ltx2 import ltx2_audio_runtime
+
+    (tmp_path / "model_index.json").write_text(json.dumps({"model_version": "2.5"}))
+    transformer = torch.nn.Identity()
+
+    def stub_components(pipe, od_config):
+        pipe.od_config = od_config
+        pipe.device = torch.device("cuda")
+        pipe.transformer = transformer
+
+    monkeypatch.setattr(ltx2_audio_runtime, "get_local_device", lambda: torch.device("cuda"))
+    monkeypatch.setattr(ltx2_audio_runtime, "initialize_audio_pipeline_components", stub_components)
+    monkeypatch.setattr(LTX2TextToAudioPipeline, "setup_diffusion_pipeline_profiler", lambda *_args, **_kwargs: None)
+
+    od_config = SimpleNamespace(
+        model=str(tmp_path),
+        revision=None,
+        dtype=torch.bfloat16,
+        enforce_eager=enforce_eager,
+        parallel_config=SimpleNamespace(
+            ulysses_mode="strict",
+            tensor_parallel_size=1,
+            sequence_parallel_size=1,
+        ),
+        cache_backend="none",
+        enable_cpu_offload=False,
+        enable_layerwise_offload=False,
+        enable_distributed_layerwise_offload=False,
+        quantization_config=None,
+        lora_path=None,
+        enable_diffusion_pipeline_profiler=False,
+        additional_config={"ltx2_audio_cuda_graph": {"enabled": True, "max_entries": 2}},
+    )
+
+    pipe = LTX2TextToAudioPipeline(od_config=od_config)
+
+    if enforce_eager:
+        assert pipe.audio_graph_runner is None
+        return
+
+    from vllm_omni.diffusion.cuda_graph import GraphedForward
+
+    assert isinstance(pipe.audio_graph_runner, GraphedForward)
+    assert pipe.audio_graph_runner.module.transformer is transformer
+    assert pipe.audio_graph_runner.max_entries == 2
+    assert pipe.audio_graph_runner.device == torch.device("cuda")
 
 
 def test_ltx_t2a_transformer_factory_projects_full_config_to_audio_only_model():
