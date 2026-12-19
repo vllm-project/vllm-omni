@@ -215,6 +215,8 @@ def merge_interaction_metadata(
         event_id for meta in metas for event_id in meta.active_event_ids if event_id not in meta.completed_event_ids
     }
     completed = [event_id for event_id in completed if event_id not in running]
+    acknowledged = seen_started | seen_active | seen_completed
+    coalesced = [event_id for event_id in coalesced if event_id not in acknowledged]
     return InteractionChunkMetadata(
         started_event_ids=started,
         active_event_ids=active,

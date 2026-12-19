@@ -419,6 +419,29 @@ def test_a_prompt_and_skill_event_completes_with_its_last_chunk() -> None:
     ]
 
 
+@pytest.mark.parametrize("cancel_at_boundary", [False, True])
+def test_partly_replaced_event_is_not_coalesced(cancel_at_boundary: bool) -> None:
+    rollout = _Rollout()
+    assert rollout.send("prompt", {"prompt": "Unused prompt."})
+    _send_prompt_and_skill(rollout)
+    assert rollout.send("prompt", {"prompt": "Latest prompt."})
+    if cancel_at_boundary:
+        assert rollout.send("camera", {"mode": "state", "transitions": [{"actions": ["space"]}, {"actions": []}]})
+
+    assert rollout.next_chunk() == (IRIS_ACTION_CAPTIONS["space"] if cancel_at_boundary else "Light a torch.")
+    assert rollout.state.extra["iris_text"].global_prompt == "Latest prompt."
+    assert rollout.meta.coalesced_event_ids == ["e1"]
+    assert ("both" in rollout.meta.active_event_ids) == (not cancel_at_boundary)
+    assert ("both" in rollout.meta.completed_event_ids) == cancel_at_boundary
+
+    if not cancel_at_boundary:
+        for _ in range(3):
+            assert rollout.next_chunk() == "Light a torch."
+        assert rollout.meta.completed_event_ids == ["both"]
+        rollout.next_chunk()
+        assert rollout.meta.completed_event_ids == []
+
+
 def test_a_tap_completes_a_prompt_and_skill_event_once() -> None:
     rollout = _Rollout()
     _send_prompt_and_skill(rollout)
