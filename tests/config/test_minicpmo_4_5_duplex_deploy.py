@@ -932,3 +932,17 @@ platforms:
     options = vocoder.engine_extras["additional_config"]
     assert "minicpmo_vocoder_replica_route" not in options
     assert options == {"replica_routing_policy": None, "generation_max_regular_batch": 16}
+
+
+def test_stream_profile_preserves_default_stages_and_uses_packed_vision():
+    def stages(name):
+        return _apply_platform_overrides(load_deploy_config(get_deploy_config_path(name)), platform="cuda").stages
+
+    base = stages(_DEPLOY)
+    stream = stages("minicpmo_4_5_duplex_stream.yaml")
+    settings = stream[0].engine_extras["hf_overrides"]
+    assert settings.pop("duplex_encoder_instance") == "stream"
+    assert settings.pop("vision_packed_encode") is True
+    assert settings.pop("vision_cuda_graph") is False
+    assert base[0].engine_extras["hf_overrides"].pop("vision_cuda_graph") is True
+    assert stream == base

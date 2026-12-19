@@ -69,12 +69,15 @@ payload. It can retry failed vision
 batches because the vision tower holds no session state. Audio encoding stays
 in scheduled order.
 
-The Thinker allocates a 16 MiB CUDA IPC buffer that the child maps
-once. For same-dtype CPU camera patches that fit, the Thinker copies the
-pixels into the buffer and sends their layout and target sizes over a private
-socket. Other inputs travel over the socket. After encoding, the child can
-reuse the buffer for output. The Thinker copies the embeddings into local
-storage before the next call so window replay can retain them. When outputs
+Scheduled requests and early vision use independent socket pairs. Each active
+IPC channel has one 16 MiB device allocation and two interprocess events.
+The child checks the scheduled channel first when both have messages. It
+submits work serially to preserve model and graph ownership. An in-flight
+dispatch cannot be preempted. For eligible camera inputs the parent stages
+patches on a transfer stream. Each side records its event before replying or
+sending and waits on the peer's event on the device, including after a failed
+encode. The parent retains a local copy of the result for window replay.
+Only a consumer of the predicted frame waits on its completion event. When outputs
 exceed the buffer or IPC is unavailable, duplex requests use vLLM's
 `ECExampleConnector` with a fresh key per batch. Native multimodal chat and
 profiling run before duplex request error handling, so they use the private
@@ -86,6 +89,13 @@ their histories. Other sessions can continue. A transport timeout or disconnect
 closes the worker because the two processes can no longer safely share the buffer.
 The child loads weights only at startup, so Stage 0 rejects live weight reload
 when the child is active.
+
+The optional `minicpmo_4_5_duplex_stream.yaml` profile keeps both towers in
+the single-rank CUDA Thinker. It uses the same bounded vision prefetch queue,
+CPU patch packing and per-batch completion events, without IPC. Packed vision
+runs eagerly on a side stream so that background capture cannot interfere with
+the Thinker's graph pool. Stateful audio stays on the scheduled path. This mode
+also requires restart for weight changes. The default deployment is unchanged.
 
 See the [MiniCPM-o quick start](../serving/full_duplex_api.md#minicpm-o-quick-start).
 
