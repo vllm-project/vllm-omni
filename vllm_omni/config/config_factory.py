@@ -12,20 +12,18 @@ from pathlib import Path
 from typing import Any
 
 from transformers import PretrainedConfig
-from vllm.config import CUDAGraphMode
 from vllm.logger import init_logger
 from vllm.transformers_utils.config import get_config
 from vllm.transformers_utils.repo_utils import get_hf_file_to_dict
 from vllm.transformers_utils.runai_utils import ObjectStorageModel, is_runai_obj_uri
 
-from vllm_omni import platforms
 from vllm_omni.config.endpoint_policy import EndpointRestriction
 from vllm_omni.config.omni_config import (
-    BaseVllmOmniStageConfig,
     VllmOmniConfig,
     normalize_and_validate_diffusion_engine_ingress_kwargs,
 )
 from vllm_omni.config.pipeline_registry import OMNI_PIPELINES, resolve_pipeline_config
+from vllm_omni.config.qwen3_tts import configure_talker_prefill_grid
 from vllm_omni.config.stage_config import (
     _DEPLOY_DIR,
     DeployConfig,
@@ -128,37 +126,6 @@ def with_trust_remote_code_override(
     if trust_remote_code is not None:
         merged["trust_remote_code"] = trust_remote_code
     return merged
-
-
-def configure_talker_prefill_grid(stage: BaseVllmOmniStageConfig) -> None:
-    """Extend only the implicit Qwen3-TTS NPU prefill grid after CLI resolution."""
-    compilation = stage.compilation_config
-    if (
-        platforms.current_omni_platform.device_name != "npu"
-        or stage.stage_id != 0
-        or not stage.connector_config.async_chunk
-        or stage.compilation_config_overridden
-        or compilation is None
-        or compilation.cudagraph_mode != CUDAGraphMode.FULL_AND_PIECEWISE
-        or compilation.prefill_cudagraph_capture_token_sizes is not None
-        or compilation.max_prefill_cudagraph_capture_tokens is not None
-        or compilation.cudagraph_capture_sizes is not None
-        or compilation.max_cudagraph_capture_size is not None
-        or compilation.decode_cudagraph_capture_request_sizes is not None
-        or compilation.max_decode_cudagraph_capture_requests is not None
-        or compilation.max_decode_cudagraph_capture_tokens is not None
-        or stage.model_config.enforce_eager
-        or not stage.model_config.use_v2_model_runner
-        or stage.scheduler_config.max_num_seqs != 64
-        or stage.scheduler_config.max_num_batched_tokens != 512
-        or stage.speculative_config is not None
-        or stage.lora_config is not None
-        or stage.parallel_config.tensor_parallel_size != 1
-        or stage.parallel_config.pipeline_parallel_size != 1
-        or stage.parallel_config.data_parallel_size != 1
-    ):
-        return
-    compilation.prefill_cudagraph_capture_token_sizes = [1, 2, 4, 8, 16, 24, 32, 40, 48, 56, 64, 96, 128, 160]
 
 
 class StageConfigFactory:
@@ -574,14 +541,8 @@ class StageConfigFactory:
             cli_overrides=registry_cli_overrides,
             strategy_specs=strategy_specs,
         )
-        if (
-            implicit_deploy
-            and pipeline_cfg.model_type == "qwen3_tts"
-            and pipeline_cfg.default_deploy_config_name == "qwen3_tts.yaml"
-            and not strategy_specs
-            and len(config.stage_configs) == 2
-        ):
-            configure_talker_prefill_grid(config.stage_configs[0])
+        if implicit_deploy and not strategy_specs and pipeline_cfg.model_type == "qwen3_tts":
+            configure_talker_prefill_grid(pipeline_cfg, config)
         return config
 
     @classmethod

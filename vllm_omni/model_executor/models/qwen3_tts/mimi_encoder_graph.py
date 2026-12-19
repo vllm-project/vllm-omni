@@ -45,7 +45,7 @@ def collect_causal_strided_convs(encoder: nn.Module) -> tuple[list[tuple[MimiCon
     return strided, cum_stride
 
 
-class MimiEncoderGraphRunner(CUDAEncoderGraphRunner):
+class CUDAMimiEncoderGraphRunner(CUDAEncoderGraphRunner):
     """Captures bucketed ``(B, F * downsample_rate)`` CUDA Graphs for Mimi ``encode()``.
 
     Preserves causal strided-convolution boundary semantics by zero-masking tail

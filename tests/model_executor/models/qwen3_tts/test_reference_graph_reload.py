@@ -13,7 +13,7 @@ from tests.helpers.mark import hardware_marks
 from vllm_omni.model_executor.models.qwen3_tts import mimi_encoder_graph, speaker_encoder_graph
 from vllm_omni.model_executor.models.qwen3_tts import qwen3_tts_talker as talker
 from vllm_omni.model_executor.models.qwen3_tts.prompt_embeds_builder import Qwen3TTSPromptEmbedsBuilder
-from vllm_omni.platforms.npu.layers.mimi_encoder_graph import MimiEncoderGraphRunner
+from vllm_omni.platforms.npu.layers.mimi_encoder_graph import NPUMimiEncoderGraphRunner
 
 pytestmark = [pytest.mark.core_model]
 
@@ -54,6 +54,7 @@ def model(monkeypatch):
     model._init_runtime_buffers = Mock()
     model._init_silence_mask = Mock()
     model._build_stacked_codec_embed = Mock()
+    model._stacked_codec_embed = None
     model.stream_decode = False
 
     class Loader:
@@ -72,7 +73,7 @@ def model(monkeypatch):
     monkeypatch.setattr(talker, "AutoWeightsLoader", Loader)
     monkeypatch.setattr(talker, "DefaultModelLoader", Loader)
     monkeypatch.setattr(talker, "talker_first_audio_enabled", lambda _: False)
-    monkeypatch.setattr(mimi_encoder_graph, "MimiEncoderGraphRunner", Mock(side_effect=graph))
+    monkeypatch.setattr(mimi_encoder_graph, "CUDAMimiEncoderGraphRunner", Mock(side_effect=graph))
     monkeypatch.setattr(speaker_encoder_graph, "ECAPASpeakerGraphRunner", Mock(side_effect=graph))
     return model
 
@@ -123,7 +124,7 @@ def test_reference_graphs_reloaded_and_cleared_on_failure(model):
 @pytest.mark.cpu
 def test_capture_failure_keeps_other_graph(model, failure):
     factory = (
-        mimi_encoder_graph.MimiEncoderGraphRunner
+        mimi_encoder_graph.CUDAMimiEncoderGraphRunner
         if failure == "mimi"
         else speaker_encoder_graph.ECAPASpeakerGraphRunner
     )
@@ -149,7 +150,7 @@ def test_reference_graph_guards_after_reload(model):
     model.vllm_config.device_config.device = torch.device("cpu")
     load_checkpoint(model, weights())
     assert model.mimi_graph_runner is model._prompt_builder.speaker_graph_runner is None
-    assert mimi_encoder_graph.MimiEncoderGraphRunner.call_count == 2
+    assert mimi_encoder_graph.CUDAMimiEncoderGraphRunner.call_count == 2
     assert speaker_encoder_graph.ECAPASpeakerGraphRunner.call_count == 1
 
 
@@ -158,7 +159,7 @@ def test_reference_graph_guards_after_reload(model):
 def test_non_clone_models_skip_capture(model, model_type):
     model.config.tts_model_type = model_type
     load_checkpoint(model, weights())
-    mimi_encoder_graph.MimiEncoderGraphRunner.assert_not_called()
+    mimi_encoder_graph.CUDAMimiEncoderGraphRunner.assert_not_called()
     speaker_encoder_graph.ECAPASpeakerGraphRunner.assert_not_called()
 
 
@@ -166,7 +167,7 @@ def test_non_clone_models_skip_capture(model, model_type):
 def test_npu_reference_graph_lifetime(model, monkeypatch):
     model.vllm_config.device_config.device = SimpleNamespace(type="npu")
     capture = Mock()
-    monkeypatch.setattr(MimiEncoderGraphRunner, "capture", capture)
+    monkeypatch.setattr(NPUMimiEncoderGraphRunner, "capture", capture)
     load_checkpoint(model, weights())
     capture.assert_called_once_with(model.encoder)
     assert model.mimi_graph_runner is capture.return_value
@@ -182,7 +183,7 @@ def test_npu_reference_graph_lifetime(model, monkeypatch):
 @pytest.mark.cpu
 def test_npu_capture_failure_aborts_loading(model, monkeypatch):
     model.vllm_config.device_config.device = SimpleNamespace(type="npu")
-    monkeypatch.setattr(MimiEncoderGraphRunner, "capture", Mock(side_effect=RuntimeError("NPUGraph capture failed")))
+    monkeypatch.setattr(NPUMimiEncoderGraphRunner, "capture", Mock(side_effect=RuntimeError("NPUGraph capture failed")))
     with pytest.raises(RuntimeError, match="NPUGraph capture failed"):
         load_checkpoint(model, weights())
     assert model.mimi_graph_runner is None
@@ -232,3 +233,47 @@ def test_kernel_reload_refreshes_embeddings_and_graphs(model, device_type, with_
     assert builder.speaker_graph_runner is not old_speaker
     model.mimi_graph_runner.capture.assert_called_once_with()
     builder.speaker_graph_runner.capture.assert_called_once_with()
+
+
+@pytest.mark.parametrize(
+    "device",
+    [pytest.param("cpu", marks=pytest.mark.cpu), pytest.param("cuda", marks=hardware_marks(res={"cuda": "L4"}))],
+)
+@torch.inference_mode()
+def test_mtp_residual_embeddings_survive_kernel_reload(model, device):
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    del model._build_stacked_codec_embed
+    model._embedding_dtype = torch.float32
+    model.talker_config = SimpleNamespace(num_code_groups=3)
+    model._codebook_vocab_size = 8
+    model._subtalker_sampling_params = {}
+    model.residual = torch.nn.ModuleList([torch.nn.Embedding(8, 4) for _ in range(2)])
+    model.to(device)
+    codes = torch.tensor([[1, 2, 3]], device=device)
+    model.code_predictor = Mock(return_value=codes)
+    model.code_predictor.get_input_embeddings.return_value = model.residual
+    load_checkpoint(model, weights())
+    table = model._stacked_codec_embed
+    hidden = torch.zeros(1, 4, device=device)
+    args = (codes[:, 0], hidden, hidden, hidden)
+    before, _ = model.talker_mtp(*args)
+    if device == "cuda":
+        captured = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(captured):
+            replayed, _ = model.talker_mtp(*args)
+    replacements = [
+        (f"residual.{i}.weight", torch.full_like(layer.weight, i + 2)) for i, layer in enumerate(model.residual)
+    ]
+    inplace.reload_weights(model.vllm_config, model, iter(replacements), None, is_checkpoint_format=False)
+    eager, _ = model.talker_mtp(*args)
+    assert table.data_ptr() == model._stacked_codec_embed.data_ptr()
+    assert not torch.equal(before, eager)
+    torch.testing.assert_close(eager, torch.full_like(hidden, 5))
+    if device == "cuda":
+        captured.replay()
+        torch.testing.assert_close(replayed, eager)
+    model.residual.double()
+    with pytest.raises(RuntimeError, match="model restart"):
+        model._build_stacked_codec_embed()
+    assert model._stacked_codec_embed is table

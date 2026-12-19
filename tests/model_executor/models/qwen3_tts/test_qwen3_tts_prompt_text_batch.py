@@ -17,6 +17,7 @@ from vllm_omni.model_executor.models.qwen3_tts.prompt_embeds_builder import (
     Qwen3TTSPromptEmbedsBuilder,
 )
 from vllm_omni.platforms import current_omni_platform
+from vllm_omni.utils.speaker_cache import SpeakerEmbeddingCache
 
 pytestmark = [pytest.mark.core_model]
 
@@ -215,3 +216,41 @@ def test_projected_text_table_matches_the_projection_per_token(monkeypatch, allo
     assert builder._projected_text_table.shape == (1000, 16)
     assert not builder._projected_token_cache, "constants are re-projected from the table"
     torch.testing.assert_close(builder._project_text_ids(ids), direct, rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.cpu
+@torch.inference_mode()
+def test_uploaded_voice_recomputed_after_weight_change(mocker):
+    builder = _prompt_builder()
+    builder._talker_config.hidden_size = 4
+    builder._talker_config.num_code_groups = 1
+    cache = builder._speaker_cache = SpeakerEmbeddingCache()
+    offline = cache.make_cache_key("offline", "qwen3_tts_icl")
+    cache.put(
+        offline, {"ref_spk_embedding": torch.ones(4), "ref_code": torch.ones(3, 1, dtype=torch.long), "icl_mode": True}
+    )
+    info = {
+        "speaker": ["alice"],
+        "voice_created_at": [123],
+        "text": ["hello"],
+        "ref_audio": [(torch.ones(2400), 24000)],
+        "ref_text": ["reference"],
+        PRECOMPUTED_TEXT_IDS_KEY: [list(range(12))],
+    }
+    extract = mocker.patch.object(
+        builder, "extract_speaker_embedding", side_effect=[torch.ones(4), torch.full((4,), 2.0)]
+    )
+    encode = mocker.patch.object(
+        builder, "encode_ref_audio_to_code", side_effect=[torch.full((3, 1), i, dtype=torch.long) for i in (1, 2)]
+    )
+    key = cache.make_cache_key("alice", "qwen3_tts_icl", 123)
+    for version in (1, 2):
+        builder.clear_weight_caches()
+        for _ in range(2):
+            builder._ref_audio_artifact_cache.clear()
+            builder.build_prompt_embeds(task_type="Base", info_dict=info.copy())
+            cached = cache.get(key)
+            assert (cached["ref_code"] == version).all()
+            assert (cached["ref_spk_embedding"] == version).all()
+            assert extract.call_count == encode.call_count == version
+    assert cache.get(offline)["ref_code"].eq(1).all()

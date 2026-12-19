@@ -507,6 +507,7 @@ class Qwen3TTSPromptEmbedsBuilder:
         self._tts_pad_embed_buffer = tts_pad_embed
         self._encode_ref_audio_batch_fn = encode_ref_audio_batch
         self._speaker_cache = speaker_cache
+        self.speaker_generation = object()
         self._embedding_dtype = torch.bfloat16
 
         self._text_tokenizer: Any | None = None
@@ -532,6 +533,7 @@ class Qwen3TTSPromptEmbedsBuilder:
         self._resampler_cache_max = 16
 
     def clear_weight_caches(self) -> None:
+        self.speaker_generation = object()
         self._projected_text_table = None
         self._projected_token_cache.clear()
         self._ref_audio_artifact_cache.clear()
@@ -1619,7 +1621,10 @@ class Qwen3TTSPromptEmbedsBuilder:
                         created_at=_voice_created_at,
                     )
                     _cached = self._speaker_cache.get(_speaker_cache_key)
-                    if _cached is not None:
+                    if (
+                        _cached is not None
+                        and _cached.get("generation", self.speaker_generation) is self.speaker_generation
+                    ):
                         ref_code_cached = _cached.get("ref_code")
                         ref_spk_embed_cached = _cached.get("ref_spk_embedding")
                         if isinstance(ref_code_cached, torch.Tensor):
@@ -1714,6 +1719,7 @@ class Qwen3TTSPromptEmbedsBuilder:
                 self._speaker_cache.put(
                     _speaker_cache_key,
                     {
+                        "generation": self.speaker_generation,
                         "ref_code": ref_code_prompt.detach().cpu()
                         if isinstance(ref_code_prompt, torch.Tensor)
                         else None,

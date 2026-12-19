@@ -20,7 +20,7 @@ def static_mask(module, x):
     return pos, mask
 
 
-def layers(module, x, pos, mask):
+def run_transformer_layers(module, x, pos, mask):
     rotary = module.rotary_emb(x, pos)
     for layer in module.layers:
         out = layer(x, attention_mask=mask, position_ids=pos, past_key_values=None, position_embeddings=rotary)
@@ -28,24 +28,24 @@ def layers(module, x, pos, mask):
     return x
 
 
-class MimiEncoderGraphRunner:
-    """Single-stream reference inference for a frozen causal SDPA encoder."""
+class NPUMimiEncoderGraphRunner:
+    """Capture only the Transformer. SEANet, downsampling and quantization run eagerly."""
 
     @classmethod
     def capture(cls, model):
-        _, tr, downsample = model.encoder_stages()
-        cfg = tr.config
+        _, transformer, downsample = model.encoder_stages()
+        cfg = transformer.config
         if (
             model.training
-            or tr.training
+            or transformer.training
             or downsample is None
             or getattr(cfg, "use_streaming", False)
             or getattr(cfg, "_attn_implementation", None) != "sdpa"
             or (getattr(cfg, "rope_parameters", None) or {}).get("rope_type", "default") != "default"
-            or not all(getattr(layer.self_attn, "is_causal", False) for layer in tr.layers)
+            or not all(getattr(layer.self_attn, "is_causal", False) for layer in transformer.layers)
         ):
             return None
-        p = next(tr.parameters())
+        p = next(transformer.parameters())
         if p.device.type != "npu" or p.dtype != torch.bfloat16:
             return None
         if not NPUExactGraphRunner.is_supported() or torch.npu.is_current_stream_capturing():
@@ -55,8 +55,8 @@ class MimiEncoderGraphRunner:
     def __init__(self, model):
         self.stages = model.encoder_stages()
         self.model = model
-        tr = self.stages[1]
-        p = next(tr.parameters())
+        transformer = self.stages[1]
+        p = next(transformer.parameters())
         self.device = p.device
         self.buffers = {}
         self.constants = {}
@@ -65,27 +65,26 @@ class MimiEncoderGraphRunner:
         stream.wait_stream(self.stream)
         for width in (1, 4):
             with torch.npu.stream(stream):
-                x = torch.zeros(width, 192, tr.config.hidden_size, device=self.device, dtype=p.dtype)
-                pos, mask = self.constants[width] = static_mask(tr, x)
+                x = torch.zeros(width, 192, transformer.config.hidden_size, device=self.device, dtype=p.dtype)
+                pos, mask = self.constants[width] = static_mask(transformer, x)
                 for _ in range(3):
-                    layers(tr, x, pos, mask)
+                    run_transformer_layers(transformer, x, pos, mask)
             stream.synchronize()
             graph = torch.npu.NPUGraph()
             with torch.npu.graph(graph, stream=stream):
-                y = layers(tr, x, pos, mask)
+                y = run_transformer_layers(transformer, x, pos, mask)
             stream.synchronize()
             self.buffers[width] = (graph, x, y)
 
         self.saved = tuple((p, p.data_ptr(), p.dtype, p.device) for p in self.bindings())
 
     def bindings(self):
-        tr = self.stages[1]
-        return (*tr.parameters(), *tr.buffers())
+        transformer = self.stages[1]
+        return (*transformer.parameters(), *transformer.buffers())
 
-    def usable(self, model, values):
+    def can_replay(self, values: torch.Tensor) -> bool:
         if (
-            model is not self.model
-            or model.training
+            self.model.training
             or self.stages[1].training
             or torch.is_grad_enabled()
             or values.device != self.device
@@ -96,7 +95,7 @@ class MimiEncoderGraphRunner:
             or values.shape[2] <= 0
             or torch.npu.current_stream(self.device) != self.stream
             or torch.npu.is_current_stream_capturing()
-            or self.stages != model.encoder_stages()
+            or self.stages != self.model.encoder_stages()
         ):
             return False
         current = self.bindings()
@@ -119,14 +118,14 @@ class MimiEncoderGraphRunner:
         self.buffers.clear()
         self.constants.clear()
 
-    def maybe_encode(self, values: torch.Tensor, count: int) -> torch.Tensor | None:
-        if not self.usable(self.model, values):
+    def maybe_encode(self, values: torch.Tensor, num_quantizers: int) -> torch.Tensor | None:
+        if not self.can_replay(values):
             return None
-        return self.encode(values, count)[:, :count]
+        return self.encode(values, num_quantizers)[:, :num_quantizers]
 
-    def encode(self, values: torch.Tensor, count: int) -> torch.Tensor:
+    def encode(self, values: torch.Tensor, num_quantizers: int) -> torch.Tensor:
         seanet, _, downsample = self.stages
         hidden = seanet(values, padding_cache=None).transpose(1, 2)
         out = self.transform(hidden)
         dense = downsample(out.transpose(1, 2), padding_cache=None)
-        return self.model.quantizer.encode(dense, count).transpose(0, 1)
+        return self.model.quantizer.encode(dense, num_quantizers).transpose(0, 1)

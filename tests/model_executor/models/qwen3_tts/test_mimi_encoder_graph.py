@@ -8,7 +8,7 @@ import torch
 from transformers.models.mimi.modeling_mimi import MimiConfig
 
 from vllm_omni.model_executor.models.qwen3_tts.mimi_encoder_graph import (
-    MimiEncoderGraphRunner,
+    CUDAMimiEncoderGraphRunner,
     collect_causal_strided_convs,
 )
 from vllm_omni.model_executor.models.qwen3_tts.reference_encoder_graph import CapturedBucket
@@ -56,7 +56,7 @@ def test_valid_len_masking_matches_eager_fp32_at_non_multiple_lengths():
     strided, total_stride = collect_causal_strided_convs(enc)
     assert len(strided) == 5 and total_stride == 32
 
-    runner = MimiEncoderGraphRunner(
+    runner = CUDAMimiEncoderGraphRunner(
         enc,
         device=torch.device("cpu"),
         dtype=torch.float32,
@@ -92,7 +92,7 @@ def test_valid_len_masking_matches_eager_fp32_at_non_multiple_lengths():
 
 def test_runner_fallbacks_rocm_oversize_clone_and_param_reallocation(monkeypatch):
     enc = tiny_mimi().to(torch.bfloat16)
-    runner = MimiEncoderGraphRunner(
+    runner = CUDAMimiEncoderGraphRunner(
         enc,
         device=torch.device("cpu"),
         dtype=torch.bfloat16,
@@ -131,7 +131,7 @@ def test_runner_fallbacks_rocm_oversize_clone_and_param_reallocation(monkeypatch
         assert runner.maybe_encode(torch.randn(2, 1, 100, dtype=torch.bfloat16), 4) is None
 
     monkeypatch.setattr(torch.version, "hip", "6.2.0", raising=False)
-    rocm_runner = MimiEncoderGraphRunner(
+    rocm_runner = CUDAMimiEncoderGraphRunner(
         enc, device=torch.device("cuda:0"), dtype=torch.bfloat16, downsample_rate=32, num_quantizers=4
     )
     rocm_runner.device = torch.device("cuda:0")
@@ -144,7 +144,7 @@ def test_failed_capture_restores_forward(monkeypatch, failure):
     from vllm_omni.model_executor.models.qwen3_tts import mimi_encoder_graph as mimi
 
     enc = tiny_mimi()
-    runner = MimiEncoderGraphRunner(
+    runner = CUDAMimiEncoderGraphRunner(
         enc, device=torch.device("cpu"), dtype=torch.float32, downsample_rate=32, num_quantizers=4
     )
     runner.device = torch.device("cuda")

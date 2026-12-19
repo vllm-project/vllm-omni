@@ -1612,7 +1612,7 @@ class Qwen3TTSTalkerForConditionalGeneration(nn.Module, WeightReloadValidator):
 
         if device.type == "npu":
             from vllm_omni.platforms.npu.layers.mimi_encoder_graph import (
-                MimiEncoderGraphRunner as NPUMimiEncoderGraphRunner,
+                NPUMimiEncoderGraphRunner,
             )
 
             with torch.inference_mode():
@@ -1623,9 +1623,9 @@ class Qwen3TTSTalkerForConditionalGeneration(nn.Module, WeightReloadValidator):
             return
 
         try:
-            from .mimi_encoder_graph import MimiEncoderGraphRunner
+            from .mimi_encoder_graph import CUDAMimiEncoderGraphRunner
 
-            runner = MimiEncoderGraphRunner(
+            runner = CUDAMimiEncoderGraphRunner(
                 self.encoder,
                 device=device,
                 dtype=torch.bfloat16,
@@ -1747,10 +1747,17 @@ class Qwen3TTSTalkerForConditionalGeneration(nn.Module, WeightReloadValidator):
         embeds = self.code_predictor.get_input_embeddings()
         if not embeds:
             return
-        w = embeds[0].weight
-        self._stacked_codec_embed = torch.stack([e.weight.detach() for e in embeds], dim=0).to(
-            device=w.device, dtype=w.dtype
-        )
+        weights = [embed.weight.detach() for embed in embeds]
+        stacked = self._stacked_codec_embed
+        if stacked is None:
+            self._stacked_codec_embed = torch.stack(weights)
+            return
+
+        if stacked.shape != (len(weights), *weights[0].shape) or any(
+            weight.device != stacked.device or weight.dtype != stacked.dtype for weight in weights
+        ):
+            raise RuntimeError("Changing codec embedding shape, dtype or device requires a model restart")
+        torch.stack(weights, out=stacked)
 
     @torch.no_grad()
     def _init_silence_mask(self) -> None:
