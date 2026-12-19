@@ -793,6 +793,8 @@ class DiffusionEngine:
                     continue
 
                 self._wait_for_admission_if_needed_locked()
+                if self.stop_event.is_set():
+                    break
                 if self._scheduling_paused:
                     # The gate closed while the batching wait released the lock.
                     continue
