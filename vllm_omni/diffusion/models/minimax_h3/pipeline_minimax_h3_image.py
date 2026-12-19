@@ -161,7 +161,7 @@ def minimax_h3_image_reference_grid(width: int, height: int) -> tuple[int, int]:
 def minimax_h3_quantize_image(pixels: torch.Tensor) -> torch.Tensor:
     """Decoded ``[B, 3, H, W]`` pixels in [0, 1] to uint8, as the released writer
     quantizes them (truncating ``(x * 255).clamp(0, 255)``)."""
-    return (pixels * 255).clamp(0, 255).to(torch.uint8)
+    return (pixels * 255).clamp_(0, 255).to(torch.uint8)
 
 
 def minimax_h3_resize_image_output(images: torch.Tensor, width: int, height: int) -> torch.Tensor:
