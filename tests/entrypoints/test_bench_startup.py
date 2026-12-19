@@ -41,6 +41,19 @@ class TestStartupServeCmd:
             assert results[f"{phase}_verified_starts"] == 0
             assert results[f"{phase}_iterations"] == []
 
+    def test_forwards_serve_cmd_and_warm_iterations(self, parser, monkeypatch):
+        cmd = "vllm serve test-model --omni --deploy-config custom.yaml"
+        calls = []
+
+        def spy_startup(args):
+            calls.append((args.serve_cmd, args.num_iters_warm))
+
+        monkeypatch.setattr(startup, "vllm_startup_main", spy_startup)
+        args = parser.parse_args(["--serve-cmd", cmd, "--num-iters-warm", "1"])
+        startup.OmniBenchmarkStartupSubcommand.cmd(args)
+
+        assert calls == [(cmd, 1)]
+
     @pytest.mark.parametrize(
         ("argv", "match"),
         [
