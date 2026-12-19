@@ -128,3 +128,82 @@ def test_public_containers_must_be_objects(scope: str, name: str) -> None:
 def test_container_keys_must_be_strings() -> None:
     with pytest.raises(ValueError, match="must be a JSON object with string keys"):
         normalize_diffusion_request_args(root={"extra_args": {1: "invalid"}})
+
+
+_COMMON_ROOT_FIELDS = {
+    "height",
+    "width",
+    "num_outputs_per_prompt",
+    "seed",
+    "num_inference_steps",
+    "guidance_scale",
+    "true_cfg_scale",
+    "num_frames",
+    "guidance_scale_2",
+}
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("num_outputs_per_prompt", 0),
+        ("num_outputs_per_prompt", 11),
+        ("num_inference_steps", 0),
+        ("num_inference_steps", 201),
+        ("guidance_scale", -0.1),
+        ("guidance_scale", 20.1),
+        ("true_cfg_scale", float("inf")),
+        ("guidance_scale_2", float("nan")),
+        ("num_frames", 0),
+        ("width", -8),
+        ("height", 0),
+        ("seed", 2**63),
+        ("seed", -(2**63) - 1),
+        ("num_inference_steps", True),
+        ("guidance_scale", "7.0"),
+    ],
+)
+def test_out_of_range_common_diffusion_fields_are_rejected(name: str, value: object) -> None:
+    with pytest.raises(ValueError, match=name):
+        normalize_diffusion_request_args(
+            root={name: value},
+            serving_root_fields=_COMMON_ROOT_FIELDS,
+        )
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("num_outputs_per_prompt", 10),
+        ("num_inference_steps", 200),
+        ("guidance_scale", 0.0),
+        ("true_cfg_scale", 20.0),
+        ("guidance_scale_2", 7),
+        ("num_frames", 1),
+        ("width", 1024),
+        ("height", 1024),
+        ("seed", -(2**63)),
+        ("seed", 2**63 - 1),
+    ],
+)
+def test_in_range_common_diffusion_fields_are_accepted(name: str, value: object) -> None:
+    _, request_args = normalize_diffusion_request_args(
+        root={name: value},
+        serving_root_fields=_COMMON_ROOT_FIELDS,
+    )
+
+    assert request_args == {name: value}
+
+
+def test_out_of_range_seed_in_extra_args_is_rejected() -> None:
+    with pytest.raises(ValueError, match="seed"):
+        normalize_diffusion_request_args(root={"extra_args": {"seed": 2**70}})
+
+
+def test_out_of_range_cfg_scale_alias_is_rejected() -> None:
+    with pytest.raises(ValueError, match="true_cfg_scale"):
+        normalize_diffusion_request_args(
+            root={"cfg_scale": 21.0},
+            serving_root_fields={"true_cfg_scale"},
+            root_field_aliases={"cfg_scale": "true_cfg_scale"},
+        )
