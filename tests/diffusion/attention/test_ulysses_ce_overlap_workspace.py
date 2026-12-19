@@ -27,6 +27,7 @@ def fake_runtime(monkeypatch):
     allocations, events = [], []
 
     def empty_strided_p2p(size, stride, dtype, device):
+        events.append("alloc")
         alloc = torch.empty(size, dtype=dtype)
         allocations.append(alloc)
         return alloc
@@ -37,6 +38,7 @@ def fake_runtime(monkeypatch):
     monkeypatch.setattr(ulysses_ce_overlap.dist, "get_rank", lambda group: 0)
     monkeypatch.setattr(ulysses_ce_overlap.dist, "barrier", lambda group: events.append("barrier"))
     monkeypatch.setattr(torch.accelerator, "synchronize", lambda device=None: events.append("sync"))
+    monkeypatch.setattr(torch.accelerator, "empty_cache", lambda: events.append("empty_cache"))
     monkeypatch.setattr(torch.cuda, "Stream", lambda device=None: object())
     monkeypatch.setattr(torch.cuda, "Event", lambda: object())
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
@@ -62,17 +64,20 @@ def test_mixed_shapes_share_one_grow_only_workspace(fake_runtime):
     allocations, events = fake_runtime
     runner = _configure((384, 56, 7))
     assert len(allocations) == 1
+    assert events[:3] == ["sync", "empty_cache", "alloc"]
     first = runner.alloc
     # Smaller sequences, fewer chunks and fewer heads reuse the same allocation.
+    events.clear()
     for shape in ((256, 56, 7), (384, 56, 2), (128, 16, 4), (384, 56, 7)):
         assert _configure(shape) is runner
         assert runner.alloc is first
     assert len(allocations) == 1
+    assert "empty_cache" not in events
     # A larger sequence grows it once, after synchronizing so nothing still reads the old allocation.
     events.clear()
     _configure((768, 56, 7))
     assert len(allocations) == 2 and runner.alloc is allocations[-1]
-    assert events[0] == "sync"
+    assert events[:3] == ["sync", "empty_cache", "alloc"]
     # More chunks than the flag region holds also grows it.
     _configure((768, 56, 14))
     assert len(allocations) == 3
