@@ -3,7 +3,6 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from threading import get_ident
-from unittest.mock import Mock
 
 import pytest
 import torch
@@ -16,7 +15,7 @@ from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni import MiniC
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 
-def test_combined_prefetch_prepares_and_reuses_frames_on_a_cpu_thread(monkeypatch):
+def test_combined_prefetch_prepares_and_reuses_frames_on_a_cpu_thread(monkeypatch, mocker):
     monkeypatch.setattr(stage0, "_vision_cpu_budget", lambda: 8)
     model = torch.nn.Module()
     model.thinker = torch.nn.Linear(1, 1)
@@ -30,7 +29,7 @@ def test_combined_prefetch_prepares_and_reuses_frames_on_a_cpu_thread(monkeypatc
         assert frames == ("frame",)
         return [prepared]
 
-    runtime._prepare_vision_payload = Mock(side_effect=prepare)
+    runtime._prepare_vision_payload = mocker.Mock(side_effect=prepare)
     with ThreadPoolExecutor(max_workers=4) as pool:
         monkeypatch.setattr(stage0, "_frame_preprocess_pool", lambda *args, **kwargs: pool)
         append = {
@@ -54,10 +53,10 @@ def test_combined_prefetch_prepares_and_reuses_frames_on_a_cpu_thread(monkeypatc
 
 
 @pytest.mark.parametrize("cpu_budget", [1, 2, 3])
-def test_combined_prefetch_with_small_cpu_budget_keeps_scheduled_preparation(monkeypatch, cpu_budget):
+def test_combined_prefetch_with_small_cpu_budget_keeps_scheduled_preparation(monkeypatch, mocker, cpu_budget):
     monkeypatch.setattr(stage0, "_vision_cpu_budget", lambda: cpu_budget)
     runtime = MiniCPMO45Stage0DuplexRuntime(torch.nn.Module(), device="cpu", early_cpu_preprocessing=True)
-    runtime._prepare_vision_payload = Mock()
+    runtime._prepare_vision_payload = mocker.Mock()
     runtime.prefetch_vision_cpu(
         {"duplex": {"data_plane": True, "session_id": "s", "seq": 0, "payload": {"video_frames": ["frame"]}}}
     )
@@ -66,9 +65,9 @@ def test_combined_prefetch_with_small_cpu_budget_keeps_scheduled_preparation(mon
     runtime._prepare_vision_payload.assert_not_called()
 
 
-def test_combined_default_does_not_start_early_frame_work():
+def test_combined_default_does_not_start_early_frame_work(mocker):
     runtime = MiniCPMO45Stage0DuplexRuntime(torch.nn.Module(), device="cpu")
-    runtime._prepare_vision_payload = Mock()
+    runtime._prepare_vision_payload = mocker.Mock()
     runtime.prefetch_vision_cpu(
         {"duplex": {"data_plane": True, "session_id": "s", "seq": 0, "payload": {"video_frames": ["frame"]}}}
     )
@@ -76,13 +75,13 @@ def test_combined_default_does_not_start_early_frame_work():
     runtime._prepare_vision_payload.assert_not_called()
 
 
-def test_combined_model_helper_forwards_independent_prefetch_option(monkeypatch):
+def test_combined_model_helper_forwards_independent_prefetch_option(monkeypatch, mocker):
     monkeypatch.setattr(stage0, "_vision_cpu_budget", lambda: 8)
     model = MiniCPMO45OmniForConditionalGeneration.__new__(MiniCPMO45OmniForConditionalGeneration)
     torch.nn.Module.__init__(model)
     model.thinker = torch.nn.Linear(1, 1)
-    model.vllm_config = Mock(spec=VllmConfig)
-    model.vllm_config.model_config = Mock(spec=ModelConfig, model=None)
+    model.vllm_config = mocker.Mock(spec=VllmConfig)
+    model.vllm_config.model_config = mocker.Mock(spec=ModelConfig, model=None)
     model._duplex_early_cpu_preprocessing = True
     helper = model._duplex_data_plane_helper()
     assert helper._vision_prefetch_workers == 4
