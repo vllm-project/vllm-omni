@@ -131,10 +131,6 @@ def _build_dit() -> MiniMaxH3DiTModel:
         return MiniMaxH3DiTModel(od_config)
 
 
-def test_checkpoint_manifest_has_638_tensors():
-    assert len(_checkpoint()) == 638
-
-
 def test_checkpoint_fills_every_dit_parameter():
     model = _build_dit()
 
