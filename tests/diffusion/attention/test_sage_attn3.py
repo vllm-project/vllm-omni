@@ -479,7 +479,12 @@ def test_sage3_xpu_rejects_invalid_hmt(sage_attn3_xpu, hmt):
 def test_sage3_xpu_caches_xe3p_in_init_and_forward_does_not_query(sage_attn3_xpu, monkeypatch):
     module, pkg = sage_attn3_xpu
     queries = []
-    monkeypatch.setattr(module, "_is_xpu_xe3p_device", lambda device=None: queries.append(device) or True)
+
+    def _record_device(device=None):
+        queries.append(device)
+        return True
+
+    monkeypatch.setattr(module, "_is_xpu_xe3p_device", _record_device)
     setattr(pkg, "sageattn_v3_hybrid", lambda q, k, v, **kwargs: torch.zeros_like(q))
     impl = module.SageAttention3Impl(4, 128, 128**-0.5)
     assert impl._xpu_is_xe3p is True
@@ -799,7 +804,12 @@ def test_sage3_cuda_validate_available(sage_attn3_xpu, monkeypatch):
     monkeypatch.setattr(platform, "is_xpu", lambda: False)
     monkeypatch.setattr(platform, "is_cuda", lambda: True)
     imported = []
-    monkeypatch.setattr(module.importlib, "import_module", lambda name: imported.append(name) or object())
+
+    def _record_import(name):
+        imported.append(name)
+        return object()
+
+    monkeypatch.setattr(module.importlib, "import_module", _record_import)
 
     module.SageAttention3Backend.validate_available()
 
