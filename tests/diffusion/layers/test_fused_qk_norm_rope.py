@@ -4,11 +4,16 @@
 import pytest
 import torch
 import torch.nn.functional as F
+from vllm.platforms import current_platform
 from vllm.triton_utils import HAS_TRITON
 
 from tests.helpers.mark import hardware_marks
 
-pytestmark = [pytest.mark.core_model, *hardware_marks(res={"cuda": "L4"}, num_cards=1), pytest.mark.diffusion]
+pytestmark = [
+    pytest.mark.core_model,
+    *hardware_marks(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1),
+    pytest.mark.diffusion,
+]
 
 _HEAD_DIM = 128
 _ROTARY_DIM = 96
@@ -156,6 +161,10 @@ def test_fused_qk_norm_rope_half_split_general_dim():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available() or not HAS_TRITON, reason="CUDA and Triton required")
+@pytest.mark.skipif(
+    not current_platform.is_cuda(),
+    reason="cuda_rms_norm reproduces vllm's CUDA rms_norm kernel bit-for-bit and is gated to CUDA builds only",
+)
 @pytest.mark.parametrize("eps", [1e-6, 1e-5])
 @pytest.mark.parametrize("table_dtype", [torch.bfloat16, torch.float32])
 def test_fused_qk_norm_rope_cuda_rms_norm_is_bitwise(eps, table_dtype):
@@ -180,6 +189,10 @@ def test_fused_qk_norm_rope_cuda_rms_norm_is_bitwise(eps, table_dtype):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available() or not HAS_TRITON, reason="CUDA and Triton required")
+@pytest.mark.skipif(
+    not current_platform.is_cuda(),
+    reason="cuda_rms_norm reproduces vllm's CUDA rms_norm kernel bit-for-bit and is gated to CUDA builds only",
+)
 @pytest.mark.parametrize("table_dtype", [torch.bfloat16, torch.float32])
 def test_fused_joint_qkv_norm_rope_cuda_rms_norm_is_bitwise(table_dtype):
     """Joint op with ``cuda_rms_norm``: per-stream vLLM CUDA RMSNorm, cat,
@@ -209,6 +222,43 @@ def test_fused_joint_qkv_norm_rope_cuda_rms_norm_is_bitwise(table_dtype):
     for a, e in zip(actual[:2], (expected(q0, q1, q0_w, q1_w), expected(k0, k1, k0_w, k1_w))):
         assert torch.equal(a.view(torch.int16), e.view(torch.int16))
     assert torch.equal(actual[2], torch.cat((v0, v1), dim=1))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available() or not HAS_TRITON, reason="CUDA and Triton required")
+def test_cuda_rms_norm_requires_cuda(monkeypatch):
+    """``cuda_rms_norm`` reproduces vLLM's CUDA RMSNorm reduction bit-for-bit and
+    is only validated against CUDA; forcing ``current_platform.is_cuda()`` to
+    ``False`` (the RDNA4/gfx12 Triton path included) must reject it instead of
+    silently running the CUDA-matching reduction on an unverified platform."""
+    from vllm_omni.diffusion.layers.fused_qk_norm_rope import (
+        fused_joint_qkv_norm_rope,
+        fused_qk_norm_rope,
+        pack_qk_norm_rope_table,
+    )
+
+    monkeypatch.setattr("vllm_omni.diffusion.layers.fused_qk_norm_rope.current_platform.is_cuda", lambda: False)
+    # Keep the base availability gate satisfied (as on real RDNA4) so the
+    # assertions below isolate cuda_rms_norm's own is_cuda() requirement,
+    # independent of which platform exercises this test.
+    monkeypatch.setattr("vllm_omni.diffusion.layers.fused_qk_norm_rope._on_rocm_rdna4", lambda: True)
+
+    cos = torch.randn(17, 64, device="cuda")
+    sin = torch.randn(17, 64, device="cuda")
+    assert pack_qk_norm_rope_table(cos, sin, 1, dtype=torch.bfloat16, cuda_rms_norm=True) is None
+    assert pack_qk_norm_rope_table(cos, sin, 1, dtype=torch.bfloat16, cuda_rms_norm=False) is not None
+
+    q = torch.randn(17, 7, 128, device="cuda", dtype=torch.bfloat16)
+    k = torch.randn(17, 3, 128, device="cuda", dtype=torch.bfloat16)
+    q_weight = torch.ones(128, device="cuda", dtype=torch.bfloat16)
+    k_weight = torch.ones(128, device="cuda", dtype=torch.bfloat16)
+    table = torch.cat((cos, sin), dim=-1)
+    with pytest.raises(ValueError, match="cuda_rms_norm"):
+        fused_qk_norm_rope(q, k, q_weight, k_weight, table, _EPS, interleaved=True, cuda_rms_norm=True)
+
+    batch, txt_len, img_len = 1, 5, 12
+    (q0, k0, v0, q1, k1, v1), (q0_w, k0_w, q1_w, k1_w), rope_table = _flux2_inputs(batch, txt_len, img_len)
+    with pytest.raises(ValueError, match="cuda_rms_norm"):
+        fused_joint_qkv_norm_rope(q0, k0, v0, q1, k1, v1, q0_w, k0_w, q1_w, k1_w, rope_table, _EPS, cuda_rms_norm=True)
 
 
 def test_fused_qk_norm_rope_min_tokens_resolution(monkeypatch):
@@ -361,7 +411,12 @@ def test_fused_joint_qkv_norm_rope_matches_flux2_eager_chain(cuda_rms_norm):
         rope = RotaryEmbedding(is_neox_style=False)
 
         # The production provider of the eager chain; the CUDA-matching mode reproduces it.
-        assert ir.ops.rms_norm.dispatch(q1, norm_q.weight, 1e-6, None).provider == "vllm_c"
+        # ROCm dispatches rms_norm to the native provider instead.
+        provider = ir.ops.rms_norm.dispatch(q1, norm_q.weight, 1e-6, None).provider
+        if current_omni_platform.is_cuda():
+            assert provider == "vllm_c"
+        if cuda_rms_norm and provider != "vllm_c":
+            pytest.skip("the CUDA-matching mode reproduces vllm_c, not this platform's rms_norm provider")
         exp_q = torch.cat([norm_added_q(q0), norm_q(q1)], dim=1)
         exp_k = torch.cat([norm_added_k(k0), norm_k(k1)], dim=1)
         exp_v = torch.cat([v0, v1], dim=1)
@@ -449,6 +504,8 @@ def test_pack_qk_norm_rope_table_skips_under_sequence_parallel(monkeypatch):
 def test_fused_ops_bitwise_under_torch_compile_and_cuda_graph(cuda_rms_norm):
     """Both custom ops under ``torch.compile(fullgraph=True)`` and under CUDA
     graph capture/replay produce exactly the eager op's outputs."""
+    if cuda_rms_norm and not current_platform.is_cuda():
+        pytest.skip("cuda_rms_norm is gated to CUDA builds only")
     from vllm_omni.diffusion.layers.fused_qk_norm_rope import fused_joint_qkv_norm_rope, fused_qk_norm_rope
 
     torch.manual_seed(3)
