@@ -78,9 +78,18 @@ class RocmOmniPlatform(OmniPlatform, RocmPlatform):
 
     @classmethod
     def apply_diffusion_model_patches(cls, model: nn.Module, od_config: "OmniDiffusionConfig") -> None:
+        from vllm.platforms.rocm import on_gfx11
+
         from vllm_omni.platforms.rocm.patch.worker.patch_groupnorm import apply_aiter_groupnorm
 
         apply_aiter_groupnorm(model, od_config.model_class_name)
+        if on_gfx11():
+            from vllm_omni.diffusion.distributed.autoencoders.wan_sdpa_alignment import (
+                install_wan_attention_sdpa_alignment,
+            )
+
+            vae = getattr(model, "vae", None)
+            install_wan_attention_sdpa_alignment(vae if isinstance(vae, nn.Module) else model)
 
     @classmethod
     def init_diffusion_worker_vllm_config(cls, vllm_config: VllmConfig) -> None:
