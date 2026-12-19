@@ -116,6 +116,7 @@ EXCLUDED_MODELS = [
     # Native checkpoint (no Diffusers layout) loaded from three Hub repos; covered by
     # tests/diffusion/models/kyutai_aura and the reference parity run in the recipe.
     "KyutaiAuraPipeline",
+    "MatrixGame3I2VPipeline",
     # Pro DiT is ~56 GiB bf16 and the Hub checkpoint is gated. Covered by
     # tests/diffusion/models/kandinsky6 and the real-checkpoint E2E smoke.
     "Kandinsky6TI2VAPipeline",
