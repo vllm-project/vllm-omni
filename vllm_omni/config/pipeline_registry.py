@@ -78,6 +78,7 @@ from vllm_omni.model_executor.models.cosmos3_nano_sim_bimanual.pipeline import (
 from vllm_omni.model_executor.models.cosyvoice3.pipeline import resolve_cosyvoice3_pipeline
 from vllm_omni.model_executor.models.covo_audio.pipeline import COVO_AUDIO_PIPELINE
 from vllm_omni.model_executor.models.dreamzero.pipeline import DREAMZERO_PIPELINE
+from vllm_omni.model_executor.models.duo.pipeline import DUO_ASR_PIPELINE, DUO_PIPELINE
 from vllm_omni.model_executor.models.fish_omni.pipeline import resolve_fish_omni_pipeline
 from vllm_omni.model_executor.models.fish_realtime.pipeline import (
     FISH_ATD_PIPELINE,
@@ -232,6 +233,8 @@ OMNI_PIPELINES: dict[str, PipelineConfig | PipelineResolverFunc] = {
     "cosyvoice3": resolve_cosyvoice3_pipeline,
     "covo_audio": COVO_AUDIO_PIPELINE,
     "dreamzero": DREAMZERO_PIPELINE,
+    "duo": DUO_PIPELINE,
+    "duo_asr": DUO_ASR_PIPELINE,
     "fish_atd": FISH_ATD_PIPELINE,
     "fish_omni": resolve_fish_omni_pipeline,
     "fish_omni_thinker": FISH_REALTIME_THINKER_PIPELINE,

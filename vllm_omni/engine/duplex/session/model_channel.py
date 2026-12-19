@@ -1153,9 +1153,19 @@ class ModelChannel:
         if self._out.auto_responds():
             active_request_id = session.active_request_id
             if active_request_id is not None and active_request_id != item.request_id:
+                # A forked child (Duo's H50 block handoff) produces Realization
+                # and Codec output under its own request id while the parent
+                # stays `active_request_id`, so an id comparison alone drops
+                # every child output before the data plane sees it. Admit a
+                # child only when this session reserved it itself -- under the
+                # fence already validated above -- and keep its id so the data
+                # plane can still resolve the block it belongs to.
                 if not (
-                    session.capabilities.supports_concurrent_turn_requests
-                    and session.is_draining_request(item.request_id)
+                    session.is_forked_request(item.request_id)
+                    or (
+                        session.capabilities.supports_concurrent_turn_requests
+                        and session.is_draining_request(item.request_id)
+                    )
                 ):
                     return None
         if item.input_transcript:
@@ -1194,7 +1204,10 @@ class ModelChannel:
         engine_output = self._build_stage_output(item)
         drain_result = {"data_plane_outputs": [engine_output]}
         close_reason, emitted_response = await self._send_model_output_events(
-            drain_result, expected_epoch=expected_epoch, model_turn_id=item.context.model_turn_id
+            drain_result,
+            expected_epoch=expected_epoch,
+            model_turn_id=item.context.model_turn_id,
+            output_fence=item.context.identity.fence,
         )
         if self._ctx.run.closing:
             return None
@@ -1265,6 +1278,7 @@ class ModelChannel:
         *,
         expected_epoch: int | None = None,
         model_turn_id: int | None = None,
+        output_fence: DuplexFence | None = None,
     ) -> tuple[str | None, bool]:
         session = self._ctx.session
         if self._ctx.run.closing or (expected_epoch is not None and session.epoch != expected_epoch):
@@ -1274,12 +1288,16 @@ class ModelChannel:
         request_id, _ = duplex_data_plane_request_info(result) if isinstance(result, dict) else (None, None)
         if self._ctx.plugin.data_plane.is_terminal(request_id):
             return None, False
-        if request_id is not None and session.active_request_id is None:
+        if request_id is not None and session.active_request_id is None and not session.is_forked_request(request_id):
             session.bind_request(request_id)
         context = self._runtime_data_plane_context()
         if isinstance(context, DuplexDataPlaneContext) and model_turn_id is not None:
             context = replace(context, model_turn_id=model_turn_id)
+        completed_ids: set[str] = set()
         for model_result in self._ctx.plugin.data_plane.project(result, context=context):
+            completed = model_result.get("completed_request_ids")
+            if isinstance(completed, list):
+                completed_ids.update(rid for rid in completed if isinstance(rid, str))
             # Consume the projector even when discarding output: cumulative
             # token/audio cursors must not replay the cancelled reply later.
             run = self._ctx.run
@@ -1327,6 +1345,23 @@ class ModelChannel:
             close_reason = close_reason or close_reason_for_result
             if self._ctx.run.closing or (expected_epoch is not None and session.epoch != expected_epoch):
                 return None, emitted_response
+        # Projection can flush several siblings, or only acknowledge a late clean.
+        if completed_ids and output_fence is not None:
+            children = sorted(
+                {
+                    resource.request_id
+                    for resource in session.request_resources.values()
+                    if resource.forked
+                    and resource.fence == output_fence
+                    and resource.request_id in completed_ids
+                    and resource.request_id != session.active_request_id
+                }
+            )
+            if children:
+                await self._ctx.stage_port.cleanup(children)
+                session.release_resources_for_request_ids(children)
+                for child in children:
+                    self._ctx.plugin.data_plane.close_stream(child)
         pending = self._deferred_text_listen
         if pending is not None and session.active_response_id is None and not self._ctx.run.interruption_pending:
             self._deferred_text_listen = None
@@ -2181,6 +2216,9 @@ class ModelChannel:
                 "end_of_turn": end_of_turn,
                 "model_speak": True,
             }
+            for field in ("video", "channels"):
+                if field in model_result:
+                    payload[field] = model_result[field]
             if mark_duration_ms is not None:
                 payload["audio_duration_ms"] = mark_duration_ms
             if audio_text_marks:

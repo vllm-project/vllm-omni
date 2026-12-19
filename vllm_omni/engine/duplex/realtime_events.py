@@ -93,6 +93,7 @@ from vllm_omni.protocol.duplex import (
     truncate_realtime_item_content,
     validate_realtime_item_truncate,
 )
+from vllm_omni.protocol.duplex.av import validate_av_extension
 
 if TYPE_CHECKING:
     # Runtime import pulls in the VAD backend; the projection only needs the type.
@@ -552,6 +553,7 @@ def _realtime_audio_delta_events(
     response_id: object,
     audio: str,
 ) -> list[DuplexEvent]:
+    channels, video = event.get("channels"), event.get("video")
     item_id = _response_item_id(state, response_id)
     fmt, format_rate = parse_realtime_audio_format(event.get("format", "wav"))
     source_fmt = realtime_output_format(fmt)
@@ -571,6 +573,7 @@ def _realtime_audio_delta_events(
         if fmt in {"g711_ulaw", "g711_alaw"}
         else event.get("sample_rate_hz") or format_rate or state.output_sample_rate_hz
     )
+    validate_av_extension(video, channels, sample_rate_hz)
     metadata: dict[str, object] = {}
     for key in ("session_id", "epoch", "model_speak", "end_of_turn", "playback", "vllm_omni"):
         if key in event:
@@ -596,6 +599,8 @@ def _realtime_audio_delta_events(
             response_id=_str_or_none(response_id),
             item_id=item_id,
             delta=str(audio),
+            channels=channels if isinstance(channels, int) else None,
+            video=video if isinstance(video, dict) else None,
             format=str(fmt),
             sample_rate_hz=int(sample_rate_hz) if isinstance(sample_rate_hz, int | float) else None,
             metadata=metadata or None,
