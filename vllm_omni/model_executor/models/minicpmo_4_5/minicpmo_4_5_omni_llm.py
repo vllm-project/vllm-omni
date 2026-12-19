@@ -2840,7 +2840,7 @@ def _minicpmo_field_config(hf_inputs: Mapping[str, torch.Tensor]):
     return dict(
         **_minicpmv_field_config(hf_inputs),
         audio_features=audio_features_cfg,
-        audio_feature_lens=MultiModalFieldConfig.batched("audio"),
+        audio_feature_lens=MultiModalFieldConfig.batched("audio", keep_on_cpu=True),
         audio_embeds=MultiModalFieldConfig.batched("audio"),
     )
 
@@ -3845,9 +3845,6 @@ class MiniCPMO45OmniLLMForConditionalGeneration(nn.Module, SupportsMultiModal, S
         audio_attention_mask_ = padding_mask.view(batch_size, 1, 1, max_seq_len).expand(
             batch_size, 1, max_seq_len, max_seq_len
         )
-        audio_attention_mask = audio_attention_mask_.to(
-            dtype=self.apm.conv1.weight.dtype, device=self.apm.conv1.weight.device
-        )
 
         if chunk_length > 0:
             chunk_num_frame = int(chunk_length * 50)
@@ -3859,7 +3856,13 @@ class MiniCPMO45OmniLLMForConditionalGeneration(nn.Module, SupportsMultiModal, S
             )
             audio_attention_mask_ = torch.logical_or(audio_attention_mask_, torch.logical_not(chunk_mask))
 
-        audio_attention_mask[audio_attention_mask_] = float("-inf")
+        audio_attention_mask = torch.zeros(
+            audio_attention_mask_.shape,
+            dtype=self.apm.conv1.weight.dtype,
+            device=audio_attention_mask_.device,
+        )
+        audio_attention_mask.masked_fill_(audio_attention_mask_, float("-inf"))
+        audio_attention_mask = audio_attention_mask.to(device=self.apm.conv1.weight.device)
         graph = getattr(self, "_audio_encoder_graph", None)
         if (
             graph is not None

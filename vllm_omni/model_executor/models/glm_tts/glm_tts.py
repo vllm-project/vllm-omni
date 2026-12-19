@@ -694,7 +694,7 @@ class GLMTTSMultiModalProcessor(OmniMultiModalProcessor[GLMTTSMultiModalProcessi
 
         # Load voice clone components (speech tokenizer + CampPlus)
         if load_voice_clone:
-            device = current_omni_platform.get_torch_device()
+            device = current_omni_platform.get_api_process_torch_device()
             self.processor_device = device
             campplus_path = getattr(self, "_campplus_path", None) or resolve_glm_tts_campplus_path(model_dir)
             self._campplus_path = campplus_path

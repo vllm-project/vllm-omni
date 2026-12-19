@@ -72,9 +72,9 @@ class RocmOmniPlatform(OmniPlatform, RocmPlatform):
 
     @classmethod
     def has_flash_attn_package(cls) -> bool:
-        from vllm_omni.diffusion.attention.backends.utils.fa import is_flash_attn_installed
+        from vllm_omni.diffusion.attention.backends.utils.fa import IS_AITER, is_flash_attn_installed
 
-        return is_flash_attn_installed()
+        return IS_AITER or is_flash_attn_installed()
 
     @classmethod
     def apply_diffusion_model_patches(cls, model: nn.Module, od_config: "OmniDiffusionConfig") -> None:

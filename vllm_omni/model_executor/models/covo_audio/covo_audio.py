@@ -15,7 +15,7 @@ from vllm.config import VllmConfig
 from vllm.config.multimodal import BaseDummyOptions
 from vllm.inputs import MultiModalDataDict
 from vllm.model_executor.models import SupportsPP
-from vllm.model_executor.models.interfaces import SupportsMultiModal
+from vllm.model_executor.models.interfaces import SupportsMultiModal, supports_encoder_cudagraph
 from vllm.model_executor.models.utils import init_vllm_registered_model
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.inputs import MultiModalFieldConfig
@@ -30,6 +30,7 @@ from vllm.sequence import IntermediateTensors
 
 from vllm_omni.inputs.mm_processor import OmniMultiModalProcessor
 from vllm_omni.model_executor.custom_process_mixin import CustomProcessMixin
+from vllm_omni.model_executor.models.covo_audio.audio_encoder_cudagraph import COVO_ENCODER_CUDAGRAPH_MEMBERS
 from vllm_omni.model_executor.models.output_templates import OmniOutput
 from vllm_omni.model_executor.models.utils import add_prefix_to_loaded_weights
 
@@ -148,7 +149,7 @@ class CovoAudioMultiModalProcessor(OmniMultiModalProcessor[CovoAudioProcessingIn
     ) -> Mapping[str, MultiModalFieldConfig]:
         return {
             "audio_features": MultiModalFieldConfig.batched("audio"),
-            "audio_num_tokens": MultiModalFieldConfig.batched("audio"),
+            "audio_num_tokens": MultiModalFieldConfig.batched("audio", keep_on_cpu=True),
         }
 
     def _get_prompt_updates(
@@ -219,6 +220,9 @@ class CovoAudioForConditionalGeneration(
             )
             self.code2wav = None
             self.model = self.fused_thinker_talker
+            if supports_encoder_cudagraph(self.fused_thinker_talker):
+                for name in COVO_ENCODER_CUDAGRAPH_MEMBERS:
+                    setattr(self, name, getattr(self.fused_thinker_talker, name))
 
         elif self.model_stage == "code2wav":
             self.code2wav = init_vllm_registered_model(

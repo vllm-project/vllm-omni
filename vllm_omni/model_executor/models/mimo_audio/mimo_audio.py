@@ -56,6 +56,7 @@ from vllm_omni.model_executor.models.mimo_audio.config_mimo_audio import (
 )
 from vllm_omni.model_executor.models.mimo_audio.mimo_audio_code2wav import get_tokenizer_worker
 from vllm_omni.model_executor.models.qwen2_5_omni.qwen2_5_omni import OmniOutput
+from vllm_omni.platforms import current_omni_platform
 
 if TYPE_CHECKING:
     from vllm.v1.sample.metadata import SamplingMetadata
@@ -280,10 +281,14 @@ class MiMoAudioDataParser(MultiModalDataParser):
                 # Support formats like "cuda", "cuda:0", "cuda:6", etc.
                 self.device = torch.device(tokenizer_device)
         else:
-            # Default to cuda (will use current GPU)
-            self.device = torch.device(
-                f"cuda:{torch.accelerator.current_device_index()}" if torch.cuda.is_available() else "cpu"
-            )
+            api_device = current_omni_platform.get_api_process_torch_device()
+            if api_device.type != "cpu":
+                if torch.accelerator.is_available():
+                    if api_device.index is None:
+                        api_device = torch.device(api_device.type, torch.accelerator.current_device_index())
+                else:
+                    api_device = torch.device("cpu")
+            self.device = api_device
 
         self.audio_tokenizer_path = os.environ.get("MIMO_AUDIO_TOKENIZER_PATH", None)
         if not self.audio_tokenizer_path:
@@ -410,7 +415,7 @@ class MiMoAudioLLMMultiModalProcessor(OmniMultiModalProcessor[MiMoAudioLLMProces
         # For now, return empty dict or adjust based on actual needs
         return {
             "audio_embeds": MultiModalFieldConfig.batched("audio"),
-            "audio_lengths": MultiModalFieldConfig.batched("audio"),
+            "audio_lengths": MultiModalFieldConfig.batched("audio", keep_on_cpu=True),
         }
 
     def _get_prompt_updates(

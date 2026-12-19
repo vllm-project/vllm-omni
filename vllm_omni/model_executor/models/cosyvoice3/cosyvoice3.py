@@ -656,7 +656,7 @@ class CosyVoice3MultiModalProcessor(OmniMultiModalProcessor[CosyVoice3MultiModal
             ) from e
 
         model = _s3.load_model("speech_tokenizer_v3_25hz")
-        device = current_omni_platform.get_torch_device()
+        device = current_omni_platform.get_api_process_torch_device()
         model = model.to(device).eval()
         return (model, _s3, device)
 

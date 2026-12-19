@@ -91,6 +91,7 @@ from vllm.sequence import IntermediateTensors
 from vllm.utils.collection_utils import is_list_of
 
 from vllm_omni.model_executor.models.common.audio_in_video import check_interleaved_audio_video
+from vllm_omni.platforms import current_omni_platform
 from vllm_omni.quantization.component_config import (
     ComponentQuantizationConfig,
     resolve_encoder_quant_config,
@@ -1055,7 +1056,7 @@ class Qwen2_5OmniThinkerForConditionalGeneration(
         # package (e.g. flashinfer's flash_attn/cute) is installed without
         # the flash-attn distribution, and transformers would then raise
         # ImportError while building the audio tower.
-        if is_flash_attn_2_available():
+        if current_omni_platform.has_flash_attn_package() and is_flash_attn_2_available():
             audio_config = thinker_config.audio_config
             audio_config._attn_implementation_autoset = True
             audio_config._attn_implementation = "flash_attention_2"

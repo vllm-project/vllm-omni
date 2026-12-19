@@ -261,7 +261,7 @@ class Ming3TTSForConditionalGeneration(
         # Reference clips get their CAM++ embeddings here, batched over a
         # step's new requests on the GPU, instead of one by one on the CPU.
         device = next(self.parameters()).device
-        if device.type != "cuda":
+        if device.type == "cpu":
             return
         try:
             model_dir = resolve_model_to_local_path(
@@ -287,15 +287,21 @@ class Ming3TTSForConditionalGeneration(
         if self.vllm_config.model_config.enforce_eager or self.ming_config.audio_tokenizer_config is None:
             return
         device = next(self.parameters()).device
-        if device.type != "cuda":
+        if device.type == "cpu":
             return
+        is_cuda = device.type == "cuda"
         try:
             encoder = _load_prompt_encoder(self).encoder
             encoder_dtype = next(encoder.parameters()).dtype
             group_samples = int((float(self.ming_config.sample_rate) / 12.5) * int(self.ming_config.patch_size))
-            packed = PackedPromptEncoder(encoder, max(DEFAULT_BUCKET_GROUPS) * group_samples // encoder.hop_size)
+            packed: PackedPromptEncoder | None = (
+                PackedPromptEncoder(encoder, max(DEFAULT_BUCKET_GROUPS) * group_samples // encoder.hop_size)
+                if is_cuda
+                else None
+            )
+            encoder_fn = packed if packed is not None else (lambda waveform: encoder(waveform)[0])
             encoder_graphs = PaddedBucketGraphs(
-                packed,
+                encoder_fn,
                 torch.zeros((1, group_samples), device=device, dtype=encoder_dtype),
                 in_dim=1,
                 in_unit=group_samples,
@@ -315,19 +321,27 @@ class Ming3TTSForConditionalGeneration(
                 bucket_groups=PROJECTION_BUCKET_ROWS,
             )
             start = time.perf_counter()
-            pool = torch.cuda.graph_pool_handle()
-            encoder_graphs.capture(pool)
-            projection_graphs.capture(pool)
-            # Batched and single-clip graphs may replay in either order, so
-            # their intermediate buffers must not share a graph pool.
-            packed.capture_graphs(torch.cuda.graph_pool_handle())
+            if is_cuda and packed is not None:
+                pool = torch.cuda.graph_pool_handle()
+                encoder_graphs.capture(pool)
+                projection_graphs.capture(pool)
+                # Batched and single-clip graphs may replay in either order, so
+                # their intermediate buffers must not share a graph pool.
+                packed.capture_graphs(torch.cuda.graph_pool_handle())
+            else:
+                encoder_graphs.capture()
+                projection_graphs.capture()
+                if not encoder_graphs._graphs and not projection_graphs._graphs:
+                    return
         except Exception:
-            logger.warning("Ming3 prompt encoder CUDA graph capture failed; using eager.", exc_info=True)
+            logger.warning("Ming3 prompt encoder graph capture failed; using eager.", exc_info=True)
             return
         # Kept on the (non-Module) graph runner so it is not registered as a submodule.
-        encoder_graphs.target = encoder
-        self._prompt_encoder_graphs = encoder_graphs
-        self._prompt_projection_graphs = projection_graphs
+        if encoder_graphs._graphs:
+            encoder_graphs.target = encoder
+            self._prompt_encoder_graphs = encoder_graphs
+        if projection_graphs._graphs:
+            self._prompt_projection_graphs = projection_graphs
         self._packed_prompt_encoder = packed
         logger.info(
             "Ming3 prompt encoder and projection CUDA graphs captured for %s latent groups in %.1f ms",
