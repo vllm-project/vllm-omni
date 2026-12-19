@@ -1813,6 +1813,7 @@ class TestLaunchOmniCoreEngines:
             data_parallel_size_local=1,
             data_parallel_size=2,
             data_parallel_rank=0,
+            enable_elastic_ep=False,
         )
         vllm_config = mocker.Mock(
             parallel_config=parallel_config,
@@ -1839,6 +1840,7 @@ class TestLaunchOmniCoreEngines:
         def fake_socket_ctx(*args, **kwargs):
             yield mocker.Mock()
 
+        mock_create_store = mocker.patch("vllm.distributed.utils.create_tcp_store")
         mocker.patch("vllm_omni.engine.stage_engine_startup.DPCoordinator", return_value=coordinator)
         mock_register = mocker.patch(
             "vllm_omni.engine.stage_engine_startup.register_stage_with_omni_master",
@@ -1886,3 +1888,125 @@ class TestLaunchOmniCoreEngines:
         # stage_init_timeout must bound the distributed local launch as well.
         assert mock_wait.call_args.kwargs["timeout"] == 42
         assert mock_wait.call_args.kwargs["kill_processes"] == local_engine_manager.shutdown
+        # Normal DP without Elastic EP keeps the pre-existing flow.
+        mock_create_store.assert_not_called()
+
+    @staticmethod
+    def _launch_with_elastic_config(mocker: MockerFixture, *, needs_dp_coordinator: bool = True, **overrides):
+        """Run the launcher on mocks, recording the order of setup steps."""
+        parallel_config = SimpleNamespace(
+            data_parallel_size_local=1,
+            data_parallel_size=2,
+            data_parallel_rank=0,
+            data_parallel_master_ip="10.0.0.5",
+            data_parallel_backend="mp",
+            enable_elastic_ep=True,
+            _coord_store_port=0,
+        )
+        vars(parallel_config).update(overrides)
+        vllm_config = mocker.Mock(
+            parallel_config=parallel_config,
+            needs_dp_coordinator=needs_dp_coordinator,
+            model_config=mocker.Mock(is_moe=True),
+        )
+        omni_master_server = mocker.Mock(spec=OmniMasterServer)
+        omni_master_server.address = "127.0.0.1"
+        omni_master_server.port = 26000
+        omni_master_server.get_zmq_addresses.return_value = EngineZmqAddresses(
+            inputs=["tcp://client-in"],
+            outputs=["tcp://client-out"],
+        )
+        omni_master_server.get_allocation.return_value = mocker.Mock(handshake_bind_address="tcp://127.0.0.1:26001")
+
+        events: list[str] = []
+        store = mocker.Mock(port=47001)
+        coordinator = mocker.Mock()
+        coordinator.proc.pid = 1234
+        coordinator.get_engine_socket_addresses.return_value = ("tcp://coord-in", "tcp://coord-out")
+        manager = mocker.Mock()
+
+        def step(name: str, result: Any):
+            def record(*_args, **_kwargs):
+                # The selected port must be visible to every later step.
+                events.append(f"{name}:{parallel_config._coord_store_port}")
+                return result
+
+            return record
+
+        @contextmanager
+        def fake_socket_ctx(*args, **kwargs):
+            yield mocker.Mock()
+
+        mock_create_store = mocker.patch("vllm.distributed.utils.create_tcp_store", side_effect=step("store", store))
+        mocker.patch(
+            "vllm_omni.engine.stage_engine_startup.DPCoordinator", side_effect=step("coordinator", coordinator)
+        )
+        mocker.patch(
+            "vllm_omni.engine.stage_engine_startup.register_stage_with_omni_master",
+            return_value=StageRegistrationResponse(
+                handshake_address="tcp://127.0.0.1:26001",
+                input_address="tcp://client-in",
+                output_address="tcp://client-out",
+                replica_id=0,
+                coordinator_router_address=None,
+            ),
+        )
+        mocker.patch("vllm_omni.engine.stage_engine_startup.zmq_socket_ctx", return_value=fake_socket_ctx())
+        mocker.patch(
+            "vllm_omni.engine.stage_engine_startup.CoreEngineProcManager", side_effect=step("manager", manager)
+        )
+        mocker.patch(
+            "vllm_omni.engine.stage_engine_startup.wait_for_engine_startup_with_deadline",
+            side_effect=step("handshake", None),
+        )
+        with _launch_omni_core_engines(
+            vllm_config=vllm_config,
+            executor_class=mocker.Mock(),
+            log_stats=False,
+            omni_master_server=omni_master_server,
+            stage_id=7,
+        ):
+            pass
+
+        return SimpleNamespace(
+            events=events,
+            store=store,
+            coordinator=coordinator,
+            manager=manager,
+            parallel_config=parallel_config,
+            create_store=mock_create_store,
+        )
+
+    def test_elastic_ep_rank0_creates_store_before_coordinator_and_handshake(self, mocker: MockerFixture):
+        run = self._launch_with_elastic_config(mocker)
+
+        run.create_store.assert_called_once_with("10.0.0.5", 0, is_master=True, world_size=-1, wait_for_workers=False)
+        assert run.parallel_config._coord_store_port == 47001
+        assert run.events == ["store:0", "coordinator:47001", "manager:47001", "handshake:47001"]
+        assert run.coordinator._coord_store is run.store
+        assert run.manager._coord_store is not run.store
+
+    def test_elastic_ep_store_is_retained_by_manager_without_coordinator(self, mocker: MockerFixture):
+        run = self._launch_with_elastic_config(mocker, needs_dp_coordinator=False)
+
+        assert run.events == ["store:0", "manager:47001", "handshake:47001"]
+        assert run.manager._coord_store is run.store
+
+    @pytest.mark.parametrize(
+        "overrides",
+        [
+            {"enable_elastic_ep": False},
+            {"data_parallel_backend": "ray"},
+            {"data_parallel_rank": 1},
+            {"_coord_store_port": 48002},
+        ],
+        ids=["elastic-disabled", "ray-backend", "nonzero-rank", "existing-store"],
+    )
+    def test_coord_store_guards_mirror_upstream(self, mocker: MockerFixture, overrides: dict[str, Any]):
+        run = self._launch_with_elastic_config(mocker, **overrides)
+
+        run.create_store.assert_not_called()
+        assert run.parallel_config._coord_store_port == overrides.get("_coord_store_port", 0)
+        assert not any(event.startswith("store") for event in run.events)
+        assert run.coordinator._coord_store is not run.store
+        assert run.manager._coord_store is not run.store
