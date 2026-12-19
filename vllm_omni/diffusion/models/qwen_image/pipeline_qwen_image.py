@@ -823,6 +823,7 @@ class QwenImagePipeline(
         sampling = state.sampling
         prompt, negative_prompt = self._extract_prompts([state.prompt] if state.prompt is not None else [])
 
+        effective_true_cfg_scale = sampling.true_cfg_scale or 4.0
         ctx = self._prepare_generation_context(
             prompt=prompt,
             negative_prompt=negative_prompt,
@@ -833,7 +834,7 @@ class QwenImagePipeline(
             guidance_scale=sampling.guidance_scale if sampling.guidance_scale_provided else 1.0,
             num_images_per_prompt=sampling.num_outputs_per_prompt if sampling.num_outputs_per_prompt > 0 else 1,
             generator=sampling.generator,
-            true_cfg_scale=sampling.true_cfg_scale or 4.0,
+            true_cfg_scale=effective_true_cfg_scale,
             max_sequence_length=sampling.max_sequence_length or self.tokenizer_max_length,
             attention_kwargs=kwargs.get("attention_kwargs"),
         )
@@ -861,6 +862,7 @@ class QwenImagePipeline(
         state.negative_txt_seq_lens = ctx["negative_txt_seq_lens"]
         # QwenImage always normalizes CFG output (matching forward())
         state.sampling.cfg_normalize = True
+        state.sampling.true_cfg_scale = effective_true_cfg_scale
 
         return state
 
