@@ -31,6 +31,7 @@ steps:
           - >-
             pytest -s -v
             tests/model_executor/models/moss_tts/test_audio_tokenizer_v2_npu.py
+            tests/model_executor/models/qwen3_tts/test_npu_mimi_encoder_graph.py
             -m 'core_model and npu and A3'
             --run-level 'core_model'
 
