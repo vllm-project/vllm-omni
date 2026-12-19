@@ -738,17 +738,21 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
     def _prefix_tensor_signature(
         model: nn.Module,
         prefix: str,
-    ) -> tuple[tuple[str, tuple[int, ...], str], ...] | None:
-        """Return ordered (name, shape, dtype) signature for non-meta, non-DTensor tensors matching prefix."""
-        entries: list[tuple[str, tuple[int, ...], str]] = []
-        for name, tensor in (*model.named_parameters(), *model.named_buffers()):
-            if prefix and not name.startswith(prefix):
-                continue
-            if tensor.numel() == 0:
-                continue
-            if tensor.device.type == "meta" or hasattr(tensor, "_local_tensor"):
-                return None
-            entries.append((name, tuple(tensor.shape), str(tensor.dtype)))
+    ) -> tuple[tuple[str, str, tuple[int, ...], str], ...] | None:
+        """Return canonical (kind, name, shape, dtype) signature for non-meta, non-DTensor tensors matching prefix."""
+        entries: list[tuple[str, str, tuple[int, ...], str]] = []
+        for kind, named_tensors in (
+            ("param", sorted(model.named_parameters(), key=lambda item: item[0])),
+            ("buffer", sorted(model.named_buffers(), key=lambda item: item[0])),
+        ):
+            for name, tensor in named_tensors:
+                if prefix and not name.startswith(prefix):
+                    continue
+                if tensor.numel() == 0:
+                    continue
+                if tensor.device.type == "meta" or hasattr(tensor, "_local_tensor"):
+                    return None
+                entries.append((kind, name, tuple(tensor.shape), str(tensor.dtype)))
         return tuple(entries) if entries else None
 
     @staticmethod
@@ -804,7 +808,7 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
         offload_after_quant: bool,
         startup_merge: bool,
         has_host_weight_plan: bool,
-    ) -> tuple[dict[str, tuple[tuple[str, tuple[int, ...], str], ...]], bool, bool] | None:
+    ) -> tuple[dict[str, tuple[tuple[str, str, tuple[int, ...], str], ...]], bool, bool] | None:
         """Decide which replicated components can be loaded on rank 0 and broadcast on the non-HSDP path.
 
         Returns ``(expected_sigs, has_distilled_lora, any_has_component_validator)`` when broadcast is active,
@@ -861,7 +865,7 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
             callable(getattr(mod, "validate_loaded_weights", None)) for mod in model.modules()
         )
 
-        local_sigs: dict[str, tuple[tuple[str, tuple[int, ...], str], ...]] = {}
+        local_sigs: dict[str, tuple[tuple[str, str, tuple[int, ...], str], ...]] = {}
         local_all_prefixes = tuple(source.prefix for source in candidate_sources)
         if candidate_sources:
             encoder_names = set(modules.encoder_names) if te_tp_size > 1 else set()
@@ -962,7 +966,7 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
     def _execute_non_hsdp_broadcast_load(
         self,
         model: nn.Module,
-        broadcast_plan: tuple[dict[str, tuple[tuple[str, tuple[int, ...], str], ...]], bool, bool],
+        broadcast_plan: tuple[dict[str, tuple[tuple[str, str, tuple[int, ...], str], ...]], bool, bool],
         candidate_sources: Sequence["ComponentSource"],
         *,
         broadcast_device: torch.device,
@@ -1084,11 +1088,11 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
 
         all_tensors = [
             p.data
-            for name, p in model.named_parameters()
+            for name, p in sorted(model.named_parameters(), key=lambda item: item[0])
             if p.numel() > 0 and p.device.type != "meta" and (only_prefixes is None or name.startswith(only_prefixes))
         ] + [
             b.data
-            for name, b in model.named_buffers()
+            for name, b in sorted(model.named_buffers(), key=lambda item: item[0])
             if b.numel() > 0 and b.device.type != "meta" and (only_prefixes is None or name.startswith(only_prefixes))
         ]
         if not all_tensors:

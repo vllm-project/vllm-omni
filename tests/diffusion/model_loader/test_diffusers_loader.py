@@ -4313,6 +4313,108 @@ def test_non_hsdp_broadcast_weight_load_replicated_multiprocess(tmp_path):
     assert (tmp_path / "rank_1_ok").exists()
 
 
+def _mp_worker_non_hsdp_broadcast_reversed_order(rank: int, world_size: int, rendezvous: str, temp_dir: str) -> None:
+    torch.set_num_threads(1)
+    import torch.distributed as dist
+
+    dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=world_size)
+    try:
+
+        class _ReversedOrderPipeline(nn.Module):
+            _dit_modules: ClassVar[list[str]] = ["transformer"]
+            _vae_modules: ClassVar[list[str]] = ["vae"]
+            _encoder_modules: ClassVar[list[str]] = []
+            _resident_modules: ClassVar[list[str]] = []
+
+            def __init__(self):
+                super().__init__()
+                transformer = nn.Linear(2, 2, bias=False)
+                transformer.register_buffer("scale_buf", torch.zeros(3))
+                vae = nn.Linear(2, 2, bias=False)
+                vae.register_buffer("scale_buf", torch.zeros(3))
+                with torch.no_grad():
+                    transformer.weight.zero_()
+                    vae.weight.zero_()
+                if rank == 1:
+                    self.vae = vae
+                    self.transformer = transformer
+                else:
+                    self.transformer = transformer
+                    self.vae = vae
+                self.weights_sources = (
+                    DiffusersPipelineLoader.ComponentSource(
+                        os.path.join(temp_dir, "transformer"), None, None, prefix="transformer."
+                    ),
+                    DiffusersPipelineLoader.ComponentSource(os.path.join(temp_dir, "vae"), None, None, prefix="vae."),
+                )
+
+        od_config = _loader_config(
+            dtype=torch.float32,
+            parallel_config=SimpleNamespace(
+                use_hsdp=False,
+                data_parallel_size=1,
+                sequence_parallel_size=world_size,
+                tensor_parallel_size=1,
+                pipeline_parallel_size=1,
+                text_encoder_tp_size=1,
+                enable_expert_parallel=False,
+            ),
+            enable_broadcast_weight_load=True,
+            quantization_config=None,
+            diffusion_attention_schedule=None,
+            model="unused",
+        )
+        loader = DiffusersPipelineLoader(LoadConfig(), od_config)
+        model = _ReversedOrderPipeline()
+        load_calls: list[int] = []
+
+        def fake_load_weights(_model, **_kwargs):
+            load_calls.append(rank)
+            with torch.no_grad():
+                _model.transformer.weight.fill_(3.25)
+                _model.transformer.scale_buf.fill_(7.0)
+                _model.vae.weight.fill_(1.5)
+                _model.vae.scale_buf.fill_(8.0)
+
+        loader._init_from_load_format = lambda *_a, **_kw: model  # type: ignore[method-assign]
+        loader.load_weights = fake_load_weights  # type: ignore[method-assign]
+        loader._process_weights_after_loading = lambda *_a, **_kw: None  # type: ignore[method-assign]
+        loader._apply_skip_softmax_calibration = lambda *_a, **_kw: None  # type: ignore[method-assign]
+
+        loader.load_model(load_device="cpu", device=torch.device("cpu"))
+
+        assert torch.allclose(model.transformer.weight, torch.full((2, 2), 3.25))
+        assert torch.allclose(model.transformer.scale_buf, torch.full((3,), 7.0))
+        assert torch.allclose(model.vae.weight, torch.full((2, 2), 1.5))
+        assert torch.allclose(model.vae.scale_buf, torch.full((3,), 8.0))
+        assert load_calls == ([0] if rank == 0 else [])
+
+        with open(os.path.join(temp_dir, f"rank_{rank}_ok"), "w") as f:
+            f.write("ok")
+        dist.barrier()
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.skipif(
+    not torch.distributed.is_available() or not torch.distributed.is_gloo_available(),
+    reason="requires torch.distributed gloo",
+)
+def test_non_hsdp_broadcast_weight_load_reversed_registration_order_multiprocess(tmp_path):
+    """Canonical name-sorted packing keeps weights aligned even when module registration order differs across ranks."""
+    import torch.multiprocessing as mp
+
+    rendezvous = f"file://{tmp_path / 'rendezvous'}"
+    mp.spawn(
+        _mp_worker_non_hsdp_broadcast_reversed_order,
+        args=(2, rendezvous, str(tmp_path)),
+        nprocs=2,
+        join=True,
+    )
+    assert (tmp_path / "rank_0_ok").exists()
+    assert (tmp_path / "rank_1_ok").exists()
+
+
 def _mp_worker_non_hsdp_broadcast_mixed_te_tp(rank: int, world_size: int, rendezvous: str, temp_dir: str) -> None:
     torch.set_num_threads(1)
     import torch.distributed as dist
