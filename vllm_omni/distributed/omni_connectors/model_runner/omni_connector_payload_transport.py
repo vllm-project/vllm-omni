@@ -2060,26 +2060,38 @@ class _OmniConnectorPayloadTransportMixin(_OmniConnectorRuntimeMixin):
         from vllm_omni.data_entry_keys import OmniPayloadStruct, to_dict
 
         finished = self._request_is_finished(request)
-        segment_finished = request.is_segment_finished
-        if payload is None and not (finished or segment_finished):
+        segment_finished = getattr(request, "is_segment_finished", False)
+        if not finished and not segment_finished:
+            # Regular chunk: pass the payload through untouched. Processors
+            # may reuse one shared payload object across a cohort, so only a
+            # terminal or segment-boundary chunk may be copied and annotated.
+            return payload
+        if payload is None and not segment_finished:
+            # A finish-only sentinel keeps the canonical marker payload below.
             return None
         if isinstance(payload, OmniPayloadStruct):
             payload = to_dict(payload)
         payload = dict(payload or {})
-        payload["meta"] = {**payload.get("meta", {}), "finished": finished, "is_segment_finished": segment_finished}
+        # MetaStruct types the flags as tensors; strict receivers decode the
+        # payload with to_struct and reject plain bools.
+        payload["meta"] = {
+            **payload.get("meta", {}),
+            "finished": torch.tensor(finished, dtype=torch.bool),
+            "is_segment_finished": torch.tensor(segment_finished, dtype=torch.bool),
+        }
         return payload
 
     def _publish_chunk_cohort(self, entries: list[tuple[Any, Any]], *, wait_for_delivery: bool) -> int:
         # A request's last chunk must carry its finish marker even when the
         # processor has nothing left to send (e.g. its frames ended exactly on
         # a chunk boundary), as the V1 chunk adapter guarantees; otherwise the
-        # receiver waits for input until its deadline.
-        entries = [
-            (request, self._annotate_resumable_chunk(request, payload))
-            if hasattr(request, "is_segment_finished")
-            else (request, payload)
-            for request, payload in entries
-        ]
+        # receiver waits for input until its deadline. This includes the
+        # native-plane request snapshots, whose processors can return a final
+        # payload instead of None (Ming-3's talker frontend flushes its last
+        # fragments): without the annotation that payload would ship without
+        # ``meta.finished`` and the downstream stage would park until its
+        # input timeout.
+        entries = [(request, self._annotate_resumable_chunk(request, payload)) for request, payload in entries]
         entries = [
             (request, payload if payload is not None else self._finish_marker_payload())
             for request, payload in entries
