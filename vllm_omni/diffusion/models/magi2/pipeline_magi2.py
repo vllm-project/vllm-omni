@@ -776,7 +776,7 @@ class Magi2Pipeline(
     def _conditioning_free_bytes(device: torch.device) -> int | None:
         try:
             return current_omni_platform.get_free_memory(device)
-        except (AttributeError, RuntimeError, ValueError):
+        except (AttributeError, NotImplementedError, RuntimeError, ValueError):
             logger.debug("MAGI-2 free memory unavailable on %s, using default DiT placement", device, exc_info=True)
             return None
 
@@ -1222,3 +1222,4 @@ class Magi2Pipeline(
             stage_durations=stage_durations,
             peak_memory_mb=peak_memory_mb,
         )
+
