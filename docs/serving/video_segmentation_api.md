@@ -140,3 +140,8 @@ list of PIL images) and extra prompts in
 `num_frames`, `fps`, `objects` (object id → prompt) and `frames`, where each
 frame has parallel `object_ids`, `scores`, `boxes` and `rle` (COCO counts)
 lists.
+
+## Accuracy check
+
+[`benchmarks/accuracy/video_segmentation`](https://github.com/vllm-project/vllm-omni/tree/main/benchmarks/accuracy/video_segmentation)
+scores this endpoint on DAVIS 2017 (foreground J) for any served model.
