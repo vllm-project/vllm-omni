@@ -80,6 +80,9 @@ vllm serve Qwen/Qwen3-Omni-30B-A3B-Instruct --omni \
     --deploy-config vllm_omni/deploy/qwen3_omni_moe_npu_optimized.yaml
 ```
 
+The profile covers mixed Talker steps up to 384 tokens and groups streaming
+Code2Wav windows for replay. Extra captures use more memory at startup.
+Check audio quality and first-packet latency on your workload before rollout.
 Omit `--deploy-config` to restore the default graph and prefix-cache settings.
 
 On B200/B300-class GPUs (SM100/SM103) with cuDNN 9.20.0, Qwen3-Omni

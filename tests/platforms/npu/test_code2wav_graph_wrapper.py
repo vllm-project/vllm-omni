@@ -312,3 +312,37 @@ def test_packed_upsampling_preserves_weights_and_trim(stride):
         for length in [1, 2, 17]:
             x = torch.randn(3, 8, length)
             torch.testing.assert_close(layer(x), conv(x)[..., stride:-stride])
+
+
+def test_streaming_groups_respect_replay_cost_and_coverage():
+    wrapper = NPUGraphDecoderWrapper(_ShortDecoder(), 1)
+    direct = [([0, 1], 50)]
+    assert wrapper.plan_streaming_groups([1, 50], 50) == direct
+    wrapper.plan_padded_shapes([(16, 50)], [[1, 1], [1, 50], [2, 50], [16, 50]])
+    assert wrapper.plan_streaming_groups([1, 50], 50) == direct
+    assert wrapper.plan_streaming_groups([50, 1], 51) == [([0, 1], 51)]
+    assert wrapper.plan_streaming_groups([51, 1], 51) == [([0, 1], 51)]
+    assert wrapper.plan_streaming_groups([50] * 17, 50) == [([0], 50), (list(range(1, 17)), 50)]
+
+
+def test_streaming_groups_restore_request_order_and_trim_context(monkeypatch):
+    from types import SimpleNamespace
+
+    from vllm_omni.model_executor.models.qwen3_omni.qwen3_omni_code2wav import Qwen3OmniMoeCode2Wav
+
+    decoder = _ShortDecoder()
+    wrapper, captured = _capturing_wrapper(monkeypatch, decoder)
+    plan = wrapper.plan_padded_shapes([(4, 50)], [[4, 50], [1, 50], [4, 7]])
+    wrapper.warmup(torch.device("cpu"), plan)
+    model = SimpleNamespace(
+        config=SimpleNamespace(num_quantizers=1), total_upsample=4, _cudagraph_enabled=True, _cudagraph_wrapper=wrapper
+    )
+    lengths = [3, 50, 7, 1]
+    left = [1, 25, 3, 0]
+    codes = torch.arange(200).reshape(4, 1, 50)
+    actual = Qwen3OmniMoeCode2Wav.chunked_decode_streaming(model, codes, left, lengths)
+    assert wrapper.runner.stats["hits"] == 2
+    assert len(captured) == 3
+    for row, audio in enumerate(actual):
+        expected = decoder(codes[row : row + 1, :, : lengths[row]])[0, :, max(0, left[row] * 4 - 1) :]
+        torch.testing.assert_close(audio, expected, rtol=0, atol=0)

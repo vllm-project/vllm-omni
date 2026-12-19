@@ -13,6 +13,7 @@ from vllm_omni.platforms.npu.graph_tools import NPUExactGraphRunner
 logger = init_logger(__name__)
 
 MAX_CODE2WAV_GRAPHS = 32
+_REPLAY_COST_FRAMES = 70
 # Long non-streaming windows share the device with the Talker's KV cache.
 # Bound both startup capture and live decoding, including eager fallbacks.
 MAX_CODE2WAV_NON_STREAMING_BATCH_SIZE = 8
@@ -82,6 +83,37 @@ class NPUGraphDecoderWrapper(CUDAGraphDecoderWrapper):
             pairs.add((pair[0], pair[1]))
         self._targets = sorted(pairs, key=lambda pair: (pair[0] * pair[1], pair[1]))
         return list(self._targets)
+
+    def plan_streaming_groups(self, lengths: list[int], width: int) -> list[tuple[list[int], int]]:
+        """Group rows by window length to minimize padded frames plus replay overhead."""
+        count = len(lengths)
+        direct = [(list(range(count)), width)]
+        if not self._targets or count < 2 or min(lengths) < 1 or max(lengths) != width:
+            return direct
+
+        order = sorted(range(count), key=lengths.__getitem__)
+        best = [(0, 0, 0)]
+        for end in range(1, count + 1):
+            longest = lengths[order[end - 1]]
+            choices = []
+            for rows, frames in self._targets:
+                if frames >= longest:
+                    start = max(0, end - rows)
+                    cost, calls, _ = best[start]
+                    choices.append((cost + rows * frames + _REPLAY_COST_FRAMES, calls + 1, start))
+            if not choices:
+                return direct
+            best.append(min(choices))
+
+        if best[count][1] == 1:
+            return direct
+        groups = []
+        end = count
+        while end:
+            start = best[end][2]
+            groups.append((order[start:end], lengths[order[end - 1]]))
+            end = start
+        return list(reversed(groups))
 
     def warmup(  # type: ignore[override]
         self,

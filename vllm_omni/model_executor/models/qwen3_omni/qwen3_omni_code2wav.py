@@ -358,8 +358,9 @@ class Qwen3OmniMoeCode2Wav(nn.Module, Qwen3OmniNestedSupportsQuant):
         captures multi-row graphs for every bucket up to one streaming window
         (chunk + left context); a streaming batch is then decoded as a few
         length groups (``plan_decode_groups``) instead of one eager call
-        padded to its longest row. On NPU only ``npu_graph_shapes`` are
-        captured, exactly and before serving; other shapes run eagerly.
+        padded to its longest row. NPU captures ``npu_graph_shapes`` at startup
+        for exact replay by default. Explicit ``npu_replay_shapes`` replace that
+        capture list and enable grouping and right padding for streaming.
         """
         from vllm_omni.model_executor.models.qwen3_tts.cuda_graph_decoder_wrapper import (
             CUDAGraphDecoderWrapper,
@@ -647,7 +648,10 @@ class Qwen3OmniMoeCode2Wav(nn.Module, Qwen3OmniNestedSupportsQuant):
         batch, width = int(codes.shape[0]), int(codes.shape[-1])
         graphs = self._cudagraph_wrapper if self._cudagraph_enabled else None
         batch_sizes = getattr(self, "_streaming_batch_sizes", None)
-        if graphs is not None and batch_sizes and batch > 1:
+        plan_groups = getattr(graphs, "plan_streaming_groups", None)
+        if plan_groups is not None and batch > 1 and len(code_seq_lens) == batch:
+            groups = plan_groups(code_seq_lens, width)
+        elif graphs is not None and batch_sizes and batch > 1:
             groups = plan_decode_groups(
                 code_seq_lens, graphs._get_padded_size, lambda size: batch_sizes.get(size, (1,))
             )

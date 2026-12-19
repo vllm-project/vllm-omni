@@ -96,12 +96,13 @@ def test_time_major_stack_validates_config(monkeypatch, extra, message):
         make_code2wav(monkeypatch, extra)
 
 
-def test_weight_reload_rebuilds_the_stack_after_the_snake_caches():
+@pytest.mark.parametrize("npu_upsample", [False, True])
+def test_weight_reload_rebuilds_the_stack_after_the_snake_caches(npu_upsample):
     from vllm_omni.model_executor.models.qwen3_omni.qwen3_omni import Qwen3OmniMoeForConditionalGeneration
 
     model = object.__new__(Qwen3OmniMoeForConditionalGeneration)
     torch.nn.Module.__init__(model)
-    model.code2wav = MagicMock()
+    model.code2wav = MagicMock(_npu_upsample=npu_upsample)
     model._code2wav_warmup_done = False
 
     model.process_weights_after_loading()
@@ -110,6 +111,7 @@ def test_weight_reload_rebuilds_the_stack_after_the_snake_caches():
     assert calls == [
         "release_cudagraph",
         "disable_time_major_conv",
+        *(["pack_npu_upsamplers"] if npu_upsample else []),
         "precompute_snake_caches",
         "enable_time_major_conv",
     ]

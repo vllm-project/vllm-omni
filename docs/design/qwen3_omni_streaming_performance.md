@@ -308,6 +308,11 @@ The Talker captures decode and MTP graphs for batches of
 can replay the 64-request MTP graph, which includes the predictor computation.
 The predictor's standalone graphs still cover up to 16 rows.
 
+Mixed prefill and decode steps are bucketed by total tokens. For example,
+60 requests with 111 scheduled tokens can use the 128-token piecewise graph.
+The profile extends the prefill list beyond 64 to 96, 128, 160, 192, 256 and
+384 tokens. Larger mixed steps run eagerly.
+
 Extra captures increase startup work and memory usage. Recheck audio quality,
 first-packet latency and throughput for your own traffic.
 
@@ -326,8 +331,16 @@ The NPU connector's `extra` settings control the speech stages.
 - `codec_npu_upsample` packs the trimmed transposed convolutions after
   weight loading and evaluates adjacent samples with matrix multiplication.
 - `codec_npu_replay_shapes` lists up to 32 unique `[rows, frames]` pairs.
-  The causal decoder zero-pads to the smallest covering area, then removes
-  extra rows and trailing samples. Uncovered windows run eagerly.
+  The streaming decoder groups rows by window length to minimize the total
+  padded frame count plus a 70-frame penalty per replay to account for stacking
+  and launch overhead on 910B1. The planner sorts rows by length and finds
+  the cheapest way to cover each prefix. Each candidate graph takes as many
+  of the longest rows as it can hold because removing rows cannot increase
+  the cost of covering the rest. For example, 17 full windows can use the
+  existing 1-row and 16-row graphs. Each group
+  uses the smallest covering area. The decoder removes extra rows and trailing
+  samples and restores request order. If any window exceeds the captured
+  widths, the entire batch follows the original eager fallback.
   Omit this list for exact-shape capture. Adjust it when reducing the batch
   or window limits. Changing BF16 execution shapes can change audio samples.
 
