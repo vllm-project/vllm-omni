@@ -151,3 +151,13 @@ def test_pipeline_reads_the_edge_config(monkeypatch, tmp_path):
     pipeline = Alpamayo2EdgePipeline(od_config=OmniDiffusionConfig(model=str(tmp_path), dtype=torch.float32))
     assert pipeline.history_steps == 20
     assert isinstance(pipeline.expert.action_space, UnicycleAccelCurvatureCourseActionSpace)
+
+
+def test_edge_accepts_single_sample_action_noise():
+    pipeline = _make_pipeline()
+    request = _expert_request(5, 99)
+    noise = torch.randn(1, 64, 2, generator=torch.Generator().manual_seed(7))
+    request.sampling_params.action_latents = noise.double()
+    (actual,) = pipeline(DiffusionRequestBatch(requests=[request]))
+    (expected,) = pipeline(DiffusionRequestBatch(requests=[_expert_request(5, 7)]))
+    torch.testing.assert_close(actual.output[ACTIONS_KEY], expected.output[ACTIONS_KEY])
