@@ -192,8 +192,10 @@ def test_one_window_behind_a_prefix_keeps_the_real_tail():
     # The real tail stays in front of the new suffix, as decode context.
     torch.testing.assert_close(video[:, :, :7], prefix.video)
     assert torch.all(video[:, :, 7:] == 101) and video.shape[2] == _video_t(141)
-    torch.testing.assert_close(audio[..., : prefix.audio.shape[-1]], prefix.audio)
-    assert audio.shape[-1] == audio_t
+    kept = window.pinned_audio_t
+    assert kept == prefix.audio.shape[-1] - 1
+    torch.testing.assert_close(audio[..., :kept], prefix.audio[..., :kept])
+    assert torch.all(audio[..., kept:] == 101) and audio.shape[-1] == audio_t
 
 
 def test_long_video_windows_start_behind_the_prefix_on_the_global_clock():

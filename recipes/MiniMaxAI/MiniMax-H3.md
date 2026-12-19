@@ -1180,6 +1180,12 @@ in every window. Both window and overlap use the `17n+5` frame grid; the window
 must be 107..345 frames and larger than the overlap. A final window may be shorter.
 Audio boundaries are rounded on the cumulative 24 FPS / 40 Hz timeline to avoid
 drift; a locked driving track is sliced separately for each stereo channel.
+With `continuation_pin` set to `video` or `all`, each window's hidden overlap is
+also held to the preceding tail at every step, as for
+[`continue_from`](../../docs/serving/videos_api.md#minimax-h3-continuation-across-requests).
+A window's overlap is returned once, as the end of the window before it, so
+`continue_return_overlap` only adds the hidden overlap of a `continue_from`
+request in front of its first window.
 
 Before RoPE evaluation, every window adds `start_frame * 40 / 24` to the temporal
 position IDs of its target audio/video, reference audio/video, and latent-tail
