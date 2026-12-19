@@ -4,10 +4,13 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from transformers.models.mimi.modeling_mimi import MimiEuclideanCodebook
 
+from tests.helpers.mark import hardware_marks
+from tests.model_executor.models.qwen3_tts.test_mimi_encoder_graph import tiny_mimi
 from vllm_omni.platforms.npu.layers.mimi_encoder_graph import MimiEncoderGraphRunner
 
-pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
+pytestmark = [pytest.mark.core_model]
 
 
 class Replay:
@@ -49,6 +52,7 @@ def setup():
 
 
 @pytest.mark.parametrize("n,t", [(1, 1), (2, 95), (3, 190), (4, 192), (5, 100), (1, 193)])
+@pytest.mark.cpu
 def test_trim_before_downsample(n, t):
     runner = setup()
     values = torch.arange(n * t, dtype=torch.float).reshape(n, 1, t)
@@ -57,6 +61,7 @@ def test_trim_before_downsample(n, t):
     assert sum(b[0].calls for b in runner.buffers.values()) == int(n <= 4 and t <= 192)
 
 
+@pytest.mark.cpu
 def test_replay_clears_unused_rows_and_time():
     g = setup()
     g.encode(torch.ones(4, 1, 192), 3)
@@ -67,6 +72,7 @@ def test_replay_clears_unused_rows_and_time():
 
 
 @pytest.mark.parametrize("tuple_output", [False, True])
+@pytest.mark.cpu
 def test_transformer_prefix(tuple_output):
     from vllm_omni.platforms.npu.layers.mimi_encoder_graph import layers
 
@@ -87,6 +93,7 @@ def test_transformer_prefix(tuple_output):
 
 
 @torch.inference_mode()
+@pytest.mark.cpu
 def test_reject_after_rebind(monkeypatch):
     runner = setup()
     monkeypatch.setattr(
@@ -119,6 +126,7 @@ def test_reject_after_rebind(monkeypatch):
 
 
 @pytest.mark.parametrize("mode", ["training", "stream", "attention", "rope", "causal", "cpu", "missing_api", "nested"])
+@pytest.mark.cpu
 def test_unsupported_encoder_falls_back(mode, monkeypatch):
     cfg = SimpleNamespace(
         use_streaming=mode == "stream",
@@ -137,3 +145,45 @@ def test_unsupported_encoder_falls_back(mode, monkeypatch):
             npu.NPUGraph = npu.graph = npu.synchronize = None
         monkeypatch.setattr(torch, "npu", npu, raising=False)
     assert MimiEncoderGraphRunner.capture(model) is None
+
+
+@pytest.mark.parametrize(
+    "device",
+    [
+        pytest.param("cpu", marks=pytest.mark.cpu),
+        pytest.param("npu", marks=hardware_marks(res={"npu": "A3"})),
+    ],
+)
+@torch.inference_mode()
+def test_mimi_codes_match_eager(device: str) -> None:
+    if device == "npu":
+        pytest.importorskip("torch_npu")
+    torch.manual_seed(42)
+    encoder = tiny_mimi()
+    for book in encoder.quantizer.modules():
+        if isinstance(book, MimiEuclideanCodebook):
+            book.cluster_usage.fill_(1)
+            book.embed_sum.normal_()
+    encoder.to(device=device, dtype=torch.bfloat16)
+    shapes = [(5, 95), (1, 193)]
+    if device == "npu":
+        runner = MimiEncoderGraphRunner.capture(encoder)
+        assert runner is not None
+        shapes.extend([(1, 87), (4, 192), (2, 95)])
+    else:
+        runner = object.__new__(MimiEncoderGraphRunner)
+        runner.model = encoder
+        runner.stages = encoder.encoder_stages()
+        runner.buffers = {}
+        runner.constants = {}
+    try:
+        for batch, frames in shapes:
+            values = torch.randn(batch, 1, frames * 16 - 1).to(device=device, dtype=torch.bfloat16)
+            expected = encoder.encode(input_values=values, num_quantizers=3, return_dict=True).audio_codes[:, :3]
+            if device == "npu":
+                assert runner.usable(encoder, values) == (batch <= 4)
+            actual = runner.encode(values, 3)
+            assert (expected[..., 1:] != expected[..., :-1]).any()
+            torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    finally:
+        runner.close()
