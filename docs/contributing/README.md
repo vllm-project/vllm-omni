@@ -364,6 +364,19 @@ For maintainer triage, merge gates, and post-merge quality watch, see the [PR me
 
 Thank you for your contribution to vLLM-Omni! Before submitting the pull request, please ensure the PR meets the following criteria. This helps vLLM-Omni maintain the code quality and improve the efficiency of the review process.
 
+### New user-facing performance optimizations
+
+Prefer enabling validated optimizations by default where they apply. When eligibility can be detected reliably, select the optimized path automatically and respect explicit opt-outs. Keep model- or backend-specific checks in the model or backend and let shared code query its capabilities.
+
+Describe the **effective default** on the tested deployment. Explain which path actually runs and when it falls back. For example, a deployment flag can be enabled for all replicas while only replica 0 uses the optimized path. If the optimization stays opt-in, explain the trade-off and show users when and how to enable it in a deploy YAML, recipe, or user guide. Link that entry from the PR.
+
+Before profiling, check existing recipes for the target workload. Identify which comparison you ran when reporting results:
+
+- **Upgrade benefit** — Compare the shipped deployment profiles before and after the change to show what users gain by upgrading.
+- **Incremental benefit** — Start from the best documented configuration for the same workload and quality requirements. Toggle only the proposed optimization and explain any relevant exclusions.
+
+Preserve available results in the recipe or user guide with the pinned revision and configuration, command, hardware, workload and concurrency, quality checks, and measured trade-offs. This guidance does not require running both comparisons or adding a benchmark matrix.
+
 ### Pull Request Limit
 
 To avoid agent spam, vLLM-Omni uses GitHub's [pull request limit](https://github.blog/open-source/maintainers/how-pull-request-limits-are-cutting-down-the-noise/) for contributors without write access. The current cap is 5 open PRs. If this blocks well-intentioned critical work, contact a committer to request bypass list access.

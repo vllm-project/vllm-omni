@@ -119,6 +119,10 @@ If multiple rows apply (e.g., a diffusion model is also a new model), union the 
 
 Ask: "Quick mode or full mode?" Then walk the checklist for the detected PR type from [references/checklists.md](references/checklists.md). Each item produces ✓, ✗, or ⚠.
 
+For [new user-facing performance optimizations](../../../docs/contributing/README.md#new-user-facing-performance-optimizations),
+check the effective default, fallback conditions, opt-in instructions and
+trade-offs where applicable, and the baseline for any reported results.
+
 **Also resolve affected design contracts** using the canonical review
 [design-contract resolver](../review-pr/references/process/design-contracts.md).
 Use the candidate head's existing module and feature pages; update an affected
