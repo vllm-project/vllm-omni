@@ -125,12 +125,14 @@ class FluxKontextPipeline(
             model,
             subfolder="text_encoder",
             local_files_only=local_files_only,
+            use_kernels=False,
         ).to(self._execution_device)
 
         self.text_encoder_2 = T5EncoderModel.from_pretrained(
             model,
             subfolder="text_encoder_2",
             local_files_only=local_files_only,
+            use_kernels=False,
         ).to(self._execution_device)
 
         self.tokenizer = CLIPTokenizer.from_pretrained(

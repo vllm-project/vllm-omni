@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 # Adapted from: https://github.com/huggingface/diffusers/blob/main/src/diffusers/pipelines/ernie_image/pipeline_ernie_image.py
 
 import json
@@ -108,6 +108,7 @@ class ErnieImagePipeline(
             subfolder="text_encoder",
             torch_dtype=od_config.dtype,
             local_files_only=local_files_only,
+            use_kernels=False,
         ).to(self._execution_device)
         self.tokenizer = AutoTokenizer.from_pretrained(
             model,
@@ -133,6 +134,7 @@ class ErnieImagePipeline(
                     torch_dtype=od_config.dtype,
                     local_files_only=True,
                     trust_remote_code=True,
+                    use_kernels=False,
                 ).to(self._execution_device)
                 self.pe_tokenizer = AutoTokenizer.from_pretrained(
                     pe_base_path,

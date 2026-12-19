@@ -587,7 +587,7 @@ class LongCatVideoAvatarPipeline(nn.Module, SupportImageInput, SupportAudioInput
         enable_distill_lora = False
         with build_context:
             self.text_encoder = UMT5EncoderModel.from_pretrained(
-                str(base_dir), subfolder="text_encoder", torch_dtype=dtype
+                str(base_dir), subfolder="text_encoder", torch_dtype=dtype, use_kernels=False
             )
             self.vae = DistributedAutoencoderKLWan.from_pretrained(str(base_dir), subfolder="vae", torch_dtype=dtype)
 
@@ -618,7 +618,7 @@ class LongCatVideoAvatarPipeline(nn.Module, SupportImageInput, SupportAudioInput
                     enable_distill_lora = True
 
             audio_model_path = self.model_dir / "whisper-large-v3"
-            self.audio_encoder = WhisperModel.from_pretrained(str(audio_model_path)).eval()
+            self.audio_encoder = WhisperModel.from_pretrained(str(audio_model_path), use_kernels=False).eval()
 
         self.text_encoder = self.text_encoder.to(self.device)
         self.vae = self.vae.to(self.device)

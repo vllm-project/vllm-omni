@@ -44,7 +44,9 @@ class MimiSemanticFeatures:
     def __init__(self, model_dir: str, device: torch.device) -> None:
         from transformers import MimiModel
 
-        self.model = MimiModel.from_pretrained(model_dir, torch_dtype=torch.float32).to(device).eval()
+        self.model = (
+            MimiModel.from_pretrained(model_dir, torch_dtype=torch.float32, use_kernels=False).to(device).eval()
+        )
         self.device = device
         self.sample_rate = int(self.model.config.sampling_rate)
         self.frame_rate = float(self.model.config.frame_rate)

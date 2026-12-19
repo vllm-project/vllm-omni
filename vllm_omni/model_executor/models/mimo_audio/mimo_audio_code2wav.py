@@ -85,6 +85,7 @@ class MiMoAudioTokenizerWorker:
             audio_tokenizer_path,
             dtype=model_dtype,
             device_map={"": self.device},
+            use_kernels=False,
         )
         # Move to target device and only cast to bfloat16 on non-CPU devices.
         self.audio_tokenizer.to(self.device)

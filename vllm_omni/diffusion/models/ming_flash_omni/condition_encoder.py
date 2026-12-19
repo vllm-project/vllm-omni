@@ -118,6 +118,7 @@ class MingConditionEncoder(nn.Module):
             config=connector_cfg,
             torch_dtype=self._target_dtype,
             local_files_only=True,
+            use_kernels=False,
         )
         # Force bidirectional attention in every self-attn module. Qwen2 layers
         # do not branch on ``is_causal`` directly, so we monkey-patch the flag

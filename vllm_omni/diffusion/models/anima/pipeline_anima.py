@@ -280,6 +280,7 @@ class AnimaPipeline(nn.Module, DiffusionPipelineProfilerMixin, ProgressBarMixin)
         text_encoder = Qwen3Model.from_pretrained(
             text_encoder_model,
             torch_dtype=self.od_config.dtype,
+            use_kernels=False,
             **self._from_pretrained_kwargs(text_encoder_model, "text_encoder"),
         ).to(self.device)
         vae = DistributedAutoencoderKLQwenImage.from_pretrained(
