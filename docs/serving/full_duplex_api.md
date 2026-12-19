@@ -200,9 +200,12 @@ To prefetch vision without a second CUDA context, use
 `vllm_omni/deploy/minicpmo_4_5_duplex_stream.yaml`. This single-rank CUDA
 profile sets `duplex_encoder_instance: stream`. It keeps both towers in the
 Thinker, runs packed vision eagerly on a dedicated stream, and preserves
-scheduled audio history. Restart the deployment to change weights. The
-separate-process profile can benefit from an administrator-configured NVIDIA
-MPS service. Neither profile starts or changes an MPS service.
+scheduled audio history. Restart the deployment to change weights.
+
+Both profiles inherit `cuda_mps: true` from the single-GPU CUDA deployment.
+The stage launcher tries to start a private NVIDIA MPS daemon for colocated
+stages and continues without MPS if it is unavailable. Check the startup log
+for `Started private MPS` to verify that the daemon started.
 
 Stream a mono, PCM16, 16 kHz WAV file with the provided client:
 
