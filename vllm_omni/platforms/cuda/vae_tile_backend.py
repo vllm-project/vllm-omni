@@ -20,13 +20,11 @@ class CudaVaeTileBackend(TorchVaeTileBackend):
     def _device_context(self) -> Any:
         return self.api.device(self.device)
 
-    def _resident_bytes(
-        self, graph: torch.cuda.CUDAGraph, static_input: torch.Tensor, static_output: torch.Tensor
-    ) -> int:
-        pool_id = graph.pool()
-        pool_bytes = sum(
-            segment["total_size"]
-            for segment in self.api.memory_snapshot()
-            if tuple(segment["segment_pool_id"]) == pool_id
-        )
-        return pool_bytes + static_input.untyped_storage().nbytes()
+    @classmethod
+    def graph_supported(cls) -> bool:
+        if not super().graph_supported():
+            return False
+        try:
+            return torch.get_device_module(cls.device_type).memory.get_allocator_backend() == "native"
+        except (AttributeError, RuntimeError):
+            return False

@@ -18,7 +18,8 @@ def test_device_mismatch_falls_back_to_eager(mocker):
     platform.get_vae_tile_backend_cls.assert_not_called()
 
 
-def test_missing_graph_api_does_not_disable_eager_batching(mocker):
+@pytest.mark.parametrize("async_allocator", [False, True])
+def test_unsupported_graph_keeps_eager_batching(mocker, async_allocator):
     import torch
 
     from tests.helpers.vae_tile_controlled_backend import prepare_tiles
@@ -33,7 +34,18 @@ def test_missing_graph_api_does_not_disable_eager_batching(mocker):
 
     platform = mocker.patch("vllm_omni.diffusion.vae_tile_backend.current_omni_platform")
     platform.device_type = "cpu"
-    platform.get_vae_tile_backend_cls.return_value = NoGraphBackend
+    if async_allocator:
+        from vllm_omni.platforms.cuda.vae_tile_backend import CudaVaeTileBackend
+
+        class AsyncBackend(CudaVaeTileBackend):
+            device_type = "cpu"
+
+        for name in ("CUDAGraph", "graph", "memory_snapshot", "memory", "device"):
+            mocker.patch.object(torch.cpu, name, create=True)
+        torch.cpu.memory.get_allocator_backend.return_value = "cudaMallocAsync"
+        platform.get_vae_tile_backend_cls.return_value = AsyncBackend
+    else:
+        platform.get_vae_tile_backend_cls.return_value = NoGraphBackend
     backend = create_vae_tile_backend("cpu", enable_graph=True)
     mocker.patch.object(backend, "measure", return_value=SignatureCost(128, 16))
     forward = mocker.Mock(side_effect=lambda x: x + 1)
@@ -48,6 +60,9 @@ def test_missing_graph_api_does_not_disable_eager_batching(mocker):
     tasks = [TileTask(i, (i,), torch.full((1, 1, 1, 2, 2), float(i))) for i in range(3)]
     prepare_tiles(runner, tasks)
     results = runner.run(tasks)
+    if async_allocator:
+        torch.cpu.memory.get_allocator_backend.assert_called_once()
+        torch.cpu.memory_snapshot.assert_not_called()
     forward.assert_called_once()
     assert forward.call_args.args[0].shape[0] == 3
     assert runner.last_run["mode"] == "eager"
@@ -93,3 +108,47 @@ def test_release_retries_only_failed_graphs(mocker):
     assert not backend._graphs
     assert first.graph.reset.call_count == 2
     second.graph.reset.assert_called_once_with()
+
+
+def test_private_pools_exceed_budget_even_with_flat_allocator_peaks(mocker):
+    import torch
+
+    from vllm_omni.diffusion.distributed.autoencoders.distributed_vae_executor import TileTask
+    from vllm_omni.diffusion.vae_tile_admission import SignatureCost, VaeTileAdmissionError, VaeTileBudget
+    from vllm_omni.diffusion.vae_tile_runner import VaeTileContract, VaeTileRunner
+    from vllm_omni.diffusion.vae_tile_runtime import DeviceSubmissionGate
+    from vllm_omni.platforms.vae_tile_backend import TorchVaeTileBackend, _Graph
+
+    class Backend(TorchVaeTileBackend):
+        device_type = "cpu"
+
+    backend = Backend("cpu")
+    backend.enable_graph = True
+    backend.api = mocker.Mock()
+    for name in ("memory_allocated", "memory_reserved", "max_memory_allocated", "max_memory_reserved"):
+        getattr(backend.api, name).return_value = 1024
+    mocker.patch.object(backend, "measure", return_value=SignatureCost(100, 4))
+    tasks = [TileTask(i, (i,), torch.zeros(1, 1, 2, 2 + i)) for i in range(2)]
+    graphs, segments = [], []
+    for i, task in enumerate(tasks):
+        graph = mocker.Mock()
+        graph.pool.return_value = (1, i)
+        graphs.append(_Graph(graph, task.tensor, task.tensor))
+        segments.append(dict(segment_pool_id=(1, i), address=4096 * (i + 1), total_size=384))
+    backend.api.memory_snapshot.return_value = segments
+    mocker.patch.object(backend, "_capture_one", side_effect=graphs)
+    runner = VaeTileRunner(
+        runner_id="pools",
+        device="cpu",
+        execute_fn=lambda x: x,
+        contract=VaeTileContract("decode", True, True, "none", True, 0),
+        backend=backend,
+    )
+    with (
+        DeviceSubmissionGate().authorize_capture("prepare") as auth,
+        pytest.raises(VaeTileAdmissionError, match="Captured VAE graphs exceed budget"),
+    ):
+        runner.prepare([tasks], VaeTileBudget(700), auth, margin_ratio=0, margin_bytes=0)
+    for entry in graphs:
+        entry.graph.reset.assert_called_once()
+    assert not backend._graphs

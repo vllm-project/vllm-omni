@@ -35,7 +35,8 @@ def test_single_stream_replay_and_ownership(graph, k, shape):
         with DeviceSubmissionGate().authorize_capture("prepare") as auth:
             report = runner.prepare([tasks], VaeTileBudget(1024**3), auth)
         if device.type == "cuda" and torch.version.cuda is not None:
-            assert runner.contract.capture_safe == graph
+            native = torch.get_device_module(device).memory.get_allocator_backend() == "native"
+            assert runner.contract.capture_safe == (graph and native)
         if k == "auto":
             assert list(report.batch_sizes.values()) == [7]
         first = runner.run(tasks)
@@ -44,15 +45,20 @@ def test_single_stream_replay_and_ownership(graph, k, shape):
         if runner.contract.capture_safe and k == 3:
             assert stats["graph_batches"] == 2
             assert stats["tail_batches"] == stats["eager_batches"] == 1
-        runner.run(list(reversed(tasks)))
+        api = torch.get_device_module(device)
+        stream = api.Stream(device=device)
+        stream.wait_stream(api.current_stream(device))
+        with api.stream(stream):
+            fresh = [TileTask(t.tile_id, (t.tile_id,), t.tensor + 10) for t in reversed(tasks)]
+            second = runner.run(fresh)
+        stream.synchronize()
+        assert sorted(i for i, _ in second) == list(range(len(tasks)))
+        for i, out in second:
+            torch.testing.assert_close(out, (tasks[i].tensor + 10) * 2 + 1)
         for i, out in first:
             torch.testing.assert_close(out, tasks[i].tensor * 2 + 1)
         runner.invalidate()
-        if k == 1:
+        with pytest.raises(VaeTileAdmissionError):
             runner.run(tasks)
-            assert runner.last_run["graph_batches"] == 0
-        else:
-            with pytest.raises(VaeTileAdmissionError):
-                runner.run(tasks)
     finally:
         runner.close()
