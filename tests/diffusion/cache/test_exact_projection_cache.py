@@ -214,6 +214,46 @@ def test_tp_rank_miss_forces_every_rank_to_recompute(monkeypatch, mocker):
         assert votes.call_count == 2
 
 
+def test_tp_vote_uses_cpu_group_with_explicit_cpu_device(monkeypatch, mocker):
+    import vllm.distributed
+
+    cache = ExactProjectionCache()
+    linear = torch.nn.Linear(2, 2)
+    x = torch.ones(1, 2)
+    compute = mocker.Mock(side_effect=lambda: linear(x))
+    cpu_group = object()
+    device_all_reduce = mocker.Mock(side_effect=AssertionError("must not use device all_reduce"))
+
+    observed_devices = []
+    observed_groups = []
+    outcomes = iter([1, 2])
+
+    def fake_dist_all_reduce(tensor, group=None):
+        observed_devices.append(tensor.device.type)
+        observed_groups.append(group)
+        tensor.fill_(next(outcomes))
+
+    with torch.no_grad():
+        cache.prepare(x)
+        cache.project("a", linear, x, compute)
+        monkeypatch.setattr(vllm.distributed, "get_tensor_model_parallel_world_size", lambda: 2)
+        monkeypatch.setattr(
+            vllm.distributed,
+            "get_tp_group",
+            lambda: SimpleNamespace(cpu_group=cpu_group, all_reduce=device_all_reduce),
+        )
+        monkeypatch.setattr(torch.distributed, "all_reduce", fake_dist_all_reduce)
+        with torch.device("meta"):
+            cache.project("a", linear, x, compute)
+            assert compute.call_count == 2
+            cache.project("a", linear, x, compute)
+            assert compute.call_count == 2
+
+    assert observed_devices == ["cpu", "cpu"]
+    assert observed_groups == [cpu_group, cpu_group]
+    device_all_reduce.assert_not_called()
+
+
 def test_compiled_execution_bypasses_runtime_and_precomputed_results(monkeypatch, mocker):
     import vllm_omni.diffusion.cache.exact_projection_cache as module
 
