@@ -115,3 +115,41 @@ omni = Omni(
 
 Only add a new model to the supported table after comparing the Int8 output
 against a BF16 baseline and documenting any required `ignored_layers`.
+
+## MiniMax H3 offline INT4/INT8 checkpoints
+
+On Ascend A3 (`Ascend910C*`, `Ascend910_93*`), MiniMax H3 accepts ModelSlim
+dynamic integer component checkpoints (`W8A8_DYNAMIC` / `W4A4_DYNAMIC`) via
+`additional_config.offline_quantization` while keeping `model` pointed at the
+original partition:
+
+```python
+omni = Omni(
+    model="/path/to/original/FL2VA",
+    trust_remote_code=True,
+    quantization_config=None,
+    additional_config={
+        "offline_quantization": {
+            "components": {"transformer": "/path/to/int/transformer", "video_vae": "/path/to/int/video_vae"},
+            "execution_mode": "native_int",
+        },
+    },
+)
+```
+
+- Supported schemes: `W8A8_DYNAMIC` (`int8` `[N, K]`) and `W4A4_DYNAMIC`
+  (`int8` `[N, K]` or packed `int32`) with positive finite FP32 `weight_scale`
+  (`[N]` or `[N, 1]`). Optional `weight_offset` must be zero; static correction
+  tensors (`quant_bias`, `input_scale`, `input_offset`, `deq_scale`) are
+  rejected.
+- Keep `quantization_config=None` (`native_auto` resolves to `native_int` on
+  Ascend A3 and `native_mx` on Ascend A5; other Ascend generations such as A2
+  are rejected by the device guard). Serialized codes and FP32 scales are
+  preserved without requantization and dispatched to Ascend NPU kernels in
+  `vllm_omni/platforms/npu/quant/minimax_h3_int.py`; VAE layers are installed
+  on CPU before transfer/staging using `packed_weight` and instance-local audio
+  QKV adapters, and LoRA/HSDP/HWR/split `vae_decode` are rejected. See the
+  [MXFP8 guide](./mxfp8.md#minimax-h3-offline-mx-checkpoints) for A5.
+- Qualification status: hardware kernel and 8-die serving execution are
+  validated on Ascend A3 (`Ascend910_93*`) with vLLM 0.34.0; vLLM 0.35
+  integration is unvalidated.
