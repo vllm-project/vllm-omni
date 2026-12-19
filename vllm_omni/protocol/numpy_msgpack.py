@@ -28,6 +28,12 @@ def _pack_numpy(obj: Any) -> Any:
             b"dtype": obj.dtype.str,
             b"shape": obj.shape,
         }
+    if isinstance(obj, np.datetime64 | np.timedelta64):
+        return {
+            b"__npgeneric__": True,
+            b"data": int(obj.view("i8")),
+            b"dtype": obj.dtype.str,
+        }
     if isinstance(obj, np.generic):
         return {
             b"__npgeneric__": True,
@@ -100,6 +106,14 @@ def _decode_openpi_numpy_marker(obj: dict[Any, Any]) -> Any:
         dtype_obj = np.dtype(_decode_marker_text(dtype))
         if dtype_obj.kind in ("V", "O", "c"):
             raise ValueError(f"Unsupported dtype: {dtype_obj}")
+        if dtype_obj.kind in ("M", "m"):
+            if isinstance(data, int) and not isinstance(data, bool):
+                byteorder = dtype_obj.byteorder if dtype_obj.byteorder in ("<", ">") else "="
+                return np.asarray(data, dtype=np.dtype(f"{byteorder}i8")).view(dtype_obj)[()]
+            scalar = np.asarray(data, dtype=dtype_obj)
+            if scalar.ndim != 0:
+                raise ValueError(f"OpenPI scalar marker expects scalar data for {dtype_obj}")
+            return scalar[()]
         return dtype_obj.type(data)
 
     return _MISSING
@@ -137,10 +151,11 @@ def unpack(data: bytes) -> Any:
             raise ValueError("Robot request exceeds container element budget")
         return _unpack_numpy(value) if isinstance(value, dict) else value
 
-    def mapping(pairs: list) -> Any:
-        container(pairs)
-        result = dict(pairs)
-        if len(result) != len(pairs):
+    def mapping(pairs: Any) -> Any:
+        pair_list = list(pairs)
+        container(pair_list)
+        result = dict(pair_list)
+        if len(result) != len(pair_list):
             raise ValueError("Duplicate MessagePack map keys")
         return _unpack_numpy(result)
 

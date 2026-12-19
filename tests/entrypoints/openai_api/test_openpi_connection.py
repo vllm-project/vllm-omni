@@ -73,6 +73,54 @@ def test_pack_and_unpack_round_trip_numpy_values():
     assert decoded["nested"][0]["done"] == np.bool_(True)
 
 
+@pytest.mark.parametrize(
+    "scalar",
+    [
+        np.datetime64(123, "ns"),
+        np.datetime64("2026-01-02T03:04:05", "s"),
+        np.datetime64("NaT", "ns"),
+        np.datetime64("NaT"),
+        np.timedelta64(123, "ns"),
+        np.timedelta64(-456, "ms"),
+        np.timedelta64("NaT", "s"),
+        np.timedelta64(123),
+    ],
+)
+def test_pack_and_unpack_round_trip_temporal_numpy_scalars(scalar):
+    decoded = numpy_msgpack.unpack(numpy_msgpack.pack({"value": scalar}))["value"]
+
+    assert type(decoded) is type(scalar)
+    assert decoded.dtype == scalar.dtype
+    if np.isnat(scalar):
+        assert np.isnat(decoded)
+    else:
+        assert decoded == scalar
+
+
+def test_unpack_rejects_non_scalar_temporal_openpi_marker():
+    payload = {b"__npgeneric__": True, b"dtype": b"<M8[ns]", b"data": [1, 2]}
+    with pytest.raises(ValueError, match="scalar"):
+        numpy_msgpack._unpack_numpy(payload)
+
+
+def test_unpack_handles_generator_object_pairs_hook(monkeypatch):
+    orig_unpackb = numpy_msgpack.msgpack.unpackb
+
+    def generator_unpackb(data, object_pairs_hook=None, **kwargs):
+        def wrapped_hook(pairs):
+            return object_pairs_hook(pair for pair in pairs)
+
+        return orig_unpackb(data, object_pairs_hook=wrapped_hook, **kwargs)
+
+    monkeypatch.setattr(numpy_msgpack.msgpack, "unpackb", generator_unpackb)
+
+    payload = {"endpoint": "reset", "nested": {"step": 1}}
+    assert numpy_msgpack.unpack(numpy_msgpack.pack(payload)) == payload
+
+    with pytest.raises(ValueError, match="Duplicate MessagePack map keys"):
+        numpy_msgpack.unpack(b"\x82\xa1k\x01\xa1k\x02")
+
+
 def test_unpack_accepts_vllm_native_marker_dicts():
     action = np.asarray([[1.0, 2.0]], dtype=np.float32)
     payload = {
