@@ -334,17 +334,35 @@ def test_standalone_run_cannot_skip_a_new_runtime_gate(monkeypatch):
     runner = _runner(ControlledBackend())
     exclusive = runner._exclusive
 
-    # Register and admit after run() selects its lease but before it locks the runner.
-    def register_before_lock():
+    def register_and_prepare_before_run_locks():
         monkeypatch.setattr(runner, "_exclusive", exclusive)
         runtime.register(runner, lambda: [_tiles(1)])
         runtime.prepare()
         return exclusive()
 
-    monkeypatch.setattr(runner, "_exclusive", register_before_lock)
+    monkeypatch.setattr(runner, "_exclusive", register_and_prepare_before_run_locks)
     with pytest.raises(VaeTileAdmissionError, match="gate"):
         runner.run(_tiles(1))
     assert len(runner.run(_tiles(1))) == 1
+
+
+def test_registration_rejects_generation_change_before_binding(monkeypatch):
+    runtime = VaeTileRuntime()
+    runner = _runner(ControlledBackend())
+    attach_gate = runner.attach_gate
+
+    def invalidate_before_binding(*args, **kwargs):
+        runner.invalidate("reload")
+        attach_gate(*args, **kwargs)
+
+    monkeypatch.setattr(runner, "attach_gate", invalidate_before_binding)
+    with pytest.raises(ValueError, match="generation"):
+        runtime.register(runner, lambda: [_tiles(1)])
+    assert not runtime.has_runners
+    current = VaeTileRuntime(generation=runner.generation)
+    monkeypatch.setattr(runner, "attach_gate", attach_gate)
+    current.register(runner, lambda: [_tiles(1)])
+    assert current.has_runners
 
 
 def test_register_validates_generation_and_uniqueness():
