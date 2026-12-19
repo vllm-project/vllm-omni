@@ -165,10 +165,12 @@ CUDA context and memory the PyTorch allocator keeps reserved.
   attention backend and 0.755 to 0.941 with TORCH_SDPA; on the same pairs the
   reference against itself with and without offload ranged from 0.773 to
   byte-identical. The vLLM-Omni images were byte-identical across runs and
-  between online and offline serving. Given the reference's inputs, each stage
-  matches it: text embeddings within 0.07% relative error, the DiT velocity
-  output within 1–9% at each of the eight steps (the two attention backends
-  differ from each other by 1–4%), and the image decoder within 0.12%. The test is
+  between online and offline serving. Given the reference's inputs at each
+  stage, the text embeddings are within 0.07% relative error, the DiT velocity
+  output within 1–9% at each of the eight steps, and the image decoder within
+  0.12%. The two attention backends differ from each other by 1–4% per step;
+  at 1024×1024, step 7 is the exception, where both are 8.6% from the
+  reference for a reason not yet identified. The test is
   [`tests/e2e/accuracy/p_image_oss`](../../tests/e2e/accuracy/p_image_oss/test_diffusers_similarity.py).
 
 ## Supported features
