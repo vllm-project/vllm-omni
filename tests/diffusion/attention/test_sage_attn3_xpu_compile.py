@@ -74,7 +74,7 @@ def test_real_xpu_deepklox_sage_v3_hybrid_compile_parity(head_size, hmt):
         else:
             metadata = AttentionMetadata()
         result = impl.resolve_execution_path(context, q, k, v, metadata)
-        assert result.kernel_variant == sage._XPU_DEEPKLOX_SAGE_V3_KERNEL_VARIANT
+        assert result.kernel_variant == sage._XPU_DEEPKLOX_SAGE_V3_KERNEL_VARIANTS["hybrid"]
         assert result.requested_support(context).status is SupportStatus.SUPPORTED
         assert result.compilation_mode is CompilationMode.CUSTOM_OP
         before = [t.clone() for t in (q, k, v)]
