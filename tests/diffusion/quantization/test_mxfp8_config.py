@@ -217,6 +217,7 @@ def test_get_quant_method_unsupported_platform_raises(mocker: MockerFixture, mon
     monkeypatch.setattr(current_omni_platform, "is_npu", lambda: False)
     monkeypatch.setattr(current_omni_platform, "is_xpu", lambda: False)
     monkeypatch.setattr(current_omni_platform, "is_cuda", lambda: False)
+    monkeypatch.setattr(current_omni_platform, "is_rocm", lambda: False)
 
     with pytest.raises(NotImplementedError):
         config.get_quant_method(layer, "blocks.0.attn1.to_q")
@@ -558,3 +559,89 @@ class TestOffloadAfterQuant:
         method.process_weights_after_loading.assert_called_once_with(layer)
         assert layer._already_called_process_weights_after_loading
         assert moved_to == []
+
+
+class TestROCmMXFP8Dispatch:
+    """CPU unit tests for AMD ROCm MXFP8 config dispatch and capability checks."""
+
+    def test_get_quant_method_online_rocm_gfx950(self, mocker: MockerFixture, monkeypatch: pytest.MonkeyPatch):
+        from types import SimpleNamespace
+
+        import vllm_omni.quantization.mxfp8_rocm as mxfp8_rocm
+        from vllm_omni.quantization.mxfp8_config import DiffusionMXFP8Config, VllmMxfp8OnlineLinearMethod
+
+        monkeypatch.setattr(current_omni_platform, "is_npu", lambda: False)
+        monkeypatch.setattr(current_omni_platform, "is_xpu", lambda: False)
+        monkeypatch.setattr(current_omni_platform, "is_cuda", lambda: False)
+        monkeypatch.setattr(current_omni_platform, "is_rocm", lambda: True)
+
+        fake_platform = SimpleNamespace(
+            is_rocm=lambda: True,
+            get_device_capability=lambda: SimpleNamespace(to_int=lambda: 95),
+        )
+        monkeypatch.setattr(mxfp8_rocm, "current_platform", fake_platform)
+        monkeypatch.setattr(VllmMxfp8OnlineLinearMethod, "__init__", lambda self: None)
+
+        layer = mocker.Mock(spec=LinearBase)
+        method = DiffusionMXFP8Config(is_checkpoint_mxfp8_serialized=False).get_quant_method(
+            layer, "blocks.0.attn1.to_q"
+        )
+        assert isinstance(method, mxfp8_rocm.ROCmMxfp8OnlineLinearMethod)
+
+    def test_get_quant_method_online_rocm_rejects_pre_cdna4(
+        self, mocker: MockerFixture, monkeypatch: pytest.MonkeyPatch
+    ):
+        from types import SimpleNamespace
+
+        import vllm_omni.quantization.mxfp8_rocm as mxfp8_rocm
+        from vllm_omni.quantization.mxfp8_config import DiffusionMXFP8Config
+
+        monkeypatch.setattr(current_omni_platform, "is_npu", lambda: False)
+        monkeypatch.setattr(current_omni_platform, "is_xpu", lambda: False)
+        monkeypatch.setattr(current_omni_platform, "is_cuda", lambda: False)
+        monkeypatch.setattr(current_omni_platform, "is_rocm", lambda: True)
+
+        fake_platform = SimpleNamespace(
+            is_rocm=lambda: True,
+            get_device_capability=lambda: SimpleNamespace(to_int=lambda: 94),
+        )
+        monkeypatch.setattr(mxfp8_rocm, "current_platform", fake_platform)
+
+        layer = mocker.Mock(spec=LinearBase)
+        with pytest.raises(NotImplementedError, match="CDNA4"):
+            DiffusionMXFP8Config(is_checkpoint_mxfp8_serialized=False).get_quant_method(layer, "blocks.0.attn1.to_q")
+
+    def test_get_quant_method_offline_rocm_raises(self, mocker: MockerFixture, monkeypatch: pytest.MonkeyPatch):
+        from vllm_omni.quantization.mxfp8_config import DiffusionMXFP8Config
+
+        monkeypatch.setattr(current_omni_platform, "is_npu", lambda: False)
+        monkeypatch.setattr(current_omni_platform, "is_xpu", lambda: False)
+        monkeypatch.setattr(current_omni_platform, "is_cuda", lambda: False)
+        monkeypatch.setattr(current_omni_platform, "is_rocm", lambda: True)
+
+        layer = mocker.Mock(spec=LinearBase)
+        with pytest.raises(NotImplementedError, match="Native MXFP8 offline mode is not supported on ROCm"):
+            DiffusionMXFP8Config(is_checkpoint_mxfp8_serialized=True).get_quant_method(layer, "blocks.0.attn1.to_q")
+
+    def test_get_quant_method_online_moe_rocm(self, mocker: MockerFixture, monkeypatch: pytest.MonkeyPatch):
+        from vllm.model_executor.layers.fused_moe import RoutedExperts
+
+        import vllm_omni.quantization.mxfp8_config as mxfp8_config
+
+        calls: list[dict] = []
+        sentinel = object()
+
+        def fake_moe_method(**kwargs):
+            calls.append(kwargs)
+            return sentinel
+
+        monkeypatch.setattr(mxfp8_config, "VllmMxfp8OnlineMoEMethod", fake_moe_method)
+        monkeypatch.setattr(current_omni_platform, "is_npu", lambda: False)
+        monkeypatch.setattr(current_omni_platform, "is_xpu", lambda: False)
+        monkeypatch.setattr(current_omni_platform, "is_rocm", lambda: True)
+
+        layer = mocker.Mock(spec=RoutedExperts)
+        layer.moe_config = object()
+        method = mxfp8_config.DiffusionMXFP8Config().get_quant_method(layer, "model.layers.0.mlp.experts")
+        assert method is sentinel
+        assert calls == [{"moe": layer.moe_config}]
