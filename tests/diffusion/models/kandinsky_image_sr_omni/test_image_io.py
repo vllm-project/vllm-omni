@@ -175,8 +175,13 @@ def test_accepts_hwc_uint8_and_chw_float():
 
 @pytest.mark.parametrize(
     "view",
-    [lambda pixels: pixels[:, ::-1], lambda pixels: pixels[::-1], lambda pixels: pixels[..., ::-1]],
-    ids=["flipped_horizontally", "flipped_vertically", "bgr_to_rgb"],
+    [
+        pytest.param(lambda pixels: pixels[:, ::-1], id="flipped_horizontally"),
+        pytest.param(lambda pixels: pixels[::-1], id="flipped_vertically"),
+        pytest.param(lambda pixels: pixels[..., ::-1], id="bgr_to_rgb"),
+        pytest.param(lambda pixels: pixels[:1][::-1], id="single_row"),
+        pytest.param(lambda pixels: pixels[:, :1].copy()[:, ::-1], id="single_column"),
+    ],
 )
 def test_negative_stride_array_matches_its_copy(view):
     """A flipped view, such as OpenCV's ``bgr[..., ::-1]``, gives exactly what a copy of its pixels gives."""

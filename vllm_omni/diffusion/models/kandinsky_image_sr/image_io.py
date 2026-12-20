@@ -82,8 +82,9 @@ def to_srgb(image: Image.Image) -> Image.Image:
 def image_to_tensor(image: Image.Image | np.ndarray | torch.Tensor) -> torch.Tensor:
     """Convert a PIL image, an RGB array or an RGB tensor to a ``(1, 3, H, W)`` float32 CPU tensor in [0, 1].
 
-    PIL images go through :func:`to_srgb`. Arrays may be HWC or CHW, in any memory layout; uint8 values are divided
-    by 255.
+    PIL images go through :func:`to_srgb`. Arrays may be HWC or CHW. A flipped axis of length one can have a
+    negative stride even in a C-contiguous array. PyTorch rejects negative strides, so only C-contiguous arrays
+    with nonnegative strides go directly to ``torch.from_numpy``. uint8 values are divided by 255.
 
     Raises:
         TypeError: for any other input, including file paths.
@@ -93,9 +94,9 @@ def image_to_tensor(image: Image.Image | np.ndarray | torch.Tensor) -> torch.Ten
         array = np.asarray(to_srgb(image), dtype=np.float32) / 255.0
         return torch.from_numpy(array.copy()).permute(2, 0, 1).unsqueeze(0)
     if isinstance(image, np.ndarray):
-        # torch.from_numpy rejects negative strides, such as a flipped view (OpenCV's bgr[..., ::-1]); a C-contiguous
-        # array is returned as it is, without a copy.
-        tensor = torch.from_numpy(np.ascontiguousarray(image))
+        if not image.flags.c_contiguous or any(stride < 0 for stride in image.strides):
+            image = image.copy(order="C")
+        tensor = torch.from_numpy(image)
         if tensor.ndim == 3 and tensor.shape[-1] == 3:
             tensor = tensor.permute(2, 0, 1)
         if tensor.ndim == 3:
