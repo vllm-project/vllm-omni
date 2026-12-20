@@ -29,6 +29,7 @@ from vllm_omni.model_executor.models.qwen3_omni.duplex.history_state import (
     is_camera_observation,
 )
 
+HISTORY_MIGRATION_GUIDE = "docs/design/fullduplex.md#migrating-qwen-history-settings"
 FULL_HISTORY_POLICY = "full_history"
 DEFAULT_HISTORY_POLICY = FULL_HISTORY_POLICY
 RECENT_MESSAGE_WINDOW = 16
@@ -570,7 +571,10 @@ def load_history_policy(name: str) -> QwenHistoryPolicy:
         return IncrementalHistoryPolicy()
     module, separator, attribute = name.partition(":")
     if not separator:
-        raise ValueError("history policy must be full_history, recent, incremental, or module:Class")
+        raise ValueError(
+            f"Unknown history policy {name!r}. Choose full_history, recent, incremental, or module:Class. "
+            f"See {HISTORY_MIGRATION_GUIDE}."
+        )
     policy = getattr(importlib.import_module(module), attribute)()
     if not isinstance(policy, QwenHistoryPolicy):
         raise TypeError("history policy must inherit QwenHistoryPolicy and implement all four policy methods")

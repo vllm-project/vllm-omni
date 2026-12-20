@@ -262,6 +262,7 @@ turns in batches of up to eight messages. Media pressure can trigger earlier
 work. Standalone camera frames can be summarized before the first question.
 Clients can continue sending ordinary image items without timestamps.
 
+For existing deployments, check the [migration table](#migrating-qwen-history-settings).
 For longer video sessions see the [continuous video overlay](#continuous-video-overlay).
 The server keeps the original Session items so that edits and deletions can
 invalidate summaries. Size Session storage for the full recording.
@@ -501,6 +502,32 @@ The default compression prompt separates role labels from source text. For
 images, it requests observable content even without a stated user preference
 and combines repeated observations across frames into one memory.
 
+### Migrating Qwen history settings
+
+Update existing `duplex_session.model_custom_options` overlays before starting
+the server. Qwen rejects removed names during server configuration, even
+for an `incremental` overlay that only sets `summary_tokens`.
+
+| Previous setting | Migration |
+| --- | --- |
+| `history_policy: bounded_recent` | No direct replacement. Choose a [supported policy](#experimental-qwen-history-policy) based on its retention and overflow behavior. |
+| `history_limits.max_context_tokens` | Remove this key. There is no separate history cap. Stage 0 `max_model_len` applies to the entire Thinker stage. |
+| `history_limits.recent_tokens` | Use `compression_trigger_tokens` for the unsummarized input threshold. |
+| `history_limits.chunk_tokens` | Use `dialogue_input_tokens_per_summary` for the dialogue batch size. |
+| `history_limits.summary_tokens` | Set both `max_dialogue_summary_tokens` and `max_visual_summary_tokens` to preserve the old output caps. |
+| `history_limits.visual_chunk_images` | Use `max_images_per_summary`. The default changed from 8 to 100. |
+| `history_limits.visual_mid_group` | Use `visual_summaries_per_merge`. |
+| `history_limits.visual_max_long` | Use `max_long_term_visual_summaries`. |
+
+The [migrated token example](#dialogue-and-visual-summary-limits) keeps both
+512-token output caps and the old eight-frame batch size. The optional
+`summary_target_tokens` only guides the dialogue prompt and must be below the
+dialogue cap.
+
+If the old history cap was 16384 with a 65536-token Thinker, removing it
+raises the effective limit to 65536. Set stage 0 `max_model_len` to 16384
+only if the lower limit should apply to the whole stage.
+
 ### Continuous video overlay
 
 For ten minutes at one frame per second, allow at least 600 stored images.
@@ -599,6 +626,8 @@ duplex_session:
       compression_trigger_tokens: 6000
       dialogue_input_tokens_per_summary: 2000
       max_dialogue_summary_tokens: 512
+      max_visual_summary_tokens: 512
+      max_images_per_summary: 8
 ```
 
 `max_dialogue_summary_tokens` limits dialogue and audio summary output
@@ -651,13 +680,13 @@ A length rejection feeds back into the next compression attempt. Visual retries
 use a smaller source prefix, retaining the other frames for later work. Both
 visual and dialogue retries increase repetition penalty by 0.05 per rejection,
 starting from at least 1.0. The changed attempt gets a fresh scheduling identity.
-Visual merges can shrink to one note. After eight consecutive length
-rejections, Qwen promotes the oldest validated note in the failed merge
-to long-term memory unchanged so later frames can progress. When a single
-note needs a reduced output reservation, empty or otherwise invalid
-completions also count toward the eight attempts. Other exhausted sources
-remain stalled until they change. Their original evidence and previous valid
-memory remain available.
+Visual merges can shrink to one note. Empty and otherwise invalid merge
+outputs, including bare timestamps, count toward the same eight attempts as
+truncated outputs, even with the full output budget. On the eighth rejection,
+Qwen promotes the oldest validated note unchanged to long-term memory so
+later frames can progress. Other exhausted sources remain stalled until they
+change. Their original evidence and previous valid memory remain available.
+
 Dialogue failure feedback records the full public source references of the
 failed batch. Editing or deleting any captured source clears that feedback at
 history reconciliation; an unrelated append after the captured prefix does not

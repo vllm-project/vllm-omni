@@ -7,7 +7,7 @@ from __future__ import annotations
 import asyncio
 from binascii import Error as Base64DecodeError
 from collections.abc import Callable, Hashable, Mapping, Sequence
-from dataclasses import replace
+from dataclasses import fields, replace
 from enum import Enum, auto
 from typing import TYPE_CHECKING, ParamSpec, TypeVar
 
@@ -28,6 +28,7 @@ from vllm_omni.engine.duplex.session.visual_history import VisualWork
 from vllm_omni.engine.duplex.text_folding import fit_text_excerpt
 from vllm_omni.engine.duplex.visual_memory import EncodedVisualImage
 from vllm_omni.model_executor.models.qwen3_omni.duplex.history_policy import (
+    HISTORY_MIGRATION_GUIDE,
     HistoryLimits,
     TokenWindow,
     audio_pressure_cutoff,
@@ -100,6 +101,12 @@ class QwenHistoryRuntime:
         self.camera_timestamps = camera_timestamps
         self.policy = load_history_policy(name)
         self.behavior = self.policy.behavior
+        unknown = options.keys() - {field.name for field in fields(HistoryLimits)}
+        if unknown:
+            raise DuplexRuntimeConfigError(
+                f"Unknown Qwen history_limits keys {', '.join(sorted(map(repr, unknown)))}. "
+                f"Update the deployment overlay using {HISTORY_MIGRATION_GUIDE}."
+            )
         self.limits = HistoryLimits(**options)
         self.processor: ProcessorMixin | None = None
         self.max_model_len = 0
@@ -1297,18 +1304,7 @@ class QwenHistoryRuntime:
                 if published and isinstance(work, HistoryWork) and work.complete:
                     logger.info("Qwen history committed summary processed=%d", state.processed)
                 return published
-        # Even an immediate EOS can exhaust a small consolidation budget.
-        # Invalid completions share the same retry limit as truncated ones.
-        output_limit = getattr(request.sampling_params, "max_tokens", None)
-        reduced_note = (
-            isinstance(work, VisualWork)
-            and work.source is not None
-            and work.source.kind == "long"
-            and len(work.source.covered_ids) == 1
-            and output_limit is not None
-            and output_limit < self.limits.max_visual_summary_tokens
-        )
-        if truncated or reduced_note:
+        if truncated or (isinstance(work, VisualWork) and work.source is not None and work.source.kind == "long"):
             self._record_retry(state, work)
         state.counts["rejected_summaries"] += 1
         return False

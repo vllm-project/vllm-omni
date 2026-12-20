@@ -105,6 +105,23 @@ def turn(width):
     ]
 
 
+@pytest.mark.parametrize(
+    "options, key",
+    [
+        ("history_policy: bounded_recent", "bounded_recent"),
+        ("history_policy: incremental, history_limits: {recent_tokens: 6000, summary_tokens: 512}", "summary_tokens"),
+    ],
+)
+def test_old_history_overlay_points_to_migration(tmp_path, options, key):
+    config_path = tmp_path / "old.yaml"
+    base = Path(__file__).resolve().parents[4] / "vllm_omni/deploy/qwen3_omni_duplex.yaml"
+    config_path.write_text(f"base_config: {base}\nduplex_session:\n  model_custom_options: {{{options}}}\n")
+    deploy = load_deploy_config(config_path)
+    plugin = Qwen3OmniDuplexPlugin(lambda *args: "")
+    with pytest.raises(ValueError, match=rf"{key}.*fullduplex.md#migrating-qwen-history-settings"):
+        plugin.configure_server(deploy.duplex_session)
+
+
 @pytest.mark.asyncio
 async def test_deployment_overlay_loads_token_targets_into_compression(tmp_path):
     config_path = tmp_path / "tokens.yaml"
