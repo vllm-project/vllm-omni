@@ -33,7 +33,7 @@ except ModuleNotFoundError:
 
 from tests.core.test_prefix_cache import FakeNewReq, FakeSchedOut, FakeView
 from vllm_omni.core.prefix_cache.adapter import PrefixCacheSchedulerAdapter, PrefixCacheStep, PrefixCacheWriteLayout
-from vllm_omni.core.prefix_cache.interface import PrefixCacheConfig, StageCacheOutputs
+from vllm_omni.core.prefix_cache.interface import ModelCachePolicy, PrefixCacheConfig, StageCacheOutputs
 from vllm_omni.core.prefix_cache.manager import OmniPrefixCacheManager
 from vllm_omni.core.prefix_cache.runner_mixin import PrefixCacheRunnerMixin
 
@@ -54,24 +54,24 @@ def _patch_pp(monkeypatch, is_last: bool) -> None:
 def _full_attention_groups():
     """A single-group config that passes check_prefix_cache_kv_groups.
 
-    Real FullAttentionSpec when vllm is installed; otherwise a stand-in
+    Real AttentionSpec when vllm is installed; otherwise a stand-in
     registered under the import path the check resolves at call time.
     """
     try:
-        from vllm.v1.kv_cache_interface import FullAttentionSpec
+        from vllm.v1.kv_cache_interface import AttentionSpec
     except ModuleNotFoundError:
         iface = sys.modules.get("vllm.v1.kv_cache_interface")
         if iface is None:
             iface = ModuleType("vllm.v1.kv_cache_interface")
 
-            class _FullAttentionSpecStub:
+            class _AttentionSpecStub:
                 pass
 
-            setattr(iface, "FullAttentionSpec", _FullAttentionSpecStub)
+            setattr(iface, "AttentionSpec", _AttentionSpecStub)
             sys.modules["vllm.v1"] = ModuleType("vllm.v1")
             sys.modules["vllm.v1.kv_cache_interface"] = iface
-        FullAttentionSpec = getattr(iface, "FullAttentionSpec")
-    return [SimpleNamespace(kv_cache_spec=FullAttentionSpec.__new__(FullAttentionSpec))]
+        AttentionSpec = getattr(iface, "AttentionSpec")
+    return [SimpleNamespace(kv_cache_spec=AttentionSpec.__new__(AttentionSpec))]
 
 
 class _FakeBlockTables:
@@ -384,6 +384,38 @@ def decode_runners(monkeypatch):
 
 def _expect_decode_hit(req_id, positions, tail):
     return torch.stack([_decode_row(req_id, p) for p in positions] + [_decode_row(*tail)])
+
+
+def test_decode_batching_caches_capture_only_policy(decode_runners):
+    r = decode_runners()
+    r._omni_cache_policy = ModelCachePolicy(needs_full_hidden_states=False)
+    r.omni_prefix_cache.register_policy(r._omni_cache_policy)
+    for pos in range(8):
+        r.step(
+            {"a": (A_BLOCKS, pos, 1)},
+            new=["a"] if pos == 0 else (),
+            mm={"hidden_states.layer_0": torch.full((1, DECODE_WIDTH), float(pos))},
+        )
+    _, (hidden, mm) = r.step(
+        {"b": (A_BLOCKS, 8, 1)},
+        new=["b"],
+        hits={"b": 8},
+        finished=["a"],
+        mm={"hidden_states.layer_0": torch.full((1, DECODE_WIDTH), 8.0)},
+    )
+    assert hidden is None
+    assert torch.equal(mm["hidden_states.layer_0"]["b"], torch.arange(9.0)[:, None].expand(9, DECODE_WIDTH))
+
+
+def test_decode_step_without_cache_rows_takes_the_ordinary_save(decode_runners):
+    r = decode_runners()
+    r._omni_cache_policy = ModelCachePolicy(needs_full_hidden_states=False)
+    r.omni_prefix_cache.register_policy(r._omni_cache_policy)
+    r.step({"a": (A_BLOCKS, 0, 1)}, new=["a"])
+    for pos in range(1, 4):
+        r.step({"a": (A_BLOCKS, pos, 1)})
+        assert r._prefix_cache_decode_steps == []
+    assert r.save_sizes == [1, 1, 1, 1]
 
 
 @pytest.mark.parametrize(

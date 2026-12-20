@@ -25,10 +25,10 @@ from vllm_omni.lora.layers import (
 
 MOE_LORA_UNAVAILABLE_ERROR = (
     "MoE LoRA is unavailable because its token capacity was not configured. "
-    "Online MXFP4 and ModelOpt NVFP4 disable MoE LoRA when no startup `lora_path` "
-    "is set so they can use the native expert kernel. Set `lora_path` at startup, "
-    "or `moe_backend: marlin` on CUDA, to enable MoE adapters; "
-    "request-time MoE adapters cannot use the native path."
+    "Diffusion MoE keeps LoRA off by default so native expert kernels stay "
+    "eligible. Set a startup `lora_path` (required on XPU). On other platforms, "
+    "you can also pass `--enable-moe-lora` or set `enable_moe_lora: true` "
+    "before model load to serve expert adapters."
 )
 
 
@@ -325,6 +325,21 @@ def from_layer(
         if instance is not None:
             return instance
 
+    lora_cls = select_linear_lora_wrapper(layer, lora_config, packed_modules_list, model_config)
+    if lora_cls is None:
+        return layer
+    instance = lora_cls(layer)
+    instance.create_lora_weights(max_loras, lora_config, model_config)
+    return instance
+
+
+def select_linear_lora_wrapper(
+    layer: nn.Module,
+    lora_config: LoRAConfig,
+    packed_modules_list: list[str],
+    model_config: PretrainedConfig | None = None,
+) -> type | None:
+    """Resolve the standard linear wrapper without constructing it."""
     lora_classes = [
         OmniMergedQKVParallelLinearWithLoRA,
         OmniQKVParallelLinearWithLoRA,
@@ -341,11 +356,8 @@ def from_layer(
             packed_modules_list=packed_modules_list,
             model_config=model_config,
         ):
-            instance = lora_cls(layer)  # type: ignore[arg-type]
-            instance.create_lora_weights(max_loras, lora_config, model_config)
-            return instance
-
-    return layer
+            return lora_cls
+    return None
 
 
 # Compatibility with the former diffusion-only utility path.

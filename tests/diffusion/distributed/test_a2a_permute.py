@@ -39,10 +39,12 @@ def test_workspace_reuses_peak_capacity_across_shapes(monkeypatch) -> None:
     allocations: list[_FakeAllocation] = []
     all_reduce_calls: list[object] = []
     synchronize_calls: list[torch.device] = []
+    events: list[object] = []
+    capturing = [False]
     stream_id = [1]
     a2a_permute._SYMM_WORKSPACES.clear()
 
-    monkeypatch.setattr(a2a_permute.torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(a2a_permute.torch.cuda, "is_current_stream_capturing", lambda: capturing[0])
     monkeypatch.setattr(
         a2a_permute.torch.cuda,
         "current_stream",
@@ -60,11 +62,13 @@ def test_workspace_reuses_peak_capacity_across_shapes(monkeypatch) -> None:
         "synchronize",
         lambda device: synchronize_calls.append(device),
     )
+    monkeypatch.setattr(a2a_permute.torch.accelerator, "empty_cache", lambda: events.append("empty_cache"))
 
     def empty(size, *, dtype, device):
         assert dtype == torch.uint8
         allocation = _FakeAllocation(size=size, device=torch.device(device))
         allocations.append(allocation)
+        events.append(("alloc", size))
         return allocation
 
     monkeypatch.setattr(
@@ -88,9 +92,16 @@ def test_workspace_reuses_peak_capacity_across_shapes(monkeypatch) -> None:
     assert smaller[0] is first[0]
     assert larger[0].size == 24
     assert [allocation.size for allocation in allocations] == [12, 24]
+    assert events == ["empty_cache", ("alloc", 12), "empty_cache", ("alloc", 24)]
     assert len(a2a_permute._SYMM_WORKSPACES) == 1
     assert len(all_reduce_calls) == 1
     assert synchronize_calls == [device, device]
+
+    capturing[0] = True
+    with pytest.raises(RuntimeError, match="during CUDA graph capture"):
+        a2a_permute._get_symm_buffer((8, 3), torch.float16, device, "group")
+    assert events == ["empty_cache", ("alloc", 12), "empty_cache", ("alloc", 24)]
+    capturing[0] = False
 
     stream_id[0] = 2
     with pytest.raises(RuntimeError, match="single CUDA stream"):
