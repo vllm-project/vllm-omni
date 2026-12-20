@@ -143,8 +143,8 @@ def _snapshot_linear():
     return layer
 
 
-@pytest.mark.parametrize("rank", [1, 2])
-def test_runtime_adapter_round_trip_preserves_installed_factors(monkeypatch, rank):
+@pytest.mark.parametrize(("default_rank", "rank"), [(1, 1), (2, 2), (2, 4)])
+def test_runtime_adapter_round_trip_preserves_installed_factors(monkeypatch, default_rank, rank):
     import vllm_omni.lora.manager as manager_mod
 
     monkeypatch.setattr(manager_mod, "BaseLayerWithLoRA", _DummyBaseLayerWithLoRA)
@@ -168,7 +168,7 @@ def test_runtime_adapter_round_trip_preserves_installed_factors(monkeypatch, ran
         lora_a=torch.arange(4 * rank, dtype=torch.bfloat16).reshape(rank, 4),
         lora_b=torch.arange(4 * rank, dtype=torch.bfloat16).reshape(rank, 4).T,
     ).optimize()
-    source._registered_adapters[7] = LoRAModel(7, rank, {weights.module_name: weights})
+    source._registered_adapters[7] = LoRAModel(7, default_rank, {weights.module_name: weights})
     expected = source.runtime_adapter_fingerprint(7)
     payload = source.export_runtime_adapter(7, max_bytes=4096)
     with pytest.raises(ValueError, match="byte budget"):
@@ -179,8 +179,15 @@ def test_runtime_adapter_round_trip_preserves_installed_factors(monkeypatch, ran
     with pytest.raises(ValueError, match="format"):
         target.restore_runtime_adapter(manager_mod.msgspec.msgpack.encode(envelope), max_bytes=4096)
 
+    if rank > default_rank:
+        envelope.update(format="runtime-lora-v1", rank=default_rank)
+        with pytest.raises(ValueError, match="rank"):
+            target.restore_runtime_adapter(manager_mod.msgspec.msgpack.encode(envelope), max_bytes=4096)
+        make_wrapper.assert_not_called()
+
     assert target.restore_runtime_adapter(payload, max_bytes=4096)
     assert target.restore_runtime_adapter(payload, max_bytes=4096)
+    assert target._max_lora_rank >= rank
     assert target.runtime_adapter_fingerprint(7) == expected
 
     snapshot = manager_mod.msgspec.msgpack.decode(payload, type=manager_mod._RuntimeAdapterSnapshot)
@@ -228,11 +235,10 @@ def test_runtime_adapter_round_trip_preserves_installed_factors(monkeypatch, ran
     assert target._max_lora_rank == max_rank
     assert target.pipeline.transformer.bar is new_layer
 
-    for model_rank, inputs, outputs, scale, error in [
-        (rank - 1, 4, 4, 1, "rank"),
-        (rank, 3, 4, 1, "factor shapes"),
-        (rank, 4, 3, 1, "factor shapes"),
-        (rank, 4, 4, 2, "scaling"),
+    for inputs, outputs, scale, error in [
+        (3, 4, 1, "factor shapes"),
+        (4, 3, 1, "factor shapes"),
+        (4, 4, 2, "scaling"),
     ]:
         name = "transformer.bar"
         invalid_weight = LoRALayerWeights(
@@ -243,7 +249,7 @@ def test_runtime_adapter_round_trip_preserves_installed_factors(monkeypatch, ran
             torch.ones(outputs, rank, dtype=torch.bfloat16),
             scaling=scale,
         )
-        source._registered_adapters[8] = LoRAModel(8, model_rank, {name: invalid_weight})
+        source._registered_adapters[8] = LoRAModel(8, rank, {name: invalid_weight})
         with pytest.raises(ValueError, match=error):
             target.restore_runtime_adapter(source.export_runtime_adapter(8, max_bytes=4096), max_bytes=4096)
         assert target.list_adapters() == [7]
@@ -2942,8 +2948,8 @@ def test_failed_installation_keeps_earlier_wrappers_at_their_rank(monkeypatch):
     assert manager._active_adapter_id is None
 
 
-@pytest.mark.parametrize("tensor_request", [False, True])
-def test_optional_load_validator_precedes_parsing_and_cache_eviction(monkeypatch, tensor_request):
+@pytest.mark.parametrize("source", ["path", "tensor", "snapshot"])
+def test_optional_load_validator_precedes_parsing_and_cache_eviction(monkeypatch, source):
     from vllm_omni.lora.request import TensorLoRARequest
 
     pipeline = _DummyPipeline()
@@ -2957,9 +2963,12 @@ def test_optional_load_validator_precedes_parsing_and_cache_eviction(monkeypatch
         raise ValueError("model disallows this adapter")
 
     pipeline._validate_diffusion_lora_load = reject_load
-    request_type = TensorLoRARequest if tensor_request else LoRARequest
     with pytest.raises(ValueError, match="model disallows this adapter"):
-        manager.add_adapter(request_type("rejected", 8, "/unused"))
+        if source == "snapshot":
+            manager.restore_runtime_adapter(b"invalid", max_bytes=4096)
+        else:
+            request_type = TensorLoRARequest if source == "tensor" else LoRARequest
+            manager.add_adapter(request_type("rejected", 8, "/unused"))
     assert manager._registered_adapters == {7: previous}
     assert manager._active_adapter_id is None
     assert not manager._lora_modules

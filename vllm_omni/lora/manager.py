@@ -881,13 +881,16 @@ class LoRAManager:
         """
         return round_lora_scale(lora_scale)
 
+    def _validate_pipeline_lora_load(self) -> None:
+        load_validator = getattr(self.pipeline, "_validate_diffusion_lora_load", None)
+        if callable(load_validator):
+            load_validator()
+
     def _load_adapter(
         self,
         lora_request: LoRARequest,
     ) -> tuple[LoRAModel, PEFTHelper]:
-        load_validator = getattr(self.pipeline, "_validate_diffusion_lora_load", None)
-        if callable(load_validator):
-            load_validator()
+        self._validate_pipeline_lora_load()
         if not self._expected_lora_modules:
             raise ValueError("No supported LoRA modules found in the pipeline.")
 
@@ -2163,6 +2166,7 @@ class LoRAManager:
         if model is None or not model.loras or model.modules_to_save:
             raise ValueError("Adapter persistence requires an installed A/B-only runtime LoRA")
         factors = {}
+        max_rank = model.rank
         remaining = max_bytes
         for name, weights in model.loras.items():
             a, b = weights.lora_a, weights.lora_b
@@ -2171,10 +2175,11 @@ class LoRAManager:
             remaining -= a.nbytes + b.nbytes
             if remaining < 0:
                 raise ValueError("Runtime adapter snapshot exceeds its byte budget")
+            max_rank = max(max_rank, weights.rank)
             factors[name] = (weights.rank, weights.lora_alpha, weights.scaling, a, b)
         envelope = _RuntimeAdapterSnapshot(
             adapter_id,
-            model.rank,
+            max_rank,
             self._fingerprint_runtime_adapter(model),
             OmniMsgpackEncoder().encode(factors),
             "runtime-lora-v1",
@@ -2189,6 +2194,7 @@ class LoRAManager:
         from vllm_omni.distributed.omni_connectors.utils.serialization import OmniMsgpackDecoder
 
         self.installed_runtime_adapter(None)
+        self._validate_pipeline_lora_load()
         if not 0 < len(payload) <= max_bytes:
             raise ValueError("Runtime adapter snapshot exceeds its byte budget")
         snapshot: _RuntimeAdapterSnapshot = msgspec.msgpack.decode(payload, type=_RuntimeAdapterSnapshot)
