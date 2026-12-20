@@ -1,6 +1,6 @@
 {
   "status": "unselected",
-  "calibration_notes": "No accuracy floors have been selected. One H100 run of this test measured SSIM 0.884 / PSNR 22.8 dB. A rounding-only change inside the reference (its AdaLN modulation and gated residual adds in float32, as vLLM-Omni computes them) moves the reference by a similar amount on this image: SSIM 0.853 and 0.869 in two runs. Given the reference's inputs at each stage: text embeddings 0.07%, DiT velocity output 1-8% per step (the reference against its float32 variant: 1-6%) except step 7 at 1024 (8.6%, cause not yet identified), VAE decode 0.12% relative error. Collect repeated default-configuration H100 runs before enabling P_IMAGE_CALIBRATE=0.",
+  "calibration_notes": "No accuracy floors have been selected. One H100 run of this test measured SSIM 0.884 / PSNR 22.8 dB. A rounding-only change inside the reference (its AdaLN modulation and gated residual adds in float32, as vLLM-Omni computes them) moves the reference by a similar amount on this image: SSIM 0.853 to 0.869 over three runs. Given the reference's inputs at each stage: text embeddings 0.07%, DiT velocity output 1-8% per step (the reference against its float32 variant: 1-6%) except step 7 at 1024 (8.6%, cause not yet identified), VAE decode 0.12% relative error. Collect repeated default-configuration H100 runs before enabling P_IMAGE_CALIBRATE=0.",
   "t2i": {
     "default": {"ssim": null, "psnr": null},
     "H100": {"ssim": null, "psnr": null}
