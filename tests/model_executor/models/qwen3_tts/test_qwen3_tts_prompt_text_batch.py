@@ -247,7 +247,7 @@ def test_streaming_custom_voice_prompt_cache_fast_path_and_cross_mode_parity():
         assert out3[2:] == (None, None)
 
 
-@hardware_test(res={"cuda": ["L4", "H100", "H200"], "rocm": "MI325"})
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"})
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 @pytest.mark.parametrize("allow_table", [False, True])
 @torch.inference_mode()
