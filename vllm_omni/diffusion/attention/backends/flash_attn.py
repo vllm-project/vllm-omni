@@ -3,7 +3,7 @@
 
 import os
 from collections.abc import Callable
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from functools import cache, partial
 from importlib.metadata import version
 from typing import NamedTuple
@@ -1773,6 +1773,9 @@ class FlashAttentionImpl(AttentionImpl[AttentionMetadata]):
         _, seq_k = resolved
         used_k = seq_k[0]  # real document length (first cumulative end)
 
+        key = key[:, :used_k]
+        value = value[:, :used_k]
+
         from mindiesd import attention_forward
 
         input_scale_raw = extra.get("laser_input_scale")
@@ -1785,8 +1788,8 @@ class FlashAttentionImpl(AttentionImpl[AttentionMetadata]):
 
         fast_out = self._try_direct_laser_attention_npu(
             query,
-            key[:, :used_k],
-            value[:, :used_k],
+            key,
+            value,
             scale=scale,
             input_scale=input_scale,
         )
@@ -1797,8 +1800,6 @@ class FlashAttentionImpl(AttentionImpl[AttentionMetadata]):
         # selects the op-internal layout and laser only supports BNSD, so do
         # NOT forward the model's qkv_layout ("BSND" for MiniMax-H3) here.
         layout = "BNSD"
-        key = key[:, :used_k]
-        value = value[:, :used_k]
 
         if preserve_input_range:
             query = query / input_scale
@@ -1830,31 +1831,33 @@ class FlashAttentionImpl(AttentionImpl[AttentionMetadata]):
         scale: float,
         input_scale: float,
     ) -> torch.Tensor | None:
-        """Direct Ascend LaserAttention fast path using reusable padded BNSD buffers.
+        """Direct Ascend LaserAttention fast path using shared padded BNSD buffers.
 
         Eliminates per-call ``torch.cat`` 256-alignment padding allocations and
         intermediate scaled Q/K/V allocations by writing scaled/transposed Q/K/V
-        directly into reusable 256-aligned BNSD scratch buffers before invoking
-        ``mindiesd.layers._custom_ops.laser_attention``.
+        directly into a single shared per-(device, stream) 256-aligned BNSD
+        scratch entry before invoking ``mindiesd.layers._custom_ops.laser_attention``.
 
-        When ``query``/``key`` are BF16 and ``value`` is FP16, the Ascend
-        LaserAttention custom op returns BF16 directly (matching
-        ``AscendLaserAttention.la_postprocess_output`` where
-        ``dtype == attention_out.dtype`` skips the FP16 cast). If the op ever
-        returns a different dtype, this helper preserves the original
-        ``to(float16).to(query.dtype)`` cast ordering before post-scaling.
-
-        Returns ``None`` to fall back to ``mindiesd.attention_forward`` whenever
-        LaserAttention is not selected, the platform is A5, shapes/dtypes do not
-        match, or no padding/scaling work would be saved.
+        Allocates ``q_buf`` at ``align256(seq_q)`` and ``k_buf``/``v_buf`` at
+        ``align256(seq_k)`` independently so ``pre_tokens`` always masks the exact
+        padded K tail even when ``seq_q != seq_k``. Preserves the original
+        ``to(float16).to(query.dtype)`` cast ordering before post-scaling when
+        ``out_raw.dtype != query.dtype``.
         """
         if os.environ.get("MINDIE_SD_FA_TYPE", "") != "ascend_laser_attention":
             return None
         if (
             query.ndim != 4
+            or key.ndim != 4
             or query.shape[0] != 1
+            or key.shape[0] != 1
             or query.dtype != torch.bfloat16
+            or key.dtype != query.dtype
+            or value.dtype != query.dtype
+            or key.device != query.device
+            or value.device != query.device
             or query.shape[-1] != 128
+            or key.shape[-1] != 128
             or query.shape[2] != key.shape[2]
             or key.shape != value.shape
         ):
@@ -1876,34 +1879,38 @@ class FlashAttentionImpl(AttentionImpl[AttentionMetadata]):
             from mindiesd.utils.get_platform import is_a5_device
         except ImportError:
             return None
-        if is_a5_device():
+        laser_fn = getattr(mindie_ops, "laser_attention", None)
+        if laser_fn is None or is_a5_device():
             return None
 
-        seq_pad = ((max(seq_q, seq_k) + 255) // 256) * 256
+        seq_q_pad = ((seq_q + 255) // 256) * 256
+        seq_k_pad = ((seq_k + 255) // 256) * 256
         inv_scale = 1.0 / input_scale
 
-        cache = getattr(self, "_h3_laser_scratch", None)
-        if cache is None:
-            cache = {}
-            self._h3_laser_scratch = cache
-        buf_key = (batch, num_heads, seq_pad, head_dim, query.dtype, query.device)
-        entry = cache.get(buf_key)
-        if entry is None:
-            cache.clear()
-            q_buf = torch.zeros((batch, num_heads, seq_pad, head_dim), dtype=query.dtype, device=query.device)
-            k_buf = torch.zeros((batch, num_heads, seq_pad, head_dim), dtype=key.dtype, device=query.device)
-            v_buf = torch.zeros((batch, num_heads, seq_pad, head_dim), dtype=torch.float16, device=query.device)
-            entry = [q_buf, k_buf, v_buf, seq_q, seq_k]
-            cache[buf_key] = entry
+        stream_id = 0
+        if query.device.type == "npu" and hasattr(torch, "npu"):
+            stream_id = int(torch.npu.current_stream(query.device).stream_id)
+        pool_key = (query.device, stream_id)
+        shape_key = (batch, num_heads, seq_q_pad, seq_k_pad, head_dim, query.dtype)
+        cached = _ASCEND_LASER_SCRATCH_POOL.get(pool_key)
+        if cached is None or cached[0] != shape_key:
+            q_buf = torch.zeros((batch, num_heads, seq_q_pad, head_dim), dtype=query.dtype, device=query.device)
+            k_buf = torch.zeros((batch, num_heads, seq_k_pad, head_dim), dtype=key.dtype, device=query.device)
+            v_buf = torch.zeros((batch, num_heads, seq_k_pad, head_dim), dtype=torch.float16, device=query.device)
+            entry = _AscendLaserScratchEntry(q_buf=q_buf, k_buf=k_buf, v_buf=v_buf, prev_q=seq_q, prev_k=seq_k)
+            _ASCEND_LASER_SCRATCH_POOL[pool_key] = (shape_key, entry)
         else:
-            q_buf, k_buf, v_buf, prev_q, prev_k = entry
-            if seq_q < prev_q:
-                q_buf[:, :, seq_q:prev_q, :].zero_()
-            if seq_k < prev_k:
-                k_buf[:, :, seq_k:prev_k, :].zero_()
-                v_buf[:, :, seq_k:prev_k, :].zero_()
-            entry[3] = seq_q
-            entry[4] = seq_k
+            entry = cached[1]
+            q_buf = entry.q_buf
+            k_buf = entry.k_buf
+            v_buf = entry.v_buf
+            if seq_q < entry.prev_q:
+                q_buf[:, :, seq_q : entry.prev_q, :].zero_()
+            if seq_k < entry.prev_k:
+                k_buf[:, :, seq_k : entry.prev_k, :].zero_()
+                v_buf[:, :, seq_k : entry.prev_k, :].zero_()
+            entry.prev_q = seq_q
+            entry.prev_k = seq_k
 
         q_t = query.transpose(1, 2)
         k_t = key.transpose(1, 2)
@@ -1911,14 +1918,14 @@ class FlashAttentionImpl(AttentionImpl[AttentionMetadata]):
         if input_scale > 1.0:
             torch.mul(q_t, inv_scale, out=q_buf[:, :, :seq_q, :])
             torch.mul(k_t, inv_scale, out=k_buf[:, :, :seq_k, :])
-            v_buf[:, :, :seq_k, :].copy_(torch.mul(v_t, inv_scale).to(torch.float16))
+            v_buf[:, :, :seq_k, :].copy_(torch.mul(v_t, inv_scale))
         else:
             q_buf[:, :, :seq_q, :].copy_(q_t)
             k_buf[:, :, :seq_k, :].copy_(k_t)
-            v_buf[:, :, :seq_k, :].copy_(v_t.to(torch.float16))
+            v_buf[:, :, :seq_k, :].copy_(v_t)
 
         pre_tokens = 2147483647 if (seq_k % 256 == 0) else (((seq_k // 256) + 1) * 256 - seq_k)
-        _, out_raw = mindie_ops.laser_attention(
+        _, out_raw = laser_fn(
             q_buf,
             k_buf,
             v_buf,
@@ -1938,3 +1945,18 @@ class FlashAttentionImpl(AttentionImpl[AttentionMetadata]):
             out_slice = out_slice.to(torch.float16).to(query.dtype)
         out = out_slice.transpose(1, 2).contiguous()
         return out * input_scale if input_scale > 1.0 else out
+
+
+@dataclass
+class _AscendLaserScratchEntry:
+    q_buf: torch.Tensor
+    k_buf: torch.Tensor
+    v_buf: torch.Tensor
+    prev_q: int
+    prev_k: int
+
+
+_ASCEND_LASER_SCRATCH_POOL: dict[
+    tuple[torch.device, int],
+    tuple[tuple[int, int, int, int, int, torch.dtype], _AscendLaserScratchEntry],
+] = {}
