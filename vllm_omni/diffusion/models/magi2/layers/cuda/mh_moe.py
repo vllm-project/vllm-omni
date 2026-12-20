@@ -604,18 +604,28 @@ def _allocate_bf16_v3_route_buffers(
     block_m: int,
     device: torch.device,
 ) -> tuple[torch.Tensor, ...]:
-    """Allocate small int32 metadata buffers for the 5-kernel GPU route builder."""
+    """Allocate ephemeral int32 metadata views from one 128B-aligned workspace."""
     flat_experts = num_heads * num_experts
     num_chunks = triton.cdiv(num_tokens * top_k, _V3_ROUTE_CHUNK)
     capacity = triton.cdiv(num_tokens * num_heads * top_k + flat_experts * (block_m - 1), block_m) * block_m
-    hist = torch.empty((flat_experts, num_chunks), dtype=torch.int32, device=device)
-    prefix = torch.empty((flat_experts, num_chunks), dtype=torch.int32, device=device)
-    counts = torch.empty((flat_experts,), dtype=torch.int32, device=device)
-    bases = torch.empty((flat_experts,), dtype=torch.int32, device=device)
-    routes = torch.empty((capacity,), dtype=torch.int32, device=device)
-    experts = torch.empty((capacity // block_m,), dtype=torch.int32, device=device)
-    total = torch.empty((1,), dtype=torch.int32, device=device)
-    return hist, prefix, counts, bases, routes, experts, total
+    align = 32
+    specs: tuple[tuple[int, ...], ...] = (
+        (flat_experts, num_chunks),
+        (flat_experts, num_chunks),
+        (flat_experts,),
+        (flat_experts,),
+        (capacity,),
+        (capacity // block_m,),
+        (1,),
+    )
+    offsets: list[int] = []
+    cursor = 0
+    for shape in specs:
+        offsets.append(cursor)
+        numel = math.prod(shape)
+        cursor += ((numel + align - 1) // align) * align
+    workspace = torch.empty((cursor,), dtype=torch.int32, device=device)
+    return tuple(workspace.narrow(0, off, math.prod(shape)).view(shape) for off, shape in zip(offsets, specs))
 
 
 def _align_bf16_routes_v3(
@@ -726,8 +736,6 @@ def _bf16_twopass_v3_forward(
         buffers=route_buffers,
     )
     capacity = routes.numel()
-    # Keep intermediate activation and routed buffers ephemeral per forward so
-    # 36-layer DiT runs share them via PyTorch's caching allocator without OOM.
     z = torch.empty((capacity, d_expert), device=x_heads.device, dtype=x_heads.dtype)
     routed = torch.empty((num_tokens * num_heads * top_k, d_head), device=x_heads.device, dtype=x_heads.dtype)
     w_down_t = w_down.transpose(1, 2)
@@ -793,9 +801,6 @@ class BF16Magi2MultiHeadMoE(NativeMagi2MultiHeadMoE):
         self.register_buffer("_bf16_packed_w13", None, persistent=False)
         self._bf16_packed_w13_key: tuple | None = None
         self._bf16_route_buffers: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
-        self._bf16_v3_route_buffers: (
-            tuple[tuple[int, int, int, int, int, torch.device], tuple[torch.Tensor, ...]] | None
-        ) = None
         # Owned fused W13 bank.  It stays a plain attribute rather than a
         # buffer: gate/up are views into it, and a buffer would be migrated on
         # its own by ``.to()`` and pin a second full-size bank.
@@ -809,7 +814,6 @@ class BF16Magi2MultiHeadMoE(NativeMagi2MultiHeadMoE):
         self._bf16_packed_w13 = None
         self._bf16_packed_w13_key = None
         self._bf16_route_buffers = None
-        self._bf16_v3_route_buffers = None
         # Detach the bank while the parameters move, then re-attach it and let
         # ``_get_owned_w13`` decide: it survives a move that leaves the aliases
         # alone, and is rebuilt below for modules that own the layout.
@@ -938,23 +942,27 @@ class BF16Magi2MultiHeadMoE(NativeMagi2MultiHeadMoE):
             self._bf16_route_buffers = buffers
         return buffers
 
-    def _get_bf16_v3_route_buffers(
-        self, num_tokens: int, num_heads: int, num_experts: int, block_m: int, device: torch.device
-    ) -> tuple[torch.Tensor, ...]:
-        key = (num_tokens, num_heads, num_experts, self.top_k, block_m, device)
-        cached = self._bf16_v3_route_buffers
-        if cached is None or cached[0] != key:
-            buffers = _allocate_bf16_v3_route_buffers(num_tokens, num_heads, num_experts, self.top_k, block_m, device)
-            self._bf16_v3_route_buffers = (key, buffers)
-            return buffers
-        return cached[1]
-
 
 _BF16_MOE_LEGACY_MIN_TOKENS = 4096
-# Specializations (device, d_head, d_expert, block_m) where v3 Triton
-# compilation/resource allocation failed deterministically; cached so steady
-# steps and CUDA graph capture reuse the already-warmed fallback directly.
-_FAILED_BF16_V3_SPECS: set[tuple[torch.device, int, int, int]] = set()
+_FAILED_BF16_V3_SPECS: set[tuple[torch.device, int, int, int, int, int, int, int, tuple[int, ...]]] = set()
+
+
+def _is_deterministic_bf16_v3_failure(exc: BaseException) -> bool:
+    if isinstance(exc, NotImplementedError):
+        return True
+    if not HAS_TRITON:
+        return False
+    triton_err_types: list[type[BaseException]] = []
+    runtime_errors = getattr(getattr(triton, "runtime", None), "errors", None)
+    for name in ("OutOfResources", "PTXASError", "InterpreterError"):
+        err_cls = getattr(runtime_errors, name, None)
+        if isinstance(err_cls, type) and issubclass(err_cls, BaseException):
+            triton_err_types.append(err_cls)
+    compiler_errors = getattr(getattr(triton, "compiler", None), "errors", None)
+    comp_err = getattr(compiler_errors, "CompilationError", None)
+    if isinstance(comp_err, type) and issubclass(comp_err, BaseException):
+        triton_err_types.append(comp_err)
+    return bool(triton_err_types) and isinstance(exc, tuple(triton_err_types))
 
 
 def _is_power_of_two(n: int) -> bool:
@@ -986,7 +994,17 @@ class Magi2MultiHeadMoE(BF16Magi2MultiHeadMoE):
                     num_experts = int(packed_w13.shape[0]) // num_heads
                     if _bf16_twopass_v3_supported(x_heads.shape[0], num_heads, num_experts, self.top_k):
                         block_m, _, _ = _bf16_v3_configuration(x_heads.shape[0], self.d_expert)
-                        v3_spec_key = (x_heads.device, self.d_head, self.d_expert, block_m)
+                        v3_spec_key = (
+                            x_heads.device,
+                            int(x_heads.shape[0]),
+                            num_heads,
+                            num_experts,
+                            self.top_k,
+                            self.d_head,
+                            self.d_expert,
+                            block_m,
+                            tuple(indices.stride()),
+                        )
                         if v3_spec_key not in _FAILED_BF16_V3_SPECS:
                             try:
                                 return _bf16_twopass_v3_forward(
@@ -995,14 +1013,11 @@ class Magi2MultiHeadMoE(BF16Magi2MultiHeadMoE):
                                     indices,
                                     packed_w13,
                                     self.W_down,
-                                    self._get_bf16_v3_route_buffers(
-                                        x_heads.shape[0], num_heads, num_experts, block_m, x_heads.device
-                                    ),
                                 )
                             except Exception as exc:
                                 if torch.cuda.is_current_stream_capturing():
                                     raise
-                                if not isinstance(exc, torch.cuda.OutOfMemoryError):
+                                if _is_deterministic_bf16_v3_failure(exc):
                                     _FAILED_BF16_V3_SPECS.add(v3_spec_key)
                                 logger.warning_once(
                                     "MAGI-2 BF16 v3 two-pass MoE kernel failed; falling back to default MoE path.",
