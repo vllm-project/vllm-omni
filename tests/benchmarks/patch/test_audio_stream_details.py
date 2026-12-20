@@ -53,11 +53,14 @@ def response_session(mocker: MockerFixture):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("enabled", [False, True])
+@pytest.mark.parametrize(("chunk_sizes", "first_frame_s"), [([1, 1, 6], 0.3), ([1, 3, 4], 0.2)])
 async def test_audio_details_preserve_transport_reads_and_pcm_format(
-    mocker: MockerFixture, speech_request, response_session, enabled: bool
+    mocker: MockerFixture, speech_request, response_session, enabled: bool, chunk_sizes: list[int], first_frame_s: float
 ) -> None:
     response, session = response_session
-    response.content.iter_any.return_value = _chunks([b"\x01", b"", b"\x00", b"\x00" * 6])
+    chunks = [bytes(size) for size in chunk_sizes]
+    chunks.insert(1, b"")
+    response.content.iter_any.return_value = _chunks(chunks)
     mocker.patch.object(patch.time, "perf_counter", side_effect=[10.0, 10.1, 10.2, 10.3, 10.8])
     token = patch.CAPTURE_AUDIO_STREAM_DETAILS.set(enabled)
     try:
@@ -77,10 +80,10 @@ async def test_audio_details_preserve_transport_reads_and_pcm_format(
     assert saved["sample_rate"] == 48_000
     assert saved["channels"] == 2
     assert saved["sample_width"] == 2
-    assert saved["chunk_sizes_bytes"] == [1, 1, 6]
+    assert saved["chunk_sizes_bytes"] == chunk_sizes
     assert saved["chunk_arrival_times_s"] == pytest.approx([0.1, 0.2, 0.3])
     assert saved["response_end_s"] == pytest.approx(0.8)
-    assert saved["first_pcm_frame_s"] == pytest.approx(0.3)
+    assert saved["first_pcm_frame_s"] == pytest.approx(first_frame_s)
 
 
 @pytest.mark.asyncio
