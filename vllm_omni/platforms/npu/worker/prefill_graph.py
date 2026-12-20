@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Raw NPU graphs for single-request MiniCPM-o prefill."""
 
+from contextlib import contextmanager
 from copy import copy
 
 import torch
@@ -15,6 +16,8 @@ from vllm_omni.platforms.npu.attention.static_shape_backend import OmniStaticSha
 
 logger = init_logger(__name__)
 THINKER_PREFILL_LENGTHS = range(128, 161)
+PREFIX_PAGE = 128
+CACHED_QUERY_LENGTHS = range(2, 33)
 TALKER_MAX_PREFILL_TOKENS = 64
 PREFILL_CAPTURE_FREE_BYTES = 6 * 1024**3
 
@@ -44,6 +47,10 @@ class PrefillGraph:
         self.slot_groups = {}
         self.layer_slot_group = {}
         self.kv = []
+        self.block_table = None
+        first = next(iter(metadata.values()), None)
+        if thinker and first is not None and getattr(first, "attn_state", None) == AscendAttentionState.ChunkedPrefill:
+            self.block_table = torch.empty_like(first.block_tables)
         self.metadata = {}
         groups_by_address = {}
         self.padding_rows = None
@@ -68,6 +75,9 @@ class PrefillGraph:
             self.layer_slot_group[name] = group_name
             static = copy(layer_metadata)
             static.slot_mapping = self.slot_groups[group_name]
+            if self.block_table is not None:
+                static.block_tables = self.block_table
+                static.qfa_metadata_cache = {}
             if not thinker:
                 static.talker_prefill_exact = True
                 static.static_shape_prefill_bucket = size
@@ -131,6 +141,11 @@ class PrefillGraph:
 
     def bind(self, embeds, positions, input_ids, metadata):
         size = embeds.shape[0]
+        if self.block_table is not None:
+            table = next(iter(metadata.values())).block_tables
+            if table.shape != self.block_table.shape or table.dtype != self.block_table.dtype:
+                raise ValueError("Cached prefill block table layout changed")
+            self.block_table.copy_(table)
         if self.input_ids is not None:
             self.input_ids.copy_(input_ids)
         if self.padding_rows is None:
@@ -208,14 +223,61 @@ def _supports_prefill_graph(metadata, size):
     )
 
 
+def _supports_cached_query(metadata, size):
+    """Only replay the same host-side lengths and attention path used during capture."""
+    first = next(iter(metadata.values()))
+    table = getattr(first, "block_tables", None)
+    if table is None or table.ndim != 2 or table.shape[0] != 1 or table.shape[1] < 2:
+        return False
+    if table.dtype != torch.int32 or getattr(first, "attn_mask", None) is None:
+        return False
+    decode = size <= 16
+    for m in metadata.values():
+        if (
+            getattr(m, "attn_state", None) != AscendAttentionState.ChunkedPrefill
+            or not m.causal
+            or m.attn_mask is not first.attn_mask
+            or m.actual_seq_lengths_q != [size]
+            or m.num_actual_tokens != size
+            or getattr(m, "max_query_len", None) != size
+            or getattr(m, "seq_lens_list", None) != [PREFIX_PAGE + size]
+            or (m.num_prefills, m.num_decodes, m.num_decode_tokens)
+            != (int(not decode), int(decode), size if decode else 0)
+            or m.slot_mapping.shape != (size,)
+            or not m.slot_mapping.is_contiguous()
+            or getattr(m, "block_tables", None) is None
+            or m.block_tables.data_ptr() != table.data_ptr()
+            or m.block_tables.shape != table.shape
+            or m.block_tables.device != m.slot_mapping.device
+            or getattr(m, "uses_pcp_sharded_layout", False)
+            or getattr(m, "diffusion_causal", None) is not None
+        ):
+            return False
+    return True
+
+
+def _thinker_layers(runner):
+    names = getattr(runner, "_thinker_prefill_target_attention", None)
+    if names is None:
+        from vllm.model_executor.layers.attention import Attention
+
+        names = runner._thinker_prefill_target_attention = {
+            layer.layer_name for layer in runner.model.modules() if isinstance(layer, Attention)
+        }
+    return names
+
+
 def run_prefill(runner, model_inputs, batch, desc, *, thinker=False):
     size = batch.num_tokens
     bucket = None if thinker else talker_prefill_bucket(size)
-    if batch.num_reqs != 1 or (size not in THINKER_PREFILL_LENGTHS if thinker else bucket is None):
+    cached = thinker and size in CACHED_QUERY_LENGTHS
+    if cached and size not in getattr(runner, "_exact_prefill_passed", ()):
+        return None
+    supported = (cached or size in THINKER_PREFILL_LENGTHS) if thinker else bucket is not None
+    if batch.num_reqs != 1 or not supported:
         return None
     if bucket is not None and bucket in getattr(runner, "_disabled_prefill_buckets", ()):
         return None
-    qualified = size in getattr(runner, "_exact_prefill_passed", ())
     if (
         not batch.has_prefill
         or batch.is_dummy
@@ -235,17 +297,12 @@ def run_prefill(runner, model_inputs, batch, desc, *, thinker=False):
     if not isinstance(context.slot_mapping, dict):
         return None
     if thinker:
-        target_layers = getattr(runner, "_thinker_prefill_target_attention", None)
-        if target_layers is None:
-            from vllm.model_executor.layers.attention import Attention
-
-            target_layers = runner._thinker_prefill_target_attention = {
-                layer.layer_name for layer in runner.model.modules() if isinstance(layer, Attention)
-            }
+        target_layers = _thinker_layers(runner)
         if not target_layers or not target_layers.issubset(metadata):
             return None
         metadata = {name: layer for name, layer in metadata.items() if name in target_layers}
-    if batch.num_tokens_after_padding != size or not _supports_prefill_graph(metadata, size):
+    supports = _supports_cached_query if cached else _supports_prefill_graph
+    if batch.num_tokens_after_padding != size or not supports(metadata, size):
         return None
     infos = model_inputs["model_intermediate_buffer"]
     if len(infos) != 1 or not isinstance(infos[0], dict) or infos[0].get("native_duplex"):
@@ -253,6 +310,12 @@ def run_prefill(runner, model_inputs, batch, desc, *, thinker=False):
     duplex = infos[0].get("duplex")
     if isinstance(duplex, dict) and duplex.get("data_plane") is True:
         return None
+    return _replay(runner, model_inputs, metadata, size, thinker, bucket)
+
+
+def _replay(runner, model_inputs, metadata, size, thinker, bucket):
+    context = get_forward_context()
+    qualified = size in getattr(runner, "_exact_prefill_passed", ())
     embeds, positions = model_inputs.get("inputs_embeds"), model_inputs.get("positions")
     if embeds is None or embeds.dtype != torch.bfloat16 or positions is None or positions.shape != (size,):
         return None
@@ -303,7 +366,9 @@ def run_prefill(runner, model_inputs, batch, desc, *, thinker=False):
             graph.bind(embeds, positions, input_ids, metadata)
         graph.graph.replay()
     except (RuntimeError, ValueError, TypeError, AttributeError):
-        if bucket is None:
+        if thinker and size in CACHED_QUERY_LENGTHS:
+            runner._exact_prefill_passed.discard(size)
+        elif bucket is None:
             runner._exact_prefill_disabled = True
         else:
             runner._disabled_prefill_buckets.add(bucket)
@@ -345,11 +410,101 @@ def run_prefill(runner, model_inputs, batch, desc, *, thinker=False):
     )
     if hidden_match and kv_match:
         runner._exact_prefill_passed.add(size)
-        logger.info("[%s-prefill-graph] qualified live req=%s tokens=%d", stage, batch.req_ids[0], size)
     else:
-        if bucket is None:
+        if thinker and size in CACHED_QUERY_LENGTHS:
+            graphs.pop(size, None)
+        elif bucket is None:
             runner._exact_prefill_disabled = True
         else:
             runner._disabled_prefill_buckets.add(bucket)
         logger.warning("[%s-prefill-graph] shadow discrepancy for %d tokens", stage, size)
     return expected
+
+
+@contextmanager
+def _scratch_pages(caches):
+    pages = [cache[1:3] for cache in caches]
+    saved = [page.clone() for page in pages]
+    try:
+        yield
+    finally:
+        for page, original in zip(pages, saved, strict=True):
+            page.copy_(original)
+
+
+def _capture_shape(runner, context, names, template, table, prefix, size):
+    device = table.device
+    m = copy(template)
+    m.attn_state = AscendAttentionState.ChunkedPrefill if prefix else AscendAttentionState.PrefillNoCache
+    m.num_actual_tokens = m.max_query_len = size
+    m.num_decodes = int(bool(prefix) and size <= 16)
+    m.num_prefills = 1 - m.num_decodes
+    m.num_decode_tokens = size * m.num_decodes
+    m.seq_lens_list = [prefix + size]
+    m.seq_lens = m.seq_lens_cpu = torch.tensor(m.seq_lens_list, dtype=torch.int32, device="cpu")
+    m.seq_lens_device = m.seq_lens_gpu = m.seq_lens.to(device)
+    m.query_start_loc = m.query_start_loc_gpu = torch.tensor([0, size], device=device, dtype=torch.int32)
+    m.actual_seq_lengths_q = [size]
+    m.causal = True
+    m.qfa_metadata_cache = {}
+    m.static_shape_decode_step = False
+    m.block_tables = table
+    positions = torch.arange(prefix, prefix + size, device=device)
+    m.slot_mapping = positions.int() + PREFIX_PAGE
+    metadata = dict.fromkeys(names, m)
+    local = copy(context)
+    local.attn_metadata = [metadata] if isinstance(context.attn_metadata, list) else metadata
+    local.slot_mapping = dict.fromkeys(names, m.slot_mapping)
+    local.batch_descriptor = BatchDescriptor(num_tokens=size)
+    local.skip_compiled = False
+    inputs = dict(
+        input_ids=torch.ones(size, device=device, dtype=torch.int32),
+        positions=positions,
+        inputs_embeds=torch.full(
+            (size, runner.model_config.get_hidden_size()), 0.02, device=device, dtype=torch.bfloat16
+        ),
+        model_intermediate_buffer=[{}],
+    )
+    with override_forward_context(local):
+        _replay(runner, inputs, metadata, size, True, None)
+
+
+def capture_thinker_prefills(runner):
+    """Use the dummy forward's mask and paged KV layout before serving starts."""
+    context = get_forward_context()
+    layers = context.attn_metadata
+    if isinstance(layers, list) and len(layers) == 1:
+        layers = layers[0]
+    names = _thinker_layers(runner)
+    if not names or not isinstance(layers, dict) or not names.issubset(layers):
+        return
+    template = layers[next(iter(names))]
+    blocks = getattr(template, "block_tables", None)
+    if (
+        blocks is None
+        or blocks.dtype != torch.int32
+        or blocks.ndim != 2
+        or blocks.shape[1] < 2
+        or getattr(template, "attn_mask", None) is None
+    ):
+        return
+    caches = []
+    static = runner.vllm_config.compilation_config.static_forward_context
+    for name in names:
+        impl = getattr(static.get(name), "impl", None)
+        if not isinstance(impl, OmniStaticShapeAttentionBackendImpl) or impl.use_bnsd_kv_cache:
+            return
+        for cache in (impl.key_cache, impl.value_cache):
+            if cache is None or cache.ndim != 4 or cache.shape[0] < 3 or cache.shape[1] != PREFIX_PAGE:
+                return
+            caches.append(cache)
+    if torch.npu.mem_get_info()[0] < PREFILL_CAPTURE_FREE_BYTES:
+        return
+    table = blocks.new_zeros((1, blocks.shape[1]))
+    table[0, :2] = table.new_tensor([1, 2])
+    with _scratch_pages(caches):
+        for prefix, lengths in ((0, THINKER_PREFILL_LENGTHS), (PREFIX_PAGE, CACHED_QUERY_LENGTHS)):
+            for size in lengths:
+                _capture_shape(runner, context, names, template, table, prefix, size)
+                if size not in getattr(runner, "_exact_prefill_passed", ()):
+                    return

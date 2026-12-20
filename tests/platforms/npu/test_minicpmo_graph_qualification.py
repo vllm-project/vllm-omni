@@ -76,6 +76,59 @@ def test_prefill_rejects_flash_attention_v3_metadata():
     assert not prefill_graph._supports_prefill_graph({"layer": metadata}, 128)
 
 
+@pytest.mark.parametrize("size", [2, 16, 17, 32])
+def test_thinker_cached_prefill_requires_exact_prefix_and_shared_table(size):
+    decode = size <= 16
+    meta = SimpleNamespace(
+        attn_state=prefill_graph.AscendAttentionState.ChunkedPrefill,
+        num_actual_tokens=size,
+        actual_seq_lengths_q=[size],
+        max_query_len=size,
+        seq_lens_list=[128 + size],
+        num_prefills=int(not decode),
+        num_decodes=int(decode),
+        num_decode_tokens=size if decode else 0,
+        causal=True,
+        attn_mask=object(),
+        block_tables=torch.tensor([[1, 2]], dtype=torch.int32),
+        slot_mapping=torch.arange(size),
+    )
+    layers = {"a": meta, "b": meta}
+    assert prefill_graph._supports_cached_query(layers, size)
+    layers["b"] = SimpleNamespace(**{**vars(meta), "block_tables": meta.block_tables.clone()})
+    assert not prefill_graph._supports_cached_query(layers, size)
+    meta.seq_lens_list = [size]
+    assert not prefill_graph._supports_cached_query({"a": meta}, size)
+
+
+def test_thinker_rebinds_page_table_and_slots():
+    graph = object.__new__(prefill_graph.PrefillGraph)
+    graph.input_ids = None
+    graph.padding_rows = None
+    graph.embeds = torch.empty(2, 4)
+    graph.positions = torch.empty(2)
+    graph.block_table = torch.tensor([[1, 2]], dtype=torch.int32)
+    graph.layer_slot_group = {"layer": "layer"}
+    graph.slot_groups = {"layer": torch.tensor([256, 257])}
+    meta = SimpleNamespace(
+        block_tables=torch.tensor([[4, 8]], dtype=torch.int32), slot_mapping=torch.tensor([1024, 1025])
+    )
+    ptr = graph.block_table.data_ptr()
+    graph.bind(torch.ones(2, 4), torch.arange(2), None, {"layer": meta})
+    assert graph.block_table.data_ptr() == ptr
+    assert torch.equal(graph.block_table, meta.block_tables)
+    assert torch.equal(graph.slot_groups["layer"], meta.slot_mapping)
+
+
+def test_thinker_capture_restores_scratch_on_failure():
+    cache = torch.arange(512).view(4, 128)
+    expected = cache.clone()
+    with pytest.raises(RuntimeError, match="capture failed"), prefill_graph._scratch_pages([cache]):
+        cache[1:3].zero_()
+        raise RuntimeError("capture failed")
+    assert torch.equal(cache, expected)
+
+
 @pytest.mark.parametrize("mismatch", [None, "hidden", "kv"])
 @pytest.mark.parametrize(
     ("thinker", "length", "bucket"),

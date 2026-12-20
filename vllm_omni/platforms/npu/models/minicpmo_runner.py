@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import importlib
 import os
+import time
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -229,7 +230,54 @@ class MiniCPMONPUARModelRunner(NPUOmniARModelRunner):
         finally:
             self._omni_kstep_dummy_profile = was_profile
 
+    def capture_model(self, *, profile_only: bool = False) -> int:
+        result = super().capture_model(profile_only=profile_only)
+        config = self.vllm_config
+        if (
+            profile_only
+            or self.model_config.model_stage != "llm"
+            or self.model_config.session_mode != "turn"
+            or self.model_config.enforce_eager
+            or not config.cache_config.enable_prefix_caching
+            or self.lora_config is not None
+            or config.parallel_config.world_size != 1
+            or config.parallel_config.data_parallel_size != 1
+            or config.speculative_config is None
+            or config.speculative_config.method != "ngram"
+            or config.speculative_config.num_speculative_tokens != 15
+            or self.max_num_tokens < 160
+            or self._visual_a16_prefill
+            or self._minicpmo_rope_model() is not None
+            or getattr(self, "_exact_prefill_graphs", None) is not None
+        ):
+            return result
+
+        import torch
+
+        with torch.inference_mode():
+            torch.npu.synchronize()
+            start = time.perf_counter()
+            free = torch.npu.mem_get_info()[0]
+            self._capture_thinker_prefills = True
+            try:
+                self._dummy_run(160, skip_eplb=True)
+            finally:
+                self._capture_thinker_prefills = False
+            torch.npu.synchronize()
+            logger.info(
+                "Thinker prefill: %d shapes qualified in %.3f s, free memory delta %.1f MiB",
+                len(getattr(self, "_exact_prefill_passed", ())),
+                time.perf_counter() - start,
+                (free - torch.npu.mem_get_info()[0]) / 2**20,
+            )
+        return result
+
     def _call_model(self, model_inputs, *, input_batch, batch_desc):
+        if input_batch.is_dummy and getattr(self, "_capture_thinker_prefills", False):
+            from vllm_omni.platforms.npu.worker.prefill_graph import capture_thinker_prefills
+
+            self._capture_thinker_prefills = False
+            capture_thinker_prefills(self)
         if (
             self._visual_a16_prefill
             and input_batch.has_prefill

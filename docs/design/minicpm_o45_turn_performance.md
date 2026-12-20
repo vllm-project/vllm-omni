@@ -37,6 +37,18 @@ reference-affine Code2Wav routing and FP16 CFM. Split Turn Talker replicas
 reuse a 256-token graph for short single-request decode and qualify compact
 batches of 9–15 rows against the reference path.
 
+With prefix caching and 15 Ngram drafts, the single-rank Turn Thinker
+uses its initialization forward to qualify exact prefill graphs. It covers
+128–160 fresh tokens or 2–32 tokens after one cached 128-token page.
+Capture temporarily borrows two KV pages and restores their contents before
+serving. Each graph must match the reference hidden states and KV writes.
+Cached queries refresh both the page table and slot mapping on replay.
+Unsupported cached shapes use the normal forward path.
+
+This trades startup time and graph memory for lower interactive latency.
+Capture stops when free device memory falls below the existing 6 GiB floor.
+It sends no inference requests and does not run the Talker or Code2Wav.
+
 Turn shares the two-device layout and connector settings with Duplex.
 Its stage 2 `additional_config` replaces the Duplex map so reference routing
 uses the runtime defaults for graph limits and scheduling. Nesting that
