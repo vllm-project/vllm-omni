@@ -18,22 +18,54 @@ def test_device_mismatch_falls_back_to_eager(mocker):
     platform.get_vae_tile_backend_cls.assert_not_called()
 
 
+@pytest.fixture
+def npu_backend(mocker, monkeypatch):
+    import torch
+
+    from vllm_omni.platforms.npu.vae_tile_backend import NpuVaeTileBackend
+
+    class NpuBackend(NpuVaeTileBackend):
+        device_type = "cpu"
+
+    for name in ("NPUGraph", "graph", "memory_snapshot"):
+        mocker.patch.object(torch.cpu, name, create=True)
+    monkeypatch.delenv("PYTORCH_NPU_ALLOC_CONF", raising=False)
+    monkeypatch.delenv("PYTORCH_ALLOC_CONF", raising=False)
+    return NpuBackend
+
+
+def test_npu_effective_queue_overrides_environment(mocker, monkeypatch, npu_backend):
+    import torch
+
+    monkeypatch.setenv("TASK_QUEUE_ENABLE", "2")
+    monkeypatch.setenv("PYTORCH_NPU_ALLOC_CONF", "expandable_segments:True,pin_memory_expandable_segments:False")
+    mocker.patch.object(torch.cpu, "get_task_queue_enable", return_value=1, create=True)
+    assert npu_backend.graph_supported()
+
+
+@pytest.mark.parametrize("reason", ["npu_queue", "npu_env", "npu_pin", "generic_pin"])
+def test_unsupported_npu_graph_keeps_eager_batching(mocker, monkeypatch, npu_backend, reason):
+    import torch
+
+    monkeypatch.setenv("TASK_QUEUE_ENABLE", "2" if reason == "npu_env" else "1")
+    if reason == "npu_queue":
+        mocker.patch.object(torch.cpu, "get_task_queue_enable", return_value=2, create=True)
+    if reason in ("npu_pin", "generic_pin"):
+        key = "PYTORCH_NPU_ALLOC_CONF" if reason == "npu_pin" else "PYTORCH_ALLOC_CONF"
+        monkeypatch.setenv(key, "expandable_segments:True, pin_memory_expandable_segments: True")
+    _assert_eager_batching(mocker, npu_backend)
+
+
 @pytest.mark.parametrize("async_allocator", [False, True])
 def test_unsupported_graph_keeps_eager_batching(mocker, async_allocator):
     import torch
 
-    from tests.helpers.vae_tile_controlled_backend import prepare_tiles
-    from vllm_omni.diffusion.distributed.autoencoders.distributed_vae_executor import TileTask
-    from vllm_omni.diffusion.vae_tile_admission import SignatureCost
-    from vllm_omni.diffusion.vae_tile_runner import VaeTileContract, VaeTileLimits, VaeTileRunner
     from vllm_omni.platforms.vae_tile_backend import TorchVaeTileBackend
 
     class NoGraphBackend(TorchVaeTileBackend):
         device_type = "cpu"
         graph_name = "UnavailableGraph"
 
-    platform = mocker.patch("vllm_omni.diffusion.vae_tile_backend.current_omni_platform")
-    platform.device_type = "cpu"
     if async_allocator:
         from vllm_omni.platforms.cuda.vae_tile_backend import CudaVaeTileBackend
 
@@ -43,10 +75,26 @@ def test_unsupported_graph_keeps_eager_batching(mocker, async_allocator):
         for name in ("CUDAGraph", "graph", "memory_snapshot", "memory", "device"):
             mocker.patch.object(torch.cpu, name, create=True)
         torch.cpu.memory.get_allocator_backend.return_value = "cudaMallocAsync"
-        platform.get_vae_tile_backend_cls.return_value = AsyncBackend
+        _assert_eager_batching(mocker, AsyncBackend)
+        torch.cpu.memory.get_allocator_backend.assert_called_once()
+        torch.cpu.memory_snapshot.assert_not_called()
     else:
-        platform.get_vae_tile_backend_cls.return_value = NoGraphBackend
+        _assert_eager_batching(mocker, NoGraphBackend)
+
+
+def _assert_eager_batching(mocker, backend_cls):
+    import torch
+
+    from tests.helpers.vae_tile_controlled_backend import prepare_tiles
+    from vllm_omni.diffusion.distributed.autoencoders.distributed_vae_executor import TileTask
+    from vllm_omni.diffusion.vae_tile_admission import SignatureCost
+    from vllm_omni.diffusion.vae_tile_runner import VaeTileContract, VaeTileLimits, VaeTileRunner
+
+    platform = mocker.patch("vllm_omni.diffusion.vae_tile_backend.current_omni_platform")
+    platform.device_type = "cpu"
+    platform.get_vae_tile_backend_cls.return_value = backend_cls
     backend = create_vae_tile_backend("cpu", enable_graph=True)
+    capture = mocker.spy(backend, "capture")
     mocker.patch.object(backend, "measure", return_value=SignatureCost(128, 16))
     forward = mocker.Mock(side_effect=lambda x: x + 1)
     runner = VaeTileRunner(
@@ -60,9 +108,8 @@ def test_unsupported_graph_keeps_eager_batching(mocker, async_allocator):
     tasks = [TileTask(i, (i,), torch.full((1, 1, 1, 2, 2), float(i))) for i in range(3)]
     prepare_tiles(runner, tasks)
     results = runner.run(tasks)
-    if async_allocator:
-        torch.cpu.memory.get_allocator_backend.assert_called_once()
-        torch.cpu.memory_snapshot.assert_not_called()
+    capture.assert_not_called()
+    assert not backend.enable_graph and not runner.contract.capture_safe
     forward.assert_called_once()
     assert forward.call_args.args[0].shape[0] == 3
     assert runner.last_run["mode"] == "eager"

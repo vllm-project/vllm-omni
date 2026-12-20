@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Single-stream graph replay on accelerator backends."""
 
+import os
+
 import pytest
 import torch
 
@@ -51,7 +53,19 @@ def independent_graph_runtime(device: torch.device) -> tuple[bool, str]:
     if device.type == "npu":
         if not _torch_graph_apis_present("npu"):
             return False, "NPU graph APIs unavailable"
-        return True, f"npu graph APIs torch={torch.__version__}"
+        get_queue = getattr(torch.npu, "get_task_queue_enable", None)
+        try:
+            queue = get_queue() if callable(get_queue) else int(os.getenv("TASK_QUEUE_ENABLE", "1"))
+        except (RuntimeError, ValueError) as exc:
+            return False, f"NPU task queue mode unavailable: {exc}"
+        if queue == 2:
+            return False, "NPUGraph capture does not support TASK_QUEUE_ENABLE=2"
+        config = os.getenv("PYTORCH_NPU_ALLOC_CONF", "") or os.getenv("PYTORCH_ALLOC_CONF", "")
+        for item in config.split(","):
+            key, _, value = item.partition(":")
+            if key.strip() == "pin_memory_expandable_segments" and value.strip() == "True":
+                return False, "NPUGraph capture does not support expandable pinned memory"
+        return True, f"npu graph APIs torch={torch.__version__} queue={queue}"
     if device.type == "xpu":
         from vllm_omni.platforms.interface import supports_xpu_graph
 
@@ -137,12 +151,17 @@ def test_single_stream_replay_and_ownership(graph, k, shape):
     supported, runtime = independent_graph_runtime(device)
     require_graph = bool(graph and supported)
     backend, tasks, runner = _build_runner(device, graph, k, shape)
+    if k == 3:
+        other = (1, 2, 1, 4, 4) if len(shape) == 4 else (1, 2, 4, 4)
+        tasks.extend(TileTask(i, (i,), torch.randn(other, device=device)) for i in range(7, 14))
     try:
         report = _prepare(runner, tasks)
         assert runner.contract.capture_safe == require_graph
         if require_graph:
             assert backend.enable_graph
-            assert _captured_graph_count(backend) > 0
+            assert _captured_graph_count(backend) == (2 if k == 3 else 1)
+            if k == 3:
+                assert len({tuple(entry.graph.pool()) for entry in backend._graphs.values()}) == 2
         if k == "auto":
             assert list(report.batch_sizes.values()) == [7]
         with torch.autocast(device.type, enabled=device.type == "cuda"):
@@ -154,15 +173,17 @@ def test_single_stream_replay_and_ownership(graph, k, shape):
             assert stats["mode"] != "eager"
             if k == 3:
                 assert stats["mode"] == "mixed"
-                assert stats["graph_batches"] == 2
-                assert stats["tail_batches"] == stats["eager_batches"] == 1
+                assert stats["graph_batches"] == 4
+                assert stats["tail_batches"] == stats["eager_batches"] == 2
         else:
             assert stats["graph_batches"] == 0
             assert stats["mode"] == "eager"
         _assert_fresh_side_stream_outputs(runner, device, tasks)
+        assert sorted(i for i, _ in first) == list(range(len(tasks)))
         for i, out in first:
             torch.testing.assert_close(out, tasks[i].tensor * 2 + 1)
         runner.invalidate()
+        assert _captured_graph_count(backend) == 0
         with pytest.raises(VaeTileAdmissionError):
             runner.run(tasks)
     finally:
