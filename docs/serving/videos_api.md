@@ -582,8 +582,8 @@ curl -s http://localhost:8091/v1/videos/sync \
   -F "fps=24" \
   -F "num_inference_steps=20" \
   -F 'extra_params={"task":"ref2va","duration":5.17,"keep_steps":5}' \
-  -F "input_references=@structure.mp4;type=video/mp4" \
   -F "input_references=@appearance.png;type=image/png" \
+  -F "input_references=@structure.mp4;type=video/mp4" \
   -o keep_steps.mp4
 ```
 
@@ -603,13 +603,13 @@ curl -s http://localhost:8091/v1/videos/sync \
   that order is what `Picture 1`/`Video 1` in the prompt refer to. The switch
   locates the image rows by kind, so the layout after the switch is the same
   image-only layout for either order.
-- Measured on Atlas 800I A2 (910B3, TP4) with the image uploaded ahead of the
+- Measured on Atlas 800I A2 (910B3, TP4) with the image packed ahead of the
   video, a 20-step Ref2VA request with one image and one proxy video finished
   in 981.9 s instead of 1176.4 s (-16.5%)
   with an identical per-card memory profile; per-step time drops ≈24% after
   the switch.
 - `keep_steps=5` is the value validated for 20-step Ref2VA with the image
-  uploaded ahead of the video; a video-first upload has not been re-validated.
+  packed ahead of the video; a video-first order has not been re-validated.
   Smaller values still follow the macro timeline but can lose fine contact
   details: at `keep_steps=3` the same benchmark kept the walk → stop → sit → groom
   structure yet misplaced the tongue during the paw-lick close-up. The two
