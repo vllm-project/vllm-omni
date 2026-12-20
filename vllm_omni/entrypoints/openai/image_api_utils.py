@@ -126,9 +126,6 @@ def encode_image_with_compression(
             # adaptive filtering, which cannot shrink stored data.
             return encode_png_uncompressed(image)
         if save_kwargs.get("compress_level") == 1:
-            # Parallel striped Sub-filter + raw deflate (level 1) with O(1)
-            # Adler-32 combination avoids single-threaded libpng bottlenecks
-            # on high-resolution (e.g. 4096x4096) images.
             return encode_png_fast_deflate(image)
     with io.BytesIO() as buffer:
         image.save(buffer, format=pil_format, **save_kwargs)
@@ -249,8 +246,7 @@ def encode_png_fast_deflate(image: PIL.Image.Image) -> bytes:
 
     pixels = np.asarray(image, dtype=np.uint8).reshape(height, width * channels)
     raw = np.empty((height, 1 + width * channels), dtype=np.uint8)
-    pool = _png_pool()
-    n_threads = max(1, min(_PNG_THREADS, height))
+    n_threads = 1 if raw.size <= 256 * 1024 else max(1, min(_PNG_THREADS, height))
     step_h = -(-height // n_threads)
     ranges = [(i * step_h, min(height, (i + 1) * step_h)) for i in range(-(-height // step_h))]
     n_parts = len(ranges)
@@ -259,7 +255,7 @@ def encode_png_fast_deflate(image: PIL.Image.Image) -> bytes:
         idx, (r0, r1) = idx_bounds
         sub = pixels[r0:r1]
         dst = raw[r0:r1]
-        dst[:, 0] = 1  # PNG Sub filter
+        dst[:, 0] = 1
         dst[:, 1 : 1 + channels] = sub[:, :channels]
         if width > 1:
             np.subtract(sub[:, channels:], sub[:, :-channels], out=dst[:, 1 + channels :])
@@ -270,7 +266,10 @@ def encode_png_fast_deflate(image: PIL.Image.Image) -> bytes:
         comp = compressor.compress(mv) + compressor.flush(flush_mode)
         return comp, adler_part, mv.nbytes
 
-    parts = list(pool.map(_encode_strip, enumerate(ranges)))
+    if n_parts == 1:
+        parts = [_encode_strip((0, ranges[0]))]
+    else:
+        parts = list(_png_pool().map(_encode_strip, enumerate(ranges)))
     adler = parts[0][1]
     for _, adler_next, length_next in parts[1:]:
         adler = _adler32_combine(adler, adler_next, length_next)
@@ -290,7 +289,10 @@ def encode_png_fast_deflate(image: PIL.Image.Image) -> bytes:
         crc = zlib.crc32(payload, idat_crc0) & 0xFFFFFFFF
         return struct.pack(">I", len(payload)) + b"IDAT" + payload + struct.pack(">I", crc)
 
-    idats = list(pool.map(_make_idat, [(i, parts[i][0]) for i in range(n_parts)]))
+    if n_parts == 1:
+        idats = [_make_idat((0, parts[0][0]))]
+    else:
+        idats = list(_png_pool().map(_make_idat, [(i, parts[i][0]) for i in range(n_parts)]))
     return b"".join([head, *idats, end])
 
 
