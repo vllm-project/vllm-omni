@@ -286,7 +286,7 @@ class Host:
         self.output_async_queue = self.rpc_async_queue = Client(self)
         self.request_async_queue = Feed(self, script)
         self.session_manager = Sessions(self)
-        self._native_abort_latches = {}
+        self._native_abort_latches = None
 
     def note(self, *entry):
         self.log.append(entry)
@@ -337,6 +337,7 @@ class NativeHost(request_port.NativeRequestPort, output_port.NativeOutputPort, H
     def __init__(self, script, delays):
         super().__init__(script, delays)
         self.request_states = self._native_registry = _omni_control.RequestRegistry()
+        self._native_abort_latches = {}
 
 
 HOSTS = {
@@ -429,7 +430,12 @@ def observe(name, native, **overrides):
             for rid in sorted(host.request_states)
             for state in [host.request_states[rid]]
         }
-        return host.log, states, bool(host._native_abort_latches), len(host.request_async_queue.script)
+        return (
+            host.log,
+            states,
+            bool(host._native_abort_latches or getattr(host, "_aborting_outputs", None)),
+            len(host.request_async_queue.script),
+        )
 
     return asyncio.run(main())
 

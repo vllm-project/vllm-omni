@@ -524,6 +524,7 @@ class OrchestratorBase:
     _native_graph: tuple[Any, int, Any] | None = None
     _native_lifecycle: Any = None
     _native_abort_latches: dict[str, list[asyncio.Future[None]]] | None = None
+    _aborting_outputs: dict[object, dict[str, OrchestratorRequestState]] | None = None
 
     def __init__(
         self,
@@ -587,7 +588,7 @@ class OrchestratorBase:
             self._pd_bootstrap_addr = pd_config.get("bootstrap_addr")
             self._pd_prefill_engine_id = pd_config.get("prefill_engine_id")
         self._native_registry = native.RequestRegistry() if native is not None else None
-        self._native_abort_latches = {}
+        self._native_abort_latches = {} if native is not None else None
         self.request_states: dict[str, OrchestratorRequestState] = (
             self._native_registry if self._native_registry is not None else {}
         )
@@ -1423,7 +1424,9 @@ class OrchestratorBase:
             if isinstance(getattr(eco, "stage_work", None), list):
                 self._collect_duplex_stage_work(stage_id, eco, req_state)
 
-        if self._output_sequence is not None and self._native_registry.sequence() != self._output_sequence:
+        if self._aborting_outputs or (
+            self._output_sequence is not None and self._native_registry.sequence() != self._output_sequence
+        ):
             raw_outputs.outputs = [
                 item
                 for item in raw_outputs.outputs
@@ -2056,16 +2059,24 @@ class OrchestratorBase:
         return payload if registry is None else (registry.sequence(), payload)
 
     def _superseded(self, request_id: str | None, stage_id: int | None = None) -> bool:
-        """Check the registration owning a raw sample or a logical request at read time."""
-        sequence = self._output_sequence
-        if sequence is None or request_id is None:
+        """Reject raw and processed outputs from aborting or superseded registrations."""
+        if request_id is None:
             return False
+        sequence = self._output_sequence
         registry = self._native_registry
-        if stage_id is not None and registry.sequence() != sequence:
+        changed = sequence is not None and registry is not None and registry.sequence() != sequence
+        aborting = getattr(self, "_aborting_outputs", None)
+        if not changed and not aborting:
+            return False
+        if stage_id is not None:
             parent = self.stage_pools[stage_id].parallel_sample_parent_id(request_id)
             if parent is not None:
                 request_id = parent
-        return registry.superseded(request_id, sequence)
+        if aborting:
+            state = self.request_states.get(request_id)
+            if state is not None and any(batch.get(request_id) is state for batch in aborting.values()):
+                return True
+        return bool(registry is not None and sequence is not None and registry.superseded(request_id, sequence))
 
     async def _output_wait(self, deadline: float) -> tuple[float, bool, bool, tuple[str, int, int, Any, float] | None]:
         """Wait once for a ready item, shutdown or a membership wake-up, until the monotonic ``deadline``.
@@ -2716,11 +2727,14 @@ class OrchestratorBase:
     # ---- Shared helpers ----
 
     async def _await_native_abort(self, *request_ids: str) -> None:
-        """Wait for stage pools to finish aborting these IDs on either backend.
+        """Wait until no native abort cleanup still holds any of ``request_ids``.
 
-        Pools update processor mappings by request ID after the abort RPC.
-        Reusing an ID earlier can drop the new registration's mappings.
-        Cancelling a waiter leaves cleanup in control of the latches.
+        ``_cleanup_request_ids`` latches every id it aborts under the native
+        registry until the stage pools return, because the pools commit their
+        output-processor state by external request id after the abort RPC.
+        Admitting the same id earlier would let that commit drop the new
+        registration's processor mappings. Cancelling a waiter leaves
+        the latches untouched.
         """
         latches = self._native_abort_latches
         while latches:
@@ -2789,8 +2803,9 @@ class OrchestratorBase:
         own trace, artifact directories and running-counter slot once. Unregistered ids keep the legacy
         cleanup while they stay unregistered.
 
-        Both backends block ordinary routing and readmission for each ID
-        while its pool aborts are pending.
+        An abort suppresses ordinary outputs from the captured registrations
+        while the pools collect partial tokens. Only the native admission
+        queue defers same-ID retries without blocking other requests.
 
         Returns:
             Final-stage AR abort ``OutputMessage`` list when ``abort=True``;
@@ -2865,6 +2880,11 @@ class OrchestratorBase:
         capture(cleanup_ids)
         abort_outputs: list[OutputMessage] = []
         if abort:
+            ticket = object()
+            active = getattr(self, "_aborting_outputs", None)
+            if active is None:
+                active = self._aborting_outputs = {}
+            active[ticket] = {rid: owner for rid in cleanup_ids if (owner := self.request_states.get(rid)) is not None}
             latches = getattr(self, "_native_abort_latches", None)
             latch: asyncio.Future[None] | None = None
             if latches is not None:
@@ -2877,6 +2897,7 @@ class OrchestratorBase:
                 else:
                     abort_outputs = await self._abort_request_ids(cleanup_ids, generations)
             finally:
+                del active[ticket]
                 if latches is not None and latch is not None:
                     latch.set_result(None)
                     for rid in cleanup_ids:
@@ -3194,8 +3215,8 @@ class OrchestratorBase:
         """A submit started outside the registry may finish only while the ID stays unregistered."""
         if guard.fence != getattr(state, "fence", None):
             return False
-        latches = getattr(self, "_native_abort_latches", None)
-        if latches and guard.request_id in latches:
+        aborting = getattr(self, "_aborting_outputs", None)
+        if aborting and any(batch.get(guard.request_id) is state for batch in aborting.values()):
             return False
         states = getattr(self, "request_states", None)
         current = states.get(guard.request_id) if states is not None else None
