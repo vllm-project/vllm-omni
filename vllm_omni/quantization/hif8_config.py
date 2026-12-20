@@ -8,6 +8,8 @@ untouched. Only the DiT trunk linears are quantized (``is_layer_skipped_hif8``);
 and activations each carry a single per-tensor scale anchored at 15.
 """
 
+import math
+from functools import lru_cache
 from typing import TYPE_CHECKING, Any, Optional
 
 import torch
@@ -33,6 +35,8 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 HIF8_ANCHOR = 15.0
+
+HIF8_SUPPORTED_SOC_PREFIXES = ("Ascend950PR", "Ascend950DT")
 
 HIF8_LINEAR_NAMES = ("qkv_proj", "out_proj", "fc1", "fc2")
 HIF8_SKIP_NAMES = (
@@ -62,6 +66,40 @@ def _hif8_dtype() -> torch.dtype:
             "Check torch_npu version / CANN runtime (requires CANN 9.2)."
         )
     return torch_npu.hifloat8
+
+
+def _validated_anchor(anchor: float) -> float:
+    """Return the anchor as a float after checking that it is a positive integer.
+
+    The anchor is the largest code value a scale is divided by (``amax / anchor``). The weight
+    path uses the float, while ``npu_dynamic_quant`` takes the same value as an integer
+    (``dst_type_max``, where 0 means the operator's full-range default), so a fractional or
+    non-positive anchor would make the two paths disagree.
+    """
+    value = float(anchor)
+    if not math.isfinite(value) or value <= 0 or not value.is_integer():
+        raise ValueError(f"HiF8 anchor must be a positive integer, got {anchor!r}")
+    return value
+
+
+@lru_cache(maxsize=1)
+def _validate_hif8_device() -> str:
+    """Return the current device name after checking that it can run HiFloat8 per-tensor quantization.
+
+    ``npu_dynamic_quant`` supports HiFloat8 with ``quant_mode="pertensor"`` on Ascend 950PR/950DT
+    (Atlas A5) only. Another NPU device is rejected here, before the layers are created, instead of
+    failing when the first quantized operation is dispatched. ``_hif8_dtype`` is checked too, so a
+    build without the HiFloat8 dtype fails at the same point.
+    """
+    import torch_npu
+
+    name = str(torch_npu.npu.get_device_name(torch_npu.npu.current_device()))
+    if not name.startswith(HIF8_SUPPORTED_SOC_PREFIXES):
+        raise NotImplementedError(
+            f"HiF8 quantization needs an Ascend 950PR/950DT device (Atlas A5); this device reports {name!r}."
+        )
+    _hif8_dtype()
+    return name
 
 
 def is_layer_skipped_hif8(prefix: str) -> bool:
@@ -233,7 +271,7 @@ class DiffusionHif8Config(QuantizationConfig):
         self.quantization_config = quantization_config or {
             "transformer": {"method": "hif8"},
         }
-        self.anchor = anchor
+        self.anchor = _validated_anchor(anchor)
         self.drop_bf16_weight = drop_bf16_weight
 
     @classmethod
@@ -265,12 +303,14 @@ class DiffusionHif8Config(QuantizationConfig):
 
     def get_quant_method(self, layer: torch.nn.Module, prefix: str) -> Optional["QuantizeMethodBase"]:
         """Return the quantization method for a layer prefix; allowlisted layers get
-        UnquantizedLinearMethod.
+        UnquantizedLinearMethod. A quantized layer requires an Ascend 950PR/950DT device, which is
+        checked before the method is created.
         """
         if not current_omni_platform.is_npu():
             raise NotImplementedError("The current platform is not supported hif8 online quant.")
         if is_layer_skipped_hif8(prefix):
             return UnquantizedLinearMethod()
+        _validate_hif8_device()
         return Hif8OnlineLinearMethod(self)
 
     def to_dict(self) -> dict[str, Any]:

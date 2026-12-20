@@ -8,11 +8,12 @@ Coverage:
 - get_quant_method dispatch (allowlisted layers stay unquantized)
 - Factory registration
 - The per-tensor weight scale anchor (amax / 15)
+- Device and anchor validation
 - Weight encoding and post-load processing against a stubbed torch_npu
 """
 
 import sys
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 from typing import Any
 from unittest.mock import Mock
 
@@ -30,6 +31,7 @@ from vllm_omni.quantization.hif8_config import (
     Hif8OnlineLinearMethod,
     _hif8_encode,
     _hif8_scale,
+    _validate_hif8_device,
     is_layer_skipped_hif8,
 )
 
@@ -46,6 +48,12 @@ def _tp_rank(monkeypatch: pytest.MonkeyPatch) -> None:
     """``ModelWeightParameter`` reads the TP rank and world size when it is built; a unit test has no group."""
     monkeypatch.setattr("vllm.model_executor.parameter.get_tensor_model_parallel_rank", lambda: 0)
     monkeypatch.setattr("vllm.model_executor.parameter.get_tensor_model_parallel_world_size", lambda: 1)
+
+
+@pytest.fixture(autouse=True)
+def _clear_device_cache() -> None:
+    """The device check runs once per process; a test must not see the previous test's device."""
+    _validate_hif8_device.cache_clear()
 
 
 def test_get_name() -> None:
@@ -118,7 +126,8 @@ def test_layer_scope(prefix: str, quantized: bool) -> None:
     assert is_layer_skipped_hif8(prefix) is not quantized
 
 
-def test_get_quant_method_dispatch() -> None:
+def test_get_quant_method_dispatch(monkeypatch: pytest.MonkeyPatch) -> None:
+    _stub_torch_npu(monkeypatch)
     config = DiffusionHif8Config()
     layer = Mock(spec=LinearBase)
 
@@ -135,6 +144,36 @@ def test_get_quant_method_rejects_non_npu(monkeypatch: pytest.MonkeyPatch) -> No
 
     with pytest.raises(NotImplementedError):
         DiffusionHif8Config().get_quant_method(Mock(spec=LinearBase), "blocks.0.attn.qkv_proj")
+
+
+@pytest.mark.parametrize("device_name", ["Ascend910B3", "Ascend910_9391", "Ascend310P3"])
+def test_get_quant_method_rejects_unsupported_device(monkeypatch: pytest.MonkeyPatch, device_name: str) -> None:
+    _stub_torch_npu(monkeypatch, device_name=device_name)
+
+    with pytest.raises(NotImplementedError, match="950PR/950DT"):
+        DiffusionHif8Config().get_quant_method(Mock(spec=LinearBase), "blocks.0.attn.qkv_proj")
+
+
+@pytest.mark.parametrize("device_name", ["Ascend950PR_9581", "Ascend950DT_9582"])
+def test_get_quant_method_accepts_supported_device(monkeypatch: pytest.MonkeyPatch, device_name: str) -> None:
+    _stub_torch_npu(monkeypatch, device_name=device_name)
+
+    method = DiffusionHif8Config().get_quant_method(Mock(spec=LinearBase), "blocks.0.attn.qkv_proj")
+
+    assert isinstance(method, Hif8OnlineLinearMethod)
+
+
+def test_from_config_rejects_fractional_anchor() -> None:
+    with pytest.raises(ValueError, match="positive integer"):
+        DiffusionHif8Config(anchor=7.5)
+    with pytest.raises(ValueError, match="positive integer"):
+        DiffusionHif8Config.from_config({"anchor": 7.5})
+
+
+@pytest.mark.parametrize("anchor", [0, 0.5, -15.0, float("inf"), float("nan")])
+def test_from_config_rejects_invalid_anchor(anchor: float) -> None:
+    with pytest.raises(ValueError, match="positive integer"):
+        DiffusionHif8Config.from_config({"anchor": anchor})
 
 
 def test_hif8_scale_is_amax_over_anchor() -> None:
@@ -168,11 +207,16 @@ def test_create_weights_accepts_positional_dimensions() -> None:
     assert layer.weight_scale.shape == (1,)
 
 
-def _stub_torch_npu(monkeypatch: pytest.MonkeyPatch, npu_quantize: Any = None) -> Any:
+def _stub_torch_npu(
+    monkeypatch: pytest.MonkeyPatch,
+    npu_quantize: Any = None,
+    device_name: str = "Ascend950DT_9582",
+) -> Any:
     """Register a minimal torch_npu stand-in so the lazy import inside the config resolves."""
     fake: Any = ModuleType("torch_npu")
     fake.hifloat8 = torch.uint8
     fake.npu_quantize = npu_quantize or (lambda x, scale, offset, dtype: torch.zeros_like(x, dtype=torch.uint8))
+    fake.npu = SimpleNamespace(get_device_name=lambda device: device_name, current_device=lambda: 0)
     monkeypatch.setitem(sys.modules, "torch_npu", fake)
     return fake
 

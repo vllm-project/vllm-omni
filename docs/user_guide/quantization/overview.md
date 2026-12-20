@@ -51,7 +51,7 @@ otherwise.
 | AutoRound | [AutoRound](autoround.md) | Pre-quantized W4A16 checkpoints | FLUX.1-dev; Qwen-Image/Wan2.2 not validated | Checkpoint-driven |
 | msModelSlim | [msModelSlim](msmodelslim.md) | Pre-quantized Ascend checkpoints | Wan2.2 recipe; HunyuanImage-3.0 inference target | Ascend/NPU path |
 | TorchAO | [TorchAO](torchao.md) | Pre-quantized FP8 weight-only (W8A16) | Boogu-Image Base/Edit `-fp8` | Validated for the Boogu-Image diffusion transformer |
-| HiF8 W8A8 | — | Online W8A8, per-tensor, anchor 15 | MiniMax-H3 | Ascend NPU only; quantizes the DiT trunk linears (`qkv_proj`, `out_proj`, `fc1`, `fc2`) and nothing else, so other models are unaffected |
+| HiF8 W8A8 | — | Online W8A8, per-tensor, anchor 15 | MiniMax-H3 | Atlas A5 only (Ascend 950PR/950DT; another NPU device is rejected when the layer is created); quantizes the DiT trunk linears (`qkv_proj`, `out_proj`, `fc1`, `fc2`) and nothing else, so other models are unaffected |
 
 ### Multi-Stage Omni/TTS Model (Qwen3-Omni, Qwen3-TTS)
 
