@@ -307,8 +307,24 @@ def test_code2wav_tight_memory_is_configured_per_secondary_replica(monkeypatch, 
     assert extra["token2wav_setup_cache_size"] == (2 if expected else 64)
     assert extra["token2wav_setup_host_cache_size"] == (64 if expected else 512)
     assert extra["micro_batch_size"] == (4 if expected else 8)
+    assert model._chunk_encoder_graph_config["padded_flow_history"] > 0
+    assert model._chunk_encoder_graph_config["padded_flow_continuations"] is (replica_id == "0")
     assert model._cfm_graph_config["att_copy_max_bytes"] == (64 * 2**20 if expected else 0)
     assert model._cfm_graph_config["segmented_att_copy_max_bytes"] == (64 * 2**20 if expected else 0)
+
+
+@pytest.mark.parametrize(("npu", "limit", "expected"), [(True, 0, 0), (True, 2**24, 2**24), (False, 2**24, 0)])
+def test_code2wav_attention_copy_limit(monkeypatch, npu, limit, expected):
+    from vllm_omni.platforms import current_omni_platform
+
+    monkeypatch.setattr(current_omni_platform, "is_npu", lambda: npu)
+    monkeypatch.setenv("VLLM_OMNI_REPLICA_ID", "1")
+    config = _config()
+    config.model_config.stage_connector_config["extra"].update(
+        secondary_vocoder_tight_memory=True, cfm_attention_copy_max_bytes=limit
+    )
+    graph = MiniCPMO45Code2Wav(vllm_config=config)._cfm_graph_config
+    assert graph["att_copy_max_bytes"] == graph["segmented_att_copy_max_bytes"] == expected
 
 
 @pytest.mark.parametrize(
@@ -2505,6 +2521,95 @@ def test_decode_ragged_batch_mixed_onset_and_continuation():
     )
     assert len(audios) == 2
     assert len(next_states) == 2
+
+
+@pytest.mark.parametrize(
+    "widths,finals,padded_rows",
+    [
+        ([2], [True], [0]),  # A lone tail keeps the original padded route.
+        ([3, 2], [False, True], [0, 1]),
+        ([1, 3], [True, False], []),  # A one-token tail cannot use the padded CNN cache.
+        ([2, 3, 3], [True, False, False], [0, 1, 2]),
+        ([2, 3, 3, 3], [True, False, False, False], [0, 1, 2, 3]),
+        ([3, 2, 3, 3], [False, True, True, False], [0, 1, 2, 3]),
+        ([3, 3], [False, False], []),
+        ([2, 3], [True, True], [0, 1]),
+        ([2, 2], [True, False], [0]),  # Short continuation.
+        ([2, 3, 3, 3, 3], [True, False, False, False, False], [0]),
+    ],
+)
+def test_ragged_padded_flow_routes(monkeypatch, widths, finals, padded_rows):
+    _check_padded_flow_route(monkeypatch, widths, finals, padded_rows)
+
+
+@pytest.mark.parametrize(
+    "history,lookahead",
+    [
+        (0, 1),  # No history.
+        (3, 1),  # The two encoder rates require an even history.
+        (6, 1),  # History exceeds the captured capacity.
+        (4, 2),  # Only one valid frame remains for the continuation CNN cache.
+    ],
+)
+def test_ragged_padded_flow_ineligible_continuation(monkeypatch, history, lookahead):
+    # A rejected continuation must not prevent the other row from using the padded tail graph.
+    _check_padded_flow_route(monkeypatch, [3, 2], [False, True], [1], history=history, lookahead=lookahead)
+
+
+@pytest.mark.parametrize(
+    "widths,finals,lookahead,padded_rows",
+    [
+        pytest.param([3, 3, 2], [False, False, True], 2, [2], id="one-valid-frame-tail-only"),
+        pytest.param([3, 3], [False, False], 2, [], id="one-valid-frame-no-padding"),
+        pytest.param([3, 3], [False, False], 1, [0, 1], id="two-valid-frames-allow-padding"),
+    ],
+)
+def test_ragged_padded_flow_continuation_fallback(monkeypatch, widths, finals, lookahead, padded_rows):
+    _check_padded_flow_route(monkeypatch, widths, finals, padded_rows, lookahead=lookahead, padded_continuations=True)
+
+
+@torch.inference_mode()
+def _check_padded_flow_route(
+    monkeypatch, widths, finals, padded_rows, *, history=None, lookahead=1, padded_continuations=False
+):
+    adapter = BatchedToken2Wav(_FakeToken2Wav()).eval()
+    _enable_fake_ragged_kernel(adapter)
+    prompt = adapter.prepare_prompt("shared", "/fake/prompt.wav")
+    states = adapter.setup_batch(prompt, len(widths))
+    if history is not None:
+        # setup_batch shares a read-only prompt state. Change only the first row.
+        flow = states[0].flow_cache.copy()
+        att = flow["conformer_att_cache"]
+        flow["conformer_att_cache"] = att.new_zeros((*att.shape[:3], history, att.shape[4]))
+        states[0] = token2wav_module.BatchedToken2WavState(flow, states[0].hift_cache)
+    tokens = [torch.arange(width) + 10 * (row + 1) for row, width in enumerate(widths)]
+    monkeypatch.setattr(adapter, "_pre_lookahead_len", lambda: lookahead)
+    adapter._chunk_encoder_steady_width = 3
+    adapter._padded_flow_history = 4
+    adapter._padded_flow_encoder = Mock()
+    adapter._padded_flow_continuations = padded_continuations
+    adapter._tail_encoder_graph = Mock()
+    calls = []
+
+    def padded(ids, group_states, flags):
+        calls.append([int(code[0]) for code in ids])
+        assert flags == [finals[i] for i in padded_rows]
+        return [
+            adapter._encode_chunk_eager(
+                code.unsqueeze(0),
+                last_chunk=last,
+                cnn_cache=state.flow_cache["conformer_cnn_cache"],
+                att_cache=state.flow_cache["conformer_att_cache"],
+            )
+            for code, state, last in zip(ids, group_states, flags, strict=True)
+        ]
+
+    monkeypatch.setattr(adapter, "_encode_padded_flow_chunks", padded)
+    _, outputs = adapter.decode_ragged_batch(tokens, prompt, states, last_chunks=finals)
+    adapter._tail_encoder_graph.run.assert_not_called()
+    assert calls == ([[int(tokens[i][0]) for i in padded_rows]] if padded_rows else [])
+    for code, state in zip(tokens, outputs, strict=True):
+        assert state.flow_cache["conformer_cnn_cache"].item() == code[0].item()
 
 
 def test_row_offset_fallback_reaches_eager_when_replay_declines():
