@@ -17,7 +17,7 @@ test_timeout_minutes=${ROCM_E2E_TIMEOUT_MINUTES:-105}
 [[ "$expected_tests" =~ ^[1-9][0-9]*$ ]]
 [[ "$model_kind" == omni || "$model_kind" == tts || "$model_kind" == diffusion ]]
 [[ "$artifact_name" =~ ^[a-z0-9-]+$ ]]
-[[ "$level_marker" == full_model || "$level_marker" == advanced_model || "$level_marker" == slow || "$level_marker" == all ]]
+[[ "$level_marker" == full_model || "$level_marker" == advanced_model || "$level_marker" == slow || "$level_marker" == all || "$level_marker" == "(full_model or slow)" ]]
 [[ "$run_level" == core_model || "$run_level" == advanced_model || "$run_level" == full_model ]]
 [[ "$test_timeout_minutes" =~ ^[1-9][0-9]*$ ]]
 if [[ "$level_marker" == all ]]; then

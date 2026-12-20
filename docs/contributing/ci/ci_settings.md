@@ -4,22 +4,57 @@ This document describes **where** Buildkite YAML lives in the repo, **how each p
 
 For CI levels (L1–L5) and triggers, see [Test System Overview](./test_system_overview.md). For test authoring, see [Test Writing Guide](./test_writing_guide.md). For running tests locally or replaying CI jobs, see [Test Execution Guide](./test_execution_guide.md).
 
-## Run one CUDA or NPU job from a PR comment
+## Run CUDA or NPU CI from a PR comment
 
-In the PR conversation, a commenter trusted by Buildkite can post
-`/ci-cuda Simple Test` or `/ci-npu ready-platforms-test`. Use the exact YAML
+In the PR conversation, a commenter trusted by Buildkite can post one command
+on one line. Matching is case-sensitive. The comment selects the tier or job
+without requiring the matching PR label. A whole-tier comment build still
+applies the same changed-file filter as a PR-label upload of that tier. A
+single-job comment still skips that changed-file filter, because the comment
+names that one job. Both pipelines continue to handle their regular label and
+schedule triggers. Retry/rebuild of an earlier Buildkite build is not
+supported from comments.
+
+### Whole tier
+
+Post the platform command plus a tier name. The comment build uploads the
+required CI image builds and that tier's `Upload … Pipeline` step. The
+comment stands in for the tier label: that upload step is kept even when the
+skip decision would disable the tier, including a docs-only skip.
+Scheduled-only conditions on that upload step and its CI image builds do
+not block the comment build. The upload step then applies the same
+changed-file filter as a PR-label upload, and that filter can still leave
+the tier with no jobs.
+
+| Comment | Uploads |
+| --- | --- |
+| `/ci-cuda ready` | CUDA Ready (L2) |
+| `/ci-cuda merge-test` or `/ci-cuda merge` | CUDA Merge (L3) |
+| `/ci-cuda nightly-test` or `/ci-cuda nightly` | CUDA Nightly (L4) PR jobs |
+| `/ci-cuda weekly-test` or `/ci-cuda weekly` | CUDA Weekly (L5) PR jobs |
+| `/ci-npu ready` | NPU Ready (L2) |
+| `/ci-npu nightly-test` or `/ci-npu nightly` | NPU Nightly (L4) PR jobs |
+
+NPU has no merge or weekly pipeline; those selectors are rejected. Scheduled-only
+steps that a PR with the tier label would not run are omitted. Examples: CUDA
+nightly `Simple · CPU Coverage Test` and `:email: Nightly Collection & Email`
+(gated only on `NIGHTLY=1`), and the CUDA weekly E2E group gated only on
+`NON_CRITICAL=1`. Child steps that still require another label (for example NPU
+LingBot jobs gated on `npu-test`) keep that gate.
+
+### Single job
+
+Post `/ci-cuda Simple Test` or `/ci-npu ready-platforms-test` with the exact YAML
 `key` or `label` of a command step in CUDA ready, merge, nightly, or weekly,
-or in NPU ready or nightly. Use one command on one line. Matching is
-case-sensitive. If a label is shared across tiers, prefix it with the tier,
-as in `/ci-cuda ready/Omni · Qwen3-Omni Test`. Scheduled-only steps and steps
-that require other test jobs are rejected.
+or in NPU ready or nightly. If a label is shared across tiers, prefix it with
+the tier, as in `/ci-cuda ready/Omni · Qwen3-Omni Test`. Scheduled-only steps
+and steps that require other test jobs are rejected.
 
 The comment build runs the selected step for the PR commit, including its CI
-image prerequisite. The uploader skips the label and changed-file filters for
-this build and uploads one test step. If that step uses automatic sharding,
-the same shard planner determines how many parallel jobs to run. Each shard
-keeps the step's timeout and hardware configuration. NPU builds only the image
-used by the selected job. Both pipelines continue to handle their regular triggers.
+image prerequisite, and uploads one test step. If that step uses automatic
+sharding, the same shard planner determines how many parallel jobs to run. Each
+shard keeps the step's timeout and hardware configuration. NPU builds only the
+image used by the selected job.
 
 In each existing pipeline's GitHub settings, use Code trigger mode and enable
 **Build on new pull request comment** with **contains** matching. Set the CUDA
@@ -399,7 +434,7 @@ python tests/helpers/benchmark_cpu_threads.py --output /tmp/diffusion-thread-tri
   -q 'tests/diffusion/distributed/test_wan_decoder_fast_path.py::test_sharded_fast_path_on_every_rank[True-fused]' \
   'tests/diffusion/ar_diffusion/test_kv_orchestration.py::test_rollout_keeps_metadata_bounded[2-False-lingbot-two-minutes]' \
   'tests/diffusion/distributed/test_wan_decoder_fast_path.py::test_sharded_fast_path_on_every_rank[True-exact]' \
-  'tests/diffusion/models/lingbot_world/test_pipeline_lingbot_world.py::test_condition_continues_real_causal_vae_beyond_initial_horizon[realtime]'
+  'tests/diffusion/models/lingbot_world/test_pipeline_lingbot_world.py::test_condition_continues_real_causal_vae_beyond_initial_horizon'
 ```
 
 The refreshed profile must pass exact-head target CI with the bounded thread
@@ -670,29 +705,44 @@ E2E model jobs stay one job. A hung command is bounded only by `timeout_in_minut
 ### Policy
 
 - **Always uploaded** (no key): L2 **Simple Test** except **Simple · ROCm R2-01 Collection Count**, plus L2/L3 groups outside **E2E Test** (Diffusion unit tests, Engine/Model Executor, Distributed, Custom Pipeline, Entrypoints on L2, LoRA / Entrypoints on L3).
-- **Diff-gated**: every **E2E Test** leaf job in L2/L3, the L2 **Simple · ROCm R2-01 Collection Count** check (it runs the exact collection guard of the non-blocking AMD READY R2-01 job), L4 nightly leaf jobs (CUDA and NPU), and L5 weekly jobs whose `if` includes the `weekly-test` label (Reliability / Perf). Jobs gated only by `WEEKLY=1`, `NON_CRITICAL=1`, or the nightly **Simple · CPU Coverage Test** (`NIGHTLY=1`) have no `source_file_dependencies`. Registry layout: YAML anchors group model code and shared runtime dependencies. Job keys alias the relevant anchors and **also** list the scripts that job runs (pytest files, `run_cov_split.sh --offline` / `--online` targets, example README runners). Feature keys stay cross-cutting. A **group** may define the key instead; the whole group drops if no prefix matches.
+- **Diff-gated**: every **E2E Test** leaf job in L2/L3, the L2 **Simple · ROCm R2-01 Collection Count** check (it runs the exact collection guard of the AMD READY R2-01 job), L4 nightly leaf jobs (CUDA and NPU), and L5 weekly jobs whose `if` includes the `weekly-test` label (Reliability / Perf). Jobs gated only by `WEEKLY=1`, `NON_CRITICAL=1`, or the nightly **Simple · CPU Coverage Test** (`NIGHTLY=1`) have no `source_file_dependencies`. Registry layout: YAML anchors group model code and shared runtime dependencies. Job keys alias the relevant anchors and **also** list the scripts that job runs (pytest files, `run_cov_split.sh --offline` / `--online` targets, example README runners). Feature keys stay cross-cutting. A **group** may define the key instead; the whole group drops if no prefix matches.
 
-Qwen3-Omni nightly accuracy and performance jobs compose their evaluation key
-with the reusable platform key `ci_cuda`, `ci_npu`, or `ci_rocm`. CUDA jobs also
-compose `omni_worker_runtime` for their worker and prefix-cache dependencies.
-Other models can opt into a platform key without inheriting these runtime choices.
-Shared scheduling, engine, SHM transport, data contracts, serving, configuration,
-benchmark infrastructure, and test fixtures select both accuracy and performance
-on all three platforms, including the existing CUDA Duplex performance jobs.
-Platform workers, CI images, requirements, and build scripts select the
-corresponding platform. A change to the nightly pipeline file being uploaded
-keeps every job in that upload through the pipeline-file fallback. Ready and
-other non-nightly jobs that compose `ci_cuda`, `ci_npu`, or `ci_rocm` are not
-selected by a nightly YAML change, including when that change is mixed with
-another matching path. Accuracy datasets/evaluators
-and performance runners also have their own dependencies; Duplex helpers select
-the existing CUDA Duplex jobs.
+Nightly model evaluations combine the model's own files with shared execution,
+test infrastructure and platform dependencies. For example, a change to
+`vllm_omni/metrics/utils.py` affects output handling in the stage pool. Even
+when the same PR changes Qwen3-Omni model code, the other evaluations remain
+selected through `runtime_common`. A change confined to Qwen3-Omni model code
+does not select unrelated model evaluations.
 
-These are direct dependencies, so a diff containing both `tests/helpers/runtime.py`
-and MiniCPM model code retains Qwen3 accuracy/performance even when another job
-matches. CUDA V2 and prefix-cache dependencies select the existing CUDA jobs;
-selection alone does not add a cache-hit workload or exercise every deploy
-override. Scheduled full uploads still keep every job.
+| Dependency group | Consumers |
+| --- | --- |
+| `runtime_common` | Shared engine, stage lifecycle, output handling, configuration and serving |
+| `omni_runtime` | AR and generation jobs on CUDA, ROCm and NPU, including shared MRv2 workers and prefix cache |
+| `diffusion_runtime` | Diffusion execution across model families |
+| `omni_gpu_workers`, `omni_npu_workers` | GPU worker entrypoints or Ascend workers |
+| `ci_cuda`, `ci_npu`, `ci_rocm` | Platform builds, requirements and platform code |
+| `test_infrastructure`, `accuracy_tests`, `perf_tests`, `serving_benchmark` | Fixtures, evaluation helpers and benchmark clients |
+
+The shared AR scheduler imports `worker_v2/ngram_adapter.py` on all three
+platforms. Keeping it in `omni_workers` selects the CUDA MiniCPM-o Turn
+Seed-TTS job even when the same change also touches a Wan model.
+
+MiniCPM-o accuracy and READY benchmarks use the default duplex deployment.
+CUDA Async Seed-TTS and the combined ROCm benchmark also run duplex cases.
+The CUDA Daily-Omni and Turn Seed-TTS jobs and the NPU async-prefix and
+two-card benchmarks use turn deployments. They retain shared model and
+runner dependencies without selecting jobs for duplex-only engine edits.
+
+HunyuanImage3 performance jobs share a key for AR + DiT and DiT-only cases,
+so the key includes both execution paths. Keep model directories out of
+shared runtime groups. Directory entries use path prefixes such as
+`vllm_omni/benchmarks/duplex/`. The filter does not expand shell globs.
+
+The uploaded pipeline file participates in fallback. A matching model change
+can disable fallback, so include a second model path when testing direct
+dependencies. Scheduled full uploads retain all jobs. In combined AMD uploads
+only the nightly group is source-filtered. Selecting a job does not change its
+commands or add workloads.
 
 ### YAML examples
 

@@ -61,6 +61,14 @@ def _make_sd3_pipeline():
     return pipeline
 
 
+def test_sd3_missing_step_flag_after_protocol_check(monkeypatch):
+    pipeline = _make_sd3_pipeline()
+    assert supports_step_execution(pipeline)
+    monkeypatch.delattr(StableDiffusion3Pipeline, "supports_step_execution")
+    for candidate in (StableDiffusion3Pipeline, pipeline):
+        assert supports_step_execution(candidate) is False
+
+
 def test_sd3_algorithm_adapter_can_disable_inherited_step_execution():
     class RequestOnlySD3(StableDiffusion3Pipeline):
         supports_step_execution = False
@@ -354,8 +362,11 @@ def _sd3_step_runtime(monkeypatch):
     return engine, runner
 
 
-@pytest.mark.parametrize("second_length", [64, 128])
-def test_sd3_admission_batches_compatible_conditions(monkeypatch, second_length):
+@pytest.mark.parametrize(
+    ("second_length", "second_scale", "shares_wave"),
+    [(64, 4.0, True), (128, 4.0, False), (64, 7.0, False)],
+)
+def test_sd3_admission_batches_compatible_conditions(monkeypatch, second_length, second_scale, shares_wave):
     engine, runner = _sd3_step_runtime(monkeypatch)
     runner.pipeline.vae = SimpleNamespace(
         dtype=torch.float32,
@@ -363,7 +374,7 @@ def test_sd3_admission_batches_compatible_conditions(monkeypatch, second_length)
         decode=lambda latents, **_: (latents.expand(-1, 3, -1, -1),),
     )
     requests = _make_step_sd3_requests(4.0, num_outputs=2)
-    shares_wave = second_length == 64
+    requests[1].sampling_params.guidance_scale = second_scale
     for index, (request, length) in enumerate(zip(requests, (64, second_length), strict=True)):
         request.prompt = f"prompt {index}" if shares_wave else "same prompt"
         request.sampling_params.max_sequence_length = length
@@ -456,6 +467,7 @@ def test_sd3_conditioning_preprocessing():
     assert get_sd3_pre_process_func(OmniDiffusionConfig(step_execution=False))(c).batch_compatibility_key is None
 
 
+@pytest.mark.parametrize("weight_backend", ["legacy", "unified"])
 @pytest.mark.parametrize(
     ("model", "overrides", "step"),
     [
@@ -464,20 +476,29 @@ def test_sd3_conditioning_preprocessing():
         ("QwenImagePipeline", {}, True),
     ],
 )
-def test_streaming_engine_and_runner_agree_on_execution_mode(monkeypatch, model, overrides, step):
+def test_streaming_engine_and_runner_agree_on_execution_mode(monkeypatch, weight_backend, model, overrides, step):
     def new_config():
-        return OmniDiffusionConfig(model_class_name=model, streaming_output=True, enforce_eager=True, **overrides)
+        return OmniDiffusionConfig(
+            model_class_name=model,
+            streaming_output=True,
+            enforce_eager=True,
+            weight_backend=weight_backend,
+            **overrides,
+        )
 
     engine = object.__new__(DiffusionEngine)
     mode = engine._resolve_execution_mode(new_config())
     assert mode == (DiffusionExecutionMode.STEP_BATCH if step else DiffusionExecutionMode.REQUEST_BATCH)
 
-    # Give the runner an independent config so the engine's mutation cannot
-    # hide a different policy at model load time.
     runner = _make_runner()
     runner.od_config = new_config()
+    runner.weight_stack = None
     pipeline = object.__new__(resolve_pipeline_cls(runner.od_config))
     nn.Module.__init__(pipeline)
+    monkeypatch.setattr(
+        "vllm_omni.diffusion.weight_management.startup.run_unified_startup",
+        lambda ctx: SimpleNamespace(model=pipeline, mark_in_service=lambda: None),
+    )
     monkeypatch.setattr(
         runner_module, "DiffusersPipelineLoader", lambda *a, **kw: SimpleNamespace(load_model=lambda **_: pipeline)
     )

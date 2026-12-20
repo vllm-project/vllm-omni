@@ -600,6 +600,7 @@ class _TiledDecodeShim:
 class TaoMateH3Pipeline(MiniMaxH3Pipeline, SupportsStepExecution, InteractionMixin):
     """Streaming TaoMate-H3 on the AR-Diffusion runtime."""
 
+    attention_strategy_components = ()
     supports_step_execution: ClassVar[bool] = True
     # TaoMate returns velocity from denoise_step and updates state in step_scheduler.
     denoise_step_updates_state: ClassVar[bool] = False

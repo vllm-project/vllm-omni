@@ -785,7 +785,14 @@ def _fused_cuda_supported(
         return False
     if interleaved:
         return fused_qk_norm_rope_available(q.device, q.dtype, head_dim, rotary_dim, interleaved=True)
-    if not (HAS_TRITON and current_platform.is_cuda() and q.dtype == torch.bfloat16):
+    # MACA uses the CUDA dispatch key. Keep its compiled path visible to Inductor.
+    if not (
+        HAS_TRITON
+        and q.dtype == torch.bfloat16
+        and (
+            current_platform.is_cuda() or (current_platform.device_name == "maca" and not torch.compiler.is_compiling())
+        )
+    ):
         return False
     # Half-split traffic keeps the pre-existing per-tensor kernel and its
     # exact MiniMax-H3 geometry contract (that kernel is untouched by the
@@ -811,6 +818,11 @@ def _fused_npu_supported(
         and head_dim == _FUSED_HEAD_DIM
         and rotary_dim == _FUSED_ROTARY_DIM
     )
+
+
+# The per-tensor and token-path kernels must agree bit for bit. AMDGPU contracts
+# their RoPE multiply-adds into different FMAs, so keep them unfused on ROCm.
+_TOKEN_PATH_FP_FUSION = not current_platform.is_rocm()
 
 
 def _launch_fused_rms_norm_rope(
@@ -843,6 +855,7 @@ def _launch_fused_rms_norm_rope(
         eps=eps,
         heads_per_program=_HEADS_PER_PROGRAM,
         num_warps=8,
+        enable_fp_fusion=_TOKEN_PATH_FP_FUSION,
     )
     return out
 
@@ -891,6 +904,7 @@ def _launch_token_qk_norm_rope(
         eps=eps,
         heads_per_program=_HEADS_PER_PROGRAM,
         num_warps=8,
+        enable_fp_fusion=_TOKEN_PATH_FP_FUSION,
     )
     return out_q, out_k
 
@@ -1439,6 +1453,21 @@ def fused_qk_norm_rope(
     )
 
 
+def supports_eagle_head_partitions() -> bool:
+    """Probe the optional MindIE-SD keyword once during model setup."""
+    from inspect import signature
+
+    from vllm_omni.platforms.npu import is_a5
+
+    if not is_a5():
+        return False
+    try:
+        from mindiesd.fused_ops import eagle_split_norm_rope_concat
+    except ImportError:
+        return False
+    return "num_head_partitions" in signature(eagle_split_norm_rope_concat).parameters
+
+
 def fused_qkv_split_norm_rope(
     qkv: torch.Tensor,
     q_weight: torch.Tensor,
@@ -1449,6 +1478,7 @@ def fused_qkv_split_norm_rope(
     num_heads: int,
     num_kv_heads: int,
     head_dim: int,
+    num_head_partitions: int = 1,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
     """Split QKV and apply Q/K norm and RoPE. The fallback also returns its raw Q/K views."""
     packed = qkv.unflatten(-1, (-1, head_dim))
@@ -1473,6 +1503,7 @@ def fused_qkv_split_norm_rope(
                 rotary_dim=rotary_dim,
                 epsilon=eps,
                 output_bnsd=False,
+                **({"num_head_partitions": num_head_partitions} if num_head_partitions > 1 else {}),
             )
             return q, k, v, None, None
 

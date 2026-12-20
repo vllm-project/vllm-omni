@@ -201,10 +201,11 @@ CFG-sensitive, LoRA, `attention_schedule` (with its source), and
 `attention_sigma_schedule` fields must be compatible, resolved as in the
 request-batch key. FIFO head-of-line blocking also applies here.
 
-SD3 adds its text encoder padding length or the supplied embedding and pooled
-tensor layouts to the step key. With classifier-free guidance, the negative
-condition also participates. SD3 attention uses unmasked text conditioning,
-so requests with distinct layouts advance in separate waves.
+The shared step key separates requests with different `guidance_scale` values.
+SD3 also checks the T5 padding length for text inputs or the shapes and dtypes
+of supplied token and pooled embeddings. With classifier-free guidance, the
+negative condition must also match. SD3 attention uses unmasked text
+conditioning, so requests with distinct layouts advance in separate waves.
 
 Chunk-capable pipelines may emit intermediate results. Final-only step
 pipelines emit when the request finishes even if `streaming_output=True`.
@@ -376,7 +377,10 @@ _mixfusion_plan = {
   implement configuration/preparation callbacks.
 
 The hooks stay inert unless the driver arms a `MixFusionStep`; without one
-the model runs its ordinary dense forward. Model-specific eligibility is
+the model runs its ordinary dense forward. They are mounted only when
+server-level `enable_mixfusion` is set, or step execution is on for a
+pipeline that supports MixFusion, because request execution never admits
+MixFusion. Model-specific eligibility is
 resolved before admission. Runtime validation rejects unexpected editing or
 reference inputs and missing `img_shapes` / `txt_seq_lens` on a scheduled
 Qwen-Image packed batch. The fused joint QK-norm-RoPE

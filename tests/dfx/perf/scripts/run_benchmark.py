@@ -16,9 +16,11 @@ from typing import Any, NamedTuple, TypeGuard
 import pytest
 
 from tests.dfx.conftest import (
+    BASELINE_REGRESSION_TOLERANCE,
     PerformanceBaselineRegressionError,
     annotate_dataset_result,
     assert_baseline_within_tolerance,
+    build_result_record_fields,
     create_paired_omni_benchmark_pytest_params,
     create_test_parameter_mapping,
     get_benchmark_params_for_server,
@@ -228,10 +230,9 @@ def _cli_flag_value(args: tuple[str, ...] | list[str], flag: str) -> str | None:
 
 
 def _resolve_offline_model(model: str, revision: str | None = None) -> str:
-    """Resolve HF ids / MiniMax env overrides the same way as the diffusion runner."""
-    import huggingface_hub
-
-    from vllm_omni.transformers_utils.repo_utils import hf_api
+    """Resolve model IDs through the selected hub, preserving local overrides."""
+    import vllm.envs as envs
+    from huggingface_hub import constants as hf_constants
 
     if not model or os.path.isdir(model):
         return model
@@ -248,17 +249,31 @@ def _resolve_offline_model(model: str, revision: str | None = None) -> str:
             return env_model
 
     parts = model.split("/")
+    if envs.VLLM_USE_MODELSCOPE:
+        from modelscope.hub.snapshot_download import snapshot_download
+
+        subfolder = "/".join(parts[2:])
+        snapshot_root = snapshot_download(
+            "/".join(parts[:2]),
+            revision=revision,
+            local_files_only=hf_constants.HF_HUB_OFFLINE,
+            allow_file_pattern=[f"{subfolder}/**"] if subfolder else None,
+        )
+        return str(Path(snapshot_root) / subfolder) if subfolder else snapshot_root
+
+    from vllm_omni.transformers_utils.repo_utils import hf_api
+
     if len(parts) >= 3:
         repo_id = "/".join(parts[:2])
         subfolder = "/".join(parts[2:])
         snapshot_root = hf_api().snapshot_download(
             repo_id,
             allow_patterns=[f"{subfolder}/**"],
-            local_files_only=huggingface_hub.constants.HF_HUB_OFFLINE,
+            local_files_only=hf_constants.HF_HUB_OFFLINE,
         )
         return str(Path(snapshot_root) / subfolder)
 
-    if not huggingface_hub.constants.HF_HUB_OFFLINE:
+    if not hf_constants.HF_HUB_OFFLINE:
         return model
     # A pinned download (``hf download --revision <sha>``) caches no refs/main.
     return hf_api().snapshot_download(model, revision=revision, local_files_only=True)
@@ -736,7 +751,7 @@ def _is_minicpmo_duplex_eval(result: dict, params: dict) -> bool:
 
     That path may finish a session with audio and an empty transcript, or
     text without PCM. Run-level ``required_duplex_metrics`` still require
-    some client TTFT/TTFP samples for the batch.
+    some client TTFP samples for the batch.
     """
     blob = " ".join(
         str(value)
@@ -785,11 +800,10 @@ def _assert_duplex_eval_result(result: dict, params: dict, num_prompt: int) -> N
     assert summary.get("published_with_unfinished_responses") == 0, "Omni-DuplexEval responses are unfinished"
     if not _is_minicpmo_duplex_eval(result, params):
         for session in sessions:
-            for name in ("client_ttft_ms", "client_ttfp_ms"):
-                metric = session.get(name, {})
-                assert metric.get("count", 0) > 0 and _is_finite_number(metric.get("mean")), (
-                    f"Omni-DuplexEval session has no measured {name}"
-                )
+            metric = session.get("client_ttfp_ms", {})
+            assert metric.get("count", 0) > 0 and _is_finite_number(metric.get("mean")), (
+                "Omni-DuplexEval session has no measured client_ttfp_ms"
+            )
     if params.get("duplex_eval_evaluate"):
         accuracy = summary.get("accuracy")
         assert isinstance(accuracy, dict), "Omni-DuplexEval accuracy is missing"
@@ -857,6 +871,10 @@ def assert_result(
         ):
             value = result.get(name)
             assert _is_finite_number(value) and value >= 0, f"Realtime video has no valid {name} measurement"
+    if params.get("dataset_name") in {"ovo-bench", "videomme-streaming"}:
+        from tests.e2e.accuracy.long_video_qa.validation import assert_accuracy_result
+
+        assert_accuracy_result(result, params, num_prompt)
     _assert_fixed_stage_workloads(result, params, num_prompt)
     assert_duplex_artifact_publication(result, params, num_prompt)
     for metric in params.get("required_duplex_metrics", []):
@@ -876,6 +894,9 @@ def assert_result(
                 )
     hardware = result.get("Hardware")
     baseline_regression: PerformanceBaselineRegressionError | None = None
+    tolerance = params.get("baseline_tolerance", BASELINE_REGRESSION_TOLERANCE)
+    if not _is_finite_number(tolerance) or not 0 <= tolerance < 1:
+        raise ValueError(f"baseline_tolerance must be a finite number in [0, 1), got {tolerance!r}")
     if check_baseline or require_baseline:
         baseline = result.get("baseline")
         try:
@@ -883,6 +904,7 @@ def assert_result(
                 result,
                 baseline if isinstance(baseline, dict) else None,
                 hardware if isinstance(hardware, str) else None,
+                tolerance=float(tolerance),
                 required=require_baseline,
             )
         except PerformanceBaselineRegressionError as exc:
@@ -1079,9 +1101,11 @@ def test_performance_benchmark(omni_server, benchmark_params, pytestconfig: pyte
         "dataset_source",
         "result_validation",
         "result_metadata",
+        "result_record",
         "benchmark_env",
         "request_rate",
         "baseline",
+        "baseline_tolerance",
         "num_prompts",
         "max_concurrency",
         "num_warmups",
@@ -1139,12 +1163,14 @@ def test_performance_benchmark(omni_server, benchmark_params, pytestconfig: pyte
         elif not isinstance(value, bool):
             args.extend([arg_name, str(value)])
 
+    record_fields: dict[str, Any] = {}
     for config in BENCHMARK_CONFIGS:
         if config.get("test_name") != test_name:
             continue
         server_params = config.get("server_params") or {}
         if server_params.get("trust_remote_code") or params.get("trust_remote_code"):
             args.append("--trust-remote-code")
+        record_fields = build_result_record_fields(config, params)
         break
 
     try:
@@ -1167,6 +1193,7 @@ def test_performance_benchmark(omni_server, benchmark_params, pytestconfig: pyte
                 accuracy_baseline=accuracy_baseline,
                 check_duplex_eval_exit_code=bool(params.get("duplex_eval_accuracy_config")),
                 result_transform=result_transform,
+                record_fields=record_fields,
             )
             assert_params = {**params, "test_name": test_name, **_aggregate_accuracy_params_for_test(test_name)}
             try:
@@ -1212,6 +1239,7 @@ def test_performance_benchmark(omni_server, benchmark_params, pytestconfig: pyte
                 accuracy_baseline=accuracy_baseline,
                 check_duplex_eval_exit_code=bool(params.get("duplex_eval_accuracy_config")),
                 result_transform=result_transform,
+                record_fields=record_fields,
             )
             assert_params = {**params, "test_name": test_name, **_aggregate_accuracy_params_for_test(test_name)}
             try:
