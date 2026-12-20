@@ -5,12 +5,14 @@
 Model/media-specific failures stay in the real-service reliability suite.
 """
 
+import io
 import logging
 from typing import Any
 
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from PIL import Image
 from vllm.utils.argparse_utils import FlexibleArgumentParser
 
 from vllm_omni.entrypoints.openai.api_server import build_openai_app, make_arg_parser, router
@@ -131,7 +133,13 @@ def test_schema_images_generations_invalid_requests(client: TestClient, body_spe
     ],
 )
 def test_schema_images_edits_out_of_range_fields(client: TestClient, field: str, value: float, err_type: str) -> None:
-    response = client.post("/v1/images/edits", data={"prompt": "make it brighter", field: str(value)})
+    png = io.BytesIO()
+    Image.new("RGB", (16, 16)).save(png, format="PNG")
+    response = client.post(
+        "/v1/images/edits",
+        files=[("image", png.getvalue())],
+        data={"prompt": "make it brighter", field: str(value)},
+    )
     _assert_bad_request(response, (f"body.{field}", err_type))
 
 
