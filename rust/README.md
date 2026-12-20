@@ -1,4 +1,8 @@
-# vLLM-Omni control-plane prototype
+# vLLM-Omni control plane
+
+The [optional runtime adapter](docs/runtime.md) selects Rust orchestration decisions or message schemas inside the current Python engine. The independent [binary wire format](docs/wire.md) has no deployed transport dependency.
+
+## Replay and shadow validation
 
 This standalone Cargo workspace explores a [control-plane validation proposal](https://github.com/amy-why-3459/vllm-omni-rust-design/issues/1) related to [the Rust architecture RFC](https://github.com/vllm-project/vllm-omni/issues/12344).
 It answers a narrow question. Given the same routing snapshot, local clients and events,
@@ -18,7 +22,7 @@ The two paths can be checked separately. Playback never opens a socket. The live
 test subscribes to a local Python Coordinator and never sends inference requests.
 No GPU, model weights, PyO3 bindings or production configuration changes are required.
 
-Python remains the sole executor. The workspace is outside the Python package and does not change installation, serving, or wheel builds. See the [engine orchestration](../docs/design/module/engine_orchestration.md) and [stage runtime](../docs/design/module/stage_runtime.md) contracts for the live behavior.
+Replay and shadow validation leave Python in control. The optional extension builds separately from this workspace and the Python wheel. See the [engine orchestration](../docs/design/module/engine_orchestration.md) and [stage runtime](../docs/design/module/stage_runtime.md) contracts for the live behavior.
 
 ## Try a recorded request
 

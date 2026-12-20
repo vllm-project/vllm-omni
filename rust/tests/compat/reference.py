@@ -444,6 +444,8 @@ class _NoCfg:
 
 
 class HarnessOrchestrator(OrchestratorBase):
+    _native_graph_cls = None
+
     def __init__(self, harness: Harness) -> None:
         self._harness = harness
         self.stage_pools = harness.pools

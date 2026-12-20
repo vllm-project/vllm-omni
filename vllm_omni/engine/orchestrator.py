@@ -43,6 +43,7 @@ from vllm.v1.engine import EngineCoreOutputs, EngineCoreRequest, FinishReason
 from vllm.v1.engine.exceptions import EngineDeadError
 from vllm.v1.metrics.stats import IterationStats
 
+from vllm_omni._rust_control import native_control
 from vllm_omni.core.sched.omni_scheduling_coordinator import (
     uses_native_mrv2_data_plane,
     uses_native_qwen3_omni_resumable,
@@ -504,6 +505,9 @@ class OrchestratorBase:
     _dit_load_fail_count: dict[tuple[int, int], int] | None = None
     _DIT_LOAD_POLL_INTERVAL_S: float = 0.01
     _DIT_LOAD_EVICT_THRESHOLD: int = 5
+    _native_graph_cls: Any = None
+    _native_graph: tuple[Any, int, Any] | None = None
+    _native_lifecycle: Any = None
 
     def __init__(
         self,
@@ -526,6 +530,9 @@ class OrchestratorBase:
         tracer: Tracer | None = None,
         dit_load_aware_config: list[dict[str, Any]] | None = None,
     ) -> None:
+        native = native_control()
+        self._native_graph_cls = native.GraphPolicy if native is not None else None
+        self._native_lifecycle = native.LifecyclePolicy() if native is not None else None
         self.tracer = tracer
         self.request_async_queue = request_async_queue
         self.output_async_queue = output_async_queue
@@ -981,18 +988,32 @@ class OrchestratorBase:
         """
         if not request_ids:
             return []
+        policy = self._native_graph_cls
         abort_outputs: list[OutputMessage] = []
         for pool in self.stage_pools:
             stage_outputs = await pool.abort_requests(request_ids) or []
-            if bool(getattr(pool, "final_output", False)) and getattr(pool, "stage_type", None) != "diffusion":
+            if policy is not None:
+                collects_outputs = policy.collects_abort_outputs(
+                    final_output=bool(getattr(pool, "final_output", False)),
+                    stage_type=getattr(pool, "stage_type", None),
+                )
+            else:
+                collects_outputs = (
+                    bool(getattr(pool, "final_output", False)) and getattr(pool, "stage_type", None) != "diffusion"
+                )
+            if collects_outputs:
                 final_output_type = getattr(pool.stage_client, "final_output_type", None) or "text"
                 for orch_req_id, request_output in stage_outputs:
                     req_state = self.request_states.get(orch_req_id)
                     if req_state is None:
                         continue
-                    final_stage_ids = req_state.final_output_stage_ids or {req_state.final_stage_id}
-                    if pool.stage_id not in final_stage_ids:
-                        continue
+                    if policy is not None:
+                        if not policy.abort_output_targets(req_state, stage_id=pool.stage_id):
+                            continue
+                    else:
+                        final_stage_ids = req_state.final_output_stage_ids or {req_state.final_stage_id}
+                        if pool.stage_id not in final_stage_ids:
+                            continue
                     engine_output = OmniRequestOutput.from_stage_output(
                         request_output,
                         request_id=orch_req_id,
@@ -1013,6 +1034,11 @@ class OrchestratorBase:
                         )
                     )
             pool.release_bindings(request_ids)
+        if policy is not None:
+            terminal_flags = policy.terminal_abort_flags([output_msg.request_id for output_msg in abort_outputs])
+            for output_msg, terminal in zip(abort_outputs, terminal_flags, strict=True):
+                output_msg.finished = terminal
+            return abort_outputs
         last_index_by_req: dict[str, int] = {}
         for index, output_msg in enumerate(abort_outputs):
             last_index_by_req[output_msg.request_id] = index
@@ -2163,20 +2189,33 @@ class OrchestratorBase:
             await self._fail_request_dead_stage(failed_request_id, stage_id)
         stage_has_live = bool(pool.live_replica_ids())
         failed_ids: list[str] = []
-        for req_id, req_state in list(self.request_states.items()):
-            if stage_id not in req_state.stage_submit_ts:
-                continue
-            bound = pool.get_bound_replica_id(req_id)
-            if bound == replica_id or not stage_has_live:
-                await self.output_async_queue.put(
-                    ErrorMessage(
-                        error=str(error),
-                        fatal=True,
-                        request_id=req_id,
-                        stage_id=stage_id,
-                    )
+        lifecycle = self._native_lifecycle
+        stranded = (
+            (
+                req_id
+                for req_id, req_state in list(self.request_states.items())
+                if stage_id in req_state.stage_submit_ts
+                and (pool.get_bound_replica_id(req_id) == replica_id or not stage_has_live)
+            )
+            if lifecycle is None
+            else lifecycle.stranded_requests(
+                list(self.request_states.items()),
+                pool,
+                stage_id=stage_id,
+                replica_id=replica_id,
+                stage_has_live=stage_has_live,
+            )
+        )
+        for req_id in stranded:
+            await self.output_async_queue.put(
+                ErrorMessage(
+                    error=str(error),
+                    fatal=True,
+                    request_id=req_id,
+                    stage_id=stage_id,
                 )
-                failed_ids.append(req_id)
+            )
+            failed_ids.append(req_id)
         # Use the shared cleanup path so the running counter, PD/CFG state, and
         # bindings across every stage pool are released (not just this pool).
         # abort=True stops the failed requests' in-flight work on surviving
@@ -2291,6 +2330,15 @@ class OrchestratorBase:
         submitted under its parent's attribution) and is used to locate the
         replica that died.
         """
+        if self._native_lifecycle is not None:
+            try:
+                await dispatch()
+                return True
+            except (NativeKVHandoffError, StageUnavailableError, EngineDeadError, OmniClientError, OverflowError) as e:
+                await self._fail_dispatch_native(
+                    e, req_id=req_id, stage_id=stage_id, operation=operation, dispatch_req_id=dispatch_req_id
+                )
+                return False
         try:
             await dispatch()
             return True
@@ -2391,6 +2439,74 @@ class OrchestratorBase:
             )
             return False
 
+    async def _fail_dispatch_native(
+        self,
+        error: BaseException,
+        *,
+        req_id: str,
+        stage_id: int,
+        operation: str,
+        dispatch_req_id: str | None,
+    ) -> None:
+        """Fail a rejected dispatch as planned by the native lifecycle policy.
+
+        Collects the facts ``_dispatch_or_fail_request`` reads for the raised
+        error class, checked in the same order as its ``except`` clauses.
+        """
+        req_state = self.request_states.get(req_id)
+        facts: dict[str, Any] = {}
+        if isinstance(error, NativeKVHandoffError):
+            kind = "native_kv_handoff"
+        elif isinstance(error, StageUnavailableError):
+            kind = "stage_unavailable"
+        elif isinstance(error, EngineDeadError):
+            kind = "engine_dead"
+            pool = self.stage_pools[stage_id]
+            facts["bound_replica_id"] = pool.get_bound_replica_id(dispatch_req_id or req_id)
+            if req_state is not None:
+                try:
+                    facts["pinned_replica_id"] = self._session_route(stage_id, req_state)
+                except StageUnavailableError:
+                    pass
+            facts["live_replica_ids"] = pool.live_replica_ids()
+        elif isinstance(error, OmniClientError):
+            kind = "client"
+            facts.update(
+                status_code=error.status_code,
+                error_type=error.error_type,
+                session_owned=bool(getattr(req_state, "session_owned", False)),
+            )
+        else:
+            kind = "overflow"
+        plan = self._native_lifecycle.plan_dispatch_failure(
+            kind, operation=operation, request_id=req_id, stage_id=stage_id, error=str(error), **facts
+        )
+        if plan.log_level is not None:
+            logger.log(plan.log_level, plan.log_message)
+        await self._apply_lifecycle_failure(req_id, plan.failure, error)
+
+    async def _apply_lifecycle_failure(self, req_id: str, failure: Any, error: BaseException | None = None) -> None:
+        """Execute a native lifecycle failure through the existing failure paths."""
+        if failure.kind == "dead_stage":
+            await self._fail_request_dead_stage(req_id, failure.stage_id)
+        elif failure.kind == "dead_replica":
+            dead_error = cast(EngineDeadError, error)
+            if failure.attributed:
+                await self._handle_dead_replica(
+                    failure.stage_id, failure.replica_id, dead_error, failed_request_id=req_id
+                )
+            else:
+                await self._handle_dead_replica(failure.stage_id, failure.replica_id, dead_error)
+        else:
+            options: dict[str, Any] = {}
+            if failure.status_code is not None:
+                options["status_code"] = failure.status_code
+            if failure.error_type is not None:
+                options["error_type"] = failure.error_type
+            if failure.release_owners:
+                options["release_owners"] = True
+            await self._fail_request_client_error(req_id, failure.stage_id, failure.message, **options)
+
     # ---- Shared helpers ----
 
     def _discard_shared_requests(self, request_ids: list[str]) -> None:
@@ -2428,13 +2544,24 @@ class OrchestratorBase:
             return []
 
         self._discard_shared_requests(request_ids)
-        cleanup_ids = list(dict.fromkeys(request_ids))
-        batch = set(cleanup_ids)
-        orphaned_parents: dict[str, str] = {}
-        for rid in cleanup_ids:
-            pid = self._cfg_tracker.get_parent_id(rid)
-            if pid is not None and pid not in batch and not self._cfg_tracker.is_companion_done(rid):
-                orphaned_parents.setdefault(pid, rid)
+        policy = self._native_graph_cls
+        if policy is not None:
+            cleanup_ids, orphaned_pairs = policy.plan_cleanup(
+                [
+                    (rid, self._cfg_tracker.get_parent_id(rid), self._cfg_tracker.is_companion_done(rid))
+                    for rid in request_ids
+                ]
+            )
+            batch = set(cleanup_ids)
+            orphaned_parents: dict[str, str] = dict(orphaned_pairs)
+        else:
+            cleanup_ids = list(dict.fromkeys(request_ids))
+            batch = set(cleanup_ids)
+            orphaned_parents = {}
+            for rid in cleanup_ids:
+                pid = self._cfg_tracker.get_parent_id(rid)
+                if pid is not None and pid not in batch and not self._cfg_tracker.is_companion_done(rid):
+                    orphaned_parents.setdefault(pid, rid)
         for pid, cid in orphaned_parents.items():
             parent_state = self.request_states.get(pid)
             if parent_state is not None and parent_state.trace is not None:
@@ -2449,11 +2576,16 @@ class OrchestratorBase:
             )
             batch.add(pid)
             cleanup_ids.append(pid)
-        for rid in list(cleanup_ids):
-            for cid in self._cfg_tracker.cleanup_parent(rid):
-                if cid not in batch:
-                    batch.add(cid)
-                    cleanup_ids.append(cid)
+        if policy is not None:
+            cleanup_ids = policy.extend_cleanup_ids(
+                cleanup_ids, [self._cfg_tracker.cleanup_parent(rid) for rid in cleanup_ids]
+            )
+        else:
+            for rid in list(cleanup_ids):
+                for cid in self._cfg_tracker.cleanup_parent(rid):
+                    if cid not in batch:
+                        batch.add(cid)
+                        cleanup_ids.append(cid)
         abort_outputs: list[OutputMessage] = []
         if abort:
             abort_outputs = await self._abort_request_ids(cleanup_ids)
@@ -2516,6 +2648,19 @@ class OrchestratorBase:
         """
         if getattr(eco, "finish_reason", None) is None:
             return False
+        policy = self._native_graph_cls
+        if policy is not None:
+            terminal, mark_stage_finished, mark_final_output_finished = policy.plan_raw_terminal_mark(
+                req_state,
+                stage_id=stage_id,
+                has_finish_reason=True,
+                segment_finished=bool(getattr(eco, "is_segment_finished", False)),
+            )
+            if mark_stage_finished:
+                req_state.finished_stage_ids.add(stage_id)
+            if mark_final_output_finished:
+                req_state.finished_final_output_stage_ids.add(stage_id)
+            return terminal
         if getattr(eco, "is_segment_finished", False):
             return False
 
@@ -2606,48 +2751,68 @@ class OrchestratorBase:
         replica_id: int,
         request_ids: set[str],
     ) -> None:
-        """Finish requests whose raw terminal had no processed output."""
+        """Finish requests whose raw terminal had no processed output.
+
+        With the native control backend the Rust ``GraphPolicy`` chooses each
+        request's action; the effects below run exactly once either way.
+        """
+        native = self._native_graph_cls
         pool = self.stage_pools[stage_id]
 
         for request_id in request_ids:
             req_state = self.request_states.get(request_id)
             if req_state is None:
                 continue
-            if req_state.session_owned:
+            if native is not None:
+                action = native.raw_terminal_action(
+                    req_state,
+                    has_pending=req_state.pending_final_output is not None,
+                    final_output=bool(pool.final_output),
+                )
+            elif req_state.session_owned:
+                action = "session"
+            elif req_state.pending_final_output is not None:
+                # A processed terminal output may have arrived before every submitted
+                # stage reported completion. Keep that real output instead of replacing
+                # it with the empty raw-terminal fallback below.
+                submitted_stage_ids = set(req_state.stage_submit_ts)
+                if submitted_stage_ids.issubset(req_state.finished_stage_ids):
+                    action = "flush_pending"
+                else:
+                    # A real terminal output is pending; do not replace it with
+                    # the swallowed-output fallback before upstream completion.
+                    action = "await_pending"
+            elif not pool.final_output:
+                # Ordinary raw terminals are client completions only when they
+                # come from a configured final-output stage. Non-session ERROR
+                # terminals are handled earlier by _handle_stage_error; session
+                # errors are reported separately and skipped above.
+                action = "ignore"
+            else:
+                final_output_stage_ids = req_state.final_output_stage_ids or {req_state.final_stage_id}
+                if final_output_stage_ids.issubset(req_state.finished_final_output_stage_ids):
+                    action = "emit_empty"
+                else:
+                    action = "ignore"
+
+            if action == "session":
                 await self._finish_session_owned_raw_terminal(stage_id, replica_id, request_id, req_state, pool)
                 continue
             if req_state.trace is not None:
                 req_state.trace.finish_stage(stage_id)
-
-            # A processed terminal output may have arrived before every submitted
-            # stage reported completion. Keep that real output instead of replacing
-            # it with the empty raw-terminal fallback below.
-            pending = req_state.pending_final_output
-            if pending is not None:
-                submitted_stage_ids = set(req_state.stage_submit_ts)
-                if submitted_stage_ids.issubset(req_state.finished_stage_ids):
-                    req_state.pending_final_output = None
-                    await self.output_async_queue.put(pending)
-                    await self._cleanup_request_ids(
-                        [
-                            request_id,
-                            *self._cfg_tracker.cleanup_parent(request_id),
-                        ]
-                    )
-
-                # A real terminal output is pending; do not replace it with
-                # the swallowed-output fallback before upstream completion.
+            if action == "flush_pending":
+                pending = req_state.pending_final_output
+                assert pending is not None
+                req_state.pending_final_output = None
+                await self.output_async_queue.put(pending)
+                await self._cleanup_request_ids(
+                    [
+                        request_id,
+                        *self._cfg_tracker.cleanup_parent(request_id),
+                    ]
+                )
                 continue
-
-            # Ordinary raw terminals are client completions only when they
-            # come from a configured final-output stage. Non-session ERROR
-            # terminals are handled earlier by _handle_stage_error; session
-            # errors are reported separately and skipped above.
-            if not pool.final_output:
-                continue
-
-            final_output_stage_ids = req_state.final_output_stage_ids or {req_state.final_stage_id}
-            if not final_output_stage_ids.issubset(req_state.finished_final_output_stage_ids):
+            if action != "emit_empty":
                 continue
 
             final_output_type = getattr(
@@ -2721,7 +2886,12 @@ class OrchestratorBase:
         req_state: OrchestratorRequestState,
         stage_metrics: Any,
     ) -> None:
-        """Route a processed output: send to frontend and/or forward."""
+        """Route a processed output: send to frontend and/or forward.
+
+        With the native control backend the Rust ``GraphPolicy`` makes each
+        routing decision; the effects below run exactly once either way.
+        """
+        native = self._native_graph_cls
         req_id = output.request_id
         finished = output.finished
         submit_ts = req_state.stage_submit_ts.get(stage_id)
@@ -2733,42 +2903,62 @@ class OrchestratorBase:
                 req_state.trace.output(stage_id)
             if finished and not segment_finished:
                 req_state.trace.finish_stage(stage_id)
+        if native is None:
+            plan = None
+            companion_ready = finished and self._cfg_tracker.is_companion(req_id)
+        else:
+            plan = native.plan_stage_output(
+                req_state,
+                stage_id=stage_id,
+                finished=bool(finished),
+                segment_finished=bool(segment_finished),
+                cfg_companion=bool(finished and self._cfg_tracker.is_companion(req_id)),
+                final_output=bool(self.stage_pools[stage_id].final_output),
+                yield_stage=stage_id == req_state.yield_stage_id,
+                has_stage_metrics=stage_metrics is not None,
+                async_chunk=bool(self.async_chunk),
+                pd_prefill_stage=self._pd_pair[0] if self._pd_pair is not None else None,
+            )
+            companion_ready = plan.cfg_companion_ready
         # CFG companion: stash output so parent can bundle [parent, *companions]
         # into source_outputs for the bridge (e.g. thinker2imagegen).
-        if finished and self._cfg_tracker.is_companion(req_id):
+        if companion_ready:
             self._cfg_tracker.set_companion_output(req_id, output)
             await self._handle_cfg_companion_ready(req_id)
             await self._cleanup_request_ids([req_id])
             return
 
-        if finished and not segment_finished:
+        if plan is None:
+            mark_stage_finished = finished and not segment_finished
+            mark_final_output_finished = finished and self.stage_pools[stage_id].final_output and not segment_finished
+        else:
+            mark_stage_finished = plan.mark_stage_finished
+            mark_final_output_finished = plan.mark_final_output_finished
+        if mark_stage_finished:
             req_state.finished_stage_ids.add(stage_id)
 
         request_finished = False
-        if finished and self.stage_pools[stage_id].final_output and not segment_finished:
+        if mark_final_output_finished:
             req_state.finished_final_output_stage_ids.add(stage_id)
-            final_output_stage_ids = req_state.final_output_stage_ids or {req_state.final_stage_id}
-            request_finished = final_output_stage_ids.issubset(req_state.finished_final_output_stage_ids)
-        if req_state.session_owned:
+            if plan is None:
+                final_output_stage_ids = req_state.final_output_stage_ids or {req_state.final_stage_id}
+                request_finished = final_output_stage_ids.issubset(req_state.finished_final_output_stage_ids)
+        message_finished = request_finished
+        if plan is not None:
+            delivery = plan.delivery
+            message_finished = plan.message_finished
+            request_finished = plan.request_finished
+        elif req_state.session_owned:
             # Session-owned outputs are delivered through the session interceptor.
-            pass
+            delivery = "none"
         elif self.stage_pools[stage_id].final_output and stage_id == req_state.yield_stage_id:
             # If we have a yield stage ID, stages are independent and are using the run entrypoint.
             #
             # NOTE: yielded stages are not the last stage, but they may emit outputs in cases like
             # qwen3omni, where the thinker produces the text in the first stage. In such cases, we
             # forward so that the last stage call can emit the full response.
-            req_state.yield_stage_output = output
+            delivery = "yield"
         elif self.stage_pools[stage_id].final_output:
-            message = OutputMessage(
-                request_id=req_id,
-                stage_id=stage_id,
-                replica_id=replica_id,
-                engine_outputs=output,
-                metrics=stage_metrics,
-                finished=request_finished,
-                stage_submit_ts=submit_ts,
-            )
             if (
                 request_finished
                 and self.async_chunk
@@ -2779,11 +2969,32 @@ class OrchestratorBase:
                 # upstream engine's terminal output/metrics reaches this loop.
                 # Keep request state until those messages are routed, otherwise
                 # the frontend publishes incomplete usage and loses stop reasons.
-                req_state.pending_final_output = message
+                delivery = "defer_final"
                 request_finished = False
             else:
-                await self.output_async_queue.put(message)
+                delivery = "emit"
         elif stage_metrics is not None:
+            delivery = "metrics"
+        else:
+            delivery = "none"
+
+        if delivery == "yield":
+            req_state.yield_stage_output = output
+        elif delivery == "emit" or delivery == "defer_final":
+            message = OutputMessage(
+                request_id=req_id,
+                stage_id=stage_id,
+                replica_id=replica_id,
+                engine_outputs=output,
+                metrics=stage_metrics,
+                finished=message_finished,
+                stage_submit_ts=submit_ts,
+            )
+            if delivery == "defer_final":
+                req_state.pending_final_output = message
+            else:
+                await self.output_async_queue.put(message)
+        elif delivery == "metrics":
             await self.output_async_queue.put(
                 StageMetricsMessage(
                     request_id=req_id,
@@ -2794,7 +3005,11 @@ class OrchestratorBase:
                 )
             )
 
-        if self._pd_pair is not None and finished and stage_id == self._pd_pair[0]:
+        if plan is None:
+            capture_pd_prefill = self._pd_pair is not None and finished and stage_id == self._pd_pair[0]
+        else:
+            capture_pd_prefill = plan.capture_pd_prefill
+        if capture_pd_prefill:
             kv_params = getattr(output, "kv_transfer_params", None)
             if kv_params is not None:
                 self._pd_kv_params[req_id] = kv_params if isinstance(kv_params, dict) else dict(kv_params)
@@ -2804,7 +3019,20 @@ class OrchestratorBase:
             return
 
         next_logical = self._resolve_next_stage_id(stage_id)
-        if (
+        if native is not None:
+            forward = native.forward_decision(
+                req_state,
+                next_stage=next_logical,
+                num_stages=len(self.stage_pools),
+                finished=bool(finished),
+                segment_finished=bool(segment_finished),
+                async_chunk=bool(self.async_chunk),
+                receives_async_chunks=self._stage_receives_async_chunks,
+                cfg_companions_pending=lambda: (
+                    self._cfg_tracker.has_companions(req_id) and not self._cfg_tracker.all_companions_done(req_id)
+                ),
+            )
+        elif (
             (finished or segment_finished)
             and next_logical <= req_state.final_stage_id
             and next_logical < len(self.stage_pools)
@@ -2820,49 +3048,83 @@ class OrchestratorBase:
                 and self._cfg_tracker.has_companions(req_id)
                 and not self._cfg_tracker.all_companions_done(req_id)
             ):
-                self._cfg_tracker.defer_parent(req_id, output, stage_id)
+                forward = "defer_cfg"
             else:
-                stage_params = req_state.sampling_params_list[stage_id]
+                forward = "forward"
+        else:
+            forward = "skip"
+
+        if forward == "defer_cfg":
+            self._cfg_tracker.defer_parent(req_id, output, stage_id)
+        elif forward == "forward":
+            stage_params = req_state.sampling_params_list[stage_id]
+            if native is None:
                 final_only_finished = (
                     req_state.streaming.enabled
                     and finished
                     and getattr(stage_params, "output_kind", None) == RequestOutputKind.FINAL_ONLY
                 )
-                await self._forward_to_next_stage(
-                    req_id,
-                    stage_id,
-                    output,
+            else:
+                final_only_finished = native.first_forward_is_final(
                     req_state,
-                    src_replica_id=replica_id,
-                    is_streaming_session=req_state.streaming.enabled,
-                    is_final_update=final_only_finished,
+                    finished=bool(finished),
+                    final_only=getattr(stage_params, "output_kind", None) == RequestOutputKind.FINAL_ONLY,
                 )
-                if (
+            await self._forward_to_next_stage(
+                req_id,
+                stage_id,
+                output,
+                req_state,
+                src_replica_id=replica_id,
+                is_streaming_session=req_state.streaming.enabled,
+                is_final_update=final_only_finished,
+            )
+            if native is None:
+                terminal_update = (
                     req_state.streaming.enabled
                     # A failed forward may already have cleaned up this request.
                     and self.request_states.get(req_id) is req_state
                     and finished
                     and not final_only_finished
                     and not req_state.session_owned
-                ):
-                    # For streaming sessions, send the terminal (resumable=False) update only on a finish
-                    await self._forward_to_next_stage(
-                        req_id,
-                        stage_id,
-                        output,
-                        req_state,
-                        src_replica_id=replica_id,
-                        is_streaming_session=True,
-                        is_final_update=True,
-                    )
+                )
+            else:
+                terminal_update = native.needs_terminal_forward(
+                    req_state,
+                    state_live=self.request_states.get(req_id) is req_state,
+                    finished=bool(finished),
+                    first_update_final=final_only_finished,
+                )
+            if terminal_update:
+                # For streaming sessions, send the terminal (resumable=False) update only on a finish
+                await self._forward_to_next_stage(
+                    req_id,
+                    stage_id,
+                    output,
+                    req_state,
+                    src_replica_id=replica_id,
+                    is_streaming_session=True,
+                    is_final_update=True,
+                )
 
         pending = req_state.pending_final_output
-        if pending is not None and set(req_state.stage_submit_ts).issubset(req_state.finished_stage_ids):
+        if native is None:
+            flush_pending = pending is not None and set(req_state.stage_submit_ts).issubset(
+                req_state.finished_stage_ids
+            )
+            cleanup = (request_finished or flush_pending) and not req_state.session_owned
+        else:
+            flush_pending, cleanup = native.plan_completion(
+                req_state,
+                has_pending=pending is not None,
+                request_finished=bool(request_finished),
+            )
+        if flush_pending:
+            assert pending is not None
             req_state.pending_final_output = None
             await self.output_async_queue.put(pending)
-            request_finished = True
 
-        if request_finished and not req_state.session_owned:
+        if cleanup:
             await self._cleanup_request_ids([req_id, *self._cfg_tracker.cleanup_parent(req_id)])
 
     def _is_auxiliary_stage(self, stage_id: int) -> bool:
@@ -2870,10 +3132,38 @@ class OrchestratorBase:
         del stage_id
         return False
 
+    def _native_graph_policy(self) -> Any:
+        """Return the Rust ``GraphPolicy`` for the current topology, or None for the Python backend.
+
+        Declared ``engine_input_source`` values and ``_is_auxiliary_stage`` flags
+        are re-read on every call, so in-place edits to ``stage_metadata`` or to
+        the stage config behind the auxiliary hook take effect immediately, as
+        they do for the Python backend. The native graph is rebuilt only when
+        that topology changes.
+        """
+        policy_cls = self._native_graph_cls
+        if policy_cls is None:
+            return None
+        stage_metadata = getattr(self, "stage_metadata", None) or ()
+        num_stages = len(self.stage_pools)
+        topology = (
+            tuple(tuple(getattr(meta, "engine_input_source", None) or ()) for meta in stage_metadata),
+            tuple(bool(self._is_auxiliary_stage(stage_id)) for stage_id in range(max(len(stage_metadata), num_stages))),
+        )
+        cached = self._native_graph
+        if cached is not None and cached[0] == topology and cached[1] == num_stages:
+            return cached[2]
+        sources, auxiliary = topology
+        policy = policy_cls([[int(src) for src in stage_sources] for stage_sources in sources], auxiliary, num_stages)
+        self._native_graph = (topology, num_stages, policy)
+        return policy
+
     def _resolve_next_stage_id(self, src_stage_id: int, target_stage_id: int | None = None) -> int:
         """Resolve the downstream stage for ``src_stage_id``, skipping auxiliary out-of-band stages."""
         if target_stage_id is not None:
             return int(target_stage_id)
+        if self._native_graph_cls is not None:
+            return self._native_graph_policy().next_stage(src_stage_id)
         stage_metadata = getattr(self, "stage_metadata", None) or ()
         for candidate in range(src_stage_id + 1, len(stage_metadata)):
             if self._is_auxiliary_stage(candidate):
@@ -4027,8 +4317,14 @@ class OrchestratorBase:
             )
             return False
 
-        for next_stage_id in range(entry_stage_id + 1, req_state.final_stage_id + 1):
-            if self._is_auxiliary_stage(next_stage_id):
+        policy = self._native_graph_policy()
+        prewarm_stage_ids = (
+            policy.prewarm_stages(entry_stage_id, req_state.final_stage_id)
+            if policy is not None
+            else range(entry_stage_id + 1, req_state.final_stage_id + 1)
+        )
+        for next_stage_id in prewarm_stage_ids:
+            if policy is None and self._is_auxiliary_stage(next_stage_id):
                 continue
             next_pool = self.stage_pools[next_stage_id]
             params = req_state.sampling_params_list[next_stage_id]
@@ -4038,10 +4334,13 @@ class OrchestratorBase:
                 # execute before that conditioning payload arrives.
                 continue
 
-            stage_metadata = getattr(self, "stage_metadata", None)
-            meta = stage_metadata[next_stage_id] if stage_metadata and next_stage_id < len(stage_metadata) else None
-            src_candidates = getattr(meta, "engine_input_source", None)
-            prev_stage_id = int(src_candidates[0]) if src_candidates else next_stage_id - 1
+            if policy is not None:
+                prev_stage_id = policy.upstream_source(next_stage_id)
+            else:
+                stage_metadata = getattr(self, "stage_metadata", None)
+                meta = stage_metadata[next_stage_id] if stage_metadata and next_stage_id < len(stage_metadata) else None
+                src_candidates = getattr(meta, "engine_input_source", None)
+                prev_stage_id = int(src_candidates[0]) if src_candidates else next_stage_id - 1
             for route_stage_id in (prev_stage_id, next_stage_id):
                 try:
                     pinned_replica_id = self._session_route(route_stage_id, req_state)
@@ -4464,13 +4763,26 @@ class Orchestrator(OrchestratorBase):
                     error_type=exc.error_type,
                 )
                 return
-        if await self._fail_if_cannot_submit(req_id, receiver_stage_id, is_run_request=True):
-            return
+        lifecycle = self._native_lifecycle
+        stale_metadata: bool | None = None
+        if lifecycle is not None:
+            plan = lifecycle.plan_continuation(
+                self, receiver_stage_id=receiver_stage_id, num_stages=self.num_stages, async_chunk=self.async_chunk
+            )
+            if plan.failure is not None:
+                await self._apply_lifecycle_failure(req_id, plan.failure)
+                return
+            final_stage_id = plan.final_stage_id
+            yield_stage_id = plan.yield_stage_id
+            stale_metadata = plan.stale_metadata
+        else:
+            if await self._fail_if_cannot_submit(req_id, receiver_stage_id, is_run_request=True):
+                return
 
-        # TODO (Alex): Current run requests always end at the last stage, but this should
-        # be determinable from output modalities, e.g., thinker vs code2wav for qwen3omni
-        final_stage_id = self.num_stages - 1
-        yield_stage_id = receiver_stage_id if receiver_stage_id < final_stage_id else None
+            # TODO (Alex): Current run requests always end at the last stage, but this should
+            # be determinable from output modalities, e.g., thinker vs code2wav for qwen3omni
+            final_stage_id = self.num_stages - 1
+            yield_stage_id = receiver_stage_id if receiver_stage_id < final_stage_id else None
         requests = cast(list[OmniEngineCoreRequest], msg.requests)
         req_state = OrchestratorRequestState(
             request_id=req_id,
@@ -4486,7 +4798,10 @@ class Orchestrator(OrchestratorBase):
         self.request_states[req_id] = req_state
         self._register_running_request(req_state)
         # Ensure LLM stages update core engine request metadata that's now stale
-        if self.stage_pools[receiver_stage_id].stage_type == "llm":
+        if lifecycle is not None:
+            if stale_metadata is not None:
+                _update_stale_request_metadata(requests, req_id, return_stage_payload=stale_metadata)
+        elif self.stage_pools[receiver_stage_id].stage_type == "llm":
             # Like the entry stage, a yielding stage returns its payload when the next stage takes a full payload.
             return_stage_payload = (
                 yield_stage_id is not None and self.stage_pools[yield_stage_id + 1].takes_full_payload_input
@@ -4539,6 +4854,26 @@ class Orchestrator(OrchestratorBase):
         max_num_seqs = getattr(scheduler_config, "max_num_seqs", None)
         return float("inf") if max_num_seqs is None else int(max_num_seqs)
 
+    def _native_stage_profile(self, stage_id: int) -> tuple[bool, bool, bool, bool, bool, bool, bool]:
+        """Stage configuration facts read by the native admission policy.
+
+        In order: Qwen3-Omni model, DFlash speculative decoding, async scheduling,
+        prefix caching, native MRv2 data plane, native Qwen3-Omni resumable input
+        and MRv2 duplex support.
+        """
+        vllm_config = getattr(self.stage_pools[stage_id], "stage_vllm_config", None)
+        model_config = getattr(vllm_config, "model_config", None)
+        spec_config = getattr(vllm_config, "speculative_config", None)
+        return (
+            getattr(getattr(model_config, "hf_config", None), "model_type", None) == "qwen3_omni_moe",
+            spec_config is not None and getattr(spec_config, "method", None) == "dflash",
+            bool(getattr(getattr(vllm_config, "scheduler_config", None), "async_scheduling", False)),
+            bool(getattr(getattr(vllm_config, "cache_config", None), "enable_prefix_caching", False)),
+            uses_native_mrv2_data_plane(model_config),
+            bool(uses_native_qwen3_omni_resumable(model_config)),
+            bool(getattr(model_config, "supports_duplex_mrv2", False)),
+        )
+
     async def _handle_add_request(self, msg: StageSubmissionMessage) -> None:
         """Handle an add_request message from the main thread."""
         stage_id = msg.entry_stage_id
@@ -4568,101 +4903,121 @@ class Orchestrator(OrchestratorBase):
                     error_type=exc.error_type,
                 )
                 return
-        if await self._fail_if_cannot_submit(request_id, stage_id, is_run_request=msg.yield_stage_id is not None):
-            cleanup_request_artifact_dirs(artifact_dirs)
-            return
-
-        if getattr(prompt, "resumable", False):
-            active_configs = [
-                getattr(self.stage_pools[index], "stage_vllm_config", None)
-                for index in range(stage_id, min(final_stage_id + 1, len(self.stage_pools)))
-            ]
-            entry_spec_config = getattr(active_configs[0], "speculative_config", None)
-            native_resume = (
-                entry_spec_config is not None
-                and entry_spec_config.method == "dflash"
-                and all(
-                    uses_native_qwen3_omni_resumable(getattr(config, "model_config", None))
-                    and not getattr(getattr(config, "scheduler_config", None), "async_scheduling", False)
-                    for config in active_configs
-                )
+        lifecycle = self._native_lifecycle
+        if lifecycle is not None:
+            rejection = lifecycle.admit(
+                self,
+                sampling_params_list,
+                entry_stage_id=stage_id,
+                final_stage_id=final_stage_id,
+                resumable=bool(getattr(prompt, "resumable", False)),
+                run_request=msg.yield_stage_id is not None,
+                async_chunk=self.async_chunk,
             )
-            # Thinker-only requests have no cross-stage speech spans.
-            if final_stage_id > stage_id:
-                for active_stage_id in range(stage_id, min(final_stage_id, len(self.stage_pools) - 1) + 1):
-                    vllm_config = getattr(self.stage_pools[active_stage_id], "stage_vllm_config", None)
-                    model_config = getattr(vllm_config, "model_config", None)
-                    hf_config = getattr(model_config, "hf_config", None)
-                    spec_config = getattr(vllm_config, "speculative_config", None)
-                    if getattr(hf_config, "model_type", None) != "qwen3_omni_moe":
-                        continue
-                    if spec_config is None or spec_config.method != "dflash":
-                        continue
-                    if (
-                        self.async_chunk
-                        and active_stage_id == stage_id
-                        and (native_resume or not uses_native_mrv2_data_plane(model_config))
-                        and not getattr(getattr(vllm_config, "scheduler_config", None), "async_scheduling", False)
-                        and not getattr(getattr(vllm_config, "cache_config", None), "enable_prefix_caching", False)
-                        and self._stage_receives_async_chunks(stage_id + 1)
-                    ):
-                        continue
+            if rejection is not None:
+                if rejection.release_artifacts_first:
+                    cleanup_request_artifact_dirs(artifact_dirs)
+                await self._apply_lifecycle_failure(request_id, rejection.failure)
+                if not rejection.release_artifacts_first:
+                    cleanup_request_artifact_dirs(artifact_dirs)
+                return
+        else:
+            if await self._fail_if_cannot_submit(request_id, stage_id, is_run_request=msg.yield_stage_id is not None):
+                cleanup_request_artifact_dirs(artifact_dirs)
+                return
+
+            if getattr(prompt, "resumable", False):
+                active_configs = [
+                    getattr(self.stage_pools[index], "stage_vllm_config", None)
+                    for index in range(stage_id, min(final_stage_id + 1, len(self.stage_pools)))
+                ]
+                entry_spec_config = getattr(active_configs[0], "speculative_config", None)
+                native_resume = (
+                    entry_spec_config is not None
+                    and entry_spec_config.method == "dflash"
+                    and all(
+                        uses_native_qwen3_omni_resumable(getattr(config, "model_config", None))
+                        and not getattr(getattr(config, "scheduler_config", None), "async_scheduling", False)
+                        for config in active_configs
+                    )
+                )
+                # Thinker-only requests have no cross-stage speech spans.
+                if final_stage_id > stage_id:
+                    for active_stage_id in range(stage_id, min(final_stage_id, len(self.stage_pools) - 1) + 1):
+                        vllm_config = getattr(self.stage_pools[active_stage_id], "stage_vllm_config", None)
+                        model_config = getattr(vllm_config, "model_config", None)
+                        hf_config = getattr(model_config, "hf_config", None)
+                        spec_config = getattr(vllm_config, "speculative_config", None)
+                        if getattr(hf_config, "model_type", None) != "qwen3_omni_moe":
+                            continue
+                        if spec_config is None or spec_config.method != "dflash":
+                            continue
+                        if (
+                            self.async_chunk
+                            and active_stage_id == stage_id
+                            and (native_resume or not uses_native_mrv2_data_plane(model_config))
+                            and not getattr(getattr(vllm_config, "scheduler_config", None), "async_scheduling", False)
+                            and not getattr(getattr(vllm_config, "cache_config", None), "enable_prefix_caching", False)
+                            and self._stage_receives_async_chunks(stage_id + 1)
+                        ):
+                            continue
+                        cleanup_request_artifact_dirs(artifact_dirs)
+                        await self._fail_request_client_error(
+                            request_id,
+                            stage_id,
+                            f"streaming (resumable) input is not supported with Qwen3-Omni DFlash on stage "
+                            f"{active_stage_id} in this configuration; speech requires async_chunk, "
+                            "synchronous Thinker scheduling and disabled Thinker prefix caching",
+                        )
+                        return
+                mrv2_stage_id = self._native_mrv2_receiver_stage(final_stage_id)
+                if mrv2_stage_id is not None and not native_resume:
                     cleanup_request_artifact_dirs(artifact_dirs)
                     await self._fail_request_client_error(
                         request_id,
                         stage_id,
-                        f"streaming (resumable) input is not supported with Qwen3-Omni DFlash on stage "
-                        f"{active_stage_id} in this configuration; speech requires async_chunk, "
-                        "synchronous Thinker scheduling and disabled Thinker prefix caching",
+                        f"streaming (resumable) input is not supported: stage {mrv2_stage_id} supports turn-based "
+                        "requests only. Select a deployment with duplex support for that stage.",
                     )
                     return
-            mrv2_stage_id = self._native_mrv2_receiver_stage(final_stage_id)
-            if mrv2_stage_id is not None and not native_resume:
-                cleanup_request_artifact_dirs(artifact_dirs)
-                await self._fail_request_client_error(
-                    request_id,
-                    stage_id,
-                    f"streaming (resumable) input is not supported: stage {mrv2_stage_id} supports turn-based "
-                    "requests only. Select a deployment with duplex support for that stage.",
-                )
-                return
 
-        # The stage pool fans out n > 1 on any LLM stage, but only the entry stage's samples have a consumer.
-        for later_stage_id in range(stage_id + 1, min(final_stage_id, len(sampling_params_list) - 1) + 1):
-            later_n = getattr(sampling_params_list[later_stage_id], "n", 1) or 1
-            if later_n > 1:
-                cleanup_request_artifact_dirs(artifact_dirs)
-                await self._fail_request_client_error(
-                    request_id,
-                    stage_id,
-                    f"n > 1 is supported only on the entry stage {stage_id}; stage {later_stage_id} has n={later_n}",
-                )
-                return
-        entry_params = sampling_params_list[stage_id]
-        entry_n = getattr(entry_params, "n", 1) or 1
-        if entry_n > 1:
-            reason = None
-            # An LLM stage returns its n samples as one output; later stages cannot take one input per sample,
-            # except a diffusion stage that receives one KV per sample from this stage.
-            if final_stage_id != stage_id and not self._feeds_per_sample_kv_stage(stage_id, final_stage_id):
-                reason = (
-                    f"n > 1 is supported only when stage {stage_id} gives the final output; this request continues "
-                    f"to stage {final_stage_id}"
-                )
-            # The diffusion stage holds every sample's KV prefix at once: no more samples than the
-            # sending stage runs requests at a time.
-            elif final_stage_id != stage_id and entry_n > (limit := self._per_sample_kv_limit(stage_id)):
-                reason = f"n={entry_n} exceeds stage {stage_id}'s max_num_seqs={limit} for per-sample KV transfer"
-            # Streaming-input errors take the segment path, which does not resolve samples to their request.
-            elif getattr(prompt, "resumable", False):
-                reason = "n > 1 is not supported for streaming (resumable) input"
-            # Output watermarking tracks the request, not its samples.
-            elif self.stage_pools[stage_id].will_watermark(entry_params):
-                reason = f"n > 1 is not supported with output watermarking on stage {stage_id}"
-            if reason is not None:
-                cleanup_request_artifact_dirs(artifact_dirs)
-                await self._fail_request_client_error(request_id, stage_id, reason)
-                return
+            # The stage pool fans out n > 1 on any LLM stage, but only the entry stage's samples have a consumer.
+            for later_stage_id in range(stage_id + 1, min(final_stage_id, len(sampling_params_list) - 1) + 1):
+                later_n = getattr(sampling_params_list[later_stage_id], "n", 1) or 1
+                if later_n > 1:
+                    cleanup_request_artifact_dirs(artifact_dirs)
+                    await self._fail_request_client_error(
+                        request_id,
+                        stage_id,
+                        f"n > 1 is supported only on the entry stage {stage_id}; "
+                        f"stage {later_stage_id} has n={later_n}",
+                    )
+                    return
+            entry_params = sampling_params_list[stage_id]
+            entry_n = getattr(entry_params, "n", 1) or 1
+            if entry_n > 1:
+                reason = None
+                # An LLM stage returns its n samples as one output; later stages cannot take one input per sample,
+                # except a diffusion stage that receives one KV per sample from this stage.
+                if final_stage_id != stage_id and not self._feeds_per_sample_kv_stage(stage_id, final_stage_id):
+                    reason = (
+                        f"n > 1 is supported only when stage {stage_id} gives the final output; this request continues "
+                        f"to stage {final_stage_id}"
+                    )
+                # The diffusion stage holds every sample's KV prefix at once: no more samples than the
+                # sending stage runs requests at a time.
+                elif final_stage_id != stage_id and entry_n > (limit := self._per_sample_kv_limit(stage_id)):
+                    reason = f"n={entry_n} exceeds stage {stage_id}'s max_num_seqs={limit} for per-sample KV transfer"
+                # Streaming-input errors take the segment path, which does not resolve samples to their request.
+                elif getattr(prompt, "resumable", False):
+                    reason = "n > 1 is not supported for streaming (resumable) input"
+                # Output watermarking tracks the request, not its samples.
+                elif self.stage_pools[stage_id].will_watermark(entry_params):
+                    reason = f"n > 1 is not supported with output watermarking on stage {stage_id}"
+                if reason is not None:
+                    cleanup_request_artifact_dirs(artifact_dirs)
+                    await self._fail_request_client_error(request_id, stage_id, reason)
+                    return
 
         logger.debug(
             "[Orchestrator] _handle_add_request: stage=%s req=%s "

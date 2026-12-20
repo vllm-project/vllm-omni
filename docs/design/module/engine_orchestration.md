@@ -86,6 +86,13 @@ The orchestration loop is [event-driven by default](https://github.com/vllm-proj
 `VLLM_OMNI_EVENT_DRIVEN_ORCH=0` selects the legacy 1 ms poll loop. Both
 loops share the routing and terminal handling described below.
 
+The optional native adapter selects orchestration policy with
+`OMNI_CONTROL_BACKEND=rust` before engine construction. Both loops keep the
+same queues and state objects. A separate `OMNI_WIRE_BACKEND=rust` selection
+controls how coordinator messages are projected onto the existing JSON
+transport. Both default to `python`. See `rust/docs/runtime.md` for the build,
+the precise boundaries and the differential tests.
+
 ## Ownership boundary
 
 This document owns `AsyncOmniEngine`, `Orchestrator`, request-state creation,

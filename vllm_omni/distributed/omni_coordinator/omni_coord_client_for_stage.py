@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 import contextlib
 import json
@@ -10,6 +10,8 @@ from collections.abc import Callable
 from dataclasses import asdict
 
 import zmq
+
+from vllm_omni._rust_control import native_wire
 
 from .messages import ReplicaEvent, ReplicaStatus
 
@@ -31,6 +33,7 @@ class OmniCoordClientForStage:
         stage_id: int,
     ) -> None:
         """Initialize client and send initial registration / status-up event."""
+        self._wire = native_wire()
         self._coord_zmq_addr = coord_zmq_addr
         self._input_addr = input_addr
         self._output_addr = output_addr
@@ -131,7 +134,9 @@ class OmniCoordClientForStage:
                 status=self._status,
                 queue_length=self._queue_length,
             )
-            data = json.dumps(asdict(event)).encode("utf-8")
+            wire = getattr(self, "_wire", None)
+            payload = asdict(event) if wire is None else wire.replica_event_to_payload(event)
+            data = json.dumps(payload).encode("utf-8")
 
             try:
                 self._socket.send(data, flags=zmq.NOBLOCK)

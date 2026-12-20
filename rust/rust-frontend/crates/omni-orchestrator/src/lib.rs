@@ -2,6 +2,9 @@
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 mod core;
+pub mod duplex;
+pub mod graph;
+pub mod lifecycle;
 pub mod replay;
 mod routing;
 
