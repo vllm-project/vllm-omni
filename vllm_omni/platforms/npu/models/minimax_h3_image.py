@@ -78,20 +78,26 @@ def apply_minimax_h3_image_graphs(model: nn.Module, od_config: OmniDiffusionConf
     disable_jit_compile = additional.get("npu_disable_jit_compile", False)
     if type(disable_jit_compile) is not bool:
         raise ValueError("npu_disable_jit_compile must be a bool")
-    raw_streams = additional.get("npu_vae_tile_streams", 1)
-    raw_batch = additional.get("npu_vae_tile_batch", 1)
-    # Types are validated further down; compare only when they already are ints so a
-    # bad value still reaches the ValueError path instead of raising TypeError here.
-    tile_parallel_requested = (type(raw_streams) is int and raw_streams > 1) or (
-        type(raw_batch) is int and raw_batch > 1
-    )
+    # Validate tile parallelism options before the graph admission gate so eager
+    # tile batching is checked and handled independently of NPUGraph capture.
+    encoder_precision = additional.get("npu_vae_encoder_precision", "fp32")
+    encoder_batch = additional.get("npu_vae_encoder_batch", 1)
+    stream_count = additional.get("npu_vae_tile_streams", 1)
+    batch_size = additional.get("npu_vae_tile_batch", 1)
+    if type(stream_count) is not int or not 1 <= stream_count <= 8:
+        raise ValueError("npu_vae_tile_streams must be an integer in [1, 8]")
+    if type(batch_size) is not int or batch_size not in (1, 2, 4, 8, 16, 32):
+        raise ValueError("npu_vae_tile_batch must be 1, 2, 4, 8, 16, or 32")
+    if batch_size > 1 and stream_count > 1:
+        raise ValueError("VAE tile batching and multiple streams must be evaluated independently")
+
     # An explicit npu_vae_tile_graph=false is a user opt-out and stays authoritative.
     graph_opt_out = additional.get("npu_vae_tile_graph") is False
-    # The 441 tiles of a 4096x4096 decode are paced over independent NPU streams
-    # by npu_vae_tile_streams / npu_vae_tile_batch. That work is orthogonal to
-    # the DiT graph policy, so --enforce-eager must not switch it off: measured
-    # 11.99 s serial vs 1.99 s at 8 streams, pixels bit-identical.
-    enabled = (tile_parallel_requested and not graph_opt_out) or (
+    # Multi-stream tile replay requires NPUGraphs and is orthogonal to the DiT
+    # graph policy, so --enforce-eager must not switch it off: measured 11.99 s
+    # serial vs 1.99 s at 8 streams, pixels bit-identical. Tile batching stays
+    # decoupled from graph admission and falls back to eager batched decode.
+    enabled = (stream_count > 1 and not graph_opt_out) or (
         enabled and not od_config.enforce_eager and od_config.enable_cuda_graph_decode
     )
     if enabled:
@@ -109,10 +115,6 @@ def apply_minimax_h3_image_graphs(model: nn.Module, od_config: OmniDiffusionConf
             enabled = False
 
     # Finish validation before installing any wrapper or changing runtime state.
-    encoder_precision = additional.get("npu_vae_encoder_precision", "fp32")
-    encoder_batch = additional.get("npu_vae_encoder_batch", 1)
-    stream_count = additional.get("npu_vae_tile_streams", 1)
-    batch_size = additional.get("npu_vae_tile_batch", 1)
     if enabled:
         if encoder_precision not in {"fp32", "fp16", "bf16"}:
             raise ValueError("npu_vae_encoder_precision must be fp32, fp16, or bf16")
@@ -120,12 +122,6 @@ def apply_minimax_h3_image_graphs(model: nn.Module, od_config: OmniDiffusionConf
             raise ValueError("npu_vae_encoder_batch must be 1, 2, 4, 8, or 16")
         if encoder_batch > 1 and encoder_precision == "fp32":
             raise ValueError("Batched VAE encoder currently requires reduced precision")
-        if type(stream_count) is not int or not 1 <= stream_count <= 8:
-            raise ValueError("npu_vae_tile_streams must be an integer in [1, 8]")
-        if type(batch_size) is not int or batch_size not in (1, 2, 4, 8, 16, 32):
-            raise ValueError("npu_vae_tile_batch must be 1, 2, 4, 8, 16, or 32")
-        if batch_size > 1 and stream_count > 1:
-            raise ValueError("VAE tile batching and multiple streams must be evaluated independently")
 
     if deterministic or enabled or disable_internal_format or disable_jit_compile:
         original_forward = model.forward
@@ -149,6 +145,8 @@ def apply_minimax_h3_image_graphs(model: nn.Module, od_config: OmniDiffusionConf
 
         model.forward = MethodType(runtime_forward, model)
     if not enabled:
+        if batch_size > 1:
+            _install_eager_tile_batch(model.vae, batch_size)
         return
     vae = model.vae
     if getattr(vae, "_h3_npu_tile_graph_installed", False):
@@ -258,6 +256,36 @@ def apply_minimax_h3_image_graphs(model: nn.Module, od_config: OmniDiffusionConf
     vae.prepare_decoder_weights = MethodType(prepare, vae)
     vae._decode_tile = MethodType(decode_tile, vae)
     vae._h3_npu_tile_graph_installed = True
+
+
+def _install_eager_tile_batch(vae: nn.Module, batch_size: int) -> None:
+    """Install eager batched VAE tile decoding without NPUGraph capture."""
+    if getattr(vae, "_h3_npu_tile_graph_installed", False) or getattr(
+        vae, "_h3_npu_eager_tile_batch_installed", False
+    ):
+        return
+    original_tile = vae._decode_tile
+
+    def decode_tile(module, z):
+        return original_tile(z)
+
+    def map_tiles(tiles):
+        if not tiles:
+            return []
+        if tiles[0].device.type != "npu" or any(
+            tile.shape[0] != 1 or tile.shape[1:] != tiles[0].shape[1:] for tile in tiles
+        ):
+            return [original_tile(tile) for tile in tiles]
+        outputs = []
+        for start in range(0, len(tiles), batch_size):
+            packed = torch.cat(tiles[start : start + batch_size], dim=0)
+            decoded = original_tile(packed)
+            outputs.extend(decoded.split(1, dim=0))
+        return outputs
+
+    setattr(decode_tile, "map", map_tiles)
+    vae._decode_tile = MethodType(decode_tile, vae)
+    vae._h3_npu_eager_tile_batch_installed = True
 
 
 class _NPUTileGraphs:

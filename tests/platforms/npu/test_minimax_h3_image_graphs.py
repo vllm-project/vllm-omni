@@ -438,3 +438,111 @@ def test_runtime_entry_failure_restores_preceding_settings(graph_runtime, monkey
     assert npu.config.allow_internal_format
     assert torch.are_deterministic_algorithms_enabled() == initial
     assert torch.is_deterministic_algorithms_warn_only_enabled() == initial_warn
+
+
+def test_eager_tile_batch_runs_without_graph_admission(monkeypatch, mocker):
+    created = []
+    is_supported = mocker.Mock(return_value=True)
+
+    class Runner:
+        is_supported = staticmethod(is_supported)
+
+        def __init__(self, **kwargs):
+            created.append(kwargs)
+
+    monkeypatch.setattr(adapter, "NPUExactGraphRunner", Runner)
+    model = _model()
+    config = _config(npu_vae_tile_batch=4)
+    config.enforce_eager = True
+    adapter.apply_minimax_h3_image_graphs(model, config)
+    is_supported.assert_not_called()
+    tiles = [torch.full((1, 2, 2), float(i)).as_subclass(_NpuTensor) for i in range(6)]
+    decoded = model.vae._decode_tile.map(tiles)
+    assert created == []
+    assert model.vae.decode_batches == [4, 2]
+    assert len(decoded) == 6
+    assert all(torch.equal(result, tile * 2) for result, tile in zip(decoded, tiles))
+
+
+@pytest.mark.parametrize("reason", ["TASK_QUEUE_ENABLE", "ASCEND_LAUNCH_BLOCKING", "unsupported"])
+def test_tile_batch_falls_back_to_eager_when_capture_unavailable(monkeypatch, mocker, reason):
+    created = []
+
+    class Runner:
+        @staticmethod
+        def is_supported():
+            return reason != "unsupported"
+
+        def __init__(self, **kwargs):
+            created.append(kwargs)
+
+    monkeypatch.setattr(adapter, "NPUExactGraphRunner", Runner)
+    if reason == "TASK_QUEUE_ENABLE":
+        monkeypatch.setenv("TASK_QUEUE_ENABLE", "2")
+    elif reason == "ASCEND_LAUNCH_BLOCKING":
+        monkeypatch.setenv("ASCEND_LAUNCH_BLOCKING", "1")
+    model = _model()
+    adapter.apply_minimax_h3_image_graphs(model, _config(npu_vae_tile_batch=4))
+    tiles = [torch.full((1, 2, 2), float(i)).as_subclass(_NpuTensor) for i in range(5)]
+    decoded = model.vae._decode_tile.map(tiles)
+    assert created == []
+    assert model.vae.decode_batches == [4, 1]
+    assert len(decoded) == 5
+    assert all(torch.equal(result, tile * 2) for result, tile in zip(decoded, tiles))
+
+
+def test_graph_opt_out_never_captures_with_tile_batch_or_streams(monkeypatch, mocker):
+    created = []
+    streams_created = []
+
+    class Runner:
+        @staticmethod
+        def is_supported():
+            return True
+
+        def __init__(self, **kwargs):
+            created.append(kwargs)
+
+    class Streams:
+        def __init__(self, *args, **kwargs):
+            streams_created.append((args, kwargs))
+
+    monkeypatch.setattr(adapter, "NPUExactGraphRunner", Runner)
+    monkeypatch.setattr(adapter, "_NPUTileGraphs", Streams)
+
+    # Explicit opt-out with streams leaves native VAE untouched and never captures.
+    stream_model = _model()
+    original_decode = stream_model.vae._decode_tile
+    adapter.apply_minimax_h3_image_graphs(stream_model, _config(npu_vae_tile_graph=False, npu_vae_tile_streams=4))
+    assert stream_model.vae._decode_tile == original_decode
+    assert created == []
+    assert streams_created == []
+
+    # Explicit opt-out with batch runs eager batched decode and never captures.
+    batch_model = _model()
+    adapter.apply_minimax_h3_image_graphs(batch_model, _config(npu_vae_tile_graph=False, npu_vae_tile_batch=4))
+    tiles = [torch.full((1, 2, 2), float(i)).as_subclass(_NpuTensor) for i in range(6)]
+    decoded = batch_model.vae._decode_tile.map(tiles)
+    assert created == []
+    assert streams_created == []
+    assert batch_model.vae.decode_batches == [4, 2]
+    assert all(torch.equal(result, tile * 2) for result, tile in zip(decoded, tiles))
+
+
+@pytest.mark.parametrize(
+    "settings,match",
+    [
+        ({"npu_vae_tile_batch": "4", "npu_vae_tile_graph": False}, "npu_vae_tile_batch must be"),
+        ({"npu_vae_tile_batch": 3, "npu_vae_tile_graph": False}, "npu_vae_tile_batch must be"),
+        ({"npu_vae_tile_streams": "4", "npu_vae_tile_graph": False}, "npu_vae_tile_streams must be"),
+        (
+            {"npu_vae_tile_batch": 4, "npu_vae_tile_streams": 4, "npu_vae_tile_graph": False},
+            "batching and multiple streams",
+        ),
+    ],
+)
+def test_tile_batch_validation_runs_before_graph_gate(settings, match):
+    config = _config(**settings)
+    config.enforce_eager = True
+    with pytest.raises(ValueError, match=match):
+        adapter.apply_minimax_h3_image_graphs(_model(), config)
