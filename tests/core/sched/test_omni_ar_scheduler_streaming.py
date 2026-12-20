@@ -197,11 +197,13 @@ def test_ordinary_native_talker_prefills_when_first_chunk_and_terminal_coalesce(
     assert sched.input_coordinator.finished_requests == {req_id}
 
 
-def _make_native_talker(*, native_resumable: bool, resumable: bool, waiting_for_prompt: bool = False):
+def _make_native_talker(
+    *, native_resumable: bool, resumable: bool, waiting_for_prompt: bool = False, max_model_len: int = 4096
+):
     """Prewarmed native Talker placeholder; the finish path is not mocked."""
     from vllm_omni.core.sched.omni_scheduling_coordinator import OmniSchedulingCoordinator
 
-    sched = _make_live_session_scheduler(max_model_len=4096)
+    sched = _make_live_session_scheduler(max_model_len=max_model_len)
     sched._pause_state = PauseState.UNPAUSED
     sched.skipped_waiting = create_request_queue(SchedulingPolicy.FCFS)
     sched._native_data_plane = True
@@ -230,19 +232,24 @@ def _deliver(sched: OmniARScheduler, req: Request, update, *, chunk_ready: bool)
 
 
 @pytest.mark.parametrize(
-    ("native_resumable", "resumable", "waiting_for_prompt"),
-    [(False, False, False), (True, False, False), (True, True, True)],
-    ids=["duplex-ordinary", "turn-ordinary", "turn-session-empty-final-segment"],
+    ("native_resumable", "resumable", "waiting_for_prompt", "max_model_len"),
+    [(False, False, False, 4096), (True, False, False, 4096), (True, True, True, 4096), (False, False, False, 3)],
+    ids=["duplex-ordinary", "turn-ordinary", "turn-session-empty-final-segment", "placeholder-over-max-model-len"],
 )
-def test_talker_with_empty_upstream_finishes_as_a_normal_stop(native_resumable, resumable, waiting_for_prompt):
+def test_talker_with_empty_upstream_finishes_as_a_normal_stop(
+    native_resumable, resumable, waiting_for_prompt, max_model_len
+):
     """An empty upstream turn ends with one zero-token STOP, not ABORT, and a downstream terminal."""
     sched, req = _make_native_talker(
-        native_resumable=native_resumable, resumable=resumable, waiting_for_prompt=waiting_for_prompt
+        native_resumable=native_resumable,
+        resumable=resumable,
+        waiting_for_prompt=waiting_for_prompt,
+        max_model_len=max_model_len,
     )
     req_id = req.request_id
     update = SchedulingMetadataUpdate(input_terminal=True, terminal_without_input=not waiting_for_prompt)
 
-    _deliver(sched, req, update, chunk_ready=waiting_for_prompt)
+    _deliver(sched, req, update, chunk_ready=True)
 
     assert req.status == RequestStatus.FINISHED_STOPPED
     assert req.resumable is False
