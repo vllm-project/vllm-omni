@@ -6,17 +6,22 @@ from __future__ import annotations
 import importlib.util
 import math
 from collections.abc import Callable, Mapping
+from importlib.metadata import PackageNotFoundError, version
 from typing import Any
 
 import torch
+import torch.nn.functional as F
 from vllm.logger import init_logger
 
 from vllm_omni.diffusion.attention.backends.abstract import (
     AttentionBackend,
     AttentionImpl,
     AttentionMetadata,
+    BlockSparseAdapter,
 )
 from vllm_omni.diffusion.attention.backends.sdpa import SDPAImpl
+from vllm_omni.diffusion.attention.block_selection.abstract import BlockSelection
+from vllm_omni.diffusion.attention.capabilities import CompilationMode
 from vllm_omni.diffusion.attention.ops.video_tiles import get_tile_metadata
 from vllm_omni.diffusion.forward_context import get_forward_context, is_forward_context_available
 from vllm_omni.platforms import current_omni_platform
@@ -111,8 +116,130 @@ def _preserve_vsa_all_blocks(attn_metadata: AttentionMetadata | None) -> bool:
     return attn_metadata.extra.get("preserve_vsa_all_blocks") is True
 
 
+class FastVideoVSASparseAdapter(BlockSparseAdapter):
+    """Execute shared BlockSelection patterns via FastVideo's Triton block-sparse kernel.
+
+    Supports SM80+ CUDA GPUs with BF16, ``head_size == 128``, equal Q/KV heads,
+    and square logical tiles of size 64 or 128.
+    """
+
+    provider = "FASTVIDEO_VSA"
+    kernel_variant = "triton_vsa"
+    compilation_mode = CompilationMode.EAGER_ONLY
+
+    @staticmethod
+    def validate_selection(implementation: str, head_size: int) -> None:
+        if implementation != "auto":
+            raise ValueError("FASTVIDEO_VSA block_sparse has no kernel-ID selection; use implementation='auto'")
+        if head_size not in (-1, 128):
+            raise ValueError(f"FASTVIDEO_VSA Triton block_sparse requires head_size=128; got {head_size}")
+
+    @staticmethod
+    def _validate_block_size(block_size: tuple[int, int]) -> int:
+        if block_size[0] != block_size[1] or block_size[0] not in (64, 128):
+            raise ValueError(
+                f"FASTVIDEO_VSA Triton block_sparse requires square block_size (64, 64) or (128, 128); got {block_size}"
+            )
+        return block_size[0]
+
+    def prepare(
+        self,
+        implementation: str,
+        head_size: int,
+        num_heads: int,
+        num_kv_heads: int,
+        device: torch.device,
+        block_size: tuple[int, int],
+    ) -> None:
+        self.validate_selection(implementation, head_size)
+        self._validate_block_size(block_size)
+        if num_heads != num_kv_heads:
+            raise ValueError(
+                f"FASTVIDEO_VSA Triton block_sparse requires equal Q and KV heads; got {num_heads} vs {num_kv_heads}"
+            )
+        if device.type != "cuda":
+            raise ValueError("FASTVIDEO_VSA Triton block_sparse requires CUDA")
+
+        from vllm_omni.diffusion.attention.ops.triton_block_sparse import require_triton_sparse
+
+        require_triton_sparse(device)
+        try:
+            self.dependency_version = version("fastvideo-kernel")
+        except PackageNotFoundError:
+            self.dependency_version = "unknown"
+
+    def validate_inputs(self, query: torch.Tensor, key: torch.Tensor, value: torch.Tensor) -> None:
+        if query.dtype != torch.bfloat16 or key.dtype != torch.bfloat16 or value.dtype != torch.bfloat16:
+            raise ValueError(f"FASTVIDEO_VSA Triton block_sparse requires bfloat16 inputs; got {query.dtype}")
+        if query.shape[-1] != 128 or value.shape[-1] != 128:
+            raise ValueError(
+                "FASTVIDEO_VSA Triton block_sparse requires head_size=128; "
+                f"got Q={query.shape[-1]}, V={value.shape[-1]}"
+            )
+
+    @staticmethod
+    def _selection_to_block_map(selection: BlockSelection, key_blocks: int) -> torch.Tensor:
+        """Convert packed ``BlockSelection(indices, counts)`` to a boolean ``[B, H, Q_blk, KV_blk]`` map."""
+        indices = selection.indices.to(dtype=torch.long)
+        counts = selection.counts
+        slot_positions = torch.arange(indices.shape[-1], device=indices.device, dtype=counts.dtype)
+        active = slot_positions < counts.unsqueeze(-1)
+        safe_indices = indices.clamp(0, max(key_blocks - 1, 0))
+        block_map = torch.zeros(
+            (*indices.shape[:-1], key_blocks),
+            dtype=torch.bool,
+            device=indices.device,
+        )
+        block_map.scatter_(-1, safe_indices, active)
+        return block_map
+
+    def execute(
+        self,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        selection: BlockSelection,
+        scale: float,
+        block_size: tuple[int, int],
+    ) -> torch.Tensor:
+        tile = self._validate_block_size(block_size)
+        self.validate_inputs(query, key, value)
+
+        q_len = query.shape[1]
+        kv_len = key.shape[1]
+        q_pad = (-q_len) % tile
+        kv_pad = (-kv_len) % tile
+
+        q_in = F.pad(query, (0, 0, 0, 0, 0, q_pad)) if q_pad else query
+        k_in = F.pad(key, (0, 0, 0, 0, 0, kv_pad)) if kv_pad else key
+        v_in = F.pad(value, (0, 0, 0, 0, 0, kv_pad)) if kv_pad else value
+
+        key_blocks = k_in.shape[1] // tile
+        block_sizes = (kv_len - torch.arange(key_blocks, device=key.device, dtype=torch.int32) * tile).clamp(
+            min=0, max=tile
+        )
+        block_map = self._selection_to_block_map(selection, key_blocks)
+
+        from vllm_omni.diffusion.attention.ops.triton_block_sparse import triton_block_sparse_attention
+
+        out = triton_block_sparse_attention(
+            q_in.contiguous(),
+            k_in.contiguous(),
+            v_in.contiguous(),
+            block_map=block_map,
+            block_sizes=block_sizes,
+            softmax_scale=scale,
+            block_size=tile,
+        )
+        return out[:, :q_len, :, :].contiguous() if q_pad else out.contiguous()
+
+
 class FastVideoVSABackend(AttentionBackend):
     accept_output_buffer: bool = True
+
+    @classmethod
+    def get_block_sparse_adapter(cls) -> type[FastVideoVSASparseAdapter]:
+        return FastVideoVSASparseAdapter
 
     @classmethod
     def supports_packed_mask_free(cls) -> bool:
