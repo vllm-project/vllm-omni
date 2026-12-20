@@ -1175,16 +1175,14 @@ def test_ascend_stream_rejects_a_request_before_staging_and_keeps_resident_model
 ):
     pipeline, built = _pipeline_with_stage_doubles(od_config, monkeypatch, resident=True)
     pipeline.ascend_avatar_stage_parallel = True
-    pipeline.avatar_transfer_group = object()  # the stage groups already exist
+    pipeline.avatar_transfer_group = object()
     group = _StageGroup()
     monkeypatch.setattr(pipeline, "ensure_loaded", lambda: None)
     monkeypatch.setattr(pipeline_vidu_s3, "get_world_group", lambda: group)
     monkeypatch.setattr(pipeline_vidu_s3, "encode_prompts", lambda *args: ([torch.zeros(4)], [torch.ones(4)]))
     monkeypatch.setattr(torch.distributed, "all_reduce", lambda tensor, op=None, group=None: None)
 
-    # A valid request left every stage resident.
     resident = {name: pipeline.stage_model(name) for name in ("vae", "backbone", "refiner")}
-    # The placeholder driving audio is not decodable.
     batch = _batch(tmp_path, task="avatar", prompt=prompt, size=(256, 256))
     payload = build_payload(batch, "avatar", cache=pipeline.conditioning, stage_parallel=True)
 
@@ -1199,7 +1197,6 @@ def test_ascend_stream_rejects_a_request_before_staging_and_keeps_resident_model
     assert pipeline.resident_models == resident
     assert len(built) == 3
 
-    # The next valid request reuses the resident stages.
     assert all(pipeline.stage_model(name) is model for name, model in resident.items())
     assert len(built) == 3
 
@@ -1323,7 +1320,6 @@ def test_stage_sync_keeps_a_rejected_request_a_client_error_on_every_rank(monkey
     leader, peer = _sync_ranks(monkeypatch, rejected, peer_error)
     assert type(leader) is expected and type(peer) is expected
     if expected is OmniClientError:
-        # The rejecting rank keeps its error, status code included.
         assert leader is rejected
         if peer_error is None:
             assert str(peer) == "Vidu S3 portrait encoding failed: another rank rejected the request"

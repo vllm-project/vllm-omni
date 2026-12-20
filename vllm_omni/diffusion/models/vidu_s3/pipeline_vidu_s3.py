@@ -185,6 +185,10 @@ class _ViduS3Rollout:
     prompt_version: int = 0
     pending_window: torch.Tensor | None = None
 
+    @property
+    def avatar_window_count(self) -> int:
+        return (self.num_frames - 1) // AVATAR_WINDOW_FRAMES
+
 
 # ---------------------------------------------------------------------------
 # Post-process hook (registered in registry.py)
@@ -901,7 +905,6 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
                 return self.stream_avatar_stages(payload, group)
             result = self.run(payload, group)
         except (DiffusionRequestAbortedError, OmniClientError):
-            # A rejected request leaves the stage models as they were.
             raise
         except Exception as exc:
             exhausted = out_of_memory(exc)
@@ -1017,9 +1020,6 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         reference = audio_ref = speech_cond = soundtrack = None
         try:
             if task == "avatar":
-                # Read the driving audio before staging the VAE, so a rejected
-                # soundtrack fails the request before any stage model loads.
-                # Keep it on rank 0 only; other ranks do not emit audio.
                 soundtrack_holder: list[torch.Tensor] = []
 
                 def encode_audio() -> torch.Tensor:
@@ -1113,9 +1113,6 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
                     group.ranks[ASCEND_STAGE_RANKS:], backend="hccl", timeout=timeout
                 )
                 self.avatar_transfer_group = dist.new_group([output_rank, source_rank], backend="gloo", timeout=timeout)
-        # Like run(), validate and encode the request before the Backbone and
-        # Refiner stages load, so a rejected request leaves them untouched.
-        # The VAE stages inside, after the prompt timeline and audio are read.
         rollout = self._prepare_rollout(payload, group)
         emit = get_emit_chunk()
         self.stage_reached = True
@@ -1137,7 +1134,7 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
                 else:
                     self.refiner = self.stage_model("refiner")
 
-            total = (rollout.num_frames - 1) // AVATAR_WINDOW_FRAMES
+            total = rollout.avatar_window_count
             batch, channels, _, height, width = rollout.cond.shape
             upscaled_shape = (batch, channels, BODY_FRAMES + 1, 2 * height, 2 * width)
             first_shape = (batch, channels, BODY_FRAMES + 1, height, width)
@@ -1312,7 +1309,7 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
     def run_backbone(self, *, rollout: _ViduS3Rollout) -> list[torch.Tensor]:
         self.backbone.reset()
         try:
-            chunks = round(rollout.duration * 2) if self.task == "avatar" else rollout.cond.size(2)
+            chunks = rollout.avatar_window_count if self.task == "avatar" else rollout.cond.size(2)
             return [self._denoise_window(rollout, index).cpu() for index in range(chunks)]
         finally:
             self.backbone.reset()
@@ -1417,7 +1414,7 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         state.prompt_embeds = rollout.prompt_embeds[0]
         state.prompt_embeds_mask = rollout.prompt_masks[0]
         state.txt_seq_lens = [state.prompt_embeds.size(-2)]
-        state.total_chunks = round(rollout.duration * 2) if self.task == "avatar" else 1 + (rollout.num_frames + 2) // 4
+        state.total_chunks = rollout.avatar_window_count if self.task == "avatar" else 1 + (rollout.num_frames + 2) // 4
         state.chunk_num_steps = 1
         state.timesteps = torch.arange(state.total_chunks, dtype=torch.float32)
         state.latents = torch.zeros((1, 1), device=self.device, dtype=torch.bfloat16)
