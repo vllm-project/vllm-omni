@@ -44,6 +44,7 @@ from vllm.v1.engine.exceptions import EngineDeadError
 from vllm.v1.metrics.stats import IterationStats
 
 from vllm_omni.core.sched.omni_scheduling_coordinator import (
+    is_qwen3_omni_thinker_config,
     uses_native_mrv2_data_plane,
     uses_native_qwen3_omni_resumable,
 )
@@ -4592,9 +4593,8 @@ class Orchestrator(OrchestratorBase):
                 for active_stage_id in range(stage_id, min(final_stage_id, len(self.stage_pools) - 1) + 1):
                     vllm_config = getattr(self.stage_pools[active_stage_id], "stage_vllm_config", None)
                     model_config = getattr(vllm_config, "model_config", None)
-                    hf_config = getattr(model_config, "hf_config", None)
                     spec_config = getattr(vllm_config, "speculative_config", None)
-                    if getattr(hf_config, "model_type", None) != "qwen3_omni_moe":
+                    if not is_qwen3_omni_thinker_config(model_config):
                         continue
                     if spec_config is None or spec_config.method != "dflash":
                         continue

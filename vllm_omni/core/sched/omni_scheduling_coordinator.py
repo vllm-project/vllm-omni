@@ -28,13 +28,17 @@ def uses_native_mrv2_data_plane(
     return bool(getattr(model_config, "supports_native_mrv2_data_plane", False))
 
 
+def is_qwen3_omni_thinker_config(model_config: Any) -> bool:
+    model_type = getattr(getattr(model_config, "hf_config", None), "model_type", None)
+    return model_type in ("qwen3_omni_moe", "qwen3_omni_moe_thinker")
+
+
 def uses_native_qwen3_omni_resumable(model_config: Any) -> bool:
     return (
         uses_native_mrv2_data_plane(model_config)
         and getattr(model_config, "async_chunk", False)
         and getattr(model_config, "session_mode", "turn") == "turn"
-        and getattr(getattr(model_config, "hf_config", None), "model_type", None)
-        in ("qwen3_omni_moe", "qwen3_omni_moe_thinker")
+        and is_qwen3_omni_thinker_config(model_config)
     )
 
 

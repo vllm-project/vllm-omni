@@ -5305,18 +5305,21 @@ def test_diffusion_params_carry_the_sample_count(n: int, per_sample_kv: bool, co
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("resumable", "model_type", "method", "final_stage_id", "async_chunk", "runner", "accepted"),
+    ("resumable", "model_type", "method", "final_stage_id", "async_chunk", "runner", "prefix_cache", "accepted"),
     [
-        (True, "qwen3_omni_moe", "dflash", 1, False, "v1", False),
-        (True, "qwen3_omni_moe", "dflash", 1, True, "v1", True),
-        (True, "qwen3_omni_moe", "dflash", 1, True, "v2-scheduler", True),
-        (True, "qwen3_omni_moe", "dflash", 1, True, "v2-native", True),
-        (True, "qwen3_omni_moe", "dflash", 1, True, "v2-mixed", False),
-        (True, "qwen3_omni_moe", "dflash", 0, False, "v1", True),
-        (False, "qwen3_omni_moe", "dflash", 1, False, "v1", True),
-        (True, "qwen3_omni_moe", None, 1, False, "v1", True),
-        (True, "qwen3_omni_moe", "mtp", 1, False, "v1", True),
-        (True, "other_model", "dflash", 1, False, "v1", True),
+        (True, "qwen3_omni_moe", "dflash", 1, False, "v1", False, False),
+        (True, "qwen3_omni_moe", "dflash", 1, True, "v1", False, True),
+        (True, "qwen3_omni_moe", "dflash", 1, True, "v2-scheduler", False, True),
+        (True, "qwen3_omni_moe", "dflash", 1, True, "v2-native", False, True),
+        (True, "qwen3_omni_moe", "dflash", 1, True, "v2-native", True, False),
+        (True, "qwen3_omni_moe_thinker", "dflash", 1, True, "v2-native", False, True),
+        (True, "qwen3_omni_moe_thinker", "dflash", 1, True, "v2-native", True, False),
+        (True, "qwen3_omni_moe", "dflash", 1, True, "v2-mixed", False, False),
+        (True, "qwen3_omni_moe", "dflash", 0, False, "v1", False, True),
+        (False, "qwen3_omni_moe", "dflash", 1, False, "v1", False, True),
+        (True, "qwen3_omni_moe", None, 1, False, "v1", False, True),
+        (True, "qwen3_omni_moe", "mtp", 1, False, "v1", False, True),
+        (True, "other_model", "dflash", 1, False, "v1", False, True),
     ],
 )
 async def test_qwen3_omni_dflash_resumable_admission(
@@ -5328,6 +5331,7 @@ async def test_qwen3_omni_dflash_resumable_admission(
     final_stage_id: int,
     async_chunk: bool,
     runner: str,
+    prefix_cache: bool,
     accepted: bool,
 ) -> None:
     artifact_dir = tmp_path / "request-artifacts"
@@ -5342,6 +5346,7 @@ async def test_qwen3_omni_dflash_resumable_admission(
                 supports_native_mrv2_data_plane=runner in {"v2-native", "v2-mixed"},
                 async_chunk=async_chunk,
             ),
+            cache_config=SimpleNamespace(enable_prefix_caching=prefix_cache),
             speculative_config=SimpleNamespace(method=method) if method else None,
         ),
     )
