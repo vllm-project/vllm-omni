@@ -7,10 +7,6 @@ use omni_coordinator::client::{ClientEvent, CoordinatorSubscriber, Freshness, Su
 use serde_json::{json, Value};
 use tokio::io::AsyncReadExt;
 
-fn status_str(s: &omni_wire_schema::legacy_json::ReplicaStatus) -> String {
-    format!("{s:?}").to_lowercase()
-}
-
 fn line(event: &str, f: Freshness<'_>, extra: Value) {
     let mut obj = json!({
         "event": event,
@@ -19,18 +15,8 @@ fn line(event: &str, f: Freshness<'_>, extra: Value) {
         "digest": f.last().map(|s| s.digest.clone()),
     });
     if let Some(s) = f.last() {
-        obj["replicas"] = s
-            .list
-            .replicas
-            .iter()
-            .map(|r| {
-                json!({
-                    "stage_id": r.stage_id,
-                    "status": status_str(&r.status),
-                    "input_addr": r.input_addr,
-                })
-            })
-            .collect();
+        obj["timestamp"] = json!(s.list.timestamp);
+        obj["replicas"] = json!(s.list.replicas);
     }
     if let (Value::Object(o), Value::Object(e)) = (&mut obj, extra) {
         o.extend(e);

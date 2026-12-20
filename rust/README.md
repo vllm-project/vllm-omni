@@ -14,7 +14,7 @@ Pinned Python methods + synthetic requests ──► traces with reference actio
                      compare each step
 ```
 
-The two paths are deliberately separate. Playback never opens a socket. The live
+The two paths can be checked separately. Playback never opens a socket. The live
 test subscribes to a local Python Coordinator and never sends inference requests.
 No GPU, model weights, PyO3 bindings or production configuration changes are required.
 
@@ -62,6 +62,14 @@ CI runs on pull requests touching the workspace or its workflow, and on matching
 pushes to `main`. After Python-only changes, use the manual workflow or run the
 suite locally to check for drift.
 
+## Compare decisions during execution
+
+The [shadow checks](tests/shadow/README.md) feed the same inputs to Python
+and a separate Rust worker. Only Python submits requests. The CPU suite includes
+the differential scenarios, a deliberate routing divergence and two subscribers
+connected to the same Python Coordinator. An optional single-host GPU check
+observes a running Python orchestrator and compares its actions with Rust.
+
 ## Where to review
 
 - [Replay contract and assumptions](docs/prototype-contract.md)
@@ -73,7 +81,7 @@ suite locally to check for drift.
 ## Limits
 
 The harness runs selected pinned Python methods with stand-ins for the surrounding
-engine. It does not measure inference performance. A live trial needs separate review and distributed inference evidence. See the [opt-in local capture](tests/inference/README.md) for the narrower one-replica check. The subscriber observes freshness
+engine. It does not measure inference performance. Allowing Rust to execute actions needs separate review and distributed inference evidence. See the [opt-in local capture](tests/inference/README.md) for the narrower one-replica check. The subscriber observes freshness
 at receive time. A future service must continuously poll and rebuild its subscriber
 after prolonged stalls. A local digest or receipt counter cannot detect publisher
 restarts or order two publishers.

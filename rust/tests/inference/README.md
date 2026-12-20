@@ -16,6 +16,10 @@ PYTHONPATH=/path/to/vllm-omni-1729151118 python3 tests/inference/capture.py \
 cargo run --locked -p omni-orchestrator --bin omni-replay -- qwen3_tts_real.trace.json
 ```
 
+For online comparison during the same request, see the
+[live shadow command](../shadow/README.md#observe-one-real-request).
+It uses the same Python pin and deployment.
+
 ## Deployment for a single GPU
 
 Use the pinned checkout and its model dependencies. Start with a copy of

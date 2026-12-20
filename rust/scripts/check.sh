@@ -11,14 +11,16 @@ cargo fmt --all -- --check
 cargo clippy --locked --workspace --all-features --all-targets -- -D warnings
 cargo test --locked --workspace --all-features
 cargo check --locked -p omni-coordinator --no-default-features
-tree=$(cargo tree --locked --edges normal --prefix none -p omni-orchestrator -p omni-wire-schema)
+tree=$(cargo tree --locked --edges normal --prefix none -p omni-orchestrator -p omni-wire-schema -p omni-shadow)
 if grep -E '^(pyo3|tokio|zmq|zeromq)(-| )' <<<"$tree"; then
-    echo "Unexpected runtime dependency in orchestration or schema" >&2
+    echo "Unexpected runtime dependency in orchestration, schema or shadow" >&2
     exit 1
 fi
 echo "PASS core dependency boundary"
 cargo build --locked --workspace --all-features --bins --examples
 python3 tests/check_replay.py "$CARGO_TARGET_DIR/debug/omni-replay"
+python3 -m unittest discover -s tests/shadow -v
+python3 -m unittest discover -s tests/inference -v
 shopt -s nullglob
 traces=(tests/compat/fixtures/*.trace.json)
 if (("${#traces[@]}" == 0)); then echo "Missing replay fixtures" >&2; exit 1; fi
@@ -38,3 +40,7 @@ OMNI_COMPAT_CODEC_CMD="\"$CARGO_TARGET_DIR/debug/examples/codec\"" \
 OMNI_COMPAT_REPLAY_CMD="\"$CARGO_TARGET_DIR/debug/omni-replay\"" \
     python3 -m unittest discover -s tests/compat -v
 cargo test --locked -p omni-coordinator --features client --test python_interop -- --ignored --nocapture
+python3 tests/shadow/check_subscribers.py "$CARGO_TARGET_DIR/debug/examples/coord_subscriber"
+shadow_check=(python3 tests/shadow/check_differential.py "$CARGO_TARGET_DIR/debug/omni-shadow" "$CARGO_TARGET_DIR/debug/omni-replay")
+"${shadow_check[@]}"
+OMNI_COMPARE_HEAD=1 OMNI_SRC="$PWD/.." "${shadow_check[@]}"

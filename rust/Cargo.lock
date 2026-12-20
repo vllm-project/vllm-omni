@@ -290,6 +290,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "omni-shadow"
+version = "0.1.0"
+dependencies = [
+ "omni-coordinator",
+ "omni-orchestrator",
+ "omni-wire-schema",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "omni-wire-schema"
 version = "0.1.0"
 dependencies = [

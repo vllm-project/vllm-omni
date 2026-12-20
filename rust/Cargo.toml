@@ -1,6 +1,11 @@
 [workspace]
 resolver = "2"
-members = ["rust-common/crates/omni-wire-schema", "rust-frontend/crates/omni-orchestrator", "rust-frontend/crates/omni-coordinator"]
+members = [
+    "rust-common/crates/omni-wire-schema",
+    "rust-frontend/crates/omni-orchestrator",
+    "rust-frontend/crates/omni-coordinator",
+    "tools/omni-shadow",
+]
 
 [workspace.package]
 edition = "2021"

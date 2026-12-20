@@ -34,6 +34,15 @@ SOURCE_SHA256 = {
     ORCHESTRATOR_FILE: "4ddfe70c097757e25719da052c49e2083b81c3bfade6b080c3990f7486ed5f74",
     EXAMPLE_FILE: "de1df74bd7c326dcacf35aa5c22b289f075eff46d1ab5b93874094fdecae07fa",
 }
+MAIN_PIN = "b839226cdc4ac480124551552978cebe446741f1"
+REVISIONS = {
+    PIN: SOURCE_SHA256,
+    MAIN_PIN: {
+        STAGE_POOL_FILE: "38dcf18c9482452d181709fcbf1e0b2e0564cfd633651ea5d1dbfd5f5b15b720",
+        ORCHESTRATOR_FILE: "c6876cd534d19565e29b78f6e00a6e4e9cb3400f9a184707511295e54c3865c4",
+        EXAMPLE_FILE: SOURCE_SHA256[EXAMPLE_FILE],
+    },
+}
 RID = "r1"
 PROMPT = {"task_type": "CustomVoice", "text": "Hello.", "language": "English", "speaker": "Ryan", "instruct": ""}
 ROUTE_KWARGS = ("pinned_replica_id", "requested_replica_id", "affinity_request_id", "expected_replica_id")
@@ -90,11 +99,11 @@ def sha256_file(path: str | os.PathLike) -> tuple[str, bytes]:
     return hashlib.sha256(data).hexdigest(), data
 
 
-def verify_source(name: str, path: str | os.PathLike | None) -> bytes:
+def verify_source(name: str, path: str | os.PathLike | None, *, revision: str = PIN) -> bytes:
     """Return the bytes of ``path`` after checking them against the pinned digest of ``name``."""
     require(path is not None, f"{name}: no source file to verify")
     digest, data = sha256_file(path)
-    require(digest == SOURCE_SHA256[name], f"{name}: sha256 {digest} differs from pin {PIN[:10]}")
+    require(digest == REVISIONS[revision][name], f"{name}: sha256 {digest} differs from pin {revision[:10]}")
     return data
 
 
@@ -114,9 +123,21 @@ class Recorder:
             self.events.append(fields)
         return fields
 
+    def probe(self, where: str, fn):
+        """Return ``fn()``, or record a ``probe_error`` event and return None if it raises."""
+        try:
+            return fn()
+        except Exception:
+            self.add("probe_error", where=where)
+            return None
+
 
 def instrument(rec: Recorder, pool_cls: type, orch_cls: type) -> None:
-    """Wrap the pinned selection, submit and cleanup methods; record only successful returns."""
+    """Wrap the pinned selection, submit and cleanup methods; record only successful returns.
+
+    Each original runs exactly once and its result or exception passes through unchanged.
+    A failing observation is recorded as a ``probe_error`` event, which ``validate`` rejects.
+    """
     names = ("select_replica_id", "_select_talker_replica", "submit_initial")
     for name in names:
         require(not hasattr(getattr(pool_cls, name), "__wrapped__"), f"StagePool.{name} is already wrapped")
@@ -124,31 +145,37 @@ def instrument(rec: Recorder, pool_cls: type, orch_cls: type) -> None:
     orig_select, orig_talker, orig_submit = (getattr(pool_cls, n) for n in names)
     orig_release = orch_cls._release_request_bindings
 
-    @functools.wraps(orig_select)
-    def select_replica_id(self, request_id, *args, **kwargs):
-        if not rec.armed:
-            return orig_select(self, request_id, *args, **kwargs)
-        live = list(self.live_replica_ids())
-        frame = {
-            "stage": self.stage_id,
+    def select_frame(pool, request_id, args, kwargs) -> dict:
+        live = list(pool.live_replica_ids())
+        return {
+            "stage": pool.stage_id,
             "request": str(request_id),
             "submit": SUBMIT.get(),
-            "prior": self.get_bound_replica_id(request_id),
+            "prior": pool.get_bound_replica_id(request_id),
             "live": live,
-            "entry_candidates": [r for r in live if self.is_replica_available(r)],
+            "entry_candidates": [r for r in live if pool.is_replica_available(r)],
             "affinity": kwargs.get("affinity_request_id") is not None,
             "session": kwargs.get("session_id") is not None,
             "positional": len(args),
-            "distributed": self.is_distributed,
+            "distributed": pool.is_distributed,
             "candidate_calls": [],
             "talker": [],
         }
+
+    @functools.wraps(orig_select)
+    def select_replica_id(self, request_id, *args, **kwargs):
+        frame = rec.probe("select", lambda: select_frame(self, request_id, args, kwargs)) if rec.armed else None
+        if frame is None:
+            return orig_select(self, request_id, *args, **kwargs)
         token = FRAME.set(frame)
         try:
             chosen = orig_select(self, request_id, *args, **kwargs)
         finally:
             FRAME.reset(token)
-        rec.add("select", chosen=chosen, bound=self.get_bound_replica_id(request_id), **frame)
+        rec.probe(
+            "select",
+            lambda: rec.add("select", chosen=chosen, bound=self.get_bound_replica_id(request_id), **frame),
+        )
         return chosen
 
     @functools.wraps(orig_talker)
@@ -167,36 +194,54 @@ def instrument(rec: Recorder, pool_cls: type, orch_cls: type) -> None:
     async def submit_initial(self, request_id, *args, **kwargs):
         if not rec.armed:
             return await orig_submit(self, request_id, *args, **kwargs)
-        enter = rec.add("submit_enter", stage=self.stage_id, request=str(request_id))["seq"]
+        enter = rec.probe(
+            "submit", lambda: rec.add("submit_enter", stage=self.stage_id, request=str(request_id))["seq"]
+        )
         token = SUBMIT.set(enter)
         try:
             replica_id = await orig_submit(self, request_id, *args, **kwargs)
         finally:
             SUBMIT.reset(token)
-        rec.add(
-            "submit",
-            enter=enter,
-            stage=self.stage_id,
-            request=str(request_id),
-            replica_id=replica_id,
-            live=list(self.live_replica_ids()),
-            distributed=self.is_distributed,
-            bound=self.get_bound_replica_id(request_id),
-            route_kwargs=sorted(k for k in ROUTE_KWARGS if kwargs.get(k) is not None),
-        )
+        if enter is not None:
+            rec.probe(
+                "submit",
+                lambda: rec.add(
+                    "submit",
+                    enter=enter,
+                    stage=self.stage_id,
+                    request=str(request_id),
+                    replica_id=replica_id,
+                    live=list(self.live_replica_ids()),
+                    distributed=self.is_distributed,
+                    bound=self.get_bound_replica_id(request_id),
+                    route_kwargs=sorted(k for k in ROUTE_KWARGS if kwargs.get(k) is not None),
+                ),
+            )
         return replica_id
 
     @functools.wraps(orig_release)
     def release(self, request_ids):
-        ids = [str(r) for r in request_ids]
+        if not rec.armed:
+            return orig_release(self, request_ids)
 
-        def bound() -> dict:
+        def bound(ids: list[str]) -> dict:
             return {r: tuple(p.get_bound_replica_id(r) for p in self.stage_pools) for r in ids}
 
-        before = bound()
-        orig_release(self, request_ids)
-        if rec.armed:
-            rec.add("release", ids=ids, stages=[p.stage_id for p in self.stage_pools], before=before, after=bound())
+        ids = rec.probe("release", lambda: [str(r) for r in request_ids])
+        before = rec.probe("release", lambda: bound(ids)) if ids is not None else None
+        result = orig_release(self, request_ids)
+        if before is not None:
+            rec.probe(
+                "release",
+                lambda: rec.add(
+                    "release",
+                    ids=ids,
+                    stages=[p.stage_id for p in self.stage_pools],
+                    before=before,
+                    after=bound(ids),
+                ),
+            )
+        return result
 
     pool_cls.select_replica_id = select_replica_id
     pool_cls._select_talker_replica = select_talker_replica
@@ -266,6 +311,7 @@ def _stage_route(stage: int, sub: dict, frames: list[dict], admission: int) -> d
 def validate(events: list[dict], t0: float) -> tuple[list[dict], dict]:
     """Accept exactly one request routed by local selection to Stage 0 then 1, then one cleanup."""
     require(bool(events), "no instrumented calls observed (orchestrator outside this process?)")
+    require(not any(e["kind"] == "probe_error" for e in events), "an observation of a pinned call failed")
     require(not any(e["kind"] == "talker_outside_select" for e in events), "candidate list seen outside selection")
     subs = [e for e in events if e["kind"] == "submit"]
     enters = [e for e in events if e["kind"] == "submit_enter"]
@@ -422,12 +468,12 @@ def load_example(path: str) -> types.ModuleType:
     return module
 
 
-def load_pinned_classes() -> tuple[type, type]:
+def load_pinned_classes(revision: str = PIN) -> tuple[type, type]:
     import vllm_omni.engine.orchestrator as orch_mod
     import vllm_omni.engine.stage_pool as pool_mod
 
-    verify_source(STAGE_POOL_FILE, pool_mod.__file__)
-    verify_source(ORCHESTRATOR_FILE, orch_mod.__file__)
+    verify_source(STAGE_POOL_FILE, pool_mod.__file__, revision=revision)
+    verify_source(ORCHESTRATOR_FILE, orch_mod.__file__, revision=revision)
     pool_cls, orch_cls = pool_mod.StagePool, orch_mod.OrchestratorBase
     require(
         pool_cls.__module__ == pool_mod.__name__ and orch_cls.__module__ == orch_mod.__name__,
