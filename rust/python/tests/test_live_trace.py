@@ -197,6 +197,7 @@ class Stage:
 
     async def abort_requests(self, request_ids):
         self.host.note("abort", self.stage_id, *request_ids)
+        await self.host.until(*self.host.delays.pop(("abort", self.stage_id), ()))
         self.batches = deque(batch for batch in self.batches if batch[0].request_id not in request_ids)
         await asyncio.sleep(0)
         return []
@@ -261,7 +262,6 @@ class Host:
     _native_graph = None
     _native_graph_cls = None
     _native_registry = None
-    _native_abort_latches = None
     _route_policy = PythonGraphPolicy
     _shared_requests = None
     _running_counter = None
@@ -286,6 +286,7 @@ class Host:
         self.output_async_queue = self.rpc_async_queue = Client(self)
         self.request_async_queue = Feed(self, script)
         self.session_manager = Sessions(self)
+        self._native_abort_latches = {}
 
     def note(self, *entry):
         self.log.append(entry)
@@ -336,7 +337,6 @@ class NativeHost(request_port.NativeRequestPort, output_port.NativeOutputPort, H
     def __init__(self, script, delays):
         super().__init__(script, delays)
         self.request_states = self._native_registry = _omni_control.RequestRegistry()
-        self._native_abort_latches = {}
 
 
 HOSTS = {
@@ -394,7 +394,24 @@ def turn_advance():
     return script, delays, [("stale", "d", 1), ("submit", 1, "d", "d2"), ("submit", LAST, "d", "d2")]
 
 
-SCENARIOS = {"stream": (stream, False), "abort_retry": (abort_retry, False), "turn_advance": (turn_advance, True)}
+def abort_window():
+    script = [
+        (_message("add_request", "o"), ()),
+        (_message("add_request", "w"), ()),
+        (_message("abort", "w", request_ids=["w"], rpc_id=None), [("poll", 0, "w@0.0")]),
+        _shutdown(_client("o", "o"), ("release", LAST, "w")),
+    ]
+    delays = {("abort", 0): [("poll", 0, "w@0.1")]}
+    return script, delays, [("abort", 0, "w"), ("poll", 0, "w@0.1"), _client("o", "o")]
+
+
+SCENARIOS = {
+    "stream": (stream, False),
+    "abort_retry": (abort_retry, False),
+    "turn_advance": (turn_advance, True),
+    "abort_window": (abort_window, False),
+    "abort_window_duplex": (abort_window, True),
+}
 
 
 def observe(name, native, **overrides):
@@ -423,6 +440,17 @@ def test_live_loops_match_python_trace(name):
     log = expected[0]
     assert all(entry in log for entry in SCENARIOS[name][0]()[2]), log
     assert observe(name, True) == expected
+
+
+@pytest.mark.parametrize("name", ["abort_window", "abort_window_duplex"])
+@pytest.mark.parametrize("native", [False, True])
+def test_abort_window_drops_pending_stage_outputs(name, native):
+    log, states, latched, _ = observe(name, native)
+    held = log.index(("poll", 0, "w@0.1"))
+    assert log.index(("abort", 0, "w")) < held, log
+    kinds = ("client", "forward", "submit", "stale")
+    assert not [entry for entry in log[held:] if entry[0] in kinds and "w" in entry[1:4]], log
+    assert _client("o", "o") in log and "w" not in states and not latched, log
 
 
 class Perturbed:

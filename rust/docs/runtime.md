@@ -76,6 +76,12 @@ a successful submission, bind the stage, forward a final update or clean
 up the request. A failure from a superseded operation cannot fail its
 replacement. An already-issued stage call may still finish.
 
+While stage pools are aborting a request, both backends suppress normal
+routing for that ID. A late stage output cannot trigger another forward or
+ordinary completion during this window. The abort path still collects
+eligible final-stage partial output and returns it through the existing
+acknowledgement or output queue.
+
 The Rust queue holds streaming updates and new submissions for an ID
 during its abort. An update ahead of a retry encounters a retired request
 and is dropped. An update behind the retry reaches the replacement. Other

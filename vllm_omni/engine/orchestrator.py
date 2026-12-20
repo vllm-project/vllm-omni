@@ -587,7 +587,7 @@ class OrchestratorBase:
             self._pd_bootstrap_addr = pd_config.get("bootstrap_addr")
             self._pd_prefill_engine_id = pd_config.get("prefill_engine_id")
         self._native_registry = native.RequestRegistry() if native is not None else None
-        self._native_abort_latches = {} if native is not None else None
+        self._native_abort_latches = {}
         self.request_states: dict[str, OrchestratorRequestState] = (
             self._native_registry if self._native_registry is not None else {}
         )
@@ -2716,14 +2716,11 @@ class OrchestratorBase:
     # ---- Shared helpers ----
 
     async def _await_native_abort(self, *request_ids: str) -> None:
-        """Wait until no native abort cleanup still holds any of ``request_ids``.
+        """Wait for stage pools to finish aborting these IDs on either backend.
 
-        ``_cleanup_request_ids`` latches every id it aborts under the native
-        registry until the stage pools return, because the pools commit their
-        output-processor state by external request id after the abort RPC.
-        Admitting the same id earlier would let that commit drop the new
-        registration's processor mappings. Cancelling a waiter leaves
-        the latches untouched.
+        Pools update processor mappings by request ID after the abort RPC.
+        Reusing an ID earlier can drop the new registration's mappings.
+        Cancelling a waiter leaves cleanup in control of the latches.
         """
         latches = self._native_abort_latches
         while latches:
@@ -2791,6 +2788,9 @@ class OrchestratorBase:
         replacement state stay untouched. The superseded state releases its
         own trace, artifact directories and running-counter slot once. Unregistered ids keep the legacy
         cleanup while they stay unregistered.
+
+        Both backends block ordinary routing and readmission for each ID
+        while its pool aborts are pending.
 
         Returns:
             Final-stage AR abort ``OutputMessage`` list when ``abort=True``;
@@ -2865,26 +2865,26 @@ class OrchestratorBase:
         capture(cleanup_ids)
         abort_outputs: list[OutputMessage] = []
         if abort:
-            if registry is None:
-                abort_outputs = await self._abort_request_ids(cleanup_ids)
-            else:
-                latches = getattr(self, "_native_abort_latches", None)
-                latch: asyncio.Future[None] | None = None
-                if latches is not None:
-                    latch = asyncio.get_running_loop().create_future()
-                    for rid in cleanup_ids:
-                        latches.setdefault(rid, []).append(latch)
-                try:
+            latches = getattr(self, "_native_abort_latches", None)
+            latch: asyncio.Future[None] | None = None
+            if latches is not None:
+                latch = asyncio.get_running_loop().create_future()
+                for rid in cleanup_ids:
+                    latches.setdefault(rid, []).append(latch)
+            try:
+                if registry is None:
+                    abort_outputs = await self._abort_request_ids(cleanup_ids)
+                else:
                     abort_outputs = await self._abort_request_ids(cleanup_ids, generations)
-                finally:
-                    if latches is not None and latch is not None:
-                        latch.set_result(None)
-                        for rid in cleanup_ids:
-                            held = latches.get(rid)
-                            if held is not None:
-                                held[:] = [other for other in held if other is not latch]
-                                if not held:
-                                    del latches[rid]
+            finally:
+                if latches is not None and latch is not None:
+                    latch.set_result(None)
+                    for rid in cleanup_ids:
+                        held = latches.get(rid)
+                        if held is not None:
+                            held[:] = [other for other in held if other is not latch]
+                            if not held:
+                                del latches[rid]
         cleanup_ids = current(cleanup_ids)
         self._release_request_bindings(cleanup_ids)
         self._release_stage_transfer_resources(cleanup_ids)

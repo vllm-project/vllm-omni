@@ -103,6 +103,8 @@ A single routing policy plans each output, including its stage marks,
 forwarding and completion. Stage submission can yield to cancellation
 or a new duplex turn. Both backends verify the original registration and
 session fence before binding a completed submit or scheduling a follow-up.
+While a stage abort is pending, both backends suppress ordinary output
+routing for that ID. The abort handler still delivers eligible partial tokens.
 The native request queue preserves the order of same-ID streaming updates
 and retries during an abort. Other requests can still make progress.
 
