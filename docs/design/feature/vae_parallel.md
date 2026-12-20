@@ -507,6 +507,12 @@ inference, including native fallback. Distributed ranks report this failure
 before gathering tiles. A weight update cannot start during sleep or wake-up
 and only releases the gate it acquired. Errors during inference propagate to the caller.
 
+When a worker wakes in stages, tile preparation waits for both the weights
+and any sleeping paged KV cache. A weight commit between wakes also waits
+for the remaining pool. The worker measures free memory after restoration,
+so the tile budget excludes memory needed to remap KV pages. Level-two
+sleep requires a successful weight commit before preparation can resume.
+
 ## Testing
 
 Verify numerical consistency between:

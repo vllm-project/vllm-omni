@@ -49,7 +49,14 @@ def _tiny_hunyuan_vae(device: torch.device) -> _ComponentHunyuanVAE:
 @hardware_test(res={"cuda": "L4", "npu": "A2", "xpu": "B60"}, num_cards=1)
 @pytest.mark.parametrize(
     "graph,mixed,step_execution",
-    [(False, False, False), (True, False, False), (True, True, False), (True, True, True)],
+    [
+        (False, False, False),
+        (False, True, False),
+        (False, True, True),
+        (True, False, False),
+        (True, True, False),
+        (True, True, True),
+    ],
 )
 @torch.inference_mode()
 def test_image_tile_serving(graph: bool, mixed: bool, step_execution: bool):
@@ -98,6 +105,9 @@ def test_image_tile_serving(graph: bool, mixed: bool, step_execution: bool):
             if graph:
                 assert runner.last_run["fallback_reason"] is None
                 assert runner.last_run["graph_batches"] == runner.last_run["units"]
+            else:
+                assert runner.last_run["graph_batches"] == 0
+                assert runner.last_run["eager_batches"] == runner.last_run["units"]
             assert runner.last_run["units"] == 4
             assert runner.last_run["full_batches"] > 0
     finally:

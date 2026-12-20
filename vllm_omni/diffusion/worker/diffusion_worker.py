@@ -102,6 +102,7 @@ from vllm_omni.diffusion.worker.utils import (
     BatchRunnerOutput,
     _close_vae_tile_runtime,
     _leases_vae_tile_submission,
+    _resume_vae_tiles,
     _vae_tile_drain_hooks,
     _vae_tile_mutation,
     _vae_tile_runtime_of,
@@ -478,6 +479,8 @@ class DiffusionWorker:
 
     _async_output_drain: Callable[[float | None], bool] | None = None
     _vae_tile_update_closure: GateClosure | None = None
+    _vae_tile_sleeping_pools: frozenset[str] = frozenset()
+    _vae_tile_restore_pending: bool = False
 
     def weight_sharing_control(self, operation: str, messages: tuple[bytes, ...] = ()) -> dict[str, object]:
         from vllm_omni.distributed.weight_sharing.worker_session import control_runner
@@ -1261,9 +1264,8 @@ class DiffusionWorker:
             logger.exception("Failed to invalidate VAE tile runners after weight transfer")
             return
         if committed:
-            from vllm_omni.diffusion.vae_tile_serving import reprepare_vae_tile_runners
-
-            reprepare_vae_tile_runners(self)
+            self._vae_tile_restore_pending = True
+            _resume_vae_tiles(self)
 
     def start_weight_update(self, update_id: str | None = None) -> None:
         """Start a new weight update session for diffusion model."""
@@ -1607,7 +1609,15 @@ class DiffusionWorker:
     def sleep(self, level: int = 1) -> int:
         with _vae_tile_mutation(self, "sleep") as mutation:
             freed = self._sleep(level)
-            self._vae_tile_restore_pending = mutation is not None and level == 1
+            if mutation is not None:
+                self._vae_tile_restore_pending = level == 1
+                self._vae_tile_sleeping_pools = frozenset({"weights"})
+                if (
+                    getattr(self.od_config, "enable_sleep_mode", False)
+                    and getattr(self.od_config, "diffusion_kv_mode", None) is DiffusionKVCacheMode.PAGED_SCHEDULER
+                    and getattr(self.model_runner, "kv_cache_config", None) is not None
+                ):
+                    self._vae_tile_sleeping_pools |= {"kv_cache"}
             return freed
 
     def _sleep(self, level: int) -> int:
@@ -1679,16 +1689,19 @@ class DiffusionWorker:
         runtime = vars(self).get("_vae_tile_runtime")
         if runtime is None or not runtime.has_runners:
             return self._wake_up(tags)
-        if tags and set(tags) == {"kv_cache"}:
-            with runtime.gate.closed("wake_up", drain_hooks=_vae_tile_drain_hooks(self)):
-                return self._wake_up(tags)
-        with runtime.weight_mutation("wake_up"):
+        guard = (
+            runtime.gate.closed("wake_up", drain_hooks=_vae_tile_drain_hooks(self))
+            if tags and set(tags) == {"kv_cache"}
+            else runtime.weight_mutation("wake_up")
+        )
+        with guard:
             restored = self._wake_up(tags)
-        if getattr(self, "_vae_tile_restore_pending", False) and (tags is None or "weights" in tags):
-            from vllm_omni.diffusion.vae_tile_serving import reprepare_vae_tile_runners
-
-            self._vae_tile_restore_pending = False
-            reprepare_vae_tile_runners(self)
+            if restored:
+                self._vae_tile_sleeping_pools = (
+                    frozenset() if tags is None else self._vae_tile_sleeping_pools.difference(tags)
+                )
+        if restored:
+            _resume_vae_tiles(self)
         return restored
 
     def _wake_up(self, tags: list[str] | None) -> bool:

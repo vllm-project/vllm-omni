@@ -9,6 +9,7 @@ weight-lifecycle boundary around sleep/wake and weight-update sessions when one 
 from __future__ import annotations
 
 import threading
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -16,6 +17,7 @@ from pytest_mock import MockerFixture
 
 from tests.helpers.vae_tile_controlled_backend import ControlledBackend
 from vllm_omni.diffusion.data import DiffusionOutput
+from vllm_omni.diffusion.diffusion_kv.config import DiffusionKVCacheMode
 from vllm_omni.diffusion.distributed.autoencoders.distributed_vae_executor import TileTask
 from vllm_omni.diffusion.vae_tile_admission import VaeTileAdmissionError
 from vllm_omni.diffusion.vae_tile_runner import VaeTileContract, VaeTileLimits, VaeTileRunner
@@ -159,8 +161,7 @@ def test_failed_start_and_abort_close_the_mutation(mocker: MockerFixture):
     assert len(runner.run(_tiles(2))) == 2
 
 
-@pytest.mark.parametrize("level", [1, 2])
-def test_sleep_and_wake_up_invalidate_registered_runners(mocker: MockerFixture, level):
+def _sleep_worker(mocker: MockerFixture):
     worker = _worker(mocker)
     mocker.patch(
         "vllm_omni.diffusion.worker.diffusion_worker._get_mem_allocator_instance",
@@ -175,9 +176,14 @@ def test_sleep_and_wake_up_invalidate_registered_runners(mocker: MockerFixture, 
     worker.device = torch.device("cpu")
     runner = _runner()
     worker.register_vae_tile_runner(runner, lambda: [_tiles(2)])
-    runtime = _vae_tile_runtime_of(worker)
-
     worker.model_runner.pipeline.named_buffers.return_value = []
+    return worker, runner
+
+
+@pytest.mark.parametrize("level", [1, 2])
+def test_sleep_and_wake_up_invalidate_registered_runners(mocker: MockerFixture, level):
+    worker, runner = _sleep_worker(mocker)
+    runtime = _vae_tile_runtime_of(worker)
     mocker.patch("vllm_omni.diffusion.vae_tile_serving.derive_vae_tile_budget", return_value=(10**9, 0))
     worker.sleep(level=level)
     assert runtime.generation == 1
@@ -190,6 +196,54 @@ def test_sleep_and_wake_up_invalidate_registered_runners(mocker: MockerFixture, 
     assert runtime.generation == runner.generation == 2
     assert runner.prepared_report is report
     assert runtime.gate.closed_reason is None
+
+
+@pytest.mark.parametrize(
+    "first,update,level",
+    [
+        ("weights", None, 1),
+        ("weights", "commit", 1),
+        ("weights", "abort", 1),
+        ("weights", "commit", 2),
+        ("kv_cache", None, 1),
+        (None, None, 1),
+    ],
+)
+def test_paged_tiles_wait_for_both_pools(mocker, first, update, level):
+    worker, runner = _sleep_worker(mocker)
+    worker.od_config = SimpleNamespace(
+        diffusion_kv_mode=DiffusionKVCacheMode.PAGED_SCHEDULER,
+        enable_sleep_mode=True,
+        kv_transfer_config=None,
+        kv_cache_memory_bytes=8 * 2**30,
+    )
+    worker.model_runner.kv_cache_config = SimpleNamespace(num_blocks=8)
+    mocker.patch.object(worker_module, "is_unified", return_value=False)
+    mocker.patch.object(worker, "_get_weight_transfer_engine", return_value=mocker.Mock())
+    prepare = mocker.spy(worker, "prepare_vae_tile_runners")
+    worker.sleep(level=level)
+    free = mocker.patch(
+        "vllm_omni.diffusion.vae_tile_serving.current_omni_platform.get_free_memory", return_value=12 * 2**30
+    )
+    if first:
+        worker.wake_up([first])
+        if update:
+            worker.start_weight_update()
+            if update == "commit":
+                worker.finish_weight_update()
+            else:
+                worker.abort_weight_update()
+        prepare.assert_not_called()
+        assert runner.prepared_report is None
+    free.return_value = 4 * 2**30
+    remaining = {"weights": ["kv_cache"], "kv_cache": ["weights"], None: None}
+    worker.wake_up(remaining[first])
+    if update == "abort":
+        prepare.assert_not_called()
+        assert runner.prepared_report is None
+    else:
+        prepare.assert_called_once_with(3 * 2**30, 2**30)
+        assert runner.prepared_report is not None
 
 
 @pytest.mark.parametrize("window", ["prepare", "weight_update"])

@@ -62,6 +62,16 @@ def _close_vae_tile_runtime(worker: DiffusionWorker) -> None:
     runtime.close()
     del vars(worker)["_vae_tile_runtime"]
     vars(worker).pop("_vae_tile_restore_pending", None)
+    vars(worker).pop("_vae_tile_sleeping_pools", None)
+
+
+def _resume_vae_tiles(worker: DiffusionWorker) -> None:
+    if worker._vae_tile_sleeping_pools or not worker._vae_tile_restore_pending:
+        return
+    from vllm_omni.diffusion.vae_tile_serving import reprepare_vae_tile_runners
+
+    worker._vae_tile_restore_pending = False
+    reprepare_vae_tile_runners(worker)
 
 
 def _vae_tile_submission(worker: DiffusionWorker) -> AbstractContextManager:
