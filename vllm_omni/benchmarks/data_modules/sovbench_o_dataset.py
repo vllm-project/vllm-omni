@@ -463,10 +463,15 @@ def build_sovbench_o_turn_messages(
     ]
 
 
+def _file_fingerprint(path: Path) -> str:
+    st = path.stat()
+    return f"v1:{st.st_size}:{int(st.st_mtime_ns)}"
+
+
 def _clip_media_key(clip_path: Path) -> str:
-    stem = clip_path.stem
-    short = hashlib.md5(str(clip_path).encode("utf-8")).hexdigest()[:10]
-    return f"{stem}-{short}"
+    revision = f"{clip_path}:{_file_fingerprint(clip_path)}"
+    short = hashlib.md5(revision.encode("utf-8")).hexdigest()[:10]
+    return f"{clip_path.stem}-{short}"
 
 
 def _clip_declared_duration(path: Path) -> float | None:
@@ -825,11 +830,6 @@ def _sovbench_o_hf_cache_root() -> Path:
     return Path.home() / ".cache" / "huggingface"
 
 
-def _sovbench_o_tar_fingerprint(tar_path: Path) -> str:
-    st = tar_path.stat()
-    return f"v1:{st.st_size}:{int(st.st_mtime_ns)}"
-
-
 def _extract_sovbench_o_videos_tar(tar_path: Path, cache_key: str) -> Path:
     """Extract ``benchvideos.tar`` once into the shared media cache; return the ``benchvideos`` root.
 
@@ -844,7 +844,7 @@ def _extract_sovbench_o_videos_tar(tar_path: Path, cache_key: str) -> Path:
     staging_root = _sovbench_o_hf_cache_root() / "vllm_omni" / "sovbench_o_media" / safe
     videos_dir = staging_root / SOVBENCH_O_MEDIA_DIRNAME
     marker = staging_root / ".videos_extracted"
-    fp = _sovbench_o_tar_fingerprint(tar_path)
+    fp = _file_fingerprint(tar_path)
 
     staging_root.mkdir(parents=True, exist_ok=True)
     with FileLock(str(staging_root / ".videos_extract.lock"), timeout=3600):

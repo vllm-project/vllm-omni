@@ -9,6 +9,7 @@ absent from the model input, and the gold answers never enter the prompt.
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from typing import Any
 
@@ -476,6 +477,38 @@ def test_partially_overreported_frame_count_rebuilds_plan(tmp_path, monkeypatch)
     monkeypatch.setattr(SOVBenchOMediaResolver, "_count_real_frames", _no_count)
     resolver2 = SOVBenchOMediaResolver(media_root)
     assert len(resolver2.prefix_frame_image_parts([clip])) == 10
+
+
+def test_replacing_clip_invalidates_cached_media(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    clip = tmp_path / "clip.mp4"
+    clip.write_bytes(b"old!")
+    daily = "vllm_omni.benchmarks.data_modules.daily_omni_dataset"
+    monkeypatch.setattr(daily + "._probe_video_frames_and_fps", lambda path: (2, 1.0))
+
+    def decode(path, wanted):
+        if path.read_bytes() == b"old!" and 1 in wanted:
+            raise SOVBenchOFrameCountOverreportedError("Only one frame")
+        return {i: path.read_bytes() for i in wanted}
+
+    monkeypatch.setattr(SOVBenchOMediaResolver, "_count_real_frames", lambda self, rel: 1)
+    monkeypatch.setattr(SOVBenchOMediaResolver, "_decode_indices_validated", staticmethod(decode))
+    monkeypatch.setattr(SOVBenchOMediaResolver, "_encode_frame", staticmethod(lambda image: image))
+    monkeypatch.setattr(SOVBenchOMediaResolver, "_decode_audio_pcm16", lambda self, rel: clip.read_bytes())
+    first = SOVBenchOMediaResolver(tmp_path)
+    frames = first.prefix_frame_image_parts([clip.name])
+    audio = first.audio_wav(clip.name)
+    assert len(frames) == 1
+    assert audio is not None
+
+    mtime = clip.stat().st_mtime_ns + 2_000_000_000
+    clip.write_bytes(b"new!")
+    os.utime(clip, ns=(mtime, mtime))
+    fresh = SOVBenchOMediaResolver(tmp_path)
+    updated = fresh.prefix_frame_image_parts([clip.name])
+    assert len(updated) == 2
+    assert updated[0] != frames[0]
+    updated_audio = fresh.audio_wav(clip.name)
+    assert updated_audio is not None and updated_audio != audio
 
 
 def test_max_frames_thins_plan_before_decode(tmp_path, monkeypatch):
