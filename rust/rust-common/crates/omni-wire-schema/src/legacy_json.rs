@@ -120,6 +120,81 @@ pub fn encode(list: &ReplicaList) -> Result<Vec<u8>, EncodeError> {
     Ok(serde_json::to_vec(list)?)
 }
 
+/// How a host-language adapter reads one field from a decoded payload mapping.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostLookup {
+    /// `payload[name]`.
+    Item,
+    /// `payload.get(name)`.
+    Get,
+    /// `payload.get(name, [])`.
+    GetOrEmptyList,
+    /// `payload.get(name, now())`, with `now()` always evaluated.
+    GetOrNow,
+}
+
+/// Conversion a host-language adapter applies to a looked-up field value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostConvert {
+    Keep,
+    Str,
+    Int,
+    Float,
+    /// The host's `ReplicaStatus` constructor.
+    Status,
+    /// Each element becomes a replica built from [`HOST_REPLICA_INFO`].
+    ReplicaInfos,
+}
+
+/// One field of the tolerant host-language view of the legacy schema.
+///
+/// Field order is both the decode evaluation order and the encoded key order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HostField {
+    pub name: &'static str,
+    pub lookup: HostLookup,
+    pub convert: HostConvert,
+}
+
+const fn host(name: &'static str, lookup: HostLookup, convert: HostConvert) -> HostField {
+    HostField {
+        name,
+        lookup,
+        convert,
+    }
+}
+
+/// `ReplicaInfo` as published by the coordinator and decoded by hubs.
+pub const HOST_REPLICA_INFO: [HostField; 7] = [
+    host("input_addr", HostLookup::Item, HostConvert::Keep),
+    host("output_addr", HostLookup::Item, HostConvert::Keep),
+    host("stage_id", HostLookup::Item, HostConvert::Int),
+    host("status", HostLookup::Item, HostConvert::Status),
+    host("queue_length", HostLookup::Item, HostConvert::Int),
+    host("last_heartbeat", HostLookup::Item, HostConvert::Float),
+    host("registered_at", HostLookup::Item, HostConvert::Float),
+];
+
+/// `ReplicaList` as published by the coordinator and decoded by hubs.
+pub const HOST_REPLICA_LIST: [HostField; 2] = [
+    host(
+        "replicas",
+        HostLookup::GetOrEmptyList,
+        HostConvert::ReplicaInfos,
+    ),
+    host("timestamp", HostLookup::GetOrNow, HostConvert::Float),
+];
+
+/// `ReplicaEvent` as sent by stage clients and decoded by the coordinator.
+pub const HOST_REPLICA_EVENT: [HostField; 6] = [
+    host("input_addr", HostLookup::Item, HostConvert::Str),
+    host("output_addr", HostLookup::Item, HostConvert::Str),
+    host("stage_id", HostLookup::Item, HostConvert::Int),
+    host("event_type", HostLookup::Item, HostConvert::Str),
+    host("status", HostLookup::Get, HostConvert::Status),
+    host("queue_length", HostLookup::Get, HostConvert::Keep),
+];
+
 #[cfg(test)]
 pub(crate) mod test_util {
     pub(crate) const PY_FRAME: &str = r#"{"replicas": [{"input_addr": "tcp://127.0.0.1:5000", "output_addr": "tcp://127.0.0.1:5001", "stage_id": 0, "status": "up", "queue_length": 2, "last_heartbeat": 1734567890.123456, "registered_at": 1734567800.5}, {"input_addr": "tcp://h\u00e9:1", "output_addr": "x", "stage_id": 1, "status": "error", "queue_length": 0, "last_heartbeat": 1e+16, "registered_at": 1e-05}], "timestamp": 1734567891.0}"#;
@@ -435,5 +510,27 @@ mod tests {
         assert_semantic_eq(&decode(&encode(&l).unwrap()).unwrap(), &l);
         let py = r#"{"replicas": [{"input_addr": "a\"\\\n\t\u007f\u0001\ud83d\ude00", "output_addr": "", "stage_id": 4294967295, "status": "down", "queue_length": 18446744073709551615, "last_heartbeat": -0.0, "registered_at": 2.2250738585072014e-308}], "timestamp": 1.7976931348623157e+308}"#;
         assert_semantic_eq(&assert_reencode_agrees(py.as_bytes()), &l);
+    }
+
+    #[test]
+    fn host_tables_match_strict_schema() {
+        let list = ReplicaList {
+            replicas: vec![rep(1, "i")],
+            timestamp: 1.0,
+        };
+        let text = String::from_utf8(encode(&list).unwrap()).unwrap();
+        let ordered = |fields: &[HostField]| {
+            let at: Vec<_> = fields
+                .iter()
+                .map(|f| text.find(&format!("\"{}\":", f.name)).unwrap())
+                .collect();
+            assert!(at.windows(2).all(|w| w[0] < w[1]), "{fields:?}");
+        };
+        ordered(&HOST_REPLICA_INFO);
+        ordered(&HOST_REPLICA_LIST);
+        assert_eq!(
+            text.matches("\":").count(),
+            HOST_REPLICA_INFO.len() + HOST_REPLICA_LIST.len()
+        );
     }
 }

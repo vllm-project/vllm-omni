@@ -13,6 +13,7 @@ version = "0.1.0"
 publish = false
 
 [workspace.dependencies]
+hmac = "0.12"
 omni-wire-schema = { path = "rust-common/crates/omni-wire-schema" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
