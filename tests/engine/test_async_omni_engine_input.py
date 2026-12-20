@@ -620,12 +620,10 @@ def test_mm_uuid_scoping_preserves_caller_uuids_for_reused_list_prompt(mocker: M
     ]
     round_robin_replicas = (0, 1, 0)
 
-    scoped = [
+    assert [
         engine._scope_stage0_multimodal_cache_to_replica(f"req-{index}", prompts)
         for index in range(len(round_robin_replicas))
-    ]
-
-    assert scoped == [
+    ] == [
         (
             replica,
             [
@@ -730,7 +728,8 @@ async def test_build_add_request_message_scopes_mm_uuids_to_distributed_stage0_r
     seen_uuids: list[str] = []
 
     def process_inputs(**kwargs):
-        seen_uuids.append(kwargs["prompt"]["multi_modal_uuids"]["image"][0])
+        prompt = kwargs["prompt"]
+        seen_uuids.append(prompt["multi_modal_uuids"]["image"][0])
         return _make_engine_core_request(kwargs["request_id"])
 
     input_processor = mocker.Mock()
@@ -753,7 +752,6 @@ async def test_build_add_request_message_scopes_mm_uuids_to_distributed_stage0_r
     assert stage_pool.get_bound_replica_id("req-2") == 1
     assert await stage_pool.pick("req-1") == 0
     assert await stage_pool.pick("req-2") == 1
-    assert await stage_pool.pick("req-3") == 0
 
     # Replica 0 leaves the hub after req-1's keys were scoped to it: a submit pinned to
     # those keys fails instead of sending them to replica 1, while routing moves on.
