@@ -9,11 +9,14 @@ import pytest
 import torch
 
 import vllm_omni.diffusion.models.vidu_s3.pipeline_vidu_s3 as vidu
+from vllm_omni.diffusion.data import OmniDiffusionConfig
 from vllm_omni.diffusion.forward_context import (
     get_forward_context,
     is_forward_context_available,
     set_forward_context,
 )
+from vllm_omni.diffusion.models.vidu_s3 import dense_backbone
+from vllm_omni.diffusion.models.vidu_s3.dense_backbone import ViduS3DenseBackbone
 from vllm_omni.diffusion.models.vidu_s3.overlap import (
     REFINER_SIDE,
     BackboneLane,
@@ -154,23 +157,108 @@ def test_lane_keeps_the_forward_context_of_the_step_that_started_it():
     assert seen == [7]
 
 
+class _Block:
+    forward_avatar = forward_editing = None
+
+    def __init__(self, order):
+        self.order = order
+
+    def __call__(self, forward, video, *args, **kwargs):
+        self.order.append("backbone")
+        if "source_kv" in kwargs:
+            return video, args[0], None, None
+        return video, None
+
+
+@pytest.mark.parametrize("step", ["avatar", "avatar_static_kv", "editing"])
+def test_mini_backbone_hands_over_after_every_block(step):
+    order: list[str] = []
+    backbone = SimpleNamespace(
+        cp_group=None,
+        patch_embed=lambda video: video,
+        final_layer=lambda video, step: video,
+        vidu_blocks=[_Block(order), _Block(order)],
+        static_conditions=[None, None],
+    )
+    video = torch.zeros(1, 4)
+
+    def denoise():
+        if step == "avatar":
+            return ViduS3DenseBackbone.forward(backbone, video, 1, [None, None], (), None, None, write=False)[0]
+        if step == "avatar_static_kv":
+            return ViduS3DenseBackbone._avatar_step(backbone, video, 1, (None, None), None, write=False)[0]
+        pos = SimpleNamespace(video=SimpleNamespace(cos=video))
+        return ViduS3DenseBackbone.editing_step(backbone, video, video, 1, pos, (), cache_sink=False, write=False)[0]
+
+    lane = BackboneLane(torch.device("cpu"))
+    turns = LaunchTurns()
+    window = lane.submit(denoise, turns=turns)
+    with turns.hold(REFINER_SIDE):
+        for _ in range(3):
+            order.append("refiner")
+            yield_launch_turn()
+    lane.take(window)
+    assert order == ["refiner", "backbone", "refiner", "backbone", "refiner"]
+
+
+@pytest.mark.parametrize("overlap", [False, True])
+def test_mini_backbone_gets_its_own_communicator_only_for_overlap(tmp_path, monkeypatch, overlap):
+    world = SimpleNamespace(world_size=4, ranks=[0, 1, 2, 3], device_group="world")
+    monkeypatch.setattr(vidu, "get_world_group", lambda: world)
+    monkeypatch.setattr(vidu, "get_sp_group", lambda: SimpleNamespace(world_size=4, device_group="ulysses"))
+    monkeypatch.setattr(torch.distributed, "get_backend", lambda group: "nccl")
+    new_group = Mock(return_value="backbone")
+    monkeypatch.setattr(torch.distributed, "new_group", new_group)
+    build = Mock()
+    monkeypatch.setattr(dense_backbone, "ViduS3DenseBackbone", build)
+    pipe = object.__new__(vidu.ViduS3Pipeline)
+    torch.nn.Module.__init__(pipe)
+    pipe.od_config = OmniDiffusionConfig(model=str(tmp_path))
+    pipe.variant, pipe.task = "mini", "avatar"
+    pipe.device = torch.device("cpu")
+    pipe.checkpoint = SimpleNamespace(backbone=tmp_path, backbone_precision="int8")
+    pipe.overlap_chunks = overlap
+    pipe._backbone_lane = None
+
+    pipe.load_backbone()
+
+    if overlap:
+        new_group.assert_called_once_with([0, 1, 2, 3], backend="nccl")
+        assert build.call_args.kwargs["cp_group"] == "backbone"
+        assert isinstance(pipe._backbone_lane, BackboneLane)
+    else:
+        new_group.assert_not_called()
+        assert build.call_args.kwargs["cp_group"] == "ulysses"
+        assert pipe._backbone_lane is None
+
+
 @pytest.mark.parametrize(
     ("overrides", "message"),
     [
-        ({"variant": "mini"}, "Pro realtime"),
-        ({"device": torch.device("cpu")}, "Pro realtime"),
+        ({"device": torch.device("cpu")}, "realtime serving on CUDA"),
         ({"stage_residency": "cpu_offload"}, "cpu_offload"),
+        ({"avatar_cuda_graph": True}, "CUDA graph"),
         ({"refiner_cuda_graph": True}, "CUDA graph"),
     ],
 )
 def test_overlap_rejects_unsupported_configurations(overrides, message):
     pipe = {
-        "variant": "pro",
         "device": torch.device("cuda"),
         "stage_residency": "resident",
+        "avatar_cuda_graph": False,
         "refiner_cuda_graph": False,
     }
-    config = SimpleNamespace(step_execution=True)
+    config = SimpleNamespace(step_execution=True, parallel_config=SimpleNamespace(world_size=4))
     vidu.ViduS3Pipeline._validate_overlap_chunks(SimpleNamespace(**pipe), config)
     with pytest.raises(ValueError, match=message):
         vidu.ViduS3Pipeline._validate_overlap_chunks(SimpleNamespace(**{**pipe, **overrides}), config)
+
+
+@pytest.mark.parametrize(
+    ("step_execution", "world_size", "message"), [(False, 4, "realtime serving"), (True, 1, "more than one GPU")]
+)
+def test_overlap_needs_realtime_serving_on_several_gpus(step_execution, world_size, message):
+    pipe = SimpleNamespace(device=torch.device("cuda"))
+    config = SimpleNamespace(step_execution=step_execution, parallel_config=SimpleNamespace(world_size=world_size))
+    with pytest.raises(ValueError, match=message):
+        vidu.ViduS3Pipeline._validate_overlap_chunks(pipe, config)

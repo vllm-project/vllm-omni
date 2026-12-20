@@ -30,6 +30,7 @@ from .layers import (
     move_adaln_to_device,
     vidu_attention,
 )
+from .overlap import yield_launch_turn
 from .utils import (
     ViduS3AvatarBackboneRequest,
     ViduS3EditingBackboneRequest,
@@ -368,6 +369,7 @@ class ViduS3DenseBackbone(nn.Module):
                 )
                 conditions.append(condition)
                 new_audio.append(raw_audio)
+                yield_launch_turn()
 
         prepared_kv: tuple[PreparedAvatarKV, ...] | None = None
         kv_sig: tuple[int, int, int, int, int] | None = None
@@ -729,6 +731,7 @@ class ViduS3DenseBackbone(nn.Module):
                 prepared_kv=static_kv,
                 write=write,
             )
+            yield_launch_turn()
             if write:
                 saved.append(kv)
         return self.final_layer(video, step), saved
@@ -756,6 +759,7 @@ class ViduS3DenseBackbone(nn.Module):
                 video_rope,
                 history_rope,
             )
+            yield_launch_turn()
             if write:
                 saved.append(kv)
         return self.final_layer(video, step), saved
@@ -782,6 +786,7 @@ class ViduS3DenseBackbone(nn.Module):
                 cache_sink=cache_sink,
                 source_kv=None if source_kv is None else source_kv[i],
             )
+            yield_launch_turn()
             if write:
                 saved.append(video_kv)
             saved_source.append(block_source_kv)

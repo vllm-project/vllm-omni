@@ -268,9 +268,9 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
             GraphedForward; incompatible with stage_residency="cpu_offload"
             (default: False).
         overlap_chunks (bool):
-            Pro realtime on CUDA only: run the next chunk's backbone beside the
-            current chunk's refiner and VAE. Requires resident stages and no
-            CUDA graph capture (default: False).
+            Multi-GPU realtime on CUDA only: run the next chunk's backbone
+            beside the current chunk's refiner and VAE. Requires resident
+            stages and no CUDA graph capture (default: False).
         enable_vae_fast_path (bool):
             Apply vLLM-Omni's ``vae_fast_path`` and ``vae_encode_fast_path``
             hooks when loading the video VAE codec. Defaults to True for
@@ -541,11 +541,14 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         self.loaded = True
 
     def _validate_overlap_chunks(self, od_config: OmniDiffusionConfig) -> None:
-        if self.variant != "pro" or not od_config.step_execution or self.device.type != "cuda":
-            raise ValueError("model_config.overlap_chunks is only supported for Pro realtime serving on CUDA")
+        if not od_config.step_execution or self.device.type != "cuda":
+            raise ValueError("model_config.overlap_chunks is only supported for realtime serving on CUDA")
+        if od_config.parallel_config.world_size == 1:
+            # One GPU has no communication waits for the other stage to fill.
+            raise ValueError("model_config.overlap_chunks requires more than one GPU: raise ulysses_degree on Mini")
         if self.stage_residency == "cpu_offload":
             raise ValueError("model_config.overlap_chunks cannot be combined with stage_residency='cpu_offload'")
-        if self.refiner_cuda_graph:
+        if self.avatar_cuda_graph or self.refiner_cuda_graph:
             raise ValueError("model_config.overlap_chunks cannot be combined with CUDA graph capture")
 
     def agree_on_residency(self, group) -> bool:
@@ -603,16 +606,20 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
             apply_vae_fast_paths(codec, self.od_config, platform=current_omni_platform)
         return codec
 
+    def _open_backbone_lane(self) -> torch.distributed.ProcessGroup:
+        """Create the backbone lane and its own communicator over every rank.
+
+        The refiner and VAE launch on the world communicator meanwhile.
+        """
+        world = get_world_group()
+        self._backbone_lane = BackboneLane(self.device)
+        return torch.distributed.new_group(world.ranks, backend=torch.distributed.get_backend(world.device_group))
+
     def load_backbone(self) -> nn.Module:
         if self.variant == "pro":
             from .moe_backbone import ViduS3MoEBackbone
 
-            world = get_world_group()
-            tp_group = world.device_group
-            if self.overlap_chunks:
-                # The Refiner and VAE launch on the world communicator meanwhile.
-                tp_group = torch.distributed.new_group(world.ranks, backend=torch.distributed.get_backend(tp_group))
-                self._backbone_lane = BackboneLane(self.device)
+            tp_group = self._open_backbone_lane() if self.overlap_chunks else get_world_group().device_group
             with set_current_diffusion_config(self.od_config):
                 backbone = ViduS3MoEBackbone(
                     path=self.checkpoint.backbone,
@@ -633,6 +640,8 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
 
         sp_group = get_sp_group()
         cp_group = sp_group.device_group if sp_group.world_size > 1 else None
+        if self.overlap_chunks:
+            cp_group = self._open_backbone_lane()
         if getattr(self, "avatar_cuda_graph", False) and getattr(self, "stage_residency", "auto") == "cpu_offload":
             raise ValueError("model_config.avatar_cuda_graph cannot be combined with stage_residency='cpu_offload'")
         with set_current_diffusion_config(self.od_config):
