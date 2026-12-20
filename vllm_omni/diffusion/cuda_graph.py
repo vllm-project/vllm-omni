@@ -145,6 +145,28 @@ class _Entry:
     # Pinned entries (captured up front for a configured shape range) are
     # never evicted by later, unpinned shapes.
     pinned: bool = False
+    lifetime: object = dataclasses.field(default_factory=object, init=False, repr=False)
+    launches: int = 0
+
+
+@dataclass(frozen=True)
+class GraphReplaySnapshot:
+    """A process-local observation of one resident entry; not an IPC handle."""
+
+    lifetime: object
+    launches: int
+    eager_calls: int
+
+
+def evaluate_graph_replay_window(before: GraphReplaySnapshot | None, after: GraphReplaySnapshot | None) -> bool:
+    """Did a previously launched entry replay again without runner-level eager calls?"""
+    return (
+        before is not None
+        and after is not None
+        and before.lifetime is after.lifetime
+        and 0 < before.launches < after.launches
+        and before.eager_calls == after.eager_calls
+    )
 
 
 @contextmanager
@@ -238,8 +260,16 @@ class GraphedForward:
             copy_into(entry.static_kwargs, kwargs)
             self._entries.move_to_end(key)
         entry.graph.replay()
+        entry.launches += 1
         self.replays += 1
         return _clone_outputs(entry.outputs)
+
+    def replay_snapshot(self, kwargs: dict[str, Any], *, variant: Any = None) -> GraphReplaySnapshot | None:
+        """Inspect one input signature between calls, without touching LRU order or synchronizing."""
+        entry = self._entries.get((kwargs_signature(variant), kwargs_signature(kwargs)))
+        if entry is None:
+            return None
+        return GraphReplaySnapshot(entry.lifetime, entry.launches, self.eager_calls)
 
     @property
     def num_graphs(self) -> int:
@@ -374,4 +404,11 @@ def _clone_outputs(outputs: Any) -> Any:
     return outputs
 
 
-__all__ = ["GraphedForward", "clone_static", "copy_into", "kwargs_signature"]
+__all__ = [
+    "GraphReplaySnapshot",
+    "GraphedForward",
+    "clone_static",
+    "copy_into",
+    "evaluate_graph_replay_window",
+    "kwargs_signature",
+]

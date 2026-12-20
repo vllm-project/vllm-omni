@@ -443,6 +443,26 @@ the dummy run sends one request while AllGather needs every shard rank to
 enter the same collective. If initialization or warmup fails, the runtime
 closes scheduler state and worker resources before returning the error.
 
+### Verifying reuse of a warmed entry
+
+`GraphedForward.stats()` counts the launch that follows a capture too. To
+check a specific resident graph, isolate the request, take
+`runner.replay_snapshot(kwargs, variant=...)` after warmup, run the request
+and synchronize the device before sampling again. Use the same forward
+arguments and variant for both lookups; tensor contents may differ.
+`evaluate_graph_replay_window(before, after)` requires a later launch of the
+same entry and no intervening eager call on this runner. Missing entries,
+recapture under the same key and launches of only a different expert do not
+prove reuse. Unrelated graph churn is allowed if the observed entry survives.
+
+Compare the original snapshots in the same process. A separately deep-copied
+or serialized lifetime token does not retain its identity. Pass the verdict,
+not the snapshots, across a process boundary. This test does not synchronize, check
+numerical correctness, identify a concurrent caller or cover other ranks.
+A negative result is not evidence of eager execution.
+
+### Graph warmup profiles
+
 When supported by the selected pipeline, `diffusion_graph_warmup_profiles` in
 `additional_config` requests up to two text-to-image profiles after the dummy
 run. The engine validates them before starting workers. Each profile goes
