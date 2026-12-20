@@ -365,6 +365,7 @@ class OrchestratorRequestState:
     """Per-request bookkeeping inside the Orchestrator."""
 
     _native_progress_enabled = True
+    _resources_released = False
 
     request_id: str
     prompt: Any = None
@@ -2716,6 +2717,9 @@ class OrchestratorBase:
         replacement: OrchestratorRequestState | None = None,
     ) -> None:
         """Finalize only resources owned by this registration, even if the ID is already reused."""
+        if getattr(state, "_resources_released", False):
+            return
+        state._resources_released = True
         trace = state.trace
         if trace is not None and (replacement is None or replacement.trace is not trace):
             for name, duration in state.pipeline_timings.items():
@@ -2723,7 +2727,6 @@ class OrchestratorBase:
             if trace_error is not None:
                 trace.fail(trace_error)
             trace.end(status)
-            state.trace = None
         dirs: set[str] = getattr(state, "request_artifact_dirs", set())
         if dirs:
             cleanup_request_artifact_dirs(set(dirs).difference(getattr(replacement, "request_artifact_dirs", ())))
@@ -2755,8 +2758,8 @@ class OrchestratorBase:
         registry generation and state. An id whose registration is replaced or
         retired across an await is dropped from the batch: its bindings,
         transfer resources, KV params, tracker, shared slot and the
-        replacement state stay untouched, and only the superseded state's
-        running-counter slot is released. Unregistered ids keep the legacy
+        replacement state stay untouched. The superseded state releases its
+        own trace, artifact directories and running-counter slot once. Unregistered ids keep the legacy
         cleanup while they stay unregistered.
 
         Returns:
