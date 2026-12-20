@@ -77,6 +77,7 @@ def get_p_image_oss_post_process_func(od_config: OmniDiffusionConfig):
         *,
         sampling_params: OmniDiffusionSamplingParams | None = None,
     ):
+        """Decoded pixels to the request's ``output_type``; ``"latent"`` returns them unchanged."""
         if sampling_params is not None:
             output_type = sampling_params.output_type or output_type
         if output_type == "latent":

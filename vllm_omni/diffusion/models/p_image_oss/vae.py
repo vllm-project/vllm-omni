@@ -42,6 +42,7 @@ class PImageOSSViTDecoder(MiniMaxH3VideoViTDecoder3d):
     """
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        """One tile's ``[B, C, 1, h, w]`` latents to ``[B, 3, 1, patch*h, patch*w]`` ImageNet-normalized pixels."""
         batch_size, num_channels, _, height, width = hidden_states.shape
 
         hidden_states = hidden_states.permute(0, 2, 3, 4, 1).reshape(batch_size, height * width, num_channels)
