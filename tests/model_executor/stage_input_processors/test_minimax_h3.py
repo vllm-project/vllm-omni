@@ -337,12 +337,13 @@ def test_prepare_ref2va_packs_references_in_request_order(monkeypatch, audio_mod
     assert [tuple(image[0, 0].tolist()) for image in media.images] == [(255, 0, 0), (0, 128, 0)]
 
 
-def test_prepare_ref2va_rejects_a_reference_order_that_does_not_match(monkeypatch):
+@pytest.mark.parametrize("order", [["video"], "videoimage", ["video", 1], ["image", "video", "video"]])
+def test_prepare_ref2va_rejects_a_reference_order_that_does_not_match(monkeypatch, order):
     _mock_ref2va_video_with_audio(monkeypatch, duration_seconds=8.0)
     multi_modal_data = {
         "image": [Image.new("RGB", (256, 256), "red")],
         "video": "original.mp4",
-        "reference_order": ["video"],
+        "reference_order": order,
     }
     sampling = OmniDiffusionSamplingParams(height=256, width=448, num_frames=240, extra_args={"task": "ref2va"})
 

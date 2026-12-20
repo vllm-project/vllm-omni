@@ -15,6 +15,7 @@ MINIMAX_H3_TEXT_CONDITIONING_SCHEMA = "minimax_h3.text_conditioning/v1"
 MINIMAX_H3_TEXT_HIDDEN_SIZE = 5120
 MINIMAX_H3_PRESENTATION_TASK_KEY = "_minimax_h3_presentation_task"
 MINIMAX_H3_CONDITION_LABELS_KEY = "_minimax_h3_condition_labels"
+MINIMAX_H3_REFERENCE_ORDER_KEY = "reference_order"
 
 
 def _validate_contiguous_strided_layout(name: str, tensor: torch.Tensor) -> None:
@@ -559,7 +560,7 @@ class MiniMaxH3EncoderMediaInput:
             audio_edit=audio_edit,
             audio_edit_mask=audio_edit_mask,
             timeline_guides=tuple(timeline_guides),
-            reference_order=tuple(str(kind) for kind in metadata.get("reference_order", ())),
+            reference_order=tuple(str(kind) for kind in metadata.get(MINIMAX_H3_REFERENCE_ORDER_KEY, ())),
         )
 
     def to_mm_tensors(self) -> list[torch.Tensor]:
@@ -643,7 +644,7 @@ class MiniMaxH3EncoderMediaInput:
             "keyframe_frame_indices": list(self.keyframe_frame_indices),
         }
         if self.reference_order:
-            metadata["reference_order"] = list(self.reference_order)
+            metadata[MINIMAX_H3_REFERENCE_ORDER_KEY] = list(self.reference_order)
         if self.video_edit is not None:
             metadata["has_video_edit"] = True
         if self.audio_edit is not None:

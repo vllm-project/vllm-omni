@@ -21,6 +21,7 @@ from vllm.logger import init_logger
 
 from vllm_omni.errors import OmniClientError
 from vllm_omni.model_executor.models.minimax_h3.conditioning import (
+    MINIMAX_H3_REFERENCE_ORDER_KEY,
     MiniMaxH3EncoderMediaConditioning,
     MiniMaxH3EncoderMediaInput,
     MiniMaxH3TimelineGuide,
@@ -581,16 +582,20 @@ def _effective_audio_inputs(
     return audio_inputs
 
 
-def _reference_kinds(order: Any, images: int, videos: int, audios: int) -> tuple[str, ...]:
+def _reference_kinds(
+    order: object, images: int, videos: int, audios: int, *, drop_audio: bool = False
+) -> tuple[str, ...]:
     kinds = ("image",) * images + ("video",) * videos + ("audio",) * audios
     if not order:
         return kinds
-    if not isinstance(order, Sequence) or isinstance(order, (str, bytes)) or sorted(order) != sorted(kinds):
-        raise OmniClientError(
-            f"MiniMax H3 reference_order must name each of the {images} image, {videos} video and {audios} audio "
-            f"references once, got {order!r}"
-        )
-    return tuple(order)
+    if isinstance(order, Sequence) and not isinstance(order, (str, bytes)):
+        named = tuple(kind for kind in order if not (drop_audio and kind == "audio"))
+        if all(isinstance(kind, str) for kind in named) and sorted(named) == sorted(kinds):
+            return named
+    raise OmniClientError(
+        f"MiniMax H3 reference_order must name each of the {images} image, {videos} video and {audios} audio "
+        f"references once, got {order!r}"
+    )
 
 
 def reference_order(media: MiniMaxH3EncoderMediaInput) -> list[tuple[str, int]]:
@@ -868,10 +873,11 @@ def prepare_encoder_inputs(
                             item["frames"].cancel()
                     audio_pool.shutdown(wait=True, cancel_futures=True)
         reference_kinds = _reference_kinds(
-            [kind for kind in multi_modal_data.get("reference_order") or () if not (lock_audio and kind == "audio")],
+            multi_modal_data.get(MINIMAX_H3_REFERENCE_ORDER_KEY),
             len(images),
             len(prepared_videos),
             0 if lock_audio else len(audio_values),
+            drop_audio=lock_audio,
         )
         counts = dict.fromkeys(("image", "video", "audio"), 0)
         for kind in reference_kinds:
