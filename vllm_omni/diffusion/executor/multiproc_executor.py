@@ -987,7 +987,6 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
                         logger.exception("SHM unpack failed for batch %s", batch_id)
                     self._deliver_batch_split(per_req_map, msg.output, msg.error)
                 else:
-                    # Single-request result: unpack SHM first, then resolve or cache atomically.
                     output_result: DiffusionOutput | None = None
                     exc: Exception | None = None
                     if msg.error:
@@ -1006,7 +1005,11 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
                                 # shutdown() cleared _completed_outputs while
                                 # we were unpacking; drop this delivery.
                                 continue
-                            self._finish_output(batch_id, output_result, exc)
+                            late_map = self._batch_split_map.pop(batch_id, None)
+                            if late_map is None:
+                                self._finish_output(batch_id, output_result, exc)
+                        if late_map is not None:
+                            self._deliver_batch_split(late_map, output_result, str(exc) if exc is not None else None)
 
     def _deliver_chunk_ready(self, msg: AsyncDiffusionOutput) -> None:
         """Unpack one in-flight chunk and notify the engine.
