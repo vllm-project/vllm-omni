@@ -47,6 +47,7 @@ logger = init_logger(__name__)
 
 ANCHOR = 15.0
 HIF8_DTYPE = 290
+SUPPORTED_SOC_PREFIXES = ("Ascend950PR", "Ascend950DT")
 
 _OPP_PATH_ENV = "ASCEND_CUSTOM_OPP_PATH"
 _warm_lock = threading.Lock()
@@ -64,6 +65,21 @@ def is_available() -> bool:
         logger.warning("HiFloat8 attention is unavailable: %r", exc)
         return False
     return True
+
+
+def check_device_supported() -> str:
+    """Return the current device name after checking that it can run HiFloat8 per-tensor quantization.
+
+    ``npu_dynamic_quant`` supports HiFloat8 with ``quant_mode="pertensor"`` on Ascend 950PR/950DT
+    (Atlas A5) only, so another NPU device is rejected while the model is being built instead of
+    failing when the first attention call is dispatched.
+    """
+    import torch_npu
+
+    name = str(torch_npu.npu.get_device_name(torch_npu.npu.current_device()))
+    if not name.startswith(SUPPORTED_SOC_PREFIXES):
+        raise RuntimeError(f"HIF8_ATTN needs an Ascend 950PR/950DT device (Atlas A5); this device reports {name!r}.")
+    return name
 
 
 def mindiesd_vendor_lib_loaded(maps_path: str = "/proc/self/maps") -> bool:

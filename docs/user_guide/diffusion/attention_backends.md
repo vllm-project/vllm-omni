@@ -51,8 +51,10 @@ For the internal selector, registry, and platform contract, see
 `HIF8_ATTN` encodes Q, K and V as HiFloat8 (per-tensor dynamic scale, anchor 15)
 and runs attention in CANN's `quant_flash_attn`. It implements dense,
 non-causal, multi-head attention over one packed document, which is what
-MiniMax-H3 produces outside ring sequence parallelism. On a non-NPU platform the
-backend is rejected when it is resolved. On NPU, any other layout, an explicit
+MiniMax-H3 produces outside ring sequence parallelism. On a non-NPU platform, or
+on an NPU device other than Ascend 950PR/950DT (Atlas A5), the backend is
+rejected when it is resolved: `npu_dynamic_quant` supports HiFloat8 per-tensor
+quantization on those two devices only. On a supported NPU, any other layout, an explicit
 mask or a head size the operator rejects falls back to the parent `FLASH_ATTN`
 bf16 path with one warning per reason; set `HIF8_ATTN_STRICT=1` to turn every
 fallback into an error while validating.

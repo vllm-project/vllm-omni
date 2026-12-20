@@ -217,10 +217,41 @@ def test_warm_up_is_a_noop_once_the_operator_is_bound(monkeypatch):
 
 def test_validate_available_fails_fast_when_mindiesd_is_already_loaded(monkeypatch):
     monkeypatch.setattr(hif8_quant_fa, "is_available", lambda: True)
+    monkeypatch.setattr(hif8_quant_fa, "check_device_supported", lambda: "Ascend950DT_9582")
     monkeypatch.setattr(hif8_quant_fa, "_warmed", False)
     monkeypatch.setitem(sys.modules, "mindiesd", types.ModuleType("mindiesd"))
 
     with pytest.raises(RuntimeError, match="MindIE-SD"):
+        Hif8AttnBackend.validate_available()
+
+
+@pytest.mark.parametrize("device_name", ["Ascend910B3", "Ascend910_9391", "Ascend310P3"])
+def test_check_device_supported_rejects_other_socs(monkeypatch, device_name):
+    fake: Any = types.ModuleType("torch_npu")
+    fake.npu = types.SimpleNamespace(get_device_name=lambda device: device_name, current_device=lambda: 0)
+    monkeypatch.setitem(sys.modules, "torch_npu", fake)
+
+    with pytest.raises(RuntimeError, match="950PR/950DT"):
+        hif8_quant_fa.check_device_supported()
+
+
+@pytest.mark.parametrize("device_name", ["Ascend950PR_9581", "Ascend950DT_9582"])
+def test_check_device_supported_accepts_950(monkeypatch, device_name):
+    fake: Any = types.ModuleType("torch_npu")
+    fake.npu = types.SimpleNamespace(get_device_name=lambda device: device_name, current_device=lambda: 0)
+    monkeypatch.setitem(sys.modules, "torch_npu", fake)
+
+    assert hif8_quant_fa.check_device_supported() == device_name
+
+
+def test_validate_available_rejects_an_unsupported_device(monkeypatch):
+    def failing_device_check():
+        raise RuntimeError("HIF8_ATTN needs an Ascend 950PR/950DT device (Atlas A5)")
+
+    monkeypatch.setattr(hif8_quant_fa, "is_available", lambda: True)
+    monkeypatch.setattr(hif8_quant_fa, "check_device_supported", failing_device_check)
+
+    with pytest.raises(RuntimeError, match="950PR/950DT"):
         Hif8AttnBackend.validate_available()
 
 

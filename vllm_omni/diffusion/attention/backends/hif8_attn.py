@@ -71,6 +71,7 @@ class Hif8AttnBackend(FlashAttentionBackend):
             raise ImportError(
                 "HIF8_ATTN needs torch_npu and cann_ops_transformer (CANN 9.2 or newer) on an Ascend NPU host"
             )
+        hif8_quant_fa.check_device_supported()
         hif8_quant_fa.check_can_warm()
 
 
