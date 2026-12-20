@@ -161,13 +161,13 @@ CUDA context and memory the PyTorch allocator keeps reserved.
   0.884, 0.925 and 0.951, and four 2912×2912 prompt and seed pairs gave 0.617
   to 0.959 with the default FLASH_ATTN backend (0.706 to 0.941 with
   TORCH_SDPA). A rounding-only change inside the reference moves it by a
-  similar amount: computing its AdaLN modulation in float32, as vLLM-Omni
-  does, gives SSIM 0.695 to 0.956 on the same images. vLLM-Omni is within
-  0.03 of that floor in 13 of 14 comparisons; the exception is one 2912×2912
-  FLASH_ATTN image (0.617 against 0.695). Given the reference's inputs at each
-  stage, the text embeddings are within 0.07% relative error, the DiT velocity
-  output within 1–9% at each of the eight steps (the reference against its
-  float32-modulation variant: 1–6%), and the image decoder within 0.12%. The
+  similar amount: computing its AdaLN modulation and gated residual adds in
+  float32, as vLLM-Omni does, gives SSIM 0.695 to 0.956 on the same images.
+  Given the reference's inputs at each stage, the text embeddings are within
+  0.07% relative error and the image decoder within 0.12%. The DiT velocity
+  output is within 1–8% at each of the eight steps (the reference against its
+  float32 variant: 1–6%); the exception is step 7 at 1024×1024, at 8.6% for a
+  reason not yet identified. The
   vLLM-Omni images were byte-identical across runs and between online and
   offline serving. The test is
   [`tests/e2e/accuracy/p_image_oss`](../../tests/e2e/accuracy/p_image_oss/test_diffusers_similarity.py).
