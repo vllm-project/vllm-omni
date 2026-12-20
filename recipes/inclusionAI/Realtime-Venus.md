@@ -206,6 +206,37 @@ corrected reply. Cancellation retires results not yet submitted to the model;
 submitted work follows the existing epoch fence. The CLI below keeps pending
 calls across interruptions; custom clients choose their interruption policy.
 
+### Check spoken recall after a window replacement
+
+For the voice-only inventory scenario, set `listen_prob_scale` to `0.93`
+in the session's `extra_body` at creation. This scales the model's listen
+logit. It is not a probability or a server-wide default. Check for premature
+answers as well as missed turns when tuning it for a different voice.
+
+Name the product to which a result applies and distinguish the current
+reply from information available for later recall. For example, a backend
+can return "For later reference, the gadget audit code is 123456. This result
+is for gadget only. Say only: The current gadget inventory is 73 units."
+Use a fresh code for each session.
+A permanent instruction never to speak the code conflicts with later recall.
+
+Set `VENUS_DUPLEX_URL`, `VENUS_DUPLEX_MODEL`, `VENUS_DUPLEX_SERVER_LOG`
+(INFO) and `VENUS_DUPLEX_WAV_DIR`. Supply mono 16 kHz PCM16 recordings
+named `gadget.wav`, `widget_exact.wav` and `audit_recall.wav` for the
+two inventory requests and the question about the first lookup's audit
+code. The recordings must not contain the answers.
+
+```bash
+python -m pytest -s -q \
+  'tests/e2e/online_serving/test_realtime_venus_tool_recall.py::test_realtime_venus_tool_recall[long-av-basic]'
+```
+
+This case sends 135 seconds of audio and video between the lookups and
+the spoken question. It checks for both archived results in the session
+log, exactly two calls and an exact code in the response transcript with
+non-silent audio. If it times out, compare the listen and response counts
+in the assertion with the function call events in `events.jsonl`.
+
 ### Prepare two local tools
 
 Start the duplex server above. In a separate working directory, create a

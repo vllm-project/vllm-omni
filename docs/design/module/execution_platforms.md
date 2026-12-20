@@ -26,6 +26,11 @@ primary_code_path_owners:
       - vllm_omni/platforms/rocm/**
     owners:
       - "@haic0"
+  # Additional owner for the MUSA platform tree
+  - paths:
+      - vllm_omni/platforms/musa/**
+    owners:
+      - "@yeahdongcn"
 related_code_paths: []
 depends_on:
   - ar_runtime.md
@@ -41,6 +46,10 @@ last_reviewed: 2026-07-16
 
 Execution platforms isolate hardware-specific capability detection, worker
 selection, patches, kernels, and configuration adjustments.
+
+The CPU fallback `UnspecifiedOmniPlatform` provides a no-op `empty_cache()`:
+CPU execution has no accelerator allocator cache, so shared cleanup paths can
+release resources without replacing the original failure with a platform error.
 
 External platforms use `Operator.register_oot(Implementation)` before model
 construction and implement `forward_oot`. Overrides preserve the operator's

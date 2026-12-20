@@ -6,6 +6,7 @@ from __future__ import annotations
 import weakref
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -14,26 +15,26 @@ from torch import nn
 from tests.diffusion.models.cosmos3.multiview_fixtures import multiview_lidar_contract
 from vllm_omni.platforms import current_omni_platform
 
-pytestmark = [pytest.mark.core_model, pytest.mark.cpu, pytest.mark.diffusion]
+pytestmark = [
+    pytest.mark.core_model,
+    pytest.mark.cpu,
+    pytest.mark.diffusion,
+    pytest.mark.usefixtures("_single_rank_tensor_parallel"),
+]
 
 
-@pytest.fixture(autouse=True)
-def _single_rank_tensor_parallel(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Provide the TP metadata required by vLLM parallel linear layers."""
-    from vllm.model_executor import parameter
-    from vllm.model_executor.layers import linear
+def test_nvfp4_qkv_rejects_incompatible_scales():
+    from vllm_omni.diffusion.models.cosmos3.qkv_fusion import prepare_qkv_scales
 
-    from vllm_omni.diffusion.models.cosmos3 import (
-        transformer_cosmos3,
-        transformer_cosmos3_edge,
-    )
+    layer = torch.nn.Module()
+    layer.weight_scale_2 = torch.tensor([1.0, 3.0, 2.0])
+    layer.input_scale = torch.ones(3)
 
-    monkeypatch.setattr(linear, "get_tensor_model_parallel_rank", lambda: 0)
-    monkeypatch.setattr(linear, "get_tensor_model_parallel_world_size", lambda: 1)
-    monkeypatch.setattr(parameter, "get_tensor_model_parallel_rank", lambda: 0)
-    monkeypatch.setattr(parameter, "get_tensor_model_parallel_world_size", lambda: 1)
-    monkeypatch.setattr(transformer_cosmos3, "get_tensor_model_parallel_world_size", lambda: 1)
-    monkeypatch.setattr(transformer_cosmos3_edge, "get_tensor_model_parallel_world_size", lambda: 1)
+    with pytest.raises(ValueError, match="explicit requantization"):
+        prepare_qkv_scales(layer, "to_qkv", requantize=False)
+    layer.input_scale[1] = 2
+    with pytest.raises(ValueError, match="input scales"):
+        prepare_qkv_scales(layer, "to_qkv", requantize=True)
 
 
 @pytest.fixture
@@ -207,7 +208,7 @@ def test_transformer_component_quant_reaches_real_linear(monkeypatch: pytest.Mon
             del args, kwargs
             super().__init__()
 
-    monkeypatch.setattr(transformer_cosmos3, "FrameworkAttention", _StubFrameworkAttention)
+    monkeypatch.setattr(transformer_cosmos3, "build_attention", _StubFrameworkAttention)
 
     leaf = _LeafQuantConfig()
     router = ComponentQuantizationConfig({"transformer": leaf})
@@ -669,6 +670,232 @@ def test_multiview_transformer_builds_per_stream_lidar_patch_and_rig_table() -> 
     model.validate_loaded_weights(loaded | {"transformer.rig_view_embed.weight"})
 
 
+@pytest.mark.parametrize("with_control", [False, True])
+def test_multiview_cache_phases_match_forward_and_skip_gen_layers(monkeypatch, with_control) -> None:
+    from vllm_omni.diffusion.cache.teacache.extractors import extract_cosmos3_multiview_context
+    from vllm_omni.diffusion.models.cosmos3 import transformer_cosmos3_multiview as multiview
+    from vllm_omni.diffusion.models.cosmos3.multiview_flex_attention import MaskItem
+
+    torch.manual_seed(0)
+    config = _tiny_cosmos3_config(
+        latent_patch_size=2, backbone_type="cosmos3_multiview", multiview=_tiny_multiview_deployment()
+    )
+    model = multiview.Cosmos3MultiviewVFMTransformer(SimpleNamespace(tf_model_config=config, dtype=torch.float32))
+    camera, lidar = torch.randn(1, 2, 1, 4, 4), torch.randn(1, 4, 1, 1, 4)
+    items = [MaskItem((1, 2, 2), 1), MaskItem((1, 1, 4), 1, is_lidar=True)]
+    streams = [camera, lidar]
+    if with_control:
+        items.insert(0, MaskItem((1, 2, 2), 1, is_control=True))
+        streams.insert(0, torch.randn_like(camera))
+    embedding = torch.randn(1, sum(item.num_tokens for item in items), 8)
+    prep = multiview._PackedPrepared(tuple(items), streams, "context", "final-context", embedding.clone)
+    monkeypatch.setattr(model, "_packed_preprocess", lambda *args, **kwargs: prep)
+    monkeypatch.setattr(model, "_shard_gen_inputs", lambda hidden: (hidden, ("cos", "sin")))
+    monkeypatch.setattr(model, "gen_sp_gather", nn.Identity())
+    calls = []
+
+    def run_gen_layers(
+        hidden_gen, *, freqs_gen=None, gather_output=True, multiview_layout=None, final_multiview_layout=None
+    ):
+        assert final_multiview_layout == "final-context"
+        calls.append((freqs_gen, gather_output, multiview_layout))
+        return hidden_gen + 2.0
+
+    monkeypatch.setattr(model, "_run_gen_layers", run_gen_layers)
+    mask = torch.ones(1, 1, 1, 1, 1)
+    forward_args = (camera, torch.tensor([1.0]), torch.tensor([[1, 2]]), None, (), ())
+
+    with torch.no_grad():
+        full_output = model(*forward_args, noisy_frame_mask=mask)
+        assert calls == [(None, True, "context")]
+
+        ctx = extract_cosmos3_multiview_context(model, *forward_args, noisy_frame_mask=mask)
+        execution_output = ctx.run_transformer_blocks()[0]
+        assert calls[-1] == (("cos", "sin"), False, "context")
+        residual = execution_output - ctx.hidden_states
+        assert torch.equal(ctx.postprocess(execution_output), full_output)
+        assert [latent is camera for latent in ctx.extra_states["sea_cache_latents"]] == [True]
+
+        def fail_if_gen_layers_run(*args, **kwargs):
+            raise AssertionError("SeaCache hit unexpectedly executed GEN layers")
+
+        monkeypatch.setattr(model, "_run_gen_layers", fail_if_gen_layers_run)
+        cached_ctx = extract_cosmos3_multiview_context(model, *forward_args, noisy_frame_mask=mask)
+        assert torch.equal(cached_ctx.postprocess(cached_ctx.hidden_states + residual), full_output)
+
+
+@pytest.mark.parametrize("rank", [0, 1])
+@pytest.mark.parametrize("lidar_width", [4, 5])
+@pytest.mark.parallel
+@torch.inference_mode()
+def test_multiview_seacache_keeps_residuals_rank_local_under_sp(monkeypatch, rank, lidar_width) -> None:
+    from vllm_omni.diffusion.attention import selector
+    from vllm_omni.diffusion.cache.seacache import SeaCacheConfig, apply_sea_cache_hook
+    from vllm_omni.diffusion.distributed import parallel_state, sp_sharding
+    from vllm_omni.diffusion.distributed.sp_plan import SequenceParallelConfig
+    from vllm_omni.diffusion.forward_context import get_forward_context, set_forward_context
+    from vllm_omni.diffusion.hooks import sequence_parallel
+    from vllm_omni.diffusion.models.cosmos3 import transformer_cosmos3
+    from vllm_omni.diffusion.models.cosmos3 import transformer_cosmos3_multiview as multiview
+    from vllm_omni.diffusion.models.cosmos3.multiview_flex_attention import MaskItem
+
+    world_size = 2
+    torch.manual_seed(0)
+    monkeypatch.setattr(transformer_cosmos3, "_get_ulysses_state", lambda: (1, 0, None))
+    config = _tiny_cosmos3_config(
+        latent_patch_size=2, backbone_type="cosmos3_multiview", multiview=_tiny_multiview_deployment()
+    )
+    model = multiview.Cosmos3MultiviewVFMTransformer(SimpleNamespace(tf_model_config=config, dtype=torch.float32))
+    camera, lidar = torch.randn(1, 2, 1, 4, 4), torch.randn(1, 4, 1, 1, lidar_width)
+    items = (MaskItem((1, 2, 2), 1), MaskItem((1, 1, lidar_width), 1, is_lidar=True))
+    total_length = sum(item.num_tokens for item in items)
+    shard_length = (total_length + world_size - 1) // world_size
+    embedding = torch.randn(1, total_length, 8)
+    prep = multiview._PackedPrepared(items, [camera, lidar], "context", None, embedding.clone)
+    monkeypatch.setattr(model, "_packed_preprocess", lambda *args, **kwargs: prep)
+    layer_inputs: list[tuple[int, ...]] = []
+
+    class AddOne(nn.Module):
+        def forward(self, hidden, *, freqs_cos, freqs_sin, **_):
+            layer_inputs.append(tuple(hidden.shape))
+            assert freqs_cos.shape[1] == freqs_sin.shape[1] == hidden.shape[1]
+            return hidden + 1
+
+    model.gen_layers = nn.ModuleList([AddOne(), AddOne()])
+    model.cached_kv = [(torch.empty(0), torch.empty(0)) for _ in model.gen_layers]
+    model.cached_freqs_gen = (torch.zeros(1, total_length, 1, 4), torch.zeros(1, total_length, 1, 4))
+    mask = torch.ones(1, 1, 1, 1, 1)
+    forward_args = (camera, torch.tensor([1.0]), torch.tensor([[1, 2]]), None, (), ())
+    stack_output = []
+    handle = model.gen_sp_gather.register_forward_pre_hook(lambda module, args: stack_output.append(args[0].clone()))
+    expected = model(*forward_args, noisy_frame_mask=mask)
+    handle.remove()
+    assert layer_inputs == [(1, total_length, 8)] * 2
+
+    class MaskBackend:
+        @staticmethod
+        def supports_attention_mask(spec):
+            return True
+
+    monkeypatch.setattr(transformer_cosmos3, "_get_ulysses_state", lambda: (world_size, rank, None))
+    monkeypatch.setattr(parallel_state, "get_sequence_parallel_world_size", lambda: world_size)
+    monkeypatch.setattr(parallel_state, "get_sequence_parallel_rank", lambda: rank)
+    monkeypatch.setattr(parallel_state, "get_ring_parallel_world_size", lambda: 1)
+    monkeypatch.setattr(sp_sharding, "get_sequence_parallel_world_size", lambda: world_size)
+    monkeypatch.setattr(sp_sharding, "get_sequence_parallel_rank", lambda: rank)
+    monkeypatch.setattr(selector, "get_attn_backend_for_capability", lambda **kwargs: MaskBackend())
+
+    def gather(hidden, dim, validate):
+        assert hidden.shape == (1, shard_length, 8)
+        start = rank * shard_length
+        valid_length = min(shard_length, total_length - start)
+        torch.testing.assert_close(hidden[:, :valid_length], stack_output[0][:, start : start + valid_length])
+        return torch.nn.functional.pad(stack_output[0], (0, 0, 0, -total_length % world_size))
+
+    monkeypatch.setattr(sequence_parallel, "sp_gather", gather)
+    sequence_parallel.apply_sequence_parallel(model, SequenceParallelConfig(ulysses_degree=world_size), model._sp_plan)
+    metadata = SimpleNamespace(step=0)
+    sea_hook = apply_sea_cache_hook(
+        model,
+        SeaCacheConfig(threshold=100.0, residual_order=0),
+        current_step_callback=lambda: metadata.step,
+        current_sigma_callback=lambda: 1.0,
+        num_inference_steps_callback=lambda: 4,
+    )
+    sea_hook.state_manager.set_context("cond")
+    layer_inputs.clear()
+    for step in range(4):
+        metadata.step = step
+        with set_forward_context():
+            output = model(*forward_args, noisy_frame_mask=mask)
+            torch.testing.assert_close(output, expected)
+            assert get_forward_context()._sp_shard_depth == 0
+            residual = sea_hook.state_manager.get_state().history[-1][1]
+            assert residual.shape == (1, shard_length, 8)
+    assert layer_inputs == [(1, shard_length, 8)] * 4
+    assert sea_hook.full_count == sea_hook.skip_count == 2
+
+
+@pytest.mark.usefixtures("_cpu_sdpa_attention")
+@torch.no_grad()
+def test_multiview_seacache_runs_real_preprocess_and_matches_forward() -> None:
+    from vllm_omni.diffusion.cache.seacache import SeaCacheConfig, apply_sea_cache_hook
+    from vllm_omni.diffusion.data import OmniDiffusionConfig, TransformerConfig
+    from vllm_omni.diffusion.models.cosmos3.multiview_flex_attention import MaskItem, MultiviewLayout
+    from vllm_omni.diffusion.models.cosmos3.multiview_packing import pack_state
+    from vllm_omni.diffusion.models.cosmos3.transformer_cosmos3_multiview import Cosmos3MultiviewVFMTransformer
+
+    torch.manual_seed(0)
+    config = _tiny_cosmos3_config(
+        num_hidden_layers=2,
+        latent_patch_size=2,
+        backbone_type="cosmos3_multiview",
+        multiview=_tiny_multiview_deployment(),
+    )
+    od_config = OmniDiffusionConfig(
+        model=None, tf_model_config=TransformerConfig.from_dict(config), dtype=torch.float32
+    )
+    model = Cosmos3MultiviewVFMTransformer(od_config).eval()
+    for param in model.parameters():
+        param.normal_(0, 0.5)
+    camera, lidar = torch.randn(1, 2, 4, 4, 4), torch.randn(1, 4, 2, 1, 4)
+    layout = MultiviewLayout(
+        items=(
+            MaskItem((4, 2, 2), 2, is_control=True, seconds_per_frame=0.2),
+            MaskItem((4, 2, 2), 2, seconds_per_frame=0.2),
+            MaskItem((2, 1, 4), 1, view_offset=2, is_control=True, is_lidar=True, seconds_per_frame=0.1),
+            MaskItem((2, 1, 4), 1, view_offset=2, is_lidar=True, seconds_per_frame=0.1),
+        ),
+        cross_view_past_window_seconds=0.4,
+        max_und_tokens=64,
+    )
+    packed = pack_state([camera, lidar])
+    forward_kwargs = dict(
+        hidden_states=packed,
+        timestep=torch.tensor([500.0]),
+        text_ids=torch.tensor([[1, 2, 3, 4, 5]]),
+        multiview_layout=layout,
+        packed_shapes=(tuple(camera.shape[1:]), tuple(lidar.shape[1:])),
+        caption_lengths=(2, 3),
+        control_latents=[torch.randn_like(camera)],
+        lidar_control_latents=torch.randn_like(lidar),
+        noisy_frame_mask=torch.tensor([0.0, 1.0, 0.0, 1.0]).reshape(1, 1, 4, 1, 1),
+        rig_view_ids=torch.tensor([0, 1]),
+    )
+    layer_calls: list[int] = []
+    for index, layer in enumerate(model.gen_layers):
+        layer.register_forward_hook(lambda module, args, output, index=index: layer_calls.append(index))
+
+    expected = model(**forward_kwargs)
+    assert layer_calls == [0, 1]
+    assert expected.shape == packed.shape
+
+    num_steps = 6
+    step = [0]
+    hook = apply_sea_cache_hook(
+        model,
+        SeaCacheConfig(threshold=1e9, max_consecutive_cached=2),
+        current_step_callback=lambda: step[0],
+        current_sigma_callback=lambda: 1.0 - step[0] / num_steps,
+        num_inference_steps_callback=lambda: num_steps,
+    )
+    model.reset_cache()
+    layer_calls.clear()
+    for index in range(num_steps):
+        step[0] = index
+        skipped = hook.skip_count
+        hook.begin_step(("cond",))
+        with hook.cache_context("cond"):
+            output = model(**forward_kwargs)
+        if hook.skip_count == skipped:
+            assert torch.equal(output, expected)
+        else:
+            torch.testing.assert_close(output, expected, rtol=1e-6, atol=1e-6)
+    assert hook.skip_count > 0
+    assert hook.full_count + hook.skip_count == num_steps
+    assert layer_calls == [0, 1] * hook.full_count
+
+
 @pytest.mark.parametrize(
     ("key", "value"),
     [
@@ -1009,7 +1236,15 @@ def test_gen_sp_prepare_resets_branch_local_padding_metadata() -> None:
     assert ctx.sp_original_seq_len is None
 
 
-def test_sp_attention_masks_padded_gen_and_joint_und_keys() -> None:
+@pytest.mark.parametrize(
+    ("ulysses", "ring", "allgather", "padding", "suffix"),
+    [(2, 1, 1, 1, 1), (2, 1, 1, 0, 0), (2, 2, 1, 1, 0), (2, 1, 2, 1, 0)],
+)
+@pytest.mark.parametrize("sparse", [False, True])
+def test_sp_attention_padding_metadata(
+    ulysses: int, ring: int, allgather: int, padding: int, suffix: int, sparse: bool
+) -> None:
+    from vllm_omni.diffusion.data import BlockSparseAttentionSpec
     from vllm_omni.diffusion.forward_context import ForwardContext, override_forward_context
     from vllm_omni.diffusion.models.cosmos3.transformer_cosmos3 import Cosmos3CrossAttention
 
@@ -1017,6 +1252,10 @@ def test_sp_attention_masks_padded_gen_and_joint_und_keys() -> None:
         def __init__(self) -> None:
             super().__init__()
             self.metadata: Any | None = None
+
+        def for_layout(self, layout=None):
+            assert layout is None
+            return self
 
         def forward(self, query, key, value, metadata):
             del key, value
@@ -1028,6 +1267,8 @@ def test_sp_attention_masks_padded_gen_and_joint_und_keys() -> None:
     module.num_heads_local = 2
     module.head_dim = 4
     recording_attention = RecordingAttention()
+    if sparse:
+        recording_attention.attn_spec = BlockSparseAttentionSpec(name="block_sparse")
     module.attn = recording_attention
 
     q = torch.zeros(1, 2, 2, 4)
@@ -1035,14 +1276,58 @@ def test_sp_attention_masks_padded_gen_and_joint_und_keys() -> None:
     v = torch.zeros_like(q)
     k_und = torch.zeros(1, 3, 2, 4)
     v_und = torch.zeros_like(k_und)
-    ctx = ForwardContext(sp_padding_size=1, sp_original_seq_len=3)
+    parallel = SimpleNamespace(
+        ulysses_degree=ulysses, ring_degree=ring, allgather_degree=allgather, ulysses_mode="strict"
+    )
+    ctx = ForwardContext(
+        omni_diffusion_config=SimpleNamespace(parallel_config=parallel),
+        sp_padding_size=padding,
+        sp_original_seq_len=4 - padding,
+    )
     with override_forward_context(ctx):
         output = module._forward_sp(q, k, v, k_und, v_und)
 
     assert output.shape == (1, 2, 8)
-    assert recording_attention.metadata is not None
-    assert recording_attention.metadata.attn_mask.tolist() == [[True, True, True, False]]
-    assert recording_attention.metadata.joint_attn_mask.tolist() == [[True, True, True]]
+    metadata = recording_attention.metadata
+    assert metadata is not None
+    assert metadata.ulysses_suffix_padding == (0 if sparse else suffix)
+    assert metadata.extra == {"protected_kv_prefix": 3, "ulysses_sp_padding": padding if sparse else 0}
+    if padding and not suffix and not sparse:
+        assert metadata.attn_mask.tolist() == [[True, True, True, False]]
+        assert metadata.joint_attn_mask.tolist() == [[True, True, True]]
+    else:
+        assert metadata.attn_mask is None
+        assert metadata.joint_attn_mask is None
+
+
+def test_ulysses_suffix_padding_matches_unpadded_attention(monkeypatch: pytest.MonkeyPatch) -> None:
+    from vllm_omni.diffusion.attention.backends.abstract import AttentionMetadata
+    from vllm_omni.diffusion.attention.layer import Attention
+
+    # Post-all-to-all tensors: three real GEN queries and two extra UND keys.
+    q = torch.tensor([1.0, -1.0, 2.0, 99.0]).view(1, 4, 1, 1)
+    k = torch.tensor([-2.0, 1.0, 0.0, 3.0, -1.0, 99.0]).view(1, 6, 1, 1)
+    v = torch.tensor([11.0, 7.0, 2.0, 5.0, 3.0, 999.0]).view_as(k)
+    expected = (q.flatten()[:3, None] * k.flatten()[None, :5]).softmax(-1) @ v.flatten()[:5]
+
+    strategy = SimpleNamespace(
+        name="ulysses",
+        enabled=True,
+        pre_attention=lambda q, k, v, md: (q, k, v, md, None),
+        post_attention=lambda output, ctx: output,
+    )
+    layer = Attention(num_heads=1, head_size=1, softmax_scale=1.0, causal=False)
+    monkeypatch.setattr(layer, "_get_active_parallel_strategy", lambda: strategy)
+
+    def local_attention(q, k, v, metadata):
+        assert (q.size(1), k.size(1), v.size(1)) == (3, 5, 5)
+        return torch.nn.functional.scaled_dot_product_attention(
+            q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)
+        ).transpose(1, 2)
+
+    monkeypatch.setattr(layer, "_run_local_attention", local_attention)
+    output = layer(q, k, v, AttentionMetadata(ulysses_suffix_padding=1))
+    torch.testing.assert_close(output.flatten(), torch.cat((expected, torch.zeros(1))))
 
 
 def test_ulysses_2d_mask_uses_key_length_with_kv_only_joint_context(
@@ -1200,8 +1485,8 @@ def test_sp_releases_full_gen_embedding_during_stack(
     from vllm_omni.diffusion.hooks import sequence_parallel
     from vllm_omni.diffusion.models.cosmos3 import transformer_cosmos3
 
-    full_refs: list = []
-    full_pointers: list = []
+    full_refs: list[weakref.ReferenceType[torch.Tensor]] = []
+    full_pointers: list[int] = []
     layer_calls = 0
     total_length = sequence_length * (control_count + 1)
     uses_sp = control_count <= 1
@@ -1343,9 +1628,215 @@ def test_no_cache_still_runs_final_gen_norm_once(monkeypatch: pytest.MonkeyPatch
     assert tuple(output.shape) == (1, 2, 1, 2, 2)
 
 
-def test_qwen_gen_mlp_remains_gated() -> None:
+@pytest.fixture
+def npu_ffn_platform(monkeypatch):
+    from vllm_omni.diffusion.models.cosmos3 import transformer_cosmos3 as tr
+
+    platform = Mock(wraps=tr.current_omni_platform)
+    platform.is_npu.return_value = True
+    monkeypatch.setattr(tr, "current_omni_platform", platform)
+    monkeypatch.setattr(tr, "build_attention", nn.Identity)
+
+
+@pytest.mark.parametrize(
+    ("options", "packed"),
+    [
+        pytest.param({}, True, id="ordinary"),
+        pytest.param({"enable_layerwise_offload": True}, True, id="ordinary-layerwise"),
+        pytest.param({"enable_distributed_layerwise_offload": True}, False, id="dit-dlo"),
+        pytest.param({"enable_submodule_offload": True}, False, id="dit-submodule"),
+        pytest.param(
+            {
+                "diffusion_offload_config": {
+                    "mode": "layer",
+                    "components": ["text_encoder"],
+                    "layer_options": {"text_encoder": {"weight_transfer": "allgather"}},
+                }
+            },
+            True,
+            id="encoder-only-dlo",
+        ),
+        pytest.param({"hsdp_weight_load_strategy": "pre_sharded"}, True, id="hsdp-disabled"),
+        pytest.param({"parallel_config": SimpleNamespace(use_hsdp=True)}, True, id="full-hsdp"),
+        pytest.param(
+            {"parallel_config": SimpleNamespace(use_hsdp=True), "hsdp_weight_load_strategy": "pre_sharded"},
+            False,
+            id="pre-sharded-hsdp",
+        ),
+    ],
+)
+def test_npu_ffn_loader_contract(options, packed, npu_ffn_platform, tmp_path):
+    from safetensors.torch import save_file
+
+    from vllm_omni.diffusion.model_loader.host_weight_plan import (
+        build_checkpoint_binding_plan,
+        build_checkpoint_mmap_plan,
+    )
+    from vllm_omni.diffusion.models.cosmos3 import transformer_cosmos3 as tr
+    from vllm_omni.diffusion.models.cosmos3.pipeline_cosmos3 import Cosmos3OmniDiffusersPipeline
+
+    cfg = SimpleNamespace(tf_model_config=_tiny_cosmos3_config(num_hidden_layers=1), dtype=torch.float32, **options)
+    dit = tr.Cosmos3VFMTransformer(cfg)
+    und, gen = dit.language_model.layers[0].mlp, dit.gen_layers[0].mlp
+    if packed:
+        assert type(und) is type(gen) is tr.Cosmos3NPUFusedGatedMLP
+        return
+
+    pipe = Cosmos3OmniDiffusersPipeline.__new__(Cosmos3OmniDiffusersPipeline)
+    nn.Module.__init__(pipe)
+    pipe.transformer = dit
+    target = nn.Module()
+    target.language_model = nn.Module()
+    target.language_model.layers = nn.ModuleList([nn.Module()])
+    target.language_model.layers[0].mlp = und
+    target.gen_layers = nn.ModuleList([nn.Module()])
+    target.gen_layers[0].mlp = gen
+    weights, expected_keys = {}, {}
+    for path, ckpt in (("language_model.layers.0.mlp", "mlp"), ("gen_layers.0.mlp", "mlp_moe_gen")):
+        for proj in ("gate_proj", "up_proj", "down_proj"):
+            key = f"model.layers.0.{ckpt}.{proj}.weight"
+            shape = (8, 16) if proj == "down_proj" else (16, 8)
+            weights[key] = torch.zeros(shape, dtype=cfg.dtype)
+            expected_keys[f"transformer.{path}.{proj}.weight"] = key
+    save_file(weights, str(tmp_path / "model.safetensors"))
+    args = dict(
+        dit_modules=[("transformer", target)],
+        sources=[SimpleNamespace(model_or_path=str(tmp_path), prefix="transformer.")],
+        model_path=str(tmp_path),
+        tensor_parallel_size=1,
+        online_quantization=False,
+    )
+    if options.get("hsdp_weight_load_strategy") == "pre_sharded":
+        result = build_checkpoint_binding_plan(pipe, **args)
+    else:
+        result = build_checkpoint_mmap_plan(pipe, use_hsdp=False, **args)
+    assert result.plan is not None, result.fallback_reason
+    assert type(und) is type(gen) is tr.Cosmos3GatedMLP
+    assert {k: b.checkpoint_key for k, b in result.plan.bindings.items()} == expected_keys
+    assert all(b.transform is None for b in result.plan.bindings.values())
+
+
+@pytest.mark.parametrize("offload", ["enable_distributed_layerwise_offload", "enable_submodule_offload"])
+@pytest.mark.parametrize("allgather", [False, True], ids=["rank-local", "allgather"])
+def test_full_hsdp_ffn_offload(offload, allgather, npu_ffn_platform, monkeypatch, tmp_path):
+    from safetensors.torch import save_file
+    from vllm.config.load import LoadConfig
+
+    from vllm_omni.diffusion.data import DiffusionParallelConfig, OmniDiffusionConfig, TransformerConfig
+    from vllm_omni.diffusion.model_loader import diffusers_loader
+    from vllm_omni.diffusion.models.cosmos3 import transformer_cosmos3 as tr
+    from vllm_omni.diffusion.models.cosmos3.pipeline_cosmos3 import Cosmos3OmniDiffusersPipeline
+    from vllm_omni.diffusion.offloader.base import OffloadConfig
+
+    cfg = OmniDiffusionConfig(
+        model=str(tmp_path),
+        parallel_config=DiffusionParallelConfig(use_hsdp=True, hsdp_shard_size=2),
+        hsdp_weight_load_strategy="full",
+        dtype=torch.float32,
+        dlo_use_allgather=allgather,
+        **{offload: True},
+    )
+    if allgather:
+        with pytest.raises(ValueError, match="AllGather is incompatible with HSDP"):
+            OffloadConfig.from_od_config(cfg)
+        return
+
+    assert not OffloadConfig.from_od_config(cfg).dlo_use_allgather
+    cfg.tf_model_config = TransformerConfig.from_dict(_tiny_cosmos3_config(num_hidden_layers=1))
+    loader = diffusers_loader.DiffusersPipelineLoader(LoadConfig(), cfg)
+    pipe = Cosmos3OmniDiffusersPipeline.__new__(Cosmos3OmniDiffusersPipeline)
+    nn.Module.__init__(pipe)
+    pipe.transformer = tr.Cosmos3VFMTransformer(cfg)
+    pipe.weights_sources = [loader.ComponentSource(str(tmp_path), subfolder=None, revision=None, prefix="transformer.")]
+    weights = {k: torch.ones_like(v) for k, v in pipe.transformer.named_parameters() if ".mlp." not in k}
+    for part, value in (("mlp", 1.0), ("mlp_moe_gen", 4.0)):
+        prefix = f"model.layers.0.{part}"
+        weights[f"{prefix}.gate_proj.weight"] = torch.full((16, 8), value)
+        weights[f"{prefix}.up_proj.weight"] = torch.full((16, 8), value + 1)
+        weights[f"{prefix}.down_proj.weight"] = torch.full((8, 16), value + 2)
+    save_file(weights, str(tmp_path / "model.safetensors"))
+
+    def check_before_sharding(dit, config, *, target_device):
+        for mlp, value in ((dit.language_model.layers[0].mlp, 1.0), (dit.gen_layers[0].mlp, 4.0)):
+            assert isinstance(mlp, tr.Cosmos3NPUFusedGatedMLP)
+            gate, up = mlp.gate_up_proj.weight.chunk(2)
+            assert torch.all(gate == value)
+            assert torch.all(up == value + 1)
+            assert torch.all(mlp.down_proj.weight == value + 2)
+
+    shard = Mock(side_effect=check_before_sharding)
+    monkeypatch.setattr(loader, "_init_from_load_format", Mock(return_value=pipe))
+    monkeypatch.setattr(diffusers_loader, "apply_hsdp_to_model", shard)
+    for planner in ("build_checkpoint_binding_plan", "build_checkpoint_mmap_plan"):
+        monkeypatch.setattr(diffusers_loader, planner, Mock(side_effect=AssertionError(planner)))
+    loader.load_model("cpu", device=torch.device("cpu"))
+    shard.assert_called_once()
+
+
+@pytest.mark.parametrize("variant", ["auto", "bimanual"])
+def test_sim_ffn_loader_contract(variant, npu_ffn_platform, monkeypatch):
+    if variant == "auto":
+        from vllm_omni.diffusion.models.cosmos3_nano_sim_auto import pipeline_cosmos3_nano_sim_auto as auto
+
+        pipeline_cls = auto.Cosmos3NanoSimAutoPipeline
+        transformer_cls = auto.Cosmos3NanoSimAutoTransformer
+        manifest_cls = auto.Cosmos3NanoSimAutoManifest
+    else:
+        from vllm_omni.diffusion.models.cosmos3_nano_sim_bimanual import pipeline_cosmos3_nano_sim_bimanual as bimanual
+
+        pipeline_cls = bimanual.Cosmos3NanoSimBimanualPipeline
+        transformer_cls = bimanual.Cosmos3NanoSimBimanualTransformer
+        manifest_cls = bimanual.Cosmos3NanoSimBimanualManifest
+
+    manifest = Mock(
+        temporal_compression_factor=4,
+        latent_patch_size=1,
+        latent_channels=2,
+        max_action_dim=64,
+        lidar=None,
+        rig_view_embedding=None,
+    )
+    monkeypatch.setattr(manifest_cls, "from_od_config", Mock(return_value=manifest))
+    cfg = SimpleNamespace(
+        tf_model_config=_tiny_cosmos3_config(num_hidden_layers=1, action_gen=variant == "bimanual"),
+        dtype=torch.float32,
+    )
+    pipe = pipeline_cls.__new__(pipeline_cls)
+    nn.Module.__init__(pipe)
+    pipe.transformer = transformer_cls(cfg, temporal_compression_factor=4)
+    weights = {name: torch.ones_like(p) for name, p in pipe.named_parameters() if ".mlp." not in name}
+    for i, path in enumerate(("mlp", "mlp_moe_gen")):
+        for j, proj in enumerate(("gate_proj", "up_proj", "down_proj")):
+            shape = (8, 16) if proj == "down_proj" else (16, 8)
+            weights[f"transformer.model.layers.0.{path}.{proj}.weight"] = torch.full(shape, float(3 * i + j + 1))
+
+    pipe.load_weights(iter(weights.items()))
+    for i, layer in enumerate((pipe.transformer.language_model.layers[0], pipe.transformer.gen_layers[0])):
+        for j, proj in enumerate(("gate_proj", "up_proj", "down_proj")):
+            assert torch.all(getattr(layer.mlp, proj).weight == 3 * i + j + 1)
+
+
+@pytest.mark.parametrize("dit_dlo", [False, True], ids=["ordinary", "dit-dlo"])
+def test_edge_ffn_loader_contract(dit_dlo, npu_ffn_platform, monkeypatch):
+    from vllm_omni.diffusion.models.cosmos3 import transformer_cosmos3_edge as edge
+
+    monkeypatch.setattr(edge, "FrameworkAttention", nn.Identity)
+    dit = edge.Cosmos3EdgeVFMTransformer(
+        SimpleNamespace(
+            tf_model_config=_tiny_cosmos3_edge_config(num_hidden_layers=1),
+            dtype=torch.float32,
+            enable_distributed_layerwise_offload=dit_dlo,
+        )
+    )
+    assert type(dit.gen_layers[0].mlp) is type(dit.language_model.layers[0].mlp) is edge.Cosmos3Relu2MLP
+
+
+def test_qwen_gen_mlp_remains_gated(monkeypatch: pytest.MonkeyPatch) -> None:
+    from vllm_omni.diffusion.models.cosmos3 import transformer_cosmos3 as tr
     from vllm_omni.diffusion.models.cosmos3.transformer_cosmos3 import Cosmos3GatedMLP, Cosmos3VFMTransformer
 
+    monkeypatch.setattr(tr.current_omni_platform, "is_npu", lambda: False)
+    monkeypatch.setattr(tr, "build_attention", nn.Identity)
     model = Cosmos3VFMTransformer(
         SimpleNamespace(tf_model_config=_tiny_cosmos3_config(num_hidden_layers=1), dtype=torch.float32)
     )
@@ -1394,51 +1885,6 @@ def test_cosmos3_releases_blocks_only_for_pre_sharded_hsdp(edge, use_hsdp, strat
     assert all((p.device.type == "meta") == expected_meta for block in blocks for p in block.parameters())
     assert model.time_embedder.linear_1.weight.device.type != "meta"
     assert all(buffer.device.type != "meta" for buffer in model.buffers())
-
-
-@pytest.mark.parametrize("edge", [False, True])
-def test_cosmos3_pre_sharded_meta_processing_accepts_real_unquantized_blocks(edge, monkeypatch):
-    from vllm.model_executor.layers.linear import UnquantizedLinearMethod
-
-    from vllm_omni.diffusion.model_loader.diffusers_loader import DiffusersPipelineLoader
-    from vllm_omni.diffusion.models.cosmos3 import Cosmos3EdgeVFMTransformer, Cosmos3VFMTransformer
-
-    model_cls = Cosmos3EdgeVFMTransformer if edge else Cosmos3VFMTransformer
-    config = _tiny_cosmos3_edge_config if edge else _tiny_cosmos3_config
-    model = model_cls(
-        SimpleNamespace(
-            tf_model_config=config(num_hidden_layers=1),
-            dtype=torch.float32,
-            parallel_config=SimpleNamespace(use_hsdp=True),
-            hsdp_weight_load_strategy="pre_sharded",
-        )
-    )
-    groups = [SimpleNamespace(module=block) for block in (*model.language_model.layers, *model.gen_layers)]
-    plan = SimpleNamespace(roots=[SimpleNamespace(module=model)], groups=groups)
-    processed = []
-    # Exercise model selection with real vLLM linears, without invoking the
-    # CPU-specific weight packing hook on meta tensors in CPU-only CI.
-    monkeypatch.setattr(
-        UnquantizedLinearMethod, "process_weights_after_loading", lambda self, layer: processed.append(layer)
-    )
-    DiffusersPipelineLoader._process_pre_sharded_hsdp_groups_on_meta(plan)
-    expected = [module for group in groups for module in group.module.modules() if hasattr(module, "quant_method")]
-    assert expected
-    assert processed == expected
-
-    model._hsdp_pre_sharded_meta_post_load = False
-    with pytest.raises(ValueError, match="has not declared"):
-        DiffusersPipelineLoader._process_pre_sharded_hsdp_groups_on_meta(plan)
-    model._hsdp_pre_sharded_meta_post_load = True
-
-    class UnsupportedMethod(UnquantizedLinearMethod):
-        pass
-
-    expected[-1].quant_method = UnsupportedMethod()
-    processed.clear()
-    with pytest.raises(ValueError, match="UnsupportedMethod"):
-        DiffusersPipelineLoader._process_pre_sharded_hsdp_groups_on_meta(plan)
-    assert not processed
 
 
 def test_model_cpu_offload_swaps_back_to_generator(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1536,7 +1982,12 @@ def test_multi_control_attention_weights_target_outputs() -> None:
     from vllm_omni.diffusion.models.cosmos3.transformer_cosmos3 import Cosmos3CrossAttention
 
     class ControlValueAttention:
-        def __call__(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
+        def for_layout(self, layout=None):
+            assert layout is None
+            return self
+
+        def __call__(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, metadata) -> torch.Tensor:
+            assert metadata.extra["protected_kv_prefix"] == 1
             del k
             # Each per-control K/V layout is [text, control_i, target].
             return v[:, 1:2].expand(q.shape[0], q.shape[1], -1, -1)
@@ -1882,6 +2333,61 @@ def test_compute_rope_freqs_places_text_video_action_and_sound_positions() -> No
     assert offset_gen_pos[0, 0].tolist() == [102, 103, 104, 105, 106, 107]
 
 
+@pytest.mark.parametrize(
+    "overrides,expected",
+    [
+        ({"self": {"backend": "TORCH_SDPA"}}, ("SDPA", "SDPA", "SDPA")),
+        ({"cross": {"backend": "TORCH_SDPA"}}, ("FLASH_ATTN", "FLASH_ATTN", "FLASH_ATTN")),
+        (
+            {
+                "self": {"backend": "TORCH_SDPA"},
+                "cross": {"backend": "TORCH_SDPA"},
+                "cosmos3.gen": {"backend": "FLASH_ATTN"},
+                "cosmos3.gen_multi_control": {"backend": "FLASH_ATTN"},
+            },
+            ("SDPA", "FLASH_ATTN", "FLASH_ATTN"),
+        ),
+    ],
+)
+def test_cosmos3_exact_roles_preserve_legacy_self_category(monkeypatch, overrides, expected):
+    from vllm_omni.diffusion.attention import layer as layer_mod
+    from vllm_omni.diffusion.attention import selector
+    from vllm_omni.diffusion.attention.backends.flash_attn import FlashAttentionBackend
+    from vllm_omni.diffusion.attention.backends.sdpa import SDPABackend
+    from vllm_omni.diffusion.attention.parallel.base import NoParallelAttention
+    from vllm_omni.diffusion.config import set_current_diffusion_config
+    from vllm_omni.diffusion.data import AttentionConfig
+    from vllm_omni.diffusion.models.cosmos3.transformer_cosmos3 import Cosmos3VFMTransformer
+
+    backends = {"FLASH_ATTN": FlashAttentionBackend, "TORCH_SDPA": SDPABackend}
+    monkeypatch.setattr(selector, "_cached_get_backend_cls", lambda name, head_size: backends[name])
+    monkeypatch.setattr(layer_mod, "build_parallel_attention_strategy", lambda **kwargs: NoParallelAttention())
+    cfg = SimpleNamespace(
+        tf_model_config=_tiny_cosmos3_config(
+            hidden_size=256,
+            intermediate_size=512,
+            num_hidden_layers=1,
+            num_attention_heads=2,
+            num_key_value_heads=1,
+            head_dim=128,
+            rope_scaling={"mrope_section": [24, 20, 20]},
+        ),
+        diffusion_attention_config=AttentionConfig(default={"backend": "FLASH_ATTN"}, per_role=overrides),
+        parallel_config=SimpleNamespace(ring_degree=1),
+        dtype=torch.bfloat16,
+        diffusion_kv_cache_dtype=None,
+        diffusion_kv_cache_skip_step_indices=None,
+        diffusion_kv_cache_skip_layer_indices=None,
+    )
+    with set_current_diffusion_config(cfg):
+        model = Cosmos3VFMTransformer(cfg)
+    generation = model.gen_layers[0].cross_attention
+    layers = (model.language_model.layers[0].self_attn.attn, generation.attn, generation.multi_control_attn)
+    assert tuple(layer.role for layer in layers) == ("cosmos3.und", "cosmos3.gen", "cosmos3.gen_multi_control")
+    assert all(layer.role_category == "self" for layer in layers)
+    assert tuple(layer.attn_backend.get_name() for layer in layers) == expected
+
+
 def test_shard_gen_prep_rejects_inputs_already_in_execution_layout(monkeypatch: pytest.MonkeyPatch) -> None:
     from vllm_omni.diffusion.models.cosmos3 import transformer_cosmos3
 
@@ -2092,6 +2598,26 @@ def test_shared_gen_stack_preserves_control_metadata_sharding_and_wrapped_output
     assert len(gathered) == 1
 
 
+@pytest.mark.parametrize(("is_npu", "expected_layout"), [(True, "BSND"), (False, None)])
+def test_gen_attention_qkv_layout(monkeypatch: pytest.MonkeyPatch, is_npu: bool, expected_layout: str | None) -> None:
+    from vllm_omni.diffusion.models.cosmos3 import transformer_cosmos3 as model
+
+    attention = Mock(side_effect=lambda **kwargs: nn.Identity())
+    monkeypatch.setattr(model, "build_attention", attention)
+    monkeypatch.setattr(model, "current_omni_platform", SimpleNamespace(is_npu=lambda: is_npu))
+    options = dict(hidden_size=8, num_attention_heads=2, num_key_value_heads=1, head_dim=4, rms_norm_eps=1e-5)
+
+    model.Cosmos3CrossAttention(**options)
+    normal, multi_control = attention.call_args_list
+    assert normal.kwargs.get("qkv_layout") == expected_layout
+    assert multi_control.kwargs.get("qkv_layout") == expected_layout
+
+    attention.reset_mock()
+    model.Cosmos3CausalAttention(**options)
+    attention.assert_called_once()
+    assert attention.call_args.kwargs.get("qkv_layout") is None
+
+
 @pytest.mark.parametrize("path", ["und", "gen", "gen_without_qk_norm", "edge"])
 def test_attention_constructs_and_calls_qk_norm(monkeypatch: pytest.MonkeyPatch, path: str) -> None:
     """Exercise real constructors and forwards, with only attention math stubbed."""
@@ -2099,7 +2625,7 @@ def test_attention_constructs_and_calls_qk_norm(monkeypatch: pytest.MonkeyPatch,
     from vllm_omni.diffusion.models.cosmos3 import transformer_cosmos3_edge as edge
     from vllm_omni.diffusion.models.cosmos3.norm import QKRMSNorm
 
-    monkeypatch.setattr(model, "FrameworkAttention", lambda **kwargs: nn.Identity())
+    monkeypatch.setattr(model, "build_attention", lambda **kwargs: nn.Identity())
     monkeypatch.setattr(edge, "FrameworkAttention", lambda **kwargs: nn.Identity())
     monkeypatch.setattr(model, "_is_sp_active", lambda: False)
     options = dict(hidden_size=8, num_attention_heads=2, num_key_value_heads=1, head_dim=4, rms_norm_eps=1e-5)
@@ -2111,7 +2637,11 @@ def test_attention_constructs_and_calls_qk_norm(monkeypatch: pytest.MonkeyPatch,
         attn = model.Cosmos3CrossAttention(**options, qk_norm=path == "gen")
 
     class QueryAttention(nn.Module):
-        def forward(self, q, k, v):
+        def for_layout(self, layout=None):
+            assert layout is None
+            return self
+
+        def forward(self, q, k, v, attn_metadata=None):
             return q
 
     attn.attn = QueryAttention()
@@ -2177,8 +2707,19 @@ def test_decoder_residual_norm_handoff_matches_unfused(path: str, dtype: torch.d
 
     class CrossAttention(nn.Module):
         def forward(
-            self, x, *, k_und, v_und, freqs_cos, freqs_sin, control_token_sizes, control_weights, multiview_layout
+            self,
+            x,
+            *,
+            k_und,
+            v_und,
+            freqs_cos,
+            freqs_sin,
+            control_token_sizes,
+            control_weights,
+            multiview_layout,
+            attention_layout,
         ):
+            assert attention_layout is None
             assert k_und is k and v_und is v
             return x * 0.5 + 0.125
 
@@ -2268,7 +2809,7 @@ def _cpu_sdpa_attention(monkeypatch: pytest.MonkeyPatch):
     selector._cached_get_backend_cls.cache_clear()
     monkeypatch.setattr(
         current_omni_platform,
-        "get_diffusion_attn_backend_cls",
+        "resolve_diffusion_attn_backend",
         lambda **kwargs: DiffusionAttentionBackendEnum.TORCH_SDPA.get_path(),
     )
     monkeypatch.setattr(transformer_cosmos3, "_get_ulysses_state", lambda: (1, 0, None))
@@ -2371,3 +2912,54 @@ def test_gen_stack_passes_broadcast_und_kv_to_layers() -> None:
     assert seen == [(2, 2), (2, 2)]
     assert model.cached_kv is stored
     assert all(key.shape[0] == 1 for key, _ in model.cached_kv)
+
+
+@pytest.mark.parametrize("tp_size,rank", [(1, 0), (2, 0), (2, 1), (4, 1), (4, 2)])
+def test_bf16_qkv_checkpoint_loading_and_projection(monkeypatch, tp_size, rank):
+    from vllm.model_executor import parameter
+    from vllm.model_executor.layers import linear
+
+    from vllm_omni.diffusion.models.cosmos3 import transformer_cosmos3
+    from vllm_omni.diffusion.models.cosmos3.pipeline_cosmos3 import Cosmos3OmniDiffusersPipeline
+
+    for module in (linear, parameter, transformer_cosmos3):
+        monkeypatch.setattr(module, "get_tensor_model_parallel_world_size", lambda: tp_size)
+    for module in (linear, parameter):
+        monkeypatch.setattr(module, "get_tensor_model_parallel_rank", lambda: rank)
+    monkeypatch.setattr(transformer_cosmos3, "FrameworkAttention", lambda **kwargs: nn.Identity())
+
+    pipeline = Cosmos3OmniDiffusersPipeline.__new__(Cosmos3OmniDiffusersPipeline)
+    nn.Module.__init__(pipeline)
+    # Only attention weights are present in this miniature checkpoint.
+    model = nn.Module()
+    model.post_load_weights = lambda: None
+    model.validate_loaded_weights = lambda loaded: None
+    pipeline.transformer = model
+    model.language_model = nn.Module()
+    und, gen = nn.Module(), nn.Module()
+    model.language_model.layers = nn.ModuleList([und])
+    model.gen_layers = nn.ModuleList([gen])
+    kwargs = dict(hidden_size=8, num_attention_heads=4, num_key_value_heads=2, head_dim=2, rms_norm_eps=1e-5)
+    und.self_attn = transformer_cosmos3.Cosmos3CausalAttention(**kwargs, qkv_layout="packed").to(torch.bfloat16)
+    gen.cross_attention = transformer_cosmos3.Cosmos3CrossAttention(**kwargs, qkv_layout="packed").to(torch.bfloat16)
+    hidden = torch.arange(16, dtype=torch.bfloat16).view(1, 2, 8)
+    weights = []
+    for i, width in enumerate((8, 4, 4)):
+        weights.append((torch.arange(width * 8).view(width, 8) + 2 * i).to(torch.bfloat16))
+    checkpoint = [
+        (f"layers.0.self_attn.{name}.weight", weight)
+        for name, weight in zip(("to_q", "to_k", "to_v", "add_q_proj", "add_k_proj", "add_v_proj"), weights * 2)
+    ]
+    with pytest.raises(ValueError, match="Incomplete.*cross_attention.to_qkv.weight"):
+        pipeline.load_weights(reversed(checkpoint[:-1]))
+    loaded = pipeline.load_weights(reversed(checkpoint))
+    assert loaded == {
+        "transformer.language_model.layers.0.self_attn.to_qkv.weight",
+        "transformer.gen_layers.0.cross_attention.to_qkv.weight",
+    }
+    for attention in (und.self_attn, gen.cross_attention):
+        for index, (projected, weight) in enumerate(zip(attention.project_qkv(hidden), weights, strict=True)):
+            partitions = tp_size if index == 0 else min(tp_size, kwargs["num_key_value_heads"])
+            shard = weight.chunk(partitions)[rank // (tp_size // partitions)]
+            expected = torch.nn.functional.linear(hidden, shard)
+            torch.testing.assert_close(projected.flatten(-2), expected, rtol=0, atol=0)

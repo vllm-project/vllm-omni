@@ -271,7 +271,7 @@ def test_talker2code2wav_async_chunk_flushes_cached_tail_on_stop_token() -> None
 
 
 def test_thinker2talker_full_payload_packs_complete_tensors() -> None:
-    """Full-payload path drops the terminal thinker row before talker prefill."""
+    """Full-payload path keeps the terminal thinker row: MRv2 rows describe the step's input."""
     request = SimpleNamespace(
         request_id="thinker",
         prompt_token_ids=[151644, 872],
@@ -296,8 +296,8 @@ def test_thinker2talker_full_payload_packs_complete_tensors() -> None:
     assert payload["ids"]["all"] == [151644, 872, 3]
     assert payload["embed"]["prefill"].device.type == "cpu"
     assert payload["hidden_states"]["output"].device.type == "cpu"
-    assert payload["embed"]["prefill"].shape[0] == 2
-    assert payload["hidden_states"]["output"].shape[0] == 2
+    assert payload["embed"]["prefill"].shape[0] == 3
+    assert payload["hidden_states"]["output"].shape[0] == 3
 
 
 def test_thinker2talker_full_payload_uses_config_hidden_layer() -> None:
@@ -326,8 +326,7 @@ def test_thinker2talker_full_payload_uses_config_hidden_layer() -> None:
 
     assert payload is not None
     # Should use layer 6 (value 6.0), not layer 24 (value 24.0)
-    assert payload["hidden_states"]["output"].shape[0] == 2
-    assert torch.allclose(payload["hidden_states"]["output"], layer_6_data[:-1])
+    assert torch.equal(payload["hidden_states"]["output"], layer_6_data)
 
 
 def test_thinker2talker_token_only_preserves_voice_metadata() -> None:

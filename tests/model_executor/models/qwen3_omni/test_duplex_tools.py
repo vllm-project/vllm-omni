@@ -59,7 +59,26 @@ def test_complete_call_is_recognized_once():
 def test_unclosed_call_is_dropped_at_end_of_turn():
     cursor = ThinkerToolCursor()
     cursor.absorb("Hello <tool_call>")
-    assert cursor.finish() == ""
+    assert cursor.finish() == ("", None)
+    assert cursor.tool_turn
+
+
+def test_unclosed_call_truncated_inside_an_argument_is_dropped_at_end_of_turn():
+    cursor = ThinkerToolCursor()
+    cursor.absorb('<tool_call>{"name":"look","arguments":{"instruction":"搜索')
+    assert cursor.finish() == ("", None)
+    assert cursor.tool_turn
+
+
+def test_unclosed_call_with_complete_json_is_recognized_at_end_of_turn():
+    cursor = ThinkerToolCursor()
+    speech, call = cursor.absorb('<tool_call>\n{"name": "look", "arguments": {"instruction": "搜索 vLLM"}}')
+    assert (speech, call) == ("", None)
+    tail, call = cursor.finish()
+    assert tail == ""
+    assert call is not None
+    assert call["name"] == "look"
+    assert json.loads(call["arguments"]) == {"instruction": "搜索 vLLM"}
     assert cursor.tool_turn
 
 
@@ -122,6 +141,21 @@ def test_stage2_keeps_audio_after_a_stage0_tool_call(retain_history_audio):
     expected_pcm = np.ones(16, dtype="<f4").tobytes() if retain_history_audio else None
     assert audio[0]["history_audio_pcm"] == expected_pcm
     assert audio[0]["history_audio_supported"] is True
+
+
+def test_unclosed_call_is_emitted_when_the_last_stage_finishes():
+    plane = QwenDataPlane(lambda *args: "AAAA")
+    context = {"modalities": ("text", "audio"), "response_format": "pcm16", "turn_id": 1}
+    held = list(plane.project(_output('<tool_call>\n{"name": "get_current_time", "arguments": {}}'), context=context))
+    assert all("qwen_function_call" not in event and event["end_of_turn"] is False for event in held)
+    last = list(plane.project(_output("", stage_id=2, finished=True, audio=True), context=context))
+    assert [event["end_of_turn"] for event in last] == [False, False, True]
+    assert [event["audio_complete"] for event in last] == [False, False, True]
+    assert last[0]["audio_data"] == "AAAA"
+    assert "qwen_function_call" not in last[0]
+    assert last[1]["qwen_function_call"]["name"] == "get_current_time"
+    assert last[-1]["audio_data"] == ""
+    assert "qwen_function_call" not in last[-1]
 
 
 def test_plain_text_still_passes_through():

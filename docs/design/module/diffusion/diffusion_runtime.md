@@ -249,6 +249,11 @@ the first schedule of a wave (under `dp_concurrent`, the stable window is
 `min(0.3s, wait/2)`). With the default `request_batch_max_wait_ms == 0`,
 there is no wait. `hsdp_data_parallel` defaults it to 500 ms instead.
 
+The engine processes aborts accepted during the admission wait before scheduling
+that wave. A cancelled request that is still queued gets a terminal abort without
+a `request_started` event or worker dispatch. Other compatible requests can still
+run in the wave.
+
 Before dispatch, both backends reject waves
 whose requests differ in sampling-parameter compatibility or `extra_args`
 (AllGather requires every DP rank to follow the same forward schedule). Each
@@ -260,6 +265,22 @@ computing different requests.
 `prepare_encode()` once; every tick runs `denoise_step()` and
 `step_scheduler()`; completed requests run `post_decode()`. The scheduler keeps
 only lifecycle and progress metadata—it does not hold model tensors.
+
+By default each runner call advances one denoise step. A runner subclass may
+opt in to chunk-step grouping; the AR runner does. It then advances a lone
+streaming request whose pipeline declares `supports_chunk_step_grouping`
+through the penultimate step of its chunk in one call. Later steps reuse the
+cached request without admission or connector work. The final step runs in
+the next call, so the scheduler can process interactions before the chunk
+boundary. A one-step chunk finishes in its first call.
+
+A streaming pipeline may hold a request at a chunk boundary. After a clean,
+nonterminal chunk the runner asks the pipeline's `ar_diffusion_step_wait` hook
+whether the request waits; the scheduler then owns the deadline and the wake
+reason. On the next call the runner passes that reason to
+`ar_diffusion_resume_step` once, before batching and inside any session binding
+of a runner subclass. A resume failure releases the scheduled requests through
+the stepwise exception path.
 
 **Step mode is also the path for streaming diffusion output**. Enabling
 `streaming_output` turns on step execution if needed. Chunk-capable pipelines
@@ -422,6 +443,15 @@ the dummy run sends one request while AllGather needs every shard rank to
 enter the same collective. If initialization or warmup fails, the runtime
 closes scheduler state and worker resources before returning the error.
 
+When supported by the selected pipeline, `diffusion_graph_warmup_profiles` in
+`additional_config` requests up to two text-to-image profiles after the dummy
+run. The engine validates them before starting workers. Each profile goes
+through the normal request path before readiness; the engine checks that every
+worker retains a graph and fails startup if capture falls back to eager.
+Profiles require graph mode and graph retention. Input
+shapes and prompt tokenization determine graph keys, and later unprofiled
+shapes can evict warmed graphs from the bounded cache.
+
 ### Cancellation
 
 `abort()` places request IDs on an abort queue. The busy loop marks those
@@ -475,8 +505,12 @@ streams with an error, closes scheduler state, and shuts down the executor.
 
 ## Extension boundaries
 
-- A custom engine may set `default_diffusion_model_runner_cls`; an explicit
-  `diffusion_model_runner_cls` configuration still wins.
+- Set `diffusion_model_runner_cls` to a runner's qualified import path to use
+  it with the default engine. Shipped AR diffusion deploys explicitly select
+  `ARDiffusionModelRunner`.
+- When the runner is omitted, the selected engine's
+  `default_diffusion_model_runner_cls` takes precedence over the platform
+  default. This keeps existing `ARDiffusionEngine` deploys compatible.
 - Tests and custom engine integrations may inject a `BaseScheduler` subclass.
   `SchedulerInterface` remains only as a deprecated compatibility name.
 - `distributed_executor_backend` may be `"uni"`, `"mp"`, `"ray"`, a custom `DiffusionExecutor`

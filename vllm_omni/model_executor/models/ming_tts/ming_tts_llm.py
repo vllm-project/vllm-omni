@@ -12,7 +12,7 @@ import torch.nn as nn
 from vllm.config import CUDAGraphMode, VllmConfig
 from vllm.logger import init_logger
 from vllm.model_executor.models.bailing_moe import BailingMoeModel
-from vllm.model_executor.models.qwen2 import Qwen2Model
+from vllm.model_executor.models.qwen3 import Qwen3Model, use_qwen2_attention
 from vllm.model_executor.models.utils import AutoWeightsLoader, WeightsMapper, maybe_prefix
 from vllm.sequence import IntermediateTensors
 from vllm.v1.outputs import SamplerOutput
@@ -101,7 +101,8 @@ class MingLLMModel(nn.Module):
             llm_vllm_config = vllm_config.with_hf_config(llm_config)
             self.model = BailingMoeModel(vllm_config=llm_vllm_config, prefix=maybe_prefix(prefix, "model"))
         else:
-            self.model = Qwen2Model(vllm_config=vllm_config, prefix=maybe_prefix(prefix, "model"))
+            use_qwen2_attention(vllm_config.model_config.hf_config.get_text_config())
+            self.model = Qwen3Model(vllm_config=vllm_config, prefix=maybe_prefix(prefix, "model"))
         self.linear_proj_audio = Aggregator(
             in_channels=self.ming_config.latent_dim,
             llm_input_dim=self.ming_config.llm_hidden_size,
@@ -162,7 +163,7 @@ class MingLLMModel(nn.Module):
         )
         request_infos = _normalize_request_infos(runtime_information)
         self._validate_decode_window(request_infos)
-        # Positional call: Qwen2Model names the 2nd arg ``positions`` while
+        # Positional call: Qwen3Model names the 2nd arg ``positions`` while
         # BailingMoeModel names it ``position_ids`` — both share the signature
         # (input_ids, positions, intermediate_tensors, inputs_embeds).
         backbone_out = self.model(
@@ -714,7 +715,8 @@ class MingLLMModel(nn.Module):
             # TODO(perf): move the compile into a vLLM support_torch_compile
             # adapter once the shared Ming CFM modules are migrated.
             dit_model = self.flowloss.cfm.model
-            if not getattr(dit_model, "_ming_compiled", False):
+            sampler = CFMSampler(dit_model, steps=DEFAULT_CFM_STEPS, include_final_noise=self._dense_single_frame)
+            if not sampler.supports_fast_path_for(z_diff_cond) and not getattr(dit_model, "_ming_compiled", False):
                 try:
                     # Static shapes compile once per graph bucket (plus once
                     # for the lazily fused QKV weights); past dynamo's
@@ -738,9 +740,7 @@ class MingLLMModel(nn.Module):
                     logger.warning("Ming CFM torch.compile failed (%s); using uncompiled DiT.", exc)
 
             graph_exec = CFMGraphExecutor(
-                CFMSampler(
-                    self.flowloss.cfm.model, steps=DEFAULT_CFM_STEPS, include_final_noise=self._dense_single_frame
-                ),
+                sampler,
                 self.linear_proj_audio,
                 self.stop_head,
                 patch_size=self.ming_config.patch_size,

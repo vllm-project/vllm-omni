@@ -6,13 +6,16 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import math
 import time as _time
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from collections.abc import Callable, Mapping, Sequence
 from copy import copy
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 
+import torch
 from vllm.logger import init_logger
 from vllm.outputs import PoolingRequestOutput
 from vllm.pooling_params import PoolingParams
@@ -22,7 +25,10 @@ from vllm.v1.engine.parallel_sampling import ParentRequest
 from vllm.v1.metrics.stats import IterationStats
 
 from vllm_omni.config.watermarking import ALGORITHM_KEY, WatermarkConfig
-from vllm_omni.core.sched.omni_scheduling_coordinator import uses_full_payload_input_coordinator
+from vllm_omni.core.sched.omni_scheduling_coordinator import (
+    uses_full_payload_input_coordinator,
+    uses_native_mrv2_data_plane,
+)
 from vllm_omni.data_entry_keys import flatten_payload
 from vllm_omni.distributed.omni_connectors.utils.kv_utils import PER_SAMPLE_KV_CONFIG_KEY, per_sample_kv_request_id
 from vllm_omni.distributed.omni_coordinator import (
@@ -39,6 +45,7 @@ from vllm_omni.engine import (
     OmniEngineCoreOutputs,
     PayloadSenderInfo,
 )
+from vllm_omni.engine.dit_load_state import DitLoadSnapshot
 from vllm_omni.engine.messages import TextInputUpdate
 from vllm_omni.engine.serialization import deserialize_additional_information
 from vllm_omni.engine.stage_client import (
@@ -268,6 +275,8 @@ class StagePool:
             "reset_mm_cache",
         }
     )
+    _DIT_LOAD_PUSH_TIMEOUT_S: float = 0.5
+    _MAX_REFERENCE_HASH_BYTES: int = 2 * 1024 * 1024
 
     def __init__(
         self,
@@ -278,8 +287,10 @@ class StagePool:
         stage_vllm_config: Any = None,
         watermarkers: Mapping[str, Watermarker] | None = None,
         strict_watermarking: bool = False,
+        first_frame_codec_stage_id: int | None = None,
     ) -> None:
         self.stage_id = stage_id
+        self.first_frame_codec_stage_id = first_frame_codec_stage_id
         # A slot is empty after a startup failure or dynamic removal. Keep its
         # index reserved so routing and metrics use the original replica IDs.
         # Distributed heads can also start with no slots and add clients later.
@@ -287,9 +298,14 @@ class StagePool:
         self._output_processor = output_processor
         self._stage_vllm_config = stage_vllm_config
         self.collect_stage_metrics = True
-        self._has_chunk_transfer_adapter = bool(
-            getattr(getattr(stage_vllm_config, "model_config", None), "async_chunk", False)
-        )
+        model_config = getattr(stage_vllm_config, "model_config", None)
+        self._has_chunk_transfer_adapter = bool(getattr(model_config, "async_chunk", False))
+        # The MRv2 native data plane also publishes inter-stage payloads
+        # through shared memory without async chunk (e.g. the Thinker's full
+        # payload for the Talker), so those stages hold transfer resources
+        # that need the same release RPC. Reuse the scheduler's predicate so
+        # the two gates cannot drift apart.
+        self._has_native_mrv2_data_plane = uses_native_mrv2_data_plane(model_config)
         # Per-replica release batching: ids waiting for the replica's next RPC
         # and the task sending them (also the strong reference keeping it alive).
         self._pending_releases: dict[int, dict[str, None]] = {}
@@ -301,10 +317,39 @@ class StagePool:
         options = getattr(stage_vllm_config, "additional_config", None)
         if not isinstance(options, Mapping):
             options = {}
-        self._balance_talker_replicas = stage_id == 1 and options.get("minicpmo_talker_replica_route") == "half"
-        self._route_code2wav_by_load = (
-            stage_id == 2 and options.get("minicpmo_vocoder_replica_route") == "adaptive_secondary"
+        routing_policy = options.get("replica_routing_policy")
+        self._balance_talker_replicas = stage_id == 1 and (
+            routing_policy in ("alternate", "half")
+            or (routing_policy is None and options.get("minicpmo_talker_replica_route") == "half")
         )
+        # The legacy vocoder spelling predates replica_routing_policy. Every value
+        # it ever carried was a vocoder policy, so it stays a fallback for both
+        # the load-balanced and the reference routes. Resolved after the talker
+        # decision above, which owns the stage-1 spelling.
+        if routing_policy is None:
+            routing_policy = options.get("minicpmo_vocoder_replica_route")
+        self._route_code2wav_by_load = stage_id == 2 and routing_policy == "adaptive_secondary"
+        self.route_by_reference = stage_id == 2 and routing_policy == "reference"
+        self._next_reference_replica = 0
+        self._used_reference_replicas: set[int] = set()
+        self._reference_replicas: OrderedDict[bytes, int] = OrderedDict()
+        self._code2wav_primary_weight = 1.8
+        self._code2wav_secondary_limit = 20
+        if self._route_code2wav_by_load:
+            weight = options.get(
+                "code2wav_primary_weight",
+                options.get("minicpmo_vocoder_primary_weight", self._code2wav_primary_weight),
+            )
+            limit = options.get(
+                "code2wav_secondary_max_inflight",
+                options.get("minicpmo_vocoder_secondary_limit", self._code2wav_secondary_limit),
+            )
+            if not isinstance(weight, (int, float)) or not math.isfinite(weight) or weight <= 0:
+                raise ValueError("code2wav_primary_weight must be a finite positive number")
+            if type(limit) is not int or limit <= 0:
+                raise ValueError("code2wav_secondary_max_inflight must be a positive integer")
+            self._code2wav_primary_weight = weight
+            self._code2wav_secondary_limit = limit
         self._talker_route_cursor = 0
         self._code2wav_route_cursor = 0
         self._request_bindings: dict[str, int] = {}
@@ -354,6 +399,10 @@ class StagePool:
         # Kept separate from the legacy ``_request_bindings`` so the two
         # binding shapes do not collide.
         self._affinity: dict[str, str] = {}
+        # An owner may restart a pipeline suffix while keeping its logical
+        # request open. Each physical admission then has its own worker and
+        # connector namespace, independent of the stable replica binding.
+        self._worker_request_ids: dict[str, str] = {}
 
     # ---- Stage-level properties ----
 
@@ -902,8 +951,29 @@ class StagePool:
             inflight = sum(1 for bound_replica_id in self._request_bindings.values() if bound_replica_id == replica_id)
         return (outputs_qsize, inflight)
 
+    def bind_worker_request_id(self, request_id: str, worker_id: str) -> None:
+        if request_id in self._worker_request_ids:
+            raise RuntimeError(f"Stage {self.stage_id} already has a worker request for {request_id}")
+        self._worker_request_ids[request_id] = worker_id
+
+    def retire_worker_request_id(self, request_id: str) -> None:
+        worker_id = self._worker_request_ids.pop(request_id, None)
+        if worker_id is not None:
+            self.schedule_release_request_resources([worker_id])
+
+    def _worker_request(self, request: Any) -> Any:
+        worker_id = self._worker_request_ids.get(request.request_id)
+        if worker_id is None:
+            return request
+        # OutputProcessor owns the logical request. Only the wire copy is
+        # renamed; chunk send and receive both use external_req_id.
+        wire = copy(request)
+        wire.request_id = wire.external_req_id = worker_id
+        return wire
+
     def release_binding(self, request_id: str) -> None:
         """Drop the route binding for *request_id* in this stage."""
+        self.retire_worker_request_id(request_id)
         self._request_bindings.pop(request_id, None)
         self._affinity.pop(request_id, None)
         self._requested_replica_ids.pop(request_id, None)
@@ -1100,21 +1170,64 @@ class StagePool:
         self._code2wav_route_cursor = (self._code2wav_route_cursor + 1) % 4
         return int(self._prefer_secondary_code2wav())
 
+    def _replica_load(self) -> Counter:
+        # The same turn can appear in several routing ledgers.
+        return Counter(
+            {
+                **self._requested_replica_ids,
+                **{req: self._addr_to_replica_id.get(addr) for req, addr in self._affinity.items()},
+                **self._request_bindings,
+            }.values()
+        )
+
+    def _reference_digest(self, ref: torch.Tensor) -> bytes | None:
+        """Return the placement digest for *ref*, or None when it is too large."""
+        if ref.device.type != "cpu":
+            return None
+        if ref.numel() * ref.element_size() > self._MAX_REFERENCE_HASH_BYTES:
+            return None
+        return hashlib.blake2b(ref.detach().contiguous().view(torch.uint8).numpy(), digest_size=16).digest()
+
+    def select_reference_replica(self, request_id: str, ref: torch.Tensor) -> int | None:
+        """Prefer the last worker for this reference when its queue is comparable."""
+        if self.is_distributed:
+            return None
+        if request_id in self._requested_replica_ids or self.get_bound_replica_id(request_id) is not None:
+            return None
+        live = self.available_replica_ids()
+        if len(live) < 2:
+            return None
+        # This digest only guides placement. The worker validates its own cache key.
+        key = self._reference_digest(ref)
+        load = self._replica_load()
+        minimum = min(load[r] for r in live)
+        previous = self._reference_replicas.pop(key, None) if key is not None else None
+        # Serial requests can repeat one reference and leave other workers'
+        # encoder graphs cold. Give each idle worker one initial request.
+        unused = [r for r in live if r not in self._used_reference_replicas] if not any(load[r] for r in live) else []
+        if not unused and previous in live and load[previous] <= minimum + 2:
+            chosen = previous
+        else:
+            candidates = unused or [r for r in live if load[r] == minimum]
+            chosen = next((r for r in candidates if r >= self._next_reference_replica), candidates[0])
+            self._next_reference_replica = chosen + 1
+        self._used_reference_replicas.add(chosen)
+        if key is not None:
+            self._reference_replicas[key] = chosen
+            if len(self._reference_replicas) > 64:
+                self._reference_replicas.popitem(last=False)
+        return chosen
+
     def _prefer_secondary_code2wav(self) -> bool:
         """Compare live and reserved turns against each replica's capacity."""
-        bindings = {
-            **self._requested_replica_ids,
-            **{req: self._addr_to_replica_id.get(addr) for req, addr in self._affinity.items()},
-            **self._request_bindings,
-        }
-        primary = sum(replica == 0 for replica in bindings.values())
-        secondary = sum(replica == 1 for replica in bindings.values())
+        load = self._replica_load()
+        primary, secondary = load[0], load[1]
         # The secondary shares its device with Thinker and Talker. Include
         # prewarm reservations and keep headroom for their shared allocations.
-        if secondary >= 16:
+        if secondary >= self._code2wav_secondary_limit:
             return False
         if primary + secondary >= 8:
-            primary_wait = (primary + 1) / 2.5
+            primary_wait = (primary + 1) / self._code2wav_primary_weight
             secondary_wait = secondary + 1
             if abs(primary_wait - secondary_wait) >= 1:
                 return secondary_wait < primary_wait
@@ -1734,7 +1847,7 @@ class StagePool:
 
         try:
             for engine_request in engine_requests:
-                await self._llm_client(replica_id).add_request_async(engine_request)
+                await self._llm_client(replica_id).add_request_async(self._worker_request(engine_request))
         except BaseException:
             # Sending can fail or be cancelled after the engine accepted the
             # request. Abort while its replica binding is still available.
@@ -1818,7 +1931,7 @@ class StagePool:
                     request_index=0,
                     queue=None,
                 )
-                await self._llm_client(replica_id).add_request_async(request)
+                await self._llm_client(replica_id).add_request_async(self._worker_request(request))
             except Exception:
                 rollback = getattr(self.output_processor, "remove_request", None)
                 if callable(rollback):
@@ -1943,7 +2056,7 @@ class StagePool:
         self.record_output_timestamps(processed.request_outputs, output_ts=_time.time())
 
         if processed.reqs_to_abort:
-            await client.abort_requests_async(processed.reqs_to_abort)
+            await client.abort_requests_async([self._worker_request_ids.get(r, r) for r in processed.reqs_to_abort])
             if self._watermarkers:
                 async with self._watermark_lock:
                     self._discard_watermark_state(processed.reqs_to_abort)
@@ -1990,6 +2103,70 @@ class StagePool:
                 replica_id,
             )
             raise
+
+    async def push_dit_load(self, snapshot: DitLoadSnapshot) -> bool:
+        """Push DiT load snapshot to all live AR replicas via UTILITY ZMQ."""
+        payload = dict(snapshot)
+        all_ok = True
+        for replica_id in self.live_replica_ids():
+            client = self.clients[replica_id]
+            if client is None:
+                continue
+            call_utility = getattr(client, "call_utility_async", None)
+            if call_utility is None:
+                continue
+            try:
+                await asyncio.wait_for(
+                    call_utility("omni_update_dit_load", payload),
+                    timeout=self._DIT_LOAD_PUSH_TIMEOUT_S,
+                )
+            except asyncio.TimeoutError:
+                logger.debug(
+                    "[StagePool] push_dit_load timed out (%ss) for stage=%s replica=%s",
+                    self._DIT_LOAD_PUSH_TIMEOUT_S,
+                    self.stage_id,
+                    replica_id,
+                )
+                all_ok = False
+            except Exception:
+                logger.warning(
+                    "[StagePool] push_dit_load failed for stage=%s replica=%s",
+                    self.stage_id,
+                    replica_id,
+                    exc_info=True,
+                )
+                all_ok = False
+        return all_ok
+
+    async def poll_dit_load(self, replica_id: int) -> tuple[int, int, list[str], list[str]] | None:
+        """Query one DiT replica's ``(waiting, running, waiting_ids, running_ids)``."""
+        raw_client = self.clients[replica_id]
+        if raw_client is None or not hasattr(raw_client, "get_dit_load_async"):
+            return None
+        try:
+            return await raw_client.get_dit_load_async()
+        except Exception:
+            logger.debug(
+                "[StagePool] poll_dit_load failed for stage=%s replica=%s",
+                self.stage_id,
+                replica_id,
+                exc_info=True,
+            )
+            return None
+
+    def check_dit_health(self, replica_id: int) -> bool:
+        """Check if a DiT replica is alive and responsive."""
+        raw_client = self.clients[replica_id]
+        if raw_client is None:
+            return False
+        check_fn = getattr(raw_client, "check_health", None)
+        if check_fn is None:
+            return True
+        try:
+            check_fn()
+            return True
+        except Exception:
+            return False
 
     def poll_diffusion_output(self, replica_id: int) -> Any | None:
         """Drain one ready diffusion output from the given replica if present."""
@@ -2115,7 +2292,7 @@ class StagePool:
             watermark_abort_ids.extend(engine_abort_ids)
             client = self.clients[replica_id]
             if client is not None:
-                await client.abort_requests_async(engine_abort_ids)
+                await client.abort_requests_async([self._worker_request_ids.get(r, r) for r in engine_abort_ids])
             # An evicted engine cannot produce further output. Release its
             # retained processor state without sending another abort RPC.
             if not is_diffusion and self._output_processor is not None:
@@ -2141,7 +2318,7 @@ class StagePool:
         hung replica delays only its own batches (bounded by
         ``RELEASE_RPC_TIMEOUT_S`` per RPC).
         """
-        if not request_ids or not self._has_chunk_transfer_adapter:
+        if not request_ids or not (self._has_chunk_transfer_adapter or self._has_native_mrv2_data_plane):
             return
         try:
             loop = asyncio.get_running_loop()
@@ -2187,6 +2364,22 @@ class StagePool:
             # between: the next one starts a fresh batch and sender.
             del self._pending_releases[replica_id]
             del self._release_flushers[replica_id]
+
+    async def prepare_first_frame_weight_change(
+        self, targets: set[int], has_active_requests: bool, timeout: float | None
+    ) -> str | None:
+        codec_id = self.first_frame_codec_stage_id
+        if codec_id is None or targets.isdisjoint((self.stage_id, codec_id)):
+            return None
+        for replica_id in self.live_replica_ids():
+            ready = await self.collective_rpc(
+                replica_id, "prepare_first_frame_weight_change", timeout, args=(has_active_requests,)
+            )
+            # Each eligible replica has one worker. A timeout or an unsupported
+            # RPC cannot confirm that new requests will use the downstream codec.
+            if ready != [True]:
+                return f"Stage {self.stage_id} replica {replica_id} could not disable first-frame delivery: {ready}"
+        return None
 
     async def collective_rpc(
         self,

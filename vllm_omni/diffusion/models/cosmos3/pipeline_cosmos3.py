@@ -33,7 +33,7 @@ import json
 import math
 import os
 import time
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from contextlib import nullcontext
 from dataclasses import fields
 from typing import Any, ClassVar
@@ -41,6 +41,7 @@ from typing import Any, ClassVar
 import numpy as np
 import PIL.Image
 import torch
+from diffusers import FlowMatchEulerDiscreteScheduler
 from diffusers.utils.torch_utils import randn_tensor
 from diffusers.video_processor import VideoProcessor
 from torch import nn
@@ -50,6 +51,7 @@ from vllm.logger import init_logger
 from vllm.model_executor.models.utils import AutoWeightsLoader, is_pp_missing_parameter
 from vllm.sequence import IntermediateTensors
 
+from vllm_omni.diffusion.attention.strategy import ForwardStrategyPlan
 from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
 from vllm_omni.diffusion.distributed.autoencoders.autoencoder_kl_wan import DistributedAutoencoderKLWan
 from vllm_omni.diffusion.distributed.cfg_parallel import CFGParallelMixin
@@ -65,6 +67,12 @@ from vllm_omni.diffusion.distributed.pipeline_parallel import (
     PipelineParallelMixin,
 )
 from vllm_omni.diffusion.distributed.utils import get_local_device
+from vllm_omni.diffusion.forward_context import (
+    set_forward_context_attention_layout,
+    set_forward_context_denoise_step_idx,
+    set_forward_context_denoise_total_steps,
+    set_forward_context_generation_tokens,
+)
 from vllm_omni.diffusion.media import (
     DiffusionMediaOutput,
     VideoMediaOutput,
@@ -80,9 +88,6 @@ from vllm_omni.diffusion.models.interface import (
     SupportsComponentDiscovery,
 )
 from vllm_omni.diffusion.models.progress_bar import ProgressBarMixin, _is_rank_zero
-from vllm_omni.diffusion.models.schedulers.scheduling_flow_match_euler_discrete import (
-    FlowMatchEulerDiscreteScheduler,
-)
 from vllm_omni.diffusion.models.schedulers.scheduling_flow_unipc_multistep import (
     FlowUniPCMultistepScheduler,
 )
@@ -115,6 +120,7 @@ from .action import (
     resolve_domain_id,
     vision_condition_indexes,
 )
+from .qkv_fusion import parse_qkv_fusion_policy, prepare_qkv_scales, read_qkv_scales
 from .transfer import (
     Cosmos3TransferConfig,
     has_transfer_hints,
@@ -130,6 +136,7 @@ from .transfer import (
 )
 from .transformer_cosmos3 import (
     COSMOS3_MULTIVIEW_BACKBONE_TYPE,
+    Cosmos3NPUFusedGatedMLP,
     Cosmos3VFMTransformer,
     _tf_config_get,
     resolve_sound_gen,
@@ -291,6 +298,13 @@ def _cosmos3_hsdp_active(od_config: OmniDiffusionConfig) -> bool:
     return bool(getattr(parallel_config, "use_hsdp", False))
 
 
+def _cosmos3_transfer_schedule(od_config: OmniDiffusionConfig) -> ForwardStrategyPlan | None:
+    strategy = getattr(getattr(od_config, "diffusion_attention_config", None), "strategy", None)
+    if strategy is None or "transfer" not in strategy.additional_schedules:
+        return None
+    return ForwardStrategyPlan.from_strategy(strategy, schedule_name="transfer")
+
+
 def _cosmos3_batch_t2i_outputs_enabled(od_config: OmniDiffusionConfig) -> bool:
     """Read ``additional_config["cosmos3_batch_t2i_outputs"]`` (default True)."""
     additional_config = getattr(od_config, "additional_config", None) or {}
@@ -446,7 +460,14 @@ def resolve_cosmos3_transformer_cls(model_config: Any) -> type[Cosmos3VFMTransfo
 # ---------------------------------------------------------------------------
 # Post-process function (registered in registry.py)
 # ---------------------------------------------------------------------------
-def get_cosmos3_pre_process_func(od_config: OmniDiffusionConfig, *, crop_action_image: bool = False):
+def get_cosmos3_pre_process_func(
+    od_config: OmniDiffusionConfig,
+    *,
+    crop_action_image: bool = False,
+    transfer_target_size: tuple[int, int] | Callable[[OmniDiffusionRequest], tuple[int, int]] | None = None,
+    transfer_direct_resize: bool = False,
+    transfer_read_file_fps: bool = False,
+):
     """Build the request preprocessor for Cosmos3 image/video inputs.
 
     Every request receives a model-owned forward-schedule compatibility key
@@ -462,8 +483,14 @@ def get_cosmos3_pre_process_func(od_config: OmniDiffusionConfig, *, crop_action_
     and padding rules. ``crop_action_image`` retains the padded encoding canvas
     while setting output dimensions to the aligned content size. Transfer requests store
     ``additional_information.preprocessed_transfer_video`` for optional input
-    video conditioning. Cosmos3 sound generation is not driven by
-    ``multi_modal_data["audio"]``; it is enabled later from sampling params.
+    video conditioning. By default Transfer selects an aspect bucket from the
+    source media; ``transfer_target_size`` instead fixes the output geometry
+    while retaining aspect-preserving resize and center crop unless
+    ``transfer_direct_resize`` is enabled. ``transfer_read_file_fps`` lets
+    Transfer use a single source video's container FPS when the payload has
+    no FPS metadata. Cosmos3 sound
+    generation is not driven by ``multi_modal_data["audio"]``; it is enabled
+    later from sampling params.
     """
     from .guardrails import check_text_safety, ensure_initialized, is_guardrails_enabled
 
@@ -485,9 +512,17 @@ def get_cosmos3_pre_process_func(od_config: OmniDiffusionConfig, *, crop_action_
         return normalize_action_mode(_extra_args(request).get("action_mode"))
 
     def _set_transfer_size_from_image(request: OmniDiffusionRequest, image: PIL.Image.Image) -> tuple[int, int]:
-        extra = _extra_args(request)
-        resolution = extra.get("resolution", extra.get("image_size", 720))
-        target_w, target_h = find_closest_target_size(image.height, image.width, resolution)
+        if transfer_target_size is None:
+            extra = _extra_args(request)
+            resolution = extra.get("resolution", extra.get("image_size", 720))
+            target_w, target_h = find_closest_target_size(image.height, image.width, resolution)
+        else:
+            resolved_target = transfer_target_size(request) if callable(transfer_target_size) else transfer_target_size
+            target_h, target_w = (int(value) for value in resolved_target)
+            if target_h <= 0 or target_w <= 0:
+                raise ValueError(
+                    f"Cosmos3 fixed Transfer target dimensions must be positive, got {target_h}x{target_w}."
+                )
         request.sampling_params.height = target_h
         request.sampling_params.width = target_w
         return int(target_h), int(target_w)
@@ -749,6 +784,21 @@ def get_cosmos3_pre_process_func(od_config: OmniDiffusionConfig, *, crop_action_
             )
             if not raw_video_frames:
                 raise TypeError("Cosmos3 video input must be a non-empty list of PIL images or image paths.")
+            if transfer_requested and transfer_read_file_fps and transfer_input_fps is None:
+                source = _unwrap_video_payload(raw_video)
+                if isinstance(source, list) and len(source) == 1:
+                    source = source[0]
+                if is_video_file_path(source):
+                    import imageio.v3 as iio
+
+                    try:
+                        file_metadata = iio.immeta(source)
+                    except (OSError, TypeError, ValueError, NotImplementedError):
+                        # A decoder can provide frames without exposing container metadata.
+                        file_metadata = {}
+                    file_fps = positive_float(file_metadata.get("fps"))
+                    if file_fps is not None and math.isfinite(file_fps):
+                        transfer_input_fps = file_fps
 
         if raw_image is None:
             assert raw_video_frames is not None  # raw_image and raw_video can't both be None here
@@ -827,6 +877,7 @@ def get_cosmos3_pre_process_func(od_config: OmniDiffusionConfig, *, crop_action_
                     height=int(target_h),
                     width=int(target_w),
                     max_frames=transfer_max_frames_from_extra_args(extra),
+                    direct_resize_mode="bicubic" if transfer_direct_resize else None,
                 )
                 prompt["additional_information"]["preprocessed_transfer_video"] = uint8_cthw_to_normalized_5d(
                     transfer_frames,
@@ -857,12 +908,80 @@ def get_cosmos3_pre_process_func(od_config: OmniDiffusionConfig, *, crop_action_
     return pre_process_func
 
 
+# Streams recorded for ``return_trajectory_latents``; the names follow the request
+# fields that carry the matching initial noise (latents, action_latents, audio_latents).
+_TRAJECTORY_STREAMS = ("latents", "action_latents", "audio_latents")
+
+
+def _begin_trajectory_run(trajectory: dict[str, list] | None) -> dict[str, list[torch.Tensor]] | None:
+    """Start recording one denoising loop; a request may run several (images, transfer chunks)."""
+    if trajectory is None:
+        return None
+    run: dict[str, list[torch.Tensor]] = {name: [] for name in (*_TRAJECTORY_STREAMS, "timesteps")}
+    trajectory["runs"].append(run)
+    return run
+
+
+def _record_trajectory_step(
+    run: dict[str, list[torch.Tensor]] | None,
+    t: torch.Tensor | None,
+    latents: torch.Tensor,
+    action_latents: torch.Tensor | None = None,
+    sound_latents: torch.Tensor | None = None,
+) -> None:
+    """Append the current latents of every stream (``t`` is ``None`` before the first step)."""
+    if run is None:
+        return
+    for name, value in (("latents", latents), ("action_latents", action_latents), ("audio_latents", sound_latents)):
+        if value is not None:
+            run[name].append(value.detach().to("cpu", torch.float32, copy=True))
+    if t is not None:
+        run["timesteps"].append(torch.as_tensor(t).detach().to("cpu", torch.float32).reshape(()))
+
+
+def _trajectory_payload(trajectory: dict[str, list] | None) -> dict[str, torch.Tensor] | None:
+    """Build the ``trajectory`` payload.
+
+    Each stream is ``[steps + 1, N, ...]``: the latents before the first step
+    and after every step. ``N`` is the stream's batch size; denoising loops
+    that run one after the other (transfer chunks, serially generated images)
+    are concatenated along it in generation order. ``timesteps`` is ``[steps]``.
+    """
+    runs = [run for run in (trajectory or {}).get("runs", []) if run["latents"]]
+    if not runs:
+        return None
+    payload = {
+        name: torch.cat([torch.stack(run[name]) for run in runs], dim=1)
+        for name in _TRAJECTORY_STREAMS
+        if runs[0][name]
+    }
+    payload["timesteps"] = torch.stack(runs[0]["timesteps"])
+    return payload
+
+
+def _with_trajectory(output: dict[str, Any], trajectory: dict[str, list] | None) -> dict[str, Any]:
+    """Attach the denoising trajectory to a pipeline output as a structured payload.
+
+    The model postprocessor passes it through next to the processed media and
+    the output formatter surfaces it as ``OmniRequestOutput.trajectory_*``
+    (video latents and timesteps) and ``multimodal_output["trajectory"]``
+    (every stream).
+    """
+    payload = _trajectory_payload(trajectory)
+    if payload is None:
+        return output
+    if isinstance(output.get("payload"), dict):
+        return {**output, "payload": {**output["payload"], "trajectory": payload}}
+    return {"payload": {**output, "trajectory": payload}}
+
+
 def _cosmos3_media_output(
     output: dict[str, Any],
     od_config: OmniDiffusionConfig,
     sampling_params: OmniDiffusionSamplingParams,
     *,
     stage_durations: dict[str, float] | None = None,
+    trajectory: dict[str, list] | None = None,
 ) -> DiffusionOutput:
     """Use shared transport only for plain video with NumPy presentation.
 
@@ -871,6 +990,8 @@ def _cosmos3_media_output(
     so shared transport does not change their presentation.
     """
     from .guardrails import is_guardrails_enabled
+
+    output = _with_trajectory(output, trajectory)
 
     video = output.get("video")
     if (
@@ -936,6 +1057,29 @@ def get_cosmos3_post_process_func(od_config: OmniDiffusionConfig):
         return int(fps_value) if fps_value.is_integer() else fps_value
 
     def post_process_func(
+        output: torch.Tensor | dict[str, torch.Tensor] | tuple,
+        output_type: str = "np",
+        sampling_params=None,
+    ):
+        # A denoising trajectory is not media: take it out, postprocess the
+        # rest as usual, and put it back next to the processed media.
+        trajectory = None
+        media_key = "video"
+        if isinstance(output, dict) and isinstance(output.get("payload"), dict) and "trajectory" in output["payload"]:
+            payload = dict(output["payload"])
+            trajectory = payload.pop("trajectory")
+            media_key = "image" if "image" in payload else "video"
+            output = {**output, "payload": payload}
+        result = _post_process_media(output, output_type, sampling_params)
+        if trajectory is None:
+            return result
+        if isinstance(result, dict) and isinstance(result.get("payload"), dict):
+            return {**result, "payload": {**result["payload"], "trajectory": trajectory}}
+        if isinstance(result, dict):  # video with audio: flat dict of payload entries
+            return {**result, "trajectory": trajectory}
+        return {"payload": {media_key: result, "trajectory": trajectory}, "metadata": {}}
+
+    def _post_process_media(
         output: torch.Tensor | dict[str, torch.Tensor] | tuple,
         output_type: str = "np",
         sampling_params=None,
@@ -1149,6 +1293,9 @@ class Cosmos3OmniDiffusersPipeline(
 
     support_image_input: ClassVar[bool] = True
     color_format: ClassVar[str] = "RGB"
+    attention_schedule_modes: ClassVar[tuple[str, ...]] = ("transfer",)
+    attention_strategy_components: ClassVar[tuple[str, ...]] = ("transformer",)
+
     _dit_modules: ClassVar[list[str]] = ["transformer.language_model", "transformer"]
     _encoder_modules: ClassVar[list[str]] = []
     _vae_modules: ClassVar[list[str]] = ["vae"]
@@ -1191,14 +1338,18 @@ class Cosmos3OmniDiffusersPipeline(
         keep = normalize_condition_video_keep(extra_args.get("condition_video_keep"))
         return ReferenceVideoDecodeSpec(max_frames=max_frames, keep=keep)
 
+    _transfer_schedule: ForwardStrategyPlan | None = None
+
     def __init__(
         self,
         *,
         od_config: OmniDiffusionConfig,
+        checkpoint_loader: DiffusersPipelineLoader | None = None,
         prefix: str = "",
     ) -> None:
         super().__init__()
         self.od_config = od_config
+        self._transfer_schedule = _cosmos3_transfer_schedule(od_config)
         _validate_cosmos3_pp_cache_backend(od_config)
         # Reject a non-bool batching switch at startup, not on the first request.
         _cosmos3_batch_t2i_outputs_enabled(od_config)
@@ -1213,6 +1364,7 @@ class Cosmos3OmniDiffusersPipeline(
         self.dtype = od_config.dtype
 
         model_path = od_config.model
+        revision = getattr(od_config, "revision", None)
         local_files_only = os.path.exists(model_path)
 
         # Validate guidance parallelism from checkpoint metadata before loading
@@ -1220,6 +1372,7 @@ class Cosmos3OmniDiffusersPipeline(
         scheduler_config = FlowUniPCMultistepScheduler.load_config(
             model_path,
             subfolder="scheduler",
+            revision=revision,
             local_files_only=local_files_only,
         )
         self.is_distilled_model = scheduler_config.get("_class_name") == COSMOS3_DISTILLED_CHECKPOINT_SCHEDULER_CLASS
@@ -1233,6 +1386,7 @@ class Cosmos3OmniDiffusersPipeline(
         self.tokenizer = AutoTokenizer.from_pretrained(
             model_path,
             subfolder="text_tokenizer",
+            revision=revision,
             local_files_only=local_files_only,
         )
 
@@ -1240,6 +1394,7 @@ class Cosmos3OmniDiffusersPipeline(
         self.vae = DistributedAutoencoderKLWan.from_pretrained(
             model_path,
             subfolder="vae",
+            revision=revision,
             torch_dtype=self.dtype,
             local_files_only=local_files_only,
         ).to(self.device)
@@ -1261,9 +1416,31 @@ class Cosmos3OmniDiffusersPipeline(
             sound_dim = self._sound_tokenizer.latent_ch
             sound_latent_fps = self._sound_tokenizer.latent_fps
 
+        # --- Weight sources for DiffusersPipelineLoader ---
+        self.weights_sources = [
+            DiffusersPipelineLoader.ComponentSource(
+                model_or_path=model_path,
+                subfolder="transformer",
+                revision=revision,
+                prefix="transformer.",
+                fall_back_to_pt=True,
+            ),
+        ]
+
+        def checkpoint_qkv_scales() -> dict[str, float]:
+            # Direct pipeline constructors have no surrounding model loader.
+            loader = checkpoint_loader
+            if loader is None:
+                from vllm.config.load import LoadConfig
+
+                loader = DiffusersPipelineLoader(LoadConfig(), od_config)
+            _, files, safetensors = loader.prepare_source(self.weights_sources[0])
+            return read_qkv_scales(files, self.remap_checkpoint_key) if safetensors else {}
+
         # --- Transformer (weights loaded later via weights_sources) ---
         transformer_cls = self._transformer_cls_override or resolve_cosmos3_transformer_cls(od_config.tf_model_config)
         self.transformer = transformer_cls(
+            **({"read_qkv_scales": checkpoint_qkv_scales} if transformer_cls is Cosmos3VFMTransformer else {}),
             od_config=od_config,
             temporal_compression_factor=self.vae_scale_factor_temporal,
             sound_gen=sound_gen,
@@ -1318,17 +1495,6 @@ class Cosmos3OmniDiffusersPipeline(
         # --- Video processor for post-decode ---
         self.video_processor = VideoProcessor(vae_scale_factor=self.vae_scale_factor_spatial)
 
-        # --- Weight sources for DiffusersPipelineLoader ---
-        self.weights_sources = [
-            DiffusersPipelineLoader.ComponentSource(
-                model_or_path=model_path,
-                subfolder="transformer",
-                revision=None,
-                prefix="transformer.",
-                fall_back_to_pt=True,
-            ),
-        ]
-
         # An engine-level override becomes the video default; otherwise use
         # the matching regular/Edge default. Per-request values still take
         # precedence.
@@ -1344,6 +1510,7 @@ class Cosmos3OmniDiffusersPipeline(
         self._num_timesteps = None
         self._current_step_index = None
         self._current_sigma = None
+        self._generation_tokens: int | None = None
         self._cosmos3_branch_caches: dict[str, tuple[Any, Any]] | None = None
         self._robolab_transforms: dict[bool, Any] = {}
 
@@ -1405,6 +1572,10 @@ class Cosmos3OmniDiffusersPipeline(
 
         Returns the remapped name under ``transformer.``, or None to skip.
         """
+        # ModelOpt calibration state is not consumed by runtime linears;
+        # their exported input_scale/weight_scale tensors are loaded instead.
+        if ".input_quantizer." in key or ".weight_quantizer." in key:
+            return None
         k = key
         # Strip the weights_sources prefix
         if k.startswith("transformer."):
@@ -1484,10 +1655,12 @@ class Cosmos3OmniDiffusersPipeline(
             "post_attention_layernorm_moe_gen.": f"{gen_lp}.post_attention_layernorm.",
             # UND MLP
             "mlp.gate_proj.": f"{und_lp}.mlp.gate_proj.",
+            "mlp.gate_up_proj.": f"{und_lp}.mlp.gate_up_proj.",
             "mlp.up_proj.": f"{und_lp}.mlp.up_proj.",
             "mlp.down_proj.": f"{und_lp}.mlp.down_proj.",
             # GEN MLP
             "mlp_moe_gen.gate_proj.": f"{gen_lp}.mlp.gate_proj.",
+            "mlp_moe_gen.gate_up_proj.": f"{gen_lp}.mlp.gate_up_proj.",
             "mlp_moe_gen.up_proj.": f"{gen_lp}.mlp.up_proj.",
             "mlp_moe_gen.down_proj.": f"{gen_lp}.mlp.down_proj.",
         }
@@ -1510,24 +1683,61 @@ class Cosmos3OmniDiffusersPipeline(
         """
         state = self.state_dict()
         allowed = set(state.keys())
-        tp_aware = {n for n, p in self.named_parameters() if hasattr(p, "weight_loader")}
+        parameters = dict(self.named_parameters())
+        tp_aware = {n for n, p in parameters.items() if hasattr(p, "weight_loader")}
+        packed = {}
+        packed_targets = set()
+        for prefix, module in self.named_modules():
+            if isinstance(module, Cosmos3NPUFusedGatedMLP):
+                for target, part, shard in module.stacked_params_mapping:
+                    packed_targets.add(f"{prefix}.{target}.weight")
+                    packed[f"{prefix}.{part}.weight"] = (getattr(module, target), shard)
+        seen = set()
+        fused_projections = {
+            f"{path}.to_qkv": attn.to_qkv
+            for path, attn in self.named_modules()
+            if getattr(attn, "qkv_layout", "split") == "packed"
+        }
+        shard_targets: dict[str, tuple[str, str]] = {}
+        loaded_shards: dict[str, set[str]] = {}
+        for prefix, projection in fused_projections.items():
+            attention = prefix.removesuffix(".to_qkv")
+            for suffix, _ in projection.named_parameters(recurse=False):
+                target = f"{prefix}.{suffix}"
+                loaded_shards[target] = set()
+                for shard in ("q", "k", "v"):
+                    shard_targets[f"{attention}.to_{shard}.{suffix}"] = (target, shard)
 
         def _remapped_weights() -> Iterable[tuple[str, torch.Tensor]]:
             total = kept = 0
             for name, tensor in weights:
                 total += 1
-                if name in allowed or name in tp_aware:
+                if name not in allowed and name not in tp_aware and name not in packed and name not in shard_targets:
+                    remapped = self._remap_ckpt_key(name)
+                    if remapped is None or is_pp_missing_parameter(remapped, self.transformer):
+                        continue
+                    name = remapped
+                if name in packed_targets:
+                    raise ValueError(f"Unexpected packed FFN weight: {name}; expected separate gate_proj and up_proj")
+                if name in packed:
+                    if name in seen:
+                        raise ValueError(f"Duplicate FFN shard: {name}")
+                    linear, shard = packed[name]
+                    param = linear.weight
+                    param.weight_loader(param, tensor, shard)
+                    seen.add(name)
+                    kept += 1
+                elif name in shard_targets:
+                    target, shard = shard_targets[name]
+                    if shard in loaded_shards[target]:
+                        raise ValueError(f"Duplicate Cosmos3 QKV checkpoint shard {name}")
+                    param = parameters[target]
+                    param.weight_loader(param, tensor, shard)
+                    loaded_shards[target].add(shard)
+                    kept += 1
+                elif name in allowed or name in tp_aware:
                     kept += 1
                     yield name, tensor
-                    continue
-                remapped = self._remap_ckpt_key(name)
-                if remapped is None:
-                    continue
-                if is_pp_missing_parameter(remapped, self.transformer):
-                    continue
-                if remapped in allowed or remapped in tp_aware:
-                    kept += 1
-                    yield remapped, tensor
             if _is_rank_zero():
                 logger.info(
                     "Cosmos3 weight remap: kept %d/%d tensors",
@@ -1537,6 +1747,22 @@ class Cosmos3OmniDiffusersPipeline(
 
         loader = AutoWeightsLoader(self)
         loaded = loader.load_weights(_remapped_weights())
+        if missing := packed.keys() - seen:
+            raise ValueError(f"Missing FFN shards: {sorted(missing)}")
+        loaded.update(packed_targets)
+        for target, shards in loaded_shards.items():
+            if target in loaded and not shards:
+                continue
+            if target in loaded or shards != {"q", "k", "v"}:
+                raise ValueError(
+                    f"Incomplete or conflicting Cosmos3 QKV checkpoint for {target} (shards={sorted(shards)})"
+                )
+            loaded.add(target)
+
+        for prefix, projection in fused_projections.items():
+            if hasattr(projection, "weight_scale"):
+                requantize = parse_qkv_fusion_policy(self.od_config) == "requantize"
+                prepare_qkv_scales(projection, prefix, requantize=requantize)
         self.transformer.post_load_weights()
         self.transformer.eval()
         self.transformer.validate_loaded_weights(loaded)
@@ -2097,6 +2323,7 @@ class Cosmos3OmniDiffusersPipeline(
             sp=sp,
             clean_action=inputs.action_tensor,
             condition_indexes=inputs.action_condition_indexes,
+            latents=sp.action_latents,
         )
         action_offset = int(inputs.action_start_frame_offset)
 
@@ -2108,6 +2335,7 @@ class Cosmos3OmniDiffusersPipeline(
             num_frames,
             generator,
             image_size=inputs.image_size,
+            latents=sp.latents,
         )
         image_latent = condition_latents[:, :, 0:1]
 
@@ -2123,6 +2351,7 @@ class Cosmos3OmniDiffusersPipeline(
         )
 
         scheduler = build_robolab_unipc_scheduler(num_inference_steps, flow_shift_target, self.device)
+        trajectory = self._new_trajectory(sp)
         _, action_latents = self.diffuse(
             latents=latents,
             timesteps=scheduler.timesteps,
@@ -2144,6 +2373,7 @@ class Cosmos3OmniDiffusersPipeline(
             scheduler=scheduler,
             session_id=session_id,
             generator=generator,
+            trajectory=trajectory,
         )
 
         if _is_rank_zero():
@@ -2169,9 +2399,17 @@ class Cosmos3OmniDiffusersPipeline(
             },
         }
         return DiffusionOutput(
-            output=action_output,
+            output=_with_trajectory(action_output, trajectory),
             stage_durations=self.stage_durations if hasattr(self, "stage_durations") else None,
         )
+
+    @staticmethod
+    def _new_trajectory(sp: OmniDiffusionSamplingParams) -> dict[str, list] | None:
+        """Recorder for ``return_trajectory_latents``, or ``None`` when it is not requested.
+
+        Collected on rank 0 only: under CFG-parallel every rank runs the loop.
+        """
+        return {"runs": []} if sp.return_trajectory_latents and _is_rank_zero() else None
 
     @staticmethod
     def _truthy(value) -> bool:
@@ -2291,12 +2529,29 @@ class Cosmos3OmniDiffusersPipeline(
         timesteps: torch.Tensor,
         scheduler: Any,
     ) -> None:
+        if getattr(self.transformer, "_attention_strategy_runner", None) is not None:
+            set_forward_context_denoise_step_idx(step_index)
+            set_forward_context_denoise_total_steps(len(timesteps))
+            set_forward_context_generation_tokens(self._generation_tokens)
         self._current_step_index = step_index
         self._num_timesteps = len(timesteps)
         sigmas = getattr(scheduler, "sigmas", None)
         self._current_sigma = sigmas[step_index] if sigmas is not None and step_index < len(sigmas) else None
 
+    def _set_generation_tokens(self, latents: torch.Tensor) -> None:
+        runner = getattr(self.transformer, "_attention_strategy_runner", None)
+        if runner is not None and runner.plan.small_request is not None:
+            patch = self.transformer.latent_patch_size
+            self._generation_tokens = (
+                latents.size(2) * math.ceil(latents.size(3) / patch) * math.ceil(latents.size(4) / patch)
+            )
+
     def _clear_denoise_step_metadata(self) -> None:
+        if getattr(self.transformer, "_attention_strategy_runner", None) is not None:
+            set_forward_context_denoise_step_idx(None)
+            set_forward_context_denoise_total_steps(None)
+            set_forward_context_generation_tokens(None)
+        self._generation_tokens = None
         self._current_step_index = None
         self._current_sigma = None
 
@@ -2507,12 +2762,103 @@ class Cosmos3OmniDiffusersPipeline(
 
     # -- Latent preparation --------------------------------------------------
 
+    def _initial_noise(
+        self,
+        shape: tuple[int, ...],
+        generator: torch.Generator,
+        latents: torch.Tensor | None = None,
+        *,
+        name: str = "video",
+    ) -> torch.Tensor:
+        """Return initial noise for one stream, drawn from ``generator`` or supplied by the request.
+
+        ``latents`` is the caller-supplied noise for the stream ``name`` (see
+        ``_check_request_noise``), in the normalized latent space and
+        shaped like ``shape`` (the batch dimension may be omitted). It replaces
+        the random draw only; conditioning is still written over it by the
+        caller. This makes a request reproducible across implementations whose
+        random number generators differ, which a shared seed cannot do. The
+        generator still advances by the draw it replaces, so later draws do not
+        depend on which streams were supplied.
+        """
+        if latents is None:
+            return randn_tensor(shape, generator=generator, device=self.device, dtype=self.sampling_dtype)
+        if not isinstance(latents, torch.Tensor):
+            raise ValueError(f"Cosmos3 initial {name} noise must be a torch.Tensor, got {type(latents).__name__}.")
+        if latents.ndim == len(shape) - 1:
+            latents = latents.unsqueeze(0)
+        if tuple(latents.shape) != tuple(shape):
+            raise ValueError(
+                f"Cosmos3 initial {name} noise shape mismatch: "
+                f"got {tuple(latents.shape)}, expected {tuple(shape)} for this request."
+            )
+        # Draw and discard the noise the generator would have produced, so it advances
+        # exactly as without supplied noise: every later draw from it (the other
+        # streams, the stochastic sampler steps of distilled checkpoints) stays what
+        # the seed gives.
+        randn_tensor(shape, generator=generator, device=self.device, dtype=self.sampling_dtype)
+        # Copy: latent preparation writes conditioning in place.
+        return latents.to(device=self.device, dtype=self.sampling_dtype, copy=True)
+
+    @staticmethod
+    def _check_request_noise(
+        sp: OmniDiffusionSamplingParams,
+        *,
+        sound_enabled: bool,
+        action_enabled: bool,
+    ) -> None:
+        """Reject caller-supplied initial noise for a stream this request does not generate.
+
+        A request draws one noise tensor per generated stream, and each can be
+        supplied in its own field: ``sampling_params.latents`` (video),
+        ``sampling_params.audio_latents`` (sound) and
+        ``sampling_params.action_latents`` (action). A stream whose field is
+        unset is drawn from the request generator.
+        """
+        if sp.audio_latents is not None and not sound_enabled:
+            raise ValueError(
+                "Cosmos3 sampling_params.audio_latents was supplied, but this request does not generate sound."
+            )
+        if sp.action_latents is not None and not action_enabled:
+            raise ValueError(
+                "Cosmos3 sampling_params.action_latents was supplied, but this request does not generate actions."
+            )
+
+    @staticmethod
+    def _per_draw_request_latents(
+        latents: torch.Tensor | None,
+        num_draws: int,
+        what: str,
+    ) -> list[torch.Tensor | None]:
+        """Split caller-supplied video noise for a request that draws it ``num_draws`` times.
+
+        Transfer draws one video noise tensor per chunk and text-to-image with
+        ``num_outputs_per_prompt > 1`` one per image, each ``[1, C, T_lat,
+        H_lat, W_lat]``. The caller stacks them along the first dimension, in
+        draw order: ``sampling_params.latents`` is ``[num_draws, C, T_lat,
+        H_lat, W_lat]``. Returns one ``[1, ...]`` slice per draw, or ``None``
+        per draw when nothing was supplied.
+        """
+        if latents is None:
+            return [None] * num_draws
+        if not isinstance(latents, torch.Tensor):
+            raise ValueError(f"Cosmos3 initial video noise must be a torch.Tensor, got {type(latents).__name__}.")
+        if num_draws == 1 and latents.ndim == 4:
+            latents = latents.unsqueeze(0)
+        if latents.ndim != 5 or latents.shape[0] != num_draws:
+            raise ValueError(
+                f"Cosmos3 sampling_params.latents must have shape [{num_draws}, C, T_lat, H_lat, W_lat] "
+                f"for this request ({what}), got {tuple(latents.shape)}."
+            )
+        return [latents[index : index + 1] for index in range(num_draws)]
+
     def _prepare_latents(
         self,
         height: int,
         width: int,
         num_frames: int,
         generator: torch.Generator,
+        latents: torch.Tensor | None = None,
     ) -> torch.Tensor:
         num_channels_latents = self.transformer.latent_channel_size
         num_latent_frames = (num_frames - 1) // self.vae_scale_factor_temporal + 1
@@ -2523,7 +2869,7 @@ class Cosmos3OmniDiffusersPipeline(
             height // self.vae_scale_factor_spatial,
             width // self.vae_scale_factor_spatial,
         )
-        return randn_tensor(shape, generator=generator, device=self.device, dtype=self.sampling_dtype)
+        return self._initial_noise(shape, generator, latents)
 
     def _prepare_sound_latents(
         self,
@@ -2532,6 +2878,7 @@ class Cosmos3OmniDiffusersPipeline(
         *,
         sp_video_shape: tuple[int, int, int] | None = None,
         sp_num_vision_items: int = 1,
+        latents: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, int]:
         sound_tokenizer = self._get_sound_tokenizer()
         hop_size = int(
@@ -2551,12 +2898,7 @@ class Cosmos3OmniDiffusersPipeline(
                 "Cosmos3 sound tokenizer latent channels do not match transformer "
                 f"sound_dim: tokenizer={sound_dim}, transformer={transformer_sound_dim}."
             )
-        latents = randn_tensor(
-            (1, sound_dim, latent_frames),
-            generator=generator,
-            device=self.device,
-            dtype=self.sampling_dtype,
-        )
+        latents = self._initial_noise((1, sound_dim, latent_frames), generator, latents, name="sound")
         return latents, latent_frames
 
     def _resolve_sound_target_samples(
@@ -2840,6 +3182,7 @@ class Cosmos3OmniDiffusersPipeline(
         width: int,
         num_frames: int,
         generator: torch.Generator,
+        latents: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Prepare initial latents with frame 0 conditioned on the input image.
 
@@ -2853,12 +3196,7 @@ class Cosmos3OmniDiffusersPipeline(
         H_lat = height // self.vae_scale_factor_spatial
         W_lat = width // self.vae_scale_factor_spatial
 
-        noise = randn_tensor(
-            (1, C, T_lat, H_lat, W_lat),
-            generator=generator,
-            device=self.device,
-            dtype=self.sampling_dtype,
-        )
+        noise = self._initial_noise((1, C, T_lat, H_lat, W_lat), generator, latents)
 
         image_latent = self._encode_conditioning_image_latent(image_tensor)
         latents = noise
@@ -2876,6 +3214,7 @@ class Cosmos3OmniDiffusersPipeline(
         num_frames: int,
         generator: torch.Generator,
         condition_frame_indexes_vision: Iterable[int] | int | str | None = None,
+        latents: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Prepare V2V latents with explicit clean conditioned latent frames."""
         del height, width
@@ -2898,12 +3237,7 @@ class Cosmos3OmniDiffusersPipeline(
                 f"indexes={indexes}, latent_frames={T_lat}."
             )
 
-        noise = randn_tensor(
-            (1, C, T_lat, H_lat, W_lat),
-            generator=generator,
-            device=self.device,
-            dtype=self.sampling_dtype,
-        )
+        noise = self._initial_noise((1, C, T_lat, H_lat, W_lat), generator, latents)
         condition_pixel_frames = condition_pixel_frame_count(indexes, self.vae_scale_factor_temporal)
         condition_video = video_tensor[:, :, :condition_pixel_frames]
         if condition_video.shape[2] < condition_pixel_frames:
@@ -2941,6 +3275,7 @@ class Cosmos3OmniDiffusersPipeline(
         num_frames: int,
         generator: torch.Generator,
         image_size: Any | None = None,
+        latents: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Prepare video latents for action modes with mode-specific conditioning.
 
@@ -2966,12 +3301,7 @@ class Cosmos3OmniDiffusersPipeline(
         else:
             H_lat, W_lat = latent_hw
 
-        noise = randn_tensor(
-            (1, C, T_lat, H_lat, W_lat),
-            generator=generator,
-            device=self.device,
-            dtype=self.sampling_dtype,
-        )
+        noise = self._initial_noise((1, C, T_lat, H_lat, W_lat), generator, latents)
         condition_indexes = vision_condition_indexes(mode, num_frames, self.vae_scale_factor_temporal)
         condition_video = video_tensor[:, :, :1] if condition_indexes == [0] else video_tensor
         cond_prefix_latent = self._encode_video_tensor(condition_video, image_size=image_size)
@@ -3011,6 +3341,7 @@ class Cosmos3OmniDiffusersPipeline(
         sp,
         clean_action: torch.Tensor | None = None,
         condition_indexes: list[int] | None = None,
+        latents: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int]:
         action_dim = int(getattr(self.transformer, "action_dim", 64))
         if clean_action is not None:
@@ -3063,12 +3394,7 @@ class Cosmos3OmniDiffusersPipeline(
                 device=self.device,
                 dtype=self.sampling_dtype,
             )
-        noise = randn_tensor(
-            (1, action_chunk_size, action_dim),
-            generator=generator,
-            device=self.device,
-            dtype=self.sampling_dtype,
-        )
+        noise = self._initial_noise((1, action_chunk_size, action_dim), generator, latents, name="action")
         noise[:, :, raw_action_dim:] = 0
         clean_action[:, :, raw_action_dim:] = 0
         action_latents = condition_mask * clean_action + (1.0 - condition_mask) * noise
@@ -3143,8 +3469,13 @@ class Cosmos3OmniDiffusersPipeline(
         scheduler: Any | None = None,
         session_id: str | None = None,
         generator: torch.Generator | None = None,
+        trajectory: dict[str, list] | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, ...]:
         """Denoising loop with 3-mode CFG support (parallel, sequential, none).
+
+        When ``trajectory`` is given, the latents of every stream (video,
+        action, sound) are recorded before the first step and after every
+        step, together with each step's timestep (see ``_trajectory_payload``).
 
         Cosmos3's UND pathway is text-dependent, so CFG needs separate K/V
         caches for conditional and unconditional text.
@@ -3171,6 +3502,7 @@ class Cosmos3OmniDiffusersPipeline(
         Outside the interval the cond/uncond delta is zeroed so all ranks
         continue to execute identical control flow (CFG-Parallel safe).
         """
+        self._set_generation_tokens(latents)
         do_cfg = guidance_scale > 1.0
         cfg_parallel = self._cfg_parallel_active() and do_cfg
         pp_active = self._pp_parallel_active()
@@ -3354,22 +3686,30 @@ class Cosmos3OmniDiffusersPipeline(
                 outputs.append(sound_latents)
             return outputs[0] if len(outputs) == 1 else tuple(outputs)
 
-        def _assign_step_out(step_out: torch.Tensor | tuple[torch.Tensor, ...]) -> None:
+        trajectory_run = _begin_trajectory_run(trajectory)
+
+        def _record_trajectory(t: torch.Tensor | None) -> None:
+            _record_trajectory_step(trajectory_run, t, latents, action_latents, sound_latents)
+
+        def _assign_step_out(step_out: torch.Tensor | tuple[torch.Tensor, ...], t: torch.Tensor) -> None:
             nonlocal latents, action_latents, sound_latents
             if action_latents is None and sound_latents is None:
                 # Both _step branches resolve AsyncLatents before returning.
                 assert isinstance(step_out, torch.Tensor)
                 latents = step_out
-                return
-            if not isinstance(step_out, tuple):
-                raise ValueError("Cosmos3 multimodal diffusion step returned a non-tuple result.")
-            latents = step_out[0]
-            idx = 1
-            if action_latents is not None:
-                action_latents = step_out[idx]
-                idx += 1
-            if sound_latents is not None:
-                sound_latents = step_out[idx]
+            else:
+                if not isinstance(step_out, tuple):
+                    raise ValueError("Cosmos3 multimodal diffusion step returned a non-tuple result.")
+                latents = step_out[0]
+                idx = 1
+                if action_latents is not None:
+                    action_latents = step_out[idx]
+                    idx += 1
+                if sound_latents is not None:
+                    sound_latents = step_out[idx]
+            _record_trajectory(t)
+
+        _record_trajectory(None)
 
         try:
             if cfg_parallel:
@@ -3413,7 +3753,7 @@ class Cosmos3OmniDiffusersPipeline(
                     )
                     if kv_state is not None:
                         self._kv_capture_und(kv_state, is_negative=cfg_rank_is_negative)
-                    _assign_step_out(_step(noise_pred, t, latents, action_latents, sound_latents))
+                    _assign_step_out(_step(noise_pred, t, latents, action_latents, sound_latents), t)
 
             elif do_cfg:
                 cond_cache: tuple = (None, None)
@@ -3482,7 +3822,7 @@ class Cosmos3OmniDiffusersPipeline(
                     else:
                         noise_pred = noise_cond
 
-                    _assign_step_out(_step(noise_pred, t, latents, action_latents, sound_latents))
+                    _assign_step_out(_step(noise_pred, t, latents, action_latents, sound_latents), t)
 
             else:
                 # No CFG: a single cond branch per step. Bespoke (state None) keeps
@@ -3505,7 +3845,7 @@ class Cosmos3OmniDiffusersPipeline(
                     )
                     if kv_state is not None:
                         self._kv_capture_und(kv_state, is_negative=False)
-                    _assign_step_out(_step(noise_pred, t, latents, action_latents, sound_latents))
+                    _assign_step_out(_step(noise_pred, t, latents, action_latents, sound_latents), t)
         finally:
             # Conditioning is request-local and no longer needed by VAE decode.
             # Dropping session state alone leaves these transformer aliases live.
@@ -3549,14 +3889,10 @@ class Cosmos3OmniDiffusersPipeline(
         target_video: torch.Tensor,
         current_conditional_frames: int,
         generator: torch.Generator,
+        latents: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         condition_latents = self._encode_video_tensor(target_video)
-        noise = randn_tensor(
-            condition_latents.shape,
-            generator=generator,
-            device=self.device,
-            dtype=self.sampling_dtype,
-        )
+        noise = self._initial_noise(tuple(condition_latents.shape), generator, latents)
         condition_mask = torch.zeros(
             1,
             1,
@@ -3697,6 +4033,7 @@ class Cosmos3OmniDiffusersPipeline(
         normalize_cfg: bool = False,
         open_guidance_interval: bool = False,
         text_cfg_below_one: bool = False,
+        trajectory: dict[str, list] | None = None,
     ) -> torch.Tensor:
         if getattr(self, "_use_session_state", False):
             raise NotImplementedError(
@@ -3712,11 +4049,17 @@ class Cosmos3OmniDiffusersPipeline(
             lo, hi = interval
             return lo < t_scalar < hi if open_guidance_interval else lo <= t_scalar <= hi
 
+        self._set_generation_tokens(latents)
         self.transformer.reset_cache()
         self._cosmos3_branch_caches = {}
+        trajectory_run = _begin_trajectory_run(trajectory)
+        _record_trajectory_step(trajectory_run, None, latents)
         try:
             for step_index, t in enumerate(self.progress_bar(timesteps)):
                 self._set_denoise_step_metadata(step_index, timesteps, self.scheduler)
+                if self._transfer_schedule is not None:
+                    layout = self._transfer_schedule.layout_for_step(step_index, len(timesteps))
+                    set_forward_context_attention_layout(layout)
                 self._set_mixed_precision_step(step_index, len(timesteps))
                 timestep = t.unsqueeze(0)
                 step_guidance = guidance_scale if _active_at(t, guidance_interval) else 1.0
@@ -3846,7 +4189,10 @@ class Cosmos3OmniDiffusersPipeline(
                 )[0]
                 del noise_pred
                 latents = self._apply_transfer_condition(latents, velocity_mask, condition_latents, shared_kwargs)
+                _record_trajectory_step(trajectory_run, t, latents)
         finally:
+            if self._transfer_schedule is not None:
+                set_forward_context_attention_layout(None)
             # Transfer runs to completion here. The solver's previous samples
             # must not overlap VAE decoding (also release them on failure).
             if isinstance(self.scheduler, FlowUniPCMultistepScheduler):
@@ -4037,6 +4383,11 @@ class Cosmos3OmniDiffusersPipeline(
             aspect_ratio_override=transfer_aspect_ratio,
         )
 
+        # Caller-supplied initial noise: one tensor per chunk, stacked in chunk order.
+        chunk_noise = self._per_draw_request_latents(sp.latents, num_chunks, f"transfer in {num_chunks} chunk(s)")
+
+        # One recorded denoising loop per chunk, concatenated in chunk order.
+        trajectory = self._new_trajectory(sp)
         output_chunks: list[torch.Tensor] = []
         control_chunks_per_hint: dict[str, list[torch.Tensor]] = {key: [] for key in per_hint_frames}
         previous_output: torch.Tensor | None = None
@@ -4104,6 +4455,7 @@ class Cosmos3OmniDiffusersPipeline(
                 target_norm,
                 current_conditional_frames,
                 generator,
+                latents=chunk_noise[chunk_id],
             )
             video_shape = (latents.shape[2], latents.shape[3], latents.shape[4])
             shared_kwargs = dict(
@@ -4134,6 +4486,7 @@ class Cosmos3OmniDiffusersPipeline(
                 velocity_mask=velocity_mask,
                 condition_latents=condition_latents,
                 generator=generator,
+                trajectory=trajectory,
             )
             output_video = self._decode_latents(latents).clamp(-1, 1)
             if chunk_id + 1 < num_chunks:
@@ -4177,16 +4530,19 @@ class Cosmos3OmniDiffusersPipeline(
             full_output = torch.cat([normalized_input.to(full_output), full_output], dim=-1)
 
         return DiffusionOutput(
-            output={
-                "payload": {"video": full_output},
-                "metadata": {
-                    "transfer": {
-                        "controls": full_controls,
-                        "hints": list(per_hint_frames),
+            output=_with_trajectory(
+                {
+                    "payload": {"video": full_output},
+                    "metadata": {
+                        "transfer": {
+                            "controls": full_controls,
+                            "hints": list(per_hint_frames),
+                        },
+                        "video": {"fps": frame_rate},
                     },
-                    "video": {"fps": frame_rate},
                 },
-            },
+                trajectory,
+            ),
             stage_durations=self.stage_durations if hasattr(self, "stage_durations") else None,
         )
 
@@ -4206,6 +4562,7 @@ class Cosmos3OmniDiffusersPipeline(
         sp = req.sampling_params
         robolab_inputs = self._build_robolab_policy_inputs(sp, prompt_data, getattr(req, "request_id", None))
         if robolab_inputs is not None:
+            self._check_request_noise(sp, sound_enabled=False, action_enabled=True)
             return self._forward_robolab_policy(
                 sp,
                 robolab_inputs,
@@ -4284,6 +4641,7 @@ class Cosmos3OmniDiffusersPipeline(
                 raise ValueError("Cosmos3 transfer inference accepts video inputs or control_path values, not images.")
             if transfer_video_tensor is None and video_tensor is not None:
                 transfer_video_tensor = video_tensor
+            self._check_request_noise(sp, sound_enabled=False, action_enabled=False)
             return self._forward_transfer(
                 prompt=prompt,
                 negative_prompt=negative_prompt,
@@ -4418,6 +4776,21 @@ class Cosmos3OmniDiffusersPipeline(
         if generator is None:
             generator = torch.Generator(device=self.device).manual_seed(seed)
 
+        # Caller-supplied initial noise, one tensor per generated stream
+        # (video, sound, action). Several images per prompt draw the video
+        # noise once per image; the caller stacks those along the first dim.
+        self._check_request_noise(sp, sound_enabled=sound_enabled, action_enabled=action_enabled)
+        if is_t2i and batch_size > 1:
+            image_noise = self._per_draw_request_latents(sp.latents, batch_size, f"num_outputs_per_prompt={batch_size}")
+            request_latents = image_noise[0]
+        else:
+            image_noise = [sp.latents]
+            request_latents = sp.latents
+
+        # Denoising trajectory of every generated stream; one recorded loop per
+        # serially generated image, one batch row per image generated together.
+        trajectory = self._new_trajectory(sp)
+
         # --- Format prompts & tokenize (B=1; shared by every T2I output when
         # num_outputs_per_prompt > 1) ---
         cond_ids, cond_mask, uncond_ids, uncond_mask = self._format_and_tokenize_prompts(
@@ -4479,6 +4852,7 @@ class Cosmos3OmniDiffusersPipeline(
                 sp=sp,
                 clean_action=clean_action,
                 condition_indexes=action_condition_indexes,
+                latents=sp.action_latents,
             )
             action_latents, action_velocity_mask, action_condition_latents, raw_action_dim = action_prepared
             action_offset = action_start_frame_offset(action_mode, action_chunk_size, num_frames)
@@ -4491,6 +4865,7 @@ class Cosmos3OmniDiffusersPipeline(
                 width,
                 num_frames,
                 generator,
+                latents=request_latents,
             )
             image_latent = condition_latents[:, :, 0:1]
         elif is_v2v:
@@ -4508,6 +4883,7 @@ class Cosmos3OmniDiffusersPipeline(
                 num_frames,
                 generator,
                 condition_frame_indexes_vision,
+                latents=request_latents,
             )
             image_latent = None
         elif image_tensor is not None and not is_t2i:
@@ -4517,10 +4893,11 @@ class Cosmos3OmniDiffusersPipeline(
                 width,
                 num_frames,
                 generator,
+                latents=request_latents,
             )
             condition_latents = None
         else:
-            latents = self._prepare_latents(height, width, num_frames, generator)
+            latents = self._prepare_latents(height, width, num_frames, generator, latents=request_latents)
             velocity_mask = None
             image_latent = None
             condition_latents = None
@@ -4539,6 +4916,7 @@ class Cosmos3OmniDiffusersPipeline(
                 target_audio_samples,
                 generator,
                 sp_video_shape=video_shape,
+                latents=sp.audio_latents,
             )
 
         # --- Denoising loop ---
@@ -4581,6 +4959,7 @@ class Cosmos3OmniDiffusersPipeline(
                 scheduler=scheduler,
                 session_id=getattr(req, "request_id", None),
                 generator=generator,
+                trajectory=trajectory,
             )
 
         if is_t2i and batch_size > 1 and self._can_batch_t2i_outputs():
@@ -4589,16 +4968,16 @@ class Cosmos3OmniDiffusersPipeline(
             # from the same generator, matching the serial loop's draws. The
             # transformer broadcasts the batch-1 UND text K/V to B=N.
             samples = [latents]
-            for _ in range(batch_size - 1):
-                samples.append(self._prepare_latents(height, width, num_frames, generator))
+            for index in range(1, batch_size):
+                samples.append(self._prepare_latents(height, width, num_frames, generator, latents=image_noise[index]))
             latents = _run_diffusion(torch.cat(samples, dim=0))
         elif is_t2i and batch_size > 1:
             # Serial fallback: re-run the full diffusion loop per output,
             # drawing each latent just before its loop so stochastic
             # schedulers keep the generator order.
             samples = [_run_diffusion(latents)]
-            for _ in range(batch_size - 1):
-                next_latents = self._prepare_latents(height, width, num_frames, generator)
+            for index in range(1, batch_size):
+                next_latents = self._prepare_latents(height, width, num_frames, generator, latents=image_noise[index])
                 samples.append(_run_diffusion(next_latents))
             latents = torch.cat(samples, dim=0)
         else:
@@ -4633,7 +5012,9 @@ class Cosmos3OmniDiffusersPipeline(
                 logger.info("Sound tokenizer decoded in %.2fs", time.time() - sound_decode_start)
                 logger.info("Total pipeline time: %.2fs", time.time() - pipeline_start)
             return DiffusionOutput(
-                output={"video": video, "audio": audio, "audio_sample_rate": sound_sample_rate},
+                output=_with_trajectory(
+                    {"video": video, "audio": audio, "audio_sample_rate": sound_sample_rate}, trajectory
+                ),
                 stage_durations=self.stage_durations if hasattr(self, "stage_durations") else None,
             )
 
@@ -4642,19 +5023,22 @@ class Cosmos3OmniDiffusersPipeline(
                 raise ValueError("Cosmos3 action generation finished without action latents.")
             action = action_latents[:, :, :raw_action_dim].detach().cpu()
             return DiffusionOutput(
-                output={
-                    "payload": {
-                        "video": video,
-                        "actions": action,
-                    },
-                    "metadata": {
-                        "actions": {
-                            "raw_action_dim": raw_action_dim,
-                            "action_mode": action_mode,
-                            "domain_id": domain_id,
+                output=_with_trajectory(
+                    {
+                        "payload": {
+                            "video": video,
+                            "actions": action,
+                        },
+                        "metadata": {
+                            "actions": {
+                                "raw_action_dim": raw_action_dim,
+                                "action_mode": action_mode,
+                                "domain_id": domain_id,
+                            },
                         },
                     },
-                },
+                    trajectory,
+                ),
                 stage_durations=self.stage_durations if hasattr(self, "stage_durations") else None,
             )
 
@@ -4663,4 +5047,5 @@ class Cosmos3OmniDiffusersPipeline(
             od_config=self.od_config,
             sampling_params=sp,
             stage_durations=self.stage_durations if hasattr(self, "stage_durations") else None,
+            trajectory=trajectory,
         )

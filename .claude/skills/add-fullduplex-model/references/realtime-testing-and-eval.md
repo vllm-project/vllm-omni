@@ -77,7 +77,7 @@ Repo pre-commit gotchas on new duplex files (`pre-commit run --files ...`, `git 
 
 ### L2–L4: Live GPU E2E (`pytest.mark.omni` + `@hardware_test`)
 
-References: `tests/e2e/online_serving/test_haru_duplex.py`, `test_personaplex_duplex.py`, `test_nemotron_voicechat_duplex.py`, `test_minicpmo_4_5_duplex.py`, `test_qwen3_omni_duplex_tools.py`.
+References: `tests/e2e/online_serving/test_haru_duplex.py`, `test_personaplex_duplex.py`, `test_nemotron_voicechat_duplex.py`, `test_minicpmo_4_5_duplex.py`, `tests/entrypoints/openai_api/test_qwen3_omni_duplex_playback.py`.
 
 - **L2 (`core_model` + `omni` + `@hardware_test`)**: WebSocket `/v1/realtime?duplex=1` protocol smoke (`session.created` -> `session.updated` -> `session.closed`, zero errors).
 - **L3 (`advanced_model` + `omni` + `@hardware_test`)**: Staggered live paced streaming up to the deploy config's `max_sessions` (assert finite non-silent audio amplitude + non-empty transcript, zero errors), continuous overlap during playback, admission rejection (`resource_exhausted`) at `max_sessions + 1`, and replacement admission after close without state leakage.
@@ -123,7 +123,7 @@ Before claiming a new full-duplex model is ready on GPU, collect fresh evidence 
 | `TypeError: forward() got an unexpected keyword argument 'model_intermediate_buffer'` during `_dummy_run` | MRv2 `OmniModelRunner._call_model()` passes `model_intermediate_buffer` via `self.model(**model_inputs)` | Add `**kwargs` (or `model_intermediate_buffer=None`) to `forward()` |
 | `KeyError` on `pipeline: <name>` before startup | Pipeline missing from `OMNI_PIPELINES` | Register `"<name>": YOUR_PIPELINE` in `vllm_omni/config/pipeline_registry.py` |
 | Startup raises `requires session_mode: turn or duplex` or `requires a deploy config with session_mode: duplex` | Duplex deploy YAML omitted `session_mode: duplex` (even if `default_session_mode` is set, `load_deploy_config()` defaults an omitted YAML field to `"turn"`) | Add explicit `session_mode: duplex` to the duplex deploy YAML (or inherited `base_config`) |
-| Startup raises `model_runner v2 supports session_mode 'turn' only` on downstream stage | Native MRv2 downstream stage (`input_sources` non-empty) missing `supports_duplex_mrv2=True` | Set `supports_duplex_mrv2=True` on that `StagePipelineConfig` once duplex MRv2 hand-off is implemented |
+| Startup raises `supports session_mode 'turn' only` on downstream stage | Native MRv2 downstream stage (`input_sources` non-empty) missing `supports_duplex_mrv2=True` | Set `supports_duplex_mrv2=True` on that `StagePipelineConfig` once duplex MRv2 hand-off is implemented |
 | Startup fails in `load_duplex_plugin` or `validate_duplex_plugin_sampling` | Missing `plugin_id` / `DuplexDataPlane`, or `configure_sampling_params()` returned wrong length/type | Subclass `DuplexModelPlugin` + `DuplexDataPlane`, return `tuple` of cloned `SamplingParams` matching `len(defaults)` |
 | Startup fails in `validate_duplex_replica_policy` | `replica_policy: least_sessions` with `max_sessions_per_replica > 1` while `supports_multi_session_same_replica` is `False` | Set `supports_multi_session_same_replica = max_sessions > 1` only when single-replica isolation is verified (otherwise keep `max_sessions_per_replica: 1`) |
 | Startup warmup or silence continuation fails `decode_pcm_f32le_payload` | Plugin inherited default `16000` samples / `16000 Hz` silence unit | Override `silence_continuation_samples` and `silence_continuation_sample_rate_hz` on your plugin |
