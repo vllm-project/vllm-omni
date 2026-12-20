@@ -187,15 +187,13 @@ def latent_guide_args(
     audio_tail: torch.Tensor,
     *,
     timeline_guide: bool = False,
-    frame_index: int = 0,
 ) -> dict[str, Any]:
-    """Add clean video/audio latents covering the window's overlap frames at ``frame_index``.
+    """Add clean video/audio tail latents covering the window's first overlap frames.
 
     ``video_tail`` is ``[1, C, overlap_v, H, W]`` on the target canvas and
-    ``audio_tail`` is ``[2, C, overlap_audio_t]``. Without ``timeline_guide``
-    they are appended as the final ``latent_guide`` reference block (Ref2VA
-    windows, frame 0 only); with it they are prepended as an AV timeline guide
-    at ``frame_index``, which packs ahead of references.
+    ``audio_tail`` is ``[2, C, overlap_audio_t]``. Ref2VA appends them as the
+    final ``latent_guide`` reference block; other tasks prepend a frame-0 AV
+    timeline guide, which shares that origin and packs ahead of references.
     """
     overlap_v, overlap_audio_t = int(video_tail.shape[2]), int(audio_tail.shape[-1])
     if tuple(video_tail.shape[-2:]) != (kwargs["latent_h"], kwargs["latent_w"]):
@@ -204,7 +202,7 @@ def latent_guide_args(
     guide_audio = minimax_h3_pack_audio_latent(audio_tail)
     shape = (overlap_v, kwargs["latent_h"], kwargs["latent_w"])
     if timeline_guide:
-        block = {"kind": "video_audio", "frame_index": frame_index, "ref_audio_t": overlap_audio_t}
+        block = {"kind": "video_audio", "frame_index": 0, "ref_audio_t": overlap_audio_t}
         return {
             "guide_blocks": [
                 {**block, "latent_t": overlap_v, "latent_h": shape[1], "latent_w": shape[2]},
@@ -313,9 +311,8 @@ def window_args(
     """Denoise arguments for one window: global AV clock, window lengths and any tail guide."""
     frames = window.end - window.start
     if suffix is not None:
-        guide = latent_guide_args(
-            kwargs, suffix.video, suffix.audio, timeline_guide=True, frame_index=frames - suffix.overlap_frames
-        )
+        guide = latent_guide_args(kwargs, suffix.video, suffix.audio, timeline_guide=True)
+        guide["guide_blocks"][0]["frame_index"] = frames - suffix.overlap_frames
         kwargs = {**kwargs, **guide}
     args = {
         **kwargs,
