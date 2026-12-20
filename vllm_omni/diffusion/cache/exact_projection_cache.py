@@ -11,6 +11,7 @@ from collections.abc import Callable
 from typing import Any
 
 import torch
+import torch.distributed
 from torch import nn
 from torch.nn.modules import module as module_hooks
 

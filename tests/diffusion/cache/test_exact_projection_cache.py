@@ -232,13 +232,17 @@ def test_tp_vote_uses_cpu_group_with_explicit_cpu_device(monkeypatch, mocker):
     cpu_group = object()
     device_all_reduce = mocker.Mock(side_effect=AssertionError("must not use device all_reduce"))
 
-    observed_devices = []
-    observed_groups = []
-    outcomes = iter([1, 2])
+    observed_devices: list[str] = []
+    observed_groups: list[object] = []
+    observed_dtypes: list[torch.dtype] = []
+    observed_inputs: list[list[int]] = []
+    outcomes = iter([1, 2, 0])
 
-    def fake_dist_all_reduce(tensor, group=None):
+    def fake_dist_all_reduce(tensor: torch.Tensor, group: object = None) -> None:
         observed_devices.append(tensor.device.type)
         observed_groups.append(group)
+        observed_dtypes.append(tensor.dtype)
+        observed_inputs.append(tensor.tolist())
         tensor.fill_(next(outcomes))
 
     with torch.no_grad():
@@ -256,9 +260,13 @@ def test_tp_vote_uses_cpu_group_with_explicit_cpu_device(monkeypatch, mocker):
             assert compute.call_count == 2
             cache.project("a", linear, x, compute)
             assert compute.call_count == 2
+            cache.project("b", linear, x, compute)
+            assert compute.call_count == 3
 
-    assert observed_devices == ["cpu", "cpu"]
-    assert observed_groups == [cpu_group, cpu_group]
+    assert observed_devices == ["cpu", "cpu", "cpu"]
+    assert observed_groups == [cpu_group, cpu_group, cpu_group]
+    assert observed_dtypes == [torch.int32, torch.int32, torch.int32]
+    assert observed_inputs == [[1], [1], [0]]
     device_all_reduce.assert_not_called()
 
 
