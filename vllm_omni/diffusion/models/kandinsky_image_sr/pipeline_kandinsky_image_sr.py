@@ -236,7 +236,7 @@ class KandinskyImageSRPipeline(
     def _autocast(self, device: torch.device) -> AbstractContextManager[Any]:
         dtype = next(self.vae.parameters()).dtype
         if device.type == "cuda" and dtype in (torch.float16, torch.bfloat16):
-            return torch.autocast(device_type="cuda", dtype=dtype)
+            return torch.autocast(device_type=device.type, dtype=dtype)
         return nullcontext()
 
     def _encode(self, pixels: Tensor) -> Tensor:
