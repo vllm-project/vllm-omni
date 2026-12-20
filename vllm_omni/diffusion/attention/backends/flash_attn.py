@@ -1862,24 +1862,19 @@ class FlashAttentionImpl(AttentionImpl[AttentionMetadata]):
 
         batch, seq_q, num_heads, head_dim = query.shape
         seq_k = key.shape[1]
-        # Match AscendLaserAttention.is_supported_shape: self-attn >= 4000,
-        # cross-attn in [118404, 119056].
         if seq_q == seq_k:
             if seq_q < 4000:
                 return None
         elif not (118404 <= seq_q <= 119056 and 118404 <= seq_k <= 119056):
             return None
 
-        # Only enter the reusable-buffer path when it avoids scaling copies or
-        # 256-alignment padding allocations; otherwise mindiesd's direct view is
-        # already zero-pad and avoids an extra buffer copy.
         if input_scale <= 1.0 and seq_q % 256 == 0 and seq_k % 256 == 0:
             return None
 
         try:
             from mindiesd.layers import _custom_ops as mindie_ops
             from mindiesd.utils.get_platform import is_a5_device
-        except Exception:
+        except ImportError:
             return None
         if is_a5_device():
             return None
