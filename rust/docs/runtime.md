@@ -87,11 +87,14 @@ received the first submission until the request binding is released.
 A replica number alone cannot establish ownership after a worker restart.
 Before sending an update, text append or queued interaction, the pool checks
 the bound client. A mismatch fails the current request and removes the
-stale route. Aborts skip replacement clients and still collect local output.
+stale route. This failure clears local processor state without returning
+partial output. An explicit abort can still collect available partial output
+before cleanup. It skips any replica whose client changed, even while
+waiting for another replica in the same batch.
 
 One send ticket covers all children of a parallel sample request.
-If the parent is released or its
-client is replaced, the pool stops sending further children. Before reporting
+If the parent is released or its client is replaced, the pool stops
+sending further children. Before reporting
 success for a current submission, the pool checks that the original client
 still occupies the slot. A late success from a displaced client fails that
 submission without sending an abort to its replacement. A rejected or

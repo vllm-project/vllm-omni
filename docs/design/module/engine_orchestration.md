@@ -196,12 +196,10 @@ event goes only to the client that accepted the generation. The pool checks
 that client's identity before sending the event, even if the replica number
 is unchanged. A request without a binding rejects the event and never selects
 a new replica. `StagePool` tracks interaction and update calls separately.
-Finishing one call leaves the other call's ownership check intact. A rejected event yields a nonfatal `ErrorMessage`
-tagged with its `event_id`. If the generation's worker is lost (the slot is
-empty, its client was replaced before or during dispatch, or the client is
-dead), the request fails once through the owner-guarded dispatch path. The
-replacement client receives no abort, and a newer registration of the same ID
-is unaffected.
+A rejected event yields a nonfatal `ErrorMessage` tagged with its `event_id`.
+If the worker disappears or its client changes before or during dispatch,
+the orchestrator fails the current request once. The replacement client
+receives no abort, and a newer registration of the same ID is unaffected.
 
 ## Stage-0 multimodal preprocessing caches
 
