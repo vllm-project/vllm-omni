@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
-"""CUDA checks for Qwen-Image 2.1 RGBA postprocessing."""
+"""GPU checks for Qwen-Image 2.1 RGBA postprocessing."""
 
 import json
 from types import SimpleNamespace
@@ -17,7 +17,7 @@ from vllm_omni.diffusion.models.qwen_image_21.pipeline_qwen_image_21 import get_
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion]
 
 
-@hardware_test(res={"cuda": "L4"}, num_cards=1)
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
 @torch.inference_mode()
 def test_qwen21_bf16_postprocess_rgba(tmp_path):
     vae_dir = tmp_path / "vae"
@@ -25,6 +25,11 @@ def test_qwen21_bf16_postprocess_rgba(tmp_path):
     (vae_dir / "config.json").write_text(json.dumps({"temperal_downsample": [False] * 4}))
     process = get_qwen_image_21_post_process_func(SimpleNamespace(model=str(tmp_path)))
     ref = VaeImageProcessor(vae_scale_factor=16)
+    probe = torch.tensor([-2.0, 0.0, 0.5, 2.0], dtype=torch.bfloat16, device=DEVICE_TYPE).view(1, 4, 1, 1)
+    (pixel,) = process(probe)
+    assert pixel.mode == "RGBA"
+    assert pixel.getpixel((0, 0)) == (0, 128, 191, 255)
+
     # Exercise every finite BF16 input, including rounding ties and clipping.
     values = torch.arange(65536, dtype=torch.int32).to(torch.int16).view(torch.bfloat16).nan_to_num()
     images = values.view(2, 4, 64, 128).to(DEVICE_TYPE)

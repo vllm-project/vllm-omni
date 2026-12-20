@@ -65,7 +65,7 @@ def _required_managed_blocks(
     capacity: int,
     *,
     num_local_kv_branches: int,
-    segmented: SegmentedStaging | None,
+    segmented: ARDiffusionSegmentedKVSpec | None,
     block_size: int,
     resident_frames: int,
     blocks_per_frame: int,
@@ -586,7 +586,7 @@ class ARDiffusionKVCache(KVCacheLifecycle[ARDiffusionRequestAdapter]):
             if segmented is None:
                 raise
             error = exc
-        if segmented is not None and not self._agree_staging_allocation(error is None):
+        if segmented is not None and not self.agree_segmented_allocation(error is None):
             self._kv_pools.clear()
             self._k_pools.clear()
             self._v_pools.clear()
@@ -629,6 +629,10 @@ class ARDiffusionKVCache(KVCacheLifecycle[ARDiffusionRequestAdapter]):
             layers.append(pair)
         return layers
 
+    def agree_segmented_allocation(self, successful: bool) -> bool:
+        """Return whether every sequence-parallel rank admitted the allocation."""
+        return self._agree_staging_allocation(successful)
+
     def ensure_segmented_staging(self, kv_branch: str, tokens: int) -> None:
         """Grow unpinned conditioning storage outside capture after admission.
 
@@ -655,7 +659,7 @@ class ARDiffusionKVCache(KVCacheLifecycle[ARDiffusionRequestAdapter]):
         fits = self.memory_budget_bytes + delta_bytes <= self.available_memory_bytes
         if self.device.type != "cpu":
             fits = fits and new_bytes <= current_omni_platform.get_free_memory(self.device)
-        if not self._agree_staging_allocation(fits):
+        if not self.agree_segmented_allocation(fits):
             raise RuntimeError("AR-Diffusion memory budget cannot fit expanded segmented KV staging")
         replacement = None
         error: Exception | None = None
@@ -663,7 +667,7 @@ class ARDiffusionKVCache(KVCacheLifecycle[ARDiffusionRequestAdapter]):
             replacement = self._allocate_segmented_staging(new_capacity)
         except Exception as exc:
             error = exc
-        if not self._agree_staging_allocation(error is None):
+        if not self.agree_segmented_allocation(error is None):
             del replacement
             raise RuntimeError("AR-Diffusion segmented KV staging allocation failed on a worker") from error
         assert replacement is not None
