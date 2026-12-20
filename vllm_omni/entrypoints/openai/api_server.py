@@ -2137,6 +2137,12 @@ async def realtime_websocket(websocket: WebSocket):
         await Ming3RealtimeConnection(websocket, chat).handle_connection()
         return
 
+    from vllm_omni.model_executor.models.sophon_realtime_v2 import connection as sophon_realtime_v2
+
+    if chat is not None and sophon_realtime_v2.serves(chat):
+        await sophon_realtime_v2.SophonRealtimeV2Connection(websocket, chat).handle_connection()
+        return
+
     realtime_handler = getattr(websocket.app.state, "openai_realtime_handler", None)
     if realtime_handler is None:
         await _reject_unavailable_realtime_websocket(websocket)

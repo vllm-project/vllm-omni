@@ -635,6 +635,12 @@ _OMNI_MODELS = {
         "acoustic",
         "AceMusicFlashAcousticForConditionalGeneration",
     ),
+    ## Sophon-Realtime v2 (full-duplex speech; DuplexJev thinker -> Qwen3-TTS talker)
+    "DuplexJevVision35ForConditionalGeneration": (
+        "sophon_realtime_v2",
+        "thinker",
+        "DuplexJevVision35ForConditionalGeneration",
+    ),
 }
 
 
