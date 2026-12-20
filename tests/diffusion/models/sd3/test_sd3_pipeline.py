@@ -9,6 +9,7 @@ import sys
 from contextlib import nullcontext
 from types import SimpleNamespace
 
+import msgspec
 import pytest
 import torch
 from diffusers.schedulers.scheduling_flow_match_euler_discrete import FlowMatchEulerDiscreteScheduler
@@ -649,6 +650,20 @@ def test_snapshot_execution_profile_is_checked_before_tensor_decode(monkeypatch,
     monkeypatch.setattr("vllm_omni.diffusion.models.sd3.step_state._StateDecoder.decode", fail_decode)
     with pytest.raises(ValueError, match="quantized" if different == "quantized" else "execution profile"):
         pipeline.restore_step_state(payload, policy_ref="stable", max_bytes=1 << 20)
+
+
+def test_snapshot_requires_explicit_format():
+    pipeline = _make_step_sd3_pipeline()
+    request = _make_step_sd3_requests(1.0)[0]
+    state = StepRequestState(request_id=request.request_id, sampling=request.sampling_params, prompt=request.prompt)
+    pipeline.prepare_encode(state)
+    payload = pipeline.export_step_state(state, policy_ref="stable", max_bytes=1 << 20)
+    envelope = msgspec.msgpack.decode(payload)
+    assert envelope.pop("format") == "sd3-state-v2"
+    unversioned = msgspec.msgpack.encode(envelope)
+    for decode in (pipeline.step_request_from_snapshot, pipeline.restore_step_state):
+        with pytest.raises(ValueError, match="format"):
+            decode(unversioned, policy_ref="stable", max_bytes=1 << 20)
 
 
 def _make_snapshot_worker(rank=0):
