@@ -174,13 +174,21 @@ def test_runtime_adapter_round_trip_preserves_installed_factors(monkeypatch, ran
     with pytest.raises(ValueError, match="byte budget"):
         target.restore_runtime_adapter(payload, max_bytes=len(payload) - 1)
     assert not target.list_adapters()
+    envelope = manager_mod.msgspec.msgpack.decode(payload)
+    assert envelope.pop("format") == "runtime-lora-v1"
+    with pytest.raises(ValueError, match="format"):
+        target.restore_runtime_adapter(manager_mod.msgspec.msgpack.encode(envelope), max_bytes=4096)
+
     assert target.restore_runtime_adapter(payload, max_bytes=4096)
     assert target.restore_runtime_adapter(payload, max_bytes=4096)
     assert target.runtime_adapter_fingerprint(7) == expected
 
     snapshot = manager_mod.msgspec.msgpack.decode(payload, type=manager_mod._RuntimeAdapterSnapshot)
+    damaged = manager_mod.msgspec.structs.replace(snapshot, factors=manager_mod.msgspec.msgpack.encode([]))
+    with pytest.raises(ValueError, match="factor"):
+        target.restore_runtime_adapter(manager_mod.msgspec.msgpack.encode(damaged), max_bytes=4096)
     invalid = manager_mod.msgspec.msgpack.encode(
-        manager_mod._RuntimeAdapterSnapshot(8, max(target._VALID_MAX_RANKS) + 1, snapshot.fingerprint, snapshot.factors)
+        manager_mod.msgspec.structs.replace(snapshot, adapter_id=8, rank=max(target._VALID_MAX_RANKS) + 1)
     )
     with pytest.raises(ValueError, match="rank"):
         target.restore_runtime_adapter(invalid, max_bytes=4096)
@@ -246,9 +254,7 @@ def test_runtime_adapter_round_trip_preserves_installed_factors(monkeypatch, ran
     make_wrapper.assert_not_called()
     target.max_cached_adapters = 2
     assert target.restore_runtime_adapter(
-        manager_mod.msgspec.msgpack.encode(
-            manager_mod._RuntimeAdapterSnapshot(9, snapshot.rank, snapshot.fingerprint, snapshot.factors)
-        ),
+        manager_mod.msgspec.msgpack.encode(manager_mod.msgspec.structs.replace(snapshot, adapter_id=9)),
         max_bytes=4096,
     )
     assert target.restore_runtime_adapter(target.export_runtime_adapter(7, max_bytes=4096), max_bytes=4096)
@@ -263,7 +269,7 @@ def test_restore_rejects_malformed_factors(factors):
     from vllm_omni.lora.manager import _RuntimeAdapterSnapshot
 
     target = DiffusionLoRAManager(_DummyPipeline(), torch.device("cpu"), torch.float32)
-    snapshot = _RuntimeAdapterSnapshot(7, 1, b"", msgspec.msgpack.encode(factors))
+    snapshot = _RuntimeAdapterSnapshot(7, 1, b"", msgspec.msgpack.encode(factors), "runtime-lora-v1")
     with pytest.raises(ValueError, match="factor"):
         target.restore_runtime_adapter(msgspec.msgpack.encode(snapshot), max_bytes=4096)
     assert not target.list_adapters()
