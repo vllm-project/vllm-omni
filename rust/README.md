@@ -74,6 +74,16 @@ the differential scenarios, a deliberate routing divergence and two subscribers
 connected to the same Python Coordinator. An optional single-host GPU check
 observes a running Python orchestrator and compares its actions with Rust.
 
+The two-stage TraceV1 adapter uses the same stage graph, forwarding,
+completion and replica-loss policies as live routing. The trace supplies
+its own snapshot order, replica placements and abort replies. It cannot
+exercise the engine queues. The [live differential tests](python/tests/test_live_trace.py)
+drive the Python and native request and output loops against the same
+in-memory stage operations and compare the ordered results. They cover
+a three-stage stream, ID reuse after abort and a new duplex turn during
+a forward. Negative controls perturb live decisions to check that
+the comparison detects a difference.
+
 ## Where to review
 
 - [Replay contract and assumptions](docs/prototype-contract.md)
@@ -85,7 +95,7 @@ observes a running Python orchestrator and compares its actions with Rust.
 ## Limits
 
 The harness runs selected pinned Python methods with stand-ins for the surrounding
-engine. It does not measure inference performance. Allowing Rust to execute actions needs separate review and distributed inference evidence. See the [opt-in local capture](tests/inference/README.md) for the narrower one-replica check. The subscriber observes freshness
+engine. It does not measure inference performance. The opt-in host is validated separately. Distributed rollout requires additional evidence. See the [opt-in local capture](tests/inference/README.md) for the narrower one-replica check. The subscriber observes freshness
 at receive time. A future service must continuously poll and rebuild its subscriber
 after prolonged stalls. A local digest or receipt counter cannot detect publisher
 restarts or order two publishers.

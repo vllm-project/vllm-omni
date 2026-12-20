@@ -4,10 +4,28 @@ on:
     branches: [main]
     paths:
       - 'rust/**'
+      - 'vllm_omni/_rust_control.py'
+      - 'vllm_omni/engine/*orchestrator*.py'
+      - 'vllm_omni/engine/_native_*.py'
+      - 'vllm_omni/engine/_python_graph_policy.py'
+      - 'vllm_omni/engine/stage_pool.py'
+      - 'vllm_omni/engine/shared_request_queue.py'
+      - 'vllm_omni/engine/messages.py'
+      - 'vllm_omni/engine/duplex/**'
+      - 'vllm_omni/distributed/omni_coordinator/**'
       - '.github/workflows/rust-control-plane.yml'
   pull_request:
     paths:
       - 'rust/**'
+      - 'vllm_omni/_rust_control.py'
+      - 'vllm_omni/engine/*orchestrator*.py'
+      - 'vllm_omni/engine/_native_*.py'
+      - 'vllm_omni/engine/_python_graph_policy.py'
+      - 'vllm_omni/engine/stage_pool.py'
+      - 'vllm_omni/engine/shared_request_queue.py'
+      - 'vllm_omni/engine/messages.py'
+      - 'vllm_omni/engine/duplex/**'
+      - 'vllm_omni/distributed/omni_coordinator/**'
       - '.github/workflows/rust-control-plane.yml'
   workflow_dispatch:
 permissions:
@@ -31,5 +49,5 @@ jobs:
           scripts/fetch-reference.sh "$RUNNER_TEMP/omni"
       - name: Run acceptance suite
         run: OMNI_SRC="$RUNNER_TEMP/omni" scripts/check.sh
-      - name: Check native scheduler and wire bindings
+      - name: Check live scheduling decisions and wire bindings
         run: scripts/check-native.sh

@@ -3,6 +3,8 @@
 
 use std::collections::BTreeMap;
 
+use omni_wire_schema::legacy_json::{ReplicaInfo, ReplicaStatus};
+
 use crate::core::Stage;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -10,6 +12,16 @@ pub struct ReplicaView {
     pub stage_id: u32,
     pub input_addr: String,
     pub up: bool,
+}
+
+impl From<&ReplicaInfo> for ReplicaView {
+    fn from(info: &ReplicaInfo) -> Self {
+        Self {
+            stage_id: info.stage_id,
+            input_addr: info.input_addr.clone(),
+            up: info.status == ReplicaStatus::Up,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

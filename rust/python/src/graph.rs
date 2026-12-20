@@ -15,7 +15,7 @@ use pyo3::exceptions::PyValueError;
 use pyo3::intern;
 use pyo3::prelude::*;
 
-use crate::progress::stage_ids;
+use crate::progress::{stage_ids, StageIdSet};
 
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<GraphPolicy>()?;
@@ -69,11 +69,17 @@ fn graph_error(err: graph::GraphError) -> PyErr {
 /// Routing plan for one processed stage output.
 #[pyclass(frozen, module = "_omni_control")]
 pub struct GraphOutputPlan {
+    stage_id: StageId,
     plan: OutputPlan,
 }
 
 #[pymethods]
 impl GraphOutputPlan {
+    #[getter]
+    fn stage_id(&self) -> StageId {
+        self.stage_id
+    }
+
     #[getter]
     fn cfg_companion_ready(&self) -> bool {
         self.plan.cfg_companion_ready
@@ -185,8 +191,41 @@ impl GraphPolicy {
             pd_prefill_stage,
         };
         Ok(GraphOutputPlan {
+            stage_id,
             plan: graph::plan_stage_output(&progress(req_state)?, &event),
         })
+    }
+
+    /// Adds the stage marks of ``plan`` to ``req_state``. A registered state's
+    /// marks land in its Rust-owned progress.
+    #[staticmethod]
+    fn commit_stage_marks(
+        req_state: &Bound<'_, PyAny>,
+        plan: &Bound<'_, GraphOutputPlan>,
+    ) -> PyResult<()> {
+        let py = req_state.py();
+        let plan = plan.get();
+        let marks = [
+            (
+                plan.plan.mark_stage_finished,
+                intern!(py, "finished_stage_ids"),
+            ),
+            (
+                plan.plan.mark_final_output_finished,
+                intern!(py, "finished_final_output_stage_ids"),
+            ),
+        ];
+        for (mark, name) in marks {
+            if mark {
+                let field = req_state.getattr(name)?;
+                if let Ok(view) = field.cast::<StageIdSet>() {
+                    view.get().add(plan.stage_id);
+                } else {
+                    field.call_method1(intern!(py, "add"), (plan.stage_id,))?;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Returns ``skip``, ``defer_cfg`` or ``forward``. ``receives_async_chunks(stage)``
@@ -215,8 +254,19 @@ impl GraphPolicy {
             segment_finished,
             async_chunk,
         };
+        let py = req_state.py();
+        let state = RequestProgress {
+            final_stage_id: req_state
+                .getattr(intern!(py, "final_stage_id"))?
+                .extract()?,
+            skip_legacy_stage_forward: req_state
+                .getattr(intern!(py, "skip_legacy_stage_forward"))?
+                .is_truthy()?,
+            submitted_stage_ids: stage_ids(&req_state.getattr(intern!(py, "stage_submit_ts"))?)?,
+            ..session_flags(req_state)?
+        };
         let decision = graph::forward_decision(
-            &progress(req_state)?,
+            &state,
             &check,
             |stage| receives_async_chunks.call1((stage,))?.is_truthy(),
             || cfg_companions_pending.call0()?.is_truthy(),
@@ -262,7 +312,20 @@ impl GraphPolicy {
         has_pending: bool,
         request_finished: bool,
     ) -> PyResult<(bool, bool)> {
-        let plan = graph::plan_completion(&progress(req_state)?, has_pending, request_finished);
+        let py = req_state.py();
+        let mut state = RequestProgress {
+            session_owned: req_state
+                .getattr(intern!(py, "session_owned"))?
+                .is_truthy()?,
+            ..RequestProgress::default()
+        };
+        if has_pending {
+            state.submitted_stage_ids =
+                stage_ids(&req_state.getattr(intern!(py, "stage_submit_ts"))?)?;
+            state.finished_stage_ids =
+                stage_ids(&req_state.getattr(intern!(py, "finished_stage_ids"))?)?;
+        }
+        let plan = graph::plan_completion(&state, has_pending, request_finished);
         Ok((plan.flush_pending, plan.cleanup))
     }
 

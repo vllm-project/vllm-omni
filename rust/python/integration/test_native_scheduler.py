@@ -133,14 +133,14 @@ async def test_duplex_guard_invalid_on_reuse_or_new_fence(native_only):
     try:
         orch.ensure_request(context)
         state = orch.request_states[rid]
-        guard = orch._partial_forward_guard(state)
-        assert orch._partial_forward_current(state, guard)
+        guard = orch._capture_registration(state)
+        assert orch._registration_current(state, guard)
         orch.ensure_request(replace(context, fence=DuplexFence(duplex.SESSION_ID, epoch=1)))
         assert orch.request_states.owner(rid) == (duplex.SESSION_ID, 1, False)
-        assert not orch._partial_forward_current(state, guard)
-        guard = orch._partial_forward_guard(state)
+        assert not orch._registration_current(state, guard)
+        guard = orch._capture_registration(state)
         orch.request_states[rid] = orch.request_states.pop(rid)
-        assert not orch._partial_forward_current(state, guard)
+        assert not orch._registration_current(state, guard)
     finally:
         await orch.session_manager.shutdown()
 

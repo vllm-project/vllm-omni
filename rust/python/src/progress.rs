@@ -220,7 +220,7 @@ impl StageIdSet {
         Ok(self.copy(py)?.repr()?.to_string())
     }
 
-    fn add(&self, stage_id: StageId) {
+    pub(crate) fn add(&self, stage_id: StageId) {
         self.with(|set| set.insert(stage_id));
     }
 

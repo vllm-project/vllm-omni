@@ -20,6 +20,7 @@ primary_code_paths:
   - vllm_omni/engine/async_omni_engine.py
   - vllm_omni/engine/async_engine_utils.py
   - vllm_omni/engine/orchestrator.py
+  - vllm_omni/engine/_python_graph_policy.py
   - vllm_omni/engine/_native_orchestrator.py
   - vllm_omni/engine/_native_duplex_orchestrator.py
   - vllm_omni/engine/_native_requests.py
@@ -97,6 +98,13 @@ the asyncio tasks, queues, session actors and stage operations. A separate `OMNI
 controls how coordinator messages are projected onto the existing JSON
 transport. Both default to `python`. See `rust/docs/runtime.md` for the build,
 the precise boundaries and the differential tests.
+
+A single routing policy plans each output, including its stage marks,
+forwarding and completion. Stage submission can yield to cancellation
+or a new duplex turn. Both backends verify the original registration and
+session fence before binding a completed submit or scheduling a follow-up.
+The native request queue preserves the order of same-ID streaming updates
+and retries during an abort. Other requests can still make progress.
 
 ## Ownership boundary
 

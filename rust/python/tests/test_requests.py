@@ -705,6 +705,53 @@ def test_released_retry_and_its_followers_run_in_arrival_order():
     assert pending == []
 
 
+@pytest.mark.parametrize(
+    ("first", "second"),
+    [("streaming_update", "add_request"), ("add_request", "streaming_update")],
+    ids=["update-first", "retry-first"],
+)
+def test_latched_streaming_update_keeps_its_place_around_a_retry(first, second):
+    async def main():
+        host = LatchedHost(
+            [
+                _tagged(EngineQueueMessage, 0, first, request_id="r1"),
+                _tagged(EngineQueueMessage, 1, second, request_id="r1"),
+                _tagged(EngineQueueMessage, 2, "streaming_update", request_id="r1"),
+                _tagged(EngineQueueMessage, 3, "add_request", request_id="r2"),
+                _tagged(EngineQueueMessage, 4, "streaming_update", request_id="r2"),
+            ],
+            held=["r1"],
+        )
+        handler = asyncio.create_task(host._request_handler())
+        while ("streaming_update", 4) not in host.log:
+            await asyncio.sleep(0)
+        for _ in range(5):
+            await asyncio.sleep(0)
+        held = [entry for entry in host.log if entry[0] != "log"]
+        deferred = host.request_async_queue.qsize()
+        host.release()
+        while ("streaming_update", 2) not in host.log:
+            await asyncio.sleep(0)
+        host.request_async_queue.put_nowait(ShutdownRequestMessage(5, "shutdown"))
+        await asyncio.wait_for(handler, 5)
+        await asyncio.sleep(0)
+        return host, held, deferred, _other_tasks()
+
+    host, held, deferred, pending = asyncio.run(main())
+    assert held == [("add_request", 3), ("streaming_update", 4)]
+    assert deferred == 0
+    assert [entry for entry in host.log if entry[0] != "log"][:6] == [
+        ("add_request", 3),
+        ("streaming_update", 4),
+        (first, 0),
+        (second, 1),
+        ("streaming_update", 2),
+        ("shutdown_event.set",),
+    ]
+    assert host.discarded == []
+    assert pending == []
+
+
 def test_cancelled_wait_for_release_leaves_the_queue_intact():
     async def main():
         host = LatchedHost([_tagged(EngineQueueMessage, 0, "add_request", request_id="r1")], held=["r1"])

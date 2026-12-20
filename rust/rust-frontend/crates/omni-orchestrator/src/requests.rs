@@ -358,7 +358,9 @@ impl RequestLoop {
             if !ids.is_empty() {
                 let admits = matches!(
                     kind,
-                    MessageType::AddRequest | MessageType::AddCompanionRequest
+                    MessageType::AddRequest
+                        | MessageType::AddCompanionRequest
+                        | MessageType::StreamingUpdate
                 ) || matches!(
                     port.message_class()?,
                     MessageClass::NextStageInput | MessageClass::AddCompanion
@@ -1125,6 +1127,59 @@ mod tests {
             ]
         );
         assert!(fake.held.is_empty());
+    }
+
+    #[test]
+    fn latched_streaming_updates_keep_their_place_around_a_retry() {
+        for mode in [Mode::Turn, Mode::Duplex] {
+            for (first, second) in [
+                ("streaming_update", "add_request"),
+                ("add_request", "streaming_update"),
+            ] {
+                let mut fake = Fake {
+                    latched: vec!["x"],
+                    ..Fake::default()
+                };
+                fake.inbox = VecDeque::from([
+                    ids_of(MessageClass::Other, first, "x"),
+                    ids_of(MessageClass::Other, second, "x"),
+                    ids_of(MessageClass::Other, "streaming_update", "x"),
+                    ids_of(MessageClass::Other, "streaming_update", "y"),
+                    msg(MessageClass::Other, "!release"),
+                    msg(MessageClass::Shutdown, "shutdown"),
+                ]);
+                assert_eq!(run(mode, &mut fake), Ok(Outcome::Shutdown));
+                let handled: Vec<&str> = fake
+                    .log
+                    .iter()
+                    .filter(|entry| !entry.starts_with("ids") && !entry.starts_with("wait"))
+                    .map(String::as_str)
+                    .collect();
+                let effect = |kind: &str| match kind {
+                    "add_request" => "AddRequest add_request",
+                    _ => "StreamingUpdate streaming_update",
+                };
+                assert_eq!(
+                    handled,
+                    [
+                        "defer x",
+                        "defer x",
+                        "defer x",
+                        "StreamingUpdate streaming_update",
+                        "restore x",
+                        effect(first),
+                        "restore x",
+                        effect(second),
+                        "restore x",
+                        "StreamingUpdate streaming_update",
+                        "log shutdown",
+                        "signal",
+                        "mark",
+                    ],
+                    "{mode:?} {first} before {second}"
+                );
+            }
+        }
     }
 
     #[test]

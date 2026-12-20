@@ -7,7 +7,6 @@ use std::time::Instant;
 
 use omni_coordinator::client::SnapshotCache;
 use omni_orchestrator::{Action, ClusterView, Event, Orchestrator, ReplicaView, Stage};
-use omni_wire_schema::legacy_json::ReplicaStatus;
 use omni_wire_schema::replay::Attachment;
 use serde::Deserialize;
 
@@ -150,11 +149,7 @@ impl Session {
             .list
             .replicas
             .iter()
-            .map(|r| ReplicaView {
-                stage_id: r.stage_id,
-                input_addr: r.input_addr.clone(),
-                up: r.status == ReplicaStatus::Up,
-            })
+            .map(ReplicaView::from)
             .collect();
         Ok(core.handle(&ClusterView::new(members, attached), event))
     }

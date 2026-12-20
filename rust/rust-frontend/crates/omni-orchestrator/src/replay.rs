@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
-use omni_wire_schema::legacy_json::{self, ReplicaStatus};
+use omni_wire_schema::legacy_json;
 use omni_wire_schema::replay::TraceV1;
 use serde_json::Value;
 
@@ -151,15 +151,7 @@ fn replay_validated(trace: &TraceV1) -> Result<Report, ReplayError> {
 fn decode_snapshot(json: &str) -> Result<Vec<ReplicaView>, ReplayError> {
     let list =
         legacy_json::decode(json.as_bytes()).map_err(|e| ReplayError::Trace(e.to_string()))?;
-    Ok(list
-        .replicas
-        .into_iter()
-        .map(|r| ReplicaView {
-            stage_id: r.stage_id,
-            up: matches!(r.status, ReplicaStatus::Up),
-            input_addr: r.input_addr,
-        })
-        .collect())
+    Ok(list.replicas.iter().map(ReplicaView::from).collect())
 }
 
 #[derive(Debug, Default)]

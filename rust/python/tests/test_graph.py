@@ -6,21 +6,27 @@ The routing, raw-terminal, abort and cleanup drivers are compiled straight from
 ``OrchestratorBase`` in ``vllm_omni/engine/orchestrator.py`` onto a harness whose
 I/O and hooks append to an effect log, so vLLM is not imported. Each randomized
 scenario runs through the same driver code twice, once with the Python
-decisions (``_native_graph_cls = None``) and once with ``GraphPolicy``; effects,
-hook probes and the resulting request state must match exactly.
+decisions (``_native_graph_cls = None`` and ``PythonGraphPolicy`` as the route
+policy) and once with ``GraphPolicy``; effects, hook probes and the resulting
+request state must match exactly. Registration and duplex fence checks use the
+host's ``_capture_registration`` and ``_registration_current``.
 """
 
 from __future__ import annotations
 import __future__
 
 import ast
+import asyncio
 import copy
+import importlib.util
+import inspect
 import logging
 import random
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, NamedTuple
 
 import _omni_control
 import pytest
@@ -28,6 +34,21 @@ import pytest
 GraphPolicy = _omni_control.GraphPolicy
 SEEDS = range(3000)
 ORCHESTRATOR = Path(__file__).resolve().parents[3] / "vllm_omni" / "engine" / "orchestrator.py"
+_FALLBACK_SPEC = importlib.util.spec_from_file_location(
+    "_omni_python_graph_policy", ORCHESTRATOR.with_name("_python_graph_policy.py")
+)
+assert _FALLBACK_SPEC is not None and _FALLBACK_SPEC.loader is not None
+_FALLBACK = sys.modules[_FALLBACK_SPEC.name] = importlib.util.module_from_spec(_FALLBACK_SPEC)
+_FALLBACK_SPEC.loader.exec_module(_FALLBACK)
+PythonGraphPolicy = _FALLBACK.PythonGraphPolicy
+ROUTE_METHODS = (
+    "plan_stage_output",
+    "commit_stage_marks",
+    "forward_decision",
+    "first_forward_is_final",
+    "needs_terminal_forward",
+    "plan_completion",
+)
 DRIVERS = (
     "_route_output",
     "_finish_raw_terminal_requests",
@@ -38,7 +59,8 @@ DRIVERS = (
     "_superseded",
     "_native_graph_policy",
     "_resolve_next_stage_id",
-    "_next_stage_already_submitted",
+    "_capture_registration",
+    "_registration_current",
 )
 
 
@@ -71,6 +93,7 @@ def load_drivers() -> dict[str, Any]:
     assert sorted(method.name for method in methods) == sorted(DRIVERS)
     namespace: dict[str, Any] = {
         "Any": Any,
+        "NamedTuple": NamedTuple,
         "OutputMessage": OutputMessage,
         "StageMetricsMessage": StageMetricsMessage,
         "ErrorMessage": ErrorMessage,
@@ -80,7 +103,8 @@ def load_drivers() -> dict[str, Any]:
         "_build_terminal_empty_output": _terminal_empty_output,
         "cleanup_request_artifact_dirs": lambda dirs: None,
     }
-    module = ast.Module(body=methods, type_ignores=[])
+    identity = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "SubmissionIdentity")
+    module = ast.Module(body=[identity, *methods], type_ignores=[])
     flags = __future__.annotations.compiler_flag
     exec(compile(module, str(ORCHESTRATOR), "exec", flags=flags, dont_inherit=True), namespace)
     return {name: namespace[name] for name in DRIVERS}
@@ -129,6 +153,7 @@ class ReqState:
     running_counter_registered: bool = False
     request_artifact_dirs: set[str] = field(default_factory=set)
     trace: Any = None
+    fence: Any = None
 
 
 @dataclass
@@ -268,6 +293,8 @@ class Orchestrator:
     """``OrchestratorBase`` routing drivers over logged hooks and I/O."""
 
     _native_graph_cls: Any = None
+    _route_policy: Any = PythonGraphPolicy
+    _native_registry: Any = None
     _output_sequence = None
     _native_graph: Any = None
     _shared_requests: Any = None
@@ -278,6 +305,7 @@ class Orchestrator:
         self.log: list[tuple[Any, ...]] = []
         if native is not None:
             self._native_graph_cls = native
+            self._route_policy = native
         self.auxiliary = self.world.auxiliary
         self.stage_metadata = (
             None
@@ -490,6 +518,7 @@ def test_graph_drivers_match_python_decisions() -> None:
         ("first_forward_is_final", True),
         ("needs_terminal_forward", True),
         ("plan_completion", "tuple"),
+        ("commit_stage_marks", "NoneType"),
     }
     assert expected <= recorder.seen, expected - recorder.seen
 
@@ -593,3 +622,146 @@ def test_graph_fanout_and_join_topology() -> None:
     duplex_like = GraphPolicy([[], [0], [0]], [False, True, False], 3)
     assert duplex_like.next_stage(0) == 2
     assert duplex_like.prewarm_stages(0, 2) == [2]
+
+
+def test_route_policies_share_method_shapes() -> None:
+    for name in ROUTE_METHODS:
+        native = inspect.signature(getattr(GraphPolicy, name))
+        python = inspect.signature(getattr(PythonGraphPolicy, name))
+        assert [(p.name, p.kind) for p in native.parameters.values()] == [
+            (p.name, p.kind) for p in python.parameters.values()
+        ], name
+
+
+@dataclass
+class RegisteredState(ReqState):
+    _native_progress_enabled = True
+
+
+@pytest.mark.parametrize("policy", [PythonGraphPolicy, GraphPolicy])
+def test_commit_stage_marks_updates_registered_progress(policy: Any) -> None:
+    state = RegisteredState(final_stage_id=1, finished_stage_ids={0}, stage_submit_ts={0: 1.0, 1: 2.0})
+    registry = _omni_control.RequestRegistry()
+    registry["r"] = state
+    views = (state.finished_stage_ids, state.finished_final_output_stage_ids)
+    assert all(type(view).__name__ == "StageIdSet" for view in views)
+    plan = policy.plan_stage_output(
+        state,
+        stage_id=1,
+        finished=True,
+        segment_finished=False,
+        cfg_companion=False,
+        final_output=True,
+        yield_stage=False,
+        has_stage_metrics=False,
+        async_chunk=False,
+    )
+    assert (plan.stage_id, plan.delivery, plan.request_finished) == (1, "emit", True)
+    assert state.finished_stage_ids == {0} and state.finished_final_output_stage_ids == set()
+    policy.commit_stage_marks(state, plan)
+    assert (state.finished_stage_ids, state.finished_final_output_stage_ids) == views
+    assert views[0] == {0, 1} and views[1] == {1}
+    assert policy.plan_completion(state, has_pending=False, request_finished=plan.request_finished) == (False, True)
+
+
+class GatedOrchestrator(Orchestrator):
+    """Harness whose forward and CFG-ready hooks can pause on a future."""
+
+    def __init__(self, world: World, native: Any) -> None:
+        super().__init__(world, native)
+        self.gates: dict[str, asyncio.Future[None]] = {}
+
+    async def _pause(self, hook: str) -> None:
+        gate = self.gates.pop(hook, None)
+        if gate is not None:
+            await gate
+
+    async def _forward_to_next_stage(self, req_id: str, stage_id: int, *args: Any, **kwargs: Any) -> None:
+        await super()._forward_to_next_stage(req_id, stage_id, *args, **kwargs)
+        await self._pause("forward")
+
+    async def _handle_cfg_companion_ready(self, req_id: str) -> None:
+        await super()._handle_cfg_companion_ready(req_id)
+        await self._pause("cfg_ready")
+
+
+def _streaming_world() -> World:
+    state = ReqState(
+        final_stage_id=2,
+        stage_submit_ts={0: 1.0},
+        streaming=Streaming(enabled=True),
+        pending_final_output=OutputMessage(request_id="r", earlier=True),
+        sampling_params_list=[SimpleNamespace(output_kind=None) for _ in range(3)],
+        fence=("epoch", 1, "turn", 1),
+    )
+    return World(metadata=None, auxiliary=[False] * 3, num_stages=3, states={"r": state})
+
+
+def _new_registration(orch: Orchestrator, state: ReqState) -> ReqState:
+    orch.request_states["r"] = ReqState(
+        final_stage_id=2,
+        finished_stage_ids={1},
+        stage_submit_ts={1: 3.0},
+        pending_final_output=OutputMessage(request_id="r", reused=True),
+        fence=("epoch", 2, "turn", 1),
+    )
+    return orch.request_states["r"]
+
+
+def _next_turn(orch: Orchestrator, state: ReqState) -> ReqState:
+    state.fence = ("epoch", 1, "turn", 2)
+    return state
+
+
+def _state_view(state: ReqState) -> dict[str, Any]:
+    return copy.deepcopy({name: value for name, value in vars(state).items() if name != "trace"})
+
+
+async def _route_through_pause(
+    orch: GatedOrchestrator, hook: str, advance: Any, output: Output
+) -> tuple[ReqState | None, dict[str, Any] | None, list[tuple[Any, ...]]]:
+    gate = asyncio.get_running_loop().create_future()
+    orch.gates[hook] = gate
+    task = asyncio.create_task(orch._route_output(0, 0, output, orch.request_states["r"], None))
+    while hook in orch.gates:
+        await asyncio.sleep(0)
+    paused_at = len(orch.log)
+    current = None if advance is None else advance(orch, orch.request_states["r"])
+    before = None if current is None else _state_view(current)
+    gate.set_result(None)
+    await task
+    return current, before, orch.log[paused_at:]
+
+
+@pytest.mark.parametrize("native", [None, GraphPolicy], ids=["python", "rust"])
+@pytest.mark.parametrize("advance", [None, _new_registration, _next_turn], ids=["live", "reused_id", "next_turn"])
+def test_stale_forward_commits_no_follow_up(native: Any, advance: Any) -> None:
+    orch = GatedOrchestrator(_streaming_world(), native)
+    original = orch.request_states["r"]
+    current, before, after_pause = asyncio.run(_route_through_pause(orch, "forward", advance, Output("r", True)))
+    forwards = [event for event in orch.log if event[0] == "forward"]
+    if advance is None:
+        assert forwards == [("forward", "r", 0, 1, True, False), ("forward", "r", 0, 1, True, True)]
+        assert ("put", "OutputMessage", {"request_id": "r", "earlier": True}) in after_pause
+        assert ("release_bindings", ["r"]) in after_pause and "r" not in orch.request_states
+        return
+    assert forwards == [("forward", "r", 0, 1, True, False)]
+    assert after_pause == []
+    assert orch.request_states["r"] is current
+    assert _state_view(current) == before
+    assert original.finished_stage_ids == {0}
+    assert original.pending_final_output == OutputMessage(request_id="r", earlier=True)
+
+
+@pytest.mark.parametrize("native", [None, GraphPolicy], ids=["python", "rust"])
+@pytest.mark.parametrize("advance", [None, _new_registration], ids=["live", "reused_id"])
+def test_stale_cfg_companion_skips_cleanup(native: Any, advance: Any) -> None:
+    world = _streaming_world()
+    world.parent_of = {"r": "p"}
+    orch = GatedOrchestrator(world, native)
+    current, before, after_pause = asyncio.run(_route_through_pause(orch, "cfg_ready", advance, Output("r", True)))
+    released = ("release_bindings", ["r"]) in after_pause
+    assert released is (advance is None)
+    if advance is not None:
+        assert after_pause == [] and orch.request_states["r"] is current
+        assert _state_view(current) == before

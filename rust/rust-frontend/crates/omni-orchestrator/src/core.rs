@@ -2,9 +2,14 @@
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 use std::collections::BTreeMap;
+use std::convert::Infallible;
 
 use serde::{Deserialize, Serialize};
 
+use crate::graph::{
+    self, ForwardCheck, ForwardDecision, RequestProgress, StageGraph, StageId, StageOutputEvent,
+};
+use crate::lifecycle::ReplicaLoss;
 use crate::routing::{ClusterView, Router, SlotAddresses};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -24,6 +29,16 @@ impl Stage {
 
     pub(crate) fn index(self) -> usize {
         self as usize
+    }
+
+    fn graph_id(self) -> StageId {
+        StageId::from(self.id())
+    }
+
+    fn from_graph(id: StageId) -> Option<Self> {
+        u32::try_from(id)
+            .ok()
+            .and_then(|id| Self::try_from(id).ok())
     }
 }
 
@@ -194,7 +209,7 @@ enum State {
         replica_id: u32,
     },
     Aborting {
-        partial_eligible: bool,
+        partial_stage: Option<Stage>,
         waiters: Vec<Waiter>,
     },
     Finished(TerminalStatus),
@@ -214,7 +229,8 @@ impl State {
 #[derive(Debug, Clone)]
 struct Request {
     state: State,
-    submitted: [Option<u32>; Stage::COUNT],
+    progress: RequestProgress,
+    replicas: [Option<u32>; Stage::COUNT],
     abort_error: Option<String>,
 }
 
@@ -222,13 +238,32 @@ impl Request {
     fn is_active(&self) -> bool {
         matches!(self.state, State::Deferred(_) | State::Running { .. })
     }
+
+    fn partial_stage(&self) -> Option<Stage> {
+        let progress = &self.progress;
+        progress
+            .submitted_stage_ids
+            .iter()
+            .copied()
+            .filter(|&stage| {
+                graph::pool_collects_abort_outputs(progress.targets_final_output(stage), false)
+            })
+            .find_map(Stage::from_graph)
+    }
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct Orchestrator {
+    graph: StageGraph,
     router: Router,
     slots: SlotAddresses,
     requests: BTreeMap<String, Request>,
+}
+
+impl Default for Orchestrator {
+    fn default() -> Self {
+        Self::with_cursors([])
+    }
 }
 
 impl Orchestrator {
@@ -238,6 +273,8 @@ impl Orchestrator {
 
     pub fn with_cursors(cursors: impl IntoIterator<Item = (Stage, usize)>) -> Self {
         Self {
+            graph: StageGraph::new(Vec::new(), vec![false; Stage::COUNT], Stage::COUNT)
+                .expect("flags cover every modelled stage"),
             router: Router::with_cursors(cursors),
             slots: SlotAddresses::default(),
             requests: BTreeMap::new(),
@@ -269,32 +306,21 @@ impl Orchestrator {
                 }
             }
             Event::Start { id } => {
-                if matches!(phase, None | Some(Phase::Deferred(Stage::Zero))) {
+                let unsubmitted = self
+                    .requests
+                    .get(&id)
+                    .is_none_or(|r| r.is_active() && r.progress.submitted_stage_ids.is_empty());
+                if unsubmitted {
                     self.dispatch(view, Stage::Zero, id, &mut out);
                 }
             }
-            Event::Complete { id, stage } => match (phase, stage) {
-                (
-                    Some(Phase::Running {
-                        stage: Stage::Zero, ..
-                    }),
-                    Stage::Zero,
-                )
-                | (Some(Phase::Deferred(Stage::One)), Stage::Zero) => {
-                    self.dispatch(view, Stage::One, id, &mut out);
+            Event::Complete { id, stage } => {
+                if self.active_replica(&id, stage).is_some() {
+                    self.complete(view, id, stage, &mut out);
                 }
-                (
-                    Some(Phase::Running {
-                        stage: Stage::One, ..
-                    }),
-                    Stage::One,
-                ) => {
-                    self.finish(id, TerminalStatus::Completed, &mut out);
-                }
-                _ => {}
-            },
+            }
             Event::Fail { id, stage } => {
-                if self.active_submit(&id, stage).is_some() {
+                if self.active_replica(&id, stage).is_some() {
                     self.fail(id, &mut out);
                 }
             }
@@ -303,7 +329,16 @@ impl Orchestrator {
                 stage,
                 replica_id,
             } => {
-                if self.active_submit(&id, stage) == Some(replica_id) {
+                let loss = ReplicaLoss {
+                    stage: stage.graph_id(),
+                    replica: replica_id.into(),
+                    stage_has_live: true,
+                };
+                let bound = self.active_replica(&id, stage);
+                let stranded = loss
+                    .strands(bound.is_some(), || Ok(bound.map(i64::from)))
+                    .unwrap_or_else(|never: Infallible| match never {});
+                if stranded {
                     self.fail(id, &mut out);
                 }
             }
@@ -317,11 +352,54 @@ impl Orchestrator {
         out
     }
 
-    fn active_submit(&self, id: &str, stage: Stage) -> Option<u32> {
+    fn active_replica(&self, id: &str, stage: Stage) -> Option<u32> {
         self.requests
             .get(id)
             .filter(|r| r.is_active())
-            .and_then(|r| r.submitted[stage.index()])
+            .and_then(|r| r.replicas[stage.index()])
+    }
+
+    fn complete(&mut self, view: &ClusterView, id: String, stage: Stage, out: &mut Vec<Action>) {
+        let stage_id = stage.graph_id();
+        let progress = &mut self
+            .requests
+            .get_mut(&id)
+            .expect("completed request is active")
+            .progress;
+        let plan = graph::plan_stage_output(
+            progress,
+            &StageOutputEvent {
+                stage_id,
+                finished: true,
+                stage_final_output: progress.targets_final_output(stage_id),
+                ..StageOutputEvent::default()
+            },
+        );
+        if plan.mark_stage_finished {
+            progress.finished_stage_ids.insert(stage_id);
+        }
+        if plan.mark_final_output_finished {
+            progress.finished_final_output_stage_ids.insert(stage_id);
+        }
+        let check = ForwardCheck {
+            next_stage: self
+                .graph
+                .next_stage(stage_id, None)
+                .expect("modelled stages are not negative"),
+            num_stages: self.graph.num_stages(),
+            finished: true,
+            ..ForwardCheck::default()
+        };
+        let forward = graph::forward_decision(progress, &check, |_| Ok(false), || Ok(false))
+            .unwrap_or_else(|never: Infallible| match never {});
+        if forward == ForwardDecision::Forward {
+            let next = Stage::from_graph(check.next_stage).expect("forwarded stage is modelled");
+            self.dispatch(view, next, id.clone(), out);
+        }
+        let progress = &self.requests[&id].progress;
+        if graph::plan_completion(progress, false, plan.request_finished).cleanup {
+            self.finish(id, TerminalStatus::Completed, out);
+        }
     }
 
     fn dispatch(&mut self, view: &ClusterView, stage: Stage, id: String, out: &mut Vec<Action>) {
@@ -350,13 +428,22 @@ impl Orchestrator {
             selected: route.selected.map(|(addr, _)| addr),
         });
         out.push(outcome);
-        let request = self.requests.entry(id).or_insert(Request {
+        let final_stage_id = self.graph.num_stages() as StageId - 1;
+        let request = self.requests.entry(id).or_insert_with(|| Request {
             state: State::Deferred(stage),
-            submitted: [None; Stage::COUNT],
+            progress: RequestProgress {
+                final_stage_id,
+                ..RequestProgress::default()
+            },
+            replicas: [None; Stage::COUNT],
             abort_error: None,
         });
         if let State::Running { replica_id, .. } = state {
-            request.submitted[stage.index()] = Some(replica_id);
+            request.replicas[stage.index()] = Some(replica_id);
+            request
+                .progress
+                .submitted_stage_ids
+                .insert(stage.graph_id());
         }
         request.state = state;
     }
@@ -384,41 +471,35 @@ impl Orchestrator {
 
     fn cancel(&mut self, id: String, rpc_id: Option<String>, out: &mut Vec<Action>) {
         let waiter = rpc_id.map_or(Waiter::FireAndForget, Waiter::Rpc);
-        let request = self.requests.get_mut(&id);
-        let abort_error = request.as_ref().and_then(|r| r.abort_error.clone());
-        match request.map(|r| &mut r.state) {
-            Some(state @ (State::Deferred(_) | State::Running { .. })) => {
-                let partial_eligible = matches!(
-                    state,
-                    State::Running {
-                        stage: Stage::One,
-                        ..
-                    }
-                );
-                *state = State::Aborting {
-                    partial_eligible,
-                    waiters: vec![waiter],
-                };
-                push_aborts(&id, out);
+        let Some(request) = self.requests.get_mut(&id) else {
+            self.router.release(&id);
+            if let Waiter::Rpc(rpc_id) = waiter {
+                out.push(Action::Ack {
+                    id,
+                    rpc_id,
+                    partial: None,
+                    error: None,
+                });
             }
-            Some(State::Aborting { waiters, .. }) => {
-                if matches!(waiter, Waiter::Rpc(_)) && !waiters.contains(&waiter) {
-                    waiters.push(waiter);
-                }
+            return;
+        };
+        if request.is_active() {
+            request.state = State::Aborting {
+                partial_stage: request.partial_stage(),
+                waiters: vec![waiter],
+            };
+            push_aborts(&id, out);
+        } else if let State::Aborting { waiters, .. } = &mut request.state {
+            if matches!(waiter, Waiter::Rpc(_)) && !waiters.contains(&waiter) {
+                waiters.push(waiter);
             }
-            state @ (Some(State::Finished(_)) | None) => {
-                if state.is_none() {
-                    self.router.release(&id);
-                }
-                if let Waiter::Rpc(rpc_id) = waiter {
-                    out.push(Action::Ack {
-                        id,
-                        rpc_id,
-                        partial: None,
-                        error: abort_error,
-                    });
-                }
-            }
+        } else if let Waiter::Rpc(rpc_id) = waiter {
+            out.push(Action::Ack {
+                id,
+                rpc_id,
+                partial: None,
+                error: request.abort_error.clone(),
+            });
         }
     }
 
@@ -430,7 +511,7 @@ impl Orchestrator {
         out: &mut Vec<Action>,
     ) {
         let Some(State::Aborting {
-            partial_eligible,
+            partial_stage,
             waiters,
         }) = self.requests.get_mut(&id).map(|r| {
             r.abort_error.clone_from(&error);
@@ -440,12 +521,12 @@ impl Orchestrator {
             unreachable!("aborted() is only called in the Aborting phase");
         };
         let mut partial = partial.filter(|_| {
-            partial_eligible
-                && error.is_none()
-                && self
-                    .router
-                    .binding(Stage::One, &id)
-                    .is_some_and(|addr| self.slots.slot(Stage::One, addr).is_some())
+            error.is_none()
+                && partial_stage.is_some_and(|stage| {
+                    self.router
+                        .binding(stage, &id)
+                        .is_some_and(|addr| self.slots.slot(stage, addr).is_some())
+                })
         });
         match error {
             None => self.finish(id.clone(), TerminalStatus::Cancelled, out),

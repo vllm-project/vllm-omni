@@ -60,6 +60,27 @@ their own byte-level checks. Neither switch changes the bytes on a live
 transport to the proposed binary format. Any such migration requires agreement
 between peers.
 
+## Who commits a forward?
+
+The engine selects a routing policy at construction. It plans delivery,
+stage marks, forwarding and completion. The common host performs the I/O.
+Both backends ask the model configuration adapter whether it accepts a
+streaming request and use its rejection reason. Adding a model capability
+does not require encoding model names in the Rust scheduler.
+
+A resumable duplex request can keep its ID across turns. Before a forward
+or prewarm, the host records the registration and the immutable session
+fence (session, epoch and turn). The same identity must still own the
+request when the stage operation returns. Only then can the host record
+a successful submission, bind the stage, forward a final update or clean
+up the request. A failure from a superseded operation cannot fail its
+replacement. An already-issued stage call may still finish.
+
+The Rust queue holds streaming updates and new submissions for an ID
+during its abort. An update ahead of a retry encounters a retired request
+and is dropped. An update behind the retry reaches the replacement. Other
+IDs and shutdown remain serviceable.
+
 ## Checking for regressions
 
 ```bash

@@ -89,6 +89,10 @@ SharedSource = _shared_source()
 
 @pytest.fixture
 def port(monkeypatch):
+    return load_output_port(monkeypatch)
+
+
+def load_output_port(monkeypatch):
     stubs = {
         "vllm": _package("vllm"),
         "vllm.logger": _package("vllm.logger", init_logger=logging.getLogger),

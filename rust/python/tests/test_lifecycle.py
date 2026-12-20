@@ -2,11 +2,12 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Differential tests for ``_omni_control.LifecyclePolicy``.
 
-Each ``reference_*`` function transcribes the control flow of
-``vllm_omni/engine/orchestrator.py`` at b839226cd with effects recorded in a
-log. Each ``native_*`` function mirrors the Rust-backed branch of the same
-file. Both run on identical randomized fakes; probes that raise check that
-facts are read no earlier than the reference reads them.
+Each ``reference_*`` function transcribes the Python-backend control flow of
+``vllm_omni/engine/orchestrator.py`` with effects recorded in a log. Each
+``native_*`` function mirrors the Rust-backed branch of the same file. Both
+run on identical randomized fakes and share the fake's transcription of the
+streaming-input capability adapter; probes that raise check that facts are
+read no earlier than the reference reads them.
 """
 
 from __future__ import annotations
@@ -126,6 +127,7 @@ class FakeOrchestrator:
         self.num_stages = num_stages
         self.async_chunk = rng.random() < 0.5
         self.poison = poison
+        self.streaming_calls: list[tuple[int, int]] = []
 
     def _stage_receives_async_chunks(self, stage_id: int) -> bool:
         if f"chunks:{stage_id}" in self.poison:
@@ -155,19 +157,53 @@ class FakeOrchestrator:
         max_num_seqs = getattr(scheduler_config, "max_num_seqs", None)
         return float("inf") if max_num_seqs is None else int(max_num_seqs)
 
-    def _native_stage_profile(self, stage_id: int) -> tuple[bool, bool, bool, bool, bool, bool, bool]:
-        vllm_config = getattr(self.stage_pools[stage_id], "stage_vllm_config", None)
-        model_config = getattr(vllm_config, "model_config", None)
-        spec_config = getattr(vllm_config, "speculative_config", None)
-        return (
-            getattr(getattr(model_config, "hf_config", None), "model_type", None) == "qwen3_omni_moe",
-            spec_config is not None and getattr(spec_config, "method", None) == "dflash",
-            bool(getattr(getattr(vllm_config, "scheduler_config", None), "async_scheduling", False)),
-            bool(getattr(getattr(vllm_config, "cache_config", None), "enable_prefix_caching", False)),
-            uses_native_mrv2_data_plane(model_config),
-            bool(uses_native_qwen3_omni_resumable(model_config)),
-            bool(getattr(model_config, "supports_duplex_mrv2", False)),
+    def _streaming_input_rejection(self, stage_id: int, final_stage_id: int) -> str | None:
+        self.streaming_calls.append((stage_id, final_stage_id))
+        active_configs = [
+            getattr(self.stage_pools[index], "stage_vllm_config", None)
+            for index in range(stage_id, min(final_stage_id + 1, len(self.stage_pools)))
+        ]
+        entry_spec_config = getattr(active_configs[0], "speculative_config", None)
+        native_resume = (
+            entry_spec_config is not None
+            and entry_spec_config.method == "dflash"
+            and all(
+                uses_native_qwen3_omni_resumable(getattr(config, "model_config", None))
+                and not getattr(getattr(config, "scheduler_config", None), "async_scheduling", False)
+                for config in active_configs
+            )
         )
+        if final_stage_id > stage_id:
+            for active_stage_id in range(stage_id, min(final_stage_id, len(self.stage_pools) - 1) + 1):
+                vllm_config = getattr(self.stage_pools[active_stage_id], "stage_vllm_config", None)
+                model_config = getattr(vllm_config, "model_config", None)
+                hf_config = getattr(model_config, "hf_config", None)
+                spec_config = getattr(vllm_config, "speculative_config", None)
+                if getattr(hf_config, "model_type", None) != "qwen3_omni_moe":
+                    continue
+                if spec_config is None or spec_config.method != "dflash":
+                    continue
+                if (
+                    self.async_chunk
+                    and active_stage_id == stage_id
+                    and (native_resume or not uses_native_mrv2_data_plane(model_config))
+                    and not getattr(getattr(vllm_config, "scheduler_config", None), "async_scheduling", False)
+                    and not getattr(getattr(vllm_config, "cache_config", None), "enable_prefix_caching", False)
+                    and self._stage_receives_async_chunks(stage_id + 1)
+                ):
+                    continue
+                return (
+                    f"streaming (resumable) input is not supported with Qwen3-Omni DFlash on stage "
+                    f"{active_stage_id} in this configuration; speech requires async_chunk, "
+                    "synchronous Thinker scheduling and disabled Thinker prefix caching"
+                )
+        mrv2_stage_id = self._native_mrv2_receiver_stage(final_stage_id)
+        if mrv2_stage_id is not None and not native_resume:
+            return (
+                f"streaming (resumable) input is not supported: stage {mrv2_stage_id} supports turn-based "
+                "requests only. Select a deployment with duplex support for that stage."
+            )
+        return None
 
 
 def client(
@@ -217,59 +253,10 @@ def reference_admit(orch: FakeOrchestrator, msg: SimpleNamespace) -> list[Any]:
         log.append("cleanup")
         return log
     if getattr(prompt, "resumable", False):
-        active_configs = [
-            getattr(orch.stage_pools[index], "stage_vllm_config", None)
-            for index in range(stage_id, min(final_stage_id + 1, len(orch.stage_pools)))
-        ]
-        entry_spec_config = getattr(active_configs[0], "speculative_config", None)
-        native_resume = (
-            entry_spec_config is not None
-            and entry_spec_config.method == "dflash"
-            and all(
-                uses_native_qwen3_omni_resumable(getattr(config, "model_config", None))
-                and not getattr(getattr(config, "scheduler_config", None), "async_scheduling", False)
-                for config in active_configs
-            )
-        )
-        if final_stage_id > stage_id:
-            for active_stage_id in range(stage_id, min(final_stage_id, len(orch.stage_pools) - 1) + 1):
-                vllm_config = getattr(orch.stage_pools[active_stage_id], "stage_vllm_config", None)
-                model_config = getattr(vllm_config, "model_config", None)
-                hf_config = getattr(model_config, "hf_config", None)
-                spec_config = getattr(vllm_config, "speculative_config", None)
-                if getattr(hf_config, "model_type", None) != "qwen3_omni_moe":
-                    continue
-                if spec_config is None or spec_config.method != "dflash":
-                    continue
-                if (
-                    orch.async_chunk
-                    and active_stage_id == stage_id
-                    and (native_resume or not uses_native_mrv2_data_plane(model_config))
-                    and not getattr(getattr(vllm_config, "scheduler_config", None), "async_scheduling", False)
-                    and not getattr(getattr(vllm_config, "cache_config", None), "enable_prefix_caching", False)
-                    and orch._stage_receives_async_chunks(stage_id + 1)
-                ):
-                    continue
-                log.append("cleanup")
-                log.append(
-                    client(
-                        stage_id,
-                        f"streaming (resumable) input is not supported with Qwen3-Omni DFlash on stage "
-                        f"{active_stage_id} in this configuration; speech requires async_chunk, "
-                        "synchronous Thinker scheduling and disabled Thinker prefix caching",
-                    )
-                )
-                return log
-        mrv2_stage_id = orch._native_mrv2_receiver_stage(final_stage_id)
-        if mrv2_stage_id is not None and not native_resume:
+        reason = orch._streaming_input_rejection(stage_id, final_stage_id)
+        if reason is not None:
             log.append("cleanup")
-            log.append(
-                client(
-                    stage_id,
-                    f"streaming (resumable) input is not supported: stage {mrv2_stage_id} supports turn-based "
-                    "requests only. Select a deployment with duplex support for that stage.",
-                )
-            )
+            log.append(client(stage_id, reason))
             return log
     for later_stage_id in range(stage_id + 1, min(final_stage_id, len(sampling_params_list) - 1) + 1):
         later_n = getattr(sampling_params_list[later_stage_id], "n", 1) or 1
@@ -362,7 +349,10 @@ def test_lifecycle_admission_matches_reference(seed: int) -> None:
         sampling_params_list=[random_params(rng) for _ in range(num_params)],
     )
     orch = FakeOrchestrator(rng, num_stages, poison)
-    assert outcome(native_admit, orch, msg) == outcome(reference_admit, orch, msg)
+    native = outcome(native_admit, orch, msg)
+    native_calls, orch.streaming_calls = orch.streaming_calls, []
+    assert native == outcome(reference_admit, orch, msg)
+    assert native_calls == orch.streaming_calls
 
 
 ADMISSION_RULES = {
@@ -405,6 +395,83 @@ def test_lifecycle_admission_covers_every_rule() -> None:
         else:
             seen.update(rule for prefix, rule in ADMISSION_RULES.items() if prefix in effects[0][2])
     assert seen == {"admitted", "dead_stage", *ADMISSION_RULES.values()}
+
+
+def qwen3_omni_speech(
+    *,
+    async_chunk: bool = True,
+    native_mrv2: tuple[bool, bool, bool] = (False, False, False),
+    duplex_mrv2: bool = False,
+    async_scheduling: bool = False,
+    prefix_caching: bool = False,
+    receives_chunks: bool = True,
+) -> FakeOrchestrator:
+    orch = FakeOrchestrator(random.Random(0), 3, set())
+    orch.async_chunk = async_chunk
+    for stage_id, pool in enumerate(orch.stage_pools):
+        pool.clients = [object()]
+        pool.receives_chunks = receives_chunks
+        pool.stage_vllm_config = SimpleNamespace(
+            model_config=SimpleNamespace(
+                hf_config=SimpleNamespace(model_type="qwen3_omni_moe"),
+                supports_native_mrv2_data_plane=native_mrv2[stage_id],
+                async_chunk=async_chunk,
+                session_mode="turn",
+                supports_duplex_mrv2=duplex_mrv2,
+            ),
+            speculative_config=SimpleNamespace(method="dflash") if stage_id == 0 else None,
+            scheduler_config=SimpleNamespace(async_scheduling=async_scheduling and stage_id == 0, max_num_seqs=4),
+            cache_config=SimpleNamespace(enable_prefix_caching=prefix_caching and stage_id == 0),
+        )
+    return orch
+
+
+DFLASH_REASON = (
+    "streaming (resumable) input is not supported with Qwen3-Omni DFlash on stage 0 in this configuration; "
+    "speech requires async_chunk, synchronous Thinker scheduling and disabled Thinker prefix caching"
+)
+MRV2_REASON = (
+    "streaming (resumable) input is not supported: stage 2 supports turn-based requests only. "
+    "Select a deployment with duplex support for that stage."
+)
+
+
+@pytest.mark.parametrize(
+    ("final_stage", "options", "reason"),
+    [
+        (0, {"async_chunk": False}, None),
+        (0, {"async_chunk": False, "prefix_caching": True, "native_mrv2": (False, True, True)}, None),
+        (2, {"async_chunk": False}, DFLASH_REASON),
+        (2, {}, None),
+        (2, {"async_scheduling": True}, DFLASH_REASON),
+        (2, {"prefix_caching": True}, DFLASH_REASON),
+        (2, {"receives_chunks": False}, DFLASH_REASON),
+        (2, {"native_mrv2": (False, False, True)}, MRV2_REASON),
+        (2, {"native_mrv2": (False, False, True), "duplex_mrv2": True}, None),
+        (2, {"native_mrv2": (True, True, True)}, None),
+        (2, {"native_mrv2": (True, True, True), "async_scheduling": True}, DFLASH_REASON),
+    ],
+)
+def test_lifecycle_streaming_admission_uses_shared_capability(
+    final_stage: int, options: dict[str, Any], reason: str | None
+) -> None:
+    msg = SimpleNamespace(
+        request_id="speech",
+        entry_stage_id=0,
+        final_stage_id=final_stage,
+        prompt=SimpleNamespace(resumable=True),
+        yield_stage_id=None,
+        sampling_params_list=[SimpleNamespace(n=1) for _ in range(3)],
+    )
+    expected = [] if reason is None else ["cleanup", client(0, reason)]
+    for admit in (native_admit, reference_admit):
+        orch = qwen3_omni_speech(**options)
+        assert admit(orch, msg) == expected
+        assert orch.streaming_calls == [(0, final_stage)]
+    msg.prompt.resumable = False
+    orch = qwen3_omni_speech(**options)
+    assert native_admit(orch, msg) == []
+    assert orch.streaming_calls == []
 
 
 def per_sample_kv_case(entry_n: Any, later_n: Any) -> tuple[FakeOrchestrator, SimpleNamespace]:

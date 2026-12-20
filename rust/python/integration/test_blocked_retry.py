@@ -3,8 +3,10 @@
 """Queued same-id retries during abort cleanup on the real request queue.
 
 A stage error aborts the request while one stage client holds its abort RPC
-open. A retry of that request id is then queued. The native backend sets the
-retry and later messages for the same id aside until cleanup releases the id,
+open. A retry or streaming update of that request id is then queued. The
+native backend sets it and later messages for the same id aside until cleanup
+releases the id, so an update queued ahead of the retry finds the request
+retired and is dropped, while one queued behind it reaches the replacement,
 while unrelated requests and shutdown keep flowing through the request queue;
 shutdown drops a retry that is still set aside. The Python backend admits the
 retry immediately.
@@ -12,13 +14,14 @@ retry immediately.
 
 import asyncio
 import threading
+import time
 
 import pytest
 from vllm.v1.engine import FinishReason
 
 from rust.python.integration._stage_outputs import terminal_batch
 from tests.engine import test_orchestrator as turn
-from vllm_omni.engine.messages import ShutdownRequestMessage
+from vllm_omni.engine.messages import ShutdownRequestMessage, StageSubmissionMessage
 
 pytestmark = [
     pytest.mark.core_model,
@@ -60,6 +63,34 @@ async def _add(fixture, request_id):
         original_prompt={"prompt": "hello"},
         sampling_params_list=[turn._sampling_params(), turn._sampling_params()],
         final_stage_id=1,
+    )
+
+
+def _tokens(request):
+    token_ids = getattr(request, "prompt_token_ids", None)
+    return None if token_ids is None else [int(token) for token in token_ids]
+
+
+def _chunks(stage):
+    return [(getattr(call[0], "request_id", call[0]), _tokens(call[0])) for call in stage.add_request_calls]
+
+
+async def _update(fixture, request_id, token_ids):
+    fixture.request_sync_q.put_nowait(
+        StageSubmissionMessage(
+            type="streaming_update",
+            request_id=request_id,
+            prompt=turn.FakePromptRequest(request_id=request_id, prompt_token_ids=token_ids),
+            original_prompt={"prompt": "hello"},
+            output_prompt_text=None,
+            sampling_params_list=[turn._sampling_params(), turn._sampling_params()],
+            final_stage_id=1,
+            final_output_stage_ids=None,
+            yield_stage_id=None,
+            preprocess_ms=0.0,
+            request_timestamp=time.time(),
+            enqueue_ts=time.perf_counter(),
+        )
     )
 
 
@@ -110,6 +141,46 @@ async def test_unrelated_request_passes_a_held_retry_and_the_retry_keeps_its_ord
         await turn._wait_for(lambda: REQUEST_ID not in orchestrator.request_states)
         assert orchestrator._native_abort_latches == {}
         assert [REQUEST_ID] in stage0.abort_calls[1:] + stage1.abort_calls[1:]
+        assert OTHER_ID in orchestrator.request_states
+    finally:
+        await _close(fixture, stage1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("update_first", [True, False], ids=["update-first", "retry-first"])
+async def test_streaming_update_waits_for_cleanup_and_keeps_its_place_around_a_retry(
+    monkeypatch, backend, event_driven, update_first
+):
+    fixture, stage0, stage1 = await _fail_with_held_abort(monkeypatch, backend, event_driven)
+    orchestrator = fixture.orchestrator
+    prompt = [1, 2, 3]
+    try:
+        if update_first:
+            await _update(fixture, REQUEST_ID, [7])
+            await _add(fixture, REQUEST_ID)
+        else:
+            await _add(fixture, REQUEST_ID)
+            await _update(fixture, REQUEST_ID, [7])
+        await _update(fixture, REQUEST_ID, [9])
+        await _add(fixture, OTHER_ID)
+        await _update(fixture, OTHER_ID, [5])
+        await turn._wait_for(lambda: (OTHER_ID, [5]) in _chunks(stage0))
+        if backend == "python":
+            return
+
+        await asyncio.sleep(0.05)
+        assert _chunks(stage0) == [(REQUEST_ID, prompt), (OTHER_ID, prompt), (OTHER_ID, [5])]
+        assert REQUEST_ID in orchestrator._native_abort_latches
+        assert not stage1.release.is_set()
+        stage1.release.set()
+        replacement = [(REQUEST_ID, prompt), (REQUEST_ID, [9])]
+        if not update_first:
+            replacement.insert(1, (REQUEST_ID, [7]))
+        await turn._wait_for(lambda: (REQUEST_ID, [9]) in _chunks(stage0))
+        await asyncio.sleep(0.05)
+        assert _chunks(stage0)[3:] == replacement
+        assert orchestrator._native_abort_latches == {}
+        assert REQUEST_ID in orchestrator.request_states
         assert OTHER_ID in orchestrator.request_states
     finally:
         await _close(fixture, stage1)

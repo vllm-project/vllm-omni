@@ -6,14 +6,16 @@
 //! Stage facts are read from the live orchestrator only when a decision needs
 //! them: `stage_pools[i]` (`live_replica_ids()`, `stage_type`,
 //! `takes_full_payload_input`, `per_sample_kv`, `will_watermark(params)`) and
-//! the orchestrator hooks `_native_stage_profile(i)`,
-//! `_stage_receives_async_chunks(i)` and `_per_sample_kv_limit(i)`. Nothing is
-//! retained between calls and no payloads cross the boundary.
+//! the orchestrator hooks `_streaming_input_rejection(entry, final)` and
+//! `_per_sample_kv_limit(i)`. The streaming hook is the model and
+//! configuration adapter that the Python backend also calls, so model support
+//! is resolved in one place. Nothing is retained between calls and no payloads
+//! cross the boundary.
 
 use omni_orchestrator::graph::StageId;
 use omni_orchestrator::lifecycle::{
     self, Admission, Continuation, Decision, DispatchError, DispatchFacts, Failure, Rejection,
-    ReplicaId, ReplicaLoss, StageProbe, StageProfile,
+    ReplicaId, ReplicaLoss, StageProbe,
 };
 use pyo3::exceptions::{PyAttributeError, PyValueError};
 use pyo3::intern;
@@ -86,34 +88,18 @@ impl<'py> StageProbe for OrchestratorProbe<'py> {
             .extract()
     }
 
-    fn profile(&mut self, stage: StageId) -> PyResult<StageProfile> {
+    fn streaming_input_rejection(
+        &mut self,
+        entry: StageId,
+        final_stage: StageId,
+    ) -> PyResult<Option<String>> {
         let py = self.pools.py();
-        let (
-            qwen3_omni,
-            dflash,
-            async_scheduling,
-            prefix_caching,
-            native_mrv2,
-            native_qwen3_resumable,
-            supports_duplex_mrv2,
-        ) = self
-            .hook(intern!(py, "_native_stage_profile"), stage)?
-            .extract()?;
-        Ok(StageProfile {
-            qwen3_omni,
-            dflash,
-            async_scheduling,
-            prefix_caching,
-            native_mrv2,
-            native_qwen3_resumable,
-            supports_duplex_mrv2,
-        })
-    }
-
-    fn receives_async_chunks(&mut self, stage: StageId) -> PyResult<bool> {
-        let py = self.pools.py();
-        self.hook(intern!(py, "_stage_receives_async_chunks"), stage)?
-            .is_truthy()
+        self.orchestrator
+            .call_method1(
+                intern!(py, "_streaming_input_rejection"),
+                (entry, final_stage),
+            )?
+            .extract()
     }
 
     fn takes_full_payload_input(&mut self, stage: StageId) -> PyResult<bool> {
@@ -471,7 +457,6 @@ impl LifecyclePolicy {
         let request = Admission {
             entry: entry_stage_id,
             final_stage: final_stage_id,
-            num_stages: len(&probe.pools)?,
             num_params: len(sampling_params_list)?,
             async_chunk,
             resumable,

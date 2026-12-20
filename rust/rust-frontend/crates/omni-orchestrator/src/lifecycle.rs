@@ -7,33 +7,15 @@
 //! receiver stage, the failure plan for a rejected dispatch, and the requests
 //! stranded by a lost replica. Stage facts are read lazily through
 //! [`StageProbe`] in exactly the order a decision needs them, so a probe that
-//! fails surfaces at the same point as it would in the Python reference. The
-//! caller owns request state, stage pools and payloads, and executes each
-//! returned plan once.
+//! fails surfaces at the same point as it would in the Python reference.
+//! Whether a model and configuration accept streaming input is resolved by
+//! the caller's adapter, which both control backends share; this module only
+//! orders that check and plans the failure. The caller owns request state,
+//! stage pools and payloads, and executes each returned plan once.
 
 use crate::graph::StageId;
 
 pub type ReplicaId = i64;
-
-const QWEN3_DFLASH_STREAMING: &str = "in this configuration; speech requires async_chunk, \
-     synchronous Thinker scheduling and disabled Thinker prefix caching";
-
-/// Static configuration facts of one stage that admission rules read.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct StageProfile {
-    /// The stage's HF model type is `qwen3_omni_moe`.
-    pub qwen3_omni: bool,
-    /// The stage runs DFlash speculative decoding.
-    pub dflash: bool,
-    pub async_scheduling: bool,
-    pub prefix_caching: bool,
-    /// The stage uses the native MRv2 data plane.
-    pub native_mrv2: bool,
-    /// The stage supports native Qwen3-Omni resumable (streaming) input.
-    pub native_qwen3_resumable: bool,
-    /// The stage pipeline declares a V2 streaming-prompt implementation.
-    pub supports_duplex_mrv2: bool,
-}
 
 /// Lazy access to the live stage pools and the request's sampling params.
 pub trait StageProbe {
@@ -44,8 +26,13 @@ pub trait StageProbe {
 
     fn has_live_replica(&mut self, stage: StageId) -> Result<bool, Self::Error>;
     fn stage_type(&mut self, stage: StageId) -> Result<Option<String>, Self::Error>;
-    fn profile(&mut self, stage: StageId) -> Result<StageProfile, Self::Error>;
-    fn receives_async_chunks(&mut self, stage: StageId) -> Result<bool, Self::Error>;
+    /// The reason the deployment rejects streaming (resumable) input entering
+    /// at `entry` and ending at `final_stage`, or `None` when it accepts it.
+    fn streaming_input_rejection(
+        &mut self,
+        entry: StageId,
+        final_stage: StageId,
+    ) -> Result<Option<String>, Self::Error>;
     fn takes_full_payload_input(&mut self, stage: StageId) -> Result<bool, Self::Error>;
     fn per_sample_kv(&mut self, stage: StageId) -> Result<bool, Self::Error>;
     /// Largest per-sample KV fan-out of `stage`; `None` when unbounded.
@@ -115,7 +102,6 @@ pub enum Decision<T> {
 pub struct Admission {
     pub entry: StageId,
     pub final_stage: StageId,
-    pub num_stages: StageId,
     pub num_params: StageId,
     pub async_chunk: bool,
     pub resumable: bool,
@@ -174,7 +160,7 @@ pub fn admit<P: StageProbe>(
     }
     let mut message = None;
     if request.resumable {
-        message = streaming_rejection(probe, request)?;
+        message = probe.streaming_input_rejection(request.entry, request.final_stage)?;
     }
     if message.is_none() {
         message = sampling_rejection(probe, request)?;
@@ -183,57 +169,6 @@ pub fn admit<P: StageProbe>(
         failure: ClientFailure::bad_request(request.entry, message).into(),
         release_artifacts_first: true,
     }))
-}
-
-fn streaming_rejection<P: StageProbe>(
-    probe: &mut P,
-    request: &Admission,
-) -> Result<Option<String>, P::Error> {
-    let entry = request.entry;
-    let last_active = request.final_stage.min(request.num_stages - 1);
-    let mut native_resume = probe.profile(entry)?.dflash;
-    if native_resume {
-        for stage in entry..=last_active {
-            let profile = probe.profile(stage)?;
-            if !profile.native_qwen3_resumable || profile.async_scheduling {
-                native_resume = false;
-                break;
-            }
-        }
-    }
-    if request.final_stage > entry {
-        for stage in entry..=last_active {
-            let profile = probe.profile(stage)?;
-            if !profile.qwen3_omni || !profile.dflash {
-                continue;
-            }
-            let chunked_entry = request.async_chunk
-                && stage == entry
-                && (native_resume || !profile.native_mrv2)
-                && !profile.async_scheduling
-                && !profile.prefix_caching
-                && probe.receives_async_chunks(entry + 1)?;
-            if !chunked_entry {
-                return Ok(Some(format!(
-                    "streaming (resumable) input is not supported with Qwen3-Omni DFlash on stage \
-                     {stage} {QWEN3_DFLASH_STREAMING}"
-                )));
-            }
-        }
-    }
-    if native_resume {
-        return Ok(None);
-    }
-    for stage in 1..=request.final_stage.min(request.num_stages - 1) {
-        let profile = probe.profile(stage)?;
-        if profile.native_mrv2 && !profile.supports_duplex_mrv2 {
-            return Ok(Some(format!(
-                "streaming (resumable) input is not supported: stage {stage} supports turn-based \
-                 requests only. Select a deployment with duplex support for that stage."
-            )));
-        }
-    }
-    Ok(None)
 }
 
 fn sampling_rejection<P: StageProbe>(
@@ -506,8 +441,6 @@ mod tests {
     struct FakeStage {
         live: bool,
         stage_type: Option<&'static str>,
-        profile: StageProfile,
-        receives_chunks: bool,
         full_payload: bool,
         per_sample_kv: bool,
         limit: Option<i64>,
@@ -518,6 +451,7 @@ mod tests {
     #[derive(Default)]
     struct FakeProbe {
         stages: Vec<FakeStage>,
+        streaming_rejection: Option<&'static str>,
         calls: Vec<String>,
         fail_on: Option<&'static str>,
     }
@@ -559,11 +493,16 @@ mod tests {
         fn stage_type(&mut self, stage: StageId) -> Result<Option<String>, String> {
             Ok(self.stage("type", stage)?.stage_type.map(str::to_owned))
         }
-        fn profile(&mut self, stage: StageId) -> Result<StageProfile, String> {
-            Ok(self.stage("profile", stage)?.profile)
-        }
-        fn receives_async_chunks(&mut self, stage: StageId) -> Result<bool, String> {
-            Ok(self.stage("chunks", stage)?.receives_chunks)
+        fn streaming_input_rejection(
+            &mut self,
+            entry: StageId,
+            final_stage: StageId,
+        ) -> Result<Option<String>, String> {
+            self.calls.push(format!("streaming:{entry}-{final_stage}"));
+            if self.fail_on == Some("streaming") {
+                return Err("streaming".to_owned());
+            }
+            Ok(self.streaming_rejection.map(str::to_owned))
         }
         fn takes_full_payload_input(&mut self, stage: StageId) -> Result<bool, String> {
             Ok(self.stage("full", stage)?.full_payload)
@@ -592,7 +531,6 @@ mod tests {
         Admission {
             entry,
             final_stage,
-            num_stages,
             num_params: num_stages,
             async_chunk: false,
             resumable: false,
@@ -611,14 +549,6 @@ mod tests {
                 client.message
             }
             other => panic!("expected client rejection, got {other:?}"),
-        }
-    }
-
-    fn qwen_dflash() -> StageProfile {
-        StageProfile {
-            qwen3_omni: true,
-            dflash: true,
-            ..StageProfile::default()
         }
     }
 
@@ -719,46 +649,46 @@ mod tests {
     }
 
     #[test]
-    fn lifecycle_streaming_rejects_unsupported_qwen3_dflash_stage() {
-        let mut probe = FakeProbe::linear(2);
-        probe.stages[0].profile = qwen_dflash();
-        let mut request = admission(0, 1, 2);
-        request.resumable = true;
-        let message = client_message(admit(&mut probe, &request).unwrap());
-        assert_eq!(
-            message,
-            "streaming (resumable) input is not supported with Qwen3-Omni DFlash on stage 0 in \
-             this configuration; speech requires async_chunk, synchronous Thinker scheduling and \
-             disabled Thinker prefix caching"
-        );
-        request.async_chunk = true;
-        probe.stages[1].receives_chunks = true;
-        assert_eq!(admit(&mut probe, &request).unwrap(), None);
-        probe.stages[0].profile.prefix_caching = true;
-        assert!(client_message(admit(&mut probe, &request).unwrap()).contains("stage 0 in"));
-    }
-
-    #[test]
-    fn lifecycle_streaming_rejects_mrv2_receiver_unless_native_resume() {
+    fn lifecycle_streaming_applies_adapter_reason_between_gate_and_samples() {
         let mut probe = FakeProbe::linear(3);
-        probe.stages[2].profile.native_mrv2 = true;
+        probe.stages[0].n = 4;
+        probe.streaming_rejection = Some("unsupported here");
+        assert!(client_message(admit(&mut probe, &admission(0, 2, 3)).unwrap()).contains("n > 1"));
+        assert!(!probe.calls.iter().any(|call| call.starts_with("streaming")));
         let mut request = admission(0, 2, 3);
         request.resumable = true;
+        probe.calls.clear();
         assert_eq!(
             client_message(admit(&mut probe, &request).unwrap()),
-            "streaming (resumable) input is not supported: stage 2 supports turn-based requests \
-             only. Select a deployment with duplex support for that stage."
+            "unsupported here"
         );
-        probe.stages[2].profile.supports_duplex_mrv2 = true;
+        assert_eq!(probe.calls, ["live:0", "streaming:0-2"]);
+        probe.stages[0].n = 1;
+        probe.streaming_rejection = None;
+        probe.calls.clear();
         assert_eq!(admit(&mut probe, &request).unwrap(), None);
-        probe.stages[2].profile.supports_duplex_mrv2 = false;
-        for stage in &mut probe.stages {
-            stage.profile.native_qwen3_resumable = true;
-        }
-        probe.stages[0].profile.dflash = true;
-        assert_eq!(admit(&mut probe, &request).unwrap(), None);
-        probe.stages[1].profile.async_scheduling = true;
-        assert!(client_message(admit(&mut probe, &request).unwrap()).contains("stage 2 supports"));
+        assert_eq!(
+            probe.calls,
+            ["live:0", "streaming:0-2", "n:1", "n:2", "n:0"]
+        );
+        let mut thinker_only = admission(0, 0, 3);
+        thinker_only.resumable = true;
+        probe.calls.clear();
+        assert_eq!(admit(&mut probe, &thinker_only).unwrap(), None);
+        assert_eq!(probe.calls, ["live:0", "streaming:0-0", "n:0"]);
+        probe.stages[0].live = false;
+        probe.calls.clear();
+        assert_eq!(
+            admit(&mut probe, &request).unwrap(),
+            Some(Rejection {
+                failure: Failure::DeadStage { stage: 0 },
+                release_artifacts_first: false,
+            })
+        );
+        assert_eq!(probe.calls, ["live:0"]);
+        probe.stages[0].live = true;
+        probe.fail_on = Some("streaming");
+        assert_eq!(admit(&mut probe, &request), Err("streaming".to_owned()));
     }
 
     #[test]
