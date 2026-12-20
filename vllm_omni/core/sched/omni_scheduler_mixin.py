@@ -753,7 +753,7 @@ class OmniSchedulerMixin(_SchedulerMixinBase):
                 chunk_ready_req_ids.discard(req_id)
                 chunk_finished_req_ids.discard(req_id)
                 stage_recv_req_ids.discard(req_id)
-                self._finish_without_input(request, "upstream finished without input")
+                self._finish_without_input(request)
         max_model_len = getattr(self, "max_model_len", 0)
         if model_mode == "ar" and max_model_len:
             for req_id in chunk_ready_req_ids | stage_recv_req_ids:
@@ -987,21 +987,14 @@ class OmniSchedulerMixin(_SchedulerMixinBase):
             )
         self.finish_requests(request_ids, RequestStatus.FINISHED_ERROR)
 
-    def _finish_without_input(self, request: Request, stop_reason: str | None = None) -> None:
+    def _finish_without_input(self, request: Request) -> None:
         """Finish a request that never ran with one zero-token STOP output."""
         pending = getattr(self, "_pending_input_timeout_outputs", None)
         if pending is None:
             pending = self._pending_input_timeout_outputs = {}
-        if stop_reason is not None:
-            request.stop_reason = stop_reason
         pending[request.request_id] = (
             request.client_index,
-            OmniEngineCoreOutput(
-                request_id=request.request_id,
-                new_token_ids=[],
-                finish_reason=FinishReason.STOP,
-                stop_reason=stop_reason,
-            ),
+            OmniEngineCoreOutput(request_id=request.request_id, new_token_ids=[], finish_reason=FinishReason.STOP),
         )
         self._pending_data_plane_terminal_req_ids.add(request.request_id)
         request.resumable = False

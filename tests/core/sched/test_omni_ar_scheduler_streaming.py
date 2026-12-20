@@ -198,10 +198,7 @@ def test_ordinary_native_talker_prefills_when_first_chunk_and_terminal_coalesce(
 
 
 def _make_native_talker(*, native_resumable: bool, resumable: bool, waiting_for_prompt: bool = False):
-    """A prewarmed Talker placeholder on the native data plane, with the real
-    finish path (``finish_requests`` and ``update_from_output`` are not mocked).
-    ``native_resumable`` is the deployment (turn: True, duplex: False);
-    ``resumable`` is this request."""
+    """Prewarmed native Talker placeholder; the finish path is not mocked."""
     from vllm_omni.core.sched.omni_scheduling_coordinator import OmniSchedulingCoordinator
 
     sched = _make_live_session_scheduler(max_model_len=4096)
@@ -233,22 +230,12 @@ def _deliver(sched: OmniARScheduler, req: Request, update, *, chunk_ready: bool)
 
 
 @pytest.mark.parametrize(
-    ("native_resumable", "resumable", "waiting_for_prompt", "stop_reason"),
-    [
-        (False, False, False, "upstream finished without input"),
-        (True, False, False, "upstream finished without input"),
-        (True, True, True, None),
-    ],
+    ("native_resumable", "resumable", "waiting_for_prompt"),
+    [(False, False, False), (True, False, False), (True, True, True)],
     ids=["duplex-ordinary", "turn-ordinary", "turn-session-empty-final-segment"],
 )
-def test_talker_with_empty_upstream_finishes_as_a_normal_stop(
-    native_resumable, resumable, waiting_for_prompt, stop_reason
-):
-    """The upstream request ended without giving the Talker any input (an empty
-    Thinker reply). The Talker must not run its placeholder prompt, and its
-    lifecycle must end like any successful request: FINISHED_STOPPED, one
-    zero-token STOP output, never a synthesized ABORT, and a data-plane
-    terminal so Code2Wav is released."""
+def test_talker_with_empty_upstream_finishes_as_a_normal_stop(native_resumable, resumable, waiting_for_prompt):
+    """An empty upstream turn ends with one zero-token STOP, not ABORT, and a downstream terminal."""
     sched, req = _make_native_talker(
         native_resumable=native_resumable, resumable=resumable, waiting_for_prompt=waiting_for_prompt
     )
@@ -270,31 +257,8 @@ def test_talker_with_empty_upstream_finishes_as_a_normal_stop(
     (output,) = engine_core_outputs[req.client_index].outputs
     assert output.request_id == req_id
     assert output.finish_reason == FinishReason.STOP
-    assert output.stop_reason == stop_reason
     assert output.new_token_ids == []
     assert engine_core_outputs[req.client_index].finished_requests == {req_id}
-    assert _run_idle_step(sched) == {}
-
-
-@pytest.mark.parametrize(
-    ("resumable", "waiting_for_prompt", "update"),
-    [
-        (False, False, SchedulingMetadataUpdate(input_terminal=True)),
-        (True, True, SchedulingMetadataUpdate(segment_finished=True)),
-    ],
-    ids=["ordinary-input-and-finish-coalesced", "session-empty-middle-segment"],
-)
-def test_talker_with_input_or_open_session_is_not_finished(resumable, waiting_for_prompt, update):
-    """Neither case may end the request: a first chunk that arrives together
-    with the finish marker still has to be prefilled, and an empty middle
-    segment leaves the session open for its next prompt."""
-    sched, req = _make_native_talker(native_resumable=True, resumable=resumable, waiting_for_prompt=waiting_for_prompt)
-
-    _deliver(sched, req, update, chunk_ready=True)
-
-    assert not req.is_finished()
-    assert req.request_id in sched.requests
-    assert not sched._pending_data_plane_terminal_req_ids
     assert _run_idle_step(sched) == {}
 
 

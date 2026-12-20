@@ -2458,7 +2458,7 @@ _FINISH = {"meta": {"finished": torch.tensor(True)}}
 _INPUT = {"embed": {"prefill": torch.zeros(2, 4)}, "meta": {}}
 
 
-@pytest.mark.parametrize("native_resumable", [False, True], ids=["duplex", "turn"])
+@pytest.mark.parametrize("native_resumable", [False, True], ids=["not-native-resumable", "native-resumable"])
 @pytest.mark.parametrize(
     ("worker_type", "chunks", "expected"),
     [
@@ -2471,9 +2471,7 @@ _INPUT = {"embed": {"prefill": torch.zeros(2, 4)}, "meta": {}}
     ids=["finish-only", "metadata-then-finish", "input-then-finish", "input-and-finish", "generation"],
 )
 def test_receiver_reports_terminal_without_input(native_resumable, worker_type, chunks, expected):
-    """An AR receiver reports, as a plain fact, that its stream finished before
-    any consumable input. The deployment does not change the fact: whether to
-    finish the request is the scheduler's per-request decision."""
+    """The AR receiver flags a stream that finished before any consumable input, in every session mode."""
     host = MixinHost()
     host.init_omni_connectors(model_config=_make_model_config(stage_id=1, async_chunk=True, worker_type=worker_type))
     host._omni_connector = MockConnector(stage_id=1)
