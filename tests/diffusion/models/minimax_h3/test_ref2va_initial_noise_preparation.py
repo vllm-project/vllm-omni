@@ -175,6 +175,7 @@ def test_encoder_failure_cancels_pending_noise_and_joins_worker(pipeline, monkey
         raise RuntimeError("media encoder failed")
 
     pipeline._fasth3 = None
+    pipeline.audio_vae = None
     pipeline.supported_tasks = ("ref2va",)
     pipeline.od_config = OmniDiffusionConfig()
     monkeypatch.setattr(pool, "submit", record_submit)

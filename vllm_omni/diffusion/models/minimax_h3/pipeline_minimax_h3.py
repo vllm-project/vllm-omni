@@ -4105,8 +4105,8 @@ class MiniMaxH3Pipeline(
                     raise OmniClientError(
                         "MiniMax H3 diffusion stage requires text encoder conditioning when text_encoder is not loaded"
                     )
-                audio_vae = getattr(self, "audio_vae", None)
-                if audio_vae is not None and not getattr(audio_vae, "decode_only", False):
+                audio_vae = self.audio_vae
+                if audio_vae is not None and not audio_vae.decode_only:
                     reference_audio = ReferenceAudioEncodings(audio_vae, component_scope=self._component_on_device)
                 prepared = prepare_encoder_inputs(
                     raw_prompt,

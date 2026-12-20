@@ -654,6 +654,7 @@ class _Prepared:
 def _local_pipeline(monkeypatch: pytest.MonkeyPatch):
     """Patch a bare pipeline so ``_prepare_local_conditioning`` runs without models."""
     pipeline = _validation_pipeline()
+    pipeline.audio_vae = None
     prepared = _Prepared(
         prompt="p",
         images=[object()],

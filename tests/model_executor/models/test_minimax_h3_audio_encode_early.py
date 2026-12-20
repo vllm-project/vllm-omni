@@ -3,7 +3,7 @@
 
 import threading
 from contextlib import contextmanager, nullcontext
-from dataclasses import fields
+from dataclasses import fields, replace
 
 import numpy as np
 import pytest
@@ -157,18 +157,51 @@ def test_other_early_encode_errors_propagate(monkeypatch):
     assert events == [("encode", 3 * RATE)]
 
 
-def test_an_audio_value_error_stays_a_client_error_with_the_early_encode(monkeypatch):
+def _media_pipeline(audio_vae):
     pipeline = object.__new__(pipeline_module.MiniMaxH3Pipeline)
     torch.nn.Module.__init__(pipeline)
     pipeline.video_vae = FakeVideoVAE()
+    pipeline.audio_vae = audio_vae
     pipeline._component_on_device = lambda component: nullcontext()
+    return pipeline
+
+
+def test_an_audio_value_error_stays_a_client_error_with_the_early_encode(monkeypatch):
     for early in (False, True):
-        pipeline.audio_vae = FakeAudioVAE([], fail=2, error=ValueError)
+        pipeline = _media_pipeline(FakeAudioVAE([], fail=2, error=ValueError))
         encodings = processing.ReferenceAudioEncodings(pipeline.audio_vae) if early else None
         prepared = _prepare(monkeypatch, [], standalone=False, reference_audio=encodings)
         with pytest.raises(OmniClientError, match="audio WVAE failed"):
             pipeline._encode_local_media(prepared.media, reference_audio=encodings)
         assert pipeline.audio_vae.fail == 2 - 1 - early
+
+
+def test_the_local_media_encode_reuses_the_early_rows(monkeypatch):
+    events: list = []
+    pipeline = _media_pipeline(FakeAudioVAE(events))
+    encodings = processing.ReferenceAudioEncodings(pipeline.audio_vae)
+    prepared = _prepare(monkeypatch, events, standalone=False, reference_audio=encodings)
+    del events[:]
+    pipeline._encode_local_media(prepared.media, reference_audio=encodings)
+    assert events == []
+
+
+def test_an_audio_edit_stages_the_audio_vae_after_every_soundtrack_was_encoded_early(monkeypatch):
+    events: list = []
+    vae = FakeAudioVAE(events)
+    encodings = processing.ReferenceAudioEncodings(vae)
+    media = _prepare(monkeypatch, events, standalone=False, reference_audio=encodings).media
+    del events[:]
+
+    def stop(rows, source_audio_t, *, target_audio_t):
+        raise RuntimeError("stop after the audio edit encode")
+
+    monkeypatch.setattr(processing, "_fit_audio_edit_rows", stop)
+    staged: list = []
+    with pytest.raises(RuntimeError, match="stop after the audio edit encode"):
+        _encode(replace(media, audio_edit=(STANDALONE, RATE)), vae, staged, encodings)
+    assert vae in staged
+    assert events == [("encode", 2 * RATE)]
 
 
 def test_take_hands_out_rows_once_and_only_for_the_encoded_waveform():
