@@ -41,6 +41,7 @@ from vllm.v1.worker.gpu.sample.logits_processor.interface import LogitsContext
 from vllm.v1.worker.gpu.sample.sampler import Sampler as MRv2Sampler
 
 from vllm_omni.model_executor.models.output_templates import OmniOutput
+from vllm_omni.platforms import current_omni_platform
 from vllm_omni.utils.speaker_cache import get_speaker_cache
 from vllm_omni.worker.sampling_utils import get_tts_local_seed
 
@@ -178,6 +179,8 @@ class Audio8TTSSlowARForConditionalGeneration(nn.Module):
         # runs ``mtp`` and fills the retained output rows, and the next step's
         # preprocess consumes the cached frame embedding as the decode input.
         self.has_talker_mtp = True
+        # MRv2 replays the fixed codebook loop and bypasses the graph for request-local generators.
+        self.mtp_graph_safe = current_omni_platform.is_cuda()
         self.mtp_output_key = ("codes", "audio")
 
         use_qwen2_attention(self.text_config)

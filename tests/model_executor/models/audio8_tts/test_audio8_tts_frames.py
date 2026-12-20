@@ -12,6 +12,7 @@ from vllm.sampling_params import SamplingParams
 
 from vllm_omni.model_executor.models.audio8_tts import audio8_tts_slow_ar
 from vllm_omni.model_executor.models.audio8_tts.configuration_audio8_tts import Audio8TTSConfig
+from vllm_omni.platforms import current_omni_platform
 from vllm_omni.worker_v2.model_states import init_omni_model_state
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
@@ -22,7 +23,24 @@ _SEMANTIC_BEGIN = 100
 _DIM = 2
 
 
-def test_mrv2_emits_audio8_frames_from_current_sample_and_hidden(monkeypatch):
+@pytest.mark.parametrize(
+    "cuda,mode,expect_graph",
+    [
+        (False, CUDAGraphMode.FULL, False),
+        (True, CUDAGraphMode.NONE, False),
+        (True, CUDAGraphMode.FULL_AND_PIECEWISE, True),
+    ],
+)
+def test_mrv2_emits_audio8_frames_from_current_sample_and_hidden(monkeypatch, cuda, mode, expect_graph):
+    class GraphWrapper:
+        def __init__(self, mtp, config, runtime_mode):
+            assert runtime_mode == CUDAGraphMode.FULL
+
+        def __call__(self, *args, **kwargs):
+            pytest.fail("Requests with a local seed must bypass the whole-MTP graph")
+
+    monkeypatch.setattr(current_omni_platform, "is_cuda", lambda: cuda)
+    monkeypatch.setattr(current_omni_platform, "get_graph_wrapper_cls", lambda: GraphWrapper)
     hf_config = Audio8TTSConfig(
         dim=_DIM,
         vocab_size=128,
@@ -46,7 +64,7 @@ def test_mrv2_emits_audio8_frames_from_current_sample_and_hidden(monkeypatch):
             get_inputs_embeds_size=lambda: _DIM,
         ),
         scheduler_config=SimpleNamespace(max_num_seqs=2, max_num_batched_tokens=8),
-        compilation_config=CompilationConfig(cudagraph_mode=CUDAGraphMode.NONE),
+        compilation_config=CompilationConfig(cudagraph_mode=mode),
         cache_config=SimpleNamespace(enable_prefix_caching=False),
         parallel_config=SimpleNamespace(data_parallel_size=1, use_sequence_parallel_moe=False),
     )
@@ -70,6 +88,7 @@ def test_mrv2_emits_audio8_frames_from_current_sample_and_hidden(monkeypatch):
     with torch.no_grad():
         model.codebook_embeddings.weight.copy_(torch.arange(32).unsqueeze(-1).expand(-1, _DIM))
     state = init_omni_model_state(config, model, None, torch.device("cpu"))
+    assert state._is_mtp_graph_runner() is expect_graph
     for slot, (name, prompt) in enumerate((("short", [10, 11]), ("long", [20, 21, 22]))):
         state.intermediate_buffer.buffers[slot] = {
             "req_id": name,
