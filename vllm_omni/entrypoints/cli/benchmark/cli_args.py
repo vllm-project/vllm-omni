@@ -1259,6 +1259,7 @@ def preprocess_serve_args(args: argparse.Namespace) -> None:
             raise ValueError("SOVBench-O --num-prompts must be non-negative (0 selects all sessions)")
         if getattr(args, "max_concurrency", None) is None:
             args.max_concurrency = 1
+    if getattr(args, "dataset_name", None) == "omniinteract":
         if getattr(args, "backend", None) != "openai-realtime-duplex":
             raise ValueError("OmniInteract requires --backend openai-realtime-duplex")
         if getattr(args, "endpoint", None) != "/v1/realtime":
