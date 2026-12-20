@@ -299,25 +299,24 @@ def test_prepare_ref2va_uses_separate_embedded_and_standalone_audio_budgets(monk
 
 
 @pytest.mark.parametrize(
-    "request_order", [("image", "video", "audio"), ("video", "image", "audio"), ("audio", "image", "video")]
-)
-@pytest.mark.parametrize(
-    ("audio_mode", "labels"),
+    ("audio_mode", "order", "labels"),
     [
-        ("native", [("audio", 1), ("video", 1), ("image", 1), ("image", 2), ("audio", 2)]),
-        ("lock_source", [("audio", 1), ("video", 1), ("image", 1), ("image", 2)]),
+        ("native", None, [("image", 1), ("image", 2), ("audio", 1), ("video", 1), ("audio", 2)]),
+        ("native", ["audio", "video", "image", "image"], [("audio", 1), ("audio", 2), ("video", 1), ("image", 1), ("image", 2)]),
+        ("lock_source", ["audio", "video", "image", "image"], [("audio", 1), ("video", 1), ("image", 1), ("image", 2)]),
     ],
 )
-def test_prepare_ref2va_packs_videos_before_images(monkeypatch, request_order, audio_mode, labels):
+def test_prepare_ref2va_packs_references_in_request_order(monkeypatch, audio_mode, order, labels):
     from vllm_omni.model_executor.models.minimax_h3.encoder import MiniMaxH3Encoder
 
     _mock_ref2va_video_with_audio(monkeypatch, duration_seconds=8.0)
-    references = {
+    multi_modal_data = {
         "image": [Image.new("RGB", (256, 256), "red"), Image.new("RGB", (256, 256), "green")],
         "video": "original.mp4",
         "audio": (torch.full((8 * 16_000,), 0.5), 16_000),
     }
-    multi_modal_data = {kind: references[kind] for kind in request_order}
+    if order is not None:
+        multi_modal_data["reference_order"] = order
     sampling = OmniDiffusionSamplingParams(
         height=256, width=448, num_frames=240, extra_args={"task": "ref2va", "audio_mode": audio_mode}
     )
@@ -325,12 +324,20 @@ def test_prepare_ref2va_packs_videos_before_images(monkeypatch, request_order, a
     transformed = prepare_encoder_prompt({"prompt": "hello", "multi_modal_data": multi_modal_data}, [sampling])
 
     assert transformed["mm_processor_kwargs"][MINIMAX_H3_CONDITION_LABELS_KEY] == labels
-    assert [image.getpixel((0, 0)) for image in transformed["multi_modal_data"]["image"]] == [(255, 0, 0), (0, 128, 0)]
     info = deserialize_additional_information(serialize_additional_information(transformed["additional_information"]))
     media = MiniMaxH3Encoder._media_input(info)
+    expected = [kind for kind in order or ("image", "image", "video", "audio") if audio_mode == "native" or kind != "audio"]
+    assert list(media.reference_order) == expected
     assert [tuple(image[0, 0].tolist()) for image in media.images] == [(255, 0, 0), (0, 128, 0)]
-    assert len(media.videos) == 1 and media.video_audios[0] is not None
-    assert len(media.audios) == 1
+
+
+def test_prepare_ref2va_rejects_a_reference_order_that_does_not_match(monkeypatch):
+    _mock_ref2va_video_with_audio(monkeypatch, duration_seconds=8.0)
+    multi_modal_data = {"image": [Image.new("RGB", (256, 256), "red")], "video": "original.mp4", "reference_order": ["video"]}
+    sampling = OmniDiffusionSamplingParams(height=256, width=448, num_frames=240, extra_args={"task": "ref2va"})
+
+    with pytest.raises(OmniClientError, match="reference_order"):
+        prepare_encoder_prompt({"prompt": "hello", "multi_modal_data": multi_modal_data}, [sampling])
 
 
 def _encoder_output() -> dict:

@@ -335,7 +335,7 @@ def test_encoder_runs_video_and_audio_components_on_ar_model() -> None:
     assert conditioning is not None
     assert conditioning.visual_condition_shapes == ((1, 2, 2), (1, 2, 2))
     assert conditioning.audio_condition_lengths == (80,)
-    assert conditioning.ref_blocks[0]["kind"] == "video_audio"
+    assert conditioning.ref_blocks[1]["kind"] == "video_audio"
 
 
 def test_prepare_encoder_inputs_keeps_reference_audio_budgets_separate(monkeypatch) -> None:
@@ -465,7 +465,7 @@ def test_encode_media_keeps_audio_budgets_and_component_residency_separate(
     if valid:
         conditioning = encode_media(media, **kwargs)
         assert conditioning.audio_condition_lengths == embedded_lengths + standalone_lengths
-        assert [block["kind"] for block in conditioning.ref_blocks] == ["video_audio", "image", "audio"]
+        assert [block["kind"] for block in conditioning.ref_blocks] == ["image", "video_audio", "audio"]
         conditioning.to_omni_components()
     else:
         with pytest.raises(ValueError, match="at most 15 seconds"):
@@ -491,13 +491,38 @@ class _OrderAudioVAE:
 
 
 @pytest.mark.parametrize(
-    ("audio_mode", "kinds", "lengths", "audio"),
+    ("audio_mode", "order", "kinds", "audio_t", "visual", "audio", "lengths"),
     [
-        ("native", ["video_audio", "video", "image", "image", "audio"], (400, 200), [0.25, 0.5]),
-        ("lock_source", ["video_audio", "video", "image", "image"], (400, 200), [0.25, 0.5]),
+        (
+            "native",
+            (),
+            ["image", "image", "video_audio", "video", "audio"],
+            [0, 0, 400, 0, 200],
+            [11.0, 12.0, 21.0, 22.0],
+            [0.25, 0.5],
+            (400, 200),
+        ),
+        (
+            "native",
+            ("audio", "video", "image", "video", "image"),
+            ["audio", "video_audio", "image", "video", "image"],
+            [200, 400, 0, 0, 0],
+            [21.0, 11.0, 22.0, 12.0],
+            [0.5, 0.25],
+            (200, 400),
+        ),
+        (
+            "lock_source",
+            ("video", "image", "video", "image"),
+            ["video_audio", "image", "video", "image"],
+            [400, 0, 0, 0],
+            [21.0, 11.0, 22.0, 12.0],
+            [0.25, 0.5],
+            (400, 200),
+        ),
     ],
 )
-def test_encode_media_packs_videos_before_images(audio_mode, kinds, lengths, audio) -> None:
+def test_encode_media_packs_references_in_request_order(audio_mode, order, kinds, audio_t, visual, audio, lengths) -> None:
     from vllm_omni.diffusion.models.minimax_h3.pipeline_minimax_h3 import MiniMaxH3Pipeline
     from vllm_omni.model_executor.models.minimax_h3.encoder_processing import encode_media
 
@@ -513,19 +538,18 @@ def test_encode_media_packs_videos_before_images(audio_mode, kinds, lengths, aud
         video_audios=((torch.full((400 * 800,), 0.25), 32_000), None),
         audios=((torch.full((200 * 800,), 0.5), 32_000),),
         audio_mode=audio_mode,
+        reference_order=order,
     )
     conditioning = encode_media(media, video_vae=_OrderVideoVAE(), audio_vae=_OrderAudioVAE(), emit_conditioning=True)
 
     assert [block["kind"] for block in conditioning.ref_blocks] == kinds
-    assert [block.get("ref_audio_t", 0) for block in conditioning.ref_blocks] == [400, 0, 0, 0, 200][: len(kinds)]
-    shapes = ((2, 2, 2), (2, 2, 2), (1, 2, 4), (1, 4, 2))
-    assert conditioning.visual_condition_shapes == shapes
-    assert conditioning.visual_condition[:, 0].unique_consecutive().tolist() == [21.0, 22.0, 11.0, 12.0]
+    assert [block.get("ref_audio_t", 0) for block in conditioning.ref_blocks] == audio_t
+    assert conditioning.visual_condition[:, 0].unique_consecutive().tolist() == visual
     assert conditioning.audio_condition_lengths == lengths
     assert conditioning.audio_condition[:, 0].unique_consecutive().tolist() == audio
     pipeline = object.__new__(MiniMaxH3Pipeline)
     pipeline.video_vae = _OrderVideoVAE()
-    assert pipeline._predict_visual_condition_shapes(media) == shapes
+    assert pipeline._predict_visual_condition_shapes(media) == conditioning.visual_condition_shapes
 
 
 def test_encoder_output_reuses_encoder_handoff_and_round_trips(monkeypatch) -> None:

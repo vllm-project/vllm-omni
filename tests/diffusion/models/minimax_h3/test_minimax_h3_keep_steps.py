@@ -926,21 +926,26 @@ def _request_path_sampling(**extra_args):
     )
 
 
-@pytest.mark.parametrize("upload_order", [("video", "image"), ("image", "video")])
-def test_request_path_normalizes_video_first_references(monkeypatch: pytest.MonkeyPatch, upload_order):
+@pytest.mark.parametrize(
+    ("order", "labels"),
+    [(None, [("image", 1), ("video", 1)]), (["video", "image"], [("video", 1), ("image", 1)]), (["image", "video"], [("image", 1), ("video", 1)])],
+)
+def test_request_path_packs_references_in_request_order(monkeypatch: pytest.MonkeyPatch, order, labels):
     encoder_processing = _stub_reference_loaders(monkeypatch)
-    references = {"video": [b"v"], "image": [b"i"]}
+    multi_modal_data = {"video": [b"v"], "image": [b"i"]}
+    if order is not None:
+        multi_modal_data["reference_order"] = order
     prepared = encoder_processing.prepare_encoder_inputs(
-        {"prompt": "p", "multi_modal_data": {kind: references[kind] for kind in upload_order}},
+        {"prompt": "p", "multi_modal_data": multi_modal_data},
         _request_path_sampling(keep_steps=2),
         task="ref2va",
     )
-    assert prepared.condition_labels == [("video", 1), ("image", 1)]
+    assert prepared.condition_labels == labels
     assert len(prepared.images) == 1
     assert len(prepared.qwen_videos) == 1
 
 
-def test_refine_source_video_packs_the_source_video_before_images(monkeypatch: pytest.MonkeyPatch):
+def test_refine_source_video_keeps_images_before_the_source_video(monkeypatch: pytest.MonkeyPatch):
     import numpy as np
 
     encoder_processing = _stub_reference_loaders(monkeypatch)
@@ -951,7 +956,7 @@ def test_refine_source_video_packs_the_source_video_before_images(monkeypatch: p
         task="ref2va",
         refine_source_video=True,
     )
-    assert prepared.condition_labels == [("video", 1), ("image", 1)]
+    assert prepared.condition_labels == [("image", 1), ("video", 1)]
     assert len(prepared.media.images) == 1 and not prepared.media.videos
     assert prepared.media.video_edit is not None
 

@@ -885,17 +885,19 @@ soundtrack, a separate `audio_reference`, or both. To send a mixed multipart
 request, repeat `input_references` for each image, video, or audio file; the
 server classifies them by MIME type and preserves the per-type order.
 
-Ref2VA always packs its references in one fixed order, whatever the upload
-order or request field: all reference videos first, then all reference images,
-then standalone audio references. Within one kind the request's order is kept,
-which is what `Video 1`, `Picture 1`, ... in the prompt refer to. The order sets
-both the prompt presentation and the packed DiT sequence. This applies to
-multipart `input_references`, the typed `image_reference`/`video_reference`/
-`audio_reference` fields, offline `multi_modal_data` and `keep_steps` requests
-alike. A `lock_source` driving audio is not a reference and does not take part
-in the order. The `keep_steps` timings and the validated `keep_steps=5` in
-[the video API docs](../../docs/serving/videos_api.md) were measured with images
-packed first and have not been re-validated with this order.
+Ref2VA packs its references in request order: multipart `input_references`
+are packed in their upload order across images, videos and audio. Offline
+requests give that order as `multi_modal_data["reference_order"]`, one
+`"image"`, `"video"` or `"audio"` per reference. Without it, and for the typed
+`image_reference`/`video_reference`/`audio_reference` fields, which carry no
+order across kinds, all reference images come first, then the videos, then
+standalone audio. Within one kind the request's order is kept, which is what
+`Picture 1`, `Video 1`, ... in the prompt refer to. The order sets both the
+prompt presentation and the packed DiT sequence. A `lock_source` driving audio
+is not a reference and does not take part in the order. The `keep_steps`
+timings and the validated `keep_steps=5` in
+[the video API docs](../../docs/serving/videos_api.md) were measured with the
+image ahead of the video.
 
 Reference videos must be MP4/MOV with H.264/H.265 video, optional AAC/MP3
 audio, 2–15 seconds each, and at most 15 seconds combined. They may still be

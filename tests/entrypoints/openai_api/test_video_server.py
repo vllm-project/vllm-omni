@@ -1838,17 +1838,14 @@ def _prepare_captured_h3_references(monkeypatch, engine):
 @pytest.mark.parametrize(
     ("uploads", "labels"),
     [
-        (["image-1", "video-1"], [("video", 1), ("image", 1)]),
+        (["image-1", "video-1"], [("image", 1), ("video", 1)]),
         (["video-1", "image-1"], [("video", 1), ("image", 1)]),
-        (["image-1", "video-1", "image-2", "video-2"], [("video", 1), ("video", 2), ("image", 1), ("image", 2)]),
-        (["video-1", "image-1", "video-2", "image-2"], [("video", 1), ("video", 2), ("image", 1), ("image", 2)]),
-        (
-            ["audio-1", "image-1", "video-1"],
-            [("video", 1), ("image", 1), ("audio", 1)],
-        ),
+        (["image-1", "video-1", "image-2", "video-2"], [("image", 1), ("video", 1), ("image", 2), ("video", 2)]),
+        (["video-1", "image-1", "video-2", "image-2"], [("video", 1), ("image", 1), ("video", 2), ("image", 2)]),
+        (["audio-1", "image-1", "video-1"], [("audio", 1), ("image", 1), ("video", 1)]),
     ],
 )
-def test_h3_multipart_references_pack_videos_first(test_client, mocker: MockerFixture, monkeypatch, uploads, labels):
+def test_h3_multipart_references_pack_in_upload_order(test_client, mocker: MockerFixture, monkeypatch, uploads, labels):
     mocker.patch("vllm_omni.entrypoints.openai.serving_video._encode_video_bytes", return_value=b"fake-video")
     engine = test_client.app.state.openai_serving_video._engine_client
     engine.model_class_name = "MiniMaxH3Pipeline"
@@ -1866,6 +1863,7 @@ def test_h3_multipart_references_pack_videos_first(test_client, mocker: MockerFi
     )
 
     assert response.status_code == 200
+    assert engine.captured_prompt["multi_modal_data"]["reference_order"] == [name[:-2] for name in uploads]
     prepared = _prepare_captured_h3_references(monkeypatch, engine)
     assert prepared.condition_labels == labels
     assert [frames[0, 0, 0, 0] for frames, _ in prepared.qwen_videos] == [
@@ -1876,7 +1874,7 @@ def test_h3_multipart_references_pack_videos_first(test_client, mocker: MockerFi
     ]
 
 
-def test_h3_typed_references_pack_videos_first(test_client, mocker: MockerFixture, monkeypatch):
+def test_h3_typed_references_pack_images_videos_then_audio(test_client, mocker: MockerFixture, monkeypatch):
     mocker.patch("vllm_omni.entrypoints.openai.serving_video._encode_video_bytes", return_value=b"fake-video")
     engine = test_client.app.state.openai_serving_video._engine_client
     engine.model_class_name = "MiniMaxH3Pipeline"
@@ -1895,8 +1893,9 @@ def test_h3_typed_references_pack_videos_first(test_client, mocker: MockerFixtur
     )
 
     assert response.status_code == 200
+    assert "reference_order" not in engine.captured_prompt["multi_modal_data"]
     prepared = _prepare_captured_h3_references(monkeypatch, engine)
-    assert prepared.condition_labels == [("video", 1), ("image", 1), ("image", 2), ("audio", 1)]
+    assert prepared.condition_labels == [("image", 1), ("image", 2), ("video", 1), ("audio", 1)]
     assert [image.getpixel((0, 0))[0] for image in prepared.images] == [10, 20]
 
 

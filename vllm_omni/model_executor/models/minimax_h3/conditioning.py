@@ -405,6 +405,7 @@ class MiniMaxH3EncoderMediaInput:
     audio_edit: tuple[torch.Tensor, int] | None = None
     audio_edit_mask: torch.Tensor | None = None
     timeline_guides: tuple[MiniMaxH3TimelineGuide, ...] = ()
+    reference_order: tuple[str, ...] = ()
 
     @classmethod
     def from_mm_tensors(
@@ -558,6 +559,7 @@ class MiniMaxH3EncoderMediaInput:
             audio_edit=audio_edit,
             audio_edit_mask=audio_edit_mask,
             timeline_guides=tuple(timeline_guides),
+            reference_order=tuple(str(kind) for kind in metadata.get("reference_order", ())),
         )
 
     def to_mm_tensors(self) -> list[torch.Tensor]:
@@ -640,6 +642,8 @@ class MiniMaxH3EncoderMediaInput:
             "audio_sample_rates": [sample_rate for _waveform, sample_rate in self.audios],
             "keyframe_frame_indices": list(self.keyframe_frame_indices),
         }
+        if self.reference_order:
+            metadata["reference_order"] = list(self.reference_order)
         if self.video_edit is not None:
             metadata["has_video_edit"] = True
         if self.audio_edit is not None:

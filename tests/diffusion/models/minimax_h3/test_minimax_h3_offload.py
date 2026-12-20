@@ -615,7 +615,7 @@ def test_h3_model_cpu_offload_shares_image_and_video_scope(monkeypatch):
     )
 
     assert result.visual_condition.shape == (5, 4)
-    assert result.visual_condition_shapes == ((3, 2, 2), (1, 1, 1), (1, 1, 2))
+    assert result.visual_condition_shapes == ((1, 1, 1), (1, 1, 2), (3, 2, 2))
     assert events == [
         ("activate", pipeline.video_vae),
         ("image", (16, 16)),

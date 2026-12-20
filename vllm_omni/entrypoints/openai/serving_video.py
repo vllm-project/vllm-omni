@@ -539,6 +539,8 @@ class OmniOpenAIServingVideo:
         guide_input = request._timeline_guide_input
         if guide_input is not None:
             multi_modal_data["timeline_guides"] = guide_input.guides
+        if request._minimax_h3_reference_order:
+            multi_modal_data["reference_order"] = list(request._minimax_h3_reference_order)
         if request._minimax_h3_control_media:
             # MINIMAX_H3_CONTROL_MEDIA_KEY: server-persisted control uploads, never request extras.
             multi_modal_data["minimax_h3_control"] = dict(request._minimax_h3_control_media)

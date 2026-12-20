@@ -297,7 +297,7 @@ def test_mixed_reference_conditioning_matches_stage_zero_handoff(pipeline, monke
     pipeline.video_vae.encode_video.assert_not_called()
     assert decode_frames.call_count == sampler.call_count == 2
     assert all(call.kwargs["decoded_frames"] is frames for call in sampler.call_args_list)
-    assert [block["kind"] for block in local_kwargs["ref_blocks"]] == ["video_audio", "image", "audio"]
+    assert [block["kind"] for block in local_kwargs["ref_blocks"]] == ["image", "video_audio", "audio"]
     assert local_kwargs["audio_condition_lengths"] == [80, round(107 / 24 * 40)]
     assert all(
         call.args[0].shape[-1] == round(107 / 24 * 32000)

@@ -1462,6 +1462,8 @@ async def _parse_video_form(
                     resources,
                     proxy_video=proxy_video,
                 )
+                if h3_control:
+                    request._minimax_h3_reference_order = [_uploaded_media_kind(upload) for upload in input_references]
             if images:
                 reference_image = ReferenceImage(data=images if len(images) > 1 else images[0])
             if video_paths:

@@ -111,6 +111,7 @@ from vllm_omni.model_executor.models.minimax_h3.encoder_processing import (
     continuation_inherits_source_canvas,
     encode_media,
     prepare_encoder_inputs,
+    reference_order,
 )
 from vllm_omni.model_executor.models.minimax_h3.long_video import (
     check_continuation_conditions,
@@ -3926,12 +3927,15 @@ class MiniMaxH3Pipeline(
         self,
         media: MiniMaxH3EncoderMediaInput,
     ) -> tuple[tuple[int, int, int], ...]:
-        shapes: list[tuple[int, int, int]] = []
+        shapes = [(1, int(image.shape[0]) // 16, int(image.shape[1]) // 16) for image in media.images]
         for video in media.videos:
             frames = np.asarray(video.detach().cpu().to(torch.uint8).contiguous().numpy())
             shapes.append(self.video_vae.predict_video_latent_shape(frames))
-        shapes.extend((1, int(image.shape[0]) // 16, int(image.shape[1]) // 16) for image in media.images)
-        return tuple(shapes)
+        return tuple(
+            shapes[index if kind == "image" else len(media.images) + index]
+            for kind, index in reference_order(media)
+            if kind != "audio"
+        )
 
     def _normalize_keep_steps(
         self,
