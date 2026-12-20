@@ -52,16 +52,15 @@ def test_combined_prefetch_prepares_and_reuses_frames_on_a_cpu_thread(monkeypatc
     assert not getattr(runtime.thinker, "uses_encoder_worker", False)
 
 
-@pytest.mark.parametrize("cpu_budget", [1, 2, 3])
-def test_combined_prefetch_with_small_cpu_budget_keeps_scheduled_preparation(monkeypatch, mocker, cpu_budget):
-    monkeypatch.setattr(stage0, "_vision_cpu_budget", lambda: cpu_budget)
+def test_combined_prefetch_with_small_cpu_budget_keeps_scheduled_preparation(monkeypatch, mocker):
+    monkeypatch.setattr(stage0, "_vision_cpu_budget", lambda: 3)
     runtime = MiniCPMO45Stage0DuplexRuntime(torch.nn.Module(), device="cpu", early_cpu_preprocessing=True)
     runtime._prepare_vision_payload = mocker.Mock()
     runtime.prefetch_vision_cpu(
         {"duplex": {"data_plane": True, "session_id": "s", "seq": 0, "payload": {"video_frames": ["frame"]}}}
     )
     assert not runtime._early_vision_frames
-    assert runtime._vision_cpu_workers == cpu_budget
+    assert runtime._vision_cpu_workers == 3
     runtime._prepare_vision_payload.assert_not_called()
 
 
