@@ -464,6 +464,16 @@ any cached input batch containing a terminated request, so the batch cannot
 retain that request's model-private tensors. Outputs keep their own tensor
 references through transport and consumption.
 
+An inline request can be accepted before its dispatch task starts. If the
+orchestrator aborts it in that window, the client withdraws that task before
+it enters the engine. There is no scheduler request or output stream to drain.
+An update can share an ID with an earlier submission. An abort withdraws
+all not-yet-started updates for the ID and still reaches the engine if any
+consumer has started. Running consumers stay alive for terminal metrics.
+The client releases task records on both normal exit and cancellation before
+first entry, without removing a newer dispatch for the same ID.
+Neither the abort reply nor an empty scheduler proves service-wide quiescence.
+
 On the multiproc request-mode async path, abort or consumer drop while output
 is still materializing should release the associated async-output bookkeeping
 so late results are not retained after the request ends
