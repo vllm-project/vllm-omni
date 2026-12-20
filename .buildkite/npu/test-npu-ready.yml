@@ -29,6 +29,7 @@ steps:
           - >-
             pytest -s -v
             tests/model_executor/models/moss_tts/test_audio_tokenizer_v2_npu.py
+            tests/model_executor/models/common/test_kaiser_sinc_filter_device_hw.py
             -m 'core_model and npu and A3'
             --run-level 'core_model'
 
