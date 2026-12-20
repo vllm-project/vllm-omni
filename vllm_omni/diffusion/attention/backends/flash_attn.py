@@ -40,6 +40,16 @@ from vllm_omni.diffusion.attention.contracts import MethodCapabilities
 from vllm_omni.diffusion.config import get_current_diffusion_config_or_none
 from vllm_omni.platforms import current_omni_platform
 
+def _parse_int_env(name: str, default: int) -> int:
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    try:
+        return int(raw)
+    except ValueError:
+        return default
+
+
 logger = init_logger(__name__)
 
 
@@ -1550,12 +1560,20 @@ class FlashAttentionImpl(AttentionImpl[AttentionMetadata]):
         #   - default: packed varlen via mindiesd attention_forward_varlen;
         #   - when MINDIE_SD_FA_TYPE=ascend_laser_attention: prefix K/V
         #     slicing via mindiesd attention_forward (so the env-selected op
-        #     type is honored; the TND varlen op cannot be).
+        #     type is honored; the TND varlen op cannot be);
+        #   - when VLLM_OMNI_NPU_VARLEN_FIA_BNSD=1: slice-first BNSD layout
+        #     via torch_npu.npu_fused_infer_attention_score for long square
+        #     packed sequences (falls back to attention_forward_varlen when
+        #     contract guards or runtime op availability are not met).
         extra = attn_metadata.extra if attn_metadata else {}
         if extra.get("npu_attn_varlen", False):
             query_ranges = _packed_query_ranges(attn_metadata)
             if os.environ.get("MINDIE_SD_FA_TYPE") == "ascend_laser_attention":
                 out = self._forward_prefix_kv_slice_npu(query, key, value, extra, query_ranges=query_ranges)
+            elif os.environ.get("VLLM_OMNI_NPU_VARLEN_FIA_BNSD") == "1":
+                out = self._forward_varlen_packed_fia_bnsd_npu(query, key, value, extra, query_ranges=query_ranges)
+                if out is None:
+                    out = self._forward_varlen_packed_npu(query, key, value, extra, query_ranges=query_ranges)
             else:
                 out = self._forward_varlen_packed_npu(query, key, value, extra, query_ranges=query_ranges)
             if out is not None:
@@ -1773,6 +1791,97 @@ class FlashAttentionImpl(AttentionImpl[AttentionMetadata]):
             softmax_scale=self.softmax_scale,
         )
         return out.unsqueeze(0)
+
+    def _forward_varlen_packed_fia_bnsd_npu(
+        self,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        extra: dict,
+        query_ranges: tuple[QueryRange, ...] | None = None,
+    ) -> torch.Tensor | None:
+        """Opt-in slice-first BNSD attention via ``npu_fused_infer_attention_score``.
+
+        Avoids TND layout overhead and full-tensor copies on long square packed
+        self-attention sequences (e.g. [real, pad] packing). Releases Q/K/V
+        transposed temporaries immediately after each FIA call to keep peak HBM
+        low. Returns None so callers fall back to ``_forward_varlen_packed_npu``
+        when the contract does not match or the op is unavailable.
+        """
+        resolved = self._resolve_packed_seq_npu(query, key, extra, query_ranges)
+        if resolved is None:
+            return None
+        seq_q, seq_k = resolved
+        min_seqlen = max(0, _parse_int_env("VLLM_OMNI_NPU_VARLEN_FIA_MIN_SEQLEN", 4096))
+        if (
+            list(seq_q) != list(seq_k)
+            or query.dim() != 4
+            or key.dim() != 4
+            or value.dim() != 4
+            or query.shape[0] != 1
+            or query.shape[1] != key.shape[1]
+            or query.shape[1] != value.shape[1]
+            or query.shape[1] < min_seqlen
+        ):
+            return None
+        try:
+            import torch_npu
+        except ImportError:
+            return None
+        fia_fn = getattr(torch_npu, "npu_fused_infer_attention_score", None)
+        if fia_fn is None:
+            return None
+
+        num_heads = int(query.shape[2])
+        num_kv_heads = int(key.shape[2])
+        scale = float(self.softmax_scale if self.softmax_scale is not None else query.shape[-1] ** -0.5)
+        inner_precise = _parse_int_env("VLLM_OMNI_NPU_FIA_INNER_PRECISE", 1)
+        if inner_precise not in (0, 1, 2):
+            inner_precise = 1
+
+        if len(seq_q) == 1:
+            qn = query.transpose(1, 2).contiguous()
+            kn = key.transpose(1, 2).contiguous()
+            vn = value.transpose(1, 2).contiguous()
+            o = fia_fn(
+                qn,
+                kn,
+                vn,
+                num_heads=num_heads,
+                num_key_value_heads=num_kv_heads,
+                input_layout="BNSD",
+                scale=scale,
+                inner_precise=inner_precise,
+            )[0]
+            del qn, kn, vn
+            out = o.transpose(1, 2).contiguous()
+            del o
+            return out
+
+        outs: list[torch.Tensor] = []
+        start = 0
+        total = int(query.shape[1])
+        for end in seq_q:
+            if not (start < end <= total):
+                return None
+            q_s = query[:, start:end].transpose(1, 2).contiguous()
+            k_s = key[:, start:end].transpose(1, 2).contiguous()
+            v_s = value[:, start:end].transpose(1, 2).contiguous()
+            o_s = fia_fn(
+                q_s,
+                k_s,
+                v_s,
+                num_heads=num_heads,
+                num_key_value_heads=num_kv_heads,
+                input_layout="BNSD",
+                scale=scale,
+                inner_precise=inner_precise,
+            )[0]
+            del q_s, k_s, v_s
+            outs.append(o_s.transpose(1, 2))
+            del o_s
+            start = end
+        return torch.cat(outs, dim=1)
 
     def _forward_prefix_kv_slice_npu(
         self,
