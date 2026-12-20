@@ -303,7 +303,7 @@ def test_prepare_batch_votes_collapses_tp_all_reduces_into_one(monkeypatch, mock
         assert cache.hits == 3
 
 
-def test_prepare_batch_votes_falls_back_on_mutation_or_unvoted_key(monkeypatch, mocker):
+def test_prepare_batch_votes_unvoted_key_uses_per_call_vote(monkeypatch, mocker):
     import vllm.distributed
 
     cache = ExactProjectionCache()
@@ -319,22 +319,92 @@ def test_prepare_batch_votes_falls_back_on_mutation_or_unvoted_key(monkeypatch, 
         votes = mocker.Mock(
             side_effect=[
                 torch.tensor([2], dtype=torch.int32),  # batch vote for "a"
-                torch.tensor([0], dtype=torch.int32),  # fallback vote after lin_a weight mutation
-                torch.tensor([2], dtype=torch.int32),  # fallback vote for unvoted "b"
+                torch.tensor([2], dtype=torch.int32),  # per-call vote for unvoted "b"
             ]
         )
         monkeypatch.setattr(vllm.distributed, "get_tp_group", lambda: SimpleNamespace(all_reduce=votes))
 
         cache.prepare_batch_votes([("a", lin_a)], x)
-        lin_a.weight.add_(0.5)
         comp_a = mocker.Mock(side_effect=lambda: lin_a(x))
         assert torch.equal(cache.project("a", lin_a, x, comp_a), lin_a(x))
-        assert comp_a.call_count == 1
+        assert comp_a.call_count == 0
 
         comp_b = mocker.Mock(side_effect=lambda: lin_b(x))
         assert torch.equal(cache.project("b", lin_b, x, comp_b), lin_b(x))
         assert comp_b.call_count == 0
-        assert votes.call_count == 3
+        assert votes.call_count == 2
+
+
+def test_prepare_batch_votes_two_rank_asymmetric_mutation_rejects_without_hang(monkeypatch):
+    import threading
+
+    import vllm.distributed
+
+    lock = threading.Lock()
+    barrier = threading.Barrier(2, timeout=2.0)
+    pending: list[torch.Tensor] = []
+    reduced_result: list[torch.Tensor] = []
+    collective_calls = [0, 0]
+    rank_tls = threading.local()
+
+    def bounded_all_reduce(tensor: torch.Tensor) -> torch.Tensor:
+        rank = rank_tls.rank
+        collective_calls[rank] += 1
+        with lock:
+            pending.append(tensor.clone())
+        if barrier.wait() == 0:
+            total = pending[0] + pending[1]
+            pending.clear()
+            reduced_result[:] = [total]
+        barrier.wait()
+        return reduced_result[0].clone()
+
+    monkeypatch.setattr(vllm.distributed, "get_tensor_model_parallel_world_size", lambda: 2)
+    monkeypatch.setattr(vllm.distributed, "get_tp_group", lambda: SimpleNamespace(all_reduce=bounded_all_reduce))
+
+    x = torch.ones(1, 2)
+    caches = [ExactProjectionCache(), ExactProjectionCache()]
+    linears = [torch.nn.Linear(2, 2), torch.nn.Linear(2, 2)]
+    linears[1].load_state_dict(linears[0].state_dict())
+
+    with torch.no_grad():
+        for cache, lin in zip(caches, linears):
+            cache.prepare(x)
+            # Warm both caches under TP=1 semantics by directly storing via TP=2 miss vote later
+            cache._store(
+                (cache._key, "a", cache._numerical_settings(x.device.type)), cache._safe_signature(lin), lin(x)
+            )
+
+    errors: list[Exception | None] = [None, None]
+    outputs: list[torch.Tensor | None] = [None, None]
+    post_vote_barrier = threading.Barrier(2, timeout=2.0)
+
+    def run_rank(rank: int) -> None:
+        rank_tls.rank = rank
+        cache, lin = caches[rank], linears[rank]
+        try:
+            with torch.no_grad():
+                cache.prepare_batch_votes([("a", lin)], x)
+                post_vote_barrier.wait()
+                if rank == 0:
+                    lin.weight.add_(0.5)
+                post_vote_barrier.wait()
+                outputs[rank] = cache.project("a", lin, x, lambda: lin(x))
+        except Exception as exc:
+            errors[rank] = exc
+
+    threads = [threading.Thread(target=run_rank, args=(r,)) for r in (0, 1)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=3.0)
+        assert not t.is_alive(), "Rank hung on an unmatched TP collective"
+
+    # Rank 0 rejects the post-vote mutation immediately instead of entering an unmatched all_reduce.
+    assert isinstance(errors[0], RuntimeError)
+    assert "mutated" in str(errors[0]) or "changed after prepare_batch_votes" in str(errors[0])
+    assert errors[1] is None and outputs[1] is not None
+    assert collective_calls == [1, 1]
 
 
 def test_prepare_batch_votes_noop_on_tp1_and_cleared_on_prepare(monkeypatch, mocker):

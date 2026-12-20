@@ -1592,6 +1592,14 @@ class MiniMaxH3DiTModel(nn.Module):
 
     @torch.compiler.disable
     def _prepare_adaln_batch_votes(self, t_emb: torch.Tensor) -> None:
+        """Pre-vote AdaLN projections that stay immutable across this forward step.
+
+        Called immediately after ``adaln_cache.prepare()`` and before the block
+        loop in ``forward_with_attention_layout()``. Only unhooked layers with
+        initialized weights/stagers are included so no parameter, buffer, or
+        offload-stager setup mutates a pre-voted ``adaln_proj.linear`` before
+        its lookup.
+        """
         cache = self.adaln_cache
         if (
             not getattr(cache, "max_bytes", 0)
@@ -1610,6 +1618,10 @@ class MiniMaxH3DiTModel(nn.Module):
                 not isinstance(layer, nn.Module)
                 or adaln_proj is None
                 or not isinstance(getattr(adaln_proj, "linear", None), nn.Module)
+                or (
+                    getattr(adaln_proj, "_offload_weights", False)
+                    and getattr(adaln_proj, "_weight_stager", None) is None
+                )
                 or cache._has_forward_hooks(layer)
             ):
                 continue

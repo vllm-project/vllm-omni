@@ -89,7 +89,15 @@ class ExactProjectionCache:
         items: Sequence[tuple[str, nn.Module]],
         embedding: torch.Tensor,
     ) -> None:
-        """Pre-vote TP cache hits for multiple projections in one AllReduce."""
+        """Pre-vote TP cache hits for immutable projections in one AllReduce.
+
+        Callers must pass only projections whose weights, buffers and forward
+        hooks stay unchanged between this call and :meth:`project` on every TP
+        rank; omit mutable or hooked projections so all ranks keep per-call
+        voting. Mutating a pre-voted projection after a unanimous hit raises
+        ``RuntimeError`` in :meth:`project` rather than issuing an unmatched
+        collective on one rank.
+        """
         self._batch_votes.clear()
         if (
             not items
@@ -210,13 +218,19 @@ class ExactProjectionCache:
         world_size = get_tensor_model_parallel_world_size()
         if world_size > 1:
             pre_voted = self._batch_votes.pop(key, None)
-            if pre_voted is not None and not pre_voted[0]:
-                hit = False
-            elif pre_voted is not None and pre_voted[1] == signature:
-                hit = bool(pre_voted[0] and hit)
-            else:
+            if pre_voted is None:
                 vote = torch.tensor([int(hit)], device=embedding.device, dtype=torch.int32)
                 hit = int(get_tp_group().all_reduce(vote).item()) == world_size
+            elif not pre_voted[0]:
+                hit = False
+            elif pre_voted[1] == signature and hit:
+                hit = True
+            else:
+                raise RuntimeError(
+                    f"ExactProjectionCache projection {name!r} changed after prepare_batch_votes() "
+                    "following a unanimous TP hit; omit mutable projections from prepare_batch_votes() "
+                    "or call clear()/prepare() symmetrically across all TP ranks."
+                )
         if hit:
             assert cached is not None
             self.hits += 1
