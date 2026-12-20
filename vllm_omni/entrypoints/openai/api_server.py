@@ -2444,6 +2444,63 @@ def _build_image_generation_response(
     return ImageGenerationResponse(**response_kwargs)
 
 
+def _encode_image_generation_json_response(
+    *,
+    images: list[Image.Image],
+    request: ImageGenerationRequest,
+    stage_durations: Any,
+    peak_memory_mb: Any,
+    response_metrics: Any = None,
+) -> Any:
+    """Encode images and serialize the JSON response off the event loop."""
+    return _image_json_response(
+        _build_image_generation_response(
+            images=images,
+            request=request,
+            stage_durations=stage_durations,
+            peak_memory_mb=peak_memory_mb,
+            response_metrics=response_metrics,
+        )
+    )
+
+
+def _encode_image_edit_json_response(
+    *,
+    images: list[Image.Image],
+    output_format: str,
+    output_compression: int | None,
+    size_str: str | None,
+    cot_output: Any,
+    stage_durations: Any,
+    peak_memory_mb: Any,
+    response_metrics: Any = None,
+) -> Any:
+    """Encode edited images to base64 and serialize JSON off the event loop."""
+    image_data = [
+        ImageData(
+            b64_json=encode_image_base64_with_compression(
+                img, format=output_format, output_compression=output_compression
+            ),
+            revised_prompt=None,
+        )
+        for img in images
+    ]
+    return _image_json_response(
+        ImageGenerationResponse(
+            created=int(time.time()),
+            data=image_data,
+            output_format=output_format,
+            size=_generated_size_str(images, size_str),
+            cot_output=cot_output,
+            metrics=_build_image_response_metrics(
+                response_metrics=response_metrics,
+                stage_durations=stage_durations,
+                peak_memory_mb=peak_memory_mb,
+            ),
+        )
+    )
+
+
 @router.post(
     "/v1/images/generations",
     dependencies=[Depends(validate_json_request)],
@@ -2562,7 +2619,8 @@ async def generate_images(
                     content=generation_result.model_dump(),
                 )
             flat_images, stage_durations, peak_memory_mb, _, response_metrics = generation_result
-            return _build_image_generation_response(
+            return await asyncio.to_thread(
+                _build_image_generation_response,
                 images=flat_images,
                 request=request,
                 stage_durations=stage_durations,
@@ -2666,14 +2724,13 @@ async def generate_images(
         stage_durations = getattr(result, "stage_durations", None)
         peak_memory_mb = getattr(result, "peak_memory_mb", None)
         response_metrics = getattr(result, "metrics", None) if request.return_stage_metrics else None
-        return _image_json_response(
-            _build_image_generation_response(
-                images=images,
-                request=request,
-                stage_durations=stage_durations,
-                peak_memory_mb=peak_memory_mb,
-                response_metrics=response_metrics,
-            )
+        return await asyncio.to_thread(
+            _encode_image_generation_json_response,
+            images=images,
+            request=request,
+            stage_durations=stage_durations,
+            peak_memory_mb=peak_memory_mb,
+            response_metrics=response_metrics,
         )
 
     except (EngineGenerateError, EngineDeadError) as exc:
@@ -3016,30 +3073,17 @@ async def edit_images(
             images = []
         logger.debug(f"Successfully generated {len(images)} image(s)")
 
-        # Encode images to base64
-        image_data = [
-            ImageData(
-                b64_json=encode_image_base64_with_compression(
-                    img, format=output_format, output_compression=output_compression
-                ),
-                revised_prompt=None,
-            )
-            for img in images
-        ]
-
-        return _image_json_response(
-            ImageGenerationResponse(
-                created=int(time.time()),
-                data=image_data,
-                output_format=output_format,
-                size=_generated_size_str(images, size_str),
-                cot_output=cot_output,
-                metrics=_build_image_response_metrics(
-                    response_metrics=response_metrics,
-                    stage_durations=stage_durations,
-                    peak_memory_mb=peak_memory_mb,
-                ),
-            )
+        # Encode images to base64 and serialize JSON off the asyncio event loop.
+        return await asyncio.to_thread(
+            _encode_image_edit_json_response,
+            images=images,
+            output_format=output_format,
+            output_compression=output_compression,
+            size_str=size_str,
+            cot_output=cot_output,
+            stage_durations=stage_durations,
+            peak_memory_mb=peak_memory_mb,
+            response_metrics=response_metrics,
         )
 
     except (EngineGenerateError, EngineDeadError) as exc:
