@@ -37,10 +37,10 @@ from transformers.utils import SAFE_WEIGHTS_INDEX_NAME, SAFE_WEIGHTS_NAME
 from vllm.config import CompilationConfig, ECTransferConfig, MultiModalConfig
 from vllm.distributed.ec_transfer.ec_connector.base import ECConnectorRole
 from vllm.distributed.ec_transfer.ec_connector.example_connector import (
-    ECExampleConnector,
     ECExampleConnectorMetadata,
     MMMeta,
 )
+from vllm.distributed.ec_transfer.ec_connector.factory import ECConnectorFactory
 from vllm.logger import init_logger
 from vllm.utils.platform_utils import cuda_get_device_properties
 
@@ -68,12 +68,18 @@ class _EncoderSettings:
     device_index: int
 
 
+def _check_socket_directory(path: Path) -> None:
+    parent = path.parent.stat()
+    if parent.st_uid != os.getuid() or parent.st_mode & 0o077:
+        raise ValueError("Use a private encoder socket directory owned by the current user (mode 0700)")
+
+
 def _connector(directory, role):
     transfer = ECTransferConfig(
         ec_connector="ECExampleConnector", ec_role=role, ec_connector_extra_config={"shared_storage_path": directory}
     )
     config = SimpleNamespace(model_config=None, ec_transfer_config=transfer)
-    return ECExampleConnector(config, ECConnectorRole.WORKER)
+    return ECConnectorFactory.create_connector(config, ECConnectorRole.WORKER)
 
 
 _encoder = OmniMsgpackEncoder()
@@ -226,6 +232,8 @@ def _consume(connector, directory, descriptor, ipc_buffer=None, *, device=None):
 
 
 def _load_ec_batch(connector, directory, key, rows):
+    if not isinstance(key, str) or len(key) != 32 or any(c not in "0123456789abcdef" for c in key):
+        raise EncoderRequestError("Invalid MiniCPM-o EC key")
     metadata = ECExampleConnectorMetadata()
     metadata.add_mm_data(MMMeta.make_meta(key, sum(r for r in rows if r is not None)))
     cache = {}
@@ -494,7 +502,39 @@ class StreamEncoderRuntime(_EarlyVisionRuntime):
                 self._vision_stream.wait_stream(owner)
 
 
-class EncoderConsumerRuntime(_EarlyVisionRuntime):
+class _EncoderRPC(_EarlyVisionRuntime):
+    def build_audio_cuda_graph(self):
+        return self._audio_graph
+
+    def batches_audio_encoder(self):
+        return self._batch_audio
+
+    def _stage_audio_embeddings_batch(self, requests, *, streams=None):
+        units = [
+            (
+                None if r.state is None else r.state.session_id,
+                int(getattr(r.batch_feature, "chunk_idx", 0)),
+                {k: r.batch_feature[k] for k in ("audio_features", "audio_feature_lens")},
+            )
+            for r in requests
+        ]
+        return self._call("audio", units)
+
+    def _stage_audio_embeddings(self, batch_feature, *, state=None):
+        return self._stage_audio_embeddings_batch([_MiniCPMO45AudioEncodeRequest(batch_feature, state)])[0]
+
+    def _stage_ref_audio_embeddings(self, ref_audio, *, state=None):
+        return self._call("reference", ref_audio)
+
+    def _encode_frames(self, processed, *, early=False):
+        frames = [{k: frame[k] for k in ("pixel_values", "tgt_sizes")} for frame in processed]
+        return self._call("vision", frames, early=early)
+
+    def multimodal_embeddings(self, inputs):
+        return self._call("multimodal", inputs)
+
+
+class EncoderConsumerRuntime(_EncoderRPC):
     def __init__(self, stage_model, **kwargs):
         from vllm.platforms import current_platform
 
@@ -567,36 +607,6 @@ class EncoderConsumerRuntime(_EarlyVisionRuntime):
         except (OSError, EOFError):
             self.close()
             raise
-
-    def build_audio_cuda_graph(self):
-        return self._audio_graph
-
-    def batches_audio_encoder(self):
-        return self._batch_audio
-
-    def _stage_audio_embeddings_batch(self, requests, *, streams=None):
-        units = [
-            (
-                None if r.state is None else r.state.session_id,
-                int(getattr(r.batch_feature, "chunk_idx", 0)),
-                {k: r.batch_feature[k] for k in ("audio_features", "audio_feature_lens")},
-            )
-            for r in requests
-        ]
-        return self._call("audio", units)
-
-    def _stage_audio_embeddings(self, batch_feature, *, state=None):
-        return self._stage_audio_embeddings_batch([_MiniCPMO45AudioEncodeRequest(batch_feature, state)])[0]
-
-    def _stage_ref_audio_embeddings(self, ref_audio, *, state=None):
-        return self._call("reference", ref_audio)
-
-    def _encode_frames(self, processed, *, early=False):
-        frames = [{k: frame[k] for k in ("pixel_values", "tgt_sizes")} for frame in processed]
-        return self._call("vision", frames, early=early)
-
-    def multimodal_embeddings(self, inputs):
-        return self._call("multimodal", inputs)
 
     def release_encoder_state(self, session_id):
         try:

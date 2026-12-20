@@ -3382,7 +3382,25 @@ class MiniCPMO45OmniLLMForConditionalGeneration(
         config: MiniCPMOConfig = model_config.hf_config
         multimodal_config = model_config.multimodal_config
 
-        consumer = (
+        endpoints = (vllm_config.additional_config or {}).get("duplex_encoder_endpoints")
+        if endpoints is not None:
+            if (
+                not isinstance(endpoints, list)
+                or not endpoints
+                or not all(isinstance(path, str) and path.startswith("/") for path in endpoints)
+                or len(set(endpoints)) != len(endpoints)
+            ):
+                raise ValueError("duplex_encoder_endpoints requires distinct absolute Unix socket paths")
+            if (
+                encoder_only
+                or getattr(model_config, "session_mode", "turn") != "duplex"
+                or not current_omni_platform.is_cuda()
+            ):
+                raise ValueError("duplex_encoder_endpoints requires a CUDA duplex Thinker")
+            if getattr(config, "duplex_encoder_instance", False):
+                raise ValueError("Choose either duplex_encoder_endpoints or duplex_encoder_instance")
+        self.encoder_endpoints = tuple(endpoints or ())
+        consumer = bool(self.encoder_endpoints) or (
             getattr(config, "duplex_encoder_instance", False) is True
             and not encoder_only
             and getattr(model_config, "session_mode", "turn") == "duplex"

@@ -50,18 +50,47 @@ and serves sessions only. See [process runtime usage, ownership, and limits](../
 
 ### MiniCPM-o encoder placement
 
-The default `minicpmo_4_5.yaml` deployment runs the audio and vision towers
-in the Thinker. On CUDA, setting Stage 0's `duplex_encoder_instance` HF override
-to `true` starts a child process on the single-rank Thinker's GPU. The child
-owns each session's streaming audio encoder cache. The Thinker owns the
-language KV cache for both prefill and decode.
+The default `minicpmo_4_5.yaml` deployment runs both towers in the Thinker.
+The Thinker always owns the language KV cache for combined prefill and decode.
+Talker and Code2Wav remain downstream stages.
 
-Stage 0 launches the child over local socket pairs and passes its device,
-dtype, model configuration and session limit. The Thinker checks the
-child's GPU UUID against its own. The child has no independent vLLM scheduler or engine
-arguments. The encoder therefore shares Stage 0's placement and cannot
-set its own tensor parallel size or replica count. For independently launched
-encoder and language engines, see [vLLM's disaggregated encoder](https://docs.vllm.ai/en/v0.35.0/features/disagg_encoder/).
+#### Independent encoder engines
+
+The Stage 0 `additional_config.duplex_encoder_endpoints` list selects one or
+more separately launched encoder engines on the same CUDA host. Each runs
+vLLM V1's encoder-only EngineCore, scheduler, MMEncoderModelRunner and
+`ECExampleConnector` producer. The unsharded audio and vision towers live
+only on E. Each E has its own device, memory budget and scheduler limits.
+Stage 0 uses its own parallel configuration. Only its first tensor parallel
+rank contacts E and broadcasts the resulting embeddings to its peers.
+Background encoding is disabled with tensor parallelism so that all ranks
+enter collectives in scheduled order.
+
+The [vLLM disaggregated encoder](https://docs.vllm.ai/en/v0.35.0/features/disagg_encoder/)
+uses a proxy for independent prompts. Duplex appends instead carry state
+across requests. Stage 0 routes a session's audio chunks and release to one
+endpoint. Each connection has a private session namespace. Disconnecting
+releases its audio histories. Stateless batches use round robin.
+The local socket carries processed inputs and cache descriptors. It lives
+in a private directory shared by the two processes.
+
+Each scheduled item represents one already batched duplex operation. A CPU
+slot indexes its payload in the single-process executor. A unique identifier
+per operation prevents reuse across different audio histories. The native
+producer publishes the packed tensor. Stage 0 uses the consumer connector
+to load it, restores frame and request boundaries, then removes the cache
+entry. This happens before the Thinker's duplex prefill because it builds
+the language input from the returned embeddings. See the
+[launch commands](../serving/full_duplex_api.md#run-independent-minicpm-o-encoder-engines).
+
+#### Colocated encoder worker
+
+On CUDA, setting Stage 0's `duplex_encoder_instance` HF override to `true`
+starts a child process on the single-rank Thinker's GPU. The child owns
+each session's streaming audio encoder cache. Stage 0 launches the child
+over local socket pairs and passes its device, dtype, model configuration
+and session limit. The Thinker checks the child's GPU UUID against its own.
+The child shares Stage 0's placement and has no separate scheduler.
 
 When the CPU budget allows, the Thinker preprocesses camera frames as appends
 arrive. For BF16 models it can pack patches on the CPU after checking each

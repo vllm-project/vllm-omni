@@ -189,7 +189,7 @@ vllm serve openbmb/MiniCPM-o-4_5 --omni \
   --port 8091
 ```
 
-All three encoder modes use `minicpmo_4_5.yaml`. By default, the Thinker runs
+All encoder modes use `minicpmo_4_5.yaml`. By default, the Thinker runs
 both encoders in process. On a single-rank CUDA Thinker, the setting is
 `duplex_encoder_instance` under Stage 0's `hf_overrides_defaults` in
 `platforms.cuda.stages`. To change only this deployment, append one of the
@@ -226,6 +226,45 @@ The default CUDA deployment sets `cuda_mps: true`. The stage launcher tries
 to start a private NVIDIA MPS daemon for colocated stages and continues
 without MPS if it is unavailable. Check the startup log for
 `Started private MPS` to verify that the daemon started.
+
+### Run independent MiniCPM-o encoder engines
+
+Start E first. Use a private socket directory accessible only to the user
+running both processes. In one terminal, run
+
+```bash
+mkdir -m 700 /tmp/minicpmo-e
+CUDA_VISIBLE_DEVICES=0 python -m vllm_omni.model_executor.models.minicpmo_4_5.duplex.encoder_engine \
+  --model openbmb/MiniCPM-o-4_5 --trust-remote-code \
+  --socket-path /tmp/minicpmo-e/0.sock
+```
+
+Once the socket exists, run the combined prefill/decode service in a second
+terminal with the standard deployment file.
+
+```bash
+CUDA_VISIBLE_DEVICES=1 vllm serve openbmb/MiniCPM-o-4_5 --omni --trust-remote-code \
+  --deploy-config vllm_omni/deploy/minicpmo_4_5.yaml --port 8091 \
+  --stage-overrides '{"0":{"additional_config":{"duplex_encoder_endpoints":["/tmp/minicpmo-e/0.sock"]}}}'
+```
+
+E uses one CUDA GPU per process. Set its `--max-num-seqs`,
+`--max-num-batched-tokens` and `--gpu-memory-utilization` independently.
+These limits govern encoder work. The deployment's duplex session limit
+still governs admission. To add a replica, launch another E with its own
+device and socket and add that absolute socket path to the list. Use the
+same model, revision and dtype on both sides. Leave `duplex_encoder_instance`
+unset. Restart the service and its encoders together when changing weights
+or the endpoint list. Active audio histories cannot migrate.
+
+This mode uses vLLM's `ECExampleConnector` on a single host. The default
+cache root is `/dev/shm`. To use another shared directory, pass E
+`--ec-transfer-config '{"ec_connector":"ECExampleConnector","ec_role":"ec_producer","ec_connector_extra_config":{"shared_storage_path":"/path/to/cache"}}'`.
+The PD worker connects as the consumer. Both processes need access to the
+cache directory. Allow space for concurrent embedding batches. The connector
+copies through host memory, so a second GPU may add transfer latency.
+
+### Stream audio to MiniCPM-o
 
 Stream a mono, PCM16, 16 kHz WAV file with the provided client:
 

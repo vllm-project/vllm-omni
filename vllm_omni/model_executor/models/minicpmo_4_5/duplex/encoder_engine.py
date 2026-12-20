@@ -1,0 +1,305 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+"""Standalone MiniCPM-o duplex encoder using the vLLM V1 encoder-only engine."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import queue
+import shutil
+import signal
+import socketserver
+import tempfile
+import threading
+from concurrent.futures import Future
+from dataclasses import dataclass, field
+from pathlib import Path
+from uuid import uuid4
+
+import torch
+from vllm import SamplingParams
+from vllm.config import ECTransferConfig
+from vllm.logger import init_logger
+from vllm.model_executor.models.registry import ModelRegistry
+from vllm.multimodal.inputs import (
+    MultiModalBatchedField,
+    MultiModalFeatureSpec,
+    MultiModalFieldElem,
+    MultiModalKwargsItem,
+    PlaceholderRange,
+)
+from vllm.v1.engine.core import EngineCore
+from vllm.v1.executor.uniproc_executor import UniProcExecutor
+from vllm.v1.request import Request
+
+from vllm_omni.engine.arg_utils import OmniEngineArgs
+
+from ..config import patch_minicpmo_remote_config
+from ..minicpmo_4_5_omni_llm import MiniCPMO45OmniLLMForConditionalGeneration
+from .encoder_instance import _check_socket_directory, _ProducerRuntime, _publish, _receive, _send
+
+logger = init_logger(__name__)
+
+
+@dataclass
+class _Work:
+    operation: str
+    payload: object
+    key: str = field(default_factory=lambda: uuid4().hex)
+    result: Future = field(default_factory=Future)
+    descriptor: tuple | None = None
+    error: str | None = None
+
+    def request(self, index: int, query_num: int, budget: int) -> Request:
+        """Reserve encoder rows for an atomic duplex batch in the V1 scheduler."""
+        modality = "audio" if self.operation in ("audio", "reference") else "image"
+        if self.operation == "vision":
+            rows = query_num * sum(len(slices) for frame in self.payload for slices in frame["pixel_values"])
+        elif self.operation == "audio":
+            rows = sum((features["audio_features"].shape[-1] + 3) // 4 for _, _, features in self.payload)
+        elif self.operation == "reference":
+            rows = (len(self.payload) + 639) // 640
+        elif self.operation == "multimodal":
+            rows = budget
+        else:
+            raise ValueError(f"Unknown duplex encoder operation {self.operation!r}")
+        if rows > budget:
+            raise ValueError(f"Encoder batch requires {rows} rows, exceeding the engine budget {budget}")
+        rows = max(rows, 1)
+        item = MultiModalKwargsItem(
+            {
+                "duplex_slot": MultiModalFieldElem(
+                    data=torch.tensor(index, device="cpu"), field=MultiModalBatchedField(keep_on_cpu=True)
+                )
+            }
+        )
+        feature = MultiModalFeatureSpec(
+            data=item, modality=modality, identifier=self.key, mm_position=PlaceholderRange(offset=0, length=rows)
+        )
+        return Request(
+            request_id=self.key,
+            prompt_token_ids=[0] * rows,
+            sampling_params=SamplingParams(max_tokens=1),
+            pooling_params=None,
+            mm_features=[feature],
+        )
+
+
+class MiniCPMODuplexEncoder(MiniCPMO45OmniLLMForConditionalGeneration):
+    """One UniProcExecutor owns both the pending CPU batches and the encoder weights."""
+
+    def __init__(self, *, vllm_config, prefix: str = ""):
+        patch_minicpmo_remote_config(vllm_config.model_config.hf_config)
+        super().__init__(vllm_config=vllm_config, prefix=prefix, encoder_only=True)
+        self.runtime = _ProducerRuntime(
+            self, model_path=vllm_config.model_config.model, device=str(vllm_config.device_config.device)
+        )
+        self.pending: list[_Work] = []
+
+    def load_weights(self, weights):
+        return super().load_weights(
+            (key, value)
+            for key, value in weights
+            if key.startswith(("vpm.", "resampler.", "apm.", "audio_projection_layer."))
+        )
+
+    def embed_multimodal(self, *, duplex_slot=None, **kwargs):
+        if duplex_slot is None:
+            return super().embed_multimodal(**kwargs)
+        return [self._encode(self.pending[i]) for i in duplex_slot.tolist()]
+
+    def _encode(self, work: _Work) -> torch.Tensor:
+        try:
+            output = self.runtime.dispatch(work.operation, work.payload)
+            packed, layout, rows = _publish(None, output)
+            work.descriptor = (work.key if packed is not None else None, layout, rows)
+            if packed is not None:
+                return packed
+        except (ValueError, KeyError, OSError, RuntimeError) as exc:
+            work.error = str(exc)
+            if work.operation == "audio":
+                for session, _, _ in work.payload:
+                    self.runtime.sessions.pop(session, None)
+        return next(self.parameters()).new_empty((0, self.config.hidden_size))
+
+
+def _create_engine(args, transfer: ECTransferConfig) -> EngineCore:
+    ModelRegistry.register_model("MiniCPMODuplexEncoder", MiniCPMODuplexEncoder)
+    engine_args = OmniEngineArgs(
+        model=args.model,
+        revision=args.revision,
+        model_arch="MiniCPMODuplexEncoder",
+        model_stage="llm",
+        session_mode="duplex",
+        duplex_max_sessions=args.max_num_seqs,
+        trust_remote_code=args.trust_remote_code,
+        dtype=args.dtype,
+        worker_cls="auto",
+        ec_transfer_config=transfer,
+        mm_encoder_only=True,
+        enforce_eager=True,
+        enable_prefix_caching=False,
+        max_num_seqs=args.max_num_seqs,
+        max_num_batched_tokens=args.max_num_batched_tokens,
+        max_model_len=args.max_num_batched_tokens,
+        async_scheduling=False,
+        distributed_executor_backend="uni",
+        gpu_memory_utilization=args.gpu_memory_utilization,
+        limit_mm_per_prompt={"image": 1, "audio": 1, "video": 0},
+        hf_overrides={"vision_packed_encode": True},
+        mm_processor_cache_gb=0,
+    )
+    return EngineCore(engine_args.create_engine_config(), UniProcExecutor, collect_stats=False)
+
+
+def _step(engine: EngineCore, model: MiniCPMODuplexEncoder, batch: list[_Work]) -> None:
+    budget = engine.vllm_config.scheduler_config.max_num_batched_tokens
+    pending = model.pending
+    for work in batch:
+        if work.operation == "release":
+            model.runtime.sessions.pop(work.payload, None)
+            continue
+        try:
+            request = work.request(len(pending), model.config.query_num, budget)
+        except (ValueError, KeyError, TypeError, AttributeError) as exc:
+            work.result.set_result((False, str(exc)))
+            continue
+        engine.add_request(request)
+        pending.append(work)
+    waiting = {work.key: work for work in pending}
+    while waiting:
+        outputs, executed = engine.step()
+        engine.post_step(executed)
+        for response in outputs.values():
+            for item in response.outputs:
+                if not item.finished:
+                    continue
+                work = waiting.pop(item.request_id)
+                if work.error is not None:
+                    work.result.set_result((False, work.error))
+                elif work.descriptor is None or work.key not in (item.ec_transfer_params or {}):
+                    work.result.set_result((False, "Encoder did not publish the requested embeddings"))
+                else:
+                    work.result.set_result((True, work.descriptor))
+        if not executed and waiting:
+            raise RuntimeError("Encoder scheduler made no progress")
+    pending.clear()
+
+
+def _parse_args():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--model", required=True)
+    parser.add_argument("--socket-path", type=Path, required=True)
+    parser.add_argument("--revision")
+    parser.add_argument("--trust-remote-code", action="store_true")
+    parser.add_argument("--dtype", default="auto")
+    parser.add_argument("--gpu-memory-utilization", type=float, default=0.2)
+    parser.add_argument("--max-num-seqs", type=int, default=16)
+    parser.add_argument("--max-num-batched-tokens", type=int, default=16384)
+    parser.add_argument("--ec-transfer-config", type=json.loads)
+    return parser.parse_args()
+
+
+class _Connection(socketserver.BaseRequestHandler):
+    """Keep each PD connection's audio history private, including on disconnect."""
+
+    def handle(self) -> None:
+        peer = uuid4().hex
+        sessions = set()
+        last_key = None
+        try:
+            _send(self.request, self.server.info)
+            while True:
+                operation, payload = _receive(self.request)
+                if operation == "release":
+                    session = (peer, payload)
+                    sessions.discard(session)
+                    self.server.inbox.put(_Work(operation, session))
+                    continue
+                if operation == "audio":
+                    payload = [
+                        (None if sid is None else (peer, sid), index, features) for sid, index, features in payload
+                    ]
+                    sessions.update(sid for sid, _, _ in payload if sid is not None)
+                work = _Work(operation, payload)
+                self.server.inbox.put(work)
+                reply = work.result.result()
+                if reply[0] and reply[1][0] is not None:
+                    last_key = work.key
+                else:
+                    shutil.rmtree(self.server.directory / work.key, ignore_errors=True)
+                    last_key = None
+                _send(self.request, reply)
+        except (EOFError, OSError):
+            return
+        finally:
+            for session in sessions:
+                self.server.inbox.put(_Work("release", session))
+            if last_key:
+                shutil.rmtree(self.server.directory / last_key, ignore_errors=True)
+
+
+class _EncoderServer(socketserver.ThreadingUnixStreamServer):
+    daemon_threads = True
+
+    def __init__(self, path: Path, directory: Path, engine: EngineCore):
+        self.inbox: queue.Queue[_Work] = queue.Queue()
+        self.directory = directory
+        self.engine = engine
+        self.model = engine.model_executor.driver_worker.worker.get_model()
+        mc = engine.vllm_config.model_config
+        self.info = (mc.model, mc.revision, str(mc.dtype), str(directory), self.model.runtime.batches_audio_encoder())
+        super().__init__(str(path), _Connection)
+
+    def run(self) -> None:
+        thread = threading.Thread(target=self.serve_forever, daemon=True)
+        thread.start()
+        logger.info("MiniCPM-o encoder engine ready at %s", self.server_address)
+        limit = self.engine.vllm_config.scheduler_config.max_num_seqs
+        try:
+            while True:
+                batch = [self.inbox.get()]
+                while len(batch) < limit:
+                    try:
+                        batch.append(self.inbox.get_nowait())
+                    except queue.Empty:
+                        break
+                _step(self.engine, self.model, batch)
+        finally:
+            self.shutdown()
+            thread.join()
+
+
+def main() -> None:
+    args = _parse_args()
+    path = args.socket_path.absolute()
+    _check_socket_directory(path)
+    transfer = ECTransferConfig(
+        **(
+            args.ec_transfer_config
+            if args.ec_transfer_config is not None
+            else {"ec_connector": "ECExampleConnector", "ec_role": "ec_producer"}
+        )
+    )
+    if not transfer.is_encode_only or transfer.ec_connector != "ECExampleConnector":
+        raise ValueError("MiniCPM-o requires an ECExampleConnector ec_producer")
+    root = transfer.ec_connector_extra_config.get("shared_storage_path", "/dev/shm")
+    with tempfile.TemporaryDirectory(prefix="minicpmo-ec-", dir=root) as directory:
+        transfer.ec_connector_extra_config["shared_storage_path"] = directory
+        engine = _create_engine(args, transfer)
+        try:
+            with _EncoderServer(path, Path(directory), engine) as server:
+                signal.signal(signal.SIGTERM, signal.default_int_handler)
+                try:
+                    server.run()
+                except KeyboardInterrupt:
+                    pass
+                finally:
+                    path.unlink(missing_ok=True)
+        finally:
+            engine.shutdown()
+
+
+if __name__ == "__main__":
+    main()

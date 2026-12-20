@@ -56,7 +56,7 @@ def _resolve_stages(monkeypatch, platform: str, deploy_name: str = _DEPLOY):
     return config, merge_pipeline_deploy(MINICPMO_4_5_PIPELINE, config)
 
 
-@pytest.mark.parametrize("placement", [False, True, "stream"])
+@pytest.mark.parametrize("placement", [False, True, "stream", ["/tmp/encoder/e.sock"]])
 def test_default_duplex_encoder_stage_override(monkeypatch, placement) -> None:
     from vllm_omni.config.config_factory import StageConfigFactory
     from vllm_omni.config.resolver import resolve_omni_config
@@ -65,12 +65,17 @@ def test_default_duplex_encoder_stage_override(monkeypatch, placement) -> None:
     monkeypatch.setattr(StageConfigFactory, "try_infer_model_type", lambda **_: None)
     monkeypatch.setattr(StageConfigFactory, "get_hf_config", lambda **_: None)
     model = "openbmb/MiniCPM-o-4_5"
+    override = (
+        {"additional_config": {"duplex_encoder_endpoints": placement}}
+        if isinstance(placement, list)
+        else {"hf_overrides": {"duplex_encoder_instance": placement}}
+    )
     config = resolve_omni_config(
         model,
         trust_remote_code=False,
         deploy_config_path=str(get_deploy_config_path(_DEPLOY)),
         cli_overrides=None,
-        stage_overrides={"0": {"hf_overrides": {"duplex_encoder_instance": placement}}},
+        stage_overrides={"0": override},
         strategy_config_path=None,
     )
     thinker, talker, vocoder = (
@@ -79,8 +84,12 @@ def test_default_duplex_encoder_stage_override(monkeypatch, placement) -> None:
     assert thinker["hf_overrides"] == {
         "vision_cuda_graph": True,
         "duplex_overlap_encoders": True,
-        "duplex_encoder_instance": placement,
+        **override.get("hf_overrides", {}),
     }
+    if isinstance(placement, list):
+        assert thinker["additional_config"]["duplex_encoder_endpoints"] == placement
+        for stage in (talker, vocoder):
+            assert "duplex_encoder_endpoints" not in (stage.get("additional_config") or {})
     assert "duplex_encoder_instance" not in talker["hf_overrides"]
     assert "duplex_encoder_instance" not in (vocoder.get("hf_overrides") or {})
 
