@@ -153,6 +153,7 @@ from .continuation import (
     LatentPrefix,
     LatentSuffix,
     _audio_t,
+    check_suffix_guides,
     continuation_uses_timeline_guides,
     diffuse_continuation,
     later_windows_drop_text_images,
@@ -4835,6 +4836,8 @@ class MiniMaxH3Pipeline(
                     frame_offset=latent_continuation.prefix.overlap_frames if latent_continuation is not None else 0,
                 )
             )
+            if latent_suffix is not None:
+                check_suffix_guides(guide_blocks, conditioning.num_frames, latent_suffix)
         num_outputs = _resolve_minimax_h3_num_outputs(sampling.num_outputs_per_prompt)
         cache_key = extra.get(LATENT_CACHE_KEY)
         self._bind_adapter_heads(turbo_spec)

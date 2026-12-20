@@ -277,6 +277,20 @@ def pin_args(
     return pins
 
 
+def check_suffix_guides(guide_blocks: Sequence[Mapping[str, Any]], num_frames: int, suffix: LatentSuffix) -> None:
+    held = num_frames - suffix.overlap_frames
+    for block in guide_blocks:
+        start = int(block["frame_index"])
+        latent_t = 0 if block["kind"] == "audio" else int(block.get("latent_t", 1))
+        frames = latent_t if latent_t < 2 else (latent_t - 2) // 5 * 17 + 5
+        if start + frames > held or 5 * start + 3 * int(block.get("ref_audio_t", 0)) > 5 * held:
+            raise OmniClientError(
+                f"MiniMax H3 continue_into takes the last {suffix.overlap_frames} frames of the {num_frames}-frame "
+                f"window from the next video, so FL2VA keyframes and timeline guides must end before window frame "
+                f"{held}; got guide kind {block['kind']!r} at window frame {start}"
+            )
+
+
 # Clean conditions a T2VA/FL2VA request pins to frames of its first window: the
 # FL2VA first frame, and that keyframe re-expressed as a guide behind a prefix.
 _FIRST_WINDOW_CONDITION_KEYS = (
