@@ -306,3 +306,76 @@ def test_tp_vote_prefers_cpu_group_without_device_all_reduce(monkeypatch, mocker
         assert cache.hits == 1
     device_all_reduce.assert_not_called()
     assert observed == [("cpu", torch.int32, 1, cpu_group), ("cpu", torch.int32, 1, cpu_group)]
+
+
+def _gloo_vote_worker(rank: int, port: int, result_queue) -> None:
+    import torch.distributed as dist
+    import vllm.distributed
+
+    dist.init_process_group(
+        backend="gloo",
+        init_method=f"tcp://127.0.0.1:{port}",
+        rank=rank,
+        world_size=2,
+    )
+    orig_ws = vllm.distributed.get_tensor_model_parallel_world_size
+    orig_grp = vllm.distributed.get_tp_group
+    try:
+        cpu_group = dist.new_group(ranks=[0, 1], backend="gloo")
+        cache = ExactProjectionCache()
+        torch.manual_seed(0)
+        linear = torch.nn.Linear(2, 2)
+        x = torch.ones(1, 2)
+        calls = [0]
+
+        def compute():
+            calls[0] += 1
+            return linear(x)
+
+        device_all_reduce_called = [False]
+
+        def fail_device_all_reduce(_tensor):
+            device_all_reduce_called[0] = True
+            raise AssertionError("device all_reduce must not be called when cpu_group exists")
+
+        vllm.distributed.get_tensor_model_parallel_world_size = lambda: 2
+        vllm.distributed.get_tp_group = lambda: SimpleNamespace(cpu_group=cpu_group, all_reduce=fail_device_all_reduce)
+        with torch.no_grad():
+            cache.prepare(x)
+            if rank == 0:
+                cache._entries["a"] = (cache._key, linear(x).clone(), None, None)
+            out1 = cache.project("a", linear, x, compute)
+            out2 = cache.project("a", linear, x, compute)
+        result_queue.put(
+            (
+                rank,
+                calls[0],
+                cache.hits,
+                device_all_reduce_called[0],
+                torch.equal(out1, out2),
+            )
+        )
+    finally:
+        vllm.distributed.get_tensor_model_parallel_world_size = orig_ws
+        vllm.distributed.get_tp_group = orig_grp
+        dist.destroy_process_group()
+
+
+def test_tp_vote_real_gloo_two_ranks_agreement():
+    import socket
+
+    import torch.multiprocessing as mp
+
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+
+    ctx = mp.get_context("spawn")
+    q = ctx.Queue()
+    mp.spawn(_gloo_vote_worker, args=(port, q), nprocs=2, join=True)
+    results = sorted([q.get(timeout=30), q.get(timeout=30)], key=lambda r: r[0])
+    for rank, calls, hits, device_called, equal_out in results:
+        assert calls == 1, f"rank {rank} expected 1 compute call on disagreed vote, got {calls}"
+        assert hits == 1, f"rank {rank} expected 1 hit on unanimous vote, got {hits}"
+        assert not device_called
+        assert equal_out
