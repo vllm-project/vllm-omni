@@ -6,6 +6,7 @@ from __future__ import annotations
 import threading
 import time
 from collections import defaultdict, deque
+from collections.abc import Mapping
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field
 from queue import Full, Queue
@@ -17,7 +18,7 @@ from vllm.logger import init_logger
 
 from vllm_omni.core.sched.omni_scheduling_coordinator import uses_native_qwen3_omni_resumable
 from vllm_omni.core.sched.output import OmniChunkCommit
-from vllm_omni.data_entry_keys import OmniPayload, flatten_payload, unflatten_payload
+from vllm_omni.data_entry_keys import OmniPayload, flatten_payload, returns_stage_payload, unflatten_payload
 from vllm_omni.distributed.omni_connectors.connectors.shm_connector import SharedMemoryConnector
 from vllm_omni.worker.omni_connector_model_runner_mixin import (
     OmniConnectorModelRunnerMixin,
@@ -127,6 +128,30 @@ _DEFAULT_SHUTDOWN_TIMEOUT_S = 5.0
 logger = init_logger(__name__)
 
 
+def _final_stage_id_from_additional_information(payload: object) -> int | None:
+    """Best-effort ``omni_final_stage_id`` from request metadata.
+
+    Missing or malformed metadata returns None so the native send path stays
+    unchanged. Bools are rejected because ``bool`` is a subclass of ``int``.
+    """
+    if payload is None:
+        return None
+    value: object
+    if isinstance(payload, Mapping):
+        value = payload.get("omni_final_stage_id")
+    else:
+        entries = getattr(payload, "entries", None)
+        if not isinstance(entries, Mapping):
+            return None
+        entry = entries.get("omni_final_stage_id")
+        if entry is None:
+            return None
+        value = getattr(entry, "scalar_data", None)
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value
+
+
 class OmniRunnerDataPlane(OmniConnectorModelRunnerMixin):
     """MRv2-owned stage transport and request-side payload state."""
 
@@ -161,6 +186,21 @@ class OmniRunnerDataPlane(OmniConnectorModelRunnerMixin):
         self._chunk_receiver_handles: dict[str, Any] = {}
         self._uncommitted_payloads: dict[str, deque[Any]] = {}
         self._start_output_worker(max_pending_batches=_NATIVE_OUTPUT_QUEUE_DEPTH)
+
+    def _request_omits_chunk_send_to_next_stage(self, state: _NativeRequestState) -> bool:
+        """True when this request has no downstream chunk consumer.
+
+        Ports ``OmniARScheduler._request_omits_chunk_transfer_to_next_stage``
+        onto the native data plane. ``omni_return_stage_payload`` still ships
+        the stage payload. Missing or malformed metadata keeps sending.
+        """
+        payload = state.additional_information
+        if payload is None or returns_stage_payload(payload):
+            return False
+        final_stage_id = _final_stage_id_from_additional_information(payload)
+        if final_stage_id is None:
+            return False
+        return final_stage_id == getattr(self, "_stage_id", 0)
 
     def _connector_delivery_timeout(self) -> float:
         config = getattr(getattr(self, "_omni_connector", None), "config", None)
@@ -758,6 +798,10 @@ class OmniRunnerDataPlane(OmniConnectorModelRunnerMixin):
             if state is None:
                 continue
             state.finished = req_id in terminal_req_ids
+            if self._request_omits_chunk_send_to_next_stage(state):
+                if state.finished:
+                    finished_req_ids.append(req_id)
+                continue
             # Native transport runs ahead of scheduler consumption. Its
             # terminal notification fences resource cleanup, not the sampled
             # token boundary: a later in-flight frame must not reach the codec.
