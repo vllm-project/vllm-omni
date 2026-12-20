@@ -3675,7 +3675,9 @@ async def delete_video(video_id: str, raw_request: Request) -> VideoDeleteRespon
     """
     job = await VIDEO_STORE.get(video_id)
     if job is None:
-        if _forget_latent_source(raw_request.app.state.openai_serving_video, video_id, marked_only=True):
+        if await asyncio.to_thread(
+            _forget_latent_source, raw_request.app.state.openai_serving_video, video_id, marked_only=True
+        ):
             return VideoDeleteResponse(id=video_id, deleted=True)
         raise HTTPException(status_code=404, detail="Video not found")
 
@@ -3706,17 +3708,17 @@ async def delete_video(video_id: str, raw_request: Request) -> VideoDeleteRespon
 
         job = await VIDEO_STORE.get(video_id)
         if job is None:
-            _forget_latent_source(handler, video_id)
+            await asyncio.to_thread(_forget_latent_source, handler, video_id)
             return VideoDeleteResponse(id=video_id, deleted=True)
         if job.status in (VideoGenerationStatus.QUEUED, VideoGenerationStatus.IN_PROGRESS):
-            _forget_latent_source(handler, video_id)
+            await asyncio.to_thread(_forget_latent_source, handler, video_id)
             await VIDEO_STORE.pop(video_id)
             return VideoDeleteResponse(id=job.id, deleted=True)
 
     if job.status is VideoGenerationStatus.FAILED:
         # Partial artifacts may exist before their descriptors are published.
         await _cleanup_video(video_id)
-        _forget_latent_source(raw_request.app.state.openai_serving_video, video_id)
+        await asyncio.to_thread(_forget_latent_source, raw_request.app.state.openai_serving_video, video_id)
         await VIDEO_STORE.pop(video_id)
         return VideoDeleteResponse(id=job.id, deleted=True)
 
@@ -3726,7 +3728,7 @@ async def delete_video(video_id: str, raw_request: Request) -> VideoDeleteRespon
     if job.lidar is not None:
         await STORAGE_MANAGER.delete(_lidar_storage_key(video_id))
     await STORAGE_MANAGER.delete(video_id)
-    _forget_latent_source(raw_request.app.state.openai_serving_video, video_id)
+    await asyncio.to_thread(_forget_latent_source, raw_request.app.state.openai_serving_video, video_id)
     await VIDEO_STORE.pop(video_id)
     return VideoDeleteResponse(id=job.id, deleted=True)
 

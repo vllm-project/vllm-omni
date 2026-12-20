@@ -151,7 +151,7 @@ class LatentClipCache:
         try:
             torch.save(state, tmp)
             os.replace(tmp, path)
-        except Exception as exc:
+        except (OSError, RuntimeError) as exc:
             with suppress(OSError):
                 tmp.unlink(missing_ok=True)
             logger.warning("MiniMax H3 could not persist the latents of %r to %s: %s", key, path, exc)
