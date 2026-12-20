@@ -552,35 +552,6 @@ def _reuse_prepared_reference_videos(
     return prepared
 
 
-@dataclass(frozen=True)
-class PreparedEncoderInputs:
-    """CPU-owned media and Qwen presentation inputs, independent of a runner."""
-
-    prompt: str
-    media: MiniMaxH3EncoderMediaInput
-    images: list[Image.Image]
-    qwen_videos: list[tuple[np.ndarray, dict[str, Any]]]
-    video_timestamps: list[list[float]]
-    condition_labels: list[tuple[str, int]]
-
-
-def _effective_audio_inputs(
-    video_audios: Sequence[tuple[torch.Tensor, int] | None],
-    standalone_audios: Sequence[tuple[torch.Tensor, int]],
-    *,
-    max_standalone_seconds: float,
-) -> list[tuple[torch.Tensor, int]]:
-    """Return the waveforms exactly as the audio WVAE will consume them."""
-    if not math.isfinite(max_standalone_seconds) or max_standalone_seconds <= 0:
-        raise ValueError("max_standalone_seconds must be positive and finite")
-    audio_inputs = [item for item in video_audios if item is not None]
-    audio_inputs.extend(
-        (waveform[..., : int(round(max_standalone_seconds * sample_rate))], sample_rate)
-        for waveform, sample_rate in standalone_audios
-    )
-    return audio_inputs
-
-
 class _WaveformEncoder(Protocol):
     def encode_waveform(self, waveform: torch.Tensor, sample_rate: int) -> tuple[torch.Tensor, int]: ...
 
@@ -617,6 +588,35 @@ class ReferenceAudioEncodings:
                 del self._encoded[index]
                 return result
         return None
+
+
+@dataclass(frozen=True)
+class PreparedEncoderInputs:
+    """CPU-owned media and Qwen presentation inputs, independent of a runner."""
+
+    prompt: str
+    media: MiniMaxH3EncoderMediaInput
+    images: list[Image.Image]
+    qwen_videos: list[tuple[np.ndarray, dict[str, Any]]]
+    video_timestamps: list[list[float]]
+    condition_labels: list[tuple[str, int]]
+
+
+def _effective_audio_inputs(
+    video_audios: Sequence[tuple[torch.Tensor, int] | None],
+    standalone_audios: Sequence[tuple[torch.Tensor, int]],
+    *,
+    max_standalone_seconds: float,
+) -> list[tuple[torch.Tensor, int]]:
+    """Return the waveforms exactly as the audio WVAE will consume them."""
+    if not math.isfinite(max_standalone_seconds) or max_standalone_seconds <= 0:
+        raise ValueError("max_standalone_seconds must be positive and finite")
+    audio_inputs = [item for item in video_audios if item is not None]
+    audio_inputs.extend(
+        (waveform[..., : int(round(max_standalone_seconds * sample_rate))], sample_rate)
+        for waveform, sample_rate in standalone_audios
+    )
+    return audio_inputs
 
 
 def prepare_encoder_inputs(
