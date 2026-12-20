@@ -28,10 +28,14 @@ from __future__ import annotations
 import weakref
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from typing import Any
+from inspect import getattr_static
+from itertools import count
+from types import BuiltinMethodType, FunctionType, MethodType
+from typing import Any, Literal, TypedDict, cast
 
 import torch
 import torch.nn as nn
+from torch.utils.weak import WeakIdKeyDictionary
 from vllm.logger import init_logger
 
 from vllm_omni.diffusion.cuda_graph import GraphedForward
@@ -58,6 +62,102 @@ class _StepForward(nn.Module):
 
     def forward(self, **kwargs: Any) -> Any:
         return self._fn(**kwargs)
+
+
+_OWNER_IDS = WeakIdKeyDictionary()
+_OWNER_SEQUENCE = count(1)
+
+
+class GraphOwnerState(TypedDict):
+    """One live wrapper with an opaque ID local to this worker process."""
+
+    owner_id: int
+    path: str
+    kind: str
+    enabled: bool
+    num_graphs: int
+
+
+class DiffusionGraphState(TypedDict):
+    """Rank-local inventory, not a replay witness or permission to release graphs."""
+
+    rank: int
+    coverage: Literal["declared", "unknown", "incomplete"]
+    owners: list[GraphOwnerState]
+    idle: list[str]
+    unresolved: list[str]
+    has_release_hook: bool
+
+
+def inspect_diffusion_graph_state(pipeline: nn.Module, *, rank: int) -> DiffusionGraphState:
+    """Inspect live graph slots without calling hooks or retaining graph objects.
+
+    Only the concrete pipeline can declare its complete set of owner paths.
+    Resolve declarations before scanning so a child registered under two names
+    keeps its declared path even if named_modules() yields the other name.
+    """
+    paths = vars(type(pipeline)).get("diffusion_graph_owner_paths")
+    if paths is not None and (not isinstance(paths, tuple) or not all(isinstance(p, str) and p for p in paths)):
+        raise TypeError("diffusion_graph_owner_paths must be a tuple of non-empty paths")
+    modules = {id(module): (prefix, module) for prefix, module in pipeline.named_modules()}
+    declared = set(paths or ())
+    idle: list[str] = []
+    unresolved: list[str] = []
+    slots: dict[int, tuple[str, GraphedForward]] = {}
+    for path in sorted(declared):
+        *parents, attr = path.split(".")
+        parent: nn.Module | None = pipeline
+        for name in parents:
+            if parent is None:
+                break
+            parent = parent._modules.get(name)
+        if parent is None or attr not in vars(parent):
+            unresolved.append(path)
+            continue
+        value = vars(parent)[attr]
+        if value is None:
+            idle.append(path)
+        elif issubclass(type(value), GraphedForward):
+            slots.setdefault(id(value), (path, value))
+        else:
+            unresolved.append(path)
+
+    for prefix, module in modules.values():
+        for attr, value in vars(module).items():
+            if issubclass(type(value), GraphedForward):
+                slots.setdefault(id(value), (f"{prefix}.{attr}" if prefix else attr, value))
+
+    owners: list[GraphOwnerState] = []
+    for path, runner in slots.values():
+        module = runner.module
+        target = cast(_StepForward, module)._fn if issubclass(type(module), _StepForward) else module
+        if type(target) is not FunctionType:
+            bound = target.__self__ if type(target) in (MethodType, BuiltinMethodType) else target
+            if id(bound) not in modules:
+                unresolved.append(path)
+                continue
+        if paths is not None and path not in declared:
+            unresolved.append(path)
+        owners.append(
+            GraphOwnerState(
+                owner_id=_OWNER_IDS.setdefault(runner, next(_OWNER_SEQUENCE)),
+                path=path,
+                kind=runner.graph_kind,
+                enabled=runner.enabled,
+                num_graphs=runner.num_graphs,
+            )
+        )
+    release = getattr_static(pipeline, "release_captured_graphs", None)
+    if issubclass(type(release), (staticmethod, classmethod)):
+        release = release.__func__
+    return DiffusionGraphState(
+        rank=rank,
+        coverage="incomplete" if unresolved else "unknown" if paths is None else "declared",
+        owners=owners,
+        idle=idle,
+        unresolved=sorted(unresolved),
+        has_release_hook=callable(release),
+    )
 
 
 def invalidate_denoise_graphs(reason: str) -> None:

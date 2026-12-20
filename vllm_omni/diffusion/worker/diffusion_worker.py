@@ -72,6 +72,7 @@ from vllm_omni.diffusion.distributed.parallel_state import (
     validate_hccl_overlap_config,
 )
 from vllm_omni.diffusion.forward_context import set_forward_context
+from vllm_omni.diffusion.graph import DiffusionGraphState, inspect_diffusion_graph_state
 from vllm_omni.diffusion.ipc import (
     DIFFUSION_RPC_RESULT_ENVELOPE,
     pack_diffusion_output_shm,
@@ -910,6 +911,12 @@ class DiffusionWorker:
         return _run_and_gather_rank_values(
             "MixFusion capability discovery", lambda: inspect_mixfusion_capability(pipeline)
         )
+
+    def get_diffusion_graph_state(self) -> DiffusionGraphState:
+        """Inspect this rank's graph owners without synchronizing or mutating them."""
+        if self.model_runner is None or self.model_runner.pipeline is None:
+            raise RuntimeError("Model runner must be initialized before graph inspection")
+        return inspect_diffusion_graph_state(self.model_runner.pipeline, rank=self.rank)
 
     def get_denoise_graph_warmup_status(self) -> bool:
         """Report whether this rank retained a graph after a startup profile."""
