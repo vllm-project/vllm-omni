@@ -2034,6 +2034,18 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
         hooks[1]._is_group_first = True
         return hooks
 
+    def _materialize_resident_encoder_block(self, block: nn.Module) -> None:
+        """Resolve deferred checkpoint fusion and transforms for an unhooked block."""
+        owned = self._tensor_inventory.owned(block)
+        targets = {**owned.parameters, **owned.buffers}
+        sources, metadata = DistributedLayerwiseOffloadHook._collect_mmap_sources(
+            owned.parameters, owned.buffers, self._mmap_transforms_by_tensor_id, self._mmap_fused_by_tensor_id
+        )
+        for dtype, metas in metadata.items():
+            for source_info, meta in zip(sources[dtype], metas, strict=True):
+                value = DistributedLayerwiseOffloadHook._resolve_mmap_source(source_info, meta, dtype)
+                restore_tensor_storage(targets[meta["name"]], value, device=self.device)
+
     def _try_layerwise_offload_encoder(self, component: ResolvedComponent) -> bool:
         """Apply DLO hooks to a text encoder's resolved block stacks.
 
@@ -2047,6 +2059,7 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
             return False
 
         resident_blocks, streaming_groups = split_encoder_blocks(component)
+        use_mmap = self._component_mmap_eligible(component, TEXT_ENCODER_COMPONENT)
 
         module = component.module
         encoder_hooks: list[DistributedLayerwiseOffloadHook] = []
@@ -2055,12 +2068,15 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
                 self._install_hook_group(
                     blocks,
                     TEXT_ENCODER_COMPONENT,
-                    use_dit_mmap=self._component_mmap_eligible(component, TEXT_ENCODER_COMPONENT),
+                    use_dit_mmap=use_mmap,
                 )
             )
         # Track the module before placement, which may fail, so outer rollback
         # also removes its partially-installed block hooks and marker state.
         self._encoder_modules.append(module)
+        if use_mmap:
+            for block in resident_blocks:
+                self._materialize_resident_encoder_block(block)
         if not component.on_demand:
             move_non_block_state_to_device(
                 module,
@@ -2068,7 +2084,7 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
                 self.device,
                 tensor_inventory=self._tensor_inventory,
             )
-        elif resident_blocks:
+        elif not use_mmap:
             for block in resident_blocks:
                 move_non_block_state_to_device(
                     block,

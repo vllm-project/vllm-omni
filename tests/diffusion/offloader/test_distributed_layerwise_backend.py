@@ -3723,6 +3723,57 @@ class TestDistributedComponentSelection:
         with pytest.raises(RuntimeError, match="rank-local transport"):
             backend.enable(pipeline)
 
+    def test_resident_encoder_materializes_fused_and_transformed_mmap_weights(self, tmp_path, patched_offload_runtime):
+        pipeline = _DistributedComponentPipeline()
+        pipeline._offload_plan = replace(
+            pipeline._offload_plan,
+            resident_encoder_block_attrs={"text_encoder": ("text_model.layers",)},
+            one_shot_component_paths=frozenset({"text_encoder"}),
+            component_backing={"text_encoder": BackingKind.CHECKPOINT_MMAP},
+        )
+        layers = pipeline.text_encoder.text_model.layers
+        layers.extend([_DummyBlock(), _DummyBlock()])
+        path = str(tmp_path / "encoder.safetensors")
+        checkpoint = dict(pipeline.text_encoder.named_parameters(prefix="text_encoder"))
+        fused_name = "text_encoder.text_model.layers.0.weight"
+        transformed_name = "text_encoder.text_model.layers.1.weight"
+        expected = torch.arange(100, dtype=torch.float32).reshape(10, 10)
+        del checkpoint[fused_name]
+        checkpoint["q"], checkpoint["k"], checkpoint["v"] = expected.split([6, 2, 2])
+        checkpoint[transformed_name] = expected.t().contiguous()
+        save_file({key: value.contiguous() for key, value in checkpoint.items()}, path)
+        bindings: dict[str, TensorBinding | FusedTensorBinding] = {
+            name: TensorBinding(checkpoint_key=name, file_path=path)
+            for name in checkpoint
+            if name.startswith("text_encoder.")
+        }
+        bindings[fused_name] = FusedTensorBinding(
+            checkpoint_keys=("q", "k", "v"), file_paths=(path,) * 3, fuse=torch.cat
+        )
+        bindings[transformed_name] = TensorBinding(checkpoint_key=transformed_name, file_path=path, transform=torch.t)
+        backend = DistributedLayerwiseOffloadBackend(
+            OffloadConfig(
+                strategy=OffloadStrategy.DISTRIBUTED_LAYER_WISE,
+                pin_cpu_memory=False,
+                dlo_use_allgather=False,
+                components=frozenset({"text_encoder"}),
+                resident_layers_by_component={"text_encoder": 2},
+            ),
+            torch.device("cpu"),
+            host_weight_plan=HostWeightPlan(
+                backing_kind="checkpoint_mmap", bindings=bindings, planned_source_prefixes=frozenset({"text_encoder."})
+            ),
+        )
+        backend.enable(pipeline)
+        try:
+            assert torch.equal(layers[0].weight, expected)
+            assert torch.equal(layers[1].weight, expected)
+            assert all(hook.rank_local_mmap for hook in pipeline.text_encoder._omni_layerwise_hooks)
+        finally:
+            backend.disable()
+        assert torch.equal(layers[0].weight, expected)
+        assert torch.equal(layers[1].weight, expected)
+
     def test_rank_local_mmap_encoder_streams_beside_an_allgather_dit(self, tmp_path, patched_offload_runtime):
         """A plan-backed encoder keeps streaming after the plan mappings are released.
 
