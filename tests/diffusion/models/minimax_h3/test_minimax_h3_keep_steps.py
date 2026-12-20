@@ -928,7 +928,11 @@ def _request_path_sampling(**extra_args):
 
 @pytest.mark.parametrize(
     ("order", "labels"),
-    [(None, [("image", 1), ("video", 1)]), (["video", "image"], [("video", 1), ("image", 1)]), (["image", "video"], [("image", 1), ("video", 1)])],
+    [
+        (None, [("image", 1), ("video", 1)]),
+        (["video", "image"], [("video", 1), ("image", 1)]),
+        (["image", "video"], [("image", 1), ("video", 1)]),
+    ],
 )
 def test_request_path_packs_references_in_request_order(monkeypatch: pytest.MonkeyPatch, order, labels):
     encoder_processing = _stub_reference_loaders(monkeypatch)

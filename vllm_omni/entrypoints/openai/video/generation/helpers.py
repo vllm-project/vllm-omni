@@ -1538,6 +1538,8 @@ async def _parse_video_form(
                     audio_path = await decode_audio_url(audio_item.audio_url)
                     resources.add(audio_path)
                     audio_paths.append(audio_path)
+                    if request._minimax_h3_reference_order:
+                        request._minimax_h3_reference_order.append("audio")
             except InvalidInputReferenceError as exc:
                 raise HTTPException(400, detail=str(exc)) from exc
         if audio_paths:

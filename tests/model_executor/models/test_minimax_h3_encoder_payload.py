@@ -522,7 +522,9 @@ class _OrderAudioVAE:
         ),
     ],
 )
-def test_encode_media_packs_references_in_request_order(audio_mode, order, kinds, audio_t, visual, audio, lengths) -> None:
+def test_encode_media_packs_references_in_request_order(
+    audio_mode, order, kinds, audio_t, visual, audio, lengths
+) -> None:
     from vllm_omni.diffusion.models.minimax_h3.pipeline_minimax_h3 import MiniMaxH3Pipeline
     from vllm_omni.model_executor.models.minimax_h3.encoder_processing import encode_media
 

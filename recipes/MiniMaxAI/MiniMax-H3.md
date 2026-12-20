@@ -886,8 +886,8 @@ request, repeat `input_references` for each image, video, or audio file; the
 server classifies them by MIME type and preserves the per-type order.
 
 Ref2VA packs its references in request order: multipart `input_references`
-are packed in their upload order across images, videos and audio. Offline
-requests give that order as `multi_modal_data["reference_order"]`, one
+are packed in their upload order across images, videos and audio, followed by
+any `audio_reference` sent with them. Offline requests give that order as `multi_modal_data["reference_order"]`, one
 `"image"`, `"video"` or `"audio"` per reference. Without it, and for the typed
 `image_reference`/`video_reference`/`audio_reference` fields, which carry no
 order across kinds, all reference images come first, then the videos, then

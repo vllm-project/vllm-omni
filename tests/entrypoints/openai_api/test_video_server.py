@@ -1874,6 +1874,41 @@ def test_h3_multipart_references_pack_in_upload_order(test_client, mocker: Mocke
     ]
 
 
+@pytest.mark.parametrize(
+    ("uploads", "labels"),
+    [
+        (["image-1", "video-1"], [("image", 1), ("video", 1), ("audio", 1)]),
+        (["video-1", "image-1"], [("video", 1), ("image", 1), ("audio", 1)]),
+        (["audio-1", "image-1", "video-1"], [("audio", 1), ("image", 1), ("video", 1), ("audio", 2)]),
+    ],
+)
+def test_h3_multipart_references_place_audio_reference_last(
+    test_client, mocker: MockerFixture, monkeypatch, uploads, labels
+):
+    mocker.patch("vllm_omni.entrypoints.openai.serving_video._encode_video_bytes", return_value=b"fake-video")
+    engine = test_client.app.state.openai_serving_video._engine_client
+    engine.model_class_name = "MiniMaxH3Pipeline"
+    files = {
+        "image-1": ("one.png", _h3_reference_png(10), "image/png"),
+        "video-1": ("one.mp4", b"video-1", "video/mp4"),
+        "audio-1": ("voice.wav", b"audio-1", "audio/wav"),
+    }
+    response = test_client.post(
+        "/v1/videos/sync",
+        data={
+            "prompt": "Use the references.",
+            "audio_reference": json.dumps([{"audio_url": "data:audio/mp3;base64,ZmFrZQ=="}]),
+            "extra_params": json.dumps({"task": "ref2va"}),
+        },
+        files=[("input_references", files[name]) for name in uploads],
+    )
+
+    assert response.status_code == 200
+    multi_modal_data = engine.captured_prompt["multi_modal_data"]
+    assert multi_modal_data["reference_order"] == [name[:-2] for name in uploads] + ["audio"]
+    assert _prepare_captured_h3_references(monkeypatch, engine).condition_labels == labels
+
+
 def test_h3_typed_references_pack_images_videos_then_audio(test_client, mocker: MockerFixture, monkeypatch):
     mocker.patch("vllm_omni.entrypoints.openai.serving_video._encode_video_bytes", return_value=b"fake-video")
     engine = test_client.app.state.openai_serving_video._engine_client
