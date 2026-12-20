@@ -93,6 +93,10 @@ ownership again after the abort RPC before removing processor entries
 or releasing that binding. This cannot retract a send the worker has
 already accepted.
 
+A diffusion session needs the same client instance to continue from a saved
+chunk. Reusing the replica number does not transfer history. After replacement,
+the caller must reset the session to start again.
+
 The Rust queue holds streaming updates and new submissions for an ID
 during its abort. An update ahead of a retry encounters a retired request
 and is dropped. An update behind the retry reaches the replacement. Other

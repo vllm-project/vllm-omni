@@ -557,7 +557,9 @@ class OrchestratorBase:
         self.request_async_queue = request_async_queue
         self.output_async_queue = output_async_queue
         self.rpc_async_queue = rpc_async_queue
-        self._interaction_queue: asyncio.Queue[InteractionMessage] = asyncio.Queue(maxsize=64)
+        self._interaction_queue: asyncio.Queue[
+            tuple[InteractionMessage, tuple[OrchestratorRequestState | None, SubmissionIdentity]]
+        ] = asyncio.Queue(maxsize=64)
 
         self.async_chunk = bool(async_chunk)
         self.num_stages = len(stage_pools)
@@ -5030,7 +5032,13 @@ class Orchestrator(OrchestratorBase):
         # while a worker RPC waits for the current GPU chunk to finish.
         async def consume() -> None:
             while True:
-                await self._handle_interaction(await self._interaction_queue.get())
+                interaction, owner = await self._interaction_queue.get()
+                if self._registration_current(*owner):
+                    await self._handle_interaction(interaction)
+                else:
+                    logger.info(
+                        "[Orchestrator] Dropping interaction queued for a superseded req %s", interaction.request_id
+                    )
 
         consumer = asyncio.create_task(consume())
         shutdown = asyncio.create_task(self._shutdown_event.wait())
@@ -5084,7 +5092,7 @@ class Orchestrator(OrchestratorBase):
 
     async def _enqueue_interaction(self, interaction: InteractionMessage) -> None:
         try:
-            self._interaction_queue.put_nowait(interaction)
+            self._interaction_queue.put_nowait((interaction, self._failure_owner(interaction.request_id)))
         except asyncio.QueueFull:
             # This is a request-scoped failure: terminate the overloaded
             # stream rather than silently dropping camera commands. No
@@ -5630,21 +5638,32 @@ class Orchestrator(OrchestratorBase):
             )
             return
 
-        try:
-            await self.stage_pools[stage_id].submit_interaction(request_id, msg.interaction)
-        except Exception as exc:
-            logger.info(
-                "[Orchestrator] Failed interaction for req %s: %s",
-                request_id,
-                exc,
-                exc_info=True,
-            )
-            await self.output_async_queue.put(
-                ErrorMessage(
-                    error=f"Failed interaction for request {request_id}: {exc}",
-                    fatal=False,
-                    request_id=request_id,
-                    event_id=event_id,
-                    stage_id=stage_id,
+        owner = (req_state, self._capture_registration(req_state, request_id))
+
+        async def submit() -> None:
+            try:
+                await self.stage_pools[stage_id].submit_interaction(request_id, msg.interaction)
+            except (StageUnavailableError, EngineDeadError):
+                raise
+            except Exception as exc:
+                if not self._registration_current(*owner):
+                    return
+                logger.info(
+                    "[Orchestrator] Failed interaction for req %s: %s",
+                    request_id,
+                    exc,
+                    exc_info=True,
                 )
-            )
+                await self.output_async_queue.put(
+                    ErrorMessage(
+                        error=f"Failed interaction for request {request_id}: {exc}",
+                        fatal=False,
+                        request_id=request_id,
+                        event_id=event_id,
+                        stage_id=stage_id,
+                    )
+                )
+
+        await self._dispatch_or_fail_request(
+            submit, req_id=request_id, stage_id=stage_id, operation="interaction", owner=owner
+        )

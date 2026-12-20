@@ -189,6 +189,19 @@ all replicas before the handoff, `_forward_to_next_stage_unguarded`
 checks the pool and fails the request before submitting. The
 [`test_forward_to_dead_downstream_stage_fails_request_not_server`](https://github.com/vllm-project/vllm-omni/blob/main/tests/engine/test_orchestrator_error_handling.py) covers this case.
 
+Midway interactions run on their own worker, outside the request loop. Each
+queued event keeps the registration that was current when it arrived and is
+dropped if that registration is gone or replaced before the event runs. An
+event goes only to the replica bound to the generation. A request without a
+binding rejects the event and never selects a new replica. `StagePool` records
+interaction tickets apart from send tickets, so an overlapping event cannot
+hide a displaced update. A rejected event yields a nonfatal `ErrorMessage`
+tagged with its `event_id`. If the generation's worker is lost (the slot is
+empty, its client was replaced while the event was pending, or the client is
+dead), the request fails once through the owner-guarded dispatch path. The
+replacement client receives no abort, and a newer registration of the same ID
+is unaffected.
+
 ## Stage-0 multimodal preprocessing caches
 
 One frontend can route requests to multiple stage-0 replicas, each with its

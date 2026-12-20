@@ -11,6 +11,7 @@ replica with no history for that session.
 from __future__ import annotations
 
 import asyncio
+from unittest.mock import AsyncMock
 
 import pytest
 import torch
@@ -22,6 +23,7 @@ pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 
 class _Replica:
+    add_request_async: AsyncMock
     stage_type = "diffusion"
     final_output = False
 
@@ -189,7 +191,7 @@ def test_aged_out_session_still_refuses_a_continuation(mocker):
     for index in range(limit + 50):
         session_id = f"lost-{index}"
         # A live binding whose holder is unreachable becomes a lost session.
-        pool._session_bindings[session_id] = 0
+        pool._bind_session(session_id, 0)
         pool.session_replica_id(session_id, allow_cold=True)
         pool.mark_replica_unavailable(0)
 
@@ -490,6 +492,50 @@ def test_submit_initial_refuses_continuation_after_holder_loss(mocker):
 
     with pytest.raises(StageUnavailableError, match="cannot be served from its history"):
         _submit(pool, mocker, "r2", extra={"session_id": "s1"})
+
+
+@pytest.mark.parametrize("replace", ["assign", "reattach"])
+def test_submit_initial_refuses_continuation_on_a_replaced_slot_client(mocker, replace):
+    """A replacement client in the holder's slot does not inherit its history."""
+    from vllm_omni.engine.stage_pool import StageUnavailableError
+
+    pool = _diffusion_pool(mocker)
+    holder = _submit(pool, mocker, "r1", extra={"session_id": "s1"})
+    replacement = _Replica()
+    replacement.add_request_async = mocker.AsyncMock()
+    if replace == "assign":
+        pool.clients[holder] = replacement
+    else:
+        pool.add_client(f"tcp://replacement-{holder}", replacement, replica_id=holder)
+
+    with pytest.raises(StageUnavailableError, match="cannot be served from its history"):
+        _submit(pool, mocker, "r2", extra={"session_id": "s1", "chunk_base": 3})
+
+    replacement.add_request_async.assert_not_awaited()
+    assert pool.session_replica_id("s1") is None
+    assert pool.is_session_stale("s1") is True
+    with pytest.raises(StageUnavailableError, match="lost its replica"):
+        _submit(pool, mocker, "r3", extra={"session_id": "s1", "chunk_base": 3})
+
+    replica = _submit(pool, mocker, "r4", extra={"session_id": "s1", "reset": True})
+    assert pool.session_replica_id("s1") == replica
+    assert _submit(pool, mocker, "r5", extra={"session_id": "s1", "chunk_base": 4}) == replica
+
+
+def test_a_session_binding_does_not_keep_a_replaced_client_alive(mocker):
+    import gc
+    import weakref
+
+    pool = _pool(mocker)
+    holder = pool.bind_session_replica("s1", 0)
+    dead = weakref.ref(pool.clients[holder])
+
+    pool.clients[holder] = _Replica()
+    gc.collect()
+
+    assert dead() is None, "the session ledger retained the replaced client"
+    assert pool.session_replica_id("s1") is None
+    assert pool.is_session_stale("s1") is True
 
 
 def test_submit_initial_reset_can_start_cold_after_holder_loss(mocker):

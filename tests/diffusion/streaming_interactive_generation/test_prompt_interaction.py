@@ -622,6 +622,7 @@ class TestPromptUpdateIntegration:
         orchestrator.stage_pools = [  # pyright: ignore[reportAttributeAccessIssue]
             StagePool(0, cast(StagePoolClient, inline_client))
         ]
+        orchestrator.stage_pools[0].bind_request_to_replica("req-1", 0)
         orchestrator.output_async_queue = output_queue  # pyright: ignore[reportAttributeAccessIssue]
         orchestrator.request_states = {"req-1": OrchestratorRequestState(request_id="req-1")}
 

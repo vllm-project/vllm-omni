@@ -9,6 +9,7 @@ import asyncio
 import hashlib
 import math
 import time as _time
+import weakref
 from collections import Counter, OrderedDict
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
@@ -156,6 +157,14 @@ def _remember_stale_session(stale: dict[str, int], retired: OrderedDict, session
         stale.pop(next(iter(stale)), None)
     while len(retired) > MAX_RETIRED_SESSIONS:
         retired.popitem(last=False)
+
+
+def _session_client_ref(client: object) -> Callable[[], object | None]:
+    """Use a weak reference unless the client type does not support one."""
+    try:
+        return weakref.ref(client)
+    except TypeError:
+        return lambda: client
 
 
 def session_id_of(params: object) -> str | None:
@@ -375,12 +384,13 @@ class StagePool:
         self._code2wav_route_cursor = 0
         self._request_bindings: dict[str, int] = {}
         self._pending_sends: dict[str, _SendTicket] = {}
+        self._pending_interactions: dict[str, _SendTicket] = {}
         # Session -> replica. Round-robin would scatter a session's follow-up
         # requests across replicas that do not hold its state. This pool is the
         # single owner of the binding: the ordered map carries the live holder
         # (insertion order is the LRU), and ``_stale_sessions`` records sessions
         # that lost their holder so a cold restart stays visible.
-        self._session_bindings: dict[str, int] = {}
+        self._session_bindings: dict[str, tuple[int, Callable[[], object | None]]] = {}
         self._stale_sessions: dict[str, int] = {}
         # Ids whose owner record has aged out of ``_stale_sessions``. Ordering is
         # the same LRU, the value carries no state.
@@ -451,23 +461,34 @@ class StagePool:
             and self.get_bound_replica_id(ticket.request_id) == ticket.replica_id
         )
 
-    def _send_displaced(self, ticket: _SendTicket) -> bool:
-        return self._pending_sends.get(ticket.request_id) is ticket and not self.holds_client(
-            ticket.replica_id, ticket.client
-        )
+    def _send_displaced(self, ticket: _SendTicket, pending: dict[str, _SendTicket]) -> bool:
+        return pending.get(ticket.request_id) is ticket and not self.holds_client(ticket.replica_id, ticket.client)
 
     @contextmanager
-    def _record_submit_target(self, request_id: str, replica_id: int, client: object) -> Iterator[_SendTicket]:
-        """Keep the same ticket until the send and any rollback have settled."""
-        ticket = self._pending_sends[request_id] = _SendTicket(request_id, replica_id, client)
+    def _record_submit_target(
+        self,
+        request_id: str,
+        replica_id: int,
+        client: object,
+        *,
+        interaction: bool = False,
+    ) -> Iterator[_SendTicket]:
+        """Keep the same ticket until the send and any rollback have settled.
+
+        Interactions run outside the request loop, so they record their ticket
+        in ``_pending_interactions`` and never replace a send's ticket.
+        """
+        pending = self._pending_interactions if interaction else self._pending_sends
+        ticket = pending[request_id] = _SendTicket(request_id, replica_id, client)
         try:
             yield ticket
-            if self._send_displaced(ticket):
+            if self._send_displaced(ticket, pending):
                 raise StageUnavailableError(
                     f"stage {self.stage_id} replica {replica_id} was replaced while submitting request {request_id!r}"
                 )
         except BaseException as error:
-            if self._send_displaced(ticket) and self.get_bound_replica_id(request_id) in (None, replica_id):
+            displaced = self._send_displaced(ticket, pending)
+            if displaced and self.get_bound_replica_id(request_id) in (None, replica_id):
                 self.release_binding(request_id)
                 commit = getattr(self._output_processor, "commit_aborted_request_state", None)
                 if callable(commit):
@@ -477,10 +498,19 @@ class StagePool:
                         logger.warning("Failed to clear displaced client state for req=%s", request_id, exc_info=True)
             if isinstance(error, EngineDeadError):
                 raise DeadSubmitError(replica_id, client, error) from error
+            if (
+                interaction
+                and displaced
+                and isinstance(error, Exception)
+                and not isinstance(error, StageUnavailableError)
+            ):
+                raise StageUnavailableError(
+                    f"stage {self.stage_id} replica {replica_id} was replaced during an interaction for {request_id!r}"
+                ) from error
             raise
         finally:
-            if self._pending_sends.get(request_id) is ticket:
-                del self._pending_sends[request_id]
+            if pending.get(request_id) is ticket:
+                del pending[request_id]
 
     async def _roll_back_send(self, ticket: _SendTicket) -> bool:
         """Abort a rejected initial send only on its original client, preserving the send error."""
@@ -1071,6 +1101,7 @@ class StagePool:
     def release_binding(self, request_id: str) -> None:
         """Drop the route binding for *request_id* in this stage."""
         self._pending_sends.pop(request_id, None)
+        self._pending_interactions.pop(request_id, None)
         self.retire_worker_request_id(request_id)
         self._request_bindings.pop(request_id, None)
         self._affinity.pop(request_id, None)
@@ -1119,7 +1150,7 @@ class StagePool:
         # Sessions that lived here lost their history with the replica. Recording
         # that lets a follow-up be told apart from a fresh start instead of
         # silently continuing cold.
-        for session_id, bound_replica_id in list(self._session_bindings.items()):
+        for session_id, (bound_replica_id, _) in list(self._session_bindings.items()):
             if bound_replica_id == replica_id:
                 self._session_bindings.pop(session_id, None)
                 _remember_stale_session(self._stale_sessions, self._retired_sessions, session_id, bound_replica_id)
@@ -1146,9 +1177,13 @@ class StagePool:
         The caller has already decided the move is allowed (a pin, a cold
         restart, or the session's first request), so this only records the
         answer; a contradicting move is not repaired here.
+
+        The binding also records which client instance occupied the slot, held
+        weakly so a replaced client is not kept alive. A later client in the
+        same slot is a different worker and does not inherit the history.
         """
         previous = self._session_bindings.get(session_id)
-        if previous is not None and previous != replica_id:
+        if previous is not None and previous[0] != replica_id:
             # An explicit move (a caller pinning the request elsewhere, or a cold
             # restart after eviction): the old holder no longer serves this session.
             logger.warning(
@@ -1157,8 +1192,9 @@ class StagePool:
                 session_id,
                 replica_id,
             )
+        client = self.clients[replica_id] if 0 <= replica_id < len(self.clients) else None
         self._session_bindings.pop(session_id, None)
-        self._session_bindings[session_id] = replica_id
+        self._session_bindings[session_id] = (replica_id, _session_client_ref(client))
         while len(self._session_bindings) > MAX_SESSION_BINDINGS:
             evicted = next(iter(self._session_bindings))
             self._session_bindings.pop(evicted, None)
@@ -1174,26 +1210,32 @@ class StagePool:
         A holder that is gone cannot serve the session, so the loss is recorded
         and this returns ``None`` for the caller to select a replica again --
         which means the continuation starts cold. Pass ``allow_cold=False`` to
-        refuse it instead of silently losing the session's history.
+        refuse it instead of silently losing the session's history. A slot whose
+        client was replaced since the binding counts as a lost holder.
         """
-        replica_id = self._session_bindings.get(session_id)
-        if replica_id is None:
+        binding = self._session_bindings.get(session_id)
+        if binding is None:
             if not allow_cold and (session_id in self._stale_sessions or session_id in self._retired_sessions):
                 raise StageUnavailableError(
                     f"stage {self.stage_id} session {session_id!r} lost its replica; "
                     "the continuation cannot be served from its history"
                 )
             return None
+        replica_id, client_ref = binding
         input_addr = self._input_addr_for_replica(replica_id)
-        if self.is_replica_available(replica_id) and (
-            not self.is_distributed
-            or (input_addr is not None and self._serviceable_replica_id_for_addr(input_addr) == replica_id)
+        if (
+            self.holds_client(replica_id, client_ref())
+            and self.is_replica_available(replica_id)
+            and (
+                not self.is_distributed
+                or (input_addr is not None and self._serviceable_replica_id_for_addr(input_addr) == replica_id)
+            )
         ):
             return replica_id
         if not allow_cold:
             raise StageUnavailableError(
                 f"stage {self.stage_id} session {session_id!r} is bound to replica {replica_id}, "
-                "which is not live; the continuation cannot be served from its history"
+                "which is not live or was replaced; the continuation cannot be served from its history"
             )
         # Cold restart: the binding is void and the history it held is unreachable.
         self._session_bindings.pop(session_id, None)
@@ -1240,7 +1282,8 @@ class StagePool:
         """Forget a session binding (the session closed, reset, or moved)."""
         self._stale_sessions.pop(session_id, None)
         self._retired_sessions.pop(session_id, None)
-        return self._session_bindings.pop(session_id, None)
+        binding = self._session_bindings.pop(session_id, None)
+        return None if binding is None else binding[0]
 
     def is_session_stale(self, session_id: str) -> bool:
         """Whether *session_id* lost a replica, so a continuation restarts cold."""
@@ -2035,13 +2078,19 @@ class StagePool:
         request_id: str,
         interaction: OmniInteractionPrompt,
     ) -> int:
-        """Submit a midway interaction to an active diffusion (typically video generation) request."""
+        """Submit a midway interaction to an active diffusion (typically video generation) request.
+
+        Only the replica that holds the generation can take the event. A request
+        without a binding is rejected, while a lost or replaced worker raises
+        ``StageUnavailableError`` (or ``DeadSubmitError``) so the caller can fail
+        the generation instead of the event.
+        """
         replica_id = self.get_bound_replica_id(request_id)
-        if replica_id is None or self.clients[replica_id] is None:
-            replica_id = await self._pick_or_select(request_id)
+        if replica_id is None:
+            raise ValueError(f"No active replica binding for interaction: {request_id}")
 
         client = self._diffusion_client(replica_id)
-        with self._record_submit_target(request_id, replica_id, client):
+        with self._record_submit_target(request_id, replica_id, client, interaction=True):
             result = await client.submit_interaction_async(request_id, interaction)
         # Interaction may raise error if underlying check against ODConfig fails.
         if isinstance(result, dict) and result.get("error"):
@@ -2325,6 +2374,7 @@ class StagePool:
         """
         for request_id in request_ids:
             self._pending_sends.pop(request_id, None)
+            self._pending_interactions.pop(request_id, None)
         return await self._abort_requests(request_ids)
 
     async def _abort_requests(
