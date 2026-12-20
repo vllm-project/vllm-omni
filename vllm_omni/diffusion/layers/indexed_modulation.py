@@ -394,6 +394,79 @@ def _indexed_gate_rms_norm_scale_shift_npu_kernel(
     )
 
 
+@triton.jit
+def _indexed_gate_rms_norm_scale_shift_compact_npu_kernel(
+    residual_out_ptr,
+    modulated_out_ptr,
+    residual_ptr,
+    gate_ptr,
+    branch_ptr,
+    weight_ptr,
+    shift_ptr,
+    scale_ptr,
+    indices_ptr,
+    hidden_size: tl.constexpr,
+    eps: tl.constexpr,
+    stride_residual_row,
+    stride_gate_row,
+    stride_branch_row,
+    stride_shift_row,
+    stride_scale_row,
+    stride_indices,
+    row_offset,
+):
+    """Compact single-pass kernel for non-power-of-two ``hidden_size`` on Triton-Ascend.
+
+    Avoids both ``next_power_of_2(hidden_size)`` lane padding (e.g. 5376 -> 8192,
+    wasting 52.4% vector lanes) and the HBM re-read of ``residual_out_ptr`` used for
+    variance in the tiled fallback, while preserving exact BF16 residual rounding and
+    FP32 multiplication order.
+    """
+    row = tl.program_id(0) + row_offset
+    index = tl.load(indices_ptr + row * stride_indices)
+    cols = tl.arange(0, hidden_size)
+
+    residual = tl.load(residual_ptr + row * stride_residual_row + cols).to(tl.float32)
+    branch = tl.load(branch_ptr + row * stride_branch_row + cols).to(tl.float32)
+    gate = tl.load(gate_ptr + index * stride_gate_row + cols).to(tl.float32)
+    # Match the BF16 residual value consumed by the unfused RMSNorm path.
+    updated_bf16 = (residual + gate * branch).to(tl.bfloat16)
+    tl.store(residual_out_ptr + row * hidden_size + cols, updated_bf16)
+
+    updated = updated_bf16.to(tl.float32)
+    weight = tl.load(weight_ptr + cols).to(tl.float32)
+    inv = tl.rsqrt(tl.sum(updated * updated, axis=0) / hidden_size + eps)
+    shift = tl.load(shift_ptr + index * stride_shift_row + cols).to(tl.float32)
+    scale = tl.load(scale_ptr + index * stride_scale_row + cols).to(tl.float32)
+    output = (updated * inv * weight) * (1.0 + scale) + shift
+    tl.store(modulated_out_ptr + row * hidden_size + cols, output.to(tl.bfloat16))
+
+
+def _can_use_npu_compact_gate_rms_mod(
+    residual: torch.Tensor,
+    gate: torch.Tensor,
+    branch: torch.Tensor,
+    weight: torch.Tensor,
+    shift: torch.Tensor,
+    scale: torch.Tensor,
+    hidden_size: int,
+) -> bool:
+    """Check whether the compact H=5376 Triton-Ascend kernel is safe and verified."""
+    return (
+        hidden_size == 3 * _NPU_TILED_BLOCK
+        and residual.device.type == "npu"
+        and residual.dtype == torch.bfloat16
+        and branch.dtype == torch.bfloat16
+        and residual.stride(-1) == 1
+        and branch.stride(-1) == 1
+        and weight.stride(-1) == 1
+        and gate.stride(-1) == 1
+        and shift.stride(-1) == 1
+        and scale.stride(-1) == 1
+        and _npu_tiled_soc_verified(residual.device)
+    )
+
+
 _NPU_TILED_BLOCK = 1792
 
 _NPU_TILED_VERIFIED_SOC_PREFIXES = ("ascend910_9382",)
@@ -633,7 +706,14 @@ def _indexed_gate_rms_norm_scale_shift_impl(
         indices.stride(0),
     )
     if rows:
-        if (
+        if _can_use_npu_compact_gate_rms_mod(residual, gate, branch, weight, shift, scale, hidden_size):
+            _launch_row_chunks(
+                _indexed_gate_rms_norm_scale_shift_compact_npu_kernel,
+                rows,
+                residual.device.type,
+                *args,
+            )
+        elif (
             hidden_size == 3 * _NPU_TILED_BLOCK
             and residual.device.type == "npu"
             and residual.dtype == torch.bfloat16
