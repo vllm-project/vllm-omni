@@ -91,6 +91,6 @@ def test_tile_matches_reference(dist_env):
             rel_l2 = _rel_l2(v_ours, v_ref)
             decoded_psnr = psnr(ref._decode(lq - t * v_ours), ref._decode(lq - t * v_ref))
             print(f"t={t}: rel_l2(v)={rel_l2:.3e} decoded PSNR={decoded_psnr:.2f} dB", flush=True)
-            if rel_l2 >= 1e-2 or decoded_psnr < 50.0:
+            if not (rel_l2 < 1e-2 and decoded_psnr >= 50.0):
                 failures.append((t, rel_l2, decoded_psnr))
     assert not failures, f"tile parity below rel_l2 < 1e-2 and PSNR >= 50 dB: {failures}"
