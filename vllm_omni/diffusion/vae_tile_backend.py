@@ -44,7 +44,7 @@ class EagerTileBackend:
         authorization.require_active()
         if self.device.type == "cpu":
             raise VaeTileAdmissionError("CPU memory profiling unavailable")
-        api = torch.get_device_module(self.device)
+        api = torch.accelerator if self.device.type == "mps" else torch.get_device_module(self.device)
         self.synchronize()
         api.reset_peak_memory_stats(self.device)
         baseline = api.memory_allocated(self.device)
@@ -63,7 +63,9 @@ class EagerTileBackend:
         raise NotImplementedError
 
     def synchronize(self) -> None:
-        if self.device.type != "cpu":
+        if self.device.type == "mps":
+            torch.mps.synchronize()
+        elif self.device.type != "cpu":
             torch.accelerator.current_stream(self.device).synchronize()
 
     def release(self, reason: str) -> None:
