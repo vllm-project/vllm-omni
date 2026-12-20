@@ -45,17 +45,20 @@ Pass these options through `--additional-config`:
 | `npu_disable_jit_compile` | `false` | Disable NPU JIT compilation even with VAE graphs off, for matched integration controls. Scoped to forward, including the DiT. |
 | `npu_vae_tile_graph` | `true` | Replay VAE tile kernels using NPU graphs. Set false for native VAE execution. |
 | `npu_vae_tile_streams` | `1` | Independent decoder graph streams, from 1 to 8. |
-| `npu_vae_tile_batch` | `1` | Decode tiles in batches of 1, 2, 4, 8, 16 or 32. |
+| `npu_vae_tile_batch` | `1` | Decode tiles in batches of 1, 2, 4, 8, 16, 32 or 64. Works in both graph mode and eager mode (`npu_vae_tile_graph=false`, `--enforce-eager`, or `TASK_QUEUE_ENABLE=2`), grouping contiguous same-shape tiles so edge tiles do not force interior tiles back to batch 1. |
+| `npu_vae_fused_ops` | `false` | Opt-in pure-BF16 Ascend NPU 2D-ViT VAE decoder operators (`F.linear` for 1x1 `post_quant_conv`, bounded 2D RoPE cache, `npu_rms_norm` in FP32, `npu_rotary_mul`, `npu_swiglu`, and `npu_fusion_attention` in BSND with SDPA fallback). |
+| `npu_vae_bf16_nz` | `false` | Opt-in lossless `FRACTAL_NZ` format cast for BF16 ViT decoder linear weights. Requires `npu_vae_tile_graph=false`, `npu_disable_internal_format=false`, and `ALLOW_INTERNAL_FORMAT` enabled. |
 | `npu_vae_encoder_precision` | `fp32` | Encoder graph autocast: `fp16` or `bf16`; `fp32` retains the native encoder. |
 | `npu_vae_encoder_batch` | `1` | Encode tiles in batches of 1, 2, 4, 8 or 16; batching requires reduced encoder precision. |
 
-`--enforce-eager` or disabling graph decode disables these VAE graph paths.
+`--enforce-eager` or disabling graph decode disables VAE graph capture and encoder graph batching, while decoupled eager decoder tile batching (`npu_vae_tile_batch > 1`), `npu_vae_fused_ops`, and `npu_vae_bf16_nz` remain available when explicitly configured. Set `npu_vae_tile_batch=1`, `npu_vae_fused_ops=false`, and `npu_vae_bf16_nz=false` (the defaults) with `npu_vae_tile_graph=false` to retain the unmodified native VAE.
 Decoder batching and multiple decoder streams cannot be enabled together.
 `npu_vae_tile_streams=4` selects single-tile multi-stream decoding. Explicitly requesting both a batch
 greater than one and multiple streams is an error. Explicitly requesting a larger FP32 encoder batch
-is an error.
-Single-tile graph replay retains the eager kernels. Tile batching and reduced
-encoder precision are **approximate and opt-in**: outputs can differ
+is an error. Explicitly requesting `npu_vae_bf16_nz=true` while `npu_vae_tile_graph=true` or
+`npu_disable_internal_format=true` is an error.
+Single-tile graph replay retains the eager kernels. Tile batching, reduced
+encoder precision, and fused NPU VAE ops are **opt-in**: outputs can differ
 from the previous native VAE defaults. Validate final images for your workload,
 including editing references. Component parity
 alone is insufficient to establish final-image quality.
@@ -99,11 +102,12 @@ multi-stream capture is fatal to that stage and requires a restart.
 
 Use `TASK_QUEUE_ENABLE=1` (or `0`) with NPU graphs and leave
 `ASCEND_LAUNCH_BLOCKING` unset or set to `0`. With incompatible settings or missing
-NPUGraph APIs, implicit graph enablement logs a warning and keeps the native VAE.
-Explicit `npu_vae_tile_graph=true` rejects these conditions during adapter setup,
-before any capture or runtime-setting change. Eager/graph-disable overrides take
-precedence. Set environment variables before starting the worker; changing them
-after the NPU runtime has initialized is unsupported.
+NPUGraph APIs, implicit graph enablement logs a warning and falls back to eager VAE
+execution (keeping any explicitly configured `npu_vae_tile_batch`, `npu_vae_fused_ops`,
+or `npu_vae_bf16_nz`). Explicit `npu_vae_tile_graph=true` rejects these conditions
+during adapter setup, before any capture or runtime-setting change. Eager/graph-disable
+overrides take precedence. Set environment variables before starting the worker;
+changing them after the NPU runtime has initialized is unsupported.
 
 During each forward, the graph adapter disables NPU internal formats and JIT
 compilation for the worker, including the DiT. It restores their previous effective
