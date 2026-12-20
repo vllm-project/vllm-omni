@@ -438,3 +438,89 @@ def test_runtime_entry_failure_restores_preceding_settings(graph_runtime, monkey
     assert npu.config.allow_internal_format
     assert torch.are_deterministic_algorithms_enabled() == initial
     assert torch.is_deterministic_algorithms_warn_only_enabled() == initial_warn
+
+
+def test_pad_tail_uses_single_fixed_batch_graph_shape(graph_runtime):
+    model = _model()
+    adapter.apply_minimax_h3_image_graphs(model, _config(npu_vae_tile_batch=8, npu_vae_tile_pad_tail=True))
+    # 221 tiles mirrors 4096x4096 TP2 rank 0 (441 total tiles split 221/220).
+    tiles = [torch.full((1, 2, 2), float(i)).as_subclass(_NpuTensor) for i in range(221)]
+    decoded = model.vae._decode_tile.map(tiles)
+    assert len(decoded) == 221
+    assert set(model.vae.decode_batches) == {8}
+    assert len(model.vae.decode_batches) == 28
+    assert all(torch.equal(result, tile * 2) for result, tile in zip(decoded, tiles))
+
+
+def test_pad_tail_skips_short_or_exact_multiple_batches(graph_runtime):
+    for count, expected in [(5, [5]), (16, [8, 8])]:
+        model = _model()
+        adapter.apply_minimax_h3_image_graphs(model, _config(npu_vae_tile_batch=8, npu_vae_tile_pad_tail=True))
+        tiles = [torch.full((1, 2, 2), float(i)).as_subclass(_NpuTensor) for i in range(count)]
+        decoded = model.vae._decode_tile.map(tiles)
+        assert len(decoded) == count
+        assert model.vae.decode_batches == expected
+        assert all(torch.equal(result, tile * 2) for result, tile in zip(decoded, tiles))
+
+
+@pytest.mark.parametrize("fallback_enabled", [False, True])
+def test_graph_safe_fallback_recovers_to_eager_batched_decode(monkeypatch, mocker, fallback_enabled):
+    run_calls = []
+
+    class FailingRunner:
+        @staticmethod
+        def is_supported():
+            return True
+
+        def __init__(self, **kwargs):
+            pass
+
+        def run(self, operation, inputs, constants, compute):
+            run_calls.append(operation)
+            raise RuntimeError("simulated NPUGraph capture OOM")
+
+    empty_cache = mocker.Mock()
+    monkeypatch.setattr(adapter, "NPUExactGraphRunner", FailingRunner)
+    monkeypatch.setattr(
+        torch,
+        "npu",
+        SimpleNamespace(
+            set_compile_mode=mocker.Mock(),
+            config=SimpleNamespace(allow_internal_format=True),
+            empty_cache=empty_cache,
+        ),
+        raising=False,
+    )
+    model = _model()
+    adapter.apply_minimax_h3_image_graphs(
+        model,
+        _config(
+            npu_vae_tile_batch=8,
+            npu_vae_tile_pad_tail=True,
+            npu_vae_tile_graph_fallback=fallback_enabled,
+        ),
+    )
+    tiles = [torch.full((1, 2, 2), float(i)).as_subclass(_NpuTensor) for i in range(10)]
+    if not fallback_enabled:
+        with pytest.raises(RuntimeError, match="simulated NPUGraph capture OOM"):
+            model.vae._decode_tile.map(tiles)
+        return
+    first = model.vae._decode_tile.map(tiles)
+    second = model.vae._decode_tile.map(tiles)
+    assert len(run_calls) == 1
+    empty_cache.assert_called_once()
+    for result_set in (first, second):
+        assert len(result_set) == 10
+        assert all(torch.equal(res, tile * 2) for res, tile in zip(result_set, tiles))
+
+
+@pytest.mark.parametrize(
+    "option,value",
+    [("npu_vae_tile_pad_tail", "true"), ("npu_vae_tile_graph_fallback", 1)],
+)
+def test_pad_tail_and_fallback_require_booleans(graph_runtime, option, value):
+    model = _model()
+    original_decoder = model.vae._decode_tile
+    with pytest.raises(ValueError, match=f"{option} must be a bool"):
+        adapter.apply_minimax_h3_image_graphs(model, _config(**{option: value}))
+    assert model.vae._decode_tile == original_decoder

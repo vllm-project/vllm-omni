@@ -91,6 +91,12 @@ def apply_minimax_h3_image_graphs(model: nn.Module, od_config: OmniDiffusionConf
     encoder_batch = additional.get("npu_vae_encoder_batch", 1)
     stream_count = additional.get("npu_vae_tile_streams", 1)
     batch_size = additional.get("npu_vae_tile_batch", 1)
+    pad_tail = additional.get("npu_vae_tile_pad_tail", False)
+    if type(pad_tail) is not bool:
+        raise ValueError("npu_vae_tile_pad_tail must be a bool")
+    safe_fallback = additional.get("npu_vae_tile_graph_fallback", False)
+    if type(safe_fallback) is not bool:
+        raise ValueError("npu_vae_tile_graph_fallback must be a bool")
     if enabled:
         if encoder_precision not in {"fp32", "fp16", "bf16"}:
             raise ValueError("npu_vae_encoder_precision must be fp32, fp16, or bf16")
@@ -172,9 +178,30 @@ def apply_minimax_h3_image_graphs(model: nn.Module, od_config: OmniDiffusionConf
     runner = None
     streams_runner = None
     weight_signature = None
+    graph_fallback = False
+
+    def _clear_npu_cache() -> None:
+        npu_mod = getattr(torch, "npu", None)
+        empty_cache = getattr(npu_mod, "empty_cache", None)
+        if callable(empty_cache):
+            try:
+                empty_cache()
+            except Exception:
+                pass
+
+    def _run_batched_eager(chunk_tiles: list[torch.Tensor], eager_batch: int) -> list[torch.Tensor]:
+        outputs: list[torch.Tensor] = []
+        for start in range(0, len(chunk_tiles), eager_batch):
+            chunk = chunk_tiles[start : start + eager_batch]
+            if len(chunk) == 1:
+                outputs.append(original_tile(chunk[0]))
+            else:
+                packed = torch.cat(chunk, dim=0)
+                outputs.extend(original_tile(packed).split(1, dim=0))
+        return outputs
 
     def prepare(module, dtype=torch.bfloat16):
-        nonlocal runner, streams_runner, weight_signature
+        nonlocal runner, streams_runner, weight_signature, graph_fallback
         original_prepare(dtype)
         # Casting or moving weights invalidates the addresses captured by a graph.
         signature = tuple(
@@ -185,11 +212,12 @@ def apply_minimax_h3_image_graphs(model: nn.Module, od_config: OmniDiffusionConf
         if signature != weight_signature:
             runner = None
             streams_runner = None
+            graph_fallback = False
             weight_signature = signature
 
     def decode_tile(module, z):
-        nonlocal runner
-        if z.device.type != "npu":
+        nonlocal runner, graph_fallback
+        if z.device.type != "npu" or graph_fallback:
             return original_tile(z)
         if runner is None:
             runner = NPUExactGraphRunner(
@@ -197,10 +225,19 @@ def apply_minimax_h3_image_graphs(model: nn.Module, od_config: OmniDiffusionConf
                 component_name="MiniMax H3 image VAE tile",
                 disable_config_hint="set npu_vae_tile_graph=false",
             )
-        return runner.run("decode", (z,), (), lambda value: (original_tile(value),))[0]
+        try:
+            return runner.run("decode", (z,), (), lambda value: (original_tile(value),))[0]
+        except Exception as exc:
+            if not safe_fallback:
+                raise
+            graph_fallback = True
+            runner = None
+            logger.warning("MiniMax H3 image VAE NPUGraph failed (%s); falling back to eager decode.", exc)
+            _clear_npu_cache()
+            return original_tile(z)
 
     def map_tiles(tiles):
-        nonlocal streams_runner, runner
+        nonlocal streams_runner, runner, graph_fallback
         if not tiles:
             return []
         if tiles[0].device.type != "npu":
@@ -208,28 +245,81 @@ def apply_minimax_h3_image_graphs(model: nn.Module, od_config: OmniDiffusionConf
         if batch_size > 1:
             if any(tile.shape[0] != 1 or tile.shape[1:] != tiles[0].shape[1:] for tile in tiles):
                 return [original_tile(tile) for tile in tiles]
+            if graph_fallback:
+                return _run_batched_eager(tiles, max(1, min(batch_size, 8)))
             if runner is None:
                 runner = NPUExactGraphRunner(
                     max_graphs=8,
                     component_name="MiniMax H3 batched VAE tiles",
                     disable_config_hint="set npu_vae_tile_batch=1",
                 )
-            outputs = []
-            for start in range(0, len(tiles), batch_size):
-                packed = torch.cat(tiles[start : start + batch_size], dim=0)
-                decoded = runner.run("decode_batch", (packed,), (), lambda value: (original_tile(value),))[0]
-                outputs.extend(decoded.split(1, dim=0))
-            return outputs
+
+            def _run_batched_graph(batch_tiles: list[torch.Tensor]) -> list[torch.Tensor]:
+                outputs: list[torch.Tensor] = []
+                for start in range(0, len(batch_tiles), batch_size):
+                    packed = torch.cat(batch_tiles[start : start + batch_size], dim=0)
+                    decoded = runner.run("decode_batch", (packed,), (), lambda value: (original_tile(value),))[0]
+                    outputs.extend(decoded.split(1, dim=0))
+                return outputs
+
+            try:
+                if pad_tail:
+                    return _pad_and_map_uniform_tiles(tiles, batch_size, _run_batched_graph)
+                return _run_batched_graph(tiles)
+            except Exception as exc:
+                if not safe_fallback:
+                    raise
+                graph_fallback = True
+                runner = None
+                logger.warning(
+                    "MiniMax H3 batched VAE NPUGraph (batch=%d) failed (%s); falling back to eager batched decode.",
+                    batch_size,
+                    exc,
+                )
+                _clear_npu_cache()
+                return _run_batched_eager(tiles, max(1, min(batch_size, 4)))
+        if graph_fallback:
+            return [original_tile(tile) for tile in tiles]
         if streams_runner is None:
             streams_runner = _NPUTileGraphs(original_tile, autocast_dtype=torch.bfloat16)
             streams_runner.replicas = stream_count
-        return streams_runner.map(tiles)
+        try:
+            return streams_runner.map(tiles)
+        except Exception as exc:
+            if not safe_fallback:
+                raise
+            graph_fallback = True
+            streams_runner = None
+            logger.warning("MiniMax H3 streamed VAE NPUGraph failed (%s); falling back to eager decode.", exc)
+            _clear_npu_cache()
+            return [original_tile(tile) for tile in tiles]
 
     if stream_count > 1 or batch_size > 1:
         setattr(decode_tile, "map", map_tiles)
     vae.prepare_decoder_weights = MethodType(prepare, vae)
     vae._decode_tile = MethodType(decode_tile, vae)
     vae._h3_npu_tile_graph_installed = True
+
+
+def _pad_and_map_uniform_tiles(
+    tiles: list[torch.Tensor],
+    batch_size: int,
+    map_fn,
+) -> list[torch.Tensor]:
+    """Pad a short trailing chunk to ``batch_size`` so batched graphs capture one shape.
+
+    2D-ViT VAE tiles are independent along the batch axis, so replicating the
+    last tile and slicing back to ``len(tiles)`` preserves exact tile outputs
+    while avoiding a second tail-batch NPUGraph capture and its HBM workspace.
+    """
+    orig_len = len(tiles)
+    if batch_size <= 1 or orig_len <= batch_size:
+        return map_fn(tiles)
+    rem = orig_len % batch_size
+    if rem == 0:
+        return map_fn(tiles)
+    padded = list(tiles) + [tiles[-1]] * (batch_size - rem)
+    return map_fn(padded)[:orig_len]
 
 
 class _NPUTileGraphs:
