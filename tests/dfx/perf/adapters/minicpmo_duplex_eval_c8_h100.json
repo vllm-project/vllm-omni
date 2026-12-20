@@ -64,6 +64,10 @@
     }
   },
   "benchmark_additions": {
+    "extra_body": {
+      "value": {"force_listen_count": 0},
+      "reason": "Allow replies from the first unit, matching MiniCPM-o C1 and the vLLM realtime client."
+    },
     "duplex_eval_protocol": {
       "value": "sglang-session",
       "reason": "Deliver timestamped video and audio to the Session pipeline and wait for input drain."
