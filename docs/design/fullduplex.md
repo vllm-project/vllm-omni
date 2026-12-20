@@ -71,6 +71,10 @@ uses a proxy for independent prompts. Duplex appends instead carry state
 across requests. Stage 0 routes a session's audio chunks and release to one
 endpoint. Each connection has a private session namespace. Disconnecting
 releases its audio histories. Stateless batches use round robin.
+A broken socket invalidates only its own connection. Stateless work can
+try another replica. An interrupted audio batch fails without replay because
+the encoder may already have advanced its cache. New requests reconnect
+to the same configured endpoint. They cannot recover the lost history.
 The local socket carries processed inputs and cache descriptors. It lives
 in a private directory shared by the two processes.
 

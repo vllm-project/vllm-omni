@@ -255,7 +255,12 @@ still governs admission. To add a replica, launch another E with its own
 device and socket and add that absolute socket path to the list. Use the
 same model, revision and dtype on both sides. Leave `duplex_encoder_instance`
 unset. Restart the service and its encoders together when changing weights
-or the endpoint list. Active audio histories cannot migrate.
+or the endpoint list. If E goes down, restore it at the same socket path
+and reopen affected audio sessions. Remove a stale socket file only after
+confirming the old E process has stopped. The PD worker reconnects on the
+next request. A failed connection loses its audio history. Other connections
+stay open. A scheduled batch containing a failed audio request must be
+resubmitted as new sessions.
 
 This mode uses vLLM's `ECExampleConnector` on a single host. The default
 cache root is `/dev/shm`. To use another shared directory, pass E

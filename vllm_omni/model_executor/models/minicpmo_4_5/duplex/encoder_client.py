@@ -9,6 +9,7 @@ import weakref
 from contextlib import ExitStack
 from itertools import cycle
 from pathlib import Path
+from threading import Lock
 
 from torch.utils._pytree import tree_flatten, tree_unflatten
 from vllm.logger import init_logger
@@ -28,6 +29,58 @@ def _connect(path: str, mc, resources: ExitStack) -> tuple[_Channel, bool]:
     if (model, revision, dtype) != (mc.model, mc.revision, str(mc.dtype)):
         raise ValueError(f"Encoder at {path} and Thinker must use the same model, revision and dtype")
     return _Channel(sock, directory), batch_audio
+
+
+class _Endpoint:
+    """Reconnect only this socket, without replaying an ambiguous stateful request."""
+
+    def __init__(self, path, mc):
+        self.path = path
+        self.mc = mc
+        self.lock = Lock()
+        self.closed = False
+        self.channel: _Channel | None = None
+        self.batch_audio = self._open()
+
+    def _open(self):
+        with ExitStack() as resources:
+            channel, batch_audio = _connect(self.path, self.mc, resources)
+            self.resources = resources.pop_all()
+            self.channel = channel
+            return batch_audio
+
+    def _disconnect(self):
+        self.channel = None
+        self.resources.close()
+
+    def close(self):
+        with self.lock:
+            self.closed = True
+            self._disconnect()
+
+    def call(self, operation, payload, device):
+        with self.lock:
+            if self.closed:
+                raise OSError("MiniCPM-o encoder endpoint is closed")
+            if self.channel is None and self._open() != self.batch_audio:
+                self._disconnect()
+                raise ValueError("MiniCPM-o encoder batching changed, restart the PD service")
+            assert self.channel is not None
+            try:
+                return self.channel.call(operation, payload, device)
+            except (OSError, EOFError):
+                self._disconnect()
+                raise
+
+    def release(self, session_id):
+        with self.lock:
+            if self.channel is None:
+                return
+            try:
+                self.channel.exchange(("release", session_id), one_way=True)
+            except OSError:
+                self._disconnect()
+                logger.warning("MiniCPM-o encoder release failed for %s", session_id, exc_info=True)
 
 
 class ExternalEncoderRuntime(_EncoderRPC):
@@ -50,11 +103,13 @@ class ExternalEncoderRuntime(_EncoderRPC):
             try:
                 if self._tp is None or self._tp.is_first_rank:
                     for path in self.thinker.encoder_endpoints:
-                        channel, batch_audio = _connect(path, vc.model_config, resources)
+                        channel = _Endpoint(path, vc.model_config)
+                        resources.callback(channel.close)
                         self._main_channels.append(channel)
-                        self._batch_audio &= batch_audio
+                        self._batch_audio &= channel.batch_audio
                         if self._tp is None and self._vision_prefetch_workers and self.thinker.vision_packed_encode:
-                            early, _ = _connect(path, vc.model_config, resources)
+                            early = _Endpoint(path, vc.model_config)
+                            resources.callback(early.close)
                             self._early_channels.append(early)
                         logger.info("MiniCPM-o PD connected to independent encoder engine at %s", path)
             except (ValueError, OSError, EOFError) as exc:
@@ -78,8 +133,13 @@ class ExternalEncoderRuntime(_EncoderRPC):
 
     def _route(self, operation, payload, early):
         if operation != "audio":
-            channel = next(self._prefetch if early else self._stateless)
-            return channel.call(operation, payload, self.device)
+            channels = self._prefetch if early else self._stateless
+            for _ in range(len(self._main_channels) - 1):
+                try:
+                    return next(channels).call(operation, payload, self.device)
+                except (OSError, EOFError):
+                    continue
+            return next(channels).call(operation, payload, self.device)
         if len(self._main_channels) == 1:
             return self._main_channels[0].call(operation, payload, self.device)
         groups = {}
@@ -103,8 +163,6 @@ class ExternalEncoderRuntime(_EncoderRPC):
                 leaves, spec = tree_flatten(result)
                 packet = {"layout": spec, **{str(i): leaf for i, leaf in enumerate(leaves)}}
             except (OSError, EOFError, ValueError, RuntimeError) as exc:
-                if not isinstance(exc, EncoderRequestError):
-                    self.close()
                 if group is None:
                     raise EncoderRequestError(str(exc)) from exc
                 packet = {"error": str(exc)}
@@ -116,10 +174,4 @@ class ExternalEncoderRuntime(_EncoderRPC):
 
     def release_encoder_state(self, session_id):
         if self._main_channels:
-            channel = self._owner(session_id)
-            try:
-                with channel.lock:
-                    channel.exchange(("release", session_id), one_way=True)
-            except OSError:
-                self.close()
-                logger.warning("MiniCPM-o encoder release failed for %s", session_id, exc_info=True)
+            self._owner(session_id).release(session_id)

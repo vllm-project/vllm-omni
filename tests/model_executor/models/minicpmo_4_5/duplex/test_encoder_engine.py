@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
+import socket
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from threading import RLock, Thread
@@ -17,7 +18,13 @@ from vllm_omni.model_executor.models.minicpmo_4_5.duplex.encoder_engine import (
     _step,
     _Work,
 )
-from vllm_omni.model_executor.models.minicpmo_4_5.duplex.encoder_instance import _connector, _publish
+from vllm_omni.model_executor.models.minicpmo_4_5.duplex.encoder_instance import (
+    _Channel,
+    _connector,
+    _publish,
+    _receive,
+    _send,
+)
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.stage0 import EncoderRequestError
 from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni_llm import (
     MiniCPMO45OmniLLMForConditionalGeneration,
@@ -141,6 +148,65 @@ def test_clients_with_same_session_id_have_isolated_history_and_release_on_disco
         _connect(str(path), mc, stack)
 
 
+def _two_replicas():
+    stage = SimpleNamespace(
+        vllm_config=SimpleNamespace(
+            parallel_config=SimpleNamespace(tensor_parallel_size=1), model_config=SimpleNamespace(dtype=torch.float32)
+        ),
+        thinker=SimpleNamespace(encoder_endpoints=("a", "b"), vision_packed_encode=False),
+        processor=SimpleNamespace(),
+    )
+    return ExternalEncoderRuntime(stage, device="cpu")
+
+
+@pytest.mark.parametrize("failure", ["release", "audio", "vision"])
+def test_broken_connection_isolated_and_next_call_reconnects(tmp_path, monkeypatch, failure):
+    from vllm_omni.model_executor.models.minicpmo_4_5.duplex import encoder_client
+
+    connected: list[tuple[str, socket.socket]] = []
+    peers: list[socket.socket] = []
+
+    def connect(path, mc, resources):
+        local, peer = socket.socketpair()
+        resources.enter_context(local)
+        connected.append((path, local))
+        peers.append(peer)
+        peer.settimeout(5)
+        if len(peers) == 3:
+            _send(peer, (True, _publish(None, [None])))
+        return _Channel(local, str(tmp_path)), True
+
+    monkeypatch.setattr(encoder_client, "_connect", connect)
+    runtime = _two_replicas()
+    try:
+        peers[0].close()
+        if failure == "release":
+            runtime.release_encoder_state(2)
+        elif failure == "audio":
+            with pytest.raises(EncoderRequestError):
+                runtime._call("audio", [(2, 1, {})])
+        else:
+            _send(peers[1], (True, _publish(None, [None])))
+            assert runtime._call("vision", []) == [None]
+            assert _receive(peers[1])[0] == "vision"
+        assert connected[0][1].fileno() == -1
+        assert connected[1][1].fileno() >= 0
+        assert len(connected) == 2
+        _send(peers[1], (True, _publish(None, [None])))
+        assert runtime._call("audio", [(1, 2, {})]) == [None]
+        assert list(_receive(peers[1])[1][0][:2]) == [1, 2]
+        runtime.release_encoder_state(2)
+        assert len(connected) == 2
+        assert runtime._call("audio", [(4, 0, {})]) == [None]
+        assert list(_receive(peers[2])[1][0][:2]) == [4, 0]
+        assert [path for path, _ in connected] == ["a", "b", "a"]
+    finally:
+        runtime.close()
+        for peer in peers:
+            peer.close()
+    assert all(sock.fileno() == -1 for _, sock in connected)
+
+
 def test_replica_affinity_reassembly_and_stateless_round_robin(monkeypatch):
     from vllm_omni.model_executor.models.minicpmo_4_5.duplex import encoder_client
 
@@ -149,14 +215,7 @@ def test_replica_affinity_reassembly_and_stateless_round_robin(monkeypatch):
         channel.call.side_effect = lambda op, payload, device: [item[2] for item in payload] if op == "audio" else 1
     connect = Mock(side_effect=[(channel, True) for channel in channels])
     monkeypatch.setattr(encoder_client, "_connect", connect)
-    stage = SimpleNamespace(
-        vllm_config=SimpleNamespace(
-            parallel_config=SimpleNamespace(tensor_parallel_size=1), model_config=SimpleNamespace(dtype=torch.float32)
-        ),
-        thinker=SimpleNamespace(encoder_endpoints=("a", "b"), vision_packed_encode=False),
-        processor=SimpleNamespace(),
-    )
-    runtime = ExternalEncoderRuntime(stage, device="cpu")
+    runtime = _two_replicas()
     try:
         units = [(1, 0, 10), (2, 0, 20), (3, 0, 30)]
         assert runtime._call("audio", units) == [10, 20, 30]
