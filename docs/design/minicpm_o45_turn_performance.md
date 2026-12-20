@@ -30,6 +30,37 @@ and passes the learned relative-position bias and padding mask to PyTorch
 scaled dot-product attention. Set `flow_cuda_relative_sdpa: false` in the
 CUDA connector options to use the checkpoint's original attention path.
 
+## CUDA Turn first-text latency
+
+For single-GPU Turn, measure the first streamed text delta separately from
+the first audio packet. Compare the same concurrency sweep with and without
+this temporary overlay. Place it beside `minicpmo_4_5_turn.yaml`.
+
+```yaml
+base_config: minicpmo_4_5_turn.yaml
+platforms:
+  cuda:
+    stages:
+      - stage_id: 0
+        additional_config_defaults:
+          ar_default_generation_min_batch_size: 2
+          generation_max_wait_ms: 4
+          generation_always_wait_target_batch: true
+```
+
+The baseline targets four requests with an 8 ms limit. The smaller target
+can reduce queueing but also reduce batch efficiency. The scheduler can
+proceed sooner when all registered requests are ready. Using defaults
+preserves explicit scheduling settings and lets incompatible deployments
+fall back to a single request.
+
+To isolate the attention backend, repeat with `attention_backend: FLASH_ATTN`
+on stage 0. Keep Talker and Code2Wav unchanged. Check C16 and C32 as well
+as C64 for audio RTF and throughput regressions. Hold CPU affinity, thread
+counts, logging and allocator settings fixed across both runs. Changes to
+the Python interpreter or allocator affect more than the Thinker and should
+be evaluated separately from model settings.
+
 ## Ascend profiles
 
 The Ascend two-device Turn profile (`minicpmo_4_5_2device_turn.yaml`) uses
