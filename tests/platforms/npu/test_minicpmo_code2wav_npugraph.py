@@ -5,6 +5,7 @@
 from functools import partial
 from math import prod
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -13,6 +14,7 @@ import torch.nn as nn
 pytest.importorskip("vllm_ascend")
 
 from tests.helpers.mark import hardware_marks
+from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.graphs import SegmentedAttCache
 from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.token2wav import (
     BatchedToken2Wav,
     BatchedToken2WavState,
@@ -240,6 +242,162 @@ def test_whole_euler_npugraph_matches_eager_and_owns_outputs(bucket_frames, prec
         for row, length in enumerate((6, 4)):
             torch.testing.assert_close(actual[0][row, :, :length], expected[0][row, :, :length], rtol=rtol, atol=atol)
         torch.testing.assert_close(actual[1:], expected[1:], rtol=rtol, atol=atol)
+
+        if bucket_frames and precompute_modulation:
+            _check_terminal_and_segmented_kv(adapter, wrapper, caches, mu, speakers, cond)
+
+
+def _check_terminal_and_segmented_kv(adapter, wrapper, caches, mu, speakers, cond):
+    exact = partial(torch.testing.assert_close, rtol=0, atol=0)
+    solve = partial(adapter._decode_cfm, mu, speakers, cond, cnn_cache=caches[0])
+    shared = caches[1].unflatten(3, (2, 2))[:, :, :, :, 0].contiguous()
+    snapshot = shared.clone()
+    args = dict(att_cache=[shared, shared], valid_lengths=[6, 4])
+    complete = solve(**args)
+    final = solve(**args, discard_att_rows=[True, False])
+    exact(final[0], complete[0])
+    exact(final[2][1], complete[2][1])
+    assert complete[2][0].data_ptr() != shared.data_ptr()
+    assert final[2][0] is shared
+    exact(shared, snapshot)
+
+    keep = (shared.shape[5], 7)
+    solve = partial(solve, valid_lengths=[6, 6], att_keep=keep)
+
+    def compare_rows(dense_rows, segmented_rows):
+        dense = solve(att_cache=dense_rows)
+        with patch.object(wrapper, "segmented_att_copy_max_bytes", 1):
+            segmented = solve(att_cache=segmented_rows)
+        exact(segmented[:2], dense[:2])
+        for row, reference in zip(segmented[2], dense[2], strict=True):
+            assert isinstance(row, SegmentedAttCache) and row.max_copy_bytes == 1
+            exact(row.materialize(), reference)
+        return dense, segmented
+
+    dense_rows = segmented_rows = [shared, shared]
+    for _ in range(3):
+        dense, segmented = compare_rows(dense_rows, segmented_rows)
+        dense_rows, segmented_rows = dense[2], segmented[2]
+    exact(shared, snapshot)
+
+    adapter._whole_euler_graph_wrapper = None
+    dense_rows[1] = dense_rows[1][..., :-2, :]
+    shorter = segmented_rows[1]
+    segmented_rows[1] = SegmentedAttCache(shorter.frames(0, shorter.shape[-2] - 2), max_copy_bytes=1)
+    dense_eager, segmented_eager = compare_rows(dense_rows, segmented_rows)
+    adapter._whole_euler_graph_wrapper = wrapper
+    with patch.object(wrapper, "replay", return_value=None) as replay:
+        for rows, reference in ((dense_rows, dense_eager), (segmented_rows, segmented_eager)):
+            mel, cnn, att = solve(att_cache=rows, discard_att_rows=[True, False])
+            assert replay.call_args.kwargs["discard_att_rows"] == [True, False]
+            exact((mel, cnn), reference[:2])
+            assert att[0] is rows[0]
+            continuing, expected = att[1], reference[2][1]
+            if isinstance(expected, SegmentedAttCache):
+                assert isinstance(continuing, SegmentedAttCache)
+                continuing, expected = continuing.materialize(), expected.materialize()
+            exact(continuing, expected)
+
+    uniform = partial(
+        adapter._decode_cfm, mu[:1], speakers[:1], cond[:1], cnn_cache=None, att_cache=[shared], att_keep=keep
+    )
+    for graph in (None, wrapper):
+        adapter._whole_euler_graph_wrapper = graph
+        complete, final = uniform(), uniform(discard_att_rows=[True])
+        exact(final[:2], complete[:2])
+        assert complete[2][0] is not shared and final[2][0] is shared
+
+
+def _npu_model_and_prompt():
+    from tests.model_executor.models.minicpmo_4_5.test_code2wav_batching import _model
+    from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.token2wav import PromptFeatures
+
+    model, token2wav = _model()
+    token2wav.flow.npu()
+    token2wav.speech_window = token2wav.speech_window.npu()
+    speech, _, speaker, mel, _ = token2wav._prepare_prompt(None)
+    return model, PromptFeatures(("test", "test"), speech.npu(), speaker.npu(), mel.npu())
+
+
+@pytest.mark.parametrize("segmented", [False, True])
+@torch.inference_mode()
+def test_ragged_terminal_reuses_only_finished_flow_history(monkeypatch, segmented):
+    from dataclasses import replace
+
+    model, prompt = _npu_model_and_prompt()
+    adapter = model.backend
+    reference = adapter.setup_batch(prompt, 2)
+
+    step = adapter._estimator_step
+
+    def preserve_history(*args, **kwargs):
+        estimate, cnn, attention = step(*args, **kwargs)
+        history = kwargs["att_cache"]
+        attention[..., -history.shape[-2] :, :].copy_(history)
+        return estimate, cnn, attention
+
+    monkeypatch.setattr(adapter, "_estimator_step", preserve_history)
+    states = list(reference)
+    if segmented:
+        for row, state in enumerate(reference):
+            history = state.flow_cache["estimator_att_cache"]
+            parts = tuple(part.clone() for part in history.chunk(2, dim=-2))
+            assert len(parts) == 2
+            flow = dict(state.flow_cache, estimator_att_cache=SegmentedAttCache(parts))
+            states[row] = replace(state, flow_cache=flow)
+    items = [
+        SimpleNamespace(tokens=torch.tensor(codes, device="npu"), last_chunk=final)
+        for codes, final in (([10, 11, 12], False), ([20, 21], True))
+    ]
+    with patch.object(adapter, "_decode_cfm", wraps=adapter._decode_cfm) as decode:
+        audio, updated = model._decode_rows(items, states, prompt, ragged=True)
+    decode.assert_called_once()
+    assert decode.call_args.kwargs["discard_att_rows"] == [False, True]
+    assert decode.call_args.kwargs.get("discard_history") is None
+    assert updated[1].flow_cache is states[1].flow_cache
+    assert updated[0].flow_cache is not states[0].flow_cache
+    for row, item in enumerate(items):
+        expected, next_states = adapter.decode_batch(
+            item.tokens.unsqueeze(0), prompt, [reference[row]], last_chunk=item.last_chunk
+        )
+        torch.testing.assert_close(audio[row], expected[0])
+        if not item.last_chunk:
+            flow = updated[row].flow_cache.copy()
+            if segmented:
+                history = flow["estimator_att_cache"]
+                assert isinstance(history, SegmentedAttCache)
+                flow["estimator_att_cache"] = history.materialize()
+            torch.testing.assert_close(flow, next_states[0].flow_cache)
+
+
+@torch.inference_mode()
+def test_singleton_terminal_chunk_discards_kv_only_after_last_window(monkeypatch):
+    model, prompt = _npu_model_and_prompt()
+    adapter = model.backend
+    monkeypatch.setattr(adapter, "_max_encode_token_frames", lambda _: 4)
+    tokens = torch.arange(10, dtype=torch.long, device="npu").reshape(1, -1)
+    state = adapter.setup_batch(prompt, 1)
+    decode = adapter._decode_cfm
+    discards = []
+
+    def observe(*args, **kwargs):
+        discard = kwargs.get("discard_att_rows")
+        discards.append(discard)
+        result = decode(*args, **kwargs)
+        if discard:
+            assert result[2][0] is kwargs["att_cache"][0]
+        return result
+
+    with monkeypatch.context() as flags:
+        flags.setattr(
+            adapter, "_decode_cfm", lambda *args, **kwargs: decode(*args, **(kwargs | {"discard_att_rows": None}))
+        )
+        baseline, _ = adapter.decode_batch(tokens, prompt, state, last_chunk=True)
+    monkeypatch.setattr(adapter, "_decode_cfm", observe)
+    actual, _ = adapter.decode_batch(tokens, prompt, state, last_chunk=True)
+    assert discards == [None, None, [True]]
+    assert actual[0].numel() > 0
+    torch.testing.assert_close(actual[0], baseline[0], rtol=0, atol=0)
 
 
 @torch.inference_mode()
@@ -628,7 +786,7 @@ def test_padded_flow_graph_matches_eager_across_continuations_and_tails():
         assert [entry[2].shape[3] for entry in initial] == [16, 44, 96, 224, 416]
         assert backend._precapture_padded_flow_encoder(*initial[0][1:]) == 1
 
-        def compare_chunks(actual, expected, widths, last):
+        def compare_chunks(actual, expected, widths, last_chunks):
             graph = backend._padded_flow_encoder
             hits = graph.stats["hits"]
             states = [
@@ -636,9 +794,12 @@ def test_padded_flow_graph_matches_eager_across_continuations_and_tails():
                 for _, cnn, att in actual
             ]
             codes = [tokens(count) for count in widths]
-            actual = backend._encode_padded_flow_chunks(codes, states, [last] * len(codes))
+            actual = backend._encode_padded_flow_chunks(codes, states, last_chunks)
             assert graph.stats["hits"] == hits + 1
-            expected = [eager(ids, last, cnn, att) for ids, (_, cnn, att) in zip(codes, expected, strict=True)]
+            expected = [
+                eager(ids, last, cnn, att)
+                for ids, last, (_, cnn, att) in zip(codes, last_chunks, expected, strict=True)
+            ]
             for result, reference in zip(actual, expected, strict=True):
                 for value, wanted in zip(result, reference, strict=True):
                     torch.testing.assert_close(value, wanted, rtol=1e-4, atol=1e-4)
@@ -646,8 +807,18 @@ def test_padded_flow_graph_matches_eager_across_continuations_and_tails():
 
         actual = expected = initial[:4]
         for _ in range(3):
-            actual, expected = compare_chunks(actual, expected, [width] * 4, False)
+            actual, expected = compare_chunks(actual, expected, [width] * 4, [False] * 4)
         assert [entry[2].shape[3] for entry in actual] == [208, 236, 288, 416]
-        compare_chunks(actual, expected, [2, 3, 13, width], True)
+        compare_chunks(actual, expected, [2, 3, 13, width], [True] * 4)
         for rows in (1, 2, 3):
-            compare_chunks(initial[-rows:], initial[-rows:], [2, 7, 19][:rows], True)
+            compare_chunks(initial[-rows:], initial[-rows:], [2, 7, 19][:rows], [True] * rows)
+        # Exercise the shortest eligible tail at the history limit beside a live row.
+        compare_chunks(initial[-2:], initial[-2:], [width, 2], [False, True])
+        actual, expected = compare_chunks(initial[:4], initial[:4], [7] + [width] * 3, [True] + [False] * 3)
+        compare_chunks(actual[1:], expected[1:], [width] * 3, [False] * 3)
+        for rows in (2, 3, 4):
+            flags = [False, True, False, True][:rows]
+            widths = [width, 7, width, 19][:rows]
+            actual, expected = compare_chunks(initial[:rows], initial[:rows], widths, flags)
+            # Continue only the live streams with the caches returned by the mixed graph.
+            compare_chunks(actual[::2], expected[::2], widths[::2], flags[::2])
