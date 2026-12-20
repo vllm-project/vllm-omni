@@ -79,6 +79,7 @@ class AppendAttempt:
     before_append: Callable[[], bool] | None = None
     #: Input eligibility consumed before this append; restored only on capacity rejection.
     unanswered_source_ids: tuple[int, ...] = ()
+    capacity_refused: bool = False
 
     # ------------------------------------------------------------------ #
     # Compensation                                                       #
@@ -270,6 +271,7 @@ class AppendAttempt:
             self.abandon(reason=exc.code, discard_pcm=isinstance(exc, DuplexWeightSyncInProgressError))
             if not self.ctx.run.closing and session.state == DuplexSessionState.OPEN and session.epoch == self.epoch:
                 session.restore_unanswered_user_sources(self.unanswered_source_ids)
+            self.capacity_refused = True
             self.out.emit_error(exc.code, str(exc), retryable=True)
             # Already queued successors keep their failed predecessor. A new
             # client commit may retry admission without a poisoned append tail.

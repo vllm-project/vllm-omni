@@ -19,6 +19,7 @@ from tests.engine.duplex.test_session_runner_nemotron_voicechat import (
     open_nemotron_harness,
     submitted_payloads,
 )
+from tests.engine.duplex.test_tool_call_ledger import FakeTimerScheduler
 from vllm_omni.config.stage_config import DuplexSessionRuntimeConfig
 from vllm_omni.engine.duplex import commands
 from vllm_omni.engine.duplex.contracts import ToolCallAbandonReason
@@ -32,13 +33,9 @@ TOOLS = [{"name": "lookup", "parameters": {"type": "object", "properties": {"x":
 
 
 @asynccontextmanager
-async def buffered(monkeypatch, **kwargs):
-    # The tests advance the frame clock explicitly; a wall-clock sleeper is
-    # neither the tool timer nor a condition these orderings need to test.
-    async def no_timer(_self):
-        return
-
-    monkeypatch.setattr(NativeToolInput, "_timer", no_timer)
+async def buffered(monkeypatch, *, timers=None, **kwargs):
+    timers = timers or FakeTimerScheduler()
+    monkeypatch.setattr(NativeToolInput, "_timer", lambda self, delay: timers.call_later(delay, self.wake))
     extra_body: dict[str, object] = {"realtime_tools": TOOLS, "tool_input_policy": "buffer"}
     async with open_nemotron_harness(monkeypatch, extra_body=extra_body, **kwargs) as h:
         yield h
@@ -51,8 +48,13 @@ async def tick(h):
 
 
 @pytest.mark.asyncio
-async def test_later_audio_is_charged_and_replayed_only_after_the_result_reply(monkeypatch):
-    async with buffered(monkeypatch) as h:
+@pytest.mark.parametrize("refuse_once", [False, True])
+async def test_later_audio_is_charged_and_replayed_only_after_the_result_reply(monkeypatch, refuse_once):
+    from vllm_omni.engine.duplex.plugin import DuplexInputCapacityError
+
+    clock = FakeClock(10.0)
+    timers = FakeTimerScheduler()
+    async with buffered(monkeypatch, clock=clock, timers=timers) as h:
         await h.run(append_audio(samples=1280))
         call_id, _ = await expose_function_call(h)
         count = len(h.port.submissions)
@@ -60,10 +62,21 @@ async def test_later_audio_is_charged_and_replayed_only_after_the_result_reply(m
         await h.run(later)
         await tick(h)
         assert len(h.port.submissions) == count  # the tool is still pending
+        assert not timers.pending_delays()
         assert h.session.pending_input_bytes == len(later.audio)
 
+        if refuse_once:
+            h.port.fail_submit = DuplexInputCapacityError("full")
         await answer(h, call_id, "31")  # result admission must bypass the audio queue
-        await tick(h)
+        if refuse_once:
+            assert len(h.port.submissions) == count
+            assert timers.pending_delays() == pytest.approx([0.08])
+            h.port.fail_submit = None
+            clock.advance(0.08)
+            timers.fire_all()
+            await h.settle()
+        assert len(h.port.submissions) == count + 1
+        assert h.runner.tool_input.tool_units == 1
         injected = h.port.submissions[-1]
         assert injected.context.runtime_config["nvc_function_response_generation"] == 1
         assert decode_pcm_f32le(submitted_payloads(h)[-1]) == bytes(1280 * 4)
@@ -85,6 +98,30 @@ async def test_later_audio_is_charged_and_replayed_only_after_the_result_reply(m
         assert h.session.pending_input_bytes == 0
         replayed = [decode_pcm_f32le(payload) for payload in submitted_payloads(h)]
         assert replayed.count(later.audio) == 1
+
+
+@pytest.mark.asyncio
+async def test_repeated_tool_frame_refusal_settles_queued_input(monkeypatch):
+    from vllm_omni.engine.duplex.plugin import DuplexInputCapacityError
+
+    clock = FakeClock(10.0)
+    timers = FakeTimerScheduler()
+    async with buffered(monkeypatch, clock=clock, timers=timers) as h:
+        await h.run(append_audio(samples=1280))
+        call_id, _ = await expose_function_call(h)
+        await h.run(append_audio(samples=1280))
+        await tick(h)
+        h.port.fail_submit = DuplexInputCapacityError("full")
+        await answer(h, call_id)
+        assert h.session.pending_input_bytes == 5120
+        clock.advance(0.08)
+        timers.fire_all()
+        await h.settle()
+        assert h.runner.closing
+        assert not timers.pending_delays()
+        assert not h.runner.tool_input.commands
+        assert h.session.pending_input_bytes == 0
+        assert any(getattr(e, "code", None) == "tool_reply_stalled" for e in h.events)
 
 
 @pytest.mark.asyncio
@@ -206,6 +243,34 @@ async def test_wrong_response_cancel_cannot_discard_pending_tool_audio(monkeypat
         assert h.session.pending_input_bytes == 5120
         await h.run(commands.ClearInput())
         assert h.session.pending_input_bytes == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("clear_partial", [False, True], ids=["rejected-create", "clear-partial"])
+async def test_active_reply_resumes_after_last_input_is_discarded(monkeypatch, clear_partial):
+    clock = FakeClock(10.0)
+    timers = FakeTimerScheduler()
+    async with buffered(monkeypatch, clock=clock, timers=timers) as h:
+        await h.run(append_audio(samples=1280))
+        await deliver(h, nvc_function_token=[12])
+        await h.deliver_and_settle(
+            tts_output(h.stage0_request_id(), samples=1764, text="answer"), stage_id=2, segment_finished=False
+        )
+        assert h.session.active_response_id is not None
+        clock.advance(0.2)
+        if clear_partial:
+            await h.run(append_audio(samples=100))
+            clock.advance(0.2)
+            timers.fire_all()
+            await h.settle()
+            assert h.runner.model_state.audio_buffer.has_pending()
+            assert not timers.pending_delays()
+            await h.run(commands.ClearInput())
+        else:
+            events = await h.run(commands.CreateResponse())
+            assert any(getattr(e, "code", None) == "response_already_active" for e in events)
+        assert len(h.port.submissions) == 2
+        assert decode_pcm_f32le(submitted_payloads(h)[-1]) == bytes(1280 * 4)
 
 
 @pytest.mark.asyncio
@@ -354,9 +419,9 @@ async def test_abandonment_is_applied_before_microphone_can_resume(monkeypatch, 
         assert h.session.pending_input_bytes == len(later.audio)
         await h.settle()
         assert len(applied) == 1
-        await tick(h)
         assert not h.runner.closing
         if replacement:
+            assert h.runner.tool_input.inflight
             assert h.session.pending_input_bytes == len(later.audio)
             assert h.session.runtime_config["nvc_function_response_generation"] == 1
         else:
@@ -439,3 +504,4 @@ async def test_idle_drain_uses_the_shared_continuation_limit(monkeypatch, overri
             submitted = len(h.port.submissions)
             await tick(h)
             assert len(h.port.submissions) == submitted
+            assert h.runner.tool_input.timer is None

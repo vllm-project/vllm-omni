@@ -15,11 +15,13 @@ from vllm_omni.engine.duplex.commands import AppendAudio, Commit, CreateResponse
 from vllm_omni.engine.duplex.config import DuplexSessionState
 
 if TYPE_CHECKING:
+    from vllm_omni.engine.duplex.session.append_task import AppendAttempt
     from vllm_omni.engine.duplex.session.context import StageOutput
     from vllm_omni.engine.duplex.session.runner import DuplexSessionRunner
 
 logger = init_logger(__name__)
 _NATIVE_FRAME_TIMEOUT_S = 60.0
+_MAX_GENERATED_FRAMES = 512
 
 
 class NativeToolInput:
@@ -38,7 +40,8 @@ class NativeToolInput:
         self.started = False
         self.generation = 0
         self.wake_pending = False
-        self.timer: asyncio.Task | None = None
+        self.timer: asyncio.TimerHandle | None = None
+        self.retrying = False
         self.deadline = 0.0
         self.idle_units = 0
         self.tool_units = 0
@@ -62,10 +65,6 @@ class NativeToolInput:
             self.runner.session.mark_user_input_activity()
             self.last_input_at = self.runner.session._clock()
         self.started = True
-        if self.timer is None or self.timer.done():
-            self.timer = asyncio.create_task(self._timer(), name="duplex-tool-input-clock")
-            self.runner._background_tasks.add(self.timer)
-            self.timer.add_done_callback(self.runner._background_tasks.discard)
         self.wake()
         return True
 
@@ -74,13 +73,13 @@ class NativeToolInput:
             self.wake_pending = True
             self.runner._enqueue_tool_input_tick(self.generation)
 
-    async def _timer(self) -> None:
-        try:
-            while self.started:
-                await asyncio.sleep(0.02)
-                self.wake()
-        except asyncio.CancelledError:
-            pass
+    def _timer(self, delay: float) -> asyncio.TimerHandle:
+        return asyncio.get_running_loop().call_later(delay, self.wake)
+
+    def cancel_timer(self) -> None:
+        if self.timer is not None:
+            self.timer.cancel()
+            self.timer = None
 
     def clear(self) -> None:
         self.generation += 1
@@ -94,9 +93,8 @@ class NativeToolInput:
         )
         self.failed = False
         self.previous_mode = "input"
-        if self.timer is not None:
-            self.timer.cancel()
-            self.timer = None
+        self.retrying = False
+        self.cancel_timer()
         self.discard()
 
     def discard(self) -> None:
@@ -114,6 +112,7 @@ class NativeToolInput:
             metadata.update(item.decision.metadata)
         if item.stage_id == 0 and self.runner.plugin.native_tool_input_step_finished(metadata):
             self.inflight = False
+            self.retrying = False
             # Observe a drained result before the mailbox can accept the next
             # one. Two consecutive ticks can both see reply and miss the wait.
             if self.started and self.previous_mode == "reply":
@@ -121,7 +120,7 @@ class NativeToolInput:
         if self.started:
             self.wake()
 
-    def _watch_append(self, task: asyncio.Task[bool]) -> None:
+    def _watch_append(self, task: asyncio.Task[bool], attempt: AppendAttempt) -> None:
         self.units_started += 1
         self.inflight = True
         self.inflight_started_at = self.runner.session._clock()
@@ -129,7 +128,7 @@ class NativeToolInput:
 
         def done(result: asyncio.Task[bool]) -> None:
             if result.cancelled() or result.exception() is not None or result.result() is False:
-                self.runner._enqueue_tool_input_tick(generation, failed=True)
+                self.runner._enqueue_tool_input_tick(generation, failed=attempt)
 
         task.add_done_callback(done)
 
@@ -185,32 +184,47 @@ class NativeToolInput:
             self.previous_mode = mode
         return mode, injection_units
 
-    async def tick(self, generation: int, *, failed: bool = False) -> None:
+    async def tick(self, generation: int, *, failed: AppendAttempt | None = None) -> None:
         if generation != self.generation:
             return
         self.wake_pending = False
-        if failed:
-            self.inflight = False
-            self.failed = True
-            return
+        self.cancel_timer()
         runner = self.runner
         session = runner.session
         if not self.started or runner.run.closing or session.state != DuplexSessionState.OPEN:
             return
+        period_s = float(session.capabilities.chunk_period_ms or 1000) / 1000
+        if failed is not None:
+            if failed.epoch != session.epoch:
+                return
+            self.inflight = False
+            if self.previous_mode not in {"call", "reply"}:
+                self.failed = True
+                return
+            if not failed.capacity_refused or self.retrying:
+                self._close_stalled("The native tool frame could not be submitted")
+                return
+            self.retrying = True
+            self.tool_units -= 1
+            self.deadline = session._clock() + period_s
         if self.failed:
             return
         if self.inflight:
-            if self._frame_time_left() <= 0:
+            remaining = self._frame_time_left()
+            if remaining <= 0:
                 self._frame_timeout()
+            else:
+                self.timer = self._timer(remaining)
             return
-        if session._clock() < self.deadline:
+        delay = self.deadline - session._clock()
+        if delay > 0:
+            self.timer = self._timer(delay)
             return
         mode, injection_units = self._refresh_mode()
         # Freeze the native timeline at EOTC, like the reference's two-phase
         # tool path. Later microphone frames stay admitted but unheard.
         if mode == "wait":
             return
-        period_s = float(session.capabilities.chunk_period_ms or 1000) / 1000
         if mode == "input" and self.commands:
             before = self.units_started
             try:
@@ -220,14 +234,15 @@ class NativeToolInput:
                 raise
             if self.units_started == before:
                 self.inflight = False  # partial PCM or an empty commit
-                if self.commands:
-                    self.wake()
+                self.wake()
                 return
             self.idle_units = 0
         else:
-            if mode == "input" and session._clock() - self.last_input_at < 2 * period_s:
+            jitter_delay = self.last_input_at + 2 * period_s - session._clock()
+            if mode == "input" and jitter_delay > 0:
                 # A continuously captured microphone is its own clock. Allow
                 # transport jitter instead of inserting silence into speech.
+                self.timer = self._timer(jitter_delay)
                 return
             if session.active_request_id is None or (mode == "input" and runner.model_state.audio_buffer.has_pending()):
                 return
@@ -238,7 +253,7 @@ class NativeToolInput:
                 # accepted count separately from the generated reply allowance;
                 # retiring a worker-owned batch must not remove this credit.
                 injection_budget = max(0, injection_units - self.injection_baseline) if mode == "reply" else 0
-                if self.tool_units >= 512 + injection_budget:
+                if self.tool_units >= _MAX_GENERATED_FRAMES + injection_budget:
                     self._close_stalled("The native tool reply did not finish within its frame budget")
                     return
                 self.tool_units += 1
@@ -258,6 +273,8 @@ class NativeToolInput:
             self.inflight = True
             await runner._start_append(payload, final=False, silence_continuation=True)
         now = session._clock()
+        if self.inflight:
+            self.timer = self._timer(max(0.0, self._frame_time_left()))
         # Call JSON may decode back-to-back. Speech and microphone replay keep
         # the native clock; the buffered audio is never compressed or dropped.
         if mode == "call":

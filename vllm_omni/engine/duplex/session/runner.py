@@ -1151,6 +1151,7 @@ class DuplexSessionRunner:
         # runs inside it): its loop exits after the current item instead of
         # parking on the mailbox forever.
         self._worker_stopped = True
+        self.tool_input.cancel_timer()
         if self._input_clock_timer is not None:
             self._input_clock_timer.cancel()
             self._input_clock_timer = None
@@ -1239,7 +1240,10 @@ class DuplexSessionRunner:
 
     async def _on_internal(self, item: _Internal) -> None:
         if item.kind == "native_tool_input_tick":
-            await self.tool_input.tick(cast(int, item.payload["generation"]), failed=item.payload.get("failed") is True)
+            await self.tool_input.tick(
+                cast(int, item.payload["generation"]),
+                failed=cast(AppendAttempt | None, item.payload.get("failed")),
+            )
             return
         if item.kind == "interruption_submit_failed":
             # A rejected predecessor can prevent the control from reaching
@@ -1353,6 +1357,8 @@ class DuplexSessionRunner:
             return
         if item.kind == "tool_call_settlement":
             await self._on_tool_call_settlement(item.payload)
+            if self.tool_input.started:
+                self.tool_input.wake()
             return
         logger.warning("Unknown duplex runner internal item: %s", item.kind)
 
@@ -1415,7 +1421,7 @@ class DuplexSessionRunner:
     # Commands                                                           #
     # ------------------------------------------------------------------ #
 
-    def _enqueue_tool_input_tick(self, generation: int, *, failed: bool = False) -> None:
+    def _enqueue_tool_input_tick(self, generation: int, *, failed: AppendAttempt | None = None) -> None:
         self._mailbox.put_nowait(_Internal("native_tool_input_tick", {"generation": generation, "failed": failed}))
 
     async def _on_command(self, command: DuplexCommand, *, tool_input_replay: bool = False) -> None:
@@ -1647,6 +1653,8 @@ class DuplexSessionRunner:
         model_state = self.model_state
         model_state.audio_buffer.clear()
         session.release_buffered_input_bytes()
+        if self.tool_input.started:
+            self.tool_input.wake()
         model_state.input_since_commit = False
         model_state.speech_since_commit = False
         model_state.clear_committed_audio()
@@ -2695,7 +2703,7 @@ class DuplexSessionRunner:
         )
         task.add_done_callback(self._wake_memory)
         if self.tool_input.enabled and self.tool_input.started:
-            self.tool_input._watch_append(task)
+            self.tool_input._watch_append(task, attempt)
         if silence_continuation:
             model_state.pending_silence_task = task
             task.add_done_callback(attempt.clear_pending_silence)
