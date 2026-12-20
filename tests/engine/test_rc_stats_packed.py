@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
-"""Regression tests for the vLLM 0.36.0rc0 engine-compat shims.
+"""Regression tests for the vLLM 0.36.0 release candidate engine-compat shims.
 
 Three independent compatibility surfaces are covered:
 

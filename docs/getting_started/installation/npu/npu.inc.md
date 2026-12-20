@@ -89,6 +89,7 @@ To install vLLM-Omni from the main branch, start with the published vLLM-Ascend
 cd /vllm-workspace
 git clone https://github.com/vllm-project/vllm-omni.git
 cd vllm-omni
+bash docker/install_npu_vllm.sh
 VLLM_OMNI_TARGET_DEVICE=npu pip install -v -e . --no-build-isolation \
     --extra-index-url https://ascend.devcloud.huaweicloud.com/cann/pypi/simple
 export VLLM_WORKER_MULTIPROC_METHOD=spawn
@@ -217,16 +218,13 @@ git clone https://github.com/vllm-project/vllm-omni.git
 cd vllm-omni
 ```
 
-All hardware variants use `docker/Dockerfile.npu`, which defaults to the
-published vLLM-Ascend `v0.36.0rc0` base.
-
-To validate a candidate base, pass `--build-arg VLLM_ASCEND_VERSION=<published-tag>`
-without the device suffix. Set `--build-arg NPU_EXPECTED_VLLM_VERSION=0.36.0rc0`
-when testing the 0.36 release candidate with a matching Omni checkout. This checks
-the installed vLLM version, ignoring local build labels such as `+empty`. It does
-not install vLLM. Both NPU Dockerfiles also check the KV planning functions
-imported by Omni before the image can be used for tests. Run NPU Ready on the
-target hardware to validate the Ascend plugin.
+Both NPU Dockerfiles retain the published vLLM-Ascend `v0.36.0rc0` base for
+its device plugin, CANN and PyTorch. They install vLLM `0.36.0rc1` from the
+[RC1 source commit](https://github.com/vllm-project/vllm/commit/89a179d9749db0b58f34f7e2fc4e230d5a7051de)
+after checking the archive SHA-256. The build verifies the imported runtime,
+package metadata and KV planning API after installing the Omni dependencies.
+Use `--build-arg VLLM_ASCEND_VERSION=<published-tag>` without a device suffix
+to select another Ascend base.
 
 Choose the device suffix for your hardware:
 

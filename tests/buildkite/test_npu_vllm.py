@@ -18,10 +18,10 @@ def test_npu_planner_matches_checkout(tmp_path: Path, name: str):
     omni.write_text(f"from vllm.v1.core.kv_cache_planning import {name} as plan")
     planner = tmp_path / "kv_cache_planning.py"
     planner.write_text(f"def {name}(): pass")
-    check_planner(omni, planner, "0.36.0rc0+empty", "0.36.0rc0")
+    check_planner(omni, planner, "0.36.0rc1+empty", "0.36.0rc1")
     check_planner(omni, planner, "0.35.0+empty", "0.35")
     with pytest.raises(SystemExit, match="expected vLLM"):
-        check_planner(omni, planner, "0.36.0rc0+empty", "0.36.0")
+        check_planner(omni, planner, "0.36.0rc0+empty", "0.36.0rc1")
 
 
 def test_npu_rejects_old_planner_even_without_version_override(tmp_path: Path):

@@ -6,7 +6,6 @@
 import ast
 import sys
 from importlib.metadata import version
-from importlib.util import find_spec
 from pathlib import Path
 
 from packaging.version import Version
@@ -27,18 +26,21 @@ def check_planner(omni: Path, planner: Path, actual: str, expected: str) -> None
     if missing:
         raise SystemExit(
             f"NPU image has vLLM {actual}. {planner} lacks {', '.join(sorted(missing))} required by {omni}. "
-            "Select a matching VLLM_ASCEND_VERSION before running NPU tests."
+            "Install the matching vLLM core before running NPU tests."
         )
     print(f"Verified NPU vLLM {actual} planning functions: {', '.join(sorted(required))}")
 
 
 if __name__ == "__main__":
-    spec = find_spec("vllm")
-    if spec is None or spec.origin is None:
-        raise SystemExit("NPU image has no vLLM package")
+    import vllm
+
+    installed = version("vllm")
+    if Version(vllm.__version__).public != Version(installed).public:
+        raise SystemExit(f"Imported vLLM {vllm.__version__} differs from installed vLLM {installed}")
+    print(f"Imported vLLM {vllm.__version__} from {vllm.__file__}")
     check_planner(
         Path("vllm_omni/diffusion/diffusion_kv/initialization.py"),
-        Path(spec.origin).parent / "v1/core/kv_cache_planning.py",
-        version("vllm"),
+        Path(vllm.__file__).parent / "v1/core/kv_cache_planning.py",
+        installed,
         sys.argv[1],
     )
