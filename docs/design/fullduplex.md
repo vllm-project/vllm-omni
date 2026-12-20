@@ -1552,10 +1552,10 @@ protected until an assistant reply. The default `full_history` renderer
 continues to submit all originals and uses its original grouping rules.
 Requests may specify short retry delays and a cooldown for subsequent attempts;
 failures remain keyed to the same source as newer observations arrive. Background
-failures are logged on the server. If a history edit makes a completion stale,
-the runner discards it and checks for eligible work again, even when the source
-key is unchanged. This does not consume a failure retry. Successful application
-allows the next bounded chunk to catch up without waiting for new input.
+failures are logged on the server. If a history edit invalidates a prepared
+request or its completion, the runner discards it and checks for eligible work
+again, even when the source key is unchanged. This does not consume a failure
+retry. Success lets the next bounded chunk proceed without waiting for input.
 Plugins with `uses_history_context=True` also receive
 `bind_history_context(state=..., snapshot=..., ledger=...)` before foreground
 preparation, auxiliary planning and auxiliary source validation. The owner first

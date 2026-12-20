@@ -148,8 +148,6 @@ class SessionMemoryRuntime:
                 else:
                     self._schedule_retry(request)
             else:
-                # A source can move in the prompt without changing its scheduling
-                # key. Discard this attempt without consuming a failure retry.
                 self._source = None
             self.maybe_start()
             return True
@@ -400,7 +398,10 @@ class SessionMemoryRuntime:
                 ),
                 timeout=30.0,
             )
-            if request is None or not self._context_matches(request, epoch, config_revision):
+            if request is None or operation != self._generation:
+                return
+            if not self._context_matches(request, epoch, config_revision):
+                self._source = None
                 return
             if (
                 (idle_stage is not None and request.stage_id != idle_stage)
