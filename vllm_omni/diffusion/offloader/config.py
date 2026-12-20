@@ -329,10 +329,6 @@ def resolve_offload(config: Any) -> ResolvedOffload:
             transfers=transfers,
             pin_memory=bool(getattr(config, "pin_cpu_memory", True)),
             resident_layers=resident_layers,
-            resident_layers_by_component={
-                DIT_COMPONENT: resident_layers,
-                TEXT_ENCODER_COMPONENT: 0,
-            },
         )
     else:
         strategy = _public_strategy(public)

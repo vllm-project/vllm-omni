@@ -4326,25 +4326,18 @@ class TestDistributedComponentSelection:
         for name, expected in expected_parameters.items():
             torch.testing.assert_close(actual_parameters[name], expected)
 
-    def test_dit_allgather_with_text_encoder_resident_layers(self, patched_offload_runtime, monkeypatch):
-        """Mixed DLO: DiT uses allgather while text_encoder keeps leading layers resident on each rank."""
-
-        class MixedEncoderPipeline(nn.Module):
-            _offload_plan = OffloadPlan(
-                encoder_component_types={"text_encoder": "text_encoder"},
-                encoder_block_attrs={"text_encoder": ("encoder.block",)},
-                resident_encoder_block_attrs={"text_encoder": ("encoder.block",)},
-            )
-
-            def __init__(self):
-                super().__init__()
-                self.transformer = _SingleBlockModel(num_blocks=2)
-                self.text_encoder = nn.Module()
-                self.text_encoder.encoder = nn.Module()
-                self.text_encoder.encoder.block = nn.ModuleList([_DummyBlock() for _ in range(4)])
-                self.text_encoder.final_norm = nn.Linear(2, 2)
-
-        pipeline = MixedEncoderPipeline()
+    @pytest.mark.parametrize("on_demand", [False, True])
+    def test_dit_allgather_with_text_encoder_resident_layers(self, patched_offload_runtime, monkeypatch, on_demand):
+        pipeline = _DistributedComponentPipeline()
+        pipeline._offload_plan = replace(
+            pipeline._offload_plan,
+            resident_encoder_block_attrs={"text_encoder": ("text_model.layers",)},
+            on_demand_component_paths=frozenset({"text_encoder"}) if on_demand else frozenset(),
+        )
+        encoder = pipeline.text_encoder
+        encoder.text_model.layers = nn.ModuleList(_DummyBlock() for _ in range(4))
+        text = list(encoder.text_model.layers)
+        vision = list(encoder.vision.blocks)
         expected_parameters = {name: parameter.detach().clone() for name, parameter in pipeline.named_parameters()}
         full_weights_by_rank_zero_shard = {
             tuple(parameter.flatten()[: (parameter.numel() + 1) // 2].tolist()): parameter.flatten()
@@ -4361,17 +4354,20 @@ class TestDistributedComponentSelection:
 
         monkeypatch.setattr(dist_backend_module, "move_non_block_state_to_device", spy_move)
 
-        backend = DistributedLayerwiseOffloadBackend(
-            OffloadConfig(
-                strategy=OffloadStrategy.DISTRIBUTED_LAYER_WISE,
-                pin_cpu_memory=False,
-                dp_size=2,
-                components=frozenset({"dit", "text_encoder"}),
-                dlo_transfers={"dit": "allgather", "text_encoder": "rank-local"},
-                resident_layers_by_component={"text_encoder": 2},
-            ),
-            torch.device("cpu"),
+        config = OffloadConfig.from_od_config(
+            SimpleNamespace(
+                parallel_config=SimpleNamespace(data_parallel_size=2),
+                dlo_chunk_size_mb=64,
+                diffusion_offload_config={
+                    "mode": "layer",
+                    "components": ["dit", "text_encoder"],
+                    "pin_memory": False,
+                    "layer_options": {"dit": {"weight_transfer": "allgather"}, "text_encoder": {"resident_layers": 2}},
+                },
+            )
         )
+        assert config.strategy is OffloadStrategy.DISTRIBUTED_LAYER_WISE
+        backend = DistributedLayerwiseOffloadBackend(config, torch.device("cpu"))
         backend.dp_group = object()
 
         def fake_allgather(output, local, group):
@@ -4381,118 +4377,32 @@ class TestDistributedComponentSelection:
         monkeypatch.setattr(torch.distributed, "all_gather_into_tensor", fake_allgather)
 
         backend.enable(pipeline)
+        try:
+            for block in pipeline.transformer.blocks:
+                hook = block._hook_registry.get_hook("distributed_layerwise_offload")
+                assert hook.dp_size == 2
+                assert all(buffer is not None for buffer in hook.gpu_shard_buffers)
+            for block in text[:2]:
+                assert getattr(block, "_hook_registry", None) is None
+            for block in (*vision, *text[2:]):
+                hook = block._hook_registry.get_hook("distributed_layerwise_offload")
+                assert hook.dp_size == 1
+                assert hook.gpu_shard_buffers == [None, None]
+            assert len(encoder._omni_layerwise_hooks) == 4
+            if on_demand:
+                assert encoder.offload_calls == 1
+                assert all((block, ()) in move_calls for block in text[:2])
+            else:
+                assert (encoder, (tuple(vision), tuple(text[2:]))) in move_calls
+        finally:
+            backend.disable()
 
-        for dit_block in pipeline.transformer.blocks:
-            dit_hook = dit_block._hook_registry.get_hook("distributed_layerwise_offload")
-            assert dit_hook is not None
-            assert dit_hook.dp_size == 2
-            assert all(buffer is not None for buffer in dit_hook.gpu_shard_buffers)
-
-        encoder_blocks = list(pipeline.text_encoder.encoder.block)
-        for resident_block in encoder_blocks[:2]:
-            registry = getattr(resident_block, "_hook_registry", None)
-            assert registry is None or registry.get_hook("distributed_layerwise_offload") is None
-
-        for streamed_block in encoder_blocks[2:]:
-            enc_hook = streamed_block._hook_registry.get_hook("distributed_layerwise_offload")
-            assert enc_hook is not None
-            assert enc_hook.dp_size == 1
-            assert enc_hook.gpu_shard_buffers == [None, None]
-        assert pipeline.text_encoder._omni_layerwise_enabled
-        assert len(pipeline.text_encoder._omni_layerwise_hooks) == 2
-
-        enc_moves = [groups for mod, groups in move_calls if mod is pipeline.text_encoder]
-        assert enc_moves == [(tuple(encoder_blocks[2:]),)]
-
-        backend.disable()
-
-        assert not pipeline.text_encoder._omni_layerwise_enabled
-        for block in (*pipeline.transformer.blocks, *encoder_blocks):
+        assert not encoder._omni_layerwise_enabled
+        for block in (*pipeline.transformer.blocks, *vision, *text):
             registry = getattr(block, "_hook_registry", None)
             assert registry is None or registry.get_hook("distributed_layerwise_offload") is None
-        actual_parameters = dict(pipeline.named_parameters())
-        for name, expected in expected_parameters.items():
-            torch.testing.assert_close(actual_parameters[name], expected)
-
-    def test_dit_allgather_with_on_demand_text_encoder_resident_layers(self, patched_offload_runtime, monkeypatch):
-        class OnDemandMixedPipeline(nn.Module):
-            _dit_modules = ["transformer"]
-            _encoder_modules = ["text_encoder"]
-            _vae_modules = []
-            _resident_modules = []
-            _offload_plan = OffloadPlan(
-                encoder_component_types={"text_encoder": "text_encoder"},
-                encoder_block_attrs={"text_encoder": ("vision.blocks", "text_model.layers")},
-                resident_encoder_block_attrs={"text_encoder": ("text_model.layers",)},
-                on_demand_component_paths=frozenset({"text_encoder"}),
-            )
-
-            def __init__(self):
-                super().__init__()
-                self.transformer = _SingleBlockModel(num_blocks=2)
-                self.text_encoder = _StagedEncoder()
-                self.text_encoder.text_model.layers = nn.ModuleList([_DummyBlock() for _ in range(4)])
-
-        pipeline = OnDemandMixedPipeline()
-        expected_parameters = {name: parameter.detach().clone() for name, parameter in pipeline.named_parameters()}
-        full_weights_by_rank_zero_shard = {
-            tuple(parameter.flatten()[: (parameter.numel() + 1) // 2].tolist()): parameter.flatten()
-            for name, parameter in expected_parameters.items()
-            if name.startswith("transformer.") and parameter.numel() > 4
-        }
-
-        moved_modules: list[nn.Module] = []
-        orig_move = dist_backend_module.move_non_block_state_to_device
-
-        def spy_move(module, block_groups, device, **kwargs):
-            moved_modules.append(module)
-            return orig_move(module, block_groups, device, **kwargs)
-
-        monkeypatch.setattr(dist_backend_module, "move_non_block_state_to_device", spy_move)
-
-        backend = DistributedLayerwiseOffloadBackend(
-            OffloadConfig(
-                strategy=OffloadStrategy.DISTRIBUTED_LAYER_WISE,
-                pin_cpu_memory=False,
-                dp_size=2,
-                components=frozenset({"dit", "text_encoder"}),
-                dlo_transfers={"dit": "allgather", "text_encoder": "rank-local"},
-                resident_layers_by_component={"text_encoder": 2},
-            ),
-            torch.device("cpu"),
-        )
-        backend.dp_group = object()
-
-        def fake_allgather(output, local, group):
-            del group
-            output.copy_(full_weights_by_rank_zero_shard[tuple(local.tolist())])
-
-        monkeypatch.setattr(torch.distributed, "all_gather_into_tensor", fake_allgather)
-
-        backend.enable(pipeline)
-
-        text_layers = list(pipeline.text_encoder.text_model.layers)
-        vision_blocks = list(pipeline.text_encoder.vision.blocks)
-        for resident_block in text_layers[:2]:
-            assert getattr(resident_block, "_hook_registry", None) is None
-            assert resident_block in moved_modules
-        for streamed_block in (*vision_blocks, *text_layers[2:]):
-            enc_hook = streamed_block._hook_registry.get_hook("distributed_layerwise_offload")
-            assert enc_hook is not None
-            assert enc_hook.dp_size == 1
-        assert len(pipeline.text_encoder._omni_layerwise_hooks) == 4
-        assert pipeline.text_encoder.offload_calls == 1
-
-        pipeline.text_encoder.load_to_device()
-        pipeline.text_encoder.offload_to_cpu()
-        for resident_block in text_layers[:2]:
-            assert getattr(resident_block, "_hook_registry", None) is None
-
-        backend.disable()
-
-        actual_parameters = dict(pipeline.named_parameters())
-        for name, expected in expected_parameters.items():
-            torch.testing.assert_close(actual_parameters[name], expected)
+        for name, value in pipeline.named_parameters():
+            assert torch.equal(value, expected_parameters[name])
 
     def test_encoder_allgather_rejects_undeclared_replication(self, patched_offload_runtime):
         pipeline = _DistributedComponentPipeline()

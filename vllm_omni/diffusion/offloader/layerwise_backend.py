@@ -20,6 +20,7 @@ from .component_utils import (
     move_non_block_state_to_device,
     prepare_pipeline_components,
     set_encoder_layerwise_state,
+    split_encoder_blocks,
 )
 from .plan_resolver import ResolvedComponent, resolve_offload_plan
 from .tensor_utils import (
@@ -334,13 +335,7 @@ def enable_plan_encoder_layerwise_offload(
     if not component.stacks:
         return False
 
-    resident_blocks: list[nn.Module] = []
-    streaming_groups: list[tuple[nn.Module, ...]] = []
-    for stack in component.stacks:
-        if stack.resident_head:
-            resident_blocks.extend(stack.resident)
-        if stack.streaming:
-            streaming_groups.append(stack.streaming)
+    resident_blocks, streaming_groups = split_encoder_blocks(component)
 
     hooks: list[LayerwiseOffloadHook] = []
     hooked_blocks: list[nn.Module] = []

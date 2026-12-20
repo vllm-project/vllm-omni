@@ -393,6 +393,13 @@ def _resolve_encoder_stacks(
 
     groups = get_encoder_block_groups_with_attrs(module, path, declaration, strict=explicit or group_size > 1)
     resident_budget = config.resident_layers_for(TEXT_ENCODER_COMPONENT)
+    if not groups:
+        if explicit and resident_budget and getattr(module, "is_loaded", True) is not False:
+            raise ValueError(
+                f"resident_layers={resident_budget} requires a streamable block plan for text encoder {path!r}"
+            )
+        return ()
+
     eligible_attrs = declaration.resident_encoder_block_attrs.get(path)
     if resident_budget and eligible_attrs is not None:
         eligible_set = set(eligible_attrs)

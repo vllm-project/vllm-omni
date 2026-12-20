@@ -51,6 +51,7 @@ from .component_utils import (
     prepare_component,
     prepare_pipeline_components,
     set_encoder_layerwise_state,
+    split_encoder_blocks,
 )
 from .config import DIT_COMPONENT, TEXT_ENCODER_COMPONENT
 from .host_registration import (
@@ -2045,13 +2046,7 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
         if not component.stacks:
             return False
 
-        resident_blocks: list[nn.Module] = []
-        streaming_groups: list[tuple[nn.Module, ...]] = []
-        for stack in component.stacks:
-            if stack.resident_head:
-                resident_blocks.extend(stack.resident)
-            if stack.streaming:
-                streaming_groups.append(stack.streaming)
+        resident_blocks, streaming_groups = split_encoder_blocks(component)
 
         module = component.module
         encoder_hooks: list[DistributedLayerwiseOffloadHook] = []

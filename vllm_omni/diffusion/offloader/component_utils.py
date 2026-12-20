@@ -84,6 +84,13 @@ def get_encoder_block_groups(
     return [blocks for _, blocks in get_encoder_block_groups_with_attrs(module, name, plan, strict=strict)]
 
 
+def split_encoder_blocks(component: ResolvedComponent) -> tuple[list[nn.Module], list[tuple[nn.Module, ...]]]:
+    """Separate resident blocks from the non-empty prefetch rings shared by both backends."""
+    resident = [block for stack in component.stacks for block in stack.resident]
+    streaming = [blocks for stack in component.stacks if (blocks := stack.streaming)]
+    return resident, streaming
+
+
 def iter_streamable_dits(
     resolved: ResolvedOffloadPlan,
     device: torch.device,

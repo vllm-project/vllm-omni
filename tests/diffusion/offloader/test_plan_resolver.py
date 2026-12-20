@@ -4,6 +4,7 @@
 """Unit tests for the shared offload plan resolver."""
 
 import logging
+from dataclasses import replace
 from typing import ClassVar
 
 import pytest
@@ -321,6 +322,25 @@ class TestEncoderResidentLayers:
             strategy=strategy,
             resident_layers_by_component={"text_encoder": resident_layers},
         )
+
+    def test_unloaded_rank_skips_resident_stack_validation(self):
+        pipeline = _StagedComponentPipeline()
+        pipeline.text_encoder.is_loaded = False
+        pipeline._offload_plan = replace(
+            pipeline._offload_plan, resident_encoder_block_attrs={"text_encoder": ("text_model.layers",)}
+        )
+
+        encoder = resolve_offload_plan(pipeline, self._encoder_config(2, {"text_encoder"})).encoders[0]
+
+        assert encoder.on_demand
+        assert encoder.stacks == ()
+
+    def test_resident_layers_require_blocks_even_for_on_demand_encoders(self):
+        pipeline = _StagedComponentPipeline()
+        pipeline._offload_plan = OffloadPlan(on_demand_component_paths=frozenset({"text_encoder"}))
+
+        with pytest.raises(ValueError, match="resident_layers=2 requires a streamable block plan"):
+            resolve_offload_plan(pipeline, self._encoder_config(2, {"text_encoder"}))
 
     def test_single_stack_encoder_splits_leading_resident_blocks(self):
         pipeline = _WanStylePipeline()

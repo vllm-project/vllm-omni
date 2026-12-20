@@ -94,7 +94,6 @@ class OffloadPlan:
     resident_dit_paths: frozenset[str] = field(default_factory=frozenset)
     encoder_component_types: dict[str, str] = field(default_factory=dict)
     encoder_block_attrs: dict[str, tuple[str, ...]] = field(default_factory=dict)
-    resident_encoder_block_attrs: dict[str, tuple[str, ...]] = field(default_factory=dict)
     encoder_dlo_weight_replication: frozenset[str] = field(default_factory=frozenset)
     independently_managed_submodules: frozenset[str] = field(default_factory=frozenset)
     retain_resident_storage: bool = False
@@ -103,6 +102,7 @@ class OffloadPlan:
     one_shot_component_paths: frozenset[str] = field(default_factory=frozenset)
     component_backing: dict[str, BackingKind] = field(default_factory=dict)
     immutable_component_paths: frozenset[str] = field(default_factory=frozenset)
+    resident_encoder_block_attrs: dict[str, tuple[str, ...]] = field(default_factory=dict)
 
 
 def get_offload_plan(pipeline: nn.Module) -> OffloadPlan | None:
