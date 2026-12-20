@@ -33,7 +33,7 @@ from vllm_omni.metrics.duplex_frame_timing import (
     log_connector_get_event,
     log_connector_put_event,
     put_stamp_of,
-    stamp_chunk_put,
+    stamp_chunk_payload,
 )
 from vllm_omni.outputs import OmniConnectorOutput, OmniModelRunnerOutput, SchedulingMetadataUpdate
 from vllm_omni.worker.scheduling_metadata_adapter import DefaultSchedulingMetadataAdapter
@@ -1831,9 +1831,11 @@ class _OmniConnectorPayloadTransportMixin(_OmniConnectorRuntimeMixin):
         # share this send loop and stay silent (``_async_chunk`` is off).
         is_chunk = getattr(self, "_async_chunk", False)
         put_t0 = frame_timing_clock()
-        meta = getattr(payload_data, "meta", None) if is_chunk else None
-        if meta is not None:
-            stamp_chunk_put(meta)
+        if is_chunk and payload_data is not None:
+            # Stamped on a copy: the model thread built this payload and may
+            # reuse it, and several ``_publish_chunk_cohort`` paths hand over a
+            # plain dict rather than an ``OmniPayloadStruct``.
+            payload_data = stamp_chunk_payload(payload_data)
         success, _size, _metadata = connector.put(
             from_stage=str(task["stage_id"]),
             to_stage=str(task["next_stage_id"]),

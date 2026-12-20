@@ -82,6 +82,7 @@ import time
 from collections import OrderedDict
 from typing import Any
 
+import msgspec
 from vllm.logger import init_logger
 
 logger = init_logger(__name__)
@@ -251,6 +252,32 @@ def stamp_chunk_put(meta: Any) -> None:
     meta.put_t_ns = time.monotonic_ns()
 
 
+def stamp_chunk_payload(payload: Any) -> Any:
+    """Return ``payload`` carrying a fresh ``meta.put_t_ns`` stamp, or the
+    input object itself while the flag is unset.
+
+    The non-mutating counterpart of ``stamp_chunk_put()`` for the native MRv2
+    connector transport: its save loop sends on its own thread a payload the
+    model thread built and may reuse, so the stamp rides a copy. That
+    transport also hands it plain ``dict`` chunks on several live paths
+    (synthesized finish markers, resumable chunks, ``collect_stats`` duplex
+    sessions) and an ``OmniPayloadStruct`` whose optional ``meta`` is unset,
+    so both shapes are stamped, a missing ``meta`` included; anything else is
+    returned unchanged.
+    """
+    if not duplex_frame_timing_enabled():
+        return payload
+    from vllm_omni.data_entry_keys import MetaStruct, OmniPayloadStruct
+
+    put_t_ns = time.monotonic_ns()
+    if isinstance(payload, OmniPayloadStruct):
+        meta = MetaStruct() if payload.meta is None else payload.meta
+        return msgspec.structs.replace(payload, meta=msgspec.structs.replace(meta, put_t_ns=put_t_ns))
+    if isinstance(payload, dict):
+        return {**payload, "meta": {**(payload.get("meta") or {}), "put_t_ns": put_t_ns}}
+    return payload
+
+
 def put_stamp_of(result: Any) -> int | None:
     """Return the ``meta.put_t_ns`` stamp of a received chunk, or ``None``.
 
@@ -348,7 +375,8 @@ def log_connector_put_event(
     """Site hook (connector transport): chunk written into the connector.
     ``started_at`` is the ``frame_timing_clock()`` stamp taken before the
     put; the site stamps ``meta.put_t_ns`` separately via
-    ``stamp_chunk_put()``."""
+    ``stamp_chunk_put()`` (chunk transfer adapter) or
+    ``stamp_chunk_payload()`` (native MRv2 connector transport)."""
     if not duplex_frame_timing_enabled():
         return
     log_frame_timing(

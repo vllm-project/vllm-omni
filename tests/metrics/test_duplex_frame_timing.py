@@ -24,6 +24,7 @@ from vllm_omni.metrics.duplex_frame_timing import (
     log_frame_timing,
     log_stage1_decode_event,
     put_stamp_of,
+    stamp_chunk_payload,
     stamp_chunk_put,
 )
 
@@ -294,6 +295,83 @@ def test_put_t_ns_msgpack_round_trip_is_mixed_version_compatible(
     unstamped_meta = decoded_off.get("meta")
     assert isinstance(unstamped_meta, dict)
     assert unstamped_meta.get("put_t_ns") is None
+
+
+def test_stamp_chunk_payload_stamps_a_copy_and_spares_the_input(
+    timing_enabled: None,
+) -> None:
+    from vllm_omni.data_entry_keys import MetaStruct, OmniPayloadStruct
+
+    before_ns = time.monotonic_ns()
+    meta = MetaStruct(chunk_seq=3)
+    payload = OmniPayloadStruct(meta=meta)
+
+    stamped = stamp_chunk_payload(payload)
+
+    # A copy at both levels: the native MRv2 save thread stamps on its own
+    # thread a payload the model thread built and may reuse.
+    assert stamped is not payload
+    assert stamped.meta is not meta
+    assert stamped.meta.chunk_seq == 3
+    assert before_ns <= stamped.meta.put_t_ns <= time.monotonic_ns()
+    assert payload.meta is meta
+    assert meta.put_t_ns is None
+
+
+def test_stamp_chunk_payload_covers_the_dict_chunks_and_a_missing_meta(
+    timing_enabled: None,
+) -> None:
+    """The native MRv2 transport hands its send loop plain dicts on several
+    paths (finish markers, resumable chunks, collect_stats sessions) and a
+    struct whose optional meta is unset; all of them must leave stamped."""
+    from vllm_omni.data_entry_keys import OmniPayloadStruct
+
+    # Finish-marker shape: the existing meta gains the stamp, nothing else.
+    marker = {"meta": {"finished": True}}
+    stamped = stamp_chunk_payload(marker)
+    assert stamped is not marker
+    assert stamped["meta"] is not marker["meta"]
+    assert stamped["meta"]["finished"] is True
+    assert stamped["meta"]["put_t_ns"] is not None
+    assert marker == {"meta": {"finished": True}}
+
+    # No meta at all: one is added, the rest of the chunk is shared as is.
+    codes = {"codes": {"audio": [1, 2]}}
+    stamped = stamp_chunk_payload(codes)
+    assert stamped["codes"] is codes["codes"]
+    assert stamped["meta"]["put_t_ns"] is not None
+    assert "meta" not in codes
+
+    # A struct built without meta gets one.
+    bare = OmniPayloadStruct()
+    stamped = stamp_chunk_payload(bare)
+    assert stamped is not bare
+    assert stamped.meta is not None
+    assert stamped.meta.put_t_ns is not None
+    assert bare.meta is None
+
+
+def test_stamp_chunk_payload_returns_the_input_itself_when_unstampable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vllm_omni.data_entry_keys import MetaStruct, OmniPayloadStruct
+
+    meta = MetaStruct()
+    payload = OmniPayloadStruct(meta=meta)
+    marker = {"meta": {"finished": True}}
+
+    # Flag off: the same objects go out, so the disabled put sends exactly
+    # what was queued.
+    monkeypatch.setattr(duplex_frame_timing, "_DUPLEX_FRAME_TIMING_ENABLED", False)
+    assert stamp_chunk_payload(payload) is payload
+    assert stamp_chunk_payload(marker) is marker
+
+    # Flag on, but nothing the hook knows how to stamp: unchanged too.
+    monkeypatch.setattr(duplex_frame_timing, "_DUPLEX_FRAME_TIMING_ENABLED", True)
+    assert stamp_chunk_payload(None) is None
+    untouched = ["not", "a", "chunk"]
+    assert stamp_chunk_payload(untouched) is untouched
+    assert meta.put_t_ns is None
 
 
 def test_append_event_reports_tick_period_with_default_fallback(
@@ -634,11 +712,13 @@ def test_native_mrv2_connector_put_site_emits_and_stamps(
         _async_chunk=True,
         _decrement_pending_save_count=lambda _request_id: None,
     )
+    meta = MetaStruct()
+    queued = OmniPayloadStruct(meta=meta)
     task = {
         "stage_id": 0,
         "next_stage_id": 1,
         "put_key": "r1_0_0",
-        "data": OmniPayloadStruct(meta=MetaStruct()),
+        "data": queued,
         "request_id": "r1",
         "completion": None,
     }
@@ -654,9 +734,12 @@ def test_native_mrv2_connector_put_site_emits_and_stamps(
     assert "ok=true" in line
     assert "bytes=128" in line
     # The outgoing chunk itself carries the put stamp the receiving process
-    # will report as its chunk_age_ms.
+    # will report as its chunk_age_ms — on a copy, so the payload the model
+    # thread queued for this send stays as built.
     (payload,) = put_payloads
+    assert payload is not queued
     assert payload.meta.put_t_ns is not None
+    assert meta.put_t_ns is None
 
     # A full-payload stage shares this send loop. Its put is not a chunk
     # handoff: the payload goes out unstamped and no line is logged.
@@ -669,6 +752,76 @@ def test_native_mrv2_connector_put_site_emits_and_stamps(
     assert sent is True
     assert _lines(caplog) == []
     assert full_payload.meta.put_t_ns is None
+
+
+@pytest.mark.parametrize("shape", ["struct", "struct_without_meta", "finish_marker", "collect_stats_dict"])
+def test_native_mrv2_chunk_age_crosses_the_wire_for_every_chunk_shape(
+    timing_enabled: None,
+    caplog: pytest.LogCaptureFixture,
+    shape: str,
+) -> None:
+    """Put site, connector codec, get site — for each chunk shape the native
+    MRv2 transport queues. The dict shapes and a struct with no meta used to
+    go out unstamped, so the receiving stage logged ``chunk_age_ms=na``."""
+    from vllm_omni.data_entry_keys import MetaStruct, OmniPayloadStruct, to_dict
+    from vllm_omni.distributed.omni_connectors.model_runner import omni_connector_payload_transport as transport
+    from vllm_omni.distributed.omni_connectors.utils.serialization import OmniSerializer
+
+    mixin = transport._OmniConnectorPayloadTransportMixin
+    if shape == "struct":
+        payload: object = OmniPayloadStruct(meta=MetaStruct(chunk_seq=1))
+    elif shape == "struct_without_meta":
+        payload = OmniPayloadStruct(request_id="r1")
+    elif shape == "finish_marker":
+        payload = mixin._finish_marker_payload()
+    else:
+        # What _publish_chunk_cohort queues for a collect_stats session.
+        chunk = to_dict(OmniPayloadStruct(meta=MetaStruct(chunk_seq=1)))
+        payload = {**chunk, "meta": {**(chunk.get("meta") or {}), "duplex_perf_chunk": [0, 1]}}
+
+    wire: list[bytes] = []
+
+    def _put(**kwargs: object) -> tuple[bool, int, dict]:
+        wire.append(OmniSerializer.serialize(kwargs["data"]))
+        return True, len(wire[-1]), {}
+
+    def _get(*_args: object, **_kwargs: object) -> tuple[object, int, dict]:
+        return OmniSerializer.deserialize(wire[0]), 128, {}
+
+    connector = SimpleNamespace(put=_put, get=_get)
+    sender = SimpleNamespace(
+        _omni_connector=connector,
+        _async_chunk=True,
+        _decrement_pending_save_count=lambda _request_id: None,
+    )
+    receiver = SimpleNamespace(_stage_payload_broadcast_groups=lambda: ())
+    # The real funnel decides whether a get happens at all, so bind it.
+    receiver._recv_ordinary_stage_result = MethodType(mixin._recv_ordinary_stage_result, receiver)
+    receiver._get_stage_payload = MethodType(mixin._get_stage_payload, receiver)
+
+    with _capture_module_logs(caplog):
+        sent = mixin._send_single_request(
+            sender,
+            {
+                "stage_id": 0,
+                "next_stage_id": 1,
+                "put_key": "r1_0_0",
+                "data": payload,
+                "request_id": "r1",
+                "completion": None,
+            },
+        )
+        received = mixin._recv_async_chunk_result(receiver, connector, "0", "1", "r1_0_0", None)
+
+    assert sent is True
+    assert isinstance(received, tuple)
+    put_line, get_line = _lines(caplog)
+    assert put_line.startswith("DUPLEX_FRAME_TIMING event=connector_put t_ns=")
+    assert get_line.startswith("DUPLEX_FRAME_TIMING event=connector_get t_ns=")
+    # Numeric, not na: the stamp rode this shape through the real codec.
+    assert "chunk_age_ms=na" not in get_line
+    age_ms = float(get_line.split("chunk_age_ms=")[1].split()[0])
+    assert 0.0 <= age_ms < 1000.0
 
 
 def test_native_mrv2_connector_get_site_reports_chunk_age_from_put_stamp(
