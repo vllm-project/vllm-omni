@@ -261,7 +261,7 @@ StagePool = up.extract_methods(
         "abort_requests",
     ],
     POOL_NS,
-    optional=("retire_worker_request_id",),
+    optional=("retire_worker_request_id", "_abort_requests"),
 )
 
 
