@@ -48,6 +48,17 @@ def aligned_index_copy_slice(row_begin: int, row_count: int) -> tuple[int, int, 
     return copy_from, lead, copy_len
 
 
+def pad_indices_32b(indices):
+    """Pad 1-D int64 indices to a multiple of 4 elements (32 B) for safe DataCopy."""
+    import torch
+
+    rem = int(indices.numel()) % 4
+    if rem == 0:
+        return indices.contiguous()
+    pad = torch.zeros(4 - rem, dtype=indices.dtype, device=indices.device)
+    return torch.cat([indices.contiguous(), pad], dim=0)
+
+
 def ub_residency_bytes(hidden_dim: int = DEFAULT_HIDDEN, mod_rows: int = DEFAULT_MOD_ROWS) -> dict[str, int | bool]:
     """Compute UB footprint (bytes) and 512-byte GM row alignment for h3_mod.cpp."""
     shift_scale_bf16 = mod_rows * 2 * hidden_dim * 2
@@ -139,11 +150,12 @@ def main(argv: list[str] | None = None) -> int:
 
     def run_ascendc(x, w, sh, sc, idx):
         y = torch.empty_like(x)
+        idx_padded = pad_indices_32b(idx)
         stream = torch_npu.npu.current_stream().npu_stream
         lib.rms_norm_indexed_launch(
             args.cores,
             ctypes.c_void_p(stream),
-            *[ctypes.c_void_p(t.data_ptr()) for t in (y, x, w, sh, sc, idx)],
+            *[ctypes.c_void_p(t.data_ptr()) for t in (y, x, w, sh, sc, idx_padded)],
             x.shape[0],
             h,
             m,

@@ -58,6 +58,24 @@ def test_aligned_index_copy_slice_is_32_byte_aligned(row_begin: int, row_count: 
     assert lead + row_count * 2 <= copy_len
 
 
+@pytest.mark.parametrize("seq_len", [0, 1, 3, 4, 41, 16431, 16528])
+def test_pad_indices_32b_prevents_tail_overread(seq_len: int) -> None:
+    idx = torch.arange(seq_len, dtype=torch.int64)
+    padded = bench.pad_indices_32b(idx)
+    assert padded.numel() % 4 == 0
+    assert padded.numel() >= seq_len
+    assert padded.numel() - seq_len < 4
+    if seq_len > 0:
+        assert torch.equal(padded[:seq_len], idx)
+    # Verify the last core's aligned DataCopy stays within padded int32 buffer bounds
+    if seq_len > 0:
+        spans = bench.partition_rows(seq_len, 40)
+        for begin, count in spans:
+            if count > 0:
+                copy_from, _, copy_len = bench.aligned_index_copy_slice(begin, count)
+                assert copy_from + copy_len <= padded.numel() * 2
+
+
 def test_ub_residency_budget_fits_192kb_and_aligns_512b() -> None:
     budget = bench.ub_residency_bytes(hidden_dim=5376, mod_rows=3)
     assert budget["row_512b_aligned"] is True

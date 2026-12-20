@@ -25,10 +25,10 @@ fi
 
 SRC="${1:-${SCRIPT_DIR}/h3_mod.cpp}"
 OUT="${2:-${SCRIPT_DIR}/libh3mod.so}"
-DEFS="${H3_DEFS:--DH3_SCALAR_MEAN}"
+read -r -a DEFS_ARR <<< "${H3_DEFS:--DH3_SCALAR_MEAN}"
 
 cd "$(dirname "${SRC}")"
-if "${BISHENG}" -xcce -O2 -std=c++17 --cce-aicore-arch=dav-c220-vec -fPIC -shared ${DEFS} \
+if "${BISHENG}" -xcce -O2 -std=c++17 --cce-aicore-arch=dav-c220-vec -fPIC -shared "${DEFS_ARR[@]}" \
   -I"${T}/compiler/tikcpp/tikcfw" \
   -I"${T}/compiler/tikcpp/tikcfw/impl" \
   -I"${T}/compiler/tikcpp/tikcfw/interface" \
