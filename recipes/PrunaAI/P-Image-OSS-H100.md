@@ -154,9 +154,8 @@ CUDA context and memory the PyTorch allocator keeps reserved.
 - Memory: 74.1 GiB after loading the weights (the server's model-loading log);
   75.3 GiB idle after the warmup;
   77.0 GiB at the peak of the 8 MP requests, out of 79.6 GiB.
-- Latency varies between runs and machines: a separate run on the same H100
-  took 14.6–16.8 s at the default size, and an earlier run on another H100
-  13.0–13.6 s.
+- Latency varies between runs: a separate run on the same H100 took
+  14.6–16.8 s at the default size.
 - Offline example: the command above produced a 1024×1024 image in 49 s,
   including engine startup. Other sizes follow the same contract but were run
   only online.
