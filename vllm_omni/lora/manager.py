@@ -51,7 +51,7 @@ class _RuntimeAdapterSnapshot(msgspec.Struct, frozen=True):
     rank: int
     fingerprint: bytes
     factors: bytes
-    format: str = "runtime-lora-v1"
+    format: str
 
 
 def repack_lora_weights(
@@ -2173,7 +2173,11 @@ class LoRAManager:
                 raise ValueError("Runtime adapter snapshot exceeds its byte budget")
             factors[name] = (weights.rank, weights.lora_alpha, weights.scaling, a, b)
         envelope = _RuntimeAdapterSnapshot(
-            adapter_id, model.rank, self._fingerprint_runtime_adapter(model), OmniMsgpackEncoder().encode(factors)
+            adapter_id,
+            model.rank,
+            self._fingerprint_runtime_adapter(model),
+            OmniMsgpackEncoder().encode(factors),
+            "runtime-lora-v1",
         )
         payload = msgspec.msgpack.encode(envelope)
         if len(payload) > max_bytes:
@@ -2191,12 +2195,6 @@ class LoRAManager:
         if snapshot.format != "runtime-lora-v1" or snapshot.adapter_id <= 0 or snapshot.rank <= 0:
             raise ValueError("Invalid runtime adapter snapshot metadata")
         self._get_smallest_valid_max_rank(snapshot.rank)
-        if snapshot.adapter_id in self._registered_adapters:
-            if self.runtime_adapter_fingerprint(snapshot.adapter_id) == snapshot.fingerprint:
-                self._touch_adapter_info(snapshot.adapter_id)
-                return True
-            raise ValueError(f"A different runtime adapter is already installed under ID {snapshot.adapter_id}")
-
         factors = OmniMsgpackDecoder().decode(snapshot.factors)
         if not isinstance(factors, dict):
             raise ValueError("Invalid runtime LoRA factor payload")
@@ -2219,6 +2217,11 @@ class LoRAManager:
         model = LoRAModel(snapshot.adapter_id, snapshot.rank, loras)
         if self._fingerprint_runtime_adapter(model) != snapshot.fingerprint:
             raise ValueError("Runtime adapter snapshot fingerprint does not match its factors")
+        if snapshot.adapter_id in self._registered_adapters:
+            if self.runtime_adapter_fingerprint(snapshot.adapter_id) == snapshot.fingerprint:
+                self._touch_adapter_info(snapshot.adapter_id)
+                return True
+            raise ValueError(f"A different runtime adapter is already installed under ID {snapshot.adapter_id}")
         self._register_runtime_adapter(
             model,
             PEFTHelper.from_dict({"r": model.rank, "lora_alpha": model.rank, "target_modules": list(loras)}),
