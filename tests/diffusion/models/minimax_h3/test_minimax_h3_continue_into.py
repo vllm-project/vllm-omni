@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 import re
-from types import SimpleNamespace
 
 import pytest
 import torch
@@ -490,7 +489,7 @@ def test_a_next_clip_any_dit_rank_misses_is_missing_on_every_rank(tmp_path, monk
 
 @pytest.mark.parametrize(
     "checkpoint,fused,name",
-    [(FastH3CheckpointSpec(), None, "FastH3 V2"), (None, SimpleNamespace(), "FastH3 Preview")],
+    [(FastH3CheckpointSpec(), None, "FastH3 V2"), (None, object(), "FastH3 Preview")],
 )
 def test_weights_that_refuse_timeline_guides_refuse_continue_into(checkpoint, fused, name):
     pipeline, calls, hop = _chain()
