@@ -129,3 +129,60 @@ def test_uncompressed_png_encodes_in_a_forked_child():
     assert exitcode == 0
     assert image_api_utils._png_pool() is pool
     _encode_uncompressed_png()
+
+
+def test_adler32_combine_matches_zlib_reference():
+    import zlib
+
+    from vllm_omni.entrypoints.openai.image_api_utils import _adler32_combine
+
+    payload = bytes((i * 37 + 13) & 0xFF for i in range(200_000))
+    for split in (0, 1, 65520, 65521, 65522, 131072, len(payload)):
+        a1 = zlib.adler32(payload[:split], 1)
+        a2 = zlib.adler32(payload[split:], 1)
+        combined = _adler32_combine(a1, a2, len(payload) - split) & 0xFFFFFFFF
+        assert combined == (zlib.adler32(payload, 1) & 0xFFFFFFFF)
+
+
+@pytest.mark.parametrize(
+    ("mode", "shape"),
+    [
+        ("RGB", (256, 256, 3)),
+        ("RGBA", (40, 1500, 4)),
+        ("L", (300, 200)),
+        ("RGB", (1500, 3000, 3)),
+        ("RGB", (1, 1, 3)),
+        ("RGB", (13, 17, 3)),
+        ("RGB", (1, 4096, 3)),
+    ],
+)
+def test_fast_deflate_png_decodes_to_the_same_pixels(mode, shape):
+    import numpy as np
+
+    from vllm_omni.entrypoints.openai.image_api_utils import (
+        encode_image_base64,
+        encode_png_fast_deflate,
+    )
+
+    array = np.random.default_rng(7).integers(0, 256, shape, dtype=np.uint8)
+    image = Image.fromarray(array, mode=mode)
+    data = encode_png_fast_deflate(image)
+    with Image.open(io.BytesIO(data)) as png:
+        png.verify()
+    decoded = Image.open(io.BytesIO(data))
+    decoded.load()
+    assert decoded.mode == mode and decoded.size == image.size
+    assert np.array_equal(np.asarray(decoded), array)
+
+    # output_compression=90 maps to compress_level=1 and routes through fast deflate.
+    encoded = encode_image_base64_with_compression(image, format="png", output_compression=90)
+    assert base64.b64decode(encoded) == data
+    assert base64.b64decode(encode_image_base64(image, output_compression=90)) == data
+
+
+def test_fast_deflate_png_preserves_ancillary_chunks_via_pil(image):
+    image_with_meta = image.copy()
+    image_with_meta.info["gamma"] = 0.45455
+    encoded = encode_image_base64_with_compression(image_with_meta, format="png", output_compression=90)
+    with Image.open(io.BytesIO(base64.b64decode(encoded))) as decoded:
+        assert decoded.tobytes() == image.tobytes()
