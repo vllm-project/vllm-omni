@@ -3637,27 +3637,34 @@ class BatchedToken2Wav(nn.Module):
             terminal_rows = []
             continuation_rows = []
             width_cap = self._chunk_encoder_steady_width
+            mixed = batch_size <= 4 and any(last_chunks) and not all(last_chunks)
             exact_graphs = self._encoder_graphs
             for (_, att_shape, width, last_chunk), rows in encoder_groups.items():
                 history = att_shape[3]
                 fits_history = history > 0 and history <= self._padded_flow_history and history % 2 == 0
-                if not fits_history or not 2 <= width <= width_cap:
+                valid_frames = width if last_chunk else width - (lookahead or 0)
+                if not fits_history or valid_frames < 2 or width > width_cap:
+                    mixed = False
                     continue
                 if last_chunk:
                     terminal_rows.extend(rows)
-                elif (
-                    self._padded_flow_continuations
-                    and width == width_cap
-                    and (exact_graphs is None or (len(rows), width, history) not in exact_graphs.graphs)
+                elif width != width_cap:
+                    mixed = False
+                elif self._padded_flow_continuations and (
+                    exact_graphs is None or (len(rows), width, history) not in exact_graphs.graphs
                 ):
                     continuation_rows.extend(rows)
-            terminal_batches = [terminal_rows[start : start + 4] for start in range(0, len(terminal_rows), 4)]
-            continuation_batches = [
-                continuation_rows[start : start + 4]
-                for start in range(0, len(continuation_rows), 4)
-                if len(continuation_rows) - start >= 2
-            ]
-            for rows in terminal_batches + continuation_batches:
+            if mixed:
+                # Use the spare tail slots only when the entire batch fits in one replay.
+                padded_batches = [list(range(batch_size))]
+            else:
+                padded_batches = [terminal_rows[start : start + 4] for start in range(0, len(terminal_rows), 4)]
+                padded_batches.extend(
+                    continuation_rows[start : start + 4]
+                    for start in range(0, len(continuation_rows), 4)
+                    if len(continuation_rows) - start >= 2
+                )
+            for rows in padded_batches:
                 outputs = self._encode_padded_flow_chunks(
                     [tokens[row] for row in rows], [states[row] for row in rows], [last_chunks[row] for row in rows]
                 )

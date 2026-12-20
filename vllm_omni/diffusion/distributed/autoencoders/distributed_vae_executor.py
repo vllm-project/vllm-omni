@@ -5,6 +5,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
 
 import torch
 import torch.distributed as dist
@@ -12,6 +13,9 @@ from vllm.logger import init_logger
 
 from vllm_omni.diffusion.distributed.parallel_state import get_world_group
 from vllm_omni.diffusion.distributed.utils import sync_stage_errors
+
+if TYPE_CHECKING:
+    from vllm_omni.diffusion.vae_tile_runner import VaeTileRunner
 
 logger = init_logger(__name__)
 
@@ -39,6 +43,23 @@ class DistributedOperator:
     split: Callable[[torch.Tensor], tuple[list[TileTask], GridSpec]]
     exec: Callable[[TileTask], torch.Tensor]
     merge: Callable[[dict[tuple[int, ...], torch.Tensor], GridSpec], torch.Tensor]
+    runner: VaeTileRunner | None = None
+
+
+def is_image_tile(tensor: torch.Tensor) -> bool:
+    return tensor.ndim == 4 or (tensor.ndim == 5 and tensor.shape[2] == 1)
+
+
+def dispatch_tiles(
+    tasks: list[TileTask],
+    exec_one: Callable[[TileTask], torch.Tensor],
+    runner: VaeTileRunner | None = None,
+) -> list[tuple[int, torch.Tensor]]:
+    if not tasks:
+        return []
+    if runner is not None:
+        return runner.run(tasks)
+    return [(task.tile_id, exec_one(task)) for task in tasks]
 
 
 class DistributedVaeExecutor:
@@ -153,15 +174,19 @@ class DistributedVaeExecutor:
 
         return assigned
 
-    def execute(self, z: torch.Tensor, operator: DistributedOperator, broadcast_result: bool = True):
-        pp_size = min(self.parallel_size, self.world_size)
+    def local_tasks(self, tasks: list[TileTask]) -> list[TileTask]:
+        """Assign the same local work for bounded examples and real requests."""
+        size = min(self.parallel_size, self.world_size)
+        if self.rank >= size:
+            return []
+        return self._balance_tasks(tasks, size)[self.rank]
 
+    def execute(self, z: torch.Tensor, operator: DistributedOperator, broadcast_result: bool = True):
         with self._sync_errors("tile decode"):
             tiletask_list, grid_spec = operator.split(z)
             tid_coord_map = {task.tile_id: task.grid_coord for task in tiletask_list}
-            assigned = self._balance_tasks(tiletask_list, pp_size)
-            local_tasks = assigned[self.rank] if self.rank < pp_size else []
-            local_results = [(t.tile_id, operator.exec(t)) for t in local_tasks]
+            local_tasks = self.local_tasks(tiletask_list)
+            local_results = dispatch_tiles(local_tasks, operator.exec, getattr(operator, "runner", None))
 
         # 3. compute shape per rank
         global_padding_shape = self._compute_global_padding_shape(local_results, z.ndim, z.device)
