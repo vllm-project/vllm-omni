@@ -208,7 +208,6 @@ def test_rms_norm_fused_is_bitwise_exact_on_qualified_stack(
 
     torch.manual_seed(0)
     x = torch.randn(2, channels, 4096, device=device, dtype=dtype)
-    # Cover signed zeros, all-zero column (1e-12 clamp), single-channel NaN propagation, and Inf.
     x[:, :, 0] = 0.0
     x[:, :, 1] = -0.0
     x[0, 0, 2] = float("nan")
@@ -237,9 +236,7 @@ def test_rms_norm_fused_is_bitwise_exact_on_qualified_stack(
     )
     assert actual is not None
     assert _bits_equal(actual, expected)
-    # Verify exact single-channel NaN propagation across sibling channels in column 2.
     assert torch.isnan(actual[0, :, 2]).all()
-    # Verify signed zeros are canonicalized identically to ``+ 0.0`` (and SiLU of +0.0).
     assert torch.equal(actual[:, :, 0:2].view(torch.int16), expected[:, :, 0:2].view(torch.int16))
     assert torch.equal(actual[:, :, 4:].view(torch.int16), expected[:, :, 4:].view(torch.int16))
 
@@ -271,10 +268,7 @@ def test_rms_norm_fastpath_dispatches_single_pass_when_spilling_l2(
         x = x.permute(0, 2, 1, 3, 4).contiguous().permute(0, 2, 1, 3, 4)
     bias = torch.randn(96, device=device, dtype=dtype) * 0.1
 
-    # Lower the L2 threshold so this compact test exercises the single-pass dispatch path
-    # without allocating a >100 MB activation.
     monkeypatch.setattr(rn, "_device_l2_bytes", lambda _dev: 1024)
-    # Fail if the fallback 2-pass path runs instead of the single-pass fused kernel.
     monkeypatch.setattr(vrn, "fp32_channel_norm", lambda *args, **kwargs: pytest.fail("fallback norm should not run"))
 
     with torch.autocast(device.type, dtype=dtype, enabled=autocast):
@@ -306,13 +300,11 @@ def test_unqualified_and_spatial_decode_fall_back_to_two_pass(monkeypatch) -> No
         Mock(side_effect=AssertionError("fallback path must not launch fused kernel")),
     )
 
-    # Unqualified capability must keep the existing two-pass lossless path.
     monkeypatch.setattr(rn, "supports_fused_rms_norm", lambda _dev: False)
     fallback_unqualified = vrn.rms_norm_fastpath(norm, x, silu=True, probe_reduction=True)
     assert fallback_unqualified is not None
     assert _bits_equal(fallback_unqualified, expected)
 
-    # Multi-rank spatial decode must also decline the single-pass kernel and fall back cleanly.
     monkeypatch.setattr(rn, "supports_fused_rms_norm", lambda _dev: True)
     monkeypatch.setattr(rn, "in_multi_gpu_spatial_decode", lambda: True)
     fallback_spatial = vrn.rms_norm_fastpath(norm, x, silu=True, probe_reduction=True)
@@ -329,11 +321,8 @@ def test_rms_norm_fused_input_guards(monkeypatch) -> None:
     gamma96 = torch.ones(96, device=device, dtype=torch.bfloat16)
     small = torch.randn(1, 96, 1024, device=device, dtype=torch.bfloat16)
 
-    # CPU tensors are always declined by qualification before shape/alignment checks.
     assert rn.rms_norm_fused(small.cpu(), gamma96.cpu(), 1.0, check_l2_threshold=False) is None
 
-    # Exercise all input, alignment, and L2-threshold guards directly on any CUDA GPU
-    # (including L4) without requiring an SM120 probe or kernel launch.
     monkeypatch.setattr(rn, "supports_fused_rms_norm", lambda dev: dev.type == "cuda")
     monkeypatch.setattr(rn, "in_multi_gpu_spatial_decode", lambda: False)
     monkeypatch.setattr(
@@ -349,7 +338,6 @@ def test_rms_norm_fused_input_guards(monkeypatch) -> None:
 
     assert rn.rms_norm_fused(small, gamma96, 1.0, check_l2_threshold=True) is None
 
-    # fp32, mismatched dtypes, non-contiguous, unsupported channel counts, odd spatial, and unaligned pointers.
     assert rn.rms_norm_fused(small.float(), gamma96.float(), 1.0, check_l2_threshold=False) is None
     assert rn.rms_norm_fused(small, gamma96.half(), 1.0, check_l2_threshold=False) is None
     assert rn.rms_norm_fused(small.transpose(1, 2), gamma96, 1.0, check_l2_threshold=False) is None
@@ -361,7 +349,6 @@ def test_rms_norm_fused_input_guards(monkeypatch) -> None:
         x_bad_s = torch.randn(1, 96, bad_s, device=device, dtype=torch.bfloat16)
         assert rn.rms_norm_fused(x_bad_s, gamma96, 1.0, check_l2_threshold=False) is None
 
-    # Unaligned base pointer (2-byte offset breaks 8-byte vectorized output_vec_size=4 alignment).
     storage = torch.randn(96 * 1024 + 8, device=device, dtype=torch.bfloat16)
     unaligned = storage[1 : 1 + 96 * 1024].view(1, 96, 1024)
     assert rn.rms_norm_fused(unaligned, gamma96, 1.0, check_l2_threshold=False) is None
@@ -380,7 +367,6 @@ def test_rms_norm_fused_live_probe_cache_and_capture(monkeypatch) -> None:
     small = torch.randn(1, 96, 1024, device=device, dtype=torch.bfloat16)
     assert rn.rms_norm_fused(small, gamma96, 1.0, check_l2_threshold=False) is not None
 
-    # During CUDA graph capture or insufficient free memory, probe declines without poisoning the cache.
     cache: dict = {}
     monkeypatch.setattr(rn, "_FUSED_NORM_EXACT_CACHE", cache)
     device_module = torch.get_device_module(device)
@@ -396,7 +382,6 @@ def test_rms_norm_fused_live_probe_cache_and_capture(monkeypatch) -> None:
     assert not cache
     monkeypatch.undo()
 
-    # Probe cache keys include live shape and layout (contiguous vs frame-major 5D do not alias).
     cache = {}
     monkeypatch.setattr(rn, "_FUSED_NORM_EXACT_CACHE", cache)
     x_cont = torch.randn(1, 96, 2, 32, 32, device=device, dtype=torch.bfloat16)

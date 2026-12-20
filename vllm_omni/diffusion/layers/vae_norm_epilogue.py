@@ -76,12 +76,7 @@ _FUSED_NORM_EXACT_CACHE: dict[tuple[str, torch.dtype, tuple[int, ...], tuple[int
 
 
 def supports_fused_rms_norm(device: torch.device) -> bool:
-    """Qualify the single-pass fused RMSNorm(+SiLU) kernel on the active CUDA stack.
-
-    Only SM120 with NVIDIA CUDA PyTorch 2.13 has end-to-end Wan VAE decode
-    parity and latency/memory evidence; other architectures and stacks keep
-    the existing two-pass lossless fallback.
-    """
+    """Return whether the single-pass fused RMSNorm(+SiLU) kernel is qualified on ``device``."""
     if not HAS_TRITON or device.type != "cuda" or torch.version.hip is not None or torch.version.cuda is None:
         return False
     if not str(torch.__version__).startswith("2.13."):
@@ -186,13 +181,7 @@ if HAS_TRITON:
         stride_c,
         channels: tl.constexpr,
     ):
-        """Match ATen CUDA ``Reduce.cuh`` (BH=4, VT0=4) strided L2 reduction along ``channels``.
-
-        ATen maps contiguous ``(N, C, S)`` channel reductions with ``output_vec_size=4``
-        to 4 threads along ``C`` each holding 4 strided fp32 accumulators (step 16),
-        combining per-thread as ``((v0 + v1) + v2) + v3`` and across threads as
-        ``(t0 + t2) + (t1 + t3)`` before ``sqrt_rn``.
-        """
+        """Match ATen CUDA ``Reduce.cuh`` (BH=4, VT0=4) strided L2 reduction along ``channels``."""
         block_s: tl.constexpr = s.shape[0]
         acc00 = tl.zeros((block_s,), dtype=tl.float32)
         acc01 = tl.zeros((block_s,), dtype=tl.float32)
@@ -267,12 +256,7 @@ if HAS_TRITON:
         silu: tl.constexpr,
         block_s: tl.constexpr,
     ):
-        """Single-pass L1-resident bitwise RMSNorm(+SiLU) for contiguous ``(N, C, S)``.
-
-        Pass 1 computes the exact ATen L2 norm along ``C``, bringing the ``(C, block_s)``
-        tile into L1/L2. Pass 2 normalizes and runs the exact ATen-rounded epilogue
-        directly from cache, avoiding a second HBM read and the ``denom`` buffer.
-        """
+        """Single-pass L1-resident bitwise RMSNorm(+SiLU) for contiguous ``(N, C, S)``."""
         pid_s = tl.program_id(0).to(tl.int64)
         batch_idx = tl.program_id(1).to(tl.int64)
         s = pid_s * block_s + tl.arange(0, block_s)
@@ -281,7 +265,6 @@ if HAS_TRITON:
         base_b = batch_idx * channels * stride_c
 
         raw_denom = _aten_reduce_l2_4x4(x_ptr, base_b, s, mask, stride_c, channels)
-        # Preserve NaN propagation identically to ATen's ``clamp_min_(1e-12)``.
         denom = tl.where(raw_denom < 1e-12, 1e-12, raw_denom)
 
         dtype = x_ptr.dtype.element_ty
@@ -472,7 +455,6 @@ def _launch_rms_norm_fused(
             silu=silu,
             block_s=block_s,
             num_warps=_FUSED_NUM_WARPS,
-            # FMA contraction in Pass 2 would swallow one of the low-precision roundings.
             enable_fp_fusion=False,
         )
     return out
@@ -484,13 +466,7 @@ def fused_rms_norm_is_exact(
     silu: bool = False,
     probe_upcast: bool = False,
 ) -> bool:
-    """Verify the single-pass fused RMSNorm(+SiLU) kernel is bitwise ATen for ``x``'s live shape/layout.
-
-    Runs once on seeded random data matching ``x``'s exact shape and strides
-    (including signed zeros) and caches the verdict per
-    ``(device, dtype, shape, strides, silu, probe_upcast)``. Declines without
-    caching during CUDA graph capture or when free device memory is insufficient.
-    """
+    """Verify and cache 0-ULP parity of the single-pass fused kernel for ``x``'s live shape and strides."""
     device = x.device
     dtype = x.dtype
     if not supports_fused_rms_norm(device) or in_multi_gpu_spatial_decode() or dtype not in _FUSED_NORM_DTYPES:
@@ -577,13 +553,7 @@ def rms_norm_fused(
     probe_upcast: bool = False,
     check_l2_threshold: bool = True,
 ) -> torch.Tensor | None:
-    """Single-pass bitwise ``WanRMS_norm`` (optionally + SiLU) for dense 3D/4D/5D ``x``, or ``None``.
-
-    Activates only on the qualified single-rank CUDA stack (:func:`supports_fused_rms_norm`)
-    when input+output spills L2 cache and :func:`fused_rms_norm_is_exact` proves 0-ULP
-    parity for ``x``'s exact live shape and strides. Returns output with ``x``'s layout,
-    or ``None`` so callers keep the existing two-pass lossless fallback.
-    """
+    """Single-pass bitwise ``WanRMS_norm`` (optionally + SiLU) for dense 3D/4D/5D ``x``, or ``None``."""
     if not supports_fused_rms_norm(x.device) or in_multi_gpu_spatial_decode() or torch.compiler.is_compiling():
         return None
     if x.dtype not in _FUSED_NORM_DTYPES or gamma.dtype is not x.dtype:
@@ -599,7 +569,6 @@ def rms_norm_fused(
         return None
     if channels < _FUSED_MIN_CHANNELS or channels > _FUSED_MAX_CHANNELS or channels % _FUSED_CHANNEL_STEP != 0:
         return None
-    # ATen's vectorized BH=4 x VT0=4 reduction requires output_vec_size=4 alignment.
     if spatial % 4 != 0 or x_rows.data_ptr() % (4 * x_rows.element_size()) != 0:
         return None
     if check_l2_threshold and 2 * x.nbytes <= _device_l2_bytes(x.device):
