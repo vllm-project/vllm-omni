@@ -94,6 +94,7 @@ from vllm_omni.model_executor.models.gr00t.pipeline import GR00T_N1D7_PIPELINE
 from vllm_omni.model_executor.models.haru.pipeline import HARU_PIPELINE
 from vllm_omni.model_executor.models.higgs_audio_v2.pipeline import HIGGS_AUDIO_V2_PIPELINE
 from vllm_omni.model_executor.models.higgs_audio_v3.pipeline import HIGGS_AUDIO_V3_PIPELINE
+from vllm_omni.model_executor.models.higgs_stt_3.pipeline import HIGGS_STT_3_ASR_PIPELINE
 from vllm_omni.model_executor.models.hunyuan_image3.pipeline import (
     HUNYUAN_IMAGE3_AR_PIPELINE,
     HUNYUAN_IMAGE3_DIT_PIPELINE,
@@ -245,8 +246,10 @@ OMNI_PIPELINES: dict[str, PipelineConfig | PipelineResolverFunc] = {
     "Gr00tN1d7": GR00T_N1D7_PIPELINE,
     "gradium_phonon_tts": resolve_phonon_pipeline,
     "haru": HARU_PIPELINE,
+    "higgs_audio_3": HIGGS_STT_3_ASR_PIPELINE,
     "higgs_audio_v2": HIGGS_AUDIO_V2_PIPELINE,
     "higgs_multimodal_qwen3": HIGGS_AUDIO_V3_PIPELINE,
+    "higgs_stt_3_asr": HIGGS_STT_3_ASR_PIPELINE,
     "hunyuan_image3_ar": HUNYUAN_IMAGE3_AR_PIPELINE,
     "hunyuan_image3_dit": HUNYUAN_IMAGE3_DIT_PIPELINE,
     "hunyuan_image_3_moe": HUNYUAN_IMAGE3_PIPELINE,

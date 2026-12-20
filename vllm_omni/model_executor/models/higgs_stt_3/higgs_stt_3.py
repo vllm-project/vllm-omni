@@ -1,0 +1,563 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+"""Higgs STT 3 (``bosonai/higgs-audio-v3-stt``) ASR model for vLLM-Omni.
+
+Architecture (2.68B / 8.91B):
+- ``audio_tower``: Whisper-Large-v3 encoder (128 mel bins, 32 layers, 1280 dim)
+  followed by ``AvgPool1d(kernel_size=2, stride=2)`` (25 Hz).
+- ``audio_encoder_proj``: depthwise temporal downsample Conv1d (stride 2 → 12.5 Hz)
+  + 2-layer ReLU MLP (``1280 → 2048 → llm_hidden_size``).
+- ``language_model``: upstream vLLM ``Qwen3ForCausalLM`` (reused per MODEL-INV-003).
+"""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Iterable, Mapping, Sequence
+from typing import Any, TypedDict
+
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from transformers import BatchFeature
+from vllm.config import VllmConfig
+from vllm.model_executor.models.interfaces import SupportsMultiModal, SupportsPP
+from vllm.model_executor.models.utils import (
+    AutoWeightsLoader,
+    _merge_multimodal_embeddings,
+    init_vllm_registered_model,
+    maybe_prefix,
+)
+from vllm.multimodal import MULTIMODAL_REGISTRY
+from vllm.multimodal.inputs import MultiModalDataDict, MultiModalFieldConfig, MultiModalKwargsItems, NestedTensors
+from vllm.multimodal.parse import AudioProcessorItems, MultiModalDataItems, MultiModalDataParser
+from vllm.multimodal.processing import (
+    BaseDummyInputsBuilder,
+    BaseMultiModalProcessor,
+    BaseProcessingInfo,
+    PromptReplacement,
+    PromptUpdate,
+    PromptUpdateDetails,
+)
+from vllm.sequence import IntermediateTensors
+
+from vllm_omni.model_executor.models.output_templates import OmniOutput
+from vllm_omni.transformers_utils.configs.higgs_stt_3 import (
+    HiggsAudio3Config,
+    HiggsAudioEncoderConfig,
+)
+
+DEFAULT_ASR_PROMPT = "Transcribe the speech. Output only the spoken words in lowercase with no punctuation."
+
+_UNUSED_STT_WEIGHT_NAMES = frozenset(
+    {
+        "audio_codebook_embeddings.weight",
+        "audio_decoder_proj.audio_lm_head.weight",
+    }
+)
+
+
+def split_audio_chunks(
+    audio: np.ndarray,
+    *,
+    sampling_rate: int = 16000,
+    chunk_size_seconds: float = 4.0,
+) -> list[np.ndarray]:
+    """Split a 1D waveform into contiguous ``chunk_size_seconds`` segments.
+
+    ``bosonai/higgs-audio-v3-stt`` resets Whisper positional embeddings every
+    ``chunk_size_seconds`` (4.0 s = 64,000 samples at 16 kHz) and concatenates
+    the resulting projected chunk embeddings in order.
+    """
+    audio_1d = np.asarray(audio, dtype=np.float32)
+    chunk_samples = int(round(chunk_size_seconds * sampling_rate))
+    if chunk_samples <= 0 or len(audio_1d) <= chunk_samples:
+        return [audio_1d]
+    return [audio_1d[start : start + chunk_samples] for start in range(0, len(audio_1d), chunk_samples)]
+
+
+def get_audio_output_length(
+    mel_length: int,
+    *,
+    projector_type: str = "mlp",
+    projector_temporal_downsample: int = 2,
+) -> int:
+    """Compute the exact number of ``<|AUDIO|>`` tokens produced for ``mel_length`` mel frames.
+
+    Mirrors ``HiggsAudioEncoder._get_feat_extract_output_lengths`` followed by
+    ``HiggsAudioFeatureProjector.downsample_lengths`` from upstream
+    ``bosonai/higgs-audio-v3-stt``.
+    """
+    post_conv = (mel_length - 1) // 2 + 1
+    post_pool = (post_conv - 2) // 2 + 1
+    if projector_type == "linear" or projector_temporal_downsample == 1:
+        return post_pool
+    if projector_temporal_downsample in (2, 4):
+        return (post_pool - 1) // projector_temporal_downsample + 1
+    raise ValueError(f"Unsupported projector_temporal_downsample: {projector_temporal_downsample}")
+
+
+def build_asr_prompt(
+    user_prompt: str | None = None,
+    *,
+    language: str | None = None,
+    enable_thinking: bool = False,
+) -> str:
+    """Build a Qwen ChatML ASR prompt matching Boson's ``transcribe.py``."""
+    if user_prompt is None:
+        if language:
+            user_prompt = (
+                f"Transcribe the {language} speech. Output only the spoken words in lowercase with no punctuation."
+            )
+        else:
+            user_prompt = DEFAULT_ASR_PROMPT
+    prompt = f"<|im_start|>user\n{user_prompt}<|audio_bos|><|AUDIO|><|audio_eos|><|im_end|>\n<|im_start|>assistant\n"
+    if not enable_thinking:
+        prompt += "<think>\n\n</think>\n\n"
+    return prompt
+
+
+def remap_higgs_stt_3_weight_name(name: str) -> str | None:
+    """Map an upstream ``bosonai/higgs-audio-v3-stt`` tensor name to ``HiggsAudio3Model``.
+
+    Returns ``None`` for the two unused 1-codebook TTS stub tensors present in
+    the upstream checkpoint.
+    """
+    if name in _UNUSED_STT_WEIGHT_NAMES:
+        return None
+    if name.startswith("audio_decoder_proj.text_lm_head."):
+        suffix = name[len("audio_decoder_proj.text_lm_head.") :]
+        return f"language_model.lm_head.{suffix}"
+    if name.startswith(("embed_tokens.", "layers.", "norm.")):
+        return f"language_model.model.{name}"
+    if name.startswith(("audio_tower.", "audio_encoder_proj.")):
+        return name
+    return name
+
+
+# ---------------------------------------------------------------------------
+# Whisper-Large-v3 Audio Encoder (audio_tower)
+# ---------------------------------------------------------------------------
+
+
+class HiggsAudioAttention(nn.Module):
+    """Multi-head self-attention matching Whisper's ``q_proj/k_proj/v_proj/out_proj`` layout."""
+
+    def __init__(self, embed_dim: int, num_heads: int) -> None:
+        super().__init__()
+        self.embed_dim = embed_dim
+        self.num_heads = num_heads
+        self.head_dim = embed_dim // num_heads
+        if self.head_dim * num_heads != embed_dim:
+            raise ValueError(f"embed_dim ({embed_dim}) must be divisible by num_heads ({num_heads})")
+        self.q_proj = nn.Linear(embed_dim, embed_dim, bias=True)
+        self.k_proj = nn.Linear(embed_dim, embed_dim, bias=False)
+        self.v_proj = nn.Linear(embed_dim, embed_dim, bias=True)
+        self.out_proj = nn.Linear(embed_dim, embed_dim, bias=True)
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        attention_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        bsz, seq_len, _ = hidden_states.shape
+        q = self.q_proj(hidden_states).view(bsz, seq_len, self.num_heads, self.head_dim).transpose(1, 2)
+        k = self.k_proj(hidden_states).view(bsz, seq_len, self.num_heads, self.head_dim).transpose(1, 2)
+        v = self.v_proj(hidden_states).view(bsz, seq_len, self.num_heads, self.head_dim).transpose(1, 2)
+        attn_out = F.scaled_dot_product_attention(q, k, v, attn_mask=attention_mask, is_causal=False)
+        attn_out = attn_out.transpose(1, 2).contiguous().view(bsz, seq_len, self.embed_dim)
+        return self.out_proj(attn_out)
+
+
+class HiggsAudioEncoderLayer(nn.Module):
+    """Pre-norm Whisper encoder transformer block."""
+
+    def __init__(self, config: HiggsAudioEncoderConfig) -> None:
+        super().__init__()
+        self.embed_dim = config.d_model
+        self.self_attn = HiggsAudioAttention(self.embed_dim, config.encoder_attention_heads)
+        self.self_attn_layer_norm = nn.LayerNorm(self.embed_dim)
+        self.fc1 = nn.Linear(self.embed_dim, config.encoder_ffn_dim)
+        self.fc2 = nn.Linear(config.encoder_ffn_dim, self.embed_dim)
+        self.final_layer_norm = nn.LayerNorm(self.embed_dim)
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        attention_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        residual = hidden_states
+        hidden_states = self.self_attn_layer_norm(hidden_states)
+        hidden_states = self.self_attn(hidden_states, attention_mask=attention_mask)
+        hidden_states = residual + hidden_states
+
+        residual = hidden_states
+        hidden_states = self.final_layer_norm(hidden_states)
+        hidden_states = F.gelu(self.fc1(hidden_states))
+        hidden_states = self.fc2(hidden_states)
+        return residual + hidden_states
+
+
+class HiggsAudioEncoder(nn.Module):
+    """Whisper-Large-v3 encoder with trailing 2× average pooling (25 Hz)."""
+
+    def __init__(self, config: HiggsAudioEncoderConfig) -> None:
+        super().__init__()
+        self.config = config
+        self.embed_scale = math.sqrt(config.d_model) if config.scale_embedding else 1.0
+        self.conv1 = nn.Conv1d(config.num_mel_bins, config.d_model, kernel_size=3, padding=1)
+        self.conv2 = nn.Conv1d(config.d_model, config.d_model, kernel_size=3, stride=2, padding=1)
+        self.embed_positions = nn.Embedding(config.max_source_positions, config.d_model)
+        self.layers = nn.ModuleList([HiggsAudioEncoderLayer(config) for _ in range(config.encoder_layers)])
+        self.layer_norm = nn.LayerNorm(config.d_model)
+        self.avg_pooler = nn.AvgPool1d(kernel_size=2, stride=2)
+
+    def forward(
+        self,
+        input_features: torch.Tensor,
+        attention_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        # input_features: (B, n_mels, T_mel)
+        x = F.gelu(self.conv1(input_features))
+        x = F.gelu(self.conv2(x))
+        x = x.permute(0, 2, 1)  # (B, T_enc, d_model)
+
+        seq_len = x.shape[1]
+        embed_pos = self.embed_positions.weight[:seq_len]
+        x = x * self.embed_scale + embed_pos.to(dtype=x.dtype, device=x.device)
+
+        for layer in self.layers:
+            x = layer(x, attention_mask=attention_mask)
+
+        x = x.permute(0, 2, 1)  # (B, d_model, T_enc)
+        x = self.avg_pooler(x)  # (B, d_model, T_pool)
+        x = x.permute(0, 2, 1)
+        return self.layer_norm(x).contiguous()
+
+
+# ---------------------------------------------------------------------------
+# Audio Feature Projector (audio_encoder_proj)
+# ---------------------------------------------------------------------------
+
+
+class HiggsAudioFeatureProjector(nn.Module):
+    """Maps 25 Hz Whisper encoder features to LLM hidden states (12.5 Hz when stride=2)."""
+
+    def __init__(self, config: HiggsAudio3Config) -> None:
+        super().__init__()
+        audio_dim = config.audio_encoder_config.d_model
+        llm_hidden_dim = config.text_config.hidden_size
+        self.stride = int(getattr(config, "projector_temporal_downsample", 1))
+        self.projector_type = getattr(config, "projector_type", "linear")
+        if self.projector_type == "linear":
+            if self.stride != 1:
+                raise ValueError("Temporal downsample is not supported for linear projector.")
+            self.linear = nn.Linear(audio_dim, llm_hidden_dim, bias=True)
+        else:
+            if self.stride == 1:
+                self.temporal: nn.Module = nn.Identity()
+            elif self.stride == 2:
+                self.temporal = nn.Conv1d(audio_dim, audio_dim, 3, 2, padding=1, groups=audio_dim, bias=True)
+            elif self.stride == 4:
+                self.temporal = nn.Sequential(
+                    nn.Conv1d(audio_dim, audio_dim, 3, 2, padding=1, groups=audio_dim, bias=True),
+                    nn.Conv1d(audio_dim, audio_dim, 3, 2, padding=1, groups=audio_dim, bias=True),
+                )
+            else:
+                raise ValueError(f"Unsupported projector_temporal_downsample stride: {self.stride}")
+            self.linear1 = nn.Linear(audio_dim, 2048, bias=True)
+            self.relu = nn.ReLU()
+            self.linear2 = nn.Linear(2048, llm_hidden_dim, bias=True)
+
+    def forward(self, audio_features: torch.Tensor) -> torch.Tensor:
+        if self.projector_type == "linear":
+            return self.linear(audio_features)
+        x = audio_features
+        if self.stride > 1:
+            x = self.temporal(x.permute(0, 2, 1)).permute(0, 2, 1)
+        return self.linear2(self.relu(self.linear1(x)))
+
+
+# ---------------------------------------------------------------------------
+# Multimodal Processor
+# ---------------------------------------------------------------------------
+
+
+class HiggsSTT3AudioInputs(TypedDict):
+    input_features: torch.Tensor
+    feature_attention_mask: torch.Tensor
+
+
+class HiggsSTT3ProcessingInfo(BaseProcessingInfo):
+    def get_hf_config(self) -> HiggsAudio3Config:
+        return self.ctx.get_hf_config(HiggsAudio3Config)
+
+    def get_feature_extractor(self):
+        from transformers import WhisperFeatureExtractor
+
+        cfg = self.get_hf_config()
+        return WhisperFeatureExtractor(
+            feature_size=cfg.audio_encoder_config.num_mel_bins,
+            sampling_rate=16000,
+            hop_length=160,
+            chunk_length=30,
+            n_fft=400,
+        )
+
+    def get_supported_mm_limits(self) -> Mapping[str, int | None]:
+        return {"audio": None}
+
+
+class HiggsSTT3DummyInputsBuilder(BaseDummyInputsBuilder[HiggsSTT3ProcessingInfo]):
+    def get_dummy_text(self, mm_counts: Mapping[str, int]) -> str:
+        num_audios = mm_counts.get("audio", 0)
+        return "".join(["<|audio_bos|><|AUDIO|><|audio_eos|>"] * num_audios)
+
+    def get_dummy_mm_data(
+        self,
+        seq_len: int,
+        mm_counts: Mapping[str, int],
+        mm_options: Mapping[str, Any] | None = None,
+    ) -> MultiModalDataDict:
+        num_audios = mm_counts.get("audio", 0)
+        return {"audio": self._get_dummy_audios(length=16000 * 4, num_audios=num_audios)}
+
+
+class HiggsSTT3MultiModalProcessor(BaseMultiModalProcessor[HiggsSTT3ProcessingInfo]):
+    def _get_data_parser(self) -> MultiModalDataParser:
+        return MultiModalDataParser(target_sr=16000)
+
+    def _call_hf_processor(
+        self,
+        prompt: str,
+        mm_data: Mapping[str, object],
+        mm_kwargs: Mapping[str, object],
+        tok_kwargs: Mapping[str, object],
+    ) -> BatchFeature:
+        tokenizer = self.info.get_tokenizer()
+        text_outputs = tokenizer(prompt, add_special_tokens=False, return_tensors="pt")
+        audios = mm_data.get("audios")
+        if not audios:
+            return BatchFeature(data=dict(text_outputs))
+
+        cfg = self.info.get_hf_config()
+        fe = self.info.get_feature_extractor()
+        chunk_sec = float(getattr(cfg, "chunk_size_seconds", 4.0))
+        chunks: list[np.ndarray] = []
+        audio_num_chunks: list[int] = []
+        for a in audios:  # type: ignore[union-attr]
+            c = split_audio_chunks(np.asarray(a, dtype=np.float32), sampling_rate=16000, chunk_size_seconds=chunk_sec)
+            chunks.extend(c)
+            audio_num_chunks.append(len(c))
+        fe_out = fe(
+            chunks,
+            sampling_rate=16000,
+            padding=getattr(cfg, "encoder_padding_method", "longest"),
+            return_attention_mask=True,
+            return_tensors="pt",
+        )
+        data = dict(text_outputs)
+        data["input_features"] = fe_out["input_features"]
+        data["feature_attention_mask"] = fe_out["attention_mask"]
+        data["audio_num_chunks"] = torch.tensor(audio_num_chunks, dtype=torch.int32)
+        return BatchFeature(data=data)
+
+    def _get_mm_fields_config(
+        self,
+        hf_inputs: BatchFeature,
+        hf_processor_mm_kwargs: Mapping[str, object],
+    ) -> Mapping[str, MultiModalFieldConfig]:
+        audio_num_chunks = hf_inputs.get("audio_num_chunks")
+        if audio_num_chunks is not None:
+            chunk_counts = audio_num_chunks.tolist()
+            return {
+                "input_features": MultiModalFieldConfig.flat_from_sizes("audio", chunk_counts),
+                "feature_attention_mask": MultiModalFieldConfig.flat_from_sizes("audio", chunk_counts),
+                "audio_num_chunks": MultiModalFieldConfig.batched("audio"),
+            }
+        return {
+            "input_features": MultiModalFieldConfig.batched("audio"),
+            "feature_attention_mask": MultiModalFieldConfig.batched("audio"),
+        }
+
+    def _get_prompt_updates(
+        self,
+        mm_items: MultiModalDataItems,
+        hf_processor_mm_kwargs: Mapping[str, object],
+        out_mm_kwargs: MultiModalKwargsItems,
+    ) -> Sequence[PromptUpdate]:
+        cfg = self.info.get_hf_config()
+        audio_token_id = cfg.audio_in_token_idx
+        audio_items = mm_items.get_items("audio", AudioProcessorItems)
+        fe = self.info.get_feature_extractor()
+        chunk_sec = float(getattr(cfg, "chunk_size_seconds", 4.0))
+
+        def get_replacement(item_idx: int) -> PromptUpdateDetails[list[int]]:
+            audio = audio_items.get(item_idx)
+            audio_np = np.asarray(audio[0] if isinstance(audio, tuple) else audio, dtype=np.float32)
+            chunks = split_audio_chunks(audio_np, sampling_rate=16000, chunk_size_seconds=chunk_sec)
+            n_tokens = sum(
+                get_audio_output_length(
+                    max(1, len(c) // fe.hop_length),
+                    projector_type=cfg.projector_type,
+                    projector_temporal_downsample=cfg.projector_temporal_downsample,
+                )
+                for c in chunks
+            )
+            return PromptUpdateDetails.select_token_id([audio_token_id] * n_tokens, embed_token_id=audio_token_id)
+
+        return [
+            PromptReplacement(
+                modality="audio",
+                target=[audio_token_id],
+                replacement=get_replacement,
+            )
+        ]
+
+
+# ---------------------------------------------------------------------------
+# Main Model (HiggsAudio3Model)
+# ---------------------------------------------------------------------------
+
+
+@MULTIMODAL_REGISTRY.register_processor(
+    HiggsSTT3MultiModalProcessor,
+    info=HiggsSTT3ProcessingInfo,
+    dummy_inputs=HiggsSTT3DummyInputsBuilder,
+)
+class HiggsAudio3Model(nn.Module, SupportsMultiModal, SupportsPP):
+    """vLLM-Omni native implementation of ``bosonai/higgs-audio-v3-stt``."""
+
+    def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
+        super().__init__()
+        config: HiggsAudio3Config = vllm_config.model_config.hf_config
+        self.config = config
+        self.audio_in_token_idx = config.audio_in_token_idx
+
+        self.audio_tower = HiggsAudioEncoder(config.audio_encoder_config)
+        self.audio_encoder_proj = HiggsAudioFeatureProjector(config)
+        self.language_model = init_vllm_registered_model(
+            vllm_config=vllm_config,
+            hf_config=config.text_config,
+            prefix=maybe_prefix(prefix, "language_model"),
+            architectures=["Qwen3ForCausalLM"],
+        )
+
+    def _encode_audio(
+        self,
+        input_features: torch.Tensor,
+        feature_attention_mask: torch.Tensor,
+        audio_num_chunks: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, ...]:
+        batch_size, _, max_mel_len = input_features.shape
+        mel_lengths = feature_attention_mask.sum(dim=-1).to(dtype=torch.long)
+        post_conv_lengths = (mel_lengths - 1) // 2 + 1
+        max_enc_len = (max_mel_len - 1) // 2 + 1
+
+        seq_range = torch.arange(max_enc_len, device=input_features.device).unsqueeze(0).expand(batch_size, max_enc_len)
+        padding_mask = seq_range < post_conv_lengths.unsqueeze(1)
+        attn_mask = padding_mask[:, None, None, :].expand(batch_size, 1, max_enc_len, max_enc_len)
+
+        enc_out = self.audio_tower(input_features, attention_mask=attn_mask)
+        projected = self.audio_encoder_proj(enc_out)
+
+        out_lengths = [
+            min(
+                get_audio_output_length(
+                    int(m_len),
+                    projector_type=self.config.projector_type,
+                    projector_temporal_downsample=self.config.projector_temporal_downsample,
+                ),
+                projected.shape[1],
+            )
+            for m_len in mel_lengths.tolist()
+        ]
+        chunk_embeds = [projected[i, : out_lengths[i]] for i in range(batch_size)]
+        if audio_num_chunks is None:
+            return tuple(chunk_embeds)
+
+        grouped: list[torch.Tensor] = []
+        offset = 0
+        for n_chunks in audio_num_chunks.reshape(-1).tolist():
+            item_chunks = chunk_embeds[offset : offset + n_chunks]
+            grouped.append(item_chunks[0] if n_chunks == 1 else torch.cat(item_chunks, dim=0))
+            offset += n_chunks
+        return tuple(grouped)
+
+    def get_multimodal_embeddings(self, **kwargs: Any) -> NestedTensors | None:
+        input_features = kwargs.get("input_features")
+        feature_attention_mask = kwargs.get("feature_attention_mask")
+        audio_num_chunks = kwargs.get("audio_num_chunks")
+        if input_features is None or feature_attention_mask is None:
+            return None
+        if isinstance(input_features, (list, tuple)):
+            input_features = torch.cat(list(input_features), dim=0)
+        if isinstance(feature_attention_mask, (list, tuple)):
+            feature_attention_mask = torch.cat(list(feature_attention_mask), dim=0)
+        if isinstance(audio_num_chunks, (list, tuple)):
+            audio_num_chunks = torch.cat([c.reshape(-1) for c in audio_num_chunks], dim=0)
+        target_dtype = next(self.audio_tower.parameters()).dtype
+        return self._encode_audio(
+            input_features.to(dtype=target_dtype),
+            feature_attention_mask,
+            audio_num_chunks=audio_num_chunks,
+        )
+
+    def embed_multimodal(self, **kwargs: Any) -> NestedTensors:
+        embeddings = self.get_multimodal_embeddings(**kwargs)
+        return [] if embeddings is None else embeddings
+
+    def get_input_embeddings(
+        self,
+        input_ids: torch.Tensor,
+        multimodal_embeddings: NestedTensors | None = None,
+    ) -> torch.Tensor:
+        inputs_embeds = self.language_model.embed_input_ids(input_ids)
+        if multimodal_embeddings is not None:
+            inputs_embeds = _merge_multimodal_embeddings(
+                input_ids,
+                inputs_embeds,
+                multimodal_embeddings,
+                self.audio_in_token_idx,
+            )
+        return inputs_embeds
+
+    def get_language_model(self) -> nn.Module:
+        return self.language_model
+
+    def forward(
+        self,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        intermediate_tensors: IntermediateTensors | None = None,
+        inputs_embeds: torch.Tensor | None = None,
+        **kwargs: Any,
+    ) -> OmniOutput:
+        if intermediate_tensors is not None:
+            inputs_embeds = None
+        elif inputs_embeds is None:
+            mm_embeds = self.get_multimodal_embeddings(**kwargs)
+            inputs_embeds = self.get_input_embeddings(input_ids, mm_embeds)
+            input_ids = None
+
+        hidden_states = self.language_model(
+            input_ids,
+            positions,
+            intermediate_tensors,
+            inputs_embeds=inputs_embeds,
+        )
+        return OmniOutput(text_hidden_states=hidden_states, multimodal_outputs={})
+
+    def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
+        return self.language_model.compute_logits(hidden_states)
+
+    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        def _remapped() -> Iterable[tuple[str, torch.Tensor]]:
+            for name, tensor in weights:
+                mapped = remap_higgs_stt_3_weight_name(name)
+                if mapped is not None:
+                    yield mapped, tensor
+
+        loader = AutoWeightsLoader(self)
+        return loader.load_weights(_remapped())

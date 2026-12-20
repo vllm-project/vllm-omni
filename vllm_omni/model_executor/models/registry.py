@@ -260,6 +260,12 @@ _OMNI_MODELS = {
         "higgs_audio_v3_code2wav",
         "HiggsAudioV3Code2WavForConditionalGeneration",
     ),
+    ## higgs-stt-3 (bosonai/higgs-audio-v3-stt)
+    "HiggsAudio3Model": (
+        "higgs_stt_3",
+        "higgs_stt_3",
+        "HiggsAudio3Model",
+    ),
     ## mimo_audio
     "MiMoAudioModel": (
         "mimo_audio",

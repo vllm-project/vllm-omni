@@ -1,0 +1,17 @@
+# Higgs STT 3 (bosonai/higgs-audio-v3-stt) standalone ASR deploy config.
+pipeline: higgs_stt_3_asr
+async_chunk: false
+enable_prefix_caching: false
+
+stages:
+  - stage_id: 0
+    devices: "0"
+    tensor_parallel_size: 1
+    max_num_seqs: 16
+    gpu_memory_utilization: 0.85
+    enforce_eager: false
+    async_scheduling: false
+    max_num_batched_tokens: 4096
+    default_sampling_params:
+      temperature: 0.0
+      max_tokens: 1024
