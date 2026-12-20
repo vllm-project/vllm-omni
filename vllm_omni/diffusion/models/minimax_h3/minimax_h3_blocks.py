@@ -938,6 +938,7 @@ class MiniMaxH3DiTBlock(nn.Module):
         attention_layout: int | None = None,
         pending_gate: tuple[torch.Tensor, torch.Tensor] | None = None,
         defer_gate: bool = False,
+        adaln_modulations: tuple[torch.Tensor, ...] | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
         """x: [T, H]; t_emb: [M, t_dim]; combined_indices: [T]
         (= inverse_indices * modality_num + token_tags.clamp(min=0)).
@@ -953,7 +954,7 @@ class MiniMaxH3DiTBlock(nn.Module):
             shift_mlp,
             scale_mlp,
             gate_mlp,
-        ) = self.adaln_proj(t_emb)
+        ) = self.adaln_proj(t_emb) if adaln_modulations is None else adaln_modulations
 
         if pending_gate is None:
             residual = x

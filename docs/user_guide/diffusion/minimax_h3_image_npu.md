@@ -34,6 +34,32 @@ To keep AdaLN weights resident, pass
 does not disable the projection cache. Explicitly enabling it with quantization,
 DiT offload or HSDP remains an error.
 
+## Optional resident TP2 AdaLN projection
+
+For native six-step text-to-image on two NPUs, set
+`minimax_h3_batch_adaln=true` in `additional_config` on **both** ranks.
+Use eager execution, TP2, SP1, DP1, unquantized resident BF16 DiT weights
+and `minimax_h3_adaln_cache=false` in `cache_config`. This option defaults
+to false. Disabling the cache also changes default AdaLN residency. Check
+that the weights fit before using this configuration. If the text encoder
+does not fit alongside the DiT, only offload text encoder layers with
+`--diffusion-offload-config '{"mode":"layer","components":["text_encoder"]}'`.
+
+Each rank votes before the first batched projection. A request needs one
+timestep row per step and no reference images. DiT forward hooks, startup LoRA,
+LoRA wrappers on timestep or AdaLN projections, DiT or module offloading,
+compilation, or over 128 MiB of retained block outputs select
+the usual path. The limit covers projection outputs only, excluding weights, live
+embeddings, temporary buffers and communication workspace.
+
+The FP32 timestep embedder still runs once per step. Each block projects
+all six embeddings together and each step takes its own modulation views.
+The final head and sampler stay per step. No projection is reused between
+requests. Batching can change rounding. Compare both settings with the same
+resident configuration, seeds, dimensions, and prompts. Record output
+differences, quality, peak memory and synchronized end-to-end timings.
+Also compare with default cached inference on cold and warm requests.
+
 ## VAE options
 
 Pass these options through `--additional-config`:

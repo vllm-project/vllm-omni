@@ -20,7 +20,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from cache_dit import ForwardPattern
-from vllm.distributed import get_tensor_model_parallel_world_size
+from vllm.distributed import get_tensor_model_parallel_world_size, get_tp_group
 from vllm.logger import init_logger
 from vllm.lora.layers import BaseLayerWithLoRA
 from vllm.model_executor.layers.linear import (
@@ -89,10 +89,11 @@ class MiniMaxH3RefinedText:
 
 @dataclass(frozen=True, slots=True, eq=False)
 class MiniMaxH3AdalnStep:
-    """One step's immutable timestep embedding and its exact cache digest."""
+    """A timestep embedding with either an exact cache key or request-local block outputs."""
 
     embedding: torch.Tensor
-    digest: str
+    digest: str | None
+    block_modulations: tuple[tuple[torch.Tensor, ...], ...] = ()
 
 
 # Packed multi-request forwards require the attention backend to actually
@@ -1206,6 +1207,51 @@ class MiniMaxH3DiTModel(nn.Module):
                     parameter.missing_param_init = "error"
         self.vsa_gates_enabled = True
 
+    def batch_image_adaln(self, timesteps: tuple[torch.Tensor, ...]) -> tuple[MiniMaxH3AdalnStep, ...]:
+        """Vote before changing TP collective order. No rows survive the image request."""
+        if not timesteps:
+            return ()
+        eligible = (
+            not self.training
+            and not torch.is_grad_enabled()
+            and not torch.compiler.is_compiling()
+            and len(timesteps) == 6
+            and not self.adaln_cache.max_bytes
+            and not any(isinstance(layer, BaseLayerWithLoRA) for layer in self.time_embedder.modules())
+            and len(self.blocks) * len(timesteps) * self.arch.adaln_out_features * torch.bfloat16.itemsize
+            <= 128 * 1024**2
+            and all(t.shape == (1,) for t in timesteps)
+            and not self.adaln_cache._has_forward_hooks(self)
+            and all(
+                type(block) is MiniMaxH3DiTBlock
+                and type(block.adaln_proj) is MiniMaxH3AdalnProj
+                and isinstance(block.adaln_proj.linear, ColumnParallelLinear)
+                and not isinstance(block.adaln_proj.linear, BaseLayerWithLoRA)
+                and block.adaln_proj.linear.weight.dtype == torch.bfloat16
+                and block.adaln_proj.linear.weight.device == timesteps[0].device
+                for block in self.blocks
+            )
+        )
+        vote = torch.tensor([int(eligible)], device=timesteps[0].device, dtype=torch.int32)
+        if get_tp_group().all_reduce(vote).item() != 2:
+            return ()
+
+        check_request_cancellation()
+        embeddings = tuple(self.time_embedder(t) for t in timesteps)
+        rows = torch.cat(embeddings)
+        per_step: list[list[tuple[torch.Tensor, ...]]] = [[] for _ in embeddings]
+        for block in self.blocks:
+            check_request_cancellation()
+            projection = block.adaln_proj
+            outputs = projection(rows)
+            width = projection.modality_num
+            for step, values in enumerate(per_step):
+                values.append(tuple(out.narrow(0, step * width, width) for out in outputs))
+        return tuple(
+            MiniMaxH3AdalnStep(embedding, None, tuple(values))
+            for embedding, values in zip(embeddings, per_step, strict=True)
+        )
+
     def prefill_adaln_projections(self, timestep_groups: Iterable[torch.Tensor]) -> tuple[MiniMaxH3AdalnStep, ...]:
         """Fill missing projections and prepare exact cache inputs for an image request."""
         if (
@@ -2087,6 +2133,8 @@ class MiniMaxH3DiTModel(nn.Module):
         last_block = len(self.blocks) - 1
         handover = {}
         for block_index, block in enumerate(self.blocks):
+            if adaln_step is not None and adaln_step.block_modulations:
+                handover["adaln_modulations"] = adaln_step.block_modulations[block_index]
             defer_gate = block_index < last_block and block_index not in hints
             hidden = block(
                 hidden,

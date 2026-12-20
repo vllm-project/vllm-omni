@@ -210,6 +210,12 @@ conditioning tensors and unchanged weights, with a byte budget and TP-wide hit
 coordination. It has no model names, sampling schedules, projection layouts, or
 artifact formats built in. MiniMax-H3 is its first model integration.
 
+With the exact cache disabled, native MiniMax-H3-Image can opt into
+[request-local TP2 projection batching](../../../user_guide/diffusion/minimax_h3_image_npu.md#optional-resident-tp2-adaln-projection).
+This groups distinct timestep rows for resident BF16 blocks. It requires a
+rank-wide vote before changing collective order and never populates the exact
+cache. The grouped GEMM can round differently from single-row projection.
+
 Keep one cache per model instance and prepare each conditioning tensor once
 before its projections. For a leaf linear with fixed SiLU preprocessing:
 

@@ -52,9 +52,15 @@ from vllm_omni.diffusion.model_loader.diffusers_loader import DiffusersPipelineL
 from vllm_omni.diffusion.models.interface import SupportImageInput, SupportsComponentDiscovery
 from vllm_omni.diffusion.models.progress_bar import ProgressBarMixin
 from vllm_omni.diffusion.offloader import OffloadPlan
-from vllm_omni.diffusion.offloader.config import TEXT_ENCODER_COMPONENT
+from vllm_omni.diffusion.offloader.config import (
+    TEXT_ENCODER_COMPONENT,
+    OffloadMode,
+    offload_enabled,
+    resolve_offload,
+)
 from vllm_omni.diffusion.offloader.offload_plan import BackingKind
 from vllm_omni.diffusion.profiler.diffusion_pipeline_profiler import DiffusionPipelineProfilerMixin
+from vllm_omni.diffusion.weight_management.startup import is_unified
 from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
 from vllm_omni.errors import OmniClientError
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
@@ -443,12 +449,28 @@ class MiniMaxH3ImagePipeline(
                 raise ValueError(
                     "Text reuse requires native unquantized CUDA Flash TP1, TP2, or TP4 with USP1/DP1",
                 )
+        batch_adaln = additional.get("minimax_h3_batch_adaln", False)
+        if type(batch_adaln) is not bool:
+            raise ValueError("minimax_h3_batch_adaln must be a bool")
+        self._batch_adaln = (
+            batch_adaln
+            and current_omni_platform.is_npu()
+            and get_tensor_model_parallel_world_size() == 2
+            and parallel.sequence_parallel_size == parallel.data_parallel_size == 1
+            and od_config.enforce_eager
+            and transformer_quant_config is None
+            and not od_config.lora_path
+            and not self.transformer._diffusers_weights
+            and not self.transformer.adaln_cache.max_bytes
+            and not self.transformer.adaln_cache.offload_weights
+            and not additional.get("minimax_h3_file_backed_offload")
+            and _resident_adaln_allowed(od_config)
+            and not is_unified(od_config)
+        )
         self._online_adaln = self.transformer.adaln_cache.online_checkpoint
         independent = self.transformer.independently_managed_offload_paths()
         self._prefill_adaln = bool(independent) and get_tensor_model_parallel_world_size() == 1
         if retain:
-            from vllm_omni.diffusion.offloader.config import resolve_offload
-
             if not independent or resolve_offload(od_config).resident_layers <= 0:
                 raise ValueError("Retained cores need CPU AdaLN and resident DLO")
         pack_bf16 = additional.get("minimax_h3_dlo_pack_bf16", False)
@@ -814,8 +836,11 @@ class MiniMaxH3ImagePipeline(
         sigma_values = torch.tensor(sigmas, dtype=torch.float32, device=self.device)
         deltas = sigma_values[:-1] - sigma_values[1:]
         adaln_steps = ()
-        if (self._prefill_adaln or self._online_adaln) and not reference_isolation_enabled(self.od_config):
-            adaln_steps = self.transformer.prefill_adaln_projections(
+        batch_adaln = getattr(self, "_batch_adaln", False) and not grids and not n_cond and num_steps == 6
+        if (self._prefill_adaln or self._online_adaln or batch_adaln) and not reference_isolation_enabled(
+            self.od_config
+        ):
+            timesteps = (
                 branch.unique_step_timesteps(
                     t_video=1.0 - sigma,
                     t_audio=1.0 - sigma,
@@ -824,6 +849,10 @@ class MiniMaxH3ImagePipeline(
                 )[0]
                 for sigma in sigmas[:num_steps]
             )
+            if batch_adaln:
+                adaln_steps = self.transformer.batch_image_adaln(tuple(timesteps))
+            else:
+                adaln_steps = self.transformer.prefill_adaln_projections(timesteps)
         refined_text = None
         if self._reuse_refined_text:
             if self.training or torch.is_grad_enabled():
@@ -916,6 +945,13 @@ class MiniMaxH3ImagePipeline(
         # stall repeated native-4K requests on Rubin.
         pixels = pixels.cpu().permute(0, 2, 3, 1).contiguous()
         return DiffusionOutput(output=pixels)
+
+
+def _resident_adaln_allowed(od_config: OmniDiffusionConfig) -> bool:
+    if not offload_enabled(od_config):
+        return True
+    policy = resolve_offload(od_config).public
+    return policy is not None and policy.mode is OffloadMode.LAYER and policy.components == {TEXT_ENCODER_COMPONENT}
 
 
 __all__ = [
