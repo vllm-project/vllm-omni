@@ -1324,7 +1324,6 @@ vllm bench c3 --omni summarize \
   --dataset-path /path/to/C3
 ```
 
-
 ### SOVBench-O Benchmark
 
 SOVBench-O (`--dataset-name sovbench-o`) scores multiple-choice questions over
