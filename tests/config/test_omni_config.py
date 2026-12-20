@@ -1729,6 +1729,8 @@ def test_qwen3_omni_cuda_projects_one_replica_per_stage(monkeypatch, tmp_path, i
     structured = VllmOmniConfig.from_pipeline_config(pipeline, deploy_config_path=str(path))
     assert [s.yaml_runtime["devices"] for s in legacy] == ["0", "1", "0"]
     assert [s.runtime_config.devices for s in structured.stage_configs] == ["0", "1", "0"]
+    for stage in structured.stage_configs:
+        assert stage.runtime_config.env["PYTORCH_CUDA_ALLOC_CONF"] == "expandable_segments:True"
     assert legacy[0].yaml_engine_args["block_size"] == 16
     thinker_args = build_engine_args_dict_from_omni_stage_config(structured.stage_configs[0], model="test-model")
     assert thinker_args["block_size"] == 16
@@ -1828,6 +1830,7 @@ def test_qwen3_omni_default_keeps_throughput_settings_cuda_only(platform):
     expected = {"npu": ("2", 0.3), "xpu": ("4", 0.3)}.get(platform, ("1", 0.1))
     assert (deploy.stages[2].devices, deploy.stages[2].gpu_memory_utilization) == expected
     assert not deploy.cuda_mps
+    assert all("PYTORCH_CUDA_ALLOC_CONF" not in (s.env or {}) for s in deploy.stages)
     assert "codec_state_slots" not in extra
     assert not any(extra.get(flag) for flag in ("atomic_chunk_shm", "inline_short_text", "talker_compact_frames"))
     assert all("prefill_cudagraph_capture_token_sizes" not in (s.compilation_config or {}) for s in deploy.stages)
@@ -1859,6 +1862,8 @@ def test_qwen3_omni_derived_cuda_profiles_keep_codec_ramp(monkeypatch, profile):
         _qwen3_omni_pipeline(), deploy_config_path=str(path), cli_overrides={"model": "/checkpoint"}
     )
     stages = config.stage_configs
+    for stage in stages:
+        assert stage.runtime_config.env["PYTORCH_CUDA_ALLOC_CONF"] == "expandable_segments:True"
     transfer = load_omni_transfer_config_for_model("/checkpoint", str(path))
     spec = get_stage_connector_spec(transfer, 1, True, stage_config=stages[1], local_stages=stages)
     assert spec["extra"]["talker_first_audio"] is True
