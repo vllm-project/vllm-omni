@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
+import contextlib
 import inspect
 import os
 from multiprocessing.process import BaseProcess
@@ -130,3 +131,54 @@ def test_in_process_binding_restores_the_parent_environment(spawn_boundary, monk
     assert spawn_boundary[0]["binding"] == "--physcpubind=2 --membind=0"
     assert os.environ[numa_utils._NUMACTL_ARGS_ENV] == "--cpunodebind=1"
     assert os.environ[numa_utils._NUMACTL_PYTHON_EXECUTABLE_ENV] == "/parent/python"
+
+
+def test_startup_timing_identity_is_passed_to_children_without_frontend_env_mutation(mocker, monkeypatch):
+    monkeypatch.setenv("VLLM_STARTUP_TIMING_DIR", "/parent/timing")
+    captured = []
+
+    def make_process(**kwargs):
+        captured.append(kwargs)
+        process = mocker.Mock(spec=BaseProcess)
+        process.exitcode = None
+        process.start.return_value = None
+        return process
+
+    context = mocker.Mock()
+    context.get_start_method.return_value = "spawn"
+    context.Process.side_effect = make_process
+    mocker.patch.object(module, "get_mp_context", return_value=context)
+    mocker.patch.object(numa_utils, "configure_subprocess", return_value=contextlib.nullcontext())
+
+    config = VllmConfig.__new__(VllmConfig)
+    config.parallel_config = ParallelConfig(
+        tensor_parallel_size=1,
+        pipeline_parallel_size=1,
+        distributed_executor_backend="uni",
+        data_parallel_size=2,
+        numa_bind=False,
+        numa_bind_nodes=None,
+        numa_bind_cpus=None,
+    )
+    config.shutdown_timeout = 5.0
+    manager = module.StageEngineCoreProcManager(
+        local_engine_count=2,
+        start_index=10,
+        local_start_index=0,
+        vllm_config=config,
+        local_client=True,
+        handshake_address="ipc:///unused-test-handshake",
+        executor_class=UniProcExecutor,
+        log_stats=False,
+        omni_stage_id=4,
+        omni_replica_base_id=20,
+        omni_startup_timing_root="/run-1",
+    )
+    manager._finalizer.detach()
+
+    assert [item["kwargs"]["omni_startup_timing_root"] for item in captured] == ["/run-1", "/run-1"]
+    assert [item["kwargs"]["omni_stage_id"] for item in captured] == [4, 4]
+    assert [item["kwargs"]["omni_replica_id"] for item in captured] == [20, 21]
+    assert [item["kwargs"]["dp_rank"] for item in captured] == [10, 11]
+    assert len({item["kwargs"]["omni_startup_launch_id"] for item in captured}) == 2
+    assert os.environ["VLLM_STARTUP_TIMING_DIR"] == "/parent/timing"

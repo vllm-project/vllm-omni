@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import contextlib
 import threading
+import uuid
 import weakref
 from multiprocessing.process import BaseProcess
 from multiprocessing.queues import Queue
@@ -35,6 +36,7 @@ from vllm.v1.executor import Executor, UniProcExecutor
 from vllm.v1.utils import shutdown
 
 from vllm_omni.engine.stage_engine_core_proc import StageEngineCoreProc
+from vllm_omni.engine.startup_timing_config import get_startup_timing_root
 
 logger = init_logger(__name__)
 
@@ -77,6 +79,7 @@ class StageEngineCoreProcManager(CoreEngineProcManager):
         tensor_queue: Queue | None = None,
         omni_parallel_stage_init: bool = False,
         omni_handshake_timeout_s: float | None = None,
+        omni_startup_timing_root: str | None = None,
     ) -> None:
         # NOTE: we intentionally do not call ``super().__init__`` — the
         # parent's body hardcodes the wrong target. We re-implement it here
@@ -91,6 +94,10 @@ class StageEngineCoreProcManager(CoreEngineProcManager):
         self._request_shutdown_timeout = vllm_config.shutdown_timeout
 
         context = get_mp_context()
+        # Read the caller's root once. Per-stage/per-replica directories are
+        # derived in the child; the frontend never mutates this variable while
+        # other stages are being launched.
+        startup_timing_root = omni_startup_timing_root or get_startup_timing_root()
         common_kwargs: dict[str, object] = {
             "vllm_config": vllm_config,
             "local_client": local_client,
@@ -102,6 +109,7 @@ class StageEngineCoreProcManager(CoreEngineProcManager):
             "omni_stage_id": int(omni_stage_id),
             "omni_coordinator_address": omni_coordinator_address,
             "omni_parallel_stage_init": bool(omni_parallel_stage_init),
+            "omni_startup_timing_root": startup_timing_root,
         }
         if omni_handshake_timeout_s is not None:
             common_kwargs["omni_handshake_timeout_s"] = omni_handshake_timeout_s
@@ -126,6 +134,7 @@ class StageEngineCoreProcManager(CoreEngineProcManager):
             # pre-allocated a contiguous block starting at ``omni_replica_base_id``.
             omni_replica_id = omni_replica_base_id + index
 
+            launch_id = uuid.uuid4().hex
             local_dp_ranks.append(local_index)
             self.processes.append(
                 context.Process(
@@ -139,6 +148,7 @@ class StageEngineCoreProcManager(CoreEngineProcManager):
                         "dp_rank": global_index,
                         "local_dp_rank": local_index,
                         "omni_replica_id": omni_replica_id,
+                        "omni_startup_launch_id": launch_id,
                     },
                 )
             )
