@@ -166,15 +166,6 @@ if hasattr(os, "register_at_fork"):
     os.register_at_fork(after_in_child=_drop_png_pool_after_fork)
 
 
-def _parallel_ranges(fn, total: int) -> None:
-    """Run ``fn(start, stop)`` over ``total`` items split across the pool (numpy
-    copies and zlib checksums release the GIL)."""
-    if total <= 0:
-        return
-    step = -(-total // _PNG_THREADS)
-    list(_png_pool().map(lambda index: fn(index * step, min(total, (index + 1) * step)), range(-(-total // step))))
-
-
 def _encode_rgb_png_single_idat(image: PIL.Image.Image, stream_size: int) -> memoryview:
     width, height = image.size
     # The raw encoder zero-pads each row to this stride. Prefix a zero and
@@ -228,34 +219,33 @@ def _adler32_combine(adler1: int, adler2: int, len2: int) -> int:
     return (sum2 << 16) | sum1
 
 
-def encode_png_fast_deflate(image: PIL.Image.Image) -> bytes:
+def encode_png_fast_deflate(image: PIL.Image.Image) -> memoryview:
     """Encode an 8-bit L/RGB/RGBA image as a parallel level-1 lossless PNG.
 
     Splits scanlines across the thread pool, applies PNG Sub filtering
-    (RFC 2083 filter type 1), compresses each strip independently via raw
-    deflate (``wbits=-15``, ``Z_SYNC_FLUSH`` / ``Z_FINISH``), merges strip
-    Adler-32 checksums in O(1) via :func:`_adler32_combine`, and emits
-    multi-IDAT chunks with parallel CRC-32 checksums. Decodes bit-exact to
-    the original pixels with any standard PNG decoder.
+    (RFC 2083 filter type 1) per strip without retaining a full-image filtered
+    copy, compresses each strip independently via raw deflate (``wbits=-15``,
+    ``Z_SYNC_FLUSH`` / ``Z_FINISH``), merges strip Adler-32 checksums in O(1)
+    via :func:`_adler32_combine`, and writes multi-IDAT chunks directly into a
+    single preallocated output buffer with parallel CRC-32 checksums.
     """
     color_type, channels = _UNCOMPRESSED_PNG_MODES[image.mode]
     width, height = image.size
     if width <= 0 or height <= 0:
         with io.BytesIO() as buffer:
             image.save(buffer, format="PNG", compress_level=1)
-            return buffer.getvalue()
+            return memoryview(buffer.getvalue())
 
     pixels = np.asarray(image, dtype=np.uint8).reshape(height, width * channels)
-    raw = np.empty((height, 1 + width * channels), dtype=np.uint8)
-    n_threads = 1 if raw.size <= 256 * 1024 else max(1, min(_PNG_THREADS, height))
+    scan_bytes = 1 + width * channels
+    n_threads = 1 if height * scan_bytes <= 256 * 1024 else max(1, min(_PNG_THREADS, height))
     step_h = -(-height // n_threads)
     ranges = [(i * step_h, min(height, (i + 1) * step_h)) for i in range(-(-height // step_h))]
     n_parts = len(ranges)
 
-    def _encode_strip(idx_bounds: tuple[int, tuple[int, int]]) -> tuple[bytes, int, int]:
-        idx, (r0, r1) = idx_bounds
-        sub = pixels[r0:r1]
-        dst = raw[r0:r1]
+    def _encode_strip(args: tuple[int, np.ndarray]) -> tuple[bytes, int, int]:
+        idx, sub = args
+        dst = np.empty((sub.shape[0], scan_bytes), dtype=np.uint8)
         dst[:, 0] = 1
         dst[:, 1 : 1 + channels] = sub[:, :channels]
         if width > 1:
@@ -267,34 +257,60 @@ def encode_png_fast_deflate(image: PIL.Image.Image) -> bytes:
         comp = compressor.compress(mv) + compressor.flush(flush_mode)
         return comp, adler_part, mv.nbytes
 
+    strip_args = [(i, pixels[r0:r1]) for i, (r0, r1) in enumerate(ranges)]
     if n_parts == 1:
-        parts = [_encode_strip((0, ranges[0]))]
+        parts = [_encode_strip(strip_args[0])]
     else:
-        parts = list(_png_pool().map(_encode_strip, enumerate(ranges)))
+        parts = list(_png_pool().map(_encode_strip, strip_args))
+    del strip_args, pixels
+
     adler = parts[0][1]
     for _, adler_next, length_next in parts[1:]:
         adler = _adler32_combine(adler, adler_next, length_next)
     adler &= 0xFFFFFFFF
+    compressed: list[bytes] = [p[0] for p in parts]
+    del parts
 
     ihdr = struct.pack(">IIBBBBB", width, height, 8, color_type, 0, 0, 0)
     head = b"\x89PNG\r\n\x1a\n" + _png_chunk(b"IHDR", ihdr)
     end = _png_chunk(b"IEND", b"")
     idat_crc0 = zlib.crc32(b"IDAT")
 
-    def _make_idat(idx_payload: tuple[int, bytes]) -> bytes:
-        idx, payload = idx_payload
-        if idx == 0:
-            payload = b"\x78\x01" + payload
-        if idx == n_parts - 1:
-            payload = payload + struct.pack(">I", adler)
-        crc = zlib.crc32(payload, idat_crc0) & 0xFFFFFFFF
-        return struct.pack(">I", len(payload)) + b"IDAT" + payload + struct.pack(">I", crc)
+    chunk_specs: list[tuple[int, int, int, bool, bool]] = []
+    offset = len(head)
+    for idx, comp in enumerate(compressed):
+        has_hdr = idx == 0
+        has_trl = idx == n_parts - 1
+        plen = (2 if has_hdr else 0) + len(comp) + (4 if has_trl else 0)
+        chunk_specs.append((idx, offset, plen, has_hdr, has_trl))
+        offset += 8 + plen + 4
+
+    output = np.empty(offset + len(end), dtype=np.uint8)
+    out_mv = output.data.cast("B")
+    out_mv[: len(head)] = head
+    out_mv[offset:] = end
+
+    def _write_idat(spec: tuple[int, int, int, bool, bool]) -> None:
+        idx, off, plen, has_hdr, has_trl = spec
+        comp = compressed[idx]
+        compressed[idx] = b""
+        struct.pack_into(">I4s", out_mv, off, plen, b"IDAT")
+        pos = off + 8
+        if has_hdr:
+            out_mv[pos : pos + 2] = b"\x78\x01"
+            pos += 2
+        out_mv[pos : pos + len(comp)] = comp
+        pos += len(comp)
+        if has_trl:
+            struct.pack_into(">I", out_mv, pos, adler)
+        crc = zlib.crc32(out_mv[off + 8 : off + 8 + plen], idat_crc0) & 0xFFFFFFFF
+        struct.pack_into(">I", out_mv, off + 8 + plen, crc)
 
     if n_parts == 1:
-        idats = [_make_idat((0, parts[0][0]))]
+        _write_idat(chunk_specs[0])
     else:
-        idats = list(_png_pool().map(_make_idat, [(i, parts[i][0]) for i in range(n_parts)]))
-    return b"".join([head, *idats, end])
+        list(_png_pool().map(_write_idat, chunk_specs))
+    return out_mv
 
 
 def encode_png_uncompressed(image: PIL.Image.Image) -> memoryview:
@@ -324,21 +340,24 @@ def encode_png_uncompressed(image: PIL.Image.Image) -> memoryview:
     step_h = max(1, -(-height // n_threads))
     h_ranges = [(i * step_h, min(height, (i + 1) * step_h)) for i in range(-(-height // step_h))]
 
-    def fill_and_adler(bounds: tuple[int, int]) -> tuple[int, int]:
-        start, stop = bounds
+    def fill_and_adler(args: tuple[int, int, np.ndarray]) -> tuple[int, int]:
+        start, stop, sub = args
         raw[start:stop, 0] = 0
-        raw[start:stop, 1:] = pixels[start:stop]
+        raw[start:stop, 1:] = sub
         part = raw[start:stop].reshape(-1)
         return zlib.adler32(memoryview(part), 1), part.size
 
     if h_ranges:
-        part_adlers = list(pool.map(fill_and_adler, h_ranges))
+        fill_args = [(s, e, pixels[s:e]) for s, e in h_ranges]
+        part_adlers = list(pool.map(fill_and_adler, fill_args))
+        del fill_args
         adler = part_adlers[0][0]
         for a2, l2 in part_adlers[1:]:
             adler = _adler32_combine(adler, a2, l2)
         adler &= 0xFFFFFFFF
     else:
         adler = 1
+    del pixels
 
     raw_flat = raw.reshape(-1)
     size = raw_flat.size
