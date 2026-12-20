@@ -2373,53 +2373,55 @@ class StagePool:
         return False
 
     async def _process_watermark_outputs(self, outputs: list[Any]) -> set[str]:
-        """Watermark outputs off-loop while serializing state access.
+        """Watermark in place, removing retired outputs and their strict-mode failures.
 
-        Returns the request ids that must fail because their outputs could not be
-        watermarked in strict mode. If we aren't running in strict mode, return the
-        empty set, since we'll just keep the unwatermarked outputs.
-
-        Outputs are filtered again once the lock is held, so an output whose
-        request was retired while waiting cannot recreate its state. State
-        retired during the job is discarded before the lock is released.
+        A queued job may outlive its request while waiting for the lock. Check
+        ownership before touching the encoder and again before delivering the
+        batch, including any unwatermarked siblings that waited with it.
         """
         if not self._watermarkers:
             return set()
-        pending = [
-            (output, self._request_workers.get(output.request_id))
-            for output in outputs
-            if self._should_watermark(output.request_id)
-        ]
+        pending = [output for output in outputs if self._should_watermark(output.request_id)]
         if not pending:
             return set()
+        owners = {output.request_id: self._request_workers.get(output.request_id) for output in outputs}
+
+        def current(request_id: str) -> bool:
+            return self._request_workers.get(request_id) is owners[request_id]
+
         async with self._watermark_lock:
-            current = [
-                output
-                for output, owner in pending
-                if self._request_workers.get(output.request_id) is owner and self._should_watermark(output.request_id)
-            ]
-            if not current:
-                return set()
-            worker = asyncio.create_task(asyncio.to_thread(watermark_outputs, current, self._watermarkers))
-            try:
-                failed = await asyncio.shield(worker)
-            except asyncio.CancelledError:
-                await worker
-                raise
-            finally:
-                self._discard_retired_watermark_state()
-        return failed if self._strict_watermarking else set()
+            pending = [output for output in pending if current(output.request_id)]
+            failed = await self._run_watermark_job(pending) if pending else set()
+        outputs[:] = [output for output in outputs if current(output.request_id)]
+        return {rid for rid in failed if current(rid)} if self._strict_watermarking else set()
+
+    async def _run_watermark_job(self, outputs: list[Any]) -> set[str]:
+        """Keep the lock until the offloaded work finishes, even across repeated cancellation."""
+        worker = asyncio.create_task(asyncio.to_thread(watermark_outputs, outputs, self._watermarkers))
+        cancelled = None
+        try:
+            while not worker.done():
+                try:
+                    await asyncio.shield(worker)
+                except asyncio.CancelledError as exc:
+                    cancelled = exc
+        finally:
+            self._discard_retired_watermark_state()
+        if cancelled is not None:
+            raise cancelled
+        return worker.result()
 
     @staticmethod
     def _watermark_error_output(request_id: str) -> OmniRequestOutput:
         """Build the terminal error output for a request that failed strict watermarking."""
         return OmniRequestOutput.from_error(request_id, "Failed to watermark output")
 
-    async def process_diffusion_output(self, output: OmniRequestOutput) -> OmniRequestOutput:
-        """Watermark one diffusion output without blocking the event loop."""
-        if await self._process_watermark_outputs([output]):
+    async def process_diffusion_output(self, output: OmniRequestOutput) -> OmniRequestOutput | None:
+        """Watermark one diffusion output, dropping it if its request was retired."""
+        batch = [output]
+        if await self._process_watermark_outputs(batch):
             return self._watermark_error_output(output.request_id)
-        return output
+        return output if batch else None
 
     def _discard_watermark_state(self, request_ids: list[str]) -> None:
         """Discard retained watermark state for the given requests."""

@@ -126,7 +126,8 @@ class NativeOutputPort:
         pool = self.stage_pools[stage_id]
         try:
             output = await pool.process_diffusion_output(output)
-            pool.record_output_timestamps([output])
+            if output is not None:
+                pool.record_output_timestamps([output])
         except Exception as exc:
             return exc
         return output

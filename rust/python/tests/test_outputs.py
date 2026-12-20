@@ -156,7 +156,7 @@ class Pool:
         return item
 
     async def process_diffusion_output(self, output):
-        return f"p:{output}"
+        return None if output == "retired" else f"p:{output}"
 
     def record_output_timestamps(self, outputs):
         self.timestamps.extend(outputs)
@@ -288,6 +288,16 @@ def test_poll_mode_routes_before_finishing_and_paces_idle_cycles(port):
     assert host.stage_pools[0].timestamps == ["p:img"]
     assert host._orch_monitor.notes == [False, True, True]
     assert host.sleeps == [0.0, 0.001, 0.001]
+
+
+@pytest.mark.parametrize("event_driven,python", [(False, False), (True, False), (True, True)])
+def test_retired_diffusion_output_is_consumed_without_routing(port, event_driven, python):
+    host = make_host(port, [("diffusion", [0])], event_driven=event_driven, stop_after=2, python=python)
+    host.stage_pools[0].items[0].extend(["retired", "live"])
+    drive(host)
+    assert host.stage_pools[0].timestamps == ["p:live"]
+    assert host._orch_monitor.notes == [False, False]
+    assert [item for item in host.log if item[0] == "route"] == [("route", 0, 0, ["p:live"])]
 
 
 def test_poll_mode_evicts_dead_replica_and_keeps_serving(port):

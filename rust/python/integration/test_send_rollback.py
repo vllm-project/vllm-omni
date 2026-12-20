@@ -54,6 +54,18 @@ class Gate:
         return await self._inner(*args, **kwargs)
 
 
+class RecordingProcessor(EntryProcessor):
+    """Record which registration consumes each raw output."""
+
+    def __init__(self):
+        super().__init__()
+        self.consumed = []
+
+    def process_outputs(self, outputs, *args, **kwargs):
+        self.consumed.extend(self.request_states[item.request_id] for item in outputs)
+        return super().process_outputs(outputs, *args, **kwargs)
+
+
 class HeldAudioWatermarker(turn._OffsetAudioWatermarker):
     """Hold an audio chunk inside the watermarker while the pool retires its worker."""
 
@@ -263,15 +275,16 @@ async def _reject_on_stale_client(pool, old_client, replacement, when):
         await asyncio.wait_for(task, 3)
 
 
-@pytest.mark.parametrize("offload", ["idle", "held", "cancelled"])
+@pytest.mark.parametrize("offload", ["idle", "held", "cancelled", "cancelled-twice"])
 @pytest.mark.parametrize("when", ["before-dispatch", "in-flight"])
 async def test_displacement_discards_watermark_state_across_readmission(when, offload):
     old_client, replacement = turn._audio_stage_client("llm"), turn._audio_stage_client("llm")
     marker = HeldAudioWatermarker()
-    processor = EntryProcessor()
+    processor = RecordingProcessor()
     pool = StagePool(0, old_client, output_processor=processor, watermarkers={"audio": marker})
     await pool.submit_initial(REQUEST_ID, _watermarked_state(), _request())
     await _emit_audio(pool)
+    original = processor.request_states[REQUEST_ID]
     previous = marker._request_states[REQUEST_ID]
 
     processing = None
@@ -283,8 +296,9 @@ async def test_displacement_discards_watermark_state_across_readmission(when, of
             assert await asyncio.to_thread(marker.entered.wait, 3)
             queued = asyncio.create_task(_emit_audio(pool))
             await asyncio.sleep(0)
-            if offload == "cancelled":
+            if offload.startswith("cancelled"):
                 processing.cancel()
+                await asyncio.sleep(0)
         await _reject_on_stale_client(pool, old_client, replacement, when)
         assert REQUEST_ID not in processor.request_states
         assert REQUEST_ID not in pool._request_watermarking
@@ -293,13 +307,16 @@ async def test_displacement_discards_watermark_state_across_readmission(when, of
             await pool.abort_requests([REQUEST_ID])
             assert REQUEST_ID not in marker._request_states
         else:
+            if offload == "cancelled-twice":
+                processing.cancel()
+                await asyncio.wait([processing], timeout=0.05)
             assert not processing.done()
         await pool.submit_initial(REQUEST_ID, _watermarked_state(), _request())
     finally:
         marker.release.set()
 
     if processing is not None:
-        if offload == "cancelled":
+        if offload.startswith("cancelled"):
             with pytest.raises(asyncio.CancelledError):
                 await asyncio.wait_for(processing, 3)
         else:
@@ -308,6 +325,9 @@ async def test_displacement_discards_watermark_state_across_readmission(when, of
     assert not marker.stalled
     assert REQUEST_ID not in marker._request_states
     await _emit_audio(pool)
+    assert len(processor.consumed) == 2
+    assert processor.consumed[0] is original
+    assert processor.consumed[1] is processor.request_states[REQUEST_ID] is not original
     assert marker._request_states[REQUEST_ID] is not previous
     assert marker.calls == (2 if offload == "idle" else 3)
     assert not replacement.abort_calls
@@ -327,3 +347,53 @@ async def test_displaced_initial_rollback_discards_watermark_state():
     await _settle(task, send, "rejected")
     assert REQUEST_ID not in marker._request_states
     assert not replacement.abort_calls
+
+
+async def test_retired_strict_failure_does_not_mask_live_sibling():
+    marker = HeldAudioWatermarker()
+    processor = RecordingProcessor()
+    pool = StagePool(
+        0,
+        turn._audio_stage_client("llm"),
+        output_processor=processor,
+        watermarkers={"audio": marker},
+        strict_watermarking=True,
+    )
+    for rid in (REQUEST_ID, "live"):
+        state = _state(rid)
+        state.sampling_params_list[0].watermarking = True
+        await pool.submit_initial(rid, state, _request(rid))
+    stale = OmniEngineCoreOutput(
+        request_id=REQUEST_ID, new_token_ids=[], multimodal_output={"model_outputs": torch.zeros(8)}
+    )
+    live = OmniEngineCoreOutput(
+        request_id="live", new_token_ids=[], multimodal_output={"model_outputs": torch.zeros(8), "sr": 24_000}
+    )
+    batch = OmniEngineCoreOutputs(outputs=[stale, live], timestamp=1.0)
+    marker.release.clear()
+    processing = asyncio.create_task(pool.process_llm_raw_outputs(0, batch))
+    try:
+        assert await asyncio.to_thread(marker.entered.wait, 3)
+        pool.release_binding(REQUEST_ID)
+        await pool.submit_initial(REQUEST_ID, _watermarked_state(), _request())
+    finally:
+        marker.release.set()
+    assert await asyncio.wait_for(processing, 3) == []
+    assert processor.consumed == [processor.request_states["live"]]
+    assert batch.outputs == [live]
+
+
+async def test_retired_diffusion_audio_is_dropped_before_delivery():
+    marker = HeldAudioWatermarker()
+    pool = StagePool(0, turn._audio_stage_client("diffusion"), watermarkers={"audio": marker}, strict_watermarking=True)
+    await pool.submit_initial(REQUEST_ID, _watermarked_state(), _request())
+    marker.release.clear()
+    output = turn._diffusion_audio_output(REQUEST_ID, 24_000)
+    processing = asyncio.create_task(pool.process_diffusion_output(output))
+    try:
+        assert await asyncio.to_thread(marker.entered.wait, 3)
+        pool.release_binding(REQUEST_ID)
+        await pool.submit_initial(REQUEST_ID, _watermarked_state(), _request())
+    finally:
+        marker.release.set()
+    assert await asyncio.wait_for(processing, 3) is None

@@ -560,6 +560,7 @@ impl<P> OutputLoop<P> {
                 self.processed(Batch::Diffusion { output })
             }
             (Wait::Starting { output }, Reply::Flag(false)) => Wait::ProcessingDiffusion { output },
+            (Wait::ProcessingDiffusion { .. }, Reply::Output(None)) => self.handled(),
             (Wait::ProcessingDiffusion { .. }, Reply::Output(Some(output))) => {
                 self.processed(Batch::Diffusion { output })
             }
