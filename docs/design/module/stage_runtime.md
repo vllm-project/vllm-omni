@@ -183,6 +183,12 @@ Numbers become append-only after normative promotion.
 
 ## Safe-change guide
 
+Head-owned distributed launches currently use spawn while the head holds
+reserved TCP route sockets. Direct fork for these launches is future work:
+it requires explicit socket ownership and inheritance handling before the
+head binds its frontend routes. Standalone local launches and independently
+started headless replicas retain their own multiprocessing policy.
+
 Exercise local and distributed startup, readiness, replica selection,
 affinity, membership changes, abort routing, process failure, draining, and
 repeated shutdown. Cross-stage policy changes belong in

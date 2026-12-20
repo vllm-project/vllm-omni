@@ -1643,6 +1643,8 @@ class DistStageRuntime(StageRuntime):
         self._coordinator_runtime: Any | None = None
         self._omni_dp_size_local = omni_dp_size_local
         self._stage_remote_factory_contexts: dict[int, StageRemoteFactoryContext] = {}
+        self._head_mp_method_before_spawn: str | None = None
+        self._head_mp_method_overridden = False
 
     def create_membership_controller(self) -> Any | None:
         if self._coordinator_runtime is None:
@@ -1733,6 +1735,14 @@ class DistStageRuntime(StageRuntime):
         self._start_omni_master_server(stage_plans)
         self._stage_remote_factory_contexts = self._capture_stage_factory_contexts(stage_plans)
 
+    def _enable_head_owned_spawn(self) -> None:
+        """Prevent head-owned reserved sockets from entering forked stages."""
+        if not self._head_mp_method_overridden:
+            self._head_mp_method_before_spawn = os.environ.get("VLLM_WORKER_MULTIPROC_METHOD")
+            os.environ["VLLM_WORKER_MULTIPROC_METHOD"] = "spawn"
+            self._head_mp_method_overridden = True
+            logger.info("[DistStageRuntime] Head-owned TCP reservations require spawn for local stage launches")
+
     def _cleanup_after_initialize_failure(self) -> None:
         super()._cleanup_after_initialize_failure()
         self._cleanup_distributed_infra()
@@ -1754,6 +1764,12 @@ class DistStageRuntime(StageRuntime):
             except Exception:
                 logger.warning("[DistStageRuntime] coordinator close failed", exc_info=True)
             self._coordinator_runtime = None
+        if self._head_mp_method_overridden:
+            if self._head_mp_method_before_spawn is None:
+                os.environ.pop("VLLM_WORKER_MULTIPROC_METHOD", None)
+            else:
+                os.environ["VLLM_WORKER_MULTIPROC_METHOD"] = self._head_mp_method_before_spawn
+            self._head_mp_method_overridden = False
 
     # ---- Distributed overrides ----
 
@@ -1817,6 +1833,12 @@ class DistStageRuntime(StageRuntime):
             raise ValueError(
                 "AsyncOmniEngine single_stage_mode requires both omni_master_address and omni_master_port to be set."
             )
+
+        # This head reserves TCP route sockets across local stage launches.
+        # Forked stage children inherit those sockets and can make the head's
+        # later bind fail with EADDRINUSE. Keep all head-owned launch paths,
+        # including the upstream CoreEngineProcManager path, on spawn.
+        self._enable_head_owned_spawn()
 
         from vllm_omni.distributed.omni_coordinator import OmniCoordinatorRuntime
 
