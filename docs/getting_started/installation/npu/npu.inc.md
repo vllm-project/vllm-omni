@@ -84,6 +84,9 @@ To install vLLM-Omni from the main branch, start with the published vLLM-Ascend
 | A5 | `quay.io/atlas-ci/vllm-ascend:v0.36.0rc0-a5` |
 | 310P (experimental) | `quay.io/atlas-ci/vllm-ascend:v0.36.0rc0-310p` |
 
+The installer upgrades vLLM to `0.36.0rc1` and updates three version checks in the
+installed Ascend plugin so RC1 uses the same KV cache and RoPE APIs as RC0.
+
 ```bash
 # Inside a container with matching vLLM and vLLM-Ascend, install Omni from source
 cd /vllm-workspace
