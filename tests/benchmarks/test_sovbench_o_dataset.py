@@ -588,7 +588,7 @@ def test_session_request_aggregates_per_turn_prompt_len(monkeypatch):
     )
 
     async def fake_chat_omni(rfi, client_session, pbar=None, mm_position="last"):
-        output = patch_mod.RequestFuncOutput()
+        output = patch_mod.MixRequestFuncOutput()  # the production per-turn carrier (has finish_reason)
         output.success = True
         output.prompt_len = 100 + int(rfi.output_len)  # distinct per-turn server usage
         output.output_tokens = int(rfi.output_len)
@@ -803,3 +803,48 @@ def test_prefix_frame_plan_constant_fps_boundary_rounds_to_merged_grid() -> None
         (1, 4),
         (1, 14),
     ]
+
+
+def test_session_request_collects_first_class_finish_reason(monkeypatch):
+    """The replay collects the first-class RequestFuncOutput.finish_reason per turn.
+
+    main promoted finish_reason to a RequestFuncOutput field; the SOVBench-O
+    replay history reads it instead of the PR's earlier custom attribute.
+    """
+    import asyncio
+
+    import vllm_omni.benchmarks.patch.patch as patch_mod
+
+    session = _parse_session(_session_item(), session_id=0)
+    assert session is not None
+    request = SOVBenchOSampleRequest(
+        prompt="x",
+        prompt_len=7,
+        expected_output_len=8,
+        sovbench_session=session,
+        sovbench_output_len=8,
+    )
+
+    async def fake_chat_omni(rfi, client_session, pbar=None, mm_position="last"):
+        output = patch_mod.MixRequestFuncOutput()
+        output.success = True
+        output.prompt_len = 10
+        output.output_tokens = int(rfi.output_len)
+        output.generated_text = "A"
+        output.finish_reason = "length"
+        return output
+
+    monkeypatch.setattr(patch_mod, "async_request_openai_chat_omni_completions", fake_chat_omni)
+
+    rfi = patch_mod.MixRequestFuncInput(
+        prompt="x",
+        api_url="http://127.0.0.1:1/v1/chat/completions",
+        prompt_len=7,
+        output_len=8,
+        model="m",
+    )
+    patch_mod._attach_sovbench_to_request_func_input(request, rfi)
+    output = asyncio.run(patch_mod.async_request_sovbench_o_completions(rfi, session=None))
+
+    assert output.success is True
+    assert session.turn_finish_reasons == ["length"] * session.num_turns
