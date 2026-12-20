@@ -73,11 +73,9 @@ JSONs and DFX Omni runner. The four-device layouts are AR TP2 plus DiT SP2
 (EP4, VAE patch4, image generation, concurrency 1/4).
 DiT uses `quantization_config: {method: int8, quantize_experts: true}` for
 online INT8 routed experts and supported dense linears. Unsupported wide
-linear shards retain the existing BF16 fallback. AR uses the structured
-`quantization_config: {moe: {weight: int8_per_channel_static}}` spec for
-routed experts; its dense linears remain BF16 because the AR online registry
-has no INT8 linear method. The diffusion shorthand must not be passed as
-the AR engine's `quantization` method on Ascend.
+linear shards retain the existing BF16 fallback. HunyuanImage3 AR uses
+`quantization_config: {moe: {weight: int8_per_channel_static}}` to quantize
+routed experts and keep its dense linears in BF16.
 VAE tiling is enabled.
 The A3 image-edit case enables `custom_ensure_client_side_data` so the shared
 dataset loader fetches the input image and encodes it as a PNG data URL before
@@ -102,10 +100,34 @@ only when executing a workload, keeping the server CLI import graph free of
 client code. Metrics consume the collected events directly without a replay
 copy.
 
+Omni-DuplexEval server VAD reports per-reply `real_time_factor` from client
+PCM arrival times. The interval starts at the first nonempty packet and ends
+at the last. Its denominator excludes the last packet. Percentiles pool
+measurable replies across successful sessions, with coverage reported alongside.
+
 The probe's PCM/video streaming uses the public client's native unit boundaries:
 the first frame accompanies the 1000 ms reservation, then each subsequent
 1000 ms reservation. MiniCPM-o supplies the first mel window's padding inside
 Stage 0; clients do not delay the first camera frame to 1030 ms.
+
+With `extra_body.unit_receipts=true`, Omni-DuplexEval keeps the default
+clock and commit path. Each client audio unit is timed from the send that
+completes its input to delivery of `input_audio_buffer.unit_done`. The final
+partial unit becomes ready when the commit and last packet have both been
+sent. Server-generated continuation units consume no client audio.
+
+The replay sends fixed-size packets except for the tail. With 80 ms
+packets and one-second model units, packets 13 and 25 complete the first
+two units. Count the clip before reserving the commit residual or sending
+drain padding. A missing completion counts as a miss.
+
+With `extra_body.clock=input`, Omni-DuplexEval sends one padded audio unit
+per append. The client times each unit from send completion to its processed
+receipt. Missing and late units count against the clip's expected unit count.
+Silence appended to drain the response is outside that count. If a session
+fails after its budget is known, the entire budget counts as missed once
+so that a dropped session cannot improve the rate. A late receipt counts
+as both completed and missed.
 
 The Realtime benchmark client treats `server_vad_unavailable` and
 `semantic_vad_unavailable` as terminal backend configuration errors. It stops
@@ -199,7 +221,11 @@ eight-chunk warmup; six attention-window chunks and the terminal chunk are
 excluded from steady cadence. Readiness does not inject an unrecorded full
 rollout. The 12 FPS playback target is a measurement basis, not an absolute
 acceptance gate. The H100 and A2 baselines come from recorded CI runs (latency
-x 1.10, throughput and FPS x 0.90).
+x 1.10, throughput and FPS x 0.90). The A2 eight-card case stores limits that
+already include their margin and sets `baseline_tolerance` to 0, so the runner
+does not add its default 10% to them. The comparison is inclusive at the limit.
+The eight-card nightly job is measurement-only for now and runs without
+`--assert-baseline`, while execution failures still fail it.
 
 `tests/e2e/accuracy/lingbot_world` contains three independent numerical, WBench
 and VBench tests. Each CI run captures one candidate server
