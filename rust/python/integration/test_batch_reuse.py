@@ -18,8 +18,8 @@ from types import SimpleNamespace
 import pytest
 from vllm.v1.engine import FinishReason
 
+from rust.python.integration._stage_outputs import terminal_batch
 from tests.engine import test_orchestrator as turn
-from vllm_omni.engine import OmniEngineCoreOutput, OmniEngineCoreOutputs
 from vllm_omni.engine.messages import ErrorMessage, OutputMessage
 
 pytestmark = [
@@ -75,22 +75,6 @@ class RecordingExternalIdOutputProcessor(turn.FakeOutputProcessor):
         return SimpleNamespace(request_outputs=turn._finished_outputs(*finished), reqs_to_abort=[])
 
 
-def _batch(reason: FinishReason, *request_ids: str) -> OmniEngineCoreOutputs:
-    return OmniEngineCoreOutputs(
-        outputs=[
-            OmniEngineCoreOutput(
-                request_id=request_id,
-                new_token_ids=[],
-                finish_reason=reason,
-                stop_reason=f"{request_id} failed" if reason == FinishReason.ERROR else None,
-            )
-            for request_id in request_ids
-        ],
-        timestamp=1.0,
-        finished_requests=set(request_ids),
-    )
-
-
 async def _add(fixture, request_id):
     await turn._enqueue_add_request(
         fixture,
@@ -143,7 +127,7 @@ async def test_old_error_in_batch_skips_replacement_request(monkeypatch, event_d
         await turn._wait_for(lambda: len(client.add_request_calls) == 2)
         old = orchestrator.request_states[REUSED_ID]
 
-        client.push_engine_core_outputs(_batch(FinishReason.ERROR, FIRST_ID, REUSED_ID))
+        client.push_engine_core_outputs(terminal_batch(FinishReason.ERROR, FIRST_ID, REUSED_ID))
         error = await turn._get_error_message(fixture)
         assert (error.request_id, error.stage_id) == (FIRST_ID, 0)
         await turn._wait_for(client.entered.is_set)
@@ -167,7 +151,7 @@ async def test_old_error_in_batch_skips_replacement_request(monkeypatch, event_d
         assert not _errors_for(messages + released, REUSED_ID)
         assert not [m for m in released if isinstance(m, OutputMessage) and m.request_id == REUSED_ID]
 
-        client.push_engine_core_outputs(_batch(FinishReason.STOP, REUSED_ID))
+        client.push_engine_core_outputs(terminal_batch(FinishReason.STOP, REUSED_ID))
         output = await turn._get_output_message(fixture)
         assert (output.request_id, output.stage_id, output.finished) == (REUSED_ID, 0, True)
         await turn._wait_for(lambda: not orchestrator.request_states)

@@ -40,6 +40,7 @@ class NativeOutputPort:
         _native_control: Any
         _native_registry: Any
         _output_sequence: int | None
+        _superseded: Any
         _absorb_diffusion_metrics: Any
         _process_llm_stage_outputs: Any
         _output_open: Any
@@ -101,7 +102,9 @@ class NativeOutputPort:
 
     def _output_absorb(self, stage_id: int, replica_id: int, output: Any) -> bool | Exception:
         try:
-            return self._absorb_diffusion_metrics(stage_id, replica_id, output)
+            return self._absorb_diffusion_metrics(stage_id, replica_id, output) or self._superseded(
+                getattr(output, "request_id", None)
+            )
         except Exception as exc:
             return exc
 

@@ -1315,7 +1315,7 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
     def _partial_forward_current(self, state: OrchestratorRequestState, guard: tuple[object, object]) -> bool:
         """Check both registration and turn after an awaited stage operation."""
         token, fence = guard
-        if fence != getattr(state, "fence", None):
+        if self._native_registry is not None and fence != getattr(state, "fence", None):
             return False
         current = self.request_states.get(state.request_id)
         if current is None:

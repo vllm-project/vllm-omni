@@ -758,9 +758,13 @@ class OrchestratorBase:
                 pass
             for state in self.request_states.values():
                 if state.trace is not None:
-                    state.trace.fail("engine_shutdown")
-                    state.trace.end("error")
-                    state.trace = None
+                    try:
+                        state.trace.fail("engine_shutdown")
+                        state.trace.end("error")
+                    except Exception:
+                        logger.exception("[Orchestrator] Failed to finalize trace for %s", state.request_id)
+                    finally:
+                        state.trace = None
             await self._shutdown_extensions()
 
             if self._membership is not None:
@@ -2082,8 +2086,6 @@ class OrchestratorBase:
             registry = self._native_registry
             if registry is not None and kind != "error":
                 self._output_sequence, payload = payload
-                if kind == "diffusion" and self._superseded(getattr(payload, "request_id", None)):
-                    return now, shutdown_wait in done, reconcile, None
             event = (kind, stage_id, replica_id, payload, dispatch_wait_ms)
         return now, shutdown_wait in done, reconcile, event
 

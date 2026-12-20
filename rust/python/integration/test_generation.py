@@ -15,7 +15,9 @@ import threading
 from types import SimpleNamespace
 
 import pytest
+from vllm.v1.engine import FinishReason
 
+from rust.python.integration._stage_outputs import terminal_batch
 from tests.engine import test_orchestrator as turn
 from vllm_omni.engine.orchestrator import Orchestrator, OrchestratorRequestState
 
@@ -133,7 +135,7 @@ async def test_same_id_admission_waits_for_stage_error_abort(monkeypatch, backen
         await _add(fixture)
         await turn._wait_for(lambda: len(stage1.add_request_calls) == 1)
         old = orchestrator.request_states[REQUEST_ID]
-        stage0.push_engine_core_outputs(turn._error_engine_core_outputs(REQUEST_ID, "stage 0 failed"))
+        stage0.push_engine_core_outputs(terminal_batch(FinishReason.ERROR, REQUEST_ID))
         error = await turn._get_error_message(fixture)
         assert (error.request_id, error.stage_id) == (REQUEST_ID, 0)
         await turn._wait_for(stage1.entered.is_set)
@@ -168,7 +170,7 @@ async def test_same_id_admission_waits_for_stage_error_abort(monkeypatch, backen
             True,
         )
 
-        stage1.push_engine_core_outputs(turn._terminal_engine_core_outputs(REQUEST_ID))
+        stage1.push_engine_core_outputs(terminal_batch(FinishReason.STOP, REQUEST_ID))
         output = await turn._get_output_message(fixture)
         assert (output.request_id, output.stage_id, output.finished) == (REQUEST_ID, 1, True)
         await turn._wait_for(lambda: REQUEST_ID not in orchestrator.request_states)

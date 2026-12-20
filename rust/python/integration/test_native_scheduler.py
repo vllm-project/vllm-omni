@@ -156,6 +156,9 @@ async def test_shutdown_releases_unfinished_state(native_only, tmp_path):
         stage_metadata=[],
         running_counter=counter,
     )
+    broken_trace = Mock()
+    broken_trace.end.side_effect = RuntimeError("trace exporter unavailable")
+    orch.request_states["broken"] = OrchestratorRequestState(request_id="broken", trace=broken_trace)
     trace = Mock()
     directory = tmp_path / "abandoned"
     directory.mkdir()
@@ -168,6 +171,7 @@ async def test_shutdown_releases_unfinished_state(native_only, tmp_path):
     )
     await requests.put(ShutdownRequestMessage())
     await asyncio.wait_for(orch.run(), timeout=5)
+    broken_trace.end.assert_called_once_with("error")
     trace.end.assert_called_once_with("error")
     assert counter.value == 0
     assert not directory.exists()

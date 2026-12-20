@@ -14,7 +14,9 @@ import asyncio
 import threading
 
 import pytest
+from vllm.v1.engine import FinishReason
 
+from rust.python.integration._stage_outputs import terminal_batch
 from tests.engine import test_orchestrator as turn
 from vllm_omni.engine.messages import ShutdownRequestMessage
 
@@ -71,7 +73,7 @@ async def _fail_with_held_abort(monkeypatch, backend, event_driven):
     assert (orchestrator._native_registry is not None) == (backend == "rust")
     await _add(fixture, REQUEST_ID)
     await turn._wait_for(lambda: len(stage1.add_request_calls) == 1)
-    stage0.push_engine_core_outputs(turn._error_engine_core_outputs(REQUEST_ID, "stage 0 failed"))
+    stage0.push_engine_core_outputs(terminal_batch(FinishReason.ERROR, REQUEST_ID))
     error = await turn._get_error_message(fixture)
     assert (error.request_id, error.stage_id) == (REQUEST_ID, 0)
     await turn._wait_for(stage1.entered.is_set)
