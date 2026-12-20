@@ -226,4 +226,4 @@ steps:
         ASSET_ROOT="$${ZONOS2_CI_ASSET_ROOT:-$$(mktemp -d -t zonos2-ci-XXXXXX)}"
         python tools/prepare_zonos2_ci.py --asset-root "$$ASSET_ROOT" --env-file "$$ASSET_ROOT/asset.env"
         . "$$ASSET_ROOT/asset.env"
-        pytest -sv tests/e2e/zonos2 -m 'advanced_model and cuda and (H100 or B200) and cards_1' --run-level advanced_model
+        pytest -sv tests/e2e/zonos2 -m 'advanced_model and cuda and H100 and cards_1' --run-level advanced_model
