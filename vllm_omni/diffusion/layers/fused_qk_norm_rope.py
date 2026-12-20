@@ -1453,6 +1453,21 @@ def fused_qk_norm_rope(
     )
 
 
+def supports_eagle_head_partitions() -> bool:
+    """Probe the optional MindIE-SD keyword once during model setup."""
+    from inspect import signature
+
+    from vllm_omni.platforms.npu import is_a5
+
+    if not is_a5():
+        return False
+    try:
+        from mindiesd.fused_ops import eagle_split_norm_rope_concat
+    except ImportError:
+        return False
+    return "num_head_partitions" in signature(eagle_split_norm_rope_concat).parameters
+
+
 def fused_qkv_split_norm_rope(
     qkv: torch.Tensor,
     q_weight: torch.Tensor,
@@ -1463,6 +1478,7 @@ def fused_qkv_split_norm_rope(
     num_heads: int,
     num_kv_heads: int,
     head_dim: int,
+    num_head_partitions: int = 1,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
     """Split QKV and apply Q/K norm and RoPE. The fallback also returns its raw Q/K views."""
     packed = qkv.unflatten(-1, (-1, head_dim))
@@ -1487,6 +1503,7 @@ def fused_qkv_split_norm_rope(
                 rotary_dim=rotary_dim,
                 epsilon=eps,
                 output_bnsd=False,
+                **({"num_head_partitions": num_head_partitions} if num_head_partitions > 1 else {}),
             )
             return q, k, v, None, None
 
