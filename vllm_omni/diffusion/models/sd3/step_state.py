@@ -29,7 +29,7 @@ class _Snapshot(msgspec.Struct, frozen=True):
     scheduler_type: str
     state: bytes
     execution_profile: bytes
-    format: str = "sd3-state-v2"
+    format: str
 
 
 class _RequestFields(msgspec.Struct):
@@ -71,8 +71,6 @@ class _StateDecoder(OmniMsgpackDecoder):
 
 def step_execution_profile(config: "OmniDiffusionConfig", device: torch.device) -> bytes:
     """Record the worker's numeric execution settings at a snapshot boundary."""
-    # The portable snapshot contract does not identify quantization schemes,
-    # their component-specific settings, or the materialized quantized weights.
     if config.quantization_config is not None:
         raise ValueError("SD3 step snapshots do not support quantized engines")
     accelerator = None
@@ -171,7 +169,15 @@ def export_step_state(
     data = _StateEncoder(max_bytes).encode(payload)
     scheduler_type = f"{scheduler_cls.__module__}.{scheduler_cls.__qualname__}"
     encoded = msgspec.msgpack.encode(
-        _Snapshot(policy_ref, str(torch.__version__), diffusers.__version__, scheduler_type, data, execution_profile)
+        _Snapshot(
+            policy_ref,
+            str(torch.__version__),
+            diffusers.__version__,
+            scheduler_type,
+            data,
+            execution_profile,
+            "sd3-state-v2",
+        )
     )
     if len(encoded) > max_bytes:
         raise ValueError("SD3 snapshot exceeds its byte budget")
