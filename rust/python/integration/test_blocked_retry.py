@@ -30,7 +30,7 @@ OTHER_ID = "other"
 
 
 class GatedStageClient(turn.FakeStageClient):
-    """Stage client whose abort RPCs stay pending until ``release`` is set."""
+    """Stage client whose first abort RPC stays pending until ``release`` is set."""
 
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
@@ -39,6 +39,8 @@ class GatedStageClient(turn.FakeStageClient):
 
     async def abort_requests_async(self, request_ids):
         await super().abort_requests_async(request_ids)
+        if self.entered.is_set():
+            return
         self.entered.set()
         while not self.release.is_set():
             await asyncio.sleep(0.005)
