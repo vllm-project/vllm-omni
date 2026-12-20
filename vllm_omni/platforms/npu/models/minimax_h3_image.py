@@ -246,7 +246,7 @@ def apply_minimax_h3_image_graphs(model: nn.Module, od_config: OmniDiffusionConf
             if any(tile.shape[0] != 1 or tile.shape[1:] != tiles[0].shape[1:] for tile in tiles):
                 return [original_tile(tile) for tile in tiles]
             if graph_fallback:
-                return _run_batched_eager(tiles, max(1, min(batch_size, 8)))
+                return _run_batched_eager(tiles, max(1, min(batch_size, 4)))
             if runner is None:
                 runner = NPUExactGraphRunner(
                     max_graphs=8,

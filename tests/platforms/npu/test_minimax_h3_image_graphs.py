@@ -524,3 +524,66 @@ def test_pad_tail_and_fallback_require_booleans(graph_runtime, option, value):
     with pytest.raises(ValueError, match=f"{option} must be a bool"):
         adapter.apply_minimax_h3_image_graphs(model, _config(**{option: value}))
     assert model.vae._decode_tile == original_decoder
+
+
+def test_single_tile_and_streamed_fallback_recover_and_reset_on_prepare(monkeypatch, mocker):
+    single_calls = []
+
+    class FailingSingleRunner:
+        @staticmethod
+        def is_supported():
+            return True
+
+        def __init__(self, **kwargs):
+            pass
+
+        def run(self, operation, inputs, constants, compute):
+            single_calls.append(operation)
+            raise RuntimeError("simulated single-tile NPUGraph failure")
+
+    stream_calls = []
+
+    class FailingStreamGraphs:
+        def __init__(self, fn, autocast_dtype=None):
+            self.fn = fn
+            self.replicas = 1
+
+        def map(self, tiles):
+            stream_calls.append(len(tiles))
+            raise RuntimeError("simulated streamed NPUGraph failure")
+
+    empty_cache = mocker.Mock()
+    monkeypatch.setattr(adapter, "NPUExactGraphRunner", FailingSingleRunner)
+    monkeypatch.setattr(adapter, "_NPUTileGraphs", FailingStreamGraphs)
+    monkeypatch.setattr(
+        torch,
+        "npu",
+        SimpleNamespace(
+            set_compile_mode=mocker.Mock(),
+            config=SimpleNamespace(allow_internal_format=True),
+            empty_cache=empty_cache,
+        ),
+        raising=False,
+    )
+
+    m_single = _model()
+    adapter.apply_minimax_h3_image_graphs(m_single, _config(npu_vae_tile_batch=1, npu_vae_tile_graph_fallback=True))
+    tile = torch.full((1, 2, 2), 3.0).as_subclass(_NpuTensor)
+    assert torch.equal(m_single.vae._decode_tile(tile), tile * 2)
+    assert torch.equal(m_single.vae._decode_tile(tile), tile * 2)
+    assert len(single_calls) == 1
+    assert empty_cache.call_count == 1
+    m_single.vae.decoder.weight = torch.nn.Parameter(torch.zeros(2, 2))
+    m_single.vae.prepare_decoder_weights(torch.bfloat16)
+    assert torch.equal(m_single.vae._decode_tile(tile), tile * 2)
+    assert len(single_calls) == 2
+
+    m_stream = _model()
+    adapter.apply_minimax_h3_image_graphs(m_stream, _config(npu_vae_tile_streams=2, npu_vae_tile_graph_fallback=True))
+    tiles = [torch.full((1, 2, 2), float(i)).as_subclass(_NpuTensor) for i in range(4)]
+    first = m_stream.vae._decode_tile.map(tiles)
+    second = m_stream.vae._decode_tile.map(tiles)
+    assert len(stream_calls) == 1
+    for res_set in (first, second):
+        assert len(res_set) == 4
+        assert all(torch.equal(r, t * 2) for r, t in zip(res_set, tiles))
