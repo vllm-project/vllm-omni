@@ -1,11 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 import re
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 import torch
+from PIL import Image
 
 from tests.diffusion.models.minimax_h3.test_minimax_h3_continuation_pin import SIGMAS
+from tests.diffusion.models.minimax_h3.test_minimax_h3_controlnet import _control_request
 from tests.diffusion.models.minimax_h3.test_minimax_h3_latent_cache import (
     LATENT_H,
     LATENT_W,
@@ -15,6 +18,8 @@ from tests.diffusion.models.minimax_h3.test_minimax_h3_latent_cache import (
     _run,
     _sampler,
 )
+from vllm_omni.diffusion.data import OmniDiffusionConfig
+from vllm_omni.diffusion.models.minimax_h3 import pipeline_minimax_h3 as pipeline_module
 from vllm_omni.diffusion.models.minimax_h3 import sampling
 from vllm_omni.diffusion.models.minimax_h3.continuation import (
     LatentPrefix,
@@ -25,6 +30,7 @@ from vllm_omni.diffusion.models.minimax_h3.continuation import (
     resolve_continuation_pin,
 )
 from vllm_omni.diffusion.models.minimax_h3.denoise_loop import MiniMaxH3DenoiseBranch, minimax_h3_denoise_loop
+from vllm_omni.diffusion.models.minimax_h3.fasth3 import FastH3WeightFusion
 from vllm_omni.diffusion.models.minimax_h3.fasth3_checkpoint import FastH3CheckpointSpec
 from vllm_omni.diffusion.models.minimax_h3.latent_cache import CachedClip, LatentClipCache, plan_latent_suffix
 from vllm_omni.diffusion.models.minimax_h3.latent_mask import MiniMaxH3LatentEdit
@@ -33,7 +39,10 @@ from vllm_omni.diffusion.models.minimax_h3.packed_tokens import (
     minimax_h3_pack_audio_latent,
     minimax_h3_patchify_video_latent,
 )
+from vllm_omni.diffusion.models.minimax_h3.quality_policy import MiniMaxH3QualityPolicy
 from vllm_omni.errors import OmniClientError
+from vllm_omni.inputs.data import OmniDiffusionSamplingParams
+from vllm_omni.lora.request import LoRARequest
 from vllm_omni.model_executor.models.minimax_h3.continuation_request import (
     CONTINUE_INTO,
     ContinuationRequest,
@@ -397,6 +406,7 @@ def test_ref2va_regeneration_packs_both_guides_ahead_of_the_references(audio_ref
         ({"continue_into": "h2", "continue_from": "h0", "latent_refine": 0.4}, "regenerates a single window"),
         ({"continue_into": "h1", "keep_steps": 1}, "regenerates a single window"),
         ({"continue_into": "h1", "audio_mode": "lock_source"}, "regenerates a single window"),
+        ({"continue_into": "h1", "regenerate": True}, "regenerates a single window"),
     ],
 )
 def test_invalid_regenerations_are_client_errors(extra, match):
@@ -404,6 +414,18 @@ def test_invalid_regenerations_are_client_errors(extra, match):
     with pytest.raises(OmniClientError, match=re.escape(match)):
         hop("bad", **extra)
     assert len(calls) == 3 and pipeline._latent_clip_cache.get("bad") is None
+
+
+def test_regenerate_servers_and_control_refuse_continue_into(monkeypatch):
+    pipeline, calls, hop = _chain()
+    pipeline._regenerate = object()
+    with pytest.raises(OmniClientError, match="regenerates a single window"):
+        hop("bad", continue_into="h1")
+    assert len(calls) == 3 and pipeline._latent_clip_cache.get("bad") is None
+    _, pipeline, conditioning, sampling_params, media, _ = _control_request(monkeypatch)
+    sampling_params.extra_args = {**sampling_params.extra_args, "continue_into": "video_gen_next"}
+    with pytest.raises(OmniClientError, match="regenerates a single window"):
+        pipeline._prepare_encoder_conditioning_inputs(conditioning, sampling_params, control_media=media)
 
 
 @pytest.mark.parametrize("persisted", [False, True])
@@ -470,8 +492,6 @@ def test_continue_into_reloads_evicted_and_restarted_clips_from_the_latent_direc
 
 
 def test_a_next_clip_any_dit_rank_misses_is_missing_on_every_rank(tmp_path, monkeypatch):
-    from vllm_omni.diffusion.models.minimax_h3 import pipeline_minimax_h3 as pipeline_module
-
     pipeline, calls, hop = _chain(cache=LatentClipCache(capacity=8, directory=tmp_path))
     held = []
 
@@ -489,15 +509,67 @@ def test_a_next_clip_any_dit_rank_misses_is_missing_on_every_rank(tmp_path, monk
 
 @pytest.mark.parametrize(
     "checkpoint,fused,name",
-    [(FastH3CheckpointSpec(), None, "FastH3 V2"), (None, object(), "FastH3 Preview")],
+    [(FastH3CheckpointSpec(), None, "FastH3 V2"), (None, object.__new__(FastH3WeightFusion), "FastH3 Preview")],
 )
-def test_weights_that_refuse_timeline_guides_refuse_continue_into(checkpoint, fused, name):
+def test_weights_that_refuse_timeline_guides_refuse_continue_into(monkeypatch, checkpoint, fused, name):
     pipeline, calls, hop = _chain()
+    for weights in (FastH3CheckpointSpec, FastH3WeightFusion):
+        monkeypatch.setattr(weights, "check_request", lambda *_args, **_kwargs: None)
     pipeline._fasth3_checkpoint, pipeline._fasth3 = checkpoint, fused
     for extra in ({"continue_from": "h0", "continue_into": "h2"}, {"continue_into": "h1"}):
-        with pytest.raises(OmniClientError, match=f"continue_into adds a timeline guide .*, which {name} weights"):
+        with pytest.raises(OmniClientError, match="timeline guides require base H3 weights or FastH3 Omni"):
             hop("bad", **extra)
     assert len(calls) == 3 and pipeline._latent_clip_cache.get("bad") is None
+
+
+@pytest.mark.parametrize(
+    "setup,match",
+    [
+        ("cache_dit", "timeline guides require cache-free execution"),
+        ("tea_cache", "timeline guides do not support cache acceleration"),
+        ("startup_lora", "timeline guides do not support active LoRA with startup-merge"),
+    ],
+)
+def test_continue_into_has_the_sampling_limits_of_timeline_guides(setup, match):
+    pipeline, calls, hop = _chain()
+    if setup == "startup_lora":
+        pipeline._fixed_startup_lora = (LoRARequest("startup", 1, "/startup"), 1.0)
+    else:
+        pipeline.od_config.cache_backend, pipeline.od_config.cache_config = setup, {}
+        pipeline._quality_policy = MiniMaxH3QualityPolicy(pipeline.od_config)
+    for extra in ({"continue_from": "h0", "continue_into": "h2"}, {"continue_into": "h1"}):
+        with pytest.raises(OmniClientError, match=match):
+            hop("bad", **extra)
+    hop("h1n", continue_from="h0")
+    assert len(calls) == 4 and pipeline._latent_clip_cache.get("bad") is None
+
+
+@pytest.mark.parametrize("key,drawn", [(None, 1), ("continue_from", 0), ("continue_into", 0)])
+def test_ref2va_requests_that_continue_a_clip_draw_no_precomputed_noise(monkeypatch, key, drawn):
+    pipeline = object.__new__(pipeline_module.MiniMaxH3Pipeline)
+    torch.nn.Module.__init__(pipeline)
+    pipeline.device = torch.device("cpu")
+    pipeline._fasth3 = None
+    pipeline.supported_tasks = ("ref2va",)
+    pipeline.od_config = OmniDiffusionConfig()
+    executors = []
+
+    def executor(**kwargs):
+        executors.append(ThreadPoolExecutor(**kwargs))
+        return executors[-1]
+
+    def stop(*args):
+        raise RuntimeError("encoder stopped")
+
+    monkeypatch.setattr(pipeline_module, "ThreadPoolExecutor", executor)
+    monkeypatch.setattr(pipeline, "encode_prompt", stop)
+    monkeypatch.setattr(pipeline, "_encode_local_media", stop)
+    extra = {"task": "ref2va", "duration": 4.4, **({} if key is None else {key: "video_gen_a"})}
+    sampling_params = OmniDiffusionSamplingParams(height=64, width=64, seed=42, extra_args=extra)
+    prompt = {"prompt": "reference", "multi_modal_data": {"image": Image.new("RGB", (256, 256))}}
+    with pytest.raises(RuntimeError, match="encoder stopped"):
+        pipeline._prepare_local_conditioning(prompt, sampling_params, request_context={})
+    assert len(executors) == drawn
 
 
 @pytest.mark.parametrize("pin", ["none", "video", "all"])
