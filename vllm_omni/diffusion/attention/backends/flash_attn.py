@@ -1776,8 +1776,6 @@ class FlashAttentionImpl(AttentionImpl[AttentionMetadata]):
         key = key[:, :used_k]
         value = value[:, :used_k]
 
-        from mindiesd import attention_forward
-
         input_scale_raw = extra.get("laser_input_scale")
         if isinstance(input_scale_raw, (int, float)) and input_scale_raw > 1:
             input_scale = float(input_scale_raw)
@@ -1795,6 +1793,8 @@ class FlashAttentionImpl(AttentionImpl[AttentionMetadata]):
         )
         if fast_out is not None:
             return fast_out
+
+        from mindiesd import attention_forward
 
         # mindiesd always takes BSND input regardless of `layout`; the arg
         # selects the op-internal layout and laser only supports BNSD, so do
@@ -1894,6 +1894,8 @@ class FlashAttentionImpl(AttentionImpl[AttentionMetadata]):
         shape_key = (batch, num_heads, seq_q_pad, seq_k_pad, head_dim, query.dtype)
         cached = _ASCEND_LASER_SCRATCH_POOL.get(pool_key)
         if cached is None or cached[0] != shape_key:
+            _ASCEND_LASER_SCRATCH_POOL.pop(pool_key, None)
+            cached = None
             q_buf = torch.zeros((batch, num_heads, seq_q_pad, head_dim), dtype=query.dtype, device=query.device)
             k_buf = torch.zeros((batch, num_heads, seq_k_pad, head_dim), dtype=key.dtype, device=query.device)
             v_buf = torch.zeros((batch, num_heads, seq_k_pad, head_dim), dtype=torch.float16, device=query.device)
@@ -1924,7 +1926,7 @@ class FlashAttentionImpl(AttentionImpl[AttentionMetadata]):
             k_buf[:, :, :seq_k, :].copy_(k_t)
             v_buf[:, :, :seq_k, :].copy_(v_t)
 
-        pre_tokens = 2147483647 if (seq_k % 256 == 0) else (((seq_k // 256) + 1) * 256 - seq_k)
+        pre_tokens = 2147483647 if (seq_k % 256 == 0) else (seq_k_pad - seq_k)
         _, out_raw = laser_fn(
             q_buf,
             k_buf,

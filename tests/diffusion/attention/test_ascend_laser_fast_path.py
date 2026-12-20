@@ -65,9 +65,15 @@ def _install_fake_mindiesd(
                     "k_shape": tuple(k_buf.shape),
                     "v_shape": tuple(v_buf.shape),
                     "v_dtype": v_buf.dtype,
-                    "q_tail_max": float(q_buf[:, :, -1, :].abs().max().item()),
-                    "k_tail_max": float(k_buf[:, :, -1, :].abs().max().item()),
-                    "v_tail_max": float(v_buf[:, :, -1, :].abs().max().item()),
+                    "q_shrunk_tail_max": float(q_buf[:, :, 4100:4120, :].abs().max().item())
+                    if q_buf.shape[2] >= 4120
+                    else 0.0,
+                    "k_shrunk_tail_max": float(k_buf[:, :, 4100:4120, :].abs().max().item())
+                    if k_buf.shape[2] >= 4120
+                    else 0.0,
+                    "v_shrunk_tail_max": float(v_buf[:, :, 4100:4120, :].abs().max().item())
+                    if v_buf.shape[2] >= 4120
+                    else 0.0,
                     "scale": scale,
                     "head_num": head_num,
                     "layout": layout,
@@ -164,9 +170,12 @@ def test_direct_laser_shared_pool_and_tail_zeroing(monkeypatch: pytest.MonkeyPat
     assert recorded[1]["pre_tokens"] == 4352 - 4100
     assert recorded[1]["next_tokens"] == 1
     assert recorded[1]["v_dtype"] == torch.float16
-    assert recorded[1]["q_tail_max"] == 0.0
-    assert recorded[1]["k_tail_max"] == 0.0
-    assert recorded[1]["v_tail_max"] == 0.0
+    assert recorded[0]["q_shrunk_tail_max"] > 0.0
+    assert recorded[0]["k_shrunk_tail_max"] > 0.0
+    assert recorded[0]["v_shrunk_tail_max"] > 0.0
+    assert recorded[1]["q_shrunk_tail_max"] == 0.0
+    assert recorded[1]["k_shrunk_tail_max"] == 0.0
+    assert recorded[1]["v_shrunk_tail_max"] == 0.0
 
 
 def test_direct_laser_independent_q_k_padding_and_non_bf16_cast(monkeypatch: pytest.MonkeyPatch):
@@ -186,3 +195,45 @@ def test_direct_laser_independent_q_k_padding_and_non_bf16_cast(monkeypatch: pyt
     assert recorded[0]["k_shape"] == (1, 1, 118528, 128)
     assert recorded[0]["v_shape"] == (1, 1, 118528, 128)
     assert recorded[0]["pre_tokens"] == 118528 - 118500
+
+
+def test_forward_prefix_kv_slice_npu_dispatch_and_fallback(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("MINDIE_SD_FA_TYPE", "ascend_laser_attention")
+    recorded = _install_fake_mindiesd(monkeypatch)
+    fallback_calls: list[dict[str, object]] = []
+
+    def fake_attention_forward(
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        **kwargs: object,
+    ) -> torch.Tensor:
+        fallback_calls.append({"q_shape": tuple(query.shape), "k_shape": tuple(key.shape), "scale": kwargs["scale"]})
+        return query
+
+    sys.modules["mindiesd"].attention_forward = fake_attention_forward  # type: ignore[attr-defined]
+
+    impl = _make_impl()
+    q = torch.full((1, 4100, 2, 128), 8.0, dtype=torch.bfloat16)
+    k = torch.full((1, 4200, 2, 128), 8.0, dtype=torch.bfloat16)
+    v = torch.full((1, 4200, 2, 128), 8.0, dtype=torch.bfloat16)
+    extra = {
+        "cu_seqlens_q": torch.tensor([0, 4100], dtype=torch.int32),
+        "cu_seqlens_k": torch.tensor([0, 4100], dtype=torch.int32),
+        "laser_input_scale": 4.0,
+    }
+    monkeypatch.setattr(impl, "_resolve_packed_seq_npu", lambda _q, _k, _e, _qr=None: ([4100], [4100]))
+
+    fast_out = impl._forward_prefix_kv_slice_npu(q, k, v, extra)
+    assert fast_out is not None
+    assert len(recorded) == 1
+    assert len(fallback_calls) == 0
+    assert recorded[0]["k_shape"] == (1, 2, 4352, 128)
+    assert recorded[0]["scale"] == pytest.approx(impl.softmax_scale * 16.0)
+
+    monkeypatch.delenv("MINDIE_SD_FA_TYPE", raising=False)
+    fb_out = impl._forward_prefix_kv_slice_npu(q, k, v, extra)
+    assert fb_out is not None
+    assert len(fallback_calls) == 1
+    assert fallback_calls[0]["k_shape"] == (1, 4100, 2, 128)
+    assert fallback_calls[0]["scale"] == pytest.approx(impl.softmax_scale * 16.0)
