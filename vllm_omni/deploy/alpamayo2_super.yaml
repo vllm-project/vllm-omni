@@ -20,7 +20,7 @@ stages:
       video: 0
     # About 67 GiB of weights plus the KV cache; the expert stage uses the rest.
     gpu_memory_utilization: 0.6
-    enforce_eager: true
+    enforce_eager: false
     output_connectors:
       to_stage_1: nixl_connector
     default_sampling_params:

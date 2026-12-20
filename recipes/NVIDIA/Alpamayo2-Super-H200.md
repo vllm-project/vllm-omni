@@ -31,7 +31,7 @@ reach stage 1 together share one expert batch.
 | Images | Up to 7 cameras x 4 frames, camera-major, cameras sorted by index (0 cross left, 1 front wide, 2 cross right, 3 rear left, 4 rear tele, 5 rear right, 6 front tele); resized to the checkpoint's 163,840–196,608 pixel budget |
 | Ego history | 16 poses at 10 Hz ending at t0, in the ego frame at t0: `ego_history_xyz` `(16, 3)`, `ego_history_rot` `(16, 3, 3)` |
 | Output | Stage 0: the reasoning tokens. Stage 1: `actions`, `(64, 3)` ego positions at 10 Hz in the same frame; `(n, 64, 3)` with `n > 1` |
-| Deployment | BF16, TP=1, both stages on one GPU, eager ([`alpamayo2_super.yaml`](../../vllm_omni/deploy/alpamayo2_super.yaml)) |
+| Deployment | BF16, TP=1, both stages on one GPU, eager expert ([`alpamayo2_super.yaml`](../../vllm_omni/deploy/alpamayo2_super.yaml)) |
 
 ## References
 
@@ -213,6 +213,28 @@ assert trajectories.shape == (6, 64, 3)
 
 The client needs `pip install openpi-client`.
 
+### Reasoning-stage compilation and CUDA graphs
+
+By default, stage 0 allows vLLM to compile the reasoning model and capture
+CUDA graphs for supported shapes. The trajectory expert (stage 1) stays
+eager. Compilation and capture can increase startup time and memory use.
+Small numerical differences can change sampled reasoning and trajectories
+even with a fixed seed. Check trajectory quality on representative inputs.
+
+For short runs or comparisons with the original eager configuration,
+override stage 0 when starting the server.
+
+```bash
+vllm serve nvidia/Alpamayo2-Super --omni --port 8091 \
+  --stage-overrides '{"0": {"enforce_eager": true}}'
+```
+
+For offline inference, replace the `Omni` constructor in the example:
+
+```python
+omni = Omni(model=MODEL, stage_overrides={"0": {"enforce_eager": True}})
+```
+
 ## Verification
 
 The script ends with its check: one `(64, 3)` trajectory of finite positions.
@@ -226,7 +248,7 @@ vehicle for the scene (meters, x forward).
 One bounded run, not a benchmark:
 
 - Checkpoint `nvidia/Alpamayo2-Super` at revision `00554695`, BF16, the
-  deploy config above, both stages on 1x H200 SXM 141 GB (host CPU AMD
+  original eager configuration, both stages on 1x H200 SXM 141 GB (host CPU AMD
   EPYC 7413), vLLM 0.32.0, vLLM-Omni `main` at `c319a81e`.
 - Workload: 10 PhysicalAI-AV events, cameras `[0, 1, 2, 6]`,
   six requests per event (seeds 42–47) submitted together, 10 expert steps,
@@ -246,7 +268,7 @@ One bounded run, not a benchmark:
   requests run one at a time; measured from the `AsyncOmni.generate` call to
   the trajectory, with the prompt already built and the frames already
   resized to the checkpoint's pixel budget.
-- Both stages run eagerly at small batch sizes, so timing depends on the
+- These measurements used eager execution in both stages. Timing depends on the
   host CPU as well as the GPU. On an H200 NVL node with a different host CPU,
   the same workload on vLLM 0.31.0 measured 2.20 s per event, 0.76 s per
   request one at a time, and a 98.5 GiB peak.
@@ -274,5 +296,5 @@ One bounded run, not a benchmark:
 | Offline inference | Supported | This recipe |
 | Online serving | Supported (OpenPI WebSocket) | This recipe, [OpenPI API](../../docs/serving/openpi_api.md) |
 | Tensor parallelism | Not supported (TP=1) | [Stage configs](../../docs/configuration/stage_configs.md) |
-| CUDA graphs | Not supported (eager) | [Stage configs](../../docs/configuration/stage_configs.md) |
+| CUDA graphs | Stage 0 only, for supported shapes | [Stage configs](../../docs/configuration/stage_configs.md) |
 | Quantization | Not supported (BF16) | [Quantization](../../docs/user_guide/quantization/overview.md) |

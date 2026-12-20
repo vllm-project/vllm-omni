@@ -13,7 +13,7 @@ stages:
       image: 22
       video: 0
     kv_cache_memory_bytes: 4831838208
-    enforce_eager: true
+    enforce_eager: false
     output_connectors:
       to_stage_1: nixl_connector
     default_sampling_params:

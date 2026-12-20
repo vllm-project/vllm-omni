@@ -136,6 +136,17 @@ def _from_pipeline_key(
     )
 
 
+@pytest.mark.parametrize("model_type", ["alpamayo2_edge", "alpamayo2_super"])
+def test_alpamayo2_reasoning_compilation_and_eager_override(model_type: str):
+    default = _from_pipeline_key(model_type)
+    assert default.stage_by_id(0).model_config.enforce_eager is False
+    assert default.stage_by_id(1).model_config.enforce_eager is True
+
+    eager = _from_pipeline_key(model_type, cli_overrides={"stage_0_enforce_eager": True})
+    assert eager.stage_by_id(0).model_config.enforce_eager is True
+    assert eager.stage_by_id(1).model_config.enforce_eager is True
+
+
 @pytest.mark.parametrize("platform", ["cuda", "npu", "xpu"])
 @pytest.mark.parametrize(
     "deploy_name,pipeline_key",
