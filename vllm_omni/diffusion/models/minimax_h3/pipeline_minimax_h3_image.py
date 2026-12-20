@@ -906,7 +906,14 @@ class MiniMaxH3ImagePipeline(
         if parsed["output_type"] == "latent":
             return DiffusionOutput(output=latent)
         check_request_cancellation()
-        pixels = self.vae.decode_latent(latent, group=self._vae_group, use_cuda_graph=self._vae_cuda_graph)
+        pixels = self.vae.decode_latent(
+            latent,
+            group=self._vae_group,
+            use_cuda_graph=self._vae_cuda_graph,
+            rank0_only=self._vae_group is not None,
+        )
+        if pixels is None:
+            return DiffusionOutput(output=None)
         # Quantize on the device (the same FP32 arithmetic as on the host) so
         # only uint8 bytes cross to the host.
         pixels = minimax_h3_quantize_image(pixels)

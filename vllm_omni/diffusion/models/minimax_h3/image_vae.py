@@ -456,13 +456,20 @@ class MiniMaxH3ImageVAE(nn.Module):
     # -- encode -------------------------------------------------------------
 
     def _tiled(
-        self, x: torch.Tensor, fn, *, latent_in: bool, group: Any = None, tile_batch_size: int = 1
-    ) -> torch.Tensor:
+        self,
+        x: torch.Tensor,
+        fn,
+        *,
+        latent_in: bool,
+        group: Any = None,
+        tile_batch_size: int = 1,
+        rank0_only: bool = False,
+    ) -> torch.Tensor | None:
         """Run ``fn`` over the released tile grid and blend the results.
 
-        With a process group of several ranks, tiles are assigned round-robin
-        and gathered. The default runs each tile with the same kernels as the
-        single-rank path.
+        With a process group of several ranks, tiles are distributed across
+        ranks and gathered. When ``rank0_only`` is true, only rank 0 gathers
+        and blends the tiles; non-zero ranks return ``None``.
         """
         ratio = MINIMAX_H3_IMAGE_VAE_RATIO
         scale = ratio if latent_in else 1
@@ -474,7 +481,16 @@ class MiniMaxH3ImageVAE(nn.Module):
             for top, tile_h in zip(y_idx, y_len)
             for left, tile_w in zip(x_idx, x_len)
         ]
-        outputs = _run_tiles(tiles, fn, group, tile_batch_size=tile_batch_size, error_group=self.tile_error_group)
+        outputs = _run_tiles(
+            tiles,
+            fn,
+            group,
+            tile_batch_size=tile_batch_size,
+            error_group=self.tile_error_group,
+            rank0_only=rank0_only,
+        )
+        if outputs is None:
+            return None
         columns = len(x_idx)
         rows = [outputs[row * columns : (row + 1) * columns] for row in range(len(y_idx))]
         if latent_in:
@@ -540,11 +556,21 @@ class MiniMaxH3ImageVAE(nn.Module):
                 self._decode_graphs = None
 
     @torch.inference_mode()
-    def decode_latent(self, latent: torch.Tensor, *, group: Any = None, use_cuda_graph: bool = False) -> torch.Tensor:
+    def decode_latent(
+        self,
+        latent: torch.Tensor,
+        *,
+        group: Any = None,
+        use_cuda_graph: bool = False,
+        rank0_only: bool = False,
+    ) -> torch.Tensor | None:
         """Normalized ``[B, C, 1, h, w]`` latents to ``[B, 3, 16h, 16w]`` pixels in [0, 1].
 
-        ``group`` spreads the tiles over its ranks (every rank returns the full
-        image, decoded from the first rank's latent). ``use_cuda_graph`` replays
+        ``group`` spreads the tiles over its ranks (decoded from the first
+        rank's latent). By default every rank gathers and returns the full
+        image; when ``rank0_only`` is true with tiled decoding, non-zero ranks
+        stream their decoded tiles directly to rank 0 and return ``None``
+        without assembling or postprocessing pixels. ``use_cuda_graph`` replays
         one captured graph per tile shape; the kernels are those of the eager
         single-tile decode, so the output is unchanged.
         """
@@ -567,10 +593,17 @@ class MiniMaxH3ImageVAE(nn.Module):
         with torch.autocast(device_type=raw.device.type, dtype=torch.bfloat16):
             if self.decoder_tiling:
                 decoded = self._tiled(
-                    raw, decode_tile, latent_in=True, group=group, tile_batch_size=self.decode_tile_batch_size
+                    raw,
+                    decode_tile,
+                    latent_in=True,
+                    group=group,
+                    tile_batch_size=self.decode_tile_batch_size,
+                    rank0_only=rank0_only,
                 )
             else:
                 decoded = decode_tile(raw)
+            if decoded is None:
+                return None
             decoded = decoded.squeeze(2)
             pixels = decoded * self.pixel_std.to(decoded.dtype) + self.pixel_mean.to(decoded.dtype)
         return pixels.float().clamp_(0, 1)
@@ -582,12 +615,143 @@ def _group_world(group: Any) -> tuple[int, int]:
     return dist.get_world_size(group), dist.get_rank(group)
 
 
+def _rank_tile_slice(n_tiles: int, world: int, rank: int) -> tuple[int, int]:
+    """Return balanced contiguous ``[start, end)`` tile indices for ``rank``."""
+    base, rem = divmod(n_tiles, world)
+    start = rank * base + min(rank, rem)
+    end = start + base + (1 if rank < rem else 0)
+    return start, end
+
+
 def _run_tiles(
-    tiles: list[torch.Tensor], fn, group: Any, *, tile_batch_size: int = 1, error_group: dist.ProcessGroup | None = None
-) -> list[torch.Tensor]:
+    tiles: list[torch.Tensor],
+    fn,
+    group: Any,
+    *,
+    tile_batch_size: int = 1,
+    error_group: dist.ProcessGroup | None = None,
+    rank0_only: bool = False,
+) -> list[torch.Tensor] | None:
     """Execute and gather tiles in the original spatial order."""
     world, rank = _group_world(group)
     local_only = world == 1 or len(tiles) < world
+    if rank0_only and not local_only:
+        start, end = _rank_tile_slice(len(tiles), world, rank)
+        mine = tiles[start:end]
+        # When batched without an OOM error barrier, overlap peer P2P sends
+        # batch-by-batch with tile decoding. When an error_group is active,
+        # finish local decoding under sync_stage_errors before posting P2P ops.
+        if tile_batch_size > 1 and error_group is None:
+            rank0_global = dist.get_global_rank(group, 0)
+            p2p_reqs: list[Any] = []
+            send_bufs: list[torch.Tensor] = []
+            gathered: torch.Tensor | None = None
+            expected_shape: torch.Size | None = None
+            expected_dtype: torch.dtype | None = None
+            peer_schedules: list[tuple[int, int, list[tuple[int, int]]]] = []
+            if rank == 0:
+                for peer in range(1, world):
+                    p_start, p_end = _rank_tile_slice(len(tiles), world, peer)
+                    p_count = p_end - p_start
+                    batches = [
+                        (off, min(off + tile_batch_size, p_count) - off) for off in range(0, p_count, tile_batch_size)
+                    ]
+                    peer_schedules.append((dist.get_global_rank(group, peer), p_start, batches))
+
+            batch_idx = 0
+            for off in range(0, len(mine), tile_batch_size):
+                batch = mine[off : off + tile_batch_size]
+                batch_dim = batch[0].shape[0]
+                decoded = fn(torch.cat(batch, dim=0))
+                batch_out = decoded.reshape(len(batch), batch_dim, *decoded.shape[1:])
+                cur_shape, cur_dtype = batch_out.shape[1:], batch_out.dtype
+                if expected_shape is None:
+                    expected_shape, expected_dtype = cur_shape, cur_dtype
+                    if rank == 0:
+                        gathered = batch_out.new_empty((len(tiles), *expected_shape))
+                elif cur_shape != expected_shape or cur_dtype != expected_dtype:
+                    raise ValueError("MiniMax H3 image VAE tiles must share one output shape")
+
+                if rank == 0:
+                    assert gathered is not None
+                    gathered[off : off + len(batch)].copy_(batch_out)
+                    for peer_global, p_start, p_batches in peer_schedules:
+                        if batch_idx < len(p_batches):
+                            p_off, p_cnt = p_batches[batch_idx]
+                            p2p_reqs.append(
+                                dist.irecv(
+                                    gathered[p_start + p_off : p_start + p_off + p_cnt],
+                                    src=peer_global,
+                                    group=group,
+                                )
+                            )
+                else:
+                    send_buf = batch_out.contiguous()
+                    send_bufs.append(send_buf)
+                    p2p_reqs.append(dist.isend(send_buf, dst=rank0_global, group=group))
+                batch_idx += 1
+
+            if rank == 0:
+                assert gathered is not None
+                for peer_global, p_start, p_batches in peer_schedules:
+                    for p_off, p_cnt in p_batches[batch_idx:]:
+                        p2p_reqs.append(
+                            dist.irecv(
+                                gathered[p_start + p_off : p_start + p_off + p_cnt],
+                                src=peer_global,
+                                group=group,
+                            )
+                        )
+            for req in p2p_reqs:
+                req.wait()
+            if rank != 0:
+                return None
+            assert gathered is not None
+            return list(gathered.unbind(0))
+
+        local_stage = (
+            sync_stage_errors(
+                "MiniMax H3 image VAE tiles",
+                error_group,
+                torch.zeros(1, dtype=torch.int32, device="cpu"),
+            )
+            if tile_batch_size > 1 and error_group is not None
+            else nullcontext()
+        )
+        with local_stage:
+            if tile_batch_size > 1:
+                local = []
+                for off in range(0, len(mine), tile_batch_size):
+                    batch = mine[off : off + tile_batch_size]
+                    decoded = fn(torch.cat(batch, dim=0))
+                    local.extend(decoded.split(batch[0].shape[0], dim=0))
+            else:
+                local = fn.map(mine) if hasattr(fn, "map") else [fn(tile) for tile in mine]
+            shape, dtype = local[0].shape, local[0].dtype
+            if any(output.shape != shape or output.dtype != dtype for output in local):
+                raise ValueError("MiniMax H3 image VAE tiles must share one output shape")
+
+        if rank == 0:
+            gathered = local[0].new_empty((len(tiles), *shape))
+            torch.stack(local, out=gathered[: len(local)])
+            p2p_reqs = []
+            for peer in range(1, world):
+                p_start, p_end = _rank_tile_slice(len(tiles), world, peer)
+                p2p_reqs.append(
+                    dist.irecv(
+                        gathered[p_start:p_end],
+                        src=dist.get_global_rank(group, peer),
+                        group=group,
+                    )
+                )
+            for req in p2p_reqs:
+                req.wait()
+            return list(gathered.unbind(0))
+
+        send_buf = torch.stack(local)
+        dist.isend(send_buf, dst=dist.get_global_rank(group, 0), group=group).wait()
+        return None
+
     mine = tiles if local_only else tiles[rank::world]
     local_stage = (
         sync_stage_errors("MiniMax H3 image VAE tiles", error_group, torch.zeros(1, dtype=torch.int32, device="cpu"))

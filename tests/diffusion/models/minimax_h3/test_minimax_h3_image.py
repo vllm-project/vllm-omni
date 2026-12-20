@@ -534,6 +534,130 @@ def test_batched_vae_tiles_sync_oom_before_gather(monkeypatch, rank, count):
         image_vae._run_tiles(tiles, decode, object(), tile_batch_size=8, error_group=error_group)
 
 
+class _CompletedReq:
+    def wait(self) -> None:
+        return None
+
+
+@pytest.mark.parametrize(("world", "count", "batch_size"), [(2, 9, 1), (2, 11, 3), (4, 15, 2), (4, 5, 1)])
+def test_rank0_only_tiles_p2p_gather_matches_single_rank(monkeypatch, world, count, batch_size):
+    tiles = [torch.full((1, 2), float(index)) for index in range(count)]
+
+    def fn(x):
+        return x * 10 + 1
+
+    expected = [fn(tile) for tile in tiles]
+    # Simulate non-zero ranks sending chunks into per-peer queues, then rank 0 receiving them.
+    in_flight: dict[int, list[torch.Tensor]] = {peer: [] for peer in range(1, world)}
+
+    monkeypatch.setattr(image_vae.dist, "get_global_rank", lambda group, r: r)
+    monkeypatch.setattr(
+        image_vae.dist,
+        "all_gather_into_tensor",
+        lambda *args, **kwargs: pytest.fail("rank0_only must not call all_gather_into_tensor"),
+    )
+
+    for rank in range(1, world):
+        monkeypatch.setattr(image_vae, "_group_world", lambda group, rank=rank: (world, rank))
+
+        def isend(tensor, dst, group=None, rank=rank):
+            assert dst == 0
+            in_flight[rank].append(tensor.clone())
+            return _CompletedReq()
+
+        monkeypatch.setattr(image_vae.dist, "isend", isend)
+        out = image_vae._run_tiles(tiles, fn, group=object(), tile_batch_size=batch_size, rank0_only=True)
+        assert out is None
+
+    monkeypatch.setattr(image_vae, "_group_world", lambda group: (world, 0))
+
+    def irecv(tensor, src, group=None):
+        sent = in_flight[src].pop(0)
+        assert tensor.shape == sent.shape
+        tensor.copy_(sent)
+        return _CompletedReq()
+
+    monkeypatch.setattr(image_vae.dist, "irecv", irecv)
+    got = image_vae._run_tiles(tiles, fn, group=object(), tile_batch_size=batch_size, rank0_only=True)
+    assert got is not None and len(got) == count
+    assert all(torch.equal(a, b) for a, b in zip(got, expected))
+    assert all(not chunks for chunks in in_flight.values())
+
+
+@pytest.mark.parametrize(("rank", "count"), [(0, 9), (1, 9)])
+def test_rank0_only_batched_tiles_sync_oom_before_p2p(monkeypatch, rank, count):
+    tiles = [torch.ones(1, 2) for _ in range(count)]
+    error_group = object()
+    monkeypatch.setattr(image_vae, "_group_world", lambda group: (2, rank))
+    monkeypatch.setattr(image_vae.dist, "get_global_rank", lambda group, r: r)
+
+    def decode(batch):
+        if rank == 0:
+            raise torch.OutOfMemoryError("CUDA memory exhausted")
+        return batch
+
+    def all_reduce(status, op, group):
+        assert group is error_group
+        assert status.item() == (1 if rank == 0 else 0)
+        status.fill_(1)
+
+    def fail_p2p(*args, **kwargs):
+        pytest.fail("A rank entered P2P gather after a peer ran out of memory")
+
+    monkeypatch.setattr(image_vae.dist, "all_reduce", all_reduce)
+    monkeypatch.setattr(image_vae.dist, "isend", fail_p2p)
+    monkeypatch.setattr(image_vae.dist, "irecv", fail_p2p)
+    with pytest.raises(torch.OutOfMemoryError, match="MiniMax H3 image VAE tiles failed"):
+        image_vae._run_tiles(tiles, decode, object(), tile_batch_size=4, error_group=error_group, rank0_only=True)
+
+
+def test_decode_latent_rank0_only_returns_none_on_non_rank0(monkeypatch):
+    torch.manual_seed(0)
+    with torch.device("cpu"):
+        vae = image_vae.MiniMaxH3ImageVAE(_tiny_vae_config()).eval()
+    latent = torch.randn((1, 24, 1, 4, 4), dtype=torch.float32)
+
+    ref_pixels = vae.decode_latent(latent, group=None, rank0_only=False)
+    assert ref_pixels is not None
+
+    in_flight: list[torch.Tensor] = []
+    monkeypatch.setattr(image_vae.dist, "get_global_rank", lambda group, r: r)
+    monkeypatch.setattr(image_vae.dist, "broadcast", lambda tensor, src, group=None: None)
+    monkeypatch.setattr(
+        image_vae.dist,
+        "isend",
+        lambda tensor, dst, group=None: (in_flight.append(tensor.clone()), _CompletedReq())[1],
+    )
+
+    # Non-rank0 sends its tiles and skips assembly/postprocess.
+    monkeypatch.setattr(image_vae, "_group_world", lambda group: (2, 1))
+    orig_assemble = image_vae._assemble_tiles
+    monkeypatch.setattr(
+        image_vae,
+        "_assemble_tiles",
+        lambda *args, **kwargs: pytest.fail("Non-rank0 must skip tile assembly under rank0_only=True"),
+    )
+    out_r1 = vae.decode_latent(latent, group=object(), rank0_only=True)
+    assert out_r1 is None
+    assert len(in_flight) == 1
+
+    # Rank 0 receives peer tiles and produces bit-identical pixels to single-rank decode.
+    monkeypatch.setattr(image_vae, "_assemble_tiles", orig_assemble)
+    monkeypatch.setattr(image_vae, "_group_world", lambda group: (2, 0))
+
+    def irecv(tensor, src, group=None):
+        sent = in_flight.pop(0)
+        assert tensor.shape == sent.shape
+        tensor.copy_(sent)
+        return _CompletedReq()
+
+    monkeypatch.setattr(image_vae.dist, "irecv", irecv)
+    out_r0 = vae.decode_latent(latent, group=object(), rank0_only=True)
+    assert out_r0 is not None
+    assert torch.equal(out_r0, ref_pixels)
+    assert not in_flight
+
+
 @pytest.mark.parametrize(
     ("size", "target"),
     [
