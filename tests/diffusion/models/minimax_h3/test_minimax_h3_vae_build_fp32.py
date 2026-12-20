@@ -70,3 +70,59 @@ def test_vae_build_fp32_is_an_opt_in_boolean(additional_config, expected):
 def test_vae_build_fp32_rejects_non_booleans(value):
     with pytest.raises(ValueError, match="minimax_h3_vae_build_fp32 must be a boolean"):
         vae_module.resolve_minimax_h3_vae_build_fp32({"minimax_h3_vae_build_fp32": value})
+
+
+def test_pipeline_builds_both_vaes_with_the_option():
+    import ast
+
+    from vllm_omni.diffusion.models.minimax_h3 import pipeline_minimax_h3
+
+    tree = ast.parse(open(pipeline_minimax_h3.__file__, encoding="utf-8").read())
+    sites = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and getattr(node.func, "id", None) == "partial" and node.args:
+            name = getattr(node.args[0], "id", None)
+            if name in ("MiniMaxH3VideoVAE", "MiniMaxH3AudioVAE"):
+                sites[name] = {keyword.arg: ast.unparse(keyword.value) for keyword in node.keywords}
+    assert {name: keywords.get("build_fp32") for name, keywords in sites.items()} == {
+        "MiniMaxH3VideoVAE": "vae_build_fp32",
+        "MiniMaxH3AudioVAE": "vae_build_fp32",
+    }
+    assigned = [
+        ast.unparse(node.value)
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Assign) and [ast.unparse(target) for target in node.targets] == ["vae_build_fp32"]
+    ]
+    assert assigned == ["resolve_minimax_h3_vae_build_fp32(od_config.additional_config)"]
+
+
+@pytest.mark.parametrize(
+    "additional_config,expected",
+    [({}, False), ({"minimax_h3_vae_build_fp32": False}, False), ({"minimax_h3_vae_build_fp32": True}, True)],
+)
+def test_decoder_stage_builds_both_vaes_with_the_option(monkeypatch, tmp_path, additional_config, expected):
+    from vllm_omni.diffusion.data import OmniDiffusionConfig
+    from vllm_omni.diffusion.models.minimax_h3 import pipeline_minimax_h3_decoder as decoder_module
+    from vllm_omni.diffusion.registry import initialize_model
+
+    built = {}
+
+    def factory(name):
+        def build(_path, **kwargs):
+            built[name] = kwargs["build_fp32"]
+            return torch.nn.Module()
+
+        return build
+
+    monkeypatch.setattr(decoder_module, "get_local_device", lambda: torch.device("cpu"))
+    monkeypatch.setattr(decoder_module, "MiniMaxH3VideoVAE", factory("video"))
+    monkeypatch.setattr(decoder_module, "MiniMaxH3AudioVAE", factory("audio"))
+    initialize_model(
+        OmniDiffusionConfig(
+            model=str(tmp_path),
+            model_class_name="MiniMaxH3DecoderPipeline",
+            stage_id=2,
+            additional_config=additional_config,
+        )
+    )
+    assert built == {"video": expected, "audio": expected}
