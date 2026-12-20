@@ -67,10 +67,10 @@ def test_cuda_encoder_placement(
     model_config = SimpleNamespace(
         model=str(tmp_path),
         revision=None,
-        hf_config=MiniCPMOConfig(duplex_encoder_instance=placement, init_audio=False),
+        hf_config=MiniCPMOConfig(duplex_encoder_instance=placement, vision_cuda_graph=True, init_audio=False),
         multimodal_config=SimpleNamespace(get_limit_per_prompt=lambda modality: 0),
         session_mode=session_mode,
-        enforce_eager=True,
+        enforce_eager=False,
     )
     model = MiniCPMO45OmniLLMForConditionalGeneration(
         vllm_config=SimpleNamespace(
@@ -85,8 +85,9 @@ def test_cuda_encoder_placement(
     assert model.uses_encoder_stream is (
         placement == "stream" and not encoder_only and session_mode == "duplex" and tp_size == 1
     )
+    assert model.vision_cuda_graph is (not model.uses_encoder_stream)
     if model.uses_encoder_stream:
-        assert model.vision_packed_encode and not model.vision_cuda_graph
+        assert model.vision_packed_encode
         with pytest.raises(RuntimeError, match="restart"):
             model.validate_weight_reload()
 

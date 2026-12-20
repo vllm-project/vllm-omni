@@ -56,13 +56,33 @@ def _resolve_stages(monkeypatch, platform: str, deploy_name: str = _DEPLOY):
     return config, merge_pipeline_deploy(MINICPMO_4_5_PIPELINE, config)
 
 
-def test_colocated_encoder_profile_changes_only_encoder_placement():
-    def stages(name):
-        return _apply_platform_overrides(load_deploy_config(get_deploy_config_path(name)), platform="cuda").stages
+@pytest.mark.parametrize("placement", [False, True, "stream"])
+def test_default_duplex_encoder_stage_override(monkeypatch, placement) -> None:
+    from vllm_omni.config.config_factory import StageConfigFactory
+    from vllm_omni.config.resolver import resolve_omni_config
 
-    colocated = stages("minicpmo_4_5_duplex_1e1pd.yaml")
-    assert colocated[0].engine_extras["hf_overrides"].pop("duplex_encoder_instance") is True
-    assert colocated == stages(_DEPLOY)
+    monkeypatch.setattr(current_omni_platform, "device_name", "cuda")
+    monkeypatch.setattr(StageConfigFactory, "try_infer_model_type", lambda **_: None)
+    monkeypatch.setattr(StageConfigFactory, "get_hf_config", lambda **_: None)
+    model = "openbmb/MiniCPM-o-4_5"
+    config = resolve_omni_config(
+        model,
+        trust_remote_code=False,
+        deploy_config_path=str(get_deploy_config_path(_DEPLOY)),
+        cli_overrides=None,
+        stage_overrides={"0": {"hf_overrides": {"duplex_encoder_instance": placement}}},
+        strategy_config_path=None,
+    )
+    thinker, talker, vocoder = (
+        build_engine_args_dict_from_omni_stage_config(config.stage_by_id(i), model) for i in range(3)
+    )
+    assert thinker["hf_overrides"] == {
+        "vision_cuda_graph": True,
+        "duplex_overlap_encoders": True,
+        "duplex_encoder_instance": placement,
+    }
+    assert "duplex_encoder_instance" not in talker["hf_overrides"]
+    assert "duplex_encoder_instance" not in (vocoder.get("hf_overrides") or {})
 
 
 @pytest.mark.parametrize("deploy_name", [_DEPLOY, "minicpmo_4_5_duplex_h200.yaml"])
@@ -932,17 +952,3 @@ platforms:
     options = vocoder.engine_extras["additional_config"]
     assert "minicpmo_vocoder_replica_route" not in options
     assert options == {"replica_routing_policy": None, "generation_max_regular_batch": 16}
-
-
-def test_stream_profile_preserves_default_stages_and_uses_packed_vision():
-    def stages(name):
-        return _apply_platform_overrides(load_deploy_config(get_deploy_config_path(name)), platform="cuda").stages
-
-    base = stages(_DEPLOY)
-    stream = stages("minicpmo_4_5_duplex_stream.yaml")
-    settings = stream[0].engine_extras["hf_overrides"]
-    assert settings.pop("duplex_encoder_instance") == "stream"
-    assert settings.pop("vision_packed_encode") is True
-    assert settings.pop("vision_cuda_graph") is False
-    assert base[0].engine_extras["hf_overrides"].pop("vision_cuda_graph") is True
-    assert stream == base

@@ -50,10 +50,18 @@ and serves sessions only. See [process runtime usage, ownership, and limits](../
 
 ### MiniCPM-o encoder placement
 
-The optional `minicpmo_4_5_duplex_1e1pd.yaml` CUDA profile places the vision and audio towers
-in a child process on the single-rank Thinker's GPU. The child owns each
-session's streaming audio encoder cache. The Thinker owns the language KV cache
-for both prefill and decode.
+The default `minicpmo_4_5.yaml` deployment runs the audio and vision towers
+in the Thinker. On CUDA, setting Stage 0's `duplex_encoder_instance` HF override
+to `true` starts a child process on the single-rank Thinker's GPU. The child
+owns each session's streaming audio encoder cache. The Thinker owns the
+language KV cache for both prefill and decode.
+
+Stage 0 launches the child over local socket pairs and passes its device,
+dtype, model configuration and session limit. The Thinker checks the
+child's GPU UUID against its own. The child has no independent vLLM scheduler or engine
+arguments. The encoder therefore shares Stage 0's placement and cannot
+set its own tensor parallel size or replica count. For independently launched
+encoder and language engines, see [vLLM's disaggregated encoder](https://docs.vllm.ai/en/v0.35.0/features/disagg_encoder/).
 
 When the CPU budget allows, the Thinker preprocesses camera frames as appends
 arrive. For BF16 models it can pack patches on the CPU after checking each
@@ -90,8 +98,8 @@ closes the worker because the two processes can no longer safely share the buffe
 The child loads weights only at startup, so Stage 0 rejects live weight reload
 when the child is active.
 
-The optional `minicpmo_4_5_duplex_stream.yaml` profile keeps both towers in
-the single-rank CUDA Thinker. It uses the same bounded vision prefetch queue,
+Setting the same Stage 0 override to `"stream"` keeps both towers in the
+single-rank CUDA Thinker. It uses the same bounded vision prefetch queue,
 CPU patch packing and per-batch completion events, without IPC. Packed vision
 runs eagerly on a side stream so that background capture cannot interfere with
 the Thinker's graph pool. Stateful audio stays on the scheduled path. This mode
