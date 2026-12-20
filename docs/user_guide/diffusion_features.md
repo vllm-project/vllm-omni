@@ -280,9 +280,10 @@ The following tables show which models support each feature:
 > ship pre-quantized checkpoints (Mini INT8 W8A8, Pro W4A8), so the Quantization
 > column is ❌: vLLM-Omni's online quantization knobs do not apply. The realtime
 > profiles run one active session with AR-Diffusion paged KV and stream each
-> generated window through `/v1/realtime/video`. See the
+> generated window through `/v1/realtime/video`. Avatar Pro can opt into
+> `pro_tp4_32gb` to stream on four 32 GB RTX 5090 GPUs. See the
 > [H200 realtime recipe](https://github.com/vllm-project/vllm-omni/blob/main/recipes/GensPI/Vidu-S3-H200.md)
-> and the [RTX 5090 offline recipe](https://github.com/vllm-project/vllm-omni/blob/main/recipes/GensPI/Vidu-S3-RTX-5090.md).
+> and the [RTX 5090 recipe](https://github.com/vllm-project/vllm-omni/blob/main/recipes/GensPI/Vidu-S3-RTX-5090.md).
 
 > 8\. Invoker-Render uses full forwards for files and step execution for live proxy frames.
 > Earlier H200 runs covered BF16 TP4 file generation and FP8 streaming. The current streaming

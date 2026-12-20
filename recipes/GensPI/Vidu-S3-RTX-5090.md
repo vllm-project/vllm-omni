@@ -7,7 +7,7 @@
 - Vendor: Shengshu Technology (Vidu)
 - Model: [`GensPI/Vidu-S3`](https://huggingface.co/GensPI/Vidu-S3)
 - Runtime: Native vLLM-Omni pipeline; no Vidu runtime import
-- Mode: Offline inference through `Omni`; one request at a time
+- Mode: Offline inference through `Omni` and optional Avatar Pro streaming, one request at a time
 - Hardware: NVIDIA GeForce RTX 5090 32 GiB
 - Recommended deployment: Mini on one GPU with the text encoder on a second GPU or the host; Pro on four GPUs with `tensor_parallel_size=4`
 - Maintainer: Community
@@ -259,6 +259,52 @@ omni = Omni(
 
 ## Realtime WebSocket
 
+### Avatar Pro on four RTX 5090 GPUs
+
+The profile offloads each T5Gemma shard between prompt updates, retains
+up to 9 GiB of packed backbone experts per GPU, and reserves the largest
+remaining stage upload when sizing the KV cache. It keeps CPU copies of
+large immutable buffers and uploads them through two 4 MiB pinned slots
+per rank. Allow enough host memory for the offloaded stages on all four
+ranks. Streaming Editing Pro is outside this profile.
+
+Use the snapshot above with `avatar-pro/*` and the
+[official assets](https://github.com/shengshu-ai/Vidu-S3/tree/8bbc0e7fa769264212d85b4ab2eb1d3572b6bf85/assets).
+Set `VIDU_S3_ROOT` and `VIDU_ASSETS` to absolute paths in both shells.
+Run from the repository root. Create a separate deployment file to keep
+the [default TP4 deployment](../../vllm_omni/deploy/vidu_s3_pro_realtime.yaml)
+unchanged. The profile selects CPU offload automatically.
+
+```bash
+python - <<'PY'
+from pathlib import Path
+import yaml
+
+config = yaml.safe_load(Path("vllm_omni/deploy/vidu_s3_pro_realtime.yaml").read_text())
+config["stages"][0]["model_config"]["pro_tp4_32gb"] = True
+Path("vidu-pro-5090.yaml").write_text(yaml.safe_dump(config, sort_keys=False))
+PY
+vllm serve "$VIDU_S3_ROOT" --omni --served-model-name vidu-s3-pro \
+  --host 127.0.0.1 --port 8000 --deploy-config vidu-pro-5090.yaml \
+  --allowed-local-media-path "$VIDU_ASSETS" --stage-init-timeout 900 --init-timeout 1200
+```
+
+Once `/health` succeeds, run the streaming client in the other shell.
+
+```bash
+python examples/online_serving/streaming_video_generation/streaming_video_client.py \
+  --host 127.0.0.1 --port 8000 --model vidu-s3-pro --no-helios-distilled-preset \
+  --fps 24 --num-frames 61 --width 768 --height 1376 --seed 42 \
+  --prompt "$(cat "$VIDU_ASSETS/avatar_example_prompt.json")" \
+  --extra-params "$(python -c 'import json, os
+p = os.environ["VIDU_ASSETS"]
+print(json.dumps(dict(image_path=p+"/avatar_example_image.png", audio_path=p+"/avatar_example_audio.wav",
+                      backbone_resolution="512")))')" \
+  --output avatar-pro-61.mp4
+```
+
+### Mini
+
 See the [H200 realtime recipe](Vidu-S3-H200.md) for the validated single-H200
 Mini profiles. The default realtime command loads the Mini backbone and
 T5Gemma together on the GPU during startup and exceeds single-card RTX 5090
@@ -271,6 +317,7 @@ Startup configuration uses `model_config`:
 | Field | Meaning |
 | --- | --- |
 | `model_variant` | Required backbone and task selection |
+| `pro_tp4_32gb` | Opt into the Pro TP4 profile for four 32 GB CUDA SM120 devices. Defaults to `false`. |
 | `text_encoder_device` | Non-TP text encoder placement; omit under TP4 |
 | `task_type` | Optional startup check matching the variant task |
 | `keep_models_resident` | Offline only: keep the VAE, backbone and refiner loaded between stages and requests; Mini defaults to whether every rank's card has room (CUDA only), Pro to `false`; an explicit `true` is kept after an out-of-memory error |
@@ -317,7 +364,7 @@ the Vidu S3-specific status and topology.
 | VAE parallelism | Mini: set `vae_patch_parallel_size` equal to `ulysses_degree` to shard encode and decode spatially over all ranks (the default 1 leaves it unsharded). Pro: always shards encode and decode over the four TP ranks; leave `vae_patch_parallel_size` at 1 | [VAE parallelism](../../docs/user_guide/diffusion/parallelism/vae_parallelism.md) |
 | CFG parallel, pipeline parallel, HSDP | Not supported; rejected at construction | [Feature matrix](../../docs/user_guide/diffusion_features.md) |
 | Batching and CUDA graphs | One request at a time, eager execution only | [Feature matrix](../../docs/user_guide/diffusion_features.md) |
-| Online serving | Realtime Mini profiles validated on H200 | [H200 realtime recipe](Vidu-S3-H200.md) |
+| Online serving | Optional Avatar Pro TP4 profile on RTX 5090, Mini on H200 | [Realtime WebSocket](#realtime-websocket) |
 | Stage residency | Optional whole-stage CPU offload for realtime profiles | [H200 deployment parameters](Vidu-S3-H200.md#deployment-parameters) |
 | Cache acceleration and LoRA | Not supported | [Feature matrix](../../docs/user_guide/diffusion_features.md) |
 | Quantization | Shipped pre-quantized (Mini INT8, Pro W4A8); online quantization knobs do not apply | [Quantization](../../docs/user_guide/diffusion_features.md#quantization-methods) |
