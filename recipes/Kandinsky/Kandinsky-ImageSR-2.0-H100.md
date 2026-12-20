@@ -44,7 +44,10 @@ Creativity levels map to these timesteps:
 
 - The output is deterministic. The prompt, seed, steps and guidance are ignored; `/v1/images/edits` still requires a
   `prompt` field.
-- `VLLM_OMNI_KANDINSKY_IMAGE_SR_MAX_OUTPUT_PIXELS` (default 8192×8192) limits the output and the padded tile grid.
+- Set `VLLM_OMNI_KANDINSKY_IMAGE_SR_MAX_OUTPUT_PIXELS` before startup to a positive integer pixel count
+  (default `67108864`, or 8192×8192). The request validator and the pipeline each read it once at construction.
+  The limit applies to the output area and the padded tile grid. The grid can always fit one 1024×1024 tile,
+  even when the output limit is smaller.
   `/v1/images/edits` applies the lower of this limit and the server's `--max-generated-image-size` (7680×4320 by
   default). Chat completions apply only this model limit: vLLM-Omni does not apply `--max-generated-image-size` to
   chat requests. Requests above the limit, with `n` other than 1 or with unknown parameter values get HTTP 400.
@@ -76,7 +79,7 @@ Deployment profiles on this hardware:
 - Python: 3.12.12
 - Driver / runtime: driver 570.133.20 with CUDA 13.0 forward compatibility (torch 2.14.0+cu130)
 - vLLM version: 0.34.0
-- vLLM-Omni version or commit: `ec4b3cb50` plus this change
+- vLLM-Omni benchmark revision: `b5052af21` on `ec4b3cb50` (before the rebase)
 - diffusers 0.42.1, transformers 5.22.2
 
 ## Weights
@@ -172,9 +175,12 @@ curl -s -w '\nHTTP %{http_code}\n' http://127.0.0.1:8000/v1/images/edits -F mode
 
 ## Notes
 
-- Memory usage: about 13.2 GiB of GPU memory in both profiles, the same for a 1024×1024 output and for the 7680×4320
-  output that the default server limit allows, since tiles run one at a time. That largest output takes about 19 s in
-  the exact profile and 14 s in the default profile.
+- On one H100, the measured NVML peak above idle was 13,523 MiB for both 1024×1024 and 7680×4320 outputs in both
+  profiles. The 7680×4320 run took about 19 s in the exact profile and 14 s in the default profile.
+- Allow for larger buffers as output size grows. While tiles run one at a time, the float32 RGB accumulator and
+  weight map use 16 bytes per padded output pixel. After the last tile, the blended RGB result brings the three
+  buffers to 28 bytes per padded pixel (about 0.87 GiB at 7680×4320 and 1.75 GiB at 8192×8192). This figure
+  excludes temporary tensors and model memory.
 - Key flags: `--enforce-eager --diffusion-attention-config.default.backend TORCH_SDPA` for outputs identical to the
   official package; `--max-generated-image-size` for larger ×4 outputs through `/v1/images/edits`.
 - Known limitations:
