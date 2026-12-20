@@ -55,9 +55,9 @@ class FrameJob:
         pass
 
 
-def _prepare(monkeypatch, events, *, frames=True, standalone=True, reference_audio=None):
-    def reference(has_audio):
-        item = {"original_path": "ref.mp4", "prepared_path": "ref.mp4", "input_has_audio": has_audio}
+def _prepare(monkeypatch, events, *, frames=True, standalone=True, reference_audio=None, broken_soundtrack=False):
+    def reference(path, has_audio):
+        item = {"original_path": path, "prepared_path": path, "input_has_audio": has_audio}
         if frames:
             item.update(prepared_path=None, frames=FrameJob(events))
         return item
@@ -66,10 +66,18 @@ def _prepare(monkeypatch, events, *, frames=True, standalone=True, reference_aud
         events.append("frames")
         return np.zeros((124, 64, 64, 3), dtype=np.uint8)
 
-    references = [reference(True), reference(False)]
+    def load_audio(path, **kwargs):
+        if path == "broken.mp4":
+            raise RuntimeError("soundtrack decode failed")
+        return SOUNDTRACK, RATE
+
+    if broken_soundtrack:
+        references = [reference("broken.mp4", True), reference("ref.mp4", True)]
+    else:
+        references = [reference("ref.mp4", True), reference("ref.mp4", False)]
     monkeypatch.setattr(processing, "prepare_reference_videos", lambda *args, **kwargs: references)
     monkeypatch.setattr(processing, "load_video_frames", load_frames)
-    monkeypatch.setattr(processing, "load_video_audio", lambda path, **kwargs: (SOUNDTRACK, RATE))
+    monkeypatch.setattr(processing, "load_video_audio", load_audio)
     media = {"video": ["ref.mp4", "ref.mp4"], **({"audio": (STANDALONE, RATE)} if standalone else {})}
     return processing.prepare_encoder_inputs(
         {"prompt": "reference", "multi_modal_data": media},
@@ -121,6 +129,18 @@ def test_soundtracks_are_encoded_while_the_frames_decode(monkeypatch, frames, st
     for field in fields(serial):
         expected, actual = getattr(serial, field.name), getattr(early, field.name)
         assert torch.equal(actual, expected) if isinstance(expected, torch.Tensor) else actual == expected, field.name
+
+
+def test_a_failed_soundtrack_decode_fails_where_it_does_without_the_early_encode(monkeypatch):
+    serial_events: list = []
+    with pytest.raises(RuntimeError, match="soundtrack decode failed"):
+        _prepare(monkeypatch, serial_events, broken_soundtrack=True)
+    events: list = []
+    encodings = processing.ReferenceAudioEncodings(FakeAudioVAE(events))
+    with pytest.raises(RuntimeError, match="soundtrack decode failed"):
+        _prepare(monkeypatch, events, broken_soundtrack=True, reference_audio=encodings)
+    assert serial_events == ["frames"]
+    assert events == [("encode", 3 * RATE), *serial_events]
 
 
 def test_take_hands_out_rows_once_and_only_for_the_encoded_waveform():

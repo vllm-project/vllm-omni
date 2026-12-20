@@ -848,7 +848,7 @@ def prepare_encoder_inputs(
                             reference_audio.encode(
                                 [(waveform.float().contiguous(), int(rate)) for waveform, rate in soundtracks]
                             )
-                        except Exception:
+                        except RuntimeError:
                             logger.warning("MiniMax H3 encodes the reference audio after the video VAE", exc_info=True)
                     for item, audio_future in zip(prepared_videos, audio_futures):
                         if refinement_frames is not None:
