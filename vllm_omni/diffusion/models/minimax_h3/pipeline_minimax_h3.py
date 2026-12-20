@@ -4205,7 +4205,7 @@ class MiniMaxH3Pipeline(
                     and not refine_source_video
                     and continuation is None
                     and resolve_continuation_request(sampling.extra_args or {}) is None
-                    and (sampling.extra_args or {}).get(CONTINUE_INTO) is None
+                    and resolve_continuation_request(sampling.extra_args or {}, CONTINUE_INTO) is None
                 ):
                     initial_noise_params = {
                         "seed": int(sampling.seed if sampling.seed is not None else 42),
@@ -4459,11 +4459,6 @@ class MiniMaxH3Pipeline(
         turbo_spec = self._active_turbo_spec(sampling)
         native_spec = self._active_native_spec(sampling)
         variant = self._request_variant(turbo_spec, native_spec)
-        if continue_into is not None and variant.guides_unsupported is not None:
-            raise OmniClientError(
-                f"MiniMax H3 continue_into adds a timeline guide at the window's tail, which {variant.name} "
-                "weights do not take; use base H3 weights or FastH3 Omni"
-            )
         task = self._resolve_task(
             conditioning.task,
             turbo_spec=turbo_spec,
@@ -4751,6 +4746,8 @@ class MiniMaxH3Pipeline(
             )
         if continuation is not None and quality_plan.cache_dit is not None:
             raise OmniClientError("MiniMax H3 continuation requires uncached denoising; set quality=lossless")
+        if continue_into is not None:
+            self._validate_timeline_guide_sampling(sampling, task, cache_dit=quality_plan.cache_dit, variant=variant)
         if keep_steps is not None and quality_plan.cache_dit is not None:
             raise OmniClientError("MiniMax H3 keep_steps requires uncached denoising; set quality=lossless")
         if (attention_schedule or sigma_schedule) and quality_plan.cache_dit is not None:

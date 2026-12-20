@@ -4937,14 +4937,14 @@ def test_latent_sources_outlive_the_video_store_through_the_latent_directory(
     for job in (restarted, unpersisted):
         asyncio.run(api_server.VIDEO_STORE.pop(job))
 
-    def continue_from(source):
+    def send(source):
         data = {"prompt": "Continue.", "extra_params": json.dumps({key: source})}
         return test_client.post("/v1/videos", data=data)
 
     for source in (deleted, unpersisted, sync):
-        response = continue_from(source)
+        response = send(source)
         assert response.status_code == 400 and f"{key} video {source!r} is unknown" in response.text
-    response = continue_from(restarted)
+    response = send(restarted)
     remixed = restarted if key == "continue_from" else None
     assert response.status_code == 200 and response.json()["remixed_from_video_id"] == remixed
     _wait_for_status(test_client, response.json()["id"], VideoGenerationStatus.COMPLETED.value)
