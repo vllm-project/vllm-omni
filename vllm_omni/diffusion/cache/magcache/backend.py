@@ -58,19 +58,39 @@ class MagCacheBackend(CacheBackend):
         self._registered = False
         self._magcache_config: MagCacheConfig | None = None
         self._transformer_id: int | None = None
+        self._transformer_ids: list[int] = []
+
+    @staticmethod
+    def _get_transformers(pipeline: Any) -> list[torch.nn.Module]:
+        """Collect active transformer modules from a pipeline.
+
+        Supports both single-transformer pipelines (``pipeline.transformer``)
+        and dual-transformer MoE pipelines such as Wan 2.2
+        (``pipeline.transformer`` + ``pipeline.transformer_2``).
+        """
+        transformers: list[torch.nn.Module] = []
+        primary = getattr(pipeline, "transformer", None)
+        if primary is not None:
+            transformers.append(primary)
+        secondary = getattr(pipeline, "transformer_2", None)
+        if secondary is not None and secondary is not primary:
+            transformers.append(secondary)
+        return transformers
 
     def enable(self, pipeline: Any) -> None:
-        """Enable MagCache on transformer using hooks.
+        """Enable MagCache on transformer(s) using hooks.
 
         This creates a MagCacheConfig from the backend's DiffusionCacheConfig
-        and applies the MagCache hook to the transformer.
+        and applies the MagCache hook to the transformer (and optional
+        ``transformer_2`` on dual-transformer pipelines such as Wan 2.2).
 
         Args:
             pipeline: Diffusion pipeline instance. Extracts transformer and transformer_type:
-                     - transformer: pipeline.transformer
+                     - transformer: pipeline.transformer (and optional pipeline.transformer_2)
                      - transformer_type: pipeline.transformer.__class__.__name__
         """
-        transformer = pipeline.transformer
+        transformers = self._get_transformers(pipeline)
+        transformer = transformers[0] if transformers else pipeline.transformer
         transformer_type = transformer.__class__.__name__
 
         if transformer_type == "Kandinsky6Transformer3DModel":
@@ -127,8 +147,10 @@ class MagCacheBackend(CacheBackend):
             mag_ratios=mag_ratios if not self.config.mag_calibrate else None,
         )
         self._transformer_id = id(transformer)
+        self._transformer_ids = [id(t) for t in transformers]
 
-        apply_mag_cache_hook(transformer, self._magcache_config, strategy=strategy)
+        for t in transformers:
+            apply_mag_cache_hook(t, self._magcache_config, strategy=strategy)
 
         self._registered = True
         self.enabled = True
@@ -140,20 +162,21 @@ class MagCacheBackend(CacheBackend):
         Should be called before each generation to ensure clean state.
 
         Args:
-            pipeline: Diffusion pipeline instance. Extracts transformer via pipeline.transformer.
+            pipeline: Diffusion pipeline instance. Extracts transformer(s) via
+                ``pipeline.transformer`` (and optional ``pipeline.transformer_2``).
             num_inference_steps: Number of inference steps for the current generation.
                                 May be used for cache context updates.
         """
-        transformer = pipeline.transformer
-        current_transformer_id = id(transformer)
+        transformers = self._get_transformers(pipeline)
+        current_transformer_ids = [id(t) for t in transformers]
 
         needs_re_register = False
 
-        if self._registered and hasattr(self, "_transformer_id"):
-            if current_transformer_id != self._transformer_id:
+        if self._registered and self._transformer_ids:
+            if current_transformer_ids != self._transformer_ids:
                 logger.warning(
-                    f"Transformer was replaced (id changed from {self._transformer_id} "
-                    f"to {current_transformer_id}), re-registering hooks"
+                    f"Transformer(s) replaced (ids changed from {self._transformer_ids} "
+                    f"to {current_transformer_ids}), re-registering hooks"
                 )
                 needs_re_register = True
 
@@ -161,25 +184,28 @@ class MagCacheBackend(CacheBackend):
             self.enable(pipeline)
             return
 
-        blocks_with_hooks = []
+        for transformer in transformers:
+            blocks_with_hooks = []
 
-        for name, submodule in transformer.named_children():
-            if not isinstance(submodule, torch.nn.ModuleList):
-                continue
-            for index, block in enumerate(submodule):
-                registry = getattr(block, "_hook_registry", None)
-                if registry is not None and len(registry._hooks) > 0:
-                    blocks_with_hooks.append((f"{name}.{index}", block, registry))
+            for name, submodule in transformer.named_children():
+                if not isinstance(submodule, torch.nn.ModuleList):
+                    continue
+                for index, block in enumerate(submodule):
+                    registry = getattr(block, "_hook_registry", None)
+                    if registry is not None and len(registry._hooks) > 0:
+                        blocks_with_hooks.append((f"{name}.{index}", block, registry))
 
-        if not blocks_with_hooks:
-            logger.warning("No hooks found on transformer blocks, re-registering")
-            apply_mag_cache_hook(transformer, self._magcache_config)
-            self._transformer_id = current_transformer_id
-        else:
-            for name, block, registry in blocks_with_hooks:
-                for hook in registry._hooks.values():
-                    if hasattr(hook, "reset_state"):
-                        hook.reset_state(block)
+            if not blocks_with_hooks:
+                logger.warning("No hooks found on transformer blocks, re-registering")
+                apply_mag_cache_hook(transformer, self._magcache_config)
+            else:
+                for name, block, registry in blocks_with_hooks:
+                    for hook in registry._hooks.values():
+                        if hasattr(hook, "reset_state"):
+                            hook.reset_state(block)
+
+        self._transformer_id = current_transformer_ids[0] if current_transformer_ids else None
+        self._transformer_ids = current_transformer_ids
 
     def is_enabled(self) -> bool:
         """Check if MagCache is enabled.

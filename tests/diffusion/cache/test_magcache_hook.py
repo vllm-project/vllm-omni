@@ -120,3 +120,98 @@ def test_single_block_advances_schedule_on_skip():
     # residual from the previous run.
     model(x, e)
     assert model.total_forward_calls == 2, "new run reused stale skip state"
+
+
+class _SingleStreamBlock(nn.Module):
+    """Toy single-stream block matching WanTransformerBlock's single-tensor return."""
+
+    def __init__(self, delta: float):
+        super().__init__()
+        self.delta = delta
+        self.forward_calls = 0
+
+    def forward(self, hidden_states):
+        self.forward_calls += 1
+        return hidden_states + self.delta
+
+
+class WanTransformer3DModel(nn.Module):
+    """Minimal WanTransformer3DModel stand-in for MagCache strategy/backend tests."""
+
+    def __init__(self, n_blocks: int = 2, delta: float = 1.0):
+        super().__init__()
+        self.blocks = nn.ModuleList(_SingleStreamBlock(delta) for _ in range(n_blocks))
+
+    def forward(self, hidden_states):
+        for block in self.blocks:
+            hidden_states = block(hidden_states)
+        return hidden_states
+
+    @property
+    def total_forward_calls(self) -> int:
+        return sum(block.forward_calls for block in self.blocks)
+
+
+def test_wan22_magcache_strategy_registration_and_single_stream_skip():
+    from vllm_omni.diffusion.cache.magcache.strategy import (
+        Wan22MagCacheStrategy,
+        get_strategy,
+    )
+
+    strategy = get_strategy("WanTransformer3DModel")
+    assert isinstance(strategy, Wan22MagCacheStrategy)
+    assert len(strategy.mag_ratios) == 50
+
+    interpolated = strategy.nearest_interp(strategy.mag_ratios, 20)
+    assert len(interpolated) == 20
+
+    meta = strategy.register_block_metadata(_SingleStreamBlock)
+    assert meta is not None
+    assert meta.return_hidden_states_index == 0
+    assert meta.return_encoder_hidden_states_index is None
+
+    model = WanTransformer3DModel(n_blocks=2, delta=1.5)
+    apply_mag_cache_hook(model, _make_config(num_inference_steps=2), strategy=strategy)
+
+    x = torch.zeros(1, 4, 8)
+    out0 = model(x)
+    assert torch.allclose(out0, x + 3.0)
+    assert model.total_forward_calls == 2
+
+    out1 = model(x)
+    assert model.total_forward_calls == 2, "single-stream Wan block step 1 was not skipped"
+    assert torch.allclose(out1, out0)
+
+
+def test_magcache_backend_enables_and_refreshes_dual_transformers():
+    from types import SimpleNamespace
+
+    from vllm_omni.diffusion.cache.magcache.backend import MagCacheBackend
+    from vllm_omni.diffusion.data import DiffusionCacheConfig
+
+    t1 = WanTransformer3DModel(n_blocks=2, delta=1.0)
+    t2 = WanTransformer3DModel(n_blocks=2, delta=2.0)
+    pipeline = SimpleNamespace(transformer=t1, transformer_2=t2)
+
+    cache_cfg = DiffusionCacheConfig(
+        num_inference_steps=2,
+        mag_threshold=0.24,
+        mag_max_skip_steps=5,
+        mag_retention_ratio=0.5,
+        mag_ratios=torch.ones(2),
+    )
+    backend = MagCacheBackend(cache_cfg)
+    backend.enable(pipeline)
+
+    x = torch.zeros(1, 4, 8)
+    assert torch.allclose(t1(x), x + 2.0)
+    assert torch.allclose(t2(x), x + 4.0)
+    assert t1.total_forward_calls == 2
+    assert t2.total_forward_calls == 2
+
+    # Refresh resets both transformers so the next call computes fresh.
+    backend.refresh(pipeline, num_inference_steps=2)
+    t1(x)
+    t2(x)
+    assert t1.total_forward_calls == 4
+    assert t2.total_forward_calls == 4

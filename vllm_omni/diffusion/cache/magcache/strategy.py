@@ -440,9 +440,109 @@ class MagCacheStrategyRegistry:
         return cls._registry.get(transformer_type)
 
 
+class Wan22MagCacheStrategy(FluxMagCacheStrategy):
+    """MagCache strategy for Wan 2.2 (WanTransformer3DModel) single-stream video DiT.
+
+    WanTransformerBlock returns a single ``hidden_states`` tensor rather than a
+    dual-stream ``(encoder_hidden_states, hidden_states)`` tuple.
+    """
+
+    # Default 50-step magnitude ratios calibrated for Wan 2.1/2.2 DiT denoising
+    # schedules; interpolated via ``nearest_interp`` when ``num_inference_steps``
+    # differs from 50.
+    WAN22_MAG_RATIOS = torch.tensor(
+        [
+            1.0,
+            1.0124,
+            1.02213,
+            1.00166,
+            1.0041,
+            0.99791,
+            1.00061,
+            0.99682,
+            0.99762,
+            0.99634,
+            0.99685,
+            0.99567,
+            0.99586,
+            0.99416,
+            0.99422,
+            0.99578,
+            0.99575,
+            0.9957,
+            0.99563,
+            0.99511,
+            0.99506,
+            0.99598,
+            0.99589,
+            0.99556,
+            0.99517,
+            0.99559,
+            0.99491,
+            0.99474,
+            0.99527,
+            0.9947,
+            0.99438,
+            0.99559,
+            0.99463,
+            0.99403,
+            0.99357,
+            0.99344,
+            0.99315,
+            0.99212,
+            0.99173,
+            0.99124,
+            0.99068,
+            0.98967,
+            0.98882,
+            0.98773,
+            0.98632,
+            0.98448,
+            0.98225,
+            0.97918,
+            0.97521,
+            0.96984,
+        ]
+    )
+
+    @property
+    def mag_ratios(self) -> torch.Tensor:
+        """Return default mag_ratios for Wan 2.2 model."""
+        return self.WAN22_MAG_RATIOS
+
+    def register_block_metadata(self, block_class: type) -> TransformerBlockMetadata | None:
+        """Register single-stream block metadata for WanTransformerBlock."""
+        return TransformerBlockMetadata(
+            return_hidden_states_index=0,
+            return_encoder_hidden_states_index=None,
+        )
+
+    def compute_residual(
+        self,
+        output: torch.Tensor,
+        head_input: torch.Tensor,
+    ) -> torch.Tensor:
+        """Compute single-stream residual ``output - head_input``."""
+        if output.shape == head_input.shape:
+            return output - head_input
+        return output
+
+    def apply_residual(
+        self,
+        hidden_states: torch.Tensor,
+        residual: torch.Tensor,
+    ) -> torch.Tensor:
+        """Apply single-stream cached residual to ``hidden_states``."""
+        if residual.shape == hidden_states.shape:
+            return hidden_states + residual
+        return hidden_states
+
+
 MagCacheStrategyRegistry.register("FluxTransformer2DModel", FluxMagCacheStrategy())
 
 MagCacheStrategyRegistry.register("Flux2Transformer2DModel", Flux2MagCacheStrategy())
+
+MagCacheStrategyRegistry.register("WanTransformer3DModel", Wan22MagCacheStrategy())
 
 
 def register_strategy(
