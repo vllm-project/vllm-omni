@@ -1590,6 +1590,33 @@ class MiniMaxH3DiTModel(nn.Module):
             return None
         return (host_key, t_emb.dtype, tuple(t_emb.shape), signature)
 
+    @torch.compiler.disable
+    def _prepare_adaln_batch_votes(self, t_emb: torch.Tensor) -> None:
+        cache = self.adaln_cache
+        if (
+            not getattr(cache, "max_bytes", 0)
+            or getattr(cache, "online_checkpoint", False)
+            or not hasattr(cache, "prepare_batch_votes")
+        ):
+            return
+        from vllm.distributed import get_tensor_model_parallel_world_size
+
+        if get_tensor_model_parallel_world_size() <= 1:
+            return
+        items = []
+        for layer in (*self.blocks, self.final_layer):
+            adaln_proj = getattr(layer, "adaln_proj", None)
+            if (
+                not isinstance(layer, nn.Module)
+                or adaln_proj is None
+                or not isinstance(getattr(adaln_proj, "linear", None), nn.Module)
+                or cache._has_forward_hooks(layer)
+            ):
+                continue
+            items.append((adaln_proj._cache_name, adaln_proj.linear))
+        if items:
+            cache.prepare_batch_votes(items, t_emb)
+
     def _embed(
         self,
         *,
@@ -2083,6 +2110,7 @@ class MiniMaxH3DiTModel(nn.Module):
         if getattr(self, "adaln_cache", None) is not None and self.adaln_cache.max_bytes > 0:
             key = adaln_step.digest if adaln_step is not None else self._adaln_cache_key(unique_timesteps, t_emb)
             self.adaln_cache.prepare(t_emb, key=key)
+            self._prepare_adaln_batch_votes(t_emb)
 
         last_block = len(self.blocks) - 1
         handover = {}

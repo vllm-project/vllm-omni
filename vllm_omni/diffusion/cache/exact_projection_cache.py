@@ -83,25 +83,13 @@ class ExactProjectionCache:
         self._key = key if key is not None else tensor_digest(embedding)
         self._input = weakref.ref(embedding)
 
+    @torch.compiler.disable
     def prepare_batch_votes(
         self,
         items: Sequence[tuple[str, nn.Module]],
         embedding: torch.Tensor,
     ) -> None:
-        """Pre-vote TP cache hits for multiple projections in one AllReduce.
-
-        In tensor-parallel execution (``world_size > 1``), calling :meth:`project`
-        across ``N`` blocks otherwise performs ``N`` separate synchronous
-        ``all_reduce(...).item()`` round-trips per step. Calling this method
-        immediately after :meth:`prepare` (before the block loop, with no
-        asymmetric weight/hook mutation in between) collapses all ``N`` consensus
-        votes into a single ``int32`` vector AllReduce while preserving exact
-        cache-validity semantics.
-
-        If a module's numerical settings, weights, or hooks change symmetrically
-        before :meth:`project`, the stored pre-vote is ignored and :meth:`project`
-        falls back to its standard per-call TP vote.
-        """
+        """Pre-vote TP cache hits for multiple projections in one AllReduce."""
         self._batch_votes.clear()
         if (
             not items
@@ -222,7 +210,9 @@ class ExactProjectionCache:
         world_size = get_tensor_model_parallel_world_size()
         if world_size > 1:
             pre_voted = self._batch_votes.pop(key, None)
-            if pre_voted is not None and pre_voted[1] == signature:
+            if pre_voted is not None and not pre_voted[0]:
+                hit = False
+            elif pre_voted is not None and pre_voted[1] == signature:
                 hit = bool(pre_voted[0] and hit)
             else:
                 vote = torch.tensor([int(hit)], device=embedding.device, dtype=torch.int32)

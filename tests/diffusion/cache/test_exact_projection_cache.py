@@ -358,3 +358,70 @@ def test_prepare_batch_votes_noop_on_tp1_and_cleared_on_prepare(monkeypatch, moc
         assert len(cache._batch_votes) == 1
         cache.prepare(x)
         assert not cache._batch_votes
+
+
+def test_prepare_batch_votes_unanimous_miss_skips_fallback_even_if_mutated(monkeypatch, mocker):
+    import vllm.distributed
+
+    cache = ExactProjectionCache()
+    lin = torch.nn.Linear(2, 2)
+    x = torch.ones(1, 2)
+    monkeypatch.setattr(vllm.distributed, "get_tensor_model_parallel_world_size", lambda: 2)
+    votes = mocker.Mock(return_value=torch.tensor([0], dtype=torch.int32))
+    monkeypatch.setattr(vllm.distributed, "get_tp_group", lambda: SimpleNamespace(all_reduce=votes))
+    with torch.no_grad():
+        cache.prepare(x)
+        cache.prepare_batch_votes([("a", lin)], x)
+        lin.weight.add_(0.25)
+        comp = mocker.Mock(side_effect=lambda: lin(x))
+        assert torch.equal(cache.project("a", lin, x, comp), lin(x))
+        assert comp.call_count == 1
+        assert votes.call_count == 1
+
+
+def test_prepare_batch_votes_hooked_layer_excluded_and_fallback_safe(monkeypatch, mocker):
+    import vllm.distributed
+
+    class _Block(torch.nn.Module):
+        def __init__(self, name: str):
+            super().__init__()
+            self.adaln_proj = SimpleNamespace(_cache_name=name, linear=torch.nn.Linear(2, 2))
+            self.add_module("linear", self.adaln_proj.linear)
+
+    cache = ExactProjectionCache()
+    blocks = [_Block(f"blocks.{i}.adaln_proj.linear") for i in range(4)]
+    final_layer = _Block("final_layer.adaln_proj.linear")
+    hook = blocks[2].register_forward_pre_hook(lambda m, args: None)
+    x = torch.ones(1, 2)
+    try:
+        with torch.no_grad():
+            cache.prepare(x)
+            for layer in (*blocks, final_layer):
+                lin = layer.adaln_proj.linear
+                cache.project(layer.adaln_proj._cache_name, lin, x, lambda lin=lin: lin(x))
+
+            monkeypatch.setattr(vllm.distributed, "get_tensor_model_parallel_world_size", lambda: 2)
+            votes = mocker.Mock(
+                side_effect=[
+                    torch.tensor([2, 2, 2, 2], dtype=torch.int32),
+                    torch.tensor([2], dtype=torch.int32),
+                ]
+            )
+            monkeypatch.setattr(vllm.distributed, "get_tp_group", lambda: SimpleNamespace(all_reduce=votes))
+
+            items = [
+                (layer.adaln_proj._cache_name, layer.adaln_proj.linear)
+                for layer in (*blocks, final_layer)
+                if not cache._has_forward_hooks(layer)
+            ]
+            assert len(items) == 4
+            cache.prepare_batch_votes(items, x)
+            assert votes.call_count == 1
+            for layer in (*blocks, final_layer):
+                lin = layer.adaln_proj.linear
+                comp = mocker.Mock(side_effect=lambda lin=lin: lin(x))
+                assert torch.equal(cache.project(layer.adaln_proj._cache_name, lin, x, comp), lin(x))
+                assert comp.call_count == 0
+            assert votes.call_count == 2
+    finally:
+        hook.remove()
