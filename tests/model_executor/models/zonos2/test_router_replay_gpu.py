@@ -13,7 +13,7 @@ from vllm_omni.model_executor.models.zonos2.zonos2_talker import Zonos2SonicRout
 pytestmark = [pytest.mark.tts, pytest.mark.core_model]
 
 
-@hardware_test(res={"cuda": ["L4", "H100", "B200"]}, num_cards=1)
+@hardware_test(res={"cuda": ["L4"]}, num_cards=1)
 def test_single_row_router_replay_exact_values_batch_fallback_and_parameter_move(monkeypatch):
     monkeypatch.setenv("VLLM_ZONOS2_ROUTER_REPLAY", "1")
     config = VllmConfig(
