@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 import threading
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import fields
 
 import numpy as np
@@ -12,6 +12,7 @@ from PIL import Image
 
 from vllm_omni.diffusion.data import OmniDiffusionConfig
 from vllm_omni.diffusion.models.minimax_h3 import pipeline_minimax_h3 as pipeline_module
+from vllm_omni.errors import OmniClientError
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 from vllm_omni.model_executor.models.minimax_h3 import encoder_processing as processing
 
@@ -23,9 +24,10 @@ STANDALONE = torch.linspace(1, -1, 2 * RATE).repeat(2, 1)
 
 
 class FakeAudioVAE:
-    def __init__(self, events: list, *, fail: int = 0) -> None:
+    def __init__(self, events: list, *, fail: int = 0, error: type[Exception] = RuntimeError) -> None:
         self.events = events
         self.fail = fail
+        self.error = error
         self.threads: list[int] = []
         self.decode_only = False
 
@@ -34,13 +36,16 @@ class FakeAudioVAE:
         self.threads.append(threading.get_ident())
         if self.fail:
             self.fail -= 1
-            raise RuntimeError("audio WVAE failed")
+            raise self.error("audio WVAE failed")
         return torch.full((100, 32), float(waveform.sum()) + sample_rate), 100
 
 
 class FakeVideoVAE:
     def encode_video(self, frames):
         return torch.full((4, 96), float(frames.sum())), (1, 2, 2)
+
+    def is_distributed_enabled(self) -> bool:
+        return False
 
 
 class FrameJob:
@@ -103,18 +108,19 @@ def _encode(media, audio_vae, staged, reference_audio=None):
 
 
 @pytest.mark.parametrize(
-    ("frames", "standalone", "fail", "codec_encodes"),
+    ("frames", "standalone", "fail", "error", "codec_encodes"),
     [
-        (True, True, 0, [2 * RATE]),
-        (True, False, 0, []),
-        (True, True, 1, [3 * RATE, 2 * RATE]),
-        (False, True, 0, [3 * RATE, 2 * RATE]),
+        (True, True, 0, RuntimeError, [2 * RATE]),
+        (True, False, 0, RuntimeError, []),
+        (True, True, 1, RuntimeError, [3 * RATE, 2 * RATE]),
+        (True, True, 1, ValueError, [3 * RATE, 2 * RATE]),
+        (False, True, 0, RuntimeError, [3 * RATE, 2 * RATE]),
     ],
-    ids=["soundtrack_early", "all_early", "early_failure", "prepared_video"],
+    ids=["soundtrack_early", "all_early", "early_failure", "early_value_error", "prepared_video"],
 )
-def test_soundtracks_are_encoded_while_the_frames_decode(monkeypatch, frames, standalone, fail, codec_encodes):
+def test_soundtracks_are_encoded_while_the_frames_decode(monkeypatch, frames, standalone, fail, error, codec_encodes):
     events: list = []
-    vae = FakeAudioVAE(events, fail=fail)
+    vae = FakeAudioVAE(events, fail=fail, error=error)
     encodings = processing.ReferenceAudioEncodings(vae)
     prepared = _prepare(monkeypatch, events, frames=frames, standalone=standalone, reference_audio=encodings)
     assert events == ([("encode", 3 * RATE)] if frames else []) + ["frames", "frames"]
@@ -141,6 +147,28 @@ def test_a_failed_soundtrack_decode_fails_where_it_does_without_the_early_encode
         _prepare(monkeypatch, events, broken_soundtrack=True, reference_audio=encodings)
     assert serial_events == ["frames"]
     assert events == [("encode", 3 * RATE), *serial_events]
+
+
+def test_other_early_encode_errors_propagate(monkeypatch):
+    events: list = []
+    encodings = processing.ReferenceAudioEncodings(FakeAudioVAE(events, fail=1, error=TypeError))
+    with pytest.raises(TypeError, match="audio WVAE failed"):
+        _prepare(monkeypatch, events, reference_audio=encodings)
+    assert events == [("encode", 3 * RATE)]
+
+
+def test_an_audio_value_error_stays_a_client_error_with_the_early_encode(monkeypatch):
+    pipeline = object.__new__(pipeline_module.MiniMaxH3Pipeline)
+    torch.nn.Module.__init__(pipeline)
+    pipeline.video_vae = FakeVideoVAE()
+    pipeline._component_on_device = lambda component: nullcontext()
+    for early in (False, True):
+        pipeline.audio_vae = FakeAudioVAE([], fail=2, error=ValueError)
+        encodings = processing.ReferenceAudioEncodings(pipeline.audio_vae) if early else None
+        prepared = _prepare(monkeypatch, [], standalone=False, reference_audio=encodings)
+        with pytest.raises(OmniClientError, match="audio WVAE failed"):
+            pipeline._encode_local_media(prepared.media, reference_audio=encodings)
+        assert pipeline.audio_vae.fail == 2 - 1 - early
 
 
 def test_take_hands_out_rows_once_and_only_for_the_encoded_waveform():

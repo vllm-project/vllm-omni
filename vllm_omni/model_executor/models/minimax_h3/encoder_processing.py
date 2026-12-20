@@ -12,7 +12,7 @@ from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Protocol
 
 import numpy as np
 import torch
@@ -581,10 +581,14 @@ def _effective_audio_inputs(
     return audio_inputs
 
 
+class _WaveformEncoder(Protocol):
+    def encode_waveform(self, waveform: torch.Tensor, sample_rate: int) -> tuple[torch.Tensor, int]: ...
+
+
 class ReferenceAudioEncodings:
     def __init__(
         self,
-        audio_vae: Any,
+        audio_vae: _WaveformEncoder,
         *,
         component_scope: Callable[[Any], AbstractContextManager[Any]] = nullcontext,
     ) -> None:
@@ -848,7 +852,7 @@ def prepare_encoder_inputs(
                             reference_audio.encode(
                                 [(waveform.float().contiguous(), int(rate)) for waveform, rate in soundtracks]
                             )
-                        except RuntimeError:
+                        except (RuntimeError, ValueError):
                             logger.warning("MiniMax H3 encodes the reference audio after the video VAE", exc_info=True)
                     for item, audio_future in zip(prepared_videos, audio_futures):
                         if refinement_frames is not None:
