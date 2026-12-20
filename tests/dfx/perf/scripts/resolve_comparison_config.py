@@ -636,6 +636,7 @@ DIFFUSION_PROFILES = {
     "qwen-image-21-turbo",
     "minimax-h3-image",
     "minimax-h3-t2va",
+    "lingbot-world-realtime",
 }
 
 
@@ -657,7 +658,7 @@ def _diffusion_projection(source: dict, target: dict, spec: dict, root: Path) ->
     evidence: list[dict[str, str]] = []
     deploy_name = params.get("serve_args", {}).get("deploy-config")
     if deploy_name:
-        deploy_path = root / deploy_name
+        deploy_path = root / spec.get("snapshot", deploy_name)
         raw = deploy_path.read_bytes()
         document = yaml.safe_load(raw)
         if document.get("pipeline") != spec.get("expected_pipeline"):

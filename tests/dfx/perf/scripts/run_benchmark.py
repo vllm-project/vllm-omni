@@ -21,6 +21,8 @@ from tests.dfx.conftest import (
     BENCHMARK_RESULT_PATH_KEY,
     PerformanceBaselineRegressionError,
     annotate_dataset_result,
+    apply_result_record_fields,
+    build_result_record_fields,
     assert_baseline_within_tolerance,
     create_paired_benchmark_pytest_params,
     create_paired_omni_benchmark_pytest_params,
@@ -1420,6 +1422,21 @@ def test_performance_benchmark(omni_server, benchmark_params, pytestconfig: pyte
         provenance["num_gpus"] = configured_num_gpus(_config_for_test(test_name) or {})
         provenance["num_gpus_source"] = "test_config.hardware_marks.num_cards"
 
+    record_fields = build_result_record_fields(_config_for_test(test_name) or {}, params)
+    if record_fields.get("framework") == "sglang" and provenance is not None:
+        record_fields["framework_version"] = provenance["server_revision"]
+        if provenance.get("image_digest"):
+            record_fields["framework_image_digest"] = provenance["image_digest"]
+    if record_fields:
+        previous_transform = result_transform
+
+        def record_transform(result: dict[str, object], code: int) -> dict[str, object]:
+            if previous_transform is not None:
+                result = previous_transform(result, code)
+            return apply_result_record_fields(result, record_fields)
+
+        result_transform = record_transform
+
     def metadata_for_sweep(
         num_prompts: int, num_warmups: int, request_rate: float | str, max_concurrency: int | None = None
     ) -> dict[str, object] | None:
@@ -1475,6 +1492,7 @@ def test_performance_benchmark(omni_server, benchmark_params, pytestconfig: pyte
         "dataset_source",
         "result_validation",
         "result_metadata",
+        "result_record",
         "benchmark_env",
         "request_rate",
         "baseline",

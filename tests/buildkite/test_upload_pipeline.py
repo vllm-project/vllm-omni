@@ -114,6 +114,12 @@ def _render(changed_files: list[str]) -> str:
         ),
         (
             CUDA_BOOTSTRAP_STEPS,
+            "/ci-cuda perf-sglang-lingbot-world-realtime-h100-4",
+            "perf-sglang-lingbot-world-realtime-h100-4",
+            "image-build-sglang-diffusion",
+        ),
+        (
+            CUDA_BOOTSTRAP_STEPS,
             "/ci-cuda perf-sglang-wan22-ti2v-5b-h100",
             "perf-sglang-wan22-ti2v-5b-h100",
             "image-build-sglang-diffusion",
@@ -387,7 +393,7 @@ def test_backend_comparison_pipeline_has_only_required_jobs() -> None:
     assert "depends_on" not in build
     assert build["if"] == cuda_if
     assert build["timeout_in_minutes"] == 120
-    assert by_key["image-build-sglang-omni-npu"]["timeout_in_minutes"] == 120
+    assert by_key["image-build-sglang-omni-npu"]["timeout_in_minutes"] == 180
     expected = {
         "perf-sglang-qwen3-omni-seed-tts": ("tests/dfx/perf/adapters/qwen3_omni_seed_tts_h100.json", "h100_2"),
         "perf-sglang-qwen3-tts-base-c64": ("tests/dfx/perf/adapters/qwen3_tts_base_h100_c64.json", "h100_2"),
@@ -424,6 +430,10 @@ def test_backend_comparison_pipeline_has_only_required_jobs() -> None:
             "tests/dfx/perf/adapters/minimax_h3_image_h100_4.json",
             "h100_4",
         ),
+        "perf-sglang-lingbot-world-realtime-h100-4": (
+            "tests/dfx/perf/adapters/lingbot_world_realtime_h100_usp4.json",
+            "h100_4",
+        ),
         "perf-sglang-minimax-h3-t2va-h100-4": (
             "tests/dfx/perf/adapters/minimax_h3_t2va_h100_4.json",
             "h100_4",
@@ -435,6 +445,7 @@ def test_backend_comparison_pipeline_has_only_required_jobs() -> None:
         "perf-sglang-minimax-h3-image-h100-1",
         "perf-sglang-minimax-h3-image-h100-4",
         "perf-sglang-minimax-h3-t2va-h100-4",
+        "perf-sglang-lingbot-world-realtime-h100-4",
     }
     assert "perf-sglang-hunyuan-image3-ar-dit" not in by_key
     assert "perf-sglang-hunyuan-image3-dit-sp4" not in by_key

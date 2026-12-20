@@ -304,6 +304,7 @@ def test_schedule_first_uploads_cuda_image_and_npu_cases(comparison_runner, tmp_
         "perf-sglang-minimax-h3-image-h100-1",
         "perf-sglang-minimax-h3-image-h100-4",
         "perf-sglang-minimax-h3-t2va-h100-4",
+        "perf-sglang-lingbot-world-realtime-h100-4",
         "perf-sglang-wan22-ti2v-5b-h100",
     ]
     assert "perf-sglang-hunyuan-image3-ar-dit" not in by_key
@@ -620,6 +621,7 @@ DIFFUSION_FIRST_UPLOAD = {
     "perf-sglang-minimax-h3-image-h100-4",
     "perf-sglang-minimax-h3-t2va-h100-4",
     "perf-sglang-wan22-ti2v-5b-h100",
+    "perf-sglang-lingbot-world-realtime-h100-4",
     "image-build-sglang-diffusion-npu",
     "perf-sglang-npu-minimax-h3-t2va-4",
     "perf-sglang-npu-wan22-t2v-a14b-w8a8",

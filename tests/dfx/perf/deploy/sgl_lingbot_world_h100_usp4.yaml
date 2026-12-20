@@ -1,0 +1,32 @@
+# SPDX-License-Identifier: Apache-2.0
+# Issue 192 H100 LingBot-World realtime row, mapped onto SGLang Diffusion v1.0.0.
+# Source: SGLang's LingBot World 2.0 cookbook command
+# (docs/cookbook/diffusion/LingBot-World/LingBot-World-2.0.mdx at v1.0.0), scaled
+# from 8 to 4 GPUs: Ulysses SP4, DiT and text encoder resident, spatial-shard
+# VAE parallel decode, torch.compile off (the recipe sets it false and the
+# LingBot deployment config does not opt into compile or breakable CUDA graphs).
+# Default BF16 weights; no --quantization and no --kv-cache-quant.
+#
+# The recipe's two environment variables are deliberately not set:
+# - SGLANG_LINGBOT_ENABLE_INTERACTIVE_KV_WINDOW=true widens the attention
+#   window past the checkpoint's 9 sink + 9 recent frames whenever camera
+#   actions are present, which changes the workload vLLM-Omni runs.
+# - SGLANG_LINGBOT_LAZY_VAE_ENCODE_BLACK_FRAMES=60 is a no-op here: the realtime
+#   condition clip is 21 frames, below 1 + 60.
+# The per-request fast settings (quality "high" = validated BF16 VAE decode,
+# 4 steps, guidance 1) travel in the WS init message; see the adapter.
+model_path: robbyant/lingbot-world-v2-14b-causal-fast-diffusers
+serve_args:
+  backend: sglang
+  revision: 59cccf49f2d2dd27418ae7a04b82b10868d455c2
+  pipeline-class-name: LingBotWorldCausalDMDPipeline
+  num-gpus: 4
+  tp-size: 1
+  sp-degree: 4
+  ulysses-degree: 4
+  ring-degree: 1
+  dit-cpu-offload: false
+  text-encoder-cpu-offload: false
+  vae-config.use-parallel-decode: true
+  vae-config.parallel-decode-mode: spatial
+  enable-torch-compile: false
