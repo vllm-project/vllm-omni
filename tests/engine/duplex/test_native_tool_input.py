@@ -39,7 +39,7 @@ async def buffered(monkeypatch, **kwargs):
         return
 
     monkeypatch.setattr(NativeToolInput, "_timer", no_timer)
-    extra_body = {"realtime_tools": TOOLS, "tool_input_policy": "buffer"}
+    extra_body: dict[str, object] = {"realtime_tools": TOOLS, "tool_input_policy": "buffer"}
     async with open_nemotron_harness(monkeypatch, extra_body=extra_body, **kwargs) as h:
         yield h
 
