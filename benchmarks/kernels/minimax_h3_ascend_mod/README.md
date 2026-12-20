@@ -2,6 +2,8 @@
 
 Standalone Ascend C benchmark kernel for `rms_norm_indexed_scale_shift` (`H=5376, M=3, bf16`) on Ascend Atlas A3 (`Ascend910_9362`, CANN 9.2.1), leaving default `vllm-omni` runtime paths unchanged.
 
+![Ascend C UB-Resident Modulation Kernel Architecture and Benchmark](./h3_mod_ub_benchmark.svg)
+
 ## Motivation
 
 In MiniMax-H3-Image 4096×4096 DiT inference (`T=16528`, `H=5376`, `M=3`), the upstream default Triton `rms_norm_indexed_scale_shift` kernel re-reads `shift[idx[t]]` and `scale[idx[t]]` from global memory on every token row, reaching only `0.313 TB/s` (`1.1368 ms`).

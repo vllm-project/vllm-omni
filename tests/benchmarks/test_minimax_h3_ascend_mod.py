@@ -8,6 +8,7 @@ import importlib.util
 import pathlib
 import re
 import sys
+import xml.etree.ElementTree as ET
 
 import pytest
 import torch
@@ -99,3 +100,6 @@ def test_cli_parse_args_and_source_hygiene() -> None:
     assert "-std=c++17" in build_sh
     assert "-DH3_SCALAR_MEAN" in build_sh
     assert re.search(r"/opt/atomgit|/Users/", build_sh) is None
+
+    svg_tree = ET.parse(KERNEL_DIR / "h3_mod_ub_benchmark.svg")
+    assert svg_tree.getroot().tag.endswith("svg")
