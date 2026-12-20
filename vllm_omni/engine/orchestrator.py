@@ -1296,7 +1296,7 @@ class OrchestratorBase:
                     float(kv_wait_s),
                 )
             request_id = getattr(eco, "request_id", None)
-            if self._superseded(request_id):
+            if self._superseded(request_id, stage_id):
                 continue
             req_state = self.request_states.get(request_id) if request_id is not None else None
             if req_state is None and getattr(eco, "finish_reason", None) == FinishReason.ERROR:
@@ -1414,7 +1414,9 @@ class OrchestratorBase:
 
         if self._output_sequence is not None and self._native_registry.sequence() != self._output_sequence:
             raw_outputs.outputs = [
-                item for item in raw_outputs.outputs if not self._superseded(getattr(item, "request_id", None))
+                item
+                for item in raw_outputs.outputs
+                if not self._superseded(getattr(item, "request_id", None), stage_id)
             ]
         iteration_stats = IterationStats() if self._stat_logger is not None and raw_outputs.outputs else None
         processed = await pool.process_llm_raw_outputs(
@@ -1461,7 +1463,7 @@ class OrchestratorBase:
         kept = []
         final_output = self.stage_pools[stage_id].final_output
         for eco in raw_outputs.outputs:
-            if self._superseded(getattr(eco, "request_id", None)):
+            if self._superseded(getattr(eco, "request_id", None), stage_id):
                 continue
             mm = getattr(eco, "multimodal_output", None)
             is_first = isinstance(mm, dict) and bool(mm.pop(FIRST_AUDIO_KEY, False))
@@ -1785,12 +1787,11 @@ class OrchestratorBase:
                     # into a ValueError out of the dispatcher.
                     if isinstance(payload, EngineDeadError) and replica_id >= 0:
                         # Same per-replica isolation as the legacy loop (#4285):
-                        # evict and keep serving. Have the source reconcile
-                        # before its next wait so the dead replica's reader is
-                        # reaped now rather than at the next scheduled tick.
-                        # Skip a replica already evicted by an earlier error
-                        # from the same slot -- evict_replica() would shut a
-                        # None client down a second time.
+                        # evict and keep serving. Reconcile immediately so the
+                        # dead replica's reader is reaped now rather than at the
+                        # next scheduled tick. Skip a replica already evicted by
+                        # an earlier error from the same slot -- evict_replica()
+                        # would shut a None client down a second time.
                         if replica_id in self.stage_pools[stage_id].live_replica_ids():
                             await self._handle_dead_replica(stage_id, replica_id, payload)
                         reconcile = True
@@ -2043,11 +2044,17 @@ class OrchestratorBase:
         registry = self._native_registry
         return payload if registry is None else (registry.sequence(), payload)
 
-    def _superseded(self, request_id: str | None) -> bool:
+    def _superseded(self, request_id: str | None, stage_id: int | None = None) -> bool:
+        """Check the registration owning a raw sample or a logical request at read time."""
         sequence = self._output_sequence
-        return (
-            sequence is not None and request_id is not None and self._native_registry.superseded(request_id, sequence)
-        )
+        if sequence is None or request_id is None:
+            return False
+        registry = self._native_registry
+        if stage_id is not None and registry.sequence() != sequence:
+            parent = self.stage_pools[stage_id].parallel_sample_parent_id(request_id)
+            if parent is not None:
+                request_id = parent
+        return registry.superseded(request_id, sequence)
 
     async def _output_wait(self, deadline: float) -> tuple[float, bool, bool, tuple[str, int, int, Any, float] | None]:
         """Wait once for a ready item, shutdown or a membership wake-up, until the monotonic ``deadline``.
@@ -3850,7 +3857,7 @@ class OrchestratorBase:
                 continue
 
             req_id = raw_output.request_id
-            if self._superseded(req_id):
+            if self._superseded(req_id, stage_id):
                 continue
             req_state = self.request_states.get(req_id)
             if req_state is None:

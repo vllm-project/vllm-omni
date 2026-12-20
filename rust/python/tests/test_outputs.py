@@ -516,3 +516,18 @@ def test_python_backend_refuses_native_loop(port):
     host._native_control = None
     with pytest.raises(RuntimeError, match="OMNI_CONTROL_BACKEND=rust"):
         asyncio.run(host._run_native_outputs())
+
+
+def test_raw_sample_uses_its_parent_registration():
+    source = SharedSource()
+    registry = source._native_registry = _omni_control.RequestRegistry()
+    source.stage_pools = [SimpleNamespace(parallel_sample_parent_id={"0_req": "req"}.get)]
+    registry["req"] = object()
+    source._output_sequence, _ = source._stamp_delivery(None)
+    registry["other"] = object()
+    assert not source._superseded("0_req", 0)
+    assert source._superseded("other", 0)
+    registry["req"] = object()
+    assert source._superseded("0_req", 0)
+    source._output_sequence, _ = source._stamp_delivery(None)
+    assert not source._superseded("0_req", 0)
