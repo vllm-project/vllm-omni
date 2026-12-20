@@ -451,18 +451,23 @@ class StagePool:
             and self.get_bound_replica_id(ticket.request_id) == ticket.replica_id
         )
 
+    def _send_displaced(self, ticket: _SendTicket) -> bool:
+        return self._pending_sends.get(ticket.request_id) is ticket and not self.holds_client(
+            ticket.replica_id, ticket.client
+        )
+
     @contextmanager
     def _record_submit_target(self, request_id: str, replica_id: int, client: object) -> Iterator[_SendTicket]:
         """Keep the same ticket until the send and any rollback have settled."""
         ticket = self._pending_sends[request_id] = _SendTicket(request_id, replica_id, client)
         try:
             yield ticket
-            if not self.holds_client(replica_id, client) and self._owns_request(ticket):
+            if self._send_displaced(ticket):
                 raise StageUnavailableError(
                     f"stage {self.stage_id} replica {replica_id} was replaced while submitting request {request_id!r}"
                 )
         except BaseException as error:
-            if self._owns_request(ticket) and not self.holds_client(replica_id, client):
+            if self._send_displaced(ticket) and self.get_bound_replica_id(request_id) in (None, replica_id):
                 self.release_binding(request_id)
                 commit = getattr(self._output_processor, "commit_aborted_request_state", None)
                 if callable(commit):

@@ -18,15 +18,10 @@ import pytest
 from rust.python.integration.test_submit_fence import EntryProcessor
 from tests.engine import test_orchestrator as turn
 from vllm_omni.engine.orchestrator import OrchestratorRequestState
-from vllm_omni.engine.stage_pool import StagePool
+from vllm_omni.engine.stage_pool import StagePool, StageUnavailableError
 from vllm_omni.errors import OmniClientError
 
-pytestmark = [
-    pytest.mark.core_model,
-    pytest.mark.cpu,
-    pytest.mark.parametrize("failure", ["rejected", "cancelled"]),
-    pytest.mark.parametrize("slot", ["same-client", "replacement"]),
-]
+pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 REQUEST_ID = "req"
 
@@ -95,6 +90,8 @@ def _assert_newer_registration_intact(pool, processor, client, request):
     assert REQUEST_ID not in processor.committed
 
 
+@pytest.mark.parametrize("failure", ["rejected", "cancelled"])
+@pytest.mark.parametrize("slot", ["same-client", "replacement"])
 async def test_update_rollback_spares_a_newer_registration(failure, slot):
     old_client = turn.FakeStageClient()
     processor = EntryProcessor()
@@ -116,6 +113,8 @@ async def test_update_rollback_spares_a_newer_registration(failure, slot):
     assert not old_client.abort_calls and not client.abort_calls
 
 
+@pytest.mark.parametrize("failure", ["rejected", "cancelled"])
+@pytest.mark.parametrize("slot", ["same-client", "replacement"])
 async def test_held_rollback_abort_spares_a_newer_registration(failure, slot):
     old_client = turn.FakeStageClient()
     processor = EntryProcessor()
@@ -139,3 +138,26 @@ async def test_held_rollback_abort_spares_a_newer_registration(failure, slot):
     if client is not old_client:
         assert not client.abort_calls
     _assert_newer_registration_intact(pool, processor, client, request)
+
+
+@pytest.mark.parametrize("rejected", [False, True], ids=["success", "rejection"])
+async def test_update_displaced_by_new_replica_address(rejected):
+    original, replacement = turn.FakeStageClient(), turn.FakeStageClient()
+    processor = EntryProcessor()
+    pool = StagePool(0, original, output_processor=processor)
+    pool.add_client("tcp://old", original, replica_id=0)
+    pool.bind(REQUEST_ID, "tcp://old")
+    error = OmniClientError("rejected") if rejected else None
+    send = Gate(original, "add_request_async", error=error)
+    task = asyncio.create_task(pool.submit_update(REQUEST_ID, _state(), _request()))
+    await asyncio.wait_for(send.entered.wait(), 3)
+    pool.add_client("tcp://new", replacement, replica_id=0)
+    assert pool.get_bound_replica_id(REQUEST_ID) is None
+    send.release.set()
+    with pytest.raises(OmniClientError if rejected else StageUnavailableError) as raised:
+        await asyncio.wait_for(task, 3)
+    if rejected:
+        assert raised.value is error
+    assert not pool._pending_sends and REQUEST_ID not in pool._affinity
+    assert not processor.request_states
+    assert not replacement.add_request_calls and not replacement.abort_calls
