@@ -3,11 +3,12 @@
 """Request facts use model owners, actual adapter paths and initialized data."""
 
 import json
-from dataclasses import asdict, replace
+from dataclasses import asdict, dataclass, replace
 from types import SimpleNamespace
 
 import pytest
 from pydantic import ValidationError
+from starlette.datastructures import State
 
 from vllm_omni.diffusion.model_metadata import get_diffusion_model_metadata
 from vllm_omni.entrypoints.openai.protocol.audio import OpenAICreateSpeechRequest
@@ -202,13 +203,17 @@ def test_unknown_realtime_video_keeps_input_evidence_and_transport_limits(image_
         assert request.inputs[role] == InputConstraint(support="unsupported", max_count=0)
 
 
+@dataclass(frozen=True)
+class _VideoHandler:
+    supports_latent_continuation: bool | None
+
+
 @pytest.mark.parametrize("api_server_count", [None, 1, 2])
 @pytest.mark.parametrize("flag", [True, False, None])
 def test_video_continuation_needs_handler_support_and_one_api_worker(flag, api_server_count):
     profile = _profile("MiniMaxH3Pipeline", "video_generation", "image_to_video")
     declared = profile.request.continuation
-    handler = SimpleNamespace(supports_latent_continuation=flag)
-    state = SimpleNamespace(openai_serving_video=handler, api_server_count=api_server_count)
+    state = State({"openai_serving_video": _VideoHandler(flag), "api_server_count": api_server_count})
     unsupported = flag is False or api_server_count == 2
     expected = declared.model_copy(update={"support": "unsupported"}) if unsupported else declared
     for path in ("/v1/videos", "/v1/videos/sync"):

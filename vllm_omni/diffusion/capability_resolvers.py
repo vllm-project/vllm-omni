@@ -148,6 +148,20 @@ def _latent_cache_persistent(configs: Sequence[Mapping | None]) -> bool | None:
     return persistent.pop() if len(persistent) == 1 else None
 
 
+def _refuses_timeline_guides(stages: Sequence[object]) -> bool | None:
+    refused = set()
+    for stage in stages:
+        backend, application = _stage_value(stage, "cache_backend"), _stage_value(stage, "lora_application")
+        if backend is None and application is None:
+            continue
+        startup_merge = application == "startup-merge" and bool(_stage_value(stage, "lora_path"))
+        refused.add(
+            str(backend or "none").lower() not in ("none", "cache_dit")
+            or (startup_merge and _stage_value(stage, "lora_scale") != 0)
+        )
+    return refused.pop() if len(refused) == 1 else None
+
+
 def _continuation_facts(stages: Sequence[object]) -> dict[str, object]:
     configs = [
         config
@@ -159,7 +173,9 @@ def _continuation_facts(stages: Sequence[object]) -> dict[str, object]:
     kv_isolate, step_execution = _stage_flag(stages, "kv_isolate"), _stage_flag(stages, "step_execution")
     facts: dict[str, object] = {
         "pin_modes": None if kv_isolate is None else ("none",) if kv_isolate else CONTINUATION_PINS,
-        "continue_into": "unsupported" if kv_isolate or step_execution else "unknown",
+        "continue_into": (
+            "unsupported" if kv_isolate or step_execution or _refuses_timeline_guides(stages) else "unknown"
+        ),
         "latent_store": LatentStore(capacity=capacity, persistent=capacity != 0 and _latent_cache_persistent(configs)),
     }
     if capacity == 0:

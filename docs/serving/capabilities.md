@@ -302,12 +302,16 @@ not from the current store. `0` disables the store, so `support` becomes
 `unsupported`. `persistent` is `true` when `latent_cache_dir` in
 `--additional-config` names a directory and the capacity is not `0`.
 With `--kv-isolate`, `pin_modes` is `["none"]` and `continue_into` is
-`unsupported`; step execution also makes `continue_into` `unsupported`.
+`unsupported`. Step execution also makes `continue_into` `unsupported`, and so
+do the deployments that refuse its tail timeline guide: a `--cache-backend`
+other than `none` and `cache_dit`, and a `--lora-path` fused with
+`--lora-application startup-merge` at a nonzero `--lora-scale`.
 Otherwise `continue_into` is `unknown`: the server refuses it with an
 Open-H3-Regenerate adapter, a fused FastH3 Preview adapter or FastH3 V2
-weights, and tells them apart only while it loads them. A client can still send
-`continue_into` and handle the refusal. Stages that disagree on any of these
-leave the field unknown.
+weights, and tells them apart only while it loads them. It also refuses a
+request with `quality=high`, and on a `cache_dit` server one without
+`quality`. A client can still send `continue_into` and handle the refusal.
+Stages that disagree on any of these leave the field unknown.
 `/v1/videos` and `/v1/videos/sync` carry the same block, although only an
 asynchronous job can be continued later. Both report `unsupported` when the
 handler does not accept `continue_from`, or when the server runs more than one
