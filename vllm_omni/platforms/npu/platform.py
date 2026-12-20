@@ -317,7 +317,9 @@ class NPUOmniPlatform(OmniPlatform, NPUPlatform):
     def apply_diffusion_model_patches(cls, model, od_config) -> None:
         from vllm_omni.platforms.npu._310p import is_310p
         from vllm_omni.platforms.npu.models.minimax_h3_image import apply_minimax_h3_image_graphs
+        from vllm_omni.platforms.npu.models.minimax_h3_vae_kernels import apply_minimax_h3_image_vae_kernels
 
+        apply_minimax_h3_image_vae_kernels(model, od_config)
         apply_minimax_h3_image_graphs(model, od_config)
         if od_config.model_class_name == "QwenImage21Pipeline" and is_310p():
             from vllm_omni.platforms.npu._310p.patch.qwen_image_21 import apply_qwen_image_21_patches
