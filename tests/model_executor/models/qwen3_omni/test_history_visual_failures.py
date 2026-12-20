@@ -11,10 +11,14 @@ from PIL import Image
 from tests.model_executor.models.qwen3_omni.test_history_multimodal import image_message
 from tests.model_executor.models.qwen3_omni.test_history_policy import completion, runtime, sync_history, text_history
 from vllm_omni.engine.duplex.session.context_ledger import DuplexContextNodeRejectedError, source_refs
+from vllm_omni.engine.duplex.visual_memory import VisualMemoryCapacityError
 from vllm_omni.model_executor.models.qwen3_omni.duplex.history_policy import IncrementalHistoryPolicy
 from vllm_omni.model_executor.models.qwen3_omni.duplex.plugin import Qwen3OmniDuplexPlugin
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
+
+
+BROKEN_PNG = "data:image/png;base64," + pybase64.b64encode(b"\x89PNG\r\n\x1a\nbroken body").decode()
 
 
 def state_for(owner):
@@ -30,6 +34,9 @@ def visual_snapshot(state):
         tuple(visual.memory.mid_term),
         tuple(visual.memory.long_term),
         visual.memory.next_chunk_index,
+        visual.memory.next_id,
+        set(visual.omitted),
+        set(visual.retained),
         dict(visual.nodes),
         visual.admitted,
         visual.covered,
@@ -160,7 +167,7 @@ async def test_admitted_corrupt_image_does_not_block_valid_visual_or_dialogue(ca
             **({"compression_trigger_tokens": 1, "dialogue_input_tokens_per_summary": 256} if tokens else {}),
         )
         h.runner.plugin._history_runtime = owner
-        broken = "data:image/png;base64," + pybase64.b64encode(b"\x89PNG\r\n\x1a\nbroken body").decode()
+        broken = BROKEN_PNG
         if corruption == "metadata":
             # PNG with valid pixels and an invalid zTXt compression method.
             broken = (
@@ -230,6 +237,23 @@ async def test_original_image_marker_does_not_reference_missing_memory(reason, s
     assert ("Original image from source message" in prompt) is not standalone
     if reason == "prompt_budget":
         assert "Earlier visual memory" not in prompt
+
+
+def test_visual_batch_rejection_leaves_queue_and_progress_unchanged():
+    owner = runtime(max_images_per_summary=2)
+    state = state_for(owner)
+    sync_history(state, [image_message(), image_message()])
+    visual = state.visual
+    work = visual.plan(required_end=2, completed_end=2, max_images=2)
+    _, image = owner._decode_visual_batch(work)
+    batch = (None, image)  # A failed decode and a valid frame must commit together.
+    before = visual_snapshot(state)
+    assert visual.commit_batch(replace(work, generation=work.generation + 1), batch) is None
+    assert visual_snapshot(state) == before
+    visual.memory.max_encoded_bytes = 1
+    with pytest.raises(VisualMemoryCapacityError):
+        visual.commit_batch(work, batch)
+    assert visual_snapshot(state) == before
 
 
 def test_visual_limits_are_installed_when_session_state_is_created():
@@ -318,7 +342,7 @@ async def test_all_corrupt_visual_batch_allows_runtime_to_schedule_dialogue(toke
             **({"compression_trigger_tokens": 1, "dialogue_input_tokens_per_summary": 256} if tokens else {}),
         )
         h.runner.plugin.supports_auxiliary_requests = True
-        broken = "data:image/png;base64," + pybase64.b64encode(b"\x89PNG\r\n\x1a\nbroken body").decode()
+        broken = BROKEN_PNG
         h.session.append_history_message(
             {"role": "user", "content": [{"type": "image_url", "image_url": {"url": broken}}]}
         )
@@ -332,13 +356,33 @@ async def test_all_corrupt_visual_batch_allows_runtime_to_schedule_dialogue(toke
         await h.manager.shutdown()
 
 
+def test_corrupt_optional_image_preserves_recent_turn_and_question():
+    owner = runtime(max_model_len=1024)
+    state = state_for(owner)
+    broken = {"role": "user", "content": [{"type": "image_url", "image_url": {"url": BROKEN_PNG}}]}
+    history = [
+        *text_history(4),
+        broken,
+        {"role": "assistant", "content": "old image"},
+        {"role": "user", "content": "x" * 5000},
+        {"role": "assistant", "content": "old reply"},
+        {"role": "user", "content": "recent question"},
+        {"role": "assistant", "content": "recent answer"},
+        {"role": "user", "content": "current question"},
+    ]
+    sync_history(state, history)
+    prompt = owner.build_foreground(owner.foreground(state, {}), {}, 128)
+    assert "recent answer" in prompt["prompt"] and "current question" in prompt["prompt"]
+    assert "old reply" not in prompt["prompt"] and not prompt["multi_modal_data"]
+
+
 @pytest.mark.asyncio
 async def test_current_corrupt_image_is_not_silently_omitted():
     owner = runtime(recent_messages=2)
     state = state_for(owner)
-    broken = "data:image/png;base64," + pybase64.b64encode(b"\x89PNG\r\n\x1a\nbroken body").decode()
     sync_history(
-        state, [*text_history(4), {"role": "user", "content": [{"type": "image_url", "image_url": {"url": broken}}]}]
+        state,
+        [*text_history(4), {"role": "user", "content": [{"type": "image_url", "image_url": {"url": BROKEN_PNG}}]}],
     )
     request = await owner.prepare(state)
     assert request is not None  # Older text is compressible, current image is not.
@@ -355,9 +399,7 @@ async def test_history_image_becoming_current_after_deletion_preserves_original(
     message = image_message()
     message["content"].insert(0, {"type": "text", "text": "<0.000 seconds>"})
     if prior == "omitted":
-        message["content"][-1]["image_url"]["url"] = (
-            "data:image/png;base64," + pybase64.b64encode(b"\x89PNG\r\n\x1a\nbroken body").decode()
-        )
+        message["content"][-1]["image_url"]["url"] = BROKEN_PNG
     sync_history(state, [message, {"role": "assistant", "content": "old reply"}, *text_history(4)])
     request = await owner.prepare(state)
     if prior == "covered":

@@ -50,8 +50,8 @@ async def append_camera(h, index, **options):
     await wait_until(lambda: h.session.history_revision != previous)
 
 
-async def deliver_summary(h, submission, text):
-    output = completion(text)
+async def deliver_summary(h, submission, text, reason="stop"):
+    output = completion(text, reason)
     output.request_id = submission.context.request_id
     memory = h.runner.memory
     task = memory._task
@@ -113,6 +113,33 @@ async def test_deferred_camera_history_rejects_changed_source_at_completion(runn
     memory = h.runner.model_state.history_policy_state
     assert memory.visual.covered == 0
     assert not memory.counts.get("visual_summaries")
+
+
+async def test_stale_single_frame_retry_resumes_without_a_question(history_session):
+    h = history_session
+    h.runner.plugin._history_runtime = runtime(recent_messages=1, max_images_per_summary=2)
+    h.runner.model_state.history_policy_state = h.runner.plugin._history_runtime.create_state()
+    h.session.register_history_item("intro", {"role": "system", "content": "Observe."})
+    for index in range(4):
+        h.session.register_history_item(f"frame-{index}", image_message())
+    h.submit(Heartbeat())
+    await wait_until(lambda: len(auxiliary_submissions(h)) == 1)
+    first = auxiliary_submissions(h)[0]
+    assert len(first.prompt["multi_modal_data"]["image"]) == 2
+    await deliver_summary(h, first, "unfinished", "length")
+    await wait_until(lambda: len(auxiliary_submissions(h)) == 2)
+    retry = auxiliary_submissions(h)[1]
+    assert len(retry.prompt["multi_modal_data"]["image"]) == 1
+
+    # The frame keeps its identity but its position in the prompt changes.
+    assert h.session.delete_history_item("intro")
+    await deliver_summary(h, retry, "stale description")
+    visual = h.runner.model_state.history_policy_state.visual
+    assert not visual.nodes
+    await wait_until(lambda: len(auxiliary_submissions(h)) == 3)
+    await deliver_summary(h, auxiliary_submissions(h)[2], "red square")
+    assert visual.covered == 1
+    assert visual.resolved(visual.memory.mid_term)[0].text == "red square"
 
 
 async def test_real_question_preempts_summary_after_deferred_camera_observations(running_summary):

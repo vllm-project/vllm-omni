@@ -299,10 +299,11 @@ async def test_session_image_admission_uses_plugin_limits(policy, limit):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("tokens", [False, True])
 @pytest.mark.parametrize("limit", [{"max_visual_pixel_bytes": 524288}, {"max_visual_bytes": 1024}])
-async def test_oversized_first_frame_allows_preceding_dialogue(tokens, limit):
+async def test_oversized_first_frame_allows_preceding_dialogue(tokens, limit, mocker):
     options = {"compression_trigger_tokens": 32, "dialogue_input_tokens_per_summary": 512} if tokens else {}
     owner = runtime(recent_messages=1, max_images_per_summary=1, **options, **limit)
     state = owner.create_state()
+    decode = mocker.spy(owner, "_decode_visual_batch")
     history = [*text_history(2), image_message(size=448), image_message(), image_message()]
     sync_history(state, history)
     request = await owner.prepare(state)
@@ -315,6 +316,7 @@ async def test_oversized_first_frame_allows_preceding_dialogue(tokens, limit):
     assert await owner.prepare(state) is None
     assert state.processed == 2 and state.visual.admitted == state.visual.covered == 0
     assert not state.visual.omitted
+    decode.assert_called_once()
 
     history[2] = image_message("blue")
     sync_history(state, history)

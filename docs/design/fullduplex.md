@@ -664,8 +664,9 @@ history reconciliation; an unrelated append after the captured prefix does not
 reset the failed batch or its attempt limit. Dialogue and visual work have
 independent retry budgets. If a frame batch stalls, complete dialogue turns
 before the first unresolved image can still be summarized. This also applies
-when a single frame plus the reserved visual output exceeds the model context.
-That frame stays pending without spending a generation attempt. A question
+when the first frame exceeds the encoded or decoded byte limit, or when the
+frame plus the reserved visual output exceeds the model context. The frame
+stays pending without spending a generation attempt. A question
 that needs the image waits. If a dialogue batch stalls, older images remain
 eligible under image pressure, outside the recent-message window, or when
 original tokens exceed the shared trigger. The current input stays protected.
@@ -794,13 +795,15 @@ Both the history state and its deployment limits are required constructor
 arguments, so callers cannot silently fall back to default visual limits.
 
 An admitted JPEG/PNG can have a valid header but an undecodable body. For completed
-history, the preparation worker identifies that source as unavailable. After
-rechecking its identity on the owner loop, Qwen records a visual omission, advances
-past it and continues with valid images or dialogue. The failed image is not
-included in a visual summary's source dependencies. Resource errors, including
+history, the preparation worker identifies that source as unavailable.
+`SessionVisualHistory` rechecks the source and capacity before committing the
+valid frames, omissions and cursor together. A stale or over-budget batch leaves
+the queue and cursor unchanged. A failed image contributes no summary dependency.
+If foreground fitting encounters an undecodable optional image before that
+commit, it trims older turns until the remaining input fits. Resource errors, including
 Pillow decompression-bomb protection, and programming errors still fail
-preparation without advancing visual progress. Original Session records remain intact, and an undecodable
-current input still fails foreground preparation rather than being silently omitted.
+preparation without advancing visual progress. Original Session records remain
+intact. An undecodable current image still fails foreground preparation.
 
 Visual summaries are separate from dialogue memory. Source images remain
 available until a valid visual result commits; dialogue compression waits for
@@ -1549,8 +1552,10 @@ protected until an assistant reply. The default `full_history` renderer
 continues to submit all originals and uses its original grouping rules.
 Requests may specify short retry delays and a cooldown for subsequent attempts;
 failures remain keyed to the same source as newer observations arrive. Background
-failures are logged on the server. Successful application allows the next
-bounded chunk to catch up without waiting for new input.
+failures are logged on the server. If a history edit makes a completion stale,
+the runner discards it and checks for eligible work again, even when the source
+key is unchanged. This does not consume a failure retry. Successful application
+allows the next bounded chunk to catch up without waiting for new input.
 Plugins with `uses_history_context=True` also receive
 `bind_history_context(state=..., snapshot=..., ledger=...)` before foreground
 preparation, auxiliary planning and auxiliary source validation. The owner first

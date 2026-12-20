@@ -603,10 +603,10 @@ async def test_cancelled_preparation_keeps_media_charged_until_cpu_worker_finish
     entered, release = threading.Event(), threading.Event()
     render = owner._render
 
-    def delayed(*args):
+    def delayed(*args, **kwargs):
         entered.set()
         assert release.wait(5)
-        return render(*args)
+        return render(*args, **kwargs)
 
     owner._render = delayed
     task = asyncio.create_task(owner.prepare(state, lambda: cache))

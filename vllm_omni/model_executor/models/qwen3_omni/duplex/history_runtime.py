@@ -285,6 +285,7 @@ class QwenHistoryRuntime:
         images: Sequence[str | EncodedVisualImage | Image.Image] = (),
         *,
         tools: list[dict[str, object]] | None = None,
+        probe: bool = False,
     ) -> tuple[dict, int]:
         """Expand media tokens in a worker and return the exact input length."""
         assert self.processor is not None
@@ -301,7 +302,12 @@ class QwenHistoryRuntime:
         )
         # Use the model processor's expanded audio tokens, not the single
         # placeholder token. Run in a worker: feature extraction is CPU work.
-        decoded_images = [self._decode_image(value) for value in images]
+        try:
+            decoded_images = [self._decode_image(value) for value in images]
+        except (Base64DecodeError, OSError, SyntaxError):
+            if not probe:
+                raise
+            return {}, self.max_model_len + 1
         count = self._input_tokens(prompt, audios, decoded_images)
         mm = {}
         if audios:
@@ -405,6 +411,7 @@ class QwenHistoryRuntime:
         summary = context.summary
         notes = list(context.visual_summaries)
         repairs = context.repairs
+        optional_count = len(repairs) + len(context.history)
 
         def render(trim: int) -> tuple[dict, int]:
             selected = groups[max(0, trim - len(repairs)) :]
@@ -429,7 +436,9 @@ class QwenHistoryRuntime:
                     if present or turn.get("response_id"):
                         inflight.append(turn)
             prompt, count = self._render(
-                *compose_foreground(runtime, selected, summary, visual, visible=visible), tools=tools
+                *compose_foreground(runtime, selected, summary, visual, visible=visible),
+                tools=tools,
+                probe=trim < optional_count,
             )
             if active:
                 prompt["_qwen_tool_turns_inflight"] = inflight
@@ -437,7 +446,7 @@ class QwenHistoryRuntime:
 
         # Fit mandatory input first. Tool exchanges are spliced by render()
         # even when there are no mandatory original messages.
-        trimmed = len(repairs) + len(context.history)
+        trimmed = optional_count
         prompt, count = render(trimmed)
         if count + output_tokens > self.max_model_len and summary:
             summary = ""
@@ -513,12 +522,7 @@ class QwenHistoryRuntime:
         visual-preparation path to classify it; report pressure without claiming
         coverage or mutating the source here.
         """
-        try:
-            return self._render(list(group.messages), group.audio, group.images)[1]
-        except (Base64DecodeError, OSError, SyntaxError):
-            if not group.images:
-                raise
-            return self.max_model_len + 1
+        return self._render(list(group.messages), group.audio, group.images, probe=True)[1]
 
     async def _with_audio(
         self,
@@ -978,24 +982,18 @@ class QwenHistoryRuntime:
         visual = state.visual
         if work.source is None:
             images = await self._joined_worker(self._decode_visual_batch, work)
-            if not visual.matches(work):
+            omitted = visual.commit_batch(work, images)
+            if omitted is None:
                 return PreparationOutcome.STALE
             if not images:
                 return self._block_frame(state, work)
-            visual.memory.append_batch(
-                [(str(index), image, 0) for index, image in enumerate(images, work.start) if image is not None]
-            )
-            for index, image in enumerate(images, work.start):
-                if image is None:
-                    visual.omitted.add(index)
-                    state.counts["visual_omissions"] += 1
-                    logger.warning(
-                        "Skipping undecodable Qwen visual history source_id=%d", work.inputs[index].source.source_id
-                    )
-            visual.admitted += len(images)
             state.media_revision += 1
+            for index in omitted:
+                state.counts["visual_omissions"] += 1
+                logger.warning(
+                    "Skipping undecodable Qwen visual history source_id=%d", work.inputs[index].source.source_id
+                )
             if not visual.memory.pending:
-                visual.advance_retained()
                 return PreparationOutcome.DEFERRED  # The next wake can select later images or dialogue.
             work = VisualWork(
                 visual.memory.generation,

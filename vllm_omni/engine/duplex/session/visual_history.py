@@ -17,7 +17,7 @@ from vllm_omni.engine.duplex.session.context_ledger import (
     DuplexSourceRef,
 )
 from vllm_omni.engine.duplex.session.history_snapshot import DuplexHistorySnapshot
-from vllm_omni.engine.duplex.visual_memory import VisualMemory, VisualMemorySource, VisualSummary
+from vllm_omni.engine.duplex.visual_memory import EncodedVisualImage, VisualMemory, VisualMemorySource, VisualSummary
 
 _IMAGE_POSITION = attrgetter("message_index", "part_index")
 
@@ -198,6 +198,24 @@ class SessionVisualHistory:
             and self.inputs[: len(work.inputs)] == work.inputs
             and (self.memory.matches(work.source) if work.source is not None else self.admitted == work.start)
         )
+
+    def commit_batch(self, work: VisualWork, images: Sequence[EncodedVisualImage | None]) -> tuple[int, ...] | None:
+        """Admit a decoded prefix and return omitted indices, or None for stale work."""
+        if not self.matches(work):
+            return None
+        if work.source is not None or len(images) > work.end - work.start:
+            raise ValueError("Decoded frames exceed the planned admission range")
+        if not images:
+            return ()
+        # append_batch checks the entire batch before mutating the queue or frame IDs.
+        self.memory.append_batch(
+            [(str(i), image, 0) for i, image in enumerate(images, work.start) if image is not None]
+        )
+        omitted = tuple(i for i, image in enumerate(images, work.start) if image is None)
+        self.omitted.update(omitted)
+        self.admitted += len(images)
+        self.advance_retained()
+        return omitted
 
     def resolved(self, items: Sequence[VisualSummary]) -> tuple[VisualSummary, ...]:
         """Detach ledger text for one worker; the visual store holds metadata."""

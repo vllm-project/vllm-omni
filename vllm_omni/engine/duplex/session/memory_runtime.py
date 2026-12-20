@@ -147,6 +147,10 @@ class SessionMemoryRuntime:
                     self.cancel_retry()
                 else:
                     self._schedule_retry(request)
+            else:
+                # A source can move in the prompt without changing its scheduling
+                # key. Discard this attempt without consuming a failure retry.
+                self._source = None
             self.maybe_start()
             return True
         return False
