@@ -215,7 +215,15 @@ def test_tp_rank_miss_forces_every_rank_to_recompute(monkeypatch, mocker):
 
 
 def test_tp_vote_uses_cpu_group_with_explicit_cpu_device(monkeypatch, mocker):
+    from collections.abc import Callable
+    from dataclasses import dataclass
+
     import vllm.distributed
+
+    @dataclass
+    class _FakeTPGroup:
+        cpu_group: object
+        all_reduce: Callable[[torch.Tensor], torch.Tensor]
 
     cache = ExactProjectionCache()
     linear = torch.nn.Linear(2, 2)
@@ -240,7 +248,7 @@ def test_tp_vote_uses_cpu_group_with_explicit_cpu_device(monkeypatch, mocker):
         monkeypatch.setattr(
             vllm.distributed,
             "get_tp_group",
-            lambda: SimpleNamespace(cpu_group=cpu_group, all_reduce=device_all_reduce),
+            lambda: _FakeTPGroup(cpu_group=cpu_group, all_reduce=device_all_reduce),
         )
         monkeypatch.setattr(torch.distributed, "all_reduce", fake_dist_all_reduce)
         with torch.device("meta"):
