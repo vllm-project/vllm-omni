@@ -157,20 +157,19 @@ CUDA context and memory the PyTorch allocator keeps reserved.
   including engine startup. Other sizes follow the same contract but were run
   only online.
 - Fidelity: against the Diffusers reference with the prompt upsampler removed,
-  run one after the other on the same H100 with the same seeds, three 1024×1024
-  prompts gave SSIM 0.859, 0.910 and 0.963 (PSNR 22.4, 24.8 and 25.2 dB). That
-  gap is about as large as the reference's own variation: the same Diffusers
-  code with and without CPU offload differs by SSIM 0.822. At 2912×2912, four
-  prompt and seed pairs gave SSIM 0.635 to 0.959 with the default FLASH_ATTN
-  attention backend and 0.755 to 0.941 with TORCH_SDPA; on the same pairs the
-  reference against itself with and without offload ranged from 0.773 to
-  byte-identical. The vLLM-Omni images were byte-identical across runs and
-  between online and offline serving. Given the reference's inputs at each
+  run with the same seeds on the same H100, three 1024×1024 prompts gave SSIM
+  0.884, 0.925 and 0.951, and four 2912×2912 prompt and seed pairs gave 0.617
+  to 0.959 with the default FLASH_ATTN backend (0.706 to 0.941 with
+  TORCH_SDPA). A rounding-only change inside the reference moves it by a
+  similar amount: computing its AdaLN modulation in float32, as vLLM-Omni
+  does, gives SSIM 0.695 to 0.956 on the same images. vLLM-Omni is within
+  0.03 of that floor in 13 of 14 comparisons; the exception is one 2912×2912
+  FLASH_ATTN image (0.617 against 0.695). Given the reference's inputs at each
   stage, the text embeddings are within 0.07% relative error, the DiT velocity
-  output within 1–9% at each of the eight steps, and the image decoder within
-  0.12%. The two attention backends differ from each other by 1–4% per step;
-  at 1024×1024, step 7 is the exception, where both are 8.6% from the
-  reference for a reason not yet identified. The test is
+  output within 1–9% at each of the eight steps (the reference against its
+  float32-modulation variant: 1–6%), and the image decoder within 0.12%. The
+  vLLM-Omni images were byte-identical across runs and between online and
+  offline serving. The test is
   [`tests/e2e/accuracy/p_image_oss`](../../tests/e2e/accuracy/p_image_oss/test_diffusers_similarity.py).
 
 ## Supported features
