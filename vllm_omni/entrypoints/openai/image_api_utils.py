@@ -81,7 +81,7 @@ def encode_image_base64(image: PIL.Image.Image, *, output_compression: int | Non
     if image.mode in _UNCOMPRESSED_PNG_MODES and not image.info:
         if compress_level == 0:
             return base64.b64encode(encode_png_uncompressed(image)).decode("utf-8")
-        if compress_level == 1:
+        if compress_level == 1 and image.width * image.height >= _FAST_DEFLATE_MIN_PIXELS:
             return base64.b64encode(encode_png_fast_deflate(image)).decode("utf-8")
 
     # Pillow handles palette images and ancillary chunks such as tRNS and iCCP.
@@ -125,7 +125,7 @@ def encode_image_with_compression(
             # Level 0 stores the image uncompressed; PIL still runs per-row
             # adaptive filtering, which cannot shrink stored data.
             return encode_png_uncompressed(image)
-        if save_kwargs.get("compress_level") == 1:
+        if save_kwargs.get("compress_level") == 1 and image.width * image.height >= _FAST_DEFLATE_MIN_PIXELS:
             return encode_png_fast_deflate(image)
     with io.BytesIO() as buffer:
         image.save(buffer, format=pil_format, **save_kwargs)
@@ -143,6 +143,7 @@ def encode_image_base64_with_compression(
 _UNCOMPRESSED_PNG_MODES = {"L": (0, 1), "RGB": (2, 3), "RGBA": (6, 4)}
 _STORED_BLOCK = 65535
 _IDAT_CHUNK = 8 << 20
+_FAST_DEFLATE_MIN_PIXELS = 262_144
 _PNG_THREADS = 8
 _PNG_POOL: ThreadPoolExecutor | None = None
 

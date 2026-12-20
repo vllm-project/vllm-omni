@@ -148,6 +148,7 @@ def test_adler32_combine_matches_zlib_reference():
     ("mode", "shape"),
     [
         ("RGB", (256, 256, 3)),
+        ("RGB", (512, 512, 3)),
         ("RGBA", (40, 1500, 4)),
         ("L", (300, 200)),
         ("RGB", (1500, 3000, 3)),
@@ -160,6 +161,7 @@ def test_fast_deflate_png_decodes_to_the_same_pixels(mode, shape):
     import numpy as np
 
     from vllm_omni.entrypoints.openai.image_api_utils import (
+        _FAST_DEFLATE_MIN_PIXELS,
         encode_image_base64,
         encode_png_fast_deflate,
     )
@@ -174,15 +176,24 @@ def test_fast_deflate_png_decodes_to_the_same_pixels(mode, shape):
     assert decoded.mode == mode and decoded.size == image.size
     assert np.array_equal(np.asarray(decoded), array)
 
-    # output_compression=90 maps to compress_level=1 and routes through fast deflate.
     encoded = encode_image_base64_with_compression(image, format="png", output_compression=90)
-    assert base64.b64decode(encoded) == data
-    assert base64.b64decode(encode_image_base64(image, output_compression=90)) == data
+    encoded_b64 = encode_image_base64(image, output_compression=90)
+    if image.width * image.height >= _FAST_DEFLATE_MIN_PIXELS:
+        assert base64.b64decode(encoded) == data
+        assert base64.b64decode(encoded_b64) == data
+    else:
+        for b64 in (encoded, encoded_b64):
+            with Image.open(io.BytesIO(base64.b64decode(b64))) as dec:
+                assert np.array_equal(np.asarray(dec), array)
 
 
-def test_fast_deflate_png_preserves_ancillary_chunks_via_pil(image):
-    image_with_meta = image.copy()
+def test_fast_deflate_png_preserves_ancillary_chunks_via_pil(mocker):
+    from vllm_omni.entrypoints.openai import image_api_utils
+
+    image_with_meta = Image.new("RGB", (512, 512), color=(10, 20, 30))
     image_with_meta.info["gamma"] = 0.45455
+    spy = mocker.spy(image_api_utils, "encode_png_fast_deflate")
     encoded = encode_image_base64_with_compression(image_with_meta, format="png", output_compression=90)
+    spy.assert_not_called()
     with Image.open(io.BytesIO(base64.b64decode(encoded))) as decoded:
-        assert decoded.tobytes() == image.tobytes()
+        assert decoded.tobytes() == image_with_meta.tobytes()
