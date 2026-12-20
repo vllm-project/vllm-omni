@@ -44,6 +44,7 @@ _ARCH_TO_MODEL_TYPE: dict[str, str] = {
     "IndexTTS2TalkerForConditionalGeneration": "indextts2",
     "IndexTTS25S2MelDecoder": "indextts2_5",
     "IndexTTS25TalkerForConditionalGeneration": "indextts2_5",
+    "MagentaRT3ForConditionalGeneration": "magenta_realtime_3",
     "MisoTTSTalkerForConditionalGeneration": "miso_tts",
     "MisoTTSMimiDecoder": "miso_tts",
     "OmniVoiceModel": "omnivoice",
@@ -65,7 +66,7 @@ _ARCH_TO_MODEL_TYPE: dict[str, str] = {
 # Model types whose official Hub repo ships no config.json, so
 # ``_patch_empty_hf_config`` writes one for a Hub id as well as for a local
 # directory instead of letting transformers fail on the missing file.
-_CONFIG_LESS_MODEL_TYPES: frozenset[str] = frozenset({"chatterbox", "miso_tts"})
+_CONFIG_LESS_MODEL_TYPES: frozenset[str] = frozenset({"chatterbox", "magenta_realtime_3", "miso_tts"})
 
 # Model types whose local bundles may hold only checkpoint files; a missing
 # config.json is patched for a local directory only.
@@ -124,6 +125,7 @@ def _register_omni_hf_configs() -> None:
         from vllm_omni.transformers_utils.configs.chatterbox import ChatterboxConfig
         from vllm_omni.transformers_utils.configs.cosyvoice3 import CosyVoice3Config
         from vllm_omni.transformers_utils.configs.glm_tts import GLMTTSConfig
+        from vllm_omni.transformers_utils.configs.magenta_realtime_3 import MagentaRealtime3Config
         from vllm_omni.transformers_utils.configs.ming3_audio import (
             BailingMoeV3AudioConfig,
         )
@@ -167,6 +169,7 @@ def _register_omni_hf_configs() -> None:
         ("voxcpm2", VoxCPM2Config),
         ("chatterbox", ChatterboxConfig),
         ("realtime_venus_omni", RealtimeVenusOmniConfig),
+        ("magenta_realtime_3", MagentaRealtime3Config),
     ]:
         try:
             AutoConfig.register(model_type, config_cls)
@@ -285,13 +288,13 @@ def _map_offload_config(args: "OmniEngineArgs") -> None:
         if "lmcache_config" in kv_store:
             raise ValueError("Select either mooncake_config or lmcache_config, not both")
         config = MooncakeConfig.from_dict(mooncake_config)
-        if args.enable_prefix_caching:
-            raise ValueError("Mooncake KV/HS caching requires enable_prefix_caching=false")
         if args.kv_transfer_config is not None:
             raise ValueError("mooncake_config cannot be combined with an explicit kv_transfer_config")
         if kv_store.get("kv_role", "kv_both") != "kv_both":
             raise ValueError("Mooncake KV/HS caching requires kv_role=kv_both")
-        args.enable_prefix_caching = False
+
+        if args.enable_prefix_caching is None:
+            args.enable_prefix_caching = False
         args.kv_transfer_config = KVTransferConfig(
             kv_connector=CONNECTOR_NAME,
             kv_connector_module_path=CONNECTOR_MODULE,
@@ -434,12 +437,14 @@ class OmniEngineArgs(EngineArgs):
     # ``SHARED_FIELDS`` since both classes now declare them.
     num_gpus: int | None = None
     model_class_name: str | None = None
+    weight_backend: str | None = None
     hsdp_weight_load_strategy: str | None = None
     diffusion_load_format: str | None = None
     lora_path: list[str] | None = None
     lora_backend: str | None = None
     lora_application: str | None = None
     lora_scale: float | None = None
+    enable_moe_lora: bool | None = None
     diffusers_load_kwargs: str | None = None
     diffusers_call_kwargs: str | None = None
     diffusion_quantization_config: str | None = None
@@ -863,6 +868,7 @@ class OrchestratorArgs:
     # === Diffusion model config ===
     num_gpus: int | None = None
     model_class_name: str | None = None
+    weight_backend: str | None = None
     hsdp_weight_load_strategy: str | None = None
     diffusion_load_format: str | None = None
     controlnet_model_path: str | None = None
@@ -871,6 +877,7 @@ class OrchestratorArgs:
     lora_backend: str | None = None
     lora_application: str | None = None
     lora_scale: float | None = None
+    enable_moe_lora: bool | None = None
     diffusers_load_kwargs: str = "{}"
     diffusers_call_kwargs: str = "{}"
     ulysses_degree: int | None = None
@@ -974,12 +981,14 @@ SHARED_FIELDS: frozenset[str] = frozenset(
         # #8037 join this set via #8041.
         "num_gpus",
         "model_class_name",
+        "weight_backend",
         "hsdp_weight_load_strategy",
         "diffusion_load_format",
         "lora_path",
         "lora_backend",
         "lora_application",
         "lora_scale",
+        "enable_moe_lora",
         "diffusers_load_kwargs",
         "diffusers_call_kwargs",
         "diffusion_quantization_config",

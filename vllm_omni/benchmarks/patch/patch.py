@@ -20,6 +20,7 @@ from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from datetime import datetime
+from itertools import pairwise
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, TypedDict
 from urllib.parse import urlparse
@@ -47,6 +48,15 @@ from vllm.logger import init_logger
 from vllm.tokenizers import TokenizerLike
 
 from vllm_omni.benchmarks.audio_continuity import compute_continuity_stats
+from vllm_omni.benchmarks.audio_utils import assemble_wav_bytes_from_pcm
+from vllm_omni.benchmarks.c3.serving import (
+    C3SampleRequest,
+    attach_c3_sample,
+    bind_c3_request_func,
+    extract_flat_c3_result_fields,
+    finalize_c3_eval,
+    get_c3_samples,
+)
 from vllm_omni.benchmarks.data_modules.daily_omni_dataset import (
     DailyOmniDataset,
     DailyOmniSampleRequest,
@@ -84,12 +94,19 @@ from vllm_omni.benchmarks.data_modules.videomme_dataset import (
     VideoMMESampleRequest,
     resolve_videomme_local_root,
 )
+from vllm_omni.benchmarks.duplex.long_video_serving import (
+    attach_long_video,
+    finalize_long_video,
+    get_long_video_samples,
+    request_long_video,
+)
 from vllm_omni.benchmarks.duplex.omni_duplex_eval_serving import (
     OmniDuplexEvalSampleRequest,
     attach_duplex_eval,
     finalize_duplex_eval,
     get_duplex_eval_samples,
     prepare_duplex_eval_sample,
+    update_delivery_rtf_coverage,
 )
 from vllm_omni.benchmarks.duplex_session_inputs import TURN_DETECTION_NONE
 from vllm_omni.benchmarks.omniinteract import (
@@ -761,6 +778,9 @@ def get_samples(args, tokenizer, **kwargs):
 
     if args.dataset_name == "realtime-video":
         return get_realtime_video_samples(args)
+    if args.dataset_name in {"ovo-bench", "videomme-streaming"}:
+        return get_long_video_samples(args)
+
     # Daily-Omni: explicit dataset name, or hf + matching path/hf-name
     is_daily_omni = args.dataset_name == "daily-omni" or (
         args.dataset_name == "hf" and _daily_omni_repo_from_args(args) is not None
@@ -778,6 +798,8 @@ def get_samples(args, tokenizer, **kwargs):
     is_omniinteract = args.dataset_name == "omniinteract"
     if args.dataset_name == "omni-duplex-eval":
         return get_duplex_eval_samples(args)
+    if args.dataset_name == "c3":
+        return get_c3_samples(args)
 
     # Check if we need to handle omni-related backends/datasets
     is_omni_backend = args.backend in [
@@ -1172,6 +1194,8 @@ class MixRequestFuncInput(RequestFuncInput):
     omniinteract_options: OmniInteractSessionOptions | None = None
     omniinteract_prepared_input: OmniInteractPreparedInput | None = None
     duplex_eval_sample: OmniDuplexEvalSampleRequest | None = None
+    c3_sample: C3SampleRequest | None = None
+    capture_output_audio: bool = False
 
 
 @dataclass
@@ -1234,6 +1258,10 @@ class MixRequestFuncOutput(RequestFuncOutput):
     duplex_admission_wait_ms: float = 0.0
     #: A rejected duplex backend configuration cannot recover by sending more prompts.
     duplex_fatal_error_code: str | None = None
+    #: Terminal OpenAI streaming finish_reason ('stop', 'length', etc.) when reported.
+    finish_reason: str | None = None
+    #: Assembled audio container bytes captured when ``request_func_input.capture_output_audio`` is set.
+    output_audio_bytes: bytes | None = None
 
 
 _IMAGE_EDITS_EXTRA_BODY_FORM_FIELDS = (
@@ -2282,6 +2310,8 @@ async def async_request_openai_chat_omni_completions(
         output.denoise_step_latency_ms = 0.0
         output.peak_memory_mb = 0.0
         output.stage_durations = None
+        output.finish_reason = None
+        output.output_audio_bytes = None
         completion_tokens_seen = 0
         streaming_error_received = False
         streaming_errors_retryable = True
@@ -2345,6 +2375,8 @@ async def async_request_openai_chat_omni_completions(
                                 if choices := data.get("choices"):
                                     modality = data.get("modality")
                                     choice = choices[0]
+                                    if (choice_finish_reason := choice.get("finish_reason")) is not None:
+                                        output.finish_reason = str(choice_finish_reason)
                                     delta = choice.get("delta") or {}
                                     content = delta.get("content")
                                     audio = delta.get("audio")
@@ -2547,6 +2579,16 @@ async def async_request_openai_chat_omni_completions(
                                     output.tts_output_pcm_bytes = (waveform * 32767).astype(np.int16).tobytes()
                             except Exception as ex:
                                 logger.warning("seed_tts WER PCM export failed: %s", ex)
+                    if getattr(request_func_input, "capture_output_audio", False):
+                        if response_format == "wav" and wav_pcm_buffer and wav_audio_params is not None:
+                            output.output_audio_bytes = assemble_wav_bytes_from_pcm(
+                                bytes(wav_pcm_buffer),
+                                channels=wav_audio_params[0],
+                                sample_width=wav_audio_params[1],
+                                frame_rate=wav_audio_params[2],
+                            )
+                        elif audio_bytes_buffer:
+                            output.output_audio_bytes = bytes(audio_bytes_buffer)
                     output.success = not streaming_error_received
                     retryable_response = streaming_error_received and streaming_errors_retryable
                 else:
@@ -3079,6 +3121,9 @@ async def async_request_openai_audio_speech(
                     float(total_samples) / float(sample_rate) if total_samples > 0 and sample_rate > 0 else 0.0
                 )
                 output.audio_rtf = defs.compute_audio_rtf(output.audio_latency or 0.0, output.audio_duration)
+                output.audio_chunk_intervals_s = [
+                    current - previous for previous, current in pairwise(chunk_arrival_times_s)
+                ]
                 if output.audio_duration <= 0:
                     logger.warning("Audio duration is zero")
 
@@ -3489,6 +3534,10 @@ async def _async_request_duplex_eval(
     except Exception:
         output.error = traceback.format_exc()
         logger.error("Omni-DuplexEval %s request failed: %s", backend, output.error)
+    if not output.success and admission.units_expected and output.duplex_session_metrics is None:
+        from vllm_omni.benchmarks.duplex_session_metrics import failed_unit_metrics
+
+        output.duplex_session_metrics = failed_unit_metrics(admission.units_expected)
     output.duplex_admission_retries = admission.retry_count
     output.duplex_admission_wait_ms = admission.wait_ms
     output.latency = time.perf_counter() - output.start_time
@@ -3700,6 +3749,16 @@ async def async_request_openai_realtime_duplex(
     from vllm_omni.clients.duplex import summarize_session_request_metrics, wait_for_condition
 
     del session
+    if getattr(request_func_input, "long_video_sample", None) is not None:
+        headers = _get_headers()
+        _update_headers_common(headers, request_func_input)
+        return await request_long_video(
+            request_func_input,
+            MixRequestFuncOutput(),
+            headers=headers,
+            pbar=pbar,
+            total_timeout_s=_omni_request_timeout_s(),
+        )
     if getattr(request_func_input, "omniinteract_case", None) is not None:
         return await _async_request_omniinteract(request_func_input, pbar=pbar)
     if getattr(request_func_input, "duplex_eval_sample", None) is not None:
@@ -4213,6 +4272,7 @@ async def benchmark(
         request_func = ASYNC_REQUEST_FUNCS[endpoint_type]
     except KeyError:
         raise ValueError(f"Unknown backend: {endpoint_type}") from None
+    request_func = bind_c3_request_func(input_requests, request_func, output_factory=MixRequestFuncOutput)
 
     if _ISOLATE_PREFIX_CACHE:
         if endpoint_type not in CACHE_SALT_BACKENDS:
@@ -4265,7 +4325,9 @@ async def benchmark(
     _attach_seed_tts_to_request_func_input(input_requests[0], test_input)
     _attach_omniinteract_to_request_func_input(input_requests[0], test_input)
     attach_duplex_eval(input_requests[0], test_input)
+    attach_c3_sample(input_requests[0], test_input)
     test_input = bind_realtime_video(input_requests[0], test_input)
+    attach_long_video(input_requests[0], test_input)
 
     if ready_check_timeout_sec > 0:
 
@@ -4468,7 +4530,9 @@ async def benchmark(
                 _attach_seed_tts_to_request_func_input(request, request_func_input)
                 _attach_omniinteract_to_request_func_input(request, request_func_input)
                 attach_duplex_eval(request, request_func_input)
+                attach_c3_sample(request, request_func_input)
                 request_func_input = bind_realtime_video(request, request_func_input)
+                attach_long_video(request, request_func_input)
                 request_func_inputs.append(request_func_input)
                 tasks.append(
                     asyncio.create_task(
@@ -4520,6 +4584,7 @@ async def benchmark(
         )
         return {**video_result, **profile_status}
 
+    long_video_summary = await asyncio.to_thread(finalize_long_video, input_requests, outputs)
     duplex_eval_summary = await asyncio.to_thread(finalize_duplex_eval, input_requests, outputs)
     if duplex_eval_summary is not None:
         duplex_eval_summary.update(_duplex_retry_tally(outputs))
@@ -4535,6 +4600,7 @@ async def benchmark(
     omniinteract_evaluation = await _evaluate_omniinteract_batch(input_requests, outputs)
     if omniinteract_summary is not None and omniinteract_evaluation is not None:
         omniinteract_summary["accuracy"] = omniinteract_evaluation
+    c3_summary = await finalize_c3_eval(input_requests, outputs)
 
     metrics: Any
     actual_output_lens: list[int] | int
@@ -4702,13 +4768,45 @@ async def benchmark(
         from vllm_omni.benchmarks.duplex_session_metrics import duplex_stream_metrics
 
         result.update(duplex_stream_metrics(duplex_session_metrics))
+    if duplex_eval_summary is not None:
+        update_delivery_rtf_coverage(result, input_requests, outputs)
+    if long_video_summary is not None:
+        from vllm_omni.clients.duplex import distribution_summary
+
+        result["long_video_qa"] = long_video_summary
+        print(
+            "\nVisual-session QA accuracy: "
+            f"{long_video_summary['correct']}/{long_video_summary['samples']} "
+            f"({long_video_summary['accuracy']:.2%})"
+        )
+        for key, label in (
+            ("query_ttft_ms", "Question-to-first-text (ms)"),
+            ("query_completion_ms", "Question-to-completion (ms)"),
+            ("pacing_max_lag_s", "Per-session max pacing lag (s)"),
+        ):
+            values = [row[key] for row in long_video_summary["items"] if row.get(key) is not None]
+            if values:
+                result[f"long_video_{key}"] = distribution_summary(values, digits=3)
+                print(f"Mean {label}: {sum(values) / len(values):.3f}")
     if omniinteract_summary is not None:
         result["omniinteract"] = omniinteract_summary
     if duplex_eval_summary is not None:
         result["omni_duplex_eval"] = duplex_eval_summary
+        if "unit_lag_s" in result:
+            print(f"unit_lag_s.p90: {result['unit_lag_s']['p90']} ({result['units_completed']} measured units)")
+            print(
+                f"unit_miss_rate: {result['unit_miss_rate']} "
+                f"({result['units_on_time']}/{result['units_expected']} on time, "
+                f"{result['sessions_failed']} failed sessions)"
+            )
         if (accuracy := duplex_eval_summary.get("accuracy")) is not None:
             print("\nOmni-DuplexEval accuracy:")
             print(json.dumps(accuracy, indent=2))
+    if c3_summary is not None:
+        result["c3"] = c3_summary
+        result.update(extract_flat_c3_result_fields(c3_summary))
+        if (c3_markdown := c3_summary.get("markdown_table")) is not None:
+            print(f"\nC3 Spoken Dialogue Accuracy:\n{c3_markdown}")
 
     from vllm_omni.benchmarks.validation import request_coverage
 

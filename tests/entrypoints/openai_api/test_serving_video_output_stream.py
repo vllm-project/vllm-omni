@@ -985,6 +985,15 @@ def _build_handler_for_async_tests(
     return handler, engine_client, ws
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("timeout", [0, -1])
+async def test_nonpositive_video_start_timeout_expires_immediately(mocker, timeout):
+    handler = OmniStreamingVideoOutputHandler(mocker.MagicMock(), start_timeout=timeout)
+    ws = _MockVideoOutputWebSocket([])
+    await asyncio.wait_for(handler.handle_session(ws), 1)
+    assert ws.sent_json == [{"type": "error", "message": "Timeout waiting for session.start"}]
+
+
 class TestStreamingVideoOutputStallTimeout:
     """Stall-timeout and session.ping behavior."""
 
@@ -1888,6 +1897,72 @@ async def test_blocked_media_send_does_not_block_playback_or_stop(mocker: Mocker
 
 
 @pytest.mark.asyncio
+async def test_disconnect_between_metadata_and_bytes_stops_writes(mocker: MockerFixture):
+    metadata_sent = asyncio.Event()
+    aborted = asyncio.Event()
+
+    async def generate(*_args, **_kwargs):
+        yield OmniRequestOutput.from_diffusion(
+            request_id="req-ws", images=[_fake_video_frames(2)], final_output_type="image", finished=True
+        )
+
+    handler, engine, ws = _build_handler_for_async_tests(mocker, mock_generate=generate)
+    receive_start = ws.receive_text
+    send = ws.send_json
+
+    async def receive():
+        if not ws.sent:
+            return await receive_start()
+        await metadata_sent.wait()
+        raise WebSocketDisconnect(code=1001)
+
+    async def send_json(payload):
+        await send(payload)
+        if payload["type"] == "video.chunk_metadata":
+            metadata_sent.set()
+            await aborted.wait()
+
+    mocker.patch.object(ws, "receive_text", receive)
+    mocker.patch.object(ws, "send_json", send_json)
+    engine.abort = mocker.AsyncMock(side_effect=lambda *_, **__: aborted.set())
+    await asyncio.wait_for(handler.handle_session(ws), 2)
+
+    assert [item["type"] if isinstance(item, dict) else item for item in ws.sent] == [
+        "video.start",
+        "video.chunk_metadata",
+    ]
+    assert aborted.is_set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("failure", "error_reply"),
+    [
+        (RuntimeError('Cannot call "send" once a close message has been sent.'), False),
+        (BrokenPipeError(), False),
+        (RuntimeError("unrelated send failure"), True),
+    ],
+)
+async def test_binary_send_failure_only_reports_errors_on_an_open_socket(mocker: MockerFixture, failure, error_reply):
+    async def generate(*_args, **_kwargs):
+        yield OmniRequestOutput.from_diffusion(
+            request_id="req-ws", images=[_fake_video_frames(2)], final_output_type="image", finished=True
+        )
+
+    handler, engine, ws = _build_handler_for_async_tests(mocker, mock_generate=generate)
+    send_bytes = mocker.patch.object(ws, "send_bytes", side_effect=failure)
+    await asyncio.wait_for(handler.handle_session(ws), 2)
+
+    send_bytes.assert_awaited_once()
+    expected = ["video.start", "video.chunk_metadata"]
+    if error_reply:
+        expected.append("error")
+        assert ws.sent_json[-1]["message"] == str(failure)
+    assert [item["type"] for item in ws.sent_json] == expected
+    engine.abort.assert_awaited_once()
+
+
+@pytest.mark.asyncio
 async def test_control_ack_outbox_keeps_fifo_and_media_pair(mocker: MockerFixture):
     sending = asyncio.Event()
     release_send = asyncio.Event()
@@ -1986,6 +2061,116 @@ def test_chunk_metadata_preserves_engine_pacing_fields():
     )
     assert metadata["output_chunk_index"] == 4
     assert metadata["pacing"] == pacing
+
+
+def test_chunk_metadata_forwards_model_facts_on_media_chunks_only():
+    facts = {"name": "taomate_r1", "chunk_index": 2, "lora_bank": "warm", "clean_commit": False}
+    media = OmniStreamingVideoOutputHandler._build_chunk_metadata(
+        request_id="req", kind="media", byte_length=8, num_frames=34, stream_metadata={"model": facts}
+    )
+    assert media["model"] == facts
+    trailer = OmniStreamingVideoOutputHandler._build_chunk_metadata(
+        request_id="req", kind="trailer", byte_length=8, num_frames=0, stream_metadata={"model": facts}
+    )
+    assert "model" not in trailer
+    plain = OmniStreamingVideoOutputHandler._build_chunk_metadata(
+        request_id="req", kind="media", byte_length=8, num_frames=34, stream_metadata={"model": "not-a-dict"}
+    )
+    assert "model" not in plain
+
+
+def _image_url(width: int, height: int, color: tuple[int, int, int]) -> str:
+    import base64
+    import io
+
+    from PIL import Image
+
+    buffer = io.BytesIO()
+    Image.new("RGB", (width, height), color).save(buffer, format="PNG")
+    return "data:image/png;base64," + base64.b64encode(buffer.getvalue()).decode()
+
+
+class TestStreamingOrderedImageReferences:
+    """Ordered image_reference lists reach multi_modal_data.image only for multi-image models."""
+
+    @staticmethod
+    def _handler(model_class_name: str | None) -> OmniStreamingVideoOutputHandler:
+        handler = object.__new__(OmniStreamingVideoOutputHandler)
+        handler._engine_client = SimpleNamespace(
+            default_sampling_params_list=[], od_config=SimpleNamespace(model_class_name=model_class_name)
+        )
+        handler._stage_configs = None
+        return handler
+
+    @pytest.mark.parametrize(
+        ("overrides", "frames", "seed"),
+        [({}, 240, 42), ({"num_frames": 107, "seed": 0}, 107, 0), ({"seconds": "4"}, 96, 42)],
+    )
+    async def test_r1_deploy_sampling_defaults(self, overrides, frames, seed):
+        from vllm_omni.config.stage_config import load_deploy_config
+        from vllm_omni.diffusion.request import OmniDiffusionRequest
+
+        deploy = Path(__file__).resolve().parents[3] / "vllm_omni" / "deploy" / "taomate_r1_usp4_realtime.yaml"
+        defaults = load_deploy_config(deploy).stages[0].default_sampling_params
+        handler = self._handler("TaoMateR1Pipeline")
+        handler._engine_client.default_sampling_params_list = [OmniDiffusionSamplingParams(**defaults)]
+        request = VideoGenerationRequest(
+            prompt="p", image_reference={"image_url": _image_url(4, 4, (0, 0, 0))}, **overrides
+        )
+        prompt, params, _ = await handler._build_prompt_and_sampling_params(request)
+        sampling = OmniDiffusionRequest(prompt=prompt, sampling_params=params, request_id="r1").sampling_params
+        assert (sampling.num_frames, sampling.seed) == (frames, seed)
+
+    async def test_r1_missing_image_rejected_before_generation(self, mocker):
+        generate = mocker.MagicMock()
+        handler, engine, ws = _build_handler_for_async_tests(mocker, mock_generate=generate)
+        engine.get_diffusion_od_config.return_value = SimpleNamespace(model_class_name="TaoMateR1Pipeline")
+
+        await handler.handle_session(ws)  # type: ignore[arg-type]
+
+        generate.assert_not_called()
+        assert ws.sent_json == [
+            {"type": "error", "code": 400, "message": "This model requires between 1 and 9 image references."}
+        ]
+
+    async def test_multi_image_model_keeps_reference_order(self):
+        request = VideoGenerationRequest(
+            prompt="<Picture 1> holds <Picture 2>",
+            image_reference=[
+                {"image_url": _image_url(6, 4, (255, 0, 0))},
+                {"image_url": _image_url(4, 6, (0, 0, 255))},
+            ],
+        )
+        prompt, _, _ = await self._handler("TaoMateR1Pipeline")._build_prompt_and_sampling_params(request)
+        images = prompt["multi_modal_data"]["image"]
+        assert [image.size for image in images] == [(6, 4), (4, 6)]
+        assert images[0].getpixel((0, 0))[:3] == (255, 0, 0)
+        assert images[1].getpixel((0, 0))[:3] == (0, 0, 255)
+
+    @pytest.mark.parametrize("modality", ["video", "audio"])
+    async def test_r1_rejects_mixed_references(self, modality):
+        request = VideoGenerationRequest(
+            prompt="p",
+            image_reference={"image_url": _image_url(4, 4, (0, 0, 0))},
+            **{f"{modality}_reference": {f"{modality}_url": "https://example.com/media"}},
+        )
+        with pytest.raises(HTTPException) as excinfo:
+            await self._handler("TaoMateR1Pipeline")._build_prompt_and_sampling_params(request)
+        assert excinfo.value.status_code == HTTPStatus.BAD_REQUEST.value
+        assert "only image references" in excinfo.value.detail
+
+    async def test_single_image_model_rejects_a_list(self):
+        request = VideoGenerationRequest(prompt="p", image_reference=[{"image_url": _image_url(4, 4, (0, 0, 0))}] * 2)
+        with pytest.raises(HTTPException) as excinfo:
+            await self._handler("TaoMateH3Pipeline")._build_prompt_and_sampling_params(request)
+        assert excinfo.value.status_code == HTTPStatus.BAD_REQUEST.value
+        assert "single image reference" in str(excinfo.value.detail)
+
+    async def test_list_longer_than_the_model_limit_is_rejected(self):
+        request = VideoGenerationRequest(prompt="p", image_reference=[{"image_url": _image_url(4, 4, (0, 0, 0))}] * 10)
+        with pytest.raises(HTTPException) as excinfo:
+            await self._handler("TaoMateR1Pipeline")._build_prompt_and_sampling_params(request)
+        assert "between 1 and 9" in str(excinfo.value.detail)
 
 
 @pytest.mark.asyncio
