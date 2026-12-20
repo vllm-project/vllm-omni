@@ -4749,9 +4749,6 @@ class OrchestratorBase:
                     operation="async-chunk prewarm",
                 )
 
-            # Attribute the failure to the stage that failed, not stage 0; the
-            # request is already cleaned up or owned by a later registration or
-            # turn, so stop prewarming.
             if not submitted:
                 return False
 

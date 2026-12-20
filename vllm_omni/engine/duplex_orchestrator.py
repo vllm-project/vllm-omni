@@ -1182,9 +1182,6 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
                     self._bind_downstream_workers(request_state, min(draining_ids))
             prewarmed = await self._prewarm_async_chunk_stages(context.request_id, request, request_state)
             if not prewarmed:
-                # The prewarm either failed and aborted the request, or a later
-                # registration or turn took it over; the runner turns this into
-                # an append error instead of writing onto a state it no longer owns.
                 raise RuntimeError(
                     f"async-chunk prewarm failed or was superseded for duplex request {context.request_id}"
                 )
