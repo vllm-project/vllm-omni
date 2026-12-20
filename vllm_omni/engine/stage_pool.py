@@ -171,20 +171,12 @@ def session_id_of(params: object) -> str | None:
 class DeadSubmitError(EngineDeadError):
     """A failed send retains its exact destination even after binding rollback."""
 
-    def __init__(self, replica_id: int, client: object, original: EngineDeadError):
+    def __init__(self, replica_id: int, client: object, original: EngineDeadError, *, owns_binding: bool):
         super().__init__()
         self.replica_id = replica_id
         self.client = client
         self.original = original
-
-
-@contextmanager
-def _record_submit_target(replica_id: int, client: object) -> Iterator[None]:
-    """Report the attempted client without modifying a potentially shared exception."""
-    try:
-        yield
-    except EngineDeadError as error:
-        raise DeadSubmitError(replica_id, client, error) from error
+        self.owns_binding = owns_binding
 
 
 class StageUnavailableError(RuntimeError):
@@ -374,6 +366,7 @@ class StagePool:
         self._talker_route_cursor = 0
         self._code2wav_route_cursor = 0
         self._request_bindings: dict[str, int] = {}
+        self._pending_sends: dict[str, object] = {}
         # Session -> replica. Round-robin would scatter a session's follow-up
         # requests across replicas that do not hold its state. This pool is the
         # single owner of the binding: the ordered map carries the live holder
@@ -443,6 +436,26 @@ class StagePool:
     def live_replica_ids(self) -> list[int]:
         """Return the indices of currently live replicas in this pool."""
         return [i for i, c in enumerate(self.clients) if c is not None]
+
+    @contextmanager
+    def _record_submit_target(self, request_id: str, replica_id: int, client: object) -> Iterator[None]:
+        """Keep a late send failure from rolling back a newer send or aborting a replacement client."""
+        ticket = self._pending_sends[request_id] = object()
+        try:
+            yield
+        except EngineDeadError as error:
+            owns_binding = (
+                self._pending_sends.get(request_id) is ticket and self.get_bound_replica_id(request_id) == replica_id
+            )
+            if owns_binding and not self.holds_client(replica_id, client):
+                self.release_binding(request_id)
+                commit = getattr(self._output_processor, "commit_aborted_request_state", None)
+                if callable(commit):
+                    commit([request_id], internal=False)
+            raise DeadSubmitError(replica_id, client, error, owns_binding=owns_binding) from error
+        finally:
+            if self._pending_sends.get(request_id) is ticket:
+                del self._pending_sends[request_id]
 
     def holds_client(self, replica_id: int, client: object) -> bool:
         """Whether ``client`` is still the instance installed in slot ``replica_id``."""
@@ -998,6 +1011,7 @@ class StagePool:
 
     def release_binding(self, request_id: str) -> None:
         """Drop the route binding for *request_id* in this stage."""
+        self._pending_sends.pop(request_id, None)
         self.retire_worker_request_id(request_id)
         self._request_bindings.pop(request_id, None)
         self._affinity.pop(request_id, None)
@@ -1811,7 +1825,7 @@ class StagePool:
                 req_state.trace.start_stage(self.stage_id, replica_id, self.stage_type)
             client = self._diffusion_client(replica_id)
             self.maybe_update_watermarking_state(request_id, params)
-            with _record_submit_target(replica_id, client):
+            with self._record_submit_target(request_id, replica_id, client):
                 await client.add_request_async(request_id, request, params, **submit_kwargs)
             return replica_id
 
@@ -1874,10 +1888,10 @@ class StagePool:
         try:
             for engine_request in engine_requests:
                 llm_client = self._llm_client(replica_id)
-                with _record_submit_target(replica_id, llm_client):
+                with self._record_submit_target(request_id, replica_id, llm_client):
                     await llm_client.add_request_async(self._worker_request(engine_request))
         except BaseException as error:
-            if isinstance(error, DeadSubmitError) and not self.holds_client(replica_id, error.client):
+            if isinstance(error, DeadSubmitError) and not error.owns_binding:
                 raise
             # Sending can fail or be cancelled after the engine accepted the
             # request. Abort while its replica binding is still available.
@@ -1949,7 +1963,7 @@ class StagePool:
                     "Submit multiple independent requests to use scheduler batching."
                 )
             diffusion_client = self._diffusion_client(replica_id)
-            with _record_submit_target(replica_id, diffusion_client):
+            with self._record_submit_target(request_id, replica_id, diffusion_client):
                 await diffusion_client.add_request_async(request_id, request, params, **submit_kwargs)
         else:
             # Refresh the shared output-processor state before yielding to the
@@ -1964,9 +1978,11 @@ class StagePool:
                     queue=None,
                 )
                 llm_client = self._llm_client(replica_id)
-                with _record_submit_target(replica_id, llm_client):
+                with self._record_submit_target(request_id, replica_id, llm_client):
                     await llm_client.add_request_async(self._worker_request(request))
-            except Exception:
+            except Exception as error:
+                if isinstance(error, DeadSubmitError) and not error.owns_binding:
+                    raise
                 rollback = getattr(self.output_processor, "remove_request", None)
                 if callable(rollback):
                     try:
@@ -1989,7 +2005,7 @@ class StagePool:
         if replica_id is None or self.clients[replica_id] is None:
             raise StageUnavailableError(f"No active replica binding for input append: {update.request_id}")
         client = self._llm_client(replica_id)
-        with _record_submit_target(replica_id, client):
+        with self._record_submit_target(update.request_id, replica_id, client):
             await client.append_text_async(update)
 
     async def submit_interaction(
@@ -2003,7 +2019,7 @@ class StagePool:
             replica_id = await self._pick_or_select(request_id)
 
         client = self._diffusion_client(replica_id)
-        with _record_submit_target(replica_id, client):
+        with self._record_submit_target(request_id, replica_id, client):
             result = await client.submit_interaction_async(request_id, interaction)
         # Interaction may raise error if underlying check against ODConfig fails.
         if isinstance(result, dict) and result.get("error"):

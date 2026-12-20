@@ -249,6 +249,7 @@ async def test_dead_submit_is_attributed_to_the_original_client(monkeypatch, bac
         monkeypatch, backend, advance=advance, error=EngineDeadError("held replica died"), replicas=2, during_hold=scene
     )
     try:
+        assert not scene.pool._pending_sends
         expected = []
         if advance:
             _still_owns(orch, state, rid, token, backend)
@@ -262,8 +263,8 @@ async def test_dead_submit_is_attributed_to_the_original_client(monkeypatch, bac
             assert scene.replacement.shutdown_calls == 0
             assert orch.request_states.get("stranded") is scene.states["stranded"]
             assert scene.pool.get_bound_replica_id("stranded") == scene.dead
-            if advance:
-                assert not scene.replacement.abort_calls
+            assert not scene.replacement.abort_calls
+            assert scene.pool.get_bound_replica_id(rid) is None
         else:
             assert scene.pool.clients[scene.dead] is None
             assert scene.dead_client.shutdown_calls == 1
@@ -273,5 +274,28 @@ async def test_dead_submit_is_attributed_to_the_original_client(monkeypatch, bac
         assert sorted(errors) == sorted(expected)
         scene.assert_survivor_untouched(orch, errors)
         assert followups == []
+    finally:
+        await orch.session_manager.shutdown()
+
+
+async def test_late_failure_preserves_a_rebound_request_in_the_reused_slot(monkeypatch, backend):
+    scene = DeadReplicaScene(replace_client=True)
+
+    def rebind(orch, replica):
+        scene(orch, replica)
+        rid = duplex._stage0_request_id()
+        scene.pool.release_binding(rid)
+        scene.pool.bind_request_to_replica(rid, replica)
+
+    orch, state, _, rid, token, _, followups, fence, errors = await _held_partial_forward(
+        monkeypatch, backend, advance=True, error=EngineDeadError("old client died"), replicas=2, during_hold=rebind
+    )
+    try:
+        _still_owns(orch, state, rid, token, backend)
+        assert state.fence == fence
+        assert scene.pool.get_bound_client(rid) is scene.replacement
+        assert not scene.replacement.abort_calls
+        assert not scene.pool._pending_sends
+        assert not errors and not followups
     finally:
         await orch.session_manager.shutdown()
