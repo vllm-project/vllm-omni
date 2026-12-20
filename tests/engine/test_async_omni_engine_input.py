@@ -604,7 +604,7 @@ def test_mm_uuid_scoping_keys_reused_prompt_by_its_own_media(mocker: MockerFixtu
     assert all(uuid.count("stage0:") == 1 for uuid in seen_uuids)
 
 
-def test_mm_uuid_scoping_preserves_caller_uuids_for_reused_list_prompt(mocker: MockerFixture):
+def test_scopes_list_prompt(mocker: MockerFixture):
     engine, _ = _two_replica_engine_recording_uuids(mocker)
     mocker.patch(
         "vllm.multimodal.hasher.MultiModalHasher.hash_kwargs",
