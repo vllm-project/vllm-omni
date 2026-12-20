@@ -1304,7 +1304,7 @@ class QwenHistoryRuntime:
                 if published and isinstance(work, HistoryWork) and work.complete:
                     logger.info("Qwen history committed summary processed=%d", state.processed)
                 return published
-        if truncated or (isinstance(work, VisualWork) and work.source is not None and work.source.kind == "long"):
+        if truncated or (isinstance(work, VisualWork) and work.source is not None):
             self._record_retry(state, work)
         state.counts["rejected_summaries"] += 1
         return False

@@ -13,6 +13,8 @@ from vllm_omni.model_executor.models.qwen3_omni.duplex.history_runtime import MA
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu, pytest.mark.asyncio]
 
+REJECTED_VISUAL_OUTPUTS = [("cut off", "length"), ("", "stop"), ("<0.000000 seconds>", "stop")]
+
 
 def camera_frames(count):
     frames = [image_message() for _ in range(count)]
@@ -170,7 +172,7 @@ async def test_latest_frame_and_separate_question_take_priority_over_visual_note
         owner.build_foreground(context, {}, 920)
 
 
-@pytest.mark.parametrize(("text", "reason"), [("cut off", "length"), ("", "stop"), ("<0.000000 seconds>", "stop")])
+@pytest.mark.parametrize(("text", "reason"), REJECTED_VISUAL_OUTPUTS)
 async def test_rejected_merge_keeps_oldest_note_and_allows_later_frames(text, reason):
     owner = runtime(recent_messages=1, max_images_per_summary=1, visual_summaries_per_merge=2)
     state = owner.create_state()
@@ -235,15 +237,19 @@ async def test_oversized_visual_note_does_not_block_new_frames(outcome):
 
 
 @pytest.mark.parametrize("tokens", [False, True])
-async def test_stalled_visual_allows_only_independent_dialogue(tokens):
+@pytest.mark.parametrize(("text", "reason"), REJECTED_VISUAL_OUTPUTS)
+async def test_stalled_visual_allows_only_independent_dialogue(tokens, text, reason):
     owner = runtime(**({"compression_trigger_tokens": 32, "dialogue_input_tokens_per_summary": 256} if tokens else {}))
     state = owner.create_state()
     history = [*text_history(16), *camera_frames(11)]
     sync_history(state, history)
+    batches = []
     for _ in range(MAX_COMPRESSION_ATTEMPTS):
         request = await owner.prepare(state)
         assert request.model_source.source.kind == "frames"
-        assert not owner.apply(state, request, completion("unfinished", "length"))
+        batches.append(request.model_source.source.covered_ids)
+        assert not owner.apply(state, request, completion(text, reason))
+    assert len(batches[0]) > len(batches[-1]) == 1
     assert state.counts["stalled_summaries"] == 1
     while state.processed < 16:
         assert owner.policy_for(state, history) is not None
@@ -253,7 +259,8 @@ async def test_stalled_visual_allows_only_independent_dialogue(tokens):
         assert owner.apply(state, request, completion("Text facts."))
     assert owner.policy_for(state, history) is None
     assert await owner.prepare(state) is None
-    assert state.visual.covered == 0 and state.visual.memory.pending
+    assert state.visual.covered == 0
+    assert tuple(frame.id for frame in state.visual.memory.pending) == batches[0]
 
 
 @pytest.mark.parametrize("tokens", [False, True])

@@ -676,16 +676,19 @@ as described below. This decoding setting does not guarantee natural termination
 or factual accuracy; incomplete output
 remains rejected without advancing source coverage.
 
-A length rejection feeds back into the next compression attempt. Visual retries
-use a smaller source prefix, retaining the other frames for later work. Both
-visual and dialogue retries increase repetition penalty by 0.05 per rejection,
-starting from at least 1.0. The changed attempt gets a fresh scheduling identity.
-Visual merges can shrink to one note. Empty and otherwise invalid merge
-outputs, including bare timestamps, count toward the same eight attempts as
-truncated outputs, even with the full output budget. On the eighth rejection,
-Qwen promotes the oldest validated note unchanged to long-term memory so
-later frames can progress. Other exhausted sources remain stalled until they
-change. Their original evidence and previous valid memory remain available.
+Qwen retries truncated dialogue and visual summaries. For both raw frames
+and visual note merges, empty or otherwise invalid outputs, including bare
+timestamps, count toward the same eight attempts even with the full output
+budget. Visual retries shrink the batch down to one frame or note. Each
+retry increases the repetition penalty by 0.05 from a base of at least 1.0
+and gets a fresh scheduling identity.
+
+On the eighth rejected merge, Qwen promotes the oldest validated note
+unchanged to long-term memory so later frames can progress. After eight
+rejected frame summaries, the frames remain pending. Qwen can still
+summarize complete dialogue turns before the first pending frame. Exhausted
+frame and dialogue batches stay stalled until their sources change. Their
+original evidence and previous valid memory remain available.
 
 Dialogue failure feedback records the full public source references of the
 failed batch. Editing or deleting any captured source clears that feedback at
