@@ -457,7 +457,7 @@ class DuplexSessionManager:
                 )
                 runner.input_refused(command, "input_backpressure")
                 return
-        elif isinstance(command, Commit):
+        elif isinstance(command, Commit) or (isinstance(command, CreateResponse) and runner.tool_input.enabled):
             if not session.reserve_pending_turn(limit=int(self.runtime_config.max_pending_turns_per_session)):
                 self.emit(
                     session,

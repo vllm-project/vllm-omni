@@ -2372,8 +2372,9 @@ reason `continuation_limit`.
 Nemotron sessions declaring tools default to `tool_input_policy: buffer`
 on the server-owned clock. Sessions using the explicit input clock retain
 client-clocked scheduling; this queue does not override that clock contract.
-`NativeToolInput` retains audio/commit commands in wire order with their
-existing admission charges. A model-owned mode selects ordinary input,
+`NativeToolInput` retains audio, commits and `response.create` in wire order.
+Audio keeps its byte reservation. Each buffered commit or `response.create`
+holds one pending turn until replay or discard. A model-owned mode selects ordinary input,
 back-to-back silent call generation, a frozen timeline awaiting a result, or
 80 ms silent reply draining. Only one eligible Stage-0 frame is in flight.
 If that frame produces no eligible completion metadata within 60 seconds, the
@@ -2387,10 +2388,10 @@ does not release it: a speech boundary must cover content produced after that
 result, so an older acknowledgement finishing in the codec cannot release
 later microphone audio. Cancellation and teardown release retained charges;
 input-buffer clear discards queued input without cancelling the tool.
-The existing input-byte/commit limits bound retained commands. Call generation
-and reply decoding each have a 512-unit allowance. Accepted forced result tokens
-receive their own exact frame allowance, retained after worker queue retirement;
-they do not consume the generated reply allowance. Failure to finish closes with
+Call generation and reply decoding each have a 512-unit allowance. Accepted
+forced result tokens receive their own exact frame allowance, retained after
+worker queue retirement. Returning to the tool wait ends that allowance.
+Failure to finish closes with
 `tool_reply_stalled`. Idle draining keeps the model's existing continuation
 allowance and incomplete status. The model clock pauses during external tool
 execution, matching the reference's two-phase call policy; queued speech adds

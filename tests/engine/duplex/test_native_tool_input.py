@@ -3,7 +3,9 @@
 
 """A native tool must finish before later admitted microphone audio is heard."""
 
+import asyncio
 from contextlib import asynccontextmanager
+from dataclasses import replace
 
 import pytest
 
@@ -98,6 +100,88 @@ async def test_pending_tool_audio_obeys_backpressure_and_cancel_releases_it(monk
         await h.run(commands.CancelInput())
         assert h.session.pending_input_bytes == 0
         assert not h.runner.tool_input.commands
+
+
+@pytest.mark.asyncio
+async def test_reply_uses_the_session_frame_period(monkeypatch):
+    async with buffered(monkeypatch, clock=FakeClock(10.0)) as h:
+        await h.run(append_audio(samples=1280))
+        call_id, _ = await expose_function_call(h)
+        await answer(h, call_id)
+        h.session.capabilities = replace(h.session.capabilities, chunk_period_ms=120)
+        await tick(h)
+        assert h.runner.tool_input.deadline == pytest.approx(10.12)
+
+
+@pytest.mark.asyncio
+async def test_buffered_response_create_shares_pending_turn_limit(monkeypatch):
+    limits = DuplexSessionRuntimeConfig(max_pending_turns_per_session=1)
+    async with buffered(monkeypatch, runtime_config=limits) as h:
+        await h.run(append_audio(samples=1280))
+        await expose_function_call(h)
+        await h.run(commands.CreateResponse(event_id="first"))
+        assert h.session.pending_input_turns == 1
+        for command in (commands.CreateResponse(event_id="second"), commands.Commit(event_id="commit")):
+            events = await h.run(command)
+            assert any(
+                e.type == "error" and e.code == "input_backpressure" and e.related_event_id == command.event_id
+                for e in events
+            )
+        assert len(h.runner.tool_input.commands) == 1
+        await h.run(commands.CancelInput())
+        assert h.session.pending_input_turns == 0
+        await h.run(commands.CreateResponse())
+        await tick(h)
+        assert h.session.pending_input_turns == 0
+
+
+@pytest.mark.asyncio
+async def test_update_cannot_hold_a_stalled_native_submission(monkeypatch):
+    clock = FakeClock(100.0)
+    async with buffered(monkeypatch, clock=clock) as h:
+        h.port.submit_gate = asyncio.Event()
+        try:
+            h.submit(append_audio(samples=1280))
+            await asyncio.wait_for(h.port.submit_started.wait(), timeout=2)
+            h.submit(append_audio(samples=1280))
+            clock.advance(60)
+            h.submit(commands.UpdateSession(patch={}, event_id="update"))
+            await h.settle(timeout_s=0.5)
+            assert h.runner.closing
+            assert any(getattr(e, "code", None) == "tool_reply_stalled" for e in h.events)
+            assert h.session.pending_input_bytes == 0
+        finally:
+            h.port.submit_gate.set()
+
+
+@pytest.mark.asyncio
+async def test_second_tool_reply_cannot_reuse_first_injection_budget(monkeypatch):
+    async with buffered(monkeypatch) as h:
+        await h.run(append_audio(samples=1280))
+        h.tokenizer.decode = lambda *args, **kwargs: (
+            '[{"name":"lookup","arguments":{"x":1}},{"name":"lookup","arguments":{"x":2}}]'
+        )
+        first, events = await expose_function_call(h)
+        second = next(
+            e.call_id for e in events if e.type == "response.function_call_arguments.done" and e.call_id != first
+        )
+        await answer(h, first)
+        await tick(h)
+        await deliver(h, nvc_function_token=[22], nvc_function_response_consumed_generation=1)
+        await tick(h)
+        assert h.runner.tool_input.previous_mode == "wait"
+        await answer(h, second)
+        await tick(h)
+        await deliver(h, nvc_function_token=[22], nvc_function_response_consumed_generation=2)
+        h.runner.tool_input.tool_units = 512
+        h.runner.tool_input.inflight = False
+        await tick(h)
+        assert not h.runner.closing
+        assert h.runner.tool_input.tool_units == 513
+        await deliver(h, nvc_function_token=[12])
+        await tick(h)
+        assert h.runner.closing
+        assert any(getattr(e, "code", None) == "tool_reply_stalled" for e in h.events)
 
 
 @pytest.mark.asyncio

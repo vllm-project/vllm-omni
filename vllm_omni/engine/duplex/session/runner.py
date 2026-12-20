@@ -1224,7 +1224,7 @@ class DuplexSessionRunner:
 
     def _release_admission(self, command: DuplexCommand) -> None:
         """A command dropped unhandled (the session is closing) gives back what admission reserved for it."""
-        if isinstance(command, Commit):
+        if isinstance(command, Commit) or (isinstance(command, CreateResponse) and self.tool_input.enabled):
             self.session.release_pending_turn()
         elif isinstance(command, AppendAudio):
             self.session.release_input_bytes(
@@ -1483,6 +1483,8 @@ class DuplexSessionRunner:
             if resolved.payload is not None:
                 await self._on_commit(resolved.payload)
         elif isinstance(command, CreateResponse):
+            if tool_input_replay:
+                session.release_pending_turn()
             await self._on_commit(command.payload())
         elif isinstance(command, ClearInput):
             self._on_clear_input()
@@ -2756,6 +2758,8 @@ class DuplexSessionRunner:
         try:
             clock = self._input_clock
             if clock is not None and not await self._input_clock_wait_for_append(clock, predecessor):
+                return False
+            if self.tool_input.inflight and not await self.tool_input.wait_for_submission(predecessor):
                 return False
             return await predecessor
         except asyncio.CancelledError:

@@ -6,7 +6,6 @@
 from __future__ import annotations
 
 import asyncio
-import time
 from collections import deque
 from typing import TYPE_CHECKING
 
@@ -43,7 +42,7 @@ class NativeToolInput:
         self.deadline = 0.0
         self.idle_units = 0
         self.tool_units = 0
-        self.injection_units_at_input = 0
+        self.injection_baseline = 0
         self.previous_mode = "input"
         self.last_input_at = 0.0
         self.failed = False
@@ -61,7 +60,7 @@ class NativeToolInput:
         self.failed = False  # fresh client input can retry a refused append
         if isinstance(command, AppendAudio):
             self.runner.session.mark_user_input_activity()
-            self.last_input_at = time.monotonic()
+            self.last_input_at = self.runner.session._clock()
         self.started = True
         if self.timer is None or self.timer.done():
             self.timer = asyncio.create_task(self._timer(), name="duplex-tool-input-clock")
@@ -90,7 +89,7 @@ class NativeToolInput:
         self.wake_pending = False
         self.deadline = 0.0
         self.idle_units = self.tool_units = 0
-        self.injection_units_at_input = self.runner.plugin.native_tool_input_injection_units(
+        self.injection_baseline = self.runner.plugin.native_tool_input_injection_units(
             self.runner.session.runtime_config
         )
         self.failed = False
@@ -136,6 +135,21 @@ class NativeToolInput:
         runner._begin_close("tool_reply_stalled")
         runner.manager.close_from_runner(runner, "tool_reply_stalled")
 
+    def _frame_time_left(self) -> float:
+        return _NATIVE_FRAME_TIMEOUT_S - (self.runner.session._clock() - self.inflight_started_at)
+
+    def _frame_timeout(self) -> None:
+        self._close_stalled(f"The native Stage-0 frame did not finish within {_NATIVE_FRAME_TIMEOUT_S:g} seconds")
+
+    async def wait_for_submission(self, task: asyncio.Task[bool]) -> bool:
+        """Bound a mailbox wait that prevents the regular frame timer from running."""
+        if not task.done():
+            await asyncio.wait({task}, timeout=max(0.0, self._frame_time_left()))
+        if task.done():
+            return True
+        self._frame_timeout()
+        return False
+
     async def tick(self, generation: int, *, failed: bool = False) -> None:
         if generation != self.generation:
             return
@@ -151,12 +165,10 @@ class NativeToolInput:
         if self.failed:
             return
         if self.inflight:
-            if session._clock() - self.inflight_started_at >= _NATIVE_FRAME_TIMEOUT_S:
-                self._close_stalled(
-                    f"The native Stage-0 frame did not finish within {_NATIVE_FRAME_TIMEOUT_S:g} seconds"
-                )
+            if self._frame_time_left() <= 0:
+                self._frame_timeout()
             return
-        if time.monotonic() < self.deadline:
+        if session._clock() < self.deadline:
             return
         pending = any(
             (call := runner.tool_calls.record(origin.call_id)) is not None
@@ -170,8 +182,8 @@ class NativeToolInput:
             session.active_request_id, session.runtime_config, pending_calls=pending
         )
         injection_units = runner.plugin.native_tool_input_injection_units(session.runtime_config)
-        if mode == "input":
-            self.injection_units_at_input = injection_units
+        if mode in {"input", "wait"}:
+            self.injection_baseline = injection_units
         if mode != self.previous_mode:
             logger.info(
                 "Duplex session %s: native tool input %s -> %s; queued_commands=%d pending_input_bytes=%d",
@@ -188,6 +200,7 @@ class NativeToolInput:
         # tool path. Later microphone frames stay admitted but unheard.
         if mode == "wait":
             return
+        period_s = float(session.capabilities.chunk_period_ms or 1000) / 1000
         if mode == "input" and self.commands:
             before = self.units_started
             try:
@@ -202,7 +215,7 @@ class NativeToolInput:
                 return
             self.idle_units = 0
         else:
-            if mode == "input" and time.monotonic() - self.last_input_at < 0.16:
+            if mode == "input" and session._clock() - self.last_input_at < 2 * period_s:
                 # A continuously captured microphone is its own clock. Allow
                 # transport jitter instead of inserting silence into speech.
                 return
@@ -214,7 +227,7 @@ class NativeToolInput:
                 # Forced result tokens consume frames too. Reserve their exact
                 # accepted count separately from the generated reply allowance;
                 # retiring a worker-owned batch must not remove this credit.
-                injection_budget = max(0, injection_units - self.injection_units_at_input) if mode == "reply" else 0
+                injection_budget = max(0, injection_units - self.injection_baseline) if mode == "reply" else 0
                 if self.tool_units >= 512 + injection_budget:
                     self._close_stalled("The native tool reply did not finish within its frame budget")
                     return
@@ -234,12 +247,12 @@ class NativeToolInput:
                 payload["fast_path"] = True
             self.inflight = True
             await runner._start_append(payload, final=False, silence_continuation=True)
-        now = time.monotonic()
+        now = session._clock()
         # Call JSON may decode back-to-back. Speech and microphone replay keep
         # the native clock; the buffered audio is never compressed or dropped.
         if mode == "call":
             self.deadline = now
-        elif self.deadline == 0 or now - self.deadline > 0.16:
-            self.deadline = now + 0.08
+        elif self.deadline == 0 or now - self.deadline > 2 * period_s:
+            self.deadline = now + period_s
         else:
-            self.deadline += 0.08
+            self.deadline += period_s

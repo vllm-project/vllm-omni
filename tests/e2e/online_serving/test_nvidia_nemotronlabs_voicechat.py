@@ -102,12 +102,11 @@ async def run_delayed_tool_result(
             item = event.get("item", {})
             if event.get("type") != "response.output_item.done" or item.get("name") != name:
                 continue
-            for alias in aliases:
-                rid = driver._completed_tool_followup(
-                    collector, after_event=0, call_id=item["call_id"], output=output, expected_text=alias
-                )
-                if rid:
-                    return rid
+            rid = driver._completed_tool_followup(
+                collector, after_event=0, call_id=item["call_id"], output=output, expected_text=aliases
+            )
+            if rid:
+                return rid
         return None
 
     def completed_answers() -> dict[str, str]:

@@ -12,6 +12,7 @@ from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 
 import numpy as np
+import regex
 from scipy.signal import resample_poly
 
 from vllm_omni.clients.duplex import DuplexClient, EventCollector, wait_for_condition, write_pcm16_wav
@@ -120,7 +121,7 @@ def _completed_tool_followup(
     after_event: int,
     call_id: str,
     output: str,
-    expected_text: str | None,
+    expected_text: str | tuple[str, ...] | None,
     minimum_audio_rms: float = 1e-4,
 ) -> str | None:
     """Require acceptance, text, audio and successful completion for one response."""
@@ -140,12 +141,12 @@ def _completed_tool_followup(
         return None
     transcripts: dict[str, str] = {}
     audio_by_response: dict[str, bytearray] = {}
-    completed_responses: list[str] = []
+    completed: dict[str, bool] = {}
     for event in later:
         response_id = collector.response_id(event)
         if response_id is None:
             continue
-        if response_id in completed_responses:
+        if response_id in completed:
             continue
         if event.get("type") == "response.output_audio_transcript.delta":
             transcripts[response_id] = transcripts.get(response_id, "") + str(event.get("delta", ""))
@@ -154,20 +155,27 @@ def _completed_tool_followup(
             audio_by_response.setdefault(response_id, bytearray()).extend(pcm)
         elif event.get("type") == "response.done":
             response = event.get("response")
-            if isinstance(response, dict) and response.get("status") == "completed":
-                completed_responses.append(response_id)
-    # Later answers may repeat a tool value (e.g. clothing advice repeats the
-    # weather). Preserve completion order when identifying the tool follow-up.
-    for response_id in completed_responses:
-        audio = audio_by_response.get(response_id)
+            completed[response_id] = isinstance(response, dict) and response.get("status") == "completed"
+    aliases = (expected_text,) if isinstance(expected_text, str) else expected_text
+    pattern = None
+    if aliases:
+        alternatives = "|".join(regex.escape(alias) for alias in aliases)
+        pattern = regex.compile(
+            r"(?<![\w.,−-])"
+            r"(?<!\b(?:minus|negative|point|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|"
+            r"(?:hundred|thousand)(?:\s+and)?)[\s-]+)"
+            rf"(?:{alternatives})(?!\w|[.,]\d|[\s-]+point\b)",
+            regex.I,
+        )
+    for response_id, audio in audio_by_response.items():
         if not audio or len(audio) % 2:
             continue
         pcm = np.frombuffer(audio, dtype="<i2").astype(np.float32) / 32768.0
         if float(np.sqrt(np.mean(np.square(pcm)))) < minimum_audio_rms:
             continue
-        transcript = transcripts.get(response_id, "").lower()
-        if expected_text is None or expected_text.lower() in transcript:
-            return response_id
+        transcript = transcripts.get(response_id, "")
+        if pattern is None or pattern.search(transcript):
+            return response_id if completed.get(response_id) else None
     return None
 
 
