@@ -92,6 +92,11 @@ partial output. An explicit abort can still collect available partial output
 before cleanup. It skips any replica whose client changed, even while
 waiting for another replica in the same batch.
 
+When a worker is replaced, the pool also discards the request's streaming
+watermark state. If an audio chunk is still being processed, cleanup waits
+for that job to finish before the next chunk can use the encoder. Reusing
+the request ID starts with fresh watermark state.
+
 One send ticket covers all children of a parallel sample request.
 If the parent is released or its client is replaced, the pool stops
 sending further children. Before reporting

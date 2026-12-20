@@ -343,6 +343,7 @@ class StagePool:
         self._watermarkers = watermarkers if watermarkers is not None else {}
         self._strict_watermarking = strict_watermarking
         self._watermark_lock = asyncio.Lock()
+        self._retired_watermark_ids: set[str] = set()
         self._next_replica_id = 0
         options = getattr(stage_vllm_config, "additional_config", None)
         if not isinstance(options, Mapping):
@@ -478,8 +479,17 @@ class StagePool:
         return self.get_bound_replica_id(request_id) != replica_id or not self.holds_client(replica_id, client())
 
     def _retire_binding(self, request_id: str) -> None:
-        """Drop a binding whose worker is gone, together with its output-processor state."""
+        """Drop a binding whose worker is gone, together with its output-processor and watermark state.
+
+        A later abort no longer finds the binding, so watermark state is
+        released here. While a watermark job holds the lock, the discard is
+        deferred until that job's worker returns.
+        """
         self.release_binding(request_id)
+        if self._watermarkers:
+            self._retired_watermark_ids.add(request_id)
+            if not self._watermark_lock.locked():
+                self._discard_retired_watermark_state()
         commit = getattr(self._output_processor, "commit_aborted_request_state", None)
         if callable(commit):
             try:
@@ -559,7 +569,9 @@ class StagePool:
                 return False
             if not self._owns_request(ticket):
                 return False
-        self.release_binding(ticket.request_id)
+            self.release_binding(ticket.request_id)
+        else:
+            self._retire_binding(ticket.request_id)
         return True
 
     def _remove_rejected_outputs(self, request_ids: list[str]) -> None:
@@ -2366,19 +2378,37 @@ class StagePool:
         Returns the request ids that must fail because their outputs could not be
         watermarked in strict mode. If we aren't running in strict mode, return the
         empty set, since we'll just keep the unwatermarked outputs.
+
+        Outputs are filtered again once the lock is held, so an output whose
+        request was retired while waiting cannot recreate its state. State
+        retired during the job is discarded before the lock is released.
         """
-        watermark_failed_request_ids: set[str] = set()
-        if self._watermarkers and (
-            outputs := [output for output in outputs if self._should_watermark(output.request_id)]
-        ):
-            async with self._watermark_lock:
-                worker = asyncio.create_task(asyncio.to_thread(watermark_outputs, outputs, self._watermarkers))
-                try:
-                    watermark_failed_request_ids = await asyncio.shield(worker)
-                except asyncio.CancelledError:
-                    await worker
-                    raise
-        return watermark_failed_request_ids if self._strict_watermarking else set()
+        if not self._watermarkers:
+            return set()
+        pending = [
+            (output, self._request_workers.get(output.request_id))
+            for output in outputs
+            if self._should_watermark(output.request_id)
+        ]
+        if not pending:
+            return set()
+        async with self._watermark_lock:
+            current = [
+                output
+                for output, owner in pending
+                if self._request_workers.get(output.request_id) is owner and self._should_watermark(output.request_id)
+            ]
+            if not current:
+                return set()
+            worker = asyncio.create_task(asyncio.to_thread(watermark_outputs, current, self._watermarkers))
+            try:
+                failed = await asyncio.shield(worker)
+            except asyncio.CancelledError:
+                await worker
+                raise
+            finally:
+                self._discard_retired_watermark_state()
+        return failed if self._strict_watermarking else set()
 
     @staticmethod
     def _watermark_error_output(request_id: str) -> OmniRequestOutput:
@@ -2396,6 +2426,15 @@ class StagePool:
         for watermarker in self._watermarkers.values():
             for request_id in request_ids:
                 watermarker.discard_request_state(request_id)
+
+    def _discard_retired_watermark_state(self) -> None:
+        """Discard watermark state of retired bindings; call only while no watermark worker runs."""
+        while self._retired_watermark_ids:
+            request_id = self._retired_watermark_ids.pop()
+            try:
+                self._discard_watermark_state([request_id])
+            except Exception:
+                logger.warning("Failed to discard watermark state for retired request %s", request_id, exc_info=True)
 
     # ---- Stage-local control plane ----
 

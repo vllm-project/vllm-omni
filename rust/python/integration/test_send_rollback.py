@@ -8,16 +8,22 @@ is released and the same ID is admitted again, either on the same client or on
 a replacement installed in the slot. When the old send or abort finishes, the
 original rejection or cancellation still reaches the caller. The newer
 registration keeps its binding and processor entry and receives no abort.
+
+A follow-up refused because its client was replaced must also drop the
+request's watermark state, so a same-ID readmission starts a fresh stream.
 """
 
 import asyncio
+import threading
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+import torch
 
 from rust.python.integration.test_submit_fence import EntryProcessor
 from tests.engine import test_orchestrator as turn
+from vllm_omni.engine import OmniEngineCoreOutput, OmniEngineCoreOutputs
 from vllm_omni.engine.orchestrator import OrchestratorRequestState
 from vllm_omni.engine.stage_pool import StagePool, StageUnavailableError
 from vllm_omni.errors import OmniClientError
@@ -48,10 +54,43 @@ class Gate:
         return await self._inner(*args, **kwargs)
 
 
+class HeldAudioWatermarker(turn._OffsetAudioWatermarker):
+    """Hold an audio chunk inside the watermarker while the pool retires its worker."""
+
+    def __init__(self):
+        super().__init__()
+        self.entered = threading.Event()
+        self.release = threading.Event()
+        self.release.set()
+        self.stalled = False
+        self.calls = 0
+
+    def _watermark_audio(self, data, state):
+        self.calls += 1
+        self.entered.set()
+        self.stalled = self.stalled or not self.release.wait(5)
+        return super()._watermark_audio(data, state)
+
+
 def _state(request_id=REQUEST_ID):
     return OrchestratorRequestState(
         request_id=request_id, sampling_params_list=[turn._sampling_params()], final_stage_id=0
     )
+
+
+def _watermarked_state():
+    state = _state()
+    state.sampling_params_list[0].watermarking = True
+    return state
+
+
+async def _emit_audio(pool):
+    output = OmniEngineCoreOutput(
+        request_id=REQUEST_ID,
+        new_token_ids=[],
+        multimodal_output={"model_outputs": torch.zeros(8), "sr": 24_000},
+    )
+    await pool.process_llm_raw_outputs(0, OmniEngineCoreOutputs(outputs=[output], timestamp=1.0))
 
 
 def _request(request_id=REQUEST_ID):
@@ -207,3 +246,84 @@ async def test_abort_skips_a_replacement_client_but_cleans_both_requests(when):
     assert first.abort_calls == [["first"]]
     assert not replacement.abort_calls
     assert not processor.request_states
+
+
+async def _reject_on_stale_client(pool, old_client, replacement, when):
+    """Replace replica 0's client before or during a follow-up send, which must then be refused."""
+    if when == "in-flight":
+        send = Gate(old_client, "add_request_async")
+        task = asyncio.create_task(pool.submit_update(REQUEST_ID, _watermarked_state(), _request()))
+        await asyncio.wait_for(send.entered.wait(), 3)
+        pool.clients[0] = replacement
+        send.release.set()
+    else:
+        pool.clients[0] = replacement
+        task = pool.submit_update(REQUEST_ID, _watermarked_state(), _request())
+    with pytest.raises(StageUnavailableError):
+        await asyncio.wait_for(task, 3)
+
+
+@pytest.mark.parametrize("offload", ["idle", "held", "cancelled"])
+@pytest.mark.parametrize("when", ["before-dispatch", "in-flight"])
+async def test_displacement_discards_watermark_state_across_readmission(when, offload):
+    old_client, replacement = turn._audio_stage_client("llm"), turn._audio_stage_client("llm")
+    marker = HeldAudioWatermarker()
+    processor = EntryProcessor()
+    pool = StagePool(0, old_client, output_processor=processor, watermarkers={"audio": marker})
+    await pool.submit_initial(REQUEST_ID, _watermarked_state(), _request())
+    await _emit_audio(pool)
+    previous = marker._request_states[REQUEST_ID]
+
+    processing = None
+    try:
+        if offload != "idle":
+            marker.entered.clear()
+            marker.release.clear()
+            processing = asyncio.create_task(_emit_audio(pool))
+            assert await asyncio.to_thread(marker.entered.wait, 3)
+            queued = asyncio.create_task(_emit_audio(pool))
+            await asyncio.sleep(0)
+            if offload == "cancelled":
+                processing.cancel()
+        await _reject_on_stale_client(pool, old_client, replacement, when)
+        assert REQUEST_ID not in processor.request_states
+        assert REQUEST_ID not in pool._request_watermarking
+        assert not replacement.add_request_calls and not replacement.abort_calls
+        if processing is None:
+            await pool.abort_requests([REQUEST_ID])
+            assert REQUEST_ID not in marker._request_states
+        else:
+            assert not processing.done()
+        await pool.submit_initial(REQUEST_ID, _watermarked_state(), _request())
+    finally:
+        marker.release.set()
+
+    if processing is not None:
+        if offload == "cancelled":
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(processing, 3)
+        else:
+            await asyncio.wait_for(processing, 3)
+        await asyncio.wait_for(queued, 3)
+    assert not marker.stalled
+    assert REQUEST_ID not in marker._request_states
+    await _emit_audio(pool)
+    assert marker._request_states[REQUEST_ID] is not previous
+    assert marker.calls == (2 if offload == "idle" else 3)
+    assert not replacement.abort_calls
+
+
+async def test_displaced_initial_rollback_discards_watermark_state():
+    original, replacement = turn._audio_stage_client("llm"), turn._audio_stage_client("llm")
+    marker = turn._OffsetAudioWatermarker()
+    pool = StagePool(0, original, output_processor=EntryProcessor(), watermarkers={"audio": marker})
+    send = _failing_send(original, "rejected")
+    task = asyncio.create_task(pool.submit_initial(REQUEST_ID, _watermarked_state(), _request()))
+    await asyncio.wait_for(send.entered.wait(), 3)
+    await _emit_audio(pool)
+    assert REQUEST_ID in marker._request_states
+    pool.clients[0] = replacement
+    send.release.set()
+    await _settle(task, send, "rejected")
+    assert REQUEST_ID not in marker._request_states
+    assert not replacement.abort_calls
