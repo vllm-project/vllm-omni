@@ -104,6 +104,7 @@ from vllm_omni.model_executor.models.minimax_h3.conditioning import (
 )
 from vllm_omni.model_executor.models.minimax_h3.continuation_request import (
     CONTINUE_INTO,
+    GUIDE_CACHE_BACKENDS,
     ContinuationRequest,
     latent_cache_dir,
     resolve_continuation_request,
@@ -5188,7 +5189,7 @@ class MiniMaxH3Pipeline(
         if cache_dit is not None:
             raise OmniClientError("MiniMax H3 timeline guides require cache-free execution; use quality=lossless")
         cache_backend = str(self.od_config.cache_backend or "none").lower()
-        if cache_backend not in ("none", "cache_dit"):
+        if cache_backend not in GUIDE_CACHE_BACKENDS:
             raise OmniClientError("MiniMax H3 timeline guides do not support cache acceleration")
         if variant.guides_unsupported is not None:
             raise OmniClientError(variant.guides_unsupported)

@@ -215,7 +215,8 @@ def test_video_continuation_needs_handler_support_and_one_api_worker(flag, api_s
     declared = profile.request.continuation
     state = State({"openai_serving_video": _VideoHandler(flag), "api_server_count": api_server_count})
     unsupported = flag is False or api_server_count == 2
-    expected = declared.model_copy(update={"support": "unsupported"}) if unsupported else declared
+    refused = {"support": "unsupported", "continue_into": "unsupported"}
+    expected = declared.model_copy(update=refused) if unsupported else declared
     for path in ("/v1/videos", "/v1/videos/sync"):
         assert _route(profile, path, state=state).continuation == expected
     assert _route(profile, "/v1/realtime/video", state=state).continuation is None

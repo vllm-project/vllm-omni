@@ -233,7 +233,7 @@ def _route_request(
         if continuation is not None and (
             getattr(handler, "supports_latent_continuation", None) is False or single_api_exposure(state) == "disabled"
         ):
-            continuation = continuation.model_copy(update={"support": "unsupported"})
+            continuation = continuation.model_copy(update={"support": "unsupported", "continue_into": "unsupported"})
     elif path == "/v1/audio/speech":
         parameters["response_format"] = ParameterConstraint(
             support="supported", type="string", enum=("wav", "pcm", "flac", "mp3", "opus")

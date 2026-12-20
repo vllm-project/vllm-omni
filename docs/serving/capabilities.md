@@ -298,9 +298,10 @@ many frames. The sampled window of overlap plus returned frames must not exceed
 window and returns 102 frames; the longest continuation returns 340 frames.
 
 The capacity is read from `--additional-config '{"latent_cache_clips": N}'`,
-not from the current store. `0` disables the store, so `support` becomes
-`unsupported`. `persistent` is `true` when `latent_cache_dir` in
-`--additional-config` names a directory and the capacity is not `0`.
+not from the current store. `0` disables the store, so `support` and
+`continue_into` become `unsupported`. `persistent` is `true` when
+`latent_cache_dir` in `--additional-config` names a directory and the capacity
+is not `0`.
 With `--kv-isolate`, `pin_modes` is `["none"]` and `continue_into` is
 `unsupported`. Step execution also makes `continue_into` `unsupported`, and so
 do the deployments that refuse its tail timeline guide: a `--cache-backend`
@@ -313,10 +314,11 @@ request with `quality=high`, and on a `cache_dit` server one without
 `quality`. A client can still send `continue_into` and handle the refusal.
 Stages that disagree on any of these leave the field unknown.
 `/v1/videos` and `/v1/videos/sync` carry the same block, although only an
-asynchronous job can be continued later. Both report `unsupported` when the
-handler does not accept `continue_from`, or when the server runs more than one
-API worker: jobs are process-local, so `/v1/videos` is then disabled and no job
-can be named. The realtime video route leaves continuation unknown.
+asynchronous job can be continued later. On both, `support` and
+`continue_into` are `unsupported` when the handler does not accept
+`continue_from` or `continue_into`, or when the server runs more than one API
+worker: jobs are process-local, so `/v1/videos` is then disabled and no job can
+be named. The realtime video route leaves continuation unknown.
 
 ### Other operation families
 

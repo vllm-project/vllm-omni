@@ -27,6 +27,7 @@ CONTINUE_INTO = "continue_into"
 CONTINUE_OVERLAP_FRAMES = "continue_overlap_frames"
 DEFAULT_CONTINUE_OVERLAP_FRAMES = 22
 CONTINUATION_PINS = ("none", "video", "all")
+GUIDE_CACHE_BACKENDS = ("none", "cache_dit")
 LATENT_CACHE_CLIPS_CONFIG = "latent_cache_clips"
 DEFAULT_LATENT_CACHE_CLIPS = 16
 LATENT_CACHE_DIR_CONFIG = "latent_cache_dir"

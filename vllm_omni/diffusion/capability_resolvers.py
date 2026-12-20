@@ -15,6 +15,7 @@ from vllm_omni.model_executor.models.minimax_h3.continuation_request import (
     DEFAULT_CONTINUE_OVERLAP_FRAMES,
     DEFAULT_LATENT_CACHE_CLIPS,
     FRAME_GRID_OFFSET,
+    GUIDE_CACHE_BACKENDS,
     LATENT_CACHE_CLIPS_CONFIG,
     NEW_FRAME_GROUP,
     latent_cache_dir,
@@ -131,7 +132,7 @@ def _stage_flag(stages: Sequence[object], name: str) -> bool | None:
     return values.pop() if len(values) == 1 else None if values else False
 
 
-def _latent_cache_capacity(configs: Sequence[Mapping]) -> int | None:
+def _latent_cache_capacity(configs: Sequence[Mapping[str, object]]) -> int | None:
     values = [config[LATENT_CACHE_CLIPS_CONFIG] for config in configs if LATENT_CACHE_CLIPS_CONFIG in config]
     if not values:
         return DEFAULT_LATENT_CACHE_CLIPS
@@ -140,7 +141,7 @@ def _latent_cache_capacity(configs: Sequence[Mapping]) -> int | None:
     return values[0]
 
 
-def _latent_cache_persistent(configs: Sequence[Mapping | None]) -> bool | None:
+def _latent_cache_persistent(configs: Sequence[Mapping[str, object] | None]) -> bool | None:
     try:
         persistent = {latent_cache_dir(config) is not None for config in configs or (None,)}
     except ValueError:
@@ -156,7 +157,7 @@ def _refuses_timeline_guides(stages: Sequence[object]) -> bool | None:
             continue
         startup_merge = application == "startup-merge" and bool(_stage_value(stage, "lora_path"))
         refused.add(
-            str(backend or "none").lower() not in ("none", "cache_dit")
+            str(backend or "none").lower() not in GUIDE_CACHE_BACKENDS
             or (startup_merge and _stage_value(stage, "lora_scale") != 0)
         )
     return refused.pop() if len(refused) == 1 else None
@@ -179,7 +180,7 @@ def _continuation_facts(stages: Sequence[object]) -> dict[str, object]:
         "latent_store": LatentStore(capacity=capacity, persistent=capacity != 0 and _latent_cache_persistent(configs)),
     }
     if capacity == 0:
-        facts["support"] = "unsupported"
+        facts["support"] = facts["continue_into"] = "unsupported"
     return facts
 
 

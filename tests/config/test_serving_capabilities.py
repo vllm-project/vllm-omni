@@ -521,17 +521,23 @@ def test_h3_continuation_geometry_describes_the_request_validator():
 
 
 @pytest.mark.parametrize(
-    "clips,capacity,support",
-    [(None, DEFAULT_LATENT_CACHE_CLIPS, "supported"), (4, 4, "supported"), (0, 0, "unsupported")],
+    "clips,capacity,support,continue_into",
+    [
+        (None, DEFAULT_LATENT_CACHE_CLIPS, "supported", "unknown"),
+        (4, 4, "supported", "unknown"),
+        (0, 0, "unsupported", "unsupported"),
+    ],
 )
 @pytest.mark.parametrize("config_format", ["legacy", "structured_native", "structured_generic"])
-def test_h3_continuation_store_follows_the_resolved_latent_cache_size(clips, capacity, support, config_format):
+def test_h3_continuation_store_follows_the_resolved_latent_cache_size(
+    clips, capacity, support, continue_into, config_format
+):
     options: dict[str, object] = {"task_type": "t2va"}
     if clips is not None:
         options["additional_config"] = {LATENT_CACHE_CLIPS_CONFIG: clips}
     stages = _h3_stages(config_format, options)
     for continuation in _h3_continuations(resolve_minimax_h3_capabilities(MINIMAX_H3_CAPABILITIES, stages)):
-        assert continuation.support == support
+        assert (continuation.support, continuation.continue_into) == (support, continue_into)
         assert continuation.latent_store == LatentStore(capacity=capacity, persistent=False)
 
 
