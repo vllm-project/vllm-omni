@@ -3194,9 +3194,11 @@ def test_vidu_s3_mini_ulysses8_short_caption_and_kv_spec(tmp_path, monkeypatch) 
     monkeypatch.setattr(
         dense_backbone,
         "sequence_to_heads",
-        lambda val, c, g: block.self_attention.c_qkv(block.norm(caption) * block.c_modulation[0])
-        .unflatten(-1, (8, 3, 8))[:, block.self_attention.head_start : block.self_attention.head_start + 1]
-        .contiguous(),
+        lambda val, c, g: (
+            block.self_attention.c_qkv(block.norm(caption) * block.c_modulation[0])
+            .unflatten(-1, (8, 3, 8))[:, block.self_attention.head_start : block.self_attention.head_start + 1]
+            .contiguous()
+        ),
     )
 
     def _fake_heads_to_seq(out, c, g):
@@ -3468,3 +3470,110 @@ def test_enable_vae_fast_path_rejects_non_bool(tmp_path, monkeypatch, bad_value)
                 model_config={"model_variant": "editing-mini", "enable_vae_fast_path": bad_value},
             )
         )
+
+
+@pytest.mark.parametrize("task", ["avatar", "editing"])
+def test_streaming_profile_opt_in(tmp_path, monkeypatch, task):
+    from vllm_omni.diffusion.models.vidu_s3.kernels import gemm
+
+    config = _config_for(tmp_path, f"{task}-pro", DiffusionParallelConfig(tensor_parallel_size=4))
+    config.step_execution = config.streaming_output = True
+    config.engine_backend = pipeline_vidu_s3.AR_ENGINE
+    default = ViduS3Pipeline(od_config=config)
+    assert not default.pro_tp4_32gb and default.stage_residency == "auto"
+    config.model_config["pro_tp4_32gb"] = True
+    monkeypatch.setattr(gemm, "cuda_capability", lambda device: None)
+    with pytest.raises(ValueError, match="SM120"):
+        ViduS3Pipeline(od_config=config)
+    monkeypatch.setattr(gemm, "cuda_capability", lambda device: (12, 0))
+    if task == "editing":
+        with pytest.raises(ValueError, match="streaming requires Avatar"):
+            ViduS3Pipeline(od_config=config)
+    else:
+        streaming = ViduS3Pipeline(od_config=config)
+        assert streaming.stage_residency == "cpu_offload" and streaming.pro_tp4_32gb
+        config.model_config["stage_residency"] = "resident"
+        with pytest.raises(ValueError, match="stage offloading"):
+            ViduS3Pipeline(od_config=config)
+
+
+@pytest.fixture
+def stream_group(monkeypatch):
+    group = _Group(0, {})
+    group.world_size = 4
+    monkeypatch.setattr(group, "cpu_group", object(), raising=False)
+    monkeypatch.setattr(pipeline_vidu_s3, "get_world_group", lambda: group)
+    return group
+
+
+@pytest.fixture
+def tp4_realtime(tmp_path, monkeypatch, stream_group):
+    from vllm_omni.diffusion.models.vidu_s3.kernels import gemm
+
+    monkeypatch.setattr(gemm, "cuda_capability", lambda device: (12, 0))
+    config = _config_for(tmp_path, "avatar-pro", DiffusionParallelConfig(tensor_parallel_size=4))
+    config.model_config["pro_tp4_32gb"] = True
+    config.step_execution = config.streaming_output = True
+    config.engine_backend = pipeline_vidu_s3.AR_ENGINE
+    pipeline = ViduS3Pipeline(od_config=config)
+    pipeline.device = torch.device("cpu")
+    events = []
+
+    class Encoder(torch.nn.Linear):
+        def cpu(self):
+            events.append("offload")
+            return self
+
+        def to(self, device):
+            events.append("load")
+            return self
+
+    pipeline.text_encoder = Encoder(2, 2)
+    monkeypatch.setattr(pipeline, "ensure_loaded", lambda: None)
+    monkeypatch.setattr(pipeline, "load_vae", torch.nn.Identity)
+    monkeypatch.setattr(pipeline, "load_backbone", lambda: torch.nn.Linear(8, 8, bias=False))
+    monkeypatch.setattr(pipeline, "load_refiner", lambda: torch.nn.Linear(4, 4, bias=False))
+    monkeypatch.setattr(pipeline, "release", lambda: None)
+    monkeypatch.setattr(pipeline_vidu_s3.current_omni_platform, "is_cuda", lambda: False)
+    monkeypatch.setattr(torch.distributed, "all_reduce", lambda value, group: None)
+    pipeline.load_weights([])
+    return pipeline, events
+
+
+def test_tp4_realtime_offloads_text_on_prompt_failure(tp4_realtime, monkeypatch):
+    pipeline, events = tp4_realtime
+
+    def fail(tokenizer, encoder, prompts, cpu_group):
+        assert encoder is pipeline.text_encoder
+        assert cpu_group is pipeline._stream_weights.cpu_group
+        events.append("encode")
+        raise ValueError("failed prompt")
+
+    monkeypatch.setattr(pipeline_vidu_s3, "encode_prompts", fail)
+    assert pipeline._offloaded_stage_bytes == 8 * 8 * 4
+    with pytest.raises(ValueError, match="failed prompt"):
+        pipeline.encode_prompt("prompt")
+    assert events == ["offload", "load", "encode", "offload"]
+
+
+def test_tp4_realtime_window_transitions_and_close(tp4_realtime, monkeypatch):
+    from vllm_omni.diffusion.models.vidu_s3 import pro_streaming
+
+    pipe, _ = tp4_realtime
+    manager = pipe._stream_weights
+    pipe._bound_ar_kv = object()
+    pipe._active_session = "clip"
+    rollout = _rollout(output_rank=True)
+    state = pipeline_vidu_s3.StepRequestState("clip", OmniDiffusionSamplingParams(), extra={"vidu_s3": rollout})
+    monkeypatch.setattr(pro_streaming, "upload", lambda module, device: None)
+    monkeypatch.setattr(pipe, "_denoise_window", lambda *args: torch.ones(1))
+    monkeypatch.setattr(pipe, "_refine_window", lambda *args, last: torch.zeros(1, 3, rollout.num_frames, 2, 2))
+    monkeypatch.setattr(pipe.vae, "reset_causal_state", lambda: None, raising=False)
+    for model in (pipe.backbone, pipe.refiner):
+        monkeypatch.setattr(model, "reset", lambda: None, raising=False)
+    assert pipe.denoise_step(None, states=[state]) == {"clip": None}
+    assert manager.active is manager.backbone
+    assert pipe.post_decode(state).finished
+    assert manager.active is manager.refiner and rollout.pending_window is None
+    pipe.close_ar_diffusion_session("clip")
+    assert manager.active is None and pipe._active_session is None

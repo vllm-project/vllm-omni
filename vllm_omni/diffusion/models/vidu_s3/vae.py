@@ -39,6 +39,7 @@ from vllm_omni.diffusion.distributed.autoencoders.autoencoder_kl_wan import (
     OmniAutoencoderKLWan,
 )
 
+from .pro_transfer import rank_local
 from .utils import resolve_gpu_device
 
 # ---------------------------------------------------------------------------
@@ -189,6 +190,8 @@ class ViduS3VideoCodec(nn.Module):
     ``None`` for single-GPU inference.
     """
 
+    input_cpu_group: dist.ProcessGroup | None = None
+
     def __init__(
         self,
         teacher: Path,
@@ -295,12 +298,12 @@ class ViduS3VideoCodec(nn.Module):
         """
         saved_feat_map = self.vae._feat_map
         try:
-            pixels = pixels.to(self.mean)
-            size = 1 if self.group is None else dist.get_world_size(self.group)
-            if size == 1:
-                use_tiling = not image and pixels.size(-2) * pixels.size(-1) > 1376 * 224
-                result = (self.encode_tiles(pixels) if use_tiling else self.encode_tile(pixels)).float()
-            else:
+            with rank_local(self.input_cpu_group, "VAE input shard"):
+                pixels = pixels.to(self.mean)
+                size = 1 if self.group is None else dist.get_world_size(self.group)
+                if size == 1:
+                    use_tiling = not image and pixels.size(-2) * pixels.size(-1) > 1376 * 224
+                    return (self.encode_tiles(pixels) if use_tiling else self.encode_tile(pixels)).float()
                 rank = dist.get_rank(self.group)
                 h, w = pixels.shape[-2:]
                 pad_h, pad_w = (-h // 16) % size, (-w // 16) % size
@@ -317,9 +320,8 @@ class ViduS3VideoCodec(nn.Module):
                 z = self.encode_tiles(local) if use_tiling else self.encode_tile(local)
                 z = z.narrow(axis, start - left, width).contiguous()
                 parts = [torch.empty_like(z) for rank_index in range(size)]
-                dist.all_gather(parts, z, group=self.group)
-                result = torch.cat(parts, dim=axis).narrow(axis, 0, original).float()
-            return result
+            dist.all_gather(parts, z, group=self.group)
+            return torch.cat(parts, dim=axis).narrow(axis, 0, original).float()
         finally:
             # Restore the decoder state wiped by the encoder's clear_cache().
             self.vae._feat_map = saved_feat_map

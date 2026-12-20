@@ -51,7 +51,7 @@ import threading
 import time
 from collections import OrderedDict
 from collections.abc import Callable, Iterable, Iterator, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import ClassVar
@@ -77,6 +77,7 @@ from vllm_omni.diffusion.models.interface import (
     SupportAudioOutput,
     SupportImageInput,
 )
+from vllm_omni.diffusion.models.vidu_s3.pro_transfer import rank_local
 from vllm_omni.diffusion.request import OmniDiffusionRequest
 from vllm_omni.diffusion.utils.media_utils import ChunkedMP4Encoder, mux_video_audio_bytes
 from vllm_omni.diffusion.vae_fast_path import apply_vae_fast_paths
@@ -94,6 +95,7 @@ from vllm_omni.experimental.ar_diffusion.kv_cache.state import ARDiffusionKVStat
 from vllm_omni.model_executor.model_loader.weight_utils import download_weights_from_hf_specific
 from vllm_omni.platforms import current_omni_platform
 
+from . import pro_streaming
 from .conditioning import (
     DacAudioVAE,
     Wav2Vec2Encoder,
@@ -265,6 +267,8 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
             stage_residency="resident" explicitly. "cpu_offload" always
             keeps experts packed. This flag does not control the separate
             INT8 expansion of the video projections x_qkv and x_proj.
+        pro_tp4_32gb (bool):
+            Enable the 32 GB profile for Pro on four CUDA SM120 devices (default: False).
         refiner_cuda_graph (bool):
             Capture and replay the refiner transformer blocks with
             GraphedForward; incompatible with stage_residency="cpu_offload"
@@ -277,10 +281,12 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
             streaming paths opt-in.
     """
 
+    pro_tp4_32gb: bool = False
     supports_request_batch: ClassVar[bool] = False
     supports_step_execution: ClassVar[bool] = True
     denoise_step_updates_state: ClassVar[bool] = True
     dummy_run_num_frames: ClassVar[int] = 0
+    _stream_weights: pro_streaming.StreamingWeights | None = None
     support_image_input: ClassVar[bool] = True
     support_audio_input: ClassVar[bool] = True
     # load_vae wires vae_patch_parallel_size into ViduS3VideoCodec itself, so the
@@ -402,6 +408,11 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         if not isinstance(sm90_int8_kernel, bool):
             raise ValueError("sm90_int8_kernel must be a boolean")
         self.sm90_int8_kernel = sm90_int8_kernel
+        tp4_profile = cfg.get("pro_tp4_32gb", False)
+        if not isinstance(tp4_profile, bool):
+            raise ValueError("model_config.pro_tp4_32gb must be a boolean")
+        if tp4_profile:
+            self._validate_tp4_profile()
         enable_vae_fast_path = cfg.get(
             "enable_vae_fast_path",
             _default_enable_vae_fast_path(self.variant, od_config),
@@ -419,8 +430,16 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
             )
         self._offloaded_stage_bytes = 0
         self._audio_stage_lock = threading.Lock()
+        if tp4_profile and od_config.step_execution:
+            if self.task != "avatar":
+                raise ValueError("pro_tp4_32gb streaming requires Avatar Pro")
+            self.stage_residency = "cpu_offload"
+            self.pro_tp4_32gb = True
         self._active_session: str | None = None
         self._bound_ar_kv: ARDiffusionSegmentedKVState | None = None
+
+        if tp4_profile and not self.pro_tp4_32gb:
+            raise ValueError("pro_tp4_32gb does not support this execution mode")
 
         # Component holders; populated by ensure_loaded().
         self.backbone: nn.Module | None = None
@@ -432,6 +451,22 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         self.speech_encoder: Wav2Vec2Encoder | None = None
 
     # ── lazy component loading ───────────────────────────────────────────────
+
+    def _validate_tp4_profile(self) -> None:
+        from .kernels.gemm import cuda_capability
+
+        if self.variant != "pro" or cuda_capability(self.device) != (12, 0):
+            raise ValueError("pro_tp4_32gb requires Vidu S3 Pro on four CUDA SM120 devices")
+        if (
+            self.checkpoint.backbone_precision != "w4a8"
+            or self.checkpoint.refiner_precision != "int8"
+            or self.fp8_linear != "off"
+            or self.sm90_int8_kernel
+            or self.refiner_cuda_graph
+        ):
+            raise ValueError("pro_tp4_32gb requires the packed W4A8 backbone and eager INT8 refiner")
+        if self.keep_models_resident is not False or self.stage_residency not in ("auto", "cpu_offload"):
+            raise ValueError("pro_tp4_32gb requires stage offloading")
 
     def wan_vae_path(self) -> Path:
         """Resolve the Wan2.2 teacher VAE the released snapshot leaves out.
@@ -604,6 +639,8 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
             group=group,
             device=self.device,
         )
+        if self.pro_tp4_32gb:
+            codec.input_cpu_group = world_group.cpu_group
         enable_vae_fast_path = getattr(self, "enable_vae_fast_path", None)
         if enable_vae_fast_path is None:
             enable_vae_fast_path = _default_enable_vae_fast_path(self.variant, self.od_config)
@@ -712,15 +749,28 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
                     expert_tokens=chunk_tokens,
                 )
                 logger.info("Vidu S3 tuned the Pro W4A8 tiles in %.1f s", time.perf_counter() - started)
-            if self.stage_residency == "cpu_offload":
+            if self.pro_tp4_32gb:
+                backbone = pro_streaming.StreamingStage(self.backbone, backbone=True)
+            elif self.stage_residency == "cpu_offload":
                 self.backbone.to("cpu")
             self.refiner = self.load_refiner()
             if self.stage_residency == "cpu_offload":
-                self.refiner.to("cpu")
-                self._offloaded_stage_bytes = max(
-                    sum(tensor.nbytes for tensor in (*module.parameters(), *module.buffers()))
-                    for module in (self.backbone, self.refiner)
-                )
+                if self.pro_tp4_32gb:
+                    if self.text_encoder is None or not self.text_encoder_sharded:
+                        raise RuntimeError("pro_tp4_32gb requires a sharded text encoder")
+                    refiner = pro_streaming.StreamingStage(self.refiner, backbone=False)
+                    self._stream_weights = pro_streaming.StreamingWeights(
+                        self.text_encoder, self.device, backbone, refiner, get_world_group().cpu_group
+                    )
+                    self._offloaded_stage_bytes = pro_streaming.pending_upload_bytes(
+                        self.backbone, self.refiner, self.text_encoder
+                    )
+                else:
+                    self.refiner.to("cpu")
+                    self._offloaded_stage_bytes = max(
+                        sum(tensor.nbytes for tensor in (*module.parameters(), *module.buffers()))
+                        for module in (self.backbone, self.refiner)
+                    )
                 self.release()
         for param in self.parameters():
             param.is_checkpoint_optional = True
@@ -802,7 +852,9 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
             self.refiner.reset()
         if self.vae is not None:
             self.vae.reset_causal_state()
-        if self.stage_residency == "cpu_offload":
+        if self._stream_weights is not None:
+            self._stream_weights.close_session()
+        elif self.stage_residency == "cpu_offload":
             if self.backbone is not None:
                 self.backbone.to("cpu")
             if self.refiner is not None:
@@ -856,8 +908,14 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
     # ── inference ────────────────────────────────────────────────────────────
 
     def _encode_text(self, prompts: list[str], group) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
+        if self._stream_weights is not None:
+            with self._stream_weights.encode():
+                return encode_prompts(
+                    self.tokenizer, self._stream_weights.encoder, prompts, self._stream_weights.cpu_group
+                )
         if self.text_encoder_sharded:
-            return encode_prompts(self.tokenizer, self.text_encoder, prompts)
+            cpu_group = group.cpu_group if self.pro_tp4_32gb else None
+            return encode_prompts(self.tokenizer, self.text_encoder, prompts, cpu_group)
         return run_on_rank_zero(
             group,
             lambda: self.conditioning.get(
@@ -930,7 +988,24 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
             raise OmniClientError(str(exc)) from exc
         if task == "editing" and len(segments) != 1:
             raise OmniClientError("Editing accepts one static prompt segment")
-        prompt_embeds, prompt_masks = self._encode_text([segment.prompt for segment in segments], group)
+
+        cpu_group = group.cpu_group if self.pro_tp4_32gb else None
+
+        @contextmanager
+        def prepare_step(name: str) -> Iterator[None]:
+            """Finish each stage on all ranks so a retry cannot skip a sharded VAE call on a partial cache hit."""
+            if cpu_group is None:
+                yield
+                return
+            try:
+                with rank_local(cpu_group, name):
+                    yield
+            except Exception:
+                self.conditioning.entries.clear()
+                raise
+
+        with nullcontext() if self.od_config.step_execution else prepare_step("text encoding"):
+            prompt_embeds, prompt_masks = self._encode_text([segment.prompt for segment in segments], group)
         vae = self.vae if self.od_config.step_execution else self.stage_model("vae")
         if vae is None:
             raise RuntimeError("Vidu S3 realtime VAE is not loaded")
@@ -939,11 +1014,12 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         try:
             if task == "avatar":
                 portrait = payload.get("image", payload.get("image_path"))
-                cond_latent, reference = self.conditioning.get(
-                    "portrait",
-                    lambda: (payload["digests"]["portrait"], w, h),
-                    lambda codec=vae: encode_portrait(codec, portrait, (w, h), self.device),
-                )
+                with prepare_step("portrait encoding"):
+                    cond_latent, reference = self.conditioning.get(
+                        "portrait",
+                        lambda: (payload["digests"]["portrait"], w, h),
+                        lambda codec=vae: encode_portrait(codec, portrait, (w, h), self.device, cpu_group),
+                    )
 
                 # Keep driving audio on rank 0 only; other ranks do not emit audio.
                 soundtrack_holder: list[torch.Tensor] = []
@@ -1225,10 +1301,14 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         if isinstance(prompt, PromptSession) and prompt.version != rollout.prompt_version:
             rollout.prompt_version = prompt.version
             live_prompt = state.prompt_embeds
-        if self.stage_residency == "cpu_offload":
-            self.refiner.to("cpu")
-            self.backbone.to(self.device)
-        rollout.pending_window = self._denoise_window(rollout, state.chunk_index, live_prompt)
+        if self._stream_weights is not None:
+            with self._stream_weights.use(self._stream_weights.backbone):
+                rollout.pending_window = self._denoise_window(rollout, state.chunk_index, live_prompt)
+        else:
+            if self.stage_residency == "cpu_offload":
+                self.refiner.to("cpu")
+                self.backbone.to(self.device)
+            rollout.pending_window = self._denoise_window(rollout, state.chunk_index, live_prompt)
         state.step_index += 1
         state.step_in_chunk += 1
         return {state.request_id: None}
@@ -1239,14 +1319,18 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         if lr is None:
             raise RuntimeError("Vidu S3 post_decode requires a denoised window")
         rollout.pending_window = None
-        if self.stage_residency == "cpu_offload":
-            self.backbone.to("cpu")
-            self.refiner.to(self.device)
         index = state.chunk_index
         frame_start = rollout.emitted_frames
         finished = index + 1 == state.total_chunks
         expected_frames = self.peek_chunk_media(state).num_media_frames
-        frames = self._refine_window(rollout, lr, index, last=finished)
+        if self._stream_weights is not None:
+            with self._stream_weights.use(self._stream_weights.refiner):
+                frames = self._refine_window(rollout, lr, index, last=finished)
+        else:
+            if self.stage_residency == "cpu_offload":
+                self.backbone.to("cpu")
+                self.refiner.to(self.device)
+            frames = self._refine_window(rollout, lr, index, last=finished)
         if frames.size(2) != expected_frames:
             raise RuntimeError(f"Vidu S3 decoded {frames.size(2)} frames; expected {expected_frames}")
         n = expected_frames if rollout.output_rank else 0
@@ -1640,17 +1724,19 @@ def encode_prompts(
     tokenizer,
     text_encoder: nn.Module,
     prompts: list[str],
+    cpu_group: torch.distributed.ProcessGroup | None = None,
 ) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
     """Tokenise and T5Gemma-encode *prompts*; returns per-prompt (embed, mask)."""
-    tokens = tokenizer(
-        prompts,
-        padding=len(prompts) > 1,
-        truncation=True,
-        max_length=MAX_TEXT_TOKENS,
-        return_tensors="pt",
-    )
-    device = next(text_encoder.parameters()).device
-    tokens = {k: v.to(device) for k, v in tokens.items()}
+    with rank_local(cpu_group, "tokenization"):
+        tokens = tokenizer(
+            prompts,
+            padding=len(prompts) > 1,
+            truncation=True,
+            max_length=MAX_TEXT_TOKENS,
+            return_tensors="pt",
+        )
+        device = next(text_encoder.parameters()).device
+        tokens = {k: v.to(device) for k, v in tokens.items()}
     hidden = text_encoder(
         input_ids=tokens["input_ids"],
         attention_mask=tokens["attention_mask"],
@@ -1697,13 +1783,20 @@ def encode_source(
 
 
 def encode_portrait(
-    vae: ViduS3VideoCodec, portrait: str | Image.Image, size: tuple[int, int], device: torch.device
+    vae: ViduS3VideoCodec,
+    portrait: str | Image.Image,
+    size: tuple[int, int],
+    device: torch.device,
+    cpu_group: torch.distributed.ProcessGroup | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Encode the Avatar portrait at the backbone canvas *size* and at the refiner's doubled canvas."""
     width, height = size
-    low = load_request_image(portrait, (width, height)).to(device)
-    high = load_request_image(portrait, (2 * width, 2 * height)).to(device)
-    return vae.encode(low, image=True), vae.encode(high, image=True)
+    with rank_local(cpu_group, "portrait input"):
+        low = load_request_image(portrait, (width, height)).to(device)
+        high = load_request_image(portrait, (2 * width, 2 * height)).to(device)
+    with rank_local(cpu_group, "low-resolution portrait encoding"):
+        low_latent = vae.encode(low, image=True)
+    return low_latent, vae.encode(high, image=True)
 
 
 def frames_to_host_rgb(frames: torch.Tensor) -> np.ndarray:
