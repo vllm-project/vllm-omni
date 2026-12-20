@@ -585,7 +585,8 @@ memory derived from them. The visual preparation store has its own configurable
 image count, encoded PNG byte and decoded pixel byte bounds. These are not
 process RSS limits.
 
-`bounded_recent` and `incremental` accept text/audio/images and reject tools.
+`bounded_recent` and `incremental` accept text/audio/images and declared tools.
+See [tool result retention](#tool-result-retention) for the lifetime of settled calls.
 `full_history` and `recent` retain the original image/tool rendering path.
 
 ## Architecture
@@ -1001,10 +1002,12 @@ for queue updates and the final validity check before delivery.
   (`on_stage_output` enqueues an internal item; it does not mutate the session
   inline), timers (silence continuation, bounded auto-response, the input
   clock's timeout check) and internal items (deferred overlap promotion,
-  VAD-synthesized commits; in an input-clocked session also the
-  `StageProgress` record queued behind each stage output, the marker of an
-  input refused at admission, and the settling of an append task). The
-  mailbox worker processes items one at a time.
+  VAD-synthesized commits and markers of refused input in input-clocked
+  sessions). Both input-clocked sessions and sessions requesting unit receipts
+  queue stage progress behind output and settle append tasks on the mailbox.
+  The default clock observer accounts for synthetic silence in stage order
+  without advancing client audio time or awaiting response continuation.
+  The mailbox worker processes items one at a time.
 - **Slow work is not awaited inline.** An `AppendAudio` handler reserves
   bytes, then schedules a tracked append task on the per-session append tail:
   the task awaits `_offload(decode/resample/VAD)` on a dedicated
@@ -1682,7 +1685,13 @@ replays separately, `prepare_commit_prefix`) names the modalities its
 clocked sessions do accept in `input_clock_input_modalities`; the session
 is then created without the others (`apply_input_clock_capabilities`), so
 the modality check refuses them (`invalid_input_modality`). MiniCPM-o 4.5
-opts in, for audio: its Code2Wav stage streams across unit boundaries, so
+accepts optional frames alongside audio for automatic streaming only.
+Manual and deferred commits can combine several audio units, so clocked
+sessions reject video on those paths. The runner rejects
+frame-only appends with a processed `rejected` acknowledgement, keeping
+independent vision units out of the input clock. Clients align at most one
+frame group with each model unit; queued groups are consumed in append order.
+Its Code2Wav stage streams across unit boundaries, so
 its `unit_output_complete` waits for the Talker segment end and the Code2Wav
 output of the chunk that flushes the unit's remaining codes
 (`tts_is_last_chunk`). The orchestrator reads each stage's stream
@@ -2307,3 +2316,28 @@ placeholder out of vocoder input; it does not close the resumable request.
 This filtering does not execute delegated work or supply the external Venus
 memory runtime. The [Realtime-Venus recipe](gh-file:recipes/inclusionAI/Realtime-Venus.md)
 defines the currently exposed serving scope and validation limitations.
+
+## Tool result retention
+
+Keep admission and recall separate. The call ledger validates an output once.
+Replaying accepted evidence must never create a pending call, run the tool,
+or emit another result event. History stays local to one session.
+
+| Path | When evidence becomes historical | How the next input is constructed |
+| --- | --- | --- |
+| Qwen incremental and bounded recent | A response commits a tool pair | Keep up to eight completed pairs outside the summary. Render the schema and active pairs on foreground requests. Drop optional summaries, visual memory and then oldest evidence if the current input plus reserved output would overflow. |
+| JoyAI delegation | The existing ledger has recorded an answer | On a query with dialogue memory, include the last eight answered records as reference data. Keep pending delivery and chunk reuse independent. |
+| Venus native window | The source unit leaves the window | Rebuild after the preserved prefix with at most eight whole result frames and 1024 tokens total. The scheduler accounts for the change in archive length. Stage 0 reconstructs embeddings from session-local token IDs. |
+
+Venus uses explicit replacement instead of page reanchoring to retain noncontiguous
+evidence. This trades additional prefill for exact replay. The low watermark
+is evaluated before adding newly archived frames. No cross-session storage or
+retrieval of evicted results is provided. MiniCPM-o shares window code but
+does not advertise native tools.
+
+Run `tests/engine/duplex/test_tool_result_after_history_compression.py` to
+verify that the first of two results survives a committed summary or window
+replacement. This verifies model input only. The online tests separately check
+what the model says. Use isolated servers and capture window replay or summary
+commit logs alongside transcripts. Elapsed streaming time alone cannot prove
+that compression ran.

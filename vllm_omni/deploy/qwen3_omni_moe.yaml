@@ -136,9 +136,17 @@ platforms:
     stages:
       - stage_id: 0
         block_size: 16
+        env:
+          PYTORCH_CUDA_ALLOC_CONF: "expandable_segments:True"
         compilation_config:
           custom_ops: ["+rotary_embedding"]
           prefill_cudagraph_capture_token_sizes: [1, 2, 4, 8, 16, 24, 32, 40, 48, 56, 64, 72, 80, 88, 96, 104, 112, 120, 128, 144, 160, 176, 192, 224, 256, 288, 320, 384, 448, 512, 640, 768, 896, 1024]
+      - stage_id: 1
+        env:
+          PYTORCH_CUDA_ALLOC_CONF: "expandable_segments:True"
+      - stage_id: 2
+        env:
+          PYTORCH_CUDA_ALLOC_CONF: "expandable_segments:True"
 
   # The supported Qwen3-Omni ModelOpt checkpoint quantizes the thinker only. Clear the
   # checkpoint-level metadata for the BF16 audio stages on the verified MUSA
@@ -166,6 +174,8 @@ platforms:
         gpu_memory_utilization: 0.6
         tensor_parallel_size: 2
         max_num_batched_tokens: 8192
+        env:
+          HCCL_OP_EXPANSION_MODE: AIV
         compilation_config:
           cudagraph_mode: PIECEWISE   # Qwen3-Omni not FULL-cudagraph-safe on NPU
         devices: "0,1"
