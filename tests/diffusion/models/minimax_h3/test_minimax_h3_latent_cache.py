@@ -263,6 +263,8 @@ def test_one_window_behind_a_prefix_keeps_the_real_tail():
     calls: list[dict] = []
     video, audio = diffuse_continuation(_sampler(calls), kwargs, window_frames=141, overlap_frames=22, prefix=prefix)
     (call,) = calls
+    kept = window.pinned_audio_t
+    assert kept == prefix.audio.shape[-1] - 1
     assert call["temporal_offset"] == pytest.approx(prefix.start_frame * 40 / 24)
     guide_rows = minimax_h3_patchify_video_latent(prefix.video, patch_size=(1, 2, 2))
     # The prefix is a frame-0 AV timeline guide, packed ahead of every reference.
@@ -270,7 +272,7 @@ def test_one_window_behind_a_prefix_keeps_the_real_tail():
         {
             "kind": "video_audio",
             "frame_index": 0,
-            "ref_audio_t": prefix.audio.shape[-1],
+            "ref_audio_t": kept,
             "latent_t": 7,
             "latent_h": LATENT_H,
             "latent_w": LATENT_W,
@@ -279,12 +281,12 @@ def test_one_window_behind_a_prefix_keeps_the_real_tail():
     assert not call.get("ref_blocks")
     torch.testing.assert_close(call["visual_condition"], torch.cat((guide_rows, existing)))
     assert call["visual_condition_shapes"] == [(7, LATENT_H, LATENT_W), (1, LATENT_H, LATENT_W)]
-    torch.testing.assert_close(call["audio_condition"], minimax_h3_pack_audio_latent(prefix.audio))
+    torch.testing.assert_close(call["audio_condition"], minimax_h3_pack_audio_latent(prefix.audio[..., :kept]))
     # The real tail stays in front of the new suffix, as decode context.
     torch.testing.assert_close(video[:, :, :7], prefix.video)
     assert torch.all(video[:, :, 7:] == 101) and video.shape[2] == _video_t(141)
-    torch.testing.assert_close(audio[..., : prefix.audio.shape[-1]], prefix.audio)
-    assert audio.shape[-1] == audio_t
+    torch.testing.assert_close(audio[..., :kept], prefix.audio[..., :kept])
+    assert torch.all(audio[..., kept:] == 101) and audio.shape[-1] == audio_t
 
 
 def test_long_video_windows_start_behind_the_prefix_on_the_global_clock():

@@ -5653,7 +5653,6 @@ class MiniMaxH3Pipeline(
                     "video_codec_options": context.get("video_codec_options"),
                     "latent_upscale": context.get("latent_upscale"),
                     "latent_continuation": context.get("latent_continuation"),
-                    "continuation_pin": context.get("continuation_pin", "none"),
                     "continue_return_overlap": context.get("continue_return_overlap", False),
                     "latent_cache_key": context.get("latent_cache_key"),
                     "num_frames": context["num_frames"],
@@ -5755,11 +5754,9 @@ class MiniMaxH3Pipeline(
         prefix = None if continuation is None else _device_prefix(continuation, self.device)
         if prefix is not None:
             # Keep the real tail in front of the new frames, as in-request continuation does.
-            kept = prefix.audio.shape[-1]
-            if shape.get("continuation_pin") == "all":
-                kept = ContinuationWindow(
-                    prefix.start_frame, prefix.start_frame + shape["num_frames"], prefix.overlap_frames
-                ).pinned_audio_t
+            kept = ContinuationWindow(
+                prefix.start_frame, prefix.start_frame + shape["num_frames"], prefix.overlap_frames
+            ).pinned_audio_t
             video_latent = torch.cat((prefix.video, video_latent[:, :, prefix.video.shape[2] :]), dim=2)
             audio_latent = torch.cat((prefix.audio[..., :kept], audio_latent[..., kept:]), dim=-1)
         if shape.get("latent_cache_key") is not None:

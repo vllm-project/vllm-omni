@@ -262,12 +262,12 @@ def test_timeline_guides_carry_every_tail_and_keep_keyframes_in_the_first_window
         assert first["visual_condition"] is keyframe
     for index, call in enumerate(calls[1:], start=2):
         # ... and later windows carry only their predecessor's tail, as a frame-0 AV timeline guide.
-        overlap_audio = plan[index - 1].overlap_audio_t
+        guide_audio = plan[index - 1].pinned_audio_t
         (block,) = call["guide_blocks"]
         assert block == {
             "kind": "video_audio",
             "frame_index": 0,
-            "ref_audio_t": overlap_audio,
+            "ref_audio_t": guide_audio,
             "latent_t": overlap_v,
             "latent_h": 2,
             "latent_w": 2,
@@ -275,7 +275,7 @@ def test_timeline_guides_carry_every_tail_and_keep_keyframes_in_the_first_window
         assert call["keyframe_frame_indices"] is None
         assert call["visual_condition_shape"] is None
         assert call["visual_condition_shapes"] == [(overlap_v, 2, 2)]
-        assert call["audio_condition_lengths"] == [overlap_audio]
+        assert call["audio_condition_lengths"] == [guide_audio]
         assert call["ref_blocks"] is None
         assert torch.all(call["visual_condition"] == index - 1)
         assert torch.all(call["audio_condition"] == index - 1)
@@ -520,7 +520,7 @@ def _local_request(task, *, images=1, **extra):
     if not images:
         extra["aspect_ratio"] = "1:1"
     sampling = OmniDiffusionSamplingParams(width=64, height=64, fps=24, extra_args=extra)
-    request = {"prompt": "main prompt"}
+    request: dict[str, object] = {"prompt": "main prompt"}
     if images:
         request["multi_modal_data"] = {"image": [Image.new("RGB", (256, 256)) for _ in range(images)]}
     return request, sampling
