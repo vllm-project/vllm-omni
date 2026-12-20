@@ -1463,6 +1463,7 @@ class Attention(nn.Module):
         from vllm_omni.diffusion.attention.parallel.ulysses_ce_overlap import VERDICTS
 
         impl = self.effective_attention()[0]
+        valid_kv_length = attn_metadata.extra.get("valid_kv_length") if attn_metadata is not None else None
         verdict_key = (
             getattr(strategy._ulysses_pg, "group_name", None),
             type(impl).__qualname__,
@@ -1470,6 +1471,7 @@ class Attention(nn.Module):
             getattr(impl, "dtype_qk", None),
             getattr(impl, "dtype_vo", None),
             tuple(query.shape),
+            valid_kv_length if isinstance(valid_kv_length, int) else None,
             query.dtype,
             chunks,
             getattr(strategy, "ce_overlap_chunk_sizes", None),

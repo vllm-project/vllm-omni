@@ -150,9 +150,9 @@ def _verifying_layer(monkeypatch, *, match=True, fail=None):
     strategy = SimpleNamespace(_ulysses_pg=SimpleNamespace(group_name="pg"))
     attention.strategy = strategy
 
-    def call():
+    def call(attn_metadata=None):
         query = torch.empty(1, 8, 8, 16)
-        return layer.Attention._ulysses_ce_overlap_or_none(attention, strategy, query, query, query, None, 2)
+        return layer.Attention._ulysses_ce_overlap_or_none(attention, strategy, query, query, query, attn_metadata, 2)
 
     def overlap(strategy, q, k, v, m, chunks):
         calls.append("overlap")
@@ -187,6 +187,14 @@ def test_overlap_is_verified_once_then_reused(monkeypatch, match):
         assert second is not None and calls == ["overlap"]
     else:
         assert second is None and calls == []
+
+
+@pytest.mark.parametrize("match", [True, False])
+def test_verdict_is_keyed_by_valid_kv_length(monkeypatch, match):
+    _, call, calls, _, _ = _verifying_layer(monkeypatch, match=match)
+    for length, expected_checks in [(13, 1), (15, 2), (13, 2), (15, 2)]:
+        call(AttentionMetadata(extra={"valid_kv_length": length}))
+        assert calls.count("all_reduce") == expected_checks
 
 
 def test_verdict_is_keyed_by_ordered_chunk_sizes(monkeypatch):
