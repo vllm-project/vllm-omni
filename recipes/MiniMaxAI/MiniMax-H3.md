@@ -119,9 +119,14 @@ such as the audio VAE's BigVGAN anti-aliasing filters, are rounded on the way.
 `--additional-config '{"minimax_h3_vae_build_fp32": true}'` builds both VAEs
 under an FP32 default dtype instead, for reference encoding and for video and
 audio decoding. It is off by default, which keeps existing outputs unchanged.
-With a separate encoder stage, reference encoding runs in that stage's
-encode-only VAEs, which are already built in FP32, so the option only changes
-decoding there.
+A separate encoder stage and file-backed VAE offload already encode references
+with encode-only VAEs built in FP32, so there the option only changes decoding.
+In the disaggregated pipelines it acts in the stage that builds the VAE
+decoders: stage 1 of `minimax_h3_disaggregated`, stage 2 of
+`minimax_h3_disaggregated_decode`. Video decoding does not use the native
+decoder weights when an NVFP4 decoder (`video_vae_decoder`, or
+`vae_decoder_nvfp4/decoder-nvfp4.safetensors` in the model directory) or
+`lightvae_decoder_path` replaces them.
 
 ## Start a server
 
