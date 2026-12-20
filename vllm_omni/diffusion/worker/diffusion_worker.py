@@ -2001,14 +2001,13 @@ class WorkerProc:
         # enqueues OUTPUT_READY while the main loop enqueues COMPUTE_DONE, so
         # unsynchronized writers can target the same block and drop a message.
         self._result_mq_lock = threading.Lock()
-        if not self.od_config.step_execution:
-            self._async_output_queue = queue.Queue()
-            self._async_output_thread = threading.Thread(
-                target=self._async_output_loop,
-                daemon=True,
-                name="DiffusionAsyncOutput",
-            )
-            self._async_output_thread.start()
+        self._async_output_queue = queue.Queue()
+        self._async_output_thread = threading.Thread(
+            target=self._async_output_loop,
+            daemon=True,
+            name="DiffusionAsyncOutput",
+        )
+        self._async_output_thread.start()
 
     @staticmethod
     def _generate_async_output_id() -> str:
@@ -2064,6 +2063,33 @@ class WorkerProc:
             )
             self._enqueue_result(msg)
             return
+
+        # Step-execution async path: offload D2H + SHM packing for finished
+        # requests carrying device-resident tensors onto the background thread
+        # so the worker main loop can start the next step immediately.
+        if (
+            self.od_config.step_execution
+            and self._async_output_queue is not None
+            and isinstance(output, BatchRunnerOutput)
+        ):
+            gpu_event = None
+            for ro in output.runner_outputs:
+                if (
+                    ro.finished
+                    and isinstance(ro.result, DiffusionOutput)
+                    and ro.result.error is None
+                    and not ro.result.aborted
+                    and isinstance(ro.result.output, torch.Tensor)
+                    and ro.result.output.device.type != "cpu"
+                ):
+                    if gpu_event is None:
+                        gpu_event = current_omni_platform.record_device_event()
+                    async_output_id = WorkerProc._generate_async_output_id()
+                    with self._async_output_done:
+                        self._async_output_pending += 1
+                    self._async_output_queue.put(_AsyncOutputJob(ro.result, async_output_id, gpu_event))
+                    ro.result = None
+                    ro.async_output_id = async_output_id
 
         # Sync path (original, or async fallback).
         try:

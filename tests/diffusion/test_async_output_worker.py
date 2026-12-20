@@ -760,3 +760,80 @@ def test_chunk_reaches_result_mq_while_request_chunk_transport_open(mocker) -> N
         proc._async_output_queue.put(None)
         packer.join(timeout=2)
     assert not thread.is_alive() and not packer.is_alive()
+
+
+class TestStepExecutionAsyncOutputOffload:
+    """Step-execution mode offloads finished device tensors to the async output thread."""
+
+    def test_finished_device_tensor_is_offloaded_and_others_stay_inline(self, mocker):
+        proc = _make_worker_proc(step_execution=True)
+        proc._async_output_queue = queue.Queue()
+
+        fake_event = object()
+        mock_platform = mocker.MagicMock()
+        mock_platform.record_device_event.return_value = fake_event
+        mocker.patch(
+            "vllm_omni.diffusion.worker.diffusion_worker.current_omni_platform",
+            mock_platform,
+        )
+        mock_pack = mocker.patch(
+            "vllm_omni.diffusion.worker.diffusion_worker.pack_diffusion_output_shm",
+        )
+
+        # Use a lightweight meta tensor to simulate a non-CPU device tensor on CPU-only test runners.
+        dev_out_1 = DiffusionOutput(output=torch.empty((2, 2), device="meta"))
+        dev_out_2 = DiffusionOutput(output=torch.empty((2, 2), device="meta"))
+        cpu_out = DiffusionOutput(output=torch.zeros((2, 2)))
+        in_flight = DiffusionOutput(output=torch.empty((2, 2), device="meta"))
+        err_out = DiffusionOutput(output=torch.empty((2, 2), device="meta"), error="boom")
+        abort_out = DiffusionOutput(output=torch.empty((2, 2), device="meta"), aborted=True)
+
+        ro_dev_1 = RunnerOutput(request_id="r1", finished=True, result=dev_out_1)
+        ro_dev_2 = RunnerOutput(request_id="r2", finished=True, result=dev_out_2)
+        ro_cpu = RunnerOutput(request_id="r3", finished=True, result=cpu_out)
+        ro_mid = RunnerOutput(request_id="r4", finished=False, result=in_flight)
+        ro_err = RunnerOutput(request_id="r5", finished=True, result=err_out)
+        ro_abort = RunnerOutput(request_id="r6", finished=True, result=abort_out)
+
+        batch = BatchRunnerOutput(runner_outputs=[ro_dev_1, ro_dev_2, ro_cpu, ro_mid, ro_err, ro_abort])
+        proc._return_result(batch)
+
+        # One device event shared across all offloaded outputs in the batch.
+        mock_platform.record_device_event.assert_called_once_with()
+        mock_pack.assert_called_once_with(batch)
+        proc.result_mq.enqueue.assert_called_once_with(batch)
+
+        assert ro_dev_1.result is None and ro_dev_1.async_output_id is not None
+        assert ro_dev_2.result is None and ro_dev_2.async_output_id is not None
+        assert ro_dev_1.async_output_id != ro_dev_2.async_output_id
+        assert proc._async_output_pending == 2
+
+        job1 = proc._async_output_queue.get_nowait()
+        job2 = proc._async_output_queue.get_nowait()
+        assert proc._async_output_queue.empty()
+        assert job1.output is dev_out_1 and job1.async_output_id == ro_dev_1.async_output_id
+        assert job2.output is dev_out_2 and job2.async_output_id == ro_dev_2.async_output_id
+        assert job1.gpu_event is fake_event and job2.gpu_event is fake_event
+
+        # CPU, in-flight, error, and aborted outputs remain inline.
+        assert ro_cpu.result is cpu_out and ro_cpu.async_output_id is None
+        assert ro_mid.result is in_flight and ro_mid.async_output_id is None
+        assert ro_err.result is err_out and ro_err.async_output_id is None
+        assert ro_abort.result is abort_out and ro_abort.async_output_id is None
+
+    def test_executor_reads_sync_buffer_when_pump_running_in_step_execution(self):
+        from vllm_omni.diffusion.executor.multiproc_executor import MultiprocDiffusionExecutor
+
+        executor = object.__new__(MultiprocDiffusionExecutor)
+        executor.od_config = SimpleNamespace(step_execution=True)
+        executor._pump_running = True
+        executor._is_failed = False
+        executor._closed = False
+        executor._sync_result_buffer = queue.Queue()
+        executor._result_mq = MagicMock()
+        sentinel = BatchRunnerOutput(runner_outputs=[])
+        executor._sync_result_buffer.put(sentinel)
+
+        got = executor._dequeue_one_with_failure_polling(deadline=None, method="execute_step")
+        assert got is sentinel
+        executor._result_mq.dequeue.assert_not_called()
