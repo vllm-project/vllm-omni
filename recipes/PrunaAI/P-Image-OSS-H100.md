@@ -151,7 +151,8 @@ CUDA context and memory the PyTorch allocator keeps reserved.
 | custom `sigmas` | 400 | — | fixed sigma grid message |
 
 - Startup: 47 s with the checkpoint already cached; loading the weights took 13 s.
-- Memory: 74.1 GiB after loading the weights; 75.3 GiB idle after the warmup;
+- Memory: 74.1 GiB after loading the weights (the server's model-loading log);
+  75.3 GiB idle after the warmup;
   77.0 GiB at the peak of the 8 MP requests, out of 79.6 GiB.
 - Latency varies between runs and machines: a separate run on the same H100
   took 14.6–16.8 s at the default size, and an earlier run on another H100
@@ -166,6 +167,8 @@ CUDA context and memory the PyTorch allocator keeps reserved.
   TORCH_SDPA). A rounding-only change inside the reference moves it by a
   similar amount: computing its AdaLN modulation and gated residual adds in
   float32, as vLLM-Omni does, gives SSIM 0.695 to 0.956 on the same images.
+  The exception is bakery seed 42 at 2912×2912 with FLASH_ATTN, which scored
+  0.617 against a floor of at least 0.695.
   Given the reference's inputs at each stage, the text embeddings are within
   0.07% relative error and the image decoder within 0.12%. The DiT velocity
   output is within 1–8% at each of the eight steps (the reference against its
