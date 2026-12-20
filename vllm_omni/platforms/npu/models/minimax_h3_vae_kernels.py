@@ -286,49 +286,36 @@ def apply_minimax_h3_image_vae_kernels(model: nn.Module, od_config: OmniDiffusio
         orig_ff_forward = ff.forward
 
         def _fused_ff_forward(self: Any, x: torch.Tensor, _orig: Any = orig_ff_forward) -> torch.Tensor:
-            if x.device.type == "npu":
-                try:
-                    import torch_npu
+            if x.device.type != "npu" or x.dtype != torch.bfloat16 or not x.is_contiguous():
+                return _orig(x)
+            w1_out = self.w1(x)
+            try:
+                import torch_npu
 
-                    return self.w2(torch_npu.npu_swiglu(self.w1(x), dim=-1))
-                except (ImportError, AttributeError):
-                    pass
-            return _orig(x)
+                act = torch_npu.npu_swiglu(w1_out, dim=-1)
+            except (ImportError, AttributeError, RuntimeError):
+                gate, up = w1_out.chunk(2, dim=-1)
+                act = F.silu(gate).mul_(up)
+            return self.w2(act)
 
         ff.forward = MethodType(_fused_ff_forward, ff)
 
-    orig_decoder_forward = decoder.forward
+    orig_run_blocks = decoder._run_blocks
 
-    def _fused_decoder_forward(self: Any, x: torch.Tensor) -> torch.Tensor:
-        if x.device.type != "npu":
-            return orig_decoder_forward(x)
-        batch, _, height, width = x.shape
-        tokens = x.flatten(2).transpose(1, 2).contiguous()
-        hidden = self._linear_no_autocast(self.x_embedder, tokens, tokens.dtype)
-        num_patches = hidden.shape[1]
-        suffix = [self.register_tokens.expand(batch, -1, -1), torch.zeros_like(hidden[:, :1])]
-        hidden = torch.cat([hidden, *suffix], dim=1)
-        ids = image_vae_mod._token_ids_2d(height, width, x.device, x.dtype)
-        ids = torch.cat([ids, ids.new_zeros(1, hidden.shape[1] - num_patches, 2)], dim=1)
-        rope_dtype = (
-            torch.get_autocast_dtype(x.device.type) if torch.is_autocast_enabled(x.device.type) else hidden.dtype
-        )
-        cos, sin = self.pos_embed(ids)
-        rope = (cos.to(rope_dtype).contiguous(), sin.to(rope_dtype).contiguous())
-        fused_hidden = _run_fused_vit_blocks(
-            self.transformer_blocks, hidden, rope, image_vae_mod._fp32_norm, num_progs=num_progs
-        )
-        if fused_hidden is not None:
-            hidden = fused_hidden
-        else:
-            for block in self.transformer_blocks:
-                hidden = block(hidden, rope)
-        hidden = self.norm_out(hidden)
-        out = self._linear_no_autocast(self.proj_out, hidden, hidden.dtype)[:, :num_patches]
-        patch = self.patch_size
-        out = out.view(batch, height, width, -1, patch, patch).permute(0, 3, 1, 4, 2, 5)
-        return out.reshape(batch, -1, height * patch, width * patch)
+    def _fused_run_blocks(self: Any, hidden: torch.Tensor, rope: tuple[torch.Tensor, torch.Tensor]) -> torch.Tensor:
+        if hidden.device.type == "npu":
+            cos, sin = rope
+            fused_hidden = _run_fused_vit_blocks(
+                self.transformer_blocks,
+                hidden,
+                (cos.contiguous(), sin.contiguous()),
+                image_vae_mod._fp32_norm,
+                num_progs=num_progs,
+            )
+            if fused_hidden is not None:
+                return fused_hidden
+        return orig_run_blocks(hidden, rope)
 
-    decoder.forward = MethodType(_fused_decoder_forward, decoder)
+    decoder._run_blocks = MethodType(_fused_run_blocks, decoder)
     decoder._npu_vit_fused_installed = True
     logger.debug("Installed opt-in Ascend Triton 2D-ViT fusion kernels on MiniMax-H3-Image VAE (nprogs=%d)", num_progs)

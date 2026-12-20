@@ -151,10 +151,62 @@ def test_install_is_idempotent_and_cpu_forward_falls_back_cleanly():
     model = _pipeline(dec)
     vae_k.apply_minimax_h3_image_vae_kernels(model, _cfg(npu_vae_vit_fused=True, npu_vae_vit_num_progs=40))
     assert getattr(dec, "_npu_vit_fused_installed", False)
-    first_forward = dec.forward
+    first_run_blocks = dec._run_blocks
     vae_k.apply_minimax_h3_image_vae_kernels(model, _cfg(npu_vae_vit_fused=True, npu_vae_vit_num_progs=40))
-    assert dec.forward == first_forward
+    assert dec._run_blocks == first_run_blocks
     z = torch.randn(1, 16, 2, 2)
     with torch.no_grad():
         out = dec(z)
     assert out.shape == (1, 3, 32, 32)
+
+
+def test_swiglu_runtime_error_falls_back_without_recomputing_w1(monkeypatch):
+    import sys
+    from types import ModuleType
+
+    dec = _tiny_decoder(num_layers=1).to(torch.bfloat16)
+    model = _pipeline(dec)
+    vae_k.apply_minimax_h3_image_vae_kernels(model, _cfg(npu_vae_vit_fused=True))
+    ff = dec.transformer_blocks[0].ff
+
+    class _FakeNpuTensor(torch.Tensor):
+        @property
+        def device(self):
+            return SimpleNamespace(type="npu", index=0)
+
+    w1_calls = [0]
+    orig_w1 = ff.w1.forward
+
+    def counted_w1(x):
+        w1_calls[0] += 1
+        return orig_w1(x)
+
+    monkeypatch.setattr(ff.w1, "forward", counted_w1)
+    fake_npu = ModuleType("torch_npu")
+
+    def boom_swiglu(t, dim=-1):
+        raise RuntimeError("aclnn swiglu rejected shape")
+
+    fake_npu.npu_swiglu = boom_swiglu
+    monkeypatch.setitem(sys.modules, "torch_npu", fake_npu)
+
+    x_cpu = torch.randn(1, 4, 1024, dtype=torch.bfloat16)
+    with torch.no_grad():
+        gate, up = orig_w1(x_cpu).chunk(2, dim=-1)
+        expected = ff.w2(torch.nn.functional.silu(gate) * up)
+        got = ff(x_cpu.as_subclass(_FakeNpuTensor))
+
+    assert w1_calls[0] == 1, "w1 must not be recomputed when npu_swiglu falls back"
+    assert torch.allclose(got.float(), expected.float(), atol=1e-3, rtol=1e-3)
+
+
+def test_installed_decoder_matches_native_decoder_via_run_blocks_hook():
+    torch.manual_seed(11)
+    dec_ref = _tiny_decoder(num_layers=2)
+    dec_fused = copy.deepcopy(dec_ref)
+    vae_k.apply_minimax_h3_image_vae_kernels(_pipeline(dec_fused), _cfg(npu_vae_vit_fused=True))
+    z = torch.randn(1, 16, 2, 2)
+    with torch.no_grad():
+        out_ref = dec_ref(z)
+        out_fused = dec_fused(z)
+    assert torch.equal(out_fused, out_ref)

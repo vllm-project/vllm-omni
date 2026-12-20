@@ -284,6 +284,11 @@ class _ViT2dDecoder(nn.Module):
         with torch.autocast(x.device.type, enabled=False):
             return linear(x.to(linear.weight.dtype)).to(out_dtype)
 
+    def _run_blocks(self, hidden: torch.Tensor, rope: tuple[torch.Tensor, torch.Tensor]) -> torch.Tensor:
+        for block in self.transformer_blocks:
+            hidden = block(hidden, rope)
+        return hidden
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """``[B, C, h, w]`` latents to ``[B, 3, 16h, 16w]`` normalized pixels."""
         batch, _, height, width = x.shape
@@ -299,8 +304,7 @@ class _ViT2dDecoder(nn.Module):
         )
         cos, sin = self.pos_embed(ids)
         rope = (cos.to(rope_dtype), sin.to(rope_dtype))
-        for block in self.transformer_blocks:
-            hidden = block(hidden, rope)
+        hidden = self._run_blocks(hidden, rope)
         hidden = self.norm_out(hidden)
         out = self._linear_no_autocast(self.proj_out, hidden, hidden.dtype)[:, :num_patches]
         patch = self.patch_size
