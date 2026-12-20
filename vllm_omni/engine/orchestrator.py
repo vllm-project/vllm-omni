@@ -2803,12 +2803,17 @@ class OrchestratorBase:
         if await self._intercept_stage_output(stage_id, replica_id, output, req_state, stage_metrics, submit_ts):
             return
 
+        next_logical = self._resolve_next_stage_id(stage_id)
         if (
             (finished or segment_finished)
-            and stage_id < req_state.final_stage_id
+            and next_logical <= req_state.final_stage_id
+            and next_logical < len(self.stage_pools)
             and not req_state.skip_legacy_stage_forward
-            and (not self.async_chunk or not self._stage_receives_async_chunks(stage_id + 1))
-            and (not self._next_stage_already_submitted(stage_id, req_state) or req_state.streaming.enabled)
+            and (not self.async_chunk or not self._stage_receives_async_chunks(next_logical))
+            and (
+                not self._next_stage_already_submitted(stage_id, req_state, target_stage_id=next_logical)
+                or req_state.streaming.enabled
+            )
         ):
             if (
                 finished
@@ -2860,8 +2865,36 @@ class OrchestratorBase:
         if request_finished and not req_state.session_owned:
             await self._cleanup_request_ids([req_id, *self._cfg_tracker.cleanup_parent(req_id)])
 
-    def _next_stage_already_submitted(self, stage_id: int, req_state: OrchestratorRequestState) -> bool:
-        return (stage_id + 1) in req_state.stage_submit_ts
+    def _is_auxiliary_stage(self, stage_id: int) -> bool:
+        """Return whether ``stage_id`` is an out-of-band auxiliary stage skipped by sequential forwarding."""
+        del stage_id
+        return False
+
+    def _resolve_next_stage_id(self, src_stage_id: int, target_stage_id: int | None = None) -> int:
+        """Resolve the downstream stage for ``src_stage_id``, skipping auxiliary out-of-band stages."""
+        if target_stage_id is not None:
+            return int(target_stage_id)
+        stage_metadata = getattr(self, "stage_metadata", None) or ()
+        for candidate in range(src_stage_id + 1, len(stage_metadata)):
+            if self._is_auxiliary_stage(candidate):
+                continue
+            sources = getattr(stage_metadata[candidate], "engine_input_source", None)
+            if sources and src_stage_id in sources:
+                return candidate
+        candidate = src_stage_id + 1
+        while candidate < len(self.stage_pools) and self._is_auxiliary_stage(candidate):
+            candidate += 1
+        return candidate
+
+    def _next_stage_already_submitted(
+        self,
+        stage_id: int,
+        req_state: OrchestratorRequestState,
+        *,
+        target_stage_id: int | None = None,
+    ) -> bool:
+        next_logical = self._resolve_next_stage_id(stage_id, target_stage_id)
+        return next_logical in req_state.stage_submit_ts
 
     def _stage_receives_async_chunks(self, stage_id: int) -> bool:
         """Whether a stage's connector supplies its runtime inputs."""
@@ -3095,24 +3128,6 @@ class OrchestratorBase:
     ) -> Any:
         """Process a bypassing request's raw prompt with the input processor that also prepares the
         prompts forwarded to this stage, so the stage keeps a single multimodal cache sender."""
-        startup_marker = os.getenv("MINICPMO_NPU_TALKER_PREFILL_STARTUP")
-        if (
-            stage_id == 1
-            and startup_marker
-            and req_id.startswith("minicpmo-talker-startup-")
-            and os.path.isfile(startup_marker)
-            and self._next_stage_input_is_tokens(prompt)
-        ):
-            # A synthetic Talker handoff is already tokenized. Use the same
-            # constructor as a normal Thinker-to-Talker transfer.
-            request = await self._build_next_stage_request(
-                req_id,
-                stage_id,
-                prompt,
-                req_state.sampling_params_list[stage_id],
-                replica_id=replica_id,
-            )
-            return apply_omni_final_stage_metadata(request, req_state.final_stage_id)
         if replica_id is not None:
             prompt = await asyncio.to_thread(self._scope_stage_mm_cache_to_replica, stage_id, prompt, replica_id)
         request = await self._process_stage_inputs(
@@ -3398,8 +3413,10 @@ class OrchestratorBase:
         src_replica_id: int | None = None,
         is_streaming_session: bool = False,
         is_final_update: bool = False,
+        target_stage_id: int | None = None,
     ) -> None:
         """Forward output to the next stage; a dead stage fails only this request."""
+        next_logical = self._resolve_next_stage_id(src_stage_id, target_stage_id)
         guard = self._shared_requests.submission(req_id) if self._shared_requests is not None else nullcontext(True)
         async with guard as allowed:
             if not allowed:
@@ -3413,9 +3430,10 @@ class OrchestratorBase:
                     src_replica_id=src_replica_id,
                     is_streaming_session=is_streaming_session,
                     is_final_update=is_final_update,
+                    target_stage_id=next_logical,
                 ),
                 req_id=req_id,
-                stage_id=src_stage_id + 1,
+                stage_id=next_logical,
                 operation="inter-stage forward",
             )
 
@@ -3429,9 +3447,10 @@ class OrchestratorBase:
         src_replica_id: int | None = None,
         is_streaming_session: bool = False,
         is_final_update: bool = False,
+        target_stage_id: int | None = None,
     ) -> None:
-        """Forward output from the current logical stage to the next one."""
-        next_logical = src_stage_id + 1
+        """Forward output from the current logical stage to the next data-plane stage."""
+        next_logical = self._resolve_next_stage_id(src_stage_id, target_stage_id)
         next_pool = self.stage_pools[next_logical]
         pinned_replica_id = self._session_route(next_logical, req_state)
         if pinned_replica_id is not None:
@@ -3446,7 +3465,7 @@ class OrchestratorBase:
         params = req_state.sampling_params_list[next_logical]
         source_outputs = [output]
         next_stage_resumable = is_streaming_session and not is_final_update
-        already_submitted = self._next_stage_already_submitted(src_stage_id, req_state)
+        already_submitted = self._next_stage_already_submitted(src_stage_id, req_state, target_stage_id=next_logical)
         requires_multimodal_data = next_metadata.requires_multimodal_data
         _t_submit_start = _time.perf_counter()
 
@@ -4009,6 +4028,8 @@ class OrchestratorBase:
             return False
 
         for next_stage_id in range(entry_stage_id + 1, req_state.final_stage_id + 1):
+            if self._is_auxiliary_stage(next_stage_id):
+                continue
             next_pool = self.stage_pools[next_stage_id]
             params = req_state.sampling_params_list[next_stage_id]
             if not self._stage_receives_async_chunks(next_stage_id):
@@ -4017,7 +4038,11 @@ class OrchestratorBase:
                 # execute before that conditioning payload arrives.
                 continue
 
-            for route_stage_id in (next_stage_id - 1, next_stage_id):
+            stage_metadata = getattr(self, "stage_metadata", None)
+            meta = stage_metadata[next_stage_id] if stage_metadata and next_stage_id < len(stage_metadata) else None
+            src_candidates = getattr(meta, "engine_input_source", None)
+            prev_stage_id = int(src_candidates[0]) if src_candidates else next_stage_id - 1
+            for route_stage_id in (prev_stage_id, next_stage_id):
                 try:
                     pinned_replica_id = self._session_route(route_stage_id, req_state)
                     if pinned_replica_id is not None:
@@ -4486,11 +4511,15 @@ class Orchestrator(OrchestratorBase):
         )
 
     def _native_mrv2_receiver_stage(self, final_stage_id: int) -> int | None:
-        """First downstream stage up to ``final_stage_id`` that receives on MRv2's native data plane."""
+        """First downstream stage without native streaming-session support on MRv2.
+
+        A stage whose pipeline declares ``supports_duplex_mrv2`` owns a V2
+        streaming-prompt implementation, so resumable prompts may cross it.
+        """
         for stage_id in range(1, min(final_stage_id, len(self.stage_pools) - 1) + 1):
             vllm_config = getattr(self.stage_pools[stage_id], "stage_vllm_config", None)
             model_config = getattr(vllm_config, "model_config", None)
-            if uses_native_mrv2_data_plane(model_config):
+            if uses_native_mrv2_data_plane(model_config) and not getattr(model_config, "supports_duplex_mrv2", False):
                 return stage_id
         return None
 

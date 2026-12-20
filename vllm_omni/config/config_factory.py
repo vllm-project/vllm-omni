@@ -310,6 +310,10 @@ class StageConfigFactory:
                     # it as a fallback so the pipeline registry can still match.
                     elif "architecture" in config_dict and isinstance(config_dict["architecture"], str):
                         model_type = config_dict["architecture"]
+                    elif "model" in config_dict and isinstance(config_dict["model"], str):
+                        candidate = config_dict["model"].replace("-", "_")
+                        if candidate in OMNI_PIPELINES:
+                            model_type = candidate
             except Exception as e:
                 logger.debug(f"Failed to auto-detect model type for {model}: {e}")
             if model_type in OMNI_PIPELINES:
@@ -632,7 +636,9 @@ class StageConfigFactory:
 
         pipeline_cfg, deploy_cfg = inject_forced_aligner_stage(pipeline_cfg, deploy_cfg, cli_overrides)
 
-        stages = merge_pipeline_deploy(pipeline_cfg, deploy_cfg)
+        stages = merge_pipeline_deploy(
+            pipeline_cfg, deploy_cfg, cli_overrides=cli_overrides, allow_auto_lingbot_profile=not strategy_specs
+        )
 
         # Overlay declarative parallel strategies (opt-in) before CLI overrides.
         applied = cls._apply_strategy_specs(stages, strategy_specs)

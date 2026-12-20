@@ -295,3 +295,30 @@ def test_diffusion_base_linear_apply_respects_inactive_slices():
     # Only the first slice should be adapted.
     expected = torch.tensor([[2.0, 4.0, 3.0]])
     assert torch.allclose(out, expected)
+
+
+def test_batch_invariant_switch_keeps_cpu_on_torch_gemms(monkeypatch):
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
+    layer = DiffusionBaseLinearLayerWithLoRA.__new__(DiffusionBaseLinearLayerWithLoRA)
+    layer.tp_size = 1
+    layer.lora_config = _DummyLoRAConfig()
+    layer.base_layer = type("Base", (), {})()
+    layer.base_layer.quant_method = _DummyQuantMethod(torch.eye(2))
+    layer.lora_a_stacked = (torch.ones(1, 1, 1, 2),)
+    layer.lora_b_stacked = (torch.ones(1, 1, 2, 1),)
+    layer.output_slices = (2,)
+
+    addmm_calls = []
+    original_addmm = torch.addmm
+
+    def _record_addmm(input, mat1, mat2, *, out=None):
+        addmm_calls.append(out)
+        return original_addmm(input, mat1, mat2, out=out)
+
+    monkeypatch.setattr(torch, "addmm", _record_addmm)
+
+    with torch.inference_mode():
+        out = layer.apply(torch.tensor([[1.0, 2.0]]))
+
+    assert torch.equal(out, torch.tensor([[4.0, 5.0]]))
+    assert len(addmm_calls) == 1

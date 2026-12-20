@@ -21,6 +21,7 @@ from vllm_omni.benchmarks.realtime_video.metrics import RegressionError
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 ROOT = Path(__file__).resolve().parents[2]
+STEPWISE_DEPLOY = "vllm_omni/deploy/lingbot_world_v2_stepwise.yaml"
 
 
 # AMD coverage lives in test_amd_cpu_timing.py with main's shared CPU runner.
@@ -49,11 +50,20 @@ def test_rocm_profile_reuses_cuda_capture_workload():
     profiles = ROOT / "tests/e2e/accuracy/lingbot_world/configs"
     cuda = json.loads((profiles / "cuda.json").read_text())
     rocm = json.loads((profiles / "rocm.json").read_text())
-    assert rocm == {
-        **{key: value for key, value in cuda.items() if key not in ("precision_baseline", "score_floors")},
+    recorded = ("precision_baseline", "score_floors")
+    assert {key: value for key, value in rocm.items() if key not in recorded} == {
+        **{key: value for key, value in cuda.items() if key not in recorded},
         "platform": "rocm",
         "hardware": "MI300",
+        "lingbot_profile": "bf16_sp2",
     }
+    # ROCm verdicts use ROCm-recorded values, never the CUDA ones.
+    source = rocm["precision_baseline"]["source"]
+    assert (source["generation_platform"], source["hardware"]) == ("rocm", "MI300")
+    assert source["model_revision"] == rocm["model_revision"]
+    for suite in ("wbench", "vbench"):
+        assert rocm["score_floors"][suite].keys() == cuda["score_floors"][suite].keys()
+        assert rocm["score_floors"][suite] != cuda["score_floors"][suite]
 
 
 @pytest.mark.parametrize(
@@ -191,12 +201,14 @@ def test_device_cleanup_cannot_accept_empty_or_invalid_device_populations(tmp_pa
 @pytest.mark.parametrize("timeout", [37, 1200])
 def test_server_initialization_and_stage_deadlines_use_the_explicit_profile_budget(timeout):
     settings = {
-        "deploy_config": "tests/e2e/accuracy/lingbot_world/configs/npu_usp4_offload.yaml",
+        "deploy_config": STEPWISE_DEPLOY,
+        "lingbot_profile": "sm90_sp2",
         "startup_timeout_s": timeout,
     }
     arguments = server_arguments(settings)
     assert dict(zip(arguments[::2], arguments[1::2])) == {
         "--deploy-config": str(ROOT / settings["deploy_config"]),
+        "--stage-overrides": json.dumps({"0": {"lingbot_profile": "sm90_sp2"}}),
         "--init-timeout": str(timeout),
         "--stage-init-timeout": str(timeout),
     }
@@ -317,7 +329,8 @@ def test_invalid_worker_thread_count_fails_before_launch(tmp_path: Path, threads
         server_environment(tmp_path, cpu_threads=threads)
 
 
-def test_fixed_worker_threads_also_reach_precision_capture(tmp_path: Path, monkeypatch):
+@pytest.mark.parametrize("platform", ["cuda", "npu", "rocm"])
+def test_fixed_worker_threads_also_reach_precision_capture(tmp_path: Path, monkeypatch, platform):
     from tests.e2e.accuracy.lingbot_world import runner
 
     calls = []
@@ -328,9 +341,7 @@ def test_fixed_worker_threads_also_reach_precision_capture(tmp_path: Path, monke
         tmp_path / "model",
         tmp_path / "precision.npz",
         {
-            "height": 480,
-            "width": 832,
-            "precision_timeout_s": 600,
+            **runner.load_settings(runner.ROOT / f"tests/e2e/accuracy/lingbot_world/configs/{platform}.json", tmp_path),
             "cpu_threads_per_worker": 1,
         },
     )
@@ -340,6 +351,31 @@ def test_fixed_worker_threads_also_reach_precision_capture(tmp_path: Path, monke
     assert all(options["env"][name] == "1" for name in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS"))
     assert options["env"]["VLLM_OMNI_AR_DIFFUSION_KV_GATHER"] == "0"
     assert options["env"]["AR_DIFFUSION_KV_SCRATCH_BLOCKS_PER_BRANCH"] == "0"
+
+
+@pytest.mark.parametrize("change", [{"width": 640}, {"precision": "float16"}])
+def test_precision_rejects_deployment_mismatch(tmp_path, change):
+    from tests.e2e.accuracy.lingbot_world import runner
+
+    settings = runner.load_settings(runner.ROOT / "tests/e2e/accuracy/lingbot_world/configs/cuda.json", tmp_path)
+    with pytest.raises(runner.RegressionError, match="deployment"):
+        runner._capture(tmp_path / "model", tmp_path / "precision.npz", {**settings, **change})
+
+
+def test_precision_checks_effective_npu_stage_dtype(tmp_path):
+    import yaml
+
+    from tests.e2e.accuracy.lingbot_world import runner
+
+    settings = runner.load_settings(ROOT / "tests/e2e/accuracy/lingbot_world/configs/npu.json", tmp_path)
+    from vllm_omni.config.stage_config import resolve_deploy_yaml
+
+    deploy = resolve_deploy_yaml(ROOT / STEPWISE_DEPLOY)
+    deploy["platforms"]["npu"]["lingbot_profiles"]["a2_sp4"]["stages"][0]["dtype"] = "float16"
+    path = tmp_path / "deployment.yaml"
+    path.write_text(yaml.safe_dump(deploy))
+    with pytest.raises(RegressionError, match="bfloat16 deployment"):
+        runner._capture(tmp_path / "model", tmp_path / "precision.npz", {**settings, "deploy_config": str(path)})
 
 
 def evaluator_repository(root: Path):
@@ -352,6 +388,7 @@ def evaluator_repository(root: Path):
     (directory / "prepare.py").write_text("# evaluator provisioning\n")
     (root / "requirements").mkdir()
     (root / "requirements/video-quality.txt").write_text("example==1\n")
+    (root / "requirements/video-quality-rocm.txt").write_text("example==1\n")
 
 
 @pytest.mark.parametrize("broken", [False, True])
@@ -376,13 +413,14 @@ def test_source_import_preflight_uses_only_the_candidate(tmp_path, monkeypatch, 
 
 
 def test_evaluator_cache_isolated_by_code_weights_and_dependencies(tmp_path: Path):
-    from tests.e2e.accuracy.lingbot_world.prepare import evaluator_cache_key
+    from tests.e2e.accuracy.lingbot_world.prepare import evaluator_cache_key, evaluator_requirements
 
     evaluator_repository(tmp_path)
     initial = evaluator_cache_key(tmp_path)
-    (tmp_path / "requirements/video-quality.txt").write_text("example==2\n")
+    requirements = evaluator_requirements(tmp_path)
+    requirements.write_text("example==2\n")
     assert evaluator_cache_key(tmp_path) != initial
-    (tmp_path / "requirements/video-quality.txt").write_text("example==1\n")
+    requirements.write_text("example==1\n")
     (tmp_path / "vllm_omni/benchmarks/realtime_video/evaluators.lock.json").write_text('{"revision": "different"}')
     assert evaluator_cache_key(tmp_path) != initial
     (tmp_path / "vllm_omni/benchmarks/realtime_video/evaluators.lock.json").write_text(
@@ -396,6 +434,59 @@ def test_evaluator_cache_isolated_by_code_weights_and_dependencies(tmp_path: Pat
     assert evaluator_cache_key(tmp_path) == initial
     (tmp_path / "tests/e2e/accuracy/lingbot_world/prepare.py").write_text("# changed evaluator provisioning\n")
     assert evaluator_cache_key(tmp_path) != initial
+
+
+@pytest.mark.parametrize(
+    ("hip", "lock", "index"), [(None, "video-quality.txt", "cu124"), ("6.1", "video-quality-rocm.txt", "rocm6.1")]
+)
+def test_evaluator_lock_and_wheels_follow_the_torch_build(tmp_path, monkeypatch, hip, lock, index):
+    import torch
+
+    from tests.e2e.accuracy.lingbot_world import prepare
+
+    monkeypatch.setattr(torch.version, "hip", hip)
+    assert prepare.evaluator_requirements(tmp_path) == tmp_path / "requirements" / lock
+    assert prepare._evaluator_torch_index().endswith("/" + index)
+
+
+def test_rocm_lock_differs_from_cuda_only_in_the_torch_stack():
+    def pins(name):
+        lines = (Path("requirements") / name).read_text().splitlines()
+        return dict(line.split("==", 1) for line in lines if line and not line.startswith((" ", "#")))
+
+    cuda, rocm = pins("video-quality.txt"), pins("video-quality-rocm.txt")
+    torch_stack = {"torch", "torchvision", "triton", "pytorch-triton-rocm"}
+    assert {
+        name: version for name, version in cuda.items() if name not in torch_stack and not name.startswith("nvidia-")
+    } == {name: version for name, version in rocm.items() if name not in torch_stack}
+    assert (rocm["torch"], rocm["torchvision"], rocm["pytorch-triton-rocm"]) == (
+        "2.4.0+rocm6.1",
+        "0.19.0+rocm6.1",
+        "3.0.0",
+    )
+
+
+@pytest.mark.parametrize("hip", [None, "6.1"])
+def test_evaluator_environment_drops_the_host_rocm_stack_on_rocm(tmp_path, monkeypatch, hip):
+    import torch
+
+    from vllm_omni.benchmarks.realtime_video.eval import _evaluator_environment
+
+    monkeypatch.setattr(torch.version, "hip", hip)
+    host = {
+        "HIP_FORCE_DEV_KERNARG": "1",
+        "MIOPEN_DEBUG_CONV_GEMM": "0",
+        "ROCM_PATH": "/host/rocm",
+        "LD_LIBRARY_PATH": "/host/rocm/lib",
+        "PYTHONPATH": "/host/rocm/share/amd_smi",
+    }
+    for name, value in {**host, "HIP_VISIBLE_DEVICES": "3", "CUDA_VISIBLE_DEVICES": "0"}.items():
+        monkeypatch.setenv(name, value)
+    with _evaluator_environment(tmp_path):
+        for name in host:
+            assert (name in os.environ) is (hip is None)
+        assert os.environ["HIP_VISIBLE_DEVICES"] == "3" and os.environ["CUDA_VISIBLE_DEVICES"] == "0"
+    assert all(os.environ[name] == value for name, value in host.items())
 
 
 @pytest.mark.parametrize("cached", [False, True])
@@ -496,7 +587,7 @@ def test_ready_evaluator_is_never_resynced(tmp_path: Path, monkeypatch: pytest.M
     prepare._prepare_evaluators(root)
     assert sum(command[:3] == ["uv", "pip", "sync"] for command in calls) == 1
     assert sum(command[:3] == ["uv", "pip", "install"] for command in calls) == 1
-    (repository / "requirements/video-quality.txt").write_text("example==2\n")
+    prepare.evaluator_requirements(repository).write_text("example==2\n")
     with pytest.raises(RegressionError, match="fresh evaluator root"):
         prepare._prepare_evaluators(root)
     assert sum(command[:3] == ["uv", "pip", "sync"] for command in calls) == 1
@@ -637,12 +728,29 @@ def test_ready_evaluator_rejects_changed_opencv_without_reinstall(tmp_path, monk
     assert all(p.read_bytes() == value for p, value in original.items())
 
 
-@pytest.mark.parametrize("platform,cards", [("cuda", 2), ("npu", 4)])
+@pytest.mark.parametrize(("platform", "cards"), [("cuda", 2), ("npu", 4), ("rocm", 2)])
 def test_accuracy_and_perf_use_the_same_actual_device_topology(platform, cards):
-    import yaml
+    from vllm_omni.config.stage_config import _apply_platform_overrides, load_deploy_config
 
     profile = json.loads((ROOT / f"tests/e2e/accuracy/lingbot_world/configs/{platform}.json").read_text())
-    tests = json.loads((ROOT / "tests/dfx/perf/tests/test_lingbot_world_realtime.json").read_text())
+    directory = ROOT / "tests/dfx/perf/tests"
+    tests = json.loads((directory / "test_lingbot_world_realtime.json").read_text())
+    if platform == "cuda":
+        reference = tests[0]
+        tests = [test for test in tests if test["test_name"].endswith("_usp2_fast_clean_kv")]
+        (fast,) = tests
+        assert fast["test_name"] != reference["test_name"]
+        control = reference["benchmark_params"][0]
+        candidate = fast["benchmark_params"][0]
+        assert control["baseline"]["H100"] != candidate["baseline"]["H100"]
+        assert control["name"] != candidate["name"]
+        assert f"recipe={candidate['name']}" in candidate["metadata"]
+        assert reference["server_params"]["serve_args"]["deploy-config"] == STEPWISE_DEPLOY
+        assert reference["server_params"]["stage_overrides"] == {"0": {"lingbot_profile": "bf16_sp2"}}
+        excluded = {"baseline", "name", "metadata", "result_record"}
+        assert {k: v for k, v in candidate.items() if k not in excluded} == {
+            k: v for k, v in control.items() if k not in excluded
+        }
     entry = next(
         test
         for test in tests
@@ -650,12 +758,82 @@ def test_accuracy_and_perf_use_the_same_actual_device_topology(platform, cards):
             platform in mark.get("hardware_marks", {}).get("res", {}) for mark in test["mark"] if isinstance(mark, dict)
         )
     )
-    assert entry["server_params"]["serve_args"]["deploy-config"] == profile["deploy_config"]
+    assert f"deploy_config={STEPWISE_DEPLOY}" in entry["benchmark_params"][0]["metadata"]
+    assert entry["server_params"]["serve_args"]["deploy-config"] == profile["deploy_config"] == STEPWISE_DEPLOY
     assert profile["cards"] == profile["dies"] == profile.get("reserved_cards", cards) == cards
-    stage = yaml.safe_load((ROOT / profile["deploy_config"]).read_text())["stages"][0]
-    assert stage["devices"] == ",".join(map(str, range(cards)))
-    assert stage["parallel_config"]["sequence_parallel_size"] == cards
-    assert stage["parallel_config"]["ulysses_degree"] == cards
-    assert stage["parallel_config"]["tensor_parallel_size"] == stage["parallel_config"]["ring_degree"] == 1
-    assert stage["model_config"]["ar_diffusion_height"] == profile["height"] == 480
-    assert stage["model_config"]["ar_diffusion_width"] == profile["width"] == 832
+    args = server_arguments(profile)
+    assert args[args.index("--deploy-config") + 1] == str(ROOT / STEPWISE_DEPLOY)
+    overrides = json.loads(args[args.index("--stage-overrides") + 1])
+    assert (
+        overrides == entry["server_params"]["stage_overrides"] == {"0": {"lingbot_profile": profile["lingbot_profile"]}}
+    )
+    deploy = _apply_platform_overrides(
+        load_deploy_config(ROOT / STEPWISE_DEPLOY),
+        platform=platform,
+        cli_overrides={"stage_0_lingbot_profile": profile["lingbot_profile"]},
+    )
+    (stage,) = deploy.stages
+    (params,) = entry["benchmark_params"]
+    assert deploy.dtype == "bfloat16"
+    assert stage.devices == ",".join(map(str, range(cards)))
+    parallel = stage.engine_extras["parallel_config"]
+    assert parallel["sequence_parallel_size"] == parallel["ulysses_degree"] == cards
+    assert parallel["tensor_parallel_size"] == parallel["ring_degree"] == 1
+    model = stage.engine_extras["model_config"]
+    assert model["ar_diffusion_height"] == profile["height"] == params["realtime_video_height"] == 480
+    assert model["ar_diffusion_width"] == profile["width"] == params["realtime_video_width"] == 832
+    assert model.get("lingbot_sp_fast_path", False) is (platform == "cuda")
+
+
+@pytest.mark.parametrize(
+    ("key", "cards", "compares_limits"),
+    [("lingbot-npu-nightly-performance", 4, True), ("lingbot-npu-nightly-performance-a2-8npu", 8, False)],
+)
+def test_npu_nightly_perf_jobs_stage_only_the_eight_card_comparison(key, cards, compares_limits):
+    import shlex
+
+    import yaml
+
+    pipeline = yaml.safe_load((ROOT / ".buildkite/npu/test-npu-nightly.yml").read_text())
+    (step,) = [step for group in pipeline["steps"] for step in group.get("steps", []) if step.get("key") == key]
+    assert step["mirror_hardwares"] == f"a2b3_npu_{cards}"
+    assert step["artifact_paths"] == ["tests/dfx/perf/results/*.json"]
+    # Both jobs run the same perf config on the same image, so they watch the same sources.
+    assert step["source_file_dependencies"] == ["lingbot_world_perf", "ci_npu"]
+    assert step["depends_on"] == "image-build-a2"
+    assert not {"soft_fail", "continue_on_failure"} & step.keys()
+    assert not any(token in command for command in step["commands"] for token in ("set +e", "||", "; true"))
+    args = shlex.split(step["commands"][-1])
+    assert args[:4] == ["pytest", "-s", "-v", "tests/dfx/perf/scripts/run_benchmark.py"]
+    assert args[args.index("--test-config-file") + 1] == "tests/dfx/perf/tests/test_lingbot_world_realtime.json"
+    assert args[args.index("-m") + 1] == f"full_model and diffusion and npu and A2 and cards_{cards}"
+    assert ("--assert-baseline" in args) is compares_limits
+    assert "--require-baseline" not in args
+
+
+@pytest.mark.parametrize(
+    ("key", "cards", "selector"),
+    [
+        ("lingbot-cuda-nightly-performance", 2, "not clean_kv"),
+        ("lingbot-cuda-nightly-performance-2gpu-fast", 2, "usp2_fast_clean_kv"),
+        ("lingbot-cuda-nightly-performance-4gpu-fast", 4, "usp4_fast_clean_kv"),
+    ],
+)
+def test_cuda_nightly_perf_jobs_compare_limits_without_requiring_a_baseline(key, cards, selector):
+    """Every H100 LingBot perf job compares its limits; a missing baseline warns instead of failing."""
+    import shlex
+
+    import yaml
+
+    pipeline = yaml.safe_load((ROOT / ".buildkite/cuda/test-nightly.yml").read_text())
+    (step,) = [step for group in pipeline["steps"] for step in group.get("steps", []) if step.get("key") == key]
+    assert step["mirror_hardwares"] == f"h100_{cards}"
+    assert step["artifact_paths"] == ["tests/dfx/perf/results/*.json"]
+    assert not {"soft_fail", "continue_on_failure"} & step.keys()
+    args = shlex.split(step["commands"][-1])
+    assert args[:4] == ["pytest", "-s", "-v", "tests/dfx/perf/scripts/run_benchmark.py"]
+    assert args[args.index("--test-config-file") + 1] == "tests/dfx/perf/tests/test_lingbot_world_realtime.json"
+    assert args[args.index("-k") + 1] == selector
+    assert args[args.index("-m") + 1] == f"full_model and diffusion and cuda and H100 and cards_{cards}"
+    assert "--assert-baseline" in args
+    assert "--require-baseline" not in args
