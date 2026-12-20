@@ -593,7 +593,10 @@ curl -s http://localhost:8091/v1/videos \
   `latent_refine`, regenerate, latent-mask editing, `audio_mode=lock_source` or
   `--kv-isolate`, and FastH3 V2 and Preview weights refuse it, as they refuse
   timeline guides. With `continue_return_overlap`, the clip also starts with its
-  hidden overlap, so it returns both overlaps.
+  hidden overlap, so it returns both overlaps. Holding both ends does not make
+  the new frames continuous with the held tail: a clip regenerated with another
+  prompt, or with some few-step adapters even with the same prompt, can change
+  abruptly where the held tail starts.
 - The returned length is the requested length rounded to whole 17-frame groups
   (`124` requests return 119 frames), because the hidden overlap occupies the
   first `17n+5` frames of the sampled window.
