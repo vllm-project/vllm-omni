@@ -104,7 +104,8 @@ class FakeRunningCounter:
 async def test_restore_diffusion_step_preserves_output_and_binding(outcome):
     admitted, release = asyncio.Event(), asyncio.Event()
     draining, drained = asyncio.Event(), asyncio.Event()
-    request_queue, output_queue = asyncio.Queue(), asyncio.Queue()
+    request_queue: asyncio.Queue[EngineQueueMessage] = asyncio.Queue()
+    output_queue: asyncio.Queue[EngineQueueMessage] = asyncio.Queue()
     client = MagicMock(spec=InlineStageDiffusionClient)
     client.final_output = True
     client.stage_type = "diffusion"
@@ -4159,7 +4160,7 @@ async def test_stage_pool_abort_requests_logs_when_binding_is_missing(caplog) ->
 
 
 @pytest.mark.asyncio
-async def test_diffusion_snapshot_rpc_failure_reaches_caller(orchestrator_factory) -> None:
+async def test_diffusion_snapshot_rpc_failure_reaches_caller(orchestrator_factory, monkeypatch) -> None:
     async def worker_rpc(*, method, **kwargs):
         if method == "check_health":
             return True
@@ -4168,7 +4169,7 @@ async def test_diffusion_snapshot_rpc_failure_reaches_caller(orchestrator_factor
         raise ValueError("snapshot rejected")
 
     stage = FakeCollectiveRpcStageClient(stage_type="diffusion", final_output=True)
-    stage.collective_rpc_async = worker_rpc
+    monkeypatch.setattr(stage, "collective_rpc_async", worker_rpc)
     fixture = orchestrator_factory([stage])
     for method in (
         "export_step_requests",

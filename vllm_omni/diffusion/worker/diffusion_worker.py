@@ -503,9 +503,6 @@ class DiffusionWorker:
         self._sleep_saved_buffers: dict[str, torch.Tensor] = {}
         self._owns_sleep_pool = False
         self.lora_manager: DiffusionLoRAManager | None = None
-        # Worker-side cache of the LoRA selection per scheduled
-        # request id. Used by step mode to recover LoRA identity for cached
-        # requests, which only carry their request_id in subsequent ticks.
         self._step_lora_state: dict[str, _StepLoRAState] = {}
         self._shutdown_complete = False
         self.stage_id = getattr(od_config, "stage_id", 0)
@@ -1518,7 +1515,9 @@ class DiffusionWorker:
         if not dist.is_available() or not dist.is_initialized():
             return [local_snapshot]
 
-        snapshots = [{} for _ in range(dist.get_world_size())] if self.rank == 0 else None
+        snapshots: list[dict[str, bytes]] | None = (
+            [{} for _ in range(dist.get_world_size())] if self.rank == 0 else None
+        )
         dist.gather_object(local_snapshot, snapshots, dst=0, group=get_world_group().cpu_group)
         return snapshots or []
 
@@ -1534,8 +1533,8 @@ class DiffusionWorker:
         """Restore rank-local state, rolling back this operation if any rank fails."""
         runner = self.model_runner
         assert runner is not None, "Model runner not initialized"
-        restored = []
-        restored_lora = {}
+        restored: list[str] = []
+        restored_lora: dict[str, _StepLoRAState] = {}
 
         def restore_rank():
             world_size = dist.get_world_size() if dist.is_initialized() else 1

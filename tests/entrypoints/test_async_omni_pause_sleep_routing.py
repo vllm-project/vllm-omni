@@ -14,6 +14,7 @@ from vllm.renderers import BaseRenderer
 from vllm.v1.engine.input_processor import InputProcessor
 
 from vllm_omni.diffusion.data import CuMemTag, OmniACK
+from vllm_omni.engine.async_engine_utils import ABORT_TIMEOUT_S
 from vllm_omni.engine.messages import AddCompanionRequestMessage, ErrorMessage
 from vllm_omni.entrypoints.async_omni import CACHE_RESET_TIMEOUT_S, AsyncOmni
 from vllm_omni.outputs import OmniRequestOutput
@@ -722,8 +723,7 @@ async def test_restore_diffusion_streaming_owns_only_accepted_requests(outcome):
     assert submitted.is_set() == (outcome != "not_paused")
     assert not omni.request_states and not omni._admitting
     if outcome in ("timeout", "cancel", "unconsumed"):
-        assert omni._abort.await_args.args == (["inner"],)
-        assert omni._abort.await_count == 1
+        omni._abort.assert_awaited_once_with(["inner"], timeout=ABORT_TIMEOUT_S)
     else:
         omni._abort.assert_not_awaited()
 

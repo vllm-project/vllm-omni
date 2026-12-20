@@ -163,9 +163,6 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
         # sleep uses _paused as a temporary admission gate and clears it
         # on wake so sleep → wake → generate keeps working.
         self._hold_admission_until_resume: bool = False
-        # Stages whose scheduler pause_generation closed (AR in any mode,
-        # diffusion with keep or step-boundary pause); admission stays closed until
-        # resume_generation has reopened all of them.
         self._paused_stage_ids: set[int] = set()
         self._sleeping_tags: set[str] = set()
         self._stage_sleeping_tags: dict[int, set[str]] = {}
@@ -285,7 +282,7 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
     async def _idle_switch(self, *, wake: bool, timer: asyncio.TimerHandle | None = None) -> None:
         started = time.monotonic()
         try:
-            async with asyncio.timeout(_idle_control_timeout_s()):
+            async with asyncio.timeout(_idle_control_timeout_s()):  # type: ignore[attr-defined]
                 self._check_idle_available()
                 if wake:
                     await self.wake_up()
@@ -678,8 +675,6 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
                         hold_admission=False,
                     )
                 except (asyncio.CancelledError, TimeoutError):
-                    # The stage may have accepted the restore just as the
-                    # caller started cancelling the acknowledgement.
                     submitted = True
                     raise
                 submitted = True
@@ -1465,11 +1460,9 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
             if mode == "abort":
                 self._cancel_pending_submits()
             if mode == "step_boundary" and self._admitting:
-                # A generate that already passed the gate must finish its
-                # submission before the scheduler acknowledges the pause.
                 wait_budget = timeout if timeout is not None else ABORT_TIMEOUT_S
                 started = time.monotonic()
-                async with asyncio.timeout(wait_budget):
+                async with asyncio.timeout(wait_budget):  # type: ignore[attr-defined]
                     await self._pause_cond.wait_for(lambda: self._admitting == 0)
                 if timeout is not None:
                     timeout = max(0.0, timeout - (time.monotonic() - started))
@@ -1477,7 +1470,6 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
         # Recorded before the RPCs so a failed or cancelled pause can still
         # be undone with an explicit resume_generation.
         self._paused_stage_ids.update(ar_stage_ids, diffusion_stage_ids)
-        timeout_kwargs = {"timeout": timeout} if timeout is not None else {}
         if ar_stage_ids:
             logger.info(
                 "[%s] Pausing AR stage(s) %s via EngineCore.pause_scheduler(mode=%s)",
@@ -1491,7 +1483,7 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
                 "pause_scheduler",
                 stage_ids=ar_stage_ids,
                 kwargs={"mode": mode, "clear_cache": clear_cache},
-                **timeout_kwargs,
+                timeout=timeout,
             )
         if diffusion_stage_ids:
             logger.info(
@@ -1504,7 +1496,7 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
                 "pause_scheduler",
                 stage_ids=diffusion_stage_ids,
                 kwargs={"mode": mode},
-                **timeout_kwargs,
+                timeout=timeout,
             )
 
         # Frontend / sender-side cache clear (P0). EngineCore.pause_scheduler
@@ -1516,15 +1508,14 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
         """Resume generation after :meth:`pause_generation`."""
         self._check_idle_lifecycle()
         ar_stage_ids, diffusion_stage_ids = self._split_stage_ids_by_type(stage_ids)
-        timeout_kwargs = {"timeout": timeout} if timeout is not None else {}
         if ar_stage_ids:
             logger.info("[%s] Resuming AR stage(s) %s via EngineCore", self._name, ar_stage_ids)
-            await self._engine_core_rpc("resume_scheduler", stage_ids=ar_stage_ids, **timeout_kwargs)
+            await self._engine_core_rpc("resume_scheduler", stage_ids=ar_stage_ids, timeout=timeout)
             self._paused_stage_ids.difference_update(ar_stage_ids)
         diffusion_stage_ids = [sid for sid in diffusion_stage_ids if sid in self._paused_stage_ids]
         if diffusion_stage_ids:
             logger.info("[%s] Resuming diffusion stage(s) %s via DiffusionEngine", self._name, diffusion_stage_ids)
-            await self._engine_core_rpc("resume_scheduler", stage_ids=diffusion_stage_ids, **timeout_kwargs)
+            await self._engine_core_rpc("resume_scheduler", stage_ids=diffusion_stage_ids, timeout=timeout)
             self._paused_stage_ids.difference_update(diffusion_stage_ids)
 
         if self._paused_stage_ids:

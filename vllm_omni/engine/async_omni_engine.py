@@ -1009,7 +1009,7 @@ class AsyncOmniEngine(OmniEngineBase):
     ) -> None:
         staged: concurrent.futures.Future[None] = concurrent.futures.Future()
         try:
-            async with asyncio.timeout(timeout):
+            async with asyncio.timeout(timeout):  # type: ignore[attr-defined]
                 await self._put_request_queue(
                     RestoreDiffusionStepMessage(
                         request_id=request_id,

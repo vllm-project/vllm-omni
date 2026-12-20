@@ -35,6 +35,7 @@ from vllm_omni.lora.binding import (
     from_layer,
     moe_lora_kernel_requires_context,
     normalize_target_modules,
+    select_linear_lora_wrapper,
 )
 from vllm_omni.lora.capability import MergedLoRASpec, resolve_merged_lora_spec
 from vllm_omni.lora.merged_weights import MergedLinearWeights
@@ -1083,20 +1084,27 @@ class LoRAManager:
         self._validate_adapter_targets(peft_helper)
         previous_rank = self._max_lora_rank
         installed: list[tuple[str, nn.Module, str]] = []
-        # Reject unbound snapshots before touching live wrappers or buffers.
+        targets = self._iter_lora_targets(peft_helper)
         if snapshot is not None:
-            max_rank = max(previous_rank, self._get_smallest_valid_max_rank(peft_helper.r))
-            staged = list(self._build_lora_layers(peft_helper, self._buffer_lora_config(max_rank)))
-            self._validate_snapshot_targets(
-                snapshot,
-                self._lora_modules | {name: layer for _, _, name, layer in staged},
-            )
+            pending = list(targets)
+            self._validate_snapshot_targets(snapshot, pending)
+            targets = iter(pending)
         try:
             self._ensure_max_lora_rank(peft_helper.r)
-            layers = (
-                staged if snapshot is not None else self._build_lora_layers(peft_helper, self._buffer_lora_config())
-            )
-            for component, module_name, full_module_name, layer in layers:
+            config = self._buffer_lora_config()
+            for component, module_name, full_module_name, module, packed in targets:
+                layer = from_layer(
+                    layer=module,
+                    max_loras=1,
+                    lora_config=config,
+                    packed_modules_list=packed,
+                    model_config=None,
+                    max_num_batched_tokens=self._max_num_batched_tokens,
+                )
+                if layer is module or not isinstance(layer, BaseLayerWithLoRA):
+                    if snapshot is not None:
+                        raise ValueError(f"Cannot install runtime LoRA target {full_module_name}")
+                    continue
                 set_buffer_device = getattr(layer, "_set_diffusion_lora_buffer_device", None)
                 if callable(set_buffer_device):
                     set_buffer_device(self._resident_lora_device)
@@ -1116,10 +1124,8 @@ class LoRAManager:
                 invalidate_denoise_graphs("LoRA layer installation failed")
             raise
 
-    def _build_lora_layers(
-        self, peft_helper: PEFTHelper, lora_config: LoRAConfig
-    ) -> Iterator[tuple[nn.Module, str, str, BaseLayerWithLoRA]]:
-        """Build wrappers for target modules that do not already have one."""
+    def _iter_lora_targets(self, peft_helper: PEFTHelper) -> Iterator[tuple[nn.Module, str, str, nn.Module, list[str]]]:
+        """Find matching unwrapped modules without allocating buffers or installing hooks."""
         _matches_target, is_filtered = build_target_module_matcher(
             getattr(peft_helper, "target_modules", None),
             allow_none=self.lora_application != "merged",
@@ -1198,17 +1204,7 @@ class LoRAManager:
                         getattr(module, "quant_method", None), UnquantizedLinearMethod
                     ):
                         raise ValueError(f"Merged LoRA requires unquantized linear layers: {full_module_name}")
-                lora_layer = from_layer(
-                    layer=module,
-                    max_loras=1,
-                    lora_config=lora_config,
-                    packed_modules_list=packed_modules_list,
-                    model_config=None,
-                    max_num_batched_tokens=self._max_num_batched_tokens,
-                )
-
-                if lora_layer is not module and isinstance(lora_layer, BaseLayerWithLoRA):
-                    yield component, module_name, full_module_name, lora_layer
+                yield component, module_name, full_module_name, module, packed_modules_list
 
     def _ensure_moe_lora_context(self) -> None:
         """Wrap MoE runners and publish mapping before the first forward.
@@ -1405,12 +1401,11 @@ class LoRAManager:
 
     @staticmethod
     def _validate_factor_shapes(
-        layer: BaseLayerWithLoRA,
+        base: nn.Module,
         weights: LoRALayerWeights | PackedLoRALayerWeights,
         slice_index: int | None = None,
     ) -> None:
         """Reject malformed global factors before slot copying can pad them."""
-        base = layer.base_layer
         if isinstance(base, QKVParallelLinear):
             output_sizes = [
                 base.total_num_heads * base.head_size,
@@ -1442,6 +1437,14 @@ class LoRAManager:
             ):
                 raise ValueError(f"LoRA factor shapes require A[rank, {base.input_size}] and B[{rows}, rank]")
 
+    def _packed_lora_weights(self, model: LoRAModel, name: str, slices: int) -> list[LoRALayerWeights | None]:
+        prefix, _, suffix = name.rpartition(".")
+        result: list[LoRALayerWeights | None] = []
+        for sub in self._get_packed_sublayer_suffixes(suffix, slices) or ():
+            weights = self._get_lora_weights(model, f"{prefix}.{sub}" if prefix else sub)
+            result.append(None if isinstance(weights, PackedLoRALayerWeights) else weights)
+        return result
+
     def _bind_adapter_weights(self, lora_model: LoRAModel, scale: float) -> None:
         binding_validator = (
             self._merged_spec.validate_binding
@@ -1462,7 +1465,7 @@ class LoRAManager:
         for full_module_name, lora_layer in self._lora_modules.items():
             lora_weights = self._get_lora_weights(lora_model, full_module_name)
             if self.lora_application == "merged" and lora_weights is not None:
-                self._validate_factor_shapes(lora_layer, lora_weights)
+                self._validate_factor_shapes(lora_layer.base_layer, lora_weights)
                 scaling = (
                     lora_weights.scaling
                     if isinstance(lora_weights, PackedLoRALayerWeights)
@@ -1482,25 +1485,8 @@ class LoRAManager:
             if lora_weights is None:
                 n_slices = getattr(lora_layer, "n_slices", 1)
                 if n_slices > 1:
-                    prefix, _, packed_suffix = full_module_name.rpartition(".")
-                    sub_suffixes = self._get_packed_sublayer_suffixes(packed_suffix, n_slices)
-                    if sub_suffixes is None:
-                        lora_layer.reset_lora(0)
-                        continue
-
-                    sub_loras: list[LoRALayerWeights | None] = []
-                    any_found = False
-                    for sub_suffix in sub_suffixes:
-                        sub_full_name = f"{prefix}.{sub_suffix}" if prefix else sub_suffix
-                        sub_lora = self._get_lora_weights(lora_model, sub_full_name)
-                        if sub_lora is not None:
-                            any_found = True
-                            # Packed layers expect plain (non-packed) subloras.
-                            if isinstance(sub_lora, PackedLoRALayerWeights):
-                                sub_lora = None
-                        sub_loras.append(sub_lora if isinstance(sub_lora, LoRALayerWeights) else None)
-
-                    if not any_found:
+                    sub_loras = self._packed_lora_weights(lora_model, full_module_name, n_slices)
+                    if not any(sub is not None for sub in sub_loras):
                         lora_layer.reset_lora(0)
                         continue
 
@@ -1512,7 +1498,7 @@ class LoRAManager:
                             lora_b_list.append(None)
                             continue
                         if self.lora_application == "merged":
-                            self._validate_factor_shapes(lora_layer, sub_lora, slice_index)
+                            self._validate_factor_shapes(lora_layer.base_layer, sub_lora, slice_index)
                         lora_a_list.append(sub_lora.lora_a)
                         lora_b_list.append(sub_lora.lora_b * binding_scale)
 
@@ -1525,9 +1511,8 @@ class LoRAManager:
                         if sub_lora is not None:
                             _record_bound(sub_lora)
                     logger.debug(
-                        "Activated packed LoRA for %s via submodules=%s (scale=%.2f)",
+                        "Activated packed LoRA for %s via submodules (scale=%.2f)",
                         full_module_name,
-                        sub_suffixes,
                         scale,
                     )
                 else:
@@ -2010,36 +1995,54 @@ class LoRAManager:
             self.max_cached_adapters,
         )
 
-    def _validate_snapshot_targets(self, lora_model: LoRAModel, layers: dict[str, BaseLayerWithLoRA]) -> None:
-        from vllm.lora.layers.fused_moe import FusedMoEWithLoRA
+    def _validate_snapshot_targets(
+        self,
+        lora_model: LoRAModel,
+        pending: list[tuple[nn.Module, str, str, nn.Module, list[str]]],
+    ) -> None:
+        from vllm.model_executor.layers.fused_moe import MoERunner
+
+        config = self._buffer_lora_config(max(self._max_lora_rank, self._get_smallest_valid_max_rank(lora_model.rank)))
+        layers = {name: (layer.base_layer, getattr(layer, "n_slices", 1)) for name, layer in self._lora_modules.items()}
+        for _, _, name, module, packed in pending:
+            if not isinstance(module, MoERunner) and not callable(getattr(module, "_create_omni_lora_layer", None)):
+                if select_linear_lora_wrapper(module, config, packed) is None:
+                    raise ValueError(f"Unsupported runtime LoRA target {name}")
+            layers[name] = (module, len(module.output_sizes) if len(packed) > 1 else 1)
 
         unbound = set(lora_model.loras)
-        for name, layer in layers.items():
-            if isinstance(layer, FusedMoEWithLoRA):
-                for target in _moe_lora_target_names(name, layer.base_layer):
+        for name, (base, slices) in layers.items():
+            if isinstance(base, MoERunner):
+                for target in _moe_lora_target_names(name, base):
                     weights = self._get_lora_weights(lora_model, target)
-                    if weights is not None:
-                        unbound.discard(weights.module_name)
+                    if weights is None:
+                        continue
+                    if weights.scaling != 1:
+                        raise ValueError(f"MoE LoRA projection {target} requires scaling folded into B")
+                    cfg = base.moe_config
+                    hidden = getattr(cfg, "hidden_dim_unpadded", None) or cfg.hidden_dim
+                    intermediate = getattr(cfg, "intermediate_size_per_partition_unpadded", None)
+                    width = intermediate * cfg.moe_parallel_config.tp_size if intermediate else cfg.intermediate_size
+                    inputs, outputs = (width, hidden) if target.endswith("down_proj") else (hidden, width)
+                    if weights.lora_a.shape[1] != inputs or weights.lora_b.shape[0] != outputs:
+                        raise ValueError(f"Invalid runtime LoRA factor shapes for {target}")
+                    unbound.discard(weights.module_name)
                 continue
 
-            slices = getattr(layer, "n_slices", 1)
             weights = self._get_lora_weights(lora_model, name)
             if weights is not None:
                 if self._scale_in_epilogue and slices != 1:
                     raise ValueError("Epilogue-scaled LoRA requires one fused A/B pair per layer")
-                self._validate_factor_shapes(layer, weights)
+                self._validate_factor_shapes(base, weights)
                 unbound.discard(weights.module_name)
-                continue
-
-            if slices > 1:
-                prefix, _, suffix = name.rpartition(".")
-                for index, sub in enumerate(self._get_packed_sublayer_suffixes(suffix, slices) or ()):
-                    weights = self._get_lora_weights(lora_model, f"{prefix}.{sub}" if prefix else sub)
-                    if weights is not None:
-                        if weights.scaling != 1:
-                            raise ValueError("Packed runtime LoRA snapshots require baked-in scaling")
-                        self._validate_factor_shapes(layer, weights, index)
-                        unbound.discard(weights.module_name)
+            elif slices > 1:
+                for index, sub in enumerate(self._packed_lora_weights(lora_model, name, slices)):
+                    if sub is None:
+                        continue
+                    if sub.scaling != 1:
+                        raise ValueError(f"Packed LoRA sublayer {sub.module_name} requires scaling folded into B")
+                    self._validate_factor_shapes(base, sub, index)
+                    unbound.discard(sub.module_name)
 
         if not lora_model.loras or unbound:
             raise ValueError(f"Runtime adapter snapshot has unbound modules: {sorted(unbound)}")
@@ -2129,12 +2132,12 @@ class LoRAManager:
     def installed_runtime_adapter(self, adapter_id: int | None) -> LoRAModel | None:
         """Resolve the current adapter without loading or activating one."""
         if self.lora_application != "runtime" or self._fixed_adapter or adapter_id in self._merged_adapters:
-            raise ValueError("Step snapshots support ordinary runtime LoRA only")
+            raise ValueError("Only ordinary runtime LoRA adapters support snapshots")
         if adapter_id is None:
             return None
         model = self._registered_adapters.get(adapter_id)
         if model is None:
-            raise ValueError(f"Step snapshot requires installed LoRA adapter {adapter_id}")
+            raise ValueError(f"Runtime LoRA snapshot requires installed adapter {adapter_id}")
         return model
 
     def runtime_adapter_fingerprint(self, adapter_id: int | None) -> bytes:
@@ -2147,7 +2150,7 @@ class LoRAManager:
     @staticmethod
     def _fingerprint_runtime_adapter(model: LoRAModel) -> bytes:
         if not model.loras or model.modules_to_save:
-            raise ValueError("Step snapshots require an A/B-only runtime LoRA adapter")
+            raise ValueError("Runtime LoRA snapshots require A/B factors only")
 
         digest = hashlib.sha256(b"vllm-omni-runtime-lora-v1")
         for name, weights in sorted(model.loras.items()):
@@ -2195,10 +2198,9 @@ class LoRAManager:
         self.installed_runtime_adapter(None)
         if not 0 < len(payload) <= max_bytes:
             raise ValueError("Runtime adapter snapshot exceeds its byte budget")
-        snapshot = msgspec.msgpack.decode(payload, type=_RuntimeAdapterSnapshot)
+        snapshot: _RuntimeAdapterSnapshot = msgspec.msgpack.decode(payload, type=_RuntimeAdapterSnapshot)
         if snapshot.format != "runtime-lora-v1" or snapshot.adapter_id <= 0 or snapshot.rank <= 0:
             raise ValueError("Invalid runtime adapter snapshot metadata")
-        # Reject unsupported ranks before registration can evict a loaded adapter.
         self._get_smallest_valid_max_rank(snapshot.rank)
         if snapshot.adapter_id in self._registered_adapters:
             if self.runtime_adapter_fingerprint(snapshot.adapter_id) == snapshot.fingerprint:
@@ -2206,8 +2208,18 @@ class LoRAManager:
                 return True
             raise ValueError(f"A different runtime adapter is already installed under ID {snapshot.adapter_id}")
 
+        factors = OmniMsgpackDecoder().decode(snapshot.factors)
+        if not isinstance(factors, dict):
+            raise ValueError("Invalid runtime LoRA factor payload")
         loras = {}
-        for name, (rank, alpha, scale, a, b) in OmniMsgpackDecoder().decode(snapshot.factors).items():
+        for name, entry in factors.items():
+            if not isinstance(name, str) or not name or not isinstance(entry, (list, tuple)) or len(entry) != 5:
+                raise ValueError("Invalid runtime LoRA factor entry")
+            rank, alpha, scale, a, b = entry
+            if not isinstance(a, torch.Tensor) or not isinstance(b, torch.Tensor):
+                raise ValueError(f"Runtime LoRA factors for {name!r} must be tensors")
+            if type(rank) is not int or type(alpha) not in (int, float) or type(scale) not in (int, float):
+                raise ValueError(f"Invalid runtime LoRA factor metadata for {name!r}")
             if a.dtype != self.dtype or b.dtype != self.dtype or a.ndim != 2 or b.ndim != 2:
                 raise ValueError(f"Runtime adapter factors for {name!r} do not match the engine dtype or layout")
             if not 0 < rank <= snapshot.rank or a.shape[0] != rank or b.shape[1] != rank:
@@ -2220,7 +2232,7 @@ class LoRAManager:
             raise ValueError("Runtime adapter snapshot fingerprint does not match its factors")
         self._register_runtime_adapter(
             model,
-            PEFTHelper(r=model.rank, lora_alpha=model.rank, target_modules=list(loras)),
+            PEFTHelper.from_dict({"r": model.rank, "lora_alpha": model.rank, "target_modules": list(loras)}),
             validate_snapshot_targets=True,
         )
         return True

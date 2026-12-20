@@ -955,7 +955,7 @@ async def test_step_boundary_pause_publishes_step_progress_before_snapshot_rpc()
 
     first_step = threading.Event()
     advance = threading.Event()
-    steps = []
+    steps: list[int] = []
 
     def execute(output):
         request_id = output.scheduled_request_ids[0]

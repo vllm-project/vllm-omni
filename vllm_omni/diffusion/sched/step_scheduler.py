@@ -144,14 +144,12 @@ class StepScheduler(BaseScheduler):
         return True
 
     def add_restore_request(self, request: OmniDiffusionRequest) -> str:
-        """Reserve scheduler ownership without scheduling a first encode."""
+        """Reserve a fresh or retried ID without scheduling another encode."""
         if not request.sampling_params.step_index or not request.use_step_execution:
             raise ValueError("A staged step restore requires a nonzero step index and step execution")
         if request.diffusion_kv_requests or request.mixfusion_info or request.sampling_params.streaming_buffer_seconds:
             raise ValueError("A staged step restore does not support KV, streaming or MixFusion requests")
         request_id = self.add_request(request)
-        # A retry may reuse an ID whose previous execution was already retired
-        # while paused. Its leftover cleanup marker must not reach the new state.
         self._finished_req_ids.discard(request_id)
         self._request_states[request_id].status = DiffusionRequestStatus.AWAITING_RESTORE
         return request_id
@@ -164,7 +162,7 @@ class StepScheduler(BaseScheduler):
         return [request_id for request_id in self._running if self._request_progress[request_id].current_step > 0]
 
     def mark_step_state_releasing(self, request_ids: list[str]) -> None:
-        """Block rescheduling before workers can drop the request state."""
+        """Keep requests parked even if the worker release acknowledgement is lost."""
         for request_id in reversed(request_ids):
             state = self._request_states[request_id]
             if state.status == DiffusionRequestStatus.RUNNING:

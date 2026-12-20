@@ -134,12 +134,22 @@ def test_lora_manager_supported_modules_are_stable_with_wrapped_layers(monkeypat
     assert "base_layer" not in manager._supported_lora_modules
 
 
+def _snapshot_linear():
+    from vllm.model_executor.layers.linear import ReplicatedLinear
+
+    layer = ReplicatedLinear.__new__(ReplicatedLinear)
+    torch.nn.Module.__init__(layer)
+    layer.input_size = layer.output_size = 4
+    return layer
+
+
 @pytest.mark.parametrize("rank", [1, 2])
 def test_runtime_adapter_round_trip_preserves_installed_factors(monkeypatch, rank):
     import vllm_omni.lora.manager as manager_mod
 
     monkeypatch.setattr(manager_mod, "BaseLayerWithLoRA", _DummyBaseLayerWithLoRA)
-    monkeypatch.setattr(manager_mod, "from_layer", lambda *, layer, **_: _DummyBaseLayerWithLoRA(layer))
+    make_wrapper = Mock(side_effect=lambda *, layer, **_: _DummyBaseLayerWithLoRA(layer))
+    monkeypatch.setattr(manager_mod, "from_layer", make_wrapper)
     monkeypatch.setattr(manager_mod, "replace_submodule", fake_replace_submodule)
     source, target = (
         DiffusionLoRAManager(
@@ -150,8 +160,7 @@ def test_runtime_adapter_round_trip_preserves_installed_factors(monkeypatch, ran
         )
         for _ in range(2)
     )
-    for manager in (source, target):
-        manager.pipeline.transformer.foo.input_size = manager.pipeline.transformer.foo.output_size = 4
+    target.pipeline.transformer.foo = _snapshot_linear()
     weights = LoRALayerWeights(
         "transformer.foo",
         rank=rank,
@@ -181,16 +190,18 @@ def test_runtime_adapter_round_trip_preserves_installed_factors(monkeypatch, ran
     assert type(actual.scaling) is type(weights.scaling)
     torch.testing.assert_close(actual.lora_a, weights.lora_a, rtol=0, atol=0)
     torch.testing.assert_close(actual.lora_b, weights.lora_b, rtol=0, atol=0)
+    target._activate_adapter(7, 1.0)
+    ((bound_a, bound_b),) = target.pipeline.transformer.foo.set_calls
+    torch.testing.assert_close(bound_a, weights.lora_a, rtol=0, atol=0)
+    torch.testing.assert_close(bound_b, weights.lora_b, rtol=0, atol=0)
     actual.lora_b.add_(1)
     changed = target.runtime_adapter_fingerprint(7)
     with pytest.raises(ValueError, match="already installed"):
         target.restore_runtime_adapter(payload, max_bytes=4096)
     assert target.runtime_adapter_fingerprint(7) == changed
 
-    # A valid target plus an absent path must not grow the live rank, wrap
-    # the new target, or replace the active adapter in a full cache.
-    new_layer = target.pipeline.transformer.bar = _FakeLinearBase()
-    new_layer.input_size = new_layer.output_size = 4
+    make_wrapper.reset_mock()
+    new_layer = target.pipeline.transformer.bar = _snapshot_linear()
     max_rank = target._max_lora_rank
     rank = max_rank + 1
     names = ("transformer.bar", "transformer.blocks.1.foo")
@@ -201,7 +212,6 @@ def test_runtime_adapter_round_trip_preserves_installed_factors(monkeypatch, ran
         for name in names
     }
     source._registered_adapters[8] = LoRAModel(8, rank, factors)
-    target._activate_adapter(7, 1.0)
     with pytest.raises(ValueError, match="unbound modules"):
         target.restore_runtime_adapter(source.export_runtime_adapter(8, max_bytes=4096), max_bytes=4096)
     assert target.list_adapters() == [7]
@@ -233,6 +243,7 @@ def test_runtime_adapter_round_trip_preserves_installed_factors(monkeypatch, ran
         assert target._max_lora_rank == max_rank
         assert target.pipeline.transformer.bar is new_layer
 
+    make_wrapper.assert_not_called()
     target.max_cached_adapters = 2
     assert target.restore_runtime_adapter(
         manager_mod.msgspec.msgpack.encode(
@@ -243,6 +254,95 @@ def test_runtime_adapter_round_trip_preserves_installed_factors(monkeypatch, ran
     assert target.restore_runtime_adapter(target.export_runtime_adapter(7, max_bytes=4096), max_bytes=4096)
     target._evict_for_new_adapter()
     assert target.list_adapters() == [7]
+
+
+@pytest.mark.parametrize("factors", [[], {"foo": 0}, {"foo": [1, 1, 1, None, False]}])
+def test_restore_rejects_malformed_factors(factors):
+    import msgspec
+
+    from vllm_omni.lora.manager import _RuntimeAdapterSnapshot
+
+    target = DiffusionLoRAManager(_DummyPipeline(), torch.device("cpu"), torch.float32)
+    snapshot = _RuntimeAdapterSnapshot(7, 1, b"", msgspec.msgpack.encode(factors))
+    with pytest.raises(ValueError, match="factor"):
+        target.restore_runtime_adapter(msgspec.msgpack.encode(snapshot), max_bytes=4096)
+    assert not target.list_adapters()
+
+
+def test_restore_packed_projection_binds_slices_and_checks_scaling(monkeypatch):
+    from vllm.model_executor.layers.linear import MergedColumnParallelLinear
+
+    import vllm_omni.lora.manager as manager_mod
+
+    pipeline = torch.nn.Module()
+    pipeline.transformer = torch.nn.Module()
+    layer = MergedColumnParallelLinear.__new__(MergedColumnParallelLinear)
+    torch.nn.Module.__init__(layer)
+    layer.input_size, layer.output_sizes, layer.tp_size = 4, [2, 3], 1
+    pipeline.transformer.gate_up = layer
+    pipeline.stacked_params_mapping = [("gate_up", "gate"), ("gate_up", "up")]
+    source = DiffusionLoRAManager(_DummyPipeline(), torch.device("cpu"), torch.float32)
+    target = DiffusionLoRAManager(pipeline, torch.device("cpu"), torch.float32)
+    wrapper = _DummyBaseLayerWithLoRA(layer)
+    wrapper.n_slices = 2
+    factory = Mock(return_value=wrapper)
+    monkeypatch.setattr(manager_mod, "from_layer", factory)
+    monkeypatch.setattr(manager_mod, "BaseLayerWithLoRA", _DummyBaseLayerWithLoRA)
+
+    def restore(modules):
+        source._registered_adapters[7] = _make_unoptimized_lora_model(7, modules)
+        return target.restore_runtime_adapter(source.export_runtime_adapter(7, max_bytes=4096), max_bytes=4096)
+
+    a = torch.ones(1, 4)
+    gate, up = torch.ones(2, 1), torch.ones(3, 1) * 2
+    with pytest.raises(ValueError, match="factor shapes"):
+        restore({"transformer.up": (1, a, gate)})
+    target._scale_in_epilogue = True
+    with pytest.raises(ValueError, match="scaling"):
+        restore({"transformer.gate": (2, a, gate)})
+    with pytest.raises(ValueError, match="one fused"):
+        restore({"transformer.gate_up": (1, a, torch.cat([gate, up]))})
+    factory.assert_not_called()
+    target._scale_in_epilogue = False
+    assert restore({"transformer.up": (1, a * 2, up), "transformer.gate": (1, a, gate)})
+    target._activate_adapter(7, 0.5)
+    ((bound_a, bound_b),) = wrapper.set_calls
+    torch.testing.assert_close(bound_a, [a, a * 2])
+    torch.testing.assert_close(bound_b, [gate * 0.5, up * 0.5])
+
+
+def test_rejected_snapshot_does_not_wrap_deferred_moe(monkeypatch):
+    import vllm.model_executor.layers.fused_moe as moe
+
+    import vllm_omni.lora.manager as manager_mod
+
+    class Runner(torch.nn.Module):
+        moe_config = SimpleNamespace(num_experts=2, hidden_dim=4, intermediate_size=8)
+
+    monkeypatch.setattr(moe, "MoERunner", Runner)
+    pipeline = _DummyPipeline()
+    pipeline.transformer.experts = Runner()
+    pipeline.diffusion_lora_defer_moe_wrap = True
+    target = DiffusionLoRAManager(pipeline, torch.device("cpu"), torch.float32, max_num_batched_tokens=8)
+    source = DiffusionLoRAManager(_DummyPipeline(), torch.device("cpu"), torch.float32)
+    factory = Mock(side_effect=lambda *, layer, **_: _DummyBaseLayerWithLoRA(layer))
+    monkeypatch.setattr(manager_mod, "BaseLayerWithLoRA", _DummyBaseLayerWithLoRA)
+    monkeypatch.setattr(manager_mod, "from_layer", factory)
+    name = "transformer.experts.1.gate_proj"
+    factors = (torch.ones(1, 4), torch.ones(8, 1))
+
+    def restore(modules):
+        source._registered_adapters[7] = _make_lora_model(7, modules)
+        return target.restore_runtime_adapter(source.export_runtime_adapter(7, max_bytes=4096), max_bytes=4096)
+
+    with pytest.raises(ValueError, match="unbound modules"):
+        restore({name: factors, "transformer.missing": factors})
+    with pytest.raises(ValueError, match="factor shapes"):
+        restore({"transformer.experts.1.down_proj": factors})
+    factory.assert_not_called()
+    assert isinstance(pipeline.transformer.experts, Runner)
+    assert restore({name: factors})
+    factory.assert_called_once()
 
 
 def test_lora_manager_replace_layers_does_not_rewrap_base_layer(monkeypatch):

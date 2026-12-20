@@ -514,7 +514,6 @@ class DiffusionEngine:
             else:
                 self._request_cancellations = RequestCancellationRegistry()
         self._rpc_queue: queue.Queue[_RpcTask] = queue.Queue()
-        # pause_scheduler: no new batch is scheduled while set.
         self._scheduling_paused = False
         self._streaming_playback = {}
         self._request_chunk_states: dict[str, RequestStreamState] = {}
@@ -1262,7 +1261,7 @@ class DiffusionEngine:
                     unique_reply_rank=task.unique_reply_rank,
                 )
                 if task.method == "restore_step_requests":
-                    assert isinstance(self.scheduler, StepScheduler)
+                    assert isinstance(self.scheduler, StepScheduler) and kwargs is not None
                     with self._cv:
                         if not fut.set_running_or_notify_cancel():
                             return
@@ -1330,8 +1329,6 @@ class DiffusionEngine:
                 if state is None or state.status not in statuses or not state.req.sampling_params.step_index:
                     raise ValueError(f"Step-state RPC requires a started request in the expected state: {request_id!r}")
             if task.method == "release_step_requests":
-                # An ACK can be lost after workers relinquish their state.
-                # Leave the request parked until restore or abort in that case.
                 scheduler.mark_step_state_releasing(request_ids)
         return kwargs
 
@@ -1356,8 +1353,7 @@ class DiffusionEngine:
         return kwargs
 
     def _flush_step_restore_abort(self, state: SchedulerRequestState) -> None:
-        # An RPC can be picked up before the next abort-queue drain. Acknowledge
-        # only after the workers released the state and the ID can be reused.
+        """Drain aborts before acknowledging that the restored ID can be reused."""
         self._process_aborts_queue()
         if self.scheduler.get_request_state(state.request_id) is state:
             assert state.is_finished()
@@ -1876,8 +1872,6 @@ class DiffusionEngine:
             raise NotImplementedError("The diffusion pipeline cannot reconstruct a request from its snapshot")
         await self._check_and_start_background_loop()
         start_time = time.perf_counter()
-        # Workers validate the fingerprint and restore their own tensors only
-        # after the CPU decoder has reconstructed the scheduler inputs.
         request = await asyncio.to_thread(
             decode_request,
             memoryview(payload)[RUNTIME_LORA_FINGERPRINT_SIZE:],

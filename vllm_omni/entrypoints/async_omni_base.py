@@ -70,7 +70,7 @@ class AsyncEventResolver:
         }
         return fut
 
-    async def resolve(self, ack: OmniACK | dict[str, Any]):
+    async def resolve(self, ack: object):
         tid = getattr(ack, "task_id", None)
 
         if tid is None and isinstance(ack, dict):

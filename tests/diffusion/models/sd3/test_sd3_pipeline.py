@@ -722,7 +722,6 @@ def _snapshot_gloo_worker(rank, rendezvous):
         "gloo", init_method=f"file://{rendezvous}", rank=rank, world_size=2, timeout=timedelta(seconds=60)
     )
     try:
-        # Supply the real CPU group without initializing a CUDA coordinator.
         diffusion_worker.get_world_group = lambda: SimpleNamespace(cpu_group=dist.group.WORLD)
         pipeline_sd3.set_separate_cfg = lambda *args: None
         worker = _make_snapshot_worker(rank)
@@ -757,7 +756,6 @@ def _snapshot_gloo_worker(rank, rendezvous):
         counts = [None] * dist.get_world_size()
         dist.all_gather_object(counts, len(snapshots))
         assert counts == [2, 0], counts
-        # Restore receives the rank-zero bundle via the executor RPC.
         bundle = [snapshots]
         dist.broadcast_object_list(bundle, src=0)
         snapshots = bundle[0]
