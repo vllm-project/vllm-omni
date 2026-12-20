@@ -306,7 +306,10 @@ class QwenDataPlane(DuplexDataPlane):
                     speakable += piece
             finished = bool(output.finished)
             if finished:
-                speakable += cursor.finish()
+                tail, call = cursor.finish()
+                speakable += tail
+                if call is not None:
+                    calls.append(call)
             # Tool markup is not speech on the Thinker. Codec stages keep their
             # packets: talker audio is not aligned to the tag token.
             suppress_audio = stage_id == 0 and (bool(calls) or cursor.holding_open_call() or cursor.tool_turn)
@@ -354,16 +357,17 @@ class QwenDataPlane(DuplexDataPlane):
                     payload["qwen_function_call"] = function_call
                 return payload
 
+            if suppress_audio and speakable:
+                yield _event(event_text=speakable, event_audio="", end_of_turn=False, audio_complete=False)
+            # The audio goes first so that it opens or joins the response the
+            # recovered call is published in.
             if not suppress_audio:
                 yield _event(
                     event_text=speakable if stage_id == 0 else (text or ""),
                     event_audio=encoded or "",
-                    end_of_turn=finished,
-                    audio_complete=finished and stage_id == 2,
+                    end_of_turn=finished and not calls,
+                    audio_complete=finished and stage_id == 2 and not calls,
                 )
-                continue
-            if speakable:
-                yield _event(event_text=speakable, event_audio="", end_of_turn=False, audio_complete=False)
             for call in calls:
                 yield _event(
                     event_text="",
@@ -372,7 +376,7 @@ class QwenDataPlane(DuplexDataPlane):
                     audio_complete=False,
                     function_call=call,
                 )
-            if finished:
+            if finished and (suppress_audio or calls):
                 yield _event(
                     event_text="",
                     event_audio="",
