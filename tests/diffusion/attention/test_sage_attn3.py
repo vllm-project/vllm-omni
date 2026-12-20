@@ -695,6 +695,52 @@ def test_sage3_delta_s_tma_stride_overflow_guard(monkeypatch: pytest.MonkeyPatch
     with pytest.raises(ValueError, match="delta_s TMA batch stride"):
         impl_huge_chunk.forward_cuda(q, q, q)
 
+    q_short = torch.empty(1, 4096, heads, head_dim, device="meta", dtype=torch.bfloat16)
+    short_q_result = impl_huge_chunk.resolve_execution_path(ExecutionContext(platform="cuda"), q_short, q, q, None)
+    assert short_q_result.support.status is SupportStatus.UNSUPPORTED
+    assert "q_chunk_size=73728" in short_q_result.support.reason
+    with pytest.raises(ValueError, match="delta_s TMA batch stride"):
+        impl_huge_chunk.forward_cuda(q_short, q, q)
+
+
+def test_sage3_q_chunk_size_wrapper_contract_with_shorter_q(monkeypatch: pytest.MonkeyPatch):
+    from vllm_omni.diffusion.attention.capabilities import ExecutionContext, SupportStatus
+
+    calls: list[int | None] = []
+
+    def strict_upstream_wrapper(q, k, v, is_causal=False, per_block_mean=True, q_chunk_size=None):
+        if not is_causal and per_block_mean and q_chunk_size is not None and q.shape[-1] < 256:
+            padded_kv = ((k.shape[2] + 127) // 128) * 128
+            if q.shape[1] * (q_chunk_size // 128) * padded_kv > 2**31 - 1:
+                raise ValueError("q_chunk_size still overflows the int32 delta_s TMA stride")
+        calls.append(q_chunk_size)
+        return torch.zeros_like(q)
+
+    module = load_sage_attn3_module(monkeypatch, strict_upstream_wrapper)
+    monkeypatch.setattr(module, "_sage3_kernel_variant", lambda x: "sage3_sm120")
+
+    heads, head_dim = 56, 128
+    q_short_meta = torch.empty(1, 512, heads, head_dim, device="meta", dtype=torch.bfloat16)
+    kv_long_meta = torch.empty(1, 73774, heads, head_dim, device="meta", dtype=torch.bfloat16)
+
+    impl_overflow = module.SageAttention3Impl(heads, head_dim, head_dim**-0.5, backend_kwargs={"q_chunk_size": 73728})
+    result = impl_overflow.resolve_execution_path(
+        ExecutionContext(platform="cuda"), q_short_meta, kv_long_meta, kv_long_meta, None
+    )
+    assert result.support.status is SupportStatus.UNSUPPORTED
+    with pytest.raises(ValueError, match="delta_s TMA batch stride"):
+        impl_overflow.forward_cuda(q_short_meta, kv_long_meta, kv_long_meta)
+    assert calls == []
+
+    q_small = torch.randn(1, 16, 2, 64, dtype=torch.bfloat16)
+    kv_small = torch.randn(1, 32, 2, 64, dtype=torch.bfloat16)
+    impl_valid = module.SageAttention3Impl(2, 64, 0.125, backend_kwargs={"q_chunk_size": 256})
+    valid_res = impl_valid.resolve_execution_path(ExecutionContext(platform="cuda"), q_small, kv_small, kv_small, None)
+    assert valid_res.support.status is SupportStatus.UNMIGRATED
+    out = impl_valid.forward_cuda(q_small, kv_small, kv_small)
+    assert out.shape == q_small.shape
+    assert calls == [256]
+
 
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="sage_attn3 tests require CUDA platform")
 @pytest.mark.parametrize(

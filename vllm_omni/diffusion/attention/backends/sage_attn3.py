@@ -151,12 +151,14 @@ def _validate_sage3_delta_s_stride(
     # allocate the full delta_s TMA layout and overflow INT32 at large sequence lengths.
     if not is_causal and q_chunk_size is None and has_chunking:
         return
-    effective_q = min(q_tokens, q_chunk_size) if (not is_causal and q_chunk_size is not None) else q_tokens
+    effective_q = q_chunk_size if (not is_causal and q_chunk_size is not None) else q_tokens
     stride = _delta_s_batch_stride(heads, effective_q, kv_tokens)
     if stride > _INT32_MAX:
+        chunk_info = f", q_chunk_size={q_chunk_size}" if (not is_causal and q_chunk_size is not None) else ""
         raise ValueError(
             "SAGE_ATTN_3: per_block_mean delta_s TMA batch stride "
-            f"({stride}) exceeds INT32_MAX ({_INT32_MAX}) for heads={heads}, q_len={q_tokens}, kv_len={kv_tokens}. "
+            f"({stride}) exceeds INT32_MAX ({_INT32_MAX}) for heads={heads}, "
+            f"q_len={q_tokens}, kv_len={kv_tokens}{chunk_info}. "
             "Install sageattn3 with Q-chunking support (thu-ml/SageAttention#394), set a smaller "
             "sage3.q_chunk_size, disable sage3.per_block_mean, or select SAGE_ATTN / CUDNN_ATTN / TORCH_SDPA."
         )
