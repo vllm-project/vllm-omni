@@ -33,7 +33,8 @@ python3 tests/shadow/check_differential.py "$bin/omni-shadow" "$bin/omni-replay"
   It covers empty membership, three replicas on two stages, removal and
   recovery after restart. PUB/SUB can drop messages. The check requires a
   common publication for each transition and does not require identical
-  delivery times or counts.
+  delivery times or counts. A restart requires a new snapshot with a queue
+  length unique to the new publisher. Pre-disconnect digests are ineligible.
 - The decision check runs the [Python reference harness](../compat/README.md)
   alongside the worker. It covers multiple requests and replicas, failure,
   cancellation, slot reuse and reattachment. The full suite checks the
@@ -76,7 +77,10 @@ The hooks are scoped to this test process. They map admission to `start` and
 finished stage outputs to `complete` before Python handles them. The comparison
 uses the observed candidate list, selection, submitted replica and binding
 cleanup. A successful terminal action also requires nonempty final audio.
-Audio content and model quality are outside this comparison.
+Early stage submissions, mismatched request or replica IDs and extra
+selections invalidate the comparison. This single-replica path verifies the
+ordering of decisions. Only the CPU scenarios exercise a choice among
+replicas. Audio content and model quality are outside this comparison.
 
 This opt-in check covers a single local two-stage request with one available
 replica per stage, no preselection or session routing, and async chunking
@@ -92,6 +96,9 @@ The observer accepts a bounded number of already sanitized events per run.
 The default capacity is 256. The live check uses three. Lost inputs, missing
 observations, worker failure, unsupported paths and timeouts invalidate the
 comparison. The observer cannot issue retries or change Python's decision.
+An unavailable output directory disables evidence collection and the test
+exits unsuccessfully after Python runs. On POSIX, a timeout also terminates
+the worker's process group to release inherited pipes.
 
 | Status | Interpretation |
 | --- | --- |

@@ -132,6 +132,8 @@ class Correlator:
     def observe(self, ev):
         if ev["event"] in ("rejected", "transport_error"):
             raise AssertionError(f"Rust subscriber refused a coordinator frame: {ev}")
+        if ev["event"] == "disconnected":
+            self.used.update(self.rust_seen)
         if ev["event"] == "snapshot":
             self.rust_seen[ev["digest"]] = ev
         return ev["event"]
@@ -202,8 +204,9 @@ def main():
         rust.expect(lambda e: corr.observe(e) == "disconnected", "disconnect after coordinator close")
         coords.append(OmniCoordinator("tcp://127.0.0.1:0", pub, heartbeat_timeout=HEARTBEAT_TIMEOUT))
         assert coords[0].pub_zmq_addr == pub
-        replicas.set(coords[0].router_zmq_addr, {a[0]: (0, "up", 2), b[0]: (0, "up", 5)})
-        corr.wait(lambda p: up_set(p) == sorted([a, b]), "recovery after restart, removed replica back")
+        recovered = (b[0], b[1], 17)
+        replicas.set(coords[0].router_zmq_addr, {r[0]: (r[1], "up", r[2]) for r in (a, recovered)})
+        corr.wait(lambda p: up_set(p) == sorted([a, recovered]), "new publication after restart, removed replica back")
 
         common, n_rust, n_py = corr.compare_all()
         print(f"PASS: {common} common digests fully equal (rust accepted {n_rust}, python {n_py})", flush=True)

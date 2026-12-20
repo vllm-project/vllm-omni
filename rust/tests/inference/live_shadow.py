@@ -323,6 +323,16 @@ class NullShadow:
         return {"status": "incomplete", "reason": "shadow_unavailable"}
 
 
+def open_shadow(binary: Path, output: Path):
+    try:
+        from observer import Shadow
+
+        output.parent.mkdir(parents=True, exist_ok=True)
+        return Shadow(binary, output, cursors=(0, 0), capacity=len(STEPS))
+    except Exception:
+        return NullShadow()
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--model", required=True, help="Local Qwen3-TTS CustomVoice checkpoint directory")
@@ -341,14 +351,11 @@ def main() -> int:
     info = {k: [v] for k, v in capture.PROMPT.items()} | {"max_new_tokens": [256]}
     prompt = {"prompt_token_ids": [0] * example._estimate_prompt_len(info, args.model), "additional_information": info}
     omni = Omni(model=args.model, deploy_config=args.deploy_config, stage_init_timeout=480, init_timeout=720)
-    args.output.parent.mkdir(parents=True, exist_ok=True)
     try:
-        from observer import Shadow
-
-        shadow = Shadow(args.binary, args.output, cursors=(0, 0), capacity=len(STEPS))
-    except Exception:
-        shadow = NullShadow()
-    count, report = run(lambda: omni.generate([prompt]), shadow, pool_cls, orch_cls, base_cls)
+        shadow = open_shadow(args.binary, args.output)
+        count, report = run(lambda: omni.generate([prompt]), shadow, pool_cls, orch_cls, base_cls)
+    finally:
+        omni.close()
     status = report.get("status", "incomplete")
     print(f"shadow {status}: outputs {count}, reason {report.get('reason')}")
     return 0 if status == "match" and count == 1 else 1

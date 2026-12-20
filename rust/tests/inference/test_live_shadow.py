@@ -8,6 +8,7 @@ import asyncio
 import collections
 import json
 import sys
+import tempfile
 import threading
 import types
 import unittest
@@ -258,6 +259,16 @@ class LiveShadowTest(unittest.TestCase):
     def test_output_from_another_replica_is_rejected(self):
         self.assert_rejected("output_replica", replicas=(7, 0))
         self.assert_rejected("output_replica", replicas=(1, 7))
+
+    def test_unusable_report_directory_does_not_block_generation(self):
+        with tempfile.TemporaryDirectory() as d:
+            file = Path(d) / "file"
+            file.touch()
+            shadow = live_shadow.open_shadow(Path(d) / "worker", file / "report.json")
+            orch = Orch()
+            count, report = self.run_once(shadow, orch)
+            self.assertEqual((count, report["status"]), (1, "incomplete"))
+            self.assertEqual(orch.calls, CLEAN_CALLS)
 
     def test_final_output_matches_admitted_request(self):
         for field, value in (("request_id", "other"), ("finished", False), ("stage_id", 0), ("replica_id", 9)):

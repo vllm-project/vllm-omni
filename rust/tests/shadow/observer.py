@@ -196,13 +196,6 @@ class Shadow:
             self._fail("internal")
 
     def _start(self, binary, output, cursors, capacity, timeout) -> None:
-        try:
-            self._output = Path(output)
-        except TypeError:
-            self._fail("invalid_config")
-            return
-        for path in (self._output, self._trace_path()):
-            _remove(path)
         if not (
             isinstance(cursors, (tuple, list))
             and len(cursors) == 2
@@ -214,6 +207,13 @@ class Shadow:
         ):
             self._fail("invalid_config")
             return
+        try:
+            self._output = Path(output)
+        except TypeError:
+            self._fail("invalid_config")
+            return
+        for path in (self._output, self._trace_path()):
+            _remove(path)
         self._cursors = (cursors[0], cursors[1])
         self._capacity = capacity
         self._timeout = float(timeout)
@@ -599,6 +599,8 @@ class Shadow:
             return None
         code = None
         for kill in (False, True):
+            if proc.poll() is not None and self._drained(time.monotonic()):
+                return proc.returncode
             end = time.monotonic() + KILL_GRACE_S
             self._signal(kill)
             try:

@@ -248,10 +248,12 @@ class ShadowTest(unittest.TestCase):
         self.assertEqual(self.saved(), (report, None))
 
     def test_invalid_config_does_not_spawn(self) -> None:
+        self.out.write_text("existing report")
         for kw in ({"capacity": 0}, {"capacity": True}, {"timeout": -1}, {"cursors": (0,)}, {"cursors": (-1, 0)}):
             shadow = Shadow(self.worker(), self.out, **kw)
             self.assertIsNone(shadow._proc)
             self.assertEqual(shadow.finish()["reason"], "invalid_config")
+        self.assertEqual(self.out.read_text(), "existing report")
         shadow = Shadow(self.worker(), None)
         self.assertIsNone(shadow._proc)
         self.assertEqual(shadow.finish()["reason"], "invalid_config")
