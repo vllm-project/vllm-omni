@@ -1858,20 +1858,41 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
             and any(name.startswith(f"{component.path}.") for name in plan.bindings)
         )
 
-    def _component_mmap_eligible(self, component: ResolvedComponent) -> bool:
+    def _component_mmap_eligible(self, component: ResolvedComponent, component_type: str) -> bool:
         """Whether a resolved component streams its checkpoint-mmap source rank-locally.
 
         This selects the transport only.  The plan's checkpoint transforms are
         required by every transport, because the loader skipped ordinary
         loading for every planned tensor.
 
-        This composes the loader-side rank-local preflight (TP=1, non-quantized,
-        HSDP-free, single-rank transfer) that ``_using_rank_local_mmap`` already
-        encodes with the resolver-side ``backing`` declaration. A component that
-        resolved to a non-mmapped backing is ineligible even when the loader
-        produced a plan.
+        Eligibility is resolved per component, not inherited from the DiT
+        transport. The loader-side rank-local preflight (TP=1, non-quantized,
+        HSDP-free, single-rank transfer) is encoded by ``self._using_mmap`` plus
+        the resolver-side ``backing`` declaration, while single-rank transfer
+        must hold for this component's own transport group. A rank-local
+        encoder therefore stays eligible even when the DiT streams via a
+        multi-rank AllGather, but only if the loader planned it: the loader's
+        ``dit_mmap_ready`` gate keeps that topology on the ordinary loader in
+        this release, so the mixed case is reachable only through a plan built
+        outside the loader (the direct backend test does that).
+
+        An encoder additionally requires the loader's checkpoint-mmap plan to
+        own its weights: the loader only plans the components its own
+        resolution selected, so a legacy DLO flag must leave the
+        ordinary-loaded encoder unstreamed instead of moving it to ``meta``
+        with no bindings to fill it from.
         """
-        return component.selected and self._using_rank_local_mmap and component.backing is BackingKind.CHECKPOINT_MMAP
+        if not (
+            component.selected
+            and self._using_mmap
+            and component.backing is BackingKind.CHECKPOINT_MMAP
+            and self._component_transport(component_type)[1] <= 1
+        ):
+            return False
+        if component_type is TEXT_ENCODER_COMPONENT:
+            plan = self.host_weight_plan
+            return plan is not None and f"{component.path}." in plan.planned_source_prefixes
+        return True
 
     def _reject_fused_bindings_on_collective_transport(
         self,
@@ -1925,7 +1946,7 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
 
         group, group_size, group_rank = self._component_transport(component)
         global_rank = self._global_worker_rank()
-        rank_local_mmap = self._using_rank_local_mmap and use_dit_mmap
+        rank_local_mmap = use_dit_mmap
         hooks: list[DistributedLayerwiseOffloadHook] = []
         self._all_hook_groups.append(hooks)
         self._blocks.append(block_list)
@@ -2046,7 +2067,7 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
                 self._install_hook_group(
                     blocks,
                     TEXT_ENCODER_COMPONENT,
-                    use_dit_mmap=self._component_mmap_eligible(component),
+                    use_dit_mmap=self._component_mmap_eligible(component, TEXT_ENCODER_COMPONENT),
                 )
             )
         # Track the module before placement, which may fail, so outer rollback
@@ -2093,7 +2114,9 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
             self.device,
             tensor_inventory=self._tensor_inventory,
         )
-        self._install_hook_group(stack.blocks, DIT_COMPONENT, use_dit_mmap=self._component_mmap_eligible(component))
+        self._install_hook_group(
+            stack.blocks, DIT_COMPONENT, use_dit_mmap=self._component_mmap_eligible(component, DIT_COMPONENT)
+        )
 
     def _prepare_dit_non_block_modules(
         self,
@@ -2187,8 +2210,16 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
         try:
             self._enable(pipeline)
         except BaseException:
+            restore_host_weights = not (
+                self._using_rank_local_mmap
+                or (self._resident_layer_group is not None and self._resident_layer_group.rank_local_mmap)
+                or any(hook.rank_local_mmap for group in self._all_hook_groups for hook in group)
+            )
             try:
-                self._disable(restore_allgather_weights=restore_allgather_weights)
+                self._disable(
+                    restore_allgather_weights=restore_allgather_weights,
+                    restore_host_weights=restore_host_weights,
+                )
             except BaseException:
                 logger.exception("DistributedLayerwiseOffloadBackend cleanup failed while handling an enable failure")
             raise
@@ -2260,7 +2291,9 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
                 )
                 planned_dits = self._planned_dits(resolved.dits, host_weight_plan)
                 planned_encoders = tuple(
-                    component for component in resolved.encoders if self._component_mmap_eligible(component)
+                    component
+                    for component in resolved.encoders
+                    if self._component_mmap_eligible(component, TEXT_ENCODER_COMPONENT)
                 )
                 if planned_dits or planned_encoders:
                     self._load_weights_via_mmap(
@@ -2334,7 +2367,7 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
             streaming = list(stack.streaming)
             if stack.resident_head:
                 self._resident_blocks.extend(stack.resident)
-                resident_eligibility.add(self._component_mmap_eligible(component))
+                resident_eligibility.add(self._component_mmap_eligible(component, DIT_COMPONENT))
                 logger.info(
                     "Keeping %d leading blocks resident on %s; streaming %d tail blocks",
                     stack.resident_head,
@@ -2348,7 +2381,9 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
                 logger.info("All blocks for %s are resident; no streaming hooks required", component.path)
                 continue
 
-            self._install_hook_group(streaming, DIT_COMPONENT, use_dit_mmap=self._component_mmap_eligible(component))
+            self._install_hook_group(
+                streaming, DIT_COMPONENT, use_dit_mmap=self._component_mmap_eligible(component, DIT_COMPONENT)
+            )
         if selected_dits:
             logger.info(
                 "DLO setup phase done: DiT block placement configured in %.1fs global_rank=%d",
@@ -2426,7 +2461,10 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
         unified_shard_buffers = self._allocate_shared_shard_buffers(allgather_hooks) if allgather_hooks else None
         unified_cpu_staging = None
         cpu_staging_events = None
-        if self._using_rank_local_mmap and not self._using_registered_mmap:
+        needs_staging = bool(mmap_hooks) or (
+            self._resident_layer_group is not None and self._resident_layer_group.rank_local_mmap
+        )
+        if needs_staging and not self._using_registered_mmap:
             unified_cpu_staging = self._allocate_shared_cpu_staging_buffers(
                 mmap_hooks,
                 self._resident_layer_group,
@@ -2530,6 +2568,18 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
         restore_allgather_weights: bool,
         restore_host_weights: bool = True,
     ) -> None:
+        """Tear down hooks, staging state, and plan resources.
+
+        ``restore_allgather_weights`` and ``restore_host_weights`` select
+        whether collectivized and rank-local blocks are restored to their host
+        masters. Cleanup drops the host-weight plan and its fused sources, so
+        a skipped restoration is unrecoverable and poisons the backend; a
+        poisoned backend forces both flags off so a cleanup retry cannot
+        re-materialize mmap blocks in host memory.
+        """
+        if self._poisoned_reason is not None:
+            restore_allgather_weights = False
+            restore_host_weights = False
         has_open_lease = self._host_weight_lease is not None and not self._host_weight_lease.closed
         has_registration = self._host_registration is not None
         has_carrier = (
@@ -2573,7 +2623,10 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
         allgather_hooks = [hook for hook in unique_hooks if hook.dp_size > 1]
         rank_local_hooks = [hook for hook in unique_hooks if hook.dp_size <= 1]
         skipped_allgather = bool(allgather_hooks) and not restore_allgather_weights
-        if skipped_allgather:
+        orphaned_allgather_sources = (
+            not restore_allgather_weights and self._using_mmap and not self._using_rank_local_mmap
+        )
+        if self._poisoned_reason is None and (skipped_allgather or orphaned_allgather_sources):
             # Startup rollback cannot safely enter a collective that a failed
             # peer may never reach, and shutdown has no later user. Those blocks
             # cannot be reconstructed, so make accidental reuse explicit
@@ -2582,7 +2635,11 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
                 "Distributed layerwise offload skipped AllGather weight restoration; "
                 "recreate the backend and reload the pipeline before retrying"
             )
-        elif not restore_host_weights and (rank_local_hooks or self._resident_layer_group is not None):
+        elif (
+            self._poisoned_reason is None
+            and not restore_host_weights
+            and (rank_local_hooks or self._resident_layer_group is not None or self._using_rank_local_mmap)
+        ):
             # Shutdown has no later user either. Restoring a rank-local mmap
             # block re-materializes its runtime weights, fused ones included,
             # in host memory. Leave the placeholders and poison the backend.
