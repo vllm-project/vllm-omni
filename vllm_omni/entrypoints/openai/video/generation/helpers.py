@@ -80,7 +80,11 @@ from vllm_omni.entrypoints.openai.video_api_utils import (
     validate_control_media_file,
 )
 from vllm_omni.errors import OmniClientError
-from vllm_omni.model_executor.models.minimax_h3.continuation_request import persisted_clip_path
+from vllm_omni.model_executor.models.minimax_h3.continuation_request import (
+    CONTINUE_FROM,
+    CONTINUE_INTO,
+    persisted_clip_path,
+)
 from vllm_omni.model_extras import get_proxy_stream_spec_resolver
 from vllm_omni.model_extras.cosmos3 import admit_multiview_uploads, has_multiview_upload_indexes
 
@@ -465,13 +469,13 @@ async def _run_video_generation_job(
         if save_context.expires_at is not None:
             updated_fields["expires_at"] = save_context.expires_at
 
-        _mark_latent_source(handler, video_id)
+        await asyncio.to_thread(_mark_latent_source, handler, video_id)
         await VIDEO_STORE.update_fields(video_id, updated_fields)
     except (EngineGenerateError, EngineDeadError) as exc:
         logger.exception("Video generation failed (engine error) for id=%s", video_id)
 
         await _cleanup_video(video_id)
-        _forget_latent_source(handler, video_id)
+        await asyncio.to_thread(_forget_latent_source, handler, video_id)
         await VIDEO_STORE.update_fields(
             video_id,
             {
@@ -492,7 +496,7 @@ async def _run_video_generation_job(
         logger.exception("Video generation failed for id=%s", video_id)
 
         await _cleanup_video(video_id)
-        _forget_latent_source(handler, video_id)
+        await asyncio.to_thread(_forget_latent_source, handler, video_id)
         await VIDEO_STORE.update_fields(
             video_id,
             {
@@ -504,7 +508,7 @@ async def _run_video_generation_job(
         )
     except asyncio.CancelledError:
         await _cleanup_video(video_id)
-        _forget_latent_source(handler, video_id)
+        await asyncio.to_thread(_forget_latent_source, handler, video_id)
         await VIDEO_STORE.pop(video_id)
         raise
     finally:
@@ -615,12 +619,16 @@ async def _persist_latent_edit_source(
 async def validate_latent_continuation_source(
     handler: OmniOpenAIServingVideo,
     request: VideoGenerationRequest,
-    key: str = "continue_from",
 ) -> str | None:
-    """Return ``extra_params[key]`` once it names a completed job of this server."""
-    source = (request.extra_params or {}).get(key)
-    if source is None:
-        return None
+    """Return ``extra_params["continue_from"]`` once it names a completed job of this server."""
+    sources = {key: (request.extra_params or {}).get(key) for key in (CONTINUE_FROM, CONTINUE_INTO)}
+    for key, source in sources.items():
+        if source is not None:
+            await _require_latent_source(handler, key, source)
+    return sources[CONTINUE_FROM]
+
+
+async def _require_latent_source(handler: OmniOpenAIServingVideo, key: str, source: object) -> None:
     if not handler.supports_latent_continuation:
         raise HTTPException(
             status_code=HTTPStatus.BAD_REQUEST.value,
@@ -636,14 +644,16 @@ async def validate_latent_continuation_source(
             status_code=HTTPStatus.BAD_REQUEST.value,
             detail=f"{key} video {source!r} is unknown or has not completed.",
         )
-    return source
 
 
 async def _latent_source_completed(handler: OmniOpenAIServingVideo, source: str) -> bool:
     job = await VIDEO_STORE.get(source)
     if job is not None:
         return job.status == VideoGenerationStatus.COMPLETED
-    directory = handler.latent_cache_dir
+    return await asyncio.to_thread(_latent_source_persisted, handler.latent_cache_dir, source)
+
+
+def _latent_source_persisted(directory: Path | None, source: str) -> bool:
     paths = [persisted_clip_path(directory, source, suffix) for suffix in (".pt", _LATENT_SOURCE_DONE)]
     return all(path is not None and path.is_file() for path in paths)
 
@@ -681,7 +691,7 @@ def _video_expiry(handler: OmniOpenAIServingVideo | None) -> Callable[[list[str]
 
     async def expire(video_ids: list[str]) -> None:
         for video_id in video_ids:
-            _forget_latent_source(handler, video_id)
+            await asyncio.to_thread(_forget_latent_source, handler, video_id)
         await VIDEO_STORE.remove_many(video_ids)
 
     return expire

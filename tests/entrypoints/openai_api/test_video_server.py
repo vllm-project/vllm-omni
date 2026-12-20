@@ -4986,9 +4986,22 @@ def _serve_latent_directory(engine, directory):
 
 @pytest.mark.parametrize("key", ["continue_from", "continue_into"])
 def test_latent_sources_outlive_the_video_store_through_the_latent_directory(
-    key, test_client, mocker: MockerFixture, tmp_path
+    key, test_client, mocker: MockerFixture, monkeypatch, tmp_path
 ):
     _mock_encode_video_bytes(mocker)
+    resolve = video_generation_helpers.persisted_clip_path
+    on_event_loop = []
+
+    def clip_path(*args, **kwargs):
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            on_event_loop.append(False)
+        else:
+            on_event_loop.append(True)
+        return resolve(*args, **kwargs)
+
+    monkeypatch.setattr(video_generation_helpers, "persisted_clip_path", clip_path)
     engine = test_client.app.state.openai_serving_video._engine_client
     latents = tmp_path / "latents"
     latents.mkdir()
@@ -5023,6 +5036,7 @@ def test_latent_sources_outlive_the_video_store_through_the_latent_directory(
     assert response.status_code == 200 and response.json()["remixed_from_video_id"] == remixed
     _wait_for_status(test_client, response.json()["id"], VideoGenerationStatus.COMPLETED.value)
     assert engine.captured_sampling_params_list[0].extra_args[key] == restarted
+    assert on_event_loop and not any(on_event_loop)
 
 
 def test_delete_removes_the_latents_of_ids_the_video_store_no_longer_holds(

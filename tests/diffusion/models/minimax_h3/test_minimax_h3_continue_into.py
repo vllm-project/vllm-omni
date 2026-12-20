@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 import re
-from types import SimpleNamespace
 
 import pytest
 import torch
@@ -163,7 +162,7 @@ def test_window_guides_pins_and_ends_with_the_next_head(pin, head):
     videos, audios = [_patchify(suffix.video)], [minimax_h3_pack_audio_latent(suffix.audio)]
     head_audio_t = 0
     if head:
-        head_audio_t = 36 if pin == "all" else 37
+        head_audio_t = 36
         blocks.insert(0, {"kind": "video_audio", "frame_index": 0, "ref_audio_t": head_audio_t, **SHAPE})
         videos.insert(0, _patchify(prefix.video))
         audios.insert(0, minimax_h3_pack_audio_latent(prefix.audio[..., :head_audio_t]))
@@ -189,12 +188,12 @@ def test_window_guides_pins_and_ends_with_the_next_head(pin, head):
     else:
         assert "audio_edit_clean_rows" not in call
 
-    new = 7 if head else 0
+    new, kept = (7, 36) if head else (0, 0)
     assert torch.equal(video[:, :, -7:], suffix.video) and torch.all(video[:, :, new:-7] == 101)
-    assert torch.equal(audio[..., -37:], suffix.audio) and torch.all(audio[..., head_audio_t:-37] == 101)
+    assert torch.equal(audio[..., -37:], suffix.audio) and torch.all(audio[..., kept:-37] == 101)
     if head:
         assert torch.equal(video[:, :, :7], prefix.video)
-        assert torch.equal(audio[..., :head_audio_t], prefix.audio[..., :head_audio_t])
+        assert torch.equal(audio[..., :kept], prefix.audio[..., :kept])
 
 
 def test_only_the_last_window_reproduces_the_next_head():
@@ -319,7 +318,10 @@ def test_regenerated_hop_ends_with_the_next_head_and_rechains_it(pin):
 
     hop("h2b", continue_from="h1b")
     assert calls[4].keys() == calls[2].keys()
-    assert all(_same(calls[4][key], value) for key, value in calls[2].items())
+    assert all(_same(calls[4][key], value) for key, value in calls[2].items() if key != "audio_condition")
+    h1 = cache.get("h1")
+    assert torch.equal(calls[2]["audio_condition"], minimax_h3_pack_audio_latent(h1.audio[..., -37:-1]))
+    assert torch.equal(calls[4]["audio_condition"], minimax_h3_pack_audio_latent(h2.audio[..., :36]))
 
 
 def test_first_hop_regeneration_ends_with_the_next_head_and_rechains_it():
@@ -337,7 +339,10 @@ def test_first_hop_regeneration_ends_with_the_next_head_and_rechains_it():
     assert torch.all(h0b.video[:, :, :-7] == 400 + torch.arange(30).view(1, 1, -1, 1, 1))
 
     hop("h1r", continue_from="h0b")
-    assert all(_same(calls[4][key], value) for key, value in calls[1].items())
+    assert all(_same(calls[4][key], value) for key, value in calls[1].items() if key != "audio_condition")
+    h0 = cache.get("h0")
+    assert torch.equal(calls[1]["audio_condition"], minimax_h3_pack_audio_latent(h0.audio[..., -37:-1]))
+    assert torch.equal(calls[4]["audio_condition"], minimax_h3_pack_audio_latent(h1.audio[..., :36]))
 
 
 def test_fl2va_first_hop_keeps_its_keyframe_as_a_frame_0_guide():
@@ -365,10 +370,12 @@ def test_ref2va_regeneration_packs_both_guides_ahead_of_the_references(audio_ref
     hop("h0b", continue_into="h1")
     h0, h1, h2 = (pipeline._latent_clip_cache.get(key) for key in ("h0", "h1", "h2"))
     for call, last, nxt in ((calls[3], h0, h2), (calls[4], None, h1)):
-        heads = [] if last is None else [(0, last.video[:, :, -7:], last.audio[..., -37:])]
+        heads = [] if last is None else [(0, last.video[:, :, -7:], last.audio[..., -37:-1])]
         guides = [*heads, (102, nxt.video[:, :, :7], nxt.audio[..., :37])]
+        lengths = [audio.shape[-1] for _, _, audio in guides]
         assert call["guide_blocks"] == [
-            {"kind": "video_audio", "frame_index": index, "ref_audio_t": 37, **SHAPE} for index, _, _ in guides
+            {"kind": "video_audio", "frame_index": index, "ref_audio_t": length, **SHAPE}
+            for (index, _, _), length in zip(guides, lengths, strict=True)
         ]
         assert call["ref_blocks"] == refs
         assert call["visual_condition_shapes"] == [(7, LATENT_H, LATENT_W)] * len(guides) + [image]
@@ -378,7 +385,7 @@ def test_ref2va_regeneration_packs_both_guides_ahead_of_the_references(audio_ref
         if audio_ref:
             audio.append(media["audio_condition"])
         assert torch.equal(call["audio_condition"], torch.cat(audio))
-        assert call["audio_condition_lengths"] == [37] * len(guides) + ([40] if audio_ref else [])
+        assert call["audio_condition_lengths"] == lengths + ([40] if audio_ref else [])
 
 
 @pytest.mark.parametrize(
@@ -482,7 +489,7 @@ def test_a_next_clip_any_dit_rank_misses_is_missing_on_every_rank(tmp_path, monk
 
 @pytest.mark.parametrize(
     "checkpoint,fused,name",
-    [(FastH3CheckpointSpec(), None, "FastH3 V2"), (None, SimpleNamespace(), "FastH3 Preview")],
+    [(FastH3CheckpointSpec(), None, "FastH3 V2"), (None, object(), "FastH3 Preview")],
 )
 def test_weights_that_refuse_timeline_guides_refuse_continue_into(checkpoint, fused, name):
     pipeline, calls, hop = _chain()

@@ -331,8 +331,7 @@ def window_args(
         ].reshape(-1, 32)
     leading = (None, None)
     if video_tail is not None and audio_tail is not None:
-        if pin == "all":
-            audio_tail = audio_tail[..., : window.pinned_audio_t]
+        audio_tail = audio_tail[..., : window.pinned_audio_t]
         args.update(latent_guide_args(kwargs, video_tail, audio_tail, timeline_guide=timeline_guide))
         if pin != "none":
             leading = (video_tail, audio_tail if pin == "all" else None)
@@ -419,7 +418,7 @@ def diffuse_continuation(
         if video is None or audio is None:
             video, audio = sampled_video, sampled_audio
         else:
-            kept = window.pinned_audio_t if pin == "all" else window.overlap_audio_t
+            kept = window.pinned_audio_t
             video = torch.cat((video, sampled_video[:, :, overlap_v:].to(video.device)), dim=2)
             audio = audio[..., : audio.shape[-1] - window.overlap_audio_t + kept]
             audio = torch.cat((audio, sampled_audio[..., kept:].to(audio.device)), dim=-1)
