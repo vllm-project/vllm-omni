@@ -465,7 +465,8 @@ class WaveTransfer:
     work: Any
 
     def take(self) -> torch.Tensor:
-        self.work.wait()
+        if self.work is not None:
+            self.work.wait()
         self.source = None
         self.work = None
         result = self.result
@@ -482,7 +483,6 @@ class WaveBoundary:
     residual: torch.Tensor
     gate: torch.Tensor
     branch: WaveTransfer
-    p2p_scratch: tuple[torch.Tensor, torch.Tensor] | None = None
 
 
 def issue_collective(x: torch.Tensor, group: dist.ProcessGroup, *, scatter: bool = False) -> WaveTransfer:
@@ -733,7 +733,7 @@ def run_tp2_wave_layer(
         del h
         down = issue_collective(partial, group, scatter=True)
     if i + 1 < depth:
-        return WaveBoundary(i, res, gm, down, p2p_scratch=p2p_scratch)
+        return WaveBoundary(i, res, gm, down)
     return issue_collective(op.indexed_gate(res, gm, down.take(), idx), group, scatter=False).take()
 
 
@@ -829,25 +829,33 @@ def apply_minimax_h3_tp2_wave(model: nn.Module, od_config: OmniDiffusionConfig) 
         tp_grp = get_tp_group()
         group = getattr(tp_grp, "device_group", None)
         total = int(combined_indices.shape[0])
-        if not (
-            group is not None
-            and getattr(tp_grp, "world_size", 1) == 2
-            and hidden.device.type == "npu"
-            and hidden.dtype == torch.bfloat16
-            and hidden.ndim == 2
-            and total >= 1024
-            and total % 2 == 0
-            and hidden.shape[0] == total
-            and rope_table is not None
-            and rope_table.shape == (total, 96)
-            and num_requests == 1
-            and not torch.is_grad_enabled()
-            and os.environ.get("MINDIE_SD_FA_TYPE") == "ascend_laser_attention"
-            and len(blocks) > 0
-            and all(
-                getattr(b, "layer_index", None) == idx and is_supported_dit_block(b) for idx, b in enumerate(blocks)
+        gate_reason = None
+        if group is None or getattr(tp_grp, "world_size", 1) != 2:
+            gate_reason = (
+                f"requires TP world_size==2 with device_group (got world_size={getattr(tp_grp, 'world_size', 1)})"
             )
+        elif hidden.device.type != "npu" or hidden.dtype != torch.bfloat16 or hidden.ndim != 2:
+            gate_reason = (
+                f"requires 2D BF16 NPU hidden "
+                f"(got device={hidden.device.type}, dtype={hidden.dtype}, ndim={hidden.ndim})"
+            )
+        elif total < 1024 or total % 2 != 0 or hidden.shape[0] != total:
+            gate_reason = f"requires even total>=1024 matching hidden rows (total={total}, rows={hidden.shape[0]})"
+        elif rope_table is None or rope_table.shape != (total, 96):
+            gate_reason = "requires rope_table with shape (total, 96)"
+        elif num_requests != 1 or torch.is_grad_enabled():
+            gate_reason = f"requires single inference request without grad (num_requests={num_requests})"
+        elif os.environ.get("MINDIE_SD_FA_TYPE") != "ascend_laser_attention":
+            gate_reason = "requires MINDIE_SD_FA_TYPE=ascend_laser_attention"
+        elif len(blocks) == 0 or not all(
+            getattr(b, "layer_index", None) == idx and is_supported_dit_block(b) for idx, b in enumerate(blocks)
         ):
+            gate_reason = "unsupported DiT block configuration in stack"
+
+        if gate_reason is not None:
+            if strict:
+                raise RuntimeError(f"npu_tp2_wave_mode={mode!r} cannot run: {gate_reason}")
+            logger.debug("Bypassing npu_tp2_wave_mode=%s: %s", mode, gate_reason)
             return None
         try:
             validate_single_request_lengths(

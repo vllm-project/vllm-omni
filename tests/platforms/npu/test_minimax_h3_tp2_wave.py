@@ -206,19 +206,24 @@ def test_p2p_scratch_reuse_and_exact_parity():
     expected_ptrs = {t.data_ptr() for pair in scratches for t in pair}
     assert set(seen_ptrs) == expected_ptrs
 
+    def _packed_swiglu(x: torch.Tensor) -> torch.Tensor:
+        gate, up = x.chunk(2, dim=-1)
+        return torch.nn.functional.silu(gate) * up
+
     h0 = torch.randn(n, dim, dtype=torch.float32)
     h1 = torch.randn(n, dim, dtype=torch.float32)
-    fc1_0, fc1_1 = torch.randn(hidden, dim), torch.randn(hidden, dim)
+    # Mirror MiniMaxH3MLP packed [gate, up] projection (2 * hidden -> hidden).
+    fc1_0, fc1_1 = torch.randn(2 * hidden, dim), torch.randn(2 * hidden, dim)
     fc2_0, fc2_1 = torch.randn(dim, hidden), torch.randn(dim, hidden)
     h_full = torch.cat([h0, h1], dim=0)
     mlp_ref = torch.nn.functional.linear(
-        torch.nn.functional.silu(torch.nn.functional.linear(h_full, fc1_0)), fc2_0
-    ) + torch.nn.functional.linear(torch.nn.functional.silu(torch.nn.functional.linear(h_full, fc1_1)), fc2_1)
-    peer_out_for_r0 = torch.nn.functional.linear(torch.nn.functional.silu(torch.nn.functional.linear(h0, fc1_1)), fc2_1)
+        _packed_swiglu(torch.nn.functional.linear(h_full, fc1_0)), fc2_0
+    ) + torch.nn.functional.linear(_packed_swiglu(torch.nn.functional.linear(h_full, fc1_1)), fc2_1)
+    peer_out_for_r0 = torch.nn.functional.linear(_packed_swiglu(torch.nn.functional.linear(h0, fc1_1)), fc2_1)
     mlp0 = SimpleNamespace(
         fc1=SimpleNamespace(weight=fc1_0),
         fc2=SimpleNamespace(weight=fc2_0),
-        act_fn=torch.nn.functional.silu,
+        act_fn=_packed_swiglu,
     )
     stage = [0]
 
@@ -242,4 +247,130 @@ def test_p2p_scratch_reuse_and_exact_parity():
         patch.object(torch.distributed, "batch_isend_irecv", side_effect=_fake_mlp_r0),
     ):
         got_r0 = wave._mlp_double_overlap_p2p(h0, mlp0, group=fake_group, rank=0, p2p_scratch=scratches[0])
+    assert got_r0.shape == (n, dim)
     assert torch.allclose(got_r0, mlp_ref[:n], atol=1e-5, rtol=1e-5)
+
+
+@pytest.mark.parametrize("p2p", [False, True])
+def test_run_tp2_wave_stack_two_layers_executes_cleanly(p2p):
+    torch.manual_seed(3)
+    total, dim, hidden = 16, 16, 24
+    half = total // 2
+
+    def _packed_swiglu(x: torch.Tensor) -> torch.Tensor:
+        gate, up = x.chunk(2, dim=-1)
+        return torch.nn.functional.silu(gate) * up
+
+    def _make_block(layer_index: int):
+        w_qkv = torch.randn(3 * dim, dim)
+        w_out = torch.randn(dim, dim)
+        w_fc1 = torch.randn(2 * hidden, dim)
+        w_fc2 = torch.randn(dim, hidden)
+        adaln = tuple(torch.zeros(1, dim) for _ in range(6))
+        return SimpleNamespace(
+            layer_index=layer_index,
+            adaln_proj=lambda t_emb, _a=adaln: _a,
+            norm1=SimpleNamespace(weight=torch.ones(dim), variance_epsilon=1e-5),
+            norm2=SimpleNamespace(weight=torch.ones(dim), variance_epsilon=1e-5),
+            attn=SimpleNamespace(
+                qkv_proj=SimpleNamespace(weight=w_qkv),
+                out_proj=SimpleNamespace(weight=w_out),
+            ),
+            mlp=SimpleNamespace(
+                fc1=type(
+                    "_FakeFc1",
+                    (),
+                    {"weight": w_fc1, "__call__": lambda self, z: (torch.nn.functional.linear(z, self.weight), None)},
+                )(),
+                fc2=SimpleNamespace(weight=w_fc2),
+                act_fn=_packed_swiglu,
+            ),
+        )
+
+    blocks = [_make_block(0), _make_block(1)]
+    x = torch.randn(total, dim)
+    idx = torch.zeros(total, dtype=torch.long)
+    rope = torch.zeros(total, 96)
+    cu = torch.tensor([0, total, total], dtype=torch.int32)
+    fake_group = object()
+
+    fake_op = SimpleNamespace(
+        rms_norm_indexed_scale_shift=lambda r, w, s, c, i, eps: r,
+        indexed_gate_rms_norm_scale_shift=lambda r, g, b, w, s, c, i, eps: (r + b, r + b),
+        indexed_gate=lambda r, g, b, i: r + b,
+    )
+
+    def _fake_dense(attn, qkv, r_tbl, valid):
+        return qkv[:, :dim]
+
+    def _fake_all_gather(out, inp, group=None, async_op=False):
+        out[:half].copy_(inp)
+        out[half:].copy_(inp)
+        return SimpleNamespace(wait=lambda: None)
+
+    def _fake_reduce_scatter(out, inp, group=None, async_op=False):
+        out.copy_(inp[:half] + inp[half:])
+        return SimpleNamespace(wait=lambda: None)
+
+    def _fake_batch_p2p(ops):
+        send_tensor = next(op.tensor for op in ops if op.op is torch.distributed.isend)
+        for op in ops:
+            if op.op is torch.distributed.irecv:
+                op.tensor.copy_(send_tensor)
+        return [SimpleNamespace(wait=lambda: None)]
+
+    with (
+        patch.object(torch.distributed, "get_rank", return_value=0),
+        patch.object(torch.distributed, "all_gather_into_tensor", side_effect=_fake_all_gather),
+        patch.object(torch.distributed, "reduce_scatter_tensor", side_effect=_fake_reduce_scatter),
+        patch.object(
+            torch.distributed,
+            "P2POp",
+            side_effect=lambda op, tensor, peer, group=None: SimpleNamespace(
+                op=op, tensor=tensor, peer=peer, group=group
+            ),
+        ),
+        patch.object(torch.distributed, "batch_isend_irecv", side_effect=_fake_batch_p2p),
+    ):
+        out = wave.run_tp2_wave_stack(
+            blocks,
+            x,
+            group=fake_group,
+            op=fake_op,
+            dense=_fake_dense,
+            t_emb=torch.zeros(1, dim),
+            combined_indices=idx,
+            rope_table=rope,
+            cu_seqlens=cu,
+            max_seqlen=total,
+            packed_total=total,
+            mode="wave",
+            strict=True,
+            p2p=p2p,
+        )
+    assert out.shape == (total, dim)
+    assert torch.isfinite(out).all()
+
+
+@pytest.mark.parametrize("strict", [False, True])
+def test_runner_capability_gate_honors_strict(strict, monkeypatch):
+    import vllm.distributed
+
+    model = _pipeline()
+    wave.apply_minimax_h3_tp2_wave(model, _cfg(npu_tp2_wave_mode="joint", npu_tp2_wave_strict=strict))
+    monkeypatch.setattr(vllm.distributed, "get_tp_group", lambda: SimpleNamespace(world_size=1, device_group=None))
+    runner = model.transformer._npu_tp2_wave_runner
+    kwargs = dict(
+        t_emb=torch.zeros(1, 16),
+        combined_indices=torch.zeros(16, dtype=torch.long),
+        rope_table=torch.zeros(16, 96),
+        cu_seqlens=torch.tensor([0, 16], dtype=torch.int32),
+        max_seqlen=16,
+        packed_total=16,
+        num_requests=1,
+    )
+    if strict:
+        with pytest.raises(RuntimeError, match="world_size==2"):
+            runner([], torch.zeros(16, 16), **kwargs)
+    else:
+        assert runner([], torch.zeros(16, 16), **kwargs) is None
