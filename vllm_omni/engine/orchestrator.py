@@ -79,6 +79,7 @@ from vllm_omni.engine.messages import (
     EngineQueueMessage,
     ErrorMessage,
     InteractionMessage,
+    MMCacheInvalidationMessage,
     NextStageInputMessage,
     OutputMessage,
     OutputQueueWriter,
@@ -1309,6 +1310,10 @@ class OrchestratorBase:
                 )
             request_id = getattr(eco, "request_id", None)
             if self._superseded(request_id, stage_id):
+                if mm_cache_miss_hashes and stage_id == 0:
+                    await self.output_async_queue.put(
+                        MMCacheInvalidationMessage(mm_cache_miss_hashes=mm_cache_miss_hashes)
+                    )
                 continue
             req_state = self.request_states.get(request_id) if request_id is not None else None
             if req_state is None and getattr(eco, "finish_reason", None) == FinishReason.ERROR:
@@ -1478,6 +1483,12 @@ class OrchestratorBase:
         final_output = self.stage_pools[stage_id].final_output
         for eco in raw_outputs.outputs:
             if self._superseded(getattr(eco, "request_id", None), stage_id):
+                hashes = getattr(eco, "mm_cache_miss_hashes", None)
+                if hashes:
+                    if stage_id == 0:
+                        await self.output_async_queue.put(MMCacheInvalidationMessage(mm_cache_miss_hashes=hashes))
+                    else:
+                        await asyncio.to_thread(self._invalidate_stage_mm_cache, stage_id, hashes)
                 continue
             mm = getattr(eco, "multimodal_output", None)
             is_first = isinstance(mm, dict) and bool(mm.pop(FIRST_AUDIO_KEY, False))
