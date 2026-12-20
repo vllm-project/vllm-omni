@@ -82,8 +82,15 @@ ordinary completion during this window. The abort path still collects
 eligible final-stage partial output and returns it through the existing
 acknowledgement or output queue.
 
-Both backends use the same stage pool. One send ticket covers all
-children of a parallel sample request. If the parent is released or its
+Both backends use the same stage pool. The pool remembers the client that
+received the first submission until the request binding is released.
+A replica number alone cannot establish ownership after a worker restart.
+Before sending an update, text append or queued interaction, the pool checks
+the bound client. A mismatch fails the current request and removes the
+stale route. Aborts skip replacement clients and still collect local output.
+
+One send ticket covers all children of a parallel sample request.
+If the parent is released or its
 client is replaced, the pool stops sending further children. Before reporting
 success for a current submission, the pool checks that the original client
 still occupies the slot. A late success from a displaced client fails that

@@ -159,7 +159,7 @@ def _remember_stale_session(stale: dict[str, int], retired: OrderedDict, session
         retired.popitem(last=False)
 
 
-def _session_client_ref(client: object) -> Callable[[], object | None]:
+def _client_ref(client: object) -> Callable[[], object | None]:
     """Use a weak reference unless the client type does not support one."""
     try:
         return weakref.ref(client)
@@ -385,6 +385,7 @@ class StagePool:
         self._request_bindings: dict[str, int] = {}
         self._pending_sends: dict[str, _SendTicket] = {}
         self._pending_interactions: dict[str, _SendTicket] = {}
+        self._request_workers: dict[str, tuple[int, Callable[[], object | None]]] = {}
         # Session -> replica. Round-robin would scatter a session's follow-up
         # requests across replicas that do not hold its state. This pool is the
         # single owner of the binding: the ordered map carries the live holder
@@ -464,6 +465,41 @@ class StagePool:
     def _send_displaced(self, ticket: _SendTicket, pending: dict[str, _SendTicket]) -> bool:
         return pending.get(ticket.request_id) is ticket and not self.holds_client(ticket.replica_id, ticket.client)
 
+    def _record_request_worker(self, request_id: str, replica_id: int, client: object) -> None:
+        """Remember the worker that owns the request between stage calls."""
+        self._request_workers[request_id] = (replica_id, _client_ref(client))
+
+    def _worker_lost(self, request_id: str) -> bool:
+        """Whether a started generation's binding no longer resolves to the client that started it."""
+        worker = self._request_workers.get(request_id)
+        if worker is None:
+            return False
+        replica_id, client = worker
+        return self.get_bound_replica_id(request_id) != replica_id or not self.holds_client(replica_id, client())
+
+    def _retire_binding(self, request_id: str) -> None:
+        """Drop a binding whose worker is gone, together with its output-processor state."""
+        self.release_binding(request_id)
+        commit = getattr(self._output_processor, "commit_aborted_request_state", None)
+        if callable(commit):
+            try:
+                commit([request_id], internal=False)
+            except (Exception, asyncio.CancelledError):
+                logger.warning("Failed to clear displaced client state for req=%s", request_id, exc_info=True)
+
+    def _check_request_worker(self, request_id: str) -> None:
+        """Fail a follow-up whose generation lost its worker.
+
+        The stale binding is retired before raising, so the caller's failure
+        cleanup has no route to a replacement client in the same slot.
+        """
+        if self._worker_lost(request_id):
+            replica_id = self._request_workers[request_id][0]
+            self._retire_binding(request_id)
+            raise StageUnavailableError(
+                f"stage {self.stage_id} replica {replica_id} no longer holds the generation of request {request_id!r}"
+            )
+
     @contextmanager
     def _record_submit_target(
         self,
@@ -489,13 +525,7 @@ class StagePool:
         except BaseException as error:
             displaced = self._send_displaced(ticket, pending)
             if displaced and self.get_bound_replica_id(request_id) in (None, replica_id):
-                self.release_binding(request_id)
-                commit = getattr(self._output_processor, "commit_aborted_request_state", None)
-                if callable(commit):
-                    try:
-                        commit([request_id], internal=False)
-                    except (Exception, asyncio.CancelledError):
-                        logger.warning("Failed to clear displaced client state for req=%s", request_id, exc_info=True)
+                self._retire_binding(request_id)
             if isinstance(error, EngineDeadError):
                 raise DeadSubmitError(replica_id, client, error) from error
             if (
@@ -1102,6 +1132,7 @@ class StagePool:
         """Drop the route binding for *request_id* in this stage."""
         self._pending_sends.pop(request_id, None)
         self._pending_interactions.pop(request_id, None)
+        self._request_workers.pop(request_id, None)
         self.retire_worker_request_id(request_id)
         self._request_bindings.pop(request_id, None)
         self._affinity.pop(request_id, None)
@@ -1194,7 +1225,7 @@ class StagePool:
             )
         client = self.clients[replica_id] if 0 <= replica_id < len(self.clients) else None
         self._session_bindings.pop(session_id, None)
-        self._session_bindings[session_id] = (replica_id, _session_client_ref(client))
+        self._session_bindings[session_id] = (replica_id, _client_ref(client))
         while len(self._session_bindings) > MAX_SESSION_BINDINGS:
             evicted = next(iter(self._session_bindings))
             self._session_bindings.pop(evicted, None)
@@ -1927,6 +1958,7 @@ class StagePool:
                 req_state.trace.start_stage(self.stage_id, replica_id, self.stage_type)
             client = self._diffusion_client(replica_id)
             self.maybe_update_watermarking_state(request_id, params)
+            self._record_request_worker(request_id, replica_id, client)
             with self._record_submit_target(request_id, replica_id, client):
                 await client.add_request_async(request_id, request, params, **submit_kwargs)
             return replica_id
@@ -1985,6 +2017,7 @@ class StagePool:
             raise
 
         llm_client = self._llm_client(replica_id)
+        self._record_request_worker(request_id, replica_id, llm_client)
         with self._record_submit_target(request_id, replica_id, llm_client) as ticket:
             try:
                 for index, engine_request in enumerate(engine_requests):
@@ -2012,6 +2045,7 @@ class StagePool:
     ) -> int:
         """Submit a streaming update to an already admitted request."""
         self._validate_requested_replica_pin(requested_replica_id, pinned_replica_id)
+        self._check_request_worker(request_id)
         submit_kwargs = submit_kwargs or DiffusionSubmitKwargs()
         params = req_state.sampling_params_list[self.stage_id]
         if self.stage_type == "diffusion":
@@ -2030,6 +2064,8 @@ class StagePool:
         client = self.clients[replica_id]
         if client is None:
             raise StageUnavailableError(f"stage {self.stage_id} replica {replica_id} is not attached")
+        if request_id not in self._request_workers:
+            self._record_request_worker(request_id, replica_id, client)
 
         self.maybe_update_watermarking_state(request_id, params)
         if self.stage_type == "diffusion":
@@ -2067,6 +2103,7 @@ class StagePool:
         replica_id = self.get_bound_replica_id(update.request_id)
         if self.stage_type == "diffusion":
             raise ValueError("Text input append requires an AR stage")
+        self._check_request_worker(update.request_id)
         if replica_id is None or self.clients[replica_id] is None:
             raise StageUnavailableError(f"No active replica binding for input append: {update.request_id}")
         client = self._llm_client(replica_id)
@@ -2085,6 +2122,7 @@ class StagePool:
         ``StageUnavailableError`` (or ``DeadSubmitError``) so the caller can fail
         the generation instead of the event.
         """
+        self._check_request_worker(request_id)
         replica_id = self.get_bound_replica_id(request_id)
         if replica_id is None:
             raise ValueError(f"No active replica binding for interaction: {request_id}")
@@ -2384,18 +2422,22 @@ class StagePool:
         if not request_ids:
             return []
 
-        request_ids_by_replica: dict[int, list[str]] = {}
+        batches: dict[int | None, tuple[StagePoolClient | None, list[str]]] = {}
         for request_id in request_ids:
             replica_id = self.get_bound_replica_id(request_id)
-            if replica_id is None:
+            if self._worker_lost(request_id):
+                replica_id = None
+            elif replica_id is None:
                 logger.debug("[StagePool] abort: no live binding for req=%s in stage-%s", request_id, self.stage_id)
                 continue
-            request_ids_by_replica.setdefault(replica_id, []).append(request_id)
+            if replica_id not in batches:
+                batches[replica_id] = (self.clients[replica_id] if replica_id is not None else None, [])
+            batches[replica_id][1].append(request_id)
 
         abort_outputs: list[tuple[str, Any]] = []
         watermark_abort_ids: list[str] = []
         is_diffusion = self.stage_type == "diffusion"
-        for replica_id, replica_request_ids in request_ids_by_replica.items():
+        for replica_id, (client, replica_request_ids) in batches.items():
             # Orchestrator ids are OP external ids; EngineCore may use a
             # different internal request_id assigned by InputProcessor.
             # Always key collected outputs by the orchestrator id we passed
@@ -2423,8 +2465,7 @@ class StagePool:
                     if aborted:
                         engine_abort_ids = list(aborted)
             watermark_abort_ids.extend(engine_abort_ids)
-            client = self.clients[replica_id]
-            if client is not None:
+            if client is not None and replica_id is not None and self.holds_client(replica_id, client):
                 await client.abort_requests_async([self._worker_request_ids.get(r, r) for r in engine_abort_ids])
             if rollback is not None and not self._owns_request(rollback):
                 return []

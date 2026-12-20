@@ -192,12 +192,13 @@ checks the pool and fails the request before submitting. The
 Midway interactions run on their own worker, outside the request loop. Each
 queued event keeps the registration that was current when it arrived and is
 dropped if that registration is gone or replaced before the event runs. An
-event goes only to the replica bound to the generation. A request without a
-binding rejects the event and never selects a new replica. `StagePool` records
-interaction tickets apart from send tickets, so an overlapping event cannot
-hide a displaced update. A rejected event yields a nonfatal `ErrorMessage`
+event goes only to the client that accepted the generation. The pool checks
+that client's identity before sending the event, even if the replica number
+is unchanged. A request without a binding rejects the event and never selects
+a new replica. `StagePool` tracks interaction and update calls separately.
+Finishing one call leaves the other call's ownership check intact. A rejected event yields a nonfatal `ErrorMessage`
 tagged with its `event_id`. If the generation's worker is lost (the slot is
-empty, its client was replaced while the event was pending, or the client is
+empty, its client was replaced before or during dispatch, or the client is
 dead), the request fails once through the owner-guarded dispatch path. The
 replacement client receives no abort, and a newer registration of the same ID
 is unaffected.

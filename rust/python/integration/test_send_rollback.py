@@ -12,6 +12,7 @@ registration keeps its binding and processor entry and receives no abort.
 
 import asyncio
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -47,14 +48,14 @@ class Gate:
         return await self._inner(*args, **kwargs)
 
 
-def _state():
+def _state(request_id=REQUEST_ID):
     return OrchestratorRequestState(
-        request_id=REQUEST_ID, sampling_params_list=[turn._sampling_params()], final_stage_id=0
+        request_id=request_id, sampling_params_list=[turn._sampling_params()], final_stage_id=0
     )
 
 
-def _request():
-    return SimpleNamespace(request_id=REQUEST_ID, prompt_token_ids=[1, 2])
+def _request(request_id=REQUEST_ID):
+    return SimpleNamespace(request_id=request_id, prompt_token_ids=[1, 2])
 
 
 def _failing_send(client, failure):
@@ -161,3 +162,48 @@ async def test_update_displaced_by_new_replica_address(rejected):
     assert not pool._pending_sends and REQUEST_ID not in pool._affinity
     assert not processor.request_states
     assert not replacement.add_request_calls and not replacement.abort_calls
+
+
+@pytest.mark.parametrize("operation", ["append", "update", "pinned"])
+async def test_replaced_client_cannot_continue_an_admitted_request(operation):
+    original, replacement = turn.FakeStageClient(), turn.FakeStageClient()
+    replacement.append_text_async = AsyncMock()
+    processor = EntryProcessor()
+    pool = StagePool(0, original, output_processor=processor)
+    state = _state()
+    await pool.submit_initial(REQUEST_ID, state, _request())
+    pool.clients[0] = replacement
+    with pytest.raises(StageUnavailableError):
+        if operation == "append":
+            await pool.append_text(_request())
+        else:
+            pin = 0 if operation == "pinned" else None
+            await pool.submit_update(REQUEST_ID, state, _request(), pinned_replica_id=pin)
+
+    assert pool.get_bound_replica_id(REQUEST_ID) is None
+    assert not processor.request_states
+    assert not replacement.add_request_calls and not replacement.abort_calls
+    replacement.append_text_async.assert_not_awaited()
+
+
+@pytest.mark.parametrize("when", ["before", "during"])
+async def test_abort_skips_a_replacement_client_but_cleans_both_requests(when):
+    first, second, replacement = (turn.FakeStageClient() for _ in range(3))
+    processor = EntryProcessor()
+    pool = StagePool(0, [first, second], output_processor=processor)
+    for index, rid in enumerate(("first", "second")):
+        await pool.submit_initial(rid, _state(rid), _request(rid), pinned_replica_id=index)
+
+    if when == "before":
+        pool.clients[1] = replacement
+    gate = Gate(first, "abort_requests_async")
+    pending = asyncio.create_task(pool.abort_requests(["first", "second"]))
+    await asyncio.wait_for(gate.entered.wait(), 3)
+    if when == "during":
+        pool.clients[1] = replacement
+    gate.release.set()
+    await asyncio.wait_for(pending, 3)
+
+    assert first.abort_calls == [["first"]]
+    assert not replacement.abort_calls
+    assert not processor.request_states

@@ -10,6 +10,7 @@ import pytest
 from rust.python.integration.test_send_rollback import Gate
 from tests.engine import test_orchestrator as turn
 from tests.engine.test_orchestrator_error_handling import _build_bare_orchestrator
+from vllm_omni.distributed.omni_coordinator import RoundRobinBalancer
 from vllm_omni.engine.messages import (
     AbortRequestMessage,
     ErrorMessage,
@@ -177,6 +178,56 @@ async def test_interaction_worker_skips_queued_events_after_readmission(monkeypa
         worker = asyncio.create_task(orchestrator._interaction_worker())
         await turn._wait_for(lambda: "new" in client.interactions)
         assert client.interactions == ["new"]
+        assert not _errors(queues)
+    finally:
+        if worker is not None:
+            orchestrator._shutdown_event.set()
+            await asyncio.wait_for(worker, 3)
+        for queue in queues:
+            queue.close()
+
+
+@pytest.mark.parametrize("swap", ["slot", "address"])
+@pytest.mark.parametrize("event", ["interaction", "update"])
+async def test_replaced_worker_fails_the_generation_before_dispatch(monkeypatch, backend, event, swap):
+    original, replacement = InteractiveClient(), InteractiveClient()
+    original.client_addresses = {"input_address": "tcp://old"}
+    orchestrator, queues = _orchestrator(monkeypatch, backend, original)
+    pool = orchestrator.stage_pools[0]
+    if swap == "address":
+        hub = turn._RoutingHub([turn._routing_replica("tcp://old")])
+        pool.attach_hub(hub)
+        pool.attach_load_balancer(RoundRobinBalancer())
+    worker = None
+    try:
+        await orchestrator._handle_add_request(_submission("add_request"))
+        if event == "interaction":
+            await orchestrator._enqueue_interaction(_interaction("pan"))
+            await orchestrator._enqueue_interaction(_interaction("tilt"))
+        if swap == "address":
+            hub.replicas = [turn._routing_replica("tcp://new")]
+            pool.add_client("tcp://new", replacement, replica_id=0)
+        else:
+            pool.clients[0] = replacement
+
+        if event == "interaction":
+            worker = asyncio.create_task(orchestrator._interaction_worker())
+            await turn._wait_for(orchestrator._interaction_queue.empty)
+        else:
+            await orchestrator._handle_streaming_update(_submission("streaming_update"))
+
+        assert not replacement.interactions
+        assert len(original.add_request_calls) == 1
+        await _assert_failed_once_then_readmitted(orchestrator, queues, replacement)
+
+        if event == "interaction":
+            await orchestrator._enqueue_interaction(_interaction("zoom"))
+            await turn._wait_for(lambda: replacement.interactions)
+            assert replacement.interactions == ["zoom"]
+        else:
+            await orchestrator._handle_streaming_update(_submission("streaming_update"))
+            assert len(replacement.add_request_calls) == 2
+        assert not replacement.abort_calls
         assert not _errors(queues)
     finally:
         if worker is not None:
