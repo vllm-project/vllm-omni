@@ -763,13 +763,14 @@ class Audio8TTSSlowARForConditionalGeneration(nn.Module):
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         text_config = self.text_config
         fast_config = self.fast_ar_config
+        params_dict = dict(self.named_parameters(remove_duplicate=False))
         remapped = _remap_audio8_tts_weights(
             weights,
             q_size=text_config.num_attention_heads * text_config.head_dim,
             kv_size=text_config.num_key_value_heads * text_config.head_dim,
             fast_q_size=fast_config.num_attention_heads * fast_config.head_dim,
             fast_kv_size=fast_config.num_key_value_heads * fast_config.head_dim,
-            tie_lm_head=text_config.tie_word_embeddings and not isinstance(self.lm_head, PPMissingLayer),
+            tie_lm_head=text_config.tie_word_embeddings and "lm_head.weight" in params_dict,
         )
 
         stacked_params_mapping = [
@@ -779,7 +780,6 @@ class Audio8TTSSlowARForConditionalGeneration(nn.Module):
             ("gate_up_proj", "gate_proj", 0),
             ("gate_up_proj", "up_proj", 1),
         ]
-        params_dict = dict(self.named_parameters(remove_duplicate=False))
         loaded_params: set[str] = set()
         unexpected: list[str] = []
 

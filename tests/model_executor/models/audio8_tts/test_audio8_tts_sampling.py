@@ -28,7 +28,9 @@ from vllm_omni.model_executor.models.audio8_tts.sampling import (
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 
-@pytest.mark.parametrize("tied, fallback", [(True, None), (False, None), (True, "lora"), (True, "tp"), (True, "quant")])
+@pytest.mark.parametrize(
+    "tied, fallback", [(True, None), (False, None), (True, "lora"), (True, "tp"), (True, "quant"), (True, "packed")]
+)
 def test_semantic_projection_preserves_vocab_logits(monkeypatch, tied, fallback):
     hf_config = Audio8TTSConfig(
         dim=8,
@@ -45,7 +47,7 @@ def test_semantic_projection_preserves_vocab_logits(monkeypatch, tied, fallback)
         parallel_config=SimpleNamespace(tensor_parallel_size=2 if fallback == "tp" else 1),
         compilation_config=CompilationConfig(cudagraph_mode=CUDAGraphMode.NONE),
         quant_config=SimpleNamespace(online_quantization_config=None, get_quant_method=lambda *args, **kwargs: None)
-        if fallback == "quant"
+        if fallback in ("quant", "packed")
         else None,
         lora_config=object() if fallback == "lora" else None,
     )
@@ -65,6 +67,14 @@ def test_semantic_projection_preserves_vocab_logits(monkeypatch, tied, fallback)
     embeddings = torch.arange(128 * 8, dtype=torch.float32).view(128, 8)
     head = embeddings if tied else -embeddings
     weights = [("embeddings.weight", embeddings), ("codebook_embeddings.weight", torch.zeros(32, 8))]
+    if fallback == "packed":
+        model.lm_head = torch.nn.Module()
+        model.lm_head.qweight = torch.nn.Parameter(torch.empty(4, 8))
+        packed = torch.arange(32, dtype=torch.float32).view(4, 8)
+        model.load_weights([*weights, ("lm_head.qweight", packed)])
+        torch.testing.assert_close(model.lm_head.qweight, packed)
+        torch.testing.assert_close(backbone.embed_tokens.weight, embeddings)
+        return
     if not tied:
         weights.append(("lm_head.weight", head))
     model.load_weights(weights)
