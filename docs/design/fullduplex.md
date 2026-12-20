@@ -1002,10 +1002,12 @@ for queue updates and the final validity check before delivery.
   (`on_stage_output` enqueues an internal item; it does not mutate the session
   inline), timers (silence continuation, bounded auto-response, the input
   clock's timeout check) and internal items (deferred overlap promotion,
-  VAD-synthesized commits; in an input-clocked session also the
-  `StageProgress` record queued behind each stage output, the marker of an
-  input refused at admission, and the settling of an append task). The
-  mailbox worker processes items one at a time.
+  VAD-synthesized commits and markers of refused input in input-clocked
+  sessions). Both input-clocked sessions and sessions requesting unit receipts
+  queue stage progress behind output and settle append tasks on the mailbox.
+  The default clock observer accounts for synthetic silence in stage order
+  without advancing client audio time or awaiting response continuation.
+  The mailbox worker processes items one at a time.
 - **Slow work is not awaited inline.** An `AppendAudio` handler reserves
   bytes, then schedules a tracked append task on the per-session append tail:
   the task awaits `_offload(decode/resample/VAD)` on a dedicated

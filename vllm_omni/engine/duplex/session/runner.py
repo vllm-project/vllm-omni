@@ -133,6 +133,7 @@ from vllm_omni.engine.duplex.session.input_clock import (
     PendingAck,
     StageProgress,
     unit_max_age_s,
+    unit_receipts_enabled,
     unit_timeout_s,
 )
 from vllm_omni.engine.duplex.session.lease import DuplexLeaseActivity
@@ -400,18 +401,20 @@ class DuplexSessionRunner:
         )
         self._resident_stage0_segments = 0
         self._resident_tts_drained_at_turn: int | None = 0
-        #: Unit tracking of an input-clocked session (``extra_body.clock == "input"``,
-        #: fixed at session creation); ``None`` for every other session.
-        self._input_clock: InputClock | None = None
-        if input_clocked(session.config.extra_body):
-            self._input_clock = InputClock(
+        clocked = input_clocked(session.config.extra_body)
+        self._unit_tracker: InputClock | None = None
+        if clocked or unit_receipts_enabled(session.config.extra_body):
+            clock_options = session.config.extra_body if clocked else None
+            self._unit_tracker = InputClock(
+                receipts_only=not clocked,
                 emit=self._emit_events,
                 plugin=plugin,
                 runtime_config=self._input_clock_runtime_config,
-                unit_timeout_s=unit_timeout_s(session.config.extra_body),
-                unit_max_age_s=unit_max_age_s(session.config.extra_body),
+                unit_timeout_s=unit_timeout_s(clock_options),
+                unit_max_age_s=unit_max_age_s(clock_options),
                 clock=session._clock,
             )
+        self._input_clock = self._unit_tracker if clocked else None
         #: Acknowledgement owed for the client input being handled right now.
         self._current_input_ack: PendingAck | None = None
         #: Acknowledgements of the clocked inputs on the mailbox, in admission order.
@@ -705,7 +708,7 @@ class DuplexSessionRunner:
     def _on_input_clock_expire(self) -> None:
         """Run the queued timeout check: settle the units that are due and re-arm the timer while units are open."""
         self._input_clock_expire_queued = False
-        clock = self._input_clock
+        clock = self._unit_tracker
         if clock is None or self.run.closing or self.session.state == DuplexSessionState.CLOSED:
             return
         clock.expire()
@@ -758,7 +761,7 @@ class DuplexSessionRunner:
     def _on_input_clock_settle(self, task: asyncio.Task[bool]) -> None:
         """An append task ended: settle its unit if it never reached Stage 0."""
         unit = self._input_clock_appends.pop(task, None)
-        clock = self._input_clock
+        clock = self._unit_tracker
         if unit is None or clock is None:
             return
         if task.cancelled():
@@ -769,7 +772,7 @@ class DuplexSessionRunner:
 
     def _settle_cancelled_units(self, reason: str) -> None:
         """After a cancel: settle the appends it called off, the cancelled epochs' units, a dropped deferred turn."""
-        clock = self._input_clock
+        clock = self._unit_tracker
         if clock is None:
             return
         for task, unit in list(self._input_clock_appends.items()):
@@ -800,7 +803,7 @@ class DuplexSessionRunner:
 
     def _close_input_clock(self, reason: str) -> None:
         """Teardown: acknowledge every owed input (``aborted`` units) before the terminal event."""
-        clock = self._input_clock
+        clock = self._unit_tracker
         if clock is not None:
             clock.close(reason)
 
@@ -811,8 +814,11 @@ class DuplexSessionRunner:
         acknowledgement the record releases follows them. Waits (bounded) for
         a response continuation the output's handler spawned, see below.
         """
-        clock = self._input_clock
+        clock = self._unit_tracker
         if clock is None:
+            return
+        if self._input_clock is None:
+            clock.on_stage_progress(progress)
             return
         # The output's handler may have spawned the response continuation,
         # which can end the response (``response.done``) on its first step;
@@ -859,7 +865,7 @@ class DuplexSessionRunner:
         context: DuplexOutputContext,
     ) -> StageProgress | None:
         """The unit-progress record a stage output owes the input clock, or None."""
-        clock = self._input_clock
+        clock = self._unit_tracker
         if clock is None:
             return None
         clock.note_progress(context.identity.fence.epoch)
@@ -2556,7 +2562,7 @@ class DuplexSessionRunner:
             self._wake_memory()
 
         on_append_accepted = _accepted
-        clock = self._input_clock
+        clock = self._unit_tracker
         clock_unit: InputClockUnit | None = None
         if clock is not None:
             inner_accepted = on_append_accepted
@@ -2647,7 +2653,11 @@ class DuplexSessionRunner:
             # deferred committed turn claims the slot reserved for it. Created
             # only now, right before the task that settles it exists.
             clock_unit = clock.new_unit(
-                input_us=self._unit_input_us(payload, pcm_reservation, retained_committed_payload),
+                input_us=(
+                    0
+                    if silence_continuation and self._input_clock is None
+                    else self._unit_input_us(payload, pcm_reservation, retained_committed_payload)
+                ),
                 epoch=append_epoch,
                 turn=operation_id if final else None,
                 # A deferred turn the end of a response submits belongs to no client input.
