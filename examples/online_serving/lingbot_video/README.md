@@ -72,3 +72,15 @@ one output per prompt; image requests with `n>1` are also rejected with HTTP
 LingBot TI2V accepts exactly one image reference. Image editing, video
 references, audio references, batching, and Refiner execution are not supported
 by this pipeline mode.
+
+## DMD student checkpoints
+
+`robbyant/lingbot-video-dense-1.3b` is a DMD-distilled student. To sample it
+with its trained geometry (8 steps, guidance 1.0), start the server with a
+deploy config that sets `model_config.scheduler: "dmd_student"`. The optional
+knobs `dmd_flow_shift`, `dmd_high_noise_threshold`, `dmd_ddim_eta`, and
+`dmd_num_train_timesteps` default to the distilled recipe. The server-level
+`flow_shift` config does not apply to the DMD student (a deployment that sets
+both is warned at startup); an explicit per-request `shift`/`flow_shift` still
+overrides the configured warp. `t_thresh` (the refiner custom-sigma schedule)
+is not supported with the DMD student and is rejected as a client error.

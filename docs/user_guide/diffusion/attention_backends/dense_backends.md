@@ -208,13 +208,18 @@ fields and values; see [TRTLLM SAGE quantization](trtllm.md#sage-quantization).
 `VLLM_OMNI_NPU_JOINT_QK_ROPE=1` selects an experimental single-launch Q/K
 RMSNorm plus half-split RoPE implementation for the packed QKV entry point.
 It runs before the optional Eagle provider, so the MiniMax-H3 caller can reach
-it even when MindIE-SD is installed. The default is0 and preserves the existing
-Eagle/native route. It changes Q/K preparation only, not attention selection,
+it even when MindIE-SD is installed. Requests for partitioned Eagle outputs
+keep the existing provider so the head-partition layout is preserved. The
+default is 0 and preserves the existing Eagle/native route. It changes Q/K preparation only, not attention selection,
 masking, V, token counts or dense attention computation.
 
-The contract is BF16 Q/K and weights,128 head dimensions,96 rotary dimensions,
-a BF16 packed table, and at least128 tokens. Q and K may have different head
-counts and noncontiguous packed row/head strides; inner strides must be1.
+The contract is BF16 Q/K and weights, 128 head dimensions, 96 rotary dimensions,
+and a BF16 packed table. Q and K may have different head counts and noncontiguous
+packed row/head strides; inner strides must be 1.
+The opt-in workload limit is 128–4096 tokens with at most 1792 programs
+(`ceil(tokens / 32) * max(q_heads, k_heads)`). On Ascend A3, this range
+preserves the launch-overhead savings across the measured head configurations;
+larger workloads continue through the original provider.
 Storage spans and rounded tail-tile index arithmetic must fit the supported
 integer range. Short sequences, FP32 tables and unsupported layouts decline
 before launch and use the original provider. A launch/device error propagates;
@@ -224,8 +229,8 @@ The kernel shares table reads across Q/K within each program. Token count,
 head counts, table stride and Q/K strides are runtime arguments marked
 `do_not_specialize`; this avoids baking exact token counts into this kernel's
 signature. The backend can still compile for other changing properties.
-Variance uses all128 FP32 values, normalized values round to BF16 before
-rotation, and the32 nonrotary dimensions retain those normalized values.
+Variance uses all 128 FP32 values, normalized values round to BF16 before
+rotation, and the 32 nonrotary dimensions retain those normalized values.
 This differs from independent per-tensor Q/K fusion and does not introduce a
 new attention-layout or FIAS path.
 

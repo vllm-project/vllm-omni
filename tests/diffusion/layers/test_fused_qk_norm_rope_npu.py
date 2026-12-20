@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 import sys
 import types
@@ -225,6 +225,76 @@ def test_npu_eagle_receives_original_packed_qkv(monkeypatch: pytest.MonkeyPatch)
 
 
 @pytest.mark.cpu
+@pytest.mark.parametrize(
+    ("enabled", "partitions", "joint_available", "tokens", "expect_joint_call"),
+    [
+        (False, 1, True, 128, False),
+        (True, 1, True, 128, True),
+        (True, 1, False, 128, True),
+        (True, 2, True, 128, False),
+        (False, 2, True, 128, False),
+        (True, 1, True, 4097, False),
+    ],
+)
+def test_joint_qk_preserves_eagle_dispatch_contract(
+    monkeypatch: pytest.MonkeyPatch,
+    enabled: bool,
+    partitions: int,
+    joint_available: bool,
+    tokens: int,
+    expect_joint_call: bool,
+) -> None:
+    from vllm_omni.diffusion.layers import fused_qk_norm_rope as fused
+    from vllm_omni.platforms.npu.layers import qk_norm_rope
+
+    qkv, q_weight, k_weight, rope_table = _packed_inputs()
+    repeats = (tokens + qkv.shape[0] - 1) // qkv.shape[0]
+    qkv = qkv.repeat(repeats, 1)[:tokens]
+    rope_table = rope_table.repeat(repeats, 1)[:tokens]
+    q, k, v = qkv.unflatten(-1, (sum(_HEAD_COUNTS), _HEAD_DIM)).split(_HEAD_COUNTS, dim=1)
+    joint_outputs = (q.clone(), k.clone())
+    eagle_outputs = tuple(
+        x.clone() if partitions == 1 else x.reshape(x.shape[0], partitions, -1, _HEAD_DIM).transpose(0, 1).contiguous()
+        for x in (q, k, v)
+    )
+    joint = Mock(return_value=joint_outputs if joint_available else None)
+    eagle = Mock(return_value=eagle_outputs)
+    monkeypatch.setenv("VLLM_OMNI_NPU_JOINT_QK_ROPE", "1" if enabled else "0")
+    monkeypatch.setattr(fused.current_omni_platform, "is_npu", lambda: True)
+    monkeypatch.setattr(qk_norm_rope, "try_joint", joint)
+    monkeypatch.setitem(sys.modules, "mindiesd.fused_ops", types.SimpleNamespace(eagle_split_norm_rope_concat=eagle))
+
+    q_out, k_out, v_out, q_raw, k_raw = fused.fused_qkv_split_norm_rope(
+        qkv,
+        q_weight,
+        k_weight,
+        rope_table,
+        _EPS,
+        num_heads=_HEAD_COUNTS[0],
+        num_kv_heads=_HEAD_COUNTS[1],
+        head_dim=_HEAD_DIM,
+        num_head_partitions=partitions,
+    )
+
+    if expect_joint_call:
+        joint.assert_called_once()
+    else:
+        joint.assert_not_called()
+    if expect_joint_call and joint_available:
+        eagle.assert_not_called()
+        assert q_out is joint_outputs[0] and k_out is joint_outputs[1]
+        assert v_out.data_ptr() == v.data_ptr()
+        assert q_raw is not None and k_raw is not None
+        assert q_raw.data_ptr() == q.data_ptr()
+        assert k_raw.data_ptr() == k.data_ptr()
+    else:
+        eagle.assert_called_once()
+        assert eagle.call_args.kwargs.get("num_head_partitions", 1) == partitions
+        assert all(actual is expected for actual, expected in zip((q_out, k_out, v_out), eagle_outputs, strict=True))
+        assert q_raw is None and k_raw is None
+
+
+@pytest.mark.cpu
 @pytest.mark.parametrize("is_npu", [True, False], ids=["npu-without-eagle", "non-npu-with-eagle"])
 def test_packed_qkv_fallback(monkeypatch: pytest.MonkeyPatch, is_npu: bool) -> None:
     from vllm_omni.diffusion.layers import fused_qk_norm_rope as fused
@@ -304,3 +374,33 @@ def test_packed_qkv_eagle_npu_matches_reference(monkeypatch: pytest.MonkeyPatch)
     torch.testing.assert_close(k_out, expected_k, atol=2e-2, rtol=2e-2)
     torch.testing.assert_close(v_out, v, atol=0, rtol=0)
     assert q_raw is None and k_raw is None
+
+
+@pytest.mark.parametrize(("tokens", "partitions"), [(9440, 4), (4720, 8)])
+@hardware_test(res={"npu": "A5"}, num_cards=1)
+def test_eagle_head_partitions_match_ulysses_send_buffer(tokens, partitions):
+    from vllm_omni.diffusion.layers import fused_qk_norm_rope as fused
+
+    if not fused.supports_eagle_head_partitions():
+        pytest.skip("MindIE-SD does not support head-partitioned Eagle outputs")
+
+    heads = 56
+    generator = torch.Generator().manual_seed(42)
+
+    def sample(*shape):
+        return torch.randn(*shape, dtype=torch.bfloat16, generator=generator).to("npu")
+
+    args = (
+        sample(tokens, 3 * heads * _HEAD_DIM),
+        sample(_HEAD_DIM),
+        sample(_HEAD_DIM),
+        sample(tokens, _ROTARY_DIM),
+        _EPS,
+    )
+    kwargs = dict(num_heads=heads, num_kv_heads=heads, head_dim=_HEAD_DIM)
+    original = fused.fused_qkv_split_norm_rope(*args, **kwargs)
+    grouped = fused.fused_qkv_split_norm_rope(*args, **kwargs, num_head_partitions=partitions)
+    for snd, send in zip(original[:3], grouped[:3], strict=True):
+        expected = snd.view(tokens, partitions, heads // partitions, _HEAD_DIM).transpose(0, 1).contiguous()
+        assert send.is_contiguous()
+        assert torch.equal(send.view(torch.int16), expected.view(torch.int16))

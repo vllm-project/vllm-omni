@@ -6,7 +6,7 @@ import pytest
 import torch
 
 from tests.helpers.mark import hardware_test
-from vllm_omni.platforms.npu.layers.qk_norm_rope import _addressable, try_joint
+from vllm_omni.platforms.npu.layers.qk_norm_rope import _addressable, _within_workload_limit, try_joint
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion]
 
@@ -17,6 +17,27 @@ def test_addressability_preserves_packed_views():
     assert _addressable(packed[:, :4], 160)
     assert _addressable(packed[:, 4:6], 160)
     assert _addressable(torch.ones(128, dtype=torch.bfloat16))
+
+
+@pytest.mark.cpu
+@pytest.mark.parametrize(
+    ("tokens", "heads", "eligible"),
+    [
+        (127, 28, False),
+        (128, 28, True),
+        (2047, 28, True),
+        (2048, 28, True),
+        (2049, 28, False),
+        (1024, 56, True),
+        (1025, 56, False),
+        (4096, 12, True),
+        (4096, 4, True),
+        (4097, 4, False),
+        (2048, 0, False),
+    ],
+)
+def test_joint_workload_limit(tokens: int, heads: int, eligible: bool) -> None:
+    assert _within_workload_limit(tokens, heads) is eligible
 
 
 @pytest.mark.cpu

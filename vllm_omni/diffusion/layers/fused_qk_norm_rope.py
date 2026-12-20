@@ -1454,6 +1454,21 @@ def fused_qk_norm_rope(
     )
 
 
+def supports_eagle_head_partitions() -> bool:
+    """Probe the optional MindIE-SD keyword once during model setup."""
+    from inspect import signature
+
+    from vllm_omni.platforms.npu import is_a5
+
+    if not is_a5():
+        return False
+    try:
+        from mindiesd.fused_ops import eagle_split_norm_rope_concat
+    except ImportError:
+        return False
+    return "num_head_partitions" in signature(eagle_split_norm_rope_concat).parameters
+
+
 def fused_qkv_split_norm_rope(
     qkv: torch.Tensor,
     q_weight: torch.Tensor,
@@ -1464,18 +1479,20 @@ def fused_qkv_split_norm_rope(
     num_heads: int,
     num_kv_heads: int,
     head_dim: int,
+    num_head_partitions: int = 1,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
     """Split QKV and apply Q/K norm and RoPE. The fallback also returns its raw Q/K views."""
     packed = qkv.unflatten(-1, (-1, head_dim))
     head_counts = [num_heads, num_kv_heads, num_kv_heads]
-    if current_omni_platform.is_npu() and envs.VLLM_OMNI_NPU_JOINT_QK_ROPE:
-        from vllm_omni.platforms.npu.layers.qk_norm_rope import try_joint
+    if current_omni_platform.is_npu() and envs.VLLM_OMNI_NPU_JOINT_QK_ROPE and num_head_partitions == 1:
+        from vllm_omni.platforms.npu.layers.qk_norm_rope import _within_workload_limit, try_joint
 
-        q_raw, k_raw, v = packed.split(head_counts, dim=1)
-        result = try_joint(q_raw, k_raw, q_weight, k_weight, rope_table, eps)
-        if result is not None:
-            q, k = result
-            return q, k, v, q_raw, k_raw
+        if _within_workload_limit(qkv.shape[0], max(num_heads, num_kv_heads)):
+            q_raw, k_raw, v = packed.split(head_counts, dim=1)
+            result = try_joint(q_raw, k_raw, q_weight, k_weight, rope_table, eps)
+            if result is not None:
+                q, k = result
+                return q, k, v, q_raw, k_raw
     if current_omni_platform.is_npu():
         try:
             from mindiesd.fused_ops import eagle_split_norm_rope_concat
@@ -1496,6 +1513,7 @@ def fused_qkv_split_norm_rope(
                 rotary_dim=rotary_dim,
                 epsilon=eps,
                 output_bnsd=False,
+                **({"num_head_partitions": num_head_partitions} if num_head_partitions > 1 else {}),
             )
             return q, k, v, None, None
 

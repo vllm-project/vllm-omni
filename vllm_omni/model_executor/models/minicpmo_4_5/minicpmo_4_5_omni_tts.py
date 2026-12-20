@@ -3884,15 +3884,22 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
                 probs /= probs.sum()
                 threshold = probs.max() * min_p
                 lg[probs < threshold] = -np.inf
-            if 0 < top_k < lg.size:
-                # Same semantics as the engine prelude: keep every logit
-                # >= the k-th largest value (ties keep all members).
-                threshold = np.partition(lg, -int(top_k))[-int(top_k)]
-                lg[lg < threshold] = -np.inf
-            # top_p and the draw run on the surviving candidate subset
-            # only: -inf entries carry probability zero, so the cumsum is
-            # just shifted across them and the draw is unchanged.
-            cand = np.flatnonzero(lg > -np.inf)
+            if top_k == 100 and lg.size >= 4096:
+                sample = lg[::16]
+                floor = np.partition(sample, -16)[-16]
+                possible = np.flatnonzero(lg >= floor)
+                if possible.size >= top_k:
+                    shortlist = lg[possible]
+                    threshold = np.partition(shortlist, -top_k)[-top_k]
+                    cand = possible[(shortlist >= threshold) & (shortlist > -np.inf)]
+                else:
+                    threshold = np.partition(lg, -top_k)[-top_k]
+                    cand = np.flatnonzero((lg >= threshold) & (lg > -np.inf))
+            else:
+                if 0 < top_k < lg.size:
+                    threshold = np.partition(lg, -int(top_k))[-int(top_k)]
+                    lg[lg < threshold] = -np.inf
+                cand = np.flatnonzero(lg > -np.inf)
             sub = lg[cand]
             if 0.0 < float(top_p) < 1.0:
                 order = np.argsort(sub)
@@ -4008,6 +4015,10 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
         sampler = getattr(self, "_mrv2_sampler", None)
         if sampler is not None:
             sampler.forget_requests(finished_req_ids)
+        if current_omni_platform.is_npu():
+            # FULL replay skips forward(). Release request state before the
+            # runner can reuse the request slot in this step.
+            self._flush_deferred_cleanup()
 
     def _flush_deferred_cleanup(self) -> None:
         """Drop every per-request cache a finished request left behind.

@@ -11,6 +11,14 @@ from vllm.triton_utils import HAS_TRITON, tl, triton
 
 _ROWS = 32
 _INDEX_LIMIT = 2**31
+_MAX_TOKENS = 4096
+_MAX_PROGRAMS = 1792
+
+
+def _within_workload_limit(tokens: int, heads: int) -> bool:
+    """Restrict the opt-in launch to the measured A3 launch-overhead regime."""
+    programs = ((tokens + _ROWS - 1) // _ROWS) * heads
+    return 128 <= tokens <= _MAX_TOKENS and 0 < programs <= _MAX_PROGRAMS
 
 
 def _addressable(x: torch.Tensor, padded_rows: int | None = None) -> bool:
@@ -36,9 +44,11 @@ def supported(
     """Decline before allocation or launch when the read/write contract differs."""
     if not HAS_TRITON or not math.isfinite(eps) or eps <= 0:
         return False
-    if q.ndim != 3 or k.ndim != 3 or q.shape[0] < 128:
+    if q.ndim != 3 or k.ndim != 3:
         return False
     tokens = q.shape[0]
+    if not _within_workload_limit(tokens, max(q.shape[1], k.shape[1])):
+        return False
     padded = ((tokens + _ROWS - 1) // _ROWS) * _ROWS
     for x, weight in ((q, q_weight), (k, k_weight)):
         if not (

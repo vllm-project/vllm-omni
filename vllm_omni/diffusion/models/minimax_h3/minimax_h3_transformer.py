@@ -13,6 +13,7 @@ import math
 from bisect import bisect_left
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field, replace
+from functools import partial
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -73,6 +74,8 @@ if TYPE_CHECKING:
 
     from vllm_omni.diffusion.data import OmniDiffusionConfig
     from vllm_omni.diffusion.models.minimax_h3.reference_kv_cache import MiniMaxH3ReferenceKVTier2State
+
+    from .startup_lora import MiniMaxH3StartupLoRA
 
 logger = init_logger(__name__)
 
@@ -167,8 +170,8 @@ def _reference_kv_video_layout(
 ) -> VideoTokenLayout | None:
     """Keep complete reference-video spans in the cached K/V prefix.
 
-    Q has only target rows. Images, partial video spans, and other context
-    retain their existing dense protection because they have no K/V video span.
+    Q has only target rows. Complete image spans retain their sparse geometry
+    after moving to the cached prefix.
     """
     if compact is None:
         return None
@@ -187,9 +190,21 @@ def _reference_kv_video_layout(
         VideoTokenSpan(start=span.start + reference_rows, latent_grid=span.latent_grid, role=span.role)
         for span in compact.video_spans
     )
+    images = []
+    for span in original.image_spans:
+        first = bisect_left(positions, span.start)
+        end = span.start + span.length
+        removed = bisect_left(positions, end) - first
+        if removed == span.length:
+            images.append(replace(span, start=first))
+        elif removed == 0:
+            images.append(replace(span, start=reference_rows + span.start - first))
+        else:
+            raise ValueError("reference KV must cover either all or none of an image span")
     return VideoTokenLayout(
         used_len=compact.used_len + reference_rows,
         video_spans=tuple(sorted(spans, key=lambda span: span.start)),
+        image_spans=tuple(sorted(images, key=lambda span: span.start)),
     )
 
 
@@ -589,6 +604,8 @@ class MiniMaxH3TokenRefiner(nn.Module):
         num_requests: int = 1,
         attention_layout: int | None = None,
     ) -> torch.Tensor:
+        if x.shape[0] == 0:
+            return x
         for block in self.blocks:
             x = block(
                 x,
@@ -1328,6 +1345,8 @@ class MiniMaxH3DiTModel(nn.Module):
     def load_weights(
         self,
         weights: Iterable[tuple[str, torch.Tensor]],
+        *,
+        startup_lora: MiniMaxH3StartupLoRA | None = None,
     ) -> set[str]:
         """Load native or Diffusers H3 weights with the existing TP-aware loaders."""
         adaln_cache = getattr(self, "adaln_cache", None)
@@ -1345,6 +1364,10 @@ class MiniMaxH3DiTModel(nn.Module):
             else frozenset()
         )
         for name, loaded_weight in weights:
+            if startup_lora is not None and name.endswith(
+                (".weight_scale", ".weight_scale_inv", ".input_scale", ".qweight", ".wscales", ".wcscales", ".proj_up")
+            ):
+                raise ValueError("startup-merge requires original floating checkpoint weights")
             layout = "plain"
             if ".attn.sla_module." in name:
                 if name not in params:
@@ -1360,6 +1383,8 @@ class MiniMaxH3DiTModel(nn.Module):
                 source_names.add(name)
                 serialized_target = self._serialized_weight_map.get(name)
                 if serialized_target is not None:
+                    if startup_lora is not None:
+                        raise ValueError("startup-merge does not support serialized quantized checkpoints")
                     param = params[serialized_target]
                     param.weight_loader(param, loaded_weight)
                     loaded.add(serialized_target)
@@ -1382,6 +1407,13 @@ class MiniMaxH3DiTModel(nn.Module):
                 logger.warning("Skipping MiniMax H3 weight not present in model: %s", name)
                 continue
             weight_loader = getattr(param, "weight_loader", default_weight_loader)
+            if startup_lora is not None:
+                module_name, _, parameter_name = name.rpartition(".")
+                module = self.get_submodule(module_name)
+                current_parameter = getattr(module, parameter_name)
+                load_device = getattr(module, "_load_device", current_parameter.device)
+                weight_loader = partial(startup_lora.load_weight, name, weight_loader, device=load_device)
+
             if layout in {"q", "k", "v"}:
                 # vLLM can load each projection directly into its packed QKV
                 # parameter, including TP slicing and online quantization.
@@ -1572,6 +1604,7 @@ class MiniMaxH3DiTModel(nn.Module):
         refiner_max_seqlen: int,
         seq_len: int,
         device: torch.device,
+        endpoint_timesteps: torch.Tensor | None = None,
         local_span: tuple[int, int],
         num_requests: int = 1,
         global_positions: torch.Tensor | None = None,
@@ -1635,7 +1668,10 @@ class MiniMaxH3DiTModel(nn.Module):
             audio_embed, _ = self.audio_patch_proj(audio_rows)
 
         text_embed = None if refined_text is None or attention_layout is not None else refined_text.rows
-        if text_embed is None:
+        if text_embed is None and text_embeddings_selected.shape[0] == 0:
+            # A document without text rows: its condition K/V come from a cache.
+            text_embed = torch.empty((0, self.hidden_size), device=device, dtype=_BF16_DTYPE)
+        elif text_embed is None:
             text_rows = text_embeddings_selected.to(device=device, dtype=_BF16_DTYPE)
             text_embed, _ = self.condition_proj(text_rows)
             text_embed = self.token_refiner(
@@ -1676,6 +1712,11 @@ class MiniMaxH3DiTModel(nn.Module):
         )
 
         t_emb = self.time_embedder(unique_timesteps) if timestep_embedding is None else timestep_embedding
+        if hasattr(self, "hyperflow_endpoint"):
+            if endpoint_timesteps is None or endpoint_timesteps.shape != unique_timesteps.shape:
+                raise ValueError("HyperFlow needs one endpoint for each unique timestep")
+            endpoint = self.hyperflow_endpoint(endpoint_timesteps.to(device))
+            t_emb = t_emb + self.hyperflow_gate * (endpoint - t_emb)
         return embeddings, t_emb
 
     def create_reference_kv_state(
@@ -1730,6 +1771,7 @@ class MiniMaxH3DiTModel(nn.Module):
         *,
         attention_layout: int | None = None,
         pdd_step: int | None = None,
+        endpoint_timesteps: torch.Tensor | None = None,
         refined_text: MiniMaxH3RefinedText | None = None,
         adaln_step: MiniMaxH3AdalnStep | None = None,
         **kwargs: Any,
@@ -1922,6 +1964,7 @@ class MiniMaxH3DiTModel(nn.Module):
             audio_x=audio_x,
             text_embeddings_selected=text_selected,
             unique_timesteps=unique_timesteps.view(-1).to(device),
+            endpoint_timesteps=endpoint_timesteps,
             img_pos=img_pos.to(device),
             audio_pos=audio_pos.to(device),
             text_pos=text_pos.to(device),
@@ -1988,16 +2031,18 @@ class MiniMaxH3DiTModel(nn.Module):
             block_video_layout = None
             if video_layout is not None:
                 if not hasattr(reference_kv_state, "_compact_video_layout"):
-                    reference_kv_state._compact_video_layout = _compact_reference_video_layout(
-                        video_layout,
-                        reference_kv_state.global_reference_positions,
-                        block_max_seqlen,
-                    )
+                    positions = reference_kv_state.global_reference_positions
+                    permutation = video_layout.rf_permutation
+                    if permutation:
+                        physical = positions.tolist()
+                        positions = torch.tensor(sorted(permutation[row] for row in physical), dtype=torch.long)
+                    compact_layout = _compact_reference_video_layout(video_layout, positions, block_max_seqlen)
                     reference_kv_state._reference_kv_video_layout = _reference_kv_video_layout(
-                        video_layout,
-                        reference_kv_state.global_reference_positions,
-                        reference_kv_state._compact_video_layout,
+                        video_layout, positions, compact_layout
                     )
+                    if compact_layout is not None and permutation:
+                        compact_layout = replace(compact_layout, pre_rearranged=True, rf_permutation=permutation)
+                    reference_kv_state._compact_video_layout = compact_layout
                 block_video_layout = reference_kv_state._compact_video_layout
 
         control_scale = float(kwargs.get("control_context_scale", 1.0))
