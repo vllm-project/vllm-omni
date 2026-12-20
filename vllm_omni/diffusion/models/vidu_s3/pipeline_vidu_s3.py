@@ -3,7 +3,7 @@
 """Vidu S3 pipeline for vLLM-Omni.
 
 Supports Avatar (audio-driven talking-head) and Editing (reference-guided
-video editing) for both the Mini (Dense INT8, 1 GPU or CP4) and Pro
+video editing) for both the Mini (Dense INT8, 1/2/4/8 GPUs via Ulysses) and Pro
 (MoE W4A8, TP4) variants.
 
 Supports offline requests and AR-Diffusion realtime streaming. Avatar runs
@@ -121,6 +121,7 @@ from .utils import (
     ViduS3EditingRefinerRequest,
     ascend_avatar_acceleration,
     is_gpu_device,
+    out_of_memory,
     parse_prompt_timeline,
     same_device,
     watermark_frames,
@@ -136,6 +137,7 @@ HF_VIDEO_VAE = "Wan-AI/Wan2.2-TI2V-5B"
 VIDEO_VAE_FILE = "Wan2.2_VAE.pth"
 MAX_TEXT_TOKENS = 4096
 VIDEO_FPS = 24
+AVATAR_WINDOW_FRAMES = 4 * BODY_FRAMES
 AUDIO_SAMPLE_RATE = 48_000
 SAMPLES_PER_FRAME = AUDIO_SAMPLE_RATE // VIDEO_FPS
 MAX_REALTIME_FRAMES = 1441
@@ -254,6 +256,9 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
             tensor_parallel_size=1; defaults to rank 0's device. "cpu", or a GPU
             that no rank uses, keeps it off the video GPUs. With TP every rank
             keeps its shard on its own device, so the option is rejected.
+        enable_a5_dac (bool):
+            Run Avatar DAC on the A5 text encoder device by default. Set to
+            False to keep DAC on CPU without moving T5 or Wav2Vec2.
         keep_models_resident (bool):
             Keep the VAE, backbone and refiner loaded between stages and
             requests. Mini defaults to whether every rank's device has room for
@@ -297,6 +302,9 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
     dummy_run_num_frames: ClassVar[int] = 0
     support_image_input: ClassVar[bool] = True
     support_audio_input: ClassVar[bool] = True
+    # load_vae wires vae_patch_parallel_size into ViduS3VideoCodec itself, so the
+    # registry must not warn that the knob is ignored.
+    handles_vae_patch_parallel: ClassVar[bool] = True
 
     # Empty: all weights loaded lazily; loader skips the strict check.
     weights_sources: ClassVar[list] = []
@@ -358,6 +366,9 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
                 "ViduS3Pipeline on Ascend NPU uses native Ascend attention and does not support custom "
                 "diffusion_attention_config"
             )
+        self.enable_a5_dac = cfg.get("enable_a5_dac", True)
+        if not isinstance(self.enable_a5_dac, bool):
+            raise ValueError("model_config.enable_a5_dac must be a boolean")
         self.ascend_avatar_fast = False
         if self.task == "avatar" and self.device.type == "npu" and not od_config.step_execution:
             from vllm_omni.platforms.npu.models.vidu_s3 import supports_avatar_acceleration
@@ -505,6 +516,37 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
             torch.accelerator.synchronize()
             torch.accelerator.empty_cache()
 
+    def _load_avatar_audio(self) -> None:
+        device = torch.device("cpu")
+        speech_first = False
+        if self.device.type == "npu":
+            from vllm_omni.platforms.npu import is_a5
+
+            if self.ascend_avatar_fast or (self.enable_a5_dac and is_a5(self.device)):
+                device = self.text_encoder_device
+                speech_first = same_device(device, self.device)
+        elif is_gpu_device(self.text_encoder_device) and not same_device(self.text_encoder_device, self.device):
+            device = self.text_encoder_device
+
+        def load_dac() -> None:
+            path = self.model_root / "audio_vae"
+            try:
+                self.audio_vae = DacAudioVAE(path, device=device)
+                return
+            except RuntimeError as exc:
+                if device.type != "npu" or not out_of_memory(exc):
+                    raise
+                logger.warning("Vidu S3 ran out of memory loading DAC on %s, loading on CPU", device)
+            self.audio_vae = DacAudioVAE(path, device=torch.device("cpu"))
+
+        def load_speech() -> None:
+            local_w2v = self.model_root / "local" / "wav2vec"
+            w2v_path = str(local_w2v) if local_w2v.is_dir() else HF_WAV2VEC
+            self.speech_encoder = Wav2Vec2Encoder(w2v_path, device=self.device)
+
+        for load in (load_speech, load_dac) if speech_first else (load_dac, load_speech):
+            load()
+
     def ensure_loaded(self) -> None:
         """Build the conditioning encoders (idempotent).
 
@@ -538,16 +580,7 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
 
         # ── audio components (Avatar only) ────────────────────────────────────
         if self.task == "avatar" and conditioning_rank:
-            if self.ascend_avatar_fast or (
-                is_gpu_device(self.text_encoder_device) and not same_device(self.text_encoder_device, self.device)
-            ):
-                audio_device = self.text_encoder_device
-            else:
-                audio_device = torch.device("cpu")
-            self.audio_vae = DacAudioVAE(self.model_root / "audio_vae", device=audio_device)
-            local_w2v = self.model_root / "local" / "wav2vec"
-            w2v_path = str(local_w2v) if local_w2v.is_dir() else HF_WAV2VEC
-            self.speech_encoder = Wav2Vec2Encoder(w2v_path, device=self.device)
+            self._load_avatar_audio()
 
         self.loaded = True
 
@@ -587,16 +620,17 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
 
     def load_vae(self) -> ViduS3VideoCodec:
         """Construct the video VAE codec and apply configured Wan VAE fast paths when enabled."""
-        decode_group = None
-        if self.ascend_avatar_stage_parallel and get_world_group().rank_in_group < ASCEND_STAGE_RANKS:
-            decode_group = self.avatar_refiner_group
+        group = None
+        if self.variant == "pro" or self.od_config.parallel_config.vae_patch_parallel_size > 1:
+            # Only a sharded VAE needs the world group; single-rank Mini never initializes it.
+            world_group = get_world_group()
+            if world_group.world_size > 1:
+                group = world_group.device_group
         codec = ViduS3VideoCodec(
             self.wan_vae_path(),
             self.model_root / "lightvae" / "decoder.safetensors",
-            group=get_world_group().device_group if self.variant == "pro" else None,
+            group=group,
             device=self.device,
-            decode_group=decode_group,
-            compact_decode_gather=decode_group is not None,
         )
         if self.ascend_avatar_stage_parallel:
             from vllm_omni.diffusion.distributed.autoencoders.wan_vae_fastpath import (
@@ -741,11 +775,14 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         config, _ = resolve_checkpoint(self.checkpoint.backbone, None)
         heads = config["num_attention_heads"]
         head_size = config["hidden_size"] // heads
-        heads //= (
+        divisor = (
             self.od_config.parallel_config.ulysses_degree
             if self.variant == "mini"
             else self.od_config.parallel_config.tensor_parallel_size
         )
+        if heads % divisor:
+            raise ValueError(f"Attention heads ({heads}) must be divisible by parallel degree ({divisor})")
+        heads //= divisor
         layers = config["num_layers"]
         sink, limit = CACHE_FRAME_LIMITS[self.task]
         avatar = self.task == "avatar"
@@ -1100,7 +1137,7 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
                 else:
                     self.refiner = self.stage_model("refiner")
 
-            total = (rollout.num_frames - 1) // 12
+            total = (rollout.num_frames - 1) // AVATAR_WINDOW_FRAMES
             batch, channels, _, height, width = rollout.cond.shape
             upscaled_shape = (batch, channels, BODY_FRAMES + 1, 2 * height, 2 * width)
             first_shape = (batch, channels, BODY_FRAMES + 1, height, width)
@@ -1484,6 +1521,14 @@ class ViduS3AscendAvatarPipeline(ViduS3Pipeline):
     ascend_avatar_stage_parallel = True
     supports_request_cancellation = True
 
+    def load_vae(self) -> ViduS3VideoCodec:
+        codec = super().load_vae()
+        if get_world_group().rank_in_group < ASCEND_STAGE_RANKS:
+            if self.avatar_refiner_group is None:
+                raise RuntimeError("Avatar decode requires the Refiner group")
+            codec.stage_decode_group = self.avatar_refiner_group
+        return codec
+
 
 @contextmanager
 def avatar_stage_transport() -> Iterator[None]:
@@ -1533,11 +1578,6 @@ RESIDENT_WORKING_BYTES = 16 << 30
 AVATAR_GRAPH_POOL_BYTES = 12 << 30
 REFINER_GRAPH_POOL_BYTES = 4 << 30
 DAC_WORKING_BYTES = 1 << 30
-
-
-def out_of_memory(error: BaseException) -> bool:
-    """Whether *error* reports an exhausted device, as its own type or in a backend's message."""
-    return isinstance(error, torch.OutOfMemoryError) or "out of memory" in str(error).lower()
 
 
 def models_fit_resident(
@@ -1604,6 +1644,11 @@ def validate_parallelism(od_config: OmniDiffusionConfig, variant: str, *, stage_
                 f"tensor_parallel_size=4 on 4 devices, got tensor_parallel_size="
                 f"{parallel.tensor_parallel_size} over {parallel.world_size} devices"
             )
+        if parallel.vae_patch_parallel_size != 1:
+            raise ValueError(
+                "Vidu S3 Pro always shards its VAE over its four TP ranks; leave vae_patch_parallel_size "
+                f"at 1, got {parallel.vae_patch_parallel_size}"
+            )
         return
     if parallel.world_size != parallel.sequence_parallel_size:
         raise ValueError(
@@ -1614,10 +1659,15 @@ def validate_parallelism(od_config: OmniDiffusionConfig, variant: str, *, stage_
         )
     if parallel.ring_degree != 1 or parallel.allgather_degree != 1:
         raise ValueError("Vidu S3 Mini supports ulysses_degree only: leave ring_degree and allgather_degree at 1")
-    if stage_parallel:
-        return
-    if parallel.ulysses_degree not in (1, 2, 4):
-        raise ValueError(f"Vidu S3 Mini supports ulysses_degree 1, 2 or 4, got {parallel.ulysses_degree}")
+    if stage_parallel and parallel.vae_patch_parallel_size != 1:
+        raise ValueError("Avatar stages own the VAE decode group. Leave vae_patch_parallel_size at 1")
+    if parallel.ulysses_degree not in (1, 2, 4, 8):
+        raise ValueError(f"Vidu S3 Mini supports ulysses_degree 1, 2, 4 or 8, got {parallel.ulysses_degree}")
+    if parallel.vae_patch_parallel_size not in (1, parallel.world_size):
+        raise ValueError(
+            "Vidu S3 Mini supports vae_patch_parallel_size 1 or matching ulysses_degree "
+            f"({parallel.world_size}), got {parallel.vae_patch_parallel_size}"
+        )
 
 
 def build_payload(
@@ -1667,12 +1717,15 @@ def build_payload(
     if task == "avatar":
         if not 25 <= num_frames <= 1441:
             raise OmniClientError("Avatar: 25..1441 frames (1..60 s plus reference frame)")
-        if (num_frames - 1) % 12:
-            raise OmniClientError("Avatar num_frames must be 1 + 12*N at 24 FPS")
+        if (num_frames - 1) % AVATAR_WINDOW_FRAMES:
+            raise OmniClientError(f"Avatar num_frames must be 1 + {AVATAR_WINDOW_FRAMES}*N at {VIDEO_FPS} FPS")
         image = media.get("image")
         if extra.get("image_path"):
             image_path = Path(extra["image_path"]).resolve()
-            width, height = image_size(image_path, "Avatar portrait")
+            try:
+                width, height = image_size(image_path, "Avatar portrait")
+            except ValueError as exc:
+                raise OmniClientError(str(exc)) from exc
             image_input = {"image_path": str(image_path)}
         elif isinstance(image, Image.Image):
             image = ImageOps.exif_transpose(image).convert("RGB")
@@ -1683,7 +1736,7 @@ def build_payload(
         aspect = width / height
         if stage_parallel:
             w, h = canvas_size(RESOLUTION_PRESETS[resolution], aspect)
-            first_window_frames = 4 * BODY_FRAMES + 1
+            first_window_frames = AVATAR_WINDOW_FRAMES + 1
             video_bytes = first_window_frames * (2 * w) * (2 * h) * 3
             stereo_bytes = first_window_frames * SAMPLES_PER_FRAME * 2 * torch.float32.itemsize
             if video_bytes + stereo_bytes > sp.streaming_max_output_bytes:

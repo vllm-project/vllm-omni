@@ -114,6 +114,7 @@ The design contracts separate selection mechanics from backend algorithms:
     - [Continuous Batching](module/diffusion/continuous_batching.md)
     - [Parallelism](module/diffusion/parallelism.md)
     - [Offloader](module/diffusion/offloader.md)
+    - [Weight Management](module/diffusion/weight_management.md)
 - [Execution Platforms](module/execution_platforms.md)
 - [Cache Management](module/cache_management.md)
 - [Host Weight Runtime](module/host_weight_runtime.md)

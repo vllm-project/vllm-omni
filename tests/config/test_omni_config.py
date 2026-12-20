@@ -65,10 +65,13 @@ from vllm_omni.config.stage_config import (
     resolve_deploy_yaml,
     update_deploy_config_async_chunk_enabled,
 )
-from vllm_omni.diffusion.data import OmniDiffusionConfig
+from vllm_omni.diffusion.data import DiffusionParallelConfig, OmniDiffusionConfig
 from vllm_omni.diffusion.diffusion_kv.config import DiffusionKVCacheMode
 from vllm_omni.engine.stage_engine_startup import _serialize_stage_config
-from vllm_omni.engine.stage_init_utils import build_legacy_engine_args_dict
+from vllm_omni.engine.stage_init_utils import (
+    build_engine_args_dict_from_omni_stage_config,
+    build_legacy_engine_args_dict,
+)
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -148,6 +151,71 @@ def test_hunyuan_ar_platform_runner_defaults(platform, deploy_name, pipeline_key
     stages = merge_pipeline_deploy(pipeline, deploy)
     assert stages[0].yaml_engine_args["use_v2_model_runner"] is True
     assert stages[0].yaml_engine_args["supports_native_mrv2_data_plane"] is True
+
+
+@pytest.mark.parametrize("platform", ["npu", "cuda", "xpu"])
+def test_hunyuan_ar_a2_graph_profile(platform, monkeypatch, tmp_path):
+    from vllm.config import CompilationMode, CUDAGraphMode
+
+    from vllm_omni import platforms
+    from vllm_omni.engine.arg_utils import OmniEngineArgs
+    from vllm_omni.engine.stage_init_utils import build_engine_args_dict_from_omni_stage_config
+    from vllm_omni.entrypoints.utils import filter_dataclass_kwargs
+
+    monkeypatch.setattr(platforms.current_omni_platform, "device_name", platform)
+    monkeypatch.setattr(platforms.current_omni_platform, "device_type", platform)
+
+    def resolve(filename):
+        config = _from_pipeline_key("hunyuan_image3_ar", deploy_config_path=str(_DEPLOY_DIR / filename))
+        args = build_engine_args_dict_from_omni_stage_config(config.stage_by_id(0), model=str(tmp_path))
+        return OmniEngineArgs(**filter_dataclass_kwargs(OmniEngineArgs, args))
+
+    default = resolve("hunyuan_image3_ar.yaml")
+    resolved = resolve("hunyuan_image3_ar_a2_graph.yaml")
+    base = _apply_platform_overrides(
+        load_deploy_config(_DEPLOY_DIR / "hunyuan_image3_ar.yaml"),
+        platform=platform,
+    )
+    graph = _apply_platform_overrides(
+        load_deploy_config(_DEPLOY_DIR / "hunyuan_image3_ar_a2_graph.yaml"),
+        platform=platform,
+    )
+    if platform != "npu":
+        assert graph.stages == base.stages
+        assert resolved.enforce_eager == default.enforce_eager
+        assert asdict(resolved.compilation_config) == asdict(default.compilation_config)
+        assert resolved.additional_config == default.additional_config
+        return
+    assert default.enforce_eager is True
+    assert base.stages[0].compilation_config is None
+    pipeline = _resolve_pipeline_or_skip("hunyuan_image3_ar")
+    base_args = merge_pipeline_deploy(pipeline, base)[0].yaml_engine_args
+    graph_args = merge_pipeline_deploy(pipeline, graph)[0].yaml_engine_args
+    for key in ("use_v2_model_runner", "supports_native_mrv2_data_plane", "hf_overrides"):
+        assert graph_args[key] == base_args[key]
+    stage = graph.stages[0]
+    assert stage.enforce_eager is False
+    assert stage.devices == "0,1,2,3"
+    assert stage.tensor_parallel_size == 4
+    assert stage.max_num_seqs == 8
+    assert stage.max_model_len == 4096
+    assert stage.max_num_batched_tokens == 2048
+    assert stage.gpu_memory_utilization == 0.90
+    assert stage.skip_mm_profiling is True
+    assert resolved.enforce_eager is False
+    assert resolved.tensor_parallel_size == 4
+    assert resolved.compilation_config.mode == CompilationMode.VLLM_COMPILE
+    assert resolved.compilation_config.cudagraph_mode == CUDAGraphMode.FULL
+    assert resolved.compilation_config.cudagraph_capture_sizes == [1, 2, 4, 8]
+    assert resolved.limit_mm_per_prompt == {"image": 0, "img2img": 0}
+    assert resolved.additional_config["ascend_compilation_config"] == {
+        "enable_npugraph_ex": False,
+        "enable_static_kernel": False,
+        "enable_super_kernel": False,
+        "fuse_norm_quant": False,
+        "fuse_qknorm_rope": False,
+        "fuse_muls_add": False,
+    }
 
 
 def test_higgs_default_profile_enables_mrv2_async_audio_payload() -> None:
@@ -931,6 +999,41 @@ stages:
         assert config.stage_by_id(1).diffusion_config.max_cpu_loras == 1
 
 
+@pytest.mark.parametrize(
+    "stage_value,cli_value,expected",
+    [
+        (None, None, False),
+        (False, None, False),
+        (True, None, True),
+        (None, True, True),
+        (True, False, False),
+        (False, True, True),
+    ],
+)
+def test_diffusion_moe_lora_opt_in_precedence_and_transport(tmp_path, stage_value, cli_value, expected):
+    import yaml
+
+    from vllm_omni.engine.stage_init_utils import _project_omni_stage_engine_args
+
+    stage_deploy = {"stage_id": 0}
+    if stage_value is not None:
+        stage_deploy["enable_moe_lora"] = stage_value
+    deploy_path = tmp_path / "moe_lora.yaml"
+    deploy_path.write_text(yaml.safe_dump({"pipeline": "hunyuan_image3_dit", "stages": [stage_deploy]}))
+    cli = {} if cli_value is None else {"enable_moe_lora": cli_value}
+    stage = _from_pipeline_key(
+        "hunyuan_image3_dit",
+        deploy_config_path=str(deploy_path),
+        cli_overrides=cli,
+    ).stage_by_id(0)
+
+    assert stage.diffusion_config.enable_moe_lora is expected
+    assert _project_omni_stage_engine_args(stage)["enable_moe_lora"] is expected
+    serialized = _serialize_stage_config(stage)
+    restored = omni_config_module._DiffusionConfigProjection.from_kwargs(**serialized["diffusion_config"])
+    assert restored.enable_moe_lora is expected
+
+
 def test_global_llm_lora_fields_apply_to_single_stage_pipeline():
     pipeline = PipelineConfig(
         model_type="single_stage",
@@ -1626,6 +1729,8 @@ def test_qwen3_omni_cuda_projects_one_replica_per_stage(monkeypatch, tmp_path, i
     structured = VllmOmniConfig.from_pipeline_config(pipeline, deploy_config_path=str(path))
     assert [s.yaml_runtime["devices"] for s in legacy] == ["0", "1", "0"]
     assert [s.runtime_config.devices for s in structured.stage_configs] == ["0", "1", "0"]
+    for stage in structured.stage_configs:
+        assert stage.runtime_config.env["PYTORCH_CUDA_ALLOC_CONF"] == "expandable_segments:True"
     assert legacy[0].yaml_engine_args["block_size"] == 16
     thinker_args = build_engine_args_dict_from_omni_stage_config(structured.stage_configs[0], model="test-model")
     assert thinker_args["block_size"] == 16
@@ -1725,6 +1830,7 @@ def test_qwen3_omni_default_keeps_throughput_settings_cuda_only(platform):
     expected = {"npu": ("2", 0.3), "xpu": ("4", 0.3)}.get(platform, ("1", 0.1))
     assert (deploy.stages[2].devices, deploy.stages[2].gpu_memory_utilization) == expected
     assert not deploy.cuda_mps
+    assert all("PYTORCH_CUDA_ALLOC_CONF" not in (s.env or {}) for s in deploy.stages)
     assert "codec_state_slots" not in extra
     assert not any(extra.get(flag) for flag in ("atomic_chunk_shm", "inline_short_text", "talker_compact_frames"))
     assert all("prefill_cudagraph_capture_token_sizes" not in (s.compilation_config or {}) for s in deploy.stages)
@@ -1756,6 +1862,8 @@ def test_qwen3_omni_derived_cuda_profiles_keep_codec_ramp(monkeypatch, profile):
         _qwen3_omni_pipeline(), deploy_config_path=str(path), cli_overrides={"model": "/checkpoint"}
     )
     stages = config.stage_configs
+    for stage in stages:
+        assert stage.runtime_config.env["PYTORCH_CUDA_ALLOC_CONF"] == "expandable_segments:True"
     transfer = load_omni_transfer_config_for_model("/checkpoint", str(path))
     spec = get_stage_connector_spec(transfer, 1, True, stage_config=stages[1], local_stages=stages)
     assert spec["extra"]["talker_first_audio"] is True
@@ -2492,8 +2600,6 @@ def test_structured_diffusion_torch_dtype_is_msgpack_transport_safe():
 
 
 def test_diffusion_parallel_config_fields_cover_legacy_surface():
-    from vllm_omni.diffusion.data import DiffusionParallelConfig
-
     legacy_fields = {f.name for f in fields(DiffusionParallelConfig)}
     structured_fields = {f.name for f in fields(OmniStageDiffusionParallelConfig)}
     expected_upstream_fields = {"mask_sp_padding"}
@@ -2501,6 +2607,26 @@ def test_diffusion_parallel_config_fields_cover_legacy_surface():
 
     assert legacy_fields | expected_upstream_fields <= structured_fields
     assert structured_fields - legacy_fields - expected_upstream_fields - vllm_parallel_fields == set()
+
+
+@pytest.mark.parametrize(
+    ("profile", "expected_tp", "expected_ulysses", "expected_vae_parallel"),
+    [
+        ("invoker_render_streaming", 1, 8, 1),
+        ("invoker_render_streaming_4gpu", 4, 1, 4),
+        ("invoker_render_streaming_4gpu_fp8", 4, 1, 4),
+    ],
+)
+def test_invoker_render_deploy_projects_parallelism(profile, expected_tp, expected_ulysses, expected_vae_parallel):
+    config = _from_pipeline_key("invoker_render", deploy_config_path=str(_DEPLOY_DIR / f"{profile}.yaml"))
+    stage = config.stage_by_id(0)
+    assert isinstance(stage, VllmOmniDiffusionStageConfig)
+
+    engine_args = build_engine_args_dict_from_omni_stage_config(stage, "test-model")
+    parallel = DiffusionParallelConfig.from_stage_overrides(engine_args)
+    assert parallel.tensor_parallel_size == expected_tp
+    assert parallel.ulysses_degree == expected_ulysses
+    assert parallel.vae_patch_parallel_size == expected_vae_parallel
 
 
 def test_diffusion_parallel_config_keeps_current_diffusion_parallel_surface():

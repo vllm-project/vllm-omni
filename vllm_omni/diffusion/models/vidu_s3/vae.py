@@ -253,12 +253,14 @@ class ViduS3VideoCodec(nn.Module):
     The encoder weights come from the Wan2.2 checkpoint; the decoder weights
     come from the pruned LightVAE checkpoint (``decoder_base_dim=64``).
 
-    Each video starts with empty causal state,
+    One codec decodes one video: a new codec starts with empty causal state,
     then ``decode_chunk()`` runs once per refiner window, in order
     (``encode()`` may run in between). With a ``group`` of more than one
-    rank, encode and decode are split spatially across its ranks. Use
-    ``decode_group`` to shard only decode and keep the encoder replicated.
+    rank, encode and decode are split spatially across its ranks; pass
+    ``None`` for single-GPU inference.
     """
+
+    stage_decode_group: dist.ProcessGroup | None = None
 
     def __init__(
         self,
@@ -266,14 +268,9 @@ class ViduS3VideoCodec(nn.Module):
         student: Path,
         group: dist.ProcessGroup | None = None,
         device: torch.device | str | int | None = None,
-        *,
-        decode_group: dist.ProcessGroup | None = None,
-        compact_decode_gather: bool = False,
     ) -> None:
         super().__init__()
         self.group = group
-        self.decode_group = group if decode_group is None else decode_group
-        self.compact_decode_gather = compact_decode_gather
         self.vae: OmniAutoencoderKLWan = self.load_vae(teacher, student)
         # create _feat_map now so encode() always has decoder state to restore
         self.vae.clear_cache()
@@ -418,7 +415,7 @@ class ViduS3VideoCodec(nn.Module):
         the interleaved ``encode()`` calls that build the next chunk's editing
         reference.
         """
-        group = self.decode_group
+        group = self.stage_decode_group if self.stage_decode_group is not None else self.group
         size = 1 if group is None else dist.get_world_size(group)
         z_scaled = self.from_latent(z)
 
@@ -443,11 +440,11 @@ class ViduS3VideoCodec(nn.Module):
         left = max(0, start - halo)
         end = min(total, start + widths[rank] + halo)
         local = z_scaled.narrow(axis, left, end - left)
-        pixels = self.decode_local(local, keep_dtype=self.compact_decode_gather)
+        pixels = self.decode_local(local)
         pixels = pixels.narrow(axis, (start - left) * 16, widths[rank] * 16).contiguous()
         pad = (max(widths) - widths[rank]) * 16
         padded = F.pad(pixels, (0, pad) if axis == -1 else (0, 0, 0, pad))
-        if self.compact_decode_gather:
+        if self.stage_decode_group is not None:
             packed = padded.new_empty((size, *padded.shape))
             dist.all_gather_into_tensor(packed.flatten(0, 1), padded.contiguous(), group=group)
             parts = packed.unbind()
@@ -457,7 +454,7 @@ class ViduS3VideoCodec(nn.Module):
         frames = torch.cat([p.narrow(axis, 0, w * 16) for p, w in zip(parts, widths)], dim=axis)
         return frames.float()
 
-    def decode_local(self, z_scaled: torch.Tensor, *, keep_dtype: bool = False) -> torch.Tensor:
+    def decode_local(self, z_scaled: torch.Tensor) -> torch.Tensor:
         """Single-rank frame-by-frame causal decode via ``_decode_temporal``."""
         result = self.vae._decode_temporal(
             z_scaled,
@@ -467,4 +464,4 @@ class ViduS3VideoCodec(nn.Module):
         )
         self.causal_decode_started = True
         # _decode_temporal(keep_cache=True) returns a tuple (tensor,)
-        return result[0] if keep_dtype else result[0].float()
+        return result[0] if self.stage_decode_group is not None else result[0].float()

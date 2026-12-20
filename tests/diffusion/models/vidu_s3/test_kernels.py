@@ -919,3 +919,51 @@ def test_vidu_s3_video_codec_fast_path_interleaved_causal_parity(device: torch.d
     for got, expected in zip(cl_reenc, ref_reenc, strict=True):
         assert torch.isfinite(got).all()
         assert torch.allclose(got, expected, atol=5e-2, rtol=5e-2)
+
+
+@pytest.mark.parametrize("device", _ASCEND_A2, indirect=True)
+@pytest.mark.parametrize("audio", [False, True])
+def test_vidu_ascend_refiner_weighted_qk_rotation(device, audio):
+    from vllm_omni.diffusion.models.vidu_s3.dense_refiner import RefinerAttention
+    from vllm_omni.diffusion.models.vidu_s3.kernels.rope import temporal_rotary, video_rotary
+    from vllm_omni.diffusion.models.vidu_s3.utils import ascend_avatar_acceleration
+
+    attention = RefinerAttention(256, 2, avatar=True, quantized=True).to(device)
+    norm = attention.a_q_layernorm if audio else attention.q_layernorm
+    with torch.no_grad():
+        norm.weight.copy_(torch.linspace(0.5, 1.5, 128, device=device))
+    generator = torch.Generator().manual_seed(42)
+    values = torch.randn((1, 2, 42, 128), generator=generator, dtype=torch.bfloat16).to(device)
+    phases = (
+        temporal_rotary(0, 42, 32, device, mode="exp")
+        if audio
+        else video_rotary([(2, 3, 7)], 1, 128, device, mode="exp")
+    )
+    expected = attention.rotate_qk(values, norm, phases)
+    with ascend_avatar_acceleration(stage_parallel=True):
+        actual = attention.rotate_qk(values, norm, phases)
+    torch.testing.assert_close(actual, expected, rtol=0.01, atol=0.001)
+
+
+@pytest.mark.parametrize("device", _ASCEND_A2, indirect=True)
+@pytest.mark.parametrize("mode", ["selected", "channel", "token"])
+@pytest.mark.parametrize("with_residual", [True, False])
+def test_vidu_ascend_refiner_affine_parity(device, mode, with_residual):
+    from vllm_omni.diffusion.models.vidu_s3.dense_refiner import refiner_affine
+    from vllm_omni.diffusion.models.vidu_s3.utils import ascend_avatar_acceleration, ascend_stage_parallel
+
+    gen = torch.Generator().manual_seed(109)
+    x = torch.randn(17, 128, generator=gen, dtype=torch.bfloat16).to(device)
+    scale = torch.randn(2, 128, generator=gen).to(device)
+    selector = torch.arange(17, device=device) % 2 if mode == "selected" else None
+    residual = x if with_residual else None
+    if mode == "channel":
+        scale = scale[:1]
+    elif mode == "token":
+        scale = torch.randn(17, 128, generator=gen).to(device)
+    expected = refiner_affine(x, scale, residual, selector=selector)
+    with ascend_avatar_acceleration(stage_parallel=True):
+        assert ascend_stage_parallel(device)
+        actual = refiner_affine(x, scale, residual, selector=selector)
+    assert not ascend_stage_parallel(device)
+    torch.testing.assert_close(actual, expected)

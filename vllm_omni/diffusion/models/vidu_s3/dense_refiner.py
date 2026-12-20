@@ -420,7 +420,12 @@ def refiner_affine(x, scale, residual=None, *, selector=None):
     if ascend_fast_mode(x.device):
         from vllm_omni.platforms.npu.models.vidu_s3 import refiner_rms_norm
 
-        if selector is None and ascend_stage_parallel(x.device):
+        if (
+            selector is None
+            and ascend_stage_parallel(x.device)
+            and scale.numel() == width
+            and scale.shape[-1:] == (width,)
+        ):
             delta = refiner_rms_norm(values, scale).to(x.dtype)
             return delta if residual is None else residual + delta
         normalized = refiner_rms_norm(values)
