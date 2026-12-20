@@ -864,6 +864,32 @@ def test_residency_default_follows_the_variant(tmp_path, variant, parallel, resi
     assert pipeline.keep_models_resident is resident
 
 
+@pytest.mark.parametrize("task", ["avatar", "editing"])
+def test_tp4_profile_opt_in(tmp_path, monkeypatch, task):
+    from vllm_omni.diffusion.models.vidu_s3.kernels import gemm
+
+    config = _config_for(tmp_path, f"{task}-pro", DiffusionParallelConfig(tensor_parallel_size=4))
+    default = ViduS3Pipeline(od_config=config)
+    assert default._backbone_cache is None
+    config.model_config["pro_tp4_32gb"] = True
+    monkeypatch.setattr(gemm, "cuda_capability", lambda device: None)
+    with pytest.raises(ValueError, match="SM120"):
+        ViduS3Pipeline(od_config=config)
+    monkeypatch.setattr(gemm, "cuda_capability", lambda device: (12, 0))
+    pipeline = ViduS3Pipeline(od_config=config)
+    assert pipeline._backbone_cache is not None and pipeline._refiner_cache is not None
+    config.model_config["keep_models_resident"] = True
+    with pytest.raises(ValueError, match="stage offloading"):
+        ViduS3Pipeline(od_config=config)
+
+
+@pytest.mark.parametrize("value", [True, 1, "true"])
+def test_tp4_profile_rejects_mini_and_non_boolean(od_config, value):
+    od_config.model_config["pro_tp4_32gb"] = value
+    with pytest.raises(ValueError, match="pro_tp4_32gb"):
+        ViduS3Pipeline(od_config=od_config)
+
+
 def test_pipeline_rejects_a_non_boolean_residency_option(od_config):
     od_config.model_config["keep_models_resident"] = "yes"
     with pytest.raises(ValueError, match="keep_models_resident must be a boolean"):
@@ -903,6 +929,235 @@ def test_a_resident_stage_model_is_built_once_and_reset_for_each_use(od_config, 
     assert pipeline.stage_model(other) is not first
     assert len(built) == 2
     assert first.resets == 1
+
+
+@pytest.fixture
+def tp4_group(monkeypatch):
+    group = _Group(0, {})
+    group.world_size = 4
+    monkeypatch.setattr(group, "cpu_group", object(), raising=False)
+    monkeypatch.setattr(pipeline_vidu_s3, "get_world_group", lambda: group)
+    return group
+
+
+def test_tp4_codec_resets_and_tracks_checkpoint(tmp_path, monkeypatch, tp4_group):
+    from vllm_omni.diffusion.models.vidu_s3.kernels import gemm
+
+    monkeypatch.setattr(gemm, "cuda_capability", lambda device: (12, 0))
+    config = _config_for(tmp_path, "avatar-pro", DiffusionParallelConfig(tensor_parallel_size=4))
+    config.model_config["pro_tp4_32gb"] = True
+    pipeline, built = _pipeline_with_stage_doubles(config, monkeypatch, resident=False)
+    monkeypatch.setattr(torch.distributed, "all_reduce", lambda value, group: None)
+    teacher = tmp_path / "teacher.pth"
+    teacher.touch()
+    student = pipeline.model_root / "lightvae" / "decoder.safetensors"
+    student.parent.mkdir(exist_ok=True)
+    student.touch()
+    monkeypatch.setattr(pipeline, "wan_vae_path", lambda: teacher)
+    first = pipeline.stage_model("vae")
+    assert pipeline.stage_model("vae") is first
+    assert first.resets == 2 and len(built) == 1
+    student.write_bytes(b"new")
+    assert pipeline.stage_model("vae") is not first
+    assert len(built) == 2
+    assert not pipeline.resident_models
+
+
+@pytest.mark.parametrize("cold", ["local", "peer", None])
+def test_tp4_only_overlaps_when_every_rank_reuses_experts(tmp_path, monkeypatch, cold, tp4_group):
+    from contextlib import nullcontext
+
+    from vllm_omni.diffusion.models.vidu_s3.kernels import gemm
+
+    monkeypatch.setattr(gemm, "cuda_capability", lambda device: (12, 0))
+    config = _config_for(tmp_path, "avatar-pro", DiffusionParallelConfig(tensor_parallel_size=4))
+    config.model_config["pro_tp4_32gb"] = True
+    pipeline = ViduS3Pipeline(od_config=config)
+    pipeline._backbone_cache.experts["weight"] = torch.ones(1)
+    events = []
+
+    def build(*, defer_upload=False):
+        if cold == "local":
+            pipeline._backbone_cache.clear()
+        events.append("defer" if defer_upload else "load")
+        stage = _Stage()
+        monkeypatch.setattr(stage, "finish_loading", lambda: events.append("finish"), raising=False)
+        return stage
+
+    def agree(value, *, group, op=None):
+        if op == torch.distributed.ReduceOp.MIN and cold == "peer":
+            value.zero_()
+
+    monkeypatch.setattr(torch.distributed, "all_reduce", agree)
+    monkeypatch.setattr(pipeline, "load_backbone", build)
+    monkeypatch.setattr(pipeline, "_prepare_rollout", lambda payload, group: events.append("prepare"))
+    monkeypatch.setattr(pipeline_vidu_s3, "overlap_upload", lambda *args: nullcontext())
+    pipeline._prepare_backbone({}, tp4_group)
+    assert events == ["defer", "prepare", "load" if cold else "finish"]
+
+
+@pytest.mark.parametrize("task", ["avatar", "editing"])
+def test_tp4_failed_cold_preparation_stops_before_loading_backbone(tmp_path, monkeypatch, tp4_group, task):
+    from vllm_omni.diffusion.models.vidu_s3.kernels import gemm
+
+    monkeypatch.setattr(gemm, "cuda_capability", lambda device: (12, 0))
+    config = _config_for(tmp_path, f"{task}-pro", DiffusionParallelConfig(tensor_parallel_size=4))
+    config.model_config["pro_tp4_32gb"] = True
+    pipe = ViduS3Pipeline(od_config=config)
+    prepared = False
+
+    def prepare(payload, group):
+        nonlocal prepared
+        prepared = True
+        return _rollout(output_rank=True)
+
+    def peer_error(value, *, group, op=None):
+        if prepared:
+            value.fill_(1)
+
+    monkeypatch.setattr(torch.distributed, "all_reduce", peer_error)
+    monkeypatch.setattr(pipe, "_prepare_rollout", prepare)
+    monkeypatch.setattr(pipe, "load_backbone", lambda: pytest.fail("Loaded a backbone after a peer failed"))
+    with pytest.raises(RuntimeError, match="input preparation failed on another TP rank"):
+        pipe._prepare_backbone({}, tp4_group)
+
+
+def _tp4_input_failures(pipe, payload, group):
+    import torch.distributed as dist
+
+    def read(*args, **kw):
+        if group.rank == 2:
+            raise RuntimeError("input failed")
+        return torch.zeros(1, 3, 1, 64, 64)
+
+    def tokenize(*args, **kw):
+        tokens = read()
+        return {"input_ids": tokens, "attention_mask": tokens}
+
+    def encode(pixels, *, image=False):
+        dist.barrier()
+        return read()
+
+    def failure(step):
+        return pytest.raises(
+            RuntimeError, match="input failed" if group.rank == 2 else f"{step} failed on another TP rank"
+        )
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(pipe, "device", torch.device("cpu"))
+        patch.setattr(pipe, "tokenizer", tokenize)
+        patch.setattr(pipe, "text_encoder", torch.nn.Linear(1, 1))
+        with failure("tokenization"):
+            pipe._prepare_backbone(payload, group)
+        assert not pipe.stage_reached
+        dist.barrier()
+
+        patch.setattr(pipe, "_encode_text", lambda *args: ([], []))
+        patch.setattr(pipe, "wan_vae_path", lambda: pipe.model_root / "teacher.pth")
+        patch.setattr(pipeline_vidu_s3.ViduS3VideoCodec, "load_vae", lambda *args: _tiny_vidu_wan_vae())
+        codec = pipe.load_vae()
+        assert codec.input_cpu_group is group.cpu_group
+        patch.setattr(codec, "encode_tile", read)
+        with failure("VAE input shard"):
+            codec.encode(torch.zeros(1, 3, 1, 64, 64), image=True)
+        dist.barrier()
+
+        patch.setattr(codec, "encode", encode)
+        patch.setattr(pipe, "release", lambda: None)
+        if pipe.task == "editing":
+            patch.setattr(pipe, "load_vae", lambda: codec)
+            patch.setattr(pipeline_vidu_s3, "load_video", read)
+            with failure("source video input"):
+                pipe._prepare_backbone(payload, group)
+            dist.barrier()
+            patch.setattr(pipeline_vidu_s3, "load_editing_reference", read)
+            with failure("reference image input"):
+                pipeline_vidu_s3._encode_reference(codec, "unused", (64, 64), pipe.device, group.cpu_group)
+        else:
+            patch.setattr(pipe, "_cached_avatar_codec", lambda: codec)
+            patch.setattr(pipeline_vidu_s3, "load_request_image", read)
+            with failure("portrait input"):
+                pipe._prepare_backbone(payload, group)
+            dist.barrier()
+            patch.setattr(pipeline_vidu_s3, "load_request_image", lambda *args: torch.zeros(1))
+            with failure("low-resolution portrait encoding"):
+                pipe._prepare_backbone(payload, group)
+        assert not pipe.conditioning.entries
+        dist.barrier()
+
+
+def _tp4_prepare_worker(rank, root):
+    from datetime import timedelta
+
+    import torch.distributed as dist
+
+    from vllm_omni.diffusion.models.vidu_s3.kernels import gemm
+
+    def fail_after_collective(*args):
+        dist.barrier()
+        if rank == 2:
+            raise RuntimeError("result copy failed")
+        return None, None
+
+    torch.set_num_threads(1)
+    dist.init_process_group(
+        "gloo", init_method=(root / "rendezvous").as_uri(), world_size=4, rank=rank, timeout=timedelta(seconds=60)
+    )
+    try:
+        group = _Group(rank, {})
+        group.world_size = 4
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(group, "cpu_group", dist.group.WORLD, raising=False)
+            patch.setattr(group, "device_group", dist.group.WORLD, raising=False)
+            patch.setattr(gemm, "cuda_capability", lambda device: (12, 0))
+            patch.setattr(pipeline_vidu_s3, "get_world_group", lambda: group)
+            patch.setattr(pipeline_vidu_s3, "run_on_rank_zero", lambda *args, **kw: pytest.fail("Entered audio"))
+            for task in ("editing", "avatar"):
+                directory = root / f"{task}-{rank}"
+                directory.mkdir()
+                config = _config_for(directory, f"{task}-pro", DiffusionParallelConfig(tensor_parallel_size=4))
+                config.model_config.update(pro_tp4_32gb=True, conditioning_cache_size=1)
+                pipe = ViduS3Pipeline(od_config=config)
+                payload = dict(
+                    digests={"source": "video", "portrait": "image"},
+                    task=task,
+                    num_frames=25,
+                    text="A test prompt.",
+                    resolution="512",
+                    aspect=1.0,
+                    source_size=(640, 360),
+                    reference_sizes=[],
+                    video_path="unused",
+                )
+                _tp4_input_failures(pipe, payload, group)
+                pipe.stage_reached = False
+                function = "encode_portrait" if task == "avatar" else "encode_source"
+                patch.setattr(pipeline_vidu_s3, function, fail_after_collective)
+                patch.setattr(pipe, "load_vae", _Stage)
+                patch.setattr(pipe, "_cached_avatar_codec", _Stage)
+                patch.setattr(pipe, "release", lambda: None)
+                patch.setattr(pipe, "_encode_text", fail_after_collective)
+                with pytest.raises(RuntimeError, match="result copy failed" if rank == 2 else "text encoding failed"):
+                    pipe._prepare_backbone(payload, group)
+                assert not pipe.stage_reached
+                dist.barrier()
+
+                patch.setattr(pipe, "_encode_text", lambda prompts, group: ([], []))
+                name = "portrait" if task == "avatar" else "source"
+                with pytest.raises(
+                    RuntimeError, match="result copy failed" if rank == 2 else f"{name} encoding failed"
+                ):
+                    pipe._prepare_backbone(payload, group)
+                assert pipe.stage_reached
+                assert not pipe.conditioning.entries
+                dist.barrier()
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.skipif(not torch.distributed.is_gloo_available(), reason="requires Gloo")
+def test_tp4_preparation_failures(tmp_path):
+    torch.multiprocessing.spawn(_tp4_prepare_worker, args=(tmp_path,), nprocs=4)
 
 
 def test_stage_models_are_rebuilt_without_residency(od_config, monkeypatch):
@@ -3194,9 +3449,11 @@ def test_vidu_s3_mini_ulysses8_short_caption_and_kv_spec(tmp_path, monkeypatch) 
     monkeypatch.setattr(
         dense_backbone,
         "sequence_to_heads",
-        lambda val, c, g: block.self_attention.c_qkv(block.norm(caption) * block.c_modulation[0])
-        .unflatten(-1, (8, 3, 8))[:, block.self_attention.head_start : block.self_attention.head_start + 1]
-        .contiguous(),
+        lambda val, c, g: (
+            block.self_attention.c_qkv(block.norm(caption) * block.c_modulation[0])
+            .unflatten(-1, (8, 3, 8))[:, block.self_attention.head_start : block.self_attention.head_start + 1]
+            .contiguous()
+        ),
     )
 
     def _fake_heads_to_seq(out, c, g):

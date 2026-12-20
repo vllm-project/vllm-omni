@@ -24,6 +24,8 @@ from .kernels.rope import (
     video_rotary,
 )
 from .layers import GatedMLP, Int8Linear, RMSNorm, TimestepEmbedding, move_adaln_to_device, vidu_attention
+from .pro_offload import OfflineStageCache
+from .pro_transfer import upload
 from .utils import (
     ViduS3AvatarRefinerRequest,
     ViduS3EditingRefinerRequest,
@@ -96,6 +98,7 @@ class ViduS3DenseRefiner(nn.Module):
         task: str = "avatar",
         cp_group: dist.ProcessGroup | None = None,
         tp_group=None,
+        stage_cache: OfflineStageCache | None = None,
     ) -> None:
         super().__init__()
         if task not in ("avatar", "editing"):
@@ -162,6 +165,8 @@ class ViduS3DenseRefiner(nn.Module):
             )
             self.final_layer = FinalLayer(hidden, channels)
             self.upscaler = LatentUpscaler(channels, config["upscaler_channels"], config["upscaler_blocks"]).float()
+        if stage_cache is not None:
+            stage_cache.bind(self.path, dist.get_rank(cp_group), self.device)
         load_weights(self, self.path)
         precompute_device = self.device if ascend_fast_mode(self.device) else torch.device("cpu")
         if precompute_device.type == "npu":
@@ -171,11 +176,18 @@ class ViduS3DenseRefiner(nn.Module):
                 self.timestep_embed(torch.tensor([time], dtype=self.dtype, device=precompute_device))
                 for time in (0.0, 0.5)
             )
-            for block in self.vidu_blocks:
-                block.precompute_adaln(embeddings)
-            self.final_layer.precompute_adaln(embeddings)
+            if stage_cache is None:
+                for block in self.vidu_blocks:
+                    block.precompute_adaln(embeddings)
+                self.final_layer.precompute_adaln(embeddings)
+            else:
+                stage_cache.precompute((*self.vidu_blocks, self.final_layer), embeddings)
         self.timestep_embed = None
-        self.to(self.device, non_blocking=precompute_device.type == "npu").eval().requires_grad_(False)
+        if stage_cache is not None:
+            upload(self, self.device)
+        else:
+            self.to(self.device, non_blocking=precompute_device.type == "npu")
+        self.eval().requires_grad_(False)
         self.reset()
 
     @torch.inference_mode()
