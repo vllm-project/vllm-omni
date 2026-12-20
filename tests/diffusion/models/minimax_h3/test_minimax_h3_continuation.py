@@ -520,7 +520,7 @@ def _local_request(task, *, images=1, **extra):
     if not images:
         extra["aspect_ratio"] = "1:1"
     sampling = OmniDiffusionSamplingParams(width=64, height=64, fps=24, extra_args=extra)
-    request = {"prompt": "main prompt"}
+    request: dict[str, object] = {"prompt": "main prompt"}
     if images:
         request["multi_modal_data"] = {"image": [Image.new("RGB", (256, 256)) for _ in range(images)]}
     return request, sampling
