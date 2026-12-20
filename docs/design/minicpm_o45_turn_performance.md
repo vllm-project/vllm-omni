@@ -32,6 +32,21 @@ CUDA connector options to use the checkpoint's original attention path.
 
 ## Ascend profiles
 
+The Ascend two-device Turn profile (`minicpmo_4_5_2device_turn.yaml`) uses
+reference-affine Code2Wav routing and FP16 CFM. Split Turn Talker replicas
+reuse a 256-token graph for short single-request decode and qualify compact
+batches of 9–15 rows against the reference path.
+
+Turn shares the two-device layout and connector settings with Duplex.
+Its stage 2 `additional_config` replaces the Duplex map so reference routing
+uses the runtime defaults for graph limits and scheduling. Nesting that
+map under `engine_extras` would also inherit the Duplex batching policy.
+
+The profile retains five CFM steps and 32 codec frames per chunk. It selects
+up to 50 codec frames of acoustic reference and retains 50 mel frames of
+streaming history. These windows can change generated audio. Compare WER,
+speaker similarity and listening quality on representative voices before rollout.
+
 On Ascend MRv2, the MiniCPM-o Talker selects fused or compact decode graphs,
 short-context replay, and short eager prefill using runtime eligibility.
 The Ascend runner logs a warning if a custom deployment still supplies a
@@ -485,7 +500,8 @@ rounding, so this does not promise bit-identical embeddings or waveforms.
 
 The ragged Whole-Euler path masks padded history and returns each request's
 own cache length, reserving each row's retained length so it can reuse its
-storage across chunks. Encoder work still groups by compatible cache shapes.
+storage across chunks. Encoder work groups by compatible cache shapes unless
+the Ascend padded encoder can replay the mixed batch in one graph.
 Unsupported ragged graph shapes retain the existing exact-shape fallback.
 This changes compute batching, not the content-based reference cache identity
 or reference normalization policy.
@@ -566,13 +582,14 @@ the concurrent proactive-reminder quality floor.
 ## Code2Wav encoder shapes outside the startup arena
 
 The shared encoder arena captures continuation chunks for the default prompt.
-By default, startup then freezes admission: tail chunks and uncached prompt
-initialization shapes run eagerly. In connector `extra`, opt in to
+By default, startup then freezes admission. Shapes outside the captured
+graphs run eagerly. In connector `extra`, opt in to
 `code2wav_encoder_capture_after_precapture: true` to keep exact-shape runtime
 capture enabled with `enable_code2wav_encoder_graph: true`.
 `code2wav_encoder_capture_after` controls how often an exact signature must
 appear before capture (minimum 2). The capture call still runs eager warmup;
-later calls replay. No tail padding or continuation-graph substitution occurs:
+later calls replay. For these runtime captures, no tail padding or
+continuation-graph substitution occurs.
 `last_chunk`, cache presence, shapes, positional tables and stream identity
 remain part of the graph signature.
 
@@ -583,17 +600,68 @@ additional device memory and synchronous capture latency on admitted requests;
 warm representative prompts and tail lengths before measuring steady-state
 performance. A few warmup requests do not guarantee coverage of variable tails.
 
-## NPU Talker decode graph experiment
+On Ascend, a positive `code2wav_encoder_padded_flow_history` sets the history
+limit for a separate four-row padded graph. A ragged batch of two to four
+rows can replay this graph once when it contains both tails and steady-width
+continuations. Every row needs a positive even history within the limit and
+at least two valid frames after accounting for lookahead. Tails must also
+fit the steady width. Otherwise, tails and continuations keep their separate
+routes. Separate padded continuation groups also require at least two valid
+frames per row. In the two-device profile, both Code2Wav replicas can reuse
+the tail graph for a mixed batch. Only replica 0 enables separate padded
+continuation groups via `code2wav_encoder_padded_flow_continuations`.
+
+## NPU MRv2 Talker decode graphs
+
+Stage 1 in `minicpmo_4_5.yaml` uses `FULL_DECODE_ONLY`. The bundled NPU
+profiles default to `additional_config.fused_batch_decode: false`. Omitting
+the key also keeps the per-frame loop for multi-request K16 decode.
+The single-request path is independent of this setting.
+
+The following deployment override enables batched replay on the NPU Talker stage.
+
+```yaml
+base_config: minicpmo_4_5.yaml
+platforms:
+  npu:
+    stages:
+      - stage_id: 1
+        additional_config:
+          fused_batch_decode: true
+```
+
+Graph capture and qualification can increase first-use latency and device
+memory usage. Faster Talker steps may have little effect on end-to-end audio
+throughput when Code2Wav spends substantial time preparing reference audio.
+Compare both settings with representative concurrency and reference reuse,
+and report warm-up separately from steady-state throughput and latency.
+
+With Triton available, the fused path uses a single NPUGraph to advance
+all 16 codec frames of an eligible static BF16 decode batch of two to eight
+requests. It requires TP=1 and PP=1 and has a 512-token context capacity.
+Codec sampling and feedback stay on the device. The worker reads back the
+packed result after replay. Each batch size first compares codec output,
+stop rows, and committed KV against the reference path. Unsupported steps,
+graph failures, and numerically ambiguous samples fall back to the existing
+frame loop.
+A qualification mismatch logs a warning with the batch size and mismatched
+components and disables fused replay for that size for the worker's lifetime.
+
+Each worker retains at most one fused graph per batch size (seven graphs
+for sizes 2 through 8). The graphs share a capture pool and keep separate
+input and output buffers outside the fixed KV cache budget. After each
+successful qualification, the log lists the qualified sizes and the Talker
+worker's peak allocated and reserved bytes since the last allocator reset.
+For a full-coverage measurement, check for `qualified_rows=[2, 3, 4, 5, 6, 7, 8]`
+and sample device HBM during replay. Compare against the same workload
+with `fused_batch_decode: false` to account for the other colocated stages.
 
 Stage 1 can request `FULL_AND_PIECEWISE` through the NPU stage override's
 `compilation_config.cudagraph_mode`. This requests full decode graphs and
 piecewise prefill execution, subject to backend support and capture buckets.
-The default deployment remains `PIECEWISE` until full-model correctness and
-performance have been validated on the target Ascend stack.
 
-Full replay skips Python `Talker.forward`. The model's batch-preprocess hook
-therefore flushes deferred request cleanup before preprocessing reuses codec
-slots. The forward cleanup remains a fallback for direct callers. The Omni
+Full replay skips Python `Talker.forward`. On NPU, the Talker's request-finished
+hook clears request state before MRv2 releases the runner slot for reuse. The Omni
 NPU forward adapter also passes the attention backend to the full graph
 wrapper, matching Ascend's selection of the updatable attention graph path.
 Dynamic attention parameters keep the upstream update/replay ordering.

@@ -313,6 +313,26 @@ def test_duplex_rocm_profile_preserves_shared_contract(monkeypatch) -> None:
     assert structured.stage_by_id(2).model_config.enforce_eager is True
 
 
+@pytest.mark.parametrize(
+    "deploy_name",
+    [_DEPLOY, "minicpmo_4_5_turn.yaml", "minicpmo_4_5_2device.yaml", "minicpmo_4_5_2device_turn.yaml"],
+)
+def test_npu_deploy_disables_fused_batch_decode_by_default(monkeypatch, deploy_name) -> None:
+    _, stages = _resolve_stages(monkeypatch, "npu", deploy_name)
+    assert stages[1].yaml_engine_args["additional_config"]["fused_batch_decode"] is False
+
+
+def test_npu_deploy_can_enable_fused_batch_decode(monkeypatch, tmp_path) -> None:
+    profile = {
+        "base_config": get_deploy_config_path(_DEPLOY),
+        "platforms": {"npu": {"stages": [{"stage_id": 1, "additional_config": {"fused_batch_decode": True}}]}},
+    }
+    path = tmp_path / "derived.yaml"
+    path.write_text(yaml.safe_dump(profile))
+    _, stages = _resolve_stages(monkeypatch, "npu", str(path))
+    assert stages[1].yaml_engine_args["additional_config"]["fused_batch_decode"] is True
+
+
 def test_duplex_mrv2_profile_npu_full_mrv2(monkeypatch) -> None:
     config, stages = _resolve_stages(monkeypatch, "npu")
     thinker, talker, vocoder = stages
@@ -339,6 +359,9 @@ def test_two_card_deploy_inherits_common_npu_settings(monkeypatch, deploy_name, 
     thinker_options = thinker.yaml_engine_args["additional_config"]
     assert thinker_options["encoder_max_npu_graphs"] == 4
     assert thinker.yaml_engine_args["hf_overrides"]["rope_parameters"]["rope_type"] == "yarn"
+    speculation = thinker.yaml_engine_args["speculative_config"]
+    assert speculation["num_speculative_tokens"] == (15 if mode == "turn" else 7)
+    assert speculation["prompt_lookup_max"] == (4 if mode == "turn" else 1)
     if mode == "turn":
         assert thinker_options["per_request_rope"] is False
         assert talker.yaml_engine_args["additional_config"]["replica_routing_policy"] == "alternate"
@@ -355,6 +378,10 @@ def test_two_card_deploy_inherits_common_npu_settings(monkeypatch, deploy_name, 
     assert [stage.yaml_engine_args["max_num_seqs"] for stage in stages] == [16, 16, 32]
     extra = config.connectors["connector_of_shared_memory"]["extra"]
     assert extra["token2wav_n_timesteps"] == 5
+    assert extra["cfm_npu_float16"] is (mode == "turn")
+    assert extra.get("cfm_attention_copy_max_bytes", 0) == (64 * 2**20 if mode == "turn" else 0)
+    assert extra.get("flow_reference_max_codec_frames", 0) == (50 if mode == "turn" else 0)
+    assert extra.get("flow_cache_suffix_frames", 100) == (50 if mode == "turn" else 100)
     assert (extra["micro_batch_size"], extra["secondary_vocoder_micro_batch_size"]) == (8, 4)
     assert extra["secondary_vocoder_tight_memory"] is True
     assert (extra["token2wav_setup_cache_size"], extra["token2wav_setup_host_cache_size"]) == (64, 512)
@@ -373,10 +400,14 @@ def test_two_card_deploy_inherits_common_npu_settings(monkeypatch, deploy_name, 
     }
     assert extra.keys().isdisjoint(coalescing)
     vocoder_options = vocoder.yaml_engine_args["additional_config"]
-    assert vocoder_options["replica_routing_policy"] == "adaptive_secondary"
+    assert extra["codec_chunk_frames"] == 32
     if mode == "turn":
-        assert vocoder_options["code2wav_secondary_max_inflight"] == 12
-    assert {key: vocoder_options[key] for key in coalescing} == coalescing
+        assert vocoder_options == {"replica_routing_policy": "reference"}
+    else:
+        assert vocoder_options["replica_routing_policy"] == "adaptive_secondary"
+        assert "code2wav_primary_weight" not in vocoder_options
+        assert "code2wav_secondary_max_inflight" not in vocoder_options
+        assert {key: vocoder_options[key] for key in coalescing} == coalescing
 
 
 @pytest.mark.parametrize(
