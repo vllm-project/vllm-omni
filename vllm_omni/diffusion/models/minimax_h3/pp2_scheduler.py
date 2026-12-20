@@ -238,7 +238,7 @@ class PP2TickPlanner:
             drain_1die_vae_rids = tuple(s.request_id for s in deferred_pool)
 
         if stage1_dit is not None and (stage1_dit.phase + 1) >= stage1_dit.total_phases:
-            can_defer = (
+            can_defer = bool(drain_1die_vae_rids) or (
                 drain_max > 0
                 and stage0_dit is not None
                 and dit_pool_cnt <= max(1, self.q_admit - 1)
@@ -297,6 +297,7 @@ class PP2TickPlanner:
         )
         assert plan.stage0_dit_rid is None or plan.stage0_dit_rid != plan.stage1_dit_rid
         assert plan.stage0_te_rid is None or plan.stage0_te_rid != plan.stage1_te_rid
+        assert not (plan.finish_vae_rid is not None and plan.drain_1die_vae_rids)
         return plan
 
     def commit_tick(self, plan: PP2TickPlan, slots: dict[str, PP2RequestSlot]) -> None:

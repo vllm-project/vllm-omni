@@ -41,6 +41,10 @@ def _simulate_workload(
     max_live_h_mid = 0
     te_on_vae_ticks = 0
     drain_1die_count = 0
+    mixed_seq_t2i_ticks = 0
+    seq_dit_ticks = 0
+    max_concurrent_seq = 0
+    mixed_vae_ticks = 0
     step_history: dict[str, list[tuple[int, int]]] = {}
 
     def admit_up_to_concurrency() -> None:
@@ -87,13 +91,28 @@ def _simulate_workload(
             cross_die_deps += 1
         if p0.finish_vae_rid is not None and (p0.stage0_te_rid is not None or p0.stage1_te_rid is not None):
             te_on_vae_ticks += 1
+        if p0.finish_vae_rid is not None and p0.drain_1die_vae_rids:
+            mixed_vae_ticks += 1
         drain_1die_count += len(p0.drain_1die_vae_rids)
+
+        scheduled_rids = [
+            rid for rid in (p0.stage0_dit_rid, p0.stage1_dit_rid, p0.stage0_te_rid, p0.stage1_te_rid) if rid is not None
+        ]
+        if scheduled_rids:
+            seq_flags = {slots0[rid].is_sequential for rid in scheduled_rids}
+            if len(seq_flags) > 1:
+                mixed_seq_t2i_ticks += 1
+        dit_rids = [rid for rid in (p0.stage0_dit_rid, p0.stage1_dit_rid) if rid is not None]
+        if any(slots0[rid].is_sequential for rid in dit_rids):
+            seq_dit_ticks += 1
 
         planner0.commit_tick(p0, slots0)
         planner1.commit_tick(p1, slots1)
 
         live_h_mid = sum(1 for s in slots0.values() if not s.dit_finished and (s.phase % 2) == 1)
         max_live_h_mid = max(max_live_h_mid, live_h_mid)
+        in_flight_seq = sum(1 for s in slots0.values() if s.is_sequential and s.phase > 0 and not s.dit_finished)
+        max_concurrent_seq = max(max_concurrent_seq, in_flight_seq)
 
         for rid, s in slots0.items():
             if s.finished:
@@ -111,6 +130,10 @@ def _simulate_workload(
         "max_live_h_mid": max_live_h_mid,
         "te_on_vae_ticks": te_on_vae_ticks,
         "drain_1die_count": drain_1die_count,
+        "mixed_seq_t2i_ticks": mixed_seq_t2i_ticks,
+        "seq_dit_ticks": seq_dit_ticks,
+        "max_concurrent_seq": max_concurrent_seq,
+        "mixed_vae_ticks": mixed_vae_ticks,
     }
 
 
@@ -144,8 +167,10 @@ def test_all_policies_preserve_zero_staleness_and_complete(policy: PP2Policy):
         num_steps=6,
         config=PP2ScheduleConfig(policy=policy),
     )
-    assert stats["dit_ticks"] >= 6 * 10 + 1
+    assert stats["dit_ticks"] == 6 * 10 + 1
+    assert stats["dual_dit_ticks"] == 59
     assert stats["max_live_h_mid"] <= 3
+    assert stats["mixed_vae_ticks"] == 0
 
 
 def test_sequential_edit_requests_do_not_interleave_with_t2i():
@@ -155,7 +180,35 @@ def test_sequential_edit_requests_do_not_interleave_with_t2i():
         num_steps=4,
         sequential_indices={2, 4},
     )
-    assert stats["dit_ticks"] > 0
+    assert stats["mixed_seq_t2i_ticks"] == 0
+    assert stats["seq_dit_ticks"] == 2 * 2 * 4
+    assert stats["max_concurrent_seq"] == 1
+    assert stats["mixed_vae_ticks"] == 0
+
+
+def test_drain_1die_and_2die_finish_vae_are_mutually_exclusive():
+    planner = PP2TickPlanner(PP2ScheduleConfig(q_dit=3, q_admit=5, drain_vae_1die_max=2))
+    slots = {
+        "req-0": PP2RequestSlot(
+            "req-0", 0, num_steps=2, te_state="TE_READY", phase=4, vae_deferred=True, vae_done=False
+        ),
+        "req-1": PP2RequestSlot("req-1", 1, num_steps=2, te_state="TE_READY", phase=3),
+    }
+    p0 = planner.plan_tick(slots)
+    assert p0.stage0_dit_rid is None
+    assert p0.stage1_dit_rid == "req-1"
+    assert p0.drain_1die_vae_rids == ("req-0",)
+    assert p0.finish_vae_rid is None
+    assert p0.defer_vae_rid == "req-1"
+    planner.commit_tick(p0, slots)
+    assert slots["req-0"].finished
+    assert slots["req-1"].vae_deferred and not slots["req-1"].vae_done
+
+    p1 = planner.plan_tick(slots)
+    assert p1.drain_1die_vae_rids == ()
+    assert p1.finish_vae_rid == "req-1"
+    planner.commit_tick(p1, slots)
+    assert slots["req-1"].finished
 
 
 def test_deferred_vae_flushes_safely_when_new_online_request_arrives():
