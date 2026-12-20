@@ -442,10 +442,10 @@ def test_runtime_entry_failure_restores_preceding_settings(graph_runtime, monkey
 
 def test_eager_tile_batch_runs_without_graph_admission(monkeypatch, mocker):
     created = []
-    is_supported = mocker.Mock(return_value=True)
+    support_probe = mocker.Mock(return_value=True)
 
     class Runner:
-        is_supported = staticmethod(is_supported)
+        is_supported = staticmethod(support_probe)
 
         def __init__(self, **kwargs):
             created.append(kwargs)
@@ -455,7 +455,7 @@ def test_eager_tile_batch_runs_without_graph_admission(monkeypatch, mocker):
     config = _config(npu_vae_tile_batch=4)
     config.enforce_eager = True
     adapter.apply_minimax_h3_image_graphs(model, config)
-    is_supported.assert_not_called()
+    support_probe.assert_not_called()
     tiles = [torch.full((1, 2, 2), float(i)).as_subclass(_NpuTensor) for i in range(6)]
     decoded = model.vae._decode_tile.map(tiles)
     assert created == []
