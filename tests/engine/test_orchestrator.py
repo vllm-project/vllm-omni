@@ -5049,7 +5049,7 @@ async def test_stage_pool_gives_each_sample_its_own_global_id(per_sample_kv: boo
 
 
 @pytest.mark.asyncio
-async def test_stage_pool_aborts_parent_when_a_sample_fails_to_submit(mocker) -> None:
+async def test_stage_pool_aborts_parent_when_a_sample_fails_to_submit() -> None:
     class FailingSecondSendClient(FakeStageClient):
         async def add_request_async(self, *args, **kwargs) -> None:
             if self.add_request_calls:
@@ -5067,7 +5067,6 @@ async def test_stage_pool_aborts_parent_when_a_sample_fails_to_submit(mocker) ->
     client = FailingSecondSendClient()
     processor = RollbackOutputProcessor()
     pool = StagePool(0, client, output_processor=processor)
-    abort = mocker.patch.object(pool, "abort_requests", new_callable=mocker.AsyncMock)
     request = _parallel_sample_request(3)
     state = OrchestratorRequestState(request_id="req", sampling_params_list=[request.sampling_params], final_stage_id=0)
 
@@ -5076,7 +5075,8 @@ async def test_stage_pool_aborts_parent_when_a_sample_fails_to_submit(mocker) ->
 
     # Every sample was registered before sending, so aborting the parent reaches the one already sent.
     assert [args[0].request_id for args in client.add_request_calls] == ["0_req"]
-    abort.assert_awaited_once_with(["req"])
+    assert processor.abort_calls == [["req"]]
+    assert client.abort_calls == [["req"]]
     assert processor.removed == ["0_req", "1_req", "2_req"]
     assert pool.get_bound_replica_id("req") is None
 

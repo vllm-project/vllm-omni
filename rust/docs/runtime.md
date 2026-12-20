@@ -82,6 +82,14 @@ ordinary completion during this window. The abort path still collects
 eligible final-stage partial output and returns it through the existing
 acknowledgement or output queue.
 
+Both backends use the same stage pool. One send ticket covers all
+children of a parallel sample request. If the parent is released or its
+client is replaced, the pool stops sending further children. A rejected
+or cancelled send can roll back only its own binding. The pool checks
+ownership again after the abort RPC before removing processor entries
+or releasing that binding. This cannot retract a send the worker has
+already accepted.
+
 The Rust queue holds streaming updates and new submissions for an ID
 during its abort. An update ahead of a retry encounters a retired request
 and is dropped. An update behind the retry reaches the replacement. Other

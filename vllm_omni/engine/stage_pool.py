@@ -171,12 +171,20 @@ def session_id_of(params: object) -> str | None:
 class DeadSubmitError(EngineDeadError):
     """A failed send retains its exact destination even after binding rollback."""
 
-    def __init__(self, replica_id: int, client: object, original: EngineDeadError, *, owns_binding: bool):
+    def __init__(self, replica_id: int, client: object, original: EngineDeadError):
         super().__init__()
         self.replica_id = replica_id
         self.client = client
         self.original = original
-        self.owns_binding = owns_binding
+
+
+@dataclass(frozen=True, slots=True, eq=False)
+class _SendTicket:
+    """Identity of one submission across its sends and any rollback."""
+
+    request_id: str
+    replica_id: int
+    client: object
 
 
 class StageUnavailableError(RuntimeError):
@@ -366,7 +374,7 @@ class StagePool:
         self._talker_route_cursor = 0
         self._code2wav_route_cursor = 0
         self._request_bindings: dict[str, int] = {}
-        self._pending_sends: dict[str, object] = {}
+        self._pending_sends: dict[str, _SendTicket] = {}
         # Session -> replica. Round-robin would scatter a session's follow-up
         # requests across replicas that do not hold its state. This pool is the
         # single owner of the binding: the ordered map carries the live holder
@@ -437,25 +445,67 @@ class StagePool:
         """Return the indices of currently live replicas in this pool."""
         return [i for i, c in enumerate(self.clients) if c is not None]
 
+    def _owns_request(self, ticket: _SendTicket) -> bool:
+        return (
+            self._pending_sends.get(ticket.request_id) is ticket
+            and self.get_bound_replica_id(ticket.request_id) == ticket.replica_id
+        )
+
     @contextmanager
-    def _record_submit_target(self, request_id: str, replica_id: int, client: object) -> Iterator[None]:
-        """Keep a late send failure from rolling back a newer send or aborting a replacement client."""
-        ticket = self._pending_sends[request_id] = object()
+    def _record_submit_target(self, request_id: str, replica_id: int, client: object) -> Iterator[_SendTicket]:
+        """Keep the same ticket until the send and any rollback have settled."""
+        ticket = self._pending_sends[request_id] = _SendTicket(request_id, replica_id, client)
         try:
-            yield
-        except EngineDeadError as error:
-            owns_binding = (
-                self._pending_sends.get(request_id) is ticket and self.get_bound_replica_id(request_id) == replica_id
-            )
-            if owns_binding and not self.holds_client(replica_id, client):
+            yield ticket
+        except BaseException as error:
+            if self._owns_request(ticket) and not self.holds_client(replica_id, client):
                 self.release_binding(request_id)
                 commit = getattr(self._output_processor, "commit_aborted_request_state", None)
                 if callable(commit):
-                    commit([request_id], internal=False)
-            raise DeadSubmitError(replica_id, client, error, owns_binding=owns_binding) from error
+                    try:
+                        commit([request_id], internal=False)
+                    except (Exception, asyncio.CancelledError):
+                        logger.warning("Failed to clear displaced client state for req=%s", request_id, exc_info=True)
+            if isinstance(error, EngineDeadError):
+                raise DeadSubmitError(replica_id, client, error) from error
+            raise
         finally:
             if self._pending_sends.get(request_id) is ticket:
                 del self._pending_sends[request_id]
+
+    async def _roll_back_send(self, ticket: _SendTicket) -> bool:
+        """Abort a rejected initial send only on its original client, preserving the send error."""
+        if not self._owns_request(ticket):
+            return False
+        if self.holds_client(ticket.replica_id, ticket.client):
+            try:
+                await self._abort_requests([ticket.request_id], rollback=ticket)
+            except (Exception, asyncio.CancelledError) as abort_error:
+                logger.warning(
+                    "[StagePool] Failed to abort rejected submission for req=%s stage-%s: %r",
+                    ticket.request_id,
+                    self.stage_id,
+                    abort_error,
+                )
+                return False
+            if not self._owns_request(ticket):
+                return False
+        self.release_binding(ticket.request_id)
+        return True
+
+    def _remove_rejected_outputs(self, request_ids: list[str]) -> None:
+        rollback = getattr(self.output_processor, "remove_request", None)
+        if callable(rollback):
+            for request_id in request_ids:
+                try:
+                    rollback(request_id)
+                except (Exception, asyncio.CancelledError):
+                    logger.warning(
+                        "[StagePool] Failed to roll back output for req=%s stage-%s",
+                        request_id,
+                        self.stage_id,
+                        exc_info=True,
+                    )
 
     def holds_client(self, replica_id: int, client: object) -> bool:
         """Whether ``client`` is still the instance installed in slot ``replica_id``."""
@@ -1879,48 +1929,22 @@ class StagePool:
                 added.append(engine_request.request_id)
         except Exception:
             self.release_binding(request_id)
-            rollback = getattr(self.output_processor, "remove_request", None)
-            if callable(rollback):
-                for added_request_id in added:
-                    rollback(added_request_id)
+            self._remove_rejected_outputs(added)
             raise
 
-        try:
-            for engine_request in engine_requests:
-                llm_client = self._llm_client(replica_id)
-                with self._record_submit_target(request_id, replica_id, llm_client):
-                    await llm_client.add_request_async(self._worker_request(engine_request))
-        except BaseException as error:
-            if isinstance(error, DeadSubmitError) and not error.owns_binding:
-                raise
-            # Sending can fail or be cancelled after the engine accepted the
-            # request. Abort while its replica binding is still available.
+        llm_client = self._llm_client(replica_id)
+        with self._record_submit_target(request_id, replica_id, llm_client) as ticket:
             try:
-                await self.abort_requests([request_id])
-            except (Exception, asyncio.CancelledError) as abort_error:
-                # Keep routing and processor state so owner cleanup can retry.
-                # A second cancellation must not replace the submission error.
-                logger.warning(
-                    "[StagePool] Failed to abort rejected submission for req=%s stage-%s: %r",
-                    request_id,
-                    self.stage_id,
-                    abort_error,
-                )
-            else:
-                self.release_binding(request_id)
-                rollback = getattr(self.output_processor, "remove_request", None)
-                if callable(rollback):
-                    for added_request_id in added:
-                        try:
-                            rollback(added_request_id)
-                        except Exception as rollback_error:
-                            logger.warning(
-                                "[StagePool] Failed to rollback output processor state for req=%s stage-%s: %s",
-                                added_request_id,
-                                self.stage_id,
-                                rollback_error,
-                            )
-            raise
+                for index, engine_request in enumerate(engine_requests):
+                    if index and not (self._owns_request(ticket) and self.holds_client(replica_id, llm_client)):
+                        raise StageUnavailableError(
+                            f"stage {self.stage_id} request {request_id!r} lost its binding during parallel submission"
+                        )
+                    await llm_client.add_request_async(self._worker_request(engine_request))
+            except BaseException:
+                if await self._roll_back_send(ticket):
+                    self._remove_rejected_outputs(added)
+                raise
         return replica_id
 
     async def submit_update(
@@ -1969,32 +1993,21 @@ class StagePool:
             # Refresh the shared output-processor state before yielding to the
             # stage client so streaming segments are merged against the latest
             # prompt/token metadata.
-            try:
-                self.output_processor.add_request(
-                    request=request,
-                    prompt=prompt_text,
-                    parent_req=None,
-                    request_index=0,
-                    queue=None,
-                )
-                llm_client = self._llm_client(replica_id)
-                with self._record_submit_target(request_id, replica_id, llm_client):
+            llm_client = self._llm_client(replica_id)
+            with self._record_submit_target(request_id, replica_id, llm_client) as ticket:
+                try:
+                    self.output_processor.add_request(
+                        request=request,
+                        prompt=prompt_text,
+                        parent_req=None,
+                        request_index=0,
+                        queue=None,
+                    )
                     await llm_client.add_request_async(self._worker_request(request))
-            except Exception as error:
-                if isinstance(error, DeadSubmitError) and not error.owns_binding:
+                except BaseException:
+                    if self._owns_request(ticket):
+                        self._remove_rejected_outputs([request_id])
                     raise
-                rollback = getattr(self.output_processor, "remove_request", None)
-                if callable(rollback):
-                    try:
-                        rollback(request_id)
-                    except Exception as rollback_error:
-                        logger.warning(
-                            "[StagePool] Failed to rollback output processor update for req=%s stage-%s: %s",
-                            request_id,
-                            self.stage_id,
-                            rollback_error,
-                        )
-                raise
         return replica_id
 
     async def append_text(self, update: TextInputUpdate) -> None:
@@ -2301,6 +2314,14 @@ class StagePool:
         generated so far are preserved. Diffusion stages return no abort
         outputs (whole-sample retry remains the recovery path).
         """
+        for request_id in request_ids:
+            self._pending_sends.pop(request_id, None)
+        return await self._abort_requests(request_ids)
+
+    async def _abort_requests(
+        self, request_ids: list[str], *, rollback: _SendTicket | None = None
+    ) -> list[tuple[str, Any]]:
+        """A send rollback is a single-request abort that must retain its original ticket."""
         if not request_ids:
             return []
 
@@ -2346,6 +2367,8 @@ class StagePool:
             client = self.clients[replica_id]
             if client is not None:
                 await client.abort_requests_async([self._worker_request_ids.get(r, r) for r in engine_abort_ids])
+            if rollback is not None and not self._owns_request(rollback):
+                return []
             # An evicted engine cannot produce further output. Release its
             # retained processor state without sending another abort RPC.
             if not is_diffusion and self._output_processor is not None:
@@ -2355,7 +2378,8 @@ class StagePool:
 
         if self._watermarkers:
             async with self._watermark_lock:
-                self._discard_watermark_state(watermark_abort_ids)
+                if rollback is None or self._owns_request(rollback):
+                    self._discard_watermark_state(watermark_abort_ids)
 
         return abort_outputs
 

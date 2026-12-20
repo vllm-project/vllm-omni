@@ -1,0 +1,141 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+"""A failed or cancelled send rolls back only the registration that started it.
+
+These tests drive a real ``StagePool`` with one LLM replica. A send to the
+replica is held, or its rollback abort is held. Meanwhile the request's binding
+is released and the same ID is admitted again, either on the same client or on
+a replacement installed in the slot. When the old send or abort finishes, the
+original rejection or cancellation still reaches the caller. The newer
+registration keeps its binding and processor entry and receives no abort.
+"""
+
+import asyncio
+from types import SimpleNamespace
+
+import pytest
+
+from rust.python.integration.test_submit_fence import EntryProcessor
+from tests.engine import test_orchestrator as turn
+from vllm_omni.engine.orchestrator import OrchestratorRequestState
+from vllm_omni.engine.stage_pool import StagePool
+from vllm_omni.errors import OmniClientError
+
+pytestmark = [
+    pytest.mark.core_model,
+    pytest.mark.cpu,
+    pytest.mark.parametrize("failure", ["rejected", "cancelled"]),
+    pytest.mark.parametrize("slot", ["same-client", "replacement"]),
+]
+
+REQUEST_ID = "req"
+
+
+class Gate:
+    """Hold the next call of one client method until ``release``, then raise ``error`` or delegate."""
+
+    def __init__(self, client, method, *, error=None):
+        self.entered = asyncio.Event()
+        self.release = asyncio.Event()
+        self.error = error
+        self._client = client
+        self._method = method
+        self._inner = getattr(client, method)
+        setattr(client, method, self)
+
+    async def __call__(self, *args, **kwargs):
+        setattr(self._client, self._method, self._inner)
+        self.entered.set()
+        await self.release.wait()
+        if self.error is not None:
+            raise self.error
+        return await self._inner(*args, **kwargs)
+
+
+def _state():
+    return OrchestratorRequestState(
+        request_id=REQUEST_ID, sampling_params_list=[turn._sampling_params()], final_stage_id=0
+    )
+
+
+def _request():
+    return SimpleNamespace(request_id=REQUEST_ID, prompt_token_ids=[1, 2])
+
+
+def _failing_send(client, failure):
+    return Gate(client, "add_request_async", error=OmniClientError("rejected") if failure == "rejected" else None)
+
+
+async def _readmit(pool, old_client, slot):
+    """Release the held registration's binding and admit the same ID again on replica 0."""
+    pool.release_binding(REQUEST_ID)
+    client = old_client if slot == "same-client" else turn.FakeStageClient()
+    pool.clients[0] = client
+    request = _request()
+    await pool.submit_initial(REQUEST_ID, _state(), request, pinned_replica_id=0)
+    assert client.add_request_calls[-1] == (request,)
+    return client, request
+
+
+async def _settle(task, send, failure):
+    if failure == "cancelled":
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 3)
+        assert task.cancelled()
+    else:
+        with pytest.raises(OmniClientError) as raised:
+            await asyncio.wait_for(task, 3)
+        assert raised.value is send.error
+
+
+def _assert_newer_registration_intact(pool, processor, client, request):
+    assert pool.get_bound_client(REQUEST_ID) is client
+    assert processor.request_states[REQUEST_ID] is request
+    assert REQUEST_ID not in processor.removed
+    assert REQUEST_ID not in processor.committed
+
+
+async def test_update_rollback_spares_a_newer_registration(failure, slot):
+    old_client = turn.FakeStageClient()
+    processor = EntryProcessor()
+    pool = StagePool(0, [old_client], output_processor=processor)
+    state = _state()
+    await pool.submit_initial(REQUEST_ID, state, _request(), pinned_replica_id=0)
+
+    send = _failing_send(old_client, failure)
+    task = asyncio.create_task(pool.submit_update(REQUEST_ID, state, _request()))
+    await asyncio.wait_for(send.entered.wait(), 3)
+    client, request = await _readmit(pool, old_client, slot)
+    if failure == "cancelled":
+        task.cancel()
+    send.release.set()
+    await _settle(task, send, failure)
+
+    _assert_newer_registration_intact(pool, processor, client, request)
+    assert not processor.abort_calls
+    assert not old_client.abort_calls and not client.abort_calls
+
+
+async def test_held_rollback_abort_spares_a_newer_registration(failure, slot):
+    old_client = turn.FakeStageClient()
+    processor = EntryProcessor()
+    pool = StagePool(0, [old_client], output_processor=processor)
+
+    send = _failing_send(old_client, failure)
+    abort = Gate(old_client, "abort_requests_async")
+    task = asyncio.create_task(pool.submit_initial(REQUEST_ID, _state(), _request(), pinned_replica_id=0))
+    await asyncio.wait_for(send.entered.wait(), 3)
+    if failure == "cancelled":
+        task.cancel()
+    send.release.set()
+    await asyncio.wait_for(abort.entered.wait(), 3)
+    assert not processor.committed and not processor.removed
+
+    client, request = await _readmit(pool, old_client, slot)
+    abort.release.set()
+    await _settle(task, send, failure)
+
+    assert old_client.abort_calls == [[REQUEST_ID]]
+    if client is not old_client:
+        assert not client.abort_calls
+    _assert_newer_registration_intact(pool, processor, client, request)

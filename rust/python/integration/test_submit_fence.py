@@ -14,6 +14,10 @@ when the turn that sent to it was superseded, the client it reached is
 evicted if it is still installed, the other requests bound to that replica
 fail, and requests on a surviving replica are untouched. A replacement
 client installed in the same slot during the await is never evicted.
+
+The same holds for an ordinary rejection or a cancellation of a send whose
+request was released and rebound to the replacement client meanwhile: the
+replacement keeps its binding and processor entry and receives no abort.
 """
 
 import asyncio
@@ -25,6 +29,7 @@ import pytest
 from vllm.v1.engine.exceptions import EngineDeadError
 
 from tests.engine import test_duplex_orchestrator as duplex
+from tests.engine.test_orchestrator import FakeOutputProcessor
 from vllm_omni.engine import orchestrator as orchestrator_module
 from vllm_omni.engine.duplex.contracts import DuplexStageRequestContext
 from vllm_omni.engine.duplex.plugin import PartialStageForward
@@ -59,6 +64,30 @@ class HeldSubmit:
         return await self._inner(*args, **kwargs)
 
 
+class EntryProcessor(FakeOutputProcessor):
+    """Fake processor that keeps the latest registered entry per request and records rollbacks."""
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.removed: list[str] = []
+        self.committed: list[str] = []
+
+    def add_request(self, *args, **kwargs) -> None:
+        super().add_request(*args, **kwargs)
+        request = kwargs["request"] if "request" in kwargs else args[0]
+        self.request_states[request.request_id] = request
+
+    def remove_request(self, request_id: str) -> None:
+        self.removed.append(request_id)
+        self.request_states.pop(request_id, None)
+
+    def commit_aborted_request_state(self, request_ids, *, internal: bool) -> None:
+        del internal
+        for request_id in request_ids:
+            self.committed.append(request_id)
+            self.request_states.pop(request_id, None)
+
+
 def _ownership(state, session, rid):
     resource = session.request_resources.get((1, rid))
     return (
@@ -73,7 +102,9 @@ def _errors(output_q):
     return [(m.request_id, m.stage_id) for m in messages if isinstance(m, ErrorMessage)]
 
 
-async def _held_partial_forward(monkeypatch, backend, *, advance, error=None, replicas=1, during_hold=None):
+async def _held_partial_forward(
+    monkeypatch, backend, *, advance, error=None, replicas=1, during_hold=None, cancel=False
+):
     monkeypatch.setenv("OMNI_CONTROL_BACKEND", backend)
     orch, clients, rpc, output_q = duplex._build(stages=2, replicas=replicas)
     assert (orch._native_duplex is not None) == (backend == "rust")
@@ -138,8 +169,15 @@ async def _held_partial_forward(monkeypatch, backend, *, advance, error=None, re
                 )
             )
             assert orch.request_states[rid] is state and state.fence == new_fence
+        if cancel:
+            task.cancel()
         held.release.set()
-        await asyncio.wait_for(task, 3)
+        if cancel:
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, 3)
+            assert task.cancelled()
+        else:
+            await asyncio.wait_for(task, 3)
         return orch, state, session, rid, token, before, followups, new_fence, _errors(output_q)
     except BaseException:
         await orch.session_manager.shutdown()
@@ -278,22 +316,36 @@ async def test_dead_submit_is_attributed_to_the_original_client(monkeypatch, bac
         await orch.session_manager.shutdown()
 
 
-async def test_late_failure_preserves_a_rebound_request_in_the_reused_slot(monkeypatch, backend):
+@pytest.mark.parametrize("failure", ["dead", "rejected", "cancelled"])
+async def test_late_failure_preserves_a_rebound_request_in_the_reused_slot(monkeypatch, backend, failure):
+    monkeypatch.setattr(duplex, "FakeOutputProcessor", EntryProcessor)
     scene = DeadReplicaScene(replace_client=True)
+    entry = SimpleNamespace(request_id=duplex._stage0_request_id())
 
     def rebind(orch, replica):
         scene(orch, replica)
-        rid = duplex._stage0_request_id()
-        scene.pool.release_binding(rid)
-        scene.pool.bind_request_to_replica(rid, replica)
+        scene.pool.release_binding(entry.request_id)
+        scene.pool.bind_request_to_replica(entry.request_id, replica)
+        scene.pool.output_processor.add_request(request=entry)
 
+    error = {"dead": EngineDeadError("old client died"), "rejected": OmniClientError("rejected")}.get(failure)
     orch, state, _, rid, token, _, followups, fence, errors = await _held_partial_forward(
-        monkeypatch, backend, advance=True, error=EngineDeadError("old client died"), replicas=2, during_hold=rebind
+        monkeypatch,
+        backend,
+        advance=True,
+        error=error,
+        replicas=2,
+        during_hold=rebind,
+        cancel=failure == "cancelled",
     )
     try:
         _still_owns(orch, state, rid, token, backend)
         assert state.fence == fence
+        processor = scene.pool.output_processor
         assert scene.pool.get_bound_client(rid) is scene.replacement
+        assert processor.request_states[rid] is entry
+        assert rid not in processor.removed and rid not in processor.committed
+        assert not [ids for ids in processor.abort_calls if rid in ids]
         assert not scene.replacement.abort_calls
         assert not scene.pool._pending_sends
         assert not errors and not followups
