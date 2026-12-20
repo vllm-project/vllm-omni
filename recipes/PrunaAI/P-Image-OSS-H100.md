@@ -141,19 +141,22 @@ CUDA context and memory the PyTorch allocator keeps reserved.
 
 | Request | HTTP | Latency | Output |
 | --- | --- | ---: | --- |
-| default size, twice | 200 | 16.3 s, 16.8 s | 2912×2912 |
-| `3872x2176` | 200 | 17.2 s | 3872×2176 |
-| `1024x1024`, twice | 200 | 1.9 s, 1.9 s | 1024×1024 |
+| default size, twice | 200 | 16.4 s, 15.8 s | 2912×2912 |
+| `3872x2176` | 200 | 15.5 s | 3872×2176 |
+| `1024x1024`, twice | 200 | 1.7 s, 1.8 s | 1024×1024 |
 | `1000x1024` | 400 | — | `width must be a positive multiple of 32` |
 | `num_inference_steps: 50` | 400 | — | fixed eight-step grid message |
 | `2944x2944` | 400 | — | exceeds `--max-generated-image-size` |
+| prompt `"   "` | 400 | — | `prompt must be a non-empty string` |
+| custom `sigmas` | 400 | — | fixed sigma grid message |
 
-- Startup: 51 s with the checkpoint already cached; loading the weights took 14 s.
+- Startup: 47 s with the checkpoint already cached; loading the weights took 13 s.
 - Memory: 74.1 GiB after loading the weights; 75.3 GiB idle after the warmup;
   77.0 GiB at the peak of the 8 MP requests, out of 79.6 GiB.
-- Latency varies between machines: an earlier run of the same requests on
-  another H100 took 13.0–13.6 s at the default size.
-- Offline example: the command above produced a 1024×1024 image in 54 s,
+- Latency varies between runs and machines: a separate run on the same H100
+  took 14.6–16.8 s at the default size, and an earlier run on another H100
+  13.0–13.6 s.
+- Offline example: the command above produced a 1024×1024 image in 49 s,
   including engine startup. Other sizes follow the same contract but were run
   only online.
 - Fidelity: against the Diffusers reference with the prompt upsampler removed,
@@ -167,9 +170,10 @@ CUDA context and memory the PyTorch allocator keeps reserved.
   0.07% relative error and the image decoder within 0.12%. The DiT velocity
   output is within 1–8% at each of the eight steps (the reference against its
   float32 variant: 1–6%); the exception is step 7 at 1024×1024, at 8.6% for a
-  reason not yet identified. The
+  reason not yet identified. With the default FLASH_ATTN backend, the
   vLLM-Omni images were byte-identical across runs and between online and
-  offline serving. The test is
+  offline serving; TORCH_SDPA was not bit-identical between runs on one of
+  the prompts. The test is
   [`tests/e2e/accuracy/p_image_oss`](../../tests/e2e/accuracy/p_image_oss/test_diffusers_similarity.py).
 
 ## Supported features
