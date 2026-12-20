@@ -221,7 +221,8 @@ async def test_retired_parent_stops_parallel_sample_fan_out(monkeypatch, backend
 
 
 @pytest.mark.asyncio
-async def test_parallel_samples_cannot_span_clients_in_the_same_slot(monkeypatch):
+@pytest.mark.parametrize("swap_after", [1, 2])
+async def test_parallel_samples_stay_on_the_original_client(monkeypatch, swap_after):
     original = turn.FakeStageClient(final_output=True)
     replacement = turn.FakeStageClient(final_output=True)
     processor = RecordingOutputProcessor()
@@ -230,7 +231,8 @@ async def test_parallel_samples_cannot_span_clients_in_the_same_slot(monkeypatch
 
     async def swap_after_accept(*args, **kwargs):
         await send(*args, **kwargs)
-        pool.clients[0] = replacement
+        if len(original.add_request_calls) == swap_after:
+            pool.clients[0] = replacement
 
     monkeypatch.setattr(original, "add_request_async", swap_after_accept)
     request = _engine_request(PARENT_ID, 2)
@@ -240,7 +242,7 @@ async def test_parallel_samples_cannot_span_clients_in_the_same_slot(monkeypatch
     with pytest.raises(StageUnavailableError):
         await pool.submit_initial(PARENT_ID, state, request)
 
-    assert _sent(original) == [SAMPLE_IDS[0]]
+    assert _sent(original) == list(SAMPLE_IDS[:swap_after])
     assert not replacement.add_request_calls and not replacement.abort_calls
     assert pool.get_bound_replica_id(PARENT_ID) is None
     assert not processor.request_states and not pool._pending_sends

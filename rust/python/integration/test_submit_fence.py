@@ -18,6 +18,12 @@ client installed in the same slot during the await is never evicted.
 The same holds for an ordinary rejection or a cancellation of a send whose
 request was released and rebound to the replacement client meanwhile: the
 replacement keeps its binding and processor entry and receives no abort.
+
+A send that succeeds on a client displaced from its slot during the await
+reached a client the pool no longer routes to. Whether it was the only
+initial send or a streaming update, the current submission fails instead of
+binding stage 1 or scheduling the follow-up, and the replacement client
+receives no input and no abort.
 """
 
 import asyncio
@@ -103,7 +109,7 @@ def _errors(output_q):
 
 
 async def _held_partial_forward(
-    monkeypatch, backend, *, advance, error=None, replicas=1, during_hold=None, cancel=False
+    monkeypatch, backend, *, advance, error=None, replicas=1, during_hold=None, cancel=False, presubmit=False
 ):
     monkeypatch.setenv("OMNI_CONTROL_BACKEND", backend)
     orch, clients, rpc, output_q = duplex._build(stages=2, replicas=replicas)
@@ -139,12 +145,20 @@ async def _held_partial_forward(
 
         monkeypatch.setattr(orch.plugin, "partial_stage_followup", followup)
         assert orch.stage_pools[1].clients[0] is clients[1]
+        plan = PartialStageForward(output=duplex._StageView(request_id=rid, text="SENTENCE"), is_final_update=False)
+        if presubmit:
+            await orch._submit_partial_stage_forward(
+                plan, source_stage_id=0, is_final_update=False, replica_id=0, req_state=state
+            )
+            assert 1 in state.stage_submit_ts and followups == [state]
+            followups.clear()
+            before = _ownership(state, session, rid)
+            assert _errors(output_q) == []
         entered, release = asyncio.Event(), asyncio.Event()
         holds = [
             HeldSubmit(client, error=error, entered=entered, release=release) for client in orch.stage_pools[1].clients
         ]
         held = holds[0]
-        plan = PartialStageForward(output=duplex._StageView(request_id=rid, text="SENTENCE"), is_final_update=False)
         task = asyncio.create_task(
             orch._submit_partial_stage_forward(
                 plan, source_stage_id=0, is_final_update=False, replica_id=0, req_state=state
@@ -316,8 +330,36 @@ async def test_dead_submit_is_attributed_to_the_original_client(monkeypatch, bac
         await orch.session_manager.shutdown()
 
 
-@pytest.mark.parametrize("failure", ["dead", "rejected", "cancelled"])
-async def test_late_failure_preserves_a_rebound_request_in_the_reused_slot(monkeypatch, backend, failure):
+@pytest.mark.parametrize("presubmit", [False, True], ids=["initial", "update"])
+async def test_success_from_a_displaced_client_fails_the_current_submit(monkeypatch, backend, presubmit):
+    scene = DeadReplicaScene(replace_client=True)
+    orch, state, session, rid, _, before, followups, _, errors = await _held_partial_forward(
+        monkeypatch, backend, advance=False, replicas=2, during_hold=scene, presubmit=presubmit
+    )
+    try:
+        assert len(scene.dead_client.add_request_calls) == (2 if presubmit else 1)
+        assert not scene.replacement.add_request_calls
+        assert errors == [(rid, 1)]
+        assert orch.request_states.get(rid) is not state
+        assert followups == []
+        assert state.stage_submit_ts.get(1) in (None, before[1].get(1))
+        assert state.stage_fences.get(1) in (None, before[0].get(1))
+        if not presubmit:
+            assert not session.stage_request_submitted(1, rid)
+        assert scene.pool.get_bound_replica_id(rid) is None
+        assert not scene.pool._pending_sends
+        assert scene.pool.clients[scene.dead] is scene.replacement
+        assert not scene.replacement.abort_calls
+        assert scene.replacement.shutdown_calls == 0
+        assert orch.request_states.get("stranded") is scene.states["stranded"]
+        assert scene.pool.get_bound_replica_id("stranded") == scene.dead
+        scene.assert_survivor_untouched(orch, errors)
+    finally:
+        await orch.session_manager.shutdown()
+
+
+@pytest.mark.parametrize("outcome", ["dead", "rejected", "cancelled", "succeeded"])
+async def test_late_send_preserves_a_rebound_request_in_the_reused_slot(monkeypatch, backend, outcome):
     monkeypatch.setattr(duplex, "FakeOutputProcessor", EntryProcessor)
     scene = DeadReplicaScene(replace_client=True)
     entry = SimpleNamespace(request_id=duplex._stage0_request_id())
@@ -328,7 +370,7 @@ async def test_late_failure_preserves_a_rebound_request_in_the_reused_slot(monke
         scene.pool.bind_request_to_replica(entry.request_id, replica)
         scene.pool.output_processor.add_request(request=entry)
 
-    error = {"dead": EngineDeadError("old client died"), "rejected": OmniClientError("rejected")}.get(failure)
+    error = {"dead": EngineDeadError("old client died"), "rejected": OmniClientError("rejected")}.get(outcome)
     orch, state, _, rid, token, _, followups, fence, errors = await _held_partial_forward(
         monkeypatch,
         backend,
@@ -336,7 +378,7 @@ async def test_late_failure_preserves_a_rebound_request_in_the_reused_slot(monke
         error=error,
         replicas=2,
         during_hold=rebind,
-        cancel=failure == "cancelled",
+        cancel=outcome == "cancelled",
     )
     try:
         _still_owns(orch, state, rid, token, backend)

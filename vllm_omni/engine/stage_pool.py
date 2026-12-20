@@ -457,6 +457,10 @@ class StagePool:
         ticket = self._pending_sends[request_id] = _SendTicket(request_id, replica_id, client)
         try:
             yield ticket
+            if not self.holds_client(replica_id, client) and self._owns_request(ticket):
+                raise StageUnavailableError(
+                    f"stage {self.stage_id} replica {replica_id} was replaced while submitting request {request_id!r}"
+                )
         except BaseException as error:
             if self._owns_request(ticket) and not self.holds_client(replica_id, client):
                 self.release_binding(request_id)
