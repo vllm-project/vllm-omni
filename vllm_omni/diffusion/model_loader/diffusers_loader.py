@@ -3,6 +3,7 @@
 import contextlib
 import dataclasses
 import fnmatch
+import gc
 import glob
 import inspect
 import json
@@ -16,6 +17,7 @@ from typing import TYPE_CHECKING, Any, cast
 import huggingface_hub
 import torch
 from torch import nn
+from torch._subclasses.fake_tensor import is_fake
 from vllm.config.load import LoadConfig
 from vllm.logger import init_logger
 from vllm.model_executor.layers.linear import UnquantizedLinearMethod
@@ -57,16 +59,19 @@ from vllm_omni.diffusion.model_loader.host_weight_plan import (
 )
 from vllm_omni.diffusion.model_loader.weight_reload import prepare_model_for_weight_reload
 from vllm_omni.diffusion.models.diffusers_adapter.pipeline_diffusers_adapter import DiffusersAdapterPipeline
+from vllm_omni.diffusion.offloader.base import OffloadConfig
 from vllm_omni.diffusion.offloader.component_utils import encoder_component_type
 from vllm_omni.diffusion.offloader.config import (
     DIT_COMPONENT,
     TEXT_ENCODER_COMPONENT,
     OffloadStrategy,
+    ResolvedOffload,
     resolve_offload,
     validate_disk_backing,
 )
 from vllm_omni.diffusion.offloader.module_collector import ModuleDiscovery, PipelineModules
 from vllm_omni.diffusion.offloader.offload_plan import BackingKind, OffloadPlan, get_offload_plan
+from vllm_omni.diffusion.offloader.plan_resolver import resolve_offload_plan
 from vllm_omni.diffusion.registry import DiffusionModelRegistry, initialize_model
 from vllm_omni.model_executor.model_loader.weight_utils import download_weights_from_hf_specific
 from vllm_omni.transformers_utils.repo_utils import hf_api
@@ -1089,6 +1094,14 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
                             "Loading %d component weight source(s) outside the DLO host-weight plan",
                             len(ordinary_sources),
                         )
+                        self._preplace_resident_components(
+                            model,
+                            device=device,
+                            target_device=target_device,
+                            resolved_offload=resolved_offload,
+                            offload_after_quant=offload_after_quant,
+                            planned_source_prefixes=host_weight_plan.planned_source_prefixes,
+                        )
                         self.load_weights(
                             model,
                             sources=ordinary_sources,
@@ -1133,6 +1146,13 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
                     if load_format == "diffusers":
                         cast(DiffusersAdapterPipeline, model).load_weights()
                     else:
+                        self._preplace_resident_components(
+                            model,
+                            device=device,
+                            target_device=target_device,
+                            resolved_offload=resolved_offload,
+                            offload_after_quant=offload_after_quant,
+                        )
                         if offload_after_quant:
                             self.load_weights(model, stream_online_quant_to_cpu=True)
                         else:
@@ -1381,6 +1401,124 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
         validated = validate_attention_schedule_candidates(model, self.od_config)
         logger.debug("Attention schedule: %d prepared candidate(s) passed startup checks.", validated)
 
+    def _preplace_resident_components(
+        self,
+        model: nn.Module,
+        *,
+        device: torch.device | None,
+        target_device: torch.device,
+        resolved_offload: ResolvedOffload,
+        offload_after_quant: bool,
+        planned_source_prefixes: Iterable[str] = (),
+    ) -> list[str]:
+        if (
+            target_device.type != "cpu"
+            or device is None
+            or device.type == "cpu"
+            or self.quant_config is not None
+            or offload_after_quant
+            or self.parallel_config.use_hsdp
+            or resolved_offload.strategy
+            not in (
+                OffloadStrategy.LAYER_WISE,
+                OffloadStrategy.DISTRIBUTED_LAYER_WISE,
+                OffloadStrategy.SUBMODULE,
+            )
+        ):
+            return []
+
+        try:
+            resolved_plan = resolve_offload_plan(model, OffloadConfig.from_od_config(self.od_config))
+        except ValueError:
+            return []
+
+        if resolved_plan.skip_reason is not None:
+            return []
+
+        def _storage_key(tensor: torch.Tensor) -> tuple[torch.device, int] | None:
+            if (
+                tensor.is_meta
+                or torch.nn.parameter.is_lazy(tensor)
+                or hasattr(tensor, "to_local")
+                or tensor.numel() == 0
+                or is_fake(tensor)
+            ):
+                return None
+            ptr = tensor.untyped_storage().data_ptr()
+            return (tensor.device, ptr) if ptr != 0 else None
+
+        offloaded_modules: list[nn.Module] = [
+            *(component.module for component in resolved_plan.dits if component.selected),
+            *(component.module for component in resolved_plan.encoders if component.selected or component.on_demand),
+            *(component.module for component in resolved_plan.vaes if component.on_demand),
+        ]
+        offloaded_submodules = {sub for module in offloaded_modules for sub in module.modules()}
+        offloaded_tensor_ids: set[int] = set()
+        offloaded_storage_keys: set[tuple[torch.device, int]] = set()
+        for module in offloaded_modules:
+            for tensor in (*module.parameters(), *module.buffers()):
+                offloaded_tensor_ids.add(id(tensor))
+                storage_key = _storage_key(tensor)
+                if storage_key is not None:
+                    offloaded_storage_keys.add(storage_key)
+
+        planned_roots = tuple(prefix.rstrip(".") for prefix in planned_source_prefixes)
+        resident_candidates = [
+            *(component for component in resolved_plan.dits if not component.selected),
+            *(component for component in resolved_plan.encoders if not component.selected and not component.on_demand),
+            *(component for component in resolved_plan.vaes if not component.on_demand),
+            *resolved_plan.residents,
+        ]
+
+        placed_paths: list[str] = []
+        seen_module_ids: set[int] = set()
+        for component in resident_candidates:
+            module = component.module
+            if id(module) in seen_module_ids:
+                continue
+            seen_module_ids.add(id(module))
+
+            if any(
+                not root
+                or root == component.path
+                or root.startswith(f"{component.path}.")
+                or component.path.startswith(f"{root}.")
+                for root in planned_roots
+            ):
+                continue
+
+            if any(sub in offloaded_submodules for sub in module.modules()):
+                continue
+
+            tensors = (*module.parameters(), *module.buffers())
+            if not tensors:
+                continue
+
+            if any(
+                tensor.is_meta
+                or torch.nn.parameter.is_lazy(tensor)
+                or hasattr(tensor, "to_local")
+                or id(tensor) in offloaded_tensor_ids
+                or _storage_key(tensor) in offloaded_storage_keys
+                for tensor in tensors
+            ):
+                continue
+
+            if not any(tensor.device.type == "cpu" for tensor in tensors):
+                continue
+
+            module.to(device)
+            placed_paths.append(component.path)
+
+        if placed_paths:
+            gc.collect()
+            logger.info(
+                "Pre-placed resident component(s) %s on %s before weight loading",
+                placed_paths,
+                device,
+            )
+        return placed_paths
+
     def _process_weights_after_loading(
         self,
         model: nn.Module,
@@ -1484,10 +1622,16 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
                 # No meta params possible here. Preserve the original FSDP/HSDP-aware
                 # whole-module move (module.to()), which correctly handles sharded
                 # DTensor params that per-parameter .data reassignment cannot.
-                module_device = next(module.parameters(), None)
-                if module_device is not None:
-                    module_device = module_device.device
-                postprocess_device = getattr(module, "_quant_weight_postprocess_device", target_device)
+                first_param = next(module.parameters(), None)
+                module_device = first_param.device if first_param is not None else None
+                default_postprocess_device = (
+                    module_device
+                    if target_device.type == "cpu"
+                    and module_device is not None
+                    and module_device.type not in ("cpu", "meta")
+                    else target_device
+                )
+                postprocess_device = getattr(module, "_quant_weight_postprocess_device", default_postprocess_device)
                 needs_device_move = module_device != postprocess_device
 
                 if needs_device_move:

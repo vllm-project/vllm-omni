@@ -15,6 +15,8 @@ from vllm_omni.diffusion.model_loader.diffusers_loader import (
     DiffusersPipelineLoader,
     _is_offline_quantized_checkpoint,
 )
+from vllm_omni.diffusion.offloader.config import resolve_offload
+from vllm_omni.diffusion.offloader.offload_plan import OffloadPlan
 from vllm_omni.quantization.factory import build_quant_config
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu, pytest.mark.diffusion]
@@ -148,3 +150,223 @@ def test_cpu_offload_stages_one_layer_at_a_time_for_marlin(monkeypatch, algo):
         loader.load_model(load_device="cpu", device=device)
     for layer in model:
         assert layer.weight_scale.device == layer.weight.device == torch.device("cpu")
+
+
+class _TrackedLeaf(torch.nn.Module):
+    def __init__(self, shape: tuple[int, ...] = (4, 4), *, device: str = "cpu"):
+        super().__init__()
+        self.weight = torch.nn.Parameter(torch.empty(shape, dtype=torch.float32, device=device), requires_grad=False)
+        self.move_history: list[torch.device] = []
+
+    def to(self, device):
+        target = torch.device(device)
+        self.move_history.append(target)
+        self.weight = torch.nn.Parameter(self.weight.to(target), requires_grad=False)
+        return self
+
+
+class _StackedComponent(torch.nn.Module):
+    def __init__(self, attr_name: str, *, num_blocks: int = 2, device: str = "cpu"):
+        super().__init__()
+        blocks = torch.nn.ModuleList([_TrackedLeaf(device=device) for _ in range(num_blocks)])
+        setattr(self, attr_name, blocks)
+        self._blocks_attr = attr_name
+        self.head = _TrackedLeaf(device=device)
+
+    def to(self, device):
+        for block in getattr(self, self._blocks_attr):
+            block.to(device)
+        self.head.to(device)
+        return self
+
+
+class _MixedOffloadPipeline(torch.nn.Module):
+    _dit_modules = ["transformer"]
+    _encoder_modules = ["text_encoder"]
+    _vae_modules = ["vae"]
+    _offload_plan = OffloadPlan(
+        block_attrs={"transformer": ("blocks",)},
+        encoder_block_attrs={"text_encoder": ("layers",)},
+    )
+
+    def __init__(self, *, dit_device: str = "cpu", vae_device: str = "cpu"):
+        super().__init__()
+        self.transformer = _StackedComponent("blocks", device=dit_device)
+        self.text_encoder = _StackedComponent("layers")
+        self.vae = _TrackedLeaf(device=vae_device)
+
+
+def _run_load_model_with_pipeline(
+    monkeypatch,
+    loader: DiffusersPipelineLoader,
+    pipeline: _MixedOffloadPipeline,
+    device: torch.device,
+) -> dict[str, torch.device]:
+    seen_devices: dict[str, torch.device] = {}
+
+    def fake_load_weights(module):
+        seen_devices["dit"] = module.transformer.head.weight.device
+        seen_devices["vae"] = module.vae.weight.device
+        seen_devices["te"] = module.text_encoder.head.weight.device
+
+    def init_pipeline(
+        load_format: str,
+        target_device: torch.device,
+        custom_pipeline_name: object,
+        *,
+        is_hsdp: bool = False,
+    ) -> torch.nn.Module:
+        return pipeline
+
+    monkeypatch.setattr(loader, "_init_from_load_format", init_pipeline)
+    monkeypatch.setattr(loader, "load_weights", fake_load_weights)
+    loader.load_model(load_device="cpu", device=device)
+    return seen_devices
+
+
+def test_preplace_resident_components_for_text_encoder_offload(monkeypatch):
+    config = OmniDiffusionConfig(
+        model="",
+        dtype=torch.float32,
+        diffusion_offload_config={"mode": "layer", "components": ["text_encoder"]},
+    )
+    loader = DiffusersPipelineLoader(LoadConfig(), od_config=config)
+    device = torch.device("cuda:0")
+
+    with FakeTensorMode(allow_non_fake_inputs=True):
+        pipeline = _MixedOffloadPipeline()
+        method = Mock(spec=QuantizeMethodBase)
+        method.uses_meta_device = False
+        postprocess_devices: list[torch.device] = []
+        method.process_weights_after_loading.side_effect = lambda mod: postprocess_devices.append(mod.weight.device)
+        pipeline.transformer.head.quant_method = method
+
+        seen_devices = _run_load_model_with_pipeline(monkeypatch, loader, pipeline, device)
+
+        assert seen_devices == {
+            "dit": device,
+            "vae": device,
+            "te": torch.device("cpu"),
+        }
+        assert postprocess_devices == [device]
+        assert pipeline.transformer.head.move_history == [device]
+
+
+def test_preplace_resident_components_for_dit_offload(monkeypatch):
+    config = OmniDiffusionConfig(
+        model="",
+        dtype=torch.float32,
+        diffusion_offload_config={"mode": "layer", "components": ["dit"]},
+    )
+    loader = DiffusersPipelineLoader(LoadConfig(), od_config=config)
+    device = torch.device("cuda:0")
+
+    with FakeTensorMode(allow_non_fake_inputs=True):
+        pipeline = _MixedOffloadPipeline()
+        seen_devices = _run_load_model_with_pipeline(monkeypatch, loader, pipeline, device)
+
+        assert seen_devices == {
+            "dit": torch.device("cpu"),
+            "vae": device,
+            "te": device,
+        }
+
+
+def test_preplace_skips_model_level_offload(monkeypatch):
+    config = OmniDiffusionConfig(
+        model="",
+        dtype=torch.float32,
+        diffusion_offload_config={"mode": "module", "components": ["text_encoder"]},
+    )
+    loader = DiffusersPipelineLoader(LoadConfig(), od_config=config)
+    device = torch.device("cuda:0")
+
+    with FakeTensorMode(allow_non_fake_inputs=True):
+        pipeline = _MixedOffloadPipeline()
+        seen_devices = _run_load_model_with_pipeline(monkeypatch, loader, pipeline, device)
+
+        assert seen_devices == {
+            "dit": torch.device("cpu"),
+            "vae": torch.device("cpu"),
+            "te": torch.device("cpu"),
+        }
+
+
+def test_preplace_skips_meta_shared_and_planned_components():
+    config = OmniDiffusionConfig(
+        model="",
+        dtype=torch.float32,
+        diffusion_offload_config={"mode": "layer", "components": ["text_encoder"]},
+    )
+    loader = DiffusersPipelineLoader(LoadConfig(), od_config=config)
+    device = torch.device("cuda:0")
+    resolved = resolve_offload(config)
+
+    with FakeTensorMode(allow_non_fake_inputs=True):
+        pipeline = _MixedOffloadPipeline(dit_device="meta")
+        pipeline.vae.weight = pipeline.text_encoder.head.weight
+        placed = loader._preplace_resident_components(
+            pipeline,
+            device=device,
+            target_device=torch.device("cpu"),
+            resolved_offload=resolved,
+            offload_after_quant=False,
+        )
+        assert placed == []
+        assert pipeline.transformer.head.weight.device == torch.device("meta")
+        assert pipeline.vae.weight.device == torch.device("cpu")
+
+        pipeline_planned = _MixedOffloadPipeline()
+        placed_planned = loader._preplace_resident_components(
+            pipeline_planned,
+            device=device,
+            target_device=torch.device("cpu"),
+            resolved_offload=resolved,
+            offload_after_quant=False,
+            planned_source_prefixes=("transformer.",),
+        )
+        assert placed_planned == ["vae"]
+        assert pipeline_planned.transformer.head.weight.device == torch.device("cpu")
+        assert pipeline_planned.vae.weight.device == device
+
+        pipeline_root_planned = _MixedOffloadPipeline()
+        placed_root = loader._preplace_resident_components(
+            pipeline_root_planned,
+            device=device,
+            target_device=torch.device("cpu"),
+            resolved_offload=resolved,
+            offload_after_quant=False,
+            planned_source_prefixes=("",),
+        )
+        assert placed_root == []
+        assert pipeline_root_planned.transformer.head.weight.device == torch.device("cpu")
+        assert pipeline_root_planned.vae.weight.device == torch.device("cpu")
+
+
+def test_preplace_skips_real_storage_view_aliased_with_offloaded_component():
+    config = OmniDiffusionConfig(
+        model="",
+        dtype=torch.float32,
+        diffusion_offload_config={"mode": "layer", "components": ["text_encoder"]},
+    )
+    loader = DiffusersPipelineLoader(LoadConfig(), od_config=config)
+    resolved = resolve_offload(config)
+    pipeline = _MixedOffloadPipeline(dit_device="meta")
+    shared_backing = torch.zeros(16, dtype=torch.float32)
+    pipeline.text_encoder.head.weight = torch.nn.Parameter(shared_backing.view(4, 4), requires_grad=False)
+    pipeline.vae.weight = torch.nn.Parameter(shared_backing.view(4, 4), requires_grad=False)
+    assert id(pipeline.vae.weight) != id(pipeline.text_encoder.head.weight)
+    assert pipeline.vae.weight.untyped_storage().data_ptr() == (
+        pipeline.text_encoder.head.weight.untyped_storage().data_ptr()
+    )
+
+    placed = loader._preplace_resident_components(
+        pipeline,
+        device=torch.device("cuda:0"),
+        target_device=torch.device("cpu"),
+        resolved_offload=resolved,
+        offload_after_quant=False,
+    )
+    assert placed == []
+    assert pipeline.vae.weight.device == torch.device("cpu")
+    assert pipeline.vae.move_history == []
