@@ -64,8 +64,8 @@
         "duplex_busy_rtf",
         "duplex_stall_ratio"
       ],
-      "value": ["duplex_client_rtf", "duplex_client_ttfp_ms", "duplex_client_ttft_ms"],
-      "reason": "The A3 SGLang Session run reports client timings but supplies no busy RTF or stall ratio samples."
+      "value": ["unit_lag_s", "duplex_client_rtf", "duplex_client_ttfp_ms", "duplex_client_ttft_ms"],
+      "reason": "Require native unit receipts as on H100 and keep the existing A3 client RTF and latency checks."
     },
     "duplex_eval_evaluate": {
       "expected": true,
@@ -74,6 +74,10 @@
     }
   },
   "benchmark_additions": {
+    "extra_body": {
+      "value": {"force_listen_count": 0},
+      "reason": "Allow replies from the first unit, matching MiniCPM-o C1 and the vLLM realtime client."
+    },
     "duplex_eval_protocol": {
       "value": "sglang-session",
       "reason": "Deliver timestamped video and audio to the Session pipeline and wait for input drain."

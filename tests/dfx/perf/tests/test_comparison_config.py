@@ -34,6 +34,8 @@ def test_duplex_c8_comparison_runs_for_performance_only(adapter_name):
     assert params["num_prompts"] == [120]
     assert params["duplex_eval_evaluate"] is False
     assert "judge_server_params" not in resolved
+    if adapter_name.startswith("minicpmo_"):
+        assert params["extra_body"] == {"force_listen_count": 0}
 
 
 def test_minicpmo_a3_c8_uses_eight_sessions_and_client_metrics():
@@ -44,6 +46,7 @@ def test_minicpmo_a3_c8_uses_eight_sessions_and_client_metrics():
     assert server["env"]["TMPDIR"] == "/tmp"
     (params,) = case["benchmark_params"]
     assert params["required_duplex_metrics"] == [
+        "unit_lag_s",
         "duplex_client_rtf",
         "duplex_client_ttfp_ms",
         "duplex_client_ttft_ms",
