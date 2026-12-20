@@ -39,9 +39,16 @@ A DiT declares ordered block-container attributes using
 `_layerwise_offload_blocks_attrs` or an `OffloadPlan`. A text encoder declares
 its block-list paths through `OffloadPlan.encoder_block_attrs`. Each resolved
 item must be an executable `nn.Module`; ordering must match forward execution.
-Multiple containers are streamed as separate hook rings.
+For each selected encoder, both layerwise backends distribute the resident
+block count across eligible stacks in declaration order. All stacks are
+eligible unless `OffloadPlan.resident_encoder_block_attrs` restricts them.
+Only the remaining blocks of each stack form a hook ring. A fully resident
+stack needs no hooks. An unloaded encoder on a non-participating rank
+has no local blocks to place.
 
-Non-block state of a selected DiT or text encoder remains device resident.
+Non-block state remains on device unless the pipeline manages it on demand.
+On-demand staging must exclude resident blocks from both the non-block
+stager and the collection of hooks released at stage exit.
 Unselected components, VAEs, and declared resident modules are not streamed by
 this backend.
 

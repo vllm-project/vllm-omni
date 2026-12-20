@@ -16,11 +16,11 @@ The offload strategies have separate user and design pages:
 `OffloadStrategy`. The public config separates component selection from
 policy:
 
-- `mode="module"` selects model-level offload;
-- `mode="layer"` with rank-local transfers selects ordinary layerwise
-  offload; and
-- AllGather transfer or resident layers selects the distributed layerwise
-  backend that implements those capabilities.
+- `mode="module"` selects model-level offload.
+- `mode="layer"` selects the distributed layerwise backend for any AllGather
+  transfer or a positive DiT resident count.
+- All other layer configurations use ordinary layerwise offload, including
+  rank-local text-encoder residency alone.
 
 The compatibility boolean flags retain their historical priority (distributed
 layerwise, layerwise, then model-level). A compact config rejects a conflicting
@@ -83,7 +83,8 @@ integrations must declare components explicitly.
 
 Block topology comes from the pipeline `OffloadPlan` first: `block_attrs` maps
 each DiT path to its ordered block containers, `encoder_block_attrs` declares
-streamable encoder stacks, `on_demand_component_paths` marks pipeline-managed
+streamable encoder stacks, `resident_encoder_block_attrs` limits which stacks
+can keep leading blocks resident, `on_demand_component_paths` marks pipeline-managed
 residency, `resident_dit_paths` marks the DiTs that may hold resident layers,
 `encoder_dlo_weight_replication` marks the encoders whose loader-produced
 weights are safe for AllGather, and `offload_submodules` maps a DiT submodule
