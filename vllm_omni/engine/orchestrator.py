@@ -101,7 +101,7 @@ from vllm_omni.engine.shared_request_queue import SharedRequestQueue
 from vllm_omni.engine.stage_client import DiffusionSubmitKwargs
 from vllm_omni.engine.stage_engine_core_client import StageEngineCoreClientBase
 from vllm_omni.engine.stage_init_utils import StageMetadata
-from vllm_omni.engine.stage_pool import StagePool, StageRequestMetrics, StageUnavailableError
+from vllm_omni.engine.stage_pool import DeadSubmitError, StagePool, StageRequestMetrics, StageUnavailableError
 from vllm_omni.errors import DEFAULT_CLIENT_ERROR_TYPE, OmniClientError
 from vllm_omni.inputs.data import OmniPromptType, OmniSamplingParams
 from vllm_omni.metrics import definitions as metric_defs
@@ -2349,8 +2349,10 @@ class OrchestratorBase:
         await self._invalidate_dit_load(stage_id, replica_id)
         await self._on_replica_removed(stage_id, replica_id)
 
-    async def _on_replica_removed(self, stage_id: int, replica_id: int) -> None:
-        """Seam for stage owners after a replica detaches; the base does nothing."""
+    async def _on_replica_removed(
+        self, stage_id: int, replica_id: int, *, error: EngineDeadError | None = None
+    ) -> None:
+        """Notify the stage owner after detach or eviction, before request cleanup."""
 
     def _sync_engines_waiting_counter(self) -> None:
         """Aggregate per-replica waiting into the counter shared with the
@@ -2376,6 +2378,7 @@ class OrchestratorBase:
         error: EngineDeadError,
         *,
         failed_request_id: str | None = None,
+        excluded_request_id: str | None = None,
     ) -> None:
         """Evict a dead stage replica and fail the requests stranded on it (#4285).
 
@@ -2385,6 +2388,12 @@ class OrchestratorBase:
         dead replica; requests bound to a surviving replica (or not yet bound)
         keep running and can be (re)dispatched. If the stage has no live replica
         left, every request routed through it must fail since none can be served.
+
+        The stranded registrations are captured before the first await. A
+        request aborted or re-admitted under the same ID while an earlier
+        cleanup awaits is skipped, so a replacement that never used the dead
+        replica keeps its binding and CFG tracking. ``excluded_request_id``
+        may now belong to a different turn than the failed submit.
         """
         if self.weight_sharing is not None:
             self.weight_sharing.fail(f"stage {stage_id}, replica {replica_id}: {error}")
@@ -2398,48 +2407,55 @@ class OrchestratorBase:
         )
         pool.evict_replica(replica_id)
         self._remove_stage_replica_metrics(stage_id, replica_id)
-        await self._invalidate_dit_load(stage_id, replica_id)
-        if failed_request_id is not None:
-            # A rejected submission can retain its binding when abort also
-            # fails. Evict before cleanup so it cannot abort the dead engine
-            # again. Fail the attributed request first (the parent for CFG),
-            # removing it and its companions before collecting other failures.
-            await self._fail_request_dead_stage(failed_request_id, stage_id)
         stage_has_live = bool(pool.live_replica_ids())
-        failed_ids: list[str] = []
         lifecycle = self._native_lifecycle
-        stranded = (
+        candidates = self.request_states.items()
+        stranded_ids = (
             (
                 req_id
-                for req_id, req_state in list(self.request_states.items())
+                for req_id, req_state in candidates
                 if stage_id in req_state.stage_submit_ts
                 and (pool.get_bound_replica_id(req_id) == replica_id or not stage_has_live)
             )
             if lifecycle is None
             else lifecycle.stranded_requests(
-                list(self.request_states.items()),
+                candidates,
                 pool,
                 stage_id=stage_id,
                 replica_id=replica_id,
                 stage_has_live=stage_has_live,
             )
         )
-        for req_id in stranded:
+        stranded = [
+            self._failure_owner(req_id)
+            for req_id in stranded_ids
+            if req_id != excluded_request_id and req_id != failed_request_id
+        ]
+        failed_owner = self._failure_owner(failed_request_id) if failed_request_id is not None else None
+        await self._on_replica_removed(stage_id, replica_id, error=error)
+        await self._invalidate_dit_load(stage_id, replica_id)
+        if failed_owner is not None and self._registration_current(*failed_owner):
+            await self._fail_request_dead_stage(failed_owner[1].request_id, stage_id)
+        for req_state, guard in stranded:
+            if not self._registration_current(req_state, guard):
+                continue
             await self.output_async_queue.put(
                 ErrorMessage(
                     error=str(error),
                     fatal=True,
-                    request_id=req_id,
+                    request_id=guard.request_id,
                     stage_id=stage_id,
                 )
             )
-            failed_ids.append(req_id)
         # Use the shared cleanup path so the running counter, PD/CFG state, and
         # bindings across every stage pool are released (not just this pool).
         # abort=True stops the failed requests' in-flight work on surviving
         # stages (abort skips dead/evicted bindings), matching the
         # distributed-membership eviction path.
-        for req_id in failed_ids:
+        for req_state, guard in stranded:
+            if not self._registration_current(req_state, guard):
+                continue
+            req_id = guard.request_id
             await self._cleanup_request_ids(
                 [req_id, *self._cfg_tracker.cleanup_parent(req_id)],
                 abort=True,
@@ -2453,6 +2469,14 @@ class OrchestratorBase:
                 trace_error="engine_dead",
             )
 
+    def _failure_owner(self, req_id: str) -> tuple[OrchestratorRequestState | None, SubmissionIdentity]:
+        """Attribute failure to the original registration, including an unregistered dispatch."""
+        state = self.request_states.get(req_id)
+        identity = (
+            self._capture_registration(state, req_id) if state is not None else SubmissionIdentity(req_id, None, None)
+        )
+        return state, identity
+
     async def _fail_request_dead_stage(self, req_id: str, stage_id: int) -> None:
         """Fail one request whose target stage has no live replica (#4285).
 
@@ -2462,6 +2486,7 @@ class OrchestratorBase:
         and bindings across every stage pool; it is a no-op for a request that
         was never registered.
         """
+        owner = self._failure_owner(req_id)
         logger.error(
             "[Orchestrator] req=%s: stage-%d has no live replica; failing the request",
             req_id,
@@ -2475,6 +2500,8 @@ class OrchestratorBase:
                 stage_id=stage_id,
             )
         )
+        if not self._registration_current(*owner):
+            return
         await self._cleanup_request_ids(
             [req_id, *self._cfg_tracker.cleanup_parent(req_id)],
             abort=True,
@@ -2548,6 +2575,10 @@ class OrchestratorBase:
         is the id actually being dispatched when it differs (e.g. a CFG companion
         submitted under its parent's attribution) and is used to locate the
         replica that died.
+
+        When ``owner`` was superseded during the await, the failure is no
+        longer attributed to ``req_id``, but an EngineDeadError still retires
+        the client the send reached if that client is still installed.
         """
         if owner is not None and not self._registration_current(*owner):
             return False
@@ -2563,6 +2594,8 @@ class OrchestratorBase:
                     stage_id,
                     error,
                 )
+                if isinstance(error, DeadSubmitError):
+                    await self._retire_failed_submit(stage_id, error, excluded_request_id=req_id)
                 return False
             if self._native_lifecycle is not None:
                 await self._fail_dispatch_native(
@@ -2598,15 +2631,11 @@ class OrchestratorBase:
             # new requests stops round-robining onto the dead slot until the
             # poll catches up. Evict before failing this request, since its
             # cleanup may otherwise try to abort the already-dead engine.
-            pool = self.stage_pools[stage_id]
-            dead_replica = pool.get_bound_replica_id(dispatch_req_id or req_id)
-            req_state = self.request_states.get(req_id)
-            pinned_replica = None
-            if req_state is not None:
-                try:
-                    pinned_replica = self._session_route(stage_id, req_state)
-                except StageUnavailableError:
-                    pass
+            dead_replica, pinned_replica, live_replicas = self._dead_submit_facts(
+                e, req_id=req_id, stage_id=stage_id, dispatch_req_id=dispatch_req_id
+            )
+            if isinstance(e, DeadSubmitError):
+                e = e.original
             if pinned_replica is not None:
                 # A failed initial submit rolls back the request binding. The
                 # session route still identifies every owner of the dead worker.
@@ -2620,7 +2649,7 @@ class OrchestratorBase:
                 dead_replica,
                 e,
             )
-            if dead_replica is not None and dead_replica in pool.live_replica_ids():
+            if dead_replica is not None and dead_replica in live_replicas:
                 await self._handle_dead_replica(stage_id, dead_replica, e, failed_request_id=req_id)
             else:
                 await self._fail_request_dead_stage(req_id, stage_id)
@@ -2667,6 +2696,40 @@ class OrchestratorBase:
             )
             return False
 
+    async def _retire_failed_submit(
+        self, stage_id: int, error: DeadSubmitError, *, excluded_request_id: str | None = None
+    ) -> None:
+        """Evict only the client that failed and protect an already superseded request."""
+        if self.stage_pools[stage_id].holds_client(error.replica_id, error.client):
+            await self._handle_dead_replica(
+                stage_id, error.replica_id, error.original, excluded_request_id=excluded_request_id
+            )
+
+    def _dead_submit_facts(
+        self,
+        error: EngineDeadError,
+        *,
+        req_id: str,
+        stage_id: int,
+        dispatch_req_id: str | None,
+    ) -> tuple[int | None, int | None, list[int]]:
+        """Use the failed send's destination while that client still occupies the slot."""
+        pool = self.stage_pools[stage_id]
+        live_replicas = pool.live_replica_ids()
+        if isinstance(error, DeadSubmitError) and not pool.holds_client(error.replica_id, error.client):
+            return None, None, live_replicas
+        pinned_replica = None
+        req_state = self.request_states.get(req_id)
+        if req_state is not None:
+            try:
+                pinned_replica = self._session_route(stage_id, req_state)
+            except StageUnavailableError:
+                pass
+        if isinstance(error, DeadSubmitError):
+            pinned = pinned_replica if pinned_replica == error.replica_id else None
+            return error.replica_id, pinned, live_replicas
+        return pool.get_bound_replica_id(dispatch_req_id or req_id), pinned_replica, live_replicas
+
     async def _fail_dispatch_native(
         self,
         error: BaseException,
@@ -2689,14 +2752,15 @@ class OrchestratorBase:
             kind = "stage_unavailable"
         elif isinstance(error, EngineDeadError):
             kind = "engine_dead"
-            pool = self.stage_pools[stage_id]
-            facts["bound_replica_id"] = pool.get_bound_replica_id(dispatch_req_id or req_id)
-            if req_state is not None:
-                try:
-                    facts["pinned_replica_id"] = self._session_route(stage_id, req_state)
-                except StageUnavailableError:
-                    pass
-            facts["live_replica_ids"] = pool.live_replica_ids()
+            bound_replica, pinned_replica, live_replicas = self._dead_submit_facts(
+                error, req_id=req_id, stage_id=stage_id, dispatch_req_id=dispatch_req_id
+            )
+            if isinstance(error, DeadSubmitError):
+                error = error.original
+            facts["bound_replica_id"] = bound_replica
+            if pinned_replica is not None:
+                facts["pinned_replica_id"] = pinned_replica
+            facts["live_replica_ids"] = live_replicas
         elif isinstance(error, OmniClientError):
             kind = "client"
             facts.update(
@@ -3222,12 +3286,12 @@ class OrchestratorBase:
             token = states.get(rid) if states is not None else None
         return SubmissionIdentity(rid, token, getattr(state, "fence", None))
 
-    def _registration_current(self, state: OrchestratorRequestState, guard: SubmissionIdentity) -> bool:
+    def _registration_current(self, state: OrchestratorRequestState | None, guard: SubmissionIdentity) -> bool:
         """A submit started outside the registry may finish only while the ID stays unregistered."""
         if guard.fence != getattr(state, "fence", None):
             return False
         aborting = getattr(self, "_aborting_outputs", None)
-        if aborting and any(batch.get(guard.request_id) is state for batch in aborting.values()):
+        if aborting and state is not None and any(batch.get(guard.request_id) is state for batch in aborting.values()):
             return False
         states = getattr(self, "request_states", None)
         current = states.get(guard.request_id) if states is not None else None
@@ -4583,6 +4647,8 @@ class OrchestratorBase:
         entry_stage_id = req_state.entry_stage_id
         if req_state.final_stage_id <= entry_stage_id:
             return True
+        if not self._registration_current(req_state, identity):
+            return False
 
         prompt_token_ids = getattr(entry_request, "prompt_token_ids", None)
         if prompt_token_ids is None:
@@ -5339,6 +5405,7 @@ class Orchestrator(OrchestratorBase):
             trace=RequestTrace(self.tracer, request_id, msg.trace_headers) if self.tracer is not None else None,
         )
         self.request_states[request_id] = req_state
+        owner = (req_state, self._capture_registration(req_state, request_id))
         self._maybe_attach_native_kv_transfer_params(req_state, prompt)
         self._register_running_request(req_state)
         for role, companion_id in (msg.cfg_companion_ids or {}).items():
@@ -5368,11 +5435,14 @@ class Orchestrator(OrchestratorBase):
                         replica_id=expected_replica_id,
                     )
                 except StageUnavailableError:
-                    await self._fail_request_dead_stage(request_id, stage_id)
+                    if self._registration_current(*owner):
+                        await self._fail_request_dead_stage(request_id, stage_id)
                     return
                 except OmniClientError as exc:
                     if preprocessing_started:
                         await asyncio.to_thread(self._clear_stage_input_cache, stage_id)
+                    if not self._registration_current(*owner):
+                        return
                     # Preserve request-scoped metadata both when preselection
                     # revalidates a disappeared explicit replica and when the
                     # input processor raises another OmniClientError.
@@ -5387,11 +5457,13 @@ class Orchestrator(OrchestratorBase):
                     return
                 except (ValueError, VLLMClientError) as exc:
                     await asyncio.to_thread(self._clear_stage_input_cache, stage_id)
+                    if not self._registration_current(*owner):
+                        return
                     # Rejected input fails only this request, as at stage 0.
                     logger.warning("[Orchestrator] req=%s: stage-%s rejected the prompt: %s", request_id, stage_id, exc)
                     await self._fail_request_client_error(request_id, stage_id, str(exc))
                     return
-                if self.request_states.get(request_id) is not req_state:
+                if not self._registration_current(*owner):
                     await asyncio.to_thread(self._clear_stage_input_cache, stage_id)
                     return
                 req_state.pipeline_timings["preprocess_ms"] = (_time.perf_counter() - _t_preprocess) * 1000.0
@@ -5410,13 +5482,16 @@ class Orchestrator(OrchestratorBase):
                 req_id=request_id,
                 stage_id=stage_id,
                 operation="add_request",
+                owner=owner,
             ):
                 if stage_id != 0:
                     await asyncio.to_thread(self._clear_stage_input_cache, stage_id)
                 return
 
         if self.async_chunk and final_stage_id > stage_id:
-            await self._prewarm_async_chunk_stages(request_id, prompt, req_state, attach_prewarm_payload=True)
+            await self._prewarm_async_chunk_stages(
+                request_id, prompt, req_state, attach_prewarm_payload=True, submission=owner[1]
+            )
 
     async def _handle_streaming_update(self, msg: StageSubmissionMessage) -> None:
         """Handle a streaming_update message for an existing request."""
@@ -5437,6 +5512,7 @@ class Orchestrator(OrchestratorBase):
             )
             return
 
+        owner = (req_state, self._capture_registration(req_state, request_id))
         stage_id = req_state.entry_stage_id
         if msg.sampling_params_list:
             req_state.sampling_params_list = [_without_per_sample_kv_count(p) for p in msg.sampling_params_list]
@@ -5453,11 +5529,12 @@ class Orchestrator(OrchestratorBase):
             req_id=request_id,
             stage_id=stage_id,
             operation="streaming_update",
+            owner=owner,
         ):
             return
 
         if self.async_chunk and final_stage_id > stage_id:
-            await self._prewarm_async_chunk_stages(request_id, request, req_state)
+            await self._prewarm_async_chunk_stages(request_id, request, req_state, submission=owner[1])
 
     async def _handle_add_companion(self, msg: AddCompanionRequestMessage) -> None:
         """Handle an add_companion_request message: submit companion to stage 0."""

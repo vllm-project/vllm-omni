@@ -10,7 +10,8 @@ import hashlib
 import math
 import time as _time
 from collections import Counter, OrderedDict
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from copy import copy
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, ClassVar, cast
@@ -20,6 +21,7 @@ from vllm.logger import init_logger
 from vllm.outputs import PoolingRequestOutput
 from vllm.pooling_params import PoolingParams
 from vllm.v1.engine import EngineCoreOutputs
+from vllm.v1.engine.exceptions import EngineDeadError
 from vllm.v1.engine.output_processor import RequestState
 from vllm.v1.engine.parallel_sampling import ParentRequest
 from vllm.v1.metrics.stats import IterationStats
@@ -164,6 +166,25 @@ def session_id_of(params: object) -> str | None:
     because that is what the model-facing layers already read.
     """
     return _session_fields(params)[0]
+
+
+class DeadSubmitError(EngineDeadError):
+    """A failed send retains its exact destination even after binding rollback."""
+
+    def __init__(self, replica_id: int, client: object, original: EngineDeadError):
+        super().__init__()
+        self.replica_id = replica_id
+        self.client = client
+        self.original = original
+
+
+@contextmanager
+def _record_submit_target(replica_id: int, client: object) -> Iterator[None]:
+    """Report the attempted client without modifying a potentially shared exception."""
+    try:
+        yield
+    except EngineDeadError as error:
+        raise DeadSubmitError(replica_id, client, error) from error
 
 
 class StageUnavailableError(RuntimeError):
@@ -422,6 +443,10 @@ class StagePool:
     def live_replica_ids(self) -> list[int]:
         """Return the indices of currently live replicas in this pool."""
         return [i for i, c in enumerate(self.clients) if c is not None]
+
+    def holds_client(self, replica_id: int, client: object) -> bool:
+        """Whether ``client`` is still the instance installed in slot ``replica_id``."""
+        return client is not None and 0 <= replica_id < len(self.clients) and self.clients[replica_id] is client
 
     @property
     def stage_type(self) -> str | None:
@@ -1786,7 +1811,8 @@ class StagePool:
                 req_state.trace.start_stage(self.stage_id, replica_id, self.stage_type)
             client = self._diffusion_client(replica_id)
             self.maybe_update_watermarking_state(request_id, params)
-            await client.add_request_async(request_id, request, params, **submit_kwargs)
+            with _record_submit_target(replica_id, client):
+                await client.add_request_async(request_id, request, params, **submit_kwargs)
             return replica_id
 
         if requested_replica_id is not None:
@@ -1847,8 +1873,12 @@ class StagePool:
 
         try:
             for engine_request in engine_requests:
-                await self._llm_client(replica_id).add_request_async(self._worker_request(engine_request))
-        except BaseException:
+                llm_client = self._llm_client(replica_id)
+                with _record_submit_target(replica_id, llm_client):
+                    await llm_client.add_request_async(self._worker_request(engine_request))
+        except BaseException as error:
+            if isinstance(error, DeadSubmitError) and not self.holds_client(replica_id, error.client):
+                raise
             # Sending can fail or be cancelled after the engine accepted the
             # request. Abort while its replica binding is still available.
             try:
@@ -1918,7 +1948,9 @@ class StagePool:
                     "Diffusion list-prompt batch requests are no longer supported. "
                     "Submit multiple independent requests to use scheduler batching."
                 )
-            await self._diffusion_client(replica_id).add_request_async(request_id, request, params, **submit_kwargs)
+            diffusion_client = self._diffusion_client(replica_id)
+            with _record_submit_target(replica_id, diffusion_client):
+                await diffusion_client.add_request_async(request_id, request, params, **submit_kwargs)
         else:
             # Refresh the shared output-processor state before yielding to the
             # stage client so streaming segments are merged against the latest
@@ -1931,7 +1963,9 @@ class StagePool:
                     request_index=0,
                     queue=None,
                 )
-                await self._llm_client(replica_id).add_request_async(self._worker_request(request))
+                llm_client = self._llm_client(replica_id)
+                with _record_submit_target(replica_id, llm_client):
+                    await llm_client.add_request_async(self._worker_request(request))
             except Exception:
                 rollback = getattr(self.output_processor, "remove_request", None)
                 if callable(rollback):
@@ -1954,7 +1988,9 @@ class StagePool:
             raise ValueError("Text input append requires an AR stage")
         if replica_id is None or self.clients[replica_id] is None:
             raise StageUnavailableError(f"No active replica binding for input append: {update.request_id}")
-        await self._llm_client(replica_id).append_text_async(update)
+        client = self._llm_client(replica_id)
+        with _record_submit_target(replica_id, client):
+            await client.append_text_async(update)
 
     async def submit_interaction(
         self,
@@ -1967,7 +2003,8 @@ class StagePool:
             replica_id = await self._pick_or_select(request_id)
 
         client = self._diffusion_client(replica_id)
-        result = await client.submit_interaction_async(request_id, interaction)
+        with _record_submit_target(replica_id, client):
+            result = await client.submit_interaction_async(request_id, interaction)
         # Interaction may raise error if underlying check against ODConfig fails.
         if isinstance(result, dict) and result.get("error"):
             reason = result.get("reason") or "Unknown interaction RPC error"

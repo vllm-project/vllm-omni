@@ -63,7 +63,7 @@ from vllm_omni.engine.orchestrator import (
     stamp_downstream_stage_submit,
     stamp_stage_submit,
 )
-from vllm_omni.engine.stage_pool import StageUnavailableError
+from vllm_omni.engine.stage_pool import DeadSubmitError, StageUnavailableError
 from vllm_omni.outputs import OmniRequestOutput
 from vllm_omni.tracing import RequestTrace
 
@@ -272,28 +272,12 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
             pool.evict_replica(replica_id)
         await self.session_manager.fail_sessions(affected, reason=reason)
 
-    async def _handle_dead_replica(
-        self,
-        stage_id: int,
-        replica_id: int,
-        error: EngineDeadError,
-        *,
-        failed_request_id: str | None = None,
+    async def _on_replica_removed(
+        self, stage_id: int, replica_id: int, *, error: EngineDeadError | None = None
     ) -> None:
-        await self._retire_replica(
-            stage_id,
-            replica_id,
-            f"Stage-{stage_id} replica-{replica_id} is unavailable: {error}",
-        )
-        await super()._handle_dead_replica(stage_id, replica_id, error, failed_request_id=failed_request_id)
-
-    async def _on_replica_removed(self, stage_id: int, replica_id: int) -> None:
-        """A replica left the pool (hub-reported detach), not necessarily an engine death."""
-        await self._retire_replica(
-            stage_id,
-            replica_id,
-            f"Stage-{stage_id} replica-{replica_id} left the pool",
-        )
+        """Retire session routes after the base snapshots stranded registrations."""
+        reason = "left the pool" if error is None else f"is unavailable: {error}"
+        await self._retire_replica(stage_id, replica_id, f"Stage-{stage_id} replica-{replica_id} {reason}")
 
     def _on_stage_submitted(
         self,
@@ -1023,6 +1007,7 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
             request_state = self.request_states.get(context.request_id)
             if not isinstance(request_state, DuplexOrchestratorRequestState):
                 raise RuntimeError(f"duplex request was not preregistered: {context.request_id}")
+            identity = self._capture_registration(request_state)
             pinned_replica_id = self._session_route(context.stage_id, request_state)
             pool = self.stage_pools[context.stage_id]
             model_config = getattr(getattr(pool, "stage_vllm_config", None), "model_config", None)
@@ -1145,9 +1130,16 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
                         **route_kwargs,
                     )
             except EngineDeadError as exc:
-                if pinned_replica_id is not None:
+                if isinstance(exc, DeadSubmitError):
+                    current = self._registration_current(request_state, identity)
+                    await self._retire_failed_submit(
+                        context.stage_id, exc, excluded_request_id=None if current else context.request_id
+                    )
+                elif pinned_replica_id is not None:
                     await self._handle_dead_replica(context.stage_id, pinned_replica_id, exc)
                 raise
+            if not self._registration_current(request_state, identity):
+                raise RuntimeError("duplex request cancelled during stage submission")
             stamp_downstream_stage_submit(
                 request_state,
                 context.stage_id,
@@ -1180,7 +1172,9 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
                 draining_ids = [sid for sid in draining if isinstance(sid, int)] if draining else []
                 if draining_ids:
                     self._bind_downstream_workers(request_state, min(draining_ids))
-            prewarmed = await self._prewarm_async_chunk_stages(context.request_id, request, request_state)
+            prewarmed = await self._prewarm_async_chunk_stages(
+                context.request_id, request, request_state, submission=identity
+            )
             if not prewarmed:
                 raise RuntimeError(
                     f"async-chunk prewarm failed or was superseded for duplex request {context.request_id}"

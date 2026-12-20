@@ -8,19 +8,28 @@ stage client holds that submit while the session ensures the same resumable
 request for the next turn, which changes only ``turn_id``. After the client
 returns or raises, the old submit must not bind the stage, stamp progress,
 schedule the close follow-up or fail the new turn.
+
+A dead stage client is a replica health fact, not a request failure. Even
+when the turn that sent to it was superseded, the client it reached is
+evicted if it is still installed, the other requests bound to that replica
+fail, and requests on a surviving replica are untouched. A replacement
+client installed in the same slot during the await is never evicted.
 """
 
 import asyncio
+import time
 from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
+from vllm.v1.engine.exceptions import EngineDeadError
 
 from tests.engine import test_duplex_orchestrator as duplex
 from vllm_omni.engine import orchestrator as orchestrator_module
 from vllm_omni.engine.duplex.contracts import DuplexStageRequestContext
 from vllm_omni.engine.duplex.plugin import PartialStageForward
 from vllm_omni.engine.messages import ErrorMessage
+from vllm_omni.engine.orchestrator import OrchestratorRequestState
 from vllm_omni.errors import OmniClientError
 
 pytestmark = [
@@ -33,14 +42,16 @@ pytestmark = [
 class HeldSubmit:
     """Hold the stage client's next ``add_request_async`` until released."""
 
-    def __init__(self, client, *, error=None):
-        self.entered = asyncio.Event()
-        self.release = asyncio.Event()
+    def __init__(self, client, *, error=None, entered=None, release=None):
+        self.entered = asyncio.Event() if entered is None else entered
+        self.release = asyncio.Event() if release is None else release
         self.error = error
+        self.called = False
         self._inner = client.add_request_async
         client.add_request_async = self
 
     async def __call__(self, *args, **kwargs):
+        self.called = True
         self.entered.set()
         await self.release.wait()
         if self.error is not None:
@@ -62,9 +73,9 @@ def _errors(output_q):
     return [(m.request_id, m.stage_id) for m in messages if isinstance(m, ErrorMessage)]
 
 
-async def _held_partial_forward(monkeypatch, backend, *, advance, error=None):
+async def _held_partial_forward(monkeypatch, backend, *, advance, error=None, replicas=1, during_hold=None):
     monkeypatch.setenv("OMNI_CONTROL_BACKEND", backend)
-    orch, clients, rpc, output_q = duplex._build(stages=2)
+    orch, clients, rpc, output_q = duplex._build(stages=2, replicas=replicas)
     assert (orch._native_duplex is not None) == (backend == "rust")
     orch.async_chunk = False
     try:
@@ -96,7 +107,12 @@ async def _held_partial_forward(monkeypatch, backend, *, advance, error=None):
             followups.append(req_state)
 
         monkeypatch.setattr(orch.plugin, "partial_stage_followup", followup)
-        held = HeldSubmit(clients[1], error=error)
+        assert orch.stage_pools[1].clients[0] is clients[1]
+        entered, release = asyncio.Event(), asyncio.Event()
+        holds = [
+            HeldSubmit(client, error=error, entered=entered, release=release) for client in orch.stage_pools[1].clients
+        ]
+        held = holds[0]
         plan = PartialStageForward(output=duplex._StageView(request_id=rid, text="SENTENCE"), is_final_update=False)
         task = asyncio.create_task(
             orch._submit_partial_stage_forward(
@@ -104,6 +120,9 @@ async def _held_partial_forward(monkeypatch, backend, *, advance, error=None):
             )
         )
         await asyncio.wait_for(held.entered.wait(), 3)
+        if during_hold is not None:
+            (held_replica,) = [index for index, hold in enumerate(holds) if hold.called]
+            during_hold(orch, held_replica)
         new_fence = old_fence
         if advance:
             new_fence = replace(old_fence, turn_id=old_fence.turn_id + 1)
@@ -188,5 +207,71 @@ async def test_failed_submit_cannot_fail_a_later_turn(monkeypatch, backend):
         assert orch.session_manager.get(duplex.SESSION_ID) is session
         assert followups == []
         assert errors == []
+    finally:
+        await orch.session_manager.shutdown()
+
+
+class DeadReplicaScene:
+    """While a submit is held, bind one request to its replica and a survivor to the other."""
+
+    def __init__(self, *, replace_client=False):
+        self.replace_client = replace_client
+
+    def __call__(self, orch, held_replica):
+        self.pool = orch.stage_pools[1]
+        self.dead = held_replica
+        self.survivor = 1 - held_replica
+        self.dead_client = self.pool.clients[held_replica]
+        self.states = {}
+        for request_id, replica in (("stranded", self.dead), ("survivor", self.survivor)):
+            state = OrchestratorRequestState(request_id=request_id)
+            state.stage_submit_ts[1] = time.time()
+            orch.request_states[request_id] = state
+            assert self.pool.bind_request_to_replica(request_id, replica) == replica
+            self.states[request_id] = state
+        self.replacement = None
+        if self.replace_client:
+            self.replacement = duplex.FakeStageClient(final_output=True)
+            self.pool.clients[held_replica] = self.replacement
+
+    def assert_survivor_untouched(self, orch, errors):
+        assert orch.request_states.get("survivor") is self.states["survivor"]
+        assert self.pool.get_bound_replica_id("survivor") == self.survivor
+        assert self.pool.clients[self.survivor] is not None
+        assert ("survivor", 1) not in errors
+
+
+@pytest.mark.parametrize("advance", [True, False], ids=["superseded", "current"])
+@pytest.mark.parametrize("replace_client", [False, True], ids=["original-client", "slot-reused"])
+async def test_dead_submit_is_attributed_to_the_original_client(monkeypatch, backend, advance, replace_client):
+    scene = DeadReplicaScene(replace_client=replace_client)
+    orch, state, _, rid, token, _, followups, fence, errors = await _held_partial_forward(
+        monkeypatch, backend, advance=advance, error=EngineDeadError("held replica died"), replicas=2, during_hold=scene
+    )
+    try:
+        expected = []
+        if advance:
+            _still_owns(orch, state, rid, token, backend)
+            assert state.fence == fence
+        else:
+            assert orch.request_states.get(rid) is not state
+            expected.append((rid, 1))
+
+        if replace_client:
+            assert scene.pool.clients[scene.dead] is scene.replacement
+            assert scene.replacement.shutdown_calls == 0
+            assert orch.request_states.get("stranded") is scene.states["stranded"]
+            assert scene.pool.get_bound_replica_id("stranded") == scene.dead
+            if advance:
+                assert not scene.replacement.abort_calls
+        else:
+            assert scene.pool.clients[scene.dead] is None
+            assert scene.dead_client.shutdown_calls == 1
+            assert orch.request_states.get("stranded") is None
+            expected.append(("stranded", 1))
+
+        assert sorted(errors) == sorted(expected)
+        scene.assert_survivor_untouched(orch, errors)
+        assert followups == []
     finally:
         await orch.session_manager.shutdown()
