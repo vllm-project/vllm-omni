@@ -179,7 +179,6 @@ class Audio8TTSSlowARForConditionalGeneration(nn.Module):
         # runs ``mtp`` and fills the retained output rows, and the next step's
         # preprocess consumes the cached frame embedding as the decode input.
         self.has_talker_mtp = True
-        # MRv2 replays the fixed codebook loop and bypasses the graph for request-local generators.
         self.mtp_graph_safe = current_omni_platform.is_cuda()
         self.mtp_output_key = ("codes", "audio")
 

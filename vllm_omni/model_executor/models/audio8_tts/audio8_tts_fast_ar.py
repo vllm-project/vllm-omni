@@ -221,7 +221,6 @@ class Audio8TTSFastAR(nn.Module):
             and self._pos_ids.shape[0] >= bsz
         ):
             return
-        # A larger eager batch must not replace storage referenced by a captured graph.
         if device.type == "cuda":
             bsz = max(bsz, self._vllm_config.scheduler_config.max_num_seqs)
         self._k_cache = torch.empty(
