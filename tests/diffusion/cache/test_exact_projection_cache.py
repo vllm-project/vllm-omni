@@ -268,3 +268,93 @@ def test_inference_weights_without_versions_use_safe_runtime_path(mocker):
         linear.weight.add_(1)
         assert torch.equal(cache.project("a", linear, x, compute), linear(x))
         assert compute.call_count == 2 and not cache._entries
+
+
+def test_prepare_batch_votes_collapses_tp_all_reduces_into_one(monkeypatch, mocker):
+    import vllm.distributed
+
+    cache = ExactProjectionCache()
+    linears = [torch.nn.Linear(2, 2) for _ in range(4)]
+    names = [f"block.{i}" for i in range(4)]
+    x = torch.ones(1, 2)
+    with torch.no_grad():
+        cache.prepare(x)
+        for name, lin in zip(names, linears):
+            cache.project(name, lin, x, lambda lin=lin: lin(x))
+
+        # Switch to TP=2: ranks agree on blocks 0, 2, 3 and disagree on block 1.
+        monkeypatch.setattr(vllm.distributed, "get_tensor_model_parallel_world_size", lambda: 2)
+        votes = mocker.Mock(return_value=torch.tensor([2, 1, 2, 2], dtype=torch.int32))
+        monkeypatch.setattr(vllm.distributed, "get_tp_group", lambda: SimpleNamespace(all_reduce=votes))
+
+        cache.prepare_batch_votes(list(zip(names, linears)), x)
+        assert votes.call_count == 1
+        sent = votes.call_args.args[0]
+        assert sent.dtype == torch.int32 and sent.tolist() == [1, 1, 1, 1]
+
+        computes = [mocker.Mock(side_effect=lambda lin=lin: lin(x)) for lin in linears]
+        for name, lin, comp in zip(names, linears, computes):
+            out = cache.project(name, lin, x, comp)
+            assert torch.equal(out, lin(x))
+
+        # Still only 1 all_reduce total across all 4 projections; only block 1 recomputed.
+        assert votes.call_count == 1
+        assert [c.call_count for c in computes] == [0, 1, 0, 0]
+        assert cache.hits == 3
+
+
+def test_prepare_batch_votes_falls_back_on_mutation_or_unvoted_key(monkeypatch, mocker):
+    import vllm.distributed
+
+    cache = ExactProjectionCache()
+    lin_a = torch.nn.Linear(2, 2)
+    lin_b = torch.nn.Linear(2, 2)
+    x = torch.ones(1, 2)
+    with torch.no_grad():
+        cache.prepare(x)
+        cache.project("a", lin_a, x, lambda: lin_a(x))
+        cache.project("b", lin_b, x, lambda: lin_b(x))
+
+        monkeypatch.setattr(vllm.distributed, "get_tensor_model_parallel_world_size", lambda: 2)
+        votes = mocker.Mock(
+            side_effect=[
+                torch.tensor([2], dtype=torch.int32),  # batch vote for "a"
+                torch.tensor([0], dtype=torch.int32),  # fallback vote after lin_a weight mutation
+                torch.tensor([2], dtype=torch.int32),  # fallback vote for unvoted "b"
+            ]
+        )
+        monkeypatch.setattr(vllm.distributed, "get_tp_group", lambda: SimpleNamespace(all_reduce=votes))
+
+        cache.prepare_batch_votes([("a", lin_a)], x)
+        lin_a.weight.add_(0.5)
+        comp_a = mocker.Mock(side_effect=lambda: lin_a(x))
+        assert torch.equal(cache.project("a", lin_a, x, comp_a), lin_a(x))
+        assert comp_a.call_count == 1
+
+        comp_b = mocker.Mock(side_effect=lambda: lin_b(x))
+        assert torch.equal(cache.project("b", lin_b, x, comp_b), lin_b(x))
+        assert comp_b.call_count == 0
+        assert votes.call_count == 3
+
+
+def test_prepare_batch_votes_noop_on_tp1_and_cleared_on_prepare(monkeypatch, mocker):
+    import vllm.distributed
+
+    cache = ExactProjectionCache()
+    lin = torch.nn.Linear(2, 2)
+    x = torch.ones(1, 2)
+    votes = mocker.Mock(side_effect=AssertionError("must not all_reduce at TP=1"))
+    monkeypatch.setattr(vllm.distributed, "get_tp_group", lambda: SimpleNamespace(all_reduce=votes))
+    with torch.no_grad():
+        cache.prepare(x)
+        cache.prepare_batch_votes([("a", lin)], x)
+        assert not cache._batch_votes
+
+        # Verify prepare() clears any stale batch votes from an earlier step.
+        monkeypatch.setattr(vllm.distributed, "get_tensor_model_parallel_world_size", lambda: 2)
+        votes2 = mocker.Mock(return_value=torch.tensor([2], dtype=torch.int32))
+        monkeypatch.setattr(vllm.distributed, "get_tp_group", lambda: SimpleNamespace(all_reduce=votes2))
+        cache.prepare_batch_votes([("a", lin)], x)
+        assert len(cache._batch_votes) == 1
+        cache.prepare(x)
+        assert not cache._batch_votes

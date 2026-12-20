@@ -7,7 +7,7 @@ from __future__ import annotations
 import hashlib
 import json
 import weakref
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import Any
 
 import torch
@@ -44,6 +44,7 @@ class ExactProjectionCache:
             raise ValueError("Projection cache budget must be a nonnegative byte count")
         self.max_bytes = max_bytes
         self._entries: dict[tuple[Any, str, tuple[Any, ...]], tuple[Any, torch.Tensor, int]] = {}
+        self._batch_votes: dict[tuple[Any, str, tuple[Any, ...]], tuple[bool, tuple[Any, ...] | None]] = {}
         self._bytes = 0
         self._input: weakref.ReferenceType[torch.Tensor] | None = None
         self._key: Any | None = None
@@ -51,6 +52,7 @@ class ExactProjectionCache:
 
     def clear(self) -> None:
         self._entries.clear()
+        self._batch_votes.clear()
         self._bytes = 0
         self._input = None
         self._key = None
@@ -73,12 +75,74 @@ class ExactProjectionCache:
         """
         if key is None:
             key = digest
+        self._batch_votes.clear()
         self._input = None
         self._key = None
         if not self.max_bytes or torch.is_grad_enabled() or torch.compiler.is_compiling():
             return
         self._key = key if key is not None else tensor_digest(embedding)
         self._input = weakref.ref(embedding)
+
+    def prepare_batch_votes(
+        self,
+        items: Sequence[tuple[str, nn.Module]],
+        embedding: torch.Tensor,
+    ) -> None:
+        """Pre-vote TP cache hits for multiple projections in one AllReduce.
+
+        In tensor-parallel execution (``world_size > 1``), calling :meth:`project`
+        across ``N`` blocks otherwise performs ``N`` separate synchronous
+        ``all_reduce(...).item()`` round-trips per step. Calling this method
+        immediately after :meth:`prepare` (before the block loop, with no
+        asymmetric weight/hook mutation in between) collapses all ``N`` consensus
+        votes into a single ``int32`` vector AllReduce while preserving exact
+        cache-validity semantics.
+
+        If a module's numerical settings, weights, or hooks change symmetrically
+        before :meth:`project`, the stored pre-vote is ignored and :meth:`project`
+        falls back to its standard per-call TP vote.
+        """
+        self._batch_votes.clear()
+        if (
+            not items
+            or not self.max_bytes
+            or torch.is_grad_enabled()
+            or torch.compiler.is_compiling()
+            or self._key is None
+            or self._input is None
+            or self._input() is not embedding
+        ):
+            return
+        from vllm.distributed import get_tensor_model_parallel_world_size, get_tp_group
+
+        world_size = get_tensor_model_parallel_world_size()
+        if world_size <= 1:
+            return
+
+        num_settings = self._numerical_settings(embedding.device.type)
+        keys: list[tuple[Any, str, tuple[Any, ...]]] = []
+        signatures: list[tuple[Any, ...] | None] = []
+        local_hits: list[int] = []
+        seen_keys: set[tuple[Any, str, tuple[Any, ...]]] = set()
+        for name, module in items:
+            key = (self._key, name, num_settings)
+            if key in seen_keys:
+                continue
+            seen_keys.add(key)
+            signature = self._safe_signature(module)
+            cached = self._entries.get(key)
+            is_hit = 1 if (signature is not None and cached is not None and cached[0] == signature) else 0
+            keys.append(key)
+            signatures.append(signature)
+            local_hits.append(is_hit)
+
+        if not keys:
+            return
+        vote = torch.tensor(local_hits, device=embedding.device, dtype=torch.int32)
+        reduced = get_tp_group().all_reduce(vote).cpu().tolist()
+        self._batch_votes = {
+            key: (val == world_size, sig) for key, val, sig in zip(keys, reduced, signatures, strict=True)
+        }
 
     @staticmethod
     def _numerical_settings(device_type: str) -> tuple[Any, ...]:
@@ -120,6 +184,20 @@ class ExactProjectionCache:
             ),
         )
 
+    @classmethod
+    def _safe_signature(cls, module: nn.Module) -> tuple[Any, ...] | None:
+        try:
+            signature = cls._signature(module)
+            if cls._has_forward_hooks(module):
+                # A linear hook may mutate weights or transform the output;
+                # executing it only on misses would change its semantics.
+                return None
+            return signature
+        except RuntimeError:
+            # Inference tensors without version counters cannot establish that
+            # weights stayed unchanged. Still participate in the TP vote.
+            return None
+
     def project(
         self,
         name: str,
@@ -136,25 +214,19 @@ class ExactProjectionCache:
         ):
             return compute()
         key = self._key, name, self._numerical_settings(embedding.device.type)
-        signature: tuple[Any, ...] | None
-        try:
-            signature = self._signature(module)
-            if self._has_forward_hooks(module):
-                # A linear hook may mutate weights or transform the output;
-                # executing it only on misses would change its semantics.
-                signature = None
-        except RuntimeError:
-            # Inference tensors without version counters cannot establish that
-            # weights stayed unchanged. Still participate in the TP vote.
-            signature = None
+        signature = self._safe_signature(module)
         cached = self._entries.get(key)
         hit = signature is not None and cached is not None and cached[0] == signature
         from vllm.distributed import get_tensor_model_parallel_world_size, get_tp_group
 
         world_size = get_tensor_model_parallel_world_size()
         if world_size > 1:
-            vote = torch.tensor([int(hit)], device=embedding.device, dtype=torch.int32)
-            hit = int(get_tp_group().all_reduce(vote).item()) == world_size
+            pre_voted = self._batch_votes.pop(key, None)
+            if pre_voted is not None and pre_voted[1] == signature:
+                hit = bool(pre_voted[0] and hit)
+            else:
+                vote = torch.tensor([int(hit)], device=embedding.device, dtype=torch.int32)
+                hit = int(get_tp_group().all_reduce(vote).item()) == world_size
         if hit:
             assert cached is not None
             self.hits += 1
