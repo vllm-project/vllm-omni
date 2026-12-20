@@ -268,3 +268,41 @@ def test_inference_weights_without_versions_use_safe_runtime_path(mocker):
         linear.weight.add_(1)
         assert torch.equal(cache.project("a", linear, x, compute), linear(x))
         assert compute.call_count == 2 and not cache._entries
+
+
+def test_tp_vote_prefers_cpu_group_without_device_all_reduce(monkeypatch, mocker):
+    import torch.distributed as dist
+    import vllm.distributed
+
+    cache = ExactProjectionCache()
+    linear = torch.nn.Linear(2, 2)
+    x = torch.ones(1, 2)
+    compute = mocker.Mock(side_effect=lambda: linear(x))
+    cpu_group = object()
+    device_all_reduce = mocker.Mock(side_effect=AssertionError("must not sync device"))
+    reduced_results = iter([1, 2])
+    observed = []
+
+    def fake_cpu_all_reduce(tensor, group=None):
+        observed.append((tensor.device.type, tensor.dtype, int(tensor.item()), group))
+        tensor.fill_(next(reduced_results))
+
+    monkeypatch.setattr(dist, "all_reduce", fake_cpu_all_reduce)
+    with torch.no_grad():
+        cache.prepare(x)
+        cache.project("a", linear, x, compute)
+        monkeypatch.setattr(vllm.distributed, "get_tensor_model_parallel_world_size", lambda: 2)
+        monkeypatch.setattr(
+            vllm.distributed,
+            "get_tp_group",
+            lambda: SimpleNamespace(cpu_group=cpu_group, all_reduce=device_all_reduce),
+        )
+        # Disagreed vote (1/2) must force recomputation on every rank.
+        cache.project("a", linear, x, compute)
+        assert compute.call_count == 2
+        # Unanimous vote (2/2) hits without touching the device communicator.
+        cache.project("a", linear, x, compute)
+        assert compute.call_count == 2
+        assert cache.hits == 1
+    device_all_reduce.assert_not_called()
+    assert observed == [("cpu", torch.int32, 1, cpu_group), ("cpu", torch.int32, 1, cpu_group)]

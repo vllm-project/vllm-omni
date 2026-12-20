@@ -11,6 +11,7 @@ from collections.abc import Callable
 from typing import Any
 
 import torch
+import torch.distributed as dist
 from torch import nn
 from torch.nn.modules import module as module_hooks
 
@@ -153,8 +154,17 @@ class ExactProjectionCache:
 
         world_size = get_tensor_model_parallel_world_size()
         if world_size > 1:
-            vote = torch.tensor([int(hit)], device=embedding.device, dtype=torch.int32)
-            hit = int(get_tp_group().all_reduce(vote).item()) == world_size
+            tp_group = get_tp_group()
+            cpu_group = getattr(tp_group, "cpu_group", None)
+            if cpu_group is not None:
+                # Vote on the host Gloo group so hit/miss agreement never forces
+                # an accelerator H2D/D2H sync (.item() stream drain).
+                vote = torch.tensor([int(hit)], dtype=torch.int32)
+                dist.all_reduce(vote, group=cpu_group)
+                hit = int(vote.item()) == world_size
+            else:
+                vote = torch.tensor([int(hit)], device=embedding.device, dtype=torch.int32)
+                hit = int(tp_group.all_reduce(vote).item()) == world_size
         if hit:
             assert cached is not None
             self.hits += 1
