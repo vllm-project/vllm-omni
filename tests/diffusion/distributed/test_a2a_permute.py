@@ -4,7 +4,9 @@
 from __future__ import annotations
 
 import ctypes
-from contextlib import nullcontext
+import gc
+from collections.abc import Iterator
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from types import SimpleNamespace
 
@@ -101,8 +103,21 @@ def test_workspace_reuses_peak_capacity_across_shapes(monkeypatch) -> None:
     assert synchronize_calls == [device, device, device]
 
 
-def test_ce_reuses_plans_and_graphs_across_qkv_gate_output_cycles(monkeypatch, mocker):
+def test_ce_reuses_plans_and_graphs_across_qkv_gate_output_cycles(request: pytest.FixtureRequest, monkeypatch, mocker):
     """Run the real cache/Graph policy on CPU; only CUDA execution is mocked."""
+    was_gc_enabled = gc.isenabled()
+    request.addfinalizer(gc.enable if was_gc_enabled else gc.disable)
+    gc.enable()
+    captured_gc_states: list[bool] = []
+
+    @contextmanager
+    def fake_graph(graph: object, stream: object) -> Iterator[None]:
+        captured_gc_states.append(gc.isenabled())
+        try:
+            yield
+        finally:
+            captured_gc_states.append(gc.isenabled())
+
     stream = mocker.Mock(cuda_stream=17)
     monkeypatch.setattr(torch.cuda, "current_stream", lambda device: stream)
     monkeypatch.setattr(torch.cuda, "Stream", lambda **kwargs: stream)
@@ -110,7 +125,7 @@ def test_ce_reuses_plans_and_graphs_across_qkv_gate_output_cycles(monkeypatch, m
     monkeypatch.setattr(torch.cuda, "stream", lambda stream: nullcontext())
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
     captures = mocker.patch.object(torch.cuda, "CUDAGraph", side_effect=mocker.Mock)
-    mocker.patch.object(torch.cuda, "graph", side_effect=lambda graph, stream: nullcontext())
+    mocker.patch.object(torch.cuda, "graph", side_effect=fake_graph)
     transfers = mocker.patch.object(a2a_permute._CEPlan, "_run_eager")
     monkeypatch.setattr(a2a_permute, "_ce_runtime", lambda: None)
 
@@ -142,6 +157,9 @@ def test_ce_reuses_plans_and_graphs_across_qkv_gate_output_cycles(monkeypatch, m
     plans = tuple(workspace.ce_plans.values())
     assert len(plans) == 3 and captures.call_count == 4
     assert sum(plan is old for plan, (old, _) in zip(plans, retained)) == 2
+    assert len(captured_gc_states) == 2 * captures.call_count
+    assert not any(captured_gc_states)
+    assert gc.isenabled()
 
 
 @pytest.mark.parametrize("size,batch", [(2, 1), (3, 2), (4, 2)])
