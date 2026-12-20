@@ -14,7 +14,8 @@ from vllm_omni.diffusion.distributed.autoencoders.autoencoder_kl_hunyuan import 
     DistributedAutoencoderKLHunyuan,
 )
 from vllm_omni.diffusion.vae_tile_serving import setup_vae_tile_runners
-from vllm_omni.diffusion.worker.diffusion_worker import DiffusionWorker, _vae_tile_runtime_of
+from vllm_omni.diffusion.worker.diffusion_worker import DiffusionWorker
+from vllm_omni.diffusion.worker.utils import _vae_tile_runtime_of
 from vllm_omni.platforms import current_omni_platform
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion]

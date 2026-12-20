@@ -25,8 +25,8 @@ from vllm_omni.diffusion.worker.diffusion_worker import (
     DiffusionWorker,
     WorkerProc,
     WorkerWrapperBase,
-    _vae_tile_runtime_of,
 )
+from vllm_omni.diffusion.worker.utils import _vae_tile_runtime_of, _vae_tile_submission
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 
@@ -379,5 +379,5 @@ def test_weight_refresh_failure_leaves_runner_unprepared(mocker, failure):
 
 def test_no_tile_runtime_for_native_submission(mocker):
     worker = _worker(mocker)
-    with worker_module._vae_tile_submission(worker):
+    with _vae_tile_submission(worker):
         assert "_vae_tile_runtime" not in vars(worker)

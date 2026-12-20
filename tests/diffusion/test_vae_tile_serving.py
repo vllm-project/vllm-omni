@@ -33,8 +33,8 @@ from vllm_omni.diffusion.vae_tile_serving import (
 from vllm_omni.diffusion.worker.diffusion_worker import (
     CustomPipelineWorkerExtension,
     DiffusionWorker,
-    _vae_tile_runtime_of,
 )
+from vllm_omni.diffusion.worker.utils import _vae_tile_runtime_of
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 

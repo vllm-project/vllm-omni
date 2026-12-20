@@ -10,7 +10,6 @@ to DiffusionModelRunner.
 
 from __future__ import annotations
 
-import functools
 import gc
 import multiprocessing as mp
 import os
@@ -89,7 +88,7 @@ from vllm_omni.diffusion.sched.interface import (
     validate_new_request_data_identity,
 )
 from vllm_omni.diffusion.vae_tile_admission import VaeTileBudget
-from vllm_omni.diffusion.vae_tile_runtime import GateClosure, VaeTileDrainTimeoutError, VaeTileRuntime
+from vllm_omni.diffusion.vae_tile_runtime import GateClosure, VaeTileDrainTimeoutError
 from vllm_omni.diffusion.vllm_config import create_diffusion_vllm_config, resolve_diffusion_moe_lora_token_capacity
 from vllm_omni.diffusion.weight_management.startup import (
     clear_process_weight_stack,
@@ -98,7 +97,16 @@ from vllm_omni.diffusion.weight_management.startup import (
     set_process_weight_stack,
 )
 from vllm_omni.diffusion.worker.diffusion_model_runner import DiffusionModelRunner, WorkerMemoryPools
-from vllm_omni.diffusion.worker.utils import BaseRunnerOutput, BatchRunnerOutput
+from vllm_omni.diffusion.worker.utils import (
+    BaseRunnerOutput,
+    BatchRunnerOutput,
+    _close_vae_tile_runtime,
+    _leases_vae_tile_submission,
+    _vae_tile_drain_hooks,
+    _vae_tile_mutation,
+    _vae_tile_runtime_of,
+    _vae_tile_submission,
+)
 from vllm_omni.engine.stage_init_utils import set_death_signal
 from vllm_omni.inputs.data import OmniInteractionPrompt
 from vllm_omni.lora.request import LoRARequest
@@ -445,59 +453,6 @@ def _get_mem_allocator_instance() -> Any:
     from vllm.device_allocator import get_mem_allocator_instance
 
     return get_mem_allocator_instance()
-
-
-def _vae_tile_drain_hooks(worker: Any) -> tuple[Callable[[float | None], None], ...]:
-    return (
-        lambda timeout: worker._drain_vae_tile_outputs(timeout),
-        lambda timeout: worker.synchronize_device(timeout=timeout),
-    )
-
-
-def _vae_tile_runtime_of(worker: Any) -> VaeTileRuntime:
-    """Lazily create the per-worker VAE tile runtime.
-
-    Kept lazy and ``__dict__`` based so workers built without ``__init__``
-    (tests, wrappers) behave exactly as before when no runner is registered.
-    """
-    state = vars(worker)
-    runtime = state.get("_vae_tile_runtime")
-    if runtime is None:
-        runtime = VaeTileRuntime()
-        for hook in _vae_tile_drain_hooks(worker):
-            runtime.add_drain_hook(hook)
-        state["_vae_tile_runtime"] = runtime
-    return runtime
-
-
-def _close_vae_tile_runtime(worker: Any) -> None:
-    runtime = vars(worker).get("_vae_tile_runtime")
-    if runtime is None:
-        return
-    if runtime.mutation_open and getattr(worker, "_weight_update_active", False):
-        worker.abort_weight_update()
-    runtime.close()
-    del vars(worker)["_vae_tile_runtime"]
-    vars(worker).pop("_vae_tile_restore_pending", None)
-
-
-def _vae_tile_submission(worker: Any) -> AbstractContextManager:
-    runtime = vars(worker).get("_vae_tile_runtime")
-    return runtime.submission() if runtime is not None else nullcontext()
-
-
-def _leases_vae_tile_submission(fn: Callable[..., Any]) -> Callable[..., Any]:
-    @functools.wraps(fn)
-    def wrapper(self: Any, *args: Any, **kwargs: Any) -> Any:
-        with _vae_tile_submission(self):
-            return fn(self, *args, **kwargs)
-
-    return wrapper
-
-
-def _vae_tile_mutation(worker: Any, reason: str) -> AbstractContextManager:
-    runtime = vars(worker).get("_vae_tile_runtime")
-    return runtime.weight_mutation(reason) if runtime is not None and runtime.has_runners else nullcontext()
 
 
 def _resolve_ir_op_priority(od_config: OmniDiffusionConfig, vllm_config: VllmConfig) -> Any:
