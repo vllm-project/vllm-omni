@@ -6,7 +6,6 @@ import itertools
 import json
 from dataclasses import asdict, replace
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 from transformers import Qwen3OmniMoeConfig, Qwen3OmniMoeThinkerConfig
@@ -18,6 +17,7 @@ from vllm_omni.diffusion.capability_resolvers import MINIMAX_H3_CAPABILITIES, re
 from vllm_omni.diffusion.model_metadata import get_diffusion_model_metadata
 from vllm_omni.diffusion.registry import _DIFFUSION_MODELS
 from vllm_omni.errors import OmniClientError
+from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 from vllm_omni.model_executor.models.audex.pipeline import (
     AUDEX_THINKER_ONLY_PIPELINE,
     AUDEX_TTA_PIPELINE,
@@ -487,7 +487,7 @@ def test_h3_continuation_geometry_describes_the_request_validator():
     )
 
     def window(num_frames, **extra):
-        sampling = SimpleNamespace(
+        sampling = OmniDiffusionSamplingParams(
             fps=fps, num_frames=num_frames, height=768, width=1344, extra_args={"aspect_ratio": "16:9", **extra}
         )
         try:
