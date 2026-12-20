@@ -1274,12 +1274,18 @@ async def run_omniinteract_case(
                     if not any(frames):
                         raise ValueError(f"No video frames were decoded from {case.video_path}")
                     upload_timeout_s = config.timeout_s + duration
+
+                    def start_playback(started_at: float) -> None:
+                        nonlocal stream_start
+                        stream_start = started_at
+
                     stream = stream_annotation_clock(
                         client,
                         frames,
                         playback,
                         video_path=case.video_path,
                         fps=ANNOTATION_VIDEO_FPS,
+                        on_start=start_playback,
                     )
                     logger.info(
                         "OmniInteract annotation video clock: video=%s fps=%s",
