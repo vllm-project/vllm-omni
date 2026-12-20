@@ -5,20 +5,26 @@
 Each ``reference_*`` function transcribes the Python-backend control flow of
 ``vllm_omni/engine/orchestrator.py`` with effects recorded in a log. Each
 ``native_*`` function mirrors the Rust-backed branch of the same file. Both
-run on identical randomized fakes and share the fake's transcription of the
-streaming-input capability adapter; probes that raise check that facts are
-read no earlier than the reference reads them.
+run on identical randomized fakes and share the production streaming-input
+capability adapter, ``Orchestrator._streaming_input_rejection``, which is
+compiled from the orchestrator source via AST onto the fake with the fake
+model-capability helpers as its dependencies; probes that raise check that
+facts are read no earlier than the reference reads them.
 """
 
 from __future__ import annotations
+import __future__
 
+import ast
 import random
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 import _omni_control
 import pytest
 
+ORCHESTRATOR = Path(__file__).resolve().parents[3] / "vllm_omni" / "engine" / "orchestrator.py"
 LifecyclePolicy = _omni_control.LifecyclePolicy
 SEEDS = range(3000)
 DEFAULT_STATUS = 400
@@ -59,6 +65,27 @@ def uses_native_qwen3_omni_resumable(model_config: Any) -> bool:
         and getattr(model_config, "session_mode", "turn") == "turn"
         and getattr(getattr(model_config, "hf_config", None), "model_type", None) == "qwen3_omni_moe"
     )
+
+
+def load_streaming_input_rejection() -> Any:
+    tree = ast.parse(ORCHESTRATOR.read_text(), str(ORCHESTRATOR))
+    orchestrator = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "Orchestrator")
+    method = next(
+        node
+        for node in orchestrator.body
+        if isinstance(node, ast.FunctionDef) and node.name == "_streaming_input_rejection"
+    )
+    namespace: dict[str, Any] = {
+        "uses_native_mrv2_data_plane": uses_native_mrv2_data_plane,
+        "uses_native_qwen3_omni_resumable": uses_native_qwen3_omni_resumable,
+    }
+    module = ast.Module(body=[method], type_ignores=[])
+    flags = __future__.annotations.compiler_flag
+    exec(compile(module, str(ORCHESTRATOR), "exec", flags=flags, dont_inherit=True), namespace)
+    return namespace["_streaming_input_rejection"]
+
+
+STREAMING_INPUT_REJECTION = load_streaming_input_rejection()
 
 
 class FakePool:
@@ -159,51 +186,7 @@ class FakeOrchestrator:
 
     def _streaming_input_rejection(self, stage_id: int, final_stage_id: int) -> str | None:
         self.streaming_calls.append((stage_id, final_stage_id))
-        active_configs = [
-            getattr(self.stage_pools[index], "stage_vllm_config", None)
-            for index in range(stage_id, min(final_stage_id + 1, len(self.stage_pools)))
-        ]
-        entry_spec_config = getattr(active_configs[0], "speculative_config", None)
-        native_resume = (
-            entry_spec_config is not None
-            and entry_spec_config.method == "dflash"
-            and all(
-                uses_native_qwen3_omni_resumable(getattr(config, "model_config", None))
-                and not getattr(getattr(config, "scheduler_config", None), "async_scheduling", False)
-                for config in active_configs
-            )
-        )
-        if final_stage_id > stage_id:
-            for active_stage_id in range(stage_id, min(final_stage_id, len(self.stage_pools) - 1) + 1):
-                vllm_config = getattr(self.stage_pools[active_stage_id], "stage_vllm_config", None)
-                model_config = getattr(vllm_config, "model_config", None)
-                hf_config = getattr(model_config, "hf_config", None)
-                spec_config = getattr(vllm_config, "speculative_config", None)
-                if getattr(hf_config, "model_type", None) != "qwen3_omni_moe":
-                    continue
-                if spec_config is None or spec_config.method != "dflash":
-                    continue
-                if (
-                    self.async_chunk
-                    and active_stage_id == stage_id
-                    and (native_resume or not uses_native_mrv2_data_plane(model_config))
-                    and not getattr(getattr(vllm_config, "scheduler_config", None), "async_scheduling", False)
-                    and not getattr(getattr(vllm_config, "cache_config", None), "enable_prefix_caching", False)
-                    and self._stage_receives_async_chunks(stage_id + 1)
-                ):
-                    continue
-                return (
-                    f"streaming (resumable) input is not supported with Qwen3-Omni DFlash on stage "
-                    f"{active_stage_id} in this configuration; speech requires async_chunk, "
-                    "synchronous Thinker scheduling and disabled Thinker prefix caching"
-                )
-        mrv2_stage_id = self._native_mrv2_receiver_stage(final_stage_id)
-        if mrv2_stage_id is not None and not native_resume:
-            return (
-                f"streaming (resumable) input is not supported: stage {mrv2_stage_id} supports turn-based "
-                "requests only. Select a deployment with duplex support for that stage."
-            )
-        return None
+        return STREAMING_INPUT_REJECTION(self, stage_id, final_stage_id)
 
 
 def client(
