@@ -185,15 +185,13 @@ def latent_guide_args(
     audio_tail: torch.Tensor,
     *,
     timeline_guide: bool = False,
-    frame_index: int = 0,
 ) -> dict[str, Any]:
-    """Add clean video/audio latents covering the window's overlap frames at ``frame_index``.
+    """Add clean video/audio tail latents covering the window's first overlap frames.
 
     ``video_tail`` is ``[1, C, overlap_v, H, W]`` on the target canvas and
-    ``audio_tail`` is ``[2, C, overlap_audio_t]``. Without ``timeline_guide``
-    they are appended as the final ``latent_guide`` reference block (Ref2VA
-    windows, frame 0 only); with it they are prepended as an AV timeline guide
-    at ``frame_index``, which packs ahead of references.
+    ``audio_tail`` is ``[2, C, overlap_audio_t]``. Ref2VA appends them as the
+    final ``latent_guide`` reference block; other tasks prepend a frame-0 AV
+    timeline guide, which shares that origin and packs ahead of references.
     """
     overlap_v, overlap_audio_t = int(video_tail.shape[2]), int(audio_tail.shape[-1])
     if tuple(video_tail.shape[-2:]) != (kwargs["latent_h"], kwargs["latent_w"]):
@@ -202,7 +200,7 @@ def latent_guide_args(
     guide_audio = minimax_h3_pack_audio_latent(audio_tail)
     shape = (overlap_v, kwargs["latent_h"], kwargs["latent_w"])
     if timeline_guide:
-        block = {"kind": "video_audio", "frame_index": frame_index, "ref_audio_t": overlap_audio_t}
+        block = {"kind": "video_audio", "frame_index": 0, "ref_audio_t": overlap_audio_t}
         return {
             "guide_blocks": [
                 {**block, "latent_t": overlap_v, "latent_h": shape[1], "latent_w": shape[2]},
@@ -277,6 +275,20 @@ def pin_args(
     return pins
 
 
+def check_suffix_guides(guide_blocks: Sequence[Mapping[str, Any]], num_frames: int, suffix: LatentSuffix) -> None:
+    held = num_frames - suffix.overlap_frames
+    for block in guide_blocks:
+        start = int(block["frame_index"])
+        latent_t = 0 if block["kind"] == "audio" else int(block.get("latent_t", 1))
+        frames = latent_t if latent_t < 2 else (latent_t - 2) // 5 * 17 + 5
+        if start + frames > held or 5 * start + 3 * int(block.get("ref_audio_t", 0)) > 5 * held:
+            raise OmniClientError(
+                f"MiniMax H3 continue_into takes the last {suffix.overlap_frames} frames of the {num_frames}-frame "
+                f"window from the next video, so FL2VA keyframes and timeline guides must end before window frame "
+                f"{held}; got guide kind {block['kind']!r} at window frame {start}"
+            )
+
+
 # Clean conditions a T2VA/FL2VA request pins to frames of its first window: the
 # FL2VA first frame, and that keyframe re-expressed as a guide behind a prefix.
 _FIRST_WINDOW_CONDITION_KEYS = (
@@ -311,9 +323,8 @@ def window_args(
     """Denoise arguments for one window: global AV clock, window lengths and any tail guide."""
     frames = window.end - window.start
     if suffix is not None:
-        guide = latent_guide_args(
-            kwargs, suffix.video, suffix.audio, timeline_guide=True, frame_index=frames - suffix.overlap_frames
-        )
+        guide = latent_guide_args(kwargs, suffix.video, suffix.audio, timeline_guide=True)
+        guide["guide_blocks"][0]["frame_index"] = frames - suffix.overlap_frames
         kwargs = {**kwargs, **guide}
     args = {
         **kwargs,

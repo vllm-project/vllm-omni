@@ -365,6 +365,61 @@ def test_fl2va_first_hop_keeps_its_keyframe_as_a_frame_0_guide():
     assert blocks == [("video_audio", 102), ("image", 0)] and not calls[3]["ref_blocks"]
 
 
+IMAGE_GUIDE = {"kind": "image", "latent_t": 1, "latent_h": LATENT_H, "latent_w": LATENT_W, "ref_audio_t": 0}
+CLIP_GUIDE = {"kind": "video", "latent_t": 7, "latent_h": LATENT_H, "latent_w": LATENT_W, "ref_audio_t": 0}
+
+
+def _guided(task, keyframes=(), guides=()):
+    visual = sum(block["latent_t"] for block in guides if block["kind"] != "audio")
+    audio = sum(block["ref_audio_t"] for block in guides)
+    media = dict(
+        guide_blocks=tuple(guides),
+        guide_visual_condition=torch.zeros(visual * TOKENS, 96) if visual else None,
+        guide_audio_condition=torch.zeros(2 * audio, 32) if audio else None,
+    )
+    if keyframes:
+        media.update(
+            visual_condition=torch.zeros(len(keyframes) * TOKENS, 96),
+            visual_condition_shapes=((1, LATENT_H, LATENT_W),) * len(keyframes),
+            keyframe_frame_indices=keyframes,
+        )
+    return _conditioning(task, 124, **media)
+
+
+@pytest.mark.parametrize(
+    "task,keyframes,guides,source,frame",
+    [
+        ("fl2va", (0, -1), (), None, 123),
+        ("fl2va", (-1,), (), "h0", 123),
+        ("t2va", (), ({**IMAGE_GUIDE, "frame_index": 102},), None, 102),
+        ("t2va", (), ({**CLIP_GUIDE, "frame_index": 81},), None, 81),
+        ("t2va", (), ({"kind": "audio", "frame_index": 60, "ref_audio_t": 71},), None, 60),
+    ],
+)
+def test_keyframes_and_guides_inside_the_held_tail_are_client_errors(task, keyframes, guides, source, frame):
+    pipeline, calls, _ = _chain()
+    extra = {"latent_cache_key": "bad", "continue_into": "h1"}
+    if source is not None:
+        extra.update(continue_from=source, continue_into="h2")
+    kind = guides[0]["kind"] if guides else "image"
+    match = f"must end before window frame 102; got guide kind {kind!r} at window frame {frame}"
+    with pytest.raises(OmniClientError, match=re.escape(match)):
+        _run(pipeline, _guided(task, keyframes, guides), extra)
+    assert len(calls) == 3 and pipeline._latent_clip_cache.get("bad") is None
+
+
+def test_guides_that_end_where_the_held_tail_starts_are_kept():
+    guides = (
+        {**IMAGE_GUIDE, "frame_index": 101},
+        {**CLIP_GUIDE, "frame_index": 80},
+        {"kind": "audio", "frame_index": 60, "ref_audio_t": 70},
+    )
+    pipeline, calls, _ = _chain()
+    _run(pipeline, _guided("t2va", guides=guides), {"latent_cache_key": "ok", "continue_into": "h1"})
+    blocks = [(block["kind"], block["frame_index"]) for block in calls[3]["guide_blocks"]]
+    assert blocks == [("video_audio", 102), ("image", 101), ("video", 80), ("audio", 60)]
+
+
 @pytest.mark.parametrize("audio_ref", [True, False])
 def test_ref2va_regeneration_packs_both_guides_ahead_of_the_references(audio_ref):
     generator = torch.Generator().manual_seed(5)

@@ -583,7 +583,10 @@ curl -s http://localhost:8091/v1/videos \
   returned clip keeps those last frames. The next job must be a completed job
   of this server on the same canvas, continued with the same
   `continue_overlap_frames`, that starts where the window's last overlap starts
-  on the chain's timeline.
+  on the chain's timeline. FL2VA keyframes and timeline guides must end before
+  those last frames: a last-frame keyframe (`frame_indices` `[-1]` or
+  `[0, -1]`, the default for two images) or a guide whose frames or audio reach
+  them is refused.
   The window minus the overlap must be a multiple of 3 frames and longer than
   any hidden overlap, so that new frames separate the two overlaps (with the
   default overlap and 4 to 15 seconds: a first clip of 124, 175, 226, 277 or
