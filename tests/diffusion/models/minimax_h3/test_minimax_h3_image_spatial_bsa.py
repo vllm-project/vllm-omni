@@ -1,0 +1,228 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+"""Ascend spatial attention contracts, without model weights."""
+
+from dataclasses import replace
+from inspect import signature
+from unittest.mock import Mock, patch
+
+import pytest
+import torch
+
+from tests.helpers.mark import hardware_test
+from vllm_omni.diffusion.attention.backends.abstract import ImageTokenSpan, VideoTokenLayout, VideoTokenSpan
+from vllm_omni.diffusion.attention.backends.flash_attn import FlashAttentionBackend
+from vllm_omni.diffusion.models.minimax_h3 import minimax_h3_blocks as blocks
+from vllm_omni.diffusion.models.minimax_h3.attention import image_spatial_bsa as bsa
+from vllm_omni.diffusion.models.minimax_h3.minimax_h3_blocks import MiniMaxH3Attention
+from vllm_omni.diffusion.models.taomate_h3.attention import TaoMateH3StreamingAttention
+
+pytestmark = [pytest.mark.core_model, pytest.mark.diffusion]
+_CPU = torch.device("cpu")
+
+
+def _layout(text: int) -> VideoTokenLayout:
+    return VideoTokenLayout(
+        used_len=text + 16384, video_spans=(VideoTokenSpan(start=text, latent_grid=(1, 128, 128), role="target"),)
+    )
+
+
+@pytest.mark.cpu
+def test_config_and_unsupported_layouts():
+    assert bsa.parse_spatial_keep(1) == 1
+    for value in (None, True, "0.125", 0, -1, 1.1, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="npu_h3_image_spatial_keep"):
+            bsa.parse_spatial_keep(value)
+
+    layout = _layout(27)
+    span = layout.video_spans[0]
+    prepare = bsa.ImageSpatialBSA.prepare
+    assert prepare(layout, 27, 0.125, _CPU) is None
+    with patch.object(bsa, "_resolve_op", return_value=Mock()) as lookup:
+        for other in (
+            replace(layout, image_spans=(ImageTokenSpan(1, (1, 1)),)),
+            replace(layout, video_spans=()),
+            replace(layout, video_spans=(span, span)),
+            replace(layout, video_spans=(replace(span, role="reference"),)),
+            replace(layout, video_spans=(replace(span, latent_grid=(1, 64, 256)),)),
+            replace(layout, used_len=16384),
+            replace(layout, pre_rearranged=True),
+            replace(layout, rf_permutation=(1, 0)),
+        ):
+            assert prepare(other, 27, 0.125, _CPU) is None
+        assert prepare(layout, 28, 0.125, _CPU) is None
+        assert prepare(layout, 27, 1, _CPU) is None
+        lookup.assert_not_called()
+        assert prepare(layout, 27, 0.9999, _CPU) is None
+
+
+@pytest.mark.cpu
+@pytest.mark.parametrize("text", [1, 128, 129, 257])
+def test_raster_and_operator_contract(text):
+    used = 16384 + text
+    q = torch.randn(used + 23, 2, 4, dtype=torch.bfloat16)
+    k = torch.randn_like(q)
+    v = torch.randn_like(q)
+    op = Mock(side_effect=lambda *args, **options: (args[2], None))
+    with patch.object(bsa, "_resolve_op", return_value=op):
+        plan = bsa.ImageSpatialBSA.prepare(_layout(text), text, 0.125, _CPU)
+    assert plan is not None
+    out = plan.run(q, k, v, 0.5)
+    assert torch.equal(out[:used], v[:used])
+    assert not out[used:].count_nonzero()
+    assert torch.equal(plan.order[:text], torch.arange(text))
+    start = plan.prefix_blocks * 128
+    tile = torch.arange(8)[:, None] * 128 + torch.arange(16)
+    assert torch.equal(plan.order[start : start + 128], text + tile.flatten())
+
+    (tq, tk, tv, mask, size), options = op.call_args
+    for actual, original in ((tq, q), (tk, k), (tv, v)):
+        assert torch.equal(actual, original[plan.order])
+    assert size == [128, 128]
+    assert options == dict(
+        q_input_layout="TND",
+        kv_input_layout="TND",
+        num_key_value_heads=2,
+        scale_value=0.5,
+        inner_precise=0,
+        actual_seq_lengths=[used],
+        actual_seq_lengths_kv=[used],
+    )
+    prefix = plan.prefix_blocks
+    assert mask.dtype == torch.int8
+    assert mask.shape == (1, 2, prefix + 128, prefix + 128)
+    assert mask[:, :, :prefix].all() and mask[:, :, :, :prefix].all()
+    assert mask.diagonal(dim1=-2, dim2=-1).all()
+    assert (mask[:, :, prefix:].sum(-1) == round((prefix + 128) * 0.125)).all()
+
+
+@pytest.mark.cpu
+def test_short_tail_ranks_by_valid_mean_per_head():
+    q = torch.ones(4 * 128 + 1, 2, 1)
+    k = torch.zeros_like(q)
+    k[2 * 128 : 3 * 128] = 1
+    k[-1, 0] = 2
+    mask = bsa._block_mask(q, k, 1, 3)
+    assert mask[0, :, 1].tolist() == [[1, 1, 0, 0, 1], [1, 1, 1, 0, 0]]
+
+
+@pytest.mark.cpu
+def test_disabled_plan_preserves_taomate_attention_signature():
+    x = torch.zeros(2, 4)
+    block = Mock()
+    block.adaln_proj.return_value = (x,) * 6
+    with (
+        patch.object(blocks, "rms_norm_indexed_scale_shift", return_value=x),
+        patch.object(blocks, "indexed_gate_rms_norm_scale_shift", return_value=(x, x)),
+    ):
+        blocks.MiniMaxH3DiTBlock.forward(
+            block,
+            x,
+            t_emb=x,
+            combined_indices=torch.arange(2),
+            rope_table=x,
+            cu_seqlens=torch.tensor([0, 2], dtype=torch.int32),
+            max_seqlen=2,
+            packed_total=2,
+            defer_gate=True,
+        )
+    args, options = block.attn.call_args
+    assert "image_spatial_bsa" not in options
+    signature(TaoMateH3StreamingAttention.forward).bind(block.attn, *args, **options)
+
+
+@pytest.mark.cpu
+def test_dispatch_keeps_dense_path_for_incompatible_calls():
+    used = 16384 + 33
+    total = used + 17
+    q = torch.zeros(total, 1, 128, dtype=torch.bfloat16)
+    op = Mock(return_value=(q[:used], None))
+    with patch.object(bsa, "_resolve_op", return_value=op):
+        plan = bsa.ImageSpatialBSA.prepare(_layout(33), 33, 0.125, _CPU)
+    assert plan is not None
+    assert not plan.supports(q[None], q[None], q[None].float(), used, total)
+    assert not plan.supports(q[None], q[None], q[None], used, total * 2)
+    assert not plan.supports(q[None], q[None], q[None], used - 1, total)
+    batch = q.expand(2, -1, -1, -1)
+    assert not plan.supports(batch, batch, batch, used, total)
+
+    layer = MiniMaxH3Attention.__new__(MiniMaxH3Attention)
+    torch.nn.Module.__init__(layer)
+    dense = Mock(return_value=q[None])
+    dense.effective_attention.return_value = (None, FlashAttentionBackend, None)
+    dense.parallel_strategy.name = "none"
+    dense.use_ring = dense._schedule_configured = dense._has_custom_attention = False
+    dense.is_paged_kv_active.return_value = False
+    dense._effective_kv_cache_dtype.return_value = None
+    layer.attention = dense
+    layer.to_gate_compress = None
+    layer.softmax_scale = 128**-0.5
+    params = dict(cu_seqlens=torch.tensor([0, used, total], dtype=torch.int32), max_seqlen=used, packed_total=total)
+    with patch.object(FlashAttentionBackend, "supports_packed_mask_free", return_value=True):
+        layer._run_packed_attention(q, q, q, **params)
+        layer._run_packed_attention(q, q, q, **params, image_spatial_bsa=plan, gate_compress=q)
+        dense._schedule_configured = True
+        layer._run_packed_attention(q, q, q, **params, image_spatial_bsa=plan)
+        dense._schedule_configured = False
+        assert dense.call_count == 3
+        op.assert_not_called()
+        layer._run_packed_attention(q, q, q, **params, image_spatial_bsa=plan)
+        op.assert_called_once()
+        assert dense.call_count == 3
+        op.return_value = q, None
+        with pytest.raises(RuntimeError, match="incompatible output"):
+            layer._run_packed_attention(q, q, q, **params, image_spatial_bsa=plan)
+        assert dense.call_count == 3
+
+
+@hardware_test(res={"npu": "A3"}, num_cards=1)
+@pytest.mark.parametrize("keep,side,enabled", [(0.95, 256, True), (1.0, 256, False), (0.95, 128, False)])
+def test_a3_image_denoise_routes_spatial_plan(keep, side, enabled):
+    """The six denoise steps share one plan only for an eligible, opted-in request."""
+    pytest.importorskip("torch_npu")
+    from tests.diffusion.models.minimax_h3.test_minimax_h3_image import _make_stub_denoise_pipeline
+
+    device = torch.device("npu", 0)
+    noise = torch.zeros((side * side // 4, 96), device=device)
+    dit = Mock(spec=["attention_execution"], return_value=(torch.zeros_like(noise), None))
+    dit.attention_execution.strategy_enabled = False
+    pipe = _make_stub_denoise_pipeline(dit)
+    pipe.device = device
+    pipe.od_config.enforce_eager = True
+    pipe._spatial_keep = keep
+    pipe._denoise(
+        hidden=torch.zeros((27, 5120)),
+        text_tags=torch.zeros(27, dtype=torch.long),
+        grids=[],
+        anchors=torch.zeros((0, 96)),
+        target_noise=noise,
+        latent_h=side,
+        latent_w=side,
+        num_steps=6,
+    )
+    calls = dit.call_args_list
+    assert [call.kwargs["pdd_step"] for call in calls] == list(range(6))
+    if enabled:
+        plan = calls[0].kwargs["image_spatial_bsa"]
+        assert isinstance(plan, bsa.ImageSpatialBSA)
+        assert plan.keep_blocks == 123
+        assert all(call.kwargs["image_spatial_bsa"] is plan for call in calls)
+    else:
+        assert all("image_spatial_bsa" not in call.kwargs for call in calls)
+
+
+@hardware_test(res={"npu": "A3"}, num_cards=1)
+def test_a3_uniform_scores_against_analytic_mean():
+    pytest.importorskip("torch_npu")
+    device = torch.device("npu", 0)
+    plan = bsa.ImageSpatialBSA.prepare(_layout(128), 128, 0.125, device)
+    assert plan is not None
+    used = 129 * 128
+    q = torch.zeros(used + 16, 1, 128, dtype=torch.bfloat16, device=device)
+    v = torch.zeros_like(q)
+    v[:128] = 1
+    out = plan.run(q, q, v, 128**-0.5)
+    expected = torch.zeros_like(q)
+    expected[:128] = 1 / 129
+    expected[128:used] = 1 / 16
+    torch.testing.assert_close(out, expected, rtol=0.01, atol=0)

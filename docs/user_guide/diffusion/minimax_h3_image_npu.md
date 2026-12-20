@@ -141,3 +141,56 @@ For one `[15120, 5376]` call on one 910C die, after 5 warm-up calls and 7 rounds
 calls, the whole-row kernel took 1.245 ms and the dedicated kernel 0.768 ms (minimum;
 medians 1.246 ms and 0.768 ms). Measure complete HTTP response receipt separately from
 profiling, as described above.
+
+## Experimental spatial block sparse attention
+
+For **4096×4096 text-to-image generation** on one Ascend A3, add the following
+options to a single-device launch. The four-device example above uses sequence
+parallelism and stays on the regular attention path.
+
+```bash
+--num-gpus 1 --tensor-parallel-size 1 --usp 1 --enforce-eager \
+  --additional-config '{"npu_h3_image_spatial_keep":0.95}'
+```
+
+The option accepts a number in `(0, 1]`. Omit it or set it to `1` for the
+original dense path. Smaller values keep fewer key blocks per image query
+block. Even a high keep fraction can change faces, hands, object boundaries
+and the composition at a fixed seed. Use dense attention when matching the
+original output is required.
+
+| Keep fraction | What to compare with the dense image |
+| --- | --- |
+| `0.99`, `0.95` | Start here. Zoom in on faces, hands, text and fine edges. |
+| `0.875`, `0.75` | Check that subjects, poses and background objects stay consistent. |
+| `0.625`, `0.5`, `0.375` | Inspect the whole composition as well as local detail. |
+| `0.25`, `0.125` | Aggressive settings. Check for missing, repeated or distorted objects. |
+
+These are trial settings. Choose the lowest latency that passes your own
+visual checks across representative prompts and seeds. A similar CLIP score
+can hide local artifacts. Keep eager mode in the dense control because it
+also disables VAE graphs. The checkpoint, token refiner, step count and VAE
+code are unchanged.
+
+The requested fraction is rounded to a whole number of 128-token blocks.
+Text queries remain dense. Each image query block keeps the text prefix and
+its own diagonal. For example, with one prefix block and 128 image blocks,
+`0.95` selects 123 of 129 keys per image block, giving
+`(129 + 128 * 123) / 129²` of the block pairs overall. A budget that rounds
+up to the full sequence uses the dense path. Block counts alone do not
+predict end-to-end latency or peak memory.
+
+The implementation needs `torch_npu.npu_block_sparse_attention` with BF16 TND
+support on an Ascend 910_93 or 910C. It only handles one complete, unsharded
+request using ordinary FLASH_ATTN with 128-wide heads. Other canvas grids,
+edits, quantization, attention strategies or schedules, an active
+`cache_backend`, KV offload, reference KV handling and unsupported devices
+use their regular paths. The separate AdaLN projection cache does not
+control spatial selection. A missing operator leaves execution unchanged.
+Errors from a launched operator propagate to the caller.
+
+Check for the worker log message
+`MiniMax-H3-Image uses approximate Ascend spatial block sparse attention.`
+on first dispatch and confirm kernel calls in a trace. Compare warmed latency,
+throughput, peak device memory, paired images and quality scores on the same
+prompts and seeds before adopting a keep fraction.

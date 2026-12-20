@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any
 
 import torch
 import torch.nn as nn
+from vllm.logger import init_logger
 from vllm.lora.layers import BaseLayerWithLoRA
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
@@ -52,8 +53,11 @@ from .vdnh3 import VDNConfig, VDNH3HybridAttention
 if TYPE_CHECKING:
     from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
 
+    from .attention.image_spatial_bsa import ImageSpatialBSA
     from .reference_isolation import MiniMaxH3ReferenceIsolation
     from .reference_kv_cache import MiniMaxH3ReferenceKVTier2State
+
+logger = init_logger(__name__)
 
 _BF16_DTYPE = torch.bfloat16
 _FP32_DTYPE = torch.float32
@@ -402,6 +406,7 @@ class MiniMaxH3Attention(nn.Module):
         packed_total: int,
         num_requests: int = 1,
         video_layout: VideoTokenLayout | None = None,
+        image_spatial_bsa: ImageSpatialBSA | None = None,
         vsa_prefix_segments: tuple[int, ...] = (),
         gate_compress: torch.Tensor | None = None,
         reference_kv_state: MiniMaxH3ReferenceKVTier2State | None = None,
@@ -508,6 +513,29 @@ class MiniMaxH3Attention(nn.Module):
         if gate_compress is not None:
             extra["gate_compress"] = gate_compress.unsqueeze(0)
         ascend_vsa = current_omni_platform.is_npu() and resolve_fasth3_ascend_attention()[0] is not None
+        if (
+            image_spatial_bsa is not None
+            and not strategy
+            and backend is FlashAttentionBackend
+            and not use_ring
+            and not attention._schedule_configured
+            and not attention._has_custom_attention
+            and not attention.is_paged_kv_active()
+            and attention.parallel_strategy.name == "none"
+            and attention._effective_kv_cache_dtype() is None
+            and not ascend_vsa
+            and self.to_gate_compress is None
+            and gate_compress is None
+            and reference_kv_state is None
+            and not reference_kv_compact
+            and reference_isolation is None
+            and vdn_window is None
+            and num_requests == 1
+            and attn_mask is None
+            and image_spatial_bsa.supports(q, k, v, max_seqlen, packed_total)
+        ):
+            logger.info_once("MiniMax-H3-Image uses approximate Ascend spatial block sparse attention.")
+            return image_spatial_bsa.run(q[0], k[0], v[0], self.softmax_scale)
         if (gate_compress is not None or ascend_vsa) and video_layout is not None and video_layout.video_spans:
             extra["vsa_h3_prefix_segments"] = vsa_prefix_segments
         if reference_isolation is not None and reference_isolation.reference_rows:
@@ -586,6 +614,7 @@ class MiniMaxH3Attention(nn.Module):
         num_requests: int = 1,
         sp_seq_lens: list[int] | None = None,
         video_layout: VideoTokenLayout | None = None,
+        image_spatial_bsa: ImageSpatialBSA | None = None,
         vsa_prefix_segments: tuple[int, ...] = (),
         reference_kv_state: MiniMaxH3ReferenceKVTier2State | None = None,
         reference_kv_layer_index: int | None = None,
@@ -647,6 +676,7 @@ class MiniMaxH3Attention(nn.Module):
             packed_total=packed_total if packed_total is not None else total,
             num_requests=num_requests,
             video_layout=video_layout,
+            **(image_spatial_bsa.forward_kwargs() if image_spatial_bsa is not None else {}),
             vsa_prefix_segments=vsa_prefix_segments,
             gate_compress=gate_compress,
             reference_kv_state=reference_kv_state,
@@ -930,6 +960,7 @@ class MiniMaxH3DiTBlock(nn.Module):
         num_requests: int = 1,
         sp_seq_lens: list[int] | None = None,
         video_layout: VideoTokenLayout | None = None,
+        image_spatial_bsa: ImageSpatialBSA | None = None,
         vsa_prefix_segments: tuple[int, ...] = (),
         reference_kv_state: MiniMaxH3ReferenceKVTier2State | None = None,
         reference_kv_compact: bool = False,
@@ -985,6 +1016,7 @@ class MiniMaxH3DiTBlock(nn.Module):
             num_requests=num_requests,
             sp_seq_lens=sp_seq_lens,
             video_layout=video_layout,
+            **(image_spatial_bsa.forward_kwargs() if image_spatial_bsa is not None else {}),
             vsa_prefix_segments=vsa_prefix_segments,
             reference_kv_state=reference_kv_state,
             reference_kv_layer_index=self.layer_index if reference_kv_state is not None else None,

@@ -37,6 +37,27 @@ quality override or use `quality="lossless"`. Requests selecting Cache-DiT are
 rejected before changing its runtime hooks. Existing non-strategy behavior is
 preserved.
 
+## Ascend image-only spatial selection
+
+The [image pipeline option](../../user_guide/diffusion/minimax_h3_image_npu.md#experimental-spatial-block-sparse-attention)
+is an opt-in approximation for the legacy eager path. A selected strategy or
+attention schedule retains ownership of execution. The option does not
+register a new shared attention provider or modify FastH3 video routing.
+
+For a text prefix followed by one 128×128 image grid, the image pipeline
+prepares one request-local permutation and its inverse. Only main DiT blocks
+receive the plan. After RoPE, the eligible local FLASH_ATTN path gathers valid
+Q/K/V rows in 8×16 tile order. The end of the last tile fills a partial prefix
+block. Per-head dot products of 128-row Q/K means rank key blocks at every
+layer and step. The last mean uses the actual row count. Text blocks have
+dense query rows and protected key columns. Image queries keep their diagonal
+and select a rounded budget including protected keys. The operator receives
+a binary mask and unpadded TND rows. Its output returns to raster order with
+zero suffix padding before projection.
+
+The CPU and single-A3 contracts are in
+`tests/diffusion/models/minimax_h3/test_minimax_h3_image_spatial_bsa.py`.
+
 ## Validation
 
 ```bash

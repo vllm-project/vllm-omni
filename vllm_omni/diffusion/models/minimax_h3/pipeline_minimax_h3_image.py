@@ -66,6 +66,7 @@ from vllm_omni.model_executor.models.minimax_h3.preprocessing import (
 )
 from vllm_omni.platforms import current_omni_platform
 
+from .attention.image_spatial_bsa import ImageSpatialBSA, parse_spatial_keep
 from .denoise_loop import (
     MINIMAX_H3_AUDIO_ROW_WIDTH,
     MINIMAX_H3_IMGVID_COND_TIMESTEP,
@@ -333,6 +334,7 @@ class MiniMaxH3ImagePipeline(
 ):
     """MiniMax-H3-Image t2i / edit (one image per request)."""
 
+    _spatial_keep: float = 1.0
     _dit_modules: ClassVar[list[str]] = ["transformer"]
     _encoder_modules: ClassVar[list[str]] = ["text_encoder"]
     _vae_modules: ClassVar[list[str]] = ["vae"]
@@ -367,6 +369,7 @@ class MiniMaxH3ImagePipeline(
             raise ValueError("MiniMax-H3-Image does not support HSDP")
 
         additional = od_config.additional_config or {}
+        self._spatial_keep = parse_spatial_keep(additional.get("npu_h3_image_spatial_keep", 1.0))
         retain = additional.get("minimax_h3_retain_resident_cores", False)
         if type(retain) is not bool:
             raise ValueError("minimax_h3_retain_resident_cores must be a bool")
@@ -807,6 +810,27 @@ class MiniMaxH3ImagePipeline(
         branch.prepare_rope_table(self.transformer)
         n_cond = int(anchors.shape[0])
         _require_reference_prefix(packed["update_mask"], n_cond)
+        if self._spatial_keep < 1 and not n_cond and not grids:
+            config = self.od_config
+            context = get_forward_context() if is_forward_context_available() else None
+            if (
+                self.device.type == "npu"
+                and config.enforce_eager
+                and config.parallel_config.tensor_parallel_size == 1
+                and config.parallel_config.sequence_parallel_size == 1
+                and config.quantization_config is None
+                and config.cache_backend in (None, "none")
+                and config.kv_offload_config is None
+                and not reference_isolation_enabled(config)
+                and not self.transformer.attention_execution.strategy_enabled
+                and config.diffusion_attention_schedule is None
+                and not (context and (context.attention_schedule or context.attention_sigma_schedule))
+            ):
+                plan = ImageSpatialBSA.prepare(
+                    branch.static_kwargs["video_token_layout"], text_len, self._spatial_keep, self.device
+                )
+                if plan is not None:
+                    branch.static_kwargs.update(plan.forward_kwargs())
         anchors = anchors.to(self.device)
         video_rows = torch.cat((anchors, target_noise.to(self.device)), dim=0)
         audio_rows = torch.empty((0, MINIMAX_H3_AUDIO_ROW_WIDTH), device=self.device, dtype=torch.float32)
