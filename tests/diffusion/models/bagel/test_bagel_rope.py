@@ -42,7 +42,8 @@ def test_1d_rope_frequencies_are_fp32_under_bf16_autocast():
 def test_mrope_frequencies_are_fp32_under_bf16_autocast():
     rope = _make_rope({"rope_type": "mrope", "mrope_section": [16, 24, 24]})
     x = torch.empty(1, dtype=torch.bfloat16)
-    position_ids = torch.arange(4096)[None, None, :].expand(1, 3, -1)
+    base = torch.arange(4096)
+    position_ids = torch.stack((base, base + 8192, base + 16384))[None, :, :]
 
     with torch.autocast("cpu", dtype=torch.bfloat16):
         actual_cos, actual_sin = rope(x, position_ids)
@@ -54,3 +55,17 @@ def test_mrope_frequencies_are_fp32_under_bf16_autocast():
     torch.testing.assert_close(actual_sin, expected_sin, rtol=0, atol=0)
     rows = torch.cat((actual_cos[0], actual_sin[0]), dim=-1)
     assert not (rows[1:] == rows[:-1]).all(dim=-1).any()
+
+    # Distinct (t, h, w) positions catch axis-mixing mistakes in the section assembly.
+    sections = (
+        (0, slice(0, 16)),
+        (1, slice(16, 40)),
+        (2, slice(40, 64)),
+        (0, slice(64, 80)),
+        (1, slice(80, 104)),
+        (2, slice(104, 128)),
+    )
+    for axis, section in sections:
+        axis_cos, axis_sin = rope(x, position_ids[0, axis][None, :])
+        torch.testing.assert_close(actual_cos[0][:, section], axis_cos[0][:, section], rtol=0, atol=0)
+        torch.testing.assert_close(actual_sin[0][:, section], axis_sin[0][:, section], rtol=0, atol=0)
