@@ -198,22 +198,19 @@ as money is therefore expected. A full-conversation semantic test needs the
 corresponding tools and must check each answer against its own accepted tool
 result; this single-tool command does not validate those later tasks.
 
-Sessions with tools buffer incoming audio during tool execution and its spoken
-follow-up by default (`extra_body.tool_input_policy: buffer`). The native
-timeline pauses while the tool is pending; the accepted result is injected and
+Tool sessions keep streaming microphone audio by default (`realtime`).
+When later speech overlaps a delayed tool result, the model may omit the
+result or use it in the wrong context. To preserve overlapping speech, pass
+`extra_body={"tool_input_policy": "buffer"}` to `create_duplex_session_config`
+when opening the session, as the tool example above does. The native
+timeline pauses while the tool is pending. The accepted result is injected and
 its reply finishes before queued microphone packets are replayed in order.
 Packets remain subject to the server's pending-input limit. This preserves
 later questions but adds queueing latency during slow tools. Explicit input
 cancellation clears the queue; a spoken interruption is queued like other audio.
-This policy uses the server-owned clock; sessions configured with the explicit
-input clock retain client-clocked scheduling.
-
-For applications that require the previous uninterrupted native timeline,
-`extra_body.tool_input_policy: realtime` retains that behavior. Delayed results
-can then be omitted or used in the wrong context when later speech overlaps.
-An explicit `silence_continuation: false` also retains the client-only clock
-unless a contradictory buffered policy is requested, which is rejected. The
-tool input policy cannot change inside a session.
+Buffering requires the server-owned clock. Combining it with
+`silence_continuation: false` is rejected. The tool input policy cannot
+change inside a session.
 
 Native EOS is the preferred speech boundary. If the model leaves a finished
 sentence on PAD without EOS, the native runtime can also complete it after
@@ -301,6 +298,6 @@ sessions fall back to eager stepping.
   client-owned: the server emits function-call events, accepts a validated
   `function_call_output`, and resumes the live model with the returned result;
   it does not execute arbitrary tools itself. On the server-owned clock the
-  default `buffer` policy queues admitted microphone audio until the spoken
-  reply finishes, adding latency. With `realtime`, audio arriving during
+  optional `buffer` policy queues admitted microphone audio until the spoken
+  reply finishes, adding latency. With the default `realtime` policy, audio arriving during
   call and result decoding can be dropped.

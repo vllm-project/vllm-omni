@@ -41,12 +41,15 @@ def _stage0_output(
     text_token: int = 12,
     function_token: int | None = None,
     fast_path: int | None = None,
+    consumed_generation: int | None = None,
 ) -> SimpleNamespace:
     metadata: dict[str, object] = {"nvc_text_token_ids": [text_token]}
     if function_token is not None:
         metadata["nvc_function_token"] = [function_token]
     if fast_path is not None:
         metadata["nvc_function_fast_path"] = int(fast_path)
+    if consumed_generation is not None:
+        metadata["nvc_function_response_consumed_generation"] = [consumed_generation]
     completion = SimpleNamespace(multimodal_output=metadata)
     return SimpleNamespace(
         stage_id=0,
@@ -319,9 +322,7 @@ def test_parallel_results_drain_without_releasing_input_before_all_calls_settle(
         list(plane.project_output(_stage0_output(function_token=token)))
     runtime = {"nvc_function_response_generation": 1}
     assert plane.tool_input_mode("req-0", runtime, pending_calls=True) == "reply"
-    eotr = _stage0_output(function_token=22)
-    eotr.request_output.outputs[0].multimodal_output["nvc_function_response_consumed_generation"] = [1]
-    list(plane.project_output(eotr))
+    list(plane.project_output(_stage0_output(function_token=22, consumed_generation=1)))
     assert plane.tool_input_mode("req-0", runtime, pending_calls=True) == "wait"
     assert plane.tool_input_mode("req-0", runtime, pending_calls=False) == "reply"
     for token in (42, 1):

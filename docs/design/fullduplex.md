@@ -2369,9 +2369,9 @@ the shared 64-unit default. Explicit response budgets are unchanged. Exhausting
 the model-sized budget without an end signal still reports `incomplete` with
 reason `continuation_limit`.
 
-Nemotron sessions declaring tools default to `tool_input_policy: buffer`
-on the server-owned clock. Sessions using the explicit input clock retain
-client-clocked scheduling; this queue does not override that clock contract.
+Nemotron sessions declaring tools keep streaming input by default
+(`tool_input_policy: realtime`). To queue overlapping speech on the
+server-owned clock, set `extra_body.tool_input_policy` to `buffer`.
 `NativeToolInput` retains audio, commits and `response.create` in wire order.
 Audio keeps its byte reservation. Each buffered commit or `response.create`
 holds one pending turn until replay or discard. A model-owned mode selects ordinary input,
@@ -2402,9 +2402,8 @@ the input barrier once all ledger settlements have been applied in mailbox order
 An unapplied abandonment remains pending until its recovery hook runs, so queued
 audio cannot overtake a replacement result.
 
-`tool_input_policy: realtime` retains the previous streaming policy below.
-An explicit `silence_continuation: false` defaults to this client-only policy;
-requesting buffered tool input with it is refused. Tool input policy is fixed
+The explicit input clock (`silence_continuation: false`) requires realtime
+input. Requesting buffered input with it is refused. Tool input policy is fixed
 when a tool-enabled session opens. Models that do not opt in keep their
 existing scheduling and input handling.
 

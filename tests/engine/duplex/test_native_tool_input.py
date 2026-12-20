@@ -39,7 +39,8 @@ async def buffered(monkeypatch, **kwargs):
         return
 
     monkeypatch.setattr(NativeToolInput, "_timer", no_timer)
-    async with open_nemotron_harness(monkeypatch, extra_body={"realtime_tools": TOOLS}, **kwargs) as h:
+    extra_body = {"realtime_tools": TOOLS, "tool_input_policy": "buffer"}
+    async with open_nemotron_harness(monkeypatch, extra_body=extra_body, **kwargs) as h:
         yield h
 
 
@@ -155,8 +156,9 @@ async def test_update_cannot_hold_a_stalled_native_submission(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_second_tool_reply_cannot_reuse_first_injection_budget(monkeypatch):
-    async with buffered(monkeypatch) as h:
+@pytest.mark.parametrize("wait_tick", [True, False], ids=["wait-tick", "immediate-result"])
+async def test_second_tool_reply_cannot_reuse_first_injection_budget(monkeypatch, wait_tick):
+    async with buffered(monkeypatch, clock=FakeClock(10.0)) as h:
         await h.run(append_audio(samples=1280))
         h.tokenizer.decode = lambda *args, **kwargs: (
             '[{"name":"lookup","arguments":{"x":1}},{"name":"lookup","arguments":{"x":2}}]'
@@ -167,11 +169,14 @@ async def test_second_tool_reply_cannot_reuse_first_injection_budget(monkeypatch
         )
         await answer(h, first)
         await tick(h)
+        h.runner.tool_input.tool_units = 501
         await deliver(h, nvc_function_token=[22], nvc_function_response_consumed_generation=1)
-        await tick(h)
-        assert h.runner.tool_input.previous_mode == "wait"
+        if wait_tick:
+            await tick(h)
+            assert h.runner.tool_input.previous_mode == "wait"
         await answer(h, second)
         await tick(h)
+        assert h.runner.tool_input.tool_units == 1
         await deliver(h, nvc_function_token=[22], nvc_function_response_consumed_generation=2)
         h.runner.tool_input.tool_units = 512
         h.runner.tool_input.inflight = False
@@ -182,6 +187,13 @@ async def test_second_tool_reply_cannot_reuse_first_injection_budget(monkeypatch
         await tick(h)
         assert h.runner.closing
         assert any(getattr(e, "code", None) == "tool_reply_stalled" for e in h.events)
+
+
+@pytest.mark.asyncio
+async def test_tools_without_explicit_buffering_preserve_realtime_input(monkeypatch):
+    async with open_nemotron_harness(monkeypatch, extra_body={"realtime_tools": TOOLS}) as h:
+        assert not h.runner.tool_input.enabled
+        assert h.session.runtime_config["nvc_tool_input_policy"] == "realtime"
 
 
 @pytest.mark.asyncio

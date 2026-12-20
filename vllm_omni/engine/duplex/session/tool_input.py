@@ -114,6 +114,10 @@ class NativeToolInput:
             metadata.update(item.decision.metadata)
         if item.stage_id == 0 and self.runner.plugin.native_tool_input_step_finished(metadata):
             self.inflight = False
+            # Observe a drained result before the mailbox can accept the next
+            # one. Two consecutive ticks can both see reply and miss the wait.
+            if self.started and self.previous_mode == "reply":
+                self._refresh_mode()
         if self.started:
             self.wake()
 
@@ -150,26 +154,9 @@ class NativeToolInput:
         self._frame_timeout()
         return False
 
-    async def tick(self, generation: int, *, failed: bool = False) -> None:
-        if generation != self.generation:
-            return
-        self.wake_pending = False
-        if failed:
-            self.inflight = False
-            self.failed = True
-            return
+    def _refresh_mode(self) -> tuple[str, int]:
         runner = self.runner
         session = runner.session
-        if not self.started or runner.run.closing or session.state != DuplexSessionState.OPEN:
-            return
-        if self.failed:
-            return
-        if self.inflight:
-            if self._frame_time_left() <= 0:
-                self._frame_timeout()
-            return
-        if session._clock() < self.deadline:
-            return
         pending = any(
             (call := runner.tool_calls.record(origin.call_id)) is not None
             and (
@@ -196,6 +183,29 @@ class NativeToolInput:
             if mode in {"call", "reply"}:
                 self.tool_units = 0
             self.previous_mode = mode
+        return mode, injection_units
+
+    async def tick(self, generation: int, *, failed: bool = False) -> None:
+        if generation != self.generation:
+            return
+        self.wake_pending = False
+        if failed:
+            self.inflight = False
+            self.failed = True
+            return
+        runner = self.runner
+        session = runner.session
+        if not self.started or runner.run.closing or session.state != DuplexSessionState.OPEN:
+            return
+        if self.failed:
+            return
+        if self.inflight:
+            if self._frame_time_left() <= 0:
+                self._frame_timeout()
+            return
+        if session._clock() < self.deadline:
+            return
+        mode, injection_units = self._refresh_mode()
         # Freeze the native timeline at EOTC, like the reference's two-phase
         # tool path. Later microphone frames stay admitted but unheard.
         if mode == "wait":

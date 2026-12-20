@@ -101,10 +101,7 @@ class NemotronVoiceChatClientRuntimeConfigError(DuplexRuntimeConfigError):
 
 def _tool_input_policy(config: DuplexSessionConfig) -> str:
     extra = config.extra_body
-    # Preserve the explicit client-only clock contract. Buffered tool input
-    # needs server-owned silent frames to inject and drain the result.
-    default = "realtime" if extra.get("silence_continuation") is False else "buffer"
-    policy = extra.get("tool_input_policy", default)
+    policy = extra.get("tool_input_policy", "realtime")
     if not isinstance(policy, str) or policy not in {"buffer", "realtime"}:
         raise NemotronVoiceChatClientRuntimeConfigError("tool_input_policy must be buffer or realtime")
     if policy == "buffer" and extra.get("silence_continuation") is False:

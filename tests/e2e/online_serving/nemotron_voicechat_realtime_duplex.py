@@ -217,6 +217,7 @@ async def run(args: argparse.Namespace) -> dict[str, object]:
             instructions=instructions,
             tools=tools,
             idle_timeout_s=args.timeout_s,
+            extra_body={"tool_input_policy": "buffer"} if tools else None,
         ),
         handshake_timeout_s=args.timeout_s,
         reconnect=None,
