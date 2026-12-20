@@ -92,7 +92,7 @@ def image_to_tensor(image: Image.Image | np.ndarray | torch.Tensor) -> torch.Ten
     """
     if isinstance(image, Image.Image):
         array = np.asarray(to_srgb(image), dtype=np.float32) / 255.0
-        return torch.from_numpy(array.copy()).permute(2, 0, 1).unsqueeze(0)
+        return torch.from_numpy(array).permute(2, 0, 1).unsqueeze(0)
     if isinstance(image, np.ndarray):
         if not image.flags.c_contiguous or any(stride < 0 for stride in image.strides):
             image = image.copy(order="C")

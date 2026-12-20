@@ -140,7 +140,9 @@ def test_to_srgb_drops_profile_and_returns_rgb():
 
 def test_rgb_pixels_are_scaled_exactly():
     expected = torch.from_numpy(_pixels()).permute(2, 0, 1).unsqueeze(0).float() / 255.0
-    assert torch.equal(image_to_tensor(rgb()), expected)
+    result = image_to_tensor(rgb())
+    assert torch.equal(result, expected)
+    assert result.stride() == expected.stride()
 
 
 @pytest.mark.parametrize("source", ["a.png", Path("a.png"), b"bytes", 3])
