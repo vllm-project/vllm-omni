@@ -51,6 +51,6 @@ def test_invalid_selection_fails_closed(loader, monkeypatch, key, accessor):
     monkeypatch.setattr(loader, "import_module", missing)
     with pytest.raises(RuntimeError, match=key):
         select()
-    monkeypatch.setattr(loader, "import_module", lambda _: SimpleNamespace(API_VERSION=0))
+    monkeypatch.setattr(loader, "import_module", lambda _: SimpleNamespace(API_VERSION=1))
     with pytest.raises(RuntimeError, match="Incompatible"):
         select()

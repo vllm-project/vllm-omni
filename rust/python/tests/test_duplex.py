@@ -52,7 +52,7 @@ REQUEST_IDS = [
 
 
 def test_duplex_control_is_stateless_and_registered(control):
-    assert _omni_control.API_VERSION == 1
+    assert _omni_control.API_VERSION == 2
     assert isinstance(control, _omni_control.DuplexControl)
     with pytest.raises(AttributeError):
         control.extra = 1
@@ -93,10 +93,6 @@ def test_duplex_retire_and_sidecar_selection_match_python(control):
         expected = [sid for sid, (index, _) in owners.items() if stage_id == 0 and index == replica_id]
         pairs = [(sid, index) for sid, (index, _) in owners.items()]
         assert control.window_sessions_on_retire(stage_id, replica_id, pairs) == expected
-    states = [("r1", True, "s1"), ("r2", False, "s1"), ("r3", True, "s2"), ("r4", True, "s1")]
-    for session_id in ("s1", "s2", "s3"):
-        expected = [rid for rid, plane, owner in states if plane and owner == session_id]
-        assert control.session_sidecars(session_id, states) == expected
 
 
 def _python_intercept(request_id, stage_id, fenced, runner, plane, streaming, poll, seg, out_finished):

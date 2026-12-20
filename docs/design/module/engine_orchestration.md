@@ -20,6 +20,10 @@ primary_code_paths:
   - vllm_omni/engine/async_omni_engine.py
   - vllm_omni/engine/async_engine_utils.py
   - vllm_omni/engine/orchestrator.py
+  - vllm_omni/engine/_native_orchestrator.py
+  - vllm_omni/engine/_native_duplex_orchestrator.py
+  - vllm_omni/engine/_native_requests.py
+  - vllm_omni/engine/_native_outputs.py
   - vllm_omni/engine/cfg_companion_tracker.py
   - vllm_omni/engine/rpc_result_router.py
 related_code_paths:
@@ -86,9 +90,10 @@ The orchestration loop is [event-driven by default](https://github.com/vllm-proj
 `VLLM_OMNI_EVENT_DRIVEN_ORCH=0` selects the legacy 1 ms poll loop. Both
 loops share the routing and terminal handling described below.
 
-The optional native adapter selects orchestration policy with
-`OMNI_CONTROL_BACKEND=rust` before engine construction. Both loops keep the
-same queues and state objects. A separate `OMNI_WIRE_BACKEND=rust` selection
+Set `OMNI_CONTROL_BACKEND=rust` before engine construction to run the Rust
+request and output schedulers in turn-based and duplex mode. Rust owns the
+request registry, stage progress and reader reconciliation. Python supplies
+the asyncio tasks, queues, session actors and stage operations. A separate `OMNI_WIRE_BACKEND=rust` selection
 controls how coordinator messages are projected onto the existing JSON
 transport. Both default to `python`. See `rust/docs/runtime.md` for the build,
 the precise boundaries and the differential tests.

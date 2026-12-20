@@ -33,7 +33,7 @@ fn int_set(values: &Bound<'_, PyAny>) -> PyResult<BTreeSet<i64>> {
 }
 
 fn state_set(state: &Bound<'_, PyAny>, name: &Bound<'_, PyString>) -> PyResult<BTreeSet<i64>> {
-    int_set(&state.getattr(name)?)
+    crate::progress::stage_ids(&state.getattr(name)?)
 }
 
 fn strings(values: &[PyBackedStr]) -> impl Iterator<Item = &str> {
@@ -85,17 +85,6 @@ impl DuplexControl {
         owned(duplex::window_sessions_on_retire(
             stage_id, replica_id, owners,
         ))
-    }
-
-    fn session_sidecars(
-        &self,
-        session_id: &str,
-        states: Vec<(PyBackedStr, bool, PyBackedStr)>,
-    ) -> Vec<String> {
-        let states = states
-            .iter()
-            .map(|(request_id, control_plane, owner)| (&**request_id, *control_plane, &**owner));
-        owned(duplex::session_sidecars(session_id, states))
     }
 
     /// Returns `(action, clear_output_finished, segment_finished, attach_model_turn_id)`.

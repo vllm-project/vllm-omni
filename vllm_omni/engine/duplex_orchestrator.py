@@ -117,6 +117,13 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
 
     _native_duplex: Any = None
 
+    def __new__(cls, *args: Any, **kwargs: Any) -> DuplexOrchestrator:
+        if cls is DuplexOrchestrator and native_control() is not None:
+            from vllm_omni.engine._native_duplex_orchestrator import RustDuplexOrchestrator
+
+            return object.__new__(RustDuplexOrchestrator)
+        return object.__new__(cls)
+
     def __init__(
         self,
         # Any: ``*args`` / ``**kwargs`` are forwarded verbatim to ``OrchestratorBase.__init__``.
@@ -725,7 +732,8 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
                 self.session_manager.defer_request_cleanups(closing_session_ids)
             raise
         for request_id in cleanup_ids:
-            self.session_manager.unregister_request(request_id)
+            if self._native_registry is None or request_id not in self._native_registry:
+                self.session_manager.unregister_request(request_id)
         return outputs
 
     def _cleanup_order(self, request_ids: Iterable[str], stale_request_ids: Iterable[str] = ()) -> list[str]:
@@ -785,8 +793,7 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
         # Session expiry and runtime failure can bypass graceful runner.close.
         # Sidecars outlive data-plane epochs, never the session admission.
         # An exception leaves ownership with the manager's cleanup retry.
-        native = self._native_duplex
-        if native is None:
+        if self._native_registry is None:
             sidecars = [
                 rid
                 for rid, state in self.request_states.items()
@@ -795,14 +802,7 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
                 and state.session_id == session_id
             ]
         else:
-            sidecars = native.session_sidecars(
-                session_id,
-                [
-                    (rid, bool(state.is_control_plane), state.session_id)
-                    for rid, state in self.request_states.items()
-                    if isinstance(state, DuplexOrchestratorRequestState)
-                ],
-            )
+            sidecars = self._native_registry.session_sidecars(session_id)
         for rid in sidecars:
             await self.close_turn_controller(rid, abort=True)
         owners = getattr(self, "_window_replicas", {})
@@ -938,6 +938,8 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
                 request_state.config_generation = context.config_generation
             request_state.session_id = context.session_id
             request_state.fence = context.fence
+            if self._native_registry is not None:
+                self._native_registry.refresh(context.request_id)
             if request_state.request_timestamp <= 0.0:
                 request_state.request_timestamp = _time.time()
         else:
@@ -1304,16 +1306,24 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
         raw_outputs.outputs = live
         return await super()._process_llm_stage_outputs(stage_id, replica_id, raw_outputs, raw_terminal_request_ids)
 
-    def _partial_forward_current(self, req_state: OrchestratorRequestState, tracked: bool) -> bool:
-        """Whether a partial forward of ``req_state`` may take its next step.
+    def _partial_forward_guard(self, state: OrchestratorRequestState) -> tuple[object, object]:
+        registry = self._native_registry
+        rid = state.request_id
+        token = registry.generation(rid) if registry is not None else self.request_states.get(rid)
+        return token, getattr(state, "fence", None)
 
-        A forward that fails cleans up its registered request, and the session may
-        then register a fresh state under the same id. A state that was registered
-        when the forward began must still be the registered one; an unregistered
-        state has no registration to lose.
-        """
-        current = self.request_states.get(req_state.request_id)
-        return current is req_state or (not tracked and current is None)
+    def _partial_forward_current(self, state: OrchestratorRequestState, guard: tuple[object, object]) -> bool:
+        """Check both registration and turn after an awaited stage operation."""
+        token, fence = guard
+        if fence != getattr(state, "fence", None):
+            return False
+        current = self.request_states.get(state.request_id)
+        if current is None:
+            return token is None
+        if current is not state:
+            return False
+        registry = self._native_registry
+        return token is current if registry is None else bool(registry.is_current(state.request_id, token))
 
     async def _submit_partial_stage_forward(
         self,
@@ -1331,7 +1341,7 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
         Steps after an await run only while ``req_state`` is still current, so a
         failed or rebound request is neither prewarmed nor submitted again.
         """
-        tracked = self.request_states.get(req_state.request_id) is req_state
+        guard = self._partial_forward_guard(req_state)
         target_stage = self._resolve_next_stage_id(source_stage_id, plan.target_stage_id)
         if self._partial_forward_restarts(target_stage, req_state):
             # Resumable upstream stage (e.g. Fish Thinker) starting a new turn after
@@ -1339,7 +1349,7 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
             # prior turn: abort any still-open downstream stage, clear stale markers,
             # and freshly prewarm downstream async-chunk stages.
             await self.abort_downstream_stages(req_state.request_id, from_stage_id=target_stage)
-            if self.async_chunk and self._partial_forward_current(req_state, tracked):
+            if self.async_chunk and self._partial_forward_current(req_state, guard):
                 from types import SimpleNamespace as _SimpleNamespace
 
                 if self._isolates_draining_requests() and isinstance(req_state, DuplexOrchestratorRequestState):
@@ -1351,7 +1361,7 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
                 )
                 if not prewarmed:
                     return
-        if not self._partial_forward_current(req_state, tracked):
+        if not self._partial_forward_current(req_state, guard):
             return
         await self._forward_to_next_stage(
             req_state.request_id,
@@ -1363,7 +1373,7 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
             is_final_update=is_final_update,
             target_stage_id=plan.target_stage_id,
         )
-        if not self._partial_forward_current(req_state, tracked):
+        if not self._partial_forward_current(req_state, guard):
             return
         followup = self.plugin.partial_stage_followup(plan, req_state)
         if followup is None:
@@ -1412,8 +1422,8 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
     ) -> None:
         plan = self.plugin.plan_partial_stage_output(self, stage_id, replica_id, output, req_state)
         deferred: tuple[PartialStageForward, int, bool] | None = None
-        tracked = self.request_states.get(req_state.request_id) is req_state
         if plan is not None:
+            guard = self._partial_forward_guard(req_state)
             source_stage_id, defer, is_final_update = self._plan_partial_forward(
                 stage_id, plan, queue_close_after=plan.queue_close_after
             )
@@ -1427,7 +1437,7 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
                     replica_id=replica_id,
                     req_state=req_state,
                 )
-                if not self._partial_forward_current(req_state, tracked):
+                if not self._partial_forward_current(req_state, guard):
                     return
                 # Sentence TTS already handed this Stage1 result to Talker. The
                 # legacy path below would run aura2tts on the original full text
@@ -1442,7 +1452,7 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
             await super()._route_output(stage_id, replica_id, output, req_state, stage_metrics)
         finally:
             req_state.skip_legacy_stage_forward = False
-        if deferred is not None and self._partial_forward_current(req_state, tracked):
+        if deferred is not None and self._partial_forward_current(req_state, guard):
             plan, source_stage_id, is_final_update = deferred
             await self._submit_partial_stage_forward(
                 plan,
@@ -1484,6 +1494,8 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
             self.session_manager.register_request(context.request_id, context.session_id)
         elif isinstance(request_state, DuplexOrchestratorRequestState):
             request_state.is_control_plane = True
+            if self._native_registry is not None:
+                self._native_registry.refresh(context.request_id)
             request_state.prompt = dict(prompt)
         else:
             raise RuntimeError(f"control-plane request {context.request_id} collides with non-duplex state")

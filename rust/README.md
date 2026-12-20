@@ -1,6 +1,6 @@
 # vLLM-Omni control plane
 
-The [optional runtime adapter](docs/runtime.md) selects Rust orchestration decisions or message schemas inside the current Python engine. The independent [binary wire format](docs/wire.md) has no deployed transport dependency.
+The [optional runtime adapter](docs/runtime.md) runs the Rust request and output schedulers, coordinator message schemas, or both inside the current Python engine. The independent [binary wire format](docs/wire.md) has no deployed transport dependency.
 
 ## Replay and shadow validation
 

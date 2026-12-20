@@ -364,6 +364,8 @@ def stamp_downstream_stage_submit(
 class OrchestratorRequestState:
     """Per-request bookkeeping inside the Orchestrator."""
 
+    _native_progress_enabled = True
+
     request_id: str
     prompt: Any = None
     sampling_params_list: list[Any] = field(default_factory=list)
@@ -505,9 +507,12 @@ class OrchestratorBase:
     _dit_load_fail_count: dict[tuple[int, int], int] | None = None
     _DIT_LOAD_POLL_INTERVAL_S: float = 0.01
     _DIT_LOAD_EVICT_THRESHOLD: int = 5
+    _native_registry: Any = None
+    _output_sequence: int | None = None
     _native_graph_cls: Any = None
     _native_graph: tuple[Any, int, Any] | None = None
     _native_lifecycle: Any = None
+    _native_abort_latches: dict[str, list[asyncio.Future[None]]] | None = None
 
     def __init__(
         self,
@@ -531,6 +536,7 @@ class OrchestratorBase:
         dit_load_aware_config: list[dict[str, Any]] | None = None,
     ) -> None:
         native = native_control()
+        self._native_control = native
         self._native_graph_cls = native.GraphPolicy if native is not None else None
         self._native_lifecycle = native.LifecyclePolicy() if native is not None else None
         self.tracer = tracer
@@ -568,7 +574,11 @@ class OrchestratorBase:
             self._pd_pair = pd_config.get("pd_pair")
             self._pd_bootstrap_addr = pd_config.get("bootstrap_addr")
             self._pd_prefill_engine_id = pd_config.get("prefill_engine_id")
-        self.request_states: dict[str, OrchestratorRequestState] = {}
+        self._native_registry = native.RequestRegistry() if native is not None else None
+        self._native_abort_latches = {} if native is not None else None
+        self.request_states: dict[str, OrchestratorRequestState] = (
+            self._native_registry if self._native_registry is not None else {}
+        )
         self._init_metrics_state(
             stage_pools,
             running_counter,
@@ -667,7 +677,11 @@ class OrchestratorBase:
             self._stat_logger = None
 
     async def run(self) -> None:
-        """Main entry point for the Orchestrator event loop."""
+        """Run the Python scheduler."""
+        await self._serve()
+
+    async def _serve(self) -> None:
+        """Bind both scheduler lanes to the engine's queues and scoped resources."""
         logger.info("[Orchestrator] Starting event loop")
 
         if self.weight_sharing is not None:
@@ -766,12 +780,13 @@ class OrchestratorBase:
             else:
                 self._shutdown_stages()
 
-            loop = asyncio.get_running_loop()
-            pending = [t for t in asyncio.all_tasks(loop) if t is not asyncio.current_task() and not t.done()]
-            for task in pending:
-                task.cancel()
-            if pending:
-                await asyncio.gather(*pending, return_exceptions=True)
+            if self._native_registry is None:
+                loop = asyncio.get_running_loop()
+                pending = [t for t in asyncio.all_tasks(loop) if t is not asyncio.current_task() and not t.done()]
+                for task in pending:
+                    task.cancel()
+                if pending:
+                    await asyncio.gather(*pending, return_exceptions=True)
 
     async def publish_stage_post_warmup_memory(self) -> None:
         if self._stat_logger is None:
@@ -979,19 +994,41 @@ class OrchestratorBase:
             for output_msg in abort_outputs:
                 await self.output_async_queue.put(output_msg)
 
-    async def _abort_request_ids(self, request_ids: list[str]) -> list[OutputMessage]:
+    async def _abort_request_ids(
+        self,
+        request_ids: list[str],
+        generations: dict[str, int | None] | None = None,
+    ) -> list[OutputMessage]:
         """Forward abort requests to all stage pools.
 
         Collects final-stage AR abort outputs (partial tokens) while request
         state is still available for stage-id filtering. Diffusion pools do
         not contribute abort outputs.
+
+        With the native request registry each id is fenced by its registry
+        generation (``generations``, captured here when omitted; ``None`` for
+        an unregistered id). Once a pool await lets another registration
+        replace or retire an id, later pools neither abort nor release it and
+        its collected outputs are dropped, so the replacement keeps its
+        bindings and never receives the old request's partial tokens.
         """
         if not request_ids:
             return []
+        registry = getattr(self, "_native_registry", None)
+        if registry is not None and generations is None:
+            generations = {rid: registry.generation(rid) for rid in request_ids}
+        fence = generations if registry is not None else None
+
+        def current(ids: list[str]) -> list[str]:
+            if fence is None or registry is None:
+                return ids
+            return [rid for rid in ids if registry.generation(rid) == fence.get(rid)]
+
         policy = self._native_graph_cls
         abort_outputs: list[OutputMessage] = []
         for pool in self.stage_pools:
-            stage_outputs = await pool.abort_requests(request_ids) or []
+            stage_outputs = await pool.abort_requests(current(request_ids)) or []
+            live_ids = current(request_ids)
             if policy is not None:
                 collects_outputs = policy.collects_abort_outputs(
                     final_output=bool(getattr(pool, "final_output", False)),
@@ -1033,7 +1070,10 @@ class OrchestratorBase:
                             stage_submit_ts=req_state.stage_submit_ts.get(pool.stage_id),
                         )
                     )
-            pool.release_bindings(request_ids)
+            pool.release_bindings(live_ids)
+        if fence is not None:
+            live = set(current(request_ids))
+            abort_outputs = [output_msg for output_msg in abort_outputs if output_msg.request_id in live]
         if policy is not None:
             terminal_flags = policy.terminal_abort_flags([output_msg.request_id for output_msg in abort_outputs])
             for output_msg, terminal in zip(abort_outputs, terminal_flags, strict=True):
@@ -1251,6 +1291,8 @@ class OrchestratorBase:
                     float(kv_wait_s),
                 )
             request_id = getattr(eco, "request_id", None)
+            if self._superseded(request_id):
+                continue
             req_state = self.request_states.get(request_id) if request_id is not None else None
             if req_state is None and getattr(eco, "finish_reason", None) == FinishReason.ERROR:
                 # A failed sample of an n > 1 request fails the request, through the error branch below.
@@ -1365,6 +1407,10 @@ class OrchestratorBase:
             if isinstance(getattr(eco, "stage_work", None), list):
                 self._collect_duplex_stage_work(stage_id, eco, req_state)
 
+        if self._output_sequence is not None and self._native_registry.sequence() != self._output_sequence:
+            raw_outputs.outputs = [
+                item for item in raw_outputs.outputs if not self._superseded(getattr(item, "request_id", None))
+            ]
         iteration_stats = IterationStats() if self._stat_logger is not None and raw_outputs.outputs else None
         processed = await pool.process_llm_raw_outputs(
             replica_id,
@@ -1410,6 +1456,8 @@ class OrchestratorBase:
         kept = []
         final_output = self.stage_pools[stage_id].final_output
         for eco in raw_outputs.outputs:
+            if self._superseded(getattr(eco, "request_id", None)):
+                continue
             mm = getattr(eco, "multimodal_output", None)
             is_first = isinstance(mm, dict) and bool(mm.pop(FIRST_AUDIO_KEY, False))
             requires_first = isinstance(mm, dict) and bool(mm.pop(FIRST_AUDIO_REQUIRED_KEY, False))
@@ -1703,200 +1751,26 @@ class OrchestratorBase:
         """Event-driven variant of ``_orchestration_loop``.
 
         The default loop; ``VLLM_OMNI_EVENT_DRIVEN_ORCH=0`` selects the legacy
-        poll loop instead. One reader task per available LLM stage replica
-        awaits ``client.get_output_async()`` — the same pattern vLLM's own
-        ``AsyncLLM`` output handler uses — and feeds a single dispatch queue.
-        This coroutine consumes that queue
-        serially, so routing/handling semantics are identical to the legacy
-        loop; only the 1 ms poll cadence (and its per-tick ``asyncio.wait_for``
-        task churn) is removed. Diffusion stages keep their nowait-poll contract
-        via a per-pool poller task feeding the same queue.
+        poll loop instead. Stage outputs arrive through ``_output_events``,
+        whose replica readers await ``client.get_output_async()`` — the same
+        pattern vLLM's own ``AsyncLLM`` output handler uses. This coroutine
+        consumes them serially, so routing/handling semantics are identical to
+        the legacy loop; only the 1 ms poll cadence (and its per-tick
+        ``asyncio.wait_for`` task churn) is removed.
         """
-        ready_q: asyncio.Queue[tuple[float, str, int, int, Any]] = asyncio.Queue()
-        readers: dict[tuple[int, int], tuple[asyncio.Task, Any]] = {}
-        pollers: dict[int, asyncio.Task] = {}
-        reaped: list[asyncio.Task] = []
-
-        async def _llm_replica_reader(stage_id: int, replica_id: int, client: Any) -> None:
-            try:
-                pool = self.stage_pools[stage_id]
-                while not self._shutdown_event.is_set():
-                    # Read through the pool so this loop shares the legacy
-                    # poll's keep/drop rule and MR V2 payload rehydration. Only
-                    # a fully empty batch comes back as None. A poll-style
-                    # client returns one instead of blocking, so keep the
-                    # legacy 1 ms cadence for those; a blocking client only
-                    # lands here rarely, where 1 ms is irrelevant.
-                    raw_outputs = await pool.read_llm_raw_output(client)
-                    if raw_outputs is None:
-                        await asyncio.sleep(0.001)
-                        continue
-                    await ready_q.put((_time.perf_counter(), "llm", stage_id, replica_id, raw_outputs))
-                    self._orch_monitor.set_dispatch_queue_size(ready_q.qsize())
-            except asyncio.CancelledError:
-                raise
-            except BaseException as e:  # noqa: BLE001 - routed to the dispatcher
-                await ready_q.put((_time.perf_counter(), "error", stage_id, replica_id, e))
-
-        async def _diffusion_poller(stage_id: int, pool: StagePool) -> None:
-            try:
-                while not self._shutdown_event.is_set():
-                    got = False
-                    for replica_id in pool.available_replica_ids():
-                        try:
-                            output = pool.poll_diffusion_output(replica_id)
-                        except EngineDeadError as e:
-                            await ready_q.put((_time.perf_counter(), "error", stage_id, replica_id, e))
-                            continue
-                        if output is None:
-                            continue
-                        await ready_q.put((_time.perf_counter(), "diffusion", stage_id, replica_id, output))
-                        self._orch_monitor.set_dispatch_queue_size(ready_q.qsize())
-                        got = True
-                    await asyncio.sleep(0 if got else 0.001)
-            except asyncio.CancelledError:
-                raise
-            except BaseException as e:  # noqa: BLE001 - routed to the dispatcher
-                await ready_q.put((_time.perf_counter(), "error", stage_id, -1, e))
-
-        def _reconcile_readers() -> None:
-            """Track available replicas: spawn/reap LLM readers and diffusion pollers.
-
-            Walks ``available_replica_ids()`` for parity with the legacy loop,
-            so a replica evicted by ``_handle_dead_replica`` (or marked
-            unavailable by membership) stops being read here too.
-
-            Diffusion pollers are reconciled here rather than spawned once at
-            startup: a pool with no live replica yet reports ``stage_type is
-            None``, so a stage whose first replica registers at runtime would
-            otherwise never get a poller and its outputs would never drain.
-            """
-            live: set[tuple[int, int]] = set()
-            live_pools: set[int] = set()
-            for stage_id in range(self.num_stages):
-                pool = self.stage_pools[stage_id]
-                stage_type = pool.stage_type
-                if stage_type is None:
-                    # No live replica yet; nothing to attach to. A later
-                    # reconcile picks the stage up once one registers.
-                    continue
-                if stage_type == "diffusion":
-                    live_pools.add(stage_id)
-                    existing_poller = pollers.get(stage_id)
-                    if existing_poller is None or existing_poller.done():
-                        pollers[stage_id] = asyncio.create_task(
-                            _diffusion_poller(stage_id, pool),
-                            name=f"orch-diffusion-poller-s{stage_id}",
-                        )
-                    continue
-                for replica_id in pool.available_replica_ids():
-                    client = pool.clients[replica_id]
-                    if client is None:
-                        continue
-                    key = (stage_id, replica_id)
-                    live.add(key)
-                    existing = readers.get(key)
-                    if existing is None:
-                        readers[key] = (
-                            asyncio.create_task(
-                                _llm_replica_reader(stage_id, replica_id, client),
-                                name=f"orch-reader-s{stage_id}r{replica_id}",
-                            ),
-                            client,
-                        )
-                        continue
-                    if existing[0].done():
-                        # The reader exited, which means it already queued its
-                        # failure. Leave the slot alone until the dispatcher
-                        # handles that error and evicts the replica; respawning
-                        # now just re-raises the same error against the same
-                        # dead client and queues a duplicate eviction.
-                        continue
-                    if existing[1] is client:
-                        continue
-                    # Client swapped underneath us: retire the old reader.
-                    existing[0].cancel()
-                    reaped.append(existing[0])
-                    readers[key] = (
-                        asyncio.create_task(
-                            _llm_replica_reader(stage_id, replica_id, client),
-                            name=f"orch-reader-s{stage_id}r{replica_id}",
-                        ),
-                        client,
-                    )
-            for key in list(readers):
-                if key not in live:
-                    task, _ = readers.pop(key)
-                    task.cancel()
-                    reaped.append(task)
-            for stage_id in list(pollers):
-                if stage_id not in live_pools:
-                    task = pollers.pop(stage_id)
-                    task.cancel()
-                    reaped.append(task)
-
-        # Membership changes (replica attach/detach/eviction) wake the dispatcher
-        # so a new replica gets its reader on the next dispatcher turn instead
-        # of the next periodic tick. Reconcile runs in the dispatcher, so it
-        # still waits behind an in-flight output routing await. The periodic
-        # reconcile stays as the backstop for anything that bypasses the pool API.
-        reconcile_event = asyncio.Event()
-        loop = asyncio.get_running_loop()
-
-        def _wake_reconcile() -> None:
-            # Thread-safe so a pool mutated off the orchestrator loop still wakes us.
-            loop.call_soon_threadsafe(reconcile_event.set)
-
-        shutdown_task = asyncio.create_task(self._shutdown_event.wait(), name="orch-shutdown-wait")
-        reconcile_task = asyncio.create_task(reconcile_event.wait(), name="orch-reconcile-wait")
-        pending_get: asyncio.Task | None = None
-        next_reconcile = _time.monotonic() + _ORCH_READER_RECONCILE_INTERVAL_S
+        events: Any = self._output_events()
+        reconcile: bool | None = None
         try:
-            for pool in self.stage_pools:
-                pool.membership_listener = _wake_reconcile
-
-            _reconcile_readers()
-            logger.info(
-                "[Orchestrator] Event-driven orchestration loop enabled (%s): "
-                "%d LLM replica readers, %d diffusion pollers",
-                _EVENT_DRIVEN_ORCH_ENV,
-                len(readers),
-                len(pollers),
-            )
-
-            while not self._shutdown_event.is_set():
-                if pending_get is None:
-                    pending_get = asyncio.create_task(ready_q.get(), name="orch-dispatch-get")
-                done, _ = await asyncio.wait(
-                    {pending_get, shutdown_task, reconcile_task},
-                    timeout=max(0.0, next_reconcile - _time.monotonic()),
-                    return_when=asyncio.FIRST_COMPLETED,
-                )
-                if shutdown_task in done:
+            while True:
+                try:
+                    event = await events.asend(reconcile)
+                except StopAsyncIteration:
                     return
-                # Reconcile on a wall-clock schedule, not only when the queue
-                # goes idle: under continuous traffic `asyncio.wait` returns on
-                # every output and a timeout-only reconcile would never fire,
-                # so a replica that registers at runtime would never get a
-                # reader and its outputs would never drain.
-                if reconcile_task in done:
-                    reconcile_event.clear()
-                    reconcile_task = asyncio.create_task(reconcile_event.wait(), name="orch-reconcile-wait")
-                    next_reconcile = _time.monotonic() + _ORCH_READER_RECONCILE_INTERVAL_S
-                    _reconcile_readers()
-                elif _time.monotonic() >= next_reconcile:
-                    next_reconcile = _time.monotonic() + _ORCH_READER_RECONCILE_INTERVAL_S
-                    _reconcile_readers()
-                if pending_get not in done:
-                    if not done:
-                        self._orch_monitor.note_loop(idle=True)
+                reconcile = None
+                if event is None:
+                    self._orch_monitor.note_loop(idle=True)
                     continue
-                enqueued_at, kind, stage_id, replica_id, payload = pending_get.result()
-                pending_get = None
-                dispatch_wait_ms = max((_time.perf_counter() - enqueued_at) * 1000.0, 0.0)
-                # Record the queue after dequeue so the gauge reflects work
-                # still waiting for dispatch rather than producer-side depth.
-                self._orch_monitor.set_dispatch_queue_size(ready_q.qsize())
+                kind, stage_id, replica_id, payload, dispatch_wait_ms = event
 
                 if kind == "error":
                     # replica_id < 0 means the failure was raised by a poller
@@ -1906,14 +1780,15 @@ class OrchestratorBase:
                     # into a ValueError out of the dispatcher.
                     if isinstance(payload, EngineDeadError) and replica_id >= 0:
                         # Same per-replica isolation as the legacy loop (#4285):
-                        # evict and keep serving. Reconcile immediately so the
-                        # dead replica's reader is reaped now rather than at the
-                        # next scheduled tick. Skip a replica already evicted by
-                        # an earlier error from the same slot -- evict_replica()
-                        # would shut a None client down a second time.
+                        # evict and keep serving. Have the source reconcile
+                        # before its next wait so the dead replica's reader is
+                        # reaped now rather than at the next scheduled tick.
+                        # Skip a replica already evicted by an earlier error
+                        # from the same slot -- evict_replica() would shut a
+                        # None client down a second time.
                         if replica_id in self.stage_pools[stage_id].live_replica_ids():
                             await self._handle_dead_replica(stage_id, replica_id, payload)
-                        _reconcile_readers()
+                        reconcile = True
                         continue
                     if self._shutdown_event.is_set():
                         return
@@ -1945,7 +1820,7 @@ class OrchestratorBase:
                 except EngineDeadError as e:
                     if replica_id in self.stage_pools[stage_id].live_replica_ids():
                         await self._handle_dead_replica(stage_id, replica_id, e)
-                    _reconcile_readers()
+                    reconcile = True
                     continue
                 except Exception:
                     if self._shutdown_event.is_set():
@@ -1970,24 +1845,322 @@ class OrchestratorBase:
                 # `continue`s above without marking the tick active.
                 self._orch_monitor.note_loop(idle=False)
         finally:
-            for pool in self.stage_pools:
-                if pool.membership_listener is _wake_reconcile:
-                    pool.membership_listener = None
-            shutdown_task.cancel()
-            reconcile_task.cancel()
-            if pending_get is not None:
-                pending_get.cancel()
-            reader_tasks = [task for task, _ in readers.values()]
-            poller_tasks = list(pollers.values())
-            for task in (*reader_tasks, *poller_tasks):
-                task.cancel()
-            # `reaped` holds readers/pollers retired mid-run (client swap,
-            # eviction, stage teardown). They were cancelled but never awaited,
-            # so gather them here too rather than leaving dangling tasks.
-            cleanup = [shutdown_task, reconcile_task, *reader_tasks, *poller_tasks, *reaped]
-            if pending_get is not None:
-                cleanup.append(pending_get)
-            await asyncio.gather(*cleanup, return_exceptions=True)
+            await events.aclose()
+
+    async def _output_events(self) -> AsyncIterator[tuple[str, int, int, Any, float] | None]:
+        """Stage output source of the Python event-driven loop.
+
+        Schedules the shared source primitives (``_output_open``,
+        ``_output_survey``, ``_output_reconcile``, ``_output_wait`` and
+        ``_output_close``): one reader task per available LLM stage replica and
+        one poller task per diffusion stage feed a single dispatch queue.
+        Yields ``(kind, stage_id, replica_id, payload, dispatch_wait_ms)`` per
+        dispatched item, with kind ``llm``, ``diffusion`` or ``error``, and
+        ``None`` when a wait times out without one. Sending a truthy value
+        reconciles the readers before the next wait. The source ends on
+        shutdown; closing it cancels and awaits every task it started. The
+        native output driver schedules the same primitives from Rust.
+        """
+        next_reconcile = self._output_open() + _ORCH_READER_RECONCILE_INTERVAL_S
+        try:
+            self._output_reconcile(*self._plan_output_readers(), announce=True)
+            while not self._shutdown_event.is_set():
+                now, shutdown, reconcile, event = await self._output_wait(next_reconcile)
+                if shutdown:
+                    return
+                # Reconcile on a wall-clock schedule, not only when the queue
+                # goes idle: under continuous traffic `asyncio.wait` returns on
+                # every output and a timeout-only reconcile would never fire,
+                # so a replica that registers at runtime would never get a
+                # reader and its outputs would never drain.
+                if reconcile or now >= next_reconcile:
+                    next_reconcile = now + _ORCH_READER_RECONCILE_INTERVAL_S
+                    self._output_reconcile(*self._plan_output_readers())
+                if event is None:
+                    if not reconcile and (yield None):
+                        self._output_reconcile(*self._plan_output_readers())
+                    continue
+                if (yield event):
+                    self._output_reconcile(*self._plan_output_readers())
+        finally:
+            await self._output_close()
+
+    _events_queue: asyncio.Queue[tuple[float, str, int, int, Any]] | None = None
+
+    def _output_open(self) -> float:
+        """Start the stage output source and return the monotonic time.
+
+        Creates the dispatch queue, the shutdown and membership wake-up waits,
+        and installs the membership listener: replica attach, detach and
+        eviction wake the next ``_output_wait`` so the scheduler reconciles
+        without waiting for its periodic tick. The listener is thread-safe so a
+        pool mutated off the orchestrator loop still wakes it.
+        """
+        loop = asyncio.get_running_loop()
+        wake_event = asyncio.Event()
+
+        def _wake_reconcile() -> None:
+            loop.call_soon_threadsafe(wake_event.set)
+
+        self._events_queue = asyncio.Queue()
+        self._events_readers: dict[tuple[int, int], tuple[asyncio.Task, Any]] = {}
+        self._events_pollers: dict[int, asyncio.Task] = {}
+        self._events_reaped: list[asyncio.Task] = []
+        self._events_get: asyncio.Task | None = None
+        self._events_wake_event = wake_event
+        self._events_wake = _wake_reconcile
+        self._events_shutdown_wait = asyncio.create_task(self._shutdown_event.wait(), name="orch-shutdown-wait")
+        self._events_reconcile_wait = asyncio.create_task(wake_event.wait(), name="orch-reconcile-wait")
+        for pool in self.stage_pools:
+            pool.membership_listener = _wake_reconcile
+        return _time.monotonic()
+
+    def _output_survey(
+        self,
+    ) -> tuple[
+        list[tuple[str | None, list[tuple[int, int | None]]]], list[tuple[int, int, int, bool]], list[tuple[int, bool]]
+    ]:
+        """Snapshot what the reader plan depends on.
+
+        Returns ``(stages, readers, pollers)``: per stage its kind (``None``
+        while no replica is live, ``diffusion`` or ``llm``) and, for LLM
+        stages, ``(replica_id, client identity or None)`` of each available
+        replica; ``(stage_id, replica_id, client identity, done)`` per reader;
+        ``(stage_id, done)`` per diffusion poller. A reader holds its client,
+        so a client identity stays unique while the reader exists.
+        """
+        stages: list[tuple[str | None, list[tuple[int, int | None]]]] = []
+        for stage_id in range(self.num_stages):
+            pool = self.stage_pools[stage_id]
+            stage_type = pool.stage_type
+            if stage_type is None or stage_type == "diffusion":
+                stages.append((stage_type, []))
+                continue
+            replicas = []
+            for replica_id in pool.available_replica_ids():
+                client = pool.clients[replica_id]
+                replicas.append((replica_id, None if client is None else id(client)))
+            stages.append(("llm", replicas))
+        readers = [(key[0], key[1], id(client), task.done()) for key, (task, client) in self._events_readers.items()]
+        pollers = [(stage_id, task.done()) for stage_id, task in self._events_pollers.items()]
+        return stages, readers, pollers
+
+    def _plan_output_readers(
+        self,
+    ) -> tuple[list[tuple[int, int]], list[tuple[int, int]], list[int], list[int]]:
+        """Python reader plan over ``_output_survey()``, as ``_output_reconcile`` arguments.
+
+        Walks ``available_replica_ids()`` for parity with the legacy loop, so a
+        replica evicted by ``_handle_dead_replica`` (or marked unavailable by
+        membership) stops being read. Diffusion pollers are planned here rather
+        than spawned once at startup: a stage whose first replica registers at
+        runtime only gets its poller once it reports a stage type. A reader
+        that exited already queued its failure, so it is left alone until the
+        dispatcher evicts the replica; a reader of a swapped client is replaced.
+        """
+        stages, readers, pollers = self._output_survey()
+        running = {(stage_id, replica_id): (client, done) for stage_id, replica_id, client, done in readers}
+        poller_done = dict(pollers)
+        retire: list[tuple[int, int]] = []
+        start: list[tuple[int, int]] = []
+        start_pollers: list[int] = []
+        live: set[tuple[int, int]] = set()
+        live_pools: set[int] = set()
+        for stage_id, (stage_type, replicas) in enumerate(stages):
+            if stage_type is None:
+                continue
+            if stage_type == "diffusion":
+                live_pools.add(stage_id)
+                if poller_done.get(stage_id, True):
+                    start_pollers.append(stage_id)
+                continue
+            for replica_id, client in replicas:
+                if client is None:
+                    continue
+                key = (stage_id, replica_id)
+                live.add(key)
+                existing = running.get(key)
+                if existing is None:
+                    start.append(key)
+                elif not existing[1] and existing[0] != client:
+                    retire.append(key)
+                    start.append(key)
+        retire.extend(key for key in running if key not in live)
+        retire_pollers = [stage_id for stage_id in poller_done if stage_id not in live_pools]
+        return retire, start, retire_pollers, start_pollers
+
+    def _output_reconcile(
+        self,
+        retire_readers: list[tuple[int, int]],
+        start_readers: list[tuple[int, int]],
+        retire_pollers: list[int],
+        start_pollers: list[int],
+        announce: bool = False,
+    ) -> None:
+        """Retire, then start, the planned LLM replica readers and diffusion pollers.
+
+        Retired tasks are cancelled now and awaited by ``_output_close``.
+        """
+        queue = self._events_queue
+        assert queue is not None
+        for stage_id, replica_id in retire_readers:
+            task, _ = self._events_readers.pop((stage_id, replica_id))
+            task.cancel()
+            self._events_reaped.append(task)
+        for stage_id, replica_id in start_readers:
+            client = self.stage_pools[stage_id].clients[replica_id]
+            self._events_readers[(stage_id, replica_id)] = (
+                asyncio.create_task(
+                    self._output_llm_reader(queue, stage_id, replica_id, client),
+                    name=f"orch-reader-s{stage_id}r{replica_id}",
+                ),
+                client,
+            )
+        for stage_id in retire_pollers:
+            task = self._events_pollers.pop(stage_id)
+            task.cancel()
+            self._events_reaped.append(task)
+        for stage_id in start_pollers:
+            self._events_pollers[stage_id] = asyncio.create_task(
+                self._output_diffusion_poller(queue, stage_id),
+                name=f"orch-diffusion-poller-s{stage_id}",
+            )
+        if announce:
+            logger.info(
+                "[Orchestrator] Event-driven orchestration loop enabled (%s): "
+                "%d LLM replica readers, %d diffusion pollers",
+                _EVENT_DRIVEN_ORCH_ENV,
+                len(self._events_readers),
+                len(self._events_pollers),
+            )
+
+    def _stamp_delivery(self, payload: Any) -> Any:
+        registry = self._native_registry
+        return payload if registry is None else (registry.sequence(), payload)
+
+    def _superseded(self, request_id: str | None) -> bool:
+        sequence = self._output_sequence
+        return (
+            sequence is not None and request_id is not None and self._native_registry.superseded(request_id, sequence)
+        )
+
+    async def _output_wait(self, deadline: float) -> tuple[float, bool, bool, tuple[str, int, int, Any, float] | None]:
+        """Wait once for a ready item, shutdown or a membership wake-up, until the monotonic ``deadline``.
+
+        Returns ``(now, shutdown, reconcile, event)``. A fired wake-up is
+        re-armed; a ready item is dequeued as ``(kind, stage_id, replica_id,
+        payload, dispatch_wait_ms)``, otherwise ``event`` is ``None``.
+        """
+        queue = self._events_queue
+        assert queue is not None
+        get = self._events_get
+        if get is None:
+            get = self._events_get = asyncio.create_task(queue.get(), name="orch-dispatch-get")
+        shutdown_wait = self._events_shutdown_wait
+        reconcile_wait = self._events_reconcile_wait
+        done, _ = await asyncio.wait(
+            {get, shutdown_wait, reconcile_wait},
+            timeout=max(0.0, deadline - _time.monotonic()),
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        now = _time.monotonic()
+        reconcile = reconcile_wait in done
+        if reconcile:
+            self._events_wake_event.clear()
+            self._events_reconcile_wait = asyncio.create_task(
+                self._events_wake_event.wait(), name="orch-reconcile-wait"
+            )
+        event = None
+        if get in done:
+            self._events_get = None
+            enqueued_at, kind, stage_id, replica_id, payload = get.result()
+            dispatch_wait_ms = max((_time.perf_counter() - enqueued_at) * 1000.0, 0.0)
+            # Record the queue after dequeue so the gauge reflects work
+            # still waiting for dispatch rather than producer-side depth.
+            self._orch_monitor.set_dispatch_queue_size(queue.qsize())
+            registry = self._native_registry
+            if registry is not None and kind != "error":
+                self._output_sequence, payload = payload
+                if kind == "diffusion" and self._superseded(getattr(payload, "request_id", None)):
+                    return now, shutdown_wait in done, reconcile, None
+            event = (kind, stage_id, replica_id, payload, dispatch_wait_ms)
+        return now, shutdown_wait in done, reconcile, event
+
+    async def _output_close(self) -> None:
+        """Detach the membership listener, then cancel and await every source task, retired ones included."""
+        if self._events_queue is None:
+            return
+        self._events_queue = None
+        for pool in self.stage_pools:
+            if pool.membership_listener is self._events_wake:
+                pool.membership_listener = None
+        tasks = [
+            self._events_shutdown_wait,
+            self._events_reconcile_wait,
+            *(task for task, _ in self._events_readers.values()),
+            *self._events_pollers.values(),
+            *self._events_reaped,
+        ]
+        if self._events_get is not None:
+            tasks.append(self._events_get)
+        self._events_readers.clear()
+        self._events_pollers.clear()
+        self._events_reaped.clear()
+        self._events_get = None
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+    async def _output_llm_reader(
+        self, queue: asyncio.Queue[tuple[float, str, int, int, Any]], stage_id: int, replica_id: int, client: Any
+    ) -> None:
+        """Feed one LLM replica's raw outputs, then its failure, to the dispatch queue."""
+        try:
+            pool = self.stage_pools[stage_id]
+            while not self._shutdown_event.is_set():
+                # Read through the pool so this loop shares the legacy
+                # poll's keep/drop rule and MR V2 payload rehydration. Only
+                # a fully empty batch comes back as None. A poll-style
+                # client returns one instead of blocking, so keep the
+                # legacy 1 ms cadence for those; a blocking client only
+                # lands here rarely, where 1 ms is irrelevant.
+                raw_outputs = await pool.read_llm_raw_output(client)
+                if raw_outputs is None:
+                    await asyncio.sleep(0.001)
+                    continue
+                await queue.put((_time.perf_counter(), "llm", stage_id, replica_id, self._stamp_delivery(raw_outputs)))
+                self._orch_monitor.set_dispatch_queue_size(queue.qsize())
+        except asyncio.CancelledError:
+            raise
+        except BaseException as e:  # noqa: BLE001 - routed to the dispatcher
+            await queue.put((_time.perf_counter(), "error", stage_id, replica_id, e))
+
+    async def _output_diffusion_poller(
+        self, queue: asyncio.Queue[tuple[float, str, int, int, Any]], stage_id: int
+    ) -> None:
+        """Feed one diffusion stage's outputs, keeping its nowait-poll contract, to the dispatch queue."""
+        pool = self.stage_pools[stage_id]
+        try:
+            while not self._shutdown_event.is_set():
+                got = False
+                for replica_id in pool.available_replica_ids():
+                    try:
+                        output = pool.poll_diffusion_output(replica_id)
+                    except EngineDeadError as e:
+                        await queue.put((_time.perf_counter(), "error", stage_id, replica_id, e))
+                        continue
+                    if output is None:
+                        continue
+                    await queue.put(
+                        (_time.perf_counter(), "diffusion", stage_id, replica_id, self._stamp_delivery(output))
+                    )
+                    self._orch_monitor.set_dispatch_queue_size(queue.qsize())
+                    got = True
+                await asyncio.sleep(0 if got else 0.001)
+        except asyncio.CancelledError:
+            raise
+        except BaseException as e:  # noqa: BLE001 - routed to the dispatcher
+            await queue.put((_time.perf_counter(), "error", stage_id, -1, e))
 
     async def _route_capture_step(self, stage_id: int, eco: Any, req_state: Any, segment_finished: bool) -> None:
         """Hand one step's action-capture payload to the request's session.
@@ -2000,6 +2173,8 @@ class OrchestratorBase:
     async def _handle_processed_outputs(self, stage_id: int, replica_id: int, outputs: list[Any]) -> None:
         """Route processed stage outputs produced by one stage poll."""
         for output in outputs:
+            if self._superseded(output.request_id):
+                continue
             req_state = self.request_states.get(output.request_id)
             if req_state is None:
                 logger.warning(
@@ -2509,12 +2684,52 @@ class OrchestratorBase:
 
     # ---- Shared helpers ----
 
+    async def _await_native_abort(self, *request_ids: str) -> None:
+        """Wait until no native abort cleanup still holds any of ``request_ids``.
+
+        ``_cleanup_request_ids`` latches every id it aborts under the native
+        registry until the stage pools return, because the pools commit their
+        output-processor state by external request id after the abort RPC.
+        Admitting the same id earlier would let that commit drop the new
+        registration's processor mappings. Cancelling a waiter leaves
+        the latches untouched.
+        """
+        latches = self._native_abort_latches
+        while latches:
+            pending = [latch for rid in request_ids for latch in latches.get(rid, ())]
+            if not pending:
+                return
+            await asyncio.wait(pending)
+
     def _discard_shared_requests(self, request_ids: list[str]) -> None:
         """Drop unsubmitted shared requests and their frontend-owned artifacts."""
         if self._shared_requests is not None:
             for message in self._shared_requests.discard(request_ids):
                 if isinstance(message, StageSubmissionMessage):
                     cleanup_request_artifact_dirs(message.request_artifact_dirs or [])
+
+    def _finish_request_state(
+        self,
+        state: OrchestratorRequestState,
+        status: str,
+        trace_error: str | None = None,
+        replacement: OrchestratorRequestState | None = None,
+    ) -> None:
+        """Finalize only resources owned by this registration, even if the ID is already reused."""
+        trace = state.trace
+        if trace is not None and (replacement is None or replacement.trace is not trace):
+            for name, duration in state.pipeline_timings.items():
+                trace.span.set_attribute(f"omni.pipeline.{name}", duration)
+            if trace_error is not None:
+                trace.fail(trace_error)
+            trace.end(status)
+            state.trace = None
+        dirs: set[str] = getattr(state, "request_artifact_dirs", set())
+        if dirs:
+            cleanup_request_artifact_dirs(set(dirs).difference(getattr(replacement, "request_artifact_dirs", ())))
+        if state.running_counter_registered and self._running_counter is not None:
+            self._running_counter.decrement()
+            state.running_counter_registered = False
 
     async def _cleanup_request_ids(
         self,
@@ -2536,6 +2751,14 @@ class OrchestratorBase:
         ``release_owners`` asks the subclass to also release any session that
         owns these requests (error paths pass True); the base ignores it.
 
+        With the native request registry, each id joins the batch with its
+        registry generation and state. An id whose registration is replaced or
+        retired across an await is dropped from the batch: its bindings,
+        transfer resources, KV params, tracker, shared slot and the
+        replacement state stay untouched, and only the superseded state's
+        running-counter slot is released. Unregistered ids keep the legacy
+        cleanup while they stay unregistered.
+
         Returns:
             Final-stage AR abort ``OutputMessage`` list when ``abort=True``;
             otherwise an empty list.
@@ -2544,6 +2767,22 @@ class OrchestratorBase:
             return []
 
         self._discard_shared_requests(request_ids)
+        registry = getattr(self, "_native_registry", None)
+        generations: dict[str, int | None] = {}
+        states: dict[str, Any] = {}
+
+        def capture(ids: list[str]) -> None:
+            if registry is not None:
+                for rid in ids:
+                    if rid not in generations:
+                        generations[rid] = registry.generation(rid)
+                        states[rid] = registry.get(rid)
+
+        def current(ids: list[str]) -> list[str]:
+            if registry is None:
+                return ids
+            return [rid for rid in ids if registry.generation(rid) == generations.get(rid)]
+
         policy = self._native_graph_cls
         if policy is not None:
             cleanup_ids, orphaned_pairs = policy.plan_cleanup(
@@ -2562,7 +2801,10 @@ class OrchestratorBase:
                 pid = self._cfg_tracker.get_parent_id(rid)
                 if pid is not None and pid not in batch and not self._cfg_tracker.is_companion_done(rid):
                     orphaned_parents.setdefault(pid, rid)
+        capture([*cleanup_ids, *orphaned_parents])
         for pid, cid in orphaned_parents.items():
+            if not current([pid]):
+                continue
             parent_state = self.request_states.get(pid)
             if parent_state is not None and parent_state.trace is not None:
                 parent_state.trace.fail("cfg_companion_lost")
@@ -2576,6 +2818,7 @@ class OrchestratorBase:
             )
             batch.add(pid)
             cleanup_ids.append(pid)
+        cleanup_ids = current(cleanup_ids)
         if policy is not None:
             cleanup_ids = policy.extend_cleanup_ids(
                 cleanup_ids, [self._cfg_tracker.cleanup_parent(rid) for rid in cleanup_ids]
@@ -2586,25 +2829,46 @@ class OrchestratorBase:
                     if cid not in batch:
                         batch.add(cid)
                         cleanup_ids.append(cid)
+        capture(cleanup_ids)
         abort_outputs: list[OutputMessage] = []
         if abort:
-            abort_outputs = await self._abort_request_ids(cleanup_ids)
+            if registry is None:
+                abort_outputs = await self._abort_request_ids(cleanup_ids)
+            else:
+                latches = getattr(self, "_native_abort_latches", None)
+                latch: asyncio.Future[None] | None = None
+                if latches is not None:
+                    latch = asyncio.get_running_loop().create_future()
+                    for rid in cleanup_ids:
+                        latches.setdefault(rid, []).append(latch)
+                try:
+                    abort_outputs = await self._abort_request_ids(cleanup_ids, generations)
+                finally:
+                    if latches is not None and latch is not None:
+                        latch.set_result(None)
+                        for rid in cleanup_ids:
+                            held = latches.get(rid)
+                            if held is not None:
+                                held[:] = [other for other in held if other is not latch]
+                                if not held:
+                                    del latches[rid]
+        cleanup_ids = current(cleanup_ids)
         self._release_request_bindings(cleanup_ids)
         self._release_stage_transfer_resources(cleanup_ids)
         for request_id in cleanup_ids:
             self._pd_kv_params.pop(request_id, None)
-            req_state = self.request_states.pop(request_id, None)
+            if registry is None:
+                req_state = self.request_states.pop(request_id, None)
+            else:
+                req_state = registry.retire(request_id, generations[request_id])
             if req_state is not None:
-                if req_state.trace is not None:
-                    for name, duration in req_state.pipeline_timings.items():
-                        req_state.trace.span.set_attribute(f"omni.pipeline.{name}", duration)
-                    if trace_error is not None:
-                        req_state.trace.fail(trace_error)
-                    req_state.trace.end("cancelled" if abort else "success")
-                cleanup_request_artifact_dirs(getattr(req_state, "request_artifact_dirs", set()))
-            if req_state is not None and req_state.running_counter_registered and self._running_counter is not None:
-                self._running_counter.decrement()
-                req_state.running_counter_registered = False
+                self._finish_request_state(req_state, "cancelled" if abort else "success", trace_error)
+        retired = set(cleanup_ids)
+        for request_id, state in states.items():
+            if state is not None and request_id not in retired:
+                replacement = self.request_states.get(request_id)
+                if replacement is not state:
+                    self._finish_request_state(state, "cancelled", trace_error, replacement)
         if self._shared_requests is not None:
             self._shared_requests.finish(cleanup_ids, aborted=abort or trace_error is not None)
         return abort_outputs
@@ -2760,6 +3024,8 @@ class OrchestratorBase:
         pool = self.stage_pools[stage_id]
 
         for request_id in request_ids:
+            if self._superseded(request_id):
+                continue
             req_state = self.request_states.get(request_id)
             if req_state is None:
                 continue
@@ -3579,6 +3845,8 @@ class OrchestratorBase:
                 continue
 
             req_id = raw_output.request_id
+            if self._superseded(req_id):
+                continue
             req_state = self.request_states.get(req_id)
             if req_state is None:
                 continue
@@ -4655,6 +4923,13 @@ class OrchestratorBase:
 class Orchestrator(OrchestratorBase):
     """Turn-based orchestrator: admits ``add_request`` / streaming / companion / interaction messages."""
 
+    def __new__(cls, *args: Any, **kwargs: Any) -> Orchestrator:
+        if cls is Orchestrator and native_control() is not None:
+            from vllm_omni.engine._native_orchestrator import RustOrchestrator
+
+            return object.__new__(RustOrchestrator)
+        return object.__new__(cls)
+
     def _background_tasks(self) -> list[Coroutine[Any, Any, None]]:
         return [*super()._background_tasks(), self._interaction_worker()]
 
@@ -4687,45 +4962,49 @@ class Orchestrator(OrchestratorBase):
         elif msg_type == "streaming_update":
             await self._handle_streaming_update(cast(StageSubmissionMessage, msg))
         elif msg_type == "append_text":
-            append = cast(TextInputUpdate, msg)
-            state = self.request_states.get(append.request_id)
-            if state is None:
-                await self.output_async_queue.put(
-                    ErrorMessage(
-                        request_id=append.request_id,
-                        error="No active request for text input append",
-                        fatal=False,
-                        status_code=400,
-                    )
-                )
-            else:
-                await self._dispatch_or_fail_request(
-                    lambda: self.stage_pools[state.entry_stage_id].append_text(append),
-                    req_id=state.request_id,
-                    stage_id=state.entry_stage_id,
-                    operation="append_text",
-                )
+            await self._handle_append_text(cast(TextInputUpdate, msg))
         elif msg_type == "add_companion_request":
             await self._handle_add_companion(cast(AddCompanionRequestMessage, msg))
         elif msg_type == "interaction":
-            interaction = cast(InteractionMessage, msg)
-            try:
-                self._interaction_queue.put_nowait(interaction)
-            except asyncio.QueueFull:
-                # This is a request-scoped failure: terminate the overloaded
-                # stream rather than silently dropping camera commands. No
-                # event_id: an event-scoped rejection would keep the stream.
-                await self.output_async_queue.put(
-                    ErrorMessage(
-                        error="Too many pending interactions",
-                        fatal=False,
-                        request_id=interaction.request_id,
-                        stage_id=0,
-                    )
-                )
+            await self._enqueue_interaction(cast(InteractionMessage, msg))
         else:
             return False
         return True
+
+    async def _handle_append_text(self, append: TextInputUpdate) -> None:
+        state = self.request_states.get(append.request_id)
+        if state is None:
+            await self.output_async_queue.put(
+                ErrorMessage(
+                    request_id=append.request_id,
+                    error="No active request for text input append",
+                    fatal=False,
+                    status_code=400,
+                )
+            )
+        else:
+            await self._dispatch_or_fail_request(
+                lambda: self.stage_pools[state.entry_stage_id].append_text(append),
+                req_id=state.request_id,
+                stage_id=state.entry_stage_id,
+                operation="append_text",
+            )
+
+    async def _enqueue_interaction(self, interaction: InteractionMessage) -> None:
+        try:
+            self._interaction_queue.put_nowait(interaction)
+        except asyncio.QueueFull:
+            # This is a request-scoped failure: terminate the overloaded
+            # stream rather than silently dropping camera commands. No
+            # event_id: an event-scoped rejection would keep the stream.
+            await self.output_async_queue.put(
+                ErrorMessage(
+                    error="Too many pending interactions",
+                    fatal=False,
+                    request_id=interaction.request_id,
+                    stage_id=0,
+                )
+            )
 
     async def _fail_if_cannot_submit(self, req_id: str, stage_id: int, *, is_run_request: bool) -> bool:
         """Fail the request if it can't be submitted to `stage_id`; return whether it failed."""
@@ -4745,6 +5024,8 @@ class Orchestrator(OrchestratorBase):
     async def _handle_next_stage_input(self, msg: NextStageInputMessage) -> None:
         """Submit a next stage input returned by an earlier request as a new request at its receiver stage."""
         req_id = msg.request_id
+        if getattr(self, "_native_abort_latches", None):
+            await self._await_native_abort(req_id)
         receiver_stage_id = msg.receiver_stage_id
         try:
             msg.ensure_valid([metadata.stage_type for metadata in self.stage_metadata])
@@ -4878,6 +5159,8 @@ class Orchestrator(OrchestratorBase):
         """Handle an add_request message from the main thread."""
         stage_id = msg.entry_stage_id
         request_id = msg.request_id
+        if getattr(self, "_native_abort_latches", None):
+            await self._await_native_abort(request_id)
         prompt = msg.prompt
         original_prompt = msg.original_prompt
         sampling_params_list = msg.sampling_params_list
@@ -5169,6 +5452,8 @@ class Orchestrator(OrchestratorBase):
         """Handle an add_companion_request message: submit companion to stage 0."""
         companion_id = msg.companion_id
         parent_id = msg.parent_id
+        if getattr(self, "_native_abort_latches", None):
+            await self._await_native_abort(companion_id, parent_id)
         role = msg.role
         companion_prompt = msg.prompt
         sampling_params_list = msg.sampling_params_list

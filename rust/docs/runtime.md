@@ -22,16 +22,36 @@ owner. The adapter never retries a partially executed action in another backend.
 
 | Setting | Rust responsibility | Existing Python responsibility |
 | --- | --- | --- |
-| `OMNI_CONTROL_BACKEND` | Decide admission, continuation, affected requests on replica loss, next stage, prewarm, output delivery, streaming forwards, completion, abort and cleanup. On duplex requests, select session routing, segment handling, partial forwards and retirement actions. | Run the event loop, retain request and session objects, invoke the model plugin, build stage inputs, submit work, handle RPCs and execute queue and cleanup effects. |
+| `OMNI_CONTROL_BACKEND` | Drive the request queue, output polling or reader reconciliation, request registration and stage progress. Decide admission, continuation, affected requests on replica loss, next stage, prewarm, output delivery, streaming forwards, completion, abort and cleanup. On duplex requests, select session routing, segment handling, partial forwards and retirement actions. | Host asyncio tasks, retain payloads and session actors, invoke the model plugin, build stage inputs, submit work, handle RPCs and execute queue and cleanup effects. |
 | `OMNI_WIRE_BACKEND` | Project `ReplicaEvent` and `ReplicaList` to and from the wire fields, including defaults, conversions and nested `ReplicaInfo`. | Use the same JSON encoder and decoder, ZMQ sockets, membership logic, heartbeat timers and Python dataclasses. |
 
-The shared Rust crates have no Python dependency. The separate
-`rust/python` workspace contains the ABI adapter. It reads the current state
-when making a decision. A session runner remains the single owner of its
-epoch and model state. No second session registry, replica selector or
-persistent copy of a tensor is created. The public engine classes, event and
-polling loops and their method contracts remain Python APIs. This is an
-incremental integration, with no standalone Rust event loop.
+## Scheduler boundary
+
+The `omni-orchestrator` crate has no Python dependency. Its request and
+output state machines each issue an effect and consume a reply. The native
+host in `rust/python` drives the two machines on the engine's asyncio loop.
+It passes exceptions and cancellation back through the active awaitable.
+Both modes use existing queues, stage pools and output processors. The
+event-driven scheduler compares live replicas with running readers and
+decides when to reconcile, dispatch or stop. The polling scheduler chooses
+the next stage and replica. Shared-weight admissions use the same native
+message dispatcher.
+
+The Rust registry keeps the Python request payload and exposes views of
+stage progress. A registration generation distinguishes retries using the
+same ID. The dispatcher stamps batches as they enter its queue and filters
+results superseded there. An in-flight abort holds readmission of that ID
+until stage cleanup returns. Other IDs and shutdown can proceed. A duplex
+fence also identifies the session epoch. The session runner still owns
+model state and epoch changes. The adapter does not copy tensors or start
+a second session manager.
+
+This replaces the Python scheduling loops within the Python engine. It
+still uses Python methods for stage I/O, input construction, output and
+cleanup effects, and session callbacks. It does not provide a standalone
+inference server. Registration generations are local to the scheduler.
+A worker result first observed after ID reuse needs a worker-side fence
+or a unique internal ID to distinguish it from the new registration.
 
 The live schema follows the Python peers' existing tolerance for omitted or
 coerced fields. The stricter offline snapshot validator is still used for
@@ -43,15 +63,19 @@ between peers.
 ## Checking for regressions
 
 ```bash
+cargo test --locked --manifest-path rust/Cargo.toml -p omni-orchestrator --test native_runtime
 rust/scripts/check-native.sh
 rust/scripts/check-native.sh --integration
 ```
 
-The first command checks the adapter and runs extension tests with pytest and
-pyzmq. The second also needs vLLM and the project test dependencies. It runs
+The first command runs both schedulers with in-memory ports and no Python.
+The second checks the adapter and runs extension tests with pytest and
+pyzmq. The third also needs vLLM and the project test dependencies. It runs
 the upstream orchestrator and coordinator tests for all four settings,
 including the legacy polling and event-driven loops. Integration cases compare
 three-stage inputs and terminal outputs, cancellation followed by late duplex
-output, and live mixed Python and native schema peers. Run
+output, same-ID retries and live mixed Python and native schema peers.
+The native queue tests disable the Python schedulers and exercise both
+turn-based and duplex traffic. Run
 `rust/scripts/check.sh` separately for pure Rust and pinned replay checks as
 described in the [workspace instructions](../README.md).

@@ -5,8 +5,7 @@
 //!
 //! Request state is read from the caller's `OrchestratorRequestState` per call;
 //! no state is retained between calls and no payloads cross the boundary.
-
-use std::collections::BTreeSet;
+//! Stage sets of a registered state are read from its Rust-owned progress.
 
 use omni_orchestrator::graph::{
     self, CleanupMember, ForwardCheck, OutputPlan, RequestProgress, StageGraph, StageId,
@@ -16,27 +15,19 @@ use pyo3::exceptions::PyValueError;
 use pyo3::intern;
 use pyo3::prelude::*;
 
+use crate::progress::stage_ids;
+
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<GraphPolicy>()?;
     m.add_class::<GraphOutputPlan>()?;
     Ok(())
 }
 
-fn stage_set(value: &Bound<'_, PyAny>) -> PyResult<BTreeSet<StageId>> {
-    if value.is_none() {
-        return Ok(BTreeSet::new());
-    }
-    value
-        .try_iter()?
-        .map(|item| item?.extract::<StageId>())
-        .collect()
-}
-
 fn final_targets(state: &Bound<'_, PyAny>) -> PyResult<RequestProgress> {
     let py = state.py();
     Ok(RequestProgress {
         final_stage_id: state.getattr(intern!(py, "final_stage_id"))?.extract()?,
-        final_output_stage_ids: stage_set(&state.getattr(intern!(py, "final_output_stage_ids"))?)?,
+        final_output_stage_ids: stage_ids(&state.getattr(intern!(py, "final_output_stage_ids"))?)?,
         ..RequestProgress::default()
     })
 }
@@ -59,11 +50,11 @@ fn progress(state: &Bound<'_, PyAny>) -> PyResult<RequestProgress> {
     Ok(RequestProgress {
         final_stage_id: targets.final_stage_id,
         final_output_stage_ids: targets.final_output_stage_ids,
-        finished_final_output_stage_ids: stage_set(
+        finished_final_output_stage_ids: stage_ids(
             &state.getattr(intern!(py, "finished_final_output_stage_ids"))?,
         )?,
-        finished_stage_ids: stage_set(&state.getattr(intern!(py, "finished_stage_ids"))?)?,
-        submitted_stage_ids: stage_set(&state.getattr(intern!(py, "stage_submit_ts"))?)?,
+        finished_stage_ids: stage_ids(&state.getattr(intern!(py, "finished_stage_ids"))?)?,
+        submitted_stage_ids: stage_ids(&state.getattr(intern!(py, "stage_submit_ts"))?)?,
         skip_legacy_stage_forward: state
             .getattr(intern!(py, "skip_legacy_stage_forward"))?
             .is_truthy()?,

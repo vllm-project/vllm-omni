@@ -34,6 +34,8 @@ DRIVERS = (
     "_apply_raw_terminal_stage_finish",
     "_abort_request_ids",
     "_cleanup_request_ids",
+    "_finish_request_state",
+    "_superseded",
     "_native_graph_policy",
     "_resolve_next_stage_id",
     "_next_stage_already_submitted",
@@ -266,6 +268,7 @@ class Orchestrator:
     """``OrchestratorBase`` routing drivers over logged hooks and I/O."""
 
     _native_graph_cls: Any = None
+    _output_sequence = None
     _native_graph: Any = None
     _shared_requests: Any = None
     _running_counter: Any = None

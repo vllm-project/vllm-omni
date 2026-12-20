@@ -17,7 +17,7 @@ def _backend(key: str) -> ModuleType | None:
         module = import_module("_omni_control")
     except ImportError as exc:
         raise RuntimeError(f"{key}=rust requires the optional _omni_control extension") from exc
-    if getattr(module, "API_VERSION", None) != 1:
+    if getattr(module, "API_VERSION", None) != 2:
         raise RuntimeError("Incompatible _omni_control extension. Rebuild it from this checkout.")
     return module
 

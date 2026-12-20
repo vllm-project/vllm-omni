@@ -11,6 +11,7 @@ name = "_omni_control"
 crate-type = ["cdylib"]
 
 [dependencies]
+indexmap = "2"
 omni-orchestrator = { path = "../rust-frontend/crates/omni-orchestrator" }
 omni-wire-schema = { path = "../rust-common/crates/omni-wire-schema" }
 pyo3 = { version = "0.27", features = ["extension-module", "abi3-py310"] }

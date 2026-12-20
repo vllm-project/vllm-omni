@@ -334,6 +334,7 @@ OrchestratorBase = up.extract_methods(
         "_release_stage_transfer_resources",
     ],
     ORCH_NS,
+    optional=("_finish_request_state",),
 )
 
 
