@@ -41,7 +41,7 @@ def test_bf16_transfer_keeps_incompressible_blocks_raw():
     assert pack_bf16(alternating.view(torch.bfloat16), pin_memory=False) is None
 
 
-@hardware_test(res={"cuda": "L4"}, num_cards=1)
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
 def test_cuda_bf16_transfer_restores_exact_bits():
     weights = _test_weights(4 * 8192 + 17)
     packed = pack_bf16(weights)

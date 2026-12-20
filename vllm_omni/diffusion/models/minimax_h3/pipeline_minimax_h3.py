@@ -69,6 +69,7 @@ from vllm_omni.diffusion.offloader.config import (
     DIT_COMPONENT,
     TEXT_ENCODER_COMPONENT,
     OffloadStrategy,
+    ResolvedOffload,
     offload_enabled,
     offload_streams_blocks,
     resolve_offload,
@@ -76,6 +77,7 @@ from vllm_omni.diffusion.offloader.config import (
     should_offload_component,
 )
 from vllm_omni.diffusion.offloader.module_collector import ModuleDiscovery
+from vllm_omni.diffusion.offloader.offload_plan import BackingKind
 from vllm_omni.diffusion.profiler.diffusion_pipeline_profiler import (
     DiffusionPipelineProfilerMixin,
     _sync_if_useful,
@@ -892,6 +894,8 @@ class MiniMaxH3Pipeline(
         encoder_component_types={"text_encoder": TEXT_ENCODER_COMPONENT},
         encoder_block_attrs={"text_encoder": ("vision.blocks", "text_model.layers")},
         on_demand_component_paths=frozenset({"text_encoder", "video_vae", "audio_vae"}),
+        one_shot_component_paths=frozenset({TEXT_ENCODER_COMPONENT}),
+        component_backing={TEXT_ENCODER_COMPONENT: BackingKind.CHECKPOINT_MMAP},
     )
     _PROFILER_TARGETS: ClassVar[list[str]] = [
         "encode_prompt",
@@ -1373,14 +1377,23 @@ class MiniMaxH3Pipeline(
                 "MiniMax H3 does not support local text encoding with external media conditioning; "
                 "set text_encoder=false or enable vae_encoder"
             )
+        if file_backed:
+            self._adopt_file_backed_offload(
+                od_config,
+                load_transformer=od_config.model_loaded.get("transformer", True),
+                load_text_encoder=self.load_text_encoder,
+            )
         self._encoder_modules = ["text_encoder"] if self.load_text_encoder else []
         self._PROFILER_TARGETS = list(type(self)._PROFILER_TARGETS)
         encoder_block_attrs = dict(self._offload_plan.encoder_block_attrs)
-        if not self.load_text_encoder:
-            encoder_block_attrs.pop("text_encoder", None)
+        one_shot_component_paths = set(self._offload_plan.one_shot_component_paths)
+        component_backing = dict(self._offload_plan.component_backing)
         on_demand_component_paths = set(self._offload_plan.on_demand_component_paths)
         if not self.load_text_encoder:
-            on_demand_component_paths.discard("text_encoder")
+            encoder_block_attrs.pop("text_encoder", None)
+            one_shot_component_paths.discard(TEXT_ENCODER_COMPONENT)
+            component_backing.pop(TEXT_ENCODER_COMPONENT, None)
+            on_demand_component_paths.discard(TEXT_ENCODER_COMPONENT)
         if not self.load_vae_decoder:
             on_demand_component_paths.difference_update(("video_vae", "audio_vae"))
             self._vae_modules = []
@@ -1393,6 +1406,8 @@ class MiniMaxH3Pipeline(
             self._offload_plan,
             encoder_block_attrs=encoder_block_attrs,
             on_demand_component_paths=frozenset(on_demand_component_paths),
+            one_shot_component_paths=frozenset(one_shot_component_paths),
+            component_backing=component_backing,
         )
         if not self.load_text_encoder:
             self._PROFILER_TARGETS.remove("encode_prompt")
@@ -1698,6 +1713,8 @@ class MiniMaxH3Pipeline(
             # ever fills or reads.
             self.transformer.enable_vsa_gates()
 
+        self._configure_enrc_partitions(od_config, transformer_quant_config)
+
         self._configure_adaln_sidecar(
             self.transformer,
             "minimax_h3_adaln_cache_path",
@@ -1861,12 +1878,50 @@ class MiniMaxH3Pipeline(
         self._quality_policy = MiniMaxH3QualityPolicy(od_config)
         self._cache_dit_runtime = RequestScopedCacheDiTRuntime(self)
 
-        if file_backed:
-            self.prepare_file_backed_offload()
-
         self.setup_diffusion_pipeline_profiler(
             enable_diffusion_pipeline_profiler=(od_config.enable_diffusion_pipeline_profiler)
         )
+
+    @staticmethod
+    def _file_backed_offload_selection(
+        *, load_transformer: bool = True, load_text_encoder: bool = True
+    ) -> dict[str, Any]:
+        """Minimal shared-chain selection that replaces the file-backed switch.
+
+        Rank-local transfer keeps each checkpoint-mmap source on the node, and
+        one resident DiT layer is what selects the distributed backend: without
+        it a rank-local selection degrades to plain layerwise offload and the
+        loader stops building a checkpoint-mmap plan.
+        """
+        if not load_transformer:
+            raise ValueError("MiniMax H3 file-backed offload requires the local transformer")
+        components = [DIT_COMPONENT]
+        if load_text_encoder:
+            components.append(TEXT_ENCODER_COMPONENT)
+        layer_options: dict[str, dict[str, Any]] = {DIT_COMPONENT: {"resident_layers": 1}}
+        return {"mode": "layer", "components": components, "layer_options": layer_options}
+
+    @classmethod
+    def _adopt_file_backed_offload(
+        cls,
+        od_config: Any,
+        *,
+        load_transformer: bool = True,
+        load_text_encoder: bool = True,
+    ) -> ResolvedOffload:
+        """Point the file-backed switch at the shared DLO chain."""
+        od_config.diffusion_offload_config = cls._file_backed_offload_selection(
+            load_transformer=load_transformer,
+            load_text_encoder=load_text_encoder,
+        )
+        getattr(od_config, "__dict__", {}).pop("_resolved_diffusion_offload", None)
+        resolved = resolve_offload(od_config)
+        if resolved.strategy is not OffloadStrategy.DISTRIBUTED_LAYER_WISE:
+            raise ValueError(
+                f"MiniMax H3 file-backed offload resolved to {resolved.strategy.value}; "
+                "it needs a distributed layerwise selection"
+            )
+        return resolved
 
     def prepare_file_backed_offload(self) -> None:
         """Claim checkpoint sources after their manifests have been validated."""
@@ -2042,6 +2097,27 @@ class MiniMaxH3Pipeline(
             or self._vdn is not None
             or self._regenerate is not None
         )
+
+    def _configure_enrc_partitions(
+        self, od_config: OmniDiffusionConfig, quant_config: QuantizationConfig | None
+    ) -> None:
+        """Only the standard BF16 video DiT always executes inside the SP region."""
+        if (
+            not current_omni_platform.is_npu()
+            or type(self) is not MiniMaxH3Pipeline
+            or od_config.dtype != torch.bfloat16
+            or quant_config is not None
+            or od_config.diffusion_attention_schedule is not None
+            or self.lora_is_fused
+            or self._fasth3_checkpoint is not None
+        ):
+            return
+
+        from vllm_omni.diffusion.layers.fused_qk_norm_rope import supports_eagle_head_partitions
+
+        if supports_eagle_head_partitions():
+            for block in self.transformer.blocks:
+                block.attn.configure_enrc_partitions()
 
     def _configure_adaln_sidecar(
         self,
@@ -2357,11 +2433,13 @@ class MiniMaxH3Pipeline(
         return self.text_encoder.encode_ids(input_ids, **vision_kwargs)
 
     def _uses_manual_component_offload(self, component: nn.Module) -> bool:
-        if getattr(self, "_file_backed_offload", False):
-            return True
         od_config = getattr(self, "od_config", None)
         if od_config is None:
             return False
+        if getattr(self, "_file_backed_vae_factories", None) is not None and isinstance(
+            component, (MiniMaxH3VideoVAE, MiniMaxH3AudioVAE, _VideoVAEPartProxy)
+        ):
+            return True
         if od_config.diffusion_offload_config is None:
             # The compatibility topology stages every component it can.
             return offload_streams_blocks(od_config)

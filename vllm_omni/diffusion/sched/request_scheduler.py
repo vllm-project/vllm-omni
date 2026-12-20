@@ -14,7 +14,6 @@ from vllm_omni.diffusion.attention.schedule import (
 from vllm_omni.diffusion.data import uses_rank_local_dp_concurrency
 from vllm_omni.diffusion.mixfusion.request import request_batch_key_allowed
 from vllm_omni.diffusion.model_metadata import REQUEST_IDENTITY_EXTRA_ARGS
-from vllm_omni.diffusion.offloader.config import TEXT_ENCODER_COMPONENT, resolve_offload
 from vllm_omni.diffusion.request import OmniDiffusionRequest
 from vllm_omni.diffusion.sched.base_scheduler import BaseScheduler
 from vllm_omni.diffusion.sched.interface import (
@@ -93,8 +92,9 @@ def text_encoder_input_signature(prompt: object) -> tuple[bool, bool]:
 
 
 def uses_text_encoder_allgather(config: object) -> bool:
-    resolved = resolve_offload(config)
-    return resolved.offloads(TEXT_ENCODER_COMPONENT) and resolved.uses_allgather(TEXT_ENCODER_COMPONENT)
+    from vllm_omni.diffusion.weight_management.startup import execution_offload_facts
+
+    return execution_offload_facts(config).text_encoder_allgather
 
 
 def build_request_batch_sampling_params_key(
@@ -172,6 +172,7 @@ class RequestScheduler(BaseScheduler):
     ) -> _AdmissionWaitDecision:
         assert self.od_config is not None
         max_wait_ms = self.od_config.request_batch_max_wait_ms
+        assert max_wait_ms is not None
         if max_wait_ms <= 0.0 or self.max_num_running_reqs <= 1:
             return _AdmissionWaitDecision(should_wait=False)
         if self.num_running_requests() > 0:
@@ -210,6 +211,7 @@ class RequestScheduler(BaseScheduler):
         """
         if not request_batch_key_allowed(request, self.od_config, supported=self._mixfusion_supported):
             return None
+        assert self.od_config is not None
         key = build_request_batch_sampling_params_key(request, self.od_config.diffusion_attention_schedule)
         if uses_rank_local_dp_concurrency(self.od_config):
             # Serialize once before the request enters the queue. Invalid
