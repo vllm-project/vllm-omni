@@ -843,6 +843,14 @@ class TestLayerwiseComponentConfig:
                 )
             )
 
+    def test_direct_encoder_residency_rejects_allgather(self):
+        with pytest.raises(ValueError, match="resident_layers requires text_encoder.weight_transfer='rank-local'"):
+            OffloadConfig(
+                strategy=OffloadStrategy.DISTRIBUTED_LAYER_WISE,
+                dlo_transfers={"dit": "rank-local", "text_encoder": "allgather"},
+                resident_layers_by_component={"text_encoder": 2},
+            )
+
     def test_host_weight_runtime_remains_separate_from_compact_config(self):
         with pytest.raises(ValueError, match="cannot be combined with Host Weight Runtime"):
             OffloadConfig.from_od_config(

@@ -102,6 +102,8 @@ class OffloadConfig:
                     raise ValueError(f"Unknown offload component {component!r}")
                 if type(count) is not int or count < 0:
                     raise ValueError(f"resident_layers for {component} must be a non-negative integer")
+                if count and self.uses_allgather(component):
+                    raise ValueError(f"resident_layers requires {component}.weight_transfer='rank-local'")
                 resident_map[component] = count
         self.resident_layers_by_component = resident_map
         self.dlo_resident_layers = resident_map[DIT_COMPONENT]
