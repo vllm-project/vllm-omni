@@ -21,6 +21,7 @@ from unittest.mock import AsyncMock
 import pytest
 import torch
 
+from rust.python.integration import test_parallel_reuse as parallel
 from rust.python.integration.test_submit_fence import EntryProcessor
 from tests.engine import test_orchestrator as turn
 from vllm_omni.engine import OmniEngineCoreOutput, OmniEngineCoreOutputs
@@ -397,3 +398,40 @@ async def test_retired_diffusion_audio_is_dropped_before_delivery():
     finally:
         marker.release.set()
     assert await asyncio.wait_for(processing, 3) is None
+
+
+async def test_retired_parallel_sample_skips_reused_parent_during_watermark():
+    marker = HeldAudioWatermarker()
+    processor = parallel.RecordingOutputProcessor()
+    pool = StagePool(0, turn._audio_stage_client("llm"), output_processor=processor, watermarkers={"audio": marker})
+
+    async def submit(rid, n):
+        request = parallel._engine_request(rid, n)
+        request.sampling_params.watermarking = n == 1
+        state = OrchestratorRequestState(
+            request_id=rid, sampling_params_list=[request.sampling_params], final_stage_id=0
+        )
+        await pool.submit_initial(rid, state, request)
+
+    await submit(parallel.PARENT_ID, 2)
+    await submit("live", 1)
+    live = OmniEngineCoreOutput(
+        request_id="live", new_token_ids=[1], multimodal_output={"model_outputs": torch.zeros(8), "sr": 24_000}
+    )
+    batch = OmniEngineCoreOutputs(outputs=[parallel._stale_sample("tokens"), live], timestamp=1.0)
+    marker.release.clear()
+    processing = asyncio.create_task(pool.process_llm_raw_outputs(0, batch))
+    try:
+        assert await asyncio.to_thread(marker.entered.wait, 3)
+        pool._retire_binding(parallel.PARENT_ID)
+        assert parallel.SAMPLE_IDS[0] not in processor.request_states
+        await submit(parallel.PARENT_ID, 2)
+    finally:
+        marker.release.set()
+    await asyncio.wait_for(processing, 3)
+    assert processor.seen == [("live", [1], None)]
+
+    fresh = OmniEngineCoreOutput(request_id=parallel.SAMPLE_IDS[0], new_token_ids=[5])
+    sibling = OmniEngineCoreOutput(request_id="live", new_token_ids=[2])
+    await pool.process_llm_raw_outputs(0, OmniEngineCoreOutputs(outputs=[fresh, sibling], timestamp=2.0))
+    assert processor.seen[1:] == [(parallel.SAMPLE_IDS[0], [5], None), ("live", [2], None)]

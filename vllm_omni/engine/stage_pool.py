@@ -2384,10 +2384,15 @@ class StagePool:
         pending = [output for output in outputs if self._should_watermark(output.request_id)]
         if not pending:
             return set()
-        owners = {output.request_id: self._request_workers.get(output.request_id) for output in outputs}
+
+        def owner(request_id: str) -> object | None:
+            parent_id = self.parallel_sample_parent_id(request_id)
+            return self._request_workers.get(parent_id if parent_id is not None else request_id)
+
+        owners = {output.request_id: owner(output.request_id) for output in outputs}
 
         def current(request_id: str) -> bool:
-            return self._request_workers.get(request_id) is owners[request_id]
+            return owner(request_id) is owners[request_id]
 
         async with self._watermark_lock:
             pending = [output for output in pending if current(output.request_id)]
