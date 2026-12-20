@@ -356,3 +356,130 @@ def test_fused_modulation_keeps_fp32_affine_intermediates(fused_gate: bool) -> N
     # and rounds down to 1.2265625. Premature BF16 rounding drops the epsilon
     # and instead rounds the tie up to 1.234375, changing every output row.
     assert torch.equal(actual, torch.full_like(x, 1.2265625))
+
+
+class _CompactFakeNpuTensor(torch.Tensor):
+    @property
+    def is_cpu(self):
+        return False
+
+    @property
+    def device(self):
+        from types import SimpleNamespace
+
+        return SimpleNamespace(type="npu", index=0)
+
+
+def test_compact_npu_guard_accepts_strided_chunk6_adaln_and_rejects_bad_layout(monkeypatch):
+    from vllm_omni.diffusion.layers import indexed_modulation as mod
+
+    monkeypatch.setattr(mod, "_NPU_COMPACT_DISABLED", False)
+    monkeypatch.setattr(mod, "_npu_tiled_soc_verified", lambda device: True)
+    h = 5376
+    residual = torch.empty((4, h), dtype=torch.bfloat16).as_subclass(_CompactFakeNpuTensor)
+    branch = torch.empty((4, h), dtype=torch.bfloat16).as_subclass(_CompactFakeNpuTensor)
+    weight = torch.empty((h,), dtype=torch.bfloat16).as_subclass(_CompactFakeNpuTensor)
+    adaln_packed = torch.empty((2, 6 * h), dtype=torch.bfloat16)
+    _, _, gate, shift, scale, _ = (c.as_subclass(_CompactFakeNpuTensor) for c in adaln_packed.chunk(6, dim=-1))
+    assert gate.stride(0) == 6 * h and gate.stride(1) == 1
+    assert mod._can_use_npu_compact_gate_rms_mod(residual, gate, branch, weight, shift, scale, h)
+
+    assert not mod._can_use_npu_compact_gate_rms_mod(residual, gate, branch, weight, shift, scale, 4096)
+    fp32_res = torch.empty((4, h), dtype=torch.float32).as_subclass(_CompactFakeNpuTensor)
+    assert not mod._can_use_npu_compact_gate_rms_mod(fp32_res, gate, branch, weight, shift, scale, h)
+    non_unit_inner = torch.empty((h, 4), dtype=torch.bfloat16).t().as_subclass(_CompactFakeNpuTensor)
+    assert not mod._can_use_npu_compact_gate_rms_mod(non_unit_inner, gate, branch, weight, shift, scale, h)
+    monkeypatch.setattr(mod, "_npu_tiled_soc_verified", lambda device: False)
+    assert not mod._can_use_npu_compact_gate_rms_mod(residual, gate, branch, weight, shift, scale, h)
+
+
+def test_compact_npu_dispatch_and_launch_failure_fallback(monkeypatch):
+    from vllm_omni.diffusion.layers import indexed_modulation as mod
+
+    monkeypatch.setattr(mod, "_NPU_COMPACT_DISABLED", False)
+    monkeypatch.setattr(mod, "_supports_eagle_indexed_gate_norm_modulate", lambda dev, h: False)
+    monkeypatch.setattr(mod, "_npu_tiled_soc_verified", lambda dev: True)
+    launched = []
+
+    def fake_launch(kernel, rows, device_type, *args, **kwargs):
+        launched.append((kernel, rows, device_type, args, kwargs))
+        if kernel is mod._indexed_gate_rms_norm_scale_shift_compact_npu_kernel and len(launched) == 2:
+            raise RuntimeError("simulated non-pow2 triton compile rejection")
+
+    monkeypatch.setattr(mod, "_launch_row_chunks", fake_launch)
+    h = 5376
+    residual = torch.zeros((8, h), dtype=torch.bfloat16).as_subclass(_CompactFakeNpuTensor)
+    branch = torch.zeros((8, h), dtype=torch.bfloat16).as_subclass(_CompactFakeNpuTensor)
+    weight = torch.ones((h,), dtype=torch.bfloat16).as_subclass(_CompactFakeNpuTensor)
+    adaln_packed = torch.zeros((2, 6 * h), dtype=torch.bfloat16)
+    _, _, gate, shift, scale, _ = (c.as_subclass(_CompactFakeNpuTensor) for c in adaln_packed.chunk(6, dim=-1))
+    indices = torch.zeros((8,), dtype=torch.int64).as_subclass(_CompactFakeNpuTensor)
+
+    res_out, mod_out = mod._indexed_gate_rms_norm_scale_shift_impl(
+        residual, gate, branch, weight, shift, scale, indices, 1e-6
+    )
+    assert res_out.shape == (8, h) and mod_out.shape == (8, h)
+    assert launched[0][0] is mod._indexed_gate_rms_norm_scale_shift_compact_npu_kernel
+    assert launched[0][3][11:16] == (h, 6 * h, h, 6 * h, 6 * h)
+
+    mod._indexed_gate_rms_norm_scale_shift_impl(residual, gate, branch, weight, shift, scale, indices, 1e-6)
+    assert launched[1][0] is mod._indexed_gate_rms_norm_scale_shift_compact_npu_kernel
+    assert launched[2][0] is mod._indexed_gate_rms_norm_scale_shift_npu_kernel
+    assert mod._NPU_COMPACT_DISABLED is True
+
+    mod._indexed_gate_rms_norm_scale_shift_impl(residual, gate, branch, weight, shift, scale, indices, 1e-6)
+    assert launched[3][0] is mod._indexed_gate_rms_norm_scale_shift_npu_kernel
+
+
+@pytest.mark.skipif(not (hasattr(torch, "npu") and torch.npu.is_available()), reason="Requires Ascend NPU")
+def test_compact_npu_kernel_executes_with_tiled_parity_on_npu():
+    from vllm_omni.diffusion.layers import indexed_modulation as mod
+
+    torch.manual_seed(42)
+    h, rows = 5376, 16
+    dev = torch.device("npu:0")
+    residual = torch.randn((rows, h), dtype=torch.bfloat16, device=dev)
+    branch = torch.randn((rows, h), dtype=torch.bfloat16, device=dev)
+    weight = torch.randn((h,), dtype=torch.bfloat16, device=dev)
+    adaln = torch.randn((2, 6 * h), dtype=torch.bfloat16, device=dev)
+    _, _, gate, shift, scale, _ = adaln.chunk(6, dim=-1)
+    indices = torch.randint(0, 2, (rows,), dtype=torch.int64, device=dev)
+
+    res_compact = torch.empty_like(residual)
+    mod_compact = torch.empty_like(residual)
+    res_tiled = torch.empty_like(residual)
+    mod_tiled = torch.empty_like(residual)
+    common_args = (
+        residual,
+        gate,
+        branch,
+        weight,
+        shift,
+        scale,
+        indices,
+        h,
+        1e-6,
+        residual.stride(0),
+        gate.stride(0),
+        branch.stride(0),
+        shift.stride(0),
+        scale.stride(0),
+        indices.stride(0),
+    )
+    mod._launch_row_chunks(
+        mod._indexed_gate_rms_norm_scale_shift_compact_npu_kernel, rows, "npu", res_compact, mod_compact, *common_args
+    )
+    mod._launch_row_chunks(
+        mod._indexed_gate_rms_norm_scale_shift_npu_kernel,
+        rows,
+        "npu",
+        res_tiled,
+        mod_tiled,
+        *common_args,
+        block_n=8192,
+        tile=mod._NPU_TILED_BLOCK,
+        num_warps=4,
+        num_stages=1,
+    )
+    assert torch.equal(res_compact, res_tiled)
+    assert torch.allclose(mod_compact.float(), mod_tiled.float(), atol=2e-2, rtol=1e-2)

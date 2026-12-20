@@ -419,8 +419,9 @@ def _indexed_gate_rms_norm_scale_shift_compact_npu_kernel(
 
     Avoids both ``next_power_of_2(hidden_size)`` lane padding (e.g. 5376 -> 8192,
     wasting 52.4% vector lanes) and the HBM re-read of ``residual_out_ptr`` used for
-    variance in the tiled fallback, while preserving exact BF16 residual rounding and
-    FP32 multiplication order.
+    variance in the tiled fallback. Preserves the exact BF16 residual rounding and
+    FP32 multiplication order; variance reduction over 5376 vs. 8192 masked lanes can
+    differ by at most 1 FP32 ULP in reduction tree order.
     """
     row = tl.program_id(0) + row_offset
     index = tl.load(indices_ptr + row * stride_indices)
@@ -442,6 +443,9 @@ def _indexed_gate_rms_norm_scale_shift_compact_npu_kernel(
     tl.store(modulated_out_ptr + row * hidden_size + cols, output.to(tl.bfloat16))
 
 
+_NPU_COMPACT_DISABLED = False
+
+
 def _can_use_npu_compact_gate_rms_mod(
     residual: torch.Tensor,
     gate: torch.Tensor,
@@ -453,7 +457,8 @@ def _can_use_npu_compact_gate_rms_mod(
 ) -> bool:
     """Check whether the compact H=5376 Triton-Ascend kernel is safe and verified."""
     return (
-        hidden_size == 3 * _NPU_TILED_BLOCK
+        not _NPU_COMPACT_DISABLED
+        and hidden_size == 3 * _NPU_TILED_BLOCK
         and residual.device.type == "npu"
         and residual.dtype == torch.bfloat16
         and branch.dtype == torch.bfloat16
@@ -706,38 +711,50 @@ def _indexed_gate_rms_norm_scale_shift_impl(
         indices.stride(0),
     )
     if rows:
+        launched_compact = False
         if _can_use_npu_compact_gate_rms_mod(residual, gate, branch, weight, shift, scale, hidden_size):
-            _launch_row_chunks(
-                _indexed_gate_rms_norm_scale_shift_compact_npu_kernel,
-                rows,
-                residual.device.type,
-                *args,
-            )
-        elif (
-            hidden_size == 3 * _NPU_TILED_BLOCK
-            and residual.device.type == "npu"
-            and residual.dtype == torch.bfloat16
-            and _npu_tiled_soc_verified(residual.device)
-        ):
-            _launch_row_chunks(
-                _indexed_gate_rms_norm_scale_shift_npu_kernel,
-                rows,
-                residual.device.type,
-                *args,
-                block_n=triton.next_power_of_2(hidden_size),
-                tile=_NPU_TILED_BLOCK,
-                num_warps=4,
-                num_stages=1,
-            )
-        else:
-            _launch_row_chunks(
-                _indexed_gate_rms_norm_scale_shift_kernel,
-                rows,
-                residual.device.type,
-                *args,
-                block_n=triton.next_power_of_2(hidden_size),
-                num_warps=8,
-            )
+            try:
+                _launch_row_chunks(
+                    _indexed_gate_rms_norm_scale_shift_compact_npu_kernel,
+                    rows,
+                    residual.device.type,
+                    *args,
+                )
+                launched_compact = True
+            except Exception as exc:
+                global _NPU_COMPACT_DISABLED
+                _NPU_COMPACT_DISABLED = True
+                logger.warning(
+                    "Compact H=%d NPU modulation kernel unavailable (%s); falling back to tiled kernel.",
+                    hidden_size,
+                    exc,
+                )
+        if not launched_compact:
+            if (
+                hidden_size == 3 * _NPU_TILED_BLOCK
+                and residual.device.type == "npu"
+                and residual.dtype == torch.bfloat16
+                and _npu_tiled_soc_verified(residual.device)
+            ):
+                _launch_row_chunks(
+                    _indexed_gate_rms_norm_scale_shift_npu_kernel,
+                    rows,
+                    residual.device.type,
+                    *args,
+                    block_n=triton.next_power_of_2(hidden_size),
+                    tile=_NPU_TILED_BLOCK,
+                    num_warps=4,
+                    num_stages=1,
+                )
+            else:
+                _launch_row_chunks(
+                    _indexed_gate_rms_norm_scale_shift_kernel,
+                    rows,
+                    residual.device.type,
+                    *args,
+                    block_n=triton.next_power_of_2(hidden_size),
+                    num_warps=8,
+                )
     return residual_out, modulated_out
 
 
