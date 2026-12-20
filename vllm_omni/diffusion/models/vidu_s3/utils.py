@@ -145,7 +145,9 @@ def reduce_scatter_sequence(value: Tensor, counts: Sequence[int], group: dist.Pr
     return output[: counts[dist.get_rank(group)]]
 
 
-def sequence_to_heads(value: Tensor, counts: Sequence[int], group: dist.ProcessGroup | None) -> Tensor:
+def sequence_to_heads(
+    value: Tensor, counts: Sequence[int], group: dist.ProcessGroup | None, *, equal_splits: bool = False
+) -> Tensor:
     """[local tokens, all heads, ...] -> [all tokens, local heads, ...]."""
     if group is None:
         return value
@@ -158,17 +160,20 @@ def sequence_to_heads(value: Tensor, counts: Sequence[int], group: dist.ProcessG
     send = value.reshape(local, size, heads, *tail).movedim(1, 0).contiguous()
     send = send.reshape(size * local, heads, *tail)
     output = value.new_empty((sum(counts), heads, *tail))
+    equal_splits = equal_splits and min(counts) == max(counts)
     dist.all_to_all_single(
         output,
         send,
-        output_split_sizes=list(counts),
-        input_split_sizes=[local] * size,
+        output_split_sizes=None if equal_splits else list(counts),
+        input_split_sizes=None if equal_splits else [local] * size,
         group=group,
     )
     return output
 
 
-def heads_to_sequence(value: Tensor, counts: Sequence[int], group: dist.ProcessGroup | None) -> Tensor:
+def heads_to_sequence(
+    value: Tensor, counts: Sequence[int], group: dist.ProcessGroup | None, *, equal_splits: bool = False
+) -> Tensor:
     """[all tokens, local heads, ...] -> [local tokens, all heads, ...]."""
     if group is None:
         return value
@@ -177,11 +182,12 @@ def heads_to_sequence(value: Tensor, counts: Sequence[int], group: dist.ProcessG
         return value.new_empty((0, size * value.shape[1], *value.shape[2:]))
     local = counts[dist.get_rank(group)]
     output = value.new_empty((size * local, *value.shape[1:]))
+    equal_splits = equal_splits and min(counts) == max(counts)
     dist.all_to_all_single(
         output,
         value.contiguous(),
-        output_split_sizes=[local] * size,
-        input_split_sizes=list(counts),
+        output_split_sizes=None if equal_splits else [local] * size,
+        input_split_sizes=None if equal_splits else list(counts),
         group=group,
     )
     output = output.reshape(size, local, *value.shape[1:]).movedim(0, 1)
@@ -240,6 +246,8 @@ class ViduS3AvatarRefinerRequest:
     reference_latent: Tensor | None = None
     latent_start: int = 0
     seed: int = 0
+    upscaled_latent: Tensor | None = None
+    upscaled_latent_noised: bool = False
 
 
 @dataclass
@@ -359,7 +367,21 @@ def validate_prompt_segments(segments: list[PromptSegment], duration: float | No
 _WATERMARK_TEXT = "AI-generated"
 
 
-def watermark_frames(frames: torch.Tensor) -> torch.Tensor:
+def watermark_mask(width: int, device: torch.device) -> torch.Tensor:
+    """Rasterize the fixed watermark at the size used for this canvas."""
+    size = max(18, width // 32)
+    try:
+        font = ImageFont.truetype("DejaVuSans.ttf", size=size)
+    except OSError:
+        font = ImageFont.load_default(size=size)
+    left, top, right, bottom = font.getbbox(_WATERMARK_TEXT)
+    mask = Image.new("L", (right - left + 1, bottom - top + 1))
+    draw = ImageDraw.Draw(mask)
+    draw.text((-left, -top), _WATERMARK_TEXT, font=font, fill=255)
+    return torch.from_numpy(np.array(mask)).to(device=device, dtype=torch.float32).div_(255)
+
+
+def watermark_frames(frames: torch.Tensor, *, alpha: torch.Tensor | None = None) -> torch.Tensor:
     """Stamp the mandatory "AI-generated" watermark on every frame.
 
     Called after VAE decode and before MP4 encoding.  The last decoded frame
@@ -375,16 +397,8 @@ def watermark_frames(frames: torch.Tensor) -> torch.Tensor:
     if frames.ndim == 4:
         frames = frames.unsqueeze(0)
     width, height = frames.size(-1), frames.size(-2)
-    size = max(18, width // 32)
-    try:
-        font = ImageFont.truetype("DejaVuSans.ttf", size=size)
-    except OSError:
-        font = ImageFont.load_default(size=size)
-    left, top, right, bottom = font.getbbox(_WATERMARK_TEXT)
-    mask = Image.new("L", (right - left + 1, bottom - top + 1))
-    draw = ImageDraw.Draw(mask)
-    draw.text((-left, -top), _WATERMARK_TEXT, font=font, fill=255)
-    alpha = torch.from_numpy(np.array(mask)).to(device=frames.device, dtype=torch.float32).div_(255)
+    if alpha is None:
+        alpha = watermark_mask(width, frames.device)
     # Blend in [0, 1] space, then return to [-1, 1].  The first step is
     # out-of-place: ``frames`` is an inference tensor from the decoder, and
     # in-place updates on those are forbidden outside inference mode.
@@ -398,3 +412,7 @@ def watermark_frames(frames: torch.Tensor) -> torch.Tensor:
     shadow.mul_(1 - blend * 0.10)
     region.lerp_(torch.ones_like(alpha, dtype=pixels.dtype), blend * 0.15)
     return pixels.mul_(2.0).sub_(1.0)
+
+
+def pack_rgb_frames(frames: torch.Tensor) -> torch.Tensor:
+    return frames[0].permute(1, 2, 3, 0).clamp(-1, 1).mul(127.5).add(127.5).byte().contiguous()

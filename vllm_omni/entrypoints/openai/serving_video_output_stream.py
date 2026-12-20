@@ -1036,16 +1036,22 @@ class OmniStreamingVideoOutputHandler:
                 logger.exception("Failed to close streaming video encoder for %s", request_id)
                 raise
 
+        emitted_media = False
         try:
             async for result in self._iter_generation_outputs(prompt, gen_params, request_id, progress):
                 if result.error:
                     raise RuntimeError(str(result.error))
+                # Request-mode streaming emits a media-free terminal after
+                # the last data chunk. Let the encoder flush its own trailer.
+                if emitted_media and result.finished and not result.images and result.multimodal_output.get("video") is None:
+                    continue
                 encoded_chunks = await loop.run_in_executor(
                     executor, lambda: list(self._encode_generation_result(result, request_id, encoder))
                 )
                 for chunk, metadata in encoded_chunks:
                     if max_output_bytes is not None and len(chunk) > max_output_bytes:
                         raise ValueError("encoded streaming chunk exceeds streaming_pacing.max_output_bytes")
+                    emitted_media = True
                     yield (chunk, metadata)
 
             close_future = executor.submit(close_encoder)

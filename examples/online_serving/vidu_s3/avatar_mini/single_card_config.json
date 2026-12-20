@@ -1,0 +1,21 @@
+{
+  "model_variant": "avatar-mini",
+  "text_encoder_device": "npu:0",
+  "keep_video_models_resident": true,
+  "allow_shared_conditioning_device": true,
+  "experimental_910b2c_fast": true,
+  "experimental_avatar_single_card": true,
+  "experimental_avatar_reuse_caption": true,
+  "experimental_avatar_compact_modulation": true,
+  "experimental_avatar_native_norm": true,
+  "experimental_avatar_tiled_rope": true,
+  "experimental_avatar_lossless_vae": true,
+  "experimental_avatar_fused_vae_norm": true,
+  "experimental_avatar_refiner_cache_positions": true,
+  "experimental_avatar_implicit_vae_padding": true,
+  "experimental_avatar_image_conv2d": true,
+  "experimental_avatar_async_rgb": true,
+  "experimental_avatar_backbone_tiled_rope": true,
+  "experimental_avatar_transposed_int8": true,
+  "experimental_avatar_implicit_feedback_padding": true
+}

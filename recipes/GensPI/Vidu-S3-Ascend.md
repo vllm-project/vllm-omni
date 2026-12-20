@@ -153,6 +153,9 @@ to `model_config["text_encoder_device"] = "npu:1"` and `parallelism = {}`.
 Expose two 910B4 devices. One runs video generation and the other runs
 T5Gemma and DAC audio conditioning.
 
+For the Avatar Mini benchmark runner and opt-in 910B2C experiments, see
+[the Avatar Mini example](../../examples/offline_inference/vidu_s3/avatar_mini/README.md).
+
 For Pro, expose four 910B4 devices and keep TP4. To enable the native G16
 backbone, prepare its cache once from the local, indexed Avatar Pro
 checkpoint. Run from the repository root with Python and NumPy.

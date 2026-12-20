@@ -205,24 +205,46 @@ class Int8Linear(nn.Module):
         self.bias = nn.Parameter(torch.empty(out_features, dtype=dtype)) if bias else None
         self.group_size = group_size
         self.register_buffer("_native_weight_scale", None, persistent=False)
+        self.register_buffer("_predequant_weight", None, persistent=False)
+        self.experimental_native_int8 = False
+        self.experimental_transposed_int8 = False
+        self.experimental_predequant = False
+
+    @torch.no_grad()
+    def prepare_predequant_weight(self) -> None:
+        """Materialize the BF16 weights used internally by the native INT8 path."""
+        scales = self.weight_scale.bfloat16().unsqueeze(-1)
+        self._predequant_weight = (
+            self.weight.unflatten(1, (-1, self.group_size)).bfloat16() * scales
+        ).flatten(1).contiguous()
 
     def forward(self, x: Tensor) -> Tensor:
         from .kernels.gemm import int8_linear
 
         if (
-            ascend_fast_mode(x.device)
+            (ascend_fast_mode(x.device) or (self.experimental_native_int8 and x.device.type == "npu"))
             and x.dtype in (torch.bfloat16, torch.float32)
             and x.numel()
             and self.group_size in (64, 128)
             and self.weight.shape[0] % 32 == 0
         ):
-            from vllm_omni.platforms.npu.models.vidu_s3 import native_int8_linear
+            if self.experimental_predequant:
+                assert self._predequant_weight is not None
+                flat = x.reshape(-1, x.shape[-1]).bfloat16().contiguous()
+                out = torch.nn.functional.linear(flat, self._predequant_weight)
+                out = out.reshape(*x.shape[:-1], self.weight.shape[0]).to(x.dtype)
+            else:
+                from vllm_omni.platforms.npu.models.vidu_s3 import native_int8_linear
 
-            if self._native_weight_scale is None:
-                # Keep the logical checkpoint shape while storing [K, N] contiguously.
-                self.weight = self.weight.T.contiguous().T
-                self._native_weight_scale = self.weight_scale.T.contiguous().bfloat16()
-            out = native_int8_linear(x, self.weight.T, self._native_weight_scale, self.group_size)
+                if self._native_weight_scale is None:
+                    if self.experimental_transposed_int8:
+                        # Ascend expects the strides of the scale and weight to agree.
+                        self._native_weight_scale = self.weight_scale.bfloat16().contiguous().T
+                    else:
+                        # Keep the logical checkpoint shape while storing [K, N] contiguously.
+                        self.weight = self.weight.T.contiguous().T
+                        self._native_weight_scale = self.weight_scale.T.contiguous().bfloat16()
+                out = native_int8_linear(x, self.weight.T, self._native_weight_scale, self.group_size)
         else:
             weight = self.weight if self._native_weight_scale is None else self.weight.contiguous()
             out = int8_linear(x, weight, self.weight_scale)
