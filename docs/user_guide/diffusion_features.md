@@ -273,7 +273,9 @@ The following tables show which models support each feature:
 >
 > 7\. Vidu S3 supports one topology per variant: Mini uses Ulysses only
 > (`ulysses_degree` 1, 2, 4 or 8, no ring or allgather), Pro uses TP4 over four
-> GPUs, and any other parallel axis is rejected at construction. Multi-GPU Mini
+> GPUs, and any other parallel axis is rejected at construction. On four 32 GB
+> RTX 5090 GPUs, set `pro_tp4_32gb` to opt into offline optimizations for
+> Avatar Pro and Editing Pro. Multi-GPU Mini
 > shards VAE encode and decode spatially when `vae_patch_parallel_size` equals
 > `ulysses_degree`; Pro always shards its VAE over its four TP ranks and requires
 > `vae_patch_parallel_size` to stay at 1. Both variants

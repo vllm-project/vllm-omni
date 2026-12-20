@@ -257,6 +257,50 @@ omni = Omni(
 )
 ```
 
+### Optional Pro profile for four 32 GB cards
+
+This experimental profile supports Avatar Pro and Editing Pro offline.
+On four SM120 CUDA devices, set `model_config["pro_tp4_32gb"] = True`
+to trade extra device and host memory for fewer weight transfers. It defaults
+to `False`. Use the shipped W4A8 Pro backbone, the INT8 refiner, eager
+execution, and one clip at a time. Leave `keep_models_resident` off and
+`stage_residency` at `auto` or `cpu_offload`. FP8, SM90 kernels and
+refiner CUDA graphs are incompatible with this profile.
+
+Each rank retains up to 15.75 GiB of packed expert buffers and
+reuses the CPU modulation tables. Avatar also retains VAE weights and
+resets the codec's temporal state between uses. Each rank needs free
+memory for the active stage, workspaces and request data in addition to
+the retained weights. The profile keeps the existing INT8 expansion of
+the dense video projections. The MoE experts stay packed. Avatar splits
+MoE execution for the profiled three-frame body with 774 tokens per rank
+and top-8 routing. Other shapes use the regular MoE schedule.
+
+Use the [official assets](https://github.com/shengshu-ai/Vidu-S3/tree/8bbc0e7fa769264212d85b4ab2eb1d3572b6bf85/assets)
+and the snapshot above. For Pro, download `avatar-pro/*` and `editing-pro/*`
+in place of the Mini backbone folders. Set `VIDU_ASSETS` to the assets
+directory. From the repository root, start a fresh engine for each configuration.
+
+```bash
+export VIDU_ASSETS=/absolute/path/to/assets
+export CUDA_VISIBLE_DEVICES=0,1,2,3
+export VLLM_OMNI_DLO_DP_WAVE_TIMEOUT=2400
+bench=(python benchmarks/diffusion/bench_vidu_s3_pro.py --model "$VIDU_S3_ROOT" --assets "$VIDU_ASSETS")
+"${bench[@]}" --task avatar --frames 241 --output avatar.mp4
+"${bench[@]}" --task avatar --frames 241 --pro-tp4-32gb --output avatar-32gb.mp4
+"${bench[@]}" --task editing --frames 240 --output editing.mp4
+"${bench[@]}" --task editing --frames 240 --pro-tp4-32gb --output editing-32gb.mp4
+```
+
+The [benchmark](../../benchmarks/diffusion/bench_vidu_s3_pro.py) reports initialization,
+two warmups and four timed `Omni.generate` calls, plus SHA-256 for each
+MP4. After closing the engine it decodes each output, checks the frame count,
+24 fps timestamps and every frame's dimensions (768×1376 for Avatar and
+832×1248 for Editing), and verifies the Avatar audio track at 48 kHz.
+Short runs (`--frames 49` for Avatar or `--frames 48` for Editing)
+use one warmup and three timed calls. Compare the same checkpoint, inputs
+and file cache conditions. A fresh engine can still use cached file pages.
+
 ## Realtime WebSocket
 
 See the [H200 realtime recipe](Vidu-S3-H200.md) for the validated single-H200
@@ -271,6 +315,7 @@ Startup configuration uses `model_config`:
 | Field | Meaning |
 | --- | --- |
 | `model_variant` | Required backbone and task selection |
+| `pro_tp4_32gb` | Opt into the Pro TP4 profile for four 32 GB CUDA SM120 devices. Defaults to `false`. |
 | `text_encoder_device` | Non-TP text encoder placement; omit under TP4 |
 | `task_type` | Optional startup check matching the variant task |
 | `keep_models_resident` | Offline only: keep the VAE, backbone and refiner loaded between stages and requests; Mini defaults to whether every rank's card has room (CUDA only), Pro to `false`; an explicit `true` is kept after an out-of-memory error |
