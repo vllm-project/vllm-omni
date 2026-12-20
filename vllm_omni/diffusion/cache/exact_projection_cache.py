@@ -159,7 +159,7 @@ class ExactProjectionCache:
             if cpu_group is not None:
                 # Vote on the host Gloo group so hit/miss agreement never forces
                 # an accelerator H2D/D2H sync (.item() stream drain).
-                vote = torch.tensor([int(hit)], dtype=torch.int32)
+                vote = torch.tensor([int(hit)], device="cpu", dtype=torch.int32)
                 dist.all_reduce(vote, group=cpu_group)
                 hit = int(vote.item()) == world_size
             else:

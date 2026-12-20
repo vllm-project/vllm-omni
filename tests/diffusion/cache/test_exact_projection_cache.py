@@ -379,3 +379,39 @@ def test_tp_vote_real_gloo_two_ranks_agreement():
         assert hits == 1, f"rank {rank} expected 1 hit on unanimous vote, got {hits}"
         assert not device_called
         assert equal_out
+
+
+def test_tp_vote_explicit_cpu_device_under_meta_default_device(monkeypatch, mocker):
+    import torch.distributed as dist
+    import vllm.distributed
+
+    cache = ExactProjectionCache()
+    linear = torch.nn.Linear(2, 2)
+    x = torch.ones(1, 2)
+    precomputed = linear(x).detach()
+    compute = mocker.Mock(return_value=precomputed)
+    cpu_group = object()
+    device_all_reduce = mocker.Mock(side_effect=AssertionError("must not sync device"))
+    observed = []
+
+    def fake_cpu_all_reduce(tensor, group=None):
+        observed.append((tensor.device.type, tensor.dtype, int(tensor.item()), group))
+        tensor.fill_(2)
+
+    monkeypatch.setattr(dist, "all_reduce", fake_cpu_all_reduce)
+    with torch.no_grad():
+        cache.prepare(x)
+        cache.project("a", linear, x, compute)
+        monkeypatch.setattr(vllm.distributed, "get_tensor_model_parallel_world_size", lambda: 2)
+        monkeypatch.setattr(
+            vllm.distributed,
+            "get_tp_group",
+            lambda: SimpleNamespace(cpu_group=cpu_group, all_reduce=device_all_reduce),
+        )
+        with torch.device("meta"):
+            out = cache.project("a", linear, x, compute)
+    assert torch.equal(out, precomputed)
+    assert compute.call_count == 1
+    assert cache.hits == 1
+    device_all_reduce.assert_not_called()
+    assert observed == [("cpu", torch.int32, 1, cpu_group)]
