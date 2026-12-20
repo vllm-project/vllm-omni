@@ -544,3 +544,84 @@ class TestResolveConfig:
     def test_max_size_none_falls_back_to_default(self, clean_env):
         _, size = resolve_prompt_embed_cache_config(enable=True, max_size=None)
         assert size == 32
+
+
+class TestCFGNegativePromptReuse:
+    """Tests for cross-request CFG negative-prompt embedding reuse."""
+
+    def test_reuses_negative_prompt_embeds_across_different_positive_prompts(self):
+        class _DummyCFGPipeline:
+            def __init__(self):
+                self.pos_encodes = 0
+                self.neg_encodes = 0
+
+            def encode_prompt(
+                self,
+                prompt,
+                negative_prompt="",
+                do_classifier_free_guidance=True,
+                prompt_embeds=None,
+                negative_prompt_embeds=None,
+            ):
+                if prompt_embeds is None:
+                    self.pos_encodes += 1
+                    bs = len(prompt) if isinstance(prompt, list) else 1
+                    prompt_embeds = torch.full((bs, 4), float(self.pos_encodes))
+                if do_classifier_free_guidance and negative_prompt_embeds is None:
+                    self.neg_encodes += 1
+                    bs = len(prompt) if isinstance(prompt, list) else 1
+                    negative_prompt_embeds = torch.full((bs, 4), -1.0)
+                return prompt_embeds, negative_prompt_embeds
+
+        pipe = _DummyCFGPipeline()
+        cache = install_prompt_embed_cache(pipe, max_size=8, enabled=True)
+        assert cache is not None
+
+        pos1, neg1 = pipe.encode_prompt(prompt="a cat", negative_prompt="")
+        assert pipe.pos_encodes == 1
+        assert pipe.neg_encodes == 1
+
+        # Different positive prompt, same negative prompt -> skips negative encode!
+        pos2, neg2 = pipe.encode_prompt(prompt="a dog", negative_prompt="")
+        assert pipe.pos_encodes == 2
+        assert pipe.neg_encodes == 1
+        assert cache.negative_hits == 1
+        assert torch.equal(neg1, neg2)
+        assert not torch.equal(pos1, pos2)
+
+        # Different batch size must NOT reuse batch-size-1 negative embeds.
+        pos3, neg3 = pipe.encode_prompt(prompt=["a bird", "a fish"], negative_prompt="")
+        assert pipe.pos_encodes == 3
+        assert pipe.neg_encodes == 2
+        assert neg3.shape == (2, 4)
+
+        # Clearing the cache also clears cached negative embeddings.
+        cache.clear()
+        pipe.encode_prompt(prompt="a fox", negative_prompt="")
+        assert pipe.neg_encodes == 3
+
+    def test_skips_negative_reuse_when_cfg_disabled(self):
+        class _DummyCFGPipeline:
+            def __init__(self):
+                self.neg_encodes = 0
+
+            def encode_prompt(
+                self,
+                prompt,
+                negative_prompt="",
+                do_classifier_free_guidance=False,
+                prompt_embeds=None,
+                negative_prompt_embeds=None,
+            ):
+                if do_classifier_free_guidance and negative_prompt_embeds is None:
+                    self.neg_encodes += 1
+                    negative_prompt_embeds = torch.zeros(1, 4)
+                return torch.ones(1, 4), negative_prompt_embeds
+
+        pipe = _DummyCFGPipeline()
+        cache = install_prompt_embed_cache(pipe, max_size=8, enabled=True)
+        assert cache is not None
+
+        pipe.encode_prompt(prompt="a", negative_prompt="", do_classifier_free_guidance=False)
+        pipe.encode_prompt(prompt="b", negative_prompt="", do_classifier_free_guidance=False)
+        assert cache.negative_hits == 0

@@ -170,10 +170,30 @@ class PromptEmbedCache:
         self.max_size = max_size
         self.enabled = enabled
         self._store: OrderedDict[Any, Any] = OrderedDict()
+        self._neg_store: OrderedDict[Any, Any] = OrderedDict()
         self._lock = threading.Lock()
         self.hits = 0
         self.misses = 0
         self.bypassed = 0
+        self.negative_hits = 0
+
+    def get_negative(self, key: Any, default: Any = _CACHE_MISS) -> Any:
+        """Return cached negative-prompt embeddings or ``default`` if absent."""
+        with self._lock:
+            if key not in self._neg_store:
+                return default
+            self._neg_store.move_to_end(key)
+            self.negative_hits += 1
+            return self._neg_store[key]
+
+    def put_negative(self, key: Any, value: Any) -> None:
+        """Store detached negative-prompt embeddings in the secondary LRU."""
+        detached = _detach_output(value)
+        with self._lock:
+            self._neg_store[key] = detached
+            self._neg_store.move_to_end(key)
+            while len(self._neg_store) > self.max_size:
+                self._neg_store.popitem(last=False)
 
     def get(self, key: Any, default: Any = _CACHE_MISS) -> Any:
         """Return the cached value or the default if absent.
@@ -212,6 +232,7 @@ class PromptEmbedCache:
     def clear(self) -> None:
         with self._lock:
             self._store.clear()
+            self._neg_store.clear()
 
     def stats(self) -> dict[str, int]:
         with self._lock:
@@ -293,6 +314,62 @@ def install_prompt_embed_cache(
     return cache
 
 
+_POSITIVE_PROMPT_ARGS = frozenset(
+    {
+        "prompt",
+        "prompt_2",
+        "prompt_3",
+        "prompt_embeds",
+        "pooled_prompt_embeds",
+        "negative_prompt_embeds",
+        "negative_pooled_prompt_embeds",
+    }
+)
+
+
+def _build_negative_key(
+    signature: inspect.Signature,
+    model_tag: str,
+    args: tuple,
+    kwargs: dict,
+) -> Any:
+    """Build a hashable key for CFG negative-prompt embedding reuse, or ``None``.
+
+    Applies only when ``encode_prompt`` exposes ``prompt``, ``negative_prompt``,
+    and ``negative_prompt_embeds`` parameters, CFG is enabled (if present), and
+    no precomputed embeddings were passed. The positive prompt batch size is
+    included in the key so cached negative embeddings always match batch shape.
+    """
+    params = signature.parameters
+    if "prompt" not in params or "negative_prompt" not in params or "negative_prompt_embeds" not in params:
+        return None
+    try:
+        bound = signature.bind_partial(*args, **kwargs)
+    except TypeError:
+        return None
+    bound.apply_defaults()
+
+    if "do_classifier_free_guidance" in bound.arguments and not bound.arguments["do_classifier_free_guidance"]:
+        return None
+
+    for name in _PRECOMPUTED_EMBED_ARGS:
+        if name in bound.arguments and bound.arguments[name] is not None:
+            return None
+
+    prompt_val = bound.arguments.get("prompt")
+    batch_size = len(prompt_val) if isinstance(prompt_val, (list, tuple)) else 1
+
+    items: list[tuple[str, Any]] = [("__batch_size__", batch_size)]
+    for name in sorted(bound.arguments.keys()):
+        if name in _POSITIVE_PROMPT_ARGS:
+            continue
+        h = _hashable(bound.arguments[name])
+        if h is _NOT_HASHABLE:
+            return None
+        items.append((name, h))
+    return (model_tag, "__negative__", tuple(items))
+
+
 def _wrap_encode_prompt(pipeline: Any, *, max_size: int, enabled: bool, tag: str) -> PromptEmbedCache | None:
     encode_fn = getattr(pipeline, "encode_prompt", None)
     if encode_fn is None or not callable(encode_fn):
@@ -313,6 +390,7 @@ def _wrap_encode_prompt(pipeline: Any, *, max_size: int, enabled: bool, tag: str
         return None
 
     cache = PromptEmbedCache(max_size=max_size, enabled=enabled)
+    has_neg_pooled = "negative_pooled_prompt_embeds" in signature.parameters
 
     @functools.wraps(encode_fn)
     def cached_encode_prompt(*args: Any, **kwargs: Any) -> Any:
@@ -325,8 +403,30 @@ def _wrap_encode_prompt(pipeline: Any, *, max_size: int, enabled: bool, tag: str
         hit = cache.get(key)
         if hit is not _CACHE_MISS:
             return hit
-        out = encode_fn(*args, **kwargs)
+
+        neg_key = _build_negative_key(signature, tag, args, kwargs)
+        call_args, call_kwargs = args, kwargs
+        if neg_key is not None:
+            neg_hit = cache.get_negative(neg_key)
+            if neg_hit is not _CACHE_MISS:
+                bound = signature.bind_partial(*args, **kwargs)
+                if isinstance(neg_hit, tuple):
+                    bound.arguments["negative_prompt_embeds"] = neg_hit[0]
+                    if has_neg_pooled and len(neg_hit) > 1:
+                        bound.arguments["negative_pooled_prompt_embeds"] = neg_hit[1]
+                else:
+                    bound.arguments["negative_prompt_embeds"] = neg_hit
+                call_args, call_kwargs = bound.args, bound.kwargs
+
+        out = encode_fn(*call_args, **call_kwargs)
         cache.put(key, out)
+
+        if neg_key is not None and isinstance(out, tuple):
+            if len(out) == 2 and isinstance(out[1], torch.Tensor):
+                cache.put_negative(neg_key, out[1])
+            elif len(out) == 4 and has_neg_pooled and isinstance(out[1], torch.Tensor):
+                cache.put_negative(neg_key, (out[1], out[3]))
+
         return out
 
     # Use object.__setattr__ to bypass diffusers ModelMixin attribute checks.
