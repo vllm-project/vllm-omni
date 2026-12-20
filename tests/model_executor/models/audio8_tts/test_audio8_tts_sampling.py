@@ -1,18 +1,23 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
+from functools import partial
 from types import MethodType, SimpleNamespace
 from unittest.mock import Mock
 
 import numpy as np
 import pytest
 import torch
+from vllm.config.compilation import CompilationConfig, CUDAGraphMode
+from vllm.config.vllm import set_current_vllm_config
 from vllm.v1.worker.gpu.sample import gumbel
 from vllm.v1.worker.gpu.sample.bad_words import BadWordsState
 from vllm.v1.worker.gpu.sample.sampler import Sampler as MRv2Sampler
 from vllm.v1.worker.gpu.sample.states import SamplingStates
 
+from vllm_omni.model_executor.models.audio8_tts import audio8_tts_slow_ar
 from vllm_omni.model_executor.models.audio8_tts.audio8_tts_slow_ar import Audio8TTSSlowARForConditionalGeneration
+from vllm_omni.model_executor.models.audio8_tts.configuration_audio8_tts import Audio8TTSConfig
 from vllm_omni.model_executor.models.audio8_tts.sampling import (
     filter_top_k_top_p,
     ras_sample_batch,
@@ -21,6 +26,60 @@ from vllm_omni.model_executor.models.audio8_tts.sampling import (
 )
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
+
+
+@pytest.mark.parametrize("tied, fallback", [(True, None), (False, None), (True, "lora"), (True, "tp"), (True, "quant")])
+def test_semantic_projection_preserves_vocab_logits(monkeypatch, tied, fallback):
+    hf_config = Audio8TTSConfig(
+        dim=8,
+        vocab_size=128,
+        semantic_begin_id=100,
+        semantic_end_id=115,
+        eos_token_id=2,
+        num_codebooks=2,
+        codebook_size=16,
+        tie_word_embeddings=tied,
+    )
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(model="audio8", hf_config=hf_config, head_dtype=None),
+        parallel_config=SimpleNamespace(tensor_parallel_size=2 if fallback == "tp" else 1),
+        compilation_config=CompilationConfig(cudagraph_mode=CUDAGraphMode.NONE),
+        quant_config=SimpleNamespace(online_quantization_config=None, get_quant_method=lambda *args, **kwargs: None)
+        if fallback == "quant"
+        else None,
+        lora_config=object() if fallback == "lora" else None,
+    )
+    backbone = torch.nn.Module()
+    backbone.embed_tokens = torch.nn.Embedding(128, 8)
+    backbone.layers = []
+    backbone.make_empty_intermediate_tensors = None
+    monkeypatch.setattr(audio8_tts_slow_ar, "Qwen3Model", lambda **_: backbone)
+    monkeypatch.setattr(audio8_tts_slow_ar, "Audio8TTSFastAR", lambda **_: torch.nn.Identity())
+    monkeypatch.setattr(audio8_tts_slow_ar, "get_pp_group", lambda: SimpleNamespace(is_last_rank=True))
+    monkeypatch.setattr(
+        audio8_tts_slow_ar, "ParallelLMHead", partial(audio8_tts_slow_ar.ParallelLMHead, disable_tp=True)
+    )
+    with set_current_vllm_config(config):
+        model = Audio8TTSSlowARForConditionalGeneration(vllm_config=config)
+
+    embeddings = torch.arange(128 * 8, dtype=torch.float32).view(128, 8)
+    head = embeddings if tied else -embeddings
+    weights = [("embeddings.weight", embeddings), ("codebook_embeddings.weight", torch.zeros(32, 8))]
+    if not tied:
+        weights.append(("lm_head.weight", head))
+    model.load_weights(weights)
+    assert model.lm_head.num_embeddings == (128 if fallback else 17)
+    torch.testing.assert_close(backbone.embed_tokens.weight, embeddings)
+
+    hidden = torch.stack([torch.ones(8), -torch.ones(8)])
+    expected = torch.nn.functional.linear(hidden, head)
+    allowed = torch.zeros(128, dtype=torch.bool)
+    allowed[100:116] = True
+    allowed[2] = True
+    expected[:, ~allowed] = -torch.inf
+    actual = model.compute_logits(hidden)
+    torch.testing.assert_close(actual, expected)
+    assert actual.argmax(dim=-1).tolist() == ([115, 2] if tied else [2, 115])
 
 
 def _kept(logits: torch.Tensor, top_k: int | torch.Tensor, top_p: float | torch.Tensor) -> list[list[int]]:

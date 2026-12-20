@@ -8,8 +8,8 @@ frame's remaining 9 codebooks are produced by the nested Fast AR.
 Backbone is vLLM's ``Qwen3Model`` with Qwen2 attention (qkv bias, no q/k norm), with three
 adjustments: interleaved (GPT-J) RoPE, multi-codebook input embedding at
 semantic positions (summed, unlike Fish Speech's ``1/sqrt(Q+1)`` rescale), and
-logits masked to the semantic range + ``<|im_end|>`` then Repetition-Aware
-sampled.
+an output head restricted to the semantic range + ``<|im_end|>`` for dense
+single-device inference. Sampling still sees the original vocabulary IDs.
 
 Streaming contract is delta: each decode step appends one frame of
 ``num_codebooks`` codes to ``codes.audio``.
@@ -69,6 +69,7 @@ def _remap_audio8_tts_weights(
     kv_size: int,
     fast_q_size: int,
     fast_kv_size: int,
+    tie_lm_head: bool,
 ) -> Iterable[tuple[str, torch.Tensor]]:
     """Rename Audio8 checkpoint tensors to vLLM / Qwen2 names.
 
@@ -132,8 +133,9 @@ def _remap_audio8_tts_weights(
             continue
 
         if name == "embeddings.weight":
-            yield "model.embed_tokens.weight", tensor
-            continue
+            name = "model.embed_tokens.weight"
+        if name == "model.embed_tokens.weight" and tie_lm_head:
+            yield "lm_head.weight", tensor
         if name == "norm.weight":
             yield "model.norm.weight", tensor
             continue
@@ -184,16 +186,27 @@ class Audio8TTSSlowARForConditionalGeneration(nn.Module):
         self.model = Qwen3Model(vllm_config=vllm_config, prefix=maybe_prefix(prefix, "model"))
         self._fix_rope_style()
 
-        if get_pp_group().is_last_rank:
+        vocab = int(self.text_config.vocab_size)
+        last_rank = get_pp_group().is_last_rank
+        self._compact_lm_head = (
+            last_rank
+            and vllm_config.quant_config is None
+            and vllm_config.lora_config is None
+            and vllm_config.parallel_config.tensor_parallel_size == 1
+            and 0 <= self._semantic_begin_id <= self._semantic_end_id < vocab
+            and 0 <= self._eos_token_id < vocab
+        )
+        head_size = self._num_semantic_ids + 1 if self._compact_lm_head else vocab
+        if last_rank:
             self.lm_head = ParallelLMHead(
-                self.text_config.vocab_size,
+                head_size,
                 self.text_config.hidden_size,
                 quant_config=vllm_config.quant_config,
                 prefix=maybe_prefix(prefix, "lm_head"),
             )
         else:
             self.lm_head = PPMissingLayer()
-        self.logits_processor = LogitsProcessor(self.text_config.vocab_size)
+        self.logits_processor = LogitsProcessor(head_size)
         self.make_empty_intermediate_tensors = self.model.make_empty_intermediate_tensors
 
         # Summed multi-codebook input embedding table.
@@ -220,16 +233,16 @@ class Audio8TTSSlowARForConditionalGeneration(nn.Module):
                 prefix="fast_ar",
             )
 
-        # Constant logits mask: semantic codes plus <|im_end|>. Safe as a
-        # non-persistent buffer under vLLM (module built on the target device),
-        # unlike under ``PreTrainedModel.from_pretrained`` on transformers >= 5,
-        # which meta-inits and then empty_like's every non-persistent buffer.
-        vocab = int(self.text_config.vocab_size)
-        allowed = torch.zeros((vocab,), dtype=torch.bool)
-        allowed[self._semantic_begin_id : min(self._semantic_end_id + 1, vocab)] = True
-        if self._eos_token_id < vocab:
-            allowed[self._eos_token_id] = True
-        self.register_buffer("_semantic_allowed_mask", allowed, persistent=False)
+        if not self._compact_lm_head:
+            # Constant logits mask: semantic codes plus <|im_end|>. Safe as a
+            # non-persistent buffer under vLLM (module built on the target device),
+            # unlike under ``PreTrainedModel.from_pretrained`` on transformers >= 5,
+            # which meta-inits and then empty_like's every non-persistent buffer.
+            allowed = torch.zeros((vocab,), dtype=torch.bool)
+            allowed[self._semantic_begin_id : min(self._semantic_end_id + 1, vocab)] = True
+            if self._eos_token_id < vocab:
+                allowed[self._eos_token_id] = True
+            self.register_buffer("_semantic_allowed_mask", allowed, persistent=False)
 
         self._speaker_cache = get_speaker_cache()
         self._tokenizer = None
@@ -282,6 +295,11 @@ class Audio8TTSSlowARForConditionalGeneration(nn.Module):
         logits = self.logits_processor(self.lm_head, hidden_states)
         if logits is None:
             return None
+        if self._compact_lm_head:
+            full = logits.new_full((*logits.shape[:-1], self.text_config.vocab_size), -torch.inf)
+            full[..., self._semantic_begin_id : self._semantic_end_id + 1] = logits[..., :-1]
+            full[..., self._eos_token_id] = logits[..., -1]
+            return full
         return logits.masked_fill(~self._semantic_allowed_mask, float("-inf"))
 
     # -------------------- Repetition-Aware Sampling --------------------
@@ -751,6 +769,7 @@ class Audio8TTSSlowARForConditionalGeneration(nn.Module):
             kv_size=text_config.num_key_value_heads * text_config.head_dim,
             fast_q_size=fast_config.num_attention_heads * fast_config.head_dim,
             fast_kv_size=fast_config.num_key_value_heads * fast_config.head_dim,
+            tie_lm_head=text_config.tie_word_embeddings and not isinstance(self.lm_head, PPMissingLayer),
         )
 
         stacked_params_mapping = [
@@ -765,13 +784,10 @@ class Audio8TTSSlowARForConditionalGeneration(nn.Module):
         unexpected: list[str] = []
 
         for name, loaded_weight in remapped:
-            if name == "model.embed_tokens.weight" and self.text_config.tie_word_embeddings:
-                lm_key = "lm_head.weight"
-                if lm_key in params_dict:
-                    param = params_dict[lm_key]
-                    loader = getattr(param, "weight_loader", default_weight_loader)
-                    loader(param, loaded_weight)
-                    loaded_params.add(lm_key)
+            if name == "lm_head.weight" and self._compact_lm_head:
+                semantic = loaded_weight[self._semantic_begin_id : self._semantic_end_id + 1]
+                eos = loaded_weight[self._eos_token_id : self._eos_token_id + 1]
+                loaded_weight = torch.cat((semantic, eos), dim=0)
 
             handled = False
             for param_name, weight_name, shard_id in stacked_params_mapping:
