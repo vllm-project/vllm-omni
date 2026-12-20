@@ -126,7 +126,6 @@ def test_unpinned_and_video_pinned_windows_keep_the_guides_and_audio(total):
 def test_pins_hold_every_tail_and_regenerate_the_partial_audio_latent(pin, total, end, overlap_audio_t, pinned_audio_t):
     prefix, windows, calls, outputs, video, audio = _windows(end, total, pin=pin)
     kept = [window.pinned_audio_t for window in windows]
-    guided = [window.pinned_audio_t if pin == "all" else window.overlap_audio_t for window in windows]
     producers = [prefix.audio, *(sampled for _, sampled in outputs[:-1])]
     origin = _audio_t(prefix.start_frame)
     starts = [_audio_t(window.start) - origin + count for window, count in zip(windows, kept, strict=True)]
@@ -138,10 +137,10 @@ def test_pins_hold_every_tail_and_regenerate_the_partial_audio_latent(pin, total
     for index, call in enumerate(calls):
         start, stop = starts[index : index + 2]
         producer = producers[index]
-        tail = producer[..., producer.shape[-1] - windows[index].overlap_audio_t :][..., : guided[index]]
-        assert call["guide_blocks"][0]["ref_audio_t"] == guided[index]
+        tail = producer[..., producer.shape[-1] - windows[index].overlap_audio_t :][..., : kept[index]]
+        assert call["guide_blocks"][0]["ref_audio_t"] == kept[index]
         assert torch.equal(call["audio_condition"], minimax_h3_pack_audio_latent(tail))
-        assert torch.equal(audio[..., start - kept[index] : start], tail[..., : kept[index]])
+        assert torch.equal(audio[..., start - kept[index] : start], tail)
         assert torch.equal(audio[..., start:stop], outputs[index][1][..., kept[index] : kept[index] + stop - start])
         if pin == "none":
             assert not EDIT_KEYS & set(call)
@@ -304,6 +303,7 @@ def test_step_execution_pins_the_continue_from_window():
         pipeline.prepare_encode(state)
     assert torch.equal(captured["video_edit_clean_rows"][: 7 * TOKENS], captured["visual_condition"])
     assert captured["audio_edit_clean_rows"] is None
+    assert captured["guide_blocks"][0]["ref_audio_t"] == 36
 
 
 @pytest.mark.parametrize("pin", ["none", "video", "all"])

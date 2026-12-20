@@ -295,8 +295,7 @@ def window_args(
             :, window.audio_start - audio_origin : window.audio_end - audio_origin
         ].reshape(-1, 32)
     if video_tail is not None and audio_tail is not None:
-        if pin == "all":
-            audio_tail = audio_tail[..., : window.pinned_audio_t]
+        audio_tail = audio_tail[..., : window.pinned_audio_t]
         args.update(latent_guide_args(kwargs, video_tail, audio_tail, timeline_guide=timeline_guide))
         if pin != "none":
             args.update(pin_args(args, video_tail, audio_tail if pin == "all" else None))
