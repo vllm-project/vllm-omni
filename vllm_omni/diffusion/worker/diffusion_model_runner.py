@@ -441,7 +441,7 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
             max_size=self.od_config.prompt_embed_cache_size,
         )
         resolved_offload = resolve_offload(self.od_config)
-        dp_size = int(self.od_config.parallel_config.data_parallel_size)
+        dp_size = int(self.od_config.parallel_config.data_parallel_size or 1)
         if (
             enable_pec
             and dp_size > 1
@@ -464,9 +464,11 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
 
         # Built inline: ``load_class_methods`` executes this method with a
         # whitelisted namespace, so module-level helpers are not reachable here.
-        get_memory_context = (
-            partial(memory_pool_context_fn, "weights") if memory_pool_context_fn is not None else nullcontext
-        )
+        get_memory_context: Callable[[], AbstractContextManager[Any]]
+        if memory_pool_context_fn is not None:
+            get_memory_context = partial(memory_pool_context_fn, "weights")
+        else:
+            get_memory_context = nullcontext
         # Load model within forward context
         weight_sharing_backend = None
         if shared_group is not None:
