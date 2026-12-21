@@ -123,19 +123,17 @@ def _pipeline_step_timeout() -> float:
                 _PIPELINE_STEP_TIMEOUT_DEFAULT,
             )
             return _PIPELINE_STEP_TIMEOUT_DEFAULT
-        if not math.isfinite(timeout) or timeout <= 0:
+        if not math.isfinite(timeout) or timeout <= 0 or timeout > threading.TIMEOUT_MAX:
             logger.warning_once(
-                "Ignoring %s=%r: must be finite and positive. Using the default %.1fs.",
+                "Ignoring %s=%r: must be finite, positive, and <= %.1fs. Using the default %.1fs.",
                 env_name,
                 raw,
+                threading.TIMEOUT_MAX,
                 _PIPELINE_STEP_TIMEOUT_DEFAULT,
             )
             return _PIPELINE_STEP_TIMEOUT_DEFAULT
         return timeout
     return _PIPELINE_STEP_TIMEOUT_DEFAULT
-
-
-_PIPELINE_STEP_TIMEOUT_S = _pipeline_step_timeout()
 
 
 @dataclass(slots=True)
@@ -948,7 +946,7 @@ class DiffusionEngine:
                 try:
                     self._submit_pipeline_batch(sched_output)
                 except Exception as exc:
-                    if self._closed:
+                    if self._closed and not isinstance(exc, TimeoutError):
                         break
                     self._fail_engine(exc)
                     return
@@ -1081,13 +1079,11 @@ class DiffusionEngine:
             )
             self._pp0_ready = False
 
-        submit_kwargs: dict[str, Any] = {}
-        if _func_accepts_parameter(self.executor.submit_step, "timeout"):
-            submit_kwargs["timeout"] = max(0.0, enqueue_deadline - time.monotonic())
-        if _func_accepts_parameter(self.executor.submit_step, "stop_event"):
-            submit_kwargs["stop_event"] = self.stop_event
-
-        futures = self.executor.submit_step(sched_output, **submit_kwargs)
+        futures = self.executor.submit_step(
+            sched_output,
+            timeout=max(0.0, enqueue_deadline - time.monotonic()),
+            stop_event=self.stop_event,
+        )
         with self._cv:
             self._pending_batches.append(_PendingPipelineBatch(sched_output, futures, step_deadline))
             self._cv.notify_all()
@@ -1123,6 +1119,9 @@ class DiffusionEngine:
         )
         if deadlines:
             timeout = min(deadlines) if timeout is None else min(timeout, *deadlines)
+
+        if timeout is not None:
+            timeout = min(timeout, threading.TIMEOUT_MAX)
 
         return timeout
 

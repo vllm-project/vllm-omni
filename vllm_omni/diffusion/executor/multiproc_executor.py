@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import concurrent.futures
-import inspect
 import multiprocessing as mp
 import multiprocessing.connection
 import os
@@ -62,16 +61,6 @@ _WORKER_TERMINATE_GRACE_S = 5.0
 _WORKER_KILL_GRACE_S = 5.0
 _RESULT_PUMP_JOIN_TIMEOUT_S = 2.0
 _BROADCAST_ENQUEUE_POLL_INTERVAL_S = 0.05
-
-
-def _enqueue_accepts_timeout(enqueue_fn: Callable[..., Any]) -> bool:
-    try:
-        parameters = inspect.signature(enqueue_fn).parameters
-    except (TypeError, ValueError):
-        return False
-    return "timeout" in parameters or any(
-        parameter.kind == inspect.Parameter.VAR_KEYWORD for parameter in parameters.values()
-    )
 
 
 @dataclass
@@ -522,6 +511,20 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
             except Exception:
                 logger.exception("failure_callback raised")
 
+    def _fail_closed_on_step_timeout(self, exc: TimeoutError) -> None:
+        """Shut down every rank after a Step-PP submission or step times out."""
+        logger.error(
+            "Step-PP execution timed out; shutting down the worker group: %s",
+            exc,
+        )
+        self._is_failed = True
+        self.shutdown()
+        for callback in self._failure_callbacks:
+            try:
+                callback()
+            except Exception:
+                logger.exception("failure_callback raised")
+
     def register_failure_callback(
         self,
         callback: Callable[[], None],
@@ -777,13 +780,11 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
         self._ensure_open()
         parallel_config = getattr(self.od_config, "parallel_config", None)
         pipeline_parallel_size = max(1, int(getattr(parallel_config, "pipeline_parallel_size", 1) or 1))
+        step_pp = getattr(self.od_config, "step_execution", False) and pipeline_parallel_size > 1
         try:
-            if getattr(self.od_config, "step_execution", False) and pipeline_parallel_size > 1:
+            if step_pp:
                 deadline = time.monotonic() + _DLO_DP_WAVE_TIMEOUT_S
-                submit_kwargs: dict[str, Any] = {}
-                if _enqueue_accepts_timeout(self.submit_step):
-                    submit_kwargs["timeout"] = _DLO_DP_WAVE_TIMEOUT_S
-                step_done = self.submit_step(scheduler_output, **submit_kwargs).step_done
+                step_done = self.submit_step(scheduler_output, timeout=_DLO_DP_WAVE_TIMEOUT_S).step_done
                 remaining = max(0.0, deadline - time.monotonic())
                 result = step_done.result(timeout=remaining)
             else:
@@ -795,7 +796,9 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
                     timeout=_DLO_DP_WAVE_TIMEOUT_S,
                 )
         except TimeoutError as exc:
-            if not self._is_failed:
+            if step_pp:
+                self._fail_closed_on_step_timeout(exc)
+            else:
                 self._fail_closed_on_dp_wave_timeout(exc)
             raise
 
@@ -828,10 +831,7 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
             if broadcast_mq is None:
                 raise RuntimeError("Broadcast queue is closed")
             try:
-                if _enqueue_accepts_timeout(broadcast_mq.enqueue):
-                    broadcast_mq.enqueue(payload, timeout=slice_timeout)
-                else:
-                    broadcast_mq.enqueue(payload)
+                broadcast_mq.enqueue(payload, timeout=slice_timeout)
                 return
             except TimeoutError:
                 if deadline is not None and time.monotonic() >= deadline:
@@ -853,6 +853,8 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
         When PP=1, both complete together (fallback to synchronous execute_step).
         """
         self._ensure_open()
+        if self._is_failed:
+            raise EngineDeadError("DiffusionExecutor has failed.")
 
         ids = {"entry": self._next_rpc_id(), "result": self._next_rpc_id()}
         futs: dict[str, concurrent.futures.Future] = {  # type: ignore[type-arg]
@@ -880,8 +882,8 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
             with self._futures_lock:
                 for rpc_id in ids.values():
                     self._rpc_futures.pop(rpc_id, None)
-            if isinstance(exc, TimeoutError) and not self._is_failed:
-                self._fail_closed_on_dp_wave_timeout(exc)
+            if isinstance(exc, TimeoutError):
+                self._is_failed = True
             raise
 
         def _chain_completion(f: concurrent.futures.Future) -> None:  # type: ignore[type-arg]

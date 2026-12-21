@@ -33,7 +33,13 @@ class _PipelineExecutor:
         self.rpc_calls: list[str] = []
         self.shutdown_calls: int = 0
 
-    def submit_step(self, sched_output) -> PipelineStepFutures:
+    def submit_step(
+        self,
+        sched_output,
+        *,
+        timeout: float | None = None,
+        stop_event: threading.Event | None = None,
+    ) -> PipelineStepFutures:
         pp0_done: concurrent.futures.Future[None] = concurrent.futures.Future()
         step_done: concurrent.futures.Future = concurrent.futures.Future()
         self.batches.append((sched_output, pp0_done, step_done))
@@ -483,7 +489,7 @@ async def test_submit_step_failure_fails_engine_and_propagates_to_request_and_rp
             before_submit.set()
             assert allow_submit.wait(2)
 
-        def failing_submit(_sched_output):
+        def failing_submit(_sched_output, *, timeout=None, stop_event=None):
             raise submit_error
 
         engine._prepare_kv_for_forward = gated_prepare  # type: ignore[method-assign]
@@ -640,9 +646,9 @@ async def test_async_pp_rechecks_gates_after_pre_schedule_abort_drain(reason: st
         orig_update = engine.scheduler.update_from_output
         orig_drain = engine._drain_abort_queue
 
-        def tracked_submit(sched_output):
+        def tracked_submit(sched_output, *, timeout=None, stop_event=None):
             events.extend(f"submit:{rid}" for rid in sched_output.scheduled_request_ids)
-            return orig_submit(sched_output)
+            return orig_submit(sched_output, timeout=timeout, stop_event=stop_event)
 
         def tracked_rpc(method: str, **kwargs):
             events.append(f"rpc:{method}")
@@ -773,7 +779,7 @@ async def test_close_with_stalled_pipeline_batch_exits_bounded_and_shuts_down_ex
         assert terminal.error == "DiffusionEngine is closed."
 
 
-@pytest.mark.parametrize("raw_value", ["abc", "nan", "inf", "-inf", "0", "-1.5"])
+@pytest.mark.parametrize("raw_value", ["abc", "nan", "inf", "-inf", "0", "-1.5", "1e20"])
 def test_pipeline_step_timeout_rejects_non_finite_or_non_positive_env(monkeypatch: pytest.MonkeyPatch, raw_value: str):
     from vllm_omni.diffusion.diffusion_engine import _PIPELINE_STEP_TIMEOUT_DEFAULT, _pipeline_step_timeout
 
@@ -841,7 +847,7 @@ async def test_submit_step_uses_head_deadline_and_fails_closed_on_enqueue_timeou
     second_submit_timeouts: list[float | None] = []
 
     with _running_engine(max_concurrent_batches=2) as engine:
-        engine._pipeline_step_timeout_s = 0.12
+        engine._pipeline_step_timeout_s = 0.15
         orig_submit = engine.executor.submit_step
         calls = 0
 
@@ -849,16 +855,17 @@ async def test_submit_step_uses_head_deadline_and_fails_closed_on_enqueue_timeou
             nonlocal calls
             calls += 1
             if calls == 1:
-                return orig_submit(sched_output)
+                return orig_submit(sched_output, timeout=timeout, stop_event=stop_event)
             second_submit_timeouts.append(timeout)
             assert timeout is not None
-            time.sleep(min(timeout, 0.2))
+            time.sleep(min(timeout, 0.25))
             raise TimeoutError("Timed out enqueuing Step-PP batch to broadcast queue.")
 
         engine.executor.submit_step = second_blocks_until_timeout  # type: ignore[method-assign]
         out_a = _add_request(engine, "a")
         await _wait_until(lambda: len(engine.executor.batches) == 1)
         _, pp0_a, step_a = engine.executor.batches[0]
+        engine._pipeline_step_timeout_s = 10.0
         pp0_a.set_result(None)
 
         out_b = _add_request(engine, "b")
@@ -868,8 +875,54 @@ async def test_submit_step_uses_head_deadline_and_fails_closed_on_enqueue_timeou
         assert term_a.error is not None and "Timed out" in term_a.error
         assert term_b.error is not None and "Timed out" in term_b.error
         assert second_submit_timeouts and second_submit_timeouts[0] is not None
-        assert second_submit_timeouts[0] <= 0.12
+        assert second_submit_timeouts[0] <= 0.15
         await _wait_until(lambda: not engine.worker_thread.is_alive())
         assert engine._shutdown_complete is True
         assert engine.executor.shutdown_calls >= 1
         assert isinstance(step_a.exception(timeout=0), TimeoutError)
+
+
+@pytest.mark.asyncio
+async def test_enqueue_timeout_with_concurrent_close_and_slow_shutdown_completes_in_one_close():
+    submit_entered = threading.Event()
+    release_timeout = threading.Event()
+    shutdown_started = threading.Event()
+    scheduler_closed = threading.Event()
+
+    with _running_engine(max_concurrent_batches=2) as engine:
+        engine._pipeline_step_timeout_s = 30.0
+        orig_scheduler_close = engine.scheduler.close
+
+        def slow_shutdown() -> None:
+            shutdown_started.set()
+            time.sleep(0.15)
+            engine.executor.shutdown_calls += 1
+
+        def tracked_scheduler_close() -> None:
+            orig_scheduler_close()
+            scheduler_closed.set()
+
+        def timeout_after_close_starts(sched_output, *, timeout=None, stop_event=None):
+            submit_entered.set()
+            assert release_timeout.wait(2.0)
+            raise TimeoutError("Timed out enqueuing Step-PP batch to broadcast queue.")
+
+        engine.executor.shutdown = slow_shutdown  # type: ignore[method-assign]
+        engine.scheduler.close = tracked_scheduler_close  # type: ignore[method-assign]
+        engine.executor.submit_step = timeout_after_close_starts  # type: ignore[method-assign]
+
+        output = _add_request(engine, "race")
+        await _wait_until(submit_entered.is_set)
+
+        close_task = asyncio.create_task(asyncio.to_thread(engine.close))
+        await _wait_until(lambda: engine._closed)
+        release_timeout.set()
+
+        await asyncio.wait_for(close_task, timeout=3.0)
+        assert shutdown_started.is_set()
+        assert scheduler_closed.is_set()
+        assert not engine.worker_thread.is_alive()
+        assert engine._shutdown_complete is True
+        assert engine.executor.shutdown_calls == 1
+        terminal = await asyncio.wait_for(output.get(), timeout=1.0)
+        assert terminal.error == "DiffusionEngine is closed."

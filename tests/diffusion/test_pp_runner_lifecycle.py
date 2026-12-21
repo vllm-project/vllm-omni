@@ -432,7 +432,7 @@ async def test_last_stage_step_scheduler_error_escalates_to_fatal_without_pp0_ha
     class _RoleRelayExecutor:
         supports_async_step_pp = True
 
-        def submit_step(self, batch):
+        def submit_step(self, batch, *, timeout=None, stop_event=None):
             pp0_done: concurrent.futures.Future[None] = concurrent.futures.Future()
             step_done: concurrent.futures.Future = concurrent.futures.Future()
             pp0_done.set_result(None)
