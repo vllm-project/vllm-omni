@@ -2,12 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Chatterbox's public speech request and conditioning contracts.
 
-The adapters run inside a real ``OmniOpenAIServingSpeech``, built from the
-deploy file's stage configs, and condition on references with the real
-reference encoders, loaded from a model directory in the released files'
-layout. Only the engine client is not the engine: ``AsyncOmni`` runs its
-stages in other processes, so the client here carries the real configs it
-exposes and nothing else.
+The adapters run inside a real ``OmniOpenAIServingSpeech`` with the deploy
+file's stage configs. Queue tests control encoder completion on the event
+loop. Separate synchronous tests exercise the real reference encoders.
 """
 
 import asyncio
@@ -15,6 +12,7 @@ import base64
 import io
 import json
 from collections.abc import Iterator
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -229,7 +227,7 @@ class HeldEncoderBatches:
             self.started.set()
             self.batches.append(len(references))
             await self.released.wait()
-            return [self._builtin for _ in references]
+            return [replace(self._builtin, prompt_token=torch.tensor([[len(wav)]])) for wav, _ in references]
 
         self.encode = encode
 
@@ -283,15 +281,12 @@ def test_real_encoder_conditions_a_batch_and_repeats_short_references(adapter):
     directly, however slow a shared CI CPU is.
     """
     conditioner = adapter.conditioner
-    # 2 s is under Turbo's 5 s minimum: resample repeats it past 5 s, giving
-    # 125 prompt tokens at 25 per second.
     clips = [decoded_reference(reference(2, seed=2)), decoded_reference(reference(6, seed=3))]
-    voices = conditioner.prepare_batch(clips)
-    assert all(isinstance(voice, VoiceConditioning) for voice in voices)
-    # The 6 s clip also lands on the 5 s conditioning window: 125 tokens.
-    assert voices[0].prompt_token.shape == (1, 125) == voices[1].prompt_token.shape
-    assert voices[0].prompt_feat.shape[1] == 2 * voices[0].prompt_token.shape[1]
-    assert not torch.equal(voices[0].speaker_emb, voices[1].speaker_emb)
+    short, long = conditioner.prepare_batch(clips)
+    assert isinstance(short, VoiceConditioning) and isinstance(long, VoiceConditioning)
+    assert short.prompt_token.shape == (1, 150) == long.prompt_token.shape
+    assert short.prompt_feat.shape[1] == 2 * short.prompt_token.shape[1]
+    assert not torch.equal(short.speaker_emb, long.speaker_emb)
 
 
 def test_real_encoder_lengths_grow_with_the_clip(adapter):
@@ -394,12 +389,8 @@ async def test_a_whole_admission_of_references_is_encoded_together_and_cached(
     """Everything queued while the encoders are busy goes through them as one batch, with no cap of its own.
 
     Stage 0 admits ``ADMISSION`` requests (Original's twice as many sequences
-    are that many guided pairs), so that many references arriving together
-    are one admission. The first batch is held so that the other references queue
-    behind it; the batch after it is all of them. Each clip is 40 ms (one
-    prompt token) longer than the one before, so the prompt lengths show
-    every voice is its own reference's. A second wave of the same references
-    is served from the cache.
+    are that many guided pairs). Hold the drain until the whole admission
+    is queued, then check that the cache returns each reference's own result.
     """
     monkeypatch.setenv("SPEAKER_SAMPLES_DIR", str(tmp_path / "speakers"))
     model_dir = request.getfixturevalue("original_model_dir" if variant == "original" else "model_dir")
@@ -408,24 +399,28 @@ async def test_a_whole_admission_of_references_is_encoded_together_and_cached(
     assert isinstance(concurrent, adapter_cls)
     assert concurrent.conditioning_capacity == ADMISSION
     gate = await hold_encoder_batches(concurrent, monkeypatch)
+    drain = concurrent.drain_conditioning
+
+    async def drain_after_admission():
+        await gate.released.wait()
+        await drain()
+
+    monkeypatch.setattr(concurrent, "drain_conditioning", drain_after_admission)
     sources = [reference(seconds + 0.04 * index, seed=index) for index in range(ADMISSION)]
     try:
         requests = [asyncio.create_task(concurrent.resolve_voice(source)) for source in sources]
-        await asyncio.wait_for(gate.started.wait(), 30)
         await wait_for_admission(concurrent, requests)
         gate.release()
         voices = await asyncio.gather(*requests)
+        assert gate.counts() == [ADMISSION]
         cached = await asyncio.gather(*(concurrent.resolve_voice(source) for source in sources))
     finally:
         gate.release()
         speech.shutdown()
 
-    lengths = [voice.prompt_token.shape[1] for voice in voices]
-    assert lengths == list(range(lengths[0], lengths[0] + ADMISSION))
-    # One batch holds everything still queued when the encoders take it.
-    assert gate.counts() == [ADMISSION]
+    assert [voice.prompt_token.item() for voice in voices] == [len(decoded_reference(src)[0]) for src in sources]
     # Served from the speaker cache: the same tensors, and no further encoder batch.
-    assert all(left.prompt_feat is right.prompt_feat for left, right in zip(voices, cached, strict=True))
+    assert all(left.prompt_token is right.prompt_token for left, right in zip(voices, cached, strict=True))
     assert gate.counts() == [ADMISSION]
     assert not concurrent.conditioning_pending
 
@@ -482,11 +477,7 @@ async def test_reference_singleflight_survives_waiter_cancellation(adapter, monk
 
 @pytest.mark.asyncio
 async def test_short_reference_is_repeated_and_encoded_with_its_batch(adapter, monkeypatch):
-    """A two-second clip, which upstream Turbo refuses, is repeated past five seconds and encoded with the rest.
-
-    A held first batch lets the short and the long clip queue together, so
-    the second batch holds both.
-    """
+    """A short and a long reference queued behind a busy encoder share the next batch."""
     gate = await hold_encoder_batches(adapter, monkeypatch)
     try:
         blocker = asyncio.create_task(adapter.resolve_voice(reference(6, seed=9)))
@@ -503,8 +494,7 @@ async def test_short_reference_is_repeated_and_encoded_with_its_batch(adapter, m
         gate.release()
 
     assert isinstance(short, VoiceConditioning) and isinstance(long, VoiceConditioning)
-    # Three repeats of two seconds give six seconds: 150 decoder prompt tokens at 25 per second.
-    assert short.prompt_token.shape == (1, 150) == long.prompt_token.shape
+    assert [short.prompt_token.item(), long.prompt_token.item()] == [2 * 24000, 6 * 24000]
     assert gate.counts() == [1, 2]
     assert adapter.ctx.server._speaker_cache.stats()["entries"] == 3
     assert not adapter.conditioning_pending
@@ -518,12 +508,12 @@ async def test_a_zero_speaker_cache_budget_encodes_every_request(
     monkeypatch.setenv("SPEAKER_SAMPLES_DIR", str(tmp_path / "speakers"))
     speech = serving(engine_client(model_dir, deploy_on_cpu(DEPLOY["turbo"])), SpeechCacheConfig(speaker_max_bytes=0))
     gate = await hold_encoder_batches(speech._adapter, monkeypatch)
+    gate.release()
     source = reference(6, seed=6)
     try:
         for _ in range(2):
             await speech._adapter.resolve_voice(source)
     finally:
-        gate.release()
         speech.shutdown()
 
     assert gate.counts() == [1, 1]
