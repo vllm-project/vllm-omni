@@ -916,6 +916,7 @@ def _reencode_video_to_h264(source: str, destination: str) -> bool:
             ],
             capture_output=True,
             text=True,
+            stdin=subprocess.DEVNULL,
         )
         return result.returncode == 0 and os.path.exists(destination)
     except Exception:

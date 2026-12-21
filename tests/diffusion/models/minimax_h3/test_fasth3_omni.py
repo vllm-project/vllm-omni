@@ -3,7 +3,7 @@
 
 import json
 import sys
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -11,6 +11,7 @@ import torch
 from PIL import Image
 
 from vllm_omni.diffusion.data import AttentionConfig, AttentionSpec, OmniDiffusionConfig
+from vllm_omni.diffusion.models.minimax_h3 import fasth3_checkpoint
 from vllm_omni.diffusion.models.minimax_h3.fasth3_checkpoint import FastH3CheckpointSpec, FastH3OmniCheckpointSpec
 from vllm_omni.diffusion.models.minimax_h3.lora import TurboSpec
 from vllm_omni.diffusion.models.minimax_h3.pipeline_minimax_h3 import MiniMaxH3Pipeline
@@ -123,7 +124,10 @@ def test_local_export_uses_its_ref_config_and_pinned_native_encoder(tmp_path, mo
     assert all("transformer" not in pattern for pattern in calls[0]["allow_patterns"])
 
 
-def test_omni_base_components_do_not_download_either_base_transformer(monkeypatch):
+def test_omni_base_components_use_pinned_revision(tmp_path, monkeypatch):
+    for name in ("video_vae", "audio_vae", "text_encoder", "tokenizer", "processor"):
+        (tmp_path / name).mkdir()
+    monkeypatch.setenv("FASTH3_LOCAL_REF2VA_COMPONENTS", str(tmp_path))
     calls = []
 
     def download(**kwargs):
@@ -143,6 +147,27 @@ def test_omni_base_components_do_not_download_either_base_transformer(monkeypatc
         "Ref2VA/tokenizer/**",
         "Ref2VA/processor/**",
     }
+
+
+def test_ascend_startup_only_requires_mindiesd_for_explicit_mode(monkeypatch):
+    monkeypatch.setattr(fasth3_checkpoint, "get_local_device", lambda: SimpleNamespace(type="npu"))
+    monkeypatch.setitem(sys.modules, "mindiesd", ModuleType("mindiesd"))
+    monkeypatch.delenv("VLLM_OMNI_FASTH3_ASCEND_EXPERIMENT", raising=False)
+    monkeypatch.delenv("VLLM_OMNI_FASTH3_ASCEND_SPARSITY", raising=False)
+    from vllm_omni.diffusion.attention.backends.fastvideo_vsa import FastVideoVSABackend, current_omni_platform
+
+    monkeypatch.setattr(current_omni_platform, "is_npu", lambda: True)
+    FastVideoVSABackend.validate_available()
+    spec = AttentionSpec(backend="FASTVIDEO_VSA")
+    fasth3_checkpoint.check_base_vsa_provider(spec, name="FastH3 Omni", tile_size=128)
+
+    monkeypatch.setenv("VLLM_OMNI_FASTH3_ASCEND_EXPERIMENT", "dense")
+    with pytest.raises(ValueError, match="vsa_attention"):
+        fasth3_checkpoint.check_base_vsa_provider(spec, name="FastH3 Omni", tile_size=128)
+
+    monkeypatch.setattr(sys.modules["mindiesd"], "vsa_attention", lambda q, k, v: q, raising=False)
+    with pytest.raises(ValueError, match="vsa_attention API"):
+        fasth3_checkpoint.check_base_vsa_provider(spec, name="FastH3 Omni", tile_size=128)
 
 
 @pytest.mark.parametrize(
@@ -234,7 +259,7 @@ def test_omni_rejects_distilled_adapter_schedule(adapter_kind, ref2va_turbo_spec
     pipeline.od_config = SimpleNamespace(step_execution=False)
     pipeline._fasth3_checkpoint = FastH3OmniCheckpointSpec()
     pipeline._turbo_lora_specs = {1: ref2va_turbo_spec} if adapter_kind == "turbo" else {}
-    pipeline._native_distilled_lora_adapter_ids = {1} if adapter_kind == "distilled" else set()
+    pipeline._native_lora_specs = {1: object()} if adapter_kind == "distilled" else {}
     conditioning = SimpleNamespace(task="ref2va", num_frames=56, video_edit_clean_rows=None, audio_edit_clean_rows=None)
     request = LoRARequest(adapter_kind, 1, f"/models/{adapter_kind}")
     with pytest.raises(OmniClientError, match="not Turbo or distilled adapters"):
@@ -253,7 +278,7 @@ def test_local_encoder_accepts_lora_composition(variant, ref2va_turbo_spec):
     pipeline._turbo_lora_specs = {2: ref2va_turbo_spec} if variant.startswith("turbo") else {}
     pipeline.default_video_shift = 12.0
     pipeline.default_audio_shift = 3.0
-    pipeline._native_distilled_lora_adapter_ids = set()
+    pipeline._native_lora_specs = {}
     pipeline.encode_prompt = Mock(return_value=(torch.ones(2, 5120, dtype=torch.bfloat16), torch.tensor([0, 1])))
     pipeline.video_vae = Mock()
     pipeline.audio_vae = Mock()
@@ -284,7 +309,7 @@ def test_lora_composition_rejects_conflicting_schedules(kind, ref2va_turbo_spec)
     pipeline = object.__new__(MiniMaxH3Pipeline)
     torch.nn.Module.__init__(pipeline)
     pipeline._turbo_lora_specs = {1: ref2va_turbo_spec, 2: ref2va_turbo_spec} if kind == "two_turbo" else {}
-    pipeline._native_distilled_lora_adapter_ids = {1} if kind == "distilled_with_swap" else set()
+    pipeline._native_lora_specs = {1: object()} if kind == "distilled_with_swap" else {}
     requests = [LoRARequest("one", 1, "/models/one"), LoRARequest("two", 2, "/models/two")]
     message = "at most one Turbo" if kind == "two_turbo" else "cannot be composed"
     with pytest.raises(OmniClientError, match=message):

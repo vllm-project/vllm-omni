@@ -1,0 +1,5 @@
+# Custom labels of self-hosted runners used by workflows in this repository.
+self-hosted-runner:
+  labels:
+    # SAIL PPU cluster runner for .github/workflows/ppu-smoke.yml.
+    - sail-vllm-omni-cluster

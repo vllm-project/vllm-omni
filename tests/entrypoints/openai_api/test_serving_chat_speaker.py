@@ -83,6 +83,18 @@ def test_get_supported_speakers_caches_normalized_keys(mocker: MockerFixture, se
     assert serving_chat._get_supported_speakers() == {"vivian", "ethan"}
 
 
+def test_get_supported_speakers_reads_outer_config_for_unwrapped_thinker(mocker: MockerFixture, serving_chat):
+    # vLLM serves Qwen3-Omni as the bare thinker config, without talker_config.
+    serving_chat.model_config = SimpleNamespace(hf_config=SimpleNamespace(model_type="qwen3_omni_moe_thinker"))
+    outer = _make_hf_config(mocker, speaker_id={"Chelsie": 0, "Ethan": 1})
+    load = mocker.patch("vllm_omni.config.model.load_outer_hf_config", return_value=outer)
+
+    assert serving_chat._get_supported_speakers() == {"chelsie", "ethan"}
+    with pytest.raises(ValueError, match="Invalid speaker"):
+        validate_requested_speaker("speaker_unknown", serving_chat._get_supported_speakers())
+    load.assert_called_once_with(serving_chat.model_config)
+
+
 def test_create_chat_completion_converts_value_error_to_error_response(mocker: MockerFixture, serving_chat):
     serving_chat._diffusion_mode = False
     serving_chat._check_model = mocker.AsyncMock(return_value=None)

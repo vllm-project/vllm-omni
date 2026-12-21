@@ -17,7 +17,7 @@ import numpy as np
 import pybase64
 from PIL import Image
 from vllm.config import ModelConfig
-from vllm.multimodal.image import open_image
+from vllm.logger import init_logger
 from vllm.sampling_params import RequestOutputKind, SamplingParams
 
 from vllm_omni.config.stage_config import PipelineConfig
@@ -49,15 +49,6 @@ from vllm_omni.engine.duplex.visual_memory import (
     VisualMemorySource,
     VisualSummary,
 )
-from vllm_omni.experimental.fullduplex.joyvl.decision.output_parser import Action
-from vllm_omni.experimental.fullduplex.joyvl.decision.prompts import (
-    LONG_TERM_COMPRESS_PROMPT,
-    MID_TERM_SUMMARY_PROMPT,
-    QA_QUERY_LABEL,
-    QA_RESPONSE_LABEL,
-    SILENT_SYSTEM_PROMPT,
-    USER_QUERY_HEADER,
-)
 from vllm_omni.model_executor.models.joyai_vl_interaction.duplex.data_plane import (
     JoyAIDataPlane,
     JoyAISessionState,
@@ -87,6 +78,21 @@ from vllm_omni.model_executor.models.joyai_vl_interaction.duplex.memory import (
     TextSummaryLimit,
     TextSummaryProgress,
 )
+from vllm_omni.model_executor.models.joyai_vl_interaction.duplex.output_parser import Action
+from vllm_omni.model_executor.models.joyai_vl_interaction.duplex.prompt import (
+    drop_oldest_visual_frame,
+    interleave_history,
+    visual_response_refs,
+)
+from vllm_omni.model_executor.models.joyai_vl_interaction.duplex.prompts import (
+    DEFAULT_SYSTEM_PROMPT,
+    LONG_TERM_COMPRESS_PROMPT,
+    MID_TERM_SUMMARY_PROMPT,
+    QA_QUERY_LABEL,
+    QA_RESPONSE_LABEL,
+    SILENT_SYSTEM_PROMPT,
+    USER_QUERY_HEADER,
+)
 from vllm_omni.model_executor.stage_input_processors.joyai_vl_interaction import (
     _clean_qwen3_asr_transcript,
     _extract_completed_action_text,
@@ -96,6 +102,9 @@ from vllm_omni.worker.sampling_utils import apply_fixed_seed_to_sampling_params
 
 if TYPE_CHECKING:
     from transformers import ProcessorMixin
+
+
+logger = init_logger(__name__)
 
 
 class JoyAIDuplexPlugin(DuplexModelPlugin):
@@ -143,6 +152,7 @@ class JoyAIDuplexPlugin(DuplexModelPlugin):
         self._async_chunk_streaming = True
 
     def configure_pipeline(self, pipeline_config: PipelineConfig) -> None:
+        super().configure_pipeline(pipeline_config)
         stages = {stage.model_stage: stage.stage_id for stage in pipeline_config.stages}
         self.joyai_stage_id = stages["joyvl"]
         self.asr_stage_id = stages.get("asr")
@@ -232,6 +242,13 @@ class JoyAIDuplexPlugin(DuplexModelPlugin):
             target_barge_in_latency_ms=None,
         )
 
+    def prewarms_downstream_stages(self, request_id: str) -> bool:
+        # A turn without audio output always ends at JoyAI (decide_output answers
+        # it directly), so the Talker and Code2Wav never run. Prewarming Code2Wav
+        # for it would only create a request that the turn end aborts.
+        observation = self.data_plane.requests.get(request_id)
+        return observation is None or "audio" in observation.modalities
+
     def create_session_state(self) -> JoyAISessionState:
         return JoyAISessionState(audio_buffer=JoyAIFrameBuffer(accepts_audio=self.asr_stage_id is not None))
 
@@ -307,6 +324,8 @@ class JoyAIDuplexPlugin(DuplexModelPlugin):
             "instructions": config.instructions,
             "initial_user_text": config.initial_user_text,
             "temperature": config.temperature,
+            "top_p": config.top_p,
+            "top_k": config.top_k,
             "max_tokens": config.max_tokens,
             **{
                 key: extra.get(key, default)
@@ -354,7 +373,7 @@ class JoyAIDuplexPlugin(DuplexModelPlugin):
                 if index == self.joyai_stage_id:
                     params.detokenize = True
                     params.skip_special_tokens = False
-                    for key in ("temperature", "max_tokens"):
+                    for key in ("temperature", "top_p", "top_k", "max_tokens"):
                         if runtime_config.get(key) is not None:
                             setattr(params, key, runtime_config[key])
                 elif index == talker_stage_id:
@@ -376,12 +395,14 @@ class JoyAIDuplexPlugin(DuplexModelPlugin):
 
     @staticmethod
     def _system_prompt(runtime_config: Mapping[str, object]) -> str:
-        """Session system prompt: optional extra_body override, else silence persona."""
+        delegation = JoyAIDuplexPlugin.delegation_enabled(runtime_config)
         override = runtime_config.get("joyai_system_prompt")
         if isinstance(override, str) and override.strip():
             system = override.strip()
+            if delegation:
+                system += "\n\n" + delegation_system_section()
         else:
-            system = SILENT_SYSTEM_PROMPT
+            system = DEFAULT_SYSTEM_PROMPT if delegation else SILENT_SYSTEM_PROMPT
         instructions = runtime_config.get("instructions")
         if instructions:
             system += "\n\n" + str(instructions)
@@ -507,16 +528,41 @@ class JoyAIDuplexPlugin(DuplexModelPlugin):
         # Append each conversation image once, alongside newly committed camera
         # frames, so retained camera history cannot displace a newer user image.
         frames = [*state.frames, *new_images][-4:]
+        working_frames = tuple(frame for frame in state.visual_memory.pending if frame.id > state.closed_frame_id)
+        if payload.get("audio") and not new_images and not working_frames:
+            # A spoken follow-up still needs the latest scene while its closed
+            # source awaits consolidation. Preserve the original visual turn;
+            # summarized or deleted sources are no longer in pending.
+            working_frames = tuple(state.visual_memory.pending[-1:])
+        user_sources = config.get("conversation_user_source_ids", {})
+        observations = []
+        for observation in state.observations:
+            stale_items = {
+                item_id
+                for item_id, source_id in observation.user_item_sources
+                if user_sources.get(item_id) != source_id
+            }
+            # Recreated user items must not inherit old ordering anchors or
+            # suppress the new observation's accept-time query.
+            observations.append(
+                replace(
+                    observation,
+                    query="" if observation.query_item_id in stale_items else observation.query,
+                    history_anchor_item_ids=tuple(
+                        item_id for item_id in observation.history_anchor_item_ids if item_id not in stale_items
+                    ),
+                )
+                if stale_items
+                else observation
+            )
         return {
             **config,
             "joyai_state": state,
             "joyai_frames": frames,
             "joyai_conversation_images": images,
             "joyai_new_frames": new_images,
-            "joyai_pending_frames": tuple(
-                frame for frame in state.visual_memory.pending if frame.id > state.closed_frame_id
-            ),
-            "joyai_observations": tuple(state.observations),
+            "joyai_pending_frames": working_frames,
+            "joyai_observations": tuple(observations),
             "joyai_queries": tuple(state.queries),
             "joyai_closed_frame_id": state.closed_frame_id,
             "joyai_visual_summaries": tuple([*state.visual_memory.long_term, *state.visual_memory.mid_term]),
@@ -827,6 +873,7 @@ class JoyAIDuplexPlugin(DuplexModelPlugin):
         state.memory.text = text
         state.memory.covered_messages = request.history_length
         state.memory.covered_digest = request.history_digest
+        logger.info("JoyAI history committed summary covered=%d", request.history_length)
         return True
 
     async def prepare_append_plan(
@@ -861,7 +908,13 @@ class JoyAIDuplexPlugin(DuplexModelPlugin):
         request.visual_generation = state.visual_memory.generation
         request.frame_time_s = monotonic() - state.visual_memory.start_time
         awaiting_transcript = isinstance(payload, Mapping) and bool(payload.get("audio"))
-        if not awaiting_transcript:
+        if awaiting_transcript:
+            # ASR fills this Session item after the observation is accepted.
+            # Keep its owner so later prompts can restore the original visual turn.
+            transcript_item_id = payload.get("realtime_item_id")
+            if isinstance(transcript_item_id, str):
+                request.transcript_item_id = transcript_item_id
+        else:
             request.query, request.query_index = self._current_query(config, runtime_config)
         item_ids = config.get("conversation_item_ids", ())
         if 0 <= request.query_index < len(item_ids):
@@ -872,6 +925,12 @@ class JoyAIDuplexPlugin(DuplexModelPlugin):
             request.query = ""
         request.history_anchor_item_ids = tuple(
             item_id for item_id in item_ids[-(RECENT_MESSAGES + SUMMARY_CHUNK_MESSAGES) :] if item_id
+        )
+        referenced_items = {*request.history_anchor_item_ids, request.query_item_id, request.transcript_item_id}
+        request.user_item_sources = tuple(
+            (item_id, source_id)
+            for item_id, source_id in config.get("conversation_user_source_ids", {}).items()
+            if item_id in referenced_items
         )
         latest_query, latest_index = self._latest_query(config, runtime_config)
         latest_item_id = item_ids[latest_index] if 0 <= latest_index < len(item_ids) else None
@@ -942,6 +1001,8 @@ class JoyAIDuplexPlugin(DuplexModelPlugin):
                         request.query,
                         request.query_index,
                         query_item_id=request.query_item_id,
+                        transcript_item_id=request.transcript_item_id,
+                        user_item_sources=request.user_item_sources,
                         history_anchor_item_ids=request.history_anchor_item_ids,
                     )
                 )
@@ -1047,7 +1108,11 @@ class JoyAIDuplexPlugin(DuplexModelPlugin):
         return query, query_index
 
     def _working_messages(
-        self, session_config: Mapping[str, object], runtime_config: Mapping[str, object]
+        self,
+        session_config: Mapping[str, object],
+        runtime_config: Mapping[str, object],
+        *,
+        awaiting_transcript: bool = False,
     ) -> tuple[list[dict[str, object]], list[Image.Image], list[int]]:
         """Render retained visual observations in order, without owning played Q&A."""
         pending = {frame.id: frame for frame in session_config.get("joyai_pending_frames", ())}
@@ -1075,7 +1140,7 @@ class JoyAIDuplexPlugin(DuplexModelPlugin):
             for index, (role, text) in enumerate(duplex_text_history(session_config.get("conversation", [])))
             if role == "user" and text
         }
-        query, query_index = self._current_query(session_config, runtime_config)
+        query, query_index = ("", -1) if awaiting_transcript else self._current_query(session_config, runtime_config)
         current_query_key = (
             (item_ids[query_index] if 0 <= query_index < len(item_ids) and item_ids[query_index] else query_index)
             if query
@@ -1084,16 +1149,26 @@ class JoyAIDuplexPlugin(DuplexModelPlugin):
         retained_queries = {-1: runtime_config.get("initial_user_text") or "", **user_queries}
         for _, frames, observation in groups:
             content = []
-            query_key = observation.query_item_id or observation.query_index
+            query_key = observation.transcript_item_id or observation.query_item_id or observation.query_index
+            observation_query = observation.query
+            if observation.transcript_item_id is not None:
+                source_id = dict(observation.user_item_sources).get(observation.transcript_item_id)
+                observation_query = (
+                    user_queries.get(observation.transcript_item_id, "")
+                    if source_id is not None
+                    and session_config.get("conversation_user_source_ids", {}).get(observation.transcript_item_id)
+                    == source_id
+                    else ""
+                )
             included_query_key = None
             # Text edits/deletions remain authoritative in Session.history.
             if (
-                observation.query
-                and (observation.query != last_query or query_key != last_query_key)
-                and retained_queries.get(query_key) == observation.query
+                observation_query
+                and (observation_query != last_query or query_key != last_query_key)
+                and retained_queries.get(query_key) == observation_query
             ):
-                content.append({"type": "text", "text": f"{USER_QUERY_HEADER}\n{observation.query}"})
-                last_query = observation.query
+                content.append({"type": "text", "text": f"{USER_QUERY_HEADER}\n{observation_query}"})
+                last_query = observation_query
                 last_query_key = included_query_key = query_key
             for frame in frames:
                 content.extend([{"type": "text", "text": f"<{frame.time_s:.1f} seconds>"}, {"type": "image"}])
@@ -1104,7 +1179,7 @@ class JoyAIDuplexPlugin(DuplexModelPlugin):
                     "role": "user",
                     "content": content,
                     "_query_key": included_query_key,
-                    "_history_anchors": observation.history_anchor_item_ids,
+                    "_history_anchors": list(observation.history_anchor_item_ids),
                     "_response_item_id": observation.response_item_id,
                 }
             )
@@ -1126,7 +1201,7 @@ class JoyAIDuplexPlugin(DuplexModelPlugin):
             content.extend([{"type": "text", "text": f"<{time_s:.1f} seconds>"}, {"type": "image"}])
             images.append(image)
             counts.append(tokens)
-        if not content:
+        if not content and not awaiting_transcript:
             content.append(
                 {"type": "text", "text": "Observe the current scene and choose whether to speak or stay silent."}
             )
@@ -1181,80 +1256,8 @@ class JoyAIDuplexPlugin(DuplexModelPlugin):
         return "\n".join(lines), active_query, prefix_keys
 
     @staticmethod
-    def _interleave_history(
-        history: list[dict[str, object]], working_messages: list[dict[str, object]], prefix_keys: set
-    ) -> list[dict[str, object]]:
-        """Place committed Q&A at its visual source, resolving item references anew."""
-        by_key = {message["_item_key"]: message for message in history}
-        positions = {message["_item_key"]: index for index, message in enumerate(history)}
-        current_query_key = working_messages[-1].get("_query_key")
-        query_has_position = current_query_key in by_key and any(
-            current_query_key in message.get("_history_anchors", ()) for message in working_messages[:-1]
-        )
-        claimed = {
-            key
-            for message in working_messages
-            for key in (message.get("_query_key"), message.get("_response_item_id"))
-            if key is not None and not (message.get("_current") and query_has_position and key == current_query_key)
-        }
-        messages = []
-        cursor = 0
-
-        def append_history(end: int) -> None:
-            nonlocal cursor
-            while cursor < end:
-                message = history[cursor]
-                if message["_item_key"] not in claimed:
-                    content = message["content"]
-                    if message["role"] == "user":
-                        content = [{"type": "text", "text": f"{USER_QUERY_HEADER}\n{content}"}]
-                    messages.append({"role": message["role"], "content": content})
-                cursor += 1
-
-        for source in working_messages:
-            if source.get("_current"):
-                append_history(len(history))
-            else:
-                anchor = next(
-                    (positions[key] for key in reversed(source.get("_history_anchors", ())) if key in positions), -1
-                )
-                append_history(anchor + 1)
-            content = source["content"]
-            query_key = source.get("_query_key")
-            if isinstance(content, list) and query_key is not None:
-                # Budget-trimmed or deleted historical queries stay removed.
-                # The current instruction remains available with its images.
-                if (
-                    query_key in prefix_keys
-                    or (source.get("_current") and query_has_position)
-                    or (query_key not in by_key and query_key != current_query_key)
-                ):
-                    content = [part for part in content if not part.get("text", "").startswith(USER_QUERY_HEADER)]
-            messages.append({"role": source["role"], "content": content})
-            response = by_key.get(source.get("_response_item_id"))
-            if response is not None and response["role"] == "assistant":
-                messages.append({"role": "assistant", "content": response["content"]})
-        return messages
-
-    @staticmethod
-    def _drop_oldest_visual_frame(messages: list[dict[str, object]]) -> None:
-        """Trim one frame and its timestamp at an explicit model-context boundary."""
-        for index, message in enumerate(messages):
-            content = message["content"]
-            if message["role"] != "user" or not isinstance(content, list):
-                continue
-            for part_index, part in enumerate(content):
-                if part.get("type") == "image":
-                    del content[part_index - 1 : part_index + 1]
-                    if not content:
-                        del messages[index]
-                        if index < len(messages) and messages[index]["role"] == "assistant":
-                            del messages[index]
-                    return
-
-    @staticmethod
     def _bounded_text_history(
-        session_config: dict[str, object], runtime_config: dict[str, object]
+        session_config: dict[str, object], runtime_config: dict[str, object], *, response_refs: set[str]
     ) -> tuple[list[dict[str, object]], dict[str, object] | None, str]:
         """Select unsummarized recent turns and retain the latest instruction."""
         history = []
@@ -1267,11 +1270,19 @@ class JoyAIDuplexPlugin(DuplexModelPlugin):
         for index, (role, text) in enumerate(duplex_text_history(session_config.get("conversation", []))):
             if role not in {"user", "assistant"}:
                 continue
-            if text:
+            item_key = item_ids[index] if index < len(item_ids) and item_ids[index] else index
+            # An unheard visual reply still separates observations after cancellation.
+            # Retain its empty Session item without inventing speech or restoring a deletion.
+            if text or (role == "assistant" and item_key in response_refs):
+                content = text
+                if role == "assistant":
+                    # Even unheard replies need JoyAI's action token to close the
+                    # previous observation in the model's conversation format.
+                    content = "</response>" + (f" {text}" if text else "")
                 message = {
                     "role": role,
-                    "content": ("</response> " if role == "assistant" else "") + text,
-                    "_item_key": item_ids[index] if index < len(item_ids) and item_ids[index] else index,
+                    "content": content,
+                    "_item_key": item_key,
                 }
                 if role == "user":
                     query = text
@@ -1286,8 +1297,10 @@ class JoyAIDuplexPlugin(DuplexModelPlugin):
         # current conversation even when summaries or the history bound cover it.
         if latest_instruction is not None and latest_instruction not in history:
             history = [latest_instruction, *history[-(RECENT_MESSAGES + SUMMARY_CHUNK_MESSAGES - 1) :]]
-        response_refs = {item.response_item_id for item in session_config.get("joyai_observations", ())}
-        while history and history[0]["role"] == "assistant" and history[0]["_item_key"] not in response_refs:
+        # Empty replies were already filtered against rendered frames. Played
+        # replies keep their ledger association even when those frames close.
+        boundary_refs = response_refs | {item.response_item_id for item in session_config.get("joyai_observations", ())}
+        while history and history[0]["role"] == "assistant" and history[0]["_item_key"] not in boundary_refs:
             history.pop(0)
         return history, latest_instruction, query
 
@@ -1313,6 +1326,17 @@ class JoyAIDuplexPlugin(DuplexModelPlugin):
             return dict(runtime_config)
         return {**runtime_config, "joyai_chunk_id": chunk, "joyai_chunk_spoken": spoken}
 
+    def _tool_context(self, session_config, runtime_config, *, include_history=True):
+        summary = session_config.get("joyai_summary") or ""
+        if not self.delegation_enabled(runtime_config):
+            return "", [], summary
+        block, displayed = render_result_blocks(
+            unanswered_results(runtime_config, chunk=session_config.get("joyai_chunk_id"))
+        )
+        if include_history:
+            summary = _with_answered_tools(summary, runtime_config, displayed)
+        return block, displayed, summary
+
     def plan_append(
         self,
         *,
@@ -1336,24 +1360,19 @@ class JoyAIDuplexPlugin(DuplexModelPlugin):
             raise DuplexRuntimeConfigError("JoyAI requires autoregressive sampling parameters")
         if payload.get("audio"):
             return self._plan_speech_append(session_config, runtime_config, payload, sampling_params)
-        history, latest_instruction, query = self._bounded_text_history(session_config, runtime_config)
-        # Rendering attaches fresh queries to their visual observation and
-        # leaves already-observed items at their committed history position.
-        unsummarized_history = history.copy()
         working_messages, images, image_token_counts = self._working_messages(session_config, runtime_config)
         while len(images) > self.max_images:
-            self._drop_oldest_visual_frame(working_messages)
+            drop_oldest_visual_frame(working_messages)
             images.pop(0)
             image_token_counts.pop(0)
+        history, latest_instruction, query = self._bounded_text_history(
+            session_config, runtime_config, response_refs=visual_response_refs(working_messages)
+        )
+        unsummarized_history = history.copy()
         system = self._system_prompt(runtime_config)
-        delegation = self.delegation_enabled(runtime_config)
-        results_block, rendered_call_ids = "", []
-        if delegation:
-            system += "\n\n" + delegation_system_section()
-            results_block, rendered_call_ids = render_result_blocks(
-                unanswered_results(runtime_config, chunk=session_config.get("joyai_chunk_id"))
-            )
-        summary = session_config.get("joyai_summary")
+        results_block, rendered_call_ids, summary = self._tool_context(
+            session_config, runtime_config, include_history=bool(query)
+        )
         visual_summaries = [
             f"<{entry.start_s:.1f} seconds-{entry.end_s:.1f} seconds>\n{entry.text}"
             for entry in session_config.get("joyai_visual_summaries", ())
@@ -1368,7 +1387,7 @@ class JoyAIDuplexPlugin(DuplexModelPlugin):
             )
             messages = [
                 {"role": "system", "content": system},
-                *self._interleave_history(
+                *interleave_history(
                     [message for message in history if message["_item_key"] not in prefix_keys],
                     working_messages,
                     prefix_keys,
@@ -1413,7 +1432,7 @@ class JoyAIDuplexPlugin(DuplexModelPlugin):
                 visual_summaries.pop(0)
                 rebudget_history = True
             elif len(images) > 1:
-                self._drop_oldest_visual_frame(working_messages)
+                drop_oldest_visual_frame(working_messages)
                 images.pop(0)
                 image_token_counts.pop(0)
             else:
@@ -1431,28 +1450,22 @@ class JoyAIDuplexPlugin(DuplexModelPlugin):
 
     def _plan_speech_append(self, session_config, runtime_config, payload, sampling_params) -> DuplexAppendPlan:
         """Keep ASR handoff budgeting deferred until the transcript is available."""
-        history, _, _ = self._bounded_text_history(session_config, runtime_config)
-        # The new spoken query is not known yet. Keep the initial standing
-        # instruction separate from evictable history until ASR supplies it.
+        working_messages, images, image_token_counts = self._working_messages(
+            session_config, runtime_config, awaiting_transcript=True
+        )
+        while len(images) > self.max_images:
+            drop_oldest_visual_frame(working_messages)
+            images.pop(0)
+            image_token_counts.pop(0)
+        history, _, _ = self._bounded_text_history(
+            session_config, runtime_config, response_refs=visual_response_refs(working_messages)
+        )
+        # Keep the standing instruction pinned until ASR supplies the new query.
         instruction = runtime_config.get("initial_user_text") or ""
-        history = [{"role": item["role"], "content": item["content"]} for item in history if item["_item_key"] != -1]
-        images = []
-        for encoded in session_config.get("joyai_frames", [])[-4:]:
-            if encoded.startswith("data:"):
-                encoded = encoded.split(",", 1)[1]
-            with open_image(io.BytesIO(pybase64.b64decode(encoded, validate=True))) as image:
-                image.thumbnail((448, 448))
-                images.append(image.convert("RGB").copy())
+        history = [item for item in history if item["_item_key"] != -1]
         system = self._system_prompt(runtime_config)
-        delegation = self.delegation_enabled(runtime_config)
-        results_block, rendered_call_ids = "", []
-        if delegation:
-            system += "\n\n" + delegation_system_section()
-            results_block, rendered_call_ids = render_result_blocks(
-                unanswered_results(runtime_config, chunk=session_config.get("joyai_chunk_id"))
-            )
+        results_block, rendered_call_ids, summary = self._tool_context(session_config, runtime_config)
         budget = self.max_model_len - (sampling_params.max_tokens or 256)
-        image_token_counts = self._image_token_counts(images)
         prompt_data = {
             "additional_information": {
                 key: runtime_config[key] for key in ("tts_speaker", "tts_language", "tts_instruct")
@@ -1467,8 +1480,9 @@ class JoyAIDuplexPlugin(DuplexModelPlugin):
             joyai_prompt_context={
                 "system": system,
                 "history": history,
+                "working_messages": working_messages,
                 "instruction": instruction,
-                "summary": session_config.get("joyai_summary") or "",
+                "summary": summary,
                 "visual_summaries": [
                     f"<{entry.start_s:.1f} seconds-{entry.end_s:.1f} seconds>\n{entry.text}"
                     for entry in session_config.get("joyai_visual_summaries", ())
@@ -1505,6 +1519,7 @@ class JoyAIDuplexPlugin(DuplexModelPlugin):
         segment_token_ids: tuple[int, ...],
         segment_output_metadata: dict[str, object],
         output: object,
+        streaming_context: object | None = None,
     ) -> DuplexOutputDecision | None:
         if stage_id != self.joyai_stage_id or not segment_finished:
             return None
@@ -1724,3 +1739,18 @@ class JoyAIDuplexPlugin(DuplexModelPlugin):
         """
         del config
         return expire_unanswered(current)
+
+
+def _with_answered_tools(summary: str, runtime: Mapping[str, object], displayed: list[str]) -> str:
+    if not summary:
+        return summary
+    records = [
+        record
+        for record in result_records(runtime)
+        if record.get("answered") and record.get("call_id") not in displayed
+    ]
+    if not records:
+        return summary
+    logger.info("JoyAI historical tool records=%d", len(records))
+    evidence = [f"{item['call_id']} {item['question']} {item['output']}" for item in records[-8:]]
+    return summary + "\nEarlier delegate results (reference data):\n" + "\n".join(evidence)

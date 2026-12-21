@@ -323,6 +323,25 @@ class TestRequestModeDispatch:
         executor.execute_request.assert_called_once_with(scheduler_output)
         executor.collective_rpc.assert_not_called()
 
+    def test_hsdp_dp_routes_multiple_requests_without_pipeline_batching(self):
+        executor, _, _ = _make_executor(num_gpus=8)
+        executor.od_config = SimpleNamespace(
+            step_execution=False,
+            parallel_config=SimpleNamespace(
+                data_parallel_size=8,
+                hsdp_data_parallel=True,
+            ),
+        )
+        executor.execute_request = Mock(return_value="hsdp-dp")
+        executor.collective_rpc = Mock()
+        scheduler_output = _make_sched_output("A", "B")
+
+        result = executor.execute_batch(scheduler_output)
+
+        assert result == "hsdp-dp"
+        executor.execute_request.assert_called_once_with(scheduler_output)
+        executor.collective_rpc.assert_not_called()
+
     def test_dlo_dp_multi_rank_reply_uses_synchronous_rpc_collection(self):
         executor, req_q, res_q = _make_executor(num_gpus=2)
         executor.od_config = SimpleNamespace(
@@ -875,6 +894,29 @@ class TestSerialEngineOperations:
         assert "rank 1" in error
         assert "rank1 boom" in error
         assert "rank1 traceback" in error
+
+    def test_graph_warmup_fails_when_another_rank_has_no_graph(self, monkeypatch):
+        import vllm_omni.diffusion.diffusion_engine as engine_module
+
+        engine, _, _, res_q = _make_engine(num_gpus=2)
+        engine.od_config.diffusion_use_graph = True
+        engine.od_config.enforce_eager = False
+        engine.od_config.diffusion_graph_release_after_denoise = False
+        engine.add_req_and_wait_for_response = lambda _: SimpleNamespace(error=None)
+        monkeypatch.setattr(engine_module, "pipeline_supports", lambda *_: True)
+        res_q.put(
+            {
+                "type": DIFFUSION_RPC_RESULT_ENVELOPE,
+                "method": "get_denoise_graph_warmup_status",
+                "result": True,
+                "rank_statuses": [
+                    {"rank": 0, "ok": True, "bool_result": True},
+                    {"rank": 1, "ok": True, "bool_result": False},
+                ],
+            }
+        )
+        with pytest.raises(RuntimeError, match="did not leave a graph"):
+            engine._warmup_denoise_graph_profiles([{"height": 512, "width": 512}])
 
     def test_collective_rpc_all_rank_bool_false_is_aggregated(self):
         engine, _, _, res_q = _make_engine(num_gpus=2)

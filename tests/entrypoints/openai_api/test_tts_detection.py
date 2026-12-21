@@ -122,6 +122,7 @@ def _legacy_detect(model_stage, model_arch):
 # ``test_pipeline_stage_list_is_complete`` enforces the adapter half.
 _PIPELINE_STAGES = [
     "AR",
+    "ace_music_flash_ar",
     "ar",
     "asr",
     "audex_code2wav",
@@ -137,7 +138,12 @@ _PIPELINE_STAGES = [
     "aura",
     "breeze_tts_2",
     "breeze_tts_2_codec",
+    "chatterbox_s3gen",
+    "chatterbox_original_t3",
+    "chatterbox_t3",
     "code2wav",
+    "confucius4_tts_decoder",
+    "confucius4_tts_talker",
     "cosyvoice3_code2wav",
     "cosyvoice3_talker",
     "dac_decoder",
@@ -154,18 +160,23 @@ _PIPELINE_STAGES = [
     "indextts2_5_talker",
     "indextts2_s2mel_decoder",
     "indextts2_talker",
+    "kimi_audio_ar",
+    "kimi_audio_decoder",
     "latent_generator",
     "lfm3_code2wav",
     "lfm3_temporal",
     "llm",
+    "mimi",
     "minimax_music3_ar",
     "ming_tts",
     "ming3_tts",
+    "miso_tts",
     "moss_tts",
     "moss_tts_codec",
     "moss_tts_local",
     "moss_tts_local_codec",
     "moss_tts_nano",
+    "phonon",
     "qwen3_tts",
     "step_audio2_thinker",
     "talker",
@@ -186,6 +197,7 @@ _ARCHS = [
     "BreezeForConditionalGeneration",
     "MingTTSForConditionalGeneration",
     "CovoAudioForConditionalGeneration",
+    "Confucius4TTSTalkerForConditionalGeneration",
     "MyCovoAudioThing",
     "Qwen3TTSForConditionalGeneration",
 ]
@@ -357,7 +369,12 @@ def test_audex_omni_requires_speech_decoder():
 def test_default_stage_serves_speech_is_unconditional():
     for name, cls in TTS_ADAPTER_REGISTRY.items():
         # Speech-capable only when their codec stage is deployed.
-        if name in ("audex", "lfm3_omni"):
+        if name in ("audex", "kimi_audio", "lfm3_omni"):
             continue
         for key in cls.stage_keys:
             assert cls.stage_serves_speech(key, frozenset({key})) is True
+
+
+@pytest.mark.parametrize("stage,arch", [("phonon", None), (None, "PhononTalkerForConditionalGeneration")])
+def test_phonon_detection(stage, arch):
+    assert detect_tts_model_type(stage, arch) == "phonon"

@@ -11,13 +11,13 @@ from unittest.mock import Mock
 
 import pytest
 import torch
+from diffusers import FlowMatchEulerDiscreteScheduler
 from test_action_schema import manifest
 from test_rollout import SOURCE, fake_pipeline, request
 
 from vllm_omni.diffusion.models.cosmos3_nano_sim_bimanual.state_cosmos3_nano_sim_bimanual import (
     append_dense_kv_history,
 )
-from vllm_omni.diffusion.models.schedulers.scheduling_flow_match_euler_discrete import FlowMatchEulerDiscreteScheduler
 from vllm_omni.errors import OmniClientError
 
 ARDiffusionRequestRejectedError = OmniClientError
