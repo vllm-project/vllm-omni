@@ -46,7 +46,8 @@ SCHED_COORDINATOR = "vllm_omni/core/sched/omni_scheduling_coordinator.py"
 STAGE_POOL = "vllm_omni/engine/stage_pool.py"
 ORCHESTRATOR = "vllm_omni/engine/orchestrator.py"
 USED_FILES = (MESSAGES, LOAD_BALANCER, HUB_CLIENT, COORDINATOR, STAGE_POOL, ORCHESTRATOR)
-OPTIONAL_FILES = (SCHED_COORDINATOR,)
+GRAPH_POLICY = "vllm_omni/engine/_python_graph_policy.py"
+OPTIONAL_FILES = (SCHED_COORDINATOR, GRAPH_POLICY)
 COMPARE_ENV = "OMNI_COMPARE_HEAD"
 
 

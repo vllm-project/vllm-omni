@@ -1,10 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Differential tests for ``_omni_control.LifecyclePolicy``.
+"""Differential tests for ``_omni_control.LifecyclePolicy`` and ``PythonLifecyclePolicy``.
 
-Each ``reference_*`` function transcribes the Python-backend control flow of
-``vllm_omni/engine/orchestrator.py`` with effects recorded in a log. Each
-``native_*`` function mirrors the Rust-backed branch of the same file. Both
+Each ``reference_*`` function transcribes the Python-backend control flow that
+``vllm_omni/engine/orchestrator.py`` had before both backends shared one host,
+with effects recorded in a log. Each ``host_*`` function mirrors that shared
+host and runs once per policy. Both
 run on identical randomized fakes and share the production streaming-input
 capability adapter, ``Orchestrator._streaming_input_rejection``, which is
 compiled from the orchestrator source via AST onto the fake with the fake
@@ -16,7 +17,9 @@ from __future__ import annotations
 import __future__
 
 import ast
+import importlib.util
 import random
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -26,6 +29,14 @@ import pytest
 
 ORCHESTRATOR = Path(__file__).resolve().parents[3] / "vllm_omni" / "engine" / "orchestrator.py"
 LifecyclePolicy = _omni_control.LifecyclePolicy
+_FALLBACK_SPEC = importlib.util.spec_from_file_location(
+    "_omni_python_lifecycle_policy", ORCHESTRATOR.with_name("_python_lifecycle_policy.py")
+)
+assert _FALLBACK_SPEC is not None and _FALLBACK_SPEC.loader is not None
+_FALLBACK = sys.modules[_FALLBACK_SPEC.name] = importlib.util.module_from_spec(_FALLBACK_SPEC)
+_FALLBACK_SPEC.loader.exec_module(_FALLBACK)
+PythonLifecyclePolicy = _FALLBACK.PythonLifecyclePolicy
+POLICIES = pytest.mark.parametrize("policy", [LifecyclePolicy(), PythonLifecyclePolicy], ids=["native", "python"])
 SEEDS = range(3000)
 DEFAULT_STATUS = 400
 DEFAULT_TYPE = "BadRequestError"
@@ -211,7 +222,6 @@ def apply_failure(log: list[Any], req_id: str, failure: Any, error: Any = None) 
         options: dict[str, Any] = {}
         if failure.status_code is not None:
             options["status"] = failure.status_code
-        if failure.error_type is not None:
             options["error_type"] = failure.error_type
         if failure.release_owners:
             options["release_owners"] = True
@@ -274,9 +284,9 @@ def reference_admit(orch: FakeOrchestrator, msg: SimpleNamespace) -> list[Any]:
     return log
 
 
-def native_admit(orch: FakeOrchestrator, msg: SimpleNamespace) -> list[Any]:
+def host_admit(policy: Any, orch: FakeOrchestrator, msg: SimpleNamespace) -> list[Any]:
     log: list[Any] = []
-    rejection = LifecyclePolicy().admit(
+    rejection = policy.admit(
         orch,
         msg.sampling_params_list,
         entry_stage_id=msg.entry_stage_id,
@@ -315,8 +325,9 @@ def random_poison(rng: random.Random, num_stages: int) -> set[str]:
     return {f"{rng.choice(names)}:{rng.randrange(num_stages)}" for _ in range(rng.randint(1, 2))}
 
 
+@POLICIES
 @pytest.mark.parametrize("seed", SEEDS)
-def test_lifecycle_admission_matches_reference(seed: int) -> None:
+def test_lifecycle_admission_matches_reference(policy: Any, seed: int) -> None:
     rng = random.Random(seed)
     num_stages = rng.randint(1, 4)
     poison = random_poison(rng, num_stages)
@@ -332,10 +343,10 @@ def test_lifecycle_admission_matches_reference(seed: int) -> None:
         sampling_params_list=[random_params(rng) for _ in range(num_params)],
     )
     orch = FakeOrchestrator(rng, num_stages, poison)
-    native = outcome(native_admit, orch, msg)
-    native_calls, orch.streaming_calls = orch.streaming_calls, []
-    assert native == outcome(reference_admit, orch, msg)
-    assert native_calls == orch.streaming_calls
+    shared = outcome(host_admit, policy, orch, msg)
+    shared_calls, orch.streaming_calls = orch.streaming_calls, []
+    assert shared == outcome(reference_admit, orch, msg)
+    assert shared_calls == orch.streaming_calls
 
 
 ADMISSION_RULES = {
@@ -350,7 +361,8 @@ ADMISSION_RULES = {
 }
 
 
-def test_lifecycle_admission_covers_every_rule() -> None:
+@POLICIES
+def test_lifecycle_admission_covers_every_rule(policy: Any) -> None:
     seen = set()
     for seed in SEEDS:
         rng = random.Random(seed)
@@ -367,7 +379,7 @@ def test_lifecycle_admission_covers_every_rule() -> None:
             yield_stage_id=rng.choice([None, None, entry]),
             sampling_params_list=[random_params(rng) for _ in range(num_params)],
         )
-        result = outcome(native_admit, FakeOrchestrator(rng, num_stages, set()), msg)
+        result = outcome(host_admit, policy, FakeOrchestrator(rng, num_stages, set()), msg)
         if result[0] != "ok":
             continue
         effects = [item for item in result[1] if item != "cleanup"]
@@ -435,8 +447,9 @@ MRV2_REASON = (
         (2, {"native_mrv2": (True, True, True), "async_scheduling": True}, DFLASH_REASON),
     ],
 )
+@POLICIES
 def test_lifecycle_streaming_admission_uses_shared_capability(
-    final_stage: int, options: dict[str, Any], reason: str | None
+    policy: Any, final_stage: int, options: dict[str, Any], reason: str | None
 ) -> None:
     msg = SimpleNamespace(
         request_id="speech",
@@ -447,13 +460,13 @@ def test_lifecycle_streaming_admission_uses_shared_capability(
         sampling_params_list=[SimpleNamespace(n=1) for _ in range(3)],
     )
     expected = [] if reason is None else ["cleanup", client(0, reason)]
-    for admit in (native_admit, reference_admit):
+    for admit in (lambda orch, msg: host_admit(policy, orch, msg), reference_admit):
         orch = qwen3_omni_speech(**options)
         assert admit(orch, msg) == expected
         assert orch.streaming_calls == [(0, final_stage)]
     msg.prompt.resumable = False
     orch = qwen3_omni_speech(**options)
-    assert native_admit(orch, msg) == []
+    assert host_admit(policy, orch, msg) == []
     assert orch.streaming_calls == []
 
 
@@ -489,16 +502,19 @@ def per_sample_kv_case(entry_n: Any, later_n: Any) -> tuple[FakeOrchestrator, Si
         (-(10**50), 1, None),
     ],
 )
-def test_lifecycle_admission_handles_unbounded_sample_counts(entry_n: int, later_n: int, expected: str | None) -> None:
+@POLICIES
+def test_lifecycle_admission_handles_unbounded_sample_counts(
+    policy: Any, entry_n: int, later_n: int, expected: str | None
+) -> None:
     orch, msg = per_sample_kv_case(entry_n, later_n)
-    native = outcome(native_admit, orch, msg)
-    assert native == outcome(reference_admit, orch, msg)
-    assert native[0] == "ok"
+    shared = outcome(host_admit, policy, orch, msg)
+    assert shared == outcome(reference_admit, orch, msg)
+    assert shared[0] == "ok"
     if expected is None:
-        assert native[1] == []
+        assert shared[1] == []
     else:
-        assert native[1][0] == "cleanup"
-        assert expected in native[1][1][2]
+        assert shared[1][0] == "cleanup"
+        assert expected in shared[1][1][2]
 
 
 def reference_continuation(orch: FakeOrchestrator, receiver: int) -> list[Any]:
@@ -516,9 +532,9 @@ def reference_continuation(orch: FakeOrchestrator, receiver: int) -> list[Any]:
     return log
 
 
-def native_continuation(orch: FakeOrchestrator, receiver: int) -> list[Any]:
+def host_continuation(policy: Any, orch: FakeOrchestrator, receiver: int) -> list[Any]:
     log: list[Any] = []
-    plan = LifecyclePolicy().plan_continuation(
+    plan = policy.plan_continuation(
         orch, receiver_stage_id=receiver, num_stages=orch.num_stages, async_chunk=orch.async_chunk
     )
     if plan.failure is not None:
@@ -530,13 +546,14 @@ def native_continuation(orch: FakeOrchestrator, receiver: int) -> list[Any]:
     return log
 
 
+@POLICIES
 @pytest.mark.parametrize("seed", range(1000))
-def test_lifecycle_continuation_matches_reference(seed: int) -> None:
+def test_lifecycle_continuation_matches_reference(policy: Any, seed: int) -> None:
     rng = random.Random(seed)
     num_stages = rng.randint(1, 4)
     orch = FakeOrchestrator(rng, num_stages, random_poison(rng, num_stages))
     receiver = rng.randrange(num_stages)
-    assert outcome(native_continuation, orch, receiver) == outcome(reference_continuation, orch, receiver)
+    assert outcome(host_continuation, policy, orch, receiver) == outcome(reference_continuation, orch, receiver)
 
 
 def test_lifecycle_rejected_continuation_has_no_placement() -> None:
@@ -639,11 +656,12 @@ def reference_dispatch_failure(orch: FakeOrchestrator, e: BaseException, ctx: di
     return log
 
 
-def native_dispatch_failure(orch: FakeOrchestrator, error: BaseException, ctx: dict[str, Any], extra: Any) -> list:
-    """Mirror of ``OrchestratorBase._fail_dispatch_native``."""
+def host_dispatch_failure(
+    policy: Any, orch: FakeOrchestrator, error: BaseException, ctx: dict[str, Any], extra: Any
+) -> list:
+    """Mirror of ``OrchestratorBase._fail_dispatch``."""
     request_states, route = extra
     req_id, stage_id = ctx["req_id"], ctx["stage_id"]
-    req_state = request_states.get(req_id)
     facts: dict[str, Any] = {}
     if isinstance(error, NativeKVHandoffError):
         kind = "native_kv_handoff"
@@ -653,7 +671,7 @@ def native_dispatch_failure(orch: FakeOrchestrator, error: BaseException, ctx: d
         kind = "engine_dead"
         pool = orch.stage_pools[stage_id]
         facts["bound_replica_id"] = pool.get_bound_replica_id(ctx["dispatch_req_id"] or req_id)
-        if req_state is not None:
+        if request_states.get(req_id) is not None:
             try:
                 facts["pinned_replica_id"] = session_route(route)
             except StageUnavailableError:
@@ -661,6 +679,7 @@ def native_dispatch_failure(orch: FakeOrchestrator, error: BaseException, ctx: d
         facts["live_replica_ids"] = pool.live_replica_ids()
     elif isinstance(error, OmniClientError):
         kind = "client"
+        req_state = request_states.get(req_id)
         facts.update(
             status_code=error.status_code,
             error_type=error.error_type,
@@ -668,7 +687,7 @@ def native_dispatch_failure(orch: FakeOrchestrator, error: BaseException, ctx: d
         )
     else:
         kind = "overflow"
-    plan = LifecyclePolicy().plan_dispatch_failure(
+    plan = policy.plan_dispatch_failure(
         kind, operation=ctx["operation"], request_id=req_id, stage_id=stage_id, error=str(error), **facts
     )
     log: list[Any] = []
@@ -678,18 +697,34 @@ def native_dispatch_failure(orch: FakeOrchestrator, error: BaseException, ctx: d
     return log
 
 
+@POLICIES
 @pytest.mark.parametrize("seed", range(1000))
-def test_lifecycle_dispatch_failure_matches_reference(seed: int) -> None:
+def test_lifecycle_dispatch_failure_matches_reference(policy: Any, seed: int) -> None:
     orch, error, ctx, extra = make_dispatch_case(random.Random(seed))
-    assert native_dispatch_failure(orch, error, ctx, extra) == reference_dispatch_failure(orch, error, ctx, extra)
+    shared = host_dispatch_failure(policy, orch, error, ctx, extra)
+    assert shared == reference_dispatch_failure(orch, error, ctx, extra)
 
 
-def test_lifecycle_dispatch_failure_rejects_unknown_kind() -> None:
-    policy = LifecyclePolicy()
+@POLICIES
+def test_lifecycle_dispatch_failure_rejects_unknown_kind(policy: Any) -> None:
     with pytest.raises(ValueError):
         policy.plan_dispatch_failure("timeout", operation="op", request_id="r", stage_id=0, error="e")
+
+
+def test_lifecycle_native_dispatch_failure_requires_client_facts() -> None:
     with pytest.raises(ValueError):
-        policy.plan_dispatch_failure("client", operation="op", request_id="r", stage_id=0, error="e")
+        LifecyclePolicy().plan_dispatch_failure("client", operation="op", request_id="r", stage_id=0, error="e")
+
+
+def test_lifecycle_python_dispatch_failure_keeps_client_error_type() -> None:
+    error = OmniClientError("bad field", status_code=422, error_type="Guardrail")
+    error.error_type = None
+    ctx = dict(req_id="r", stage_id=1, operation="add_request", dispatch_req_id=None)
+    extra = ({"r": SimpleNamespace(session_owned=True)}, None)
+    orch = FakeOrchestrator(random.Random(0), 2, set())
+    shared = host_dispatch_failure(PythonLifecyclePolicy, orch, error, ctx, extra)
+    assert shared == reference_dispatch_failure(orch, error, ctx, extra)
+    assert shared[-1] == client(1, "bad field", 422, None, True)
 
 
 class TracingPool:
@@ -713,8 +748,9 @@ def stranded_case(seed: int) -> tuple[list[tuple[str, Any]], dict[str, int], int
     return states, bindings, stage_id, rng.randrange(3), rng.random() < 0.7
 
 
+@POLICIES
 @pytest.mark.parametrize("seed", range(500))
-def test_lifecycle_stranded_requests_match_reference_lazily(seed: int) -> None:
+def test_lifecycle_stranded_requests_match_reference_lazily(policy: Any, seed: int) -> None:
     states, bindings, stage_id, replica_id, stage_has_live = stranded_case(seed)
 
     reference_events: list[Any] = []
@@ -727,25 +763,26 @@ def test_lifecycle_stranded_requests_match_reference_lazily(seed: int) -> None:
     ):
         reference_events.append(("fail", req_id))
 
-    native_events: list[Any] = []
-    stranded = LifecyclePolicy().stranded_requests(
+    shared_events: list[Any] = []
+    stranded = policy.stranded_requests(
         list(states),
-        TracingPool(bindings, native_events),
+        TracingPool(bindings, shared_events),
         stage_id=stage_id,
         replica_id=replica_id,
         stage_has_live=stage_has_live,
     )
     for req_id in stranded:
-        native_events.append(("fail", req_id))
-    assert native_events == reference_events
+        shared_events.append(("fail", req_id))
+    assert shared_events == reference_events
 
 
-def test_lifecycle_stranded_requests_propagate_binding_errors() -> None:
+@POLICIES
+def test_lifecycle_stranded_requests_propagate_binding_errors(policy: Any) -> None:
     class BrokenPool:
         def get_bound_replica_id(self, request_id: str) -> int | None:
             raise PoisonedError(request_id)
 
     states = [("a", SimpleNamespace(stage_submit_ts={})), ("b", SimpleNamespace(stage_submit_ts={0: 1.0}))]
-    stranded = LifecyclePolicy().stranded_requests(states, BrokenPool(), stage_id=0, replica_id=0, stage_has_live=True)
+    stranded = policy.stranded_requests(states, BrokenPool(), stage_id=0, replica_id=0, stage_has_live=True)
     with pytest.raises(PoisonedError, match="b"):
         next(iter(stranded))

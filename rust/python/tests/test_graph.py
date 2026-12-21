@@ -6,7 +6,7 @@ The routing, raw-terminal, abort and cleanup drivers are compiled straight from
 ``OrchestratorBase`` in ``vllm_omni/engine/orchestrator.py`` onto a harness whose
 I/O and hooks append to an effect log, so vLLM is not imported. Each randomized
 scenario runs through the same driver code twice, once with the Python
-decisions (``_native_graph_cls = None`` and ``PythonGraphPolicy`` as the route
+decisions (``PythonGraphPolicy`` as the route
 policy) and once with ``GraphPolicy``; effects, hook probes and the resulting
 request state must match exactly. Registration and duplex fence checks use the
 host's ``_capture_registration`` and ``_registration_current``.
@@ -48,6 +48,13 @@ ROUTE_METHODS = (
     "first_forward_is_final",
     "needs_terminal_forward",
     "plan_completion",
+    "plan_raw_terminal_mark",
+    "raw_terminal_action",
+    "collects_abort_outputs",
+    "abort_output_targets",
+    "terminal_abort_flags",
+    "plan_cleanup",
+    "extend_cleanup_ids",
 )
 DRIVERS = (
     "_route_output",
@@ -57,7 +64,7 @@ DRIVERS = (
     "_cleanup_request_ids",
     "_finish_request_state",
     "_superseded",
-    "_native_graph_policy",
+    "_stage_graph",
     "_resolve_next_stage_id",
     "_capture_registration",
     "_registration_current",
@@ -94,6 +101,7 @@ def load_drivers() -> dict[str, Any]:
     namespace: dict[str, Any] = {
         "Any": Any,
         "NamedTuple": NamedTuple,
+        "PythonGraphPolicy": PythonGraphPolicy,
         "OutputMessage": OutputMessage,
         "StageMetricsMessage": StageMetricsMessage,
         "ErrorMessage": ErrorMessage,
@@ -292,7 +300,6 @@ class Queue:
 class Orchestrator:
     """``OrchestratorBase`` routing drivers over logged hooks and I/O."""
 
-    _native_graph_cls: Any = None
     _route_policy: Any = PythonGraphPolicy
     _native_registry: Any = None
     _output_sequence = None
@@ -304,7 +311,6 @@ class Orchestrator:
         self.world = copy.deepcopy(world)
         self.log: list[tuple[Any, ...]] = []
         if native is not None:
-            self._native_graph_cls = native
             self._route_policy = native
         self.auxiliary = self.world.auxiliary
         self.stage_metadata = (
@@ -531,7 +537,7 @@ def test_graph_next_stage_matches_python_resolver() -> None:
         for src in range(world.num_stages + 1):
             assert native._resolve_next_stage_id(src) == python._resolve_next_stage_id(src), (seed, src, world)
             assert native._resolve_next_stage_id(src, 7) == 7
-        assert native._native_graph_policy().num_stages == world.num_stages
+        assert native._stage_graph().num_stages == world.num_stages
 
 
 def test_graph_policy_follows_in_place_topology_edits() -> None:
@@ -544,8 +550,8 @@ def test_graph_policy_follows_in_place_topology_edits() -> None:
             assert native._resolve_next_stage_id(src) == python._resolve_next_stage_id(src), src
 
     assert_same()
-    policy = native._native_graph_policy()
-    assert native._native_graph_policy() is policy
+    policy = native._stage_graph()
+    assert native._stage_graph() is policy
     edits = (
         lambda orch: orch.stage_metadata[1].engine_input_source.clear(),
         lambda orch: orch.auxiliary.__setitem__(2, True),
@@ -557,8 +563,8 @@ def test_graph_policy_follows_in_place_topology_edits() -> None:
         edit(python)
         edit(native)
         assert_same()
-        assert native._native_graph_policy() is not policy
-        policy = native._native_graph_policy()
+        assert native._stage_graph() is not policy
+        policy = native._stage_graph()
 
 
 def test_graph_prewarm_and_upstream_source() -> None:
@@ -566,15 +572,18 @@ def test_graph_prewarm_and_upstream_source() -> None:
         rng = random.Random(seed)
         world = random_topology(rng)
         native = Orchestrator(world, GraphPolicy)
-        policy = native._native_graph_policy()
+        policy = native._stage_graph()
         entry = rng.randrange(world.num_stages)
         final_stage = rng.randint(entry - 1, world.num_stages + 1)
         expected = [stage for stage in range(entry + 1, final_stage + 1) if not native._is_auxiliary_stage(stage)]
-        assert policy.prewarm_stages(entry, final_stage) == expected
+        python = Orchestrator(world, None)._stage_graph()
+        assert list(python.prewarm_stages(entry, final_stage)) == policy.prewarm_stages(entry, final_stage) == expected
         metadata = world.metadata or []
         for stage in expected:
             sources = metadata[stage] if stage < len(metadata) else None
-            assert policy.upstream_source(stage) == (sources[0] if sources else stage - 1)
+            assert (
+                python.upstream_source(stage) == policy.upstream_source(stage) == (sources[0] if sources else stage - 1)
+            )
 
 
 def test_graph_rejects_invalid_topology_and_stage_ids() -> None:
@@ -631,6 +640,34 @@ def test_route_policies_share_method_shapes() -> None:
         assert [(p.name, p.kind) for p in native.parameters.values()] == [
             (p.name, p.kind) for p in python.parameters.values()
         ], name
+
+
+def test_raw_terminal_abort_and_cleanup_decisions_match() -> None:
+    for seed in SEEDS:
+        rng = random.Random(seed)
+        stages = range(rng.randint(1, 5))
+        state = random_state(rng, "r", stages)
+        stage_id = rng.randrange(-1, len(stages) + 1)
+        has_finish_reason, segment_finished, has_pending, final_output = (rng.random() < 0.5 for _ in range(4))
+        stage_type = rng.choice(["llm", "diffusion", None])
+        ids = [rng.choice("rpcx") for _ in range(rng.randint(0, 6))]
+        members = [(rid, rng.choice([None, "p", "r", "q"]), rng.random() < 0.5) for rid in ids]
+        groups = [rng.sample("rpcxy", rng.randint(0, 3)) for _ in ids]
+
+        def decide(policy: Any) -> tuple[Any, ...]:
+            return (
+                policy.plan_raw_terminal_mark(
+                    state, stage_id=stage_id, has_finish_reason=has_finish_reason, segment_finished=segment_finished
+                ),
+                policy.raw_terminal_action(state, has_pending=has_pending, final_output=final_output),
+                policy.collects_abort_outputs(final_output=final_output, stage_type=stage_type),
+                policy.abort_output_targets(state, stage_id=stage_id),
+                policy.terminal_abort_flags(ids),
+                policy.plan_cleanup(members),
+                policy.extend_cleanup_ids(list(dict.fromkeys(ids)), groups),
+            )
+
+        assert decide(GraphPolicy) == decide(PythonGraphPolicy), (seed, state, stage_id, members, groups)
 
 
 @dataclass

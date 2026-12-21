@@ -56,7 +56,7 @@ async def run_turn(monkeypatch, backend):
     processors = [turn.FakeOutputProcessor(request_outputs=turn._finished_outputs("request")) for _ in stages]
     fixture = turn._build_harness(stages, output_processors=processors)
     try:
-        assert (fixture.orchestrator._native_graph_policy() is not None) == (backend == "rust")
+        assert isinstance(fixture.orchestrator._stage_graph(), native.GraphPolicy) == (backend == "rust")
         await turn._enqueue_add_request(
             fixture,
             request_id="request",

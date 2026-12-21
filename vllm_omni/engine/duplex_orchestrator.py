@@ -32,6 +32,7 @@ from vllm_omni.config.stage_config import DuplexSessionRuntimeConfig
 from vllm_omni.core.sched.duplex_stage_work import stage_work_rows
 from vllm_omni.core.sched.window_policy import duplex_window_replay_enabled
 from vllm_omni.engine import OmniEngineCoreOutput, OmniEngineCoreRequest
+from vllm_omni.engine._python_duplex_policy import PythonDuplexPolicy
 from vllm_omni.engine.duplex.contracts import (
     DuplexFence,
     DuplexInputCapacity,
@@ -41,8 +42,6 @@ from vllm_omni.engine.duplex.contracts import (
     DuplexStageRequestContext,
     DuplexStageSubmission,
     DuplexStageSubmissionResult,
-    duplex_is_auxiliary_request,
-    duplex_is_turn_controller_request,
 )
 from vllm_omni.engine.duplex.messages import DuplexSessionError
 from vllm_omni.engine.duplex.plugin import (
@@ -116,6 +115,7 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
     """
 
     _native_duplex: Any = None
+    _duplex_policy: Any = PythonDuplexPolicy
 
     def __new__(cls, *args: Any, **kwargs: Any) -> DuplexOrchestrator:
         if cls is DuplexOrchestrator and native_control() is not None:
@@ -138,6 +138,7 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
         native_duplex = _native_duplex_control()
         super().__init__(*args, **kwargs)
         self._native_duplex = native_duplex
+        self._duplex_policy = PythonDuplexPolicy if native_duplex is None else native_duplex
         self.plugin = plugin
         self.duplex_session_config = duplex_session_config
         self.replica_placement: DuplexReplicaPlacement | None = None
@@ -243,13 +244,9 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
         both reach the same placement/eviction/session-failure sequence.
         """
         owners = getattr(self, "_window_replicas", {})
-        native = self._native_duplex
-        if native is None:
-            window_sessions = [sid for sid, (index, _) in owners.items() if stage_id == 0 and index == replica_id]
-        else:
-            window_sessions = native.window_sessions_on_retire(
-                stage_id, replica_id, [(sid, index) for sid, (index, _) in owners.items()]
-            )
+        window_sessions = self._duplex_policy.window_sessions_on_retire(
+            stage_id, replica_id, [(sid, index) for sid, (index, _) in owners.items()]
+        )
         for sid in window_sessions:
             owners.pop(sid)
             release = self._window_releases.pop(sid, None)
@@ -396,36 +393,17 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
         streaming = req_state.streaming.enabled
         poll_segment_finished = getattr(output, "is_segment_finished", None)
         output_finished = getattr(output, "finished", False)
-        native = self._native_duplex
-        if native is not None:
-            return native.intercept_stage_output(
-                request_id=output.request_id,
-                stage_id=stage_id,
-                fenced=session_state is not None,
-                runner_present=runner is not None,
-                control_plane=session_state is not None and bool(session_state.is_control_plane),
-                streaming_enabled=bool(streaming),
-                poll_segment_finished=None if poll_segment_finished is None else bool(poll_segment_finished),
-                segment_finished=bool(segment.finished),
-                output_finished=bool(output_finished),
-            )
-        if session_state is None:
-            return "not_session_owned", False, False, False
-        if runner is None:
-            return "drop", False, False, False
-        if session_state.is_control_plane or duplex_is_turn_controller_request(output.request_id):
-            return "turn_controller", False, False, False
-        # A codec segment stop is not the utterance. Clear RequestOutput.finished
-        # only when THIS poll is a segment park. Leave it for a real request-end
-        # (is_segment_finished is false on that poll), including when
-        # streaming.segments still holds a leftover True from an earlier sentence.
-        if poll_segment_finished is None:
-            poll_segment_finished = bool(streaming and segment.finished)
-        else:
-            poll_segment_finished = bool(poll_segment_finished)
-        clear_output_finished = bool(streaming and poll_segment_finished and output_finished)
-        finished = bool(output_finished and not clear_output_finished) or (streaming and poll_segment_finished)
-        return "stage_output", clear_output_finished, finished, stage_id == 0
+        return self._duplex_policy.intercept_stage_output(
+            request_id=output.request_id,
+            stage_id=stage_id,
+            fenced=session_state is not None,
+            runner_present=runner is not None,
+            control_plane=session_state is not None and bool(session_state.is_control_plane),
+            streaming_enabled=bool(streaming),
+            poll_segment_finished=None if poll_segment_finished is None else bool(poll_segment_finished),
+            segment_finished=bool(segment.finished),
+            output_finished=bool(output_finished),
+        )
 
     def _collect_duplex_stage_work(
         self,
@@ -482,25 +460,12 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
         eco: OmniEngineCoreOutput,
         req_state: OrchestratorRequestState,
     ) -> bool:
-        native = self._native_duplex
-        if native is not None:
-            error = native.session_request_error(
-                session_owned=bool(req_state.session_owned),
-                error_finish=getattr(eco, "finish_reason", None) == FinishReason.ERROR,
-                segment_finished=bool(getattr(eco, "is_segment_finished", False)),
-                stop_reason=getattr(eco, "stop_reason", None),
-            )
-        elif (
-            not req_state.session_owned
-            or getattr(eco, "finish_reason", None) != FinishReason.ERROR
-            # Segment boundaries do not terminate a resumable request. Context
-            # overflow emits a separate terminal ERROR with is_segment_finished=False.
-            or getattr(eco, "is_segment_finished", False)
-        ):
-            error = None
-        else:
-            reason = getattr(eco, "stop_reason", None)
-            error = reason if isinstance(reason, str) and reason else "duplex session request failed"
+        error = self._duplex_policy.session_request_error(
+            session_owned=bool(req_state.session_owned),
+            error_finish=getattr(eco, "finish_reason", None) == FinishReason.ERROR,
+            segment_finished=bool(getattr(eco, "is_segment_finished", False)),
+            stop_reason=getattr(eco, "stop_reason", None),
+        )
         if error is None:
             return False
         # Duplex sessions receive session events, not the ordinary request queue's
@@ -554,26 +519,7 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
         ``records`` are one poll's ``(request_id, segment_finished, segment_generation,
         has_finish_reason)`` in order.
         """
-        native = self._native_duplex
-        if native is not None:
-            return native.stamp_poll(records)
-        poll_is_segment_finished: dict[str, bool] = {}
-        poll_segment_generation: dict[str, int] = {}
-        poll_request_end: set[str] = set()
-        for rid, segment_finished, generation, has_finish_reason in records:
-            poll_is_segment_finished[rid] = segment_finished
-            if not isinstance(generation, bool) and isinstance(generation, int):
-                poll_segment_generation[rid] = generation
-            if has_finish_reason and not segment_finished:
-                poll_request_end.add(rid)
-        return {
-            rid: (
-                segment_finished and rid not in poll_request_end,
-                poll_segment_generation.get(rid),
-                rid in poll_request_end,
-            )
-            for rid, segment_finished in poll_is_segment_finished.items()
-        }
+        return self._duplex_policy.stamp_poll(records)
 
     def _note_routed_stage_output(
         self,
@@ -581,15 +527,9 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
         output: object,
         req_state: OrchestratorRequestState,
     ) -> None:
-        native = self._native_duplex
-        if native is not None:
-            routed = native.routes_final_finished(
-                req_state, stage_id=stage_id, output_finished=bool(getattr(output, "finished", False))
-            )
-        else:
-            final_ids = req_state.final_output_stage_ids or {req_state.final_stage_id}
-            routed = req_state.session_owned and stage_id in final_ids and getattr(output, "finished", False)
-        if routed:
+        if self._duplex_policy.routes_final_finished(
+            req_state, stage_id=stage_id, output_finished=bool(getattr(output, "finished", False))
+        ):
             req_state.routed_final_finished = True
 
     async def _finish_session_owned_raw_terminal(
@@ -607,17 +547,7 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
         empty fallback on the client queue and do not cleanup here: the mailbox
         still has to project ``response.done``.
         """
-        native = self._native_duplex
-        if native is not None:
-            routes = native.routes_raw_terminal(req_state, pool_final_output=bool(pool.final_output))
-        else:
-            final_output_stage_ids = req_state.final_output_stage_ids or {req_state.final_stage_id}
-            routes = (
-                not req_state.routed_final_finished
-                and bool(pool.final_output)
-                and final_output_stage_ids.issubset(req_state.finished_final_output_stage_ids)
-            )
-        if not routes:
+        if not self._duplex_policy.routes_raw_terminal(req_state, pool_final_output=bool(pool.final_output)):
             return
         final_output_type = getattr(pool.stage_client, "final_output_type", None)
         logger.info(
@@ -656,12 +586,8 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
             return False
         # Resumable resident Stage0: stage failure closes the session.
         # Ephemeral turn-commit: free this turn's stages without tearing down WS.
-        native = self._native_duplex
-        may_close_session = (
-            not duplex_is_auxiliary_request(req_id) if native is None else native.failure_may_close_session(req_id)
-        )
         close_session = (
-            may_close_session
+            self._duplex_policy.failure_may_close_session(req_id)
             and self.plugin.capabilities(
                 max_sessions=self.duplex_session_config.max_sessions
             ).supports_core_resumable_request
@@ -722,18 +648,11 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
 
     def _cleanup_order(self, request_ids: Iterable[str], stale_request_ids: Iterable[str] = ()) -> list[str]:
         """First-seen order of ``request_ids`` followed by closed sessions' stale ids."""
-        native = self._native_duplex
-        if native is not None:
-            return native.cleanup_request_ids(list(request_ids), list(stale_request_ids))
-        return list(dict.fromkeys([*request_ids, *stale_request_ids]))
+        return self._duplex_policy.cleanup_request_ids(list(request_ids), list(stale_request_ids))
 
     def _data_plane_request_ids(self, request_ids: Iterable[str], *, dedup: bool) -> list[str]:
         """Request ids a data-plane cleanup or abort may touch; control-plane sidecars stay alive."""
-        native = self._native_duplex
-        if native is not None:
-            return native.data_plane_request_ids(list(request_ids), dedup=dedup)
-        candidates = dict.fromkeys(request_ids) if dedup else request_ids
-        return [rid for rid in candidates if not duplex_is_turn_controller_request(rid)]
+        return self._duplex_policy.data_plane_request_ids(list(request_ids), dedup=dedup)
 
     # ------------------------------------------------------------------ #
     # DuplexStagePort                                                    #
@@ -855,7 +774,7 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
         request_state: OrchestratorRequestState,
         context: DuplexStageRequestContext,
         *,
-        native: Any = None,
+        policy: Any = PythonDuplexPolicy,
     ) -> None:
         duplex_state = request_state.streaming.bridge_states.setdefault("duplex", {})
         if not isinstance(duplex_state, dict):
@@ -863,19 +782,11 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
             request_state.streaming.bridge_states["duplex"] = duplex_state
         previous_epoch = duplex_state.get("epoch")
         current_model_turn_id = duplex_state.get("model_turn_id")
-        if native is not None:
-            catch_up = native.model_turn_catch_up(
-                current_model_turn_id if isinstance(current_model_turn_id, int) else None,
-                previous_epoch == context.fence.epoch,
-                context.fence.turn_id,
-            )
-        else:
-            catch_up = (
-                not isinstance(current_model_turn_id, int)
-                or previous_epoch != context.fence.epoch
-                or current_model_turn_id < context.fence.turn_id
-            )
-        if catch_up:
+        if policy.model_turn_catch_up(
+            current_model_turn_id if isinstance(current_model_turn_id, int) else None,
+            previous_epoch == context.fence.epoch,
+            context.fence.turn_id,
+        ):
             # A safety boundary can close a response before the model emits
             # its normal turn_eos. Catch up the engine-owned identity when the
             # next fenced append starts.
@@ -928,7 +839,7 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
                 request_state.request_timestamp = _time.time()
         else:
             raise RuntimeError(f"request {context.request_id} is not session-owned")
-        self._sync_bridge_state(request_state, context, native=self._native_duplex)
+        self._sync_bridge_state(request_state, context, policy=self._duplex_policy)
         self.session_manager.register_request(context.request_id, context.session_id)
 
     def _upgrade_processed_stage_request(self, request, raw_prompt):
@@ -1150,22 +1061,13 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
 
         # The current-stage send has completed. Downstream prewarm
         # must not hold up another session's use of this stage's sender cache.
-        native = self._native_duplex
-        if native is None:
-            may_prewarm = (
-                not submission.already_submitted
-                and self.async_chunk
-                and context.stage_id == request_state.entry_stage_id
-                and request_state.final_stage_id > context.stage_id
-            )
-        else:
-            may_prewarm = native.may_prewarm_downstream(
-                already_submitted=bool(submission.already_submitted),
-                async_chunk=bool(self.async_chunk),
-                stage_id=context.stage_id,
-                entry_stage_id=request_state.entry_stage_id,
-                final_stage_id=request_state.final_stage_id,
-            )
+        may_prewarm = self._duplex_policy.may_prewarm_downstream(
+            already_submitted=bool(submission.already_submitted),
+            async_chunk=bool(self.async_chunk),
+            stage_id=context.stage_id,
+            entry_stage_id=request_state.entry_stage_id,
+            final_stage_id=request_state.final_stage_id,
+        )
         if may_prewarm and self.plugin.prewarms_downstream_stages(context.request_id):
             if self._isolates_draining_requests():
                 draining = self.plugin.draining_stage_ids(stage_count=len(self.stage_pools))
@@ -1206,13 +1108,8 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
 
     def _turn_scoped_stages(self, first_stage_id: int, final_stage_id: int) -> list[int]:
         """Non-auxiliary stages from ``first_stage_id`` through ``final_stage_id``, in order."""
-        native = self._native_duplex
-        if native is not None:
-            auxiliary = {stage_id for stage_id in range(len(self.stage_pools)) if self._is_auxiliary_stage(stage_id)}
-            return native.turn_scoped_stages(first_stage_id, final_stage_id, auxiliary)
-        return [
-            stage_id for stage_id in range(first_stage_id, final_stage_id + 1) if not self._is_auxiliary_stage(stage_id)
-        ]
+        auxiliary = {stage_id for stage_id in range(len(self.stage_pools)) if self._is_auxiliary_stage(stage_id)}
+        return self._duplex_policy.turn_scoped_stages(first_stage_id, final_stage_id, auxiliary)
 
     def _plan_partial_forward(
         self, stage_id: int, plan: PartialStageForward, *, queue_close_after: bool
@@ -1223,34 +1120,18 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
         from another stage after this poll is routed. A queued close follow-up
         carries the end of the stream.
         """
-        native = self._native_duplex
-        if native is not None:
-            return native.plan_partial_forward(
-                stage_id, plan.source_stage_id, bool(plan.is_final_update), bool(queue_close_after)
-            )
-        source_stage_id = stage_id if plan.source_stage_id is None else plan.source_stage_id
-        return source_stage_id, source_stage_id != stage_id, plan.is_final_update and not queue_close_after
+        return self._duplex_policy.plan_partial_forward(
+            stage_id, plan.source_stage_id, bool(plan.is_final_update), bool(queue_close_after)
+        )
 
     def _partial_forward_restarts(self, target_stage: int, req_state: OrchestratorRequestState) -> bool:
         """Whether turn-scoped downstream stages restart before a partial forward to ``target_stage``."""
-        native = self._native_duplex
-        if native is not None:
-            return native.partial_forward_restart(
-                req_state,
-                target_stage_id=target_stage,
-                async_chunk=bool(self.async_chunk),
-                downstream_stage_ids=self._native_graph_policy().prewarm_stages(target_stage, req_state.final_stage_id),
-                receives_async_chunks=self._stage_receives_async_chunks,
-            )
-        return target_stage in req_state.finished_stage_ids or (
-            self.async_chunk
-            and target_stage not in req_state.stage_submit_ts
-            and any(
-                self._stage_receives_async_chunks(stage_idx)
-                and stage_idx not in req_state.stage_submit_ts
-                and not self._is_auxiliary_stage(stage_idx)
-                for stage_idx in range(target_stage + 1, req_state.final_stage_id + 1)
-            )
+        return self._duplex_policy.partial_forward_restart(
+            req_state,
+            target_stage_id=target_stage,
+            async_chunk=bool(self.async_chunk),
+            downstream_stage_ids=self._stage_graph().prewarm_stages(target_stage, req_state.final_stage_id),
+            receives_async_chunks=self._stage_receives_async_chunks,
         )
 
     def _partial_forward_source_replica(
@@ -1277,15 +1158,10 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
         # in the event-driven ready queue when the previous turn was aborted.
         if not self._isolates_draining_requests():
             return await super()._process_llm_stage_outputs(stage_id, replica_id, raw_outputs, raw_terminal_request_ids)
-        native = self._native_duplex
         live = []
         for eco in raw_outputs.outputs:
             worker_id = eco.request_id
-            if native is not None:
-                logical_id = native.draining_logical_id(worker_id)
-            else:
-                head, sep, _ = worker_id.rpartition(".g.")
-                logical_id = head if sep and head.startswith("duplex-s.") else None
+            logical_id = self._duplex_policy.draining_logical_id(worker_id)
             if logical_id is not None:
                 state = self.request_states.get(logical_id)
                 if not isinstance(state, DuplexOrchestratorRequestState):

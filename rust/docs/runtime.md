@@ -60,8 +60,11 @@ stage clients' EngineCore protocol.
 
 ## Who commits a forward?
 
-The engine selects a routing policy at construction. It plans delivery,
-stage marks, forwarding and completion. The common host performs the I/O.
+The engine selects its graph, lifecycle and duplex policies at construction.
+The graph policy decides routing, prewarming and cleanup. The lifecycle
+policy decides admission, continuation and failure handling. The duplex
+policy classifies segment boundaries and partial forwards. The common
+host executes the resulting stage and session operations once.
 Both backends ask the model configuration adapter whether it accepts a
 streaming request and use its rejection reason. Adding a model capability
 does not require encoding model names in the Rust scheduler.
@@ -79,6 +82,13 @@ routing for that ID. A late stage output cannot trigger another forward or
 ordinary completion during this window. The abort path still collects
 eligible final-stage partial output and returns it through the existing
 acknowledgement or output queue.
+
+[Same-ID abort tests](../python/integration/test_generation.py) record a
+deliberate compatibility limit. Python checks object identity before
+committing a submission, but its legacy abort cleanup uses the external ID.
+If a retry is admitted while an abort RPC is pending, that cleanup can remove
+the retry. The Rust backend delays same-ID admission and checks the original
+generation before cleanup. A passing test matrix covers both outcomes.
 
 Both backends use the same stage pool. The pool remembers the client that
 received the first submission until the request binding is released.

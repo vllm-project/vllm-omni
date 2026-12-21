@@ -75,7 +75,7 @@ SOURCES = (
             "_route_output",
             "_intercept_stage_output",
             "_is_auxiliary_stage",
-            "_native_graph_policy",
+            "_stage_graph",
             "_resolve_next_stage_id",
             "_stage_receives_async_chunks",
         },
@@ -260,7 +260,6 @@ class Host:
     _events_queue = None
     _output_sequence = None
     _native_graph = None
-    _native_graph_cls = None
     _native_registry = None
     _route_policy = PythonGraphPolicy
     _shared_requests = None
@@ -332,7 +331,7 @@ class Host:
 
 class NativeHost(request_port.NativeRequestPort, output_port.NativeOutputPort, Host):
     _native_control = _omni_control
-    _native_graph_cls = _route_policy = _omni_control.GraphPolicy
+    _route_policy = _omni_control.GraphPolicy
 
     def __init__(self, script, delays):
         super().__init__(script, delays)
@@ -487,7 +486,7 @@ def _keep_state(plan):
 
 def _policy(name, change):
     policy = Perturbed(_omni_control.GraphPolicy, name, change)
-    return {"_native_graph_cls": policy, "_route_policy": policy}
+    return {"_route_policy": policy}
 
 
 PERTURBATIONS = {

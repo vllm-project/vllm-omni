@@ -59,6 +59,30 @@ def _orchestrator(monkeypatch, backend, clients):
     return orchestrator
 
 
+def test_registration_ownership_across_await_boundaries(monkeypatch, backend):
+    """Shared identity rules apply even when abort admission differs."""
+    orch = _orchestrator(monkeypatch, backend, [turn.FakeStageClient(stage_type="llm", final_output=True)])
+    state = OrchestratorRequestState(request_id=REQUEST_ID, final_stage_id=0)
+    unregistered = orch._capture_registration(state)
+    assert orch._registration_current(state, unregistered)
+
+    orch.request_states[REQUEST_ID] = state
+    assert not orch._registration_current(state, unregistered)
+    first = orch._capture_registration(state)
+    assert orch._registration_current(state, first)
+    orch._aborting_outputs = {object(): {REQUEST_ID: state}}
+    assert not orch._registration_current(state, first)
+    orch._aborting_outputs.clear()
+
+    del orch.request_states[REQUEST_ID]
+    assert not orch._registration_current(state, first)
+    replacement = OrchestratorRequestState(request_id=REQUEST_ID, final_stage_id=0)
+    orch.request_states[REQUEST_ID] = replacement
+    assert not orch._registration_current(state, first)
+    assert not orch._registration_current(replacement, first)
+    assert orch._registration_current(replacement, orch._capture_registration(replacement))
+
+
 async def _add(fixture):
     await turn._enqueue_add_request(
         fixture,

@@ -1,19 +1,22 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Python routing policy for ``OrchestratorBase._route_output``.
+"""Python graph decisions for ``OrchestratorBase``.
 
 ``PythonGraphPolicy`` is selected when the Python control backend is active.
 Its methods have the names, keyword arguments and results of the
-``_omni_control.GraphPolicy`` methods used by the forward and completion path,
-so the orchestrator executes one set of effects for either backend. The module
-depends only on the standard library.
+``_omni_control.GraphPolicy`` static methods used by the forward, completion,
+raw-terminal, abort and cleanup paths, so the orchestrator executes one set of
+effects for either backend. The module depends only on the standard library.
 """
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from vllm_omni.engine.orchestrator import OrchestratorBase
 
 
 @dataclass(frozen=True, slots=True)
@@ -35,7 +38,31 @@ class StageOutputPlan:
 
 
 class PythonGraphPolicy:
-    """Stateless routing, forwarding and completion decisions."""
+    """Read the current topology on demand and plan routing without performing I/O."""
+
+    def __init__(self, host: OrchestratorBase) -> None:
+        self._host = host
+
+    def next_stage(self, src_stage_id: int) -> int:
+        metadata = getattr(self._host, "stage_metadata", None) or ()
+        for candidate in range(src_stage_id + 1, len(metadata)):
+            if self._host._is_auxiliary_stage(candidate):
+                continue
+            sources = getattr(metadata[candidate], "engine_input_source", None)
+            if sources and src_stage_id in sources:
+                return candidate
+        candidate = src_stage_id + 1
+        while candidate < len(self._host.stage_pools) and self._host._is_auxiliary_stage(candidate):
+            candidate += 1
+        return candidate
+
+    def prewarm_stages(self, entry: int, final: int) -> Iterator[int]:
+        return (stage for stage in range(entry + 1, final + 1) if not self._host._is_auxiliary_stage(stage))
+
+    def upstream_source(self, stage_id: int) -> int:
+        metadata = getattr(self._host, "stage_metadata", None) or ()
+        sources = getattr(metadata[stage_id], "engine_input_source", None) if stage_id < len(metadata) else None
+        return int(sources[0]) if sources else stage_id - 1
 
     @staticmethod
     def plan_stage_output(
@@ -172,3 +199,68 @@ class PythonGraphPolicy:
         flush_pending = bool(has_pending and set(req_state.stage_submit_ts).issubset(req_state.finished_stage_ids))
         cleanup = bool((request_finished or flush_pending) and not req_state.session_owned)
         return flush_pending, cleanup
+
+    @staticmethod
+    def plan_raw_terminal_mark(
+        req_state: Any,
+        *,
+        stage_id: int,
+        has_finish_reason: bool,
+        segment_finished: bool,
+    ) -> tuple[bool, bool, bool]:
+        """Return ``(terminal, mark_stage_finished, mark_final_output_finished)``."""
+        if not has_finish_reason or segment_finished:
+            return False, False, False
+        return True, True, PythonGraphPolicy.abort_output_targets(req_state, stage_id=stage_id)
+
+    @staticmethod
+    def raw_terminal_action(req_state: Any, *, has_pending: bool, final_output: bool) -> str:
+        """Return ``session``, ``flush_pending``, ``await_pending``, ``ignore`` or ``emit_empty``."""
+        if req_state.session_owned:
+            return "session"
+        if has_pending:
+            if set(req_state.stage_submit_ts).issubset(req_state.finished_stage_ids):
+                return "flush_pending"
+            return "await_pending"
+        final_output_stage_ids = req_state.final_output_stage_ids or {req_state.final_stage_id}
+        if final_output and final_output_stage_ids.issubset(req_state.finished_final_output_stage_ids):
+            return "emit_empty"
+        return "ignore"
+
+    @staticmethod
+    def collects_abort_outputs(*, final_output: bool, stage_type: str | None) -> bool:
+        return final_output and stage_type != "diffusion"
+
+    @staticmethod
+    def abort_output_targets(req_state: Any, *, stage_id: int) -> bool:
+        return stage_id in (req_state.final_output_stage_ids or {req_state.final_stage_id})
+
+    @staticmethod
+    def terminal_abort_flags(request_ids: list[str]) -> list[bool]:
+        last_index = {request_id: index for index, request_id in enumerate(request_ids)}
+        return [last_index[request_id] == index for index, request_id in enumerate(request_ids)]
+
+    @staticmethod
+    def plan_cleanup(
+        members: list[tuple[str, str | None, bool]],
+    ) -> tuple[list[str], list[tuple[str, str]]]:
+        """Return the deduplicated batch and ``(parent_id, companion_id)`` orphan pairs."""
+        unique: dict[str, tuple[str, str | None, bool]] = {}
+        for member in members:
+            unique.setdefault(member[0], member)
+        orphaned_parents: dict[str, str] = {}
+        for request_id, parent_id, companion_done in unique.values():
+            if parent_id is not None and parent_id not in unique and not companion_done:
+                orphaned_parents.setdefault(parent_id, request_id)
+        return list(unique), list(orphaned_parents.items())
+
+    @staticmethod
+    def extend_cleanup_ids(request_ids: list[str], companion_groups: list[list[str]]) -> list[str]:
+        extended = list(request_ids)
+        batch = set(extended)
+        for companions in companion_groups:
+            for companion_id in companions:
+                if companion_id not in batch:
+                    batch.add(companion_id)
+                    extended.append(companion_id)
+        return extended

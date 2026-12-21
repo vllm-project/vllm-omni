@@ -321,6 +321,8 @@ ORCH_NS: dict[str, Any] = {
     "StageSubmissionMessage": StageSubmissionMessage,
     "OmniRequestOutput": OmniRequestOutput,
 }
+if up.references_name(up.ORCHESTRATOR, "PythonGraphPolicy"):
+    up.extract_toplevel(up.GRAPH_POLICY, ["PythonGraphPolicy"], ORCH_NS)
 up.extract_toplevel(up.ORCHESTRATOR, ["cleanup_request_artifact_dirs"], ORCH_NS)
 OrchestratorBase = up.extract_methods(
     up.ORCHESTRATOR,
@@ -445,7 +447,7 @@ class _NoCfg:
 
 
 class HarnessOrchestrator(OrchestratorBase):
-    _native_graph_cls = None
+    _route_policy = ORCH_NS.get("PythonGraphPolicy")
 
     def __init__(self, harness: Harness) -> None:
         self._harness = harness
