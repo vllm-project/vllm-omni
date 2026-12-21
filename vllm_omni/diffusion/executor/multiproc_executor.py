@@ -15,6 +15,7 @@ from collections import OrderedDict
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from multiprocessing import shared_memory
 from multiprocessing.process import BaseProcess
 from multiprocessing.synchronize import Event
 from typing import TYPE_CHECKING, Any, cast
@@ -96,11 +97,11 @@ class _ExecutorShutdownCleaner:
     processes: list[BaseProcess] | None = None
     _lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
 
-    def __call__(self) -> None:
+    def __call__(self, *, wait: bool = False) -> None:
         """Clean up background resources."""
         # The worker monitor and an explicit shutdown may race. A retry must
         # not signal/join the same Process objects while cleanup is in flight.
-        if not self._lock.acquire(blocking=False):
+        if not self._lock.acquire(blocking=wait):
             return
         try:
             self._cleanup()
@@ -1061,6 +1062,8 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
                 continue
             except Exception:
                 timeout = _RESULT_PUMP_IDLE_TIMEOUT_S
+                if self._pump_stop.is_set():
+                    break
                 logger.exception("Result pump dequeue failed")
                 if self._is_failed:
                     break
@@ -1279,16 +1282,55 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
                 self._is_failed = True
                 raise EngineDeadError(f"Worker process {p.name} is dead")
 
+    @staticmethod
+    def _cleanup_result_mq_shm(
+        processes: list[BaseProcess],
+        result_mqs: list[MessageQueue],
+    ) -> None:
+        for idx, mq in enumerate(result_mqs):
+            buffer = getattr(mq, "buffer", None)
+            shm = getattr(buffer, "shared_memory", None)
+            if not isinstance(shm, shared_memory.SharedMemory):
+                continue
+            try:
+                shm.close()
+            except Exception:
+                logger.debug("Failed to close result queue shared memory", exc_info=True)
+            proc = processes[idx] if idx < len(processes) else None
+            exitcode = getattr(proc, "exitcode", None) if proc is not None else None
+            if proc is not None and not proc.is_alive() and isinstance(exitcode, int) and exitcode != 0:
+                try:
+                    shm.unlink()
+                except FileNotFoundError:
+                    pass
+                except Exception:
+                    logger.debug("Failed to unlink crashed worker shared memory", exc_info=True)
+
     def shutdown(self) -> None:
         self._closed = True
         self._pump_stop.set()
         cleaner = self._shutdown_cleaner
+        initial_processes = list(getattr(self, "_processes", []))
+        result_mqs = list(getattr(self, "_result_mqs", []))
+        if not result_mqs:
+            result_mq = getattr(self, "_result_mq", None)
+            if result_mq is not None:
+                result_mqs = [result_mq]
         try:
-            if self._finalizer.alive:
+            if cleaner is not None:
+                if self._finalizer.alive:
+                    self._finalizer.detach()
+                cleaner(wait=True)
+            elif self._finalizer.alive:
                 self._finalizer()
-            elif cleaner is not None:
-                cleaner()
         finally:
+            for mq in result_mqs:
+                shutdown_mq = getattr(mq, "shutdown", None)
+                if callable(shutdown_mq):
+                    try:
+                        shutdown_mq()
+                    except Exception:
+                        logger.debug("Failed to signal result queue shutdown", exc_info=True)
             pump_threads = getattr(self, "_result_pump_threads", [])
             for thread in pump_threads:
                 if thread is threading.current_thread():
@@ -1297,6 +1339,18 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
                 if thread.is_alive():
                     logger.warning("Result pump thread %s did not stop before shutdown", thread.name)
             self._pump_running = False
+            pumps_stopped = all(
+                thread is threading.current_thread() or not thread.is_alive() for thread in pump_threads
+            )
+            if pumps_stopped:
+                self._cleanup_result_mq_shm(initial_processes, result_mqs)
+            broadcast_mq = getattr(self, "_broadcast_mq", None)
+            shutdown_broadcast = getattr(broadcast_mq, "shutdown", None)
+            if callable(shutdown_broadcast):
+                try:
+                    shutdown_broadcast()
+                except Exception:
+                    logger.debug("Failed to signal broadcast queue shutdown", exc_info=True)
             self._broadcast_mq = None
             self._result_mq = None
             self._result_mqs = []

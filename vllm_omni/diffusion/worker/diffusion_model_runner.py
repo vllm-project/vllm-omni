@@ -61,7 +61,11 @@ from vllm_omni.diffusion.diffusion_kv.paged_attention_adapter import (
     DiffusionPagedAttentionRow,
 )
 from vllm_omni.diffusion.distributed.member_batch import BatchMember, ExecutionBatch
-from vllm_omni.diffusion.distributed.parallel_state import get_classifier_free_guidance_rank
+from vllm_omni.diffusion.distributed.parallel_state import (
+    get_classifier_free_guidance_rank,
+    get_pipeline_parallel_world_size,
+    is_pp_group_initialized,
+)
 from vllm_omni.diffusion.distributed.pipeline_parallel import AsyncLatents
 from vllm_omni.diffusion.forward_context import bind_attention_schedule, set_forward_context
 from vllm_omni.diffusion.graph import release_pipeline_denoise_graphs, warn_if_denoise_graph_unsupported
@@ -1576,6 +1580,29 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
         if callable(release):
             release(state)
 
+    def _pipeline_parallel_world_size(self) -> int:
+        if is_pp_group_initialized():
+            return get_pipeline_parallel_world_size()
+        parallel_config = getattr(getattr(self, "od_config", None), "parallel_config", None)
+        return max(1, int(getattr(parallel_config, "pipeline_parallel_size", 1) or 1))
+
+    def _breaks_pp_feedback_pairing(
+        self,
+        pipeline: Any,
+        req: StepRequestState,
+        scheduler_step_completed: bool,
+    ) -> bool:
+        if scheduler_step_completed or self._pipeline_parallel_world_size() <= 1:
+            return False
+        feedback_pending = getattr(pipeline, "_pp_feedback_pending", None)
+        if feedback_pending is not None:
+            return bool(feedback_pending)
+        step_pp_async = bool(
+            getattr(getattr(self, "od_config", None), "step_execution", False)
+            and getattr(pipeline, "supports_step_pipeline_parallel", False)
+        )
+        return not (step_pp_async and req.total_steps > 0 and req.step_index + 1 >= req.total_steps)
+
     def release_step_requests(self, request_ids: Sequence[str]) -> None:
         """Drop request-owned state after execution/output preparation has returned.
 
@@ -2201,6 +2228,9 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
                         should_decode = False
                         streaming_media_duration = 0.0
                         streaming_next_media_duration = 0.0
+                        if hasattr(pipeline, "_pp_feedback_pending"):
+                            pipeline._pp_feedback_pending = None
+                        scheduler_step_completed = False
                         try:
                             if sample_results is not None:
                                 error = sample_results[req.request_id]
@@ -2215,6 +2245,7 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
                                     )
                                 with track_prompt_embed_cache_stats(req.prompt_embed_cache_stats):
                                     pipeline.step_scheduler(req, req_noise_pred)
+                            scheduler_step_completed = True
                             req.num_completed_steps += 1
                             if self.od_config.streaming_output:
                                 should_decode = req.chunk_denoise_completed or req.request_denoise_completed
@@ -2329,6 +2360,8 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
                             if (world_group is not None or check_abort) and isinstance(
                                 per_req_exc, DiffusionRequestAbortedError
                             ):
+                                raise
+                            if self._breaks_pp_feedback_pairing(pipeline, req, scheduler_step_completed):
                                 raise
                             if agree_grouped_step:
                                 grouped_aborted = True

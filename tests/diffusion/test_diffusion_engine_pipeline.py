@@ -716,3 +716,62 @@ async def test_async_pp_rechecks_gates_after_pre_schedule_abort_drain(reason: st
             assert events.index("rpc:ping") < events.index("submit:b")
         elif reason == "head_done":
             assert events.index("retired:a") < events.index("submit:b")
+
+
+@pytest.mark.asyncio
+async def test_unresponsive_worker_pending_batch_times_out_and_cleans_up():
+    with _running_engine(max_concurrent_batches=1) as engine:
+        engine._pipeline_step_timeout_s = 0.05
+        output = _add_request(engine, "stalled")
+        await _wait_until(lambda: len(engine.executor.batches) == 1)
+        _, pp0_done, step_done = engine.executor.batches[0]
+
+        terminal = await asyncio.wait_for(output.get(), timeout=2.0)
+        assert terminal.finished is True
+        assert terminal.error is not None and "timed out" in terminal.error
+        await _wait_until(lambda: not engine.worker_thread.is_alive())
+        assert engine._shutdown_complete is True
+        assert engine.executor.shutdown_calls >= 1
+        assert not engine._pending_batches
+        assert isinstance(pp0_done.exception(timeout=0), TimeoutError)
+        assert isinstance(step_done.exception(timeout=0), TimeoutError)
+
+
+@pytest.mark.asyncio
+async def test_unbounded_control_drain_times_out_on_stalled_batch():
+    with _running_engine(max_concurrent_batches=1) as engine:
+        engine._pipeline_step_timeout_s = 0.05
+        output = _add_request(engine, "stalled-rpc")
+        await _wait_until(lambda: len(engine.executor.batches) == 1)
+        rpc_task = asyncio.create_task(engine.async_collective_rpc("update_weights"))
+
+        with pytest.raises(TimeoutError, match="timed out"):
+            await asyncio.wait_for(rpc_task, timeout=2.0)
+        terminal = await asyncio.wait_for(output.get(), timeout=2.0)
+        assert terminal.error is not None and "timed out" in terminal.error
+        await _wait_until(lambda: not engine.worker_thread.is_alive())
+        assert engine._shutdown_complete is True
+        assert engine.executor.rpc_calls == []
+
+
+@pytest.mark.asyncio
+async def test_close_with_stalled_pipeline_batch_exits_bounded_and_shuts_down_executor():
+    with _running_engine(max_concurrent_batches=1) as engine:
+        engine._pipeline_close_drain_timeout_s = 0.05
+        output = _add_request(engine, "stuck")
+        await _wait_until(lambda: len(engine.executor.batches) == 1)
+        _, pp0_done, step_done = engine.executor.batches[0]
+
+        started = time.monotonic()
+        await asyncio.wait_for(asyncio.to_thread(engine.close), timeout=2.0)
+        elapsed = time.monotonic() - started
+
+        assert elapsed < 1.5
+        assert not engine.worker_thread.is_alive()
+        assert engine._shutdown_complete is True
+        assert engine.executor.shutdown_calls == 1
+        assert not engine._pending_batches
+        assert isinstance(pp0_done.exception(timeout=0), RuntimeError)
+        assert isinstance(step_done.exception(timeout=0), RuntimeError)
+        terminal = await asyncio.wait_for(output.get(), timeout=1.0)
+        assert terminal.error == "DiffusionEngine is closed."

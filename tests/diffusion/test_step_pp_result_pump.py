@@ -1,7 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
+import concurrent.futures
+import os
 import queue
+import threading
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -269,3 +273,208 @@ def test_last_stage_role_reply_retains_local_runner_result(monkeypatch):
     assert len(replies) == 1
     assert replies[0].rpc_id == "r"
     assert replies[0].result is result
+
+
+@pytest.mark.parametrize("loss_signal", ["SIGKILL", "SIGTERM"])
+def test_executor_shutdown_waits_for_all_workers_before_shutdown_complete(monkeypatch, loss_signal: str):
+    import multiprocessing as mp
+    import signal
+    import weakref
+    from collections import OrderedDict
+    from multiprocessing import shared_memory
+    from unittest.mock import Mock
+
+    from vllm_omni.diffusion.data import OmniDiffusionConfig
+    from vllm_omni.diffusion.diffusion_engine import DiffusionEngine, DiffusionExecutionMode
+    from vllm_omni.diffusion.executor import multiproc_executor as executor_module
+    from vllm_omni.diffusion.executor.abstract import PipelineStepFutures
+    from vllm_omni.diffusion.request import OmniDiffusionRequest
+    from vllm_omni.diffusion.sched import StepScheduler
+    from vllm_omni.inputs.data import OmniDiffusionSamplingParams
+
+    ctx = mp.get_context("fork")
+    p0_ready, p0_exit = ctx.Event(), ctx.Event()
+    p1_ready = ctx.Event()
+
+    def run_peer_worker():
+        p0_ready.set()
+        p0_exit.wait(5)
+        time.sleep(0.15)
+        os._exit(0)
+
+    def run_doomed_worker():
+        if loss_signal == "SIGTERM":
+
+            def _handle_sigterm(signum, _frame):
+                os._exit(128 + signum)
+
+            signal.signal(signal.SIGTERM, _handle_sigterm)
+        p1_ready.set()
+        while True:
+            time.sleep(0.05)
+
+    p0 = ctx.Process(target=run_peer_worker, name="DiffusionWorker-0")
+    p1 = ctx.Process(target=run_doomed_worker, name="DiffusionWorker-1")
+    p0.start()
+    p1.start()
+    shm = shared_memory.SharedMemory(create=True, size=64)
+    shm_name = shm.name
+    finalizer = None
+    try:
+        assert p0_ready.wait(5)
+        assert p1_ready.wait(5)
+
+        monkeypatch.setattr(executor_module, "_WORKER_SHUTDOWN_GRACE_S", 2.0)
+        monkeypatch.setattr(executor_module, "_WORKER_TERMINATE_GRACE_S", 1.0)
+        monkeypatch.setattr(executor_module, "_WORKER_KILL_GRACE_S", 1.0)
+
+        broadcast_mq = Mock()
+        broadcast_mq.enqueue.side_effect = lambda *_args, **_kwargs: p0_exit.set()
+        cleaner = executor_module._ExecutorShutdownCleaner(broadcast_mq=broadcast_mq, num_workers=2, processes=[p0, p1])
+
+        executor = object.__new__(MultiprocDiffusionExecutor)
+        executor.od_config = OmniDiffusionConfig(
+            model="test",
+            step_execution=True,
+            parallel_config={"pipeline_parallel_size": 2},
+        )
+        executor._closed = False
+        executor._is_failed = False
+        executor._failure_callbacks = []
+        executor._processes = [p0, p1]
+        executor._shutdown_cleaner = cleaner
+        finalizer = weakref.finalize(executor, cleaner)
+        executor._finalizer = finalizer
+        executor._pump_stop = threading.Event()
+        executor._pump_running = False
+        executor._result_pump_threads = []
+        executor._broadcast_mq = broadcast_mq
+        executor._result_mq = None
+        executor._result_mqs = [
+            SimpleNamespace(buffer=SimpleNamespace(shared_memory=None)),
+            SimpleNamespace(buffer=SimpleNamespace(shared_memory=shm)),
+        ]
+        executor._futures_lock = threading.RLock()
+        executor._rpc_futures = {}
+        executor._output_futures = {}
+        executor._batch_split_map = {}
+        executor._completed_outputs = {}
+        executor._dropped_output_ids = OrderedDict()
+
+        step_fut_box: list[PipelineStepFutures] = []
+
+        def fake_submit(_sched):
+            pp0_done: concurrent.futures.Future[None] = concurrent.futures.Future()
+            step_done: concurrent.futures.Future = concurrent.futures.Future()
+            pp0_done.set_result(None)
+            futs = PipelineStepFutures(pp0_done=pp0_done, step_done=step_done)
+            step_fut_box.append(futs)
+            with executor._futures_lock:
+                executor._rpc_futures["step-1"] = step_done
+            return futs
+
+        executor.submit_step = fake_submit  # type: ignore[method-assign]
+        executor._start_worker_monitor()
+
+        engine = DiffusionEngine.__new__(DiffusionEngine)
+        engine.od_config = executor.od_config
+        engine.executor = executor
+        engine.scheduler = StepScheduler()
+        engine.scheduler.initialize(engine.od_config)
+        engine.execution_mode = DiffusionExecutionMode.STEP_BATCH
+        engine._pipeline_async_enabled = True
+        engine._init_runtime_state()
+        engine._out_streams = {}
+        engine._request_chunk_states = {}
+        engine._unclaimed_async_outputs = {}
+        engine._shutdown_output_futures = {}
+        engine._closed = False
+        engine._shutting_down = False
+        engine._shutdown_complete = False
+        engine.abort_queue = queue.Queue()
+        engine._rpc_queue = queue.Queue()
+        engine._scheduling_paused = False
+        engine._streaming_playback = {}
+        engine._scheduler_num_waiting_reqs = 0
+        engine._request_cancellations = None
+        engine.main_loop = None
+        engine.stop_event = threading.Event()
+        engine._loop_started = True
+        engine.worker_thread = threading.Thread(target=engine._busy_loop, daemon=True)
+        engine.worker_thread.start()
+
+        engine.add_request(
+            OmniDiffusionRequest(
+                request_id="req-loss",
+                prompt="test",
+                sampling_params=OmniDiffusionSamplingParams(num_inference_steps=2),
+            )
+        )
+        deadline = time.monotonic() + 2.0
+        while not step_fut_box and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert step_fut_box
+
+        if loss_signal == "SIGKILL":
+            p1.kill()
+        else:
+            p1.terminate()
+        time.sleep(0.03)
+        if not step_fut_box[0].step_done.done():
+            step_fut_box[0].step_done.set_exception(RuntimeError("Connection closed by peer"))
+
+        engine.worker_thread.join(timeout=5.0)
+        assert not engine.worker_thread.is_alive()
+        assert engine._shutdown_complete is True
+        assert not p0.is_alive()
+        assert not p1.is_alive()
+        assert p0.exitcode == 0
+        assert p1.exitcode == (-signal.SIGKILL if loss_signal == "SIGKILL" else 128 + signal.SIGTERM)
+
+        with pytest.raises(FileNotFoundError):
+            shared_memory.SharedMemory(name=shm_name)
+
+        engine.close()
+        assert not p0.is_alive() and not p1.is_alive()
+    finally:
+        if finalizer is not None and finalizer.alive:
+            finalizer.detach()
+        try:
+            shm.close()
+        except Exception:
+            pass
+        try:
+            shm.unlink()
+        except FileNotFoundError:
+            pass
+        for proc in (p0, p1):
+            if proc.is_alive():
+                proc.kill()
+            proc.join(timeout=5.0)
+            proc.close()
+
+
+def test_worker_proc_signal_shutdown_skips_process_group_teardown_and_releases_ipc():
+    from unittest.mock import Mock
+
+    from vllm_omni.diffusion.worker.diffusion_worker import WorkerProc
+
+    worker_proc = object.__new__(WorkerProc)
+    worker_proc.gpu_id = 1
+    worker_proc._running = True
+    worker_proc._async_output_queue = None
+    worker_proc._async_output_thread = None
+    worker_proc.worker = Mock()
+    worker_proc.worker.shutdown.side_effect = AssertionError("signal shutdown must not block in worker.shutdown")
+    mq = Mock()
+    result_mq = Mock()
+    worker_proc.mq = mq
+    worker_proc.result_mq = result_mq
+
+    worker_proc.shutdown(from_signal=True)
+
+    worker_proc.worker.shutdown.assert_not_called()
+    mq.shutdown.assert_called_once_with()
+    result_mq.shutdown.assert_called_once_with()
+    assert worker_proc.mq is None
+    assert worker_proc.result_mq is None
