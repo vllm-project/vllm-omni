@@ -31,7 +31,7 @@ reference media is still encoded locally.
 
 The generated MP4 contains H.264 video and synchronized stereo audio.
 
-## Optional LiteVAE video decoder
+## Optional alternative video decoders
 
 To use the standard non-INT8 H3 Lite decoder, add:
 
@@ -43,6 +43,11 @@ LiteVAE changes the video decoder while preserving the video encoder and audio
 VAE. Omit `video_vae_decoder` when selecting LiteVAE. See the
 [LiteVAE guide](../../docs/user_guide/diffusion/light_vae.md) for checkpoint
 requirements, decoder selection, and quality review.
+
+For previews or low-memory hosts, the much smaller TAEH3 decoder is selected
+with `--additional-config '{"tae_decoder_path":"/weights/taeh3.safetensors"}'`.
+It is an approximation of the original decoder; see the
+[TAEH3 guide](../../docs/user_guide/diffusion/tae_decoder.md).
 
 ## Prerequisites
 
