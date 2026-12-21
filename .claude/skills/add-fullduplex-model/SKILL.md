@@ -7,6 +7,10 @@ description: "Integrate a new full-duplex speech or multimodal model into vLLM-O
 
 ## Overview
 
+Before coding, check [implementation boundaries](../review-pr/references/checks/implementation-boundaries.md).
+Identify the owner of each optimization and verify its selection and fallback
+against the implemented diff before submission.
+
 ```text
 HF Reference -> Pipeline & Registry -> DuplexModelPlugin -> MRv2 Hooks & Isolation
   (Phase 1)          (Phase 2)             (Phase 3)              (Phase 4)
