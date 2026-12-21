@@ -322,3 +322,74 @@ def test_batch_invariant_switch_keeps_cpu_on_torch_gemms(monkeypatch):
 
     assert torch.equal(out, torch.tensor([[4.0, 5.0]]))
     assert len(addmm_calls) == 1
+
+
+@pytest.mark.parametrize(
+    "rows,expected", [(3073, [3073]), (4096, [1024] * 4), (4312, [1024] * 4 + [216]), (4313, [4313]), (6152, [6152])]
+)
+def test_h3_lora_expand_slice(monkeypatch, rows, expected):
+    from vllm_omni.diffusion.models.minimax_h3.npu import lora_expand
+
+    monkeypatch.setattr(lora_expand, "_eligible_layout", lambda y, buffer, weight: True)
+    layer = DiffusionBaseLinearLayerWithLoRA.__new__(DiffusionBaseLinearLayerWithLoRA)
+    torch.nn.Module.__init__(layer)
+    layer.base_layer = torch.nn.Module()
+    import sys
+    from types import SimpleNamespace
+
+    monkeypatch.setitem(
+        sys.modules, "torch_npu", SimpleNamespace(npu=SimpleNamespace(get_device_name=lambda _: "Ascend910B2"))
+    )
+    monkeypatch.setattr("vllm.distributed.get_tensor_model_parallel_world_size", lambda: 1)
+    block = SimpleNamespace(
+        attn=SimpleNamespace(qkv_proj=layer.base_layer, out_proj=torch.nn.Module()),
+        mlp=SimpleNamespace(fc1=torch.nn.Module(), fc2=torch.nn.Module()),
+    )
+    lora_expand.configure(SimpleNamespace(blocks=[block]), torch.device("cpu"))
+    monkeypatch.setattr(layer, "_allocate_lora_buffers", lambda *args: None)
+    layer.create_lora_weights(1, _DummyLoRAConfig())
+    layer.output_slices = (8, 8, 8)
+    layer._diffusion_lora_active_slices = (True, False, True)
+    layer.lora_a_stacked = tuple(torch.ones(1, 1, 4, 2) for _ in range(3))
+    layer.lora_b_stacked = tuple(torch.ones(1, 1, 8, 4) for _ in range(3))
+    x = torch.arange(rows * 2, dtype=torch.float32).reshape(rows, 2)
+    y = torch.ones(rows, 24)
+    addmm = torch.addmm
+    calls = []
+
+    def record(dst, a, b, *, out):
+        assert out is dst
+        calls.append((dst.shape[0], dst.storage_offset() % 24))
+        return addmm(dst, a, b, out=out)
+
+    monkeypatch.setattr(torch, "addmm", record)
+    with torch.no_grad():
+        result = layer._add_lora_delta(x, y)
+    assert calls == [(n, offset) for offset in (0, 16) for n in expected]
+    assert result.data_ptr() == y.data_ptr()
+    assert torch.equal(y[:, 8:16], torch.ones(rows, 8))
+    for offset in (0, 16):
+        assert torch.equal(y[:, offset : offset + 8], (1 + 4 * x.sum(dim=1, keepdim=True)).expand(-1, 8))
+
+
+@pytest.mark.parametrize(
+    "device,rank,width,contiguous,expected",
+    [
+        ("npu", 128, 5376, True, True),
+        ("cpu", 128, 5376, True, False),
+        ("npu", 16, 5376, True, False),
+        ("npu", 128, 1024, True, False),
+        ("npu", 128, 5376, False, False),
+    ],
+)
+def test_h3_lora_layout_gate(device, rank, width, contiguous, expected):
+    from types import SimpleNamespace
+
+    from vllm_omni.diffusion.models.minimax_h3.npu.lora_expand import _eligible_layout
+
+    y = SimpleNamespace(
+        device=SimpleNamespace(type=device), dtype=torch.bfloat16, stride=lambda _: 1, size=lambda _: width
+    )
+    buffer = SimpleNamespace(size=lambda _: rank, is_contiguous=lambda: contiguous)
+    weight = SimpleNamespace(is_contiguous=lambda: True)
+    assert _eligible_layout(y, buffer, weight) is expected

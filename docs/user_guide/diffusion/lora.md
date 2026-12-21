@@ -197,6 +197,24 @@ factor.
     [Turbo LoRA table](https://github.com/vllm-project/vllm-omni/blob/main/recipes/MiniMaxAI/MiniMax-H3.md#turbo-lora)
     for the declared `alpha` of every published artifact.
 
+### MiniMax-H3 FL2VA on Ascend 910B2
+
+Runtime LoRA expansion uses row tiling automatically for 4,256 or 4,312
+flattened rows on eligible projections. No launch flag is required.
+To restore the original single `addmm`, pass
+`--additional-config '{"minimax_h3_npu_lora_expand": false}'` to `vllm serve`.
+Automatic tiling targets the standard unquantized BF16 FL2VA video transformer with
+DiT tensor parallel size 1, not Ref2VA, image generation or fused adapters.
+
+Setting the option to `true` explicitly expands eligibility to 4,096–6,144
+rows (inclusive, divisible by 8). Both modes use 1,024-row tiles and
+require output slice widths of 5,376, 7,168 or
+14,336. The physical shrink buffer must have 128 columns; this is not
+necessarily the adapter's declared rank after padding. Other shapes,
+compiled execution and epilogue-scaled projections keep the existing path.
+Tiling can change BF16 rounding. Verify output quality and latency on your
+workload; neither bitwise equality nor a speedup is guaranteed.
+
 ## Quick Start
 
 ### Offline Inference
