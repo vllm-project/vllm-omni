@@ -1347,6 +1347,7 @@ class MiniMaxH3DiTModel(nn.Module):
         weights: Iterable[tuple[str, torch.Tensor]],
         *,
         startup_lora: MiniMaxH3StartupLoRA | None = None,
+        pre_sliced_dim0: Mapping[str, str] | None = None,
     ) -> set[str]:
         """Load native or Diffusers H3 weights with the existing TP-aware loaders."""
         adaln_cache = getattr(self, "adaln_cache", None)
@@ -1405,6 +1406,24 @@ class MiniMaxH3DiTModel(nn.Module):
                 if name in skipped_adaln:
                     continue
                 logger.warning("Skipping MiniMax H3 weight not present in model: %s", name)
+                continue
+            slice_kind = pre_sliced_dim0.get(name) if pre_sliced_dim0 is not None else None
+            if slice_kind is not None and startup_lora is None and not diffusers_weights:
+                if slice_kind == "grouped_qkv_dim0":
+                    local_heads = self.arch.num_attention_heads // get_tensor_model_parallel_world_size()
+                    loaded_weight = _reorder_grouped_qkv_to_qkv(
+                        loaded_weight,
+                        num_query_groups=local_heads,
+                        heads_per_group=1,
+                        head_dim=self.arch.attention_head_dim,
+                    )
+                if param.data.shape != loaded_weight.shape:
+                    raise ValueError(
+                        f"Pre-sliced MiniMax H3 weight {name!r} shape mismatch: "
+                        f"got {tuple(loaded_weight.shape)}, expected {tuple(param.data.shape)}"
+                    )
+                param.data.copy_(loaded_weight)
+                loaded.add(name)
                 continue
             weight_loader = getattr(param, "weight_loader", default_weight_loader)
             if startup_lora is not None:

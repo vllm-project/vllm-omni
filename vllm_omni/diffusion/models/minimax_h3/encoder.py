@@ -32,7 +32,7 @@ from __future__ import annotations
 
 import itertools
 import re
-from collections.abc import Iterable
+from collections.abc import Collection, Iterable
 from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
@@ -1257,7 +1257,28 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
             return ("text_model." + rest, None)
         return None
 
-    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+    def _pre_sliced_dim0_dest(self, param_name: str, shard_id: str | int | None) -> torch.Tensor | None:
+        if self.quant_config is not None or self._tp_size <= 1 or not param_name.endswith(".weight"):
+            return None
+        layer = self.get_submodule(param_name.rpartition(".")[0])
+        if isinstance(layer, MiniMaxH3Qwen3VLVocabParallelEmbedding):
+            return layer.weight.data
+        if isinstance(layer, MiniMaxH3Qwen3VLMergedColumnParallelLinear):
+            size = layer.intermediate_size_per_partition
+            return layer.weight.data.narrow(0, size if shard_id == 1 else 0, size)
+        if isinstance(layer, MiniMaxH3Qwen3VLQKVParallelLinear):
+            q = layer.local_num_heads * layer.head_dim
+            kv = layer.local_num_kv_heads * layer.head_dim
+            offset, size = {"q": (0, q), "k": (q, kv), "v": (q + kv, kv)}[str(shard_id)]
+            return layer.weight.data.narrow(0, offset, size)
+        return None
+
+    def load_weights(
+        self,
+        weights: Iterable[tuple[str, torch.Tensor]],
+        *,
+        pre_sliced_dim0: Collection[str] | None = None,
+    ) -> set[str]:
         from .checkpoint_quantization import FastH3NVFP4Config
 
         serialized_map = self.quant_config.weight_map if isinstance(self.quant_config, FastH3NVFP4Config) else {}
@@ -1290,8 +1311,17 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
             if param is None:
                 logger.warning("MiniMax H3 text encoder weight %s has no target parameter", name)
                 continue
-            weight_loader = getattr(param, "weight_loader", _default_weight_loader)
-            weight_loader(param, tensor, shard_id)
+            if pre_sliced_dim0 is not None and name in pre_sliced_dim0:
+                dest = self._pre_sliced_dim0_dest(param_name, shard_id)
+                if dest is None or dest.shape != tensor.shape:
+                    raise ValueError(
+                        f"Pre-sliced MiniMax H3 text encoder weight {name!r} shape mismatch: "
+                        f"got {tuple(tensor.shape)}, expected {None if dest is None else tuple(dest.shape)}"
+                    )
+                dest.copy_(tensor)
+            else:
+                weight_loader = getattr(param, "weight_loader", _default_weight_loader)
+                weight_loader(param, tensor, shard_id)
             loaded.add(param_name)
             if shard_id is not None and param_name in loaded_fused_shards:
                 loaded_fused_shards[param_name].add(shard_id)
