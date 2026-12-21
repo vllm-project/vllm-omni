@@ -585,20 +585,46 @@ def test_rank0_only_tiles_p2p_gather_matches_single_rank(monkeypatch, world, cou
 
 
 @pytest.mark.parametrize(("rank", "count"), [(0, 9), (1, 9)])
-def test_rank0_only_batched_tiles_sync_oom_before_p2p(monkeypatch, rank, count):
+@pytest.mark.parametrize("oom_stage", ["decode", "rank0_recv_buf", "peer_send_buf"])
+def test_rank0_only_batched_tiles_sync_oom_before_p2p(monkeypatch, rank, count, oom_stage):
     tiles = [torch.ones(1, 2) for _ in range(count)]
     error_group = object()
     monkeypatch.setattr(image_vae, "_group_world", lambda group: (2, rank))
     monkeypatch.setattr(image_vae.dist, "get_global_rank", lambda group, r: r)
 
+    failing_rank = 1 if oom_stage == "peer_send_buf" else 0
+    decode_calls = 0
+
     def decode(batch):
-        if rank == 0:
+        nonlocal decode_calls
+        decode_calls += 1
+        if oom_stage == "decode" and rank == failing_rank:
             raise torch.OutOfMemoryError("CUDA memory exhausted")
         return batch
 
+    if oom_stage == "rank0_recv_buf" and rank == 0:
+        orig_new_empty = torch.Tensor.new_empty
+
+        def fail_new_empty(self, size, *args, **kwargs):
+            if tuple(size) == (count, 1, 2):
+                raise torch.OutOfMemoryError("CUDA memory exhausted during rank-0 gather buffer allocation")
+            return orig_new_empty(self, size, *args, **kwargs)
+
+        monkeypatch.setattr(torch.Tensor, "new_empty", fail_new_empty)
+
+    if oom_stage == "peer_send_buf" and rank == 1:
+        orig_stack = torch.stack
+
+        def fail_stack(tensors, *args, **kwargs):
+            if "out" not in kwargs:
+                raise torch.OutOfMemoryError("CUDA memory exhausted during peer send buffer allocation")
+            return orig_stack(tensors, *args, **kwargs)
+
+        monkeypatch.setattr(image_vae.torch, "stack", fail_stack)
+
     def all_reduce(status, op, group):
         assert group is error_group
-        assert status.item() == (1 if rank == 0 else 0)
+        assert status.item() == (1 if rank == failing_rank else 0)
         status.fill_(1)
 
     def fail_p2p(*args, **kwargs):
@@ -609,6 +635,8 @@ def test_rank0_only_batched_tiles_sync_oom_before_p2p(monkeypatch, rank, count):
     monkeypatch.setattr(image_vae.dist, "irecv", fail_p2p)
     with pytest.raises(torch.OutOfMemoryError, match="MiniMax H3 image VAE tiles failed"):
         image_vae._run_tiles(tiles, decode, object(), tile_batch_size=4, error_group=error_group, rank0_only=True)
+    if oom_stage != "decode":
+        assert decode_calls > 0
 
 
 def test_decode_latent_rank0_only_returns_none_on_non_rank0(monkeypatch):

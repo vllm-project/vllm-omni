@@ -718,6 +718,8 @@ def _run_tiles(
             if tile_batch_size > 1 and error_group is not None
             else nullcontext()
         )
+        gathered: torch.Tensor | None = None
+        send_buf: torch.Tensor | None = None
         with local_stage:
             if tile_batch_size > 1:
                 local = []
@@ -730,10 +732,14 @@ def _run_tiles(
             shape, dtype = local[0].shape, local[0].dtype
             if any(output.shape != shape or output.dtype != dtype for output in local):
                 raise ValueError("MiniMax H3 image VAE tiles must share one output shape")
+            if rank == 0:
+                gathered = local[0].new_empty((len(tiles), *shape))
+                torch.stack(local, out=gathered[: len(local)])
+            else:
+                send_buf = torch.stack(local)
 
         if rank == 0:
-            gathered = local[0].new_empty((len(tiles), *shape))
-            torch.stack(local, out=gathered[: len(local)])
+            assert gathered is not None
             p2p_reqs = []
             for peer in range(1, world):
                 p_start, p_end = _rank_tile_slice(len(tiles), world, peer)
@@ -748,7 +754,7 @@ def _run_tiles(
                 req.wait()
             return list(gathered.unbind(0))
 
-        send_buf = torch.stack(local)
+        assert send_buf is not None
         dist.isend(send_buf, dst=dist.get_global_rank(group, 0), group=group).wait()
         return None
 
