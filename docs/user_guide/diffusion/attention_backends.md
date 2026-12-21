@@ -21,8 +21,9 @@ For the internal selector, registry, and platform contract, see
 | Use INT8 SPARGE top-k sparse attention on Intel XPU | [SPARGE Attention](attention_backends/sparge.md) |
 | Match training or rollout kernels loaded from Hugging Face | [Hugging Face Hub Backends](attention_backends/huggingface_hub.md) |
 | Use block-sparse video attention on Ascend NPU | [RainFusion](attention_backends/rainfusion.md) |
+| Run MiniMax-H3 BF16 or FP8 sparse-linear attention on Ascend NPU | [MiniMax-H3 SLA](attention_backends/sla_attn.md) |
 | Use FastVideo VSA with FastWan2.2-TI2V-5B or FastH3 MiniMax-H3 on CUDA | [FastVideo VSA](attention_backends/fastvideo_vsa.md) |
-| Run VDN-H3 (Video DeltaNet MiniMax-H3) hybrid-attention checkpoints on CUDA | [VDN-H3 Hybrid Attention](attention_backends/vdnh3_attn.md) |
+| Run VDN-H3 (Video DeltaNet MiniMax-H3) hybrid-attention checkpoints on CUDA or Ascend NPU | [VDN-H3 Hybrid Attention](attention_backends/vdnh3_attn.md) |
 | Switch attention at fixed denoising steps or noise levels | [Attention Schedules](attention_backends/schedules.md) |
 
 ## Backend options
@@ -41,7 +42,8 @@ For the internal selector, registry, and platform contract, see
 | `FLASH_ATTN_3_HUB` | Hub kernel | FlashAttention 3 from Hugging Face `kernels` on Hopper or newer | [Hugging Face Hub Backends](attention_backends/huggingface_hub.md) |
 | `RAINFUSION_ATTN` | Block sparse | MindIE-SD RainFusion video attention on Ascend NPU | [RainFusion](attention_backends/rainfusion.md) |
 | `FASTVIDEO_VSA` | Block sparse | FastVideo variable sparse self-attention for FastWan2.2-TI2V-5B and FastH3 MiniMax-H3 on CUDA | [FastVideo VSA](attention_backends/fastvideo_vsa.md) |
-| `VDNH3_ATTN` | Hybrid window | Frame-window softmax of VDN-H3 hybrid attention; the model adds the linear branch | [VDN-H3 Hybrid Attention](attention_backends/vdnh3_attn.md) |
+| `VDNH3_ATTN` | Hybrid window | Frame-window softmax of VDN-H3 hybrid attention; the model adds the linear branch. CUDA uses FlashAttention; Ascend NPU uses `npu_fusion_attention` | [VDN-H3 Hybrid Attention](attention_backends/vdnh3_attn.md) |
+| `SLA_ATTN` | Sparse + linear | MindIE-SD BF16/FP8 sparse branch and a learned linear correction on MiniMax-H3, Ascend NPU | [MiniMax-H3 SLA](attention_backends/sla_attn.md) |
 
 ## Configuration
 
@@ -109,7 +111,9 @@ config = OmniDiffusionConfig(
 Backend-specific typed blocks are documented with their consumers:
 
 - `quant`: [FlashInfer](attention_backends/dense_backends.md#flashinfer-quantized-attention)
-  and [TRTLLM SAGE](attention_backends/trtllm.md#sage-quantization).
+  and [TRTLLM SAGE](attention_backends/trtllm.md#sage-quantization), plus
+  [MindIE-SD execution options](../quantization/quantized_kvcache.md#mindie-sd-quantization-options)
+  for `FLASH_ATTN` on Ascend.
 - `skip_softmax`: [TRTLLM Skip-Softmax](attention_backends/trtllm.md#skip-softmax).
 - `sparge`: [SPARGE Attention](attention_backends/sparge.md#configuration).
 - `block_sparse`: [RainFusion](attention_backends/rainfusion.md#configuration).
@@ -220,9 +224,12 @@ FP8 attention can therefore be slower than BF16, especially for short
 sequences. This option does not promise lower peak memory use or faster
 end-to-end generation.
 
-An explicit `diffusion_attention_config.*.quant` spec conflicts with the knob
-and is rejected at config load; drop one of them. A pure
-`flashinfer_backend` variant pin without dtypes is allowed to compose.
+An explicit `diffusion_attention_config.*.quant` spec that sets `dtype_qk`,
+`dtype_vo`, or `precision` conflicts with the knob and is rejected at config
+load; drop one of the precision selections. `FLASH_ATTN` can select its
+precision through `quant.precision` without the global knob. A
+`flashinfer_backend` variant pin or MindIE-SD execution options without a
+precision selection can be combined with the knob.
 
 ## Compatibility anchors
 

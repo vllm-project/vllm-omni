@@ -68,8 +68,8 @@ also limits prompts to eight images. Evicted audio can cause its whole group to
 leave model input when no text view is available. These transformations affect
 only the model-input view and do not delete client-addressable source items.
 
-For budget-based clipping or incremental compression, explicitly select
-`bounded_recent` or `incremental`. Configuration, policy hooks and resource
+Select `incremental` to compress older turns and fit recent turns into the
+remaining context. Configuration, policy hooks and resource
 behavior are described in [Qwen history policies](../design/fullduplex.md#experimental-qwen-history-policy).
 
 ### Qwen3-Omni voice selection
@@ -115,7 +115,7 @@ Save this as `qwen3_history.yaml`, replacing `base_config` with the absolute pat
 to the repository's Qwen3-Omni duplex deployment:
 
 ```yaml
-base_config: /path/to/vllm-omni/vllm_omni/deploy/qwen3_omni_duplex_mrv2.yaml
+base_config: /path/to/vllm-omni/vllm_omni/deploy/qwen3_omni_duplex.yaml
 duplex_session:
   history_ms_per_token: 383
   history_calibration_timeout_ms: 1000
@@ -175,7 +175,7 @@ short calibration deadline.
 Use this overlay as `qwen3_history.yaml` instead of the fixed-rate overlay:
 
 ```yaml
-base_config: /path/to/vllm-omni/vllm_omni/deploy/qwen3_omni_duplex_mrv2.yaml
+base_config: /path/to/vllm-omni/vllm_omni/deploy/qwen3_omni_duplex.yaml
 duplex_session:
   history_asr_url: http://127.0.0.1:18942/v1/audio/transcriptions
   history_asr_model: history-asr
@@ -647,7 +647,7 @@ ships a preset:
 | --- | --- | --- |
 | `vllm_omni.clients.minicpmo_4_5.create_duplex_session_config(ref_audio=...)` | 16 kHz `pcm16` / 24 kHz `pcm16` | `force_listen_count=0`, `overlap_policy="listen_only"`, `playback_commit_policy="ack_only"`; optional `ref_audio` overrides the assistant voice, otherwise the server uses `assets/HT_ref_audio.wav` from the model |
 | `vllm_omni.clients.personaplex.create_duplex_session_config(voice="NATF2.pt", persona="")` | 24 kHz `pcm_f32le` / 24 kHz `pcm16` | bundled `.pt` voice prompt and the persona as `instructions` |
-| `SessionConfig(...)` | 16 kHz `pcm16` / 24 kHz `pcm16` | model-neutral defaults; pass `extra_body`, `turn_detection`, `overlap_policy`, `playback_commit_policy`, `instructions`, `voice`, `temperature` yourself |
+| `SessionConfig(...)` | 16 kHz `pcm16` / 24 kHz `pcm16` | model-neutral defaults; pass `extra_body`, `turn_detection`, `overlap_policy`, `playback_commit_policy`, `instructions`, `voice`, `temperature`, `top_p`, `top_k` yourself |
 
 Keyword overrides on a preset replace the corresponding `SessionConfig`
 field, e.g. `create_duplex_session_config(ref_audio=..., temperature=0.6)`.
@@ -660,15 +660,56 @@ prefix is kept. Dropped input and earlier replies are no longer directly
 available to the Thinker. The retained time span depends on the input and
 generated speech; these limits are token counts, not a fixed number of seconds.
 
+To keep earlier observations, set
+`extra_body={"sliding_window_mode": "basic", "basic_dual_span": True}`
+when opening a session. At each trim the server can retain up to two runs
+of complete audio/video units (800 tokens total) alongside the recent tail.
+It scores frame changes and audio energy relative to recent observations.
+On the first trim, if a selected run starts at the second input unit and
+the opening unit fits with that run, the planner includes it and uses the
+original span plan's recent boundary. This can displace the other run.
+Subsequent trims align the recent tail to the unit boundary nearest the
+basic cut. A scene change may outrank quiet dialogue. Retained keys are repositioned
+without recomputing the original context, so answers can differ from replay.
+There is no question-time search or recovery of discarded units.
+
+This option targets MiniCPM-o CUDA deployments with unquantized packed KV rows,
+standard RoPE and an explicit FlashAttention or Triton attention backend.
+The session keeps its allocated pages for reuse until release. When the
+scheduler lacks the prefix length, cannot select spans or cannot establish
+exclusive ownership, ordinary basic trimming applies. The option is off by
+default.
+
+Aligning the tail to the basic cut can retain more recent context than the
+original span plan. An earlier tail start can also increase the number of KV
+rows moved per trim. If alignment would exceed the high watermark, the
+planner uses the original span plan.
+
+The planner compares each observation with up to 64 earlier observations.
+It considers runs of up to 400 or 800 tokens, splitting runs at gaps in
+the original stream. Each run scores the sum of its three strongest observations
+divided by three. Missing observations count as zero, so a one- or two-unit
+fragment has less weight. A second run contributes 55% of its score
+and must improve the best single-run score by more than 0.10. The worker
+moves retained runs in chronological order, using temporary storage for
+one layer so that overlapping writes cannot overwrite unread rows.
+
 Pass `extra_body={"sliding_window_mode": "off"}` to retain the full history.
 The `"context"` mode instead retains `context_max_units` (24) recent units
 plus up to `context_previous_max_tokens` (500) tokens of earlier model text.
 The window configuration is fixed when the session is created.
 
+Pass `extra_body={"allow_speech_interruption": true}` (default `false`) to let a
+sampled listen on a unit that carries the user's speech end the model's turn
+instead of being rewritten to `tts_bos` and, with `auto_response`, close the
+active response after any speech the unit still carries has drained, whether or
+not the unit also holds an earlier `<|turn_eos|>`; it is fixed
+when the session is created.
+
 In automatic MiniCPM duplex sessions (`extra_body.auto_response=true`),
 `response.cancel`, `output_audio_buffer.clear`, and explicit or speech-overlap
 barge-in end the current response while keeping the original Thinker request,
-epoch and KV. The server queues a text-only turn-end control followed by
+epoch and retained context. The server queues a text-only turn-end control followed by
 forced listening. Already submitted inputs finish in order; subsequent inputs
 continue on the same stream. Late text/audio from the cancelled answer is
 discarded. A later answer receives a new response ID, so clients should discard
@@ -681,11 +722,17 @@ arrives. Once input and playback have drained, each clear receives one
 text-only reply fails, a cancellation finishes, or the model only listens
 without opening a reply. If input or speech handed to TTS is still pending,
 the server acknowledges the clear and queues the interruption.
-No history prefill is needed for this interruption, on either local or hosted
-Stage-0 replicas. Normal sliding-window eviction still applies. As in the
-official native implementation, KV can contain generated speech the client has
-not played; playback acknowledgements govern conversation history and do not
-roll back the Thinker KV.
+
+When the Thinker tracks a replayable window, interruption can remove a
+contiguous tail of unplayed assistant speech from its KV cache. The server
+keeps the entire last unit whose playback has started according to
+`playback.ack`. Until the first acknowledgement, it keeps units that have
+already emitted audio. If the client hard-truncates the latest response after
+`response.done`, a subsequent interruption uses that cutoff even if a larger
+playback ACK arrives later. It drops unplayed synthetic silence units and replays
+real input from the removed tail as listen-only units. The scheduler can
+truncate the cache in place or rebuild the retained prompt from cached
+embeddings. Normal sliding-window eviction still applies.
 
 These interruption commands also retain partial PCM buffered before the
 interruption, including explicit `barge_in`. For example, 250 ms buffered
@@ -1084,7 +1131,7 @@ With the serving environment active, start Qwen's duplex server:
 
 ```bash
 vllm serve Qwen/Qwen3-Omni-30B-A3B-Instruct --omni \
-  --deploy-config vllm_omni/deploy/qwen3_omni_duplex_mrv2.yaml --port 8099
+  --deploy-config vllm_omni/deploy/qwen3_omni_duplex.yaml --port 8099
 ```
 
 In your working directory, define an async tool and its declaration:
@@ -1217,6 +1264,32 @@ Every event renders the wire JSON with `to_realtime()`, so anything written
 against the WebSocket protocol works unchanged on the typed stream.
 If opening fails, the abandoned handle is closed. Late engine events do not
 reopen a locally closed handle.
+
+### Record a session's actions
+
+A session opened with `action_capture: true` (and optionally `seed`, an
+integer) records every action the model samples: token ids, the log-probability
+under the policy's pre-truncation distribution, the forcing provenance, the
+input unit each action answered, and the sampling parameters and derived seed in
+effect. Both fields are fixed when the session opens; a `session.update` that
+changes either is rejected with `action_capture_update_unsupported`, and the
+model must advertise `capabilities.supports_action_capture` (the deployment
+gate `duplex_session.allow_action_capture` can veto it) or the open is rejected
+with `action_capture_unsupported`. With capture off the session behaves exactly
+as before.
+
+Records are retrieved in process after the session has closed: once
+`session.events()` has yielded `session.closed`, call
+`omni.collect_action_records(session_id)` repeatedly until it raises
+`DuplexSessionError` with code `action_capture_not_retained`; each call returns
+one sealed `DuplexActionRecordSet` (one per response or listening period,
+most recent first); a collect on a session that is still open is rejected with
+`action_capture_session_open`. A session that ended mid-response returns its partial set
+with status `truncated_close`, `truncated_interruption` or `truncated_cancel`.
+A capture failure (an invalid or lost payload) closes the session with the
+`action_capture_invalid` error; the engine never silently degrades to off. The
+contract is specified in
+[Duplex Action Capture](../design/feature/duplex_action_capture.md).
 
 `vllm_omni.clients.inline_duplex.InlineDuplexClient` wraps a `DuplexOmni`
 behind the `DuplexClient` API, so the same application code runs in-process
@@ -1358,19 +1431,31 @@ request replays the voice/persona prefill).
 ### Session options that control model time
 
 A few `extra_body` keys change how the server advances the model between
-client inputs. They are model-neutral. `silence_continuation` can be changed
-with any `session.update` and is on by default; turning it off also stops a
-silence unit that was already waiting for its slot. `clock` and the two
-`input_clock_unit_*` timeouts are set when the session is created and cannot
-be changed afterwards, and `clock` requires a model that supports it (see
-below).
+client inputs. They are model-neutral. `silence_continuation` and
+`silence_continuation_max_lead_units` can be changed with any `session.update`;
+turning `silence_continuation` off also stops a silence unit that was already
+waiting for its slot. `clock` and the two `input_clock_unit_*` timeouts are set
+when the session is created and cannot be changed afterwards, and `clock`
+requires a model that supports it (see below).
 
 | `extra_body` key | Default | Effect |
 | --- | --- | --- |
 | `silence_continuation` | `true` | `false` stops the server from feeding the model silence units of its own while a response is running. Use it when the client streams its microphone continuously (silence included), so the model only ever hears audio the client sent. |
+| `silence_continuation_max_lead_units` | `2` (once `playback.ack` is received) | Bounds how many unacknowledged audio units synthetic silence continuation may run ahead of client `playback.ack` before pausing until `playback.ack` advances. Sessions that never send `playback.ack` remain uncapped when omitted. Once a session sends `playback.ack`, the adaptive cap stays active for the rest of the session and the client must continue sending incremental `playback.ack` updates while audio plays; clients that only acknowledge at `response.done` or want uncapped lookahead alongside ACKs must set `0` / `false` (or set a positive integer to enforce an explicit cap immediately). |
 | `clock` | unset | `"input"` makes the session *input-clocked*: model time advances only with client input, and every client input is acknowledged once its outputs are out (see below). Set it when the session is created. |
+| `unit_receipts` | `false` | Experimental. Set at session creation to observe model units on the default clock. Requires a plugin supporting unit completion. Mutually exclusive with `clock=input`. |
 | `input_clock_unit_timeout_s` | `15` | Input-clocked sessions only: liveness valve, see [Timeouts](#timeouts). Set it when the session is created. |
 | `input_clock_unit_max_s` | `60` | Input-clocked sessions only: maximum unit age, see [Timeouts](#timeouts). Set it when the session is created. |
+
+#### Unit receipts on the default clock
+
+With `extra_body.unit_receipts=true`, the server sends
+`input_audio_buffer.unit_done` after a client audio unit completes. Its
+`decision` is `listen` or `speak`. The cumulative `audio_end_us` excludes
+server-generated silence and padding added when flushing a partial unit.
+Continue sending audio at the usual pace. The session keeps its existing
+commit, silence continuation and cancellation behavior. A receipt covers
+output available for that unit, including any audio emitted by the vocoder.
 
 #### Input-clocked sessions
 
@@ -1521,7 +1606,7 @@ Models that support input-clocked sessions, and how each maps onto units:
 
 | Model | Unit | Decision | A speaking unit is complete when | Input |
 | --- | --- | --- | --- | --- |
-| MiniCPM-o 4.5 | 1 s audio chunk (an append submits every whole chunk it completes) | Stage 0 `listen` ends the unit; any other Stage-0 segment end makes it a speaking unit | its Talker segment has ended and Code2Wav has emitted the chunk that flushes the unit's remaining codes (`tts_is_last_chunk`) | audio only |
+| MiniCPM-o 4.5 | 1 s audio chunk (an append submits every whole chunk it completes) | Stage 0 `listen` ends the unit; any other Stage-0 segment end makes it a speaking unit | its Talker segment has ended and Code2Wav has emitted the chunk that flushes the unit's remaining codes (`tts_is_last_chunk`) | audio, with optional frames in the same append |
 
 For a speaking MiniCPM-o 4.5 unit, the acknowledgement guarantees that the
 unit's text (unless the unit has 5 or fewer codec frames in all, whose text
@@ -1539,12 +1624,14 @@ open to `<|tts_bos|>`; a model change that allowed a listen mid-turn would
 let the tail wait across listen units. The unit that ends the turn is
 flushed completely before its acknowledgement.
 
-An input-clocked MiniCPM-o 4.5 session takes audio only: its capabilities
-list no `video` input modality, and an `input_audio_buffer.append` with
-`video_frames` is refused with `invalid_input_modality` and acknowledged as
-`rejected`. A committed turn with video frames is split into separate vision
-units, which the clock does not account for when the commit is deferred
-behind a response. Sessions without the clock are unchanged.
+With `auto_response=true`, an input-clocked MiniCPM-o 4.5 session accepts
+`video_frames` alongside audio in the same `input_audio_buffer.append`.
+Manual commits and deferred appends support audio only in this mode. Send at most one frame group per model unit, aligned with that unit's
+audio. The buffer queues frame groups in append order and attaches one group
+per unit; its acknowledgement waits for that unit's output.
+A frame-only append is refused with `invalid_input_modality` and acknowledged
+as `rejected`: independent vision units have no audio-clock boundary.
+Sessions without the clock retain their independent vision input support.
 
 An input-clocked session never overlaps turns: a commit during a response
 waits for that response, also on a model that otherwise runs concurrent turn
@@ -1736,6 +1823,19 @@ A session without `clock: "input"` does not create the input clock: it
 never receives `input_audio_buffer.processed`, and the clock adds no work to
 its mailbox, appends or teardown.
 
+### Session sampling knobs
+
+`temperature`, `top_p` and `top_k` are session fields: set them when the session
+opens or with any `session.update`; the `session.created` / `session.updated`
+echo reports the values in effect. `top_p` must lie in `(0, 1]` and `top_k` must
+be a positive integer; anything else is rejected with `invalid_top_p` /
+`invalid_top_k` and changes nothing. Omitted or `null`, a knob keeps the model
+plugin's default (MiniCPM-o 4.5 and Sage-Interaction sample stage 0 at
+`top_p=0.8`, `top_k=20`). Every model that applies the session `temperature`
+applies these too, except Haru, which takes `top_k` / `top_p` from `extra_body`. They are
+session-scoped: a `response.create` carrying them is rejected with
+`unsupported_native_response_options`.
+
 ### Compatibility with the OpenAI Realtime protocol
 
 The Realtime dialect is, by design, an OpenAI-Realtime-compatible surface:
@@ -1749,7 +1849,7 @@ work unmodified. The overlap falls into the three tiers used by the event catalo
 | --- | --- |
 | Client → server | `session.update`, `input_audio_buffer.append` / `.commit` / `.clear`, `conversation.item.create` / `.retrieve` / `.truncate` / `.delete`, `response.create`, `response.cancel`, `output_audio_buffer.clear` (OpenAI: WebRTC-only; here also a WebSocket event) |
 | Server → client | `error` (same `{type, code, message, event_id, param}` envelope and the same classes `invalid_request_error` / `server_error` / `rate_limit_error`), `session.created`, `session.updated`, `input_audio_buffer.committed` / `.cleared` / `.speech_started` / `.speech_stopped`, `conversation.item.created` / `.added` / `.done` / `.deleted` / `.retrieved` / `.truncated`, `conversation.item.input_audio_transcription.completed`, `response.created`, `response.done`, `response.output_item.added` / `.done`, `response.content_part.added` / `.done`, `response.output_audio.delta` / `.done`, `response.output_audio_transcript.delta` / `.done`, `response.output_text.delta` / `.done`, `response.function_call_arguments.delta` / `.done`, `rate_limits.updated`, `output_audio_buffer.cleared` |
-| Session fields | `model`, `modalities` / `output_modalities`, `instructions`, `voice`, `input_audio_format` / `output_audio_format` (beta spelling) **and** `audio.input.format` / `audio.output.format` objects (GA spelling), `turn_detection.server_vad {threshold, prefix_padding_ms, silence_duration_ms}`, `input_audio_transcription`, `input_audio_noise_reduction`, `tools`, `tool_choice`, `temperature`, `max_response_output_tokens`, `speed`, `tracing` |
+| Session fields | `model`, `modalities` / `output_modalities`, `instructions`, `voice`, `input_audio_format` / `output_audio_format` (beta spelling) **and** `audio.input.format` / `audio.output.format` objects (GA spelling), `turn_detection.server_vad {threshold, prefix_padding_ms, silence_duration_ms}`, `input_audio_transcription`, `input_audio_noise_reduction`, `tools`, `tool_choice`, `temperature`, `top_p`, `top_k`, `max_response_output_tokens`, `speed`, `tracing` |
 | Object shapes | `realtime.session`, `realtime.item`, `realtime.response`; item content parts `input_text` / `input_audio` / `output_text` / `output_audio`; `function_call` and `function_call_output` items; `previous_item_id` chaining; `output_index` / `content_index` addressing |
 | Sequencing | `response.created → output_item.added → content_part.added → deltas → *.done → content_part.done → output_item.done → response.done → rate_limits.updated`; `speech_started → speech_stopped → committed` |
 
@@ -1807,7 +1907,7 @@ Semantic divergences hidden behind shared names:
 | Session lifetime | `session.heartbeat` / `session.heartbeat_ack`, `session.event_ack`, `session.close` / `session.closed`, `session.resume` / `session.resumed` / `session.replaced` / `session.expired` / `session.resync_required`; `server_event_seq`, `resume_token`, `attachment_generation`; query params `?duplex=1`, `autostart`, `resume` |
 | Turn-taking | `response.speak`, `response.listen`, `overlap.decision`, `overlap_policy`, `barge_in`, `turn.signal`, `input.cancel`, `input.text.append`, `epoch` / `turn_id` fencing, `force_listen` |
 | Playback truth | `playback.ack` / `playback.acknowledged`, `playback_commit_policy` (`ack_only` \| `commit_all_on_done`), `playback{generated_ms, sent_ms, played_ms, committed_ms}`, `history_committed`, `audio_text_marks` |
-| Model time | `input_audio_buffer.processed`, `extra_body` (`silence_continuation`, `clock`, `input_clock_unit_timeout_s`, `input_clock_unit_max_s`), `session.input_index` on `session.resumed` (see [Session options that control model time](#session-options-that-control-model-time)) |
+| Model time | `input_audio_buffer.processed`, `extra_body` (`silence_continuation`, `silence_continuation_max_lead_units`, `clock`, `input_clock_unit_timeout_s`, `input_clock_unit_max_s`), `session.input_index` on `session.resumed` (see [Session options that control model time](#session-options-that-control-model-time)) |
 | Model negotiation | `capabilities{implementation_level, supports_input_append, supports_barge_in, supports_session_resume, chunk_period_ms, input_modes, …}`, `ref_audio`, `extra_body` (`auto_response`, `force_listen_count`, `duplex_initial_user_text`) |
 | Diagnostics | `duplex.function_call.done`, the full error-code vocabulary (`REALTIME_ERROR_TYPES_BY_CODE` in `vllm_omni/engine/duplex/events.py`) |
 
@@ -1927,6 +2027,7 @@ formats (`pcm16`, `pcm_s16le`, `s16le`, `pcm_f32le`, `g711_ulaw`,
 | `input_audio_buffer.speech_started` | 1 | Speech onset detected (server VAD, client hint, or RMS heuristic). |
 | `input_audio_buffer.speech_stopped` | 1 | Speech end detected. |
 | `input_audio_buffer.committed` | 2 | Commit accepted. OpenAI name; wraps the native `input.committed` payload under `event` (`turn_id`, `epoch`, `response_create_deferred`, ...). |
+| `duplex.input.processed` | 3 | Stage0 finished the committed model unit. Match `event.item_id` and `event.epoch` to the commit advertising `processing_required: true`. For a speaking unit, `event.response_id` identifies its already-bound response when available. |
 | `input_audio_buffer.cleared` | 1 | Input buffer cleared (after `input_audio_buffer.clear` or `input.cancel`). |
 | `input_audio_buffer.processed` | 3 | Input-clocked sessions only: one per append / commit / `response.create`, after all of its outputs (see [Input-clocked sessions](#input-clocked-sessions)). |
 | `conversation.item.added` | 2 | Item entered history (GA spelling). OpenAI name; carries `previous_item_id` and echoes the originating event. |
@@ -2280,7 +2381,47 @@ silence/noise declaration (no runtime append; answered with `response.listen`)
 {"type": "conversation.item.done", "previous_item_id": null, "item": {"id": "item_9b2d…", "status": "completed", "…": "…"}}
 ```
 
-deferred commit during an active response (`event.response_create_deferred`)
+Queue acceptance does not prove the model has consumed the audio. When
+`capabilities.supports_input_processing_ack` is true and the commit submits a
+distinct model unit, `input_audio_buffer.committed.event.processing_required`
+is true. This includes an idle manual session whose commit requests a response
+and submits its buffered audio. A commit that only retains audio for a later
+`response.create` omits the flag. Wait for `duplex.input.processed.event.item_id` and `.epoch` matching
+the commit's top-level `item_id` and `event.epoch` before considering that input
+processed. A delayed `response.listen` may belong to earlier queued audio.
+`model_listen: true` means the committed unit chose silence. This includes
+Sage delegates with an empty query. For a speaking unit, wait for
+`response.done` with the `event.response_id` from `duplex.input.processed`
+when present. This ID stays valid when a reply is reserved before Stage0
+confirms an interruption. Otherwise, match the unit's `model_turn_id` and epoch
+to `response.created.response.metadata.duplex_event` when available, including
+for a standalone tool call, then wait for that response ID to finish. If the model ends the
+turn without opening a response, it emits a `response.listen` with reason
+`model_turn_completed_without_output` or `continuation_limit`, the same epoch, and a matching
+`response.metadata.vllm_omni.model_turn_id`. A listen from a later
+silence-padding unit can arrive before the reply opens. Any open response must
+still finish before a client closes the session. A response failure terminates
+the request without promising a processing event. If the model fails before
+opening a response, that failure has no response ID. Omni-DuplexEval restarts
+its quiet window on the error so a queued unit has time to open a response.
+If one opens, the evaluator waits for its `response.done` or the drain deadline.
+For an explicit commit promising a processing acknowledgement, only the matching
+input decision and its turn's terminal event can finish the normal wait. An
+unattributed model error can end the wait at the full drain deadline if it
+arrived after the commit and any matching acknowledgement, all observed
+responses have finished, and the quiet window has elapsed. In server VAD mode, an unmatched
+`input_audio_buffer.speech_started` keeps the turn open until the drain deadline.
+The evaluator retains the original error in either case. For example, MiniCPM-o
+reports `runtime_data_plane_unterminated_unit` if Stage0 reaches its token limit
+without a unit terminator.
+
+A commit deferred behind an active response can be combined with later input before
+Stage0 receives it. Its acceptance event omits `processing_required`, as shown below.
+Completing the earlier response releases the deferred input. If an unattributed
+error arrives, the evaluator keeps waiting for the deferred input's listen or
+reply until the drain deadline. It records the error even if a reply follows.
+If the deadline passes with only the earlier reply complete and that error
+unanswered, the sample reports `response_done: false`.
 
 ```json
 {
@@ -2712,7 +2853,9 @@ send its ID explicitly to acknowledge it. With no identifiable target, an ordina
 the current playback cursor; a hard ACK (`truncate: true`) returns `bad_event`
 before changing history or playback. Explicitly naming a non-response item still returns
 `playback_item_not_found`. The `truncate` flag is preserved through command
-translation, including the legacy `audio.playback_ack` alias. Once a
+translation, including the legacy `audio.playback_ack` alias. A
+`turn.signal` with `event: "playback_ack"` takes the same ACK fields inside
+`payload` and emits both `playback.acknowledged` and `turn.event` on success. Once a
 hard-stopped response finishes generating, it no longer blocks `response.create`,
 including while its history-calibration evidence is retained. An ordinary
 partial ACK still means playback is in progress.

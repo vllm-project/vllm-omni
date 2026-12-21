@@ -20,6 +20,7 @@ from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from datetime import datetime
+from itertools import pairwise
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, TypedDict
 from urllib.parse import urlparse
@@ -42,12 +43,20 @@ from vllm.benchmarks.lib.endpoint_request_func import (
     _update_headers_common,
     _update_payload_common,
     _validate_api_url,
-    async_request_profile,
 )
 from vllm.logger import init_logger
 from vllm.tokenizers import TokenizerLike
 
 from vllm_omni.benchmarks.audio_continuity import compute_continuity_stats
+from vllm_omni.benchmarks.audio_utils import assemble_wav_bytes_from_pcm
+from vllm_omni.benchmarks.c3.serving import (
+    C3SampleRequest,
+    attach_c3_sample,
+    bind_c3_request_func,
+    extract_flat_c3_result_fields,
+    finalize_c3_eval,
+    get_c3_samples,
+)
 from vllm_omni.benchmarks.data_modules.daily_omni_dataset import (
     DailyOmniDataset,
     DailyOmniSampleRequest,
@@ -61,21 +70,30 @@ from vllm_omni.benchmarks.data_modules.mixed_omni_dataset import (
 )
 from vllm_omni.benchmarks.data_modules.omniinteract_dataset import (
     DEFAULT_OMNIINTERACT_REPO,
+    OmniInteractCase,
     OmniInteractDataset,
     OmniInteractEvaluationOptions,
     OmniInteractPreparedInput,
     OmniInteractSampleRequest,
     OmniInteractSessionOptions,
 )
-from vllm_omni.benchmarks.data_modules.random_multi_modal_dataset import OmniRandomMultiModalDataset
+from vllm_omni.benchmarks.data_modules.random_multi_modal_dataset import (
+    OmniRandomMultiModalDataset,
+)
 from vllm_omni.benchmarks.data_modules.seed_tts_dataset import (
     SEED_TTS_DEFAULT_OMNI_SYSTEM_PROMPT,
     SeedTTSDataset,
     SeedTTSDesignDataset,
     SeedTTSSampleRequest,
     SeedTTSTextDataset,
+    SeedTTSTurn,
 )
 from vllm_omni.benchmarks.data_modules.sound_effect_dataset import SoundEffectDataset
+from vllm_omni.benchmarks.data_modules.sovbench_o_dataset import (
+    SOVBenchODataset,
+    SOVBenchOSampleRequest,
+    build_sovbench_o_turn_messages,
+)
 from vllm_omni.benchmarks.data_modules.ttsd_dataset import TTSDDataset
 from vllm_omni.benchmarks.data_modules.videomme_dataset import (
     VIDEOMME_DEFAULT_HF_REPO,
@@ -83,14 +101,22 @@ from vllm_omni.benchmarks.data_modules.videomme_dataset import (
     VideoMMESampleRequest,
     resolve_videomme_local_root,
 )
+from vllm_omni.benchmarks.duplex.long_video_serving import (
+    attach_long_video,
+    finalize_long_video,
+    get_long_video_samples,
+    request_long_video,
+)
 from vllm_omni.benchmarks.duplex.omni_duplex_eval_serving import (
     OmniDuplexEvalSampleRequest,
     attach_duplex_eval,
     finalize_duplex_eval,
     get_duplex_eval_samples,
     prepare_duplex_eval_sample,
+    update_delivery_rtf_coverage,
 )
 from vllm_omni.benchmarks.duplex_session_inputs import TURN_DETECTION_NONE
+from vllm_omni.benchmarks.http_utils import build_image_generation_payload
 from vllm_omni.benchmarks.omniinteract import (
     VIDEO_FPS,
     OmniInteractBenchmarkConfig,
@@ -109,7 +135,9 @@ from vllm_omni.benchmarks.omniinteract import (
 from vllm_omni.benchmarks.omniinteract import (
     write_batch_artifacts as write_omniinteract_batch_artifacts,
 )
-from vllm_omni.benchmarks.omniinteract_eval import evaluate_batch as evaluate_omniinteract_batch
+from vllm_omni.benchmarks.omniinteract_eval import (
+    evaluate_batch as evaluate_omniinteract_batch,
+)
 from vllm_omni.benchmarks.realtime_video.serving import (
     async_request_realtime_video,
     bind_realtime_video,
@@ -118,7 +146,11 @@ from vllm_omni.benchmarks.realtime_video.serving import (
     make_realtime_video_warmup,
 )
 from vllm_omni.metrics import definitions as defs
-from vllm_omni.metrics.utils import coerce_bool, coerce_positive_float_scalar, coerce_positive_int_scalar
+from vllm_omni.metrics.utils import (
+    coerce_bool,
+    coerce_positive_float_scalar,
+    coerce_positive_int_scalar,
+)
 
 if TYPE_CHECKING:
     from vllm_omni.clients.duplex import DuplexClient
@@ -168,6 +200,8 @@ def should_request_stage_metrics(args: Any) -> bool:
     if isinstance(percentile_metrics, str):
         percentile_metrics = percentile_metrics.split(",")
     selected_metrics = {str(metric).strip().lower() for metric in percentile_metrics}
+    if backend == "openai-chat-omni" and "icl" in selected_metrics:
+        return True
     if backend == "openai-chat-omni" and selected_metrics.intersection({"tpot", "itl"}):
         # Client receive timestamps normally provide these metrics. Under
         # enough load, however, every text token can be coalesced into one
@@ -252,7 +286,10 @@ def _stream_pcm_format_from_headers(
     format. ``sample_rate``/``channels`` (env-configured) remain the fallback.
     """
     resolved = []
-    for name, fallback in (("X-Audio-Sample-Rate", sample_rate), ("X-Audio-Channels", channels)):
+    for name, fallback in (
+        ("X-Audio-Sample-Rate", sample_rate),
+        ("X-Audio-Channels", channels),
+    ):
         raw = headers.get(name)
         value = fallback
         if raw:
@@ -262,7 +299,12 @@ def _stream_pcm_format_from_headers(
                 logger.warning("Ignoring invalid %s header %r; using %d", name, raw, fallback)
             else:
                 if value != fallback:
-                    logger.debug("Streamed PCM %s=%d from server header (configured %d)", name, value, fallback)
+                    logger.debug(
+                        "Streamed PCM %s=%d from server header (configured %d)",
+                        name,
+                        value,
+                        fallback,
+                    )
         resolved.append(max(value, 1))
     return resolved[0], resolved[1]
 
@@ -348,7 +390,7 @@ def _duplex_retryable_stall(result: object) -> str | None:
     return reason
 
 
-def _duplex_retry_tally(outputs: list[RequestFuncOutput]) -> dict[str, int]:
+def _duplex_retry_tally(outputs: list[RequestFuncOutput]) -> dict[str, int | float]:
     """Aggregate the Omni-DuplexEval retries a run needed.
 
     A retry hides the stall it recovered from: the second attempt lands after
@@ -361,6 +403,8 @@ def _duplex_retry_tally(outputs: list[RequestFuncOutput]) -> dict[str, int]:
     return {
         "duplex_retried_samples": sum(1 for count in retries if count),
         "duplex_retry_count": sum(retries),
+        "duplex_admission_retry_count": sum(getattr(output, "duplex_admission_retries", 0) for output in outputs),
+        "duplex_admission_wait_ms_total": sum(getattr(output, "duplex_admission_wait_ms", 0.0) for output in outputs),
     }
 
 
@@ -502,7 +546,21 @@ def _attach_omniinteract_to_request_func_input(sample: SampleRequest, rfi: Reque
     setattr(rfi, "omniinteract_prepared_input", sample.omniinteract_prepared_input)
 
 
-def _async_limiter(max_concurrency: int | None) -> contextlib.AbstractAsyncContextManager[object]:
+def _attach_sovbench_to_request_func_input(sample: SampleRequest, rfi: RequestFuncInput) -> None:
+    """Carry a SOVBench-O session onto the request input for the turn-chained request function."""
+    if not isinstance(sample, SOVBenchOSampleRequest):
+        return
+    setattr(rfi, "sovbench_session", sample.sovbench_session)
+    setattr(rfi, "sovbench_reference_mode", sample.sovbench_reference_mode)
+    setattr(rfi, "sovbench_use_audio", sample.sovbench_use_audio)
+    setattr(rfi, "sovbench_media", sample.sovbench_media)
+    setattr(rfi, "sovbench_max_frames", sample.sovbench_max_frames)
+    setattr(rfi, "sovbench_output_len", sample.sovbench_output_len)
+
+
+def _async_limiter(
+    max_concurrency: int | None,
+) -> contextlib.AbstractAsyncContextManager[object]:
     if max_concurrency:
         return asyncio.Semaphore(max_concurrency)
     return contextlib.nullcontext()
@@ -697,6 +755,41 @@ def _videomme_repo_from_args(args, *, explicit: bool = False) -> str | None:
     return None
 
 
+def _get_sovbench_o_samples(args: argparse.Namespace, tokenizer: Any, **kwargs: Any) -> list[SampleRequest]:
+    """Load SOVBench-O sessions; one turn-chained request per session.
+
+    Accepts either the plain ``openai-chat-omni`` backend (preprocess remaps it
+    to the ``sovbench-o`` request function) or the explicit ``sovbench-o`` name.
+    """
+    if args.backend not in ("openai-chat-omni", "sovbench-o"):
+        raise ValueError(
+            "SOVBench-O dataset requires the omni chat backend. "
+            f"Got backend={args.backend!r}. Please use '--backend openai-chat-omni'"
+        )
+    dataset = SOVBenchODataset(
+        dataset_path=getattr(args, "dataset_path", None),
+        jsonl_path=getattr(args, "sovbench_jsonl", None),
+        reference_mode=getattr(args, "sovbench_reference_mode", "sample_level_multi_turn"),
+        use_audio=bool(getattr(args, "sovbench_use_audio", False)),
+        fps=getattr(args, "sovbench_fps", 1.0),
+        media_dir=getattr(args, "sovbench_video_dir", None),
+        max_frames=getattr(args, "sovbench_max_frames", None),
+        random_seed=args.seed,
+    )
+    out_len = getattr(args, "output_len", None)
+    if out_len is None:
+        out_len = getattr(args, "hf_output_len", None)
+    if out_len is None:
+        out_len = SOVBenchODataset.DEFAULT_OUTPUT_LEN
+    return dataset.sample(
+        tokenizer=tokenizer,
+        num_requests=args.num_prompts,
+        output_len=out_len,
+        request_id_prefix=args.request_id_prefix,
+        no_oversample=args.no_oversample,
+    )
+
+
 def get_samples(args, tokenizer, **kwargs):
     """Omni override of ``vllm.benchmarks.datasets.get_samples``.
 
@@ -736,9 +829,15 @@ def get_samples(args, tokenizer, **kwargs):
                 if cycle:
                     relative = Path(case.video_rel)
                     request.omniinteract_case = replace(
-                        case, video_rel=str(relative.with_name(f"{relative.stem}__repeat_{cycle}{relative.suffix}"))
+                        case,
+                        video_rel=str(relative.with_name(f"{relative.stem}__repeat_{cycle}{relative.suffix}")),
                     )
-                output_keys = [(request.omniinteract_case.subset, request.omniinteract_case.video_rel)]
+                output_keys = [
+                    (
+                        request.omniinteract_case.subset,
+                        request.omniinteract_case.video_rel,
+                    )
+                ]
             elif isinstance(request, OmniDuplexEvalSampleRequest) and request.sample is not None:
                 if cycle:
                     request.sample = replace(request.sample, id=f"{request.sample.id}__repeat_{cycle}")
@@ -756,6 +855,9 @@ def get_samples(args, tokenizer, **kwargs):
 
     if args.dataset_name == "realtime-video":
         return get_realtime_video_samples(args)
+    if args.dataset_name in {"ovo-bench", "videomme-streaming"}:
+        return get_long_video_samples(args)
+
     # Daily-Omni: explicit dataset name, or hf + matching path/hf-name
     is_daily_omni = args.dataset_name == "daily-omni" or (
         args.dataset_name == "hf" and _daily_omni_repo_from_args(args) is not None
@@ -773,6 +875,11 @@ def get_samples(args, tokenizer, **kwargs):
     is_omniinteract = args.dataset_name == "omniinteract"
     if args.dataset_name == "omni-duplex-eval":
         return get_duplex_eval_samples(args)
+    if args.dataset_name == "c3":
+        return get_c3_samples(args)
+
+    if args.dataset_name == "sovbench-o":
+        return _get_sovbench_o_samples(args, tokenizer, **kwargs)
 
     # Check if we need to handle omni-related backends/datasets
     is_omni_backend = args.backend in [
@@ -1109,6 +1216,9 @@ def get_samples(args, tokenizer, **kwargs):
     # Handle random-mm dataset (Omni's synthetic multimodal dataset)
     if args.dataset_name == "random-mm":
         dataset = OmniRandomMultiModalDataset(random_seed=args.seed, dataset_path=args.dataset_path)
+        video_options = {}
+        if (video_encode_fps := getattr(args, "random_mm_video_encode_fps", None)) is not None:
+            video_options["video_encode_fps"] = video_encode_fps
         input_requests = dataset.sample(
             tokenizer=tokenizer,
             num_requests=args.num_prompts,
@@ -1122,6 +1232,7 @@ def get_samples(args, tokenizer, **kwargs):
             bucket_config=args.random_mm_bucket_config,
             request_id_prefix=args.request_id_prefix,
             no_oversample=args.no_oversample,
+            **video_options,
         )
         return input_requests
     else:
@@ -1145,7 +1256,31 @@ class AudioStreamDetails(TypedDict):
 
 
 @dataclass
+class MixRequestFuncInput(RequestFuncInput):
+    """Non-slots request input carrying vLLM-Omni per-request metadata.
+
+    ``video_sample`` and ``measured`` stay undeclared: tests branch on ``hasattr``.
+    """
+
+    omni_chat_messages: list[dict[str, Any]] | None = None
+    mm_position: Literal["first", "last"] | None = None
+    seed_tts_row: bool = False
+    seed_tts_system_prompt: str | None = None
+    seed_tts_speech_extra: dict[str, Any] | None = None
+    seed_tts_turns: tuple[SeedTTSTurn, ...] = ()
+    seed_tts_utterance_id: str | None = None
+    seed_tts_input_audio: str | None = None
+    omniinteract_case: OmniInteractCase | None = None
+    omniinteract_options: OmniInteractSessionOptions | None = None
+    omniinteract_prepared_input: OmniInteractPreparedInput | None = None
+    duplex_eval_sample: OmniDuplexEvalSampleRequest | None = None
+    c3_sample: C3SampleRequest | None = None
+    capture_output_audio: bool = False
+
+
+@dataclass
 class MixRequestFuncOutput(RequestFuncOutput):
+    cached_tokens: int | None = None
     timed_out: bool = False
     cancelled_after_timeout: bool = False
     audio_ttfp: float = 0.0
@@ -1153,6 +1288,8 @@ class MixRequestFuncOutput(RequestFuncOutput):
     # Request start to receipt of the last non-empty audio payload; None for
     # backends without this request-level clock (e.g. multi-turn duplex).
     audio_latency: float | None = None
+    # Client-side arrival gaps between non-empty audio payloads, in seconds.
+    audio_chunk_intervals_s: list[float] | None = None
     audio_frames: int = 0
     audio_rtf: float = 0.0
     audio_stream_details: AudioStreamDetails | None = None
@@ -1197,8 +1334,14 @@ class MixRequestFuncOutput(RequestFuncOutput):
     #: Retries before the reported attempt. Diagnostic only: excluded from the
     #: measured latency, but a run that needed them is not silently clean.
     duplex_retries: int = 0
+    duplex_admission_retries: int = 0
+    duplex_admission_wait_ms: float = 0.0
     #: A rejected duplex backend configuration cannot recover by sending more prompts.
     duplex_fatal_error_code: str | None = None
+    #: Terminal OpenAI streaming finish_reason ('stop', 'length', etc.) when reported.
+    finish_reason: str | None = None
+    #: Assembled audio container bytes captured when ``request_func_input.capture_output_audio`` is set.
+    output_audio_bytes: bytes | None = None
 
 
 _IMAGE_EDITS_EXTRA_BODY_FORM_FIELDS = (
@@ -1323,7 +1466,7 @@ def _iter_video_reference_inputs(value: Any) -> Iterable[dict[str, str]]:
             yield from _iter_video_reference_inputs(value[key])
 
 
-def _add_image_edit_input_to_form(form: aiohttp.FormData, image_input: Any) -> None:
+def _add_image_edit_input_to_form(form: aiohttp.FormData, image_input: Any, *, inline_as_file: bool = True) -> None:
     if isinstance(image_input, dict) and "bytes" in image_input:
         form.add_field(
             "image",
@@ -1336,10 +1479,23 @@ def _add_image_edit_input_to_form(form: aiohttp.FormData, image_input: Any) -> N
     if isinstance(image_input, Mapping) and _is_structured_image_reference(image_input):
         image_url = image_input.get("image_url")
         if isinstance(image_url, str) and image_url:
-            _add_image_edit_input_to_form(form, image_url)
+            _add_image_edit_input_to_form(form, image_url, inline_as_file=inline_as_file)
             return
 
     if isinstance(image_input, str):
+        if inline_as_file and image_input.startswith("data:image"):
+            header, separator, payload = image_input.partition(",")
+            if not separator or not header.lower().endswith(";base64"):
+                raise ValueError("Image edit data URL must be base64 encoded")
+            mime = header.removeprefix("data:").split(";", 1)[0]
+            suffix = mimetypes.guess_extension(mime) or ".bin"
+            form.add_field(
+                "image",
+                base64.b64decode(payload, validate=True),
+                filename=f"benchmark{suffix}",
+                content_type=mime,
+            )
+            return
         if image_input.startswith(("data:image", "http://", "https://")):
             form.add_field("url", image_input)
             return
@@ -1393,6 +1549,11 @@ def _extract_output_tokens_from_metrics(metrics: dict[str, Any]) -> int | None:
 
 def _apply_usage_to_output(output: MixRequestFuncOutput, usage: dict[str, Any]) -> int | None:
     """Apply OpenAI ``usage`` fields to the benchmark output."""
+    prompt_details = usage.get("prompt_tokens_details")
+    if isinstance(prompt_details, dict):
+        cached_tokens = prompt_details.get("cached_tokens")
+        if isinstance(cached_tokens, int) and cached_tokens >= 0:
+            output.cached_tokens = cached_tokens
     if (pt := coerce_positive_int_scalar(usage.get("prompt_tokens"))) is not None:
         output.prompt_len = pt
     completion_tokens = coerce_positive_int_scalar(usage.get("completion_tokens"))
@@ -1586,7 +1747,9 @@ def _coerce_stage_durations_dict(raw: object) -> dict[str, float] | None:
     return coerced or None
 
 
-def _extract_stage_durations_from_payload(data: Mapping[str, object]) -> dict[str, float] | None:
+def _extract_stage_durations_from_payload(
+    data: Mapping[str, object],
+) -> dict[str, float] | None:
     """Pull pipeline profiler timings from video/image/chat response shapes."""
     found = _coerce_stage_durations_dict(data.get("stage_durations"))
     if found:
@@ -2193,6 +2356,11 @@ async def async_request_openai_chat_omni_completions(
         # For wav responses, accumulate decoded PCM bytes per chunk
         # to avoid repeated decode/concat.
         wav_pcm_buffer = bytearray()
+        capture_packets = CAPTURE_AUDIO_STREAM_DETAILS.get()
+        packet_times: list[float] = []
+        packet_sizes: list[int] = []
+        output.audio_stream_details = None
+        output.cached_tokens = None
         wav_audio_params: tuple[int, int, int] | None = None
         wav_inconsistent_chunk_count = 0
         first_inconsistent_wav_params: tuple[int, int, int] | None = None
@@ -2206,6 +2374,7 @@ async def async_request_openai_chat_omni_completions(
         output.audio_ttfp = 0.0
         output.audio_duration = 0.0
         output.audio_latency = None
+        output.audio_chunk_intervals_s = None
         output.audio_frames = 0
         output.audio_rtf = 0.0
         output.text_latency = 0.0
@@ -2223,6 +2392,8 @@ async def async_request_openai_chat_omni_completions(
         output.denoise_step_latency_ms = 0.0
         output.peak_memory_mb = 0.0
         output.stage_durations = None
+        output.finish_reason = None
+        output.output_audio_bytes = None
         completion_tokens_seen = 0
         streaming_error_received = False
         streaming_errors_retryable = True
@@ -2241,6 +2412,7 @@ async def async_request_openai_chat_omni_completions(
                         if not chunk_bytes:
                             continue
 
+                        chunk_received_at = time.perf_counter()
                         messages = handler.add_chunk(chunk_bytes)
                         for message in messages:
                             if type(message) is bytes:
@@ -2285,10 +2457,20 @@ async def async_request_openai_chat_omni_completions(
                                 if choices := data.get("choices"):
                                     modality = data.get("modality")
                                     choice = choices[0]
+                                    if (choice_finish_reason := choice.get("finish_reason")) is not None:
+                                        output.finish_reason = str(choice_finish_reason)
                                     delta = choice.get("delta") or {}
                                     content = delta.get("content")
-                                    if not content and isinstance(delta.get("audio"), dict):
-                                        content = delta["audio"].get("data")
+                                    audio = delta.get("audio")
+                                    audio_data = audio.get("data") if isinstance(audio, dict) else None
+                                    if modality is None:
+                                        # Untagged SSE events need a nonempty payload.
+                                        if isinstance(content, str) and content:
+                                            modality = "text"
+                                        elif isinstance(audio_data, str) and audio_data:
+                                            modality = "audio"
+                                        elif choice.get("token_ids"):
+                                            modality = "text"
                                     if modality == "text":
                                         token_delta, completion_tokens_seen = _resolve_token_delta_from_usage(
                                             completion_tokens,
@@ -2316,11 +2498,20 @@ async def async_request_openai_chat_omni_completions(
                                         if has_text_content:
                                             generated_text += content
                                     elif modality == "audio":
-                                        if content:
+                                        audio_payload = audio_data or content
+                                        if audio_payload:
+                                            # Events delivered in one read share an arrival time.
+                                            audio_arrival = chunk_received_at - st
+                                            if output.audio_latency is not None:
+                                                if output.audio_chunk_intervals_s is None:
+                                                    output.audio_chunk_intervals_s = []
+                                                output.audio_chunk_intervals_s.append(
+                                                    audio_arrival - output.audio_latency
+                                                )
                                             if output.audio_ttfp == 0.0:
-                                                output.audio_ttfp = timestamp - st
-                                            output.audio_latency = timestamp - st
-                                            audio_bytes = base64.b64decode(content)
+                                                output.audio_ttfp = audio_arrival
+                                            output.audio_latency = audio_arrival
+                                            audio_bytes = base64.b64decode(audio_payload)
                                             if response_format == "wav":
                                                 try:
                                                     with wave.open(io.BytesIO(audio_bytes), "rb") as wav_reader:
@@ -2336,11 +2527,16 @@ async def async_request_openai_chat_omni_completions(
                                                             if first_inconsistent_wav_params is None:
                                                                 first_inconsistent_wav_params = params
                                                             continue
-                                                        wav_pcm_buffer.extend(
-                                                            wav_reader.readframes(wav_reader.getnframes())
-                                                        )
+                                                        chunk_pcm = wav_reader.readframes(wav_reader.getnframes())
+                                                        wav_pcm_buffer.extend(chunk_pcm)
+                                                        if capture_packets and chunk_pcm:
+                                                            packet_times.append(audio_arrival)
+                                                            packet_sizes.append(len(chunk_pcm))
                                                 except Exception as ex:
-                                                    logger.warning("Failed to parse wav audio chunk: %s", ex)
+                                                    logger.warning(
+                                                        "Failed to parse wav audio chunk: %s",
+                                                        ex,
+                                                    )
                                             else:
                                                 audio_bytes_buffer.extend(audio_bytes)
                                     elif modality == "image":
@@ -2393,6 +2589,16 @@ async def async_request_openai_chat_omni_completions(
                     audio_duration_sec = 0.0
                     audio_frames = 0
                     if response_format == "wav" and wav_pcm_buffer and wav_audio_params is not None:
+                        if capture_packets:
+                            channels, width, rate = wav_audio_params
+                            output.audio_stream_details = AudioStreamDetails(
+                                sample_rate=rate,
+                                channels=channels,
+                                sample_width=width,
+                                chunk_arrival_times_s=packet_times,
+                                chunk_sizes_bytes=packet_sizes,
+                                response_end_s=time.perf_counter() - st,
+                            )
                         channels, sample_width, frame_rate = wav_audio_params
                         audio_frames = defs.compute_audio_frames(
                             len(wav_pcm_buffer),
@@ -2438,7 +2644,8 @@ async def async_request_openai_chat_omni_completions(
 
                                     pcm_channels, pcm_sw, pcm_rate = wav_audio_params
                                     pcm = np.frombuffer(
-                                        bytes(wav_pcm_buffer), dtype=np.int16 if pcm_sw == 2 else np.float32
+                                        bytes(wav_pcm_buffer),
+                                        dtype=np.int16 if pcm_sw == 2 else np.float32,
                                     )
                                     if pcm_channels > 1:
                                         pcm = pcm.reshape(-1, pcm_channels).mean(axis=1).astype(pcm.dtype)
@@ -2458,6 +2665,16 @@ async def async_request_openai_chat_omni_completions(
                                     output.tts_output_pcm_bytes = (waveform * 32767).astype(np.int16).tobytes()
                             except Exception as ex:
                                 logger.warning("seed_tts WER PCM export failed: %s", ex)
+                    if getattr(request_func_input, "capture_output_audio", False):
+                        if response_format == "wav" and wav_pcm_buffer and wav_audio_params is not None:
+                            output.output_audio_bytes = assemble_wav_bytes_from_pcm(
+                                bytes(wav_pcm_buffer),
+                                channels=wav_audio_params[0],
+                                sample_width=wav_audio_params[1],
+                                frame_rate=wav_audio_params[2],
+                            )
+                        elif audio_bytes_buffer:
+                            output.output_audio_bytes = bytes(audio_bytes_buffer)
                     output.success = not streaming_error_received
                     retryable_response = streaming_error_received and streaming_errors_retryable
                 else:
@@ -2476,7 +2693,9 @@ async def async_request_openai_chat_omni_completions(
                     output.latency = time.perf_counter() - st
             if retryable_response and not response_output_received and attempt < max_retries:
                 logger.warning(
-                    "Retryable omni request error before output: attempt=%d/%d", attempt + 1, max_retries + 1
+                    "Retryable omni request error before output: attempt=%d/%d",
+                    attempt + 1,
+                    max_retries + 1,
                 )
                 await asyncio.sleep(retry_delay)
                 continue
@@ -2520,6 +2739,69 @@ async def async_request_openai_chat_omni_completions(
     return output
 
 
+async def async_request_sovbench_o_completions(
+    request_func_input: RequestFuncInput,
+    session: aiohttp.ClientSession,
+    pbar: tqdm | None = None,
+    mm_position: Literal["first", "last"] = "last",
+) -> RequestFuncOutput:
+    """Run one SOVBench-O session: turn by turn, feeding each prediction back as history.
+
+    Every turn is a fresh chat-completions request over the accumulated clips
+    (the reference replay protocol); the request returns when the last turn's
+    answer arrives. Per-turn predictions land on the shared session object so
+    the post-run accuracy hook can score them.
+    """
+    sovbench = getattr(request_func_input, "sovbench_session", None)
+    if sovbench is None:
+        return await async_request_openai_chat_omni_completions(
+            request_func_input, session, pbar=pbar, mm_position=mm_position
+        )
+
+    per_turn_output_len = int(getattr(request_func_input, "sovbench_output_len", 0) or 0) or 64
+    predictions: list[str] = []
+    finish_reasons: list[str] = []
+    turn_outputs: list[RequestFuncOutput] = []
+    started = time.perf_counter()
+    for turn_index in range(len(sovbench.turns)):
+        messages = build_sovbench_o_turn_messages(
+            sovbench,
+            turn_index,
+            predictions,
+            reference_mode=getattr(request_func_input, "sovbench_reference_mode", "sample_level_multi_turn"),
+            media=getattr(request_func_input, "sovbench_media", None),
+            use_audio=bool(getattr(request_func_input, "sovbench_use_audio", False)),
+            max_frames=getattr(request_func_input, "sovbench_max_frames", None),
+            prior_finish_reasons=finish_reasons,
+        )
+        turn_input = copy.copy(request_func_input)
+        setattr(turn_input, "omni_chat_messages", messages)
+        turn_input.output_len = per_turn_output_len
+        turn_output = await async_request_openai_chat_omni_completions(turn_input, session)
+        turn_outputs.append(turn_output)
+        predictions.append(turn_output.generated_text if turn_output.success else "")
+        finish_reasons.append(turn_output.finish_reason or "")
+        sovbench.turn_finish_reasons = finish_reasons
+
+    output = RequestFuncOutput()
+    # Per-turn prompt_len carries the server's usage.prompt_tokens (set by
+    # the omni chat request function); sum them like output_tokens instead of
+    # the sample-level placeholder, which is the first session's first stem.
+    output.prompt_len = sum(int(t.prompt_len or 0) for t in turn_outputs)
+    output.start_time = started
+    output.generated_text = "\n".join(predictions)
+    output.output_tokens = sum(int(t.output_tokens or 0) for t in turn_outputs)
+    output.success = bool(turn_outputs) and all(t.success for t in turn_outputs)
+    output.error = next((t.error for t in turn_outputs if not t.success), "")
+    output.latency = time.perf_counter() - started
+    if turn_outputs:
+        output.ttft = turn_outputs[0].ttft
+    sovbench.turn_predictions = predictions
+    if pbar:
+        pbar.update(1)
+    return output
+
+
 def _finalize_image_json_http_response(
     output: MixRequestFuncOutput,
     *,
@@ -2555,7 +2837,6 @@ async def async_request_openai_image_generations_omni(
     api_url = request_func_input.api_url
     _validate_api_url(api_url, "OpenAI Image Generations API", "images/generations")
 
-    extra_body = dict(request_func_input.extra_body or {})
     model = request_func_input.model_name if request_func_input.model_name else request_func_input.model
     output = MixRequestFuncOutput()
     output.prompt_len = request_func_input.prompt_len
@@ -2567,26 +2848,7 @@ async def async_request_openai_image_generations_omni(
     output.image_pixels = 0
     output.denoise_step_latency_ms = 0.0
 
-    size = extra_body.get("size")
-    if size is None:
-        width, height = extra_body.get("width"), extra_body.get("height")
-        if width is not None and height is not None:
-            size = f"{width}x{height}"
-
-    payload: dict[str, object] = {
-        "model": model,
-        "prompt": request_func_input.prompt,
-        "n": int(extra_body.pop("n", extra_body.pop("num_outputs_per_prompt", 1)) or 1),
-        "response_format": "b64_json",
-    }
-    if size is not None:
-        payload["size"] = str(size)
-
-    for key, value in extra_body.items():
-        if key in {"height", "width"}:
-            continue
-        payload.setdefault(key, value)
-
+    payload = build_image_generation_payload(model, request_func_input.prompt, request_func_input.extra_body)
     headers = {
         "Content-Type": "application/json",
         "Authorization": f"Bearer {os.environ.get('OPENAI_API_KEY')}",
@@ -2782,8 +3044,10 @@ async def async_request_openai_image_edits_omni(
                 "openai-image-edits-omni requires image multimodal content. "
                 "For synthetic inputs, use --dataset-name random-mm with an image bucket."
             )
+        image_urls = (image.get("image_url") if isinstance(image, Mapping) else image for image in image_inputs)
+        inline_as_file = not any(isinstance(url, str) and url.startswith(("http://", "https://")) for url in image_urls)
         for image_input in image_inputs:
-            _add_image_edit_input_to_form(form, image_input)
+            _add_image_edit_input_to_form(form, image_input, inline_as_file=inline_as_file)
     except Exception:
         output.success = False
         output.error = traceback.format_exc()
@@ -2898,7 +3162,9 @@ async def async_request_openai_image_edits_omni(
 
 
 async def async_request_openai_audio_speech(
-    request_func_input: RequestFuncInput, session: aiohttp.ClientSession, pbar: tqdm | None = None
+    request_func_input: RequestFuncInput,
+    session: aiohttp.ClientSession,
+    pbar: tqdm | None = None,
 ) -> MixRequestFuncOutput:
     """Streaming request to /v1/audio/speech endpoint.
 
@@ -2988,6 +3254,9 @@ async def async_request_openai_audio_speech(
                     float(total_samples) / float(sample_rate) if total_samples > 0 and sample_rate > 0 else 0.0
                 )
                 output.audio_rtf = defs.compute_audio_rtf(output.audio_latency or 0.0, output.audio_duration)
+                output.audio_chunk_intervals_s = [
+                    current - previous for previous, current in pairwise(chunk_arrival_times_s)
+                ]
                 if output.audio_duration <= 0:
                     logger.warning("Audio duration is zero")
 
@@ -3273,10 +3542,19 @@ async def _async_request_omniinteract(
     return output
 
 
-async def _async_request_duplex_eval(request: RequestFuncInput, *, pbar: tqdm | None) -> MixRequestFuncOutput:
-    from vllm_omni.benchmarks.duplex.omni_duplex_eval_runner import generate_sample
+async def _async_request_duplex_eval(
+    request: RequestFuncInput,
+    *,
+    pbar: tqdm | None,
+    backend: str = "openai-realtime-duplex",
+) -> MixRequestFuncOutput:
+    from vllm_omni.benchmarks.duplex.omni_duplex_eval_runner import (
+        AdmissionMetrics,
+        generate_sample,
+    )
     from vllm_omni.clients.duplex import DuplexProtocolError, metric_mean
 
+    admission = AdmissionMetrics()
     output = MixRequestFuncOutput()
     output.prompt_len = request.prompt_len
     output.start_time = time.perf_counter()
@@ -3308,11 +3586,13 @@ async def _async_request_duplex_eval(request: RequestFuncInput, *, pbar: tqdm | 
                         fps=sample.fps,
                         mix=sample.mix,
                         prepared=prepared,
+                        admission=admission,
                         defer_artifacts=True,
                         turn_detection=sample.turn_detection,
                         instructions=sample.instructions,
                         additional_headers=headers or None,
                         extra_body=dict(request.extra_body or {}),
+                        backend=backend,
                     ),
                     timeout=deadline,
                 )
@@ -3392,7 +3672,13 @@ async def _async_request_duplex_eval(request: RequestFuncInput, *, pbar: tqdm | 
         logger.error("Omni-DuplexEval Realtime request failed: %s", output.error)
     except Exception:
         output.error = traceback.format_exc()
-        logger.error("Omni-DuplexEval Realtime request failed: %s", output.error)
+        logger.error("Omni-DuplexEval %s request failed: %s", backend, output.error)
+    if not output.success and admission.units_expected and output.duplex_session_metrics is None:
+        from vllm_omni.benchmarks.duplex_session_metrics import failed_unit_metrics
+
+        output.duplex_session_metrics = failed_unit_metrics(admission.units_expected)
+    output.duplex_admission_retries = admission.retry_count
+    output.duplex_admission_wait_ms = admission.wait_ms
     output.latency = time.perf_counter() - output.start_time
     if pbar:
         pbar.update(1)
@@ -3445,7 +3731,12 @@ class _RealtimeTTSProbe:
         extra_body: dict[str, object] | None = None,
         timeout_s: float = 120.0,
     ) -> None:
-        from vllm_omni.clients.duplex import AudioFormat, DuplexClient, DuplexProtocolError, SessionConfig
+        from vllm_omni.clients.duplex import (
+            AudioFormat,
+            DuplexClient,
+            DuplexProtocolError,
+            SessionConfig,
+        )
 
         session_extra_body: dict[str, object] = dict(extra_body or {})
         config = SessionConfig(
@@ -3476,7 +3767,10 @@ class _RealtimeTTSProbe:
                 if exc.code != "resource_exhausted" or time.monotonic() >= deadline:
                     raise
                 if not waited:
-                    logger.info("Seed-TTS Realtime TTS: no free duplex session (%s); waiting for a slot", exc)
+                    logger.info(
+                        "Seed-TTS Realtime TTS: no free duplex session (%s); waiting for a slot",
+                        exc,
+                    )
                     waited = True
                 await asyncio.sleep(delay_s)
                 delay_s = min(delay_s * 2.0, 2.0)
@@ -3535,7 +3829,9 @@ class _RealtimeTTSProbe:
         leaves the turn's client metrics intact and reports ``server_stats_final:
         False``, never a number.
         """
-        from vllm_omni.benchmarks.duplex_session_metrics import session_stats_turn_metrics
+        from vllm_omni.benchmarks.duplex_session_metrics import (
+            session_stats_turn_metrics,
+        )
         from vllm_omni.clients.duplex import DuplexClientError
 
         assert self._client is not None
@@ -3599,9 +3895,22 @@ async def async_request_openai_realtime_duplex(
     session: aiohttp.ClientSession,
     pbar: tqdm | None = None,
 ) -> MixRequestFuncOutput:
-    from vllm_omni.clients.duplex import summarize_session_request_metrics, wait_for_condition
+    from vllm_omni.clients.duplex import (
+        summarize_session_request_metrics,
+        wait_for_condition,
+    )
 
     del session
+    if getattr(request_func_input, "long_video_sample", None) is not None:
+        headers = _get_headers()
+        _update_headers_common(headers, request_func_input)
+        return await request_long_video(
+            request_func_input,
+            MixRequestFuncOutput(),
+            headers=headers,
+            pbar=pbar,
+            total_timeout_s=_omni_request_timeout_s(),
+        )
     if getattr(request_func_input, "omniinteract_case", None) is not None:
         return await _async_request_omniinteract(request_func_input, pbar=pbar)
     if getattr(request_func_input, "duplex_eval_sample", None) is not None:
@@ -3749,7 +4058,11 @@ async def async_request_openai_realtime_duplex(
         output.audio_ttfp = (metric_mean(session_metrics.get("ttfp_ms")) or 0.0) / 1000.0
         output.audio_rtf = metric_mean(session_metrics.get("rtf")) or 0.0
         output.audio_duration = (
-            sum((_as_float(metric.get("audio_duration_ms")) for metric in turn_metrics), start=0.0) / 1000.0
+            sum(
+                (_as_float(metric.get("audio_duration_ms")) for metric in turn_metrics),
+                start=0.0,
+            )
+            / 1000.0
         )
         output.audio_frames = int(output.audio_duration * _SEED_TTS_OUTPUT_SAMPLE_RATE_HZ)
         output.latency = request_finished_at - output.start_time
@@ -3783,6 +4096,23 @@ async def async_request_openai_realtime_duplex(
             "Seed-TTS Realtime TTS request failed: %s",
             output.error,
         )
+    if pbar:
+        pbar.update(1)
+    return output
+
+
+async def async_request_openai_live(
+    request_func_input: RequestFuncInput,
+    session: aiohttp.ClientSession,
+    pbar: tqdm | None = None,
+) -> MixRequestFuncOutput:
+    """OpenAI Live ``/v1/live/sessions`` sessions; Omni-DuplexEval samples only."""
+    del session
+    if getattr(request_func_input, "duplex_eval_sample", None) is not None:
+        return await _async_request_duplex_eval(request_func_input, pbar=pbar, backend="openai-live")
+    output = MixRequestFuncOutput()
+    output.prompt_len = request_func_input.prompt_len
+    output.error = "--backend openai-live requires --dataset-name omni-duplex-eval"
     if pbar:
         pbar.update(1)
     return output
@@ -3846,6 +4176,9 @@ if "openai-audio-speech" not in OPENAI_COMPATIBLE_BACKENDS:
 ASYNC_REQUEST_FUNCS["openai-realtime-duplex"] = async_request_openai_realtime_duplex
 if "openai-realtime-duplex" not in OPENAI_COMPATIBLE_BACKENDS:
     OPENAI_COMPATIBLE_BACKENDS.append("openai-realtime-duplex")
+ASYNC_REQUEST_FUNCS["openai-live"] = async_request_openai_live
+if "openai-live" not in OPENAI_COMPATIBLE_BACKENDS:
+    OPENAI_COMPATIBLE_BACKENDS.append("openai-live")
 ASYNC_REQUEST_FUNCS["openai-realtime-tts"] = async_request_openai_realtime_duplex
 if "openai-realtime-tts" not in OPENAI_COMPATIBLE_BACKENDS:
     OPENAI_COMPATIBLE_BACKENDS.append("openai-realtime-tts")
@@ -3860,10 +4193,16 @@ ASYNC_REQUEST_FUNCS["daily-omni"] = async_request_openai_chat_omni_completions
 if "daily-omni" not in OPENAI_COMPATIBLE_BACKENDS:
     OPENAI_COMPATIBLE_BACKENDS.append("daily-omni")
 
+# SOVBench-O backend: one chat-completions request per turn, chained in session order
+# so each turn's history can use the model's own previous predictions (issue #10954).
+ASYNC_REQUEST_FUNCS["sovbench-o"] = async_request_sovbench_o_completions
+if "sovbench-o" not in OPENAI_COMPATIBLE_BACKENDS:
+    OPENAI_COMPATIBLE_BACKENDS.append("sovbench-o")
+
 # Backends whose request body is a completions / chat completions request, the
 # protocols that accept ``cache_salt``. Speech derives its own server-side salt
 # and drops unknown fields; multimodal processor caches are not keyed by it.
-CACHE_SALT_BACKENDS = frozenset({"openai", "openai-chat", "openai-chat-omni", "daily-omni"})
+CACHE_SALT_BACKENDS = frozenset({"openai", "openai-chat", "openai-chat-omni", "daily-omni", "sovbench-o"})
 
 _ISOLATE_PREFIX_CACHE = False
 
@@ -3877,12 +4216,17 @@ def set_isolate_prefix_cache(enabled: bool) -> None:
 # Prevent import order from causing patch failures
 from vllm.benchmarks import serve
 from vllm.benchmarks.lib.ready_checker import wait_for_endpoint
-from vllm.benchmarks.serve import TaskType, calculate_metrics_for_embeddings, get_request
+from vllm.benchmarks.serve import (
+    TaskType,
+    calculate_metrics_for_embeddings,
+    get_request,
+)
 
 from vllm_omni.benchmarks.metrics.metrics import (
     MultiModalsBenchmarkMetrics,
     calculate_metrics,
     has_metric_samples,
+    measured_audio_ttfp,
     metric_result_fields,
     validate_goodput_config,
 )
@@ -3994,6 +4338,73 @@ async def _gather_request_outputs(
     return [output for output in outputs if output is not None]
 
 
+_PROFILE_CLEANUP_TIMEOUT_S = 120
+
+
+async def _request_profile(url: str, session: aiohttp.ClientSession, extra_headers: dict | None) -> str | None:
+    """Return a rejection reason when the server confirms the request failed."""
+    async with session.post(url, headers=_get_headers() | (extra_headers or {})) as response:
+        if response.status >= 500 or response.status == 408:
+            response.raise_for_status()
+        return None if response.status == 200 else f"{response.status} {response.reason or ''}".strip()
+
+
+@contextlib.asynccontextmanager
+async def _profile_replay(enabled, base_url, session, extra_headers):
+    if not enabled:
+        yield {}
+        return
+    profile_status: dict[str, str | None] = {"profile_stop_error": None}
+    print("Starting profiler...")
+    start = asyncio.create_task(_request_profile(base_url + "/start_profile", session, extra_headers))
+
+    async def stop_after_start():
+        # Cancellation can arrive after the server enabled profiling but before its reply.
+        try:
+            rejection = await asyncio.wait_for(start, _PROFILE_CLEANUP_TIMEOUT_S)
+        except (TimeoutError, aiohttp.ClientError) as exc:
+            logger.warning(
+                "Profiler start acknowledgement unavailable (%r), attempting to stop profiling",
+                exc,
+            )
+        else:
+            if rejection is not None:
+                return
+        print("Stopping profiler...")
+        stop = _request_profile(base_url + "/stop_profile", session, extra_headers)
+        # Let normal trace exports use the HTTP session timeout.
+        rejection = await stop if replay_completed else await asyncio.wait_for(stop, _PROFILE_CLEANUP_TIMEOUT_S)
+        if rejection is not None:
+            raise RuntimeError(rejection)
+
+    replay_completed = False
+    try:
+        rejection = await asyncio.shield(start)
+        if rejection is not None:
+            raise RuntimeError(f"Failed to start profiler: {rejection}")
+        yield profile_status
+        replay_completed = True
+    finally:
+        cleanup = asyncio.create_task(stop_after_start())
+        try:
+            await asyncio.shield(cleanup)
+        except asyncio.CancelledError:
+            # A cancellation during trace export must also keep the session open for the stop request.
+            try:
+                await asyncio.wait_for(cleanup, _PROFILE_CLEANUP_TIMEOUT_S)
+            except Exception as exc:
+                logger.error("Profiler cleanup failed after cancellation: %r", exc)
+            raise
+        except Exception as exc:
+            detail = str(exc) or type(exc).__name__
+            if isinstance(exc, aiohttp.ClientResponseError):
+                detail = f"{exc.status} {exc.message}".strip()
+            if replay_completed:
+                # Return the failure with the measurements so the serving entry point can save both.
+                profile_status["profile_stop_error"] = detail
+            logger.error("Failed to stop profiler: %s", detail)
+
+
 async def benchmark(
     task_type: TaskType,
     endpoint_type: str,
@@ -4030,6 +4441,7 @@ async def benchmark(
         request_func = ASYNC_REQUEST_FUNCS[endpoint_type]
     except KeyError:
         raise ValueError(f"Unknown backend: {endpoint_type}") from None
+    request_func = bind_c3_request_func(input_requests, request_func, output_factory=MixRequestFuncOutput)
 
     if _ISOLATE_PREFIX_CACHE:
         if endpoint_type not in CACHE_SALT_BACKENDS:
@@ -4064,7 +4476,7 @@ async def benchmark(
         or isinstance(test_mm_content, dict)
         or (isinstance(test_mm_content, list) and all(isinstance(item, dict) for item in test_mm_content))
     ), "multi_modal_data must be a dict or list[dict]"
-    test_input = RequestFuncInput(
+    test_input: RequestFuncInput = MixRequestFuncInput(
         model=model_id,
         model_name=model_name,
         prompt=test_prompt,
@@ -4081,8 +4493,11 @@ async def benchmark(
     _attach_omni_chat_to_request_func_input(input_requests[0], test_input)
     _attach_seed_tts_to_request_func_input(input_requests[0], test_input)
     _attach_omniinteract_to_request_func_input(input_requests[0], test_input)
+    _attach_sovbench_to_request_func_input(input_requests[0], test_input)
     attach_duplex_eval(input_requests[0], test_input)
+    attach_c3_sample(input_requests[0], test_input)
     test_input = bind_realtime_video(input_requests[0], test_input)
+    attach_long_video(input_requests[0], test_input)
 
     if ready_check_timeout_sec > 0:
 
@@ -4155,7 +4570,10 @@ async def benchmark(
                 selected_percentile_metrics=selected_percentile_metrics,
                 selected_percentiles=selected_percentiles,
             )
-        first_error = next((output.error for output in failed_warmups if output.error), "No request error recorded")
+        first_error = next(
+            (output.error for output in failed_warmups if output.error),
+            "No request error recorded",
+        )
         raise ValueError(
             f"{len(failed_warmups)}/{len(warmup_outputs)} warmup requests failed; "
             f"measured requests were not sent: {first_error}"
@@ -4170,16 +4588,6 @@ async def benchmark(
             lora_iter = iter([lora_modules_list[i % len(lora_modules_list)] for i in range(len(input_requests))])
         else:
             lora_iter = iter([random.choice(lora_modules_list) for _ in range(len(input_requests))])
-
-    if profile:
-        print("Starting profiler...")
-        profile_output = await async_request_profile(
-            base_url + "/start_profile",
-            session,
-            extra_headers=extra_headers,
-        )
-        if profile_output.success:
-            print("Profiler started")
 
     distribution = "Poisson process" if burstiness == 1.0 else "Gamma distribution"
 
@@ -4222,108 +4630,132 @@ async def benchmark(
             probe_outputs.append(await request_func(request_func_input=probe_input, session=session))
             await asyncio.sleep(interval)
 
-    probe_task: asyncio.Task | None = None
-    if probe_request_rate > 0:
-        print(f"Probe request rate: {probe_request_rate} req/s")
-        probe_task = asyncio.create_task(probe_loop())
-
-    _prepare_omniinteract_batch(input_requests)
-    benchmark_start_time = time.perf_counter()
-    tasks: list[asyncio.Task] = []
-    request_func_inputs: list[RequestFuncInput] = []
-
-    rps_change_events = []
-    last_int_rps = -1
-    if ramp_up_strategy is not None and ramp_up_start_rps is not None:
-        last_int_rps = ramp_up_start_rps
-        rps_change_events.append(
-            {
-                "rps": last_int_rps,
-                "timestamp": datetime.now().isoformat(),
-            }
-        )
-
-    async for request, current_request_rate in get_request(
-        input_requests,
-        request_rate,
-        burstiness,
-        ramp_up_strategy,
-        ramp_up_start_rps,
-        ramp_up_end_rps,
-        self_timed,
+    async with (
+        session,
+        _profile_replay(profile, base_url, session, extra_headers) as profile_status,
     ):
-        if ramp_up_strategy is not None:
-            current_int_rps = int(current_request_rate)
-            if current_int_rps > last_int_rps:
-                timestamp = datetime.now().isoformat()
-                for rps_val in range(last_int_rps + 1, current_int_rps + 1):
-                    rps_change_events.append({"rps": rps_val, "timestamp": timestamp})
-                last_int_rps = current_int_rps
-        prompt, prompt_len, output_len, mm_content, request_id = (
-            request.prompt,
-            request.prompt_len,
-            request.expected_output_len,
-            request.multi_modal_data,
-            request.request_id,
-        )
-        per_request_extra_body = _merge_overrides(extra_body, request.request_overrides)
-        if measurement_salt is not None:
-            per_request_extra_body = {**(per_request_extra_body or {}), "cache_salt": measurement_salt}
-        req_model_id, req_model_name = model_id, model_name
-        if lora_iter is not None:
-            req_lora_module = next(lora_iter)
-            req_model_id, req_model_name = req_lora_module, req_lora_module
+        probe_task: asyncio.Task | None = None
+        tasks: list[asyncio.Task] = []
+        try:
+            if probe_request_rate > 0:
+                print(f"Probe request rate: {probe_request_rate} req/s")
+                probe_task = asyncio.create_task(probe_loop())
 
-        request_func_input = RequestFuncInput(
-            model=req_model_id,
-            model_name=req_model_name,
-            prompt=prompt,
-            api_url=api_url,
-            prompt_len=prompt_len,
-            output_len=output_len,
-            logprobs=logprobs,
-            multi_modal_content=mm_content,
-            ignore_eos=ignore_eos,
-            extra_headers=extra_headers,
-            extra_body=per_request_extra_body,
-            request_id=request_id,
-            chat_messages=request.chat_messages,
-        )
-        _attach_omni_chat_to_request_func_input(request, request_func_input)
-        _attach_seed_tts_to_request_func_input(request, request_func_input)
-        _attach_omniinteract_to_request_func_input(request, request_func_input)
-        attach_duplex_eval(request, request_func_input)
-        request_func_input = bind_realtime_video(request, request_func_input)
-        request_func_inputs.append(request_func_input)
-        tasks.append(
-            asyncio.create_task(limited_request_func(request_func_input=request_func_input, session=session, pbar=pbar))
-        )
-    if _FAIL_FAST_ON_TIMEOUT:
-        outputs = await _gather_request_outputs(tasks, request_func_inputs, pbar=pbar)
-    else:
-        outputs = await asyncio.gather(*tasks)
-    fail_fast_triggered = any(getattr(output, "timed_out", False) for output in outputs)
+            _prepare_omniinteract_batch(input_requests)
+            benchmark_start_time = time.perf_counter()
+            request_func_inputs: list[RequestFuncInput] = []
 
-    if probe_task is not None:
-        probe_stop.set()
-        if _FAIL_FAST_ON_TIMEOUT and fail_fast_triggered:
-            probe_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await probe_task
-        else:
-            await probe_task
+            rps_change_events = []
+            last_int_rps = -1
+            if ramp_up_strategy is not None and ramp_up_start_rps is not None:
+                last_int_rps = ramp_up_start_rps
+                rps_change_events.append(
+                    {
+                        "rps": last_int_rps,
+                        "timestamp": datetime.now().isoformat(),
+                    }
+                )
 
-    if pbar is not None:
-        pbar.close()
+            async for request, current_request_rate in get_request(
+                input_requests,
+                request_rate,
+                burstiness,
+                ramp_up_strategy,
+                ramp_up_start_rps,
+                ramp_up_end_rps,
+                self_timed,
+            ):
+                if ramp_up_strategy is not None:
+                    current_int_rps = int(current_request_rate)
+                    if current_int_rps > last_int_rps:
+                        timestamp = datetime.now().isoformat()
+                        for rps_val in range(last_int_rps + 1, current_int_rps + 1):
+                            rps_change_events.append({"rps": rps_val, "timestamp": timestamp})
+                        last_int_rps = current_int_rps
+                prompt, prompt_len, output_len, mm_content, request_id = (
+                    request.prompt,
+                    request.prompt_len,
+                    request.expected_output_len,
+                    request.multi_modal_data,
+                    request.request_id,
+                )
+                per_request_extra_body = _merge_overrides(extra_body, request.request_overrides)
+                if measurement_salt is not None:
+                    per_request_extra_body = {
+                        **(per_request_extra_body or {}),
+                        "cache_salt": measurement_salt,
+                    }
+                req_model_id, req_model_name = model_id, model_name
+                if lora_iter is not None:
+                    req_lora_module = next(lora_iter)
+                    req_model_id, req_model_name = req_lora_module, req_lora_module
 
-    benchmark_duration = time.perf_counter() - benchmark_start_time
-    # Capture the measurement boundary before metrics and accuracy evaluation.
-    # Upstream's result "date" is populated only after this function returns.
-    benchmark_end_time = datetime.now().isoformat()
+                request_func_input = MixRequestFuncInput(
+                    model=req_model_id,
+                    model_name=req_model_name,
+                    prompt=prompt,
+                    api_url=api_url,
+                    prompt_len=prompt_len,
+                    output_len=output_len,
+                    logprobs=logprobs,
+                    multi_modal_content=mm_content,
+                    ignore_eos=ignore_eos,
+                    extra_headers=extra_headers,
+                    extra_body=per_request_extra_body,
+                    request_id=request_id,
+                    chat_messages=request.chat_messages,
+                )
+                _attach_omni_chat_to_request_func_input(request, request_func_input)
+                _attach_seed_tts_to_request_func_input(request, request_func_input)
+                _attach_omniinteract_to_request_func_input(request, request_func_input)
+                _attach_sovbench_to_request_func_input(request, request_func_input)
+                attach_duplex_eval(request, request_func_input)
+                attach_c3_sample(request, request_func_input)
+                request_func_input = bind_realtime_video(request, request_func_input)
+                attach_long_video(request, request_func_input)
+                request_func_inputs.append(request_func_input)
+                tasks.append(
+                    asyncio.create_task(
+                        limited_request_func(
+                            request_func_input=request_func_input,
+                            session=session,
+                            pbar=pbar,
+                        )
+                    )
+                )
+            if _FAIL_FAST_ON_TIMEOUT:
+                outputs = await _gather_request_outputs(tasks, request_func_inputs, pbar=pbar)
+            else:
+                outputs = await asyncio.gather(*tasks)
+            fail_fast_triggered = any(getattr(output, "timed_out", False) for output in outputs)
+
+            if probe_task is not None:
+                probe_stop.set()
+                if _FAIL_FAST_ON_TIMEOUT and fail_fast_triggered:
+                    probe_task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await probe_task
+                else:
+                    await probe_task
+        except BaseException:
+            # Dispatch can fail or be cancelled before gather takes ownership.
+            if probe_task is not None:
+                tasks.append(probe_task)
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            raise
+        finally:
+            if pbar is not None:
+                pbar.close()
+
+        benchmark_duration = time.perf_counter() - benchmark_start_time
+        # Capture the measurement boundary before metrics and accuracy evaluation.
+        # Upstream's result "date" is populated only after this function returns.
+        benchmark_end_time = datetime.now().isoformat()
 
     if endpoint_type == "realtime-video":
-        await session.close()
-        return await asyncio.to_thread(
+        video_result = await asyncio.to_thread(
             finalize_realtime_video,
             input_requests,
             outputs,
@@ -4334,7 +4766,9 @@ async def benchmark(
             selected_percentile_metrics=selected_percentile_metrics,
             selected_percentiles=selected_percentiles,
         )
+        return {**video_result, **profile_status}
 
+    long_video_summary = await asyncio.to_thread(finalize_long_video, input_requests, outputs)
     duplex_eval_summary = await asyncio.to_thread(finalize_duplex_eval, input_requests, outputs)
     if duplex_eval_summary is not None:
         duplex_eval_summary.update(_duplex_retry_tally(outputs))
@@ -4350,6 +4784,7 @@ async def benchmark(
     omniinteract_evaluation = await _evaluate_omniinteract_batch(input_requests, outputs)
     if omniinteract_summary is not None and omniinteract_evaluation is not None:
         omniinteract_summary["accuracy"] = omniinteract_evaluation
+    c3_summary = await finalize_c3_eval(input_requests, outputs)
 
     metrics: Any
     actual_output_lens: list[int] | int
@@ -4435,6 +4870,8 @@ async def benchmark(
             "max_concurrent_requests": mm_metrics.max_concurrent_requests,
             "rtfx": mm_metrics.rtfx,
         }
+        if "icl" in selected_percentile_metrics:
+            result[defs.STAGE_ICL_MS] = getattr(mm_metrics, defs.STAGE_ICL_MS)
         if getattr(mm_metrics, defs.TOTAL_VIDEO_DURATION_S) > 0:
             result["video_metric_scopes"] = {defs.VIDEO_RTF: defs.VIDEO_RTF_SERVER_SCOPE}
         for sample_count in (
@@ -4458,11 +4895,17 @@ async def benchmark(
             "errors": [output.error for output in outputs],
         }
     result["benchmark_end_time"] = benchmark_end_time
+    result.update(profile_status)
+    result["request_cached_tokens"] = [getattr(output, "cached_tokens", None) for output in outputs]
+    result["request_latencies_s"] = [output.latency for output in outputs]
+    result["request_audio_ttfp_s"] = [measured_audio_ttfp(output) for output in outputs]
     result["timed_out_requests"] = sum(bool(getattr(output, "timed_out", False)) for output in outputs)
     result["cancelled_after_timeout_requests"] = sum(
         bool(getattr(output, "cancelled_after_timeout", False)) for output in outputs
     )
-    if CAPTURE_AUDIO_STREAM_DETAILS.get() and endpoint_type == "openai-audio-speech":
+    if CAPTURE_AUDIO_STREAM_DETAILS.get() and (
+        endpoint_type == "openai-audio-speech" or any(getattr(o, "audio_stream_details", None) for o in outputs)
+    ):
         result["audio_stream_details"] = [getattr(output, "audio_stream_details", None) for output in outputs]
     # Preserve request order, including missing snapshots, so CI can verify
     # fixed stage workloads without parsing logs or storing audio payloads.
@@ -4476,7 +4919,10 @@ async def benchmark(
     # trailing usage/EOF. Keep request order and explicit holes for unavailable
     # or failed requests; duplex session-mean RTF cannot recover this clock.
     result["request_audio_metrics"] = [
-        {"audio_duration_s": output.audio_duration, "audio_latency_s": output.audio_latency}
+        {
+            "audio_duration_s": output.audio_duration,
+            "audio_latency_s": output.audio_latency,
+        }
         if output.success and getattr(output, "audio_latency", None) is not None and output.audio_duration > 0
         else None
         for output in outputs
@@ -4506,31 +4952,48 @@ async def benchmark(
     ]
     if duplex_session_metrics:
         result["duplex_session_metrics"] = duplex_session_metrics
+        from vllm_omni.benchmarks.duplex_session_metrics import duplex_stream_metrics
+
+        result.update(duplex_stream_metrics(duplex_session_metrics))
+    if duplex_eval_summary is not None:
+        update_delivery_rtf_coverage(result, input_requests, outputs)
+    if long_video_summary is not None:
         from vllm_omni.clients.duplex import distribution_summary
 
-        for session_key, result_key, digits in (
-            ("stream_ttft_ms", "duplex_stream_ttft_ms", 3),
-            ("stream_ttfp_ms", "duplex_stream_ttfp_ms", 3),
-            ("stream_rtf", "duplex_stream_rtf", 6),
+        result["long_video_qa"] = long_video_summary
+        print(
+            "\nVisual-session QA accuracy: "
+            f"{long_video_summary['correct']}/{long_video_summary['samples']} "
+            f"({long_video_summary['accuracy']:.2%})"
+        )
+        for key, label in (
+            ("query_ttft_ms", "Question-to-first-text (ms)"),
+            ("query_completion_ms", "Question-to-completion (ms)"),
+            ("pacing_max_lag_s", "Per-session max pacing lag (s)"),
         ):
-            values = [
-                float(value)
-                for metric in duplex_session_metrics
-                if isinstance((value := metric.get(session_key)), int | float)
-                and not isinstance(value, bool)
-                and np.isfinite(value)
-                and value >= 0
-            ]
-            summary = distribution_summary(values, digits=digits)
-            if summary is not None:
-                result[result_key] = summary
+            values = [row[key] for row in long_video_summary["items"] if row.get(key) is not None]
+            if values:
+                result[f"long_video_{key}"] = distribution_summary(values, digits=3)
+                print(f"Mean {label}: {sum(values) / len(values):.3f}")
     if omniinteract_summary is not None:
         result["omniinteract"] = omniinteract_summary
     if duplex_eval_summary is not None:
         result["omni_duplex_eval"] = duplex_eval_summary
+        if "unit_lag_s" in result:
+            print(f"unit_lag_s.p90: {result['unit_lag_s']['p90']} ({result['units_completed']} measured units)")
+            print(
+                f"unit_miss_rate: {result['unit_miss_rate']} "
+                f"({result['units_on_time']}/{result['units_expected']} on time, "
+                f"{result['sessions_failed']} failed sessions)"
+            )
         if (accuracy := duplex_eval_summary.get("accuracy")) is not None:
             print("\nOmni-DuplexEval accuracy:")
             print(json.dumps(accuracy, indent=2))
+    if c3_summary is not None:
+        result["c3"] = c3_summary
+        result.update(extract_flat_c3_result_fields(c3_summary))
+        if (c3_markdown := c3_summary.get("markdown_table")) is not None:
+            print(f"\nC3 Spoken Dialogue Accuracy:\n{c3_markdown}")
 
     from vllm_omni.benchmarks.validation import request_coverage
 
@@ -4565,6 +5028,21 @@ async def benchmark(
     if _vm_acc is not None:
         result.update(_vm_acc)
         print_videomme_accuracy_summary(_vm_acc)
+
+    from vllm_omni.benchmarks.data_modules.sovbench_o_eval import (
+        compute_sovbench_o_accuracy_metrics,
+        print_sovbench_o_accuracy_summary,
+    )
+
+    _save_sov = os.environ.get("SOVBENCH_O_SAVE_EVAL_ITEMS", "").lower() in (
+        "1",
+        "true",
+        "yes",
+    )
+    _sov_acc = compute_sovbench_o_accuracy_metrics(input_requests, outputs, include_per_item=_save_sov)
+    if _sov_acc is not None:
+        result.update(_sov_acc)
+        print_sovbench_o_accuracy_summary(_sov_acc)
 
     if _seed_tts_capture_pcm_for_wer():
         from vllm_omni.benchmarks.data_modules.seed_tts_eval import (
@@ -4619,23 +5097,14 @@ async def benchmark(
         result["duplex_metric_aggregation"] = _DUPLEX_METRIC_AGGREGATION
 
     if task_type == TaskType.GENERATION:
+        if defs.AUDIO_ICL in result_percentile_metrics:
+            result["num_audio_icl_samples"] = metrics.num_audio_icl_samples
         for metric in result_percentile_metrics:
             process_one_metric(metric)
     else:
         result_percentile_metrics.append("e2el")
         process_one_metric("e2el")
 
-    if profile:
-        print("Stopping profiler...")
-        profile_output = await async_request_profile(
-            base_url + "/stop_profile",
-            session,
-            extra_headers=extra_headers,
-        )
-        if profile_output.success:
-            print("Profiler stopped")
-
-    await session.close()
     return result
 
 

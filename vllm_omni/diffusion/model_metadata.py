@@ -17,7 +17,7 @@ class DiffusionModelMetadata:
     # persisted upload through ``extra_args[control_type]["control_path"]``.
     supported_control_upload_types: tuple[str, ...] = ()
     attention_mask_free: bool = False
-    default_attention_backends: tuple[tuple[int, str], ...] = ()
+    default_attention_backends: tuple[tuple[int | None, str], ...] = ()
     final_output_type: str | None = None
     # Additional generation outputs for the default topology (e.g. Cosmos3
     # can return images even though its default output is video).
@@ -28,6 +28,7 @@ class DiffusionModelMetadata:
     # noise masks for latent initialization. Unknown pipelines must remain
     # opted out so uploaded files never reach a model that cannot consume them.
     supports_latent_mask_editing: bool = False
+    refinement_output_sizes: tuple[str, ...] = ()
     # Whether ``/v1/videos`` accepts the ``timeline_guides`` manifest plus
     # ``guide_files`` uploads, forwarded as ``multi_modal_data["timeline_guides"]``.
     supports_timeline_guides: bool = False
@@ -44,14 +45,22 @@ class DiffusionModelMetadata:
     # Whether ``/v1/videos/depth`` may serve this model: it takes one video path
     # and returns a ``video_depth`` payload of per-frame depth maps.
     supports_video_depth: bool = False
+    supports_video_bodies: bool = False
     # Frame rate at which the worker muxes a pre-encoded MP4. When set, the video
     # API's complete-MP4 requests pre-encode on the worker unless they opt out,
     # ask for another frame rate, or enable frame interpolation.
     preencode_mp4_default_fps: float | None = None
+    # Leave seconds-to-frames conversion to the pipeline when FPS is omitted.
+    uses_model_fps_for_video_duration: bool = False
+    native_transformer_config_path: str | None = None
+    image_only_references: bool = False
 
     def default_attention_backend(self, capability_major: int | None) -> str | None:
-        """This model's default attention backend on a CUDA device of ``capability_major``, if it has one."""
-        return dict(self.default_attention_backends).get(capability_major)
+        """This model's default attention backend for a CUDA ``capability_major``, or platform-wide for ``None``."""
+        mapping = dict(self.default_attention_backends)
+        if capability_major is not None and capability_major in mapping:
+            return mapping[capability_major]
+        return mapping.get(None)
 
 
 # ``extra_args`` keys that only name a request (the video API's job-id tag for
@@ -73,6 +82,10 @@ FLUX3_MAX_INPUT_IMAGES = 10
 
 
 _DIFFUSION_MODEL_METADATA: dict[str, DiffusionModelMetadata] = {
+    "ViduS3Pipeline": DiffusionModelMetadata(
+        final_output_type="video",
+        default_attention_backends=((None, "TORCH_SDPA"),),
+    ),
     "StableAudioPipeline": DiffusionModelMetadata(final_output_type="audio", supports_audio_generation=True),
     "StableAudio3Pipeline": DiffusionModelMetadata(final_output_type="audio", supports_audio_generation=True),
     "LTX2TextToAudioPipeline": DiffusionModelMetadata(final_output_type="audio", supports_audio_generation=True),
@@ -87,6 +100,8 @@ _DIFFUSION_MODEL_METADATA: dict[str, DiffusionModelMetadata] = {
         supports_video_segmentation=True,
     ),
     "VideoDepthAnythingPipeline": DiffusionModelMetadata(supports_video_depth=True),
+    "DepthAnything3Pipeline": DiffusionModelMetadata(supports_video_depth=True),
+    "Sam3DBodyPipeline": DiffusionModelMetadata(supports_video_bodies=True),
     "Flux2KleinPipeline": DiffusionModelMetadata(
         supports_multimodal_inputs=True,
         max_multimodal_image_inputs=FLUX2_KLEIN_MAX_INPUT_IMAGES,
@@ -127,6 +142,13 @@ _DIFFUSION_MODEL_METADATA: dict[str, DiffusionModelMetadata] = {
         attention_mask_free=True,
         default_attention_backends=((10, "FLASHINFER_ATTN"),),
     ),
+    "RegenerateH3Pipeline": DiffusionModelMetadata(
+        supports_multimodal_inputs=True,
+        max_multimodal_image_inputs=0,
+        refinement_output_sizes=("2560x1440", "1920x1080", "3840x2160"),
+        final_output_type="video",
+        attention_mask_free=True,
+    ),
     # The modular alias is served by MiniMaxH3Pipeline and has the same
     # Ref2VA request contract and packed-sequence layout. Every field must stay
     # in sync with it: the repository root ``model_index.json`` declares this
@@ -160,7 +182,29 @@ _DIFFUSION_MODEL_METADATA: dict[str, DiffusionModelMetadata] = {
         final_output_type="video",
         attention_mask_free=True,
     ),
+    # TaoMate-R1 streams MiniMax-H3 Ref2VA from ordered image references
+    # (<Picture i>); MAX_IMAGE_REFERENCES in taomate_r1/conditioning.py.
+    "TaoMateR1Pipeline": DiffusionModelMetadata(
+        image_only_references=True,
+        supports_multimodal_inputs=True,
+        max_multimodal_image_inputs=9,
+        final_output_type="video",
+        attention_mask_free=True,
+    ),
+    "InvokerRenderPipeline": DiffusionModelMetadata(
+        supports_multimodal_inputs=True,
+        max_multimodal_image_inputs=1,
+        supports_mixed_reference_inputs=True,
+        final_output_type="video",
+        attention_mask_free=True,
+        native_transformer_config_path="transformer/config.json",
+    ),
     "Magi2Pipeline": DiffusionModelMetadata(
+        supports_multimodal_inputs=True,
+        max_multimodal_image_inputs=1,
+        final_output_type="video",
+    ),
+    "KyutaiAuraPipeline": DiffusionModelMetadata(
         supports_multimodal_inputs=True,
         max_multimodal_image_inputs=1,
         final_output_type="video",
@@ -233,6 +277,11 @@ _DIFFUSION_MODEL_METADATA: dict[str, DiffusionModelMetadata] = {
     ),
     "Cosmos3MultiviewPipeline": DiffusionModelMetadata(
         supports_multiview_reference_inputs=True,
+        final_output_type="video",
+    ),
+    "Cosmos3NanoSimAutoPipeline": DiffusionModelMetadata(
+        supports_multiview_reference_inputs=True,
+        uses_model_fps_for_video_duration=True,
         final_output_type="video",
     ),
     "SanaVideoPipeline": DiffusionModelMetadata(final_output_type="video"),

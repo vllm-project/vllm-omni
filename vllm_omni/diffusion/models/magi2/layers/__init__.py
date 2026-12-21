@@ -3,6 +3,8 @@
 
 """MAGI-2 native defaults with explicit hardware-optimized layer overrides."""
 
+import os
+
 from vllm_omni.platforms import current_omni_platform
 
 from .native import (
@@ -21,11 +23,17 @@ elif current_omni_platform.is_musa():
 elif current_omni_platform.is_npu():
     from .npu import Magi2MultiHeadMoE, MHCHandler, MultiModalityRMSNorm, apply_rotary_emb, varlen_attention_with_sink
 
+if current_omni_platform.is_npu() and os.environ.get("MAGI2_NORM_ROPE") == "1":
+    from .npu.norm_rope import try_fused_qkv
+else:
+    try_fused_qkv = None
+
 __all__ = [
     "MHCHandler",
     "Magi2MultiHeadMoE",
     "Magi2MultiHeadMoEConfig",
     "MultiModalityRMSNorm",
     "apply_rotary_emb",
+    "try_fused_qkv",
     "varlen_attention_with_sink",
 ]
