@@ -215,3 +215,255 @@ def test_magcache_backend_enables_and_refreshes_dual_transformers():
     t2(x)
     assert t1.total_forward_calls == 4
     assert t2.total_forward_calls == 4
+
+
+class _LinearTimestepScheduler:
+    """Minimal scheduler exposing descending timesteps from 1000..0 for boundary-split tests."""
+
+    def __init__(self, num_train_timesteps: int = 1000):
+        self.config = type("Cfg", (), {"num_train_timesteps": num_train_timesteps})()
+        self.timesteps = torch.empty(0)
+
+    def set_timesteps(self, num_inference_steps: int, device=None, shift=None):
+        self.timesteps = torch.linspace(self.config.num_train_timesteps, 0.0, num_inference_steps + 1)[:-1]
+
+
+def _get_head_hook(model: nn.Module):
+    registry = HookRegistry.check_if_exists_or_initialize(model.blocks[0])
+    return registry.get_hook(_MAG_CACHE_LEADER_BLOCK_HOOK)
+
+
+def test_dual_expert_wan22_ratio_slicing_and_expert_switch():
+    """Verify per-expert ratio slicing, local-to-global step mapping, and fresh expert switch."""
+    from types import SimpleNamespace
+
+    from vllm_omni.diffusion.cache.magcache.backend import MagCacheBackend
+    from vllm_omni.diffusion.data import DiffusionCacheConfig
+
+    t_high = WanTransformer3DModel(n_blocks=2, delta=1.0)
+    t_low = WanTransformer3DModel(n_blocks=2, delta=2.0)
+    scheduler = _LinearTimestepScheduler(num_train_timesteps=1000)
+    pipeline = SimpleNamespace(
+        transformer=t_high,
+        transformer_2=t_low,
+        scheduler=scheduler,
+        boundary_ratio=0.75,
+    )
+
+    # 10 timesteps: [1000, 900, 800, 700, 600, 500, 400, 300, 200, 100]
+    # boundary_timestep = 750 -> high=[1000, 900, 800] (3 steps), low=[700..100] (7 steps)
+    distinct_ratios = torch.linspace(1.0, 0.991, 10)
+    cache_cfg = DiffusionCacheConfig(
+        num_inference_steps=10,
+        mag_threshold=0.24,
+        mag_max_skip_steps=2,
+        mag_retention_ratio=0.2,
+        mag_ratios=distinct_ratios,
+    )
+    backend = MagCacheBackend(cache_cfg)
+    backend.enable(pipeline)
+
+    assert backend._last_step_split == (3, 7)
+    high_hook = _get_head_hook(t_high)
+    low_hook = _get_head_hook(t_low)
+    assert high_hook.config.num_inference_steps == 3
+    assert low_hook.config.num_inference_steps == 7
+    assert torch.allclose(high_hook.config.mag_ratios, distinct_ratios[:3])
+    assert torch.allclose(low_hook.config.mag_ratios, distinct_ratios[3:])
+
+    # Simulate the full 10-step Wan 2.2 denoising loop with timestep-based routing.
+    x = torch.zeros(1, 4, 8)
+    boundary_ts = pipeline.boundary_ratio * scheduler.config.num_train_timesteps
+    high_computes, high_skips, low_computes, low_skips = 0, 0, 0, 0
+    low_first_step_computed = None
+
+    for t in scheduler.timesteps:
+        if t >= boundary_ts:
+            before = t_high.total_forward_calls
+            out = t_high(x)
+            assert torch.allclose(out, x + 2.0)
+            if t_high.total_forward_calls > before:
+                high_computes += 1
+            else:
+                high_skips += 1
+        else:
+            before = t_low.total_forward_calls
+            out = t_low(x)
+            assert torch.allclose(out, x + 4.0)
+            computed = t_low.total_forward_calls > before
+            if low_first_step_computed is None:
+                low_first_step_computed = computed
+            if computed:
+                low_computes += 1
+            else:
+                low_skips += 1
+
+    # Expert switch step MUST compute fresh on transformer_2 (never skip on step 0).
+    assert low_first_step_computed is True
+    assert high_computes + high_skips == 3
+    assert low_computes + low_skips == 7
+    assert high_skips >= 1
+    assert low_skips >= 1
+
+
+def test_dual_expert_refresh_updates_step_count_and_boundary():
+    """Changing num_inference_steps or boundary_ratio in refresh() must re-slice both experts."""
+    from types import SimpleNamespace
+
+    from vllm_omni.diffusion.cache.magcache.backend import MagCacheBackend
+    from vllm_omni.diffusion.data import DiffusionCacheConfig
+
+    t_high = WanTransformer3DModel(n_blocks=2, delta=1.0)
+    t_low = WanTransformer3DModel(n_blocks=2, delta=2.0)
+    scheduler = _LinearTimestepScheduler(num_train_timesteps=1000)
+    pipeline = SimpleNamespace(
+        transformer=t_high,
+        transformer_2=t_low,
+        scheduler=scheduler,
+        boundary_ratio=0.8,
+    )
+
+    backend = MagCacheBackend(
+        DiffusionCacheConfig(
+            num_inference_steps=10,
+            mag_threshold=0.24,
+            mag_max_skip_steps=5,
+            mag_retention_ratio=0.1,
+        )
+    )
+    backend.enable(pipeline)
+    assert backend._last_step_split == (3, 7)  # 1000, 900, 800 >= 800
+
+    # Change both step count (10 -> 20) and boundary_ratio (0.8 -> 0.6).
+    pipeline.boundary_ratio = 0.6
+    backend.refresh(pipeline, num_inference_steps=20)
+    assert backend._last_step_split == (9, 11)  # 1000, 950, ..., 600 >= 600
+
+    high_hook = _get_head_hook(t_high)
+    low_hook = _get_head_hook(t_low)
+    assert high_hook.config.num_inference_steps == 9
+    assert low_hook.config.num_inference_steps == 11
+    assert len(high_hook.config.mag_ratios) == 9
+    assert len(low_hook.config.mag_ratios) == 11
+
+
+def test_magcache_isolates_cfg_positive_and_negative_branches():
+    """Positive and negative CFG passes must keep separate residuals and step indices."""
+    model = WanTransformer3DModel(n_blocks=2, delta=0.0)
+    # Return branch-dependent deltas so cross-branch residual leakage is caught immediately.
+    model.blocks[0].forward = lambda hidden_states: (
+        setattr(model.blocks[0], "forward_calls", model.blocks[0].forward_calls + 1)
+        or (hidden_states + (1.0 if getattr(model, "cfg_branch", None) == "positive" else -2.0))
+    )
+    model.blocks[1].forward = lambda hidden_states: (
+        setattr(model.blocks[1], "forward_calls", model.blocks[1].forward_calls + 1) or hidden_states
+    )
+
+    from vllm_omni.diffusion.cache.magcache.strategy import get_strategy
+
+    apply_mag_cache_hook(model, _make_config(num_inference_steps=2), strategy=get_strategy("WanTransformer3DModel"))
+    x = torch.zeros(1, 4, 8)
+
+    # Step 0: both positive and negative branches must compute fresh.
+    model.cfg_branch = "positive"
+    pos0 = model(x)
+    model.cfg_branch = "negative"
+    neg0 = model(x)
+    assert torch.allclose(pos0, x + 1.0)
+    assert torch.allclose(neg0, x - 2.0)
+    assert model.total_forward_calls == 4
+
+    # Step 1: both branches skip using their OWN cached residual (no leakage!).
+    model.cfg_branch = "positive"
+    pos1 = model(x)
+    model.cfg_branch = "negative"
+    neg1 = model(x)
+    assert model.total_forward_calls == 4
+    assert torch.allclose(pos1, x + 1.0)
+    assert torch.allclose(neg1, x - 2.0)
+
+
+def test_magcache_low_noise_only_and_zero_step_expert_fallback():
+    """Supports low-noise-only checkpoints (transformer=None) and boundary_ratio=1.0."""
+    from types import SimpleNamespace
+
+    from vllm_omni.diffusion.cache.magcache.backend import MagCacheBackend
+    from vllm_omni.diffusion.data import DiffusionCacheConfig
+
+    # Case 1: Only transformer_2 loaded
+    t_low_only = WanTransformer3DModel(n_blocks=2, delta=1.0)
+    pipe_low = SimpleNamespace(transformer=None, transformer_2=t_low_only)
+    backend = MagCacheBackend(DiffusionCacheConfig(num_inference_steps=4))
+    backend.enable(pipe_low)
+    assert _get_head_hook(t_low_only).config.num_inference_steps == 4
+
+    # Case 2: Dual-transformer where boundary_ratio=1.01 gives n_high=0, n_low=4
+    t_high = WanTransformer3DModel(n_blocks=2, delta=1.0)
+    t_low = WanTransformer3DModel(n_blocks=2, delta=2.0)
+    pipe_edge = SimpleNamespace(
+        transformer=t_high,
+        transformer_2=t_low,
+        scheduler=_LinearTimestepScheduler(1000),
+        boundary_ratio=1.01,
+    )
+    backend2 = MagCacheBackend(DiffusionCacheConfig(num_inference_steps=4))
+    backend2.enable(pipe_edge)
+    assert backend2._last_step_split == (0, 4)
+    assert _get_head_hook(t_high).config.num_inference_steps == 1
+    assert _get_head_hook(t_low).config.num_inference_steps == 4
+    # A 1-step fallback expert always computes (never skips) if called.
+    x = torch.zeros(1, 4, 8)
+    t_high(x)
+    t_high(x)
+    assert t_high.total_forward_calls == 4
+
+
+def test_dual_expert_refresh_for_denoise_schedule_per_request_boundary():
+    """refresh_for_schedule must align expert slices with per-request timesteps/boundary."""
+    from types import SimpleNamespace
+
+    from vllm_omni.diffusion.cache.magcache.backend import MagCacheBackend
+    from vllm_omni.diffusion.data import DiffusionCacheConfig
+
+    t_high = WanTransformer3DModel(n_blocks=2, delta=1.0)
+    t_low = WanTransformer3DModel(n_blocks=2, delta=2.0)
+    # Engine boundary_ratio is None (per-request boundary_ratio passed to forward()).
+    pipeline = SimpleNamespace(
+        transformer=t_high,
+        transformer_2=t_low,
+        scheduler=_LinearTimestepScheduler(num_train_timesteps=1000),
+        boundary_ratio=None,
+    )
+
+    ratios = [1.0 + 0.01 * i for i in range(12)]
+    backend = MagCacheBackend(
+        DiffusionCacheConfig(
+            num_inference_steps=12,
+            mag_ratios=ratios,
+            mag_threshold=0.24,
+            mag_max_skip_steps=5,
+            mag_retention_ratio=0.1,
+        )
+    )
+    backend.enable(pipeline)
+    assert hasattr(pipeline, "_magcache_refresh_for_schedule")
+
+    # Simulate Wan22Pipeline.forward() resolving a 12-step non-uniform schedule
+    # with a per-request boundary_timestep=750.0 (5 high-noise, 7 low-noise steps).
+    timesteps = torch.tensor([999.0, 960.0, 910.0, 840.0, 760.0, 700.0, 620.0, 520.0, 410.0, 290.0, 170.0, 50.0])
+    pipeline._magcache_refresh_for_schedule(pipeline, timesteps, 750.0)
+
+    assert backend._last_step_split == (5, 7)
+    high_hook = _get_head_hook(t_high)
+    low_hook = _get_head_hook(t_low)
+    assert high_hook.config.num_inference_steps == 5
+    assert low_hook.config.num_inference_steps == 7
+    assert torch.allclose(high_hook.config.mag_ratios, torch.tensor(ratios[:5]))
+    assert torch.allclose(low_hook.config.mag_ratios, torch.tensor(ratios[5:]))
+
+    # Subsequent request with a different boundary_timestep=500.0 (8 high, 4 low).
+    pipeline._magcache_refresh_for_schedule(pipeline, timesteps, 500.0)
+    assert backend._last_step_split == (8, 4)
+    assert _get_head_hook(t_high).config.num_inference_steps == 8
+    assert _get_head_hook(t_low).config.num_inference_steps == 4
+    assert torch.allclose(_get_head_hook(t_low).config.mag_ratios, torch.tensor(ratios[8:]))

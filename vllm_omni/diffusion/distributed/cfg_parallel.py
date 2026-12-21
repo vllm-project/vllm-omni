@@ -333,15 +333,22 @@ class CFGParallelMixin(metaclass=ABCMeta):
         """
         if predict_kwargs is None:
             raise ValueError(f"predict_noise kwargs for the {branch} CFG branch are required when do_true_cfg=True")
-        transformer = getattr(self, "transformer", None)
-        if transformer is None:
+        targets: list[tuple[Any, Any]] = []
+        primary = getattr(self, "transformer", None)
+        if primary is not None:
+            targets.append((primary, getattr(primary, "cfg_branch", None)))
+        current_model = predict_kwargs.get("current_model")
+        if current_model is not None and current_model is not primary:
+            targets.append((current_model, getattr(current_model, "cfg_branch", None)))
+        if not targets:
             return self.predict_noise(**predict_kwargs)
-        previous = getattr(transformer, "cfg_branch", None)
-        transformer.cfg_branch = branch
+        for target, _ in targets:
+            target.cfg_branch = branch
         try:
             return self.predict_noise(**predict_kwargs)
         finally:
-            transformer.cfg_branch = previous
+            for target, previous in targets:
+                target.cfg_branch = previous
 
     def cfg_normalize_function(self, noise_pred: torch.Tensor, comb_pred: torch.Tensor) -> torch.Tensor:
         """
