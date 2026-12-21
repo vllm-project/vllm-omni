@@ -510,7 +510,9 @@ and only releases the gate it acquired. Errors during inference propagate to the
 If no runner survives preparation, successful cleanup removes the tile runtime
 so native inference skips the submission gate. During sleep, all ranks share
 local results or errors in one collective. Rank zero sums the freed bytes
-only if every rank succeeds.
+only if every rank succeeds. Wake also waits for every rank to report its
+outcome. If one rank fails, rank zero returns an error so the frontend
+keeps the pending tags for retry.
 
 When a worker wakes in stages, tile preparation waits for both the weights
 and any sleeping paged KV cache. A weight commit between wakes also waits

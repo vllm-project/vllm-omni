@@ -1805,20 +1805,19 @@ class DiffusionWorker:
             return OmniACK(task_id=task_id, status="ERROR", error_msg=str(e))
 
     def handle_wake_task(self, task: OmniWakeTask | dict) -> OmniACK | None:
-        from vllm_omni.platforms import current_omni_platform
-
         task_id = task.get("task_id", "unknown") if isinstance(task, dict) else task.task_id
-        try:
-            if isinstance(task, dict):
-                task = OmniWakeTask(**task)
-            logger.info(f"[Worker {self.rank}] Responding to Wake-up Task: {task.task_id}")
-            self.wake_up(tags=task.tags)
 
-            logger.info(f"[Worker {self.rank}] wake_up logic finished, entering barrier...")
-            if torch.distributed.is_initialized():
-                torch.distributed.barrier()
-
+        def wake_local() -> None:
+            request = OmniWakeTask(**task) if isinstance(task, dict) else task
+            if not self.wake_up(tags=request.tags):
+                raise RuntimeError("Diffusion worker failed to restore memory pools")
             current_omni_platform.synchronize()
+
+        try:
+            _run_and_gather_rank_values("Diffusion wake", wake_local)
+            if self.rank != 0:
+                return None
+
             free_now = current_omni_platform.get_free_memory(self.device)
             try:
                 total_mem = current_omni_platform.get_device_total_memory()
@@ -1826,12 +1825,8 @@ class DiffusionWorker:
                 total_mem = torch.cuda.get_device_properties(self.device).total_memory
             current_used_gib = (total_mem - free_now) / (1024**3)
 
-            if self.rank != 0:
-                return None
-            logger.info(f"[Worker {self.rank}] PASSED barrier, about to return to loop.")
-
             return OmniACK(
-                task_id=task.task_id,
+                task_id=task_id,
                 status="SUCCESS",
                 stage_id=self.stage_id,
                 rank=self.rank,
@@ -1843,11 +1838,6 @@ class DiffusionWorker:
             )
         except Exception as e:
             logger.error(f"Wake-up failed on Rank {self.rank}: {e}", exc_info=True)
-            if torch.distributed.is_initialized():
-                try:
-                    torch.distributed.barrier()
-                except Exception:
-                    pass
             return OmniACK(task_id=task_id, status="ERROR", error_msg=str(e))
 
     def _sleep_allocator(self, tag: str) -> Any:

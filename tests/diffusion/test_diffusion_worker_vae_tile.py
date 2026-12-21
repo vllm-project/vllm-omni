@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import threading
 from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 import pytest
 import torch
@@ -162,49 +163,86 @@ def test_failed_start_and_abort_close_the_mutation(mocker: MockerFixture):
     assert len(runner.run(_tiles(2))) == 2
 
 
-def _sleep_rank(rank, rendezvous):
+def _lifecycle_rank(rank, rendezvous, check):
     from datetime import timedelta
-    from unittest.mock import patch
 
     import torch.distributed as dist
 
-    dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2, timeout=timedelta(seconds=20))
+    dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2, timeout=timedelta(seconds=30))
     try:
         worker = DiffusionWorker.__new__(DiffusionWorker)
         worker.rank = rank
         worker.stage_id = 1
         worker.device = torch.device("cpu")
         worker.od_config = worker.model_runner = None
-        runner = _runner()
-        worker.register_vae_tile_runner(runner, lambda: [_tiles()])
         platform = worker_module.current_omni_platform
         with (
             patch.object(worker_module, "get_world_group", return_value=SimpleNamespace(cpu_group=dist.group.WORLD)),
             patch.object(worker, "_sleep", return_value=2 + rank),
             patch.object(platform, "synchronize"),
-            patch.object(platform, "get_free_memory", side_effect=[0, 5 - 4 * rank, 0, 0]),
+            patch.object(platform, "get_free_memory", return_value=0) as free,
             patch.object(platform, "get_device_total_memory", return_value=10),
             patch.object(platform, "get_device_name", return_value="cpu"),
         ):
-            ack = worker.handle_sleep_task({"task_id": "ok", "level": 1})
-            if rank == 0:
-                assert ack.status == "SUCCESS" and ack.freed_bytes == 8
-            else:
-                assert ack is None
-            with patch.object(
-                runner.backend, "release", side_effect=RuntimeError("retirement failed") if rank else None
-            ):
-                ack = worker.handle_sleep_task({"task_id": "failed", "level": 1})
-            assert ack.task_id == "failed" and ack.status == "ERROR"
-            assert "rank 1" in ack.error_msg and "retirement failed" in ack.error_msg
+            check(worker, free)
             dist.barrier()
     finally:
         dist.destroy_process_group()
 
 
+def _check_sleep_failure(worker, free):
+    runner = _runner()
+    worker.register_vae_tile_runner(runner, lambda: [_tiles()])
+    free.side_effect = [0, 5 - 4 * worker.rank, 0, 0]
+    ack = worker.handle_sleep_task({"task_id": "ok", "level": 1})
+    if worker.rank == 0:
+        assert ack.status == "SUCCESS" and ack.freed_bytes == 8
+    else:
+        assert ack is None
+    with patch.object(
+        runner.backend, "release", side_effect=RuntimeError("retirement failed") if worker.rank else None
+    ):
+        ack = worker.handle_sleep_task({"task_id": "failed", "level": 1})
+    assert ack.task_id == "failed" and ack.status == "ERROR"
+    assert "rank 1" in ack.error_msg and "retirement failed" in ack.error_msg
+
+
+def _check_wake_retry(worker, _free):
+    worker.od_config = SimpleNamespace(enable_sleep_mode=True, diffusion_kv_mode=DiffusionKVCacheMode.PAGED_SCHEDULER)
+    worker.model_runner = Mock(kv_transfer_manager=None)
+    worker.weight_transfer_engine = Mock()
+    worker._weight_update_active = False
+    worker._sleep_saved_buffers = {}
+    if worker.rank == 1:
+        worker.register_vae_tile_runner(_runner(), lambda: [_tiles()])
+    with (
+        patch.object(worker_module, "_get_mem_allocator_instance") as allocator,
+        patch.object(worker_module, "is_unified", return_value=False),
+        patch("vllm_omni.diffusion.vae_tile_serving.derive_vae_tile_budget", return_value=(10**9, 0)),
+    ):
+        worker.sleep(level=1)
+        worker.wake_up(["weights"])
+        worker.start_weight_update()
+        task = {"task_id": "kv", "tags": ["kv_cache"]}
+        ack = worker.handle_wake_task(task)
+        assert ack.task_id == "kv" and ack.status == "ERROR"
+        assert "rank 1" in ack.error_msg and "weight_update" in ack.error_msg
+        if worker.rank == 1:
+            assert worker._vae_tile_sleeping_pools == {"kv_cache"}
+        worker.finish_weight_update()
+        ack = worker.handle_wake_task(task)
+        if worker.rank == 0:
+            assert ack.status == "SUCCESS"
+        else:
+            assert ack is None
+        allocator.return_value.wake_up.assert_called_with(["kv_cache"])
+        assert not worker._vae_tile_sleeping_pools
+
+
 @pytest.mark.skipif(not torch.distributed.is_gloo_available(), reason="requires Gloo")
-def test_sleep_agrees_on_one_rank_retirement_failure(tmp_path):
-    torch.multiprocessing.spawn(_sleep_rank, args=((tmp_path / "gloo").as_uri(),), nprocs=2)
+@pytest.mark.parametrize("check", [_check_sleep_failure, _check_wake_retry], ids=["sleep", "wake"])
+def test_lifecycle_agrees_on_one_rank_failure(tmp_path, check):
+    torch.multiprocessing.spawn(_lifecycle_rank, args=((tmp_path / "gloo").as_uri(), check), nprocs=2)
 
 
 def _sleep_worker(mocker: MockerFixture):
