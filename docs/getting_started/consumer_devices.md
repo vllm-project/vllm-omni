@@ -17,16 +17,15 @@ so the absence of a number below is not evidence either way.
 
 Speech is the only modality that fits comfortably here. Two localhost services cover it: text to
 speech from vLLM-Omni, and speech to text from vLLM itself, which already ships the audio encoder
-path. Both memory figures were read from `nvidia-smi` during that single run while both servers were
-under load.
+path. Both memory figures were read from `nvidia-smi` during that single run with both servers up.
 
 | Role | Model | Weights | Latency measured |
 | --- | --- | --- | --- |
 | Text to speech | `OpenMOSS-Team/MOSS-TTS-Nano` | 0.31 GiB | 6.0 s for 5.5 s of audio (RTF ≈ 1.1) |
 | Speech to text | `Qwen/Qwen3-ASR-0.6B` | 1.53 GiB + 0.58 GiB KV | 0.76 s for 7.9 s of audio (RTF ≈ 0.10) |
 
-With both services up, `nvidia-smi` reports **3,212 MiB** while idle and peaks at **3,246 MiB** with
-both serving, so ~2.8 GiB of the 6,144 MiB stays free for the desktop. The TTS figure is a short
+With both services up, `nvidia-smi` reports **3,156 MiB** while idle and peaks at **3,212 MiB** with
+both serving, so ~2.9 GiB of the 6,144 MiB stays free for the desktop. The TTS figure is a short
 sentence; longer prompts land closer to RTF 3 on this card. Sending both requests at the same time
 costs latency on both sides, each a single sample: TTS 6.0 s → 9.2 s, speech to text 0.76 s → 0.89 s
 (~17%).
