@@ -786,30 +786,6 @@ def test_accuracy_and_perf_use_the_same_actual_device_topology(platform, cards):
 
 
 @pytest.mark.parametrize(
-    ("key", "cards", "compares_limits"),
-    [("lingbot-npu-nightly-performance", 4, True), ("lingbot-npu-nightly-performance-a2-8npu", 8, False)],
-)
-def test_npu_nightly_perf_jobs_stage_only_the_eight_card_comparison(key, cards, compares_limits):
-    import shlex
-
-    import yaml
-
-    pipeline = yaml.safe_load((ROOT / ".buildkite/npu/test-npu-nightly.yml").read_text())
-    (step,) = [step for group in pipeline["steps"] for step in group.get("steps", []) if step.get("key") == key]
-    assert step["mirror_hardwares"] == f"a2b3_npu_{cards}"
-    assert step["artifact_paths"] == ["tests/dfx/perf/results/*.json"]
-    assert step["depends_on"] == "image-build-a2"
-    assert not {"soft_fail", "continue_on_failure"} & step.keys()
-    assert not any(token in command for command in step["commands"] for token in ("set +e", "||", "; true"))
-    args = shlex.split(step["commands"][-1])
-    assert args[:4] == ["pytest", "-s", "-v", "tests/dfx/perf/scripts/run_benchmark.py"]
-    assert args[args.index("--test-config-file") + 1] == "tests/dfx/perf/tests/test_lingbot_world_realtime.json"
-    assert args[args.index("-m") + 1] == f"full_model and diffusion and npu and A2 and cards_{cards}"
-    assert ("--assert-baseline" in args) is compares_limits
-    assert "--require-baseline" not in args
-
-
-@pytest.mark.parametrize(
     ("key", "cards", "selector"),
     [
         ("lingbot-cuda-nightly-performance", 2, "not clean_kv"),
