@@ -219,7 +219,7 @@ class PipelineParallelMixin("CFGParallelMixin" if TYPE_CHECKING else object):  #
         for handle in pending:
             try:
                 handle.wait()
-            except Exception as exc:  # noqa: BLE001 - drain remaining send handles
+            except Exception as exc:  # noqa: BLE001
                 if first_error is None:
                     first_error = exc
                 else:

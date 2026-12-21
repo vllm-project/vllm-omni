@@ -463,7 +463,6 @@ def test_hunyuan_local_decoder_layers_and_step_kv_round_trip(start_layer, end_la
         mgr = layer.self_attn.image_attn
         torch.testing.assert_close(mgr.image_kv_cache_map[0], torch.full((1, 3, 2), float(idx + 1)))
 
-    # Missing KV on a real local layer must raise instead of silently skipping.
     state.extra[pipeline_module._STEP_PROMPT_KV][start_layer] = None
     with pytest.raises(ValueError, match=f"layer {start_layer}"):
         pipeline._restore_prompt_kv_cache([state], [0], [0])
@@ -1236,7 +1235,6 @@ def _hunyuan_ar_kv_pp_gloo_worker(local_rank: int, init_method: str, result_queu
             }
             return input_ids, kwargs
 
-        # 1. Stage-0 bad value width aborts both ranks cleanly before any PP recv.
         bad_ids, bad_kwargs = _make_inputs(
             {
                 0: {"key": torch.zeros(8, 2, 4), "value": torch.zeros(8, 1, 4)},
@@ -1251,7 +1249,6 @@ def _hunyuan_ar_kv_pp_gloo_worker(local_rank: int, init_method: str, result_queu
         except ValueError as exc:
             bad_err = str(exc)
 
-        # 2. Valid asymmetric lengths converge to min=5 and exchange activations over real Gloo PP.
         ok_ids, ok_kwargs = _make_inputs(
             {
                 0: {"key": torch.zeros(8, 2, 4), "value": torch.zeros(8, 2, 4)},

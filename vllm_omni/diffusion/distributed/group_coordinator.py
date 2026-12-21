@@ -550,7 +550,6 @@ class GroupCoordinator:
             group = self.cpu_group if tensor.is_cpu else self.device_group
             handle = torch.distributed.isend(tensor, dst=self.ranks[dst], group=group)
             if not tensor.is_cpu:
-                # Keep allocator from reusing this device buffer before the async send finishes.
                 tensor.record_stream(torch.accelerator.current_stream(tensor.device))
             handles.append(handle)
         return [_PendingSend(handles, tuple(buffers))] if nonblocking_metadata else handles

@@ -101,7 +101,6 @@ def test_last_stage_defers_non_terminal_result_until_device_event_without_blocki
         assert proc.drain_async_outputs(timeout=0) is False
         assert proc.result_mq.empty()
 
-        # Worker RPC loop accepts the next step while r0 waits on its device event.
         _rpc(proc, "r1")
         event1.record.assert_called_once()
         assert proc.result_mq.empty()
@@ -116,7 +115,6 @@ def test_last_stage_defers_non_terminal_result_until_device_event_without_blocki
         stream.synchronize.assert_not_called()
         assert proc.drain_async_outputs(timeout=1)
 
-        # Without an accelerator, non-terminal replies fall back to immediate delivery.
         worker_module.torch.accelerator.is_available.return_value = False
         _rpc(proc, "r2")
         reply2 = proc.result_mq.get_nowait()
@@ -272,8 +270,6 @@ def test_side_stream_materializes_small_device_tensors_before_queue_serializatio
 
 
 def test_empty_output_shm_round_trip_preserves_shape_and_dtype():
-    # Side-stream transport also materializes empty device tensor fields.
-    # POSIX SHM still requires a positive allocation size for their encoding.
     array = np.empty((0, 3), dtype=np.float32)
     handle = diffusion_ipc._array_to_shm(array)
     restored = diffusion_ipc._array_from_shm(handle)
@@ -374,7 +370,7 @@ def test_async_output_thread_binds_resolved_worker_device_before_stream_and_even
     monkeypatch, worker_device, expected_device, expect_bind, expect_query
 ):
     thread_state = threading.local()
-    thread_state.device_index = 2  # Main worker thread selected logical device 2.
+    thread_state.device_index = 2
     events: list[tuple[str, object]] = []
     query_calls = 0
 
@@ -404,8 +400,6 @@ def test_async_output_thread_binds_resolved_worker_device_before_stream_and_even
     step_event.synchronize.side_effect = lambda: events.append(("sync", getattr(thread_state, "device_index", 0)))
     fake_torch.Event.return_value = step_event
 
-    # Capture device on the main worker thread (as WorkerProc.__init__ does),
-    # then run _async_output_loop on a fresh child thread defaulting to index 0.
     proc._async_output_device = proc._resolve_async_output_device()
     _rpc(proc, "r0")
     proc._async_output_queue.put(None)

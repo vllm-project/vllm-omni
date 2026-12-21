@@ -3295,7 +3295,7 @@ class HunyuanImage3Text2ImagePipeline(DiffusionPipeline):
             return input_ids, 0
 
         # Sampled tokens can extend beyond the prefix actually computed by
-        # AR. Every local decoder layer must have KV for the prefix we remove.
+        # AR. Every decoder layer must have KV for the prefix we remove.
         local_error: Exception | None = None
         try:
             for _, layer in self.model.model.iter_local_decoder_layers():

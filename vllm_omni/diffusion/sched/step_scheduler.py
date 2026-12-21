@@ -144,7 +144,6 @@ class StepScheduler(BaseScheduler):
         if not self.step_pp_enabled:
             return super()._can_add_to_batch(state, selected_ids)
 
-        # Async PP can keep several independent batches resident.
         if not selected_ids:
             return self._mixfusion_compatible(state, selected_ids)
         key = self._request_states[selected_ids[0]].sampling_params_key
