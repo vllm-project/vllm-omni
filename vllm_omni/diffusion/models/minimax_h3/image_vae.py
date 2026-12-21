@@ -352,8 +352,53 @@ def _assemble_tiles(rows: list[list[torch.Tensor]], y_overlap: Sequence[int], x_
         return first
     if all(tile.shape == first.shape for row in rows for tile in row):
         th, tw = first.shape[-2:]
+        lead = first.shape[:-2]
         orig = torch.stack([tile for row in rows for tile in row]).view(ny, nx, *first.shape)
         grid = orig.clone()
+        # Uniform positive overlaps allow a single vectorized blend per axis
+        # and four direct slice writes instead of ny + nx loop iterations.
+        oy_uniform = min(th, y_overlap[0]) if ny > 1 and len(y_overlap) == ny - 1 else 0
+        ox_uniform = min(tw, x_overlap[0]) if nx > 1 and len(x_overlap) == nx - 1 else 0
+        if (
+            ny > 1
+            and nx > 1
+            and 0 < oy_uniform < th
+            and 0 < ox_uniform < tw
+            and all(min(th, o) == oy_uniform for o in y_overlap)
+            and all(min(tw, o) == ox_uniform for o in x_overlap)
+        ):
+            st_y, st_x = th - oy_uniform, tw - ox_uniform
+            py = torch.arange(oy_uniform, device=first.device, dtype=first.dtype).view(-1, 1)
+            grid[1:, :, ..., :oy_uniform, :] = orig[:-1, :, ..., st_y:, :] * (1 - py / oy_uniform) + orig[
+                1:, :, ..., :oy_uniform, :
+            ] * (py / oy_uniform)
+            px = (
+                py.squeeze(-1)
+                if ox_uniform == oy_uniform
+                else torch.arange(ox_uniform, device=first.device, dtype=first.dtype)
+            )
+            # Keep unblended left-neighbor semantics matching the loop path.
+            grid[:, 1:, ..., :, :ox_uniform] = orig[:, :-1, ..., :, st_x:] * (1 - px / ox_uniform) + grid[
+                :, 1:, ..., :, :ox_uniform
+            ] * (px / ox_uniform)
+            core_h, core_w = (ny - 1) * st_y, (nx - 1) * st_x
+            out = first.new_empty((*lead, core_h + th, core_w + tw))
+            n_lead = len(lead)
+            lead_dims = tuple(range(2, 2 + n_lead))
+            out[..., :core_h, :core_w] = (
+                grid[:-1, :-1, ..., :st_y, :st_x]
+                .permute(*lead_dims, 0, 2 + n_lead, 1, 3 + n_lead)
+                .reshape(*lead, core_h, core_w)
+            )
+            lead_dims_1 = tuple(range(1, 1 + n_lead))
+            out[..., :core_h, core_w:] = (
+                grid[:-1, -1, ..., :st_y, :].permute(*lead_dims_1, 0, 1 + n_lead, 2 + n_lead).reshape(*lead, core_h, tw)
+            )
+            out[..., core_h:, :core_w] = (
+                grid[-1, :-1, ..., :, :st_x].permute(*lead_dims_1, 1 + n_lead, 0, 2 + n_lead).reshape(*lead, th, core_w)
+            )
+            out[..., core_h:, core_w:] = grid[-1, -1]
+            return out
         # The release blends vertically before horizontally, each against the unblended neighbor.
         for i, raw_oy in enumerate(y_overlap, start=1):
             oy = min(th, raw_oy)
