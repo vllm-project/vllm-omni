@@ -60,9 +60,8 @@ def _agreed_hits(hits: list[_CacheHit | None]) -> list[bool]:
 
     from vllm_omni.diffusion.distributed.parallel_state import get_data_parallel_rank, get_world_group
 
-    # The multiproc executor issues the wave to the whole diffusion world.
-    # DLO may give different requests to different DP replicas, but weight
-    # collectives still require every replica to execute the same step pattern.
+    # Compare sources within each replica and align skip decisions across
+    # the world. A different source does not imply a different batch length.
     signatures = [None if hit is None else (hit.key_hash, hit.resume_step) for hit in hits]
     group = get_world_group().cpu_group
     votes: list[Any] = [None] * dist.get_world_size(group)
@@ -70,7 +69,11 @@ def _agreed_hits(hits: list[_CacheHit | None]) -> list[bool]:
     with torch.inference_mode(False):
         dist.all_gather_object(votes, (get_data_parallel_rank(), signatures), group=group)
     if any(len(batch) != len(hits) for _, batch in votes):
-        raise RuntimeError("Inter-request cache received inconsistent distributed batch sizes")
+        # Fused batches are broadcast to all ranks. Rank-local DLO AllGather
+        # and HSDP DP are rejected with this backend at configuration time.
+        # A full miss cannot make mismatched forward collectives safe.
+        sizes = [len(batch) for _, batch in votes]
+        raise RuntimeError(f"Inter-request cache received inconsistent distributed batch sizes by rank {sizes}")
 
     agreed = []
     for i in range(len(hits)):
@@ -154,10 +157,7 @@ class InterRequestCacheBackend(CacheBackend):
         self._clip_tokenizer = None
         self._clip_model = None
         self._clip_device = None
-        # CLIP sub-attributes are only fully populated inside _init_clip_encoder().
-        # Pre-initialize them here so that update_image_embedding / encode_image
-        # can safely short-circuit when CLIP is not configured (otherwise they
-        # would raise AttributeError on the never-set attributes).
+        # Image encoding requires full CLIP and is optional.
         self._full_clip_model = None
         self._clip_processor = None
         self._clip_image_processor = None
@@ -401,13 +401,12 @@ class InterRequestCacheBackend(CacheBackend):
         if image_tensor.dim() != 4 or image_tensor.shape[1] != 3:
             return None
         try:
-            from PIL import Image
+            from diffusers.image_processor import VaeImageProcessor
 
-            img = image_tensor[0].float().cpu()  # [3, H, W]
-            img = (img - img.min()) / (img.max() - img.min() + 1e-8)
-            img = (img * 255).clamp(0, 255).to(torch.uint8)
-            pil_image = Image.fromarray(img.permute(1, 2, 0).numpy())
-            inputs = self._clip_image_processor(images=[pil_image], return_tensors="pt")
+            # Match Qwen's postprocessing. Per-image min/max scaling changes
+            # the colors sent to CLIP and maps a white image to black.
+            images = VaeImageProcessor().postprocess(image_tensor[:1].float())
+            inputs = self._clip_image_processor(images=images, return_tensors="pt")
             with torch.no_grad():
                 feats = self._full_clip_model.get_image_features(**inputs)
             if hasattr(feats, "pooler_output"):
@@ -420,71 +419,6 @@ class InterRequestCacheBackend(CacheBackend):
         except Exception as e:
             logger.debug("encode_image_cpu failed: %s", e)
             return None
-
-    def _decode_latent_to_image(self, latent: torch.Tensor, height: int, width: int) -> torch.Tensor | None:
-        """Best-effort decode of a final latent to a pixel image [B, 3, H, W].
-
-        The t2i image-similarity penalty needs the *generated image*, but the
-        runner only hands us the pre-VAE latent. Decode via the pipeline's VAE
-        on its native device; on any failure return None (the entry then stays
-        in the text-only matching group — no penalty, but matching still works).
-        """
-        if self._pipeline is None:
-            return None
-        try:
-            decoded = None
-            decode = getattr(self._pipeline, "_decode_latents", None)
-            if decode is not None:
-                decoded = decode(latent.to(next(self._pipeline.vae.parameters()).device), height, width, "pt")
-            vae = getattr(self._pipeline, "vae", None)
-            if (decoded is None) and (vae is not None):
-                scale = getattr(getattr(vae, "config", None), "scaling_factor", None)
-                scaled = latent / scale if scale else latent
-                decoded = vae.decode(scaled.to(next(vae.parameters()).device)).sample
-            if decoded is None:
-                return None
-            if decoded.dim() == 4 and decoded.shape[1] != 3:
-                return None
-            return decoded.detach()
-        except Exception as e:
-            logger.debug("latent decode for image embedding failed: %s", e)
-            return None
-
-    def update_image_embedding(self, cache_key_hash: str | None, image_or_latent: torch.Tensor) -> None:
-        """Store the image embedding for a cache entry (t2i hybrid penalty).
-
-        Accepts either a pixel image [B, 3, H, W] or a final latent; latents
-        are decoded through the pipeline VAE first. Runs on the background
-        final-latent executor to keep decode off the request path.
-        """
-        if cache_key_hash is None:
-            return
-        if getattr(self, "_use_fgclip", False) or self._full_clip_model is None:
-            return
-        t = image_or_latent
-        is_pixel_image = t.dim() == 4 and t.shape[1] == 3
-        if is_pixel_image:
-            image = t
-        else:
-            # Latent: decode in the background so VAE cost stays off the
-            # request path; dimensions come from the stored cache key.
-            entry_key = self._cache_store._store.get(cache_key_hash)
-            h = entry_key.cache_key.height if entry_key is not None and entry_key.cache_key else None
-            w = entry_key.cache_key.width if entry_key is not None and entry_key.cache_key else None
-            if h is None or w is None:
-                return
-            image = self._decode_latent_to_image(t.detach().cpu(), h, w)
-            if image is None:
-                logger.debug("no image embedding for %s: latent decode unavailable", cache_key_hash[:8])
-                return
-
-        def _encode_and_store():
-            # Force CPU for image embedding to avoid NPU async issues in executor threads
-            image_emb = self._encode_image_cpu(image)
-            if image_emb is not None and self._cache_store.update_image_embedding(cache_key_hash, image_emb):
-                logger.debug("stored image embedding for %s", cache_key_hash[:8])
-
-        self._cache_store._embedding_executor.submit(_encode_and_store)
 
     def semantic_lookup(
         self, req: Any, target_device: torch.device | str | None = None, *, return_key_hash: bool = False
@@ -599,8 +533,24 @@ class InterRequestCacheBackend(CacheBackend):
             prompt = cache_key.prompt
             clip_emb = self.encode_prompt(prompt)
 
+        # Normal image outputs are already decoded. Never run another VAE
+        # pass for an explicit latent request or send device tensors to CLIP.
+        encode_rgb = (
+            self._use_t2i_penalty
+            and self._full_clip_model is not None
+            and clip_emb is not None
+            and metadata is None
+            and cache_key.output_type != "latent"
+            and latents.ndim == 4
+            and latents.shape[1] == 3
+        )
         stored = self._cache_store.put(
-            cache_key, latents, step_latents=step_latents, metadata=metadata, clip_embedding=clip_emb
+            cache_key,
+            latents,
+            step_latents=step_latents,
+            metadata=metadata,
+            clip_embedding=clip_emb,
+            image_encoder=self._encode_image_cpu if encode_rgb else None,
         )
         return cache_key.to_hash() if stored else None
 
@@ -807,8 +757,6 @@ class InterRequestCacheBackend(CacheBackend):
                 cache_key_hash[:8] if cache_key_hash else "n/a",
                 steps_desc,
             )
-            if cache_key_hash is not None and metadata is None and hasattr(runner, "_update_cache_image_embedding"):
-                runner._update_cache_image_embedding(cache_key_hash, output.output)
         return outputs
 
     def merge_hit_outputs(self, outputs: list, hit_outputs: list) -> list:

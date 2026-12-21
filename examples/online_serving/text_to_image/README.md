@@ -22,6 +22,16 @@ vllm serve Qwen/Qwen-Image-2.1 --omni --port 8091
 !!! note
     If you encounter Out-of-Memory (OOM) issues or have limited GPU memory, you can enable VAE slicing and tiling to reduce memory usage, --vae-use-slicing --vae-use-tiling
 
+### Inter-request cache
+
+```bash
+vllm serve Qwen/Qwen-Image --omni --port 8091 --cache-backend inter_request
+```
+
+Send the same seeded request twice to `POST /v1/images/generations` to exercise exact replay.
+See the [Inter-Request Cache Guide](../../../docs/user_guide/diffusion/cache_acceleration/inter_request.md#online-serving)
+for a complete request.
+
 ### Start with Parameters
 
 Or use the startup script:
@@ -299,4 +309,4 @@ cat response.json | jq -r '.choices[0].message.content[0].image_url.url' | cut -
 | `run_curl_text_to_image.sh` | curl example                 |
 | `openai_chat_client.py`     | Python client                |
 | `gradio_demo.py`            | Gradio interactive interface |
-| `run_server_with_cache.py`  | Server with inter-request DiT cache reuse (see [Inter-Request Cache Guide](../../../docs/user_guide/diffusion/cache_acceleration/inter_request.md)) |
+| `run_server_with_cache.py`  | Local cache diagnostics only |

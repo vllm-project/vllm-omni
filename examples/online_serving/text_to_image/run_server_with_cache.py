@@ -2,17 +2,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
-"""
-Simple HTTP server wrapping Omni with inter-request cache support.
+"""Local inter-request cache diagnostics for Qwen-Image.
 
-This bypasses the vllm serve CLI to avoid version compatibility issues.
+For online serving, submit JSON to POST /v1/images/generations after starting
+    vllm serve Qwen/Qwen-Image --omni --cache-backend inter_request
 
-Usage:
-    ASCEND_RT_VISIBLE_DEVICES=0,1 python run_server_with_cache.py
-
-Endpoints:
-    POST /v1/images/generations  - Generate image (with cache support)
-    GET  /health                  - Health check
+This single-threaded helper wraps Omni directly and has no authentication.
+For single-worker diagnostics, set INTER_REQUEST_SIM_STATS_PATH to a private
+snapshot file. Resetting that file leaves the worker's in-memory counters intact.
 """
 
 import argparse
@@ -20,6 +17,7 @@ import base64
 import io
 import json
 import logging
+import os
 import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
@@ -53,29 +51,30 @@ class CacheAwareHandler(BaseHTTPRequestHandler):
         if self.path == "/v1/images/generations":
             self._handle_generate()
         elif self.path == "/reset_similarity_stats":
-            self._handle_reset_similarity_stats()
+            self._handle_similarity_stats(reset=True)
         else:
             self._send_json(404, {"error": "not found"})
 
-    def _handle_similarity_stats(self):
-        try:
-            import json as _json
+    def _handle_similarity_stats(self, *, reset=False):
+        path = os.environ.get("INTER_REQUEST_SIM_STATS_PATH")
+        if not path:
+            self._send_json(404, {"error": "Set INTER_REQUEST_SIM_STATS_PATH to enable similarity snapshots"})
+            return
 
-            with open("/tmp/cache_sim_stats.json") as f:
-                stats = _json.load(f)
-            self._send_json(200, stats)
+        empty = {"final_sim": {"total_comparisons": 0}, "t2t_sim": {"total_comparisons": 0}}
+        try:
+            if reset:
+                with open(path, "w") as f:
+                    json.dump(empty, f)
+                self._send_json(200, {"status": "ok", "scope": "snapshot"})
+                return
+            with open(path) as f:
+                self._send_json(200, json.load(f))
         except FileNotFoundError:
-            self._send_json(200, {"final_sim": {"total_comparisons": 0}, "t2t_sim": {"total_comparisons": 0}})
-        except Exception as e:
-            self._send_json(500, {"error": str(e)})
-
-    def _handle_reset_similarity_stats(self):
-        try:
-            import json as _json
-
-            with open("/tmp/cache_sim_stats.json", "w") as f:
-                _json.dump({"final_sim": {"total_comparisons": 0}, "t2t_sim": {"total_comparisons": 0}}, f)
-            self._send_json(200, {"status": "ok"})
+            if reset:
+                self._send_json(500, {"error": "Snapshot directory does not exist"})
+            else:
+                self._send_json(200, empty)
         except Exception as e:
             self._send_json(500, {"error": str(e)})
 
@@ -154,10 +153,10 @@ class CacheAwareHandler(BaseHTTPRequestHandler):
 def main():
     global omni, SAMPLING_PARAMS_CLS
 
-    parser = argparse.ArgumentParser()
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--model", default="Qwen/Qwen-Image")
     parser.add_argument("--port", type=int, default=8091)
-    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--host", default="127.0.0.1", help="Loopback address for local diagnostics")
     parser.add_argument("--cache-backend", default="inter_request")
     parser.add_argument("--persistent-cache-dir", default=None)
     parser.add_argument(
@@ -192,9 +191,12 @@ def main():
         "--residual-diff-threshold", type=float, default=0.24, help="cache_dit: residual difference threshold"
     )
     args = parser.parse_args()
+    if args.host not in ("127.0.0.1", "localhost"):
+        logger.warning("Keep this unauthenticated helper on loopback. Use vllm serve --omni for online serving.")
 
     from vllm_omni import Omni
     from vllm_omni.inputs.data import OmniDiffusionSamplingParams
+    from vllm_omni.platforms import current_omni_platform
 
     SAMPLING_PARAMS_CLS = OmniDiffusionSamplingParams
 
@@ -227,17 +229,20 @@ def main():
     logger.info("  Cache backend: %s", args.cache_backend)
     logger.info("  Persistent cache dir: %s", args.persistent_cache_dir)
 
+    # Keep the NPU runtime's SIGINT handler out of the HTTP process even on one device.
+    single_npu = args.tensor_parallel_size == 1 and current_omni_platform.is_npu()
     omni = Omni(
         model=args.model,
         cache_backend=args.cache_backend,
         cache_config=cache_config,
         tensor_parallel_size=args.tensor_parallel_size,
+        distributed_executor_backend="mp" if single_npu else None,
         init_timeout=3600,
         enable_cache_dit_summary=True,
     )
 
     server = HTTPServer((args.host, args.port), CacheAwareHandler)
-    logger.info("Server listening on %s:%d", args.host, args.port)
+    logger.info("Cache diagnostics listening on %s:%d", args.host, args.port)
     logger.info("POST /v1/images/generations - Generate image")
     logger.info("GET  /health - Health check")
     try:

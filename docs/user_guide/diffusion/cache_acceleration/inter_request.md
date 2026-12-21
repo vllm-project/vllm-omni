@@ -40,6 +40,10 @@ schedule follow their normal forward path. Pipelines without a denoising-step
 hook also follow their normal forward path. Pipelines with a registration hook but
 without a supported resume loop can replay exact hits.
 
+The engine rejects this backend with `hsdp_data_parallel` or DLO AllGather
+across data-parallel ranks. With DLO and multiple data-parallel ranks, use
+rank-local weight transfer.
+
 The standard Qwen-Image deterministic Euler loop supports semantic resume.
 Wan2.2 full-pipeline text-to-video supports semantic resume with its Euler solver.
 The default Wan UniPC solver needs its previous model predictions and timestep history.
@@ -61,9 +65,13 @@ identical seeded request can still replay the completed video.
    pipeline supports resume and similarity exceeds the threshold, the cached entry's per-step latents are used
    to **resume** denoising from an intermediate step rather than starting from scratch.
 
-3. **Hybrid similarity**: When image embeddings are available, the semantic score combines
-   text-to-text similarity with a sigmoid penalty based on text-to-image similarity, improving
-   match precision. This can be disabled with `inter_request_use_t2i_penalty=False`.
+3. **Hybrid similarity** combines text similarity with a sigmoid penalty based on
+   text-to-image similarity. With `inter_request_use_t2i_penalty=True` and a full CLIP
+   model, a background worker encodes the cached CPU copy of an already decoded
+   RGB image. This requires no extra VAE decode. Semantic matching uses text alone
+   for explicit latent outputs, videos, and models without an image encoder.
+   It also uses text alone while encoding is pending or if both workers are busy
+   when an image is stored.
 
 ---
 
@@ -135,11 +143,52 @@ python3 examples/offline_inference/text_to_image/text_to_image.py \
 
 ### Online Serving
 
+Start one model at a time with `vllm serve --omni`. Run the corresponding `curl`
+command twice in another terminal to exercise exact replay. Keep the prompt,
+seed and sampling parameters identical and send both requests to the same replica.
+Check the worker log for `Inter-request cache HIT` on the second request.
+
+#### Images
+
 ```bash
-vllm serve Qwen/Qwen-Image --omni \
-    --cache-backend inter_request \
+vllm serve Qwen/Qwen-Image --omni --port 8091 --cache-backend inter_request
+```
+
+```bash
+curl -fsS http://127.0.0.1:8091/v1/images/generations \
+    -H 'Content-Type: application/json' \
+    -d '{"prompt":"A cup of coffee on a table","size":"512x512","seed":42}' \
+    -o image.json
+```
+
+#### Videos
+
+```bash
+vllm serve Wan-AI/Wan2.2-T2V-A14B-Diffusers --omni --port 8091 --cache-backend inter_request
+```
+
+Send multipart form data to `POST /v1/videos/sync` to receive MP4 bytes directly.
+Use `POST /v1/videos` with the same fields for an asynchronous job.
+
+```bash
+curl -fsS http://127.0.0.1:8091/v1/videos/sync \
+    -F 'prompt=A sailboat crossing a lake' -F 'size=832x480' \
+    -F 'num_frames=81' -F 'seed=42' -o video.mp4
+```
+
+#### Optional cache settings
+
+Both servers accept JSON via `--cache-config`. For example, to enable semantic
+matching for Qwen-Image, point the server to a local CLIP checkpoint.
+
+```bash
+vllm serve Qwen/Qwen-Image --omni --port 8091 --cache-backend inter_request \
     --cache-config '{"inter_request_clip_model_path": "/path/to/clip-vit-large-patch14", "inter_request_clip_threshold": 0.65}'
 ```
+
+The standalone `run_server_with_cache.py` and `run_server_with_cache_video.py`
+scripts are unauthenticated helpers for local diagnostics only. The JSON
+endpoint `/v1/videos/generations` is specific to the video helper.
 
 ---
 
@@ -163,6 +212,8 @@ All parameters use the `inter_request_` prefix in the `cache_config` dictionary:
 | `inter_request_max_stored_steps` | int | 0 | Max per-entry step latents stored (0 = all steps); semantic-hit resume is clamped to this |
 
 ### CLI Flags (example scripts)
+
+These shortcuts apply to the Python examples. For `vllm serve`, use the corresponding keys in `--cache-config`.
 
 | Flag | Maps to |
 | ------ | --------- |

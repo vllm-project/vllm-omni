@@ -2,17 +2,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
-"""
-HTTP server for text-to-video generation with inter-request cache support.
+"""Local inter-request cache diagnostics for Wan2.2.
 
-Supports Wan2.2 and other T2V models. Returns base64-encoded MP4.
+For online serving, submit form data to POST /v1/videos or /v1/videos/sync after starting
+    vllm serve Wan-AI/Wan2.2-T2V-A14B-Diffusers --omni --cache-backend inter_request
 
-Usage:
-    ASCEND_RT_VISIBLE_DEVICES=0,1,2,3 python3 run_server_with_cache_video.py
-
-Endpoints:
-    POST /v1/videos/generations  - Generate video (with cache support)
-    GET  /health                 - Health check
+This single-threaded helper wraps Omni directly and has no authentication.
+Its custom POST /v1/videos/generations accepts JSON and returns base64-encoded MP4.
 """
 
 import argparse
@@ -201,10 +197,10 @@ class VideoCacheHandler(BaseHTTPRequestHandler):
 def main():
     global omni, SAMPLING_PARAMS_CLS
 
-    parser = argparse.ArgumentParser()
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--model", default="Wan-AI/Wan2.2-T2V-A14B-Diffusers")
     parser.add_argument("--port", type=int, default=8091)
-    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--host", default="127.0.0.1", help="Loopback address for local diagnostics")
     parser.add_argument("--cache-backend", default="inter_request")
     parser.add_argument("--persistent-cache-dir", default=None)
     parser.add_argument(
@@ -236,9 +232,12 @@ def main():
     parser.add_argument("--max-warmup-steps", type=int, default=4)
     parser.add_argument("--residual-diff-threshold", type=float, default=0.24)
     args = parser.parse_args()
+    if args.host not in ("127.0.0.1", "localhost"):
+        logger.warning("Keep this unauthenticated helper on loopback. Use vllm serve --omni for online serving.")
 
     from vllm_omni import Omni
     from vllm_omni.inputs.data import OmniDiffusionSamplingParams
+    from vllm_omni.platforms import current_omni_platform
 
     SAMPLING_PARAMS_CLS = OmniDiffusionSamplingParams
 
@@ -270,17 +269,20 @@ def main():
     logger.info("  Cache backend: %s", args.cache_backend)
     logger.info("  Persistent cache dir: %s", args.persistent_cache_dir)
 
+    # Keep the NPU runtime's SIGINT handler out of the HTTP process even on one device.
+    single_npu = args.tensor_parallel_size == 1 and current_omni_platform.is_npu()
     omni = Omni(
         model=args.model,
         cache_backend=args.cache_backend,
         cache_config=cache_config,
         tensor_parallel_size=args.tensor_parallel_size,
+        distributed_executor_backend="mp" if single_npu else None,
         init_timeout=3600,
         enable_cache_dit_summary=True,
     )
 
     server = HTTPServer((args.host, args.port), VideoCacheHandler)
-    logger.info("Server listening on %s:%d", args.host, args.port)
+    logger.info("Cache diagnostics listening on %s:%d", args.host, args.port)
     logger.info("POST /v1/videos/generations - Generate video")
     logger.info("GET  /health - Health check")
     try:

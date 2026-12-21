@@ -10,7 +10,9 @@ import os
 import tempfile
 import threading
 import time
+import weakref
 from collections import OrderedDict, deque
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from dataclasses import asdict, dataclass, fields
@@ -148,6 +150,7 @@ class DiTCacheStore:
         self._tier_slots = threading.BoundedSemaphore(2)
         self._closed = False
         self._embedding_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="cache-embedding")
+        self._embedding_slots = threading.BoundedSemaphore(2)
 
         # Max number of step latents to store (0 = all steps).
         # Limits per-entry size; semantic-hit resume beyond this is clamped.
@@ -326,6 +329,8 @@ class DiTCacheStore:
         step_latents: list[StepLatentData] | None = None,
         metadata: dict[str, Any] | None = None,
         clip_embedding: torch.Tensor | None = None,
+        *,
+        image_encoder: Callable[[torch.Tensor], torch.Tensor | None] | None = None,
     ) -> bool:
         key_hash = key.to_hash()
         stored_steps = step_latents
@@ -359,7 +364,27 @@ class DiTCacheStore:
                 # Submit under the index lock to preserve publication order.
                 # The job owns the snapshots even if the entry is evicted now.
                 self._tier_writer.submit(self._persist_tier, entry, final, steps)
+            # Reuse the CPU pixels without retaining evicted step tensors.
+            # Under load, keep text matching instead of queueing more images.
+            if image_encoder is not None and self._embedding_slots.acquire(blocking=False):
+                self._embedding_executor.submit(self._encode_image, weakref.ref(entry), final, image_encoder)
             return True
+
+    def _encode_image(
+        self,
+        entry_ref: weakref.ReferenceType[CacheEntry],
+        image: torch.Tensor,
+        encoder: Callable[[torch.Tensor], torch.Tensor | None],
+    ) -> None:
+        try:
+            embedding = encoder(image)
+            entry = entry_ref()
+            if embedding is not None and entry is not None:
+                self.update_image_embedding(entry.cache_key_hash, embedding, expected_entry=entry)
+        except Exception:
+            logger.debug("Failed to cache image embedding", exc_info=True)
+        finally:
+            self._embedding_slots.release()
 
     def _persist_tier(self, entry: CacheEntry, final: torch.Tensor, steps: list[StepLatentData] | None) -> None:
         key_hash = entry.cache_key_hash
@@ -487,10 +512,13 @@ class DiTCacheStore:
     # The runner allocates embedding matrices inside inference mode. The CLIP
     # callback runs on a different thread, where that mode is not inherited.
     @torch.inference_mode()
-    def update_image_embedding(self, key_hash: str, image_embedding: torch.Tensor) -> bool:
+    def update_image_embedding(
+        self, key_hash: str, image_embedding: torch.Tensor, *, expected_entry: CacheEntry | None = None
+    ) -> bool:
         with self._lock:
             entry = self._store.get(key_hash)
-            if entry is None:
+            # A later put can replace the same key while CLIP is running.
+            if entry is None or (expected_entry is not None and entry is not expected_entry):
                 return False
             img_emb = image_embedding.detach().clone().cpu()
             previous = entry.image_embedding
@@ -590,6 +618,7 @@ class DiTCacheStore:
                     text_row_idxs.append(row_idx)
 
             q_cpu = query_norm.cpu()  # [1, dim]
+            best_row = self._next_row
 
             # --- Hybrid group: sim = t2t * sigmoid_penalty(t2i) ---
             # Embeddings already L2-normalized at encode time (backend.py),
@@ -627,19 +656,18 @@ class DiTCacheStore:
                 self._all_t2t_sims.extend(t2t.tolist())
                 best_local = int(torch.argmax(sims).item())
                 top_sim = float(sims[best_local].item())
-                if top_sim > best_sim:
+                # argmax picks the first row within each group. Preserve that order across groups too.
+                text_row = text_row_idxs[best_local]
+                if top_sim > best_sim or (top_sim == best_sim and text_row < best_row):
                     best_sim = top_sim
-                    best_row = text_row_idxs[best_local]
+                    best_row = text_row
                     best_key_hash = self._row_keys[best_row]
                     best_t2t = float(t2t[best_local].item())
                     best_t2i = 0.0
                     best_penalty = 1.0
 
-            # Original loop initialized best_sim=0.0 and only updated on strictly
-            # greater values, so an all-negative result left best_key_hash=None.
-            # argmax can pick a negative winner; clamp to match original behavior
-            # (all-negative -> no match, consistent best_sim=0.0 in logs/stats).
-            if best_sim < 0.0:
+            # The original loop only accepted scores strictly greater than its initial 0.0.
+            if best_sim <= 0.0:
                 best_sim = 0.0
                 best_key_hash = None
                 best_t2t = 0.0

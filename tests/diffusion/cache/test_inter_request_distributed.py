@@ -29,6 +29,18 @@ from vllm_omni.diffusion.media import (
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 
+def _exercise_uneven_wave(backend, rank, device):
+    # Inject a malformed wave. Both ranks must reject it before mutating
+    # requests and remain able to participate in the next cache vote.
+    requests = [make_req(f"uneven-{i}", resume_from_step=2) for i in range(rank + 1)]
+    with (
+        torch.inference_mode(),
+        pytest.raises(RuntimeError, match=r"inconsistent distributed batch sizes by rank \[1, 2\]"),
+    ):
+        backend.short_circuit_requests(requests, target_device=device)
+    assert all(req.sampling_params.resume_from_step == 2 for req in requests)
+
+
 def _exercise_decisions(rank, device):
     def run_wave(requests, expected_hits, expected_steps):
         with torch.inference_mode():
@@ -57,6 +69,7 @@ def _exercise_decisions(rank, device):
     backend.enable(FakePipeline())
     final = torch.tensor([rank + 10.0])
     try:
+        _exercise_uneven_wave(backend, rank, device)
         # Mixed batch: both have one output, rank 0 alone has another.
         if rank == 0:
             backend.store(make_req("one rank"), final)
@@ -182,8 +195,8 @@ def _cpu_worker(rank, init_method):
             _exercise_decisions(rank, torch.device("cpu"))
             _exercise_disk_restart(rank, torch.device("cpu"))
 
-        # Independent DP replicas may each have a different exact-hit source.
-        # DLO still needs all replicas to take the same forward/skip path.
+        # Exercise vote semantics with distinct replica IDs, independently
+        # of the executor's supported offload configurations.
         with (
             patch.object(parallel_state, "get_world_group", return_value=world),
             patch.object(parallel_state, "get_data_parallel_rank", return_value=rank),
@@ -191,6 +204,7 @@ def _cpu_worker(rank, init_method):
             backend = InterRequestCacheBackend(DiffusionCacheConfig())
             backend.enable(FakePipeline())
             try:
+                _exercise_uneven_wave(backend, rank, torch.device("cpu"))
                 req = make_req(prompt=f"replica-{rank}")
                 backend.store(req, torch.tensor([rank + 10.0]))
                 hits, remaining = backend.short_circuit_requests([req], target_device="cpu")

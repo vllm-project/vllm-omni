@@ -188,7 +188,10 @@ class TestParallelConfigPropagation:
         assert od.parallel_config.data_parallel_size == 4
         assert od.parallel_config.world_size == 4
 
-    @pytest.mark.parametrize("cache_backend", ["tea_cache", "cache_dit", "mag_cache", "step_cache"])
+    @pytest.mark.parametrize(
+        "cache_backend",
+        ["tea_cache", "cache_dit", "mag_cache", "step_cache", "inter_request", "inter_request+cache_dit"],
+    )
     def test_hsdp_data_parallel_rejects_rank_local_cache_backends(self, cache_backend):
         pc = DiffusionParallelConfig(use_hsdp=True, hsdp_data_parallel=True, hsdp_shard_size=4)
 

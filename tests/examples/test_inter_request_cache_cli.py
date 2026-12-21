@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
+import json
 import runpy
 import sys
 from pathlib import Path
@@ -71,6 +72,65 @@ def test_offline_cache_seed(example, backend, lora_backend, tmp_path, monkeypatc
         assert params.seed == (0 if example == "text_to_image" else None)
         assert params.generator.initial_seed() == 0
         assert params.generator.device.type == "cpu"
+
+
+@pytest.mark.parametrize(
+    ("script", "model"),
+    [
+        ("text_to_image/run_server_with_cache.py", "Qwen/Qwen-Image"),
+        ("text_to_video/run_server_with_cache_video.py", "Wan-AI/Wan2.2-T2V-A14B-Diffusers"),
+    ],
+)
+@pytest.mark.parametrize(("is_npu", "tp", "executor"), [(False, 1, None), (True, 1, "mp"), (True, 2, None)])
+def test_local_cache_diagnostics(script, model, is_npu, tp, executor, monkeypatch, capsys):
+    import vllm_omni
+    from vllm_omni.platforms import current_omni_platform
+
+    path = _EXAMPLES / "online_serving" / script
+    main = runpy.run_path(str(path))["main"]
+    monkeypatch.setattr(sys, "argv", [str(path), "--help"])
+    with pytest.raises(SystemExit) as exc:
+        main()
+    assert exc.value.code == 0
+    assert f"vllm serve {model} --omni --cache-backend inter_request" in capsys.readouterr().out
+
+    factory, server = Mock(), Mock()
+    monkeypatch.setattr(vllm_omni, "Omni", factory)
+    monkeypatch.setitem(main.__globals__, "HTTPServer", server)
+    monkeypatch.setattr(current_omni_platform, "is_npu", lambda: is_npu)
+    monkeypatch.setattr(sys, "argv", [str(path), "--tensor-parallel-size", str(tp)])
+    main()
+    assert factory.call_args.kwargs["model"] == model
+    assert factory.call_args.kwargs.get("distributed_executor_backend") == executor
+    assert server.call_args.args[0][0] == "127.0.0.1"
+
+
+def test_image_diagnostics_only_use_configured_snapshot(tmp_path, monkeypatch):
+    example = runpy.run_path(str(_EXAMPLES / "online_serving/text_to_image/run_server_with_cache.py"))
+    handler = object.__new__(example["CacheAwareHandler"])
+    handler._send_json = Mock()
+    monkeypatch.delenv("INTER_REQUEST_SIM_STATS_PATH", raising=False)
+    with monkeypatch.context() as patches:
+        open_file = Mock()
+        patches.setitem(handler.do_GET.__globals__, "open", open_file)
+        handler.path = "/similarity_stats"
+        handler.do_GET()
+        assert handler._send_json.call_args.args[0] == 404
+        handler.path = "/reset_similarity_stats"
+        handler.do_POST()
+        assert handler._send_json.call_args.args[0] == 404
+        open_file.assert_not_called()
+
+    snapshot = tmp_path / "stats.json"
+    monkeypatch.setenv("INTER_REQUEST_SIM_STATS_PATH", str(snapshot))
+    stats = {"final_sim": {"total_comparisons": 31}}
+    snapshot.write_text(json.dumps(stats))
+    handler.path = "/similarity_stats"
+    handler.do_GET()
+    handler._send_json.assert_called_with(200, stats)
+    handler.path = "/reset_similarity_stats"
+    handler.do_POST()
+    assert json.loads(snapshot.read_text())["final_sim"]["total_comparisons"] == 0
 
 
 @pytest.mark.parametrize(

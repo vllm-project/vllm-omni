@@ -960,15 +960,6 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
             return None
         return self.prompt_embed_cache.stats()
 
-    def _update_cache_image_embedding(self, cache_key_hash: str, image_tensor: torch.Tensor) -> None:
-        # Skip image embedding update for video (5D tensor [B,C,T,H,W])
-        if not hasattr(image_tensor, "dim") or image_tensor.dim() == 5:
-            return
-        try:
-            self.cache_backend.update_image_embedding(cache_key_hash, image_tensor)
-        except Exception as e:
-            logger.debug("Failed to update image embedding: %s", e)
-
     def _sample_peak_memory_mb(self) -> float:
         """Return peak reserved GPU memory for the current forward pass in MiB.
 

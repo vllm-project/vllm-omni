@@ -114,3 +114,30 @@ the baseline and first pass, then zero times during exact replay. This sample
 measures a 100% exact-hit workload. For these four requests, the baseline
 client time divided by the exact replay time was 104.14×. Mixed traffic and
 semantic hits have different execution paths.
+
+## Semantic search parity on CPU
+
+Run the deterministic boundary cases and the independent per-entry reference
+loop from the repository root.
+
+```bash
+python -m pytest -q tests/diffusion/cache/test_inter_request_semantic_parity.py
+```
+
+For a separate comparison on real CLIP embeddings, provide a local Safetensors
+file with floating-point matrices from the same CLIP checkpoint. Use `text`
+for 7,000 cached prompts, `queries` for held-out text queries and optionally
+`image` for one image per cached prompt in the same order. All matrices
+must have the same embedding width. For example, use the first 7,000 rows of
+the 7,975-prompt workload for the cache and the next 32 for queries.
+
+```bash
+python -m tests.diffusion.cache.test_inter_request_semantic_parity clip.safetensors --entries 7000
+```
+
+The check normalizes rows in FP32, uses a zero threshold to compare positive
+matches, and fails if the selected row, match type or returned tensor differs,
+or if the absolute score error reaches `1e-5`. It prints the maximum error.
+Record the checkpoint, prompt selection, file checksum and tested revision
+with each result. This checks retrieval correctness only. It does not measure
+generation latency or reproduce historical speedups.

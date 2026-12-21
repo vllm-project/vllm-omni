@@ -9,7 +9,9 @@ post_forward_store / merge_hit_outputs with fake requests and pipelines:
 - semantic-hit resume path (with a stubbed CLIP) sets resume_from_step
 """
 
+from threading import Event
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -152,6 +154,119 @@ class TestPostForwardStore:
         assert result is not None  # outputs returned unchanged
 
 
+class TestImageEmbedding:
+    @pytest.fixture
+    def clip_backend(self, backend, monkeypatch):
+        backend._clip_model = backend._full_clip_model = object()
+        monkeypatch.setattr(backend, "encode_prompt", lambda _: torch.tensor([1.0, 0.0]))
+        try:
+            yield backend
+        finally:
+            backend.shutdown()
+
+    def test_rgb_uses_cached_cpu_copy_for_hybrid_match(self, clip_backend, monkeypatch):
+        started, release = Event(), Event()
+        encoded = []
+        encode_image = clip_backend._encode_image_cpu
+        clip_backend._clip_image_processor = Mock(return_value={})
+        clip_backend._full_clip_model = Mock()
+        clip_backend._full_clip_model.get_image_features.return_value = torch.tensor([[0.0, 1.0]])
+
+        def encode(image):
+            started.set()
+            if release.wait(5):
+                encoded.append(image)
+                return encode_image(image)
+            return None
+
+        monkeypatch.setattr(clip_backend, "_encode_image_cpu", encode)
+        pixels = torch.ones(1, 3, 4, 4)
+        try:
+            store_one(clip_backend, make_req(), pixels)
+            assert started.wait(2)
+            pixels.zero_()
+        finally:
+            release.set()
+        clip_backend.shutdown()
+        store = clip_backend.cache_store
+        entry = next(iter(store._store.values()))
+        assert len(encoded) == 1 and encoded[0] is entry.latents
+        assert encoded[0].device.type == "cpu" and torch.all(encoded[0] == 1)
+        image = clip_backend._clip_image_processor.call_args.kwargs["images"][0]
+        assert image.getpixel((0, 0)) == (255, 255, 255)
+        match = store.semantic_search(torch.tensor([1.0, 0.0]), threshold=0.1)
+        assert match[-1] == "hybrid"
+        assert match[2] == pytest.approx(torch.sigmoid(torch.tensor(-1.0)).item())
+
+    def test_busy_encoders_leave_next_entry_text_only(self, clip_backend, monkeypatch):
+        release = Event()
+
+        def encode(image):
+            release.wait(5)
+            return torch.tensor([1.0, 0.0])
+
+        monkeypatch.setattr(clip_backend, "_encode_image_cpu", encode)
+        try:
+            for seed in range(3):
+                store_one(clip_backend, make_req(seed=seed), torch.ones(1, 3, 2, 2))
+        finally:
+            release.set()
+        clip_backend.shutdown()
+        entries = list(clip_backend.cache_store._store.values())
+        assert [e.image_embedding is not None for e in entries] == [True, True, False]
+        assert all(e.clip_embedding is not None for e in entries)
+
+    @pytest.mark.parametrize(
+        ("output_type", "shape", "penalty"),
+        [
+            ("latent", (1, 16, 2, 2), True),
+            ("latent", (1, 3, 2, 2), True),
+            ("pt", (1, 4, 2, 2), True),
+            ("pt", (1, 3, 2, 2, 2), True),
+            ("pt", (1, 3, 2, 2), False),
+        ],
+    )
+    def test_skips_extra_decode_and_encoding(self, clip_backend, monkeypatch, output_type, shape, penalty):
+        from vllm_omni.diffusion.worker.diffusion_model_runner import DiffusionModelRunner
+
+        runner = object.__new__(DiffusionModelRunner)
+        runner.cache_backend = clip_backend
+        decode, encode = Mock(return_value=None), Mock(return_value=None)
+        monkeypatch.setattr(clip_backend._pipeline, "_decode_latents", decode, raising=False)
+        monkeypatch.setattr(clip_backend._pipeline, "vae", torch.nn.Linear(1, 1), raising=False)
+        monkeypatch.setattr(clip_backend, "_encode_image_cpu", encode)
+        clip_backend._use_t2i_penalty = penalty
+        req = make_req(output_type=output_type)
+        output = DiffusionOutput(output=torch.ones(shape))
+        clip_backend.post_forward_store([req], [output], None, runner)
+        clip_backend.shutdown()
+        decode.assert_not_called()
+        encode.assert_not_called()
+        assert torch.equal(clip_backend.lookup(req), output.output)
+
+    def test_late_image_cannot_update_replacement(self, clip_backend, monkeypatch):
+        started, release = Event(), Event()
+
+        def encode(image):
+            started.set()
+            release.wait(5)
+            return torch.tensor([1.0, 0.0])
+
+        monkeypatch.setattr(clip_backend, "_encode_image_cpu", encode)
+        try:
+            store_one(clip_backend, make_req(), torch.ones(1, 3, 2, 2))
+            assert started.wait(2)
+            original = next(iter(clip_backend.cache_store._store.values()))
+            clip_backend._full_clip_model = None
+            store_one(clip_backend, make_req(), torch.zeros(1, 3, 2, 2))
+        finally:
+            release.set()
+        clip_backend.shutdown()
+        entry = next(iter(clip_backend.cache_store._store.values()))
+        assert entry is not original and entry.image_embedding is None
+        assert torch.all(entry.latents == 0)
+
+
 class TestMergeHitOutputs:
     def test_merge_preserves_positions(self, backend):
         # Original batch had 3 requests: idx0/idx2 computed, idx1 was a hit.
@@ -276,8 +391,6 @@ class TestEnableGuards:
         return pipeline
 
     def test_tiled_vae_disables_backend(self, tiled_pipeline, monkeypatch):
-        from unittest.mock import Mock
-
         from vllm_omni.diffusion.worker.diffusion_model_runner import DiffusionModelRunner
 
         b = InterRequestCacheBackend(DiffusionCacheConfig())
@@ -299,8 +412,6 @@ class TestEnableGuards:
         shutdown.assert_called_once_with()
 
     def test_tiled_vae_preserves_composite_refresh(self, tiled_pipeline, monkeypatch):
-        from unittest.mock import Mock
-
         from vllm_omni.diffusion.cache.composite_backend import CompositeCacheBackend
         from vllm_omni.diffusion.worker.diffusion_model_runner import DiffusionModelRunner
 
