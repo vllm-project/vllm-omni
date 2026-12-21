@@ -84,3 +84,7 @@ table. An explicit empty sequence also replaces discovery. Otherwise
 `loader/catalog.py` follows the pipeline's discovery attributes or the legacy
 fallback order. `loader/test_declarations.py` checks alias handling, role
 selection and pipeline lifetime.
+
+`loader/test_declaration_fields.py` covers repeated blocks, unit patterns,
+shard coordinates and adapter targets. Declaration syntax applies on every
+rank. Checks that require a live subtree run only for populated components.
