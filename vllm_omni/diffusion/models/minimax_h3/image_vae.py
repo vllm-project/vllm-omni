@@ -43,6 +43,8 @@ _ENCODER_CH_MULT = (1, 2, 2, 4, 4, 8)
 _ENCODER_SPACE_DOWN = (2, 2, 2, 2, 1, 1)
 _ENCODER_TIME_DOWN = (1, 2, 2, 1, 1, 1)
 _ENCODER_RES_BLOCKS = 2
+_MAX_ROPE_CACHE_ENTRIES = 64
+_MAX_ROPE_CACHE_BYTES = 16 * 1024 * 1024
 
 
 # ---------------------------------------------------------------------------
@@ -278,6 +280,55 @@ class _ViT2dDecoder(nn.Module):
         self.proj_out = nn.Linear(dim, out_channels * self.patch_size**2)
         # Training-time masking token; part of the checkpoint, unused at inference.
         self.register_buffer("mask_token", torch.zeros(1, 1, dim))
+        self._rope_cache: dict[
+            tuple[int, int, int, torch.device, torch.dtype, torch.dtype],
+            tuple[torch.Tensor, torch.Tensor],
+        ] = {}
+        self._rope_cache_bytes = 0
+
+    def clear_rope_cache(self) -> None:
+        self._rope_cache.clear()
+        self._rope_cache_bytes = 0
+
+    def _apply(self, fn: Any, recurse: bool = True) -> Any:
+        self.clear_rope_cache()
+        return super()._apply(fn, recurse=recurse)
+
+    def _get_rope(
+        self,
+        height: int,
+        width: int,
+        extra_tokens: int,
+        device: torch.device,
+        ids_dtype: torch.dtype,
+        rope_dtype: torch.dtype,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        key = (height, width, extra_tokens, device, ids_dtype, rope_dtype)
+        use_cache = not torch.is_grad_enabled()
+        if use_cache:
+            cached = self._rope_cache.get(key)
+            if cached is not None:
+                return cached
+        ids = _token_ids_2d(height, width, device, ids_dtype)
+        if extra_tokens > 0:
+            ids = torch.cat([ids, ids.new_zeros(1, extra_tokens, 2)], dim=1)
+        cos, sin = self.pos_embed(ids)
+        rope = (cos.to(rope_dtype), sin.to(rope_dtype))
+        if use_cache:
+            entry_bytes = rope[0].numel() * rope[0].element_size() + rope[1].numel() * rope[1].element_size()
+            if entry_bytes <= _MAX_ROPE_CACHE_BYTES:
+                while self._rope_cache and (
+                    len(self._rope_cache) >= _MAX_ROPE_CACHE_ENTRIES
+                    or self._rope_cache_bytes + entry_bytes > _MAX_ROPE_CACHE_BYTES
+                ):
+                    old_key = next(iter(self._rope_cache))
+                    evicted = self._rope_cache.pop(old_key)
+                    self._rope_cache_bytes -= (
+                        evicted[0].numel() * evicted[0].element_size() + evicted[1].numel() * evicted[1].element_size()
+                    )
+                self._rope_cache[key] = rope
+                self._rope_cache_bytes += entry_bytes
+        return rope
 
     @staticmethod
     def _linear_no_autocast(linear: nn.Linear, x: torch.Tensor, out_dtype: torch.dtype) -> torch.Tensor:
@@ -292,13 +343,10 @@ class _ViT2dDecoder(nn.Module):
         num_patches = hidden.shape[1]
         suffix = [self.register_tokens.expand(batch, -1, -1), torch.zeros_like(hidden[:, :1])]
         hidden = torch.cat([hidden, *suffix], dim=1)
-        ids = _token_ids_2d(height, width, x.device, x.dtype)
-        ids = torch.cat([ids, ids.new_zeros(1, hidden.shape[1] - num_patches, 2)], dim=1)
         rope_dtype = (
             torch.get_autocast_dtype(x.device.type) if torch.is_autocast_enabled(x.device.type) else hidden.dtype
         )
-        cos, sin = self.pos_embed(ids)
-        rope = (cos.to(rope_dtype), sin.to(rope_dtype))
+        rope = self._get_rope(height, width, hidden.shape[1] - num_patches, x.device, x.dtype, rope_dtype)
         for block in self.transformer_blocks:
             hidden = block(hidden, rope)
         hidden = self.norm_out(hidden)
@@ -538,6 +586,8 @@ class MiniMaxH3ImageVAE(nn.Module):
                 for m in ropes:
                     m.restore_fp32_inv_freq()
                 self._decode_graphs = None
+                if module is self.decoder:
+                    self.decoder.clear_rope_cache()
 
     @torch.inference_mode()
     def decode_latent(self, latent: torch.Tensor, *, group: Any = None, use_cuda_graph: bool = False) -> torch.Tensor:
