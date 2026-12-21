@@ -53,11 +53,14 @@ from vllm_omni.diffusion.models.cosmos3.pipeline_cosmos3_multiview import (
     _resolve_multiview_frame_rate,
     _resolve_multiview_geometry,
     _resolve_multiview_num_frames,
+    _transports_uint8_frames,
     get_cosmos3_multiview_post_process_func,
     get_cosmos3_multiview_pre_process_func,
 )
 from vllm_omni.diffusion.models.cosmos3.transfer import as_bool, media_to_uint8_cthw, uint8_cthw_to_normalized_5d
 from vllm_omni.diffusion.models.cosmos3.utils import VIDEO_RES_SIZE_INFO
+from vllm_omni.diffusion.offloader.config import offload_enabled
+from vllm_omni.diffusion.postprocess.device_reduction import reduce_video_to_uint8_frames
 from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
 from vllm_omni.experimental.ar_diffusion.capability import (
     ARDiffusionCrossAttentionKVSpec,
@@ -67,6 +70,7 @@ from vllm_omni.experimental.ar_diffusion.capability import (
     ARDiffusionRequestRejectedError,
 )
 from vllm_omni.experimental.ar_diffusion.kv_cache.paged import compute_slot_mapping
+from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 from vllm_omni.model_extras.cosmos3 import (
     COSMOS3_MULTIVIEW_UNSUPPORTED_NEGATIVE_FIELDS,
     COSMOS3_TRANSFER_HINT_KEYS,
@@ -114,6 +118,17 @@ _SYSTEM_PROMPTS = {
     "av_joint_camera_lidar_transfer": COSMOS3_AV_JOINT_CAMERA_LIDAR_TRANSFER_SYSTEM_PROMPT,
 }
 _TICK_KEY = "ar_diffusion_tick"
+
+
+def _camera_frames(clip: torch.Tensor) -> torch.Tensor:
+    """Quantize one decoded camera, leaving the device OOM handler before retrying on CPU."""
+    try:
+        return reduce_video_to_uint8_frames(clip, preserve_input_dtype=True)
+    except torch.OutOfMemoryError:
+        if clip.device.type == "cpu":
+            raise
+        logger.warning_once("Sim-Auto ran out of device memory converting a camera. Retrying on CPU.")
+    return reduce_video_to_uint8_frames(clip.cpu(), preserve_input_dtype=True)
 
 
 def _lifecycle_flags(extra: Mapping[str, Any]) -> tuple[bool, bool]:
@@ -718,6 +733,7 @@ class Cosmos3NanoSimAutoPipeline(Cosmos3OmniDiffusersPipeline):
             views,
             resolution,
             aspect_ratio,
+            sampling_params=sp,
             return_latents=as_bool(extra.get("return_latents"), False),
         )
         self._end_rollout(session_id, close_session=close_session, bound=bound)
@@ -1253,9 +1269,22 @@ class Cosmos3NanoSimAutoPipeline(Cosmos3OmniDiffusersPipeline):
         resolution: str,
         aspect_ratio: str,
         *,
+        sampling_params: OmniDiffusionSamplingParams,
         return_latents: bool = False,
     ) -> tuple[dict[str, Any], dict[str, Any]]:
+        """Decode in camera order, copying RGB bytes only for callers that accept them."""
         assert state.rgb_target_latents is not None
+        uint8_frames = (
+            (sampling_params.extra_args or {}).get("preserve_uint8_video") is True
+            and self.od_config.video_output_transport.enable_device_postprocess
+            and self.od_config.parallel_config.world_size == 1
+            and not offload_enabled(self.od_config)
+            and lidar_request is None
+            and not return_latents
+            and not sampling_params.enable_frame_interpolation
+            and _transports_uint8_frames(self.od_config, sampling_params)
+        )
+        frame_dim = 1 if uint8_frames else 2
         num_views = state.num_views
         frames_per_view = state.rgb_target_latents.shape[2] // num_views
         decoded = None
@@ -1263,13 +1292,14 @@ class Cosmos3NanoSimAutoPipeline(Cosmos3OmniDiffusersPipeline):
             clip = self._decode_latents(
                 state.rgb_target_latents.narrow(2, view * frames_per_view, frames_per_view)
             ).clamp_(-1, 1)
+            if uint8_frames:
+                clip = _camera_frames(clip)
             if decoded is None:
-                decoded = torch.empty(
-                    (clip.shape[0], clip.shape[1], num_views * clip.shape[2], *clip.shape[3:]),
-                    dtype=clip.dtype,
-                    device="cpu",
-                )
-            decoded.narrow(2, view * clip.shape[2], clip.shape[2]).copy_(clip)
+                shape = list(clip.shape)
+                shape[frame_dim] *= num_views
+                decoded = torch.empty(shape, dtype=clip.dtype, device="cpu")
+            count = clip.shape[frame_dim]
+            decoded.narrow(frame_dim, view * count, count).copy_(clip)
             del clip
         assert decoded is not None
         payload: dict[str, Any] = {"video": decoded}

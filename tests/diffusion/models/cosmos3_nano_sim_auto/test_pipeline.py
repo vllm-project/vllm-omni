@@ -3,6 +3,7 @@
 """CPU regressions for the pipeline's geometry, plan cache, refresh, latent output, and session lifecycle boundaries."""
 
 import functools
+import sys
 from collections import OrderedDict
 from contextlib import nullcontext
 from types import SimpleNamespace
@@ -437,6 +438,132 @@ def test_dense_refresh_reads_previous_chunk_until_all_layers_finish() -> None:
         torch.testing.assert_close(actual[1], expected[1])
 
 
+def _decode_cameras(
+    params: OmniDiffusionSamplingParams,
+    *,
+    enabled: bool = True,
+    guardrails: bool = False,
+    world_size: int = 1,
+    offload: bool = False,
+    joint: bool = False,
+    latents: bool = False,
+):
+    config = SimpleNamespace(
+        video_output_transport=SimpleNamespace(enable_device_postprocess=enabled),
+        model_config={"guardrails": guardrails},
+        parallel_config=SimpleNamespace(world_size=world_size),
+        enable_cpu_offload=offload,
+    )
+    state = Cosmos3NanoSimAutoSessionState(
+        session_id="test",
+        cameras=("front", "rear"),
+        joint=joint,
+        fps=30.0,
+        num_frames=3,
+        height=2,
+        width=4,
+        rgb_target_latents=torch.linspace(-1.2, 1.2, 144).reshape(1, 3, 6, 2, 4).bfloat16(),
+    )
+    host = _PipelineHost(
+        od_config=config,
+        manifest=SimpleNamespace(frames_per_chunk=3, checkpoint_id="test"),
+        _decode_latents=lambda value: value,
+    )
+    payload, metadata = host._build_payload(
+        state, {} if joint else None, [], "480", "16,9", sampling_params=params, return_latents=latents
+    )
+    return {"payload": payload, "metadata": metadata}
+
+
+def test_camera_bytes_match_float_output_in_view_order(monkeypatch) -> None:
+    calls = []
+    reduce_frames = pipeline.reduce_video_to_uint8_frames
+
+    def convert(clip, **kwargs):
+        calls.append(clip.shape)
+        return reduce_frames(clip, **kwargs)
+
+    monkeypatch.setattr(pipeline, "reduce_video_to_uint8_frames", convert)
+    process = pipeline.get_cosmos3_nano_sim_auto_post_process_func(SimpleNamespace(model_config={"guardrails": False}))
+    params = OmniDiffusionSamplingParams()
+    baseline = process(_decode_cameras(params), sampling_params=params)
+    params.extra_args["preserve_uint8_video"] = True
+    output = _decode_cameras(params)
+    frames = output["payload"]["video"]
+    assert calls == [(1, 3, 3, 2, 4)] * 2
+    assert frames.shape == (1, 6, 2, 4, 3) and frames.dtype == torch.uint8
+    result = process(output, sampling_params=params)
+    assert result["metadata"] == baseline["metadata"]
+    expected = torch.from_numpy(baseline["payload"]["video"]).mul(255).round().byte()
+    actual = torch.from_numpy(result["payload"]["video"])
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    assert actual.data_ptr() == frames.data_ptr()
+
+
+@pytest.mark.parametrize(
+    ("request_args", "options"),
+    [
+        ({"extra_args": {}}, {}),
+        ({"extra_args": {"preserve_uint8_video": "false"}}, {}),
+        ({"output_type": "pt"}, {}),
+        ({"output_type": "pil"}, {}),
+        ({"output_type": "latent"}, {}),
+        ({"enable_frame_interpolation": True}, {}),
+        ({}, {"enabled": False}),
+        ({}, {"guardrails": True}),
+        ({}, {"world_size": 2}),
+        ({}, {"offload": True}),
+        ({}, {"joint": True}),
+        ({}, {"latents": True}),
+    ],
+)
+def test_camera_bytes_require_a_compatible_consumer(request_args, options) -> None:
+    args = {"extra_args": {"preserve_uint8_video": True}, **request_args}
+    frames = _decode_cameras(OmniDiffusionSamplingParams(**args), **options)["payload"]["video"]
+    assert frames.shape == (1, 3, 6, 2, 4) and frames.dtype == torch.bfloat16
+
+
+def test_camera_bytes_require_matching_metadata_and_numpy_without_guardrails() -> None:
+    params = OmniDiffusionSamplingParams(extra_args={"preserve_uint8_video": True})
+    output = _decode_cameras(params)
+    process = pipeline.get_cosmos3_nano_sim_auto_post_process_func(SimpleNamespace(model_config={"guardrails": False}))
+    with pytest.raises(ValueError, match="only NumPy"):
+        process(output, output_type="pt", sampling_params=params)
+    guarded = pipeline.get_cosmos3_nano_sim_auto_post_process_func(SimpleNamespace(model_config={"guardrails": True}))
+    with pytest.raises(ValueError, match="without guardrails"):
+        guarded(output, sampling_params=params)
+    output["metadata"]["multiview"]["frames_per_view"] += 1
+    with pytest.raises(ValueError, match="matching its metadata"):
+        process(output, sampling_params=params)
+
+
+@pytest.mark.parametrize(("device", "error"), [("cpu", torch.OutOfMemoryError), ("cuda", RuntimeError)])
+def test_camera_conversion_propagates_other_errors(monkeypatch, device, error) -> None:
+    def fail(*args, **kwargs):
+        raise error("conversion failed")
+
+    monkeypatch.setattr(pipeline, "reduce_video_to_uint8_frames", fail)
+    with pytest.raises(error, match="conversion failed"):
+        pipeline._camera_frames(SimpleNamespace(device=torch.device(device)))
+
+
+def test_camera_retry_releases_device_error_before_host_copy(monkeypatch) -> None:
+    def copy_to_host():
+        assert sys.exc_info()[1] is None
+        return torch.full((1, 3, 1, 2, 2), 5 / 256, dtype=torch.bfloat16)
+
+    clip = SimpleNamespace(device=torch.device("cuda"), cpu=copy_to_host)
+    reduce_frames = pipeline.reduce_video_to_uint8_frames
+
+    def convert(value, **kwargs):
+        if value is clip:
+            raise torch.OutOfMemoryError
+        return reduce_frames(value, **kwargs)
+
+    monkeypatch.setattr(pipeline, "reduce_video_to_uint8_frames", convert)
+    assert pipeline._camera_frames(clip).eq(129).all()
+
+
 @pytest.mark.parametrize("joint", [False, True])
 def test_latents_are_opt_in_and_reach_offline_output(monkeypatch, joint: bool) -> None:
     rgb = torch.arange(16, dtype=torch.bfloat16).reshape(1, 2, 2, 2, 2)
@@ -471,7 +598,14 @@ def test_latents_are_opt_in_and_reach_offline_output(monkeypatch, joint: bool) -
 
     def format_rollout(return_latents: bool):
         payload, metadata = pipeline.Cosmos3NanoSimAutoPipeline._build_payload(
-            host, state, {} if joint else None, [], "480", "16,9", return_latents=return_latents
+            host,
+            state,
+            {} if joint else None,
+            [],
+            "480",
+            "16,9",
+            sampling_params=request.sampling_params,
+            return_latents=return_latents,
         )
         output = DiffusionOutput(output={"payload": payload, "metadata": metadata})
         processed = process(output.output)
