@@ -132,17 +132,20 @@ def test_time_major_decodes_only_required_waveform_tail(history, frames, monkeyp
     samples = frames * decoder.total_upsample
     expected = stack(hidden)[..., -samples:]
     rows = []
-    conv = stack.blocks[-1][2][0][1]
-    original = type(conv).__call__
+    first_convs = {residuals[0][1] for _, _, residuals in stack.blocks}
+    conv_type = type(stack.conv_in)
+    original = conv_type.__call__
 
     def record(self, x, *args, **kwargs):
-        if self is conv:
+        if self in first_convs:
             rows.append(x.shape[1])
         return original(self, x, *args, **kwargs)
 
-    monkeypatch.setattr(type(conv), "__call__", record)
+    monkeypatch.setattr(conv_type, "__call__", record)
     actual = stack(hidden, output_samples=samples)
-    assert rows == [min((history + frames) * decoder.total_upsample, samples + 6 * (1 + 3 + 9) + 6)]
+    assert rows[-1] == min((history + frames) * decoder.total_upsample, samples + 6 * (1 + 3 + 9) + 6)
+    if (history, frames) == (12, 1):
+        assert rows == [133, 266, 747, 2004]
     scale = expected.abs().max()
     torch.testing.assert_close(actual / scale, expected / scale, rtol=1e-4, atol=1e-5)
 
