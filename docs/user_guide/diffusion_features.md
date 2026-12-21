@@ -38,6 +38,12 @@ Cache methods trade minimal quality for significant speedup. Quality loss is typ
 MiniMax-H3 decode latency. It preserves the video encoder and audio VAE but
 can change generated pixels. Enable it with `additional_config.lightvae_decoder_path`.
 
+#### MiniMax-H3 VAE Encoder Fast Path
+
+The [encoder fast path](diffusion/minimax_h3_vae_encoder_fast_path.md) speeds up
+the Ref2VA / I2VA reference encode on CUDA, ROCm and XPU. It is on by default in
+FP32; `VLLM_OMNI_H3_VAE_ENCODE_BF16=1` adds a faster, lossy bf16 encode.
+
 #### Experimental MiniMax-H3 Reference Isolation
 
 `--kv-isolate` changes MiniMax-H3's bidirectional attention: visual-reference
@@ -364,6 +370,7 @@ The Diffusion Acceleration navigation groups the remaining guides as follows:
 | Compilation | [Regional Compilation](diffusion/regional_compilation.md) |
 | Device graphs | [Denoise Step Graphs](diffusion/denoise_graph.md) |
 | VAE decode | [Wan VAE Decoder Fast Path](diffusion/vae_fast_path.md) |
+| VAE encode | [MiniMax-H3 VAE Encoder Fast Path](diffusion/minimax_h3_vae_encoder_fast_path.md) |
 | Video extension | [Frame Interpolation](diffusion/frame_interpolation.md) |
 | Startup | [Startup and Loading](diffusion/startup_and_loading.md) |
 | Adapters | [LoRA](diffusion/lora.md) |
