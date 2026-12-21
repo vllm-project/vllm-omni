@@ -860,21 +860,7 @@ class NemotronVoiceChatDuplexPlugin(DuplexModelPlugin):
                 "function_call_output tokenized to an empty response",
                 code="invalid_function_call_output",
             )
-        runtime = deepcopy(dict(current))
-        # The acknowledgement describes waiting for this result. Remove only
-        # this call's acknowledgement; another still-pending call must keep its
-        # on-hold speech.
-        outstanding = runtime.get("nvc_outstanding_tool_calls")
-        calls = [call for call in outstanding if isinstance(call, str)] if isinstance(outstanding, list) else []
-        runtime["nvc_outstanding_tool_calls"] = [call for call in calls if call != call_id]
-        batches = runtime.get("nvc_tool_ack_batches")
-        if isinstance(batches, list):
-            runtime["nvc_tool_ack_batches"] = [
-                batch for batch in batches if not (isinstance(batch, dict) and batch.get("call_id") == call_id)
-            ]
-        prior_batch = runtime.get("nvc_tool_ack_batch")
-        if isinstance(prior_batch, dict) and prior_batch.get("call_id") == call_id:
-            runtime.pop("nvc_tool_ack_batch", None)
+        runtime = self._retire_outstanding_call(current, call_id)
         generation = int(runtime.get("nvc_function_response_generation", 0)) + 1
         token_ids = [int(token_id) for token_id in response_token_ids]
         batches = runtime.get("nvc_function_response_batches")
