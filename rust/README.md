@@ -24,6 +24,11 @@ No GPU, model weights, PyO3 bindings or production configuration changes are req
 
 Replay and shadow validation leave Python in control. The optional extension builds separately from this workspace and the Python wheel. See the [engine orchestration](../docs/design/module/engine_orchestration.md) and [stage runtime](../docs/design/module/stage_runtime.md) contracts for the live behavior.
 
+The workspace lockfile covers the pure Rust crates and replay tools.
+The extension has its own Cargo workspace and lockfile under `python/` so
+the core checks can run without resolving PyO3 or a Python interpreter.
+When updating a shared crate, check both manifests with `--locked`.
+
 ## Try a recorded request
 
 With stable Rust and Cargo installed, run from this directory.
@@ -62,9 +67,10 @@ the Python source or running the live Python Coordinator test. Rust socket tests
 still require TCP loopback. The full suite also regenerates the
 reference in memory, checks the fixtures, and runs the opt-in ZMQ test explicitly. It separately regenerates the same seven scenarios using the parent checkout at HEAD. The comparison fails if the traced decisions change or the Python source files differ from their committed blobs.
 
-CI runs on pull requests touching the workspace or its workflow, and on matching
-pushes to `main`. After Python-only changes, use the manual workflow or run the
-suite locally to check for drift.
+Pull requests touching the Rust workspace or its workflow run pinned replay
+and the native checks. Changes confined to the monitored Python engine paths
+run the native checks without fetching a historical checkout. Matching pushes
+to `main` and manual runs still execute the full suite.
 
 ## Compare decisions during execution
 
