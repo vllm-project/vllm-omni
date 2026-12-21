@@ -181,7 +181,7 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
             )
         return pipeline
 
-    def close_weight_stack(self) -> None:
+    def close_weight_runtime(self) -> None:
         """Release sessions while the old pipeline and its KV pools are still available."""
         try:
             for session_id in tuple(self._sessions):
@@ -195,7 +195,7 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
             self._session_capacity = 0
             self._active_stepwise_request_id = None
             self._stepwise_chunk_started.clear()
-            super().close_weight_stack()
+            super().close_weight_runtime()
 
     def load_model(
         self,
