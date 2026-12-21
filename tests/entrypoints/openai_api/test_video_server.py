@@ -5113,6 +5113,62 @@ def test_ttl_expiration_removes_the_latents_of_expired_videos(
         test_client.portal.call(storage.stop)
 
 
+@pytest.mark.parametrize("failing", [".pending", ".pt", ".done"])
+def test_ttl_expiration_that_cannot_remove_the_latents_keeps_the_job_for_a_delete_retry(
+    test_client, monkeypatch, mocker: MockerFixture, tmp_path, failing
+):
+    _mock_encode_video_bytes(mocker)
+    handler = test_client.app.state.openai_serving_video
+    latents = tmp_path / "latents"
+    latents.mkdir()
+    _serve_latent_directory(handler._engine_client, latents)
+    storage = LocalStorageTTLManager(storage_path=str(tmp_path / "ttl"), ttl_seconds=60, sweep_interval_seconds=3600)
+    monkeypatch.setattr(api_server, "STORAGE_MANAGER", storage)
+    monkeypatch.setattr(video_generation_helpers, "STORAGE_MANAGER", storage)
+
+    async def start_storage():
+        await storage.start(on_expire=video_generation_helpers._video_expiry(handler))
+        await asyncio.sleep(0)
+
+    def continue_from(source):
+        data = {"prompt": "Continue.", "extra_params": json.dumps({"continue_from": source})}
+        return test_client.post("/v1/videos", data=data)
+
+    test_client.portal.call(start_storage)
+    try:
+        video_id = test_client.post("/v1/videos", data={"prompt": "A lighthouse at dusk."}).json()["id"]
+        _wait_for_status(test_client, video_id, VideoGenerationStatus.COMPLETED.value)
+        (latents / f"{video_id}.pt").write_bytes(b"latents")
+        unlink, blocked = Path.unlink, [latents.resolve() / f"{video_id}{failing}"]
+
+        def flaky_unlink(self, missing_ok=False):
+            if self in blocked:
+                raise PermissionError(f"cannot remove {self.name}")
+            unlink(self, missing_ok=missing_ok)
+
+        monkeypatch.setattr(Path, "unlink", flaky_unlink)
+        old_mtime = time.time() - 70
+        os.utime(storage.get_full_file_path(video_id), (old_mtime, old_mtime))
+        assert test_client.portal.call(storage._sweep_once, time.time() - 60) == 1
+
+        left = ".done" if failing == ".done" else ".pt"
+        assert [path.name for path in latents.iterdir()] == [f"{video_id}{left}"]
+        response = continue_from(video_id)
+        assert response.status_code == 400 and "is unknown or has not completed" in response.text
+        job = test_client.get(f"/v1/videos/{video_id}").json()
+        assert job["status"] == VideoGenerationStatus.FAILED.value and "Delete it to retry" in job["error"]["message"]
+        blocked.clear()
+        response = test_client.delete(f"/v1/videos/{video_id}")
+        assert response.status_code == 200 and response.json()["deleted"] is True
+        assert list(latents.iterdir()) == []
+        response = continue_from(video_id)
+        assert response.status_code == 400 and "is unknown or has not completed" in response.text
+        assert test_client.delete(f"/v1/videos/{video_id}").status_code == 404
+        assert asyncio.run(api_server.VIDEO_STORE.list_values()) == []
+    finally:
+        test_client.portal.call(storage.stop)
+
+
 @pytest.mark.parametrize("outcome", ["failed", "in_flight"])
 def test_failed_and_deleted_jobs_remove_the_latents_they_wrote(test_client, mocker: MockerFixture, tmp_path, outcome):
     engine = test_client.app.state.openai_serving_video._engine_client
@@ -5240,6 +5296,69 @@ def test_a_late_latent_writer_leaves_no_file_after_delete(
     data = {"prompt": "Continue.", "extra_params": json.dumps({"continue_from": video_id})}
     response = test_client.post("/v1/videos", data=data)
     assert response.status_code == 400 and "is unknown or has not completed" in response.text
+    assert asyncio.run(api_server.VIDEO_STORE.list_values()) == []
+
+
+@pytest.mark.parametrize("after", [1, 2], ids=["after_the_first_unlink", "after_the_second_unlink"])
+def test_a_writer_that_publishes_between_the_deleters_unlinks_leaves_no_file(tmp_path, monkeypatch, after):
+    latents = tmp_path / "latents"
+    latents.mkdir()
+    (latents / "a.pending").touch()
+    worker = LatentClipCache(capacity=4, directory=latents)
+    handler = SimpleNamespace(supports_latent_continuation=True, latent_cache_dir=latents)
+    clip = CachedClip(torch.zeros(1, 24, 1, 2, 2), torch.zeros(2, 32, 1), start_frame=0, num_frames=1)
+    unlink, calls = Path.unlink, []
+
+    def unlink_then_publish(self, missing_ok=False):
+        unlink(self, missing_ok=missing_ok)
+        calls.append(self.name)
+        if len(calls) == after:
+            worker.put("a", clip)
+
+    monkeypatch.setattr(Path, "unlink", unlink_then_publish)
+    assert video_generation_helpers._forget_latent_source(handler, "a")
+    assert worker.get("a") is clip and list(latents.iterdir()) == []
+
+
+def test_a_cancel_waits_for_a_stalled_latent_reservation_and_leaves_no_file(
+    test_client, mocker: MockerFixture, monkeypatch, tmp_path
+):
+    engine = test_client.app.state.openai_serving_video._engine_client
+    latents = tmp_path / "latents"
+    latents.mkdir()
+    _serve_latent_directory(engine, latents)
+    touch, submit = Path.touch, video_generation_helpers._LATENT_FILES.submit
+    held, released, reserved = threading.Event(), threading.Event(), threading.Event()
+    submitted, generated = [], []
+
+    def stalled_touch(self, *args, **kwargs):
+        if self.suffix != ".pending":
+            return touch(self, *args, **kwargs)
+        held.set()
+        released.wait(30)
+        touch(self, *args, **kwargs)
+        reserved.set()
+
+    def submit_then_release(*args, **kwargs):
+        submitted.append(submit(*args, **kwargs))
+        if len(submitted) > 1:
+            released.set()
+        return submitted[-1]
+
+    async def generate_video_bytes(self, request, reference_id, **kwargs):
+        generated.append(reference_id)
+        await asyncio.Future()
+
+    monkeypatch.setattr(Path, "touch", stalled_touch)
+    monkeypatch.setattr(video_generation_helpers._LATENT_FILES, "submit", submit_then_release)
+    mocker.patch.object(OmniOpenAIServingVideo, "generate_video_bytes", generate_video_bytes)
+    video_id = test_client.post("/v1/videos", data={"prompt": "A lighthouse at dusk."}).json()["id"]
+    assert held.wait(30)
+    response = test_client.delete(f"/v1/videos/{video_id}")
+    released.set()
+    assert reserved.wait(30)
+    assert response.status_code == 200 and response.json()["deleted"] is True
+    assert generated == [] and list(latents.iterdir()) == []
     assert asyncio.run(api_server.VIDEO_STORE.list_values()) == []
 
 
