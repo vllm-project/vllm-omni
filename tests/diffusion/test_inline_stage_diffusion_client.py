@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import threading
+from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -63,6 +64,94 @@ def client(mock_engine):
 def test_inline_client_implements_shared_prompt_hook_protocol(client):
     assert client.prompt_transform_func is None
     assert client.prompt_expand_func is None
+
+
+@pytest.mark.asyncio
+async def test_inline_drain_aborts_only_the_owned_task(client, mock_engine):
+    waiting = asyncio.Event()
+
+    async def step_streaming(request):
+        waiting.set()
+        await asyncio.Future()
+        yield []
+
+    mock_engine.step_streaming = step_streaming
+    for rid in ("restore", "unrelated"):
+        await client.add_request_async(rid, "prompt", OmniDiffusionSamplingParams())
+    await asyncio.wait_for(waiting.wait(), 1)
+    restore, other = (client._tasks[rid] for rid in ("restore", "unrelated"))
+    mock_engine.abort.side_effect = lambda _: restore.cancel()
+    try:
+        await client.abort_and_drain_request("restore", timeout=1)
+        mock_engine.abort.assert_called_once_with("restore")
+        assert restore.cancelled() and not other.done()
+        assert set(client._tasks) == {"unrelated"}
+    finally:
+        for task in (restore, other):
+            task.cancel()
+        await asyncio.gather(restore, other, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["success", "rejected", "cancelled"])
+async def test_inline_restore_acks_staging_and_routes_owned_output(client, mock_engine, outcome):
+    entered, stage, resume, cleaned = (asyncio.Event() for _ in range(4))
+    snapshots = [{"saved": b"snapshot"}]
+    output = OmniRequestOutput.from_diffusion(request_id="saved", images=[])
+
+    @asynccontextmanager
+    async def restore(payload, *, policy_ref, max_bytes, timeout):
+        assert (payload, policy_ref, max_bytes, timeout) == (snapshots, "v2", 128, 3)
+        entered.set()
+        try:
+            await stage.wait()
+            if outcome == "rejected":
+                raise ValueError("policy mismatch")
+
+            async def stream():
+                await resume.wait()
+                yield [output]
+
+            yield stream()
+        finally:
+            cleaned.set()
+
+    mock_engine.restore_step_streaming = restore
+    control = asyncio.create_task(
+        client.restore_step_request_async("saved", snapshots, policy_ref="v2", max_bytes=128, timeout=3)
+    )
+    await asyncio.wait_for(entered.wait(), 1)
+    task = client._tasks["saved"]
+    try:
+        assert not control.done()
+        assert client.get_diffusion_output_nowait() is None
+        if outcome == "cancelled":
+            control.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await control
+        else:
+            stage.set()
+            if outcome == "rejected":
+                with pytest.raises(ValueError, match="policy mismatch"):
+                    await control
+            else:
+                await asyncio.wait_for(control, 1)
+                assert not task.done()
+                with pytest.raises(ValueError, match="already has an output task"):
+                    await client.restore_step_request_async(
+                        "saved", snapshots, policy_ref="v2", max_bytes=128, timeout=3
+                    )
+                resume.set()
+                await asyncio.wait_for(task, 1)
+        assert cleaned.is_set()
+        assert not client._tasks
+        assert client.get_diffusion_output_nowait() is (output if outcome == "success" else None)
+        assert client.get_diffusion_output_nowait() is None
+        mock_engine.step_streaming.assert_not_called()
+    finally:
+        stage.set()
+        resume.set()
+        await asyncio.gather(control, task, return_exceptions=True)
 
 
 @pytest.mark.asyncio
