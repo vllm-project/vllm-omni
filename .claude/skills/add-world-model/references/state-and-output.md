@@ -90,8 +90,9 @@ stable-frame counts per turn.
 
 Validate batch/channel/time layout, RGB order, value range, and final frame
 count. Compare complete float RGB before uint8/codec conversion for numerical
-quality. Same-latent one-shot versus streaming decode isolates decoder drift
-from generation drift.
+quality, and keep float-to-uint8 clamping and rounding versus truncation
+consistent between offline and streaming paths. Same-latent one-shot versus
+streaming decode isolates decoder drift from generation drift.
 
 ## Audio/video delivery
 

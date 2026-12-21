@@ -24,13 +24,14 @@ when the integration implements or advertises that capability.
 
 | Layer | Minimum meaningful evidence |
 | --- | --- |
-| CPU contracts | Real registry/pre/post resolution, explicit config precedence, public/model parameter propagation, early invalid-config failures. |
+| CPU contracts | Real registry/pre/post resolution, explicit config precedence, public/model parameter propagation, independent toggle isolation (changing placement leaves op dispatch and encoder unchanged), early invalid-config and unsupported-hardware failures in both offline and stepwise modes. |
 | Loader | Real tiny shards, duplicate/missing/unexpected/shape cases, actual loaded sets, released-index audit, constructed device/dtype. |
 | Reference | Independently constructed official and Omni models, short trajectory first, then boundary-crossing latents and complete float output. |
 | Offline/API | Actual public entry point, decoded returned media, correct controls and geometry. |
 | Continuation/streaming | Multiple chunks, updates, stable output, normal flush, complete metadata, per-chunk cadence. |
 | Lifecycle | A/B/A; interleaved sessions where supported; finish/abort/fault/reset followed by fresh generation; state inspected on each rank. |
 | Distribution/offload | Full-output error and memory for each advertised layout against the working baseline. |
+| Multi-hardware / fallback | Platform predicate coverage (CUDA/ROCm/MUSA/NPU), load/encode OOM fallback plus next-request recovery with fresh uncached input, and per-chip evidence without cross-chip substitution. |
 | A/V | First/tail content, buffered short chunks, tracks, timestamps, saved media, cancellation, real codec decoding. |
 | Graph/compile | Actual dispatch and replay, first/subsequent shapes, changed prompt/bucket, stable addresses, and recovery. |
 
@@ -48,7 +49,10 @@ frame count, and aggregation. Zero MSE yields infinite PSNR.
 Locate the first divergence through noise draws, prompt tokens/cropping,
 camera conditions, timestep/sigma, x0/re-noising precision, clean KV, and
 decode. An integer timestep label can repeat and is not a substitute for the
-reference sigma lookup.
+reference sigma lookup. Check that RNG device selection stays consistent across
+stages (for example, backbone and refiner) and across platforms, and explicitly
+disclose any backend arithmetic-precision shift (such as W8A16 versus W8A8)
+or float-to-uint8 rounding difference between offline and streaming outputs.
 
 Cross every state boundary touched by the change and inspect error versus
 chunk index plus the full temporal result. Finite tensors, expected shapes,
@@ -95,7 +99,14 @@ and Omni per-request cache clearing and warmup lifetimes.
 Report repetitions, raw samples, variation, and percentile method. Speedup is
 `baseline / candidate`; latency reduction is `1 - candidate / baseline`.
 With five samples, nearest-rank p95 is the maximum. Treat gains within
-observed baseline drift as preliminary evidence.
+observed baseline drift as preliminary evidence. When retaining or changing a
+process-global runtime setting (such as internal format, JIT compile, or cuDNN
+flags), pair an on/off A/B under identical conditions to prove necessity.
+
+Hardware qualification is chip-specific: do not substitute measurements or
+compatibility runs from one accelerator model or generation (for example,
+Ascend 910B2 versus 910B4 versus 950DT, or different GPU SM architectures) for
+another. Record untested chips explicitly as `not tested`.
 
 ## Contribution evidence
 

@@ -115,10 +115,18 @@ interfaces. Apply [state and output contracts](references/state-and-output.md)
 to define ownership, pending/committed state, reset, close, eviction, failure,
 and abort. Share the model math between request and stepwise execution.
 
-Trace every accepted public parameter into computation. Cover shared video
-fields as well as model-specific controls, and validate unsupported combinations
-before loading or submission. Enforce a mode required for correct output;
-documenting a known quality failure is insufficient execution validation.
+Trace every accepted public parameter and private `model_config` key into
+computation. Cover shared video fields as well as model-specific controls, and
+validate types, ranges, unsupported hardware, and incompatible combinations at
+construction across both offline and stepwise modes. Fail fast instead of
+silently ignoring an explicit accelerator flag, do not read an unvalidated
+stepwise knob during offline loading, and avoid splitting one concept (such as
+residency) into overlapping offline and stepwise keys. Enforce a mode required
+for correct output; documenting a known quality failure is insufficient
+execution validation. Keep RNG device selection (for example, CPU generator
+across both backbone and refiner), quantization/activation precision, and
+float-to-uint8 rounding consistent across platforms and execution modes unless
+an explicit opt-in or documented contract specifies otherwise.
 
 Exit with a correct short causal rollout and failure cleanup. Add long-rollout
 checks that cross the actual state boundaries in the next step.
@@ -126,8 +134,10 @@ checks that cross the actual state boundaries in the next step.
 ## Step 4: Wire requested entry points and features
 
 Reuse shared category examples, typed request protocols, deploy schemas, and
-existing output transport. Keep checkpoint names and model algorithms out of
-shared runners. For every requested mode, verify the effective engine and
+existing output transport. Keep checkpoint names, model class names, and model
+algorithms out of shared runners and HTTP entry points; declare endpoint or
+pipeline capability via metadata or interface attributes instead of checking a
+specific class name. For every requested mode, verify the effective engine and
 resolved `diffusion_model_runner_cls` separately, along with `step_execution`,
 `streaming_output`, and the returned payload. Current shipped AR deploys use
 the default `DiffusionEngine` with an explicit `ARDiffusionModelRunner` where
@@ -147,6 +157,27 @@ Treat approximate decoders, quantization, Cache-DiT, compile, and CUDA Graph
 as separate quality/performance paths. For teacher/student models, reuse the
 shared LoRA manager and verify adapter layout, alpha/r scaling, graph addresses,
 weight-bank switching, and exception restoration.
+
+Keep hardware adaptation and configuration boundaries clean as platforms grow:
+
+- Make component device placement, operator dispatch, process-global runtime
+  settings, and output encoding independent decisions. Never gate unrelated
+  layers behind one accelerator-specific boolean switch or expose
+  chip-model-specific user flags when a platform-agnostic option (such as
+  `<component>_device`) fits.
+- Keep all submodules of the same model (for example, dense backbone, MoE
+  backbone, and refiner) on a consistent attention and operator dispatch path.
+  Route platform checks and memory probing through `current_omni_platform`
+  instead of raw `device.type == "cuda"` or `is_cuda` (which also match ROCm)
+  or GPU-only guards that exclude NPU/XPU from residency checks.
+- Isolate vendor-specific fused kernels behind platform modules (such as
+  `vllm_omni/platforms/<platform>/models/` or per-vendor layer overrides with a
+  pure-PyTorch fallback) rather than scattering chip-model checks across model
+  layers or using mutable `weight.dtype` as an implicit backend state machine.
+- Avoid toggling process-global runtime settings (such as
+  `allow_internal_format`, `jit_compile`, or `cudnn.flags`) on per-request hot
+  paths unless an on/off A/B proves necessity; document device-sync and
+  concurrency limits and keep offline and stepwise modes consistent.
 
 Exit with evidence for the requested entry points, including long-rollout
 boundaries, cancellation, and successful generation after release or failure.
@@ -168,8 +199,10 @@ Run changed-file pre-commit checks. Update the recipe, its index, supported
 models, and relevant feature guides. Keep raw experiments outside the source
 tree according to the project's artifact policy. Write PR evidence against
 the tested revision, including numerical metrics, generated clips, per-GPU
-memory, timing boundaries, repetitions, and baseline variation. Revalidate
-affected paths after a fix; keep earlier-revision results explicitly scoped.
+memory, timing boundaries, repetitions, and baseline variation. Keep hardware
+evidence chip-specific (do not substitute one accelerator model or generation
+for another, and mark untested chips `not tested`). Revalidate affected paths
+after a fix; keep earlier-revision results explicitly scoped.
 
 ## Definition of Done
 

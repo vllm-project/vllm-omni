@@ -20,6 +20,7 @@ dispatch, or cross-call decoder interface.
 | Deployments | `vllm_omni/deploy/`, `vllm_omni/config/pipeline_registry.py`. |
 | Cross-call VAE decode | `SupportsStreamingDecode` in `vllm_omni/diffusion/distributed/autoencoders/streaming_decode.py` defines the stateful decode contract. Tiling a single decode call is not cross-call streaming. |
 | Video and A/V delivery | `vllm_omni/entrypoints/openai/serving_video*.py`, `video_api_utils.py`, and the selected codec implementation. |
+| Platform adapters and device APIs | `vllm_omni/platforms/` (`current_omni_platform`, `platforms/<platform>/models/`, or per-vendor `<model>/layers/` overrides). |
 | Shared examples | `examples/offline_inference/{text_to_video,diffusion}/`, `examples/online_serving/streaming_video_generation/`. |
 
 Read the branch-local
@@ -37,7 +38,7 @@ rg -n 'SupportsARDiffusionPipeline|SupportsStepExecution|SupportsInteractionAppl
 rg -n 'ar_diffusion_kv_cache_spec|bind_ar_diffusion_state|close_ar_diffusion_session' vllm_omni
 rg -n 'prepare_encode|prepare_next_chunk|denoise_step|step_scheduler|post_decode' vllm_omni/diffusion/models
 rg -n 'model_owned_state_bytes_per_session|segmented|session_capacity' vllm_omni/experimental/ar_diffusion
-rg --files tests examples recipes | rg 'lingbot_world|abot_world|taomate_h3|hy_nomas'
+rg --files tests examples recipes | rg 'lingbot_world|abot_world|taomate_h3|hy_nomas|vidu_s3'
 ```
 
 ## Reuse contracts
@@ -53,6 +54,11 @@ rg --files tests examples recipes | rg 'lingbot_world|abot_world|taomate_h3|hy_n
   group creation or destruction.
 - Normalize native LoRA serialization into the existing manager when possible;
   keep model-specific layout and teacher/student policies in the model package.
+- Use `current_omni_platform` device and memory APIs instead of raw
+  `device.type == "cuda"` checks or GPU-only guards when probing residency or
+  dispatching backends; declare entry-point capabilities via metadata or
+  interface attributes rather than hardcoding model class names in shared
+  entry points.
 
 ## Test routing
 
