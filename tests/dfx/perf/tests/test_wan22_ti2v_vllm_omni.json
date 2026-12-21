@@ -5,7 +5,8 @@
       {
         "hardware_marks": {
           "res": {
-            "cuda": "H100"
+            "cuda": "H100",
+            "rocm": "MI325"
           },
           "num_cards": 1
         }
@@ -13,7 +14,7 @@
       "full_model",
       "diffusion"
     ],
-    "description": "GPU workload using the existing native pipeline: single H100, combined text-plus-image-to-video pipeline, concurrency 1, BF16 for DiT/text encoder/VAE, eager mode, no VAE tiling or CPU offload. Collect client latency and throughput without server profiling. Calibrate an H100 baseline from actual runs. Workload: 1280x704, 121 requested frames at 24 FPS, 50 steps, guidance 5.0 and flow shift 5.0, matching SGLang TI2V-5B model sampling defaults, not a verified GPU benchmark run. Execution and realized output frame count for this 121-frame workload remain to be validated.",
+    "description": "GPU workload using the existing native pipeline: single H100 or MI300, combined text-plus-image-to-video pipeline, concurrency 1, BF16 for DiT/text encoder/VAE, eager mode, no VAE tiling or CPU offload. Collect client latency and throughput without server profiling. Calibrate an H100 baseline from actual runs. Workload: 1280x704, 121 requested frames at 24 FPS, 50 steps, guidance 5.0 and flow shift 5.0, matching SGLang TI2V-5B model sampling defaults, not a verified GPU benchmark run. Execution and realized output frame count for this 121-frame workload remain to be validated.",
     "server_params": {
       "model": "Wan-AI/Wan2.2-TI2V-5B-Diffusers",
       "serve_args": {

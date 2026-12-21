@@ -737,12 +737,12 @@ def test_accuracy_and_perf_use_the_same_actual_device_topology(platform, cards):
     tests = json.loads((directory / "test_lingbot_world_realtime.json").read_text())
     if platform == "cuda":
         reference = tests[0]
-        tests = json.loads((directory / "test_lingbot_world_realtime_sp2_fast.json").read_text())
+        tests = [test for test in tests if test["test_name"].endswith("_usp2_fast_clean_kv")]
         (fast,) = tests
         assert fast["test_name"] != reference["test_name"]
         control = reference["benchmark_params"][0]
         candidate = fast["benchmark_params"][0]
-        assert "H100" in control["baseline"] and "baseline" not in candidate
+        assert control["baseline"]["H100"] != candidate["baseline"]["H100"]
         assert control["name"] != candidate["name"]
         assert f"recipe={candidate['name']}" in candidate["metadata"]
         assert reference["server_params"]["serve_args"]["deploy-config"] == STEPWISE_DEPLOY
@@ -783,3 +783,57 @@ def test_accuracy_and_perf_use_the_same_actual_device_topology(platform, cards):
     assert model["ar_diffusion_height"] == profile["height"] == params["realtime_video_height"] == 480
     assert model["ar_diffusion_width"] == profile["width"] == params["realtime_video_width"] == 832
     assert model.get("lingbot_sp_fast_path", False) is (platform == "cuda")
+
+
+@pytest.mark.parametrize(
+    ("key", "cards", "compares_limits"),
+    [("lingbot-npu-nightly-performance", 4, True), ("lingbot-npu-nightly-performance-a2-8npu", 8, False)],
+)
+def test_npu_nightly_perf_jobs_stage_only_the_eight_card_comparison(key, cards, compares_limits):
+    import shlex
+
+    import yaml
+
+    pipeline = yaml.safe_load((ROOT / ".buildkite/npu/test-npu-nightly.yml").read_text())
+    (step,) = [step for group in pipeline["steps"] for step in group.get("steps", []) if step.get("key") == key]
+    assert step["mirror_hardwares"] == f"a2b3_npu_{cards}"
+    assert step["artifact_paths"] == ["tests/dfx/perf/results/*.json"]
+    # Both jobs run the same perf config on the same image, so they watch the same sources.
+    assert step["source_file_dependencies"] == ["lingbot_world_perf", "ci_npu"]
+    assert step["depends_on"] == "image-build-a2"
+    assert not {"soft_fail", "continue_on_failure"} & step.keys()
+    assert not any(token in command for command in step["commands"] for token in ("set +e", "||", "; true"))
+    args = shlex.split(step["commands"][-1])
+    assert args[:4] == ["pytest", "-s", "-v", "tests/dfx/perf/scripts/run_benchmark.py"]
+    assert args[args.index("--test-config-file") + 1] == "tests/dfx/perf/tests/test_lingbot_world_realtime.json"
+    assert args[args.index("-m") + 1] == f"full_model and diffusion and npu and A2 and cards_{cards}"
+    assert ("--assert-baseline" in args) is compares_limits
+    assert "--require-baseline" not in args
+
+
+@pytest.mark.parametrize(
+    ("key", "cards", "selector"),
+    [
+        ("lingbot-cuda-nightly-performance", 2, "not clean_kv"),
+        ("lingbot-cuda-nightly-performance-2gpu-fast", 2, "usp2_fast_clean_kv"),
+        ("lingbot-cuda-nightly-performance-4gpu-fast", 4, "usp4_fast_clean_kv"),
+    ],
+)
+def test_cuda_nightly_perf_jobs_compare_limits_without_requiring_a_baseline(key, cards, selector):
+    """Every H100 LingBot perf job compares its limits; a missing baseline warns instead of failing."""
+    import shlex
+
+    import yaml
+
+    pipeline = yaml.safe_load((ROOT / ".buildkite/cuda/test-nightly.yml").read_text())
+    (step,) = [step for group in pipeline["steps"] for step in group.get("steps", []) if step.get("key") == key]
+    assert step["mirror_hardwares"] == f"h100_{cards}"
+    assert step["artifact_paths"] == ["tests/dfx/perf/results/*.json"]
+    assert not {"soft_fail", "continue_on_failure"} & step.keys()
+    args = shlex.split(step["commands"][-1])
+    assert args[:4] == ["pytest", "-s", "-v", "tests/dfx/perf/scripts/run_benchmark.py"]
+    assert args[args.index("--test-config-file") + 1] == "tests/dfx/perf/tests/test_lingbot_world_realtime.json"
+    assert args[args.index("-k") + 1] == selector
+    assert args[args.index("-m") + 1] == f"full_model and diffusion and cuda and H100 and cards_{cards}"
+    assert "--assert-baseline" in args
+    assert "--require-baseline" not in args
