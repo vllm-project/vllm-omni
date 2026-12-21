@@ -181,8 +181,11 @@ def test_fade_out_tail_ramps_last_20ms_and_preserves_prefix() -> None:
     ones = torch.ones(2230, dtype=torch.float32)
     envelope = s2mel_decoder_mod.fade_out_tail(ones, DEFAULT_SR)
     tail = envelope[-EXPECTED_FADE_SAMPLES_22K:]
+    quarter = EXPECTED_FADE_SAMPLES_22K // 4
     assert torch.isclose(tail[0], torch.tensor(1.0), atol=1e-6)
+    assert torch.isclose(tail[quarter], torch.tensor(0.8535534), atol=1e-5)
     assert torch.isclose(tail[EXPECTED_FADE_SAMPLES_22K // 2], torch.tensor(0.5), atol=1e-5)
+    assert torch.isclose(tail[3 * quarter], torch.tensor(0.1464466), atol=1e-5)
     assert torch.isclose(tail[-1], torch.tensor(0.0), atol=1e-6)
     assert torch.all(tail.diff() <= 1e-6)
 
