@@ -681,7 +681,7 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
                         def _drop_when_complete(
                             task: asyncio.Task,
                             session_id: str = session_id,
-                            owner: tuple[int, Any] = owner,
+                            owner: tuple[int, Any] | None = owner,
                         ) -> None:
                             if task.cancelled():
                                 return
