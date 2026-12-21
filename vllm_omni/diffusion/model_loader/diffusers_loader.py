@@ -12,7 +12,7 @@ import re
 import time
 from collections.abc import Callable, Generator, Iterable, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, TypedDict, cast
 
 import huggingface_hub
 import torch
@@ -80,6 +80,10 @@ if TYPE_CHECKING:
     from vllm_omni.distributed.weight_sharing.adapters import WeightSharingAdapter
     from vllm_omni.distributed.weight_sharing.backend import ImportedWeights
     from vllm_omni.distributed.weight_sharing.contracts import WeightSharingBackend
+
+
+class _PreplacedFinalizeKwargs(TypedDict, total=False):
+    preplaced_modules: Sequence[nn.Module]
 
 
 # download_gguf was removed from upstream vLLM (commit 6635279d8).
@@ -1059,6 +1063,7 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
 
                 host_weight_plan = self.host_weight_plan
                 preplaced_modules: tuple[nn.Module, ...] = ()
+                finalize_kwargs: _PreplacedFinalizeKwargs = {}
 
                 if host_weight_plan is not None:
                     stranded = _meta_components_outside_plan(
@@ -1115,18 +1120,13 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
                         ]
                         if ordinary_roots:
                             if preplaced_modules:
-                                self._process_weights_after_loading(
-                                    model,
-                                    post_load_device or target_device,
-                                    only_modules=frozenset(ordinary_roots),
-                                    preplaced_modules=preplaced_modules,
-                                )
-                            else:
-                                self._process_weights_after_loading(
-                                    model,
-                                    post_load_device or target_device,
-                                    only_modules=frozenset(ordinary_roots),
-                                )
+                                finalize_kwargs = {"preplaced_modules": preplaced_modules}
+                            self._process_weights_after_loading(
+                                model,
+                                post_load_device or target_device,
+                                only_modules=frozenset(ordinary_roots),
+                                **finalize_kwargs,
+                            )
                     else:
                         skipped_pipeline_load = True
                 else:
@@ -1168,13 +1168,12 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
                             self.load_weights(model)
                     self._maybe_fuse_distilled_lora(model)
                     if preplaced_modules:
-                        self._process_weights_after_loading(
-                            model,
-                            post_load_device or target_device,
-                            preplaced_modules=preplaced_modules,
-                        )
-                    else:
-                        self._process_weights_after_loading(model, post_load_device or target_device)
+                        finalize_kwargs = {"preplaced_modules": preplaced_modules}
+                    self._process_weights_after_loading(
+                        model,
+                        post_load_device or target_device,
+                        **finalize_kwargs,
+                    )
 
                 # A warm final-layout hit has already completed all
                 # byte-changing work through the restorer.  Shared runtime
