@@ -198,6 +198,10 @@
         "num_prompts": [20, 40, 80, 160],
         "max_concurrency": [1, 2, 4, 8],
         "num_warmups": 8,
+        "image_warmup_batches": [
+          ["A dog", "A red kite in the sky", "A lighthouse on a rocky island at sunrise under a clear blue sky"],
+          ["A cat", "A cat", "A cat"]
+        ],
         "random_input_len": 8,
         "random_output_len": 1,
         "percentile_metrics": "e2el",
