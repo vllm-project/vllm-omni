@@ -30,7 +30,6 @@ import uvloop
 import vllm.envs as envs
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile, WebSocket
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
-from PIL import Image
 from starlette.datastructures import State
 from starlette.types import ASGIApp, Receive, Scope, Send
 from vllm.engine.protocol import EngineClient
@@ -144,6 +143,7 @@ from vllm_omni.entrypoints.openai.images.helpers import (
     _build_hunyuan_edit_extra_args,
     _check_max_generated_image_size,
     _choose_output_format,
+    _ensure_pil_images,
     _extract_images_from_result,
     _extract_segmentation_instances,
     _generated_size_str,
@@ -153,6 +153,7 @@ from vllm_omni.entrypoints.openai.images.helpers import (
     _parse_json_list_form,
     _supports_segmentation,
     _update_if_not_none,
+    try_build_streaming_png_response,
 )
 from vllm_omni.entrypoints.openai.live.serving import init_live_app_state, serve_live_session
 from vllm_omni.entrypoints.openai.lora import _get_lora_from_json_str, _parse_lora_requests
@@ -2395,12 +2396,15 @@ def _image_json_response(response: Any) -> Any:
         import orjson
     except ImportError:
         return response
-    return Response(content=orjson.dumps(response.model_dump(mode="json")), media_type="application/json")
+    return Response(
+        content=orjson.dumps(response.model_dump(mode="json"), option=orjson.OPT_NON_STR_KEYS),
+        media_type="application/json",
+    )
 
 
 def _build_image_generation_response(
     *,
-    images: list[Image.Image],
+    images: list[Any],
     request: ImageGenerationRequest,
     stage_durations: Any,
     peak_memory_mb: Any,
@@ -2408,13 +2412,34 @@ def _build_image_generation_response(
 ) -> ImageGenerationResponse | StreamingResponse:
     """Encode generated images and apply the requested response format."""
     output_format = _choose_output_format(request.output_format or "png", None)
+    created = int(time.time())
+    size = _generated_size_str(images, request.size)
+    metrics = _build_image_response_metrics(
+        response_metrics=response_metrics,
+        stage_durations=stage_durations,
+        peak_memory_mb=peak_memory_mb,
+    )
+
+    streaming_response = try_build_streaming_png_response(
+        images=images,
+        output_format=output_format,
+        output_compression=request.output_compression,
+        response_format=request.response_format,
+        created=created,
+        size=size,
+        metrics=metrics,
+    )
+    if streaming_response is not None:
+        return streaming_response
+
+    pil_images = _ensure_pil_images(images)
     if request.response_format == ResponseFormat.FILE:
         return stream_image_file_response(
             [
                 encode_image_with_compression(
                     image, format=output_format, output_compression=request.output_compression
                 )
-                for image in images
+                for image in pil_images
             ],
             output_format,
         )
@@ -2426,19 +2451,14 @@ def _build_image_generation_response(
             ),
             revised_prompt=None,
         )
-        for image in images
+        for image in pil_images
     ]
     response_kwargs: dict[str, Any] = {
-        "created": int(time.time()),
+        "created": created,
         "data": image_data,
         "output_format": output_format,
-        "metrics": _build_image_response_metrics(
-            response_metrics=response_metrics,
-            stage_durations=stage_durations,
-            peak_memory_mb=peak_memory_mb,
-        ),
+        "metrics": metrics,
     }
-    size = _generated_size_str(images, request.size)
     if size is not None:
         response_kwargs["size"] = size
     return ImageGenerationResponse(**response_kwargs)
@@ -2659,7 +2679,7 @@ async def generate_images(
             )
 
         # Extract images from result
-        images = _extract_images_from_result(result)
+        images = _extract_images_from_result(result, allow_uint8_array=True)
 
         logger.debug(f"Successfully generated {len(images)} image(s)")
 
@@ -2742,7 +2762,7 @@ async def edit_images(
     sys_type: str | None = Form(None),
     system_prompt: str | None = Form(None),
     return_stage_metrics: bool | None = Form(None),
-) -> ImageGenerationResponse:
+) -> ImageGenerationResponse | StreamingResponse:
     """
     OpenAI-compatible image edit endpoint.
     """
@@ -3007,7 +3027,7 @@ async def edit_images(
                 prompt=omni_prompt,
                 request_id=request_id,
             )
-            images = _extract_images_from_result(result)
+            images = _extract_images_from_result(result, allow_uint8_array=True)
             stage_durations = getattr(result, "stage_durations", None)
             peak_memory_mb = getattr(result, "peak_memory_mb", None)
             response_metrics = getattr(result, "metrics", None) if return_stage_metrics else None
@@ -3016,6 +3036,28 @@ async def edit_images(
             images = []
         logger.debug(f"Successfully generated {len(images)} image(s)")
 
+        created = int(time.time())
+        resolved_size = _generated_size_str(images, size_str)
+        metrics = _build_image_response_metrics(
+            response_metrics=response_metrics,
+            stage_durations=stage_durations,
+            peak_memory_mb=peak_memory_mb,
+        )
+
+        streaming_response = try_build_streaming_png_response(
+            images=images,
+            output_format=output_format,
+            output_compression=output_compression,
+            response_format=response_format,
+            created=created,
+            size=resolved_size,
+            cot_output=cot_output,
+            metrics=metrics,
+        )
+        if streaming_response is not None:
+            return streaming_response
+
+        pil_images = _ensure_pil_images(images)
         # Encode images to base64
         image_data = [
             ImageData(
@@ -3024,21 +3066,17 @@ async def edit_images(
                 ),
                 revised_prompt=None,
             )
-            for img in images
+            for img in pil_images
         ]
 
         return _image_json_response(
             ImageGenerationResponse(
-                created=int(time.time()),
+                created=created,
                 data=image_data,
                 output_format=output_format,
-                size=_generated_size_str(images, size_str),
+                size=resolved_size,
                 cot_output=cot_output,
-                metrics=_build_image_response_metrics(
-                    response_metrics=response_metrics,
-                    stage_durations=stage_durations,
-                    peak_memory_mb=peak_memory_mb,
-                ),
+                metrics=metrics,
             )
         )
 
