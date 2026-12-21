@@ -107,6 +107,13 @@ Cancellation of a retained model stream identifies the response owning its
 queued audio, even after generation completes. The Realtime projection clears
 that playback without emitting a second terminal for the completed response.
 
+The Realtime projection owns G.711 output resampling for each response.
+It retains filter history and sample phase across model audio deltas.
+Normal completion sends any pending output before the audio done event or
+a terminal listen that closes the response for clients.
+Cancellation, failure and output format or rate changes discard the pending
+samples from that stream.
+
 Deployment output capabilities are resolved after `configure_pipeline` using
 `deployment_capabilities`. A topology consisting of one final text stage
 advertises text output only and no playback ACK, audio truncation, or stage
