@@ -275,6 +275,41 @@ def test_prepare_reference_videos_splits_workers_and_matches_transcode(sources, 
     assert _ffmpeg_children() == []
 
 
+def test_ffmpeg_reader_preserves_selected_frames(tmp_path):
+    # This reader is also used on releases outside the direct decode allowlist.
+    if shutil.which("ffmpeg") is None:
+        pytest.skip("ffmpeg is required")
+    path = str(tmp_path / "frames.nut")
+    _ffmpeg(*_testsrc("64x48", 24), "-frames:v", 6, "-c:v", "rawvideo", path)
+    frames = reference_video._decode_video_frames_ffmpeg(path, frame_count=6, width=64, height=48)
+    selected = reference_video._decode_video_frames_ffmpeg(path, frame_count=6, width=64, height=48, indices=[1, 4])
+    np.testing.assert_array_equal(selected, frames[[1, 4]])
+
+
+@pytest.mark.parametrize("unsupported", [True, False])
+def test_ffmpeg_reader_retries_only_removed_vsync(monkeypatch, unsupported):
+    calls = []
+
+    def run(command, **kwargs):
+        calls.append(command)
+        if len(calls) == 1:
+            error = b"Unrecognized option 'vsync'.\n" if unsupported else b"Invalid data found when processing input"
+            raise subprocess.CalledProcessError(1, command, stderr=error)
+        return subprocess.CompletedProcess(command, 0, stdout=bytes(12))
+
+    monkeypatch.setattr(reference_video.subprocess, "run", run)
+    if unsupported:
+        frames = reference_video._decode_video_frames_ffmpeg("a.mp4", frame_count=1, width=2, height=2)
+        assert frames.shape == (1, 2, 2, 3)
+        first, retry = calls
+        index = first.index("-vsync")
+        assert retry == [*first[:index], "-fps_mode", "passthrough", *first[index + 2 :]]
+    else:
+        with pytest.raises(subprocess.CalledProcessError):
+            reference_video._decode_video_frames_ffmpeg("a.mp4", frame_count=1, width=2, height=2)
+        assert len(calls) == 1
+
+
 def test_prepare_reference_videos_validates_every_video_before_decoding(monkeypatch, tmp_path, frame_jobs):
     durations = {"a.mp4": 10.0, "b.mp4": 5.02}
     monkeypatch.setattr(reference_video, "_probe_video", lambda path: {**META, "duration": durations[path]})

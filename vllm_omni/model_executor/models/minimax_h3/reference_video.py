@@ -818,30 +818,29 @@ def _decode_video_frames_ffmpeg(
     if indices is not None:
         select = "+".join(f"eq(n\\,{index})" for index in indices)
         command.extend(["-vf", f"select={select}"])
-    command.extend(
-        [
-            "-vsync",
-            "0",
-            "-frames:v",
-            str(output_frame_count),
-            "-f",
-            "rawvideo",
-            "-pix_fmt",
-            "rgb24",
-            "pipe:1",
-        ]
-    )
-    result = subprocess.run(
-        command,
-        check=True,
-        capture_output=True,
-        stdin=subprocess.DEVNULL,
-    )
+
+    def decode(sync_option: str, sync_value: str) -> bytes:
+        output = ["-frames:v", str(output_frame_count), "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"]
+        return subprocess.run(
+            [*command, sync_option, sync_value, *output],
+            check=True,
+            capture_output=True,
+            stdin=subprocess.DEVNULL,
+        ).stdout
+
+    try:
+        buffer = decode("-vsync", "0")
+    except subprocess.CalledProcessError as exc:
+        # FFmpeg 9 removed -vsync. Older releases do not understand -fps_mode.
+        if b"Unrecognized option 'vsync'" not in (exc.stderr or b""):
+            raise
+        buffer = decode("-fps_mode", "passthrough")
+
     frame_size = width * height * 3
     expected_size = output_frame_count * frame_size
-    if len(result.stdout) != expected_size:
-        raise OmniClientError(f"decoded {len(result.stdout)} bytes from {path}, expected {expected_size}")
-    return np.frombuffer(result.stdout, dtype=np.uint8).reshape(
+    if len(buffer) != expected_size:
+        raise OmniClientError(f"decoded {len(buffer)} bytes from {path}, expected {expected_size}")
+    return np.frombuffer(buffer, dtype=np.uint8).reshape(
         output_frame_count,
         height,
         width,
