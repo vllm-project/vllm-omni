@@ -268,6 +268,37 @@ vllm serve "${MODEL}" --omni \
   --diffusion-offload-config '{"mode":"layer","components":["dit","text_encoder"]}'
 ```
 
+#### 2 npus
+
+```bash
+export PYTHONDONTWRITEBYTECODE=1
+export HF_HUB_OFFLINE=1
+export TRANSFORMERS_OFFLINE=1
+export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+
+vllm serve "${MODEL}" --omni \
+  --host 127.0.0.1 --port 18089 \
+  --served-model-name MiniMaxAI/MiniMax-H3-Image \
+  --enforce-eager --num-gpus 2 --usp 2 --text-encoder-tp-size 2 \
+  --diffusion-offload-config '{"mode":"layer","components":["dit"],"layer_options":{"dit":{"weight_transfer":"allgather"}}}'
+```
+
+On an Atlas 800T A3 this is one card (2 dies): the text encoder stays
+resident with TP2 and only the DiT is offloaded with AllGather.
+
+Two constraints are specific to this profile:
+
+* Keep `weight_transfer` at `allgather` for the DiT. Setting
+  `"weight_transfer":"rank-local"` for DiT on a single-card 2-die A3 fails at
+  startup with `Orchestrator initialization failed`.
+* Do not add a non-zero `resident_layers`: requesting 24 resident DiT layers
+  on 2 x 64 GiB dies fails with NPU OOM (58.73 GiB of the 61.27 GiB budget
+  already allocated, 114 MiB requested).
+
+With the offload policy active the full text encoder (about 51.5 GB in BF16)
+is materialized in host memory before it moves to the device; see #12213 for
+containers with a smaller host-memory limit.
+
 #### 8 npus
 
 ```bash
@@ -432,6 +463,19 @@ minus the per-chip total sampled just before the server started.
 
 The 1024² rows are not cheaper than the 2048² rows: the canvas floor makes
 both generate at 2048², and the only difference is the final resize.
+
+#### Phase breakdown (2 dies)
+
+With `--enable-diffusion-pipeline-profiler`, a T2I 4096² request on the
+2-die profile spends 18.55 s in the six-step denoise, 6.0 s in the VAE
+decode (tile-parallel over both dies) and 0.17 s in text encoding, out of
+about 24.8 s end-to-end. The denoise cost is dominated by compute at 4096²,
+not by the layerwise DiT transfer: making the DiT resident (TP2 with the text
+encoder offloaded) shortens the same request by only about 0.8 s.
+
+An independent run of the `2 npus` command above on one Atlas 800T A3 card
+measured 24.78 s mean over two 4096² prompts (24.892 s / 24.667 s),
+consistent with the 24.01 s value in the table.
 
 ### Atlas 800I A2 performance
 
