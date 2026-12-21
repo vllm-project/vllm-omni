@@ -291,9 +291,14 @@ Two constraints are specific to this profile:
 * Keep `weight_transfer` at `allgather` for the DiT. Setting
   `"weight_transfer":"rank-local"` for DiT on a single-card 2-die A3 fails at
   startup with `Orchestrator initialization failed`.
-* Do not add a non-zero `resident_layers`: requesting 24 resident DiT layers
-  on 2 x 64 GiB dies fails with NPU OOM (58.73 GiB of the 61.27 GiB budget
-  already allocated, 114 MiB requested).
+* Keep `resident_layers` at 0 for this profile. `resident_layers` is only
+  accepted together with DiT `weight_transfer: "rank-local"`, and that
+  combination fails on a single-card 2-die A3: the rank-local layout does not
+  initialize (see above), and the tested rank-local + 24-resident-layer
+  configuration failed with NPU OOM (58.73 GiB of the 61.27 GiB budget already
+  allocated, 114 MiB requested). No non-zero value was tested with AllGather
+  (the configuration validator rejects it), so 0 remains the measured
+  configuration.
 
 With the offload policy active the full text encoder (about 51.5 GB in BF16)
 is materialized in host memory before it moves to the device; see #12213 for
@@ -469,13 +474,18 @@ both generate at 2048², and the only difference is the final resize.
 With `--enable-diffusion-pipeline-profiler`, a T2I 4096² request on the
 2-die profile spends 18.55 s in the six-step denoise, 6.0 s in the VAE
 decode (tile-parallel over both dies) and 0.17 s in text encoding, out of
-about 24.8 s end-to-end. The denoise cost is dominated by compute at 4096²,
-not by the layerwise DiT transfer: making the DiT resident (TP2 with the text
-encoder offloaded) shortens the same request by only about 0.8 s.
+about 24.8 s end-to-end. The denoise cost is dominated by compute at 4096²:
+a whole-configuration comparison that replaces Ulysses SP2 + DiT DLO with
+resident DiT TP2 and also moves text encoding to offload measured about 0.8 s
+less end-to-end for the same request. That 0.8 s is a difference between
+those two configurations as a whole, not an isolated measurement of the DiT
+transfer cost.
 
 An independent run of the `2 npus` command above on one Atlas 800T A3 card
-measured 24.78 s mean over two 4096² prompts (24.892 s / 24.667 s),
-consistent with the 24.01 s value in the table.
+(vLLM 0.33.0 + vLLM-Omni 0.1.dev1+geb8b991ff.npu) measured 24.78 s mean over
+two 4096² prompts (24.892 s / 24.667 s), consistent with the 24.01 s value in
+the table. Raw timings, profiler output and image checksums:
+https://github.com/WSY435/h3-image-a3-2die-evidence
 
 ### Atlas 800I A2 performance
 
