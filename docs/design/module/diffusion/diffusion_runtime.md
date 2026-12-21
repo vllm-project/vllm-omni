@@ -493,7 +493,9 @@ streams with an error, closes scheduler state, and shuts down the executor.
   stage. The stage client allows subprocess cleanup before signal fallback.
 - **`uni`**: the executor shuts down the in-process worker, drops the final
   model reference, and empties the accelerator cache so a later engine can reuse
-  the device.
+  the device. If shutdown fails, the executor rejects new requests and keeps
+  the worker so a later shutdown can retry cleanup. It propagates the error
+  to the caller.
 
 !!! warning
 

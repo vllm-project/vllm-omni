@@ -507,6 +507,11 @@ inference, including native fallback. Distributed ranks report this failure
 before gathering tiles. A weight update cannot start during sleep or wake-up
 and only releases the gate it acquired. Errors during inference propagate to the caller.
 
+If no runner survives preparation, successful cleanup removes the tile runtime
+so native inference skips the submission gate. During sleep, all ranks share
+local results or errors in one collective. Rank zero sums the freed bytes
+only if every rank succeeds.
+
 When a worker wakes in stages, tile preparation waits for both the weights
 and any sleeping paged KV cache. A weight commit between wakes also waits
 for the remaining pool. The worker measures free memory after restoration,

@@ -19,6 +19,7 @@ from tests.helpers.vae_tile_controlled_backend import ControlledBackend
 from vllm_omni.diffusion.data import DiffusionOutput
 from vllm_omni.diffusion.diffusion_kv.config import DiffusionKVCacheMode
 from vllm_omni.diffusion.distributed.autoencoders.distributed_vae_executor import TileTask
+from vllm_omni.diffusion.executor.uniproc_executor import UniProcDiffusionExecutor
 from vllm_omni.diffusion.vae_tile_admission import VaeTileAdmissionError
 from vllm_omni.diffusion.vae_tile_runner import VaeTileContract, VaeTileLimits, VaeTileRunner
 from vllm_omni.diffusion.vae_tile_runtime import VaeTileDrainTimeoutError, VaeTileGateClosedError
@@ -159,6 +160,51 @@ def test_failed_start_and_abort_close_the_mutation(mocker: MockerFixture):
         runner.run(_tiles(2))
     worker.prepare_vae_tile_runners(limit_bytes=10**9)
     assert len(runner.run(_tiles(2))) == 2
+
+
+def _sleep_rank(rank, rendezvous):
+    from datetime import timedelta
+    from unittest.mock import patch
+
+    import torch.distributed as dist
+
+    dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2, timeout=timedelta(seconds=20))
+    try:
+        worker = DiffusionWorker.__new__(DiffusionWorker)
+        worker.rank = rank
+        worker.stage_id = 1
+        worker.device = torch.device("cpu")
+        worker.od_config = worker.model_runner = None
+        runner = _runner()
+        worker.register_vae_tile_runner(runner, lambda: [_tiles()])
+        platform = worker_module.current_omni_platform
+        with (
+            patch.object(worker_module, "get_world_group", return_value=SimpleNamespace(cpu_group=dist.group.WORLD)),
+            patch.object(worker, "_sleep", return_value=2 + rank),
+            patch.object(platform, "synchronize"),
+            patch.object(platform, "get_free_memory", side_effect=[0, 5 - 4 * rank, 0, 0]),
+            patch.object(platform, "get_device_total_memory", return_value=10),
+            patch.object(platform, "get_device_name", return_value="cpu"),
+        ):
+            ack = worker.handle_sleep_task({"task_id": "ok", "level": 1})
+            if rank == 0:
+                assert ack.status == "SUCCESS" and ack.freed_bytes == 8
+            else:
+                assert ack is None
+            with patch.object(
+                runner.backend, "release", side_effect=RuntimeError("retirement failed") if rank else None
+            ):
+                ack = worker.handle_sleep_task({"task_id": "failed", "level": 1})
+            assert ack.task_id == "failed" and ack.status == "ERROR"
+            assert "rank 1" in ack.error_msg and "retirement failed" in ack.error_msg
+            dist.barrier()
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.skipif(not torch.distributed.is_gloo_available(), reason="requires Gloo")
+def test_sleep_agrees_on_one_rank_retirement_failure(tmp_path):
+    torch.multiprocessing.spawn(_sleep_rank, args=((tmp_path / "gloo").as_uri(),), nprocs=2)
 
 
 def _sleep_worker(mocker: MockerFixture):
@@ -373,7 +419,8 @@ def test_worker_retires_registered_runner(mocker, replace):
         runner.run(_tiles())
 
 
-def test_shutdown_preserves_weights_and_retries_retirement(mocker):
+@pytest.mark.parametrize("inline", [False, True])
+def test_shutdown_preserves_weights_and_retries_retirement(mocker, inline):
     worker = _worker(mocker)
     worker._owns_sleep_pool = True
     worker.lora_manager = lora = mocker.Mock()
@@ -388,14 +435,30 @@ def test_shutdown_preserves_weights_and_retries_retirement(mocker):
     runner = _runner()
     worker.register_vae_tile_runner(runner, lambda: [_tiles()])
     mocker.patch.object(runner.backend, "release", side_effect=[RuntimeError("graph retirement"), None])
+    shutdown = worker.shutdown
+    if inline:
+        executor = UniProcDiffusionExecutor.__new__(UniProcDiffusionExecutor)
+        executor._closed = False
+        executor._failure_callbacks = []
+        executor.driver_worker = wrapper = WorkerWrapperBase.__new__(WorkerWrapperBase)
+        wrapper.worker = worker
+        shutdown = executor.shutdown
+        lora.close.side_effect = RuntimeError("LoRA cleanup")
     with pytest.raises(RuntimeError, match="graph retirement"):
-        worker.shutdown()
+        shutdown()
+    if inline:
+        assert executor.driver_worker is wrapper
+        with pytest.raises(RuntimeError, match="closed"):
+            executor.collective_rpc("execute_model")
     assert worker.model_runner is model
     allocator.assert_not_called()
     model.close_weight_stack.assert_not_called()
     destroy.assert_not_called()
     worker._owns_sleep_pool = False
-    worker.shutdown()
+    shutdown()
+    shutdown()
+    if inline:
+        assert executor.driver_worker is None
     assert worker.model_runner is None
     destroy.assert_called_once()
     model.close_weight_stack.assert_called_once()

@@ -260,7 +260,7 @@ def test_setup_detaches_and_unregisters_on_prepare_exception(mocker: MockerFixtu
     assert report is not None and report.get("failed")
     assert report["failed"]["hunyuan-image3-rank0"]["error"] == "capture OOM"
     assert vae.vae_tile_runner is None
-    assert not _vae_tile_runtime_of(worker).has_runners
+    assert "_vae_tile_runtime" not in vars(worker)
 
 
 def test_setup_honors_explicit_graph_under_enforce_eager(mocker: MockerFixture):
@@ -743,7 +743,7 @@ def test_idle_rank_skips_device_probe(image_vae, mocker):
     report = setup_vae_tile_runners(worker)
     assert not report["prepared"]
     measure.assert_not_called()
-    assert not _vae_tile_runtime_of(worker).has_runners
+    assert "_vae_tile_runtime" not in vars(worker)
 
 
 @pytest.mark.parametrize("fixed", [None, 0, 8 * 2**30])

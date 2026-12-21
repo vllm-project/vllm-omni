@@ -1229,7 +1229,12 @@ class DiffusionWorker:
 
     def unregister_vae_tile_runners(self, runner_ids: set[str]) -> None:
         """Retire the requested operations in one drain, retaining failures for retry."""
-        _vae_tile_runtime_of(self).unregister_many(runner_ids)
+        runtime = vars(self).get("_vae_tile_runtime")
+        if runtime is None:
+            return
+        runtime.unregister_many(runner_ids)
+        if not runtime.has_runners:
+            _close_vae_tile_runtime(self)
 
     def prepare_vae_tile_runners(
         self, limit_bytes: int, peak_headroom_bytes: int = 0, timeout: float | None = None
@@ -1755,39 +1760,31 @@ class DiffusionWorker:
         current_omni_platform.synchronize()
 
     def handle_sleep_task(self, task: OmniSleepTask | dict) -> OmniACK | None:
-        from vllm_omni.platforms import current_omni_platform
-
         task_id = task.get("task_id", "unknown") if isinstance(task, dict) else task.task_id
-        try:
-            if isinstance(task, dict):
-                task = OmniSleepTask(**task)
-            logger.info(f"[Worker {self.rank}] Handshake Received: Task {task.task_id}")
 
+        def sleep_local() -> tuple[int, int, int]:
+            request = OmniSleepTask(**task) if isinstance(task, dict) else task
             current_omni_platform.synchronize()
             free_before = current_omni_platform.get_free_memory(self.device)
-            allocator_freed = self.sleep(level=task.level)
+            allocator_freed = self.sleep(level=request.level)
             current_omni_platform.synchronize()
             free_after = current_omni_platform.get_free_memory(self.device)
-            phys_freed = max(0, free_after - free_before)
-            real_freed = max(int(allocator_freed), phys_freed)
-            logger.info(f"[Worker {self.rank}] Preparing ACK: freed_bytes={real_freed / GiB_bytes:.2f} GiB.")
+            return int(allocator_freed), max(0, free_after - free_before), free_after
 
-            # Ensure all ranks have completed sleep before measuring memory and sending ACK
-            if torch.distributed.is_initialized():
-                t_freed = torch.tensor([float(real_freed)], device=self.device)
-                torch.distributed.all_reduce(t_freed)
-                real_freed = int(t_freed.item())
-
+        try:
+            measurements = _run_and_gather_rank_values("Diffusion sleep", sleep_local)
             if self.rank != 0:
                 return None
 
+            allocator_freed, phys_freed, free_after = measurements[0]
+            real_freed = sum(max(allocated, physical) for allocated, physical, _ in measurements)
             try:
                 total_mem = current_omni_platform.get_device_total_memory()
             except (NotImplementedError, AttributeError):
                 total_mem = torch.cuda.get_device_properties(self.device).total_memory
             residual_gib = (total_mem - free_after) / GiB_bytes
             ack = OmniACK(
-                task_id=task.task_id,
+                task_id=task_id,
                 status="SUCCESS",
                 stage_id=self.stage_id,
                 rank=self.rank,
@@ -1805,11 +1802,6 @@ class DiffusionWorker:
             return ack
         except Exception as e:
             logger.error(f"Sleep failed: {e}", exc_info=True)
-            if torch.distributed.is_initialized():
-                try:
-                    torch.distributed.barrier()
-                except Exception:
-                    pass
             return OmniACK(task_id=task_id, status="ERROR", error_msg=str(e))
 
     def handle_wake_task(self, task: OmniWakeTask | dict) -> OmniACK | None:
@@ -1879,15 +1871,17 @@ class DiffusionWorker:
         logger.info(f"[Worker {self.rank}] Activating Diffusion CuMem pool for tag: {tag}")
         return allocator.use_memory_pool(tag=tag)
 
-    def _shutdown_services(self, owns_parallel: bool) -> None:
+    def _shutdown_services(self, owns_parallel: bool) -> Exception | None:
+        lora_error = None
         model_runner = getattr(self, "model_runner", None)
         lora_manager = getattr(self, "lora_manager", None)
         self.lora_manager = None
         try:
             if lora_manager is not None:
                 lora_manager.close()
-        except Exception:
+        except Exception as exc:
             logger.exception("Failed to close diffusion LoRA manager")
+            lora_error = exc.with_traceback(None)
         del lora_manager
 
         # WTE retains the pipeline independently of model_runner. Close its
@@ -1926,6 +1920,7 @@ class DiffusionWorker:
                 shutdown_kv_connector()
         except Exception:
             logger.exception("Failed to shutdown diffusion KV connector")
+        return lora_error
 
     def shutdown(self) -> None:
         """Shutdown the worker and release process-global resources."""
@@ -1934,6 +1929,7 @@ class DiffusionWorker:
             return
         owns_parallel = getattr(self, "_owns_parallel", True)
         unified_mode = is_unified(getattr(self, "od_config", None))
+        lora_error = None
         try:
             _close_vae_tile_runtime(self)
             if unified_mode:
@@ -1947,7 +1943,7 @@ class DiffusionWorker:
                     close_weight_stack = None
         finally:
             if not getattr(self, "_services_stopped", False):
-                self._shutdown_services(owns_parallel)
+                lora_error = self._shutdown_services(owns_parallel)
                 self._services_stopped = True
 
         self._shutdown_complete = True
@@ -2027,6 +2023,8 @@ class DiffusionWorker:
                     )
             except Exception:
                 logger.exception("Failed to release diffusion CuMem pools during shutdown")
+        if lora_error is not None:
+            raise lora_error
 
 
 class CustomPipelineWorkerExtension:
