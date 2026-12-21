@@ -854,16 +854,15 @@ def _maybe_set_qwen3_omni_moe_backend(
 
 
 def _maybe_set_qwen3_dflash_capture_sizes(args: dict[str, Any]) -> None:
-    """Bound Ascend graph count for TP2 Thinker verification at 32 sequences."""
+    """Bound Ascend graph count for TP2 Thinker decode and DFlash verification."""
     spec = args.get("speculative_config")
     config = args.get("compilation_config")
     if (
         args.get("model_arch") != "Qwen3OmniMoeForConditionalGeneration"
         or args.get("model_stage") != "thinker"
         or _get_attr_or_item(spec, "method") != "dflash"
-        or _get_attr_or_item(spec, "num_speculative_tokens") != 4
+        or _get_attr_or_item(spec, "num_speculative_tokens_per_batch_size") is not None
         or args.get("tensor_parallel_size") != 2
-        or args.get("max_num_seqs") != 32
         or args.get("enforce_eager")
         or config is None
         or str(_get_attr_or_item(config, "cudagraph_mode")) != "PIECEWISE"
@@ -883,7 +882,18 @@ def _maybe_set_qwen3_dflash_capture_sizes(args: dict[str, Any]) -> None:
         if args.get(key) is not None or _get_attr_or_item(config, key) is not None:
             return
 
-    sizes = [1, 2, 4, 5, 8, 10, 16, 20, 32, 40, 60, 80, 120, 160]
+    batch = args.get("max_num_seqs")
+    draft = _get_attr_or_item(spec, "num_speculative_tokens")
+    if not isinstance(batch, int) or batch < 1 or not isinstance(draft, int) or draft < 1:
+        return
+    width = draft + 1
+    max_verified_tokens = 160
+    if batch * width > min(max_verified_tokens, args.get("max_num_batched_tokens") or max_verified_tokens):
+        return
+
+    decode = {1 << i for i in range(batch.bit_length())} | {batch}
+    verify = decode | {batch * 3 // 8, batch * 3 // 4}
+    sizes = sorted(decode | {n * width for n in verify if n})
     if isinstance(config, Mapping):
         args["compilation_config"] = {**config, "cudagraph_capture_sizes": sizes}
     else:

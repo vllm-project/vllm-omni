@@ -205,7 +205,9 @@ def test_qwen3_dflash_npu_capture_defaults(monkeypatch, typed):
         {"model_arch": "Other"},
         {"model_stage": "talker"},
         {"speculative_config": None},
-        {"speculative_config": {"method": "dflash", "num_speculative_tokens": 2}},
+        {"speculative_config": {"method": "dflash", "num_speculative_tokens": 0}},
+        {"speculative_config": {**args["speculative_config"], "num_speculative_tokens_per_batch_size": [(1, 32, 4)]}},
+        {"max_num_batched_tokens": 128},
         {"tensor_parallel_size": 1},
         {"max_num_seqs": 64},
         {"enforce_eager": True},
@@ -221,7 +223,25 @@ def test_qwen3_dflash_npu_capture_defaults(monkeypatch, typed):
 
     stage_init_utils._maybe_set_qwen3_dflash_capture_sizes(args)
     sizes = stage_init_utils._get_attr_or_item(args["compilation_config"], "cudagraph_capture_sizes")
-    assert len(sizes) == 14 and {40, 80, 160} <= set(sizes)
+    assert sizes == [1, 2, 4, 5, 8, 10, 16, 20, 32, 40, 60, 80, 120, 160]
+
+
+@pytest.mark.parametrize(("batch", "draft"), [(1, 1), (13, 2), (16, 7), (64, 1)])
+def test_qwen3_dflash_npu_capture_grid(monkeypatch, batch, draft):
+    monkeypatch.setattr(stage_init_utils.current_omni_platform, "is_npu", lambda: True)
+    args = dict(
+        model_arch="Qwen3OmniMoeForConditionalGeneration",
+        model_stage="thinker",
+        speculative_config={"method": "dflash", "num_speculative_tokens": draft},
+        tensor_parallel_size=2,
+        max_num_seqs=batch,
+        compilation_config={"cudagraph_mode": "PIECEWISE"},
+    )
+    stage_init_utils._maybe_set_qwen3_dflash_capture_sizes(args)
+    sizes = args["compilation_config"]["cudagraph_capture_sizes"]
+    assert sizes == sorted(set(sizes))
+    assert sizes[0] == 1 and batch in sizes and sizes[-1] == batch * (draft + 1)
+    assert len(sizes) <= 16
 
 
 def test_qwen3_omni_nvfp4_ci_config_preserves_auto_moe_backend(tmp_path):
