@@ -59,6 +59,7 @@ class OmniPlatformEnum(Enum):
     XPU = "xpu"
     MUSA = "musa"
     OOT = "oot"
+    CPU = "cpu"
     UNSPECIFIED = "unspecified"
 
 
@@ -565,24 +566,9 @@ class OmniPlatform(Platform):
 
 
 class UnspecifiedOmniPlatform(OmniPlatform):
-    """Host-CPU platform: no accelerator detected, or a ``devices: "cpu"`` stage worker."""
-
     _omni_enum = OmniPlatformEnum.UNSPECIFIED
     _enum = PlatformEnum.UNSPECIFIED
     device_type = "cpu"
-    dist_backend = "gloo"
-
-    @classmethod
-    def set_device(cls, device: torch.device) -> None:
-        """CPU has no current-device state."""
-
-    @classmethod
-    def current_device(cls) -> int:
-        return 0
-
-    @classmethod
-    def synchronize(cls) -> None:
-        """CPU ops are synchronous."""
 
     @classmethod
     def empty_cache(cls) -> None:

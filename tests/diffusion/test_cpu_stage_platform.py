@@ -11,11 +11,11 @@ import pytest
 import torch
 
 from vllm_omni.platforms import OMNI_PLATFORM_ENV, resolve_current_omni_platform_cls_qualname
-from vllm_omni.platforms.interface import UnspecifiedOmniPlatform
+from vllm_omni.platforms.cpu import CPUOmniPlatform
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
-CPU_PLATFORM = "vllm_omni.platforms.interface.UnspecifiedOmniPlatform"
+CPU_PLATFORM = "vllm_omni.platforms.cpu.platform.CPUOmniPlatform"
 
 
 @pytest.mark.parametrize("value", ["cpu", "CPU", " cpu "])
@@ -25,7 +25,8 @@ def test_env_forces_cpu_platform(monkeypatch, value):
 
 
 def test_cpu_platform_device_ops_are_noops():
-    platform = UnspecifiedOmniPlatform()
+    platform = CPUOmniPlatform()
+    assert platform.is_cpu() and not platform.is_unspecified()
     device = platform.get_torch_device(3)
     assert device == torch.device("cpu")
     assert platform.dist_backend == "gloo"
@@ -67,7 +68,7 @@ def test_worker_init_device_on_cpu_platform(monkeypatch):
     worker.distributed_init_method = "tcp://127.0.0.1:23456"
     worker.od_config = SimpleNamespace(num_gpus=1, execution_device="cpu", master_port=12345, moe_backend="auto")
     rendezvous = Mock(side_effect=ReachedRendezvousError)
-    monkeypatch.setattr(worker_module, "current_omni_platform", UnspecifiedOmniPlatform())
+    monkeypatch.setattr(worker_module, "current_omni_platform", CPUOmniPlatform())
     monkeypatch.setattr(
         worker_module,
         "create_diffusion_vllm_config",
