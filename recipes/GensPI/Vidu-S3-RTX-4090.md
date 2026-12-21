@@ -29,7 +29,7 @@ second RTX 4090 (`text_encoder_device="cuda:1"`).
 >    CUDA-only `ir.ops.rotary_embedding` (`_C::rotary_embedding`), raising
 >    `NotImplementedError: Could not run '_C::rotary_embedding' with arguments from the 'CPU' backend.`
 >    This branch routes CPU calls to `RotaryEmbedding.forward_static(...)`
->    directly (`3dd0ad78`, verified with `test_t5_gemma_cpu_rope.py` and an
+>    directly (`46b7c99d`, verified with `test_t5_gemma_cpu_rope.py` and an
 >    unpatched `editing-mini` `te=cpu` run: `86.78 s`, GPU 0 peak `16,940 MiB`,
 >    `decode_ok=True`). On dual-GPU hosts, `text_encoder_device="cuda:1"` is
 >    still recommended for lower text-encoding latency.
@@ -228,8 +228,8 @@ resident together, every request reloads each stage once (two VAE loads).
 | `avatar-mini` | `cuda:1` | `0` | `768×1376`, 37f + 48 kHz AAC | `20.12 s` | `32.94` | `24.26` | `22,242 MiB` | `18,550 MiB` | `3.31×` |
 
 \* Benchmark rows were measured with an equivalent `forward_static` CPU RoPE
-hook before commit `3dd0ad78` landed; `editing-mini` `te=cpu` was re-verified
-natively after `3dd0ad78` (`86.78 s`, GPU 0 peak `16,940 MiB`,
+hook before commit `46b7c99d` landed; `editing-mini` `te=cpu` was re-verified
+natively after `46b7c99d` (`86.78 s`, GPU 0 peak `16,940 MiB`,
 `decode_ok=True`).
 † First-ever cold Triton compilation for `editing-mini` (`te=cuda:1`, initial
 unprofiled run) was `110.93 s`; subsequent runs reused the persistent Triton
@@ -296,7 +296,7 @@ diffusion:
 ## Limitations
 
 - Single-GPU `text_encoder_device="cpu"` on vLLM `0.35.0` requires the CPU
-  RoPE fix (`3dd0ad78`) included on this branch.
+  RoPE fix (`46b7c99d`) included on this branch.
 - Measurements cover short offline Mini clips (`37 frames`). Longer clips,
   realtime WebSocket streaming, Ulysses sequence parallelism, and Pro TP4 are
   outside the scope of this recipe.
