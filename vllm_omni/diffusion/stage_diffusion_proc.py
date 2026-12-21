@@ -198,6 +198,7 @@ class StageDiffusionProc:
         # Non-streaming callers share the streaming engine path but only
         # return the final output.
         result = None
+        assert self._engine is not None
         async for results in self._engine.step_streaming(request):
             output = results[0]
             if is_diffusion_request_started_output(output) and on_request_started is not None:
@@ -233,7 +234,8 @@ class StageDiffusionProc:
             payload_sender_info=payload_sender_info,
         )
 
-        async for results in self._engine.step_streaming(request):  # pyright: ignore[reportOptionalMemberAccess]
+        assert self._engine is not None
+        async for results in self._engine.step_streaming(request):
             result = results[0]
             if not result.request_id:
                 result.request_id = request_id
@@ -293,8 +295,8 @@ class StageDiffusionProc:
             """Finish a worker-thread RPC before propagating task cancellation."""
             return await drain_on_cancel(loop.run_in_executor(self._executor, method, *method_args))
 
+        assert self._engine is not None
         if method == "profile":
-            assert self._engine is not None
             is_start = args[0] if args else True
             profile_prefix = args[1] if len(args) > 1 else None
             # Not run_in_executor: the profiler must start on the busy-loop thread.
@@ -620,6 +622,7 @@ class StageDiffusionProc:
                     for rid in msg.get("request_ids", []):
                         # Let the request task consume the terminal abort
                         # output so it can publish the scheduler snapshot.
+                        assert self._engine is not None
                         self._engine.abort(rid)
 
                 elif msg_type == "collective_rpc":
