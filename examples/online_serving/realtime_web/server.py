@@ -136,7 +136,9 @@ def _note_client_event(state: dict[str, Any], event: dict[str, Any]) -> None:
     if event.get("type") == "input_audio_buffer.commit":
         frame = str(state.get("last_frame") or "")
         _rotate_committed_frame(state, frame=frame)
-        _queue_admitted_frame(state, frame)
+        # Queue only after the backend admits this commit. An empty commit is
+        # rejected with no ``committed`` event; pushing here would leave that
+        # empty snapshot at the head for the next real turn.
         state["client_commit_acks"] = int(state.get("client_commit_acks") or 0) + 1
         return
     if event.get("type") != "input_audio_buffer.append":
@@ -151,19 +153,40 @@ def _note_client_event(state: dict[str, Any], event: dict[str, Any]) -> None:
 
 
 def _admit_server_commit(state: dict[str, Any]) -> None:
-    """Rotate a speech frame the client never committed.
+    """Queue a snapshot for a backend-admitted commit.
 
     VAD speech turns send no client commit, so ``last_frame`` still holds the
-    sticky JPEG from appends. A client vision-follow already queued that frame
-    and must not rotate again when this acknowledgement arrives: a newer append
-    in between would otherwise replace the snapshot the model already saw.
+    sticky JPEG from appends. A client vision-follow already rotated that frame
+    into ``pending_frame`` and must not rotate again: a newer append in between
+    would otherwise replace the snapshot the model already saw.
     """
     if _consume_client_commit_ack(state):
+        _queue_admitted_frame(state, str(state.get("pending_frame") or ""))
         return
     last = str(state.get("last_frame") or "")
     if last:
         _rotate_committed_frame(state, frame=last)
         _queue_admitted_frame(state, last)
+
+
+_REJECTED_COMMIT_CODE = "input_audio_buffer_empty"
+
+
+def _realtime_error_code(event: dict[str, Any]) -> str | None:
+    code = event.get("code")
+    if isinstance(code, str) and code:
+        return code
+    nested = event.get("error")
+    if isinstance(nested, dict):
+        nested_code = nested.get("code")
+        if isinstance(nested_code, str) and nested_code:
+            return nested_code
+    return None
+
+
+def _reject_unadmitted_client_commit(state: dict[str, Any]) -> None:
+    """Forget a client commit the backend refused, so it cannot occupy the next response."""
+    _consume_client_commit_ack(state)
 
 
 def _begin_tool_call(state: dict[str, Any]) -> None:
@@ -210,8 +233,10 @@ def _bind_admitted_frame(state: dict[str, Any], response_id: str | None) -> None
 
     Client commits rotate ``pending_frame`` before the backend decides whether
     to submit them. A video-only commit that stays unsubmitted therefore leaves
-    the previous response's frame alone. The snapshot queued at commit time is
-    used when one exists, so a later append cannot replace the admitted item.
+    the previous response's frame alone. Snapshots are queued when the backend
+    admits the commit, so a later append cannot replace the item the model
+    already saw. ``response.created`` before ``committed`` still reads
+    ``pending_frame``.
     """
     if response_id is None:
         return
@@ -220,9 +245,9 @@ def _bind_admitted_frame(state: dict[str, Any], response_id: str | None) -> None
         return
     queued = _take_admitted_frame(state)
     if queued is not None:
-        _consume_client_commit_ack(state)
         frames[response_id] = queued
         return
+    _consume_client_commit_ack(state)
     frames[response_id] = str(state.get("pending_frame") or "")
 
 
@@ -375,6 +400,8 @@ async def _pump_backend_to_client(
             kind = event.get("type")
             if tool_followups is not None and kind == "input_audio_buffer.committed":
                 _admit_server_commit(tool_followups)
+            if tool_followups is not None and _realtime_error_code(event) == _REJECTED_COMMIT_CODE:
+                _reject_unadmitted_client_commit(tool_followups)
             if tool_followups is not None and kind == "response.created":
                 _bind_admitted_frame(tool_followups, _event_response_id(event))
             if tool_followups is not None and kind == "response.done":
