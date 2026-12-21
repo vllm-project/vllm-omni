@@ -94,22 +94,48 @@ def _same(a: CachedClip, b: CachedClip) -> bool:
 
 def test_persisted_clips_survive_eviction_and_a_new_cache(tmp_path):
     first, second = _clip(277, start=255, overlap=22), _clip(22, fill=1.0)
+    (tmp_path / "video_gen_a.pending").touch()
+    (tmp_path / "video_gen_b.done").touch()
     cache = LatentClipCache(capacity=1, directory=tmp_path)
     cache.put("video_gen_a", first)
     cache.put("video_gen_b", second)
-    assert sorted(path.name for path in tmp_path.iterdir()) == ["video_gen_a.pt", "video_gen_b.pt"]
+    assert sorted(path.name for path in tmp_path.iterdir()) == [
+        "video_gen_a.pending",
+        "video_gen_a.pt",
+        "video_gen_b.done",
+        "video_gen_b.pt",
+    ]
     assert _same(cache.get("video_gen_a"), first) and len(cache) == 1
     reloaded = LatentClipCache(capacity=4, directory=tmp_path).get("video_gen_b")
     assert _same(reloaded, second) and reloaded.video.dtype == reloaded.audio.dtype == torch.float32
 
 
 def test_only_rank0_persists_and_zero_capacity_never_does(tmp_path, monkeypatch):
+    (tmp_path / "a.pending").touch()
     LatentClipCache(capacity=0, directory=tmp_path).put("a", _clip(22))
     monkeypatch.setattr(latent_cache_module.dist, "is_initialized", lambda: True)
     monkeypatch.setattr(latent_cache_module.dist, "get_rank", lambda: 1)
     cache, clip = LatentClipCache(capacity=4, directory=tmp_path), _clip(22)
     cache.put("a", clip)
+    assert [path.name for path in tmp_path.iterdir()] == ["a.pending"] and cache.get("a") is clip
+
+
+@pytest.mark.parametrize("reserved", [False, True], ids=["never_reserved", "revoked_while_writing"])
+def test_a_clip_whose_job_holds_no_marker_is_not_kept(tmp_path, monkeypatch, reserved):
+    pending = tmp_path / "a.pending"
+    if reserved:
+        pending.touch()
+    replace = latent_cache_module.os.replace
+
+    def revoke_then_replace(src, dst):
+        pending.unlink(missing_ok=True)
+        replace(src, dst)
+
+    monkeypatch.setattr(latent_cache_module.os, "replace", revoke_then_replace)
+    cache, clip = LatentClipCache(capacity=4, directory=tmp_path), _clip(22)
+    cache.put("a", clip)
     assert list(tmp_path.iterdir()) == [] and cache.get("a") is clip
+    assert LatentClipCache(capacity=4, directory=tmp_path).get("a") is None
 
 
 @pytest.mark.parametrize("key", ["", ".a", "../a", "a/b", "a" * 129, 7])
@@ -123,7 +149,9 @@ def test_keys_that_cannot_name_a_file_are_never_persisted(tmp_path, key):
 
 def test_persisted_paths_resolve_inside_the_directory(tmp_path):
     directory = tmp_path / "latents"
+    (tmp_path / "outside.pending").touch()
     LatentClipCache(capacity=4, directory=tmp_path).put("outside", _clip(22))
+    assert (tmp_path / "outside.pt").is_file()
     directory.mkdir()
     (directory / "escape.pt").symlink_to(tmp_path / "outside.pt")
     (tmp_path / "link").symlink_to(directory)
@@ -789,6 +817,8 @@ def test_latent_cache_dir_refuses_rank_local_data_parallelism(tmp_path, monkeypa
 
 
 def test_continue_from_survives_a_restart_through_the_latent_directory(tmp_path):
+    for job in ("a", "b"):
+        (tmp_path / f"{job}.pending").touch()
     pipeline, _, _ = _pipeline()
     pipeline._latent_clip_cache = LatentClipCache(capacity=8, directory=tmp_path)
     _run(pipeline, _conditioning("t2va", 124), {"latent_cache_key": "a"})

@@ -30,7 +30,12 @@ import torch.distributed as dist
 from vllm.logger import init_logger
 
 from vllm_omni.errors import OmniClientError
-from vllm_omni.model_executor.models.minimax_h3.continuation_request import ContinuationRequest, persisted_clip_path
+from vllm_omni.model_executor.models.minimax_h3.continuation_request import (
+    LATENT_SOURCE_DONE,
+    LATENT_SOURCE_PENDING,
+    ContinuationRequest,
+    persisted_clip_path,
+)
 from vllm_omni.model_executor.models.minimax_h3.long_video import MINIMAX_H3_MAX_CONTINUATION_SECONDS
 
 from .continuation import LatentPrefix, LatentSuffix, _audio_t, _video_t
@@ -134,9 +139,11 @@ class LatentClipCache:
             while len(self._clips) > self.capacity:
                 self._clips.popitem(last=False)
 
-    @staticmethod
-    def _write(path: Path, key: str, clip: CachedClip) -> None:
+    def _write(self, path: Path, key: str, clip: CachedClip) -> None:
         tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+        markers = [
+            persisted_clip_path(self.directory, key, suffix) for suffix in (LATENT_SOURCE_PENDING, LATENT_SOURCE_DONE)
+        ]
         state = {
             "format": _FORMAT,
             "video": clip.video,
@@ -148,6 +155,8 @@ class LatentClipCache:
         try:
             torch.save(state, tmp)
             os.replace(tmp, path)
+            if not any(marker is not None and marker.is_file() for marker in markers):
+                path.unlink(missing_ok=True)
         except (OSError, RuntimeError) as exc:
             with suppress(OSError):
                 tmp.unlink(missing_ok=True)
