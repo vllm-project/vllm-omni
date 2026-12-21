@@ -18,6 +18,7 @@ nav:
         - Video Depth: serving/video_depth_api.md
         - Video Bodies: serving/video_bodies_api.md
         - Videos: serving/videos_api.md
+        - Video Output Transport: user_guide/diffusion/video_output_transport.md
       - Streaming and Realtime:
         - Full Duplex OpenAI: serving/realtime_openai_duplex_api.md
         - Full Duplex: serving/full_duplex_api.md

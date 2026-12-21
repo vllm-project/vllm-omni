@@ -69,9 +69,15 @@ class AsyncDictStore(Generic[T]):
             return self._items.pop(key, None)
 
     async def remove_many(self, keys: list[str]) -> None:
+        key_set = set(keys)
         async with self._lock:
-            for key in keys:
+            for key in key_set:
                 self._items.pop(key, None)
+            matching_ids = [
+                item_id for item_id, item in self._items.items() if getattr(item, "file_name", None) in key_set
+            ]
+            for item_id in matching_ids:
+                self._items.pop(item_id, None)
 
     async def list_values(self) -> list[T]:
         async with self._lock:

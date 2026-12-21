@@ -71,6 +71,7 @@ from vllm_omni.entrypoints.openai.serving_video import (
 from vllm_omni.entrypoints.openai.storage import STORAGE_MANAGER
 from vllm_omni.entrypoints.openai.stores import VIDEO_STORE
 from vllm_omni.entrypoints.openai.utils import get_stage_type, resolve_diffusion_od_config
+from vllm_omni.entrypoints.openai.video.publication import drain_publication, run_rollback
 from vllm_omni.entrypoints.openai.video_api_utils import (
     VideoFrames,
     _decode_image_bytes,
@@ -368,12 +369,21 @@ def _lidar_storage_key(video_id: str) -> str:
     return f"{video_id}.lidar.safetensors"
 
 
-async def _cleanup_video(video_id: str):
-    for key in (video_id, _lidar_storage_key(video_id)):
+async def _cleanup_video(storage_key: str | None, *, video_id: str | None = None) -> None:
+    keys: list[str] = []
+    candidates: tuple[str | None, ...]
+    if storage_key is not None:
+        candidates = (storage_key, _lidar_storage_key(video_id) if video_id is not None else None)
+    else:
+        candidates = (video_id, _lidar_storage_key(video_id) if video_id is not None else None)
+    for candidate in candidates:
+        if candidate is not None and candidate not in keys:
+            keys.append(candidate)
+    for key in keys:
         try:
             await STORAGE_MANAGER.delete(key)
         except Exception:
-            logger.warning("Failed to cleanup partial video artifact '%s'", key)
+            logger.warning("Failed to cleanup partial video artifact '%s'", key, exc_info=True)
 
 
 @dataclasses.dataclass
@@ -420,7 +430,10 @@ async def _run_video_generation_job(
         return
 
     started_at = time.perf_counter()
+    storage_key: str | None = None
     try:
+        settings = handler._resolve_video_output_settings(request)
+        storage_key = f"{video_id}.{settings.output_format}"
 
         async def _mark_started() -> None:
             await VIDEO_STORE.update_fields(video_id, {"status": VideoGenerationStatus.IN_PROGRESS})
@@ -442,15 +455,36 @@ async def _run_video_generation_job(
                 **result.lidar_metadata,
             )
 
-        save_context = await STORAGE_MANAGER.save(result.video_bytes, video_id)
+        save_task = asyncio.create_task(STORAGE_MANAGER.save(result.video_bytes, storage_key))
+        try:
+            save_context = await asyncio.shield(save_task)
+        except asyncio.CancelledError:
+            # Cancelling the waiter cannot stop the storage thread. Drain the
+            # writer before rollback, even if DELETE cancels this task again.
+            try:
+                await drain_publication(save_task)
+            except Exception:
+                logger.warning("Video job %s save failed during cancellation", video_id, exc_info=True)
+            raise
         if result.lidar_bytes is not None:
-            await STORAGE_MANAGER.save(result.lidar_bytes, _lidar_storage_key(video_id))
+            lidar_save_task = asyncio.create_task(
+                STORAGE_MANAGER.save(result.lidar_bytes, _lidar_storage_key(video_id))
+            )
+            try:
+                await asyncio.shield(lidar_save_task)
+            except asyncio.CancelledError:
+                try:
+                    await drain_publication(lidar_save_task)
+                except Exception:
+                    logger.warning("Video job %s LiDAR save failed during cancellation", video_id, exc_info=True)
+                raise
         logger.info("Video request %s persisted %s output file.", video_id, save_context.key)
 
         updated_fields = {
             "status": VideoGenerationStatus.COMPLETED,
             "progress": 100,
-            "file_name": f"{video_id}.{job.file_extension}",
+            "file_name": storage_key,
+            "media_type": settings.media_type,
             "completed_at": save_context.created_at,
             "inference_time_s": time.perf_counter() - started_at,
             "stage_durations": result.stage_durations,
@@ -466,7 +500,7 @@ async def _run_video_generation_job(
     except (EngineGenerateError, EngineDeadError) as exc:
         logger.exception("Video generation failed (engine error) for id=%s", video_id)
 
-        await _cleanup_video(video_id)
+        await _cleanup_video(storage_key, video_id=video_id)
         await VIDEO_STORE.update_fields(
             video_id,
             {
@@ -486,7 +520,7 @@ async def _run_video_generation_job(
     except Exception as exc:
         logger.exception("Video generation failed for id=%s", video_id)
 
-        await _cleanup_video(video_id)
+        await _cleanup_video(storage_key, video_id=video_id)
         await VIDEO_STORE.update_fields(
             video_id,
             {
@@ -497,8 +531,12 @@ async def _run_video_generation_job(
             },
         )
     except asyncio.CancelledError:
-        await _cleanup_video(video_id)
-        await VIDEO_STORE.pop(video_id)
+
+        async def _rollback_cancelled_job() -> None:
+            await _cleanup_video(storage_key, video_id=video_id)
+            await VIDEO_STORE.pop(video_id)
+
+        await run_rollback(_rollback_cancelled_job())
         raise
     finally:
         resources.cleanup()

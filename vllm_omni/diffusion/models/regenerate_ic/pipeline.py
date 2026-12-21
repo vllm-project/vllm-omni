@@ -14,7 +14,11 @@ from vllm_omni.diffusion.cancellation import check_request_cancellation
 from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig, TransformerConfig
 from vllm_omni.diffusion.models.regenerate_ic.config import IC_MODEL_ID, IC_REVISION, resolve_ic_output_size
 from vllm_omni.diffusion.utils.chunked_video import ChunkedVideoMP4Session
-from vllm_omni.diffusion.utils.media_utils import normalize_preencode_batch_frames, normalize_video_codec_options
+from vllm_omni.diffusion.utils.media_utils import (
+    DEFAULT_VIDEO_CODEC,
+    normalize_preencode_batch_frames,
+    normalize_video_codec_options,
+)
 from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
 from vllm_omni.errors import OmniClientError
 from vllm_omni.model_executor.model_loader.weight_utils import download_weights_from_hf_specific
@@ -149,6 +153,7 @@ class RegenerateH3Pipeline(h3.MiniMaxH3Pipeline):
             crop=(height, width),
             crop_top=(-height % 32) // 2,
             batch_frames=normalize_preencode_batch_frames(extra.get("preencode_batch_frames", 4)),
+            video_codec=extra.get("video_codec", DEFAULT_VIDEO_CODEC),
             video_codec_options=normalize_video_codec_options(extra.get("video_codec_options")),
         )
         joiner = windowed.WindowJoiner(frames, starts, session.push)
