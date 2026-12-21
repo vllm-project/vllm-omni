@@ -124,8 +124,6 @@ class T5GemmaAttention(nn.Module):
         q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
 
         if q.device.type == "cpu":
-            # In vLLM >=0.35, RotaryEmbedding.forward_native dispatches to the
-            # CUDA-only _C::rotary_embedding op. Prefer forward_static for CPU.
             rope = self.rotary_emb
             if hasattr(rope, "forward_static") and hasattr(rope, "_match_cos_sin_cache_dtype"):
                 cos_sin_cache = rope._match_cos_sin_cache_dtype(q)

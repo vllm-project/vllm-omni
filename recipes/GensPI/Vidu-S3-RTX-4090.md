@@ -29,8 +29,8 @@ second RTX 4090 (`text_encoder_device="cuda:1"`).
 >    `vllm_omni/diffusion/models/t5_encoder/t5_gemma_encoder.py` previously called
 >    `self.rotary_emb.forward_native(positions, q, k)` when `q.device.type == "cpu"`.
 >    In vLLM `0.35.0`, `RotaryEmbedding.forward_native()` dispatches to the
->    CUDA-only `ir.ops.rotary_embedding` (`_C::rotary_embedding`), raising
->    `NotImplementedError: Could not run '_C::rotary_embedding' with arguments from the 'CPU' backend.`
+>    CUDA-only `ir.ops.rotary_embedding` (`_C::rotary_embedding_out`), raising
+>    `NotImplementedError: Could not run '_C::rotary_embedding_out' with arguments from the 'CPU' backend.`
 >    This branch routes CPU calls to `RotaryEmbedding.forward_static(...)`
 >    directly (`46b7c99d`, verified with `test_t5_gemma_cpu_rope.py` and
 >    unhooked runs of both `editing-mini` `te=cpu`: `86.78 s`, GPU 0 peak
@@ -253,7 +253,10 @@ are recorded immediately below.
 unprofiled run) was `110.93 s`; subsequent runs reused the persistent Triton
 disk cache.
 ‡ **Combined gain** from both `te=cuda:1` placement (`3.28×` vs `te=cpu`) and
-`conditioning_cache_size=4` warm cache hit (`1.18×` over `cache=0` on `cuda:1`).
+`conditioning_cache_size=4` warm cache hit (observed `1.18×` over `cache=0` on
+`cuda:1`; note that the `cache=0` profiled run also wrote raw RGB24 dumps to
+disk whereas `cache=4` only hashed them, so `1.18×` may include minor disk
+I/O difference).
 
 ### Separate `backbone_resolution="768"` VRAM probe (single Run 0, no warm repeat)
 
