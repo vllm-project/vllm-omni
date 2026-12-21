@@ -60,7 +60,7 @@ def receive_actions(port: int, on_action: Callable[[int, list[float]], None]) ->
     receiver = ActionReceiver(on_action)
     path = f"/internal/action_events/{receiver.channel['token']}"
 
-    class Handler(BaseHTTPRequestHandler):
+    class _Handler(BaseHTTPRequestHandler):
         timeout = 1
 
         def do_POST(self):  # noqa: N802
@@ -84,7 +84,7 @@ def receive_actions(port: int, on_action: Callable[[int, list[float]], None]) ->
         def log_message(self, *args):
             pass
 
-    with HTTPServer(("127.0.0.1", port), Handler) as server:
+    with HTTPServer(("127.0.0.1", port), _Handler) as server:
         receiver.port = server.server_port
         thread = Thread(target=server.serve_forever, args=(0.05,), daemon=True)
         thread.start()
