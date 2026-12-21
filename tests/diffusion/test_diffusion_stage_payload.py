@@ -611,7 +611,7 @@ def test_native_kv_runner_keeps_synchronous_payload_transport(monkeypatch):
     runner = DiffusionModelRunner(SimpleNamespace(), config, torch.device("cpu"))
     runner._initialize_generator = Mock()
     request = _make_request({"prompt": "a cat"})
-    request.sampling_params = SimpleNamespace()
+    request.sampling_params = SimpleNamespace(generator=None)
 
     runner._prepare_request_for_forward(request, od_config=config)
 

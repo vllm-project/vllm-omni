@@ -25,7 +25,7 @@ vllm serve Qwen/Qwen-Image-2.1 --omni --port 8091
 ### Inter-request cache
 
 ```bash
-vllm serve Qwen/Qwen-Image --omni --port 8091 --cache-backend inter_request
+vllm serve Qwen/Qwen-Image --omni --port 8091 --enable-inter-request-cache
 ```
 
 Send the same seeded request twice to `POST /v1/images/generations` to exercise exact replay.

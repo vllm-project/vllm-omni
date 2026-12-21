@@ -10,7 +10,11 @@ from typing import Any
 import numpy as np
 import torch
 
-from vllm_omni.diffusion.data import resolve_model_class_name
+from vllm_omni.diffusion.data import (
+    LEGACY_INTER_REQUEST_CACHE_BACKENDS,
+    resolve_cache_backend,
+    resolve_model_class_name,
+)
 from vllm_omni.diffusion.utils.param_utils import apply_declared_extra_args
 from vllm_omni.entrypoints.omni import Omni
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
@@ -302,13 +306,15 @@ def parse_args() -> argparse.Namespace:
         "--cache-backend",
         type=str,
         default=None,
-        choices=["cache_dit", "inter_request", "inter_request+cache_dit"],
-        help=(
-            "Cache backend for acceleration (Wan2.2). "
-            "'inter_request': cross-request DiT cache reuse. "
-            "'inter_request+cache_dit': combine cross-request and intra-request cache_dit. "
-            "Default: None."
-        ),
+        choices=["cache_dit", *LEGACY_INTER_REQUEST_CACHE_BACKENDS],
+        metavar="{cache_dit}",
+        help="Intra-request cache backend. Disabled by default.",
+    )
+    parser.add_argument(
+        "--enable-inter-request-cache",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Reuse DiT states across requests, optionally with --cache-backend cache_dit.",
     )
     parser.add_argument(
         "--enable-cache-dit-summary",
@@ -336,9 +342,11 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--lmcache-max-cpu-gb", type=float, default=5.0)
     parser.add_argument("--lmcache-max-disk-gb", type=float, default=100.0)
-    parser.add_argument("--max-stored-steps", type=int, default=0, help="Max step latents to store per entry (0=all)")
-    parser.add_argument("--max-entries", type=int, default=100, help="Max cached entries.")
-    parser.add_argument("--max-memory-gb", type=float, default=4.0, help="Max cache memory (GB).")
+    parser.add_argument(
+        "--max-stored-steps", type=int, default=None, help="Max step latents to store per entry (0=all)"
+    )
+    parser.add_argument("--max-entries", type=int, default=None, help="Max cached entries.")
+    parser.add_argument("--max-memory-gb", type=float, default=None, help="Max cache memory (GB).")
     parser.add_argument("--clip-model-path", type=str, default=None, help="CLIP model path for semantic matching.")
     parser.add_argument("--clip-threshold", type=float, default=0.75, help="CLIP similarity threshold.")
     parser.add_argument("--no-t2i-penalty", action="store_true", help="Disable t2i sigmoid penalty.")
@@ -569,19 +577,15 @@ def main():
             setattr(args, key.replace("-", "_"), default_val)
     model_class_name = args.model_class_name
 
-    use_inter_request = args.cache_backend in ("inter_request", "inter_request+cache_dit")
-    generator = None
-    if not use_inter_request:
-        generator = torch.Generator(device=current_omni_platform.device_type).manual_seed(args.seed)
+    cache_backend = resolve_cache_backend(args.cache_backend, args.enable_inter_request_cache)
 
     # Cache config (Wan2.2)
     cache_config = None
-    if args.cache_backend == "cache_dit":
+    if cache_backend and "cache_dit" in cache_backend:
         cache_config = {
             "Fn_compute_blocks": 1,
             "Bn_compute_blocks": 0,
             "max_warmup_steps": 4,
-            "max_cached_steps": 20,
             "residual_diff_threshold": 0.24,
             "max_continuous_cached_steps": 3,
             "enable_taylorseer": False,
@@ -589,13 +593,22 @@ def main():
             "scm_steps_mask_policy": None,
             "scm_steps_policy": "dynamic",
         }
-    elif use_inter_request:
-        cache_config = {
-            "inter_request_max_entries": args.max_entries,
-            "inter_request_max_memory_gb": args.max_memory_gb,
-            "inter_request_persistent_cache_dir": args.persistent_cache_dir,
-            "inter_request_max_stored_steps": args.max_stored_steps,
-        }
+        if cache_backend == "cache_dit":
+            # Preserve the standalone Wan Cache-DiT preset.
+            cache_config["max_cached_steps"] = 20
+
+    if cache_backend in LEGACY_INTER_REQUEST_CACHE_BACKENDS:
+        cache_config = cache_config or {}
+        # A switch alone must leave the deploy YAML's cache_config intact.
+        for name, default in (
+            ("max_entries", 100),
+            ("max_memory_gb", 4.0),
+            ("persistent_cache_dir", None),
+            ("max_stored_steps", 0),
+        ):
+            value = getattr(args, name)
+            if value is not None or not args.deploy_config:
+                cache_config[f"inter_request_{name}"] = default if value is None else value
         if args.lmcache_disk_dir:
             cache_config["inter_request_lmcache_disk_dir"] = args.lmcache_disk_dir
             cache_config["inter_request_lmcache_max_cpu_gb"] = args.lmcache_max_cpu_gb
@@ -603,18 +616,8 @@ def main():
         if args.clip_model_path:
             cache_config["inter_request_clip_model_path"] = args.clip_model_path
             cache_config["inter_request_clip_threshold"] = args.clip_threshold
-        cache_config["inter_request_use_t2i_penalty"] = False  # Video is 5D, no image embedding
-        # When combined with cache_dit, also add cache_dit parameters
-        if "cache_dit" in args.cache_backend:
-            cache_config["Fn_compute_blocks"] = 1
-            cache_config["Bn_compute_blocks"] = 0
-            cache_config["max_warmup_steps"] = 4
-            cache_config["residual_diff_threshold"] = 0.24
-            cache_config["max_continuous_cached_steps"] = 3
-            cache_config["enable_taylorseer"] = False
-            cache_config["taylorseer_order"] = 1
-            cache_config["scm_steps_mask_policy"] = None
-            cache_config["scm_steps_policy"] = "dynamic"
+        if cache_config or args.no_t2i_penalty:
+            cache_config["inter_request_use_t2i_penalty"] = False  # Video is 5D, no image embedding
 
     profiler_enabled = args.profiler_config is not None
 
@@ -637,8 +640,6 @@ def main():
         enable_expert_parallel=args.enable_expert_parallel,
         enforce_eager=args.enforce_eager,
         model_class_name=model_class_name,
-        cache_backend=args.cache_backend,
-        cache_config=cache_config,
         enable_diffusion_pipeline_profiler=args.enable_diffusion_pipeline_profiler,
         profiler_config=args.profiler_config,
         enable_distributed_layerwise_offload=args.enable_distributed_layerwise_offload,
@@ -659,9 +660,13 @@ def main():
         omni_kwargs["quantization_config"] = args.quantization_config
     if args.diffusion_attention_config is not None:
         omni_kwargs["diffusion_attention_config"] = args.diffusion_attention_config
-    if args.cache_backend is not None:
+    if args.cache_backend is not None or not args.deploy_config:
         omni_kwargs["cache_backend"] = args.cache_backend
+    if cache_config or not args.deploy_config:
         omni_kwargs["cache_config"] = cache_config
+    if args.enable_inter_request_cache is not None:
+        omni_kwargs["enable_inter_request_cache"] = args.enable_inter_request_cache
+    if cache_backend is not None:
         omni_kwargs["enable_cache_dit_summary"] = args.enable_cache_dit_summary
     if args.lora_path is not None:
         lora_path = args.lora_path
@@ -681,6 +686,17 @@ def main():
         omni_kwargs["model_config"] = {"guardrails": bool(args.extra_body["guardrails"])}
 
     omni = Omni(**omni_kwargs)
+    if args.deploy_config:
+        # Use the merged stage settings so a YAML-only cache gets a reproducible seed.
+        for stage in omni.stage_configs:
+            config = getattr(stage, "diffusion_config", None)
+            if config is not None:
+                cache_backend = resolve_cache_backend(config.cache_backend, config.enable_inter_request_cache)
+                if cache_backend in LEGACY_INTER_REQUEST_CACHE_BACKENDS:
+                    break
+    generator = None
+    if cache_backend not in LEGACY_INTER_REQUEST_CACHE_BACKENDS:
+        generator = torch.Generator(device=current_omni_platform.device_type).manual_seed(args.seed)
     model_class_name = get_model_class_name(omni) or model_class_name
     declared_extra_body_params = get_extra_body_params(model_class_name)
     output_tensor_range = get_output_tensor_range(model_class_name)
@@ -728,7 +744,7 @@ def main():
     sampling_kwargs = dict(
         height=args.height,
         width=args.width,
-        seed=args.seed if use_inter_request else None,
+        seed=args.seed if generator is None else None,
         generator=generator,
         guidance_scale=args.guidance_scale,
         num_inference_steps=args.num_inference_steps,

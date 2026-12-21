@@ -170,6 +170,28 @@ def validate_weight_backend(config: object) -> str:
     return stack.value
 
 
+LEGACY_INTER_REQUEST_CACHE_BACKENDS = ("inter_request", "inter_request+cache_dit", "cache_dit+inter_request")
+
+
+def resolve_cache_backend(cache_backend: str | None, enable_inter_request_cache: bool | None) -> str | None:
+    """Combine the switch and the step cache after CLI, deploy and environment defaults are merged."""
+    if enable_inter_request_cache is None:
+        return cache_backend
+    if not isinstance(enable_inter_request_cache, bool):
+        raise ValueError("enable_inter_request_cache must be a boolean")
+    if cache_backend in LEGACY_INTER_REQUEST_CACHE_BACKENDS:
+        if not enable_inter_request_cache:
+            raise ValueError(f"enable_inter_request_cache=False conflicts with cache_backend={cache_backend!r}")
+        return cache_backend
+    if not enable_inter_request_cache:
+        return cache_backend
+    if cache_backend in (None, "none"):
+        return "inter_request"
+    if cache_backend == "cache_dit":
+        return "inter_request+cache_dit"
+    raise ValueError(f"enable_inter_request_cache=True is not supported with cache_backend={cache_backend!r}")
+
+
 def normalize_omni_diffusion_kwargs(
     raw_kwargs: Mapping[str, Any],
     *,
@@ -1122,6 +1144,7 @@ class OmniDiffusionConfig:
 
     # Cache backend configuration (NEW)
     cache_backend: str | None = "none"  # "tea_cache", "deep_cache", etc.
+    enable_inter_request_cache: bool | None = field(default=None, kw_only=True)
     cache_config: DiffusionCacheConfig | dict[str, Any] = field(default_factory=dict)
     video_output_transport: VideoOutputTransportConfig = field(default_factory=VideoOutputTransportConfig)
     enable_cache_dit_summary: bool = False
@@ -1544,6 +1567,8 @@ class OmniDiffusionConfig:
         )
 
     def __post_init__(self):
+        # All cache compatibility checks and workers must see the same effective backend.
+        self.cache_backend = resolve_cache_backend(self.cache_backend, self.enable_inter_request_cache)
         self.weight_backend = validate_weight_backend(self)
         if self.weight_backend == "unified":
             for name in _UNIFIED_UNSUPPORTED_FLAGS:

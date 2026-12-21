@@ -12,7 +12,7 @@ import numpy as np
 import torch
 from diffusers.utils import numpy_to_pil
 
-from vllm_omni.diffusion.data import logger
+from vllm_omni.diffusion.data import LEGACY_INTER_REQUEST_CACHE_BACKENDS, logger, resolve_cache_backend
 from vllm_omni.diffusion.utils.image_output import extract_images_from_outputs
 from vllm_omni.diffusion.utils.param_utils import apply_declared_extra_args, ar_grid_max_tokens
 from vllm_omni.entrypoints.omni import Omni
@@ -167,15 +167,15 @@ def build_parser() -> argparse.ArgumentParser:
         "--cache-backend",
         type=str,
         default=None,
-        choices=["cache_dit", "tea_cache", "mag_cache", "step_cache", "inter_request", "inter_request+cache_dit"],
-        help=(
-            "Cache backend to use for acceleration. "
-            "Options: 'cache_dit' (DBCache + SCM + TaylorSeer), "
-            "'tea_cache' (Timestep Embedding Aware Cache), "
-            "'inter_request' (cross-request DiT cache reuse), "
-            "'inter_request+cache_dit' (cross-request + intra-request cache_dit). "
-            "Default: None (no cache acceleration)."
-        ),
+        choices=["cache_dit", "tea_cache", "mag_cache", "step_cache", *LEGACY_INTER_REQUEST_CACHE_BACKENDS],
+        metavar="{cache_dit,tea_cache,mag_cache,step_cache}",
+        help="Intra-request cache backend. Disabled by default.",
+    )
+    parser.add_argument(
+        "--enable-inter-request-cache",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Reuse DiT states across requests, optionally with --cache-backend cache_dit.",
     )
     parser.add_argument(
         "--enable-cache-dit-summary",
@@ -201,17 +201,19 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--lmcache-max-cpu-gb", type=float, default=5.0)
     parser.add_argument("--lmcache-max-disk-gb", type=float, default=100.0)
-    parser.add_argument("--max-stored-steps", type=int, default=0, help="Max step latents to store per entry (0=all)")
+    parser.add_argument(
+        "--max-stored-steps", type=int, default=None, help="Max step latents to store per entry (0=all)"
+    )
     parser.add_argument(
         "--max-entries",
         type=int,
-        default=100,
+        default=None,
         help="Maximum number of cached entries in the inter-request cache.",
     )
     parser.add_argument(
         "--max-memory-gb",
         type=float,
-        default=4.0,
+        default=None,
         help="Maximum GPU/CPU memory (GB) for the inter-request cache.",
     )
     parser.add_argument(
@@ -603,16 +605,12 @@ def _apply_ar_stage_inputs(
 
 def main():
     args = parse_args()
-    cache_backend = args.cache_backend
-    use_inter_request = cache_backend in ("inter_request", "inter_request+cache_dit")
-    generator = None
-    if not use_inter_request:
-        generator = torch.Generator(device=current_omni_platform.device_type).manual_seed(args.seed)
+    cache_backend = resolve_cache_backend(args.cache_backend, args.enable_inter_request_cache)
     use_nextstep = is_nextstep_model(args.model)
 
     cache_config = None
 
-    if cache_backend == "cache_dit":
+    if cache_backend and "cache_dit" in cache_backend:
         # cache-dit configuration: Hybrid DBCache + SCM + TaylorSeer
         # All parameters marked with [cache-dit only] in DiffusionCacheConfig
         cache_config = {
@@ -632,14 +630,19 @@ def main():
     elif cache_backend == "tea_cache":
         # Let TeaCache select the model-specific threshold and coefficients.
         cache_config = {}
-    elif use_inter_request:
-        # Inter-request DiT cache reuse configuration
-        cache_config = {
-            "inter_request_max_entries": args.max_entries,
-            "inter_request_max_memory_gb": args.max_memory_gb,
-            "inter_request_persistent_cache_dir": args.persistent_cache_dir,
-            "inter_request_max_stored_steps": args.max_stored_steps,
-        }
+
+    if cache_backend in LEGACY_INTER_REQUEST_CACHE_BACKENDS:
+        cache_config = cache_config or {}
+        # A switch alone must leave the deploy YAML's cache_config intact.
+        for name, default in (
+            ("max_entries", 100),
+            ("max_memory_gb", 4.0),
+            ("persistent_cache_dir", None),
+            ("max_stored_steps", 0),
+        ):
+            value = getattr(args, name)
+            if value is not None or not args.deploy_config:
+                cache_config[f"inter_request_{name}"] = default if value is None else value
         if args.lmcache_disk_dir:
             cache_config["inter_request_lmcache_disk_dir"] = args.lmcache_disk_dir
             cache_config["inter_request_lmcache_max_cpu_gb"] = args.lmcache_max_cpu_gb
@@ -649,18 +652,8 @@ def main():
             cache_config["inter_request_clip_threshold"] = args.clip_threshold
             cache_config["inter_request_clip_min_skip"] = args.clip_min_skip
             cache_config["inter_request_clip_max_skip_ratio"] = args.clip_max_skip_ratio
-        cache_config["inter_request_use_t2i_penalty"] = not args.no_t2i_penalty
-        # When combined with cache_dit, also add cache_dit parameters
-        if "cache_dit" in cache_backend:
-            cache_config["Fn_compute_blocks"] = 1
-            cache_config["Bn_compute_blocks"] = 0
-            cache_config["max_warmup_steps"] = 4
-            cache_config["residual_diff_threshold"] = 0.24
-            cache_config["max_continuous_cached_steps"] = 3
-            cache_config["enable_taylorseer"] = False
-            cache_config["taylorseer_order"] = 1
-            cache_config["scm_steps_mask_policy"] = None
-            cache_config["scm_steps_policy"] = "dynamic"
+        if cache_config or args.no_t2i_penalty:
+            cache_config["inter_request_use_t2i_penalty"] = not args.no_t2i_penalty
 
     profiler_enabled = args.profiler_config is not None
 
@@ -689,8 +682,6 @@ def main():
 
     omni_kwargs = {
         "model": args.model,
-        "cache_backend": args.cache_backend,
-        "cache_config": cache_config,
         "enable_expert_parallel": args.enable_expert_parallel,
         "enable_cpu_offload": args.enable_cpu_offload,
         "log_stats": args.log_stats,
@@ -733,6 +724,12 @@ def main():
         omni_kwargs["vae_use_slicing"] = True
     if args.vae_use_tiling:
         omni_kwargs["vae_use_tiling"] = True
+    if args.cache_backend is not None or not args.deploy_config:
+        omni_kwargs["cache_backend"] = args.cache_backend
+    if cache_config or not args.deploy_config:
+        omni_kwargs["cache_config"] = cache_config
+    if args.enable_inter_request_cache is not None:
+        omni_kwargs["enable_inter_request_cache"] = args.enable_inter_request_cache
     if args.enable_cache_dit_summary:
         omni_kwargs["enable_cache_dit_summary"] = True
     if args.enable_diffusion_pipeline_profiler:
@@ -740,6 +737,17 @@ def main():
     omni_kwargs.update(build_parallel_knob_kwargs(args))
 
     omni = Omni(**omni_kwargs)
+    if args.deploy_config:
+        # Use the merged stage settings so a YAML-only cache gets a reproducible seed.
+        for stage in omni.stage_configs:
+            config = getattr(stage, "diffusion_config", None)
+            if config is not None:
+                cache_backend = resolve_cache_backend(config.cache_backend, config.enable_inter_request_cache)
+                if cache_backend in LEGACY_INTER_REQUEST_CACHE_BACKENDS:
+                    break
+    generator = None
+    if cache_backend not in LEGACY_INTER_REQUEST_CACHE_BACKENDS:
+        generator = torch.Generator(device=current_omni_platform.device_type).manual_seed(args.seed)
     model_class_name = get_model_class_name(omni)
     declared_extra_body_params = get_extra_body_params(model_class_name)
 

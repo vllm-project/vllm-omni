@@ -848,14 +848,24 @@ class TestDiffusionCompileConfig:
                 **kwargs,
             )
 
-    @pytest.mark.parametrize("cache_backend", ["tea_cache", "inter_request", "inter_request+cache_dit"])
-    def test_raw_parallel_mapping_is_normalized_before_allgather_cache_validation(self, cache_backend) -> None:
+    @pytest.mark.parametrize(
+        "cache_backend, enabled",
+        [
+            ("tea_cache", None),
+            ("inter_request", None),
+            ("inter_request+cache_dit", None),
+            ("none", True),
+            ("cache_dit", True),
+        ],
+    )
+    def test_raw_parallel_mapping_is_normalized_before_allgather_cache_validation(self, cache_backend, enabled) -> None:
         with pytest.raises(ValueError, match="rank-local cache decisions"):
             OmniDiffusionConfig(
                 model="test",
                 num_gpus=2,
                 parallel_config={"data_parallel_size": 2},
                 cache_backend=cache_backend,
+                enable_inter_request_cache=enabled,
                 diffusion_offload_config={
                     "mode": "layer",
                     "components": ["dit"],

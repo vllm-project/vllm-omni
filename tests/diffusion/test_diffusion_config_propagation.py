@@ -189,14 +189,29 @@ class TestParallelConfigPropagation:
         assert od.parallel_config.world_size == 4
 
     @pytest.mark.parametrize(
-        "cache_backend",
-        ["tea_cache", "cache_dit", "mag_cache", "step_cache", "inter_request", "inter_request+cache_dit"],
+        "cache_backend, enabled",
+        [
+            ("tea_cache", None),
+            ("cache_dit", None),
+            ("mag_cache", None),
+            ("step_cache", None),
+            ("inter_request", None),
+            ("inter_request+cache_dit", None),
+            ("none", True),
+            ("cache_dit", True),
+        ],
     )
-    def test_hsdp_data_parallel_rejects_rank_local_cache_backends(self, cache_backend):
+    def test_hsdp_data_parallel_rejects_rank_local_cache_backends(self, cache_backend, enabled):
         pc = DiffusionParallelConfig(use_hsdp=True, hsdp_data_parallel=True, hsdp_shard_size=4)
 
         with pytest.raises(ValueError, match="cannot be combined with hsdp_data_parallel"):
-            OmniDiffusionConfig.from_kwargs(model="x", parallel_config=pc, num_gpus=4, cache_backend=cache_backend)
+            OmniDiffusionConfig.from_kwargs(
+                model="x",
+                parallel_config=pc,
+                num_gpus=4,
+                cache_backend=cache_backend,
+                enable_inter_request_cache=enabled,
+            )
 
     @pytest.mark.parametrize("cache_backend", ["none", "sea_cache"])
     def test_hsdp_data_parallel_allows_synchronized_cache_backends(self, cache_backend):
@@ -228,6 +243,37 @@ class TestParallelConfigPropagation:
         od = OmniDiffusionConfig.from_kwargs(model="x", parallel_config=pc, num_gpus=4, cache_backend="tea_cache")
 
         assert od.cache_backend == "tea_cache"
+
+
+class TestInterRequestCacheSwitch:
+    @pytest.mark.parametrize(
+        "backend, enabled, expected",
+        [
+            (None, True, "inter_request"),
+            ("cache_dit", True, "inter_request+cache_dit"),
+            ("tea_cache", False, "tea_cache"),
+            ("inter_request", True, "inter_request"),
+            ("inter_request+cache_dit", None, "inter_request+cache_dit"),
+            ("cache_dit+inter_request", None, "cache_dit+inter_request"),
+        ],
+    )
+    def test_direct_config(self, backend, enabled, expected):
+        config = OmniDiffusionConfig(model="x", cache_backend=backend, enable_inter_request_cache=enabled)
+        assert config.cache_backend == expected
+
+    @pytest.mark.parametrize(
+        "backend, enabled",
+        [
+            ("inter_request", False),
+            ("inter_request+cache_dit", False),
+            ("cache_dit+inter_request", False),
+            ("tea_cache", True),
+            ("sea_cache", True),
+        ],
+    )
+    def test_rejects_conflicting_backends(self, backend, enabled):
+        with pytest.raises(ValueError, match=f"enable_inter_request_cache={enabled}.*cache_backend"):
+            _roundtrip_diffusion_config(model="x", cache_backend=backend, enable_inter_request_cache=enabled)
 
 
 class TestCreateDefaultDiffusion:

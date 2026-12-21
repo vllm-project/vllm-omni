@@ -5,6 +5,9 @@ skip the full denoise loop (exact match) or resume from an intermediate step
 (semantic match via CLIP similarity).
 
 See `vllm_omni/diffusion/cache/inter_request/` for the implementation.
+For current usage of `--enable-inter-request-cache`, see the
+[cache guide](../../docs/user_guide/diffusion/cache_acceleration/inter_request.md#quick-start).
+The tables below retain the backend names used in each run.
 
 ## Exact replay on Ascend, December 14, 2026
 

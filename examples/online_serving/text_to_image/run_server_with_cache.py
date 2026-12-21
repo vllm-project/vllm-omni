@@ -5,7 +5,7 @@
 """Local inter-request cache diagnostics for Qwen-Image.
 
 For online serving, submit JSON to POST /v1/images/generations after starting
-    vllm serve Qwen/Qwen-Image --omni --cache-backend inter_request
+    vllm serve Qwen/Qwen-Image --omni --enable-inter-request-cache
 
 This single-threaded helper wraps Omni directly and has no authentication.
 For single-worker diagnostics, set INTER_REQUEST_SIM_STATS_PATH to a private
@@ -157,7 +157,13 @@ def main():
     parser.add_argument("--model", default="Qwen/Qwen-Image")
     parser.add_argument("--port", type=int, default=8091)
     parser.add_argument("--host", default="127.0.0.1", help="Loopback address for local diagnostics")
-    parser.add_argument("--cache-backend", default="inter_request")
+    parser.add_argument("--cache-backend", help="Intra-request cache backend, e.g. cache_dit.")
+    parser.add_argument(
+        "--enable-inter-request-cache",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Reuse DiT states across requests. Enabled by default when --cache-backend is omitted.",
+    )
     parser.add_argument("--persistent-cache-dir", default=None)
     parser.add_argument(
         "--lmcache-disk-dir",
@@ -195,30 +201,34 @@ def main():
         logger.warning("Keep this unauthenticated helper on loopback. Use vllm serve --omni for online serving.")
 
     from vllm_omni import Omni
+    from vllm_omni.diffusion.data import LEGACY_INTER_REQUEST_CACHE_BACKENDS, resolve_cache_backend
     from vllm_omni.inputs.data import OmniDiffusionSamplingParams
     from vllm_omni.platforms import current_omni_platform
 
     SAMPLING_PARAMS_CLS = OmniDiffusionSamplingParams
 
-    cache_config = {
-        "inter_request_max_entries": args.max_entries,
-        "inter_request_max_memory_gb": args.max_memory_gb,
-        "inter_request_persistent_cache_dir": args.persistent_cache_dir,
-        "inter_request_max_stored_steps": args.max_stored_steps,
-    }
-    if args.lmcache_disk_dir:
-        cache_config["inter_request_lmcache_disk_dir"] = args.lmcache_disk_dir
-        cache_config["inter_request_lmcache_max_cpu_gb"] = args.lmcache_max_cpu_gb
-        cache_config["inter_request_lmcache_max_disk_gb"] = args.lmcache_max_disk_gb
-    if args.clip_model_path:
-        cache_config["inter_request_clip_model_path"] = args.clip_model_path
-        cache_config["inter_request_clip_threshold"] = args.clip_threshold
-        cache_config["inter_request_clip_min_skip"] = args.clip_min_skip
-        cache_config["inter_request_clip_max_skip_ratio"] = args.clip_max_skip_ratio
-    cache_config["inter_request_use_t2i_penalty"] = not args.no_t2i_penalty
-
-    # Add cache_dit parameters when backend contains cache_dit
-    if "cache_dit" in args.cache_backend:
+    if args.cache_backend is None and args.enable_inter_request_cache is None:
+        args.enable_inter_request_cache = True
+    cache_backend = resolve_cache_backend(args.cache_backend, args.enable_inter_request_cache)
+    cache_config = {}
+    if cache_backend in LEGACY_INTER_REQUEST_CACHE_BACKENDS:
+        cache_config = {
+            "inter_request_max_entries": args.max_entries,
+            "inter_request_max_memory_gb": args.max_memory_gb,
+            "inter_request_persistent_cache_dir": args.persistent_cache_dir,
+            "inter_request_max_stored_steps": args.max_stored_steps,
+        }
+        if args.lmcache_disk_dir:
+            cache_config["inter_request_lmcache_disk_dir"] = args.lmcache_disk_dir
+            cache_config["inter_request_lmcache_max_cpu_gb"] = args.lmcache_max_cpu_gb
+            cache_config["inter_request_lmcache_max_disk_gb"] = args.lmcache_max_disk_gb
+        if args.clip_model_path:
+            cache_config["inter_request_clip_model_path"] = args.clip_model_path
+            cache_config["inter_request_clip_threshold"] = args.clip_threshold
+            cache_config["inter_request_clip_min_skip"] = args.clip_min_skip
+            cache_config["inter_request_clip_max_skip_ratio"] = args.clip_max_skip_ratio
+        cache_config["inter_request_use_t2i_penalty"] = not args.no_t2i_penalty
+    if cache_backend and "cache_dit" in cache_backend:
         cache_config["Fn_compute_blocks"] = args.fn_compute_blocks
         cache_config["Bn_compute_blocks"] = args.bn_compute_blocks
         cache_config["max_warmup_steps"] = args.max_warmup_steps
@@ -226,20 +236,24 @@ def main():
 
     logger.info("Initializing Omni engine...")
     logger.info("  Model: %s", args.model)
-    logger.info("  Cache backend: %s", args.cache_backend)
+    logger.info("  Cache backend: %s", cache_backend)
     logger.info("  Persistent cache dir: %s", args.persistent_cache_dir)
 
     # Keep the NPU runtime's SIGINT handler out of the HTTP process even on one device.
     single_npu = args.tensor_parallel_size == 1 and current_omni_platform.is_npu()
-    omni = Omni(
+    omni_kwargs = dict(
         model=args.model,
         cache_backend=args.cache_backend,
-        cache_config=cache_config,
+        cache_config=cache_config or None,
         tensor_parallel_size=args.tensor_parallel_size,
         distributed_executor_backend="mp" if single_npu else None,
         init_timeout=3600,
         enable_cache_dit_summary=True,
     )
+
+    if args.enable_inter_request_cache is not None:
+        omni_kwargs["enable_inter_request_cache"] = args.enable_inter_request_cache
+    omni = Omni(**omni_kwargs)
 
     server = HTTPServer((args.host, args.port), CacheAwareHandler)
     logger.info("Cache diagnostics listening on %s:%d", args.host, args.port)

@@ -9,7 +9,8 @@ block-level caching (cache_dit) to work together.
 Usage:
     omni = Omni(
         model="Qwen/Qwen-Image",
-        cache_backend="inter_request+cache_dit",
+        cache_backend="cache_dit",
+        enable_inter_request_cache=True,
         cache_config={
             # inter_request params
             "inter_request_clip_model_path": "/path/to/clip",

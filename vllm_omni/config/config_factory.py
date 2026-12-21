@@ -872,6 +872,11 @@ class StageConfigFactory:
             merged_parallel.pop("world_size", None)
             kwargs = {**kwargs, "parallel_config": merged_parallel}
 
+        # Keep the deploy backend independent of the switch. Normalization would
+        # otherwise inject "none" as a CLI override even when no backend was given.
+        if "cache_backend" not in kwargs and stage_deploy.cache_backend is not None:
+            kwargs = {**kwargs, "cache_backend": stage_deploy.cache_backend}
+
         engine_overrides, parallel_config, default_sampling_params, final_output_type = (
             cls._normalize_default_diffusion(kwargs)
         )

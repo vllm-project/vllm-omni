@@ -118,10 +118,10 @@ class InterRequestCacheBackend(CacheBackend):
     Usage:
         omni = Omni(
             model="Qwen/Qwen-Image",
-            cache_backend="inter_request",
+            enable_inter_request_cache=True,
             cache_config={
                 "inter_request_max_entries": 100,
-                "inter_request_max_memory_gb": 0.0,
+                "inter_request_max_memory_gb": 4.0,
             }
         )
     """

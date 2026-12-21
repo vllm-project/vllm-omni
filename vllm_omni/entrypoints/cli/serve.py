@@ -1044,10 +1044,16 @@ class OmniServeCommand(CLISubcommand):
             type=str,
             default="none",
             help=(
-                "Cache backend for diffusion models, options: 'tea_cache', "
-                "'cache_dit', 'mag_cache', 'sea_cache', 'step_cache', "
-                "'inter_request', 'inter_request+cache_dit'"
+                "Diffusion step cache backend. Options are 'none', 'tea_cache', "
+                "'cache_dit', 'mag_cache', 'sea_cache' and 'step_cache'."
             ),
+        )
+        omni_config_group.add_argument(
+            "--enable-inter-request-cache",
+            action=argparse.BooleanOptionalAction,
+            default=None,
+            help="Reuse diffusion states across requests. Disabled by default. "
+            "Use alone or with --cache-backend cache_dit.",
         )
         omni_config_group.add_argument(
             "--cache-config",

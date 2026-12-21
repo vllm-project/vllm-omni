@@ -838,6 +838,7 @@ DIFFUSION_NON_PARALLEL_ENGINE_ARGS = [
     ("cuda_graph_persistent_decode", True),
     ("enable_cfg_batching", True),
     ("cache_backend", "tea_cache"),
+    ("enable_inter_request_cache", True),
     ("cache_config", '{"steps": [1, 2]}'),
     ("video_output_transport", {"backend": "zmq"}),
     ("enable_cache_dit_summary", True),

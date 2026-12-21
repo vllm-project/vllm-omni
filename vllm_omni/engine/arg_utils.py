@@ -454,6 +454,7 @@ class OmniEngineArgs(EngineArgs):
     cuda_graph_persistent_decode: bool | None = None
     enable_cfg_batching: bool | None = None
     cache_backend: str | None = None
+    enable_inter_request_cache: bool | None = field(default=None, kw_only=True)
     cache_config: str | None = None
     video_output_transport: dict[str, object] | None = None
     enable_cache_dit_summary: bool | None = None
@@ -908,6 +909,7 @@ class OrchestratorArgs:
     # support it. None defers to the OmniDiffusionConfig default (disabled).
     enable_cfg_batching: bool | None = None
     cache_backend: str = "none"
+    enable_inter_request_cache: bool | None = field(default=None, kw_only=True)
     cache_config: str | None = None
     video_output_transport: dict[str, object] | None = None
     enable_cache_dit_summary: bool = False
@@ -998,6 +1000,7 @@ SHARED_FIELDS: frozenset[str] = frozenset(
         "cuda_graph_persistent_decode",
         "enable_cfg_batching",
         "cache_backend",
+        "enable_inter_request_cache",
         "cache_config",
         "video_output_transport",
         "enable_cache_dit_summary",

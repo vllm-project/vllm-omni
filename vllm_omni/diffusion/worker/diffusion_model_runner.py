@@ -457,6 +457,7 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
                 )
                 self._shutdown_cache_backend()
                 self.od_config.cache_backend = None
+                self.od_config.enable_inter_request_cache = False
             else:
                 self.cache_backend.enable(self.pipeline)
                 if isinstance(self.cache_backend, CacheDiTBackend) and adopt_request_scoped_cache_dit(

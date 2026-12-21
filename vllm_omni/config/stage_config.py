@@ -812,6 +812,7 @@ class StageDeployConfig:
     fa_deterministic: bool | None = None
     enable_cfg_batching: bool | None = None
     cache_backend: str | None = None
+    enable_inter_request_cache: bool | None = field(default=None, kw_only=True)
     cache_config: dict[str, Any] | None = None
     video_output_transport: dict[str, Any] | None = None
     enable_cache_dit_summary: bool | None = None

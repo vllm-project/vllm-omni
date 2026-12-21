@@ -31,7 +31,7 @@ redundant computation and providing significant end-to-end speedup.
 
 Only **text-prompt** requests with an **explicit seed** and a worker-created
 random number generator are eligible. The offline image and video examples
-pass the seed alone for `inter_request` and `inter_request+cache_dit`.
+pass the seed alone whenever inter-request caching is enabled.
 See [Cache safety](#cache-safety) for exclusions.
 
 Cross-request reuse currently applies to full, non-streaming pipeline requests.
@@ -79,13 +79,18 @@ identical seeded request can still replay the completed video.
 
 ### Basic Usage
 
+Inter-request caching is off by default. Use `--enable-inter-request-cache` with
+`vllm serve --omni` or the offline image and video examples. In Python, pass
+`enable_inter_request_cache=True` to `Omni`. In deployment YAML, set
+`enable_inter_request_cache: true` on the diffusion stage alongside `cache_config`.
+
 ```python
 from vllm_omni import Omni
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 
 omni = Omni(
     model="Qwen/Qwen-Image",
-    cache_backend="inter_request",
+    enable_inter_request_cache=True,
     cache_config={
         "inter_request_max_entries": 1000,
         "inter_request_max_memory_gb": 16.0,
@@ -111,7 +116,7 @@ outputs = omni.generate(
 ```python
 omni = Omni(
     model="Qwen/Qwen-Image",
-    cache_backend="inter_request",
+    enable_inter_request_cache=True,
     cache_config={
         "inter_request_max_entries": 1000,
         "inter_request_max_memory_gb": 16.0,
@@ -133,12 +138,20 @@ omni = Omni(
 ```bash
 python3 examples/offline_inference/text_to_image/text_to_image.py \
     --model /path/to/Qwen-Image \
-    --cache-backend inter_request \
+    --enable-inter-request-cache \
     --persistent-cache-dir ./persistent_cache \
     --max-entries 1000 \
     --max-memory-gb 16.0 \
     --clip-model-path /path/to/clip-vit-large-patch14 \
     --clip-threshold 0.65
+```
+
+```bash
+python3 examples/offline_inference/text_to_video/text_to_video.py \
+    --model Wan-AI/Wan2.2-T2V-A14B-Diffusers \
+    --enable-inter-request-cache \
+    --persistent-cache-dir ./persistent_cache \
+    --seed 42
 ```
 
 ### Online Serving
@@ -151,7 +164,7 @@ Check the worker log for `Inter-request cache HIT` on the second request.
 #### Images
 
 ```bash
-vllm serve Qwen/Qwen-Image --omni --port 8091 --cache-backend inter_request
+vllm serve Qwen/Qwen-Image --omni --port 8091 --enable-inter-request-cache
 ```
 
 ```bash
@@ -164,7 +177,7 @@ curl -fsS http://127.0.0.1:8091/v1/images/generations \
 #### Videos
 
 ```bash
-vllm serve Wan-AI/Wan2.2-T2V-A14B-Diffusers --omni --port 8091 --cache-backend inter_request
+vllm serve Wan-AI/Wan2.2-T2V-A14B-Diffusers --omni --port 8091 --enable-inter-request-cache
 ```
 
 Send multipart form data to `POST /v1/videos/sync` to receive MP4 bytes directly.
@@ -182,19 +195,20 @@ Both servers accept JSON via `--cache-config`. For example, to enable semantic
 matching for Qwen-Image, point the server to a local CLIP checkpoint.
 
 ```bash
-vllm serve Qwen/Qwen-Image --omni --port 8091 --cache-backend inter_request \
+vllm serve Qwen/Qwen-Image --omni --port 8091 --enable-inter-request-cache \
     --cache-config '{"inter_request_clip_model_path": "/path/to/clip-vit-large-patch14", "inter_request_clip_threshold": 0.65}'
 ```
 
 The standalone `run_server_with_cache.py` and `run_server_with_cache_video.py`
-scripts are unauthenticated helpers for local diagnostics only. The JSON
-endpoint `/v1/videos/generations` is specific to the video helper.
+scripts enable inter-request caching by default. These unauthenticated helpers
+are for local diagnostics only. The JSON endpoint `/v1/videos/generations`
+is specific to the video helper.
 
 ---
 
 ## Configuration Parameters
 
-All parameters use the `inter_request_` prefix in the `cache_config` dictionary:
+Use the following keys in `cache_config` to tune the cache after enabling it.
 
 | Parameter | Type | Default | Description |
 | ----------- | ------ | --------- | ------------- |
@@ -213,7 +227,9 @@ All parameters use the `inter_request_` prefix in the `cache_config` dictionary:
 
 ### CLI Flags (example scripts)
 
-These shortcuts apply to the Python examples. For `vllm serve`, use the corresponding keys in `--cache-config`.
+The offline image example supports all flags below. The offline video example
+uses the first five and always disables the image penalty. For `vllm serve`,
+use the corresponding keys in `--cache-config`.
 
 | Flag | Maps to |
 | ------ | --------- |
@@ -230,13 +246,14 @@ These shortcuts apply to the Python examples. For `vllm serve`, use the correspo
 
 ## Combined with Cache-DiT
 
-For maximum acceleration, the inter-request cache can be combined with intra-request
-[Cache-DiT](cache_dit.md) using the `inter_request+cache_dit` backend:
+To combine inter-request reuse with [Cache-DiT](cache_dit.md), add
+`--cache-backend cache_dit` on the CLI or `cache_backend="cache_dit"` in Python.
+Other intra-request backends are unsupported and raise an error.
 
 ```bash
 python3 examples/offline_inference/text_to_image/text_to_image.py \
     --model /path/to/Qwen-Image \
-    --cache-backend inter_request+cache_dit \
+    --cache-backend cache_dit --enable-inter-request-cache \
     --persistent-cache-dir ./persistent_cache \
     --clip-model-path /path/to/clip-vit-large-patch14 \
     --clip-threshold 0.65
@@ -244,6 +261,11 @@ python3 examples/offline_inference/text_to_image/text_to_image.py \
 
 This applies cross-request reuse (exact/semantic hit) first, then intra-request
 cache-dit acceleration (DBCache + TaylorSeer + SCM) for the remaining denoising steps.
+
+Existing `cache_backend` values `inter_request` and `inter_request+cache_dit`
+still enable reuse. The backend selector also accepts `cache_dit+inter_request`.
+Combining any of these names with `--no-enable-inter-request-cache` or
+`enable_inter_request_cache=False` raises a configuration error.
 
 ---
 

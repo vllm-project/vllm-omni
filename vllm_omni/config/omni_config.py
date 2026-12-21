@@ -1086,6 +1086,7 @@ class _DiffusionConfigProjection(_TrackExplicitConfigFields):
     diffusion_attention_schedule: Any = None
     cache_strategy: str = "none"
     cache_backend: str = "none"
+    enable_inter_request_cache: bool | None = field(default=None, kw_only=True)
     cache_config: Any = field(default_factory=dict)
     video_output_transport: object = field(default_factory=dict)
     enable_cache_dit_summary: bool = False

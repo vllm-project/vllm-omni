@@ -392,6 +392,31 @@ def test_default_stage_config_whitelist_none_fallback():
     assert terminal.enforce_eager is False
 
 
+@pytest.mark.parametrize(
+    "flags, enabled, backend",
+    [
+        (["--enable-inter-request-cache"], True, "inter_request"),
+        (["--cache-backend", "cache_dit", "--enable-inter-request-cache"], True, "inter_request+cache_dit"),
+        (["--cache-backend", "cache_dit", "--no-enable-inter-request-cache"], False, "cache_dit"),
+        (["--cache-backend", "inter_request"], None, "inter_request"),
+    ],
+)
+def test_serve_cli_inter_request_cache_switch(flags, enabled, backend):
+    parser = TrackingArgumentParser()
+    OmniServeCommand().subparser_init(parser.add_subparsers(dest="command"))
+    raw = {"inter_request_use_t2i_penalty": False, "inter_request_clip_min_skip": 0}
+    args = parser.parse_args(["serve", "Qwen/Qwen-Image", "--omni", *flags, "--cache-config", json.dumps(raw)])
+
+    explicit = args.get_explicit_kwargs_dict()
+    assert args.enable_inter_request_cache is enabled
+    assert explicit.get("enable_inter_request_cache") is enabled
+    stage = StageConfigFactory.create_default_diffusion(explicit)[0]
+    config = _terminal_config(stage)
+    assert config.cache_backend == backend
+    assert config.cache_config.inter_request_use_t2i_penalty is False
+    assert config.cache_config.inter_request_clip_min_skip == 0
+
+
 def test_serve_cli_accepts_ulysses_mode():
     """Ensure diffusion serve CLI exposes ulysses_mode and wires it to parallel_config."""
     parser = TrackingArgumentParser()
@@ -1099,6 +1124,35 @@ def test_generic_diffusion_deploy_survives_typed_resolution(
     assert stage.diffusion_config.step_execution is True
     assert stage.diffusion_config.flow_shift == 5.0
     assert stage.model_config.default_sampling_params == {"guidance_scale": 4.0}
+
+
+@pytest.mark.parametrize(
+    "overrides, expected",
+    [
+        ({}, "inter_request+cache_dit"),
+        ({"enable_inter_request_cache": False}, "cache_dit"),
+        ({"cache_backend": "none"}, "inter_request"),
+        ({"cache_backend": "none", "enable_inter_request_cache": False}, "none"),
+    ],
+)
+def test_deploy_cache_switch_and_backend_are_independent(tmp_path, monkeypatch, overrides, expected):
+    deploy = tmp_path / "deploy.yaml"
+    deploy.write_text(
+        "stages:\n"
+        "  - stage_id: 0\n"
+        "    cache_backend: cache_dit\n"
+        "    enable_inter_request_cache: true\n"
+        "    cache_config: {inter_request_max_entries: 11}\n"
+    )
+    model = str(tmp_path)
+    stage = StageConfigFactory.create_typed_default_diffusion(
+        model, overrides, deploy_config_path=str(deploy)
+    ).stage_by_id(0)
+    metadata = stage_init_utils.extract_stage_metadata_from_omni_stage_config(stage)
+    monkeypatch.setattr(stage_init_utils.current_omni_platform, "get_device_count", lambda: 1)
+    config = stage_init_utils.build_diffusion_config(model, stage, metadata)
+    assert config.cache_backend == expected
+    assert config.cache_config.inter_request_max_entries == 11
 
 
 def test_default_stage_config_preserves_pre_sharded_hsdp_weight_load() -> None:

@@ -16,17 +16,26 @@ _EXAMPLES = Path(__file__).resolve().parents[2] / "examples"
 
 @pytest.mark.parametrize("example", ["text_to_image", "text_to_video"])
 @pytest.mark.parametrize(
-    ("backend", "lora_backend"),
+    ("flags", "use_inter_request", "lora_backend"),
     [
-        (None, None),
-        ("cache_dit", None),
-        ("inter_request", None),
-        ("inter_request+cache_dit", None),
-        ("inter_request", "peft"),
-        ("inter_request", "distill"),
+        ([], False, None),
+        (["--cache-backend", "cache_dit"], False, None),
+        (["--enable-inter-request-cache"], True, None),
+        (["--enable-inter-request-cache", "--cache-backend", "cache_dit"], True, None),
+        (["--no-enable-inter-request-cache", "--cache-backend", "cache_dit"], False, None),
+        (["--cache-backend", "inter_request"], True, None),
+        (["--cache-backend", "inter_request+cache_dit"], True, None),
+        (["--cache-backend", "cache_dit+inter_request"], True, None),
+        (["--cache-backend", "inter_request"], True, "peft"),
+        (["--cache-backend", "inter_request"], True, "distill"),
+        (["--deploy-config", "deploy.yaml"], True, None),
+        (["--deploy-config", "deploy.yaml", "--enable-inter-request-cache"], True, None),
+        (["--deploy-config", "deploy.yaml", "--enable-inter-request-cache", "--max-entries", "100"], True, None),
+        (["--deploy-config", "deploy.yaml", "--no-enable-inter-request-cache"], False, None),
     ],
 )
-def test_offline_cache_seed(example, backend, lora_backend, tmp_path, monkeypatch):
+def test_offline_cache_seed(example, flags, use_inter_request, lora_backend, tmp_path, monkeypatch):
+    from vllm_omni.config.config_factory import StageConfigFactory
     from vllm_omni.diffusion.cache.inter_request.cache_store import build_cache_key_from_request
     from vllm_omni.diffusion.request import OmniDiffusionRequest
 
@@ -34,9 +43,13 @@ def test_offline_cache_seed(example, backend, lora_backend, tmp_path, monkeypatc
         pass
 
     script = _EXAMPLES / "offline_inference" / example / f"{example}.py"
-    argv = [str(script), "--model", str(tmp_path), "--seed", "0"]
-    if backend:
-        argv += ["--cache-backend", backend]
+    argv = [str(script), "--model", str(tmp_path), "--seed", "0", *flags]
+    if "--deploy-config" in flags:
+        monkeypatch.chdir(tmp_path)
+        (tmp_path / "deploy.yaml").write_text(
+            "stages:\n  - stage_id: 0\n    enable_inter_request_cache: true\n"
+            "    cache_config: {inter_request_max_entries: 11}\n"
+        )
     if lora_backend:
         argv += ["--lora-backend", lora_backend, "--lora-path", "adapter", "--lora-scale", "0.5"]
     main = runpy.run_path(str(script))["main"]
@@ -48,7 +61,20 @@ def test_offline_cache_seed(example, backend, lora_backend, tmp_path, monkeypatc
     monkeypatch.setattr(main.__globals__["current_omni_platform"], "device_type", "cpu")
     omni = Mock(engine=None, default_sampling_params_list=[])
     omni.generate.side_effect = ReachedGenerateError
-    factory = Mock(return_value=omni)
+
+    def create_omni(model, deploy_config=None, **kwargs):
+        if deploy_config:
+            assert "cache_backend" not in kwargs
+            config = StageConfigFactory.create_typed_default_diffusion(model, kwargs, deploy_config_path=deploy_config)
+            stage = config.stage_by_id(0)
+            assert stage.diffusion_config.enable_inter_request_cache is use_inter_request
+            assert stage.diffusion_config.cache_config.inter_request_max_entries == (
+                100 if "--max-entries" in flags else 11
+            )
+            omni.stage_configs = [object(), stage]  # Skip a non-diffusion stage.
+        return omni
+
+    factory = Mock(side_effect=create_omni)
     monkeypatch.setitem(main.__globals__, "Omni", factory)
     with pytest.raises(ReachedGenerateError):
         main()
@@ -61,7 +87,7 @@ def test_offline_cache_seed(example, backend, lora_backend, tmp_path, monkeypatc
         assert "lora_request" not in params.extra_args
     if lora_backend:
         assert factory.call_args.kwargs["lora_scale"] == 0.5
-    if backend in ("inter_request", "inter_request+cache_dit"):
+    if use_inter_request:
         assert params.seed == 0
         assert params.generator is None
         request = OmniDiffusionRequest(prompt=args[0], sampling_params=params, request_id="offline")
@@ -92,7 +118,7 @@ def test_local_cache_diagnostics(script, model, is_npu, tp, executor, monkeypatc
     with pytest.raises(SystemExit) as exc:
         main()
     assert exc.value.code == 0
-    assert f"vllm serve {model} --omni --cache-backend inter_request" in capsys.readouterr().out
+    assert f"vllm serve {model} --omni --enable-inter-request-cache" in capsys.readouterr().out
 
     factory, server = Mock(), Mock()
     monkeypatch.setattr(vllm_omni, "Omni", factory)
@@ -101,6 +127,7 @@ def test_local_cache_diagnostics(script, model, is_npu, tp, executor, monkeypatc
     monkeypatch.setattr(sys, "argv", [str(path), "--tensor-parallel-size", str(tp)])
     main()
     assert factory.call_args.kwargs["model"] == model
+    assert factory.call_args.kwargs["enable_inter_request_cache"] is True
     assert factory.call_args.kwargs.get("distributed_executor_backend") == executor
     assert server.call_args.args[0][0] == "127.0.0.1"
 
@@ -158,8 +185,20 @@ def test_video_http_request_dimensions(request_body, expected):
         "online_serving/text_to_video/run_server_with_cache_video.py",
     ],
 )
+@pytest.mark.parametrize(
+    ("backend", "enabled"),
+    [
+        (None, True),
+        (None, False),
+        ("cache_dit", True),
+        ("cache_dit", None),
+        ("inter_request", None),
+        ("inter_request+cache_dit", None),
+        ("cache_dit+inter_request", None),
+    ],
+)
 @pytest.mark.parametrize("explicit", [False, True], ids=["defaults", "overrides"])
-def test_cache_cli_config(script, explicit, tmp_path, monkeypatch):
+def test_cache_cli_config(script, backend, enabled, explicit, tmp_path, monkeypatch):
     import vllm_omni
     from vllm_omni.diffusion.data import DiffusionCacheConfig
 
@@ -173,7 +212,11 @@ def test_cache_cli_config(script, explicit, tmp_path, monkeypatch):
         raise EngineConfiguredError
 
     script_path = _EXAMPLES / script
-    argv = [str(script_path), "--model", str(tmp_path), "--cache-backend", "inter_request"]
+    argv = [str(script_path), "--model", str(tmp_path)]
+    if backend:
+        argv += ["--cache-backend", backend]
+    if enabled is not None:
+        argv += ["--enable-inter-request-cache" if enabled else "--no-enable-inter-request-cache"]
     if explicit:
         argv += ["--max-stored-steps", "3", "--max-entries", "7", "--max-memory-gb", "0.5"]
         argv += ["--persistent-cache-dir", str(tmp_path / "snapshots")]
@@ -190,7 +233,21 @@ def test_cache_cli_config(script, explicit, tmp_path, monkeypatch):
             argv += ["--model-class-name", "WanPipeline"]
     with pytest.raises(EngineConfiguredError):
         main()
-    config = DiffusionCacheConfig.from_dict(captured["cache_config"])
+    assert captured["cache_backend"] == backend
+    if enabled is None:
+        assert "enable_inter_request_cache" not in captured
+    else:
+        assert captured["enable_inter_request_cache"] is enabled
+    settings = captured["cache_config"] or {}
+    if backend and "cache_dit" in backend:
+        assert settings["max_warmup_steps"] == 4
+        assert settings["residual_diff_threshold"] == 0.24
+        if "offline_inference/text_to_video" in script:
+            assert settings.get("max_cached_steps") == (20 if backend == "cache_dit" and not enabled else None)
+    if enabled is False or (backend == "cache_dit" and enabled is None):
+        assert not any(key.startswith("inter_request_") for key in settings)
+        return
+    config = DiffusionCacheConfig.from_dict(settings)
     defaults = DiffusionCacheConfig()
     assert config.inter_request_max_entries == (7 if explicit else defaults.inter_request_max_entries)
     assert config.inter_request_max_memory_gb == (0.5 if explicit else defaults.inter_request_max_memory_gb)
