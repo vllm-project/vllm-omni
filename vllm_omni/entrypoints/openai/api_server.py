@@ -242,6 +242,7 @@ from vllm_omni.entrypoints.openai.video.generation.helpers import (
     validate_latent_continuation_source,
     video_response_from_request,
 )
+from vllm_omni.entrypoints.openai.video.proxy_ingress import live_proxy_spec
 from vllm_omni.entrypoints.openai.video.segmentation.helpers import (
     VIDEO_SEGMENTATION_MAX_BYTES,
     extract_video_segmentation,
@@ -1194,6 +1195,7 @@ async def omni_init_app_state(
                 engine_client=engine_client,
                 model_name=model_name,
                 stage_configs=diffusion_stage_configs,
+                proxy_spec=live_proxy_spec(engine_client, diffusion_stage_configs),
                 allowed_local_media_path=getattr(args, "allowed_local_media_path", "") or "",
             )
             if "x2v" in supported_tasks
@@ -2147,20 +2149,6 @@ async def realtime_websocket(websocket: WebSocket):
 async def live_sessions_websocket(websocket: WebSocket):
     """WebSocket endpoint for the OpenAI Live API (native full-duplex models)."""
     await serve_live_session(websocket)
-
-
-@router.websocket("/v1/duplex")
-async def duplex_websocket(websocket: WebSocket):
-    """Alias of ``/v1/realtime?duplex=1``: the same Realtime duplex session protocol."""
-    if await _reject_multi_api_duplex(websocket):
-        return
-    handler = getattr(websocket.app.state, "openai_serving_duplex", None)
-    if handler is None:
-        await websocket.accept()
-        await websocket.send_json({"type": "error", "error": "Duplex API is not available", "code": "unsupported"})
-        await websocket.close()
-        return
-    await handler.handle_realtime_session(websocket)
 
 
 @router.websocket("/v1/realtime/robot/openpi")
