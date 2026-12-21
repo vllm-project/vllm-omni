@@ -1135,6 +1135,23 @@ def test_failed_level2_sleep_can_still_be_woken():
 
 
 @pytest.mark.cpu
+@pytest.mark.parametrize("serialized", [False, True])
+def test_failed_level2_sleep_with_discarded_rank_blocks_wake_up(serialized):
+    async def run() -> None:
+        omni = _make_omni(stage_types=["diffusion"])
+        ack = OmniACK(task_id="t", status="ERROR", error_msg="rank 1 failed", metadata={"weights_discarded": True})
+        omni.collective_rpc = AsyncMock(return_value=[vars(ack) if serialized else ack])
+        with pytest.raises(RuntimeError, match="rank 1 failed"):
+            await omni.sleep(level=2)
+        with pytest.raises(NotImplementedError):
+            await omni.wake_up()
+        assert omni._paused
+        omni.collective_rpc.assert_awaited_once()
+
+    asyncio.run(run())
+
+
+@pytest.mark.cpu
 def test_partial_level2_sleep_still_blocks_wake_up():
     async def run() -> None:
         omni = _make_omni(stage_types=["diffusion"])

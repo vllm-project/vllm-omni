@@ -1667,6 +1667,7 @@ class DiffusionWorker:
         # Level 1: Offload weights; Level 2: Total Discard
         offload_tags = ("weights",) if level == 1 else tuple()
         allocator.sleep(offload_tags=offload_tags)
+        self._sleep_discarded_weights = level == 2
 
         current_omni_platform.empty_cache()
         current_omni_platform.synchronize()
@@ -1762,22 +1763,34 @@ class DiffusionWorker:
     def handle_sleep_task(self, task: OmniSleepTask | dict) -> OmniACK | None:
         task_id = task.get("task_id", "unknown") if isinstance(task, dict) else task.task_id
 
-        def sleep_local() -> tuple[int, int, int]:
+        self._sleep_discarded_weights = False
+        try:
             request = OmniSleepTask(**task) if isinstance(task, dict) else task
             current_omni_platform.synchronize()
             free_before = current_omni_platform.get_free_memory(self.device)
             allocator_freed = self.sleep(level=request.level)
             current_omni_platform.synchronize()
             free_after = current_omni_platform.get_free_memory(self.device)
-            return int(allocator_freed), max(0, free_after - free_before), free_after
+            phys_freed = max(0, free_after - free_before)
+            freed = max(int(allocator_freed), phys_freed)
+            discarded = request.level == 2
+            error = None
+        except Exception as exc:
+            logger.exception("Diffusion sleep failed on this Worker rank")
+            freed = 0
+            discarded = self._sleep_discarded_weights
+            error = f"{type(exc).__name__}: {exc}"
 
         try:
-            measurements = _run_and_gather_rank_values("Diffusion sleep", sleep_local)
+            outcomes = _all_gather_rank_values((freed, discarded, error))
+            discarded = any(dropped for _, dropped, _ in outcomes)
+            failures = [f"rank {rank}: {err}" for rank, (_, _, err) in enumerate(outcomes) if err]
+            if failures:
+                raise RuntimeError("Diffusion sleep failed on " + "; ".join(failures))
             if self.rank != 0:
                 return None
 
-            allocator_freed, phys_freed, free_after = measurements[0]
-            real_freed = sum(max(allocated, physical) for allocated, physical, _ in measurements)
+            real_freed = sum(size for size, _, _ in outcomes)
             try:
                 total_mem = current_omni_platform.get_device_total_memory()
             except (NotImplementedError, AttributeError):
@@ -1802,7 +1815,7 @@ class DiffusionWorker:
             return ack
         except Exception as e:
             logger.error(f"Sleep failed: {e}", exc_info=True)
-            return OmniACK(task_id=task_id, status="ERROR", error_msg=str(e))
+            return OmniACK(task_id=task_id, status="ERROR", error_msg=str(e), metadata={"weights_discarded": discarded})
 
     def handle_wake_task(self, task: OmniWakeTask | dict) -> OmniACK | None:
         task_id = task.get("task_id", "unknown") if isinstance(task, dict) else task.task_id

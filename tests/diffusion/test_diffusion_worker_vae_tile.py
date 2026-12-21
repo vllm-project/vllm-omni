@@ -205,6 +205,16 @@ def _check_sleep_failure(worker, free):
         ack = worker.handle_sleep_task({"task_id": "failed", "level": 1})
     assert ack.task_id == "failed" and ack.status == "ERROR"
     assert "rank 1" in ack.error_msg and "retirement failed" in ack.error_msg
+    assert not ack.metadata["weights_discarded"]
+
+
+def _check_partial_discard(worker, _free):
+    if worker.rank == 1:
+        worker.register_vae_tile_runner(_runner(), lambda: [_tiles()])
+        worker._begin_vae_tile_weight_mutation("weight_update")
+    ack = worker.handle_sleep_task({"task_id": "partial", "level": 2})
+    assert ack.status == "ERROR" and "rank 1" in ack.error_msg
+    assert ack.metadata["weights_discarded"] is True
 
 
 def _check_wake_retry(worker, _free):
@@ -240,7 +250,9 @@ def _check_wake_retry(worker, _free):
 
 
 @pytest.mark.skipif(not torch.distributed.is_gloo_available(), reason="requires Gloo")
-@pytest.mark.parametrize("check", [_check_sleep_failure, _check_wake_retry], ids=["sleep", "wake"])
+@pytest.mark.parametrize(
+    "check", [_check_sleep_failure, _check_wake_retry, _check_partial_discard], ids=["sleep", "wake", "partial"]
+)
 def test_lifecycle_agrees_on_one_rank_failure(tmp_path, check):
     torch.multiprocessing.spawn(_lifecycle_rank, args=((tmp_path / "gloo").as_uri(), check), nprocs=2)
 
@@ -262,6 +274,14 @@ def _sleep_worker(mocker: MockerFixture):
     worker.register_vae_tile_runner(runner, lambda: [_tiles(2)])
     worker.model_runner.pipeline.named_buffers.return_value = []
     return worker, runner
+
+
+def test_level2_discard_survives_retirement_error(mocker):
+    worker, runner = _sleep_worker(mocker)
+    mocker.patch.object(runner.backend, "release", side_effect=RuntimeError("release failed"))
+    ack = worker.handle_sleep_task({"task_id": "discarded", "level": 2})
+    assert ack.status == "ERROR" and "release failed" in ack.error_msg
+    assert ack.metadata["weights_discarded"] is True
 
 
 @pytest.mark.parametrize("level", [1, 2])

@@ -285,7 +285,7 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
     async def _idle_switch(self, *, wake: bool, timer: asyncio.TimerHandle | None = None) -> None:
         started = time.monotonic()
         try:
-            async with asyncio.timeout(_idle_control_timeout_s()):
+            async with asyncio.timeout(_idle_control_timeout_s()):  # type: ignore[attr-defined]
                 self._check_idle_available()
                 if wake:
                     await self.wake_up()
@@ -1682,8 +1682,7 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
             finally:
                 # A failed sleep may have released part of a stage, so wake_up must still reach it.
                 self._record_stage_sleep(diffusion_stage_ids, sleep_tags)
-                # Level 2 has discarded weights only where a replica finished its sleep.
-                if level == 2 and any(self._diffusion_ack_error(ack) is None for ack in acks):
+                if level == 2 and any(self._diffusion_discarded_weights(ack) for ack in acks):
                     self._level2_sleeping = True
             self._raise_on_diffusion_errors("handle_sleep_task", acks)
             final_acks.extend(acks)
@@ -1720,6 +1719,14 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
         errors = [error for ack in acks if (error := cls._diffusion_ack_error(ack))]
         if errors:
             raise RuntimeError(f"{method} failed: {'; '.join(errors)}")
+
+    @classmethod
+    def _diffusion_discarded_weights(cls, ack: OmniACK | dict[str, Any]) -> bool:
+        """A failed level-two sleep can still leave some ranks without weights."""
+        if cls._diffusion_ack_error(ack) is None:
+            return True
+        metadata = ack.get("metadata") if isinstance(ack, dict) else getattr(ack, "metadata", None)
+        return bool(metadata and metadata.get("weights_discarded"))
 
     @staticmethod
     def _diffusion_ack_error(ack: OmniACK | dict[str, Any]) -> str | None:

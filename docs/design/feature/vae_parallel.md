@@ -512,7 +512,9 @@ so native inference skips the submission gate. During sleep, all ranks share
 local results or errors in one collective. Rank zero sums the freed bytes
 only if every rank succeeds. Wake also waits for every rank to report its
 outcome. If one rank fails, rank zero returns an error so the frontend
-keeps the pending tags for retry.
+keeps the pending tags for retry. If any rank has already discarded weights
+during a failed level-two sleep, the error acknowledgement records that fact
+and the frontend blocks ordinary wake-up.
 
 When a worker wakes in stages, tile preparation waits for both the weights
 and any sleeping paged KV cache. A weight commit between wakes also waits
