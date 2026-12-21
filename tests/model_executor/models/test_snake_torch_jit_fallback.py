@@ -14,10 +14,10 @@ from vllm_omni.model_executor.models.fish_speech.dac_modules.layers import Snake
 from vllm_omni.model_executor.models.fish_speech.dac_modules.layers import (
     _script_if_available as fish_script_if_available,
 )
+from vllm_omni.model_executor.models.higgs_audio_v2.higgs_audio_decoder import _Snake1d
 from vllm_omni.model_executor.models.higgs_audio_v2.higgs_audio_decoder import (
     _script_if_available as higgs_script_if_available,
 )
-from vllm_omni.model_executor.models.higgs_audio_v2.higgs_audio_decoder import _Snake1d
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
