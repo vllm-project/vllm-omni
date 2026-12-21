@@ -180,9 +180,9 @@ def test_failure_is_latched_and_callbacks_fire_once(executor, monkeypatch):
     died.assert_called_once_with()
 
 
-@pytest.mark.parametrize("cached", [False, True])
-def test_fatal_step_preserves_error_only_for_running_request(executor, monkeypatch, cached):
-    exec_, worker = executor
+@pytest.fixture
+def step_engine(executor, monkeypatch):
+    exec_, _ = executor
     engine = DiffusionEngine.__new__(DiffusionEngine)
     engine.executor = exec_
     engine.od_config = OmniDiffusionConfig(max_num_seqs=1, diffusion_attention_schedule=None)
@@ -194,6 +194,31 @@ def test_fatal_step_preserves_error_only_for_running_request(executor, monkeypat
     engine._init_execute_fn()
     engine.stop_event = threading.Event()
     engine._loop_started = True
+    return engine
+
+
+def test_cancelled_rpc_does_not_interrupt_fatal_shutdown(step_engine, executor, monkeypatch):
+    engine = step_engine
+    _, worker = executor
+    first = engine._submit_rpc("synchronize_device", None, (), None, 0).future
+    second = engine._submit_rpc("synchronize_device", None, (), None, 0).future
+    deliver = first.set_exception
+
+    def cancel_before_delivery(exc):
+        assert first.cancel()
+        deliver(exc)
+
+    monkeypatch.setattr(first, "set_exception", cancel_before_delivery)
+    engine._fail_engine(EngineDeadError())
+    assert first.cancelled() and isinstance(second.exception(timeout=0), EngineDeadError)
+    assert engine._rpc_queue.empty() and engine._shutdown_complete
+    worker.shutdown.assert_called_once_with()
+
+
+@pytest.mark.parametrize("cached", [False, True])
+def test_fatal_step_preserves_error_only_for_running_request(step_engine, executor, monkeypatch, cached):
+    engine = step_engine
+    exec_, worker = executor
     monkeypatch.setattr(exec_, "_device_is_usable", lambda: False)
     exec_.register_failure_callback(engine.stop_event.set)
     for rid in ("running", "waiting"):

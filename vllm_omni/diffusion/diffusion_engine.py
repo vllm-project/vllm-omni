@@ -73,6 +73,7 @@ from vllm_omni.diffusion.sched.interface import (
     DiffusionSchedulerOutput,
     SchedulerRequestState,
 )
+from vllm_omni.diffusion.utils.future_utils import try_set_exception
 from vllm_omni.diffusion.utils.pipeline_utils import (
     pipeline_supports,
     resolve_custom_pipeline_cls,
@@ -1276,8 +1277,7 @@ class DiffusionEngine:
                 task = self._rpc_queue.get_nowait()
             except queue.Empty:
                 return
-            if not task.future.done():
-                task.future.set_exception(exc)
+            try_set_exception(task.future, exc)
 
     def _check_pause_request(self, kwargs: dict | None) -> None:
         mode = (kwargs or {}).get("mode")
