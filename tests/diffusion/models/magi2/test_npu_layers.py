@@ -3,6 +3,11 @@
 
 """MAGI-2-specific Ascend RMSNorm and RoPE layout adapters."""
 
+import os
+import subprocess
+import sys
+from pathlib import Path
+
 import pytest
 import torch
 
@@ -196,10 +201,42 @@ def test_npu_rope_cpu_inputs_use_native(mocker, interleaved):
 
 @hardware_test(res={"npu": "A5"}, num_cards=1)
 @pytest.mark.skipif(not current_omni_platform.is_npu(), reason="requires NPU")
+@pytest.mark.parametrize("enabled", [False, True], ids=["unset", "enabled"])
+def test_npu_fused_qkv_startup(npu_runtime, enabled):
+    """Import the model in a fresh interpreter because the fusion switch is read at import time."""
+    from vllm_omni.platforms.npu import is_a5
+
+    if not is_a5():
+        pytest.skip("requires Ascend 950")
+
+    env = os.environ.copy()
+    env.pop("PYTHONOPTIMIZE", None)
+    code = "from vllm_omni.diffusion.models.magi2 import modeling_magi2\n"
+    if enabled:
+        env["MAGI2_NORM_ROPE"] = "1"
+        code += "from vllm_omni.diffusion.models.magi2.layers.npu.norm_rope import try_fused_qkv\n"
+        code += "assert modeling_magi2.try_fused_qkv is try_fused_qkv"
+    else:
+        env.pop("MAGI2_NORM_ROPE", None)
+        code += "assert modeling_magi2.try_fused_qkv is None"
+    subprocess.run(
+        [sys.executable, "-c", code],
+        cwd=Path(__file__).resolve().parents[4],
+        env=env,
+        check=True,
+        timeout=300,
+    )
+
+
+@hardware_test(res={"npu": "A5"}, num_cards=1)
+@pytest.mark.skipif(not current_omni_platform.is_npu(), reason="requires NPU")
 @pytest.mark.parametrize("num_modality", [1, 3])
 @torch.inference_mode()
 def test_npu_fused_qkv_project(monkeypatch, npu_runtime, num_modality):
-    """Use the real reference path on the same projections, including non-identity token order."""
+    """Compare the same projections against the reference with non-identity token order.
+
+    With a grid of two, output row 0 reads grouped row 3 and the last launch has one row.
+    """
     from types import SimpleNamespace
 
     from vllm_omni.diffusion.models.magi2 import modeling_magi2
@@ -259,12 +296,12 @@ def test_npu_fused_qkv_project(monkeypatch, npu_runtime, num_modality):
     assert norm_rope.try_fused_qkv(strided, rope, dispatcher, *norms, packed.dtype) is None
     with monkeypatch.context() as mp:
         mp.setattr(torch, "are_deterministic_algorithms_enabled", lambda: True)
+        assert norm_rope.try_fused_qkv(packed, rope, dispatcher, *norms, packed.dtype) is None
         torch.testing.assert_close(project(), expected, rtol=0, atol=0)
 
     if not norm_rope._has_ascend_triton():
         pytest.skip("requires Triton Ascend with CANN slice intrinsics")
     monkeypatch.setattr(dispatcher, "inverse_permute", lambda x: pytest.fail("unexpected native fallback"))
-    # With a grid of two, output row 0 reads grouped row 3, and the last launch has one row.
     for limit in (norm_rope._MAX_GRID, 2):
         monkeypatch.setattr(norm_rope, "_MAX_GRID", limit)
         actual = project()

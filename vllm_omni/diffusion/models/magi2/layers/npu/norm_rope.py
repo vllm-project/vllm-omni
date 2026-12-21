@@ -73,10 +73,12 @@ def _magi2_norm_rope(
     multi: tl.constexpr,
     eps: tl.constexpr,
 ):
-    """Read grouped row inv[t] using the angle and modality at original row t."""
+    """Read grouped row inv[t] using the angle and modality at original row t.
+
+    Check indices on device to keep indirect reads in bounds without a host sync.
+    """
     t = tl.program_id(0) + token_offset
     src = tl.load(inv_ptr + t).to(tl.int32)
-    # Keep indirect reads in bounds without synchronizing dispatcher maps to the host.
     src = tl.where((src >= 0) & (src < num_tokens), src, 0)
     m = 0
     if multi:
@@ -100,7 +102,11 @@ def try_fused_qkv(
     k_norm: MultiModalityRMSNorm,
     dtype: torch.dtype,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
-    """Read grouped QKV and emit original-order THD tensors, or defer to the existing path."""
+    """Read grouped QKV and emit original-order THD tensors, or defer to the existing path.
+
+    Only output rows are split across launches because the inverse permutation can
+    read any input row.
+    """
     if (
         not _has_ascend_triton()
         or qkv.ndim != 2
@@ -146,7 +152,6 @@ def try_fused_qkv(
 
     q, k, v = (qkv.new_empty((n, 24, 128)) for _ in range(3))
     with torch.npu.device(qkv.device):
-        # Split output rows only. The inverse permutation can read across launch boundaries.
         for offset in range(0, n, _MAX_GRID):
             grid = (min(n - offset, _MAX_GRID),)
             _magi2_norm_rope[grid](
