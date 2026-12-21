@@ -276,6 +276,33 @@ def _sleep_worker(mocker: MockerFixture):
     return worker, runner
 
 
+def test_level2_sleep_reports_partial_allocator_discard(mocker: MockerFixture):
+    worker, _ = _sleep_worker(mocker)
+    weights = {"first", "second"}
+
+    def fail_during_discard(*, offload_tags):
+        assert offload_tags == ()
+        weights.remove("first")
+        raise RuntimeError("second unmap failed")
+
+    worker_module._get_mem_allocator_instance().sleep.side_effect = fail_during_discard
+    ack = worker.handle_sleep_task({"task_id": "partial", "level": 2})
+
+    assert weights == {"second"}
+    assert ack.status == "ERROR" and "second unmap failed" in ack.error_msg
+    assert ack.metadata["weights_discarded"] is True
+
+
+def test_level2_preflight_failure_keeps_wake_recoverable(mocker: MockerFixture):
+    worker, _ = _sleep_worker(mocker)
+    worker.model_runner.release_captured_graphs.side_effect = RuntimeError("preflight failed")
+    ack = worker.handle_sleep_task({"task_id": "preflight", "level": 2})
+
+    worker_module._get_mem_allocator_instance().sleep.assert_not_called()
+    assert ack.status == "ERROR" and "preflight failed" in ack.error_msg
+    assert ack.metadata["weights_discarded"] is False
+
+
 def test_level2_discard_survives_retirement_error(mocker):
     worker, runner = _sleep_worker(mocker)
     mocker.patch.object(runner.backend, "release", side_effect=RuntimeError("release failed"))

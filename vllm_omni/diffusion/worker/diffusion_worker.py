@@ -1666,8 +1666,8 @@ class DiffusionWorker:
 
         # Level 1: Offload weights; Level 2: Total Discard
         offload_tags = ("weights",) if level == 1 else tuple()
-        allocator.sleep(offload_tags=offload_tags)
         self._sleep_discarded_weights = level == 2
+        allocator.sleep(offload_tags=offload_tags)
 
         current_omni_platform.empty_cache()
         current_omni_platform.synchronize()
