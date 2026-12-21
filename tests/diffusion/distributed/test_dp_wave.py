@@ -51,7 +51,6 @@ def _run_waves(rank: int, rendezvous: str, sync_interval: int) -> None:
     wave = DiffusionDPWave(group, sync_interval=sync_interval)
     worker = FakeWorker(group, rank)
 
-    # An idle engine does no work until it receives a coordinator wakeup.
     assert wave.step(worker.run_step) is None
     assert worker.local_work == []
     worker.remaining = 3
@@ -59,8 +58,6 @@ def _run_waves(rank: int, rendezvous: str, sync_interval: int) -> None:
     assert wave.start(0)
     assert not wave.start(0)
 
-    # Both workers run the first step. Rank 0 receives a cancellation during
-    # that step and switches to dummy work while rank 1 finishes independently.
     drained_at = 3 if sync_interval == 1 else 4
     for step in range(1, drained_at + 1):
         completed = wave.step(worker.run_step)
@@ -73,8 +70,6 @@ def _run_waves(rank: int, rendezvous: str, sync_interval: int) -> None:
     assert worker.local_work == expected_local + [0] * (drained_at - 3)
     assert worker.group_work == [3, 2, 2] + [0] * (drained_at - 3)
 
-    # A follow-up wave wakes a rank with no local requests. A late wakeup
-    # from wave 0 cannot restart it or reset its sync cadence.
     assert wave.current_wave == 1
     assert wave.step(worker.run_step) is None
     worker.remaining = int(rank == 0)
