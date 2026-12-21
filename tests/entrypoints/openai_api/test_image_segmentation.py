@@ -175,9 +175,36 @@ def test_segmentation_rejects_undecodable_upload():
     assert engine.captured_prompt is None
 
 
-def test_segmentation_is_rejected_for_models_without_support():
+@pytest.mark.parametrize("model", [None, "sam-alias"])
+def test_segmentation_is_rejected_for_models_without_support(model):
     engine = FakeSegmentationEngine(model_class_name="QwenImagePipeline")
-    response = _client(engine).post("/v1/images/segmentations", files={"image": _image_file()}, data={"prompt": "x"})
+    client = _client(engine)
+    client.app.state.openai_serving_models.base_model_paths.append(BaseModelPath(name="sam-alias", model_path="sam3"))
+    data = {"prompt": "x"}
+    if model is not None:
+        data["model"] = model
+    response = client.post("/v1/images/segmentations", files={"image": _image_file()}, data=data)
     assert response.status_code == HTTPStatus.BAD_REQUEST
     assert "does not support image segmentation" in response.text
     assert engine.captured_prompt is None
+
+
+@pytest.mark.parametrize("model", [None, "auto", "facebook/sam3", "sam-alias", "missing-model"])
+def test_image_segmentation_served_model_names(model):
+    engine = FakeSegmentationEngine()
+    client = _client(engine)
+    client.app.state.openai_serving_models.base_model_paths.append(BaseModelPath(name="sam-alias", model_path="sam3"))
+    assert {item["id"] for item in client.get("/v1/models").json()["data"]} == {"facebook/sam3", "sam-alias"}
+    data = {"prompt": "square"}
+    if model is not None:
+        data["model"] = model
+    response = client.post("/v1/images/segmentations", files={"image": _image_file()}, data=data)
+    if model == "missing-model":
+        assert response.status_code == HTTPStatus.BAD_REQUEST
+        assert "Model mismatch" in response.text
+        assert engine.captured_prompt is None
+    else:
+        assert response.status_code == HTTPStatus.OK, response.text
+        assert len(response.json()["data"]) == 2
+        assert engine.captured_prompt is not None
+        assert engine.captured_prompt["prompt"] == "square"

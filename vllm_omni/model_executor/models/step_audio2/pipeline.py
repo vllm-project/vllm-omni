@@ -9,6 +9,12 @@ from vllm_omni.config.stage_config import (
     StageExecutionType,
     StagePipelineConfig,
 )
+from vllm_omni.serving_capabilities import (
+    AUDIO_RESPONSE,
+    TEXT_RESPONSE,
+    TEXT_TO_SPEECH,
+    declare_capabilities,
+)
 
 _PROC = "vllm_omni.model_executor.stage_input_processors.step_audio2"
 _HF_ARCHITECTURES = (
@@ -18,6 +24,12 @@ _HF_ARCHITECTURES = (
 
 
 STEP_AUDIO2_PIPELINE = PipelineConfig(
+    serving_capabilities=declare_capabilities(
+        TEXT_RESPONSE,
+        AUDIO_RESPONSE,
+        TEXT_TO_SPEECH,
+        sources=("vllm_omni/model_executor/models/step_audio2/pipeline.py",),
+    ),
     model_type="step_audio_2",
     model_arch="StepAudio2ForConditionalGeneration",
     hf_architectures=_HF_ARCHITECTURES,
@@ -57,6 +69,11 @@ STEP_AUDIO2_PIPELINE = PipelineConfig(
 _thinker, _token2wav = STEP_AUDIO2_PIPELINE.stages
 STEP_AUDIO2_THINK_PIPELINE = replace(
     STEP_AUDIO2_PIPELINE,
+    serving_capabilities=declare_capabilities(
+        TEXT_RESPONSE,
+        AUDIO_RESPONSE,
+        sources=("docs/models/step_audio2_think.md", "vllm_omni/entrypoints/openai/tts_adapters/step_audio2.py"),
+    ),
     model_type="step_audio_2_think",
     hf_architectures=(),
     stages=(
@@ -67,6 +84,10 @@ STEP_AUDIO2_THINK_PIPELINE = replace(
 
 
 STEP_AUDIO2_ASR_PIPELINE = PipelineConfig(
+    serving_capabilities=declare_capabilities(
+        TEXT_RESPONSE,
+        sources=("vllm_omni/model_executor/models/step_audio2/pipeline.py",),
+    ),
     model_type="step_audio_2_asr",
     model_arch="StepAudio2ForConditionalGeneration",
     stages=(

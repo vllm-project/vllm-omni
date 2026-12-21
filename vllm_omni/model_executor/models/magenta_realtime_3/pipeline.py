@@ -9,8 +9,13 @@ as one CUDA graph at a fixed session batch size.
 """
 
 from vllm_omni.config.stage_config import PipelineConfig, StageExecutionType, StagePipelineConfig
+from vllm_omni.serving_capabilities import declare_capabilities
 
 MAGENTA_REALTIME_3_PIPELINE = PipelineConfig(
+    serving_capabilities=declare_capabilities(
+        unsupported_reason="realtime_session_contract_only",
+        sources=("recipes/Google/Magenta-RealTime-3.md",),
+    ),
     model_type="magenta_realtime_3",
     model_arch="MagentaRT3ForConditionalGeneration",
     default_deploy_config_name="magenta_realtime_3.yaml",

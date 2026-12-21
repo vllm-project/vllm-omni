@@ -9,6 +9,7 @@ from vllm_omni.config.stage_config import (
     StageExecutionType,
     StagePipelineConfig,
 )
+from vllm_omni.serving_capabilities import TEXT_RESPONSE, declare_capabilities
 
 from .processing import FISH_REALTIME_THINKER_CHAT_TEMPLATE
 
@@ -17,8 +18,19 @@ _FISH_SPEECH_PROC = "vllm_omni.model_executor.stage_input_processors.fish_speech
 _QWEN3_TTS_PROC = "vllm_omni.model_executor.stage_input_processors.qwen3_tts"
 _FISH_OMNI_PROC = "vllm_omni.model_executor.stage_input_processors.fish_omni"
 _FISH_RT_DUPLEX_PLUGIN = "vllm_omni.model_executor.models.fish_realtime.duplex.plugin.FishRealtimeDuplexPlugin"
+_DUPLEX_CAPABILITIES = declare_capabilities(
+    unsupported_reason="realtime_session_contract_only",
+    sources=("recipes/fishaudio/Realtime1-Mini.md", "vllm_omni/model_executor/models/fish_realtime/duplex/plugin.py"),
+)
 
 FISH_REALTIME_THINKER_PIPELINE = PipelineConfig(
+    serving_capabilities=declare_capabilities(
+        TEXT_RESPONSE,
+        sources=(
+            "vllm_omni/model_executor/models/fish_realtime/processing.py",
+            "vllm_omni/model_executor/models/fish_realtime/thinker.py",
+        ),
+    ),
     model_type="fish_omni_thinker",
     default_deploy_config_name="fish_omni_thinker.yaml",
     chat_template=FISH_REALTIME_THINKER_CHAT_TEMPLATE,
@@ -49,6 +61,10 @@ FISH_REALTIME_THINKER_PIPELINE = PipelineConfig(
 FISH_OMNI_THINKER_PIPELINE = FISH_REALTIME_THINKER_PIPELINE
 
 FISH_ATD_PIPELINE = PipelineConfig(
+    serving_capabilities=declare_capabilities(
+        unsupported_reason="outside_standard_operations",
+        sources=("vllm_omni/model_executor/models/fish_realtime/atd.py",),
+    ),
     model_type="fish_atd",
     default_deploy_config_name="fish_atd.yaml",
     model_arch="FishAtdForConditionalGeneration",
@@ -115,6 +131,7 @@ _FISH_REALTIME_DUPLEX_ATD_STAGE = StagePipelineConfig(
 )
 
 FISH_REALTIME_DUPLEX_S2_PRO_PIPELINE = PipelineConfig(
+    serving_capabilities=_DUPLEX_CAPABILITIES,
     model_type="fish_realtime_duplex",
     default_deploy_config_name="fish_realtime_duplex_s2_pro.yaml",
     chat_template=FISH_REALTIME_THINKER_CHAT_TEMPLATE,
@@ -164,6 +181,7 @@ FISH_REALTIME_DUPLEX_S2_PRO_PIPELINE = PipelineConfig(
 FISH_REALTIME_DUPLEX_PIPELINE = FISH_REALTIME_DUPLEX_S2_PRO_PIPELINE
 
 FISH_REALTIME_DUPLEX_QWEN3_TTS_PIPELINE = PipelineConfig(
+    serving_capabilities=_DUPLEX_CAPABILITIES,
     model_type="fish_realtime_duplex_qwen3_tts",
     default_deploy_config_name="fish_realtime_duplex_qwen3_tts.yaml",
     chat_template=FISH_REALTIME_THINKER_CHAT_TEMPLATE,
@@ -214,6 +232,7 @@ FISH_REALTIME_DUPLEX_QWEN3_TTS_PIPELINE = PipelineConfig(
 )
 
 FISH_REALTIME_DUPLEX_DRAMA3_PIPELINE = PipelineConfig(
+    serving_capabilities=_DUPLEX_CAPABILITIES,
     model_type="fish_realtime_duplex_drama3",
     default_deploy_config_name="fish_realtime_duplex_drama3.yaml",
     chat_template=FISH_REALTIME_THINKER_CHAT_TEMPLATE,

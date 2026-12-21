@@ -7,8 +7,10 @@ from vllm_omni.config.stage_config import (
     StageExecutionType,
     StagePipelineConfig,
 )
+from vllm_omni.diffusion.model_metadata import get_diffusion_model_metadata
 
 COSMOS3_NANO_SIM_AUTO_PIPELINE = PipelineConfig(
+    serving_capabilities=get_diffusion_model_metadata("Cosmos3NanoSimAutoPipeline").serving_capabilities,
     model_type="cosmos3_nano_sim_auto",
     default_deploy_config_name="cosmos3_nano_sim_auto.yaml",
     model_arch="Cosmos3NanoSimAutoPipeline",

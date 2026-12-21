@@ -224,3 +224,24 @@ def test_video_depth_is_rejected_for_models_without_support():
     )
     assert response.status_code == HTTPStatus.BAD_REQUEST
     assert "does not support video depth" in response.text
+
+
+@pytest.mark.parametrize(
+    "model", [None, "auto", "depth-anything/Video-Depth-Anything-Small", "depth-alias", "missing-model"]
+)
+def test_video_depth_served_model_names(model):
+    engine = FakeVideoDepthEngine()
+    client = _client(engine)
+    client.app.state.openai_serving_models.base_model_paths.append(BaseModelPath(name="depth-alias", model_path="vda"))
+    data = {} if model is None else {"model": model}
+    response = client.post("/v1/videos/depth", files={"video": ("clip.mp4", b"video input", "video/mp4")}, data=data)
+    if model == "missing-model":
+        assert response.status_code == HTTPStatus.BAD_REQUEST
+        assert "Model mismatch" in response.text
+        assert engine.captured_prompt is None
+    else:
+        assert response.status_code == HTTPStatus.OK, response.text
+        assert len(_decode(response.json()["video"], "gray")) == FRAMES
+        assert engine.video_bytes == b"video input"
+        assert engine.captured_prompt is not None
+        assert not os.path.exists(engine.captured_prompt["multi_modal_data"]["video"])

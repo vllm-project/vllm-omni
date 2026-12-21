@@ -8,7 +8,8 @@ from typing import TYPE_CHECKING
 import numpy as np
 
 from vllm_omni.entrypoints.openai.tts_adapters import register_tts_adapter
-from vllm_omni.entrypoints.openai.tts_adapters.base import DiffusionTTSAdapter, PreparedRequest
+from vllm_omni.entrypoints.openai.tts_adapters.base import DiffusionTTSAdapter, PreparedRequest, speech_inputs
+from vllm_omni.request_capabilities import ParameterConstraint
 
 if TYPE_CHECKING:
     from vllm_omni.entrypoints.openai.protocol.audio import OpenAICreateSpeechRequest
@@ -22,6 +23,17 @@ class LongCatAudioDiT2Adapter(DiffusionTTSAdapter):
     model_archs = frozenset({"LongCatAudioDiT"})
     supports_temperature = False
     supported_output_sample_rates = frozenset({24000})
+    request_constraints = speech_inputs(
+        "voice", "reference_audio", "reference_text", unsupported=("speaker_embedding",)
+    ).model_copy(
+        update={
+            "parameters": {
+                "voice": ParameterConstraint(
+                    support="supported", type="string", enum=("", "default"), enum_normalization="strip_lower"
+                )
+            }
+        }
+    )
 
     def normalize(self, request: "OpenAICreateSpeechRequest") -> None:
         """Resolve the server's placeholder voice before validating the request."""
