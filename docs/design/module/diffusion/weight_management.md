@@ -60,6 +60,14 @@ branches must be registered under
 `tests/diffusion/weight_management/coexistence/sites/` without expanding frozen
 allowlists.
 
+## Checkpoint read protection
+
+`loader/trap.py` allows metadata inspection while guarding tensor payloads.
+Trusted reads are scoped to the calling thread. The guard records violations
+even when a caller catches the original error. Closing the guard restores the
+patched readers. `loader/test_trap.py` exercises real checkpoint handles,
+bound aliases and cleanup after partial installation or restoration.
+
 ## Host requests and write ownership
 
 `interfaces.py` distinguishes the storage span of a strided tensor from its
