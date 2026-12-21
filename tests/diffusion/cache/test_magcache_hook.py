@@ -160,7 +160,7 @@ def test_wan22_magcache_strategy_registration_and_single_stream_skip():
 
     strategy = get_strategy("WanTransformer3DModel")
     assert isinstance(strategy, Wan22MagCacheStrategy)
-    assert len(strategy.mag_ratios) == 50
+    assert len(strategy.mag_ratios) == 40
 
     interpolated = strategy.nearest_interp(strategy.mag_ratios, 20)
     assert len(interpolated) == 20
@@ -467,3 +467,51 @@ def test_dual_expert_refresh_for_denoise_schedule_per_request_boundary():
     assert _get_head_hook(t_high).config.num_inference_steps == 8
     assert _get_head_hook(t_low).config.num_inference_steps == 4
     assert torch.allclose(_get_head_hook(t_low).config.mag_ratios, torch.tensor(ratios[8:]))
+
+
+def test_dual_expert_global_aligned_retention_budget():
+    """Dual-expert retention_ratio protects the global initial steps, not just a fraction of n_high."""
+    from types import SimpleNamespace
+
+    from vllm_omni.diffusion.cache.magcache.backend import MagCacheBackend
+    from vllm_omni.diffusion.data import DiffusionCacheConfig
+
+    t_high = WanTransformer3DModel(n_blocks=2, delta=1.0)
+    t_low = WanTransformer3DModel(n_blocks=2, delta=2.0)
+    pipeline = SimpleNamespace(
+        transformer=t_high,
+        transformer_2=t_low,
+        scheduler=_LinearTimestepScheduler(num_train_timesteps=1000),
+        boundary_ratio=0.875,
+    )
+
+    backend = MagCacheBackend(
+        DiffusionCacheConfig(
+            num_inference_steps=28,
+            mag_threshold=0.12,
+            mag_max_skip_steps=2,
+            mag_retention_ratio=0.25,
+        )
+    )
+    # Explicit split=(12, 16) matching Wan 2.2 UniPC (shift=5.0) at 28 steps, b=0.875.
+    backend.enable(pipeline, num_inference_steps=28, step_split=(12, 16))
+    high_cfg = _get_head_hook(t_high).config
+    low_cfg = _get_head_hook(t_low).config
+    # Global retention = int(0.25 * 28 + 0.5) = 7 steps -> 7 on high, 1 (switch step) on low.
+    assert int(high_cfg.retention_ratio * high_cfg.num_inference_steps + 0.5) == 7
+    assert int(low_cfg.retention_ratio * low_cfg.num_inference_steps + 0.5) == 1
+
+    # Overflow case: global retention (int(0.5 * 10 + 0.5) = 5) > n_high (3) -> high retains all 3, low retains 2.
+    backend_overflow = MagCacheBackend(
+        DiffusionCacheConfig(
+            num_inference_steps=10,
+            mag_threshold=0.12,
+            mag_max_skip_steps=2,
+            mag_retention_ratio=0.5,
+        )
+    )
+    backend_overflow.enable(pipeline, num_inference_steps=10, step_split=(3, 7))
+    h_ov = _get_head_hook(t_high).config
+    l_ov = _get_head_hook(t_low).config
+    assert int(h_ov.retention_ratio * h_ov.num_inference_steps + 0.5) == 3
+    assert int(l_ov.retention_ratio * l_ov.num_inference_steps + 0.5) == 2

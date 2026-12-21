@@ -130,14 +130,35 @@ class MagCacheBackend(CacheBackend):
         n_high = max(0, min(num_inference_steps, int(round((1.0 - boundary_ratio) * num_inference_steps))))
         return n_high, num_inference_steps - n_high
 
+    @staticmethod
+    def _retention_ratio_for_steps(retain_steps: int, expert_steps: int, fallback_ratio: float) -> float:
+        """Convert an integer retained-step count into a valid ``(0, 1)`` ratio.
+
+        ``MagCacheHeadHook`` computes ``retention_step = int(retention_ratio * num_inference_steps + 0.5)``.
+        Mapping the global retention budget to each expert's local step count
+        ensures the high-noise expert protects the full initial coarse-structure
+        window (``round(mag_retention_ratio * total_steps)``) instead of only a
+        tiny fraction of ``n_high``, while the low-noise expert always computes
+        at least its expert-switch step (and any overflow if ``global_retention > n_high``).
+        """
+        if expert_steps <= 0:
+            return fallback_ratio
+        if retain_steps <= 0:
+            return min(0.49, 0.25 / expert_steps)
+        if retain_steps >= expert_steps:
+            return max(0.51, (expert_steps - 0.25) / expert_steps)
+        return retain_steps / expert_steps
+
     def _build_expert_config(
         self,
         *,
         transformer_type: str,
         expert_steps: int,
         expert_ratios: torch.Tensor | None,
+        retention_ratio: float | None = None,
     ) -> MagCacheConfig:
         """Build a MagCacheConfig for one expert over its local step slice."""
+        eff_retention = self.config.mag_retention_ratio if retention_ratio is None else retention_ratio
         if expert_steps <= 0:
             # Degenerate boundary (expert receives 0 steps): a 1-step config
             # always computes (previous_residual is None on step 0) and resets.
@@ -154,7 +175,7 @@ class MagCacheBackend(CacheBackend):
             transformer_type=transformer_type,
             threshold=self.config.mag_threshold,
             max_skip_steps=self.config.mag_max_skip_steps,
-            retention_ratio=self.config.mag_retention_ratio,
+            retention_ratio=eff_retention,
             num_inference_steps=expert_steps,
             mag_calibrate=self.config.mag_calibrate,
             mag_ratios=None if self.config.mag_calibrate else expert_ratios,
@@ -263,15 +284,32 @@ class MagCacheBackend(CacheBackend):
             high_ratios = None if self.config.mag_calibrate or mag_ratios is None else mag_ratios[:n_high]
             low_ratios = None if self.config.mag_calibrate or mag_ratios is None else mag_ratios[n_high:]
 
+            # Preserve the global initial retention window across the dual-expert split:
+            # high-noise retains up to global_retention_steps; low-noise always retains
+            # at least step 0 (the expert switch) plus any remaining global retention.
+            global_retention_steps = int(self.config.mag_retention_ratio * total_steps + 0.5)
+            high_ret_ratio = self._retention_ratio_for_steps(
+                min(global_retention_steps, n_high),
+                n_high,
+                self.config.mag_retention_ratio,
+            )
+            low_ret_ratio = self._retention_ratio_for_steps(
+                max(1, global_retention_steps - n_high),
+                n_low,
+                self.config.mag_retention_ratio,
+            )
+
             high_cfg = self._build_expert_config(
                 transformer_type=transformers[0].__class__.__name__,
                 expert_steps=n_high,
                 expert_ratios=high_ratios,
+                retention_ratio=high_ret_ratio,
             )
             low_cfg = self._build_expert_config(
                 transformer_type=transformers[1].__class__.__name__,
                 expert_steps=n_low,
                 expert_ratios=low_ratios,
+                retention_ratio=low_ret_ratio,
             )
             self._magcache_config = high_cfg
             self._expert_configs[id(transformers[0])] = high_cfg
