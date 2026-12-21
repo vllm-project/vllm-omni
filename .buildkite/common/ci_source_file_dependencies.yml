@@ -713,6 +713,8 @@ source_file_dependencies:
     - tests/conftest.py
     - vllm_omni/diffusion/models/flux/
     - vllm_omni/diffusion/models/flux2/
+    - vllm_omni/diffusion/models/flux_common/flux2_layers.py
+    - vllm_omni/diffusion/models/flux_common/transformer_block.py
     - vllm_omni/diffusion/models/mossimage/
     - vllm_omni/diffusion/layers/linear.py
     - vllm_omni/diffusion/attention/

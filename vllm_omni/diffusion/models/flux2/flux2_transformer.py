@@ -6,11 +6,6 @@ from typing import TYPE_CHECKING, Any
 
 import torch
 from cache_dit import ForwardPattern
-from diffusers.models.embeddings import (
-    TimestepEmbedding,
-    Timesteps,
-    get_1d_rotary_pos_embed,
-)
 from diffusers.models.modeling_outputs import Transformer2DModelOutput
 from diffusers.models.normalization import AdaLayerNormContinuous
 from diffusers.utils import is_torch_npu_available
@@ -25,6 +20,7 @@ from vllm.model_executor.layers.linear import (
     RowParallelLinear,
 )
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
+from vllm.model_executor.models.utils import maybe_prefix
 
 from vllm_omni.diffusion.attention.backends.abstract import AttentionMetadata
 from vllm_omni.diffusion.attention.layer import Attention
@@ -37,16 +33,21 @@ from vllm_omni.diffusion.distributed.sp_plan import (
 from vllm_omni.diffusion.forward_context import get_forward_context, is_forward_context_available
 from vllm_omni.diffusion.layers.linear import MergedRowParallelLinear, merged_row_parallel_supported
 from vllm_omni.diffusion.layers.rope import RotaryEmbedding, apply_rope_to_qk
+from vllm_omni.diffusion.models.flux_common.flux2_layers import (
+    Flux2FeedForward,
+    Flux2Modulation,
+    Flux2PosEmbed,
+    Flux2RopePrepare,
+    Flux2SwiGLU,
+    Flux2TimestepGuidanceEmbeddings,
+)
+from vllm_omni.diffusion.models.flux_common.transformer_block import Flux2TransformerBlockBase
 from vllm_omni.diffusion.offloader.config import offload_enabled
 
 if TYPE_CHECKING:
     from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
 
 logger = init_logger(__name__)
-
-
-def _join_prefix(prefix: str, name: str) -> str:
-    return f"{prefix}.{name}" if prefix else name
 
 
 def _use_local_single_stream_tp(od_config: OmniDiffusionConfig) -> bool:
@@ -61,59 +62,6 @@ def _use_local_single_stream_tp(od_config: OmniDiffusionConfig) -> bool:
         and od_config.lora_path is None
         and not offload_enabled(od_config)
     )
-
-
-class Flux2SwiGLU(nn.Module):
-    """SwiGLU activation used by Flux2."""
-
-    def __init__(self):
-        super().__init__()
-        self.gate_fn = nn.SiLU()
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        x1, x2 = x.chunk(2, dim=-1)
-        return self.gate_fn(x1) * x2
-
-
-class Flux2FeedForward(nn.Module):
-    def __init__(
-        self,
-        dim: int,
-        dim_out: int | None = None,
-        mult: float = 3.0,
-        inner_dim: int | None = None,
-        bias: bool = False,
-        quant_config: "QuantizationConfig | None" = None,
-        prefix: str = "",
-    ):
-        super().__init__()
-        if inner_dim is None:
-            inner_dim = int(dim * mult)
-        dim_out = dim_out or dim
-
-        self.linear_in = MergedColumnParallelLinear(
-            dim,
-            [inner_dim, inner_dim],
-            bias=bias,
-            return_bias=False,
-            quant_config=quant_config,
-            prefix=_join_prefix(prefix, "linear_in"),
-        )
-        self.act_fn = Flux2SwiGLU()
-        self.linear_out = RowParallelLinear(
-            inner_dim,
-            dim_out,
-            bias=bias,
-            input_is_parallel=True,
-            return_bias=False,
-            quant_config=quant_config,
-            prefix=_join_prefix(prefix, "linear_out"),
-        )
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        x = self.linear_in(x)
-        x = self.act_fn(x)
-        return self.linear_out(x)
 
 
 class Flux2Attention(nn.Module):
@@ -150,7 +98,7 @@ class Flux2Attention(nn.Module):
             total_num_heads=self.heads,
             bias=bias,
             quant_config=quant_config,
-            prefix=_join_prefix(prefix, "to_qkv"),
+            prefix=maybe_prefix(prefix, "to_qkv"),
         )
         self.query_num_heads = self.to_qkv.num_heads
         self.kv_num_heads = self.to_qkv.num_kv_heads
@@ -167,7 +115,7 @@ class Flux2Attention(nn.Module):
                     input_is_parallel=True,
                     return_bias=False,
                     quant_config=quant_config,
-                    prefix=_join_prefix(prefix, "to_out.0"),
+                    prefix=maybe_prefix(prefix, "to_out.0"),
                 ),
                 nn.Dropout(dropout),
             ]
@@ -182,7 +130,7 @@ class Flux2Attention(nn.Module):
                 total_num_heads=self.heads,
                 bias=added_proj_bias,
                 quant_config=quant_config,
-                prefix=_join_prefix(prefix, "add_kv_proj"),
+                prefix=maybe_prefix(prefix, "add_kv_proj"),
             )
             self.add_query_num_heads = self.add_kv_proj.num_heads
             self.add_kv_num_heads = self.add_kv_proj.num_kv_heads
@@ -193,7 +141,7 @@ class Flux2Attention(nn.Module):
                 input_is_parallel=True,
                 return_bias=False,
                 quant_config=quant_config,
-                prefix=_join_prefix(prefix, "to_add_out"),
+                prefix=maybe_prefix(prefix, "to_add_out"),
             )
 
         self.rope = RotaryEmbedding(is_neox_style=False)
@@ -371,7 +319,7 @@ class Flux2ParallelSelfAttention(nn.Module):
             and tp_size > 1
             and merged_row_parallel_supported(
                 quant_config,
-                _join_prefix(prefix, "to_out"),
+                maybe_prefix(prefix, "to_out"),
                 num_heads=self.heads,
                 input_sizes=[self.inner_dim, self.mlp_hidden_dim],
                 tp_size=tp_size,
@@ -391,13 +339,13 @@ class Flux2ParallelSelfAttention(nn.Module):
                 [self.inner_dim] * 3 + [self.mlp_hidden_dim] * 2,
                 bias=bias,
                 gather_output=False,
-                prefix=_join_prefix(prefix, "to_qkv_mlp_proj"),
+                prefix=maybe_prefix(prefix, "to_qkv_mlp_proj"),
             )
             self.to_out = MergedRowParallelLinear(
                 [self.inner_dim, self.mlp_hidden_dim],
                 self.out_dim,
                 bias=out_bias,
-                prefix=_join_prefix(prefix, "to_out"),
+                prefix=maybe_prefix(prefix, "to_out"),
             )
         else:
             self.to_qkv_mlp_proj = ColumnParallelLinear(
@@ -406,7 +354,7 @@ class Flux2ParallelSelfAttention(nn.Module):
                 bias=bias,
                 gather_output=True,
                 quant_config=quant_config,
-                prefix=_join_prefix(prefix, "to_qkv_mlp_proj"),
+                prefix=maybe_prefix(prefix, "to_qkv_mlp_proj"),
             )
             self.to_out = ColumnParallelLinear(
                 self.inner_dim + self.mlp_hidden_dim,
@@ -414,7 +362,7 @@ class Flux2ParallelSelfAttention(nn.Module):
                 bias=out_bias,
                 gather_output=True,
                 quant_config=quant_config,
-                prefix=_join_prefix(prefix, "to_out"),
+                prefix=maybe_prefix(prefix, "to_out"),
             )
         self.mlp_act_fn = Flux2SwiGLU()
 
@@ -544,7 +492,7 @@ class Flux2SingleTransformerBlock(nn.Module):
             mlp_ratio=mlp_ratio,
             mlp_mult_factor=2,
             quant_config=quant_config,
-            prefix=_join_prefix(prefix, "attn"),
+            prefix=maybe_prefix(prefix, "attn"),
             local_tp=local_tp,
         )
 
@@ -592,7 +540,7 @@ class Flux2SingleTransformerBlock(nn.Module):
         return hidden_states
 
 
-class Flux2TransformerBlock(nn.Module):
+class Flux2TransformerBlock(Flux2TransformerBlockBase):
     def __init__(
         self,
         parallel_config: DiffusionParallelConfig,
@@ -623,7 +571,7 @@ class Flux2TransformerBlock(nn.Module):
             out_bias=bias,
             eps=eps,
             quant_config=quant_config,
-            prefix=_join_prefix(prefix, "attn"),
+            prefix=maybe_prefix(prefix, "attn"),
         )
 
         self.norm2 = nn.LayerNorm(dim, elementwise_affine=False, eps=eps)
@@ -633,7 +581,7 @@ class Flux2TransformerBlock(nn.Module):
             mult=mlp_ratio,
             bias=bias,
             quant_config=quant_config,
-            prefix=_join_prefix(prefix, "ff"),
+            prefix=maybe_prefix(prefix, "ff"),
         )
 
         self.norm2_context = nn.LayerNorm(dim, elementwise_affine=False, eps=eps)
@@ -643,181 +591,8 @@ class Flux2TransformerBlock(nn.Module):
             mult=mlp_ratio,
             bias=bias,
             quant_config=quant_config,
-            prefix=_join_prefix(prefix, "ff_context"),
+            prefix=maybe_prefix(prefix, "ff_context"),
         )
-
-    def forward(
-        self,
-        hidden_states: torch.Tensor,
-        encoder_hidden_states: torch.Tensor,
-        temb_mod_params_img: tuple[tuple[torch.Tensor, torch.Tensor, torch.Tensor], ...],
-        temb_mod_params_txt: tuple[tuple[torch.Tensor, torch.Tensor, torch.Tensor], ...],
-        image_rotary_emb: tuple[torch.Tensor, torch.Tensor] | None = None,
-        joint_attention_kwargs: dict[str, Any] | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        joint_attention_kwargs = joint_attention_kwargs or {}
-
-        (shift_msa, scale_msa, gate_msa), (shift_mlp, scale_mlp, gate_mlp) = temb_mod_params_img
-        (c_shift_msa, c_scale_msa, c_gate_msa), (c_shift_mlp, c_scale_mlp, c_gate_mlp) = temb_mod_params_txt
-
-        norm_hidden_states = self.norm1(hidden_states)
-        norm_hidden_states = (1 + scale_msa) * norm_hidden_states + shift_msa
-
-        norm_encoder_hidden_states = self.norm1_context(encoder_hidden_states)
-        norm_encoder_hidden_states = (1 + c_scale_msa) * norm_encoder_hidden_states + c_shift_msa
-
-        attn_output, context_attn_output = self.attn(
-            hidden_states=norm_hidden_states,
-            encoder_hidden_states=norm_encoder_hidden_states,
-            image_rotary_emb=image_rotary_emb,
-            **joint_attention_kwargs,
-        )
-
-        attn_output = gate_msa * attn_output
-        hidden_states = hidden_states + attn_output
-
-        norm_hidden_states = self.norm2(hidden_states)
-        norm_hidden_states = norm_hidden_states * (1 + scale_mlp) + shift_mlp
-        ff_output = self.ff(norm_hidden_states)
-        hidden_states = hidden_states + gate_mlp * ff_output
-
-        context_attn_output = c_gate_msa * context_attn_output
-        encoder_hidden_states = encoder_hidden_states + context_attn_output
-
-        norm_encoder_hidden_states = self.norm2_context(encoder_hidden_states)
-        norm_encoder_hidden_states = norm_encoder_hidden_states * (1 + c_scale_mlp) + c_shift_mlp
-        context_ff_output = self.ff_context(norm_encoder_hidden_states)
-        encoder_hidden_states = encoder_hidden_states + c_gate_mlp * context_ff_output
-        if encoder_hidden_states.dtype == torch.float16:
-            encoder_hidden_states = encoder_hidden_states.clip(-65504, 65504)
-
-        return encoder_hidden_states, hidden_states
-
-
-class Flux2PosEmbed(nn.Module):
-    def __init__(self, theta: int, axes_dim: list[int]):
-        super().__init__()
-        self.theta = theta
-        self.axes_dim = axes_dim
-
-    def forward(self, ids: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        # Expected ids shape: [S, len(self.axes_dim)]
-        cos_out = []
-        sin_out = []
-        pos = ids.float()
-        is_mps = ids.device.type == "mps"
-        is_npu = ids.device.type == "npu"
-        freqs_dtype = torch.float32 if (is_mps or is_npu) else torch.float64
-        # Unlike Flux 1, loop over len(self.axes_dim) rather than ids.shape[-1]
-        for i in range(len(self.axes_dim)):
-            freqs_cis = get_1d_rotary_pos_embed(
-                self.axes_dim[i],
-                pos[..., i],
-                theta=self.theta,
-                use_real=False,
-                freqs_dtype=freqs_dtype,
-            )
-            cos_out.append(freqs_cis.real)
-            sin_out.append(freqs_cis.imag)
-        freqs_cos = torch.cat(cos_out, dim=-1).to(ids.device)
-        freqs_sin = torch.cat(sin_out, dim=-1).to(ids.device)
-        return freqs_cos, freqs_sin
-
-
-class Flux2RopePrepare(nn.Module):
-    """Prepares RoPE embeddings for sequence parallel.
-
-    This module encapsulates the RoPE computation for Flux.2-dev.
-    For dual-stream attention, text components (outputs 0, 1) are replicated
-    across SP ranks, while image components (outputs 2, 3) are sharded.
-
-    NOTE: The hidden_states projection is handled separately in forward()
-    so that _sp_plan can shard it at the root level.
-    """
-
-    def __init__(self, pos_embed: Flux2PosEmbed):
-        super().__init__()
-        self.pos_embed = pos_embed
-
-    def forward(
-        self,
-        img_ids: torch.Tensor,
-        txt_ids: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        """
-        Compute RoPE embeddings for text and image sequences.
-
-        Args:
-            img_ids: Image position IDs (img_seq_len, n_axes)
-            txt_ids: Text position IDs (txt_seq_len, n_axes)
-
-        Returns:
-            Tuple of cosine / sine components for text & image
-            in the order: (txt_cos, txt_sin, img_cos, img_sin)
-
-        NOTE: careful about output orders if this is refactored in the
-        future; we need to match the _sp_plan indices, since text
-        components (0 & 1) need to be replicated across SP ranks,
-        while image components (2 & 3) must be sharded.
-        """
-        img_freqs_cos, img_freqs_sin = self.pos_embed(img_ids)
-        txt_freqs_cos, txt_freqs_sin = self.pos_embed(txt_ids)
-        return txt_freqs_cos, txt_freqs_sin, img_freqs_cos, img_freqs_sin
-
-
-class Flux2TimestepGuidanceEmbeddings(nn.Module):
-    def __init__(
-        self,
-        in_channels: int = 256,
-        embedding_dim: int = 6144,
-        bias: bool = False,
-        guidance_embeds: bool = True,
-    ):
-        super().__init__()
-        self.time_proj = Timesteps(num_channels=in_channels, flip_sin_to_cos=True, downscale_freq_shift=0)
-        self.timestep_embedder = TimestepEmbedding(
-            in_channels=in_channels,
-            time_embed_dim=embedding_dim,
-            sample_proj_bias=bias,
-        )
-
-        if guidance_embeds:
-            self.guidance_embedder = TimestepEmbedding(
-                in_channels=in_channels,
-                time_embed_dim=embedding_dim,
-                sample_proj_bias=bias,
-            )
-        else:
-            self.guidance_embedder = None
-
-    def forward(self, timestep: torch.Tensor, guidance: torch.Tensor | None) -> torch.Tensor:
-        timesteps_proj = self.time_proj(timestep)
-        timesteps_emb = self.timestep_embedder(timesteps_proj.to(timestep.dtype))
-
-        if guidance is not None and self.guidance_embedder is not None:
-            guidance_proj = self.time_proj(guidance)
-            guidance_emb = self.guidance_embedder(guidance_proj.to(guidance.dtype))
-            return timesteps_emb + guidance_emb
-        return timesteps_emb
-
-
-class Flux2Modulation(nn.Module):
-    def __init__(self, dim: int, mod_param_sets: int = 2, bias: bool = False):
-        super().__init__()
-        self.mod_param_sets = mod_param_sets
-
-        self.linear = nn.Linear(dim, dim * 3 * self.mod_param_sets, bias=bias)
-        self.act_fn = nn.SiLU()
-
-    def forward(self, temb: torch.Tensor) -> tuple[tuple[torch.Tensor, torch.Tensor, torch.Tensor], ...]:
-        mod = self.act_fn(temb)
-        mod = self.linear(mod)
-
-        if mod.ndim == 2:
-            mod = mod.unsqueeze(1)
-        mod_params = torch.chunk(mod, 3 * self.mod_param_sets, dim=-1)
-        # Return tuple of 3-tuples of modulation params shift/scale/gate
-        return tuple(mod_params[3 * i : 3 * (i + 1)] for i in range(self.mod_param_sets))
 
 
 class Flux2Transformer2DModel(nn.Module):
