@@ -591,6 +591,41 @@ async def test_client_commit_ack_keeps_the_committed_frame_when_a_newer_append_a
 
 
 @pytest.mark.asyncio
+async def test_two_client_commits_keep_their_own_frames_until_the_first_ack() -> None:
+    seen: list[str] = []
+
+    class _FrameTools(_Tools):
+        uses_latest_frame = True
+
+        async def run(self, name: str, arguments: str, frame_b64: str = "") -> str:
+            seen.append(frame_b64)
+            return await super().run(name, arguments)
+
+    backend = _QueueBackend()
+    state = _proxy_state()
+    pump = asyncio.create_task(server._pump_backend_to_client(_NullClient(), backend, _FrameTools(), state))
+    try:
+        server._note_client_event(state, {"type": "input_audio_buffer.append", "video_frames": ["frame-a"]})
+        server._note_client_event(state, {"type": "input_audio_buffer.commit", "event_id": "web-commit-1"})
+        server._note_client_event(state, {"type": "input_audio_buffer.append", "video_frames": ["frame-b"]})
+        server._note_client_event(state, {"type": "input_audio_buffer.commit", "event_id": "web-commit-2"})
+        backend.push({"type": "input_audio_buffer.committed"})
+        backend.push({"type": "response.created", "response_id": "resp_a"})
+        backend.push(_call_event("call_a", "resp_a"))
+        await _settle()
+        backend.push({"type": "input_audio_buffer.committed"})
+        backend.push({"type": "response.created", "response_id": "resp_b"})
+        backend.push(_call_event("call_b", "resp_b"))
+        await _settle()
+    finally:
+        pump.cancel()
+        await asyncio.gather(pump, return_exceptions=True)
+    assert seen == ["frame-a", "frame-b"]
+    assert state["frames_by_response"]["resp_a"] == "frame-a"
+    assert state["frames_by_response"]["resp_b"] == "frame-b"
+
+
+@pytest.mark.asyncio
 async def test_rejected_empty_commit_does_not_steal_the_next_camera_frame() -> None:
     seen: list[str] = []
 

@@ -114,40 +114,41 @@ def _take_admitted_frame(state: dict[str, Any]) -> str | None:
     return str(queued.pop(0) or "")
 
 
-def _client_commit_ack_ids(state: dict[str, Any]) -> list[str]:
+def _pending_client_commits(state: dict[str, Any]) -> list[tuple[str, str]]:
     queued = state.get("client_commit_ack_ids")
     if isinstance(queued, list):
         return queued
-    queued = [""] * int(state.get("client_commit_acks") or 0)
+    queued = []
     state["client_commit_ack_ids"] = queued
     return queued
 
 
-def _set_client_commit_acks(state: dict[str, Any], ids: list[str]) -> None:
-    state["client_commit_ack_ids"] = ids
-    state["client_commit_acks"] = len(ids)
+def _set_client_commit_acks(state: dict[str, Any], pending: list[tuple[str, str]]) -> None:
+    state["client_commit_ack_ids"] = pending
+    state["client_commit_acks"] = len(pending)
 
 
-def _consume_client_commit_ack(state: dict[str, Any], event_id: str | None = None) -> bool:
-    """True when this event acknowledges a client commit already snapshotted.
+def _consume_client_commit_ack(state: dict[str, Any], event_id: str | None = None) -> str | None:
+    """The snapshot stored with a retired client commit, or ``None``.
 
     A matching ``event_id`` retires that commit only. An error without an id
     (AURA VAD vision-follow) falls back to FIFO so a rejected snapshot cannot
-    occupy the next server-VAD turn.
+    occupy the next server-VAD turn. The frame is the one captured at commit
+    time: a later commit must not replace it.
     """
-    ids = _client_commit_ack_ids(state)
+    pending = _pending_client_commits(state)
     if event_id is not None:
-        try:
-            ids.remove(event_id)
-        except ValueError:
-            return False
-        _set_client_commit_acks(state, ids)
-        return True
-    if not ids:
-        return False
-    ids.pop(0)
-    _set_client_commit_acks(state, ids)
-    return True
+        for index, (commit_id, frame) in enumerate(pending):
+            if commit_id == event_id:
+                pending.pop(index)
+                _set_client_commit_acks(state, pending)
+                return frame
+        return None
+    if not pending:
+        return None
+    _, frame = pending.pop(0)
+    _set_client_commit_acks(state, pending)
+    return frame
 
 
 def _note_client_event(state: dict[str, Any], event: dict[str, Any]) -> None:
@@ -167,9 +168,9 @@ def _note_client_event(state: dict[str, Any], event: dict[str, Any]) -> None:
         # commit is rejected with no ``committed`` event; pushing here would
         # leave that snapshot at the head for the next real turn.
         event_id = event.get("event_id")
-        ids = _client_commit_ack_ids(state)
-        ids.append(event_id if isinstance(event_id, str) and event_id else "")
-        _set_client_commit_acks(state, ids)
+        pending = _pending_client_commits(state)
+        pending.append((event_id if isinstance(event_id, str) and event_id else "", frame))
+        _set_client_commit_acks(state, pending)
         return
     if event.get("type") != "input_audio_buffer.append":
         return
@@ -190,8 +191,9 @@ def _admit_server_commit(state: dict[str, Any]) -> None:
     into ``pending_frame`` and must not rotate again: a newer append in between
     would otherwise replace the snapshot the model already saw.
     """
-    if _consume_client_commit_ack(state):
-        _queue_admitted_frame(state, str(state.get("pending_frame") or ""))
+    frame = _consume_client_commit_ack(state)
+    if frame is not None:
+        _queue_admitted_frame(state, frame)
         return
     last = str(state.get("last_frame") or "")
     if last:
@@ -273,10 +275,10 @@ def _bind_admitted_frame(state: dict[str, Any], response_id: str | None) -> None
 
     Client commits rotate ``pending_frame`` before the backend decides whether
     to submit them. A video-only commit that stays unsubmitted therefore leaves
-    the previous response's frame alone. Snapshots are queued when the backend
-    admits the commit, so a later append cannot replace the item the model
-    already saw. ``response.created`` before ``committed`` still reads
-    ``pending_frame``.
+    the previous response's frame alone. Each pending commit stores its own
+    snapshot, so a later commit cannot replace the item the model already saw.
+    ``response.created`` before ``committed`` still reads that snapshot, or
+    ``pending_frame`` when no client commit is outstanding.
     """
     if response_id is None:
         return
@@ -287,8 +289,8 @@ def _bind_admitted_frame(state: dict[str, Any], response_id: str | None) -> None
     if queued is not None:
         frames[response_id] = queued
         return
-    _consume_client_commit_ack(state)
-    frames[response_id] = str(state.get("pending_frame") or "")
+    frame = _consume_client_commit_ack(state)
+    frames[response_id] = frame if frame is not None else str(state.get("pending_frame") or "")
 
 
 def _frame_for_response(state: dict[str, Any], response_id: str | None) -> str:
