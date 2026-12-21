@@ -588,10 +588,31 @@ def test_retained_cores_reject_sleep_before_loading_weights(tmp_path, monkeypatc
         h3i.MiniMaxH3ImagePipeline(od_config=config)
 
 
+@pytest.mark.parametrize("image", [False, True])
+def test_h3_attention_defaults_and_sdpa_override(mocker, image):
+    from tests.diffusion.models.minimax_h3.test_minimax_h3_quantization import _FakeLinear
+    from vllm_omni.diffusion.models.minimax_h3 import minimax_h3_blocks as blocks
+    from vllm_omni.platforms.npu.models import minimax_h3_image_kernels as kernels
+
+    mocker.patch.object(blocks, "QKVParallelLinear", _FakeLinear)
+    mocker.patch.object(blocks, "RowParallelLinear", _FakeLinear)
+    build = mocker.patch.object(blocks, "build_attention")
+    build.return_value.attn_backend.get_name.return_value = "SDPA"
+    cls = kernels.MiniMaxH3ImageNPUAttention if image else blocks.MiniMaxH3Attention
+    arch = MiniMaxH3DiTArchConfig(num_attention_heads=2, attention_head_dim=64, hidden_size=128)
+    attention = cls(arch, None, prefix="blocks.0.attn")
+    attention.configure_enrc_partitions()
+    assert attention.enrc_partitions == 1
+    overrides = build.call_args.kwargs["impl_overrides"]
+    assert "FASTVIDEO_VSA" in overrides
+    assert overrides.get("SDPA") is (kernels._MiniMaxH3ImageNPUSDPA if image else None)
+
+
 @pytest.mark.parametrize(
     "device,ulysses,triton,settings,reuse,nz",
     [
         ("npu", 1, False, {}, True, True),
+        ("310p", 1, False, {}, True, True),
         ("npu", 1, True, {"diffusion_kv_cache_dtype": "fp8"}, False, True),
         ("npu", 1, True, {"diffusion_kv_cache_skip_steps": "0"}, False, True),
         ("npu", 1, True, {"lora_path": "adapter"}, True, False),
@@ -620,7 +641,10 @@ def test_image_dispatch_is_independent_per_operation(
         **settings,
     )
     monkeypatch.setattr(h3i, "HAS_TRITON", triton)
-    mocker.patch.object(h3i, "get_local_device", return_value=mocker.Mock(spec=torch.device, type=device))
+    npu = device in ("npu", "310p")
+    mocker.patch("vllm_omni.platforms.npu._310p.is_310p", return_value=device == "310p")
+    local_device = mocker.Mock(spec=torch.device, type="npu" if npu else device)
+    mocker.patch.object(h3i, "get_local_device", return_value=local_device)
     mocker.patch.object(h3i, "_dit_rank_world", return_value=(None, 0, ulysses))
     mocker.patch.object(h3i, "set_torch_threads_for_runtime")
     for name in ("_resolve_model_root", "_resolve_text_encoder_root", "_build_text_encoder_group"):
@@ -639,9 +663,9 @@ def test_image_dispatch_is_independent_per_operation(
     pipe = h3i.MiniMaxH3ImagePipeline(od_config=config)
     pipe.post_load_weights()
 
-    npu = device == "npu"
     assert pipe._reuse_refined_text is reuse
-    assert (dit.call_args.kwargs.get("attention_cls") is kernels.MiniMaxH3ImageNPUAttention) is npu
+    expected_attention = kernels.MiniMaxH3ImageNPUAttention if device == "npu" else h3i.MiniMaxH3Attention
+    assert dit.call_args.kwargs["attention_cls"] is expected_attention
     assert (pipe.vae.assemble_tiles is not image_vae._assemble_tiles) is (npu and triton)
     assert prepare.called is nz
 

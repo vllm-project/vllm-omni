@@ -13,16 +13,17 @@ pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, *hardware_marks(res
 
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
-@pytest.mark.parametrize("shape", [(64, 96), (32, 32)])
-def test_vae_assembly_matches_unblended_neighbors(dtype, shape):
-    from vllm_omni.diffusion.models.minimax_h3.image_vae import _assemble_tiles
+@pytest.mark.parametrize("shape", [(64, 96), (32, 32), (256, 256)])
+def test_vae_assembly_matches_unblended_neighbors(mocker, dtype, shape):
+    from vllm_omni.diffusion.models.minimax_h3 import image_vae
     from vllm_omni.platforms.npu.models.minimax_h3_image_vae import assemble_image_vae_tiles
 
     generator = torch.Generator().manual_seed(47)
     tiles = torch.randn(2, 3, 1, 3, *shape, generator=generator).to("npu", dtype)
     rows = [list(row) for row in tiles]
     y_overlap, x_overlap = [9], [5, 12]
-    expected = _assemble_tiles(rows, y_overlap, x_overlap)
+    expected = image_vae._assemble_tiles(rows, y_overlap, x_overlap)
+    mocker.patch.object(image_vae, "_assemble_tiles", side_effect=AssertionError("Unexpected VAE tile fallback"))
     actual = assemble_image_vae_tiles(rows, y_overlap, x_overlap)
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 

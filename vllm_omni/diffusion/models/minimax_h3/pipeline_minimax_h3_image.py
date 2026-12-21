@@ -79,6 +79,7 @@ from .denoise_loop import (
 from .encoder import MiniMaxH3Qwen3VLEncoder
 from .image_resize import resize_lanczos_uint8
 from .image_vae import MiniMaxH3ImageVAE
+from .minimax_h3_blocks import MiniMaxH3Attention
 from .minimax_h3_transformer import MiniMaxH3DiTModel, MiniMaxH3RefinedText
 from .packed_sequence import minimax_h3_packed_sequence_ref2va_blocks
 from .packed_tokens import minimax_h3_patchify_video_latent, minimax_h3_unpatchify_video_tokens
@@ -422,17 +423,20 @@ class MiniMaxH3ImagePipeline(
 
         transformer_quant_config = resolve_component_quant_config(od_config.quantization_config or None, "transformer")
         self._transformer_quantized = transformer_quant_config is not None
-        if self.device.type == "npu":
-            from vllm_omni.platforms.npu.models.minimax_h3_image_kernels import MiniMaxH3ImageNPUAttention
+        npu = self.device.type == "npu"
+        attention_cls = MiniMaxH3Attention
+        if npu:
+            from vllm_omni.platforms.npu._310p import is_310p
 
-            self.transformer = MiniMaxH3DiTModel(
-                od_config, quant_config=transformer_quant_config, attention_cls=MiniMaxH3ImageNPUAttention
-            )
-        else:
-            self.transformer = MiniMaxH3DiTModel(od_config, quant_config=transformer_quant_config)
+            if not is_310p(self.device):
+                from vllm_omni.platforms.npu.models.minimax_h3_image_kernels import MiniMaxH3ImageNPUAttention
+
+                attention_cls = MiniMaxH3ImageNPUAttention
+        self.transformer = MiniMaxH3DiTModel(
+            od_config, quant_config=transformer_quant_config, attention_cls=attention_cls
+        )
         if self.transformer.arch.audio_enabled:
             raise ValueError("MiniMax-H3-Image requires an audio-free DiT (audio_enabled: false)")
-        npu = self.device.type == "npu"
         can_reuse_text = (
             not self._transformer_quantized
             and not self.transformer._diffusers_weights
@@ -571,7 +575,7 @@ class MiniMaxH3ImagePipeline(
         # agreement with the reference (MiniMaxH3Qwen3VLEncoder.cudnn_sdp).
         self.text_encoder.cudnn_sdp = cudnn_sdp
         self.vae = MiniMaxH3ImageVAE.from_pretrained(root / "vae").to(self.device)
-        if self.device.type == "npu" and HAS_TRITON:
+        if npu and HAS_TRITON:
             from vllm_omni.platforms.npu.models.minimax_h3_image_vae import assemble_image_vae_tiles
 
             self.vae.assemble_tiles = assemble_image_vae_tiles
@@ -949,6 +953,7 @@ class MiniMaxH3ImagePipeline(
                     pending_text.add_done_callback(_report_text_failure)
                 raise
             prepared_text = pending_text.result()
+            del pending_text
         else:
             clean_rows = self._encode_references(vae_refs, grids, generator)
         cond_t = torch.tensor(MINIMAX_H3_IMGVID_COND_TIMESTEP, dtype=torch.float32)
@@ -958,11 +963,13 @@ class MiniMaxH3ImagePipeline(
             else torch.empty((0, _LATENT_CHANNELS * 4), dtype=torch.float32)
         )
 
+        del clean_rows, anchor_noise, vae_refs
         check_request_cancellation()
         if prepared_text is None:
             hidden, text_tags = self._encode_text(parsed["prompt"], references)
         else:
             hidden, text_tags = self._encode_text(parsed["prompt"], references, prepared=prepared_text)
+            del prepared_text
         # DLO keeps resident DiT layers on the host outside the denoise loop.
         with self._resident_dit_layers_on_device():
             target = self._denoise(
@@ -975,6 +982,7 @@ class MiniMaxH3ImagePipeline(
                 latent_w=latent_w,
                 num_steps=parsed["steps"],
             )
+        del hidden, text_tags, anchors, target_noise
         latent = minimax_h3_unpatchify_video_tokens(
             target.float(), latent_shape=(1, latent_h // 2, latent_w // 2, _LATENT_CHANNELS), patch_size=_PATCH
         )

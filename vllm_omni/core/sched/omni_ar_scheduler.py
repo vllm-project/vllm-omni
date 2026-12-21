@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import inspect
+import math
 import sys
 import time
 from collections import defaultdict
@@ -687,6 +688,17 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
             raise ValueError("ar_prefill_admission_min_batch > 1 needs ar_prefill_admission_max_wait_ms > 0")
         if self._prefill_admission_min_running < 0:
             raise ValueError("ar_prefill_admission_min_running must be >= 0")
+        self._prefill_admission_high_load: tuple[int, int, float] | None = None
+        high = extra.get("ar_prefill_admission_high_load")
+        if high is not None:
+            if not isinstance(high, Mapping) or self._prefill_admission_min_batch <= 1:
+                raise ValueError("ar_prefill_admission_high_load requires a mapping and enabled prefill admission")
+            running = int(high.get("min_running", 0))
+            batch = int(high.get("min_batch", 0))
+            wait_s = float(high.get("max_wait_ms", 0)) / 1000
+            if running <= self._prefill_admission_min_running or batch <= 1 or not 0 < wait_s < math.inf:
+                raise ValueError("Invalid ar_prefill_admission_high_load min_running, min_batch or max_wait_ms")
+            self._prefill_admission_high_load = running, batch, wait_s
         if self._prefill_admission_min_batch > 1:
             logger.info(
                 "Prefill admission batching: %d requests or %.0f ms while >= %d run",
@@ -776,11 +788,16 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
             or not self.running
             or not self.waiting
             or len(self.running) < self._prefill_admission_min_running
-            or len(self.waiting) >= min_batch
         ):
             return False
+        max_wait_s = self._prefill_admission_max_wait_s
+        high = getattr(self, "_prefill_admission_high_load", None)
+        if high is not None and len(self.running) >= high[0]:
+            _, min_batch, max_wait_s = high
+        if len(self.waiting) >= min_batch:
+            return False
         oldest = min(request.arrival_time for request in self.waiting)
-        return time.time() - oldest < self._prefill_admission_max_wait_s
+        return time.time() - oldest < max_wait_s
 
     def _should_coalesce_talker_refill(self) -> bool:
         """Give a near-full K-step batch one decode step to free more slots."""
