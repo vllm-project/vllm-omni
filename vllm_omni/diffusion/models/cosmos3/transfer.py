@@ -523,9 +523,12 @@ def media_hw(value: Any) -> tuple[int, int] | None:
 
 
 def resize_center_crop_uint8_cthw(frames: torch.Tensor, height: int, width: int) -> torch.Tensor:
+    """Resize and center-crop RGB clips to an independent, contiguous uint8 tensor."""
     if frames.ndim != 4 or frames.shape[0] != 3:
         raise ValueError(f"Cosmos3 transfer frames must have shape [3, T, H, W], got {tuple(frames.shape)}.")
     orig_h, orig_w = int(frames.shape[2]), int(frames.shape[3])
+    if frames.dtype == torch.uint8 and orig_h == height > 0 and orig_w == width > 0:
+        return frames.clone(memory_format=torch.contiguous_format)
     scale = max(width / orig_w, height / orig_h)
     resize_h = int(np.ceil(scale * orig_h))
     resize_w = int(np.ceil(scale * orig_w))

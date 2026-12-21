@@ -2259,6 +2259,34 @@ def test_transfer_config_media_helpers_and_preprocess_budget(monkeypatch: pytest
     assert "preprocessed_video" not in additional
 
 
+@pytest.mark.parametrize("transpose", [False, True])
+def test_transfer_matching_uint8_skips_interpolation(monkeypatch: pytest.MonkeyPatch, transpose: bool) -> None:
+    from vllm_omni.diffusion.models.cosmos3 import transfer
+
+    frames = torch.arange(120, dtype=torch.uint8).reshape(3, 2, 4, 5)
+    if transpose:
+        frames = frames.transpose(-1, -2)
+    interpolate = Mock(wraps=transfer.F.interpolate)
+    monkeypatch.setattr(transfer.F, "interpolate", interpolate)
+
+    result = transfer.resize_center_crop_uint8_cthw(frames, *frames.shape[-2:])
+
+    interpolate.assert_not_called()
+    torch.testing.assert_close(result, frames, rtol=0, atol=0)
+    assert result.is_contiguous()
+    assert result.data_ptr() != frames.data_ptr()
+
+
+def test_transfer_matching_float_frames_are_rounded_and_clamped() -> None:
+    from vllm_omni.diffusion.models.cosmos3 import transfer
+
+    frames = torch.tensor([[-2.0, 0.5], [1.5, 300.0]]).expand(3, 1, 2, 2)
+    result = transfer.resize_center_crop_uint8_cthw(frames, 2, 2)
+
+    assert result.dtype == torch.uint8
+    assert result[0, 0].tolist() == [[0, 0], [2, 255]]
+
+
 def test_transfer_resize_antialiases_downscales_like_reference() -> None:
     from vllm_omni.diffusion.models.cosmos3 import transfer
 
