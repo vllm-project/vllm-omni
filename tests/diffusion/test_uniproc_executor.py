@@ -3,6 +3,7 @@
 
 """Single-GPU (uniproc) diffusion executor: selection and RPC behaviour."""
 
+import threading
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -10,12 +11,14 @@ import pytest
 import torch
 from vllm.v1.engine.exceptions import EngineDeadError
 
-from vllm_omni.diffusion.data import DiffusionOutput
+from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
+from vllm_omni.diffusion.diffusion_engine import DiffusionEngine, DiffusionExecutionMode
 from vllm_omni.diffusion.executor.abstract import DiffusionExecutor
 from vllm_omni.diffusion.executor.multiproc_executor import MultiprocDiffusionExecutor
 from vllm_omni.diffusion.executor.uniproc_executor import UniProcDiffusionExecutor
 from vllm_omni.diffusion.request import OmniDiffusionRequest
 from vllm_omni.diffusion.sched.interface import CachedRequestData, DiffusionSchedulerOutput, NewRequestData
+from vllm_omni.diffusion.worker.utils import RunnerOutput
 from vllm_omni.errors import OmniClientError
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 
@@ -175,6 +178,54 @@ def test_failure_is_latched_and_callbacks_fire_once(executor, monkeypatch):
 
     worker.execute_method.assert_called_once_with("some_method")
     died.assert_called_once_with()
+
+
+@pytest.mark.parametrize("cached", [False, True])
+def test_fatal_step_preserves_error_only_for_running_request(executor, monkeypatch, cached):
+    exec_, worker = executor
+    engine = DiffusionEngine.__new__(DiffusionEngine)
+    engine.executor = exec_
+    engine.od_config = OmniDiffusionConfig(max_num_seqs=1, diffusion_attention_schedule=None)
+    engine.execution_mode = DiffusionExecutionMode.STEP_BATCH
+    engine.step_execution = True
+    monkeypatch.setattr("vllm_omni.diffusion.diffusion_engine.supports_request_cancellation", lambda _: False)
+    engine._init_scheduler(engine.od_config)
+    engine._init_runtime_state()
+    engine._init_execute_fn()
+    engine.stop_event = threading.Event()
+    engine._loop_started = True
+    monkeypatch.setattr(exec_, "_device_is_usable", lambda: False)
+    exec_.register_failure_callback(engine.stop_event.set)
+    for rid in ("running", "waiting"):
+        engine._add_prepared_request(
+            OmniDiffusionRequest(
+                prompt=rid, request_id=rid, sampling_params=OmniDiffusionSamplingParams(num_inference_steps=2)
+            )
+        )
+    pending = []
+
+    def fail_step(method, wave=None):
+        if method == "synchronize_device" or not wave.scheduled_request_ids:
+            return None
+        assert method == "execute_stepwise" and wave.scheduled_request_ids == ["running"]
+        if cached and wave.scheduled_new_reqs:
+            return RunnerOutput(request_id="running", step_index=1, finished=False)
+        pending.append(engine._submit_rpc("synchronize_device", None, (), None, 0))
+        raise RuntimeError("failed denoise step")
+
+    worker.execute_method.side_effect = fail_step
+    engine._busy_loop()
+    assert worker.execute_method.call_count == 1 + int(cached)
+    assert engine._out_streams["running"].get_nowait().error == "failed denoise step"
+    assert engine._out_streams["waiting"].get_nowait().error == str(EngineDeadError())
+    assert all(stream.empty() for stream in engine._out_streams.values())
+    (task,) = pending
+    assert isinstance(task.future.exception(timeout=0), EngineDeadError)
+    with pytest.raises(EngineDeadError):
+        engine.collective_rpc("synchronize_device", timeout=0)
+    assert engine._rpc_queue.empty()
+    worker.shutdown.assert_called_once_with()
+    assert engine._shutdown_complete and not engine.scheduler.has_requests()
 
 
 def test_device_probe_is_skipped_when_cuda_was_never_initialized(executor):

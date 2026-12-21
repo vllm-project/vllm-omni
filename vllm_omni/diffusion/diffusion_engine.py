@@ -40,6 +40,7 @@ from vllm_omni.diffusion.data import (
 from vllm_omni.diffusion.diffusion_kv.config import DiffusionKVCacheMode, is_scheduler_paged_kv_mode
 from vllm_omni.diffusion.diffusion_kv.initialization import initialize_diffusion_kv_control_plane
 from vllm_omni.diffusion.executor.abstract import DiffusionExecutor
+from vllm_omni.diffusion.executor.uniproc_executor import UniProcDiffusionExecutor
 from vllm_omni.diffusion.interaction.types import MAX_PENDING_INTERACTION_EVENTS, InteractionBoundaryContext
 from vllm_omni.diffusion.io_support import (
     get_dummy_run_num_frames,
@@ -828,13 +829,14 @@ class DiffusionEngine:
                 self._emit_finished_outputs(finished_ids, None)
                 continue
 
+            executing_ids: list[str] | None = None
             try:
                 self._prepare_kv_for_forward(sched_output)
+                executing_ids = sched_output.scheduled_request_ids
                 runner_output: BaseRunnerOutput = (
-                    self.execute_fn(sched_output)
-                    if sched_output.scheduled_request_ids
-                    else BatchRunnerOutput.from_list([])
+                    self.execute_fn(sched_output) if executing_ids else BatchRunnerOutput.from_list([])
                 )
+                executing_ids = None
                 self._poll_native_kv()
                 worker_execution_completed = True
             except Exception as exc:
@@ -842,6 +844,14 @@ class DiffusionEngine:
                 # the loop tail so pending RPCs are failed instead of left waiting.
                 if self._closed:
                     break
+                if (
+                    executing_ids
+                    and self.execution_mode == DiffusionExecutionMode.STEP_BATCH
+                    and isinstance(self.executor, UniProcDiffusionExecutor)
+                    and self.executor.is_dead
+                ):
+                    self._fail_engine(exc, failed_step_ids=set(executing_ids))
+                    return
                 worker_execution_completed = False
                 logger.error(
                     "Execution failed for diffusion requests %s", sched_output.scheduled_request_ids, exc_info=True
@@ -1364,7 +1374,8 @@ class DiffusionEngine:
         if output is not None:
             self._prepare_kv_for_forward(output)
 
-    def _fail_engine(self, exc: Exception) -> None:
+    def _fail_engine(self, exc: Exception, *, failed_step_ids: set[str] | None = None) -> None:
+        """Stop the engine, limiting a fatal step error to the requests that executed it."""
         with self._cv:
             if getattr(self, "_shutdown_complete", False) or getattr(self, "_shutting_down", False):
                 return
@@ -1378,13 +1389,17 @@ class DiffusionEngine:
             if self.stop_event is not None:
                 self.stop_event.set()
             self._cancel_request_chunk_states_locked()
-            streams = list(self._out_streams.values())
+            while not self.abort_queue.empty():
+                self.abort_queue.get_nowait()
+            streams = list(self._out_streams.items())
             self._cv.notify_all()
 
         logger.error("Diffusion engine failed; stopping workers before releasing KV pages", exc_info=exc)
-        for stream in streams:
-            self._put_queue_output(stream, DiffusionOutput.from_exception(exc))
-        self._fail_pending_rpcs(exc)
+        unavailable = EngineDeadError() if failed_step_ids is not None else exc
+        for request_id, stream in streams:
+            error = exc if failed_step_ids is None or request_id in failed_step_ids else unavailable
+            self._put_queue_output(stream, DiffusionOutput.from_exception(error))
+        self._fail_pending_rpcs(unavailable)
         # If Worker shutdown fails, retain the Scheduler reservations. A
         # remote producer may still be writing into those allocations.
         self.executor.shutdown()
@@ -2255,6 +2270,8 @@ class DiffusionEngine:
             if method == "track_streaming_interaction":
                 task.future.set_result(self.track_streaming_interaction(*args, **(kwargs or {})))
                 return task
+            if self._closed:
+                raise EngineDeadError()
             if method == "pause_scheduler":
                 self._check_pause_request(kwargs)
                 self._scheduling_paused = True
