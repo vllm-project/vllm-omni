@@ -30,8 +30,6 @@ stages:
     async_scheduling: true
     enable_prefix_caching: false
     enable_chunked_prefill: true
-    engine_extras:
-      mamba_cache_mode: none
     compilation_config:
       cudagraph_mode: FULL_AND_PIECEWISE
       cudagraph_capture_sizes: [1, 2, 4, 8, 16, 24, 32, 40, 48, 56, 64, 96, 128, 192, 256, 384, 512, 768, 1024]

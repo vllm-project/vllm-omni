@@ -1,12 +1,13 @@
 [
   {
     "test_name": "test_minicpmo_4_5_ready",
-    "description": "NPU Ready Seed-TTS sweep remains C1/C8/C16 with 10/80/160 requests. CUDA Ready uses test_minicpmo_4_5_cuda_ready.json. The previous H100 C1/C4 reference cannot calibrate this NPU workload; no baseline is available for the unchanged single-A3 profile.",
+    "description": "NPU and AMD Ready Seed-TTS sweep remains C1/C8/C16 with 10/80/160 requests. CUDA Ready uses test_minicpmo_4_5_cuda_ready.json. The previous H100 C1/C4 reference cannot calibrate this NPU/AMD workload; no baseline is available for the unchanged single-A3 or MI325 profile.",
     "mark": [
       {
         "hardware_marks": {
           "res": {
-            "npu": "A3"
+            "npu": "A3",
+            "rocm": "MI325"
           },
           "num_cards": 1
         }

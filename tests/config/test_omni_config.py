@@ -65,10 +65,13 @@ from vllm_omni.config.stage_config import (
     resolve_deploy_yaml,
     update_deploy_config_async_chunk_enabled,
 )
-from vllm_omni.diffusion.data import OmniDiffusionConfig
+from vllm_omni.diffusion.data import DiffusionParallelConfig, OmniDiffusionConfig
 from vllm_omni.diffusion.diffusion_kv.config import DiffusionKVCacheMode
 from vllm_omni.engine.stage_engine_startup import _serialize_stage_config
-from vllm_omni.engine.stage_init_utils import build_legacy_engine_args_dict
+from vllm_omni.engine.stage_init_utils import (
+    build_engine_args_dict_from_omni_stage_config,
+    build_legacy_engine_args_dict,
+)
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -133,6 +136,64 @@ def _from_pipeline_key(
     )
 
 
+def test_aura_v2_dflash_only_overrides_thinker() -> None:
+    from vllm_omni.engine.stage_init_utils import _project_omni_stage_engine_args
+
+    base = _from_pipeline_key("aura_omni", deploy_config_path=get_deploy_config_path("aura_omni_v2_2gpu.yaml"))
+    dflash = _from_pipeline_key("aura_omni", deploy_config_path=get_deploy_config_path("aura_omni_v2_2gpu_dflash.yaml"))
+    for stage_id in range(4):
+        original = base.stage_by_id(stage_id)
+        candidate = dflash.stage_by_id(stage_id)
+        expected = _project_omni_stage_engine_args(original)
+        assert not expected.get("speculative_config")
+        if stage_id == 1:
+            expected["speculative_config"] = {
+                "method": "dflash",
+                "model": "z-lab/Qwen3.5-9B-DFlash",
+                "revision": "5fc3b3d474760f18c516db87d84c37edbfd3ede6",
+                "num_speculative_tokens": 3,
+            }
+        assert _project_omni_stage_engine_args(candidate) == expected
+        assert candidate.model_config.default_sampling_params == original.model_config.default_sampling_params
+
+
+@pytest.mark.parametrize("deploy_name", ["aura_omni_v2.yaml", "aura_omni_v2_2gpu.yaml"])
+def test_aura_v2_thinker_projects_native_prefix_caching(deploy_name):
+    from vllm_omni.engine.stage_init_utils import _project_omni_stage_engine_args
+
+    plan = _from_pipeline_key("aura_omni", deploy_config_path=get_deploy_config_path(deploy_name))
+    thinker = plan.stage_by_id(1)
+    assert thinker.cache_config.enable_prefix_caching is True
+    args = _project_omni_stage_engine_args(thinker)
+    assert args["enable_prefix_caching"] is True
+    assert "mamba_cache_mode" not in args
+
+
+@pytest.mark.parametrize("deploy_name", ["aura_omni_v2.yaml", "aura_omni_v2_2gpu.yaml"])
+def test_aura_v2_thinker_admits_video_history_through_pruning(deploy_name):
+    from vllm.config.multimodal import MultiModalConfig
+
+    from vllm_omni.engine.stage_init_utils import _project_omni_stage_engine_args
+    from vllm_omni.model_executor.models.aura_omni.duplex.history import SessionHistory
+    from vllm_omni.model_executor.models.aura_omni.qwen3_5 import AuraQwen3_5ProcessingInfo
+
+    plan = _from_pipeline_key("aura_omni", deploy_config_path=get_deploy_config_path(deploy_name))
+    args = _project_omni_stage_engine_args(plan.stage_by_id(1))
+    mm_config = MultiModalConfig(limit_per_prompt=args.get("limit_mm_per_prompt") or {})
+    info = AuraQwen3_5ProcessingInfo(SimpleNamespace(get_mm_config=lambda: mm_config))
+    history = SessionHistory(session_id="aura-video")
+    sizes = []
+    for _ in range(history.max_video_rounds + 1):
+        history.begin_user_turn("", video=object())
+        clip_count = len(history.retained_videos()) + 1
+        info.validate_num_items("video", clip_count)
+        sizes.append(clip_count)
+        history.commit_turn("<|silent|>")
+
+    assert info.allowed_mm_limits["video"] == max(sizes) == history.max_video_rounds
+    assert sizes[-1] == history.max_video_rounds + 1 - history.video_rounds_to_remove
+
+
 @pytest.mark.parametrize("platform", ["cuda", "npu", "xpu"])
 @pytest.mark.parametrize(
     "deploy_name,pipeline_key",
@@ -148,6 +209,71 @@ def test_hunyuan_ar_platform_runner_defaults(platform, deploy_name, pipeline_key
     stages = merge_pipeline_deploy(pipeline, deploy)
     assert stages[0].yaml_engine_args["use_v2_model_runner"] is True
     assert stages[0].yaml_engine_args["supports_native_mrv2_data_plane"] is True
+
+
+@pytest.mark.parametrize("platform", ["npu", "cuda", "xpu"])
+def test_hunyuan_ar_a2_graph_profile(platform, monkeypatch, tmp_path):
+    from vllm.config import CompilationMode, CUDAGraphMode
+
+    from vllm_omni import platforms
+    from vllm_omni.engine.arg_utils import OmniEngineArgs
+    from vllm_omni.engine.stage_init_utils import build_engine_args_dict_from_omni_stage_config
+    from vllm_omni.entrypoints.utils import filter_dataclass_kwargs
+
+    monkeypatch.setattr(platforms.current_omni_platform, "device_name", platform)
+    monkeypatch.setattr(platforms.current_omni_platform, "device_type", platform)
+
+    def resolve(filename):
+        config = _from_pipeline_key("hunyuan_image3_ar", deploy_config_path=str(_DEPLOY_DIR / filename))
+        args = build_engine_args_dict_from_omni_stage_config(config.stage_by_id(0), model=str(tmp_path))
+        return OmniEngineArgs(**filter_dataclass_kwargs(OmniEngineArgs, args))
+
+    default = resolve("hunyuan_image3_ar.yaml")
+    resolved = resolve("hunyuan_image3_ar_a2_graph.yaml")
+    base = _apply_platform_overrides(
+        load_deploy_config(_DEPLOY_DIR / "hunyuan_image3_ar.yaml"),
+        platform=platform,
+    )
+    graph = _apply_platform_overrides(
+        load_deploy_config(_DEPLOY_DIR / "hunyuan_image3_ar_a2_graph.yaml"),
+        platform=platform,
+    )
+    if platform != "npu":
+        assert graph.stages == base.stages
+        assert resolved.enforce_eager == default.enforce_eager
+        assert asdict(resolved.compilation_config) == asdict(default.compilation_config)
+        assert resolved.additional_config == default.additional_config
+        return
+    assert default.enforce_eager is True
+    assert base.stages[0].compilation_config is None
+    pipeline = _resolve_pipeline_or_skip("hunyuan_image3_ar")
+    base_args = merge_pipeline_deploy(pipeline, base)[0].yaml_engine_args
+    graph_args = merge_pipeline_deploy(pipeline, graph)[0].yaml_engine_args
+    for key in ("use_v2_model_runner", "supports_native_mrv2_data_plane", "hf_overrides"):
+        assert graph_args[key] == base_args[key]
+    stage = graph.stages[0]
+    assert stage.enforce_eager is False
+    assert stage.devices == "0,1,2,3"
+    assert stage.tensor_parallel_size == 4
+    assert stage.max_num_seqs == 8
+    assert stage.max_model_len == 4096
+    assert stage.max_num_batched_tokens == 2048
+    assert stage.gpu_memory_utilization == 0.90
+    assert stage.skip_mm_profiling is True
+    assert resolved.enforce_eager is False
+    assert resolved.tensor_parallel_size == 4
+    assert resolved.compilation_config.mode == CompilationMode.VLLM_COMPILE
+    assert resolved.compilation_config.cudagraph_mode == CUDAGraphMode.FULL
+    assert resolved.compilation_config.cudagraph_capture_sizes == [1, 2, 4, 8]
+    assert resolved.limit_mm_per_prompt == {"image": 0, "img2img": 0}
+    assert resolved.additional_config["ascend_compilation_config"] == {
+        "enable_npugraph_ex": False,
+        "enable_static_kernel": False,
+        "enable_super_kernel": False,
+        "fuse_norm_quant": False,
+        "fuse_qknorm_rope": False,
+        "fuse_muls_add": False,
+    }
 
 
 def test_higgs_default_profile_enables_mrv2_async_audio_payload() -> None:
@@ -591,14 +717,6 @@ def test_vllm_omni_config_from_pipeline_config_matches_merge_pipeline_deploy(mod
     pipeline = _resolve_pipeline_or_skip(model_type)
     legacy_deploy = _load_default_deploy(pipeline)
 
-    if model_type in {"lfm3_omni", "lfm3_omni_text", "lfm3_audio", "lfm3_audio_text"}:
-        reason = "Model Runner V2 warmup cannot initialize the LFM3 temporal stage"
-        with pytest.raises(ValueError, match=reason):
-            merge_pipeline_deploy(pipeline, legacy_deploy)
-        with pytest.raises(ValueError, match=reason):
-            VllmOmniConfig.from_pipeline_config(pipeline)
-        return
-
     legacy_stages = merge_pipeline_deploy(pipeline, legacy_deploy)
     omni_config = VllmOmniConfig.from_pipeline_config(pipeline)
 
@@ -688,9 +806,10 @@ def test_from_pipeline_config_preserves_current_pipeline_config_object():
     ],
 )
 @pytest.mark.parametrize("cli_prefix", [None, "", "stage_0_"], ids=["defaults", "global-cli", "stage-cli"])
-def test_minicpmo_cuda_profiles_use_engine_defaults_and_allow_cli_overrides(
+def test_minicpmo_cuda_profiles_resolve_compilation_defaults_and_allow_cli_overrides(
     filename, cli_prefix, monkeypatch, tmp_path
 ):
+    from vllm.config import CUDAGraphMode
     from vllm.platforms import current_platform as host_platform
 
     from vllm_omni import platforms
@@ -710,6 +829,7 @@ def test_minicpmo_cuda_profiles_use_engine_defaults_and_allow_cli_overrides(
                 "ir_op_priority": {"rms_norm": ["vllm_c", "native"], "fused_add_rms_norm": ["vllm_c", "native"]}
             },
             cli_prefix + "compilation_config": {
+                "cudagraph_mode": "NONE",
                 "custom_ops": ["none", "+rotary_embedding"],
                 "pass_config": {"enable_qk_norm_rope_fusion": True},
             },
@@ -728,6 +848,7 @@ def test_minicpmo_cuda_profiles_use_engine_defaults_and_allow_cli_overrides(
     if cli_prefix is not None:
         assert resolved.kernel_config.ir_op_priority.rms_norm == ["vllm_c", "native"]
         assert resolved.kernel_config.ir_op_priority.fused_add_rms_norm == ["vllm_c", "native"]
+        assert resolved.compilation_config.cudagraph_mode == CUDAGraphMode.NONE
         assert resolved.compilation_config.custom_ops == ["none", "+rotary_embedding"]
         # All other CLI checks above must pass before marking this host limit.
         if host_is_npu and resolved.compilation_config.pass_config.enable_qk_norm_rope_fusion is not True:
@@ -739,7 +860,10 @@ def test_minicpmo_cuda_profiles_use_engine_defaults_and_allow_cli_overrides(
     else:
         defaults = OmniEngineArgs(model=str(tmp_path))
         assert asdict(resolved.kernel_config) == asdict(defaults.kernel_config)
-        assert asdict(resolved.compilation_config) == asdict(defaults.compilation_config)
+        expected = asdict(defaults.compilation_config)
+        if filename == "minicpmo_4_5.yaml":
+            expected["cudagraph_mode"] = CUDAGraphMode.FULL
+        assert asdict(resolved.compilation_config) == expected
 
 
 def test_from_pipeline_config_normalizes_stage_engine_extras_without_expanding_stage_deploy_config():
@@ -933,6 +1057,41 @@ stages:
         assert config.stage_by_id(1).diffusion_config.max_cpu_loras == 1
 
 
+@pytest.mark.parametrize(
+    "stage_value,cli_value,expected",
+    [
+        (None, None, False),
+        (False, None, False),
+        (True, None, True),
+        (None, True, True),
+        (True, False, False),
+        (False, True, True),
+    ],
+)
+def test_diffusion_moe_lora_opt_in_precedence_and_transport(tmp_path, stage_value, cli_value, expected):
+    import yaml
+
+    from vllm_omni.engine.stage_init_utils import _project_omni_stage_engine_args
+
+    stage_deploy = {"stage_id": 0}
+    if stage_value is not None:
+        stage_deploy["enable_moe_lora"] = stage_value
+    deploy_path = tmp_path / "moe_lora.yaml"
+    deploy_path.write_text(yaml.safe_dump({"pipeline": "hunyuan_image3_dit", "stages": [stage_deploy]}))
+    cli = {} if cli_value is None else {"enable_moe_lora": cli_value}
+    stage = _from_pipeline_key(
+        "hunyuan_image3_dit",
+        deploy_config_path=str(deploy_path),
+        cli_overrides=cli,
+    ).stage_by_id(0)
+
+    assert stage.diffusion_config.enable_moe_lora is expected
+    assert _project_omni_stage_engine_args(stage)["enable_moe_lora"] is expected
+    serialized = _serialize_stage_config(stage)
+    restored = omni_config_module._DiffusionConfigProjection.from_kwargs(**serialized["diffusion_config"])
+    assert restored.enable_moe_lora is expected
+
+
 def test_global_llm_lora_fields_apply_to_single_stage_pipeline():
     pipeline = PipelineConfig(
         model_type="single_stage",
@@ -1108,10 +1267,30 @@ def test_minicpmo_two_card_npu_routing_reaches_engine_args(monkeypatch):
 
     monkeypatch.setattr(current_omni_platform, "device_name", "npu")
     monkeypatch.setattr(stage_init_utils, "resolve_worker_cls", lambda engine_args: None)
-    stage = _from_pipeline_key("minicpmo_4_5", deploy_config_path="minicpmo_4_5_2gpu").stage_by_id(2)
+    stage = _from_pipeline_key("minicpmo_4_5", deploy_config_path="minicpmo_4_5_2device").stage_by_id(2)
     engine_args = build_engine_args_dict_from_omni_stage_config(stage, model="test-model")
     assert engine_args["additional_config"] == stage.runtime_config.additional_config
-    assert engine_args["additional_config"]["minicpmo_vocoder_replica_route"] == "adaptive_secondary"
+    assert engine_args["additional_config"]["replica_routing_policy"] == "adaptive_secondary"
+
+
+def test_minicpmo_two_card_npu_cli_legacy_null_disables_routing(tmp_path, monkeypatch):
+    from vllm_omni.config.resolver import resolve_omni_config
+    from vllm_omni.platforms import current_omni_platform
+
+    monkeypatch.setattr(current_omni_platform, "device_name", "npu")
+    (tmp_path / "config.json").write_text('{"model_type":"minicpmo_4_5"}', encoding="utf-8")
+    resolution = resolve_omni_config(
+        str(tmp_path),
+        trust_remote_code=False,
+        deploy_config_path=str(_DEPLOY_DIR / "minicpmo_4_5_2device.yaml"),
+        cli_overrides=None,
+        stage_overrides={"2": {"additional_config": {"minicpmo_vocoder_replica_route": None}}},
+        strategy_config_path=None,
+    )
+    options = resolution.stage_by_id(2).runtime_config.additional_config
+    assert options["replica_routing_policy"] is None
+    assert "minicpmo_vocoder_replica_route" not in options
+    assert options["generation_max_regular_batch"] == 16
 
 
 def test_diffusion_additional_config_keeps_diffusion_owner():
@@ -1587,18 +1766,29 @@ def _qwen3_omni_pipeline() -> PipelineConfig:
     return replace(pipeline, stages=tuple(replace(s, supports_native_mrv2_data_plane=True) for s in pipeline.stages))
 
 
-def test_qwen3_omni_default_cuda_projects_one_replica_per_stage(monkeypatch):
-    from vllm_omni.engine.stage_init_utils import build_engine_args_dict_from_omni_stage_config
+@pytest.mark.parametrize("inherited", [False, True], ids=["default", "inherited"])
+def test_qwen3_omni_cuda_projects_one_replica_per_stage(monkeypatch, tmp_path, inherited):
+    from vllm_omni.engine.stage_init_utils import (
+        build_engine_args_dict_from_omni_stage_config,
+        get_stage_connector_spec,
+        load_omni_transfer_config_for_model,
+    )
     from vllm_omni.platforms import current_omni_platform
 
     monkeypatch.setattr(current_omni_platform, "device_name", "cuda")
     path = _DEPLOY_DIR / "qwen3_omni_moe.yaml"
+    if inherited:
+        overlay = tmp_path / "speech.yaml"
+        overlay.write_text(f"base_config: {path.as_posix()}\n")
+        path = overlay
     deploy = load_deploy_config(path)
     pipeline = _qwen3_omni_pipeline()
     legacy = merge_pipeline_deploy(pipeline, deploy)
     structured = VllmOmniConfig.from_pipeline_config(pipeline, deploy_config_path=str(path))
-    assert [s.yaml_runtime["devices"] for s in legacy] == ["0", "1", "1"]
-    assert [s.runtime_config.devices for s in structured.stage_configs] == ["0", "1", "1"]
+    assert [s.yaml_runtime["devices"] for s in legacy] == ["0", "1", "0"]
+    assert [s.runtime_config.devices for s in structured.stage_configs] == ["0", "1", "0"]
+    for stage in structured.stage_configs:
+        assert stage.runtime_config.env["PYTORCH_CUDA_ALLOC_CONF"] == "expandable_segments:True"
     assert legacy[0].yaml_engine_args["block_size"] == 16
     thinker_args = build_engine_args_dict_from_omni_stage_config(structured.stage_configs[0], model="test-model")
     assert thinker_args["block_size"] == 16
@@ -1608,10 +1798,64 @@ def test_qwen3_omni_default_cuda_projects_one_replica_per_stage(monkeypatch):
     assert (extra["initial_codec_chunk_frames"], extra["codec_chunk_frames"]) == (4, 25)
     assert extra["codec_chunk_ramp"] is None
     assert extra["talker_first_audio"] is False
-    assert extra["codec_state_slots"] == 32
+    assert extra["codec_state_slots"] == 64
+    assert extra["codec_time_major_conv"] is True
     assert extra["talker_text_projection_cache"] is True
     assert extra["code_predictor_fused_seeded_uniforms"] is True
-    assert thinker_args["gpu_memory_utilization"] == 0.90
+    assert thinker_args["gpu_memory_utilization"] == 0.92
+    assert deploy.stages[2].gpu_memory_utilization == 0.06
+    for stage, limit in zip(deploy.stages[:2], (1024, 224), strict=True):
+        sizes = (stage.compilation_config or {}).get("prefill_cudagraph_capture_token_sizes", [])
+        assert max(sizes, default=0) == limit
+    assert deploy.stages[0].compilation_config["custom_ops"] == ["+rotary_embedding"]
+    transfer = load_omni_transfer_config_for_model("test-model", str(path))
+    for stage_id, stage in enumerate(structured.stage_configs):
+        runtime = get_stage_connector_spec(
+            transfer, stage_id, True, stage_config=stage, local_stages=structured.stage_configs
+        )["extra"]
+        assert runtime["codec_state_slots"] == extra["codec_state_slots"]
+        for flag in ("atomic_chunk_shm", "inline_short_text", "talker_compact_frames"):
+            assert runtime[flag] is True
+
+
+@pytest.mark.parametrize("profile", ["moe", "moe_h200", "duplex"])
+@pytest.mark.parametrize("platform_override", [False, True], ids=["top-level", "cuda"])
+def test_qwen3_omni_cuda_stage_overlays(monkeypatch, tmp_path, profile, platform_override):
+    from textwrap import indent
+
+    from vllm.config import CUDAGraphMode
+
+    from vllm_omni.engine.stage_init_utils import build_engine_args_dict_from_omni_stage_config
+    from vllm_omni.platforms import current_omni_platform
+
+    monkeypatch.setattr(current_omni_platform, "device_name", "cuda")
+    overlay = tmp_path / "overlay.yaml"
+    base = _DEPLOY_DIR / f"qwen3_omni_{profile}.yaml"
+    stages = """stages:
+  - stage_id: 1
+    compilation_config:
+      cudagraph_mode: NONE
+      custom_ops: ["+rotary_embedding"]
+  - stage_id: 2
+    devices: "2"
+    gpu_memory_utilization: 0.15
+"""
+    if platform_override:
+        stages = "platforms:\n  cuda:\n" + indent(stages, "    ")
+    overlay.write_text(f"base_config: {base.as_posix()}\n{stages}")
+    config = VllmOmniConfig.from_pipeline_config(_qwen3_omni_pipeline(), deploy_config_path=str(overlay))
+    thinker, talker = (
+        build_engine_args_dict_from_omni_stage_config(stage, model=str(tmp_path))["compilation_config"]
+        for stage in config.stage_configs[:2]
+    )
+    assert talker.cudagraph_mode == CUDAGraphMode.NONE
+    assert talker.custom_ops == ["+rotary_embedding"]
+    assert not talker.prefill_cudagraph_capture_token_sizes
+    assert thinker.custom_ops == ["+rotary_embedding"]
+    assert max(thinker.prefill_cudagraph_capture_token_sizes or [], default=0) == (0 if profile == "duplex" else 1024)
+    decoder = config.stage_configs[2]
+    assert decoder.runtime_config.devices == "2"
+    assert decoder.cache_config.gpu_memory_utilization == 0.15
 
 
 def test_qwen3_omni_cuda_connector_overlay(tmp_path):
@@ -1641,22 +1885,52 @@ def test_qwen3_omni_default_keeps_throughput_settings_cuda_only(platform):
     extra = deploy.connectors["connector_of_shared_memory"]["extra"]
     assert extra["codec_chunk_ramp"] == [1, 2, 4, 8, 16, 25]
     assert extra["talker_first_audio"] is True
+    expected = {"npu": ("2", 0.3), "xpu": ("4", 0.3)}.get(platform, ("1", 0.1))
+    assert (deploy.stages[2].devices, deploy.stages[2].gpu_memory_utilization) == expected
     assert not deploy.cuda_mps
+    assert all("PYTORCH_CUDA_ALLOC_CONF" not in (s.env or {}) for s in deploy.stages)
     assert "codec_state_slots" not in extra
+    assert not any(extra.get(flag) for flag in ("atomic_chunk_shm", "inline_short_text", "talker_compact_frames"))
+    assert all("prefill_cudagraph_capture_token_sizes" not in (s.compilation_config or {}) for s in deploy.stages)
+    assert "codec_time_major_conv" not in extra
     assert "code_predictor_fused_seeded_uniforms" not in extra
     assert "talker_text_projection_cache" not in extra
 
 
 @pytest.mark.parametrize("profile", ["qwen3_omni_moe_h200.yaml", "qwen3_omni_duplex.yaml"])
-def test_qwen3_omni_derived_cuda_profiles_keep_codec_ramp(profile):
-    deploy = _apply_platform_overrides(load_deploy_config(_DEPLOY_DIR / profile), "cuda")
-    if profile == "qwen3_omni_moe_h200.yaml":
-        assert [s.gpu_memory_utilization for s in deploy.stages] == [0.60, 0.22, 0.10]
+def test_qwen3_omni_derived_cuda_profiles_keep_codec_ramp(monkeypatch, profile):
+    from vllm_omni.engine.stage_init_utils import get_stage_connector_spec, load_omni_transfer_config_for_model
+    from vllm_omni.platforms import current_omni_platform
+
+    monkeypatch.setattr(current_omni_platform, "device_name", "cuda")
+    path = _DEPLOY_DIR / profile
+    deploy = _apply_platform_overrides(load_deploy_config(path), "cuda")
     extra = deploy.connectors["connector_of_shared_memory"]["extra"]
+    single_gpu = profile == "qwen3_omni_moe_h200.yaml"
+    assert [stage.devices for stage in deploy.stages] == (["0", "0", "0"] if single_gpu else ["0", "1", "1"])
+    assert deploy.stages[2].gpu_memory_utilization == (0.06 if single_gpu else 0.10)
+    assert extra["codec_state_slots"] == 0
+    for flag in ("atomic_chunk_shm", "inline_short_text", "talker_compact_frames"):
+        assert extra[flag] is single_gpu
+    assert deploy.stages[0].compilation_config["custom_ops"] == ["+rotary_embedding"]
+    for stage, limit in zip(deploy.stages[:2], (1024, 224), strict=True):
+        sizes = (stage.compilation_config or {}).get("prefill_cudagraph_capture_token_sizes", [])
+        assert max(sizes, default=0) == (limit if single_gpu else 0)
+    config = VllmOmniConfig.from_pipeline_config(
+        _qwen3_omni_pipeline(), deploy_config_path=str(path), cli_overrides={"model": "/checkpoint"}
+    )
+    stages = config.stage_configs
+    for stage in stages:
+        assert stage.runtime_config.env["PYTORCH_CUDA_ALLOC_CONF"] == "expandable_segments:True"
+    transfer = load_omni_transfer_config_for_model("/checkpoint", str(path))
+    spec = get_stage_connector_spec(transfer, 1, True, stage_config=stages[1], local_stages=stages)
+    assert spec["extra"]["talker_first_audio"] is True
+    assert spec["first_frame_codec_stage_id"] == 2
     assert extra["codec_chunk_ramp"] == [1, 2, 4, 8, 16, 25]
     assert extra["talker_first_audio"] is True
     assert extra["code_predictor_fused_seeded_uniforms"] is False
     assert extra["talker_text_projection_cache"] is False
+    assert extra["codec_time_major_conv"] is single_gpu
 
 
 def test_qwen3_omni_downstream_mrv2_accepts_duplex_sessions():
@@ -2040,6 +2314,7 @@ async def test_first_audio_uses_resolved_worker_checkpoints(
         ({"codec_cudnn_fp32_fallback": False}, False),
         ({"codec_cudnn_benchmark": True}, False),
         ({"codec_fused_snake": False}, False),
+        ({"codec_time_major_conv": True}, False),
         ({"codec_cudnn_fp32_fallback": True, "codec_graph_batch_sizes": [4]}, True),
     ],
 )
@@ -2197,8 +2472,10 @@ def test_sub_config_fields_match_structured_scopes():
         "hf_overrides",
         "limit_mm_per_prompt",
         "interleave_mm_strings",
+        "renderer_num_workers",
         "media_io_kwargs",
         "final_output",
+        "has_downstream_stages",
         "supports_running_prefix_cache_reset",
         "supports_pending_generation",
         "recompute_preemption",
@@ -2215,6 +2492,8 @@ def test_sub_config_fields_match_structured_scopes():
         "task_type",
         "codec_frame_rate_hz",
         "supports_native_mrv2_data_plane",
+        "supports_duplex_mrv2",
+        "supports_live_sessions",
         "enforce_eager",
         "max_cudagraph_capture_size",
         "enable_flashinfer_autotune",
@@ -2379,8 +2658,6 @@ def test_structured_diffusion_torch_dtype_is_msgpack_transport_safe():
 
 
 def test_diffusion_parallel_config_fields_cover_legacy_surface():
-    from vllm_omni.diffusion.data import DiffusionParallelConfig
-
     legacy_fields = {f.name for f in fields(DiffusionParallelConfig)}
     structured_fields = {f.name for f in fields(OmniStageDiffusionParallelConfig)}
     expected_upstream_fields = {"mask_sp_padding"}
@@ -2388,6 +2665,26 @@ def test_diffusion_parallel_config_fields_cover_legacy_surface():
 
     assert legacy_fields | expected_upstream_fields <= structured_fields
     assert structured_fields - legacy_fields - expected_upstream_fields - vllm_parallel_fields == set()
+
+
+@pytest.mark.parametrize(
+    ("profile", "expected_tp", "expected_ulysses", "expected_vae_parallel"),
+    [
+        ("invoker_render_streaming", 1, 8, 1),
+        ("invoker_render_streaming_4gpu", 4, 1, 4),
+        ("invoker_render_streaming_4gpu_fp8", 4, 1, 4),
+    ],
+)
+def test_invoker_render_deploy_projects_parallelism(profile, expected_tp, expected_ulysses, expected_vae_parallel):
+    config = _from_pipeline_key("invoker_render", deploy_config_path=str(_DEPLOY_DIR / f"{profile}.yaml"))
+    stage = config.stage_by_id(0)
+    assert isinstance(stage, VllmOmniDiffusionStageConfig)
+
+    engine_args = build_engine_args_dict_from_omni_stage_config(stage, "test-model")
+    parallel = DiffusionParallelConfig.from_stage_overrides(engine_args)
+    assert parallel.tensor_parallel_size == expected_tp
+    assert parallel.ulysses_degree == expected_ulysses
+    assert parallel.vae_patch_parallel_size == expected_vae_parallel
 
 
 def test_diffusion_parallel_config_keeps_current_diffusion_parallel_surface():
@@ -3205,6 +3502,14 @@ def test_wan_stage_roles_survive_structured_runtime_projection(pipeline_key, tmp
         runtime = OmniDiffusionConfig.from_kwargs(**kwargs)
         assert runtime.stage_role == topology.stage_role.value
         assert runtime.stage_input_optional_payload_keys == topology.stage_input_optional_payload_keys
+
+
+@pytest.mark.parametrize("name", ["weight_sharing", "ray_worker_env"])
+def test_diffusion_config_rejects_worker_only_fields(name):
+    from vllm_omni.diffusion.data import OmniDiffusionConfig
+
+    with pytest.raises(ValueError, match=f"Unknown diffusion config field.*{name}"):
+        OmniDiffusionConfig.from_kwargs(**{name: {}})
 
 
 def test_diffusion_config_field_classification_covers_current_fields():

@@ -37,7 +37,7 @@ ALPAMAYO2_SUPER_PIPELINE = PipelineConfig(
             final_output=True,
             final_output_type="actions",
             model_arch="Alpamayo2SuperPipeline",
-            custom_process_input_func="vllm_omni.model_executor.stage_input_processors.alpamayo2_super.reasoning2expert",
+            custom_process_input_func="vllm_omni.model_executor.stage_input_processors.alpamayo2.reasoning2expert",
             omni_kv_config={"need_recv_cache": True},
         ),
     ),
