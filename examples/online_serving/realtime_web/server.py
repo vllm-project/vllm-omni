@@ -149,9 +149,32 @@ def _speech_input_frames(state: dict[str, Any]) -> dict[str, str]:
     stored = state.get("speech_input_frames")
     if isinstance(stored, dict):
         return stored
-    stored = {}
+    stored: dict[str, str] = {}
     state["speech_input_frames"] = stored
     return stored
+
+
+def _retire_speech_input_through(state: dict[str, Any], input_id: str) -> str:
+    """Drop this committed speech append and every earlier one.
+
+    Insertion order is turn order. Keys after ``input_id`` belong to a later
+    utterance that arrived before this acknowledgement and must stay.
+    """
+    stored = _speech_input_frames(state)
+    frame = str(stored.get(input_id) or "")
+    if input_id not in stored:
+        return frame
+    for key in list(stored):
+        stored.pop(key, None)
+        if key == input_id:
+            break
+    return frame
+
+
+def _clear_speech_input_frames(state: dict[str, Any]) -> None:
+    """Uncommitted mic frames are gone after ``input_audio_buffer.cleared``."""
+    _speech_input_frames(state).clear()
+    state["speech_turn_frame"] = ""
 
 
 def _assign_speech_append_event_id(state: dict[str, Any], event: dict[str, Any]) -> bool:
@@ -254,8 +277,7 @@ def _admit_server_commit(state: dict[str, Any], event: dict[str, Any] | None = N
         return
     input_id = _commit_input_event_id(event) if event else None
     if input_id is not None:
-        stored = _speech_input_frames(state)
-        frame = str(stored.pop(input_id, "") or "")
+        frame = _retire_speech_input_through(state, input_id)
         if frame:
             _rotate_committed_frame(state, frame=frame)
         _queue_admitted_frame(state, frame)
@@ -277,6 +299,12 @@ def _retire_commit_without_response(state: dict[str, Any], event: dict[str, Any]
     related = _commit_client_event_id(event)
     if related is not None:
         _reject_unadmitted_client_commit(state, related)
+        return
+    input_id = _commit_input_event_id(event)
+    if input_id is not None:
+        frame = _retire_speech_input_through(state, input_id)
+        if state.get("speech_turn_frame") == frame:
+            state["speech_turn_frame"] = ""
         return
     if _commit_details(event).get("overlap_ack") is True:
         return
@@ -311,6 +339,10 @@ def _realtime_error_related_event_id(event: dict[str, Any]) -> str | None:
 def _reject_unadmitted_client_commit(state: dict[str, Any], event_id: str | None = None) -> None:
     """Forget a client commit the backend refused, so it cannot occupy the next response."""
     _consume_client_commit_ack(state, event_id)
+    if event_id is not None and event_id in _speech_input_frames(state):
+        frame = _retire_speech_input_through(state, event_id)
+        if state.get("speech_turn_frame") == frame:
+            state["speech_turn_frame"] = ""
 
 
 def _begin_tool_call(state: dict[str, Any]) -> None:
@@ -555,6 +587,8 @@ async def _pump_backend_to_client(
                     _admit_server_commit(tool_followups, event)
                 else:
                     _retire_commit_without_response(tool_followups, event)
+            if tool_followups is not None and kind == "input_audio_buffer.cleared":
+                _clear_speech_input_frames(tool_followups)
             if tool_followups is not None and _realtime_error_code(event) in _REJECTED_COMMIT_CODES:
                 _reject_unadmitted_client_commit(tool_followups, _realtime_error_related_event_id(event))
             if tool_followups is not None and kind == "response.created":

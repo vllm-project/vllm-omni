@@ -381,6 +381,18 @@ def _proxy_state() -> dict:
     }
 
 
+def _note_speech_appends(state: dict, frames: list[tuple[str, str]]) -> None:
+    for event_id, frame in frames:
+        server._note_client_event(
+            state,
+            {
+                "type": "input_audio_buffer.append",
+                "event_id": event_id,
+                "video_frames": [frame],
+            },
+        )
+
+
 async def _settle() -> None:
     for _ in range(5):
         await asyncio.sleep(0.01)
@@ -1083,3 +1095,89 @@ async def test_post_commit_mic_append_does_not_replace_the_committed_vad_frame()
     assert seen == ["frame-a"]
     assert state["frames_by_response"]["resp_a"] == "frame-a"
     assert state["speech_turn_frame"] == "frame-c"
+    assert state["speech_input_frames"] == {"append-c": "frame-c"}
+
+
+@pytest.mark.asyncio
+async def test_vad_commit_drains_prior_speech_jpegs_and_keeps_the_next_turn() -> None:
+    seen: list[str] = []
+
+    class _FrameTools(_Tools):
+        uses_latest_frame = True
+
+        async def run(self, name: str, arguments: str, frame_b64: str = "") -> str:
+            seen.append(frame_b64)
+            return await super().run(name, arguments)
+
+    backend = _QueueBackend()
+    state = _proxy_state()
+    pump = asyncio.create_task(server._pump_backend_to_client(_NullClient(), backend, _FrameTools(), state))
+    try:
+        _note_speech_appends(state, [("a1", "frame-a1"), ("a2", "frame-a2"), ("a3", "frame-a3")])
+        backend.push({"type": "input_audio_buffer.committed", "event": {"input_event_id": "a3"}})
+        _note_speech_appends(state, [("b1", "frame-b1"), ("b2", "frame-b2")])
+        backend.push({"type": "response.created", "response_id": "resp_a"})
+        backend.push(_call_event("call_a", "resp_a"))
+        await _settle()
+        assert state["speech_input_frames"] == {"b1": "frame-b1", "b2": "frame-b2"}
+        backend.push({"type": "input_audio_buffer.committed", "event": {"input_event_id": "b2"}})
+        backend.push({"type": "response.created", "response_id": "resp_b"})
+        backend.push(_call_event("call_b", "resp_b"))
+        await _settle()
+    finally:
+        pump.cancel()
+        await asyncio.gather(pump, return_exceptions=True)
+    assert seen == ["frame-a3", "frame-b2"]
+    assert state["speech_input_frames"] == {}
+
+
+@pytest.mark.asyncio
+async def test_audio_clear_and_rejected_append_drain_completed_speech_jpegs() -> None:
+    backend = _QueueBackend()
+    state = _proxy_state()
+    pump = asyncio.create_task(server._pump_backend_to_client(_NullClient(), backend, _Tools(), state))
+    try:
+        _note_speech_appends(state, [("c1", "frame-c1"), ("c2", "frame-c2")])
+        backend.push({"type": "input_audio_buffer.cleared"})
+        await _settle()
+        assert state["speech_input_frames"] == {}
+        assert state["speech_turn_frame"] == ""
+        _note_speech_appends(state, [("d1", "frame-d1"), ("d2", "frame-d2"), ("d3", "frame-d3")])
+        backend.push(
+            {
+                "type": "error",
+                "error": {
+                    "type": "server_error",
+                    "code": "commit_aborted",
+                    "message": "the commit was not applied because the preceding append failed",
+                    "event_id": "d2",
+                },
+            }
+        )
+        await _settle()
+    finally:
+        pump.cancel()
+        await asyncio.gather(pump, return_exceptions=True)
+    assert state["speech_input_frames"] == {"d3": "frame-d3"}
+
+
+@pytest.mark.asyncio
+async def test_no_response_vad_commit_drains_completed_speech_jpegs() -> None:
+    backend = _QueueBackend()
+    state = _proxy_state()
+    pump = asyncio.create_task(server._pump_backend_to_client(_NullClient(), backend, _Tools(), state))
+    try:
+        _note_speech_appends(state, [("e1", "frame-e1"), ("e2", "frame-e2"), ("e3", "frame-e3")])
+        backend.push(
+            {
+                "type": "input_audio_buffer.committed",
+                "event": {"no_response": True, "input_event_id": "e2"},
+            }
+        )
+        await _settle()
+    finally:
+        pump.cancel()
+        await asyncio.gather(pump, return_exceptions=True)
+    assert state["speech_input_frames"] == {"e3": "frame-e3"}
+    assert state["admitted_frames"] == []
+    assert state["speech_turn_frame"] == "frame-e3"
