@@ -59,3 +59,14 @@ at the next round so all replica ranks fail together within bounded timeout.
 branches must be registered under
 `tests/diffusion/weight_management/coexistence/sites/` without expanding frozen
 allowlists.
+
+## Host requests and write ownership
+
+`interfaces.py` distinguishes the storage span of a strided tensor from its
+element count. A host request groups tensors by unit and carries the rank's
+shard coordinates and transient byte estimates. A write partition identifies
+the owned byte interval. An empty interval assigns no bytes to this rank.
+A missing partition requests a complete write.
+
+`tests/diffusion/weight_management/test_interfaces.py` checks the shared
+protocols, fingerprint defaults and storage spans.
