@@ -1422,6 +1422,8 @@ class ContinuousTransformer(nn.Module):
             if flash_attn_varlen_func is not None and index_first_axis is not None:
                 varlen_metadata = precompute_varlen_metadata(extended_padding_mask)
 
+        use_checkpointing = use_checkpointing and torch.is_grad_enabled()
+
         # Iterate over the transformer layers
         for layer_ix, layer in enumerate(self.layers):
             layer_kwargs = {

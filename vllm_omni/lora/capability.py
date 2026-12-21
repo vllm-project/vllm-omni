@@ -424,8 +424,12 @@ DIFFUSION_MERGED_LORA_REGISTRY: dict[str, MergedLoRARegistryEntry] = {
     "TaoMateH3Pipeline": _runtime_only(
         "uses diffusion_lora_fixed_adapter, diffusion_lora_scale_in_epilogue, and custom loader"
     ),
+    "TaoMateR1Pipeline": _runtime_only(
+        "pins the cold and warm banks through diffusion_lora_fixed_banks and uses the TaoMate-H3 loader"
+    ),
     "Flux3Pipeline": _runtime_only("uses custom _load_diffusion_lora_adapter and binding validator"),
     "MiniMaxH3Pipeline": _runtime_only("uses custom _load_diffusion_lora_adapter and MoE routing"),
+    "RegenerateH3Pipeline": _runtime_only("uses fixed, load-time IC/HyperFlow/Sharp adapter fusion"),
     "MiniMaxH3ModularPipeline": _runtime_only("uses custom _load_diffusion_lora_adapter and MoE routing"),
     "BagelPipeline": _runtime_only("uses layer-level _create_omni_lora_layer factory; pending spec migration"),
     # Structural / declaration defects named in RFC #10444 §2.3 & §4
@@ -464,6 +468,7 @@ DIFFUSION_MERGED_LORA_REGISTRY: dict[str, MergedLoRARegistryEntry] = {
     "Cosmos3MultiviewPipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
     "Cosmos3NanoSimAutoPipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
     "Cosmos3NanoSimBimanualPipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
+    "Cosmos3NanoSimTransferPipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
     "Cosmos3OmniDiffusersPipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
     "Cosmos3OmniPipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
     "DepthAnything3Pipeline": _not_capable("depth estimator pipeline; no merged-LoRA contract"),
@@ -485,6 +490,7 @@ DIFFUSION_MERGED_LORA_REGISTRY: dict[str, MergedLoRARegistryEntry] = {
     "HyNomasModularPipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
     "HyNomasPipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
     "InternVLAA1Pipeline": _not_capable("VLA action pipeline; no merged-LoRA contract"),
+    "InvokerRenderPipeline": _not_capable("rejects LoRA requests and has no merged-LoRA adapter mapping"),
     "Kandinsky6TI2VAPipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
     "Krea2Pipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
     "KyutaiAuraPipeline": _not_capable(
@@ -501,6 +507,7 @@ DIFFUSION_MERGED_LORA_REGISTRY: dict[str, MergedLoRARegistryEntry] = {
     "LancePipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
     "LingBotVideoPipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
     "LingBotWorldCausalDMDPipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
+    "LongCatAudioDiT": _not_capable("external LongCat runtime has no merged-LoRA contract"),
     "LongCatImageEditPipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
     "LongCatImagePipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
     "LongCatVideoAvatarPipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
@@ -575,6 +582,10 @@ AR_MERGED_LORA_REGISTRY: dict[str, MergedLoRARegistryEntry] = {
     "Qwen2_5OmniToken2WavDiTModel": _not_capable(_NON_LLM_STAGE),
     "Qwen2_5OmniToken2WavModel": _not_capable(_NON_LLM_STAGE),
     # Remaining registered omni AR stage models
+    "AceMusicFlashARForConditionalGeneration": _not_capable(
+        "looped Qwen3.5 stage shares repeated core LinearBase modules; does not implement SupportsMergedLoRA"
+    ),
+    "AceMusicFlashAcousticForConditionalGeneration": _not_capable(_NON_LLM_STAGE),
     "Alpamayo2EdgePolicy": _not_capable(_PENDING_AR_MAPPING),
     "Alpamayo2SuperPolicy": _not_capable(_PENDING_AR_MAPPING),
     "AuKForConditionalGeneration": _not_capable(_PENDING_AR_MAPPING),
@@ -601,7 +612,10 @@ AR_MERGED_LORA_REGISTRY: dict[str, MergedLoRARegistryEntry] = {
     "CovoAudioForConditionalGeneration": _not_capable(_PENDING_AR_MAPPING),
     "CovoAudioLLMModel": _not_capable(_PENDING_AR_MAPPING),
     "CovoAudioModel": _not_capable(_PENDING_AR_MAPPING),
+    "FishAtdForConditionalGeneration": _not_capable(_PENDING_AR_MAPPING),
     "FishOmniForConditionalGeneration": _not_capable(_PENDING_AR_MAPPING),
+    "FishOmniModel": _not_capable(_PENDING_AR_MAPPING),
+    "FishRealtimeThinkerMTP": _not_capable(_PENDING_AR_MAPPING),
     "FishSpeechDACDecoder": _not_capable(_NON_LLM_STAGE),
     "FishSpeechSlowARForConditionalGeneration": _not_capable(_PENDING_AR_MAPPING),
     "GLMTTSForConditionalGeneration": _not_capable(_PENDING_AR_MAPPING),
@@ -626,6 +640,9 @@ AR_MERGED_LORA_REGISTRY: dict[str, MergedLoRARegistryEntry] = {
     "Lfm3OmniCode2Wav": _not_capable(_NON_LLM_STAGE),
     "Lfm3OmniForConditionalGeneration": _not_capable(_PENDING_AR_MAPPING),
     "LingV3TTSForConditionalGeneration": _not_capable(_PENDING_AR_MAPPING),
+    "MagentaRT3ForConditionalGeneration": _not_capable(
+        "native MRT3 stage applies F.linear to bound weight tensors, with no LinearBase layers or SupportsMergedLoRA"
+    ),
     "MammothModa2ARForConditionalGeneration": _not_capable(_PENDING_AR_MAPPING),
     "MammothModa2ForConditionalGeneration": _not_capable(_PENDING_AR_MAPPING),
     "MammothModa2Qwen2ForCausalLM": _not_capable(_PENDING_AR_MAPPING),
@@ -647,6 +664,7 @@ AR_MERGED_LORA_REGISTRY: dict[str, MergedLoRARegistryEntry] = {
     "MingLLMModel": _not_capable(_PENDING_AR_MAPPING),
     "MingTTSForConditionalGeneration": _not_capable(_PENDING_AR_MAPPING),
     "MiniMaxH3Encoder": _not_capable(_NON_LLM_STAGE),
+    "MiniMaxH3StandaloneEncoder": _not_capable(_NON_LLM_STAGE),
     "MiniMaxMusic3AcousticForConditionalGeneration": _not_capable(_NON_LLM_STAGE),
     "MiniMaxMusic3TalkerForConditionalGeneration": _not_capable(_PENDING_AR_MAPPING),
     "MisoTTSForCausalLM": _not_capable(_PENDING_AR_MAPPING),

@@ -13,6 +13,7 @@ import math
 from bisect import bisect_left
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field, replace
+from functools import partial
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -33,6 +34,8 @@ from vllm_omni.diffusion.attention.backends.abstract import (
     VideoTokenSpan,
 )
 from vllm_omni.diffusion.attention.backends.vdnh3_attn import VDNLayout
+from vllm_omni.diffusion.attention.contracts import DEFAULT_ATTENTION_EXECUTION, StrategyModelSupport
+from vllm_omni.diffusion.attention.strategy import AttentionOperation, finalize_attention_strategy
 from vllm_omni.diffusion.cache.cachedit import CacheDiTAdapterConfig
 from vllm_omni.diffusion.cache.exact_projection_cache import tensor_digest
 from vllm_omni.diffusion.cancellation import check_request_cancellation
@@ -72,6 +75,8 @@ if TYPE_CHECKING:
     from vllm_omni.diffusion.data import OmniDiffusionConfig
     from vllm_omni.diffusion.models.minimax_h3.reference_kv_cache import MiniMaxH3ReferenceKVTier2State
 
+    from .startup_lora import MiniMaxH3StartupLoRA
+
 logger = init_logger(__name__)
 
 
@@ -100,11 +105,12 @@ class MiniMaxH3AdalnStep:
 
 def _supports_reference_kv_compaction(blocks: nn.ModuleList) -> bool:
     """Whether every attention path can restore cached reference K/V."""
+    from vllm_omni.diffusion.attention.layer import StrategyAttention
     from vllm_omni.diffusion.models.minimax_h3.reference_kv_cache_dit import iter_minimax_h3_blocks
 
     for block in iter_minimax_h3_blocks(blocks):
         attention_layer = block.attn.attention
-        if _ring_sequence_parallel_is_active(attention_layer):
+        if isinstance(attention_layer, StrategyAttention) or _ring_sequence_parallel_is_active(attention_layer):
             return False
         # Only no-SP and pure Ulysses consume compacted reference K/V. The
         # AllGather variants would gather target K/V without the cached rows.
@@ -164,8 +170,8 @@ def _reference_kv_video_layout(
 ) -> VideoTokenLayout | None:
     """Keep complete reference-video spans in the cached K/V prefix.
 
-    Q has only target rows. Images, partial video spans, and other context
-    retain their existing dense protection because they have no K/V video span.
+    Q has only target rows. Complete image spans retain their sparse geometry
+    after moving to the cached prefix.
     """
     if compact is None:
         return None
@@ -184,9 +190,21 @@ def _reference_kv_video_layout(
         VideoTokenSpan(start=span.start + reference_rows, latent_grid=span.latent_grid, role=span.role)
         for span in compact.video_spans
     )
+    images = []
+    for span in original.image_spans:
+        first = bisect_left(positions, span.start)
+        end = span.start + span.length
+        removed = bisect_left(positions, end) - first
+        if removed == span.length:
+            images.append(replace(span, start=first))
+        elif removed == 0:
+            images.append(replace(span, start=reference_rows + span.start - first))
+        else:
+            raise ValueError("reference KV must cover either all or none of an image span")
     return VideoTokenLayout(
         used_len=compact.used_len + reference_rows,
         video_spans=tuple(sorted(spans, key=lambda span: span.start)),
+        image_spans=tuple(sorted(images, key=lambda span: span.start)),
     )
 
 
@@ -500,6 +518,7 @@ class MiniMaxH3TokenRefinerBlock(nn.Module):
         quant_config: QuantizationConfig | None,
         *,
         prefix: str,
+        operation: AttentionOperation | None = None,
     ) -> None:
         super().__init__()
         self.norm1 = _norm(arch.hidden_size, eps=arch.norm_eps)
@@ -511,6 +530,7 @@ class MiniMaxH3TokenRefinerBlock(nn.Module):
             arch,
             quant_config,
             prefix=f"{prefix}.attn",
+            operation=operation,
             role="minimax_h3.token_refiner",
             role_category="self",
             skip_sequence_parallel=True,
@@ -528,16 +548,26 @@ class MiniMaxH3TokenRefinerBlock(nn.Module):
         cu_seqlens: torch.Tensor,
         max_seqlen: int,
         num_requests: int = 1,
+        attention_layout: int | None = None,
     ) -> torch.Tensor:
-        x = x + self.attn(
+        attn_out = self.attn(
             self.norm1(x),
             rope_table=None,
             cu_seqlens=cu_seqlens,
             max_seqlen=max_seqlen,
             num_requests=num_requests,
+            attention_layout=attention_layout,
         )
-        x = x + self.mlp(self.norm2(x))
-        return x
+        x = self._add_residual(x, attn_out)
+        mlp_out = self.mlp(self.norm2(x))
+        return self._add_residual(x, mlp_out)
+
+    @staticmethod
+    def _add_residual(x: torch.Tensor, update: torch.Tensor) -> torch.Tensor:
+        if torch.compiler.is_compiling() and x.dtype == update.dtype == torch.bfloat16:
+            # Preserve the projection's BF16 rounding before Inductor fuses mm and add.
+            return (x.float() + update.float()).to(x.dtype)
+        return x + update
 
 
 class MiniMaxH3TokenRefiner(nn.Module):
@@ -547,6 +577,7 @@ class MiniMaxH3TokenRefiner(nn.Module):
         quant_config: QuantizationConfig | None,
         *,
         prefix: str,
+        attention_component: str = "transformer",
     ) -> None:
         super().__init__()
         self.blocks = nn.ModuleList(
@@ -555,6 +586,9 @@ class MiniMaxH3TokenRefiner(nn.Module):
                     arch,
                     quant_config,
                     prefix=f"{prefix}.blocks.{i}",
+                    operation=AttentionOperation(
+                        f"refiner.{i}", i, "minimax_h3.token_refiner", "self", component=attention_component
+                    ),
                 )
                 for i in range(arch.token_refiner_num_layers)
             ]
@@ -568,9 +602,18 @@ class MiniMaxH3TokenRefiner(nn.Module):
         cu_seqlens: torch.Tensor,
         max_seqlen: int,
         num_requests: int = 1,
+        attention_layout: int | None = None,
     ) -> torch.Tensor:
+        if x.shape[0] == 0:
+            return x
         for block in self.blocks:
-            x = block(x, cu_seqlens=cu_seqlens, max_seqlen=max_seqlen, num_requests=num_requests)
+            x = block(
+                x,
+                cu_seqlens=cu_seqlens,
+                max_seqlen=max_seqlen,
+                num_requests=num_requests,
+                **({"attention_layout": attention_layout} if attention_layout is not None else {}),
+            )
         return self.final_norm(x)
 
 
@@ -769,10 +812,20 @@ class MiniMaxH3DiTModel(nn.Module):
         has_separate_cfg=False,
         check_forward_pattern=False,
     )
+    _attention_strategy_inductor_options = {"emulate_precision_casts": True}
     _repeated_blocks = ["MiniMaxH3DiTBlock"]
     _layerwise_offload_blocks_attrs = ["blocks"]
     # Set by enable_vdn for a VDN-H3 checkpoint.
     vdn_config: VDNConfig | None = None
+
+    @property
+    def inductor_compile_options(self) -> dict[str, bool]:
+        """Keep eager BF16 rounding in compiled blocks on ROCm.
+
+        Without it, the compiled ROCm output drifts from the official reference
+        that eager execution matches.
+        """
+        return {"emulate_precision_casts": True} if current_omni_platform.is_rocm() else {}
 
     @staticmethod
     def _is_transformer_block(name: str, module: nn.Module) -> bool:
@@ -878,6 +931,9 @@ class MiniMaxH3DiTModel(nn.Module):
         if arch.ffn_hidden_size <= 0:
             raise ValueError("ffn_hidden_size must be positive.")
 
+    attention_strategy_support = StrategyModelSupport(ulysses=True)
+    attention_execution = DEFAULT_ATTENTION_EXECUTION
+
     def __init__(
         self,
         od_config: OmniDiffusionConfig,
@@ -885,6 +941,7 @@ class MiniMaxH3DiTModel(nn.Module):
         *,
         diffusers_weights: bool | None = None,
         attention_cls: type[MiniMaxH3Attention] = MiniMaxH3Attention,
+        attention_component: str = "transformer",
     ) -> None:
         super().__init__()
         tf_config = od_config.tf_model_config
@@ -902,6 +959,9 @@ class MiniMaxH3DiTModel(nn.Module):
         from .checkpoint_quantization import FastH3NVFP4Config
 
         self._serialized_weight_map = quant_config.weight_map if isinstance(quant_config, FastH3NVFP4Config) else {}
+        from .qat import is_serialized_mxfp4
+
+        self._serialized_mxfp4 = is_serialized_mxfp4(quant_config)
         self._rope_theta = float(config_mapping.get("rope_theta", 10000.0))
         arch = MiniMaxH3DiTArchConfig.from_mapping(config_mapping)
         self.arch = arch
@@ -1073,6 +1133,7 @@ class MiniMaxH3DiTModel(nn.Module):
             arch,
             quant_config,
             prefix="token_refiner",
+            attention_component=attention_component,
         )
         self.blocks = nn.ModuleList(
             [
@@ -1083,6 +1144,9 @@ class MiniMaxH3DiTModel(nn.Module):
                     layer_index=i,
                     adaln_cache=self.adaln_cache,
                     attention_cls=attention_cls,
+                    operation=AttentionOperation(
+                        f"dit.{i}", i, "minimax_h3.dit", "self", component=attention_component
+                    ),
                 )
                 for i in range(arch.num_layers)
             ]
@@ -1111,6 +1175,7 @@ class MiniMaxH3DiTModel(nn.Module):
             prefix="final_layer",
             adaln_cache=self.adaln_cache,
         )
+        finalize_attention_strategy(self)
         self._mark_missing_params_required()
 
     def enable_vsa_gates(
@@ -1209,7 +1274,7 @@ class MiniMaxH3DiTModel(nn.Module):
 
     def _mark_missing_params_required(self) -> None:
         for _, param in self.named_parameters():
-            param.missing_param_init = "error"
+            param.missing_param_init = "zeros" if getattr(param, "is_checkpoint_optional", False) else "error"
 
     def _rope_local_span(self, seq_len: int) -> tuple[int, int]:
         """Return the sequence-parallel rows owned by this DiT rank."""
@@ -1280,6 +1345,8 @@ class MiniMaxH3DiTModel(nn.Module):
     def load_weights(
         self,
         weights: Iterable[tuple[str, torch.Tensor]],
+        *,
+        startup_lora: MiniMaxH3StartupLoRA | None = None,
     ) -> set[str]:
         """Load native or Diffusers H3 weights with the existing TP-aware loaders."""
         adaln_cache = getattr(self, "adaln_cache", None)
@@ -1297,13 +1364,27 @@ class MiniMaxH3DiTModel(nn.Module):
             else frozenset()
         )
         for name, loaded_weight in weights:
+            if startup_lora is not None and name.endswith(
+                (".weight_scale", ".weight_scale_inv", ".input_scale", ".qweight", ".wscales", ".wcscales", ".proj_up")
+            ):
+                raise ValueError("startup-merge requires original floating checkpoint weights")
             layout = "plain"
+            if ".attn.sla_module." in name:
+                if name not in params:
+                    raise ValueError(f"SLA weight has no model parameter (enable SLA_ATTN): {name}")
+                if name in loaded:
+                    raise ValueError(f"duplicate MiniMax-H3 SLA weight: {name}")
+                default_weight_loader(params[name], loaded_weight)
+                loaded.add(name)
+                continue
             if diffusers_weights:
                 if name in source_names:
                     raise ValueError(f"duplicate Diffusers H3 weight: {name}")
                 source_names.add(name)
                 serialized_target = self._serialized_weight_map.get(name)
                 if serialized_target is not None:
+                    if startup_lora is not None:
+                        raise ValueError("startup-merge does not support serialized quantized checkpoints")
                     param = params[serialized_target]
                     param.weight_loader(param, loaded_weight)
                     loaded.add(serialized_target)
@@ -1326,12 +1407,21 @@ class MiniMaxH3DiTModel(nn.Module):
                 logger.warning("Skipping MiniMax H3 weight not present in model: %s", name)
                 continue
             weight_loader = getattr(param, "weight_loader", default_weight_loader)
+            if startup_lora is not None:
+                module_name, _, parameter_name = name.rpartition(".")
+                module = self.get_submodule(module_name)
+                current_parameter = getattr(module, parameter_name)
+                load_device = getattr(module, "_load_device", current_parameter.device)
+                weight_loader = partial(startup_lora.load_weight, name, weight_loader, device=load_device)
+
             if layout in {"q", "k", "v"}:
                 # vLLM can load each projection directly into its packed QKV
                 # parameter, including TP slicing and online quantization.
                 weight_loader(param, loaded_weight, layout)
                 qkv_parts.setdefault(name, set()).add(layout)
-            elif name.endswith((".attn.qkv_proj.weight", ".attn.qkv_proj.weight_scale")):
+            elif name.endswith(
+                (".attn.qkv_proj.weight", ".attn.qkv_proj.weight_scale", ".attn.qkv_proj.weight_dual_scale")
+            ):
                 # The native checkpoint groups Q/K/V per head for both the
                 # weight and its scale. Transform both before entering vLLM's
                 # loader so each scale stays aligned with its weight rows.
@@ -1372,7 +1462,7 @@ class MiniMaxH3DiTModel(nn.Module):
                     head_dim=self.arch.attention_head_dim,
                 ).T.contiguous()
                 weight_loader(param, loaded_weight)
-            elif name.endswith((".mlp.fc1.weight", ".mlp.fc1.weight_scale")):
+            elif name.endswith((".mlp.fc1.weight", ".mlp.fc1.weight_scale", ".mlp.fc1.weight_dual_scale")):
                 if name.endswith(".weight_scale") and loaded_weight.numel() == 1:
                     weight_loader(param, loaded_weight)
                 else:
@@ -1388,6 +1478,12 @@ class MiniMaxH3DiTModel(nn.Module):
             else:
                 weight_loader(param, loaded_weight)
             loaded.add(name)
+        if getattr(self, "_serialized_mxfp4", False):
+            required_mx = {
+                name for name, param in self.named_parameters() if not getattr(param, "is_checkpoint_optional", False)
+            }
+            if missing_mx := required_mx - loaded:
+                raise ValueError(f"MiniMax-H3 MXFP4 checkpoint is missing weights: {sorted(missing_mx)}")
         if diffusers_weights:
             for name, parts in qkv_parts.items():
                 if parts != {"q", "k", "v"}:
@@ -1401,6 +1497,16 @@ class MiniMaxH3DiTModel(nn.Module):
             )
             default_weight_loader(params["rope.inv_freq"], rope)
             loaded.add("rope.inv_freq")
+        required_sla = {
+            name
+            for name, param in params.items()
+            if ".attn.sla_module." in name and getattr(param, "is_checkpoint_required", False)
+        }
+        if missing_sla := required_sla - loaded:
+            raise ValueError(f"MiniMax-H3 SLA checkpoint is missing projection weights: {sorted(missing_sla)}")
+        for name, param in params.items():
+            if ".attn.sla_module." in name and name not in loaded and getattr(param, "is_checkpoint_optional", False):
+                nn.init.zeros_(param)
         return loaded
 
     @staticmethod
@@ -1456,6 +1562,7 @@ class MiniMaxH3DiTModel(nn.Module):
             torch.nonzero(text_mask, as_tuple=False).view(-1),
         )
 
+    @torch.compiler.disable
     def _adaln_cache_key(self, unique_timesteps: torch.Tensor, t_emb: torch.Tensor) -> Any | None:
         """Name the step's timestep values instead of hashing its embedding.
 
@@ -1497,10 +1604,12 @@ class MiniMaxH3DiTModel(nn.Module):
         refiner_max_seqlen: int,
         seq_len: int,
         device: torch.device,
+        endpoint_timesteps: torch.Tensor | None = None,
         local_span: tuple[int, int],
         num_requests: int = 1,
         global_positions: torch.Tensor | None = None,
         refined_text: MiniMaxH3RefinedText | None = None,
+        attention_layout: int | None = None,
         timestep_embedding: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Build this rank's packed multimodal embedding rows.
@@ -1558,8 +1667,11 @@ class MiniMaxH3DiTModel(nn.Module):
         else:
             audio_embed, _ = self.audio_patch_proj(audio_rows)
 
-        text_embed = None if refined_text is None else refined_text.rows
-        if text_embed is None:
+        text_embed = None if refined_text is None or attention_layout is not None else refined_text.rows
+        if text_embed is None and text_embeddings_selected.shape[0] == 0:
+            # A document without text rows: its condition K/V come from a cache.
+            text_embed = torch.empty((0, self.hidden_size), device=device, dtype=_BF16_DTYPE)
+        elif text_embed is None:
             text_rows = text_embeddings_selected.to(device=device, dtype=_BF16_DTYPE)
             text_embed, _ = self.condition_proj(text_rows)
             text_embed = self.token_refiner(
@@ -1567,14 +1679,19 @@ class MiniMaxH3DiTModel(nn.Module):
                 cu_seqlens=refiner_cu_seqlens,
                 max_seqlen=refiner_max_seqlen,
                 num_requests=num_requests,
+                **({"attention_layout": attention_layout} if attention_layout is not None else {}),
             )
-            if refined_text is not None:
+            if refined_text is not None and attention_layout is None:
                 refined_text.rows = text_embed
         if text_local_indices is not None:
             text_embed = text_embed.index_select(0, text_local_indices)
 
+        # Keep the unsharded allocation tied to a tensor shape. A separately
+        # carried symbolic local_len can lose its binding when Inductor resumes
+        # compilation around layerwise offload hooks.
+        embedding_rows = local_len if local_len != seq_len else x.shape[1]
         embeddings = torch.zeros(
-            (local_len, self.hidden_size),
+            (embedding_rows, self.hidden_size),
             device=device,
             dtype=_BF16_DTYPE,
         )
@@ -1595,6 +1712,11 @@ class MiniMaxH3DiTModel(nn.Module):
         )
 
         t_emb = self.time_embedder(unique_timesteps) if timestep_embedding is None else timestep_embedding
+        if hasattr(self, "hyperflow_endpoint"):
+            if endpoint_timesteps is None or endpoint_timesteps.shape != unique_timesteps.shape:
+                raise ValueError("HyperFlow needs one endpoint for each unique timestep")
+            endpoint = self.hyperflow_endpoint(endpoint_timesteps.to(device))
+            t_emb = t_emb + self.hyperflow_gate * (endpoint - t_emb)
         return embeddings, t_emb
 
     def create_reference_kv_state(
@@ -1638,10 +1760,18 @@ class MiniMaxH3DiTModel(nn.Module):
             device=device,
         )
 
-    def forward(
+    def forward(self, **kwargs: Any) -> tuple[torch.Tensor, torch.Tensor]:
+        runner = getattr(self, "_attention_strategy_runner", None)
+        if runner is not None:
+            return runner(**kwargs)
+        return self.forward_with_attention_layout(**kwargs)
+
+    def forward_with_attention_layout(
         self,
         *,
+        attention_layout: int | None = None,
         pdd_step: int | None = None,
+        endpoint_timesteps: torch.Tensor | None = None,
         refined_text: MiniMaxH3RefinedText | None = None,
         adaln_step: MiniMaxH3AdalnStep | None = None,
         **kwargs: Any,
@@ -1653,6 +1783,8 @@ class MiniMaxH3DiTModel(nn.Module):
         `img_pos_for_infer_output_info` and `audio_pos_info`, with condition
         rows zeroed by update masks.
         """
+        if attention_layout is not None and not self.attention_execution.strategy_enabled:
+            raise ValueError("A fixed attention layout requires a startup strategy")
         # Strict keyword contract: refuse any kwarg forward does not consume.
         unexpected = sorted(set(kwargs) - _FORWARD_SUPPORTED_KWARGS)
         if unexpected:
@@ -1742,7 +1874,8 @@ class MiniMaxH3DiTModel(nn.Module):
                     else None
                 )
                 reference_isolation.set_video_geometry(dynamic_layout, kv_layout)
-        local_span = self._rope_local_span(seq_len)
+        single_device_strategy = self.attention_execution.single_device_strategy
+        local_span = (0, seq_len) if single_device_strategy else self._rope_local_span(seq_len)
         local_start, local_len = local_span
         compact_reference = False
         active_positions: torch.Tensor | None = None
@@ -1831,11 +1964,13 @@ class MiniMaxH3DiTModel(nn.Module):
             audio_x=audio_x,
             text_embeddings_selected=text_selected,
             unique_timesteps=unique_timesteps.view(-1).to(device),
+            endpoint_timesteps=endpoint_timesteps,
             img_pos=img_pos.to(device),
             audio_pos=audio_pos.to(device),
             text_pos=text_pos.to(device),
             refiner_cu_seqlens=refiner_cu.to(device),
             refiner_max_seqlen=refiner_max,
+            attention_layout=attention_layout,
             num_requests=num_requests,
             seq_len=seq_len,
             device=device,
@@ -1874,7 +2009,8 @@ class MiniMaxH3DiTModel(nn.Module):
                 hidden = hidden.index_select(0, active_positions)
                 block_rope = block_rope.index_select(0, active_positions)
                 block_combined = block_combined.index_select(0, active_positions)
-                hidden, block_rope, block_combined = self.sp_prepare(hidden, block_rope, block_combined)
+                if not single_device_strategy:
+                    hidden, block_rope, block_combined = self.sp_prepare(hidden, block_rope, block_combined)
             else:
                 # Embeddings and RoPE already contain this rank's equal
                 # compact shard. Metadata starts global so its SP hook selects
@@ -1883,7 +2019,8 @@ class MiniMaxH3DiTModel(nn.Module):
                 hidden, block_rope, block_combined = self.local_sp_prepare(hidden, block_rope, block_combined)
         else:
             if local_len == seq_len:
-                hidden, block_rope, block_combined = self.sp_prepare(hidden, block_rope, block_combined)
+                if not single_device_strategy:
+                    hidden, block_rope, block_combined = self.sp_prepare(hidden, block_rope, block_combined)
             else:
                 hidden, block_rope, block_combined = self.local_sp_prepare(hidden, block_rope, block_combined)
             if reference_kv_state is not None:
@@ -1894,16 +2031,18 @@ class MiniMaxH3DiTModel(nn.Module):
             block_video_layout = None
             if video_layout is not None:
                 if not hasattr(reference_kv_state, "_compact_video_layout"):
-                    reference_kv_state._compact_video_layout = _compact_reference_video_layout(
-                        video_layout,
-                        reference_kv_state.global_reference_positions,
-                        block_max_seqlen,
-                    )
+                    positions = reference_kv_state.global_reference_positions
+                    permutation = video_layout.rf_permutation
+                    if permutation:
+                        physical = positions.tolist()
+                        positions = torch.tensor(sorted(permutation[row] for row in physical), dtype=torch.long)
+                    compact_layout = _compact_reference_video_layout(video_layout, positions, block_max_seqlen)
                     reference_kv_state._reference_kv_video_layout = _reference_kv_video_layout(
-                        video_layout,
-                        reference_kv_state.global_reference_positions,
-                        reference_kv_state._compact_video_layout,
+                        video_layout, positions, compact_layout
                     )
+                    if compact_layout is not None and permutation:
+                        compact_layout = replace(compact_layout, pre_rearranged=True, rf_permutation=permutation)
+                    reference_kv_state._compact_video_layout = compact_layout
                 block_video_layout = reference_kv_state._compact_video_layout
 
         control_scale = float(kwargs.get("control_context_scale", 1.0))
@@ -1941,7 +2080,7 @@ class MiniMaxH3DiTModel(nn.Module):
                 packed_total=seq_len,
                 num_requests=num_requests,
             )
-        if getattr(self, "adaln_cache", None) is not None:
+        if getattr(self, "adaln_cache", None) is not None and self.adaln_cache.max_bytes > 0:
             key = adaln_step.digest if adaln_step is not None else self._adaln_cache_key(unique_timesteps, t_emb)
             self.adaln_cache.prepare(t_emb, key=key)
 
@@ -1966,6 +2105,7 @@ class MiniMaxH3DiTModel(nn.Module):
                 vdn_window=vdn_window,
                 **handover,
                 **({"defer_gate": True} if defer_gate else {}),
+                **({"attention_layout": attention_layout} if attention_layout is not None else {}),
             )
             handover = {}
             if defer_gate:
@@ -1974,7 +2114,8 @@ class MiniMaxH3DiTModel(nn.Module):
             if block_index in hints:
                 hidden = hidden + hints.pop(block_index) * control_scale
         if local_len == seq_len:
-            hidden = self.sp_gather(hidden)
+            if not single_device_strategy:
+                hidden = self.sp_gather(hidden)
             final_inverse_indices = (
                 inverse_indices.index_select(0, active_positions) if active_positions is not None else inverse_indices
             )

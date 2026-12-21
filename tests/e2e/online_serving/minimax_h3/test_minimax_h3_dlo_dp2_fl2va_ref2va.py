@@ -46,7 +46,7 @@ from ._common import (
 # Level marks are per test. A module-level advanced_model mark would put the
 # partition boot back on the Merge command that already runs this file.
 pytestmark = pytest.mark.diffusion
-TWO_CARD_MARKS = hardware_marks(res={"cuda": "H100", "npu": "A3"}, num_cards=2)
+TWO_CARD_MARKS = hardware_marks(res={"cuda": "H100", "npu": "A3", "rocm": "MI325"}, num_cards=2)
 # H100 and B200 share the item so the X2V Function Test expression
 # ``H100 and B200 and cards_2`` collects it. The server stays DP2+DLO.
 PARTITION_MARKS = hardware_marks(res={"cuda": ["H100", "B200"], "npu": "A3", "rocm": "MI325"}, num_cards=2)
