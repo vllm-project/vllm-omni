@@ -101,6 +101,8 @@ Open the UI, start a session, optionally enable **Camera**, then **hold**
 **Hold to talk** to stream `is_speech=true` PCM (with sticky camera frames).
 **Release** to `input_audio_buffer.commit`. Holding the button stops playback
 in the browser only; the in-flight response is not cancelled on the server.
+The camera switch is disabled while you hold the button. Release it to finish
+the turn before switching between the front and rear cameras.
 With the camera on, frames are still captured at 2 fps. While the button is
 up they are committed once per two frames (`is_speech=false` + silent PCM).
 Both frames of that commit are sent and packed as one video (`<|video_pad|>`).

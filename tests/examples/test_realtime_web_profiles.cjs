@@ -811,37 +811,58 @@ test('AURA draws a box-only reply even after a newer commit from the same camera
   await app.ui.stopSession({ terminal: false });
 });
 
-for (const rearFrame of [true, false]) {
-  test(`AURA speech keeps the last frame's lens when switching cameras ${rearFrame ? 'with' : 'without'} a rear frame`, async () => {
-    const track = { stop() {} };
+for (const switchAfterRelease of [false, true]) {
+  test(`AURA locks the lens during PTT and ${switchAfterRelease ? 'switches' : 'stays'} after release`, async () => {
     const app = shell('aura-ptt', 'manual', {
       mediaDevices: {
-        getUserMedia: async () => ({ getTracks: () => [track], getVideoTracks: () => [track] }),
+        getSupportedConstraints: () => ({ facingMode: true }),
+        enumerateDevices: async () => [{ kind: 'videoinput' }, { kind: 'videoinput' }],
+        async getUserMedia({ video }) {
+          const facingMode = video?.facingMode?.exact || video?.facingMode?.ideal;
+          const track = { stop() {}, getSettings: () => ({ facingMode }) };
+          return { getTracks: () => [track], getVideoTracks: () => [track] };
+        },
       },
     });
     await app.ui.startSession();
-    await app.ui.startCamera();
-    app.elements.get('cameraPreview').getBoundingClientRect = () => ({ left: 0, top: 0, width: 400, height: 300 });
+    const preview = app.elements.get('cameraPreview');
+    preview.getBoundingClientRect = () => ({ left: 0, top: 0, width: 400, height: 300 });
+    const lens = () => preview.srcObject.getVideoTracks()[0].getSettings().facingMode;
+    const switchButton = app.elements.get('cameraSwitchButton');
     const socket = app.sockets[0];
 
+    await app.ui.startCamera();
+    assert.equal(switchButton.disabled, false);
     app.ui.setPttHeld(true);
-    app.ui.setPendingFrame('front-frame');
+    app.ui.setPendingFrame(lens());
     app.ui.capture();
     app.ui.flushCapture();
-    await app.elements.get('cameraSwitchButton').listeners.click();
+    await switchButton.listeners.click();
+    app.ui.setPendingFrame(lens());
     app.ui.capture();
-    app.ui.flushCapture();
-    if (rearFrame) {
-      app.ui.setPendingFrame('rear-frame');
-      app.ui.capture();
-    }
+    const disabledDuringHold = switchButton.disabled;
     app.ui.setPttHeld(false);
     assert.deepEqual(
-      socket.sent.filter(event => event.type === 'input_audio_buffer.append').map(event => event.video_frames),
-      rearFrame ? [['front-frame'], undefined, ['rear-frame']] : [['front-frame'], undefined],
+      socket.sent.filter(event => event.type.startsWith('input_audio_buffer.'))
+        .map(event => event.video_frames ?? event.type),
+      [['user'], ['user'], 'input_audio_buffer.commit'],
     );
+    assert.equal(disabledDuringHold, true);
+    assert.equal(switchButton.disabled, false);
     const commit = socket.sent.at(-1);
-    assert.equal(commit.type, 'input_audio_buffer.commit');
+    if (switchAfterRelease) {
+      const switching = switchButton.listeners.click();
+      app.ui.setPttHeld(true);
+      await switching;
+      assert.equal(lens(), 'environment');
+      assert.equal(switchButton.disabled, true, 'finishing the switch must respect the next hold');
+      app.ui.setPendingFrame(lens());
+      app.ui.capture();
+      app.ui.setPttHeld(false);
+      assert.deepEqual(socket.sent.at(-2).video_frames, ['environment']);
+      assert.equal(socket.sent.at(-1).type, 'input_audio_buffer.commit');
+      assert.equal(switchButton.disabled, false);
+    }
     await app.ui.handleEvent({
       type: 'input_audio_buffer.committed', event: { turn_id: 1, realtime_event_id: commit.event_id },
     });
@@ -852,7 +873,7 @@ for (const rearFrame of [true, false]) {
       text: 'View <|box_start|>(100,100),(500,500)<|box_end|>',
       metadata: { vllm_omni: { model_turn_id: 1 } },
     });
-    assert.equal(app.elements.get('highlightLayer').children.length, rearFrame ? 1 : 0);
+    assert.equal(app.elements.get('highlightLayer').children.length, switchAfterRelease ? 0 : 1);
     await app.ui.stopSession({ terminal: false });
   });
 }

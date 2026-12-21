@@ -659,6 +659,7 @@
     if (!profile.pushToTalk || !running || pttHeld === held) return;
     if (held) {
       pttHeld = true;
+      if (profile.visionFollowWhileSpeaking) updateCameraSwitchButton();
       pttUploadedInput = false;
       speechCameraGeneration = null;
       if (!profile.cameraObservations) suppressLocalPlayback();
@@ -683,6 +684,7 @@
       visionFollowQueue = [];
     }
     pttHeld = false;
+    if (profile.visionFollowWhileSpeaking) updateCameraSwitchButton();
     pttButton.classList.toggle('is-active', false);
     setModel(profile.waiting);
     appendLog(committed ? 'PTT up · commit' : 'PTT up · no input');
@@ -1238,7 +1240,10 @@
     cameraNotice.hidden = !text;
   }
 
-  function updateCameraSwitchLabel() {
+  function updateCameraSwitchButton() {
+    // A camera can finish opening while an AURA speech turn is in progress.
+    cameraSwitchButton.disabled = cameraSwitchButton.hidden || cameraTimer === null
+      || (profile.visionFollowWhileSpeaking && pttHeld);
     const label = cameraFacing === 'environment' ? 'Switch to front camera' : 'Switch to rear camera';
     cameraSwitchButton.setAttribute('aria-label', label);
     cameraSwitchButton.title = label;
@@ -1259,10 +1264,8 @@
       if (supportsFacing) {
         const devices = await navigator.mediaDevices.enumerateDevices().catch(() => []);
         if (!cameraRequestIsCurrent(request)) return;
-        const canSwitch = devices.filter(device => device.kind === 'videoinput').length > 1;
-        cameraSwitchButton.hidden = !canSwitch;
-        cameraSwitchButton.disabled = !canSwitch;
-        updateCameraSwitchLabel();
+        cameraSwitchButton.hidden = devices.filter(device => device.kind === 'videoinput').length < 2;
+        updateCameraSwitchButton();
       }
     } catch (error) {
       if (!cameraRequestIsCurrent(request)) return;
@@ -1306,10 +1309,7 @@
         appendLog(`camera restore failed: ${restoreError.message || restoreError}`, true);
       }
     } finally {
-      if (cameraRequestIsCurrent(request)) {
-        updateCameraSwitchLabel();
-        cameraSwitchButton.disabled = false;
-      }
+      if (cameraRequestIsCurrent(request)) updateCameraSwitchButton();
     }
   }
 
