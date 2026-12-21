@@ -21,6 +21,7 @@ from typing import Any
 
 import torch
 import torch.nn as nn
+
 from vllm_omni.platforms import current_omni_platform
 
 __all__ = [

@@ -10,6 +10,7 @@ from pathlib import Path
 
 import pytest
 import torch
+
 from vllm_omni.model_executor.models.fish_speech.dac_modules.layers import Snake1d as FishSnake1d
 from vllm_omni.model_executor.models.fish_speech.dac_modules.layers import (
     _script_if_available as fish_script_if_available,
