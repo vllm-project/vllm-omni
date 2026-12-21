@@ -367,11 +367,14 @@ class PipelineParallelMixin("CFGParallelMixin" if TYPE_CHECKING else object):  #
 
         pp_group = get_pp_group()
         step_pp_async = self._step_pp_async
+        expects_feedback = not (step_pp_async and not feedback_required)
+        self._pp_feedback_pending = expects_feedback
         if pp_group.is_last_rank:
             latents = super().scheduler_step_maybe_with_cfg(
                 noise_pred, t, latents, do_true_cfg, per_request_scheduler, generator
             )
-            if step_pp_async and not feedback_required:
+            if not expects_feedback:
+                self._pp_feedback_pending = False
                 return latents
             if step_pp_async and isinstance(latents, torch.Tensor):
                 feedback_work = pp_group.isend_tensor(latents, dst=0)
@@ -383,7 +386,8 @@ class PipelineParallelMixin("CFGParallelMixin" if TYPE_CHECKING else object):  #
             else:
                 self._pp_send_work = feedback_work
         elif pp_group.is_first_rank:
-            if step_pp_async and not feedback_required:
+            if not expects_feedback:
+                self._pp_feedback_pending = False
                 return latents
             if step_pp_async and isinstance(latents, AsyncLatents):
                 latents = latents.resolve()
@@ -396,4 +400,5 @@ class PipelineParallelMixin("CFGParallelMixin" if TYPE_CHECKING else object):  #
                 latents = AsyncLatents({"latents": received_latents}, feedback_handles, [])
             else:
                 latents = AsyncLatents(*pp_group.irecv_tensor_dict(src=pp_group.world_size - 1))
+        self._pp_feedback_pending = False
         return latents

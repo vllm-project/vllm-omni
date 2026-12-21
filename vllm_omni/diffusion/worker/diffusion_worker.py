@@ -117,6 +117,7 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 _ASYNC_OUTPUT_THREAD_JOIN_TIMEOUT_S = 10.0
+_SIGNAL_ASYNC_OUTPUT_THREAD_JOIN_TIMEOUT_S = 1.0
 # Maximum time (in seconds) to wait for pending background D2H / SHM packing
 # to drain before the worker executes memory-releasing lifecycle tasks
 # (e.g. during sleep/wake transitions). This barrier prevents device tensors
@@ -2319,14 +2320,17 @@ class WorkerProc:
             )
         return drained
 
-    def shutdown(self) -> None:
+    def shutdown(self, *, from_signal: bool = False) -> None:
         """Stop background work and release worker-owned IPC resources."""
         self._running = False
 
         if self._async_output_queue is not None:
             self._async_output_queue.put(None)
         if self._async_output_thread is not None:
-            self._async_output_thread.join(timeout=_ASYNC_OUTPUT_THREAD_JOIN_TIMEOUT_S)
+            join_timeout = (
+                _SIGNAL_ASYNC_OUTPUT_THREAD_JOIN_TIMEOUT_S if from_signal else _ASYNC_OUTPUT_THREAD_JOIN_TIMEOUT_S
+            )
+            self._async_output_thread.join(timeout=join_timeout)
             if self._async_output_thread.is_alive():
                 logger.warning(
                     "Worker %d: Async output thread did not stop before shutdown",
@@ -2334,7 +2338,8 @@ class WorkerProc:
                 )
 
         try:
-            self.worker.shutdown()
+            if not from_signal:
+                self.worker.shutdown()
         finally:
             if self.mq is not None:
                 self.mq.shutdown()
@@ -2797,11 +2802,14 @@ class WorkerProc:
         finally:
             if worker_proc is not None:
                 try:
-                    worker_proc.shutdown()
+                    worker_proc.shutdown(from_signal=shutdown_triggered)
                 except Exception as exc:
                     logger.warning("Worker %d: Shutdown encountered an error: %s", rank, exc)
-                worker_proc.context.term()
-            else:
+                if shutdown_triggered:
+                    worker_proc.context.destroy(linger=0)
+                else:
+                    worker_proc.context.term()
+            elif not shutdown_triggered:
                 # In case of signal interrupting worker_proc initialization
                 # where distributed env is initialized but worker_proc is still None
                 destroy_distributed_env()
