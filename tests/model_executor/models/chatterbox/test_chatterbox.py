@@ -15,6 +15,7 @@ from vllm_omni.model_executor.models.chatterbox.chatterbox_original_t3 import Ch
 from vllm_omni.model_executor.models.chatterbox.chatterbox_s3gen import ChatterboxS3Gen
 from vllm_omni.model_executor.models.chatterbox.pipeline import CHATTERBOX_ORIGINAL_PIPELINE
 from vllm_omni.model_executor.models.registry import OmniModelRegistry
+from vllm_omni.transformers_utils.configs.chatterbox import ChatterboxConfig
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -123,7 +124,8 @@ def test_forward_passes_runner_keywords_through(built_stage: BuiltStage) -> None
 
     through_wrapper, direct = decode(unified, "a"), decode(unified.model, "b")
 
-    assert [audio.shape for audio in through_wrapper["audio"]] == [(2 * (23 + 3) * 480,), (0,)]
+    silence = ChatterboxConfig().n_silence_tokens
+    assert [audio.shape for audio in through_wrapper["audio"]] == [(2 * (23 + silence) * 480,), (0,)]
     assert all(torch.equal(a, b) for a, b in zip(through_wrapper["audio"], direct["audio"], strict=True))
     assert [int(rate) for rate in through_wrapper["sr"]] == [24000, 24000]
     assert unified.model.streams == {}

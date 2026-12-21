@@ -160,10 +160,18 @@ def test_batch_rows_match_single_rows_with_different_references(
     lengths = [ref.prompt_token.shape[1] + row.numel() for ref, row in zip(refs, tokens, strict=True)]
     noise = torch.randn(3, 80, 2 * max(lengths))
 
-    batched = flow_mels(decoder.flow, tokens, refs, finalize, 2, True, noise)
+    batched = flow_mels(
+        decoder.flow, tokens, refs, finalize, decoder.config.n_cfm_timesteps, decoder.config.meanflow, noise
+    )
     for i in range(3):
         (alone,) = flow_mels(
-            decoder.flow, [tokens[i]], [refs[i]], [finalize[i]], 2, True, noise[i : i + 1, :, : 2 * lengths[i]]
+            decoder.flow,
+            [tokens[i]],
+            [refs[i]],
+            [finalize[i]],
+            decoder.config.n_cfm_timesteps,
+            decoder.config.meanflow,
+            noise[i : i + 1, :, : 2 * lengths[i]],
         )
         frames = 2 * tokens[i].numel() - (0 if finalize[i] else 2 * decoder.config.pre_lookahead_len)
         assert batched[i].shape == alone.shape == (1, 80, frames)
@@ -173,7 +181,13 @@ def test_batch_rows_match_single_rows_with_different_references(
     # Not vacuous: the same tokens and noise under another voice of the
     # same length give another mel (measured: 1.1 apart).
     (other_voice,) = flow_mels(
-        decoder.flow, [tokens[0]], [reference(20)], [False], 2, True, noise[:1, :, : 2 * lengths[0]]
+        decoder.flow,
+        [tokens[0]],
+        [reference(20)],
+        [False],
+        decoder.config.n_cfm_timesteps,
+        decoder.config.meanflow,
+        noise[:1, :, : 2 * lengths[0]],
     )
     assert other_voice.shape == batched[0].shape
     assert (other_voice - batched[0]).abs().max() > 0.1
@@ -196,7 +210,9 @@ def test_one_final_row_is_upstreams_flow_inference(decoder: S3GenDecoder, refere
     noise = torch.randn(1, 80, 2 * length)
 
     with torch.inference_mode():
-        (mel,) = flow_mels(flow, [tokens], [ref], [True], 2, True, noise)
+        (mel,) = flow_mels(
+            flow, [tokens], [ref], [True], decoder.config.n_cfm_timesteps, decoder.config.meanflow, noise
+        )
 
         token = torch.cat([ref.prompt_token, tokens[None]], dim=1)
         embedding = flow.spk_embed_affine_layer(nn.functional.normalize(ref.embedding, dim=1))
@@ -211,9 +227,9 @@ def test_one_final_row_is_upstreams_flow_inference(decoder: S3GenDecoder, refere
             mask=torch.ones(1, 1, 2 * length),
             spks=embedding,
             cond=conds.transpose(1, 2),
-            n_timesteps=2,
+            n_timesteps=decoder.config.n_cfm_timesteps,
             noised_mels=noise,
-            meanflow=True,
+            meanflow=decoder.config.meanflow,
         )
 
     assert mel.shape == (1, 80, 2 * tokens.numel())
@@ -320,7 +336,7 @@ def test_chunked_and_one_shot_agree_in_length(decoder: S3GenDecoder, references:
     tokens = torch.randint(0, 6561, (140,))
     ((whole, final_state),) = decoder.chunked_decode_streaming([Chunk(tokens, 0, references[0], None, True)])
     assert final_state is None
-    assert whole.shape == (1, 2 * (140 + 3) * SAMPLES_PER_FRAME)
+    assert whole.shape == (1, 2 * (140 + decoder.config.n_silence_tokens) * SAMPLES_PER_FRAME)
 
     pieces = []
     state: StreamState | None = None
@@ -346,7 +362,7 @@ def test_decode_step_keeps_state_until_the_stream_finishes(decoder: S3GenDecoder
     assert set(decoder.streams) == {"scheduler-id"}
 
     (last,) = decoder.decode_step(tokens, [60], [stream_payload(references[0], True, 20)], ["scheduler-id"])
-    assert first.numel() + last.numel() == 2 * (60 + 3) * SAMPLES_PER_FRAME
+    assert first.numel() + last.numel() == 2 * (60 + decoder.config.n_silence_tokens) * SAMPLES_PER_FRAME
     assert decoder.streams == {}
 
 
@@ -384,7 +400,7 @@ def test_the_voice_arrives_once_and_is_kept_for_the_stream(decoder: S3GenDecoder
     once = decode_stream(decoder, tokens, "once", references[0], later=None)
     other_later = decode_stream(decoder, tokens, "other-later", references[0], later=references[1])
 
-    assert sum(piece.numel() for piece in once) == 2 * (70 + 3) * SAMPLES_PER_FRAME
+    assert sum(piece.numel() for piece in once) == 2 * (70 + decoder.config.n_silence_tokens) * SAMPLES_PER_FRAME
     assert all(torch.equal(a, b) for a, b in zip(once, other_later, strict=True))
     assert decoder.streams == {}
     # Not vacuous: the other voice from the first chunk on gives other audio in the later chunks.
@@ -543,7 +559,7 @@ def test_a_row_does_not_depend_on_its_batch(decoder: S3GenDecoder, references: l
         Chunk(tokens[:23], 0, references[0], None, False),
     ]
     batched = decoder.chunk_mels(chunks)
-    assert [mel.shape[2] for mel in batched] == [60, 2 * (63 + 3), 40]
+    assert [mel.shape[2] for mel in batched] == [60, 2 * (63 + decoder.config.n_silence_tokens), 40]
     for chunk, mel in zip(chunks, batched, strict=True):
         (alone,) = decoder.chunk_mels([chunk])
         # Measured on CPU float32: at most 5.2e-6.
@@ -568,7 +584,15 @@ def test_noise_is_taken_by_position_for_every_prompt_length(decoder: S3GenDecode
                 ],
                 dim=2,
             )
-            (whole,) = flow_mels(decoder.flow, [kept], [ref], [False], 2, True, noise)
+            (whole,) = flow_mels(
+                decoder.flow,
+                [kept],
+                [ref],
+                [False],
+                decoder.config.n_cfm_timesteps,
+                decoder.config.meanflow,
+                noise,
+            )
             return whole[:, :, 2 * LEFT_CONTEXT :]
 
         assert torch.equal(mel, decoded_from(start))
@@ -590,16 +614,16 @@ def test_chunked_mel_is_closer_to_one_chunk_than_a_noise_redraw(
         ],
         dim=2,
     )
-    assert stitched.shape == whole.shape == (1, 80, 2 * (140 + 3))
+    assert stitched.shape == whole.shape == (1, 80, 2 * (140 + decoder.config.n_silence_tokens))
 
     (redrawn,) = flow_mels(
         decoder.flow,
         [torch.cat([tokens, decoder.silence])],
         [references[0]],
         [True],
-        2,
-        True,
-        torch.randn(1, 80, 2 * (references[0].prompt_token.shape[1] + 140 + 3)),
+        decoder.config.n_cfm_timesteps,
+        decoder.config.meanflow,
+        torch.randn(1, 80, 2 * (references[0].prompt_token.shape[1] + 140 + decoder.config.n_silence_tokens)),
     )
     # Measured: 0.10 against 1.17. Noise drawn per chunk would put the
     # stitched mel as far from the one-chunk mel as a redraw is.
@@ -654,8 +678,16 @@ def test_an_utterance_at_the_context_limit_has_noise_for_its_last_frame(
     (mel,) = decoder.chunk_mels([Chunk(tokens[first:], LEFT_CONTEXT, references[0], None, True, start=first)])
 
     noise = torch.cat([decoder.flow_noise[:, :, :prompt], decoder.flow_noise[:, :, start:]], dim=2)
-    (whole,) = flow_mels(decoder.flow, [kept], [references[0]], [True], 2, True, noise)
-    assert mel.shape == (1, 80, 2 * (48 + 3))
+    (whole,) = flow_mels(
+        decoder.flow,
+        [kept],
+        [references[0]],
+        [True],
+        decoder.config.n_cfm_timesteps,
+        decoder.config.meanflow,
+        noise,
+    )
+    assert mel.shape == (1, 80, 2 * (48 + decoder.config.n_silence_tokens))
     assert torch.equal(mel, whole[:, :, 2 * LEFT_CONTEXT :])
 
 
@@ -683,7 +715,7 @@ def test_an_utterance_of_a_few_tokens_decodes_as_one_final_chunk(
 
     (audio,) = decoder.decode_step(tokens, [length], [stream_payload(references[0], True, 0)], ["short"])
 
-    assert audio.shape == (2 * (length + 3) * SAMPLES_PER_FRAME,)
+    assert audio.shape == (2 * (length + decoder.config.n_silence_tokens) * SAMPLES_PER_FRAME,)
     assert torch.isfinite(audio).all() and audio.abs().max() > 0
     # Upstream's trim: the first 20 ms are silenced.
     assert torch.count_nonzero(audio[:SAMPLES_PER_FRAME]) == 0
@@ -994,7 +1026,7 @@ def test_flow_batches_all_scheduled_rows_and_keeps_distinct_voices(decoder: S3Ge
         hook.remove()
 
     assert calls == [64]
-    assert [mel.shape for mel in mels] == [(1, 80, 2 * (15 + 3))] * 64
+    assert [mel.shape for mel in mels] == [(1, 80, 2 * (15 + decoder.config.n_silence_tokens))] * 64
     for chunk, mel in zip(chunks, mels, strict=True):
         (alone,) = decoder.chunk_mels([chunk])
         torch.testing.assert_close(mel, alone, atol=TOLERANCE, rtol=TOLERANCE)

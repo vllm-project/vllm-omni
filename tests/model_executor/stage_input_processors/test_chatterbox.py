@@ -214,7 +214,7 @@ def test_the_whole_utterance_decodes_through_stage_1(decoder: S3GenDecoder) -> N
         ["x"],
     )
 
-    assert audio.shape == (2 * (40 + 3) * SAMPLES_PER_FRAME,)
+    assert audio.shape == (2 * (40 + decoder.config.n_silence_tokens) * SAMPLES_PER_FRAME,)
     assert decoder.streams == {}
 
 
@@ -356,7 +356,7 @@ def test_streamed_chunks_decode_to_the_whole_utterance(
         )
         for payload in payloads
     ] == [(23, 0, 0, False), (53, 20, 0, False), (113, 50, 0, False), (60, LEFT_CONTEXT, 60, True)]
-    assert decoded_samples(side, decoder, payloads) == 2 * (120 + 3) * SAMPLES_PER_FRAME
+    assert decoded_samples(side, decoder, payloads) == 2 * (120 + decoder.config.n_silence_tokens) * SAMPLES_PER_FRAME
     assert decoder.streams == {}
 
 
@@ -469,7 +469,9 @@ def test_an_utterance_ending_on_a_chunk_boundary_decodes_to_its_own_length(
     # Both of the last two payloads run to the utterance's end, each from its own start.
     for payload in payloads[-2:]:
         assert payload.codes.audio.tolist() == tokens[payload.meta.num_processed_tokens :]
-    assert decoded_samples(side, decoder, payloads) == 2 * (length + 3) * SAMPLES_PER_FRAME
+    assert (
+        decoded_samples(side, decoder, payloads) == 2 * (length + decoder.config.n_silence_tokens) * SAMPLES_PER_FRAME
+    )
     assert decoder.streams == {}
 
 

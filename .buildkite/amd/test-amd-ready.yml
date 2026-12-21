@@ -179,7 +179,7 @@ steps:
   commands:
     - >-
       bash .buildkite/amd/scripts/run-rocm-diffusion-nightly.sh
-      1 2 30m rocm-tts-chatterbox
+      1 1 30m rocm-tts-chatterbox
       tests/e2e/online_serving/test_chatterbox.py
       -m 'core_model and rocm and MI325 and cards_1 and not nvidia_only'
 
@@ -198,7 +198,7 @@ steps:
   commands:
     - >-
       bash .buildkite/amd/scripts/run-rocm-diffusion-nightly.sh
-      1 8 30m rocm-tts-chatterbox-model
+      1 6 30m rocm-tts-chatterbox-model
       tests/model_executor/models/chatterbox/test_chatterbox_gpu.py
       -m 'advanced_model and rocm and MI325 and cards_1 and not nvidia_only'
 
