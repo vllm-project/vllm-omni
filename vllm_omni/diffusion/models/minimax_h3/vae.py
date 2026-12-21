@@ -4,12 +4,15 @@
 
 from __future__ import annotations
 
+import ast
 import importlib
 import json
 import os
+import shutil
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, Any, ClassVar
 
 import numpy as np
@@ -18,7 +21,7 @@ import torch.distributed as dist
 import torch.nn as nn
 from PIL import Image
 from safetensors import safe_open
-from transformers.dynamic_module_utils import get_class_from_dynamic_module
+from transformers.dynamic_module_utils import get_class_from_dynamic_module, get_relative_import_files
 from vllm.logger import init_logger
 from vllm.utils.torch_utils import set_default_torch_dtype
 
@@ -142,6 +145,53 @@ def _load_component_config(component_path: str) -> dict[str, Any]:
     return config
 
 
+def _eager_dac_activation(path: Path, name: str) -> str | None:
+    source = path.read_text(encoding="utf-8")
+    lines = source.splitlines(keepends=True)
+    for node in ast.parse(source, filename=str(path)).body:
+        if isinstance(node, ast.FunctionDef) and node.name == name:
+            for decorator in node.decorator_list:
+                line = decorator.lineno - 1
+                if (
+                    decorator.end_lineno == decorator.lineno
+                    and ast.unparse(decorator) == "torch.jit.script"
+                    and lines[line].lstrip().startswith("@")
+                ):
+                    lines[line] = "\n"
+                    return "".join(lines)
+    return None
+
+
+def _load_vae_component_class(class_reference: str, component_path: str) -> type:
+    if class_reference != "minimax_h3_audio_vae.MiniMaxH3AudioVAE" or hasattr(torch.jit, "script"):
+        return get_class_from_dynamic_module(class_reference, component_path)
+
+    component_dir = Path(component_path).resolve()
+    entrypoint = component_dir / "minimax_h3_audio_vae.py"
+    if not entrypoint.is_file():
+        return get_class_from_dynamic_module(class_reference, component_path)
+
+    code_files = {entrypoint, *(Path(path) for path in get_relative_import_files(entrypoint))}
+    overrides = {}
+    for filename, name in (("dac_activations.py", "snakebeta"), ("dac_audio_vae.py", "snake")):
+        path = component_dir / filename
+        if path in code_files and (source := _eager_dac_activation(path, name)) is not None:
+            overrides[path] = source
+    if not overrides:
+        return get_class_from_dynamic_module(class_reference, component_path)
+
+    with TemporaryDirectory() as temp_dir:
+        code_dir = Path(temp_dir) / "minimax_h3_audio_vae_eager"
+        for path in code_files:
+            target = code_dir / path.relative_to(component_dir)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if path in overrides:
+                target.write_text(overrides[path], encoding="utf-8")
+            else:
+                shutil.copyfile(path, target)
+        return get_class_from_dynamic_module(class_reference, str(code_dir), local_files_only=True)
+
+
 def _load_remote_component(
     component_path: str,
     config: dict[str, Any],
@@ -162,10 +212,7 @@ def _load_remote_component(
     # ``get_class_from_dynamic_module``: that helper takes no such argument and
     # would silently absorb it into ``**kwargs``, so forwarding it would read
     # like a gate while executing the remote code unconditionally.
-    component_cls = get_class_from_dynamic_module(
-        class_reference,
-        component_path,
-    )
+    component_cls = _load_vae_component_class(class_reference, component_path)
     # Build on the host regardless of the ambient default device. Online
     # quantization wraps pipeline construction in a `with torch.device(<accel>)`
     # block for the DiT's quantized linears, and the checkpoint's own VAE code
@@ -262,7 +309,7 @@ def _load_audio_vae_encoder(
     class_reference = (config.get("auto_map") or {}).get("AutoModel")
     if not isinstance(class_reference, str):
         raise ValueError(f"{component_path}/config.json must define auto_map.AutoModel")
-    component_cls = get_class_from_dynamic_module(class_reference, component_path)
+    component_cls = _load_vae_component_class(class_reference, component_path)
     component_module = importlib.import_module(component_cls.__module__)
     load_yaml = getattr(component_module, "_load_yaml", None)
     model_cls = getattr(component_module, "DacAudioVAE", None)
