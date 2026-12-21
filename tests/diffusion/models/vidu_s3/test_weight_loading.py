@@ -71,30 +71,3 @@ def test_weight_loader_rejects_invalid_checkpoint(tmp_path, weights, error):
     save_file(weights, path)
     with pytest.raises(ValueError, match=error):
         load_weights(model, path)
-
-
-@pytest.mark.parametrize("rank", range(4))
-def test_ep_reassembles_bf16_before_online_loading(tmp_path, rank):
-    model = nn.Module()
-    source = {}
-    for name, shape in (("linear_fc1", (8, 3, 8)), ("linear_fc2", (8, 8, 3))):
-        projection = nn.Module()
-        projection.ep_merge_axis = 2 if name == "linear_fc1" else 1
-        projection.register_buffer("weight", torch.empty(2, *shape[1:], dtype=torch.bfloat16, device="meta"))
-        setattr(model, name, projection)
-        values = torch.arange(192, dtype=torch.bfloat16).view(shape)
-        source[f"{name}.weight"] = torch.stack(values.chunk(4, dim=2 if name == "linear_fc1" else 1))
-
-    def online_loader(target, value):
-        assert target is model.linear_fc1.weight
-        model.linear_fc1.weight = value
-        model.linear_fc1.register_buffer("scale", torch.ones(2))
-
-    model.linear_fc1.weight.weight_loader = online_loader
-    path = tmp_path / "model.safetensors"
-    save_file(source, path)
-    load_weights(model, path, tp_rank=rank, tp_size=4)
-    expected = torch.arange(192, dtype=torch.bfloat16).view(4, 2, 24)[rank]
-    torch.testing.assert_close(model.linear_fc1.weight, expected.view(2, 3, 8))
-    torch.testing.assert_close(model.linear_fc2.weight, expected.view(2, 8, 3))
-    torch.testing.assert_close(model.linear_fc1.scale, torch.ones(2))

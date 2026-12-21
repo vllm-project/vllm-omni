@@ -56,7 +56,6 @@ class ViduProjections:
     config: QuantizationConfig | None = None
     device: torch.device = torch.device("cpu")
     prefix: str = ""
-    experts_only: bool = False
 
     def child(self, name: str) -> ViduProjections:
         return replace(self, prefix=f"{self.prefix}.{name}")
@@ -64,7 +63,7 @@ class ViduProjections:
     def linear(
         self, name: str, native: type[nn.Module], inputs: int, outputs: int, *, dtype: torch.dtype | None
     ) -> nn.Module:
-        if self.config is None or self.experts_only:
+        if self.config is None:
             return native(inputs, outputs, bias=False, dtype=dtype)
         with torch.device(self.device):
             return ViduOnlineLinear(

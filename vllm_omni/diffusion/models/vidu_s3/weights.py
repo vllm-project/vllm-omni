@@ -207,13 +207,10 @@ def load_weights(
     expected = model.state_dict(keep_vars=True)
     num_checkpoint_weights = len(expected)
     rank_keys = set()
-    ep_axes = {}
     dense_slices = {}
     for prefix, module in model.named_modules():
         for key, layout in getattr(module, "checkpoint_slices", {}).items():
             dense_slices[f"{prefix}.{key}"] = layout
-        if (axis := getattr(module, "ep_merge_axis", None)) is not None:
-            ep_axes[f"{prefix}.weight"] = axis
         partition = getattr(module, "tp_partition", None)
         if partition is not None:
             rank_keys.update(
@@ -244,14 +241,7 @@ def load_weights(
                 view = source.get_slice(name)
                 shape = tuple(view.get_shape())
                 stored_shape = (tp_size, *target.shape) if name in rank_keys else tuple(target.shape)
-                if name in ep_axes:
-                    axis = ep_axes[name]
-                    local, *dims = target.shape
-                    if target.shape[axis] % tp_size:
-                        raise ValueError(f"{name}: expert FFN width must be divisible by {tp_size}")
-                    dims[axis - 1] //= tp_size
-                    stored_shape = (tp_size, tp_size * local, *dims)
-                elif name in dense_slices:
+                if name in dense_slices:
                     axis, segments, full_width, start = dense_slices[name]
                     stored_shape = list(target.shape)
                     stored_shape[axis] = full_width * segments
@@ -260,10 +250,6 @@ def load_weights(
                     raise ValueError(f"{name}: expected stored shape {stored_shape}, got {shape}")
                 if name in rank_keys:
                     value = view[tp_rank]
-                elif name in ep_axes:
-                    first = tp_rank * target.shape[0]
-                    last = first + target.shape[0]
-                    value = torch.cat([view[i, first:last] for i in range(tp_size)], dim=ep_axes[name])
                 elif name in dense_slices:
                     axis, segments, full_width, start = dense_slices[name]
                     local = target.shape[axis] // segments

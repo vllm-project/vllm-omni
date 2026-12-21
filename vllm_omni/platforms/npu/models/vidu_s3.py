@@ -7,7 +7,6 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-import os
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
@@ -301,18 +300,6 @@ class ViduGroupedMXFP8Linear(nn.Module):
             q, scale = quantize_expert_weight(matrix.T.contiguous().to(self.load_device), "mxfp8")
             weight[expert].copy_(q.T)
             scales[expert].copy_(scale.reshape(outputs, -1, 2).transpose(0, 1))
-        self.gelu_nz = False
-        if (
-            getattr(self, "ep_merge_axis", None) == 2
-            and inputs == 4096
-            and outputs == 1920
-            and os.getenv("VIDU_MOE_NZ") == "1"
-            and is_a5(weight.device)
-        ):
-            import torch_npu
-
-            weight = torch_npu.npu_format_cast(weight, 29)
-            self.gelu_nz = True
         self.weight, self.scale = weight, scales
 
     def forward(self, x: Tensor, routing: ExpertRouting, *, gather: bool = False) -> Tensor:

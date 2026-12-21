@@ -73,8 +73,6 @@ class ViduS3MoEBackbone(nn.Module):
         sink_frame_num: int | None = None,
         kv_cache_max_frames: int | None = None,
         tp_group: dist.ProcessGroup | None = None,
-        moe_parallel_mode: str = "tp",
-        use_mindiesd: bool = False,
     ) -> None:
         super().__init__()
         if task not in ("avatar", "editing"):
@@ -121,12 +119,6 @@ class ViduS3MoEBackbone(nn.Module):
         tp_size = dist.get_world_size(tp_group) if tp_group is not None else 1
         if tp_size not in (1, 4) or heads % tp_size:
             raise ValueError("Pro supports a single device or TP4 with evenly divided attention heads")
-        if use_mindiesd or moe_parallel_mode == "ep":
-            if tp_size != 4 or backend != "bf16" or self.device.type != "npu":
-                raise ValueError("Vidu S3 MindIE-SD FusedMoE requires TP4 on Ascend with BF16 weights")
-            from vllm_omni.platforms.npu.models.vidu_s3_moe import get_fused_moe
-
-            get_fused_moe()
         self.tp_group = tp_group = tp_group if tp_size > 1 else None
         self.dac_channels = config["dac_channels"] if avatar else 0
         self.speech_channels = config["speech_channels"] if avatar else 0
@@ -176,14 +168,7 @@ class ViduS3MoEBackbone(nn.Module):
                     quantized=backend == "w4a8",
                     first=i == 0,
                     last=i == depth - 1,
-                    moe_parallel_mode=moe_parallel_mode,
-                    use_mindiesd=use_mindiesd,
-                    projections=ViduProjections(
-                        quant_config,
-                        self.device,
-                        f"transformer.vidu_blocks.{i}",
-                        experts_only=moe_parallel_mode == "ep",
-                    ),
+                    projections=ViduProjections(quant_config, self.device, f"transformer.vidu_blocks.{i}"),
                     tp_group=tp_group,
                 )
                 for i in range(depth)
@@ -859,41 +844,22 @@ class MoE(nn.Module):
         tp_group=None,
         *,
         quantized: bool = True,
-        parallel_mode: str = "tp",
-        use_mindiesd: bool = False,
         projections: ViduProjections = ViduProjections(),
     ):
         super().__init__()
         self.tp_group = tp_group
         self.router = Router(hidden, experts, top_k, tp_group)
-        self.expert_parallel = parallel_mode == "ep"
-        self.use_mindiesd = use_mindiesd or self.expert_parallel
-        size = dist.get_world_size(tp_group) if tp_group is not None else 1
-        if self.use_mindiesd and (quantized or size != 4):
-            raise ValueError("MindIE-SD FusedMoE requires four ranks and BF16 source weights")
-        if self.expert_parallel:
-            if experts % size:
-                raise ValueError("MindIE-SD EP requires four ranks and evenly divisible experts")
-            experts //= size
-        elif tp_group is not None:
+        if tp_group is not None:
+            size = dist.get_world_size(tp_group)
             expert_hidden = _local_ffn_width(expert_hidden, size, quantized)
         self.experts = GroupedMLP(
             experts, hidden, expert_hidden, quantized=quantized, projections=projections.child("experts")
         )
-        if self.use_mindiesd and type(self.experts.linear_fc1) is not type(self.experts.linear_fc2):
-            raise ValueError("MindIE-SD FusedMoE requires matching FC1 and FC2 precision")
-        if self.expert_parallel:
-            self.experts.linear_fc1.ep_merge_axis = 2
-            self.experts.linear_fc2.ep_merge_axis = 1
-        elif tp_group is not None:
+        if tp_group is not None:
             self.experts.linear_fc1.tp_partition = "column"
             self.experts.linear_fc2.tp_partition = "row"
 
     def run_experts(self, x: Tensor, weights: Tensor, indices: Tensor) -> Tensor:
-        if self.use_mindiesd:
-            from vllm_omni.platforms.npu.models.vidu_s3_moe import run_fused_moe
-
-            return run_fused_moe(self, x, weights, indices)
         routing = dispatch(indices, self.router.gate.out_features)
         values = self.experts(x, routing)
         output = values.new_empty((x.shape[0], values.shape[1]))
@@ -1312,8 +1278,6 @@ class MoEBlock(ViduS3BackboneBlock):
         last: bool,
         tp_group=None,
         quantized: bool = True,
-        moe_parallel_mode: str = "tp",
-        use_mindiesd: bool = False,
         projections: ViduProjections = ViduProjections(),
     ):
         super().__init__()
@@ -1346,8 +1310,6 @@ class MoEBlock(ViduS3BackboneBlock):
                 top_k,
                 tp_group,
                 quantized=quantized,
-                parallel_mode=moe_parallel_mode,
-                use_mindiesd=use_mindiesd,
                 projections=projections.child("x_mlp"),
             )
         self.c_mlp = (
