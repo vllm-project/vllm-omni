@@ -26,7 +26,9 @@ interleaved mode supports any even ``rotary_dim <= head_dim <= 256`` (``tl.arang
 padding to the next power of two); the half-split mode keeps the pre-existing kernel
 and its MiniMax-H3 geometry contract (``head_dim == 128``, ``rotary_dim == 96``).
 Ascend composes its RMSNorm and rotary fused primitives on the MiniMax-H3 geometry;
-unsupported inputs use the eager reference.
+unsupported inputs use the eager reference. The packed MiniMax-H3 entry point
+``fused_qkv_split_norm_rope`` uses MindIE-SD's Eagle operator when available
+on Ascend.
 
 ``cuda_rms_norm=True`` (single-stream and joint ops) reproduces the vLLM CUDA
 RMSNorm reduction order and keeps the rotation free of FMA contraction, so for
