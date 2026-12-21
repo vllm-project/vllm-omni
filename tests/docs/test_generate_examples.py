@@ -142,7 +142,8 @@ def test_doc_scope_readmes_and_ci_dependencies():
     pipeline = yaml.safe_load((ROOT_DIR / ".buildkite/cuda/test-nightly.yml").read_text(encoding="utf-8"))
     jobs = [job for group in pipeline["steps"] for job in group.get("steps", []) if "Doc Test" in job.get("label", "")]
     assert jobs
-    assert not any(job.get("source_file_dependencies") == "omni_qwen2_5_omni_doc" for job in jobs)
+    # CUDA nightly no longer uses PR-label source-file routing.
+    assert all("source_file_dependencies" not in job for job in jobs)
     dependencies = yaml.safe_load(
         (ROOT_DIR / ".buildkite/common/ci_source_file_dependencies.yml").read_text(encoding="utf-8")
     )
@@ -159,7 +160,13 @@ def test_doc_scope_readmes_and_ci_dependencies():
 
     mapping = find_mapping(dependencies)
     assert mapping is not None
-    for job in jobs:
-        paths = mapping[job["source_file_dependencies"]]
+    # Nightly Doc Test jobs previously referenced these presets; keep the
+    # shared helper/conftest contract on the registry keys themselves.
+    for key in (
+        "omni_qwen3_omni_doc",
+        "diffusion_text_to_image_doc",
+        "diffusion_image_to_video_doc",
+    ):
+        paths = mapping[key]
         assert "tests/examples/helpers.py" in paths
         assert "tests/examples/conftest.py" in paths
