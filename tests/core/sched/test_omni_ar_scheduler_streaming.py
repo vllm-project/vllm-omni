@@ -166,6 +166,35 @@ def test_native_talker_waiting_for_prompt_consumes_boundary_without_decode(reque
         assert sched._resume_chunk_receivers == {req_id}
 
 
+@pytest.mark.parametrize("async_chunk", [True, False])
+def test_native_terminal_skip_finishes_without_scheduling_prompt(async_chunk):
+    from vllm_omni.core.sched.omni_scheduling_coordinator import OmniSchedulingCoordinator
+    from vllm_omni.outputs import OmniConnectorOutput, SchedulingMetadataUpdate
+
+    sched = _make_scheduler(stage_id=1, session_mode="duplex")
+    req = _make_request()
+    rid = req.request_id
+    sched.requests = {rid: req}
+    sched.waiting = []
+    sched.running = []
+    sched._pending_data_plane_terminal_req_ids = set()
+    sched._pending_input_timeout_outputs = {}
+    sched.input_coordinator = OmniSchedulingCoordinator(stage_id=1, async_chunk=async_chunk)
+    sched.finish_requests = MagicMock()
+    sched._latest_omni_connector_output = OmniConnectorOutput(
+        chunk_ready_req_ids={rid} if async_chunk else set(),
+        chunk_finished_req_ids={rid} if async_chunk else set(),
+        stage_recv_req_ids=set() if async_chunk else {rid},
+        request_metadata={rid: SchedulingMetadataUpdate(input_terminal=True, skip_generation=True)},
+    )
+    sched._consume_pending_connector_output("ar")
+    sched.finish_requests.assert_called_once_with(rid, RequestStatus.FINISHED_STOPPED)
+    assert sched._pending_data_plane_terminal_req_ids == {rid}
+    assert sched._pending_input_timeout_outputs[rid][1].finish_reason == FinishReason.STOP
+    assert not sched.input_coordinator.requests_with_ready_chunks
+    assert not sched.input_coordinator.finished_requests
+
+
 def test_ordinary_native_talker_prefills_when_first_chunk_and_terminal_coalesce():
     from vllm_omni.core.sched.omni_scheduling_coordinator import OmniSchedulingCoordinator
     from vllm_omni.outputs import OmniConnectorOutput, SchedulingMetadataUpdate

@@ -106,7 +106,11 @@ class _OmniConnectorPayloadTransportMixin(_OmniConnectorRuntimeMixin):
                 f"SchedulingMetadataUpdate, got {type(update).__name__}"
             )
         if self._payload_finished(payload):
-            update = replace(update or SchedulingMetadataUpdate(), input_terminal=True)
+            update = replace(
+                update or SchedulingMetadataUpdate(),
+                input_terminal=True,
+                skip_generation=(payload.get("meta") or {}).get("skip_generation") is True,
+            )
         return update
 
     # ------------------------------------------------------------------ #

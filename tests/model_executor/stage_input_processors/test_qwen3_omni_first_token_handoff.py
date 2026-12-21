@@ -25,6 +25,7 @@ EOS = 151645
 
 class _Manager:
     connector: SimpleNamespace | None = None
+    model_config: SimpleNamespace | None = None
 
     def __init__(self) -> None:
         self.put_req_chunk: defaultdict[str, int] = defaultdict(int)
@@ -245,8 +246,23 @@ def test_captured_tool_step_still_forwards_the_preceding_token():
 
 
 @pytest.mark.parametrize("publish", [True, False])
+def test_native_tool_only_turn_skips_talker_prefill_until_terminal(publish):
+    manager = _Manager()
+    manager.model_config = SimpleNamespace(supports_native_mrv2_data_plane=True)
+    tokens = [TOOL_CALL_START_TOKEN_ID, 99, EOS]
+    rows, chunks, _ = _run_turn(tokens, publish=publish, prefill_chunks=(5, 3), manager=manager)
+    assert rows == [] and chunks == 0
+    terminal = manager.process({}, _request(tokens), is_finished=True)
+    assert terminal.embed is None and terminal.meta.finished and terminal.meta.skip_generation
+    full = q3.thinker2talker_full_payload(manager, {}, _request(tokens))
+    assert full == q3.to_dict(terminal)
+
+
+@pytest.mark.parametrize("publish", [True, False])
 def test_one_preface_token_is_kept_when_chunk_zero_samples_the_marker(publish):
-    rows, _chunks, manager = _run_turn([11, TOOL_CALL_START_TOKEN_ID, 99, EOS], publish=publish)
+    manager = _Manager()
+    manager.model_config = SimpleNamespace(supports_native_mrv2_data_plane=True)
+    rows, _chunks, manager = _run_turn([11, TOOL_CALL_START_TOKEN_ID, 99, EOS], publish=publish, manager=manager)
     assert rows == [11]
     assert manager.request_payload["r"].get(q3._TOOL_SPEECH_CUT) is True
 

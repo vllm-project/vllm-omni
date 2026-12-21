@@ -53,6 +53,7 @@ def _bare_plane(*, delivery_timeout_s=1.0, shutdown_timeout_s=1.0):
         _native_output_closed=False,
         _native_outputs_in_flight=defaultdict(int),
         _native_terminal_pending=set(),
+        _local_stage_payload_cache={},
         _native_resumable=False,
         _uncommitted_payloads={},
         _paused_chunk_receivers=set(),
@@ -94,6 +95,29 @@ def plane():
     yield p
     if getattr(p, "_native_output_worker", None) is not None:
         p._stop_output_worker()
+
+
+@pytest.mark.parametrize("can_send", [True, False])
+def test_terminal_skip_relays_without_a_model_slot(raw_plane, monkeypatch, can_send):
+    marker = {"meta": {"finished": torch.tensor(True), "skip_generation": True}}
+    raw_plane._can_send = can_send
+    raw_plane._model_mode = "ar"
+    raw_plane._local_stage_payload_cache = {"internal": marker}
+    raw_plane._request_ids_mapping = {"internal": "external"}
+    monkeypatch.setattr(raw_plane, "is_data_transfer_rank", lambda: True)
+    sent = []
+
+    def enqueue(request, payload, **kwargs):
+        sent.append((raw_plane._resolve_external_req_id(request, request.req_id), payload))
+        return True, None
+
+    monkeypatch.setattr(raw_plane, "_enqueue_chunk_payload", enqueue)
+    assert raw_plane._extract_scheduling_metadata_update({"meta": {"skip_generation": True}}) is None
+    update = raw_plane._extract_scheduling_metadata_update(marker)
+    assert update.input_terminal and update.skip_generation
+    assert raw_plane.request_terminal({"internal"}) == int(can_send)
+    assert sent == ([("external", marker)] if can_send else [])
+    assert raw_plane.record.cleaned == ["internal"]
 
 
 def test_deferred_frame_keeps_other_requests_and_terminal_flush(plane):

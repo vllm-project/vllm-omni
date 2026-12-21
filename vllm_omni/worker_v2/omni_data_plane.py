@@ -499,6 +499,21 @@ class OmniRunnerDataPlane(OmniConnectorModelRunnerMixin):
         """Emit terminal markers only after all deferred outputs are enqueued."""
         self._raise_output_error()
         with self._native_output_lock:
+            skipped = {}
+            for req_id in req_ids - self._native_requests.keys():
+                payload = self.get_local_stage_payload(req_id)
+                if payload is not None and payload.get("meta", {}).get("skip_generation") is True:
+                    skipped[req_id] = payload
+            relayed = 0
+            if skipped:
+                if self._can_send and self.is_data_transfer_rank():
+                    entries = [
+                        (SimpleNamespace(req_id=rid, additional_information=None), marker)
+                        for rid, marker in skipped.items()
+                    ]
+                    with self._native_send_lock:
+                        relayed = self._publish_chunk_cohort(entries, wait_for_delivery=True)
+                self._cleanup_finished_entries(list(skipped))
             if getattr(self, "_native_resumable", False) and self._can_send:
                 for req_id in req_ids - self._native_requests.keys():
                     handle = self._chunk_receiver_handles.get(req_id)
@@ -511,7 +526,7 @@ class OmniRunnerDataPlane(OmniConnectorModelRunnerMixin):
                             prompt_token_ids=[],
                         )
             self._native_terminal_pending.update(req_id for req_id in req_ids if req_id in self._native_requests)
-            return self._emit_ready_terminals()
+            return relayed + self._emit_ready_terminals()
 
     def abort_requests(self, req_ids: set[str]) -> int:
         """Cancel deferred outputs and terminate each live request once."""
