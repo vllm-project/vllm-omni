@@ -472,6 +472,18 @@ by design until `wait_output_ready()` or executor teardown. Dropping an
 output-stream consumer removes that consumer's queue. It does not take
 ownership of scheduler cleanup.
 
+### Releasing model graphs
+
+Before level-2 sleep discards weights, the caller must quiesce the worker.
+`DiffusionModelRunner.release_captured_graphs()` drops the pipeline's denoise
+graphs and forgets the runner's pool handle even if the entries are already
+empty. It still calls the pipeline's release hook for custom graphs. This
+model-local operation does not re-enable a failed runner or trigger the
+process-wide invalidation used for LoRA changes.
+
+Shared-weight detach uses the same release entry point but currently requires
+eager execution.
+
 ### Shutdown and worker failure
 
 For shared-weight consumers, the worker closes and drops its LoRA manager

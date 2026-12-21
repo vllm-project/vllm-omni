@@ -256,8 +256,13 @@ class GraphedForward:
         }
 
     def clear(self) -> None:
-        """Release captured graphs before their external weight buffers are freed."""
+        """Invalidate captured graphs but retain the pool handle for recapture."""
         self._entries.clear()
+
+    def release_captured_graphs(self) -> None:
+        """Drop this idle runner's graphs and pool handle without re-enabling capture."""
+        self.clear()
+        self._pool = None
 
     def disable(self, reason: str) -> None:
         if self.enabled:
