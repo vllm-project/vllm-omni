@@ -4,7 +4,9 @@
 
 from __future__ import annotations
 
+import gc
 import json
+import weakref
 from typing import Any
 
 import numpy as np
@@ -445,6 +447,52 @@ def test_prepare_decoder_weights_keeps_fp32_rope_bases():
     vae._decode_graphs = sentinel
     vae.prepare_decoder_weights(torch.bfloat16)
     assert vae._decode_graphs is sentinel
+
+
+def test_tile_graphs_avoids_reference_cycle_and_releases_explicitly():
+    events: list[str] = []
+
+    class _FakeStream:
+        def synchronize(self) -> None:
+            events.append("sync")
+
+    class _FakeGraph:
+        def reset(self) -> None:
+            events.append("reset")
+
+    with torch.device("cpu"):
+        vae = image_vae.MiniMaxH3ImageVAE(_tiny_vae_config())
+    graphs = image_vae._TileGraphs(vae._decode_tile, autocast_dtype=torch.bfloat16)
+    graphs.entries[("shape",)] = [(_FakeGraph(), None, None, _FakeStream())]  # type: ignore[list-item]
+    vae._decode_graphs = graphs
+
+    vae.prepare_decoder_weights(torch.bfloat16)
+    assert vae._decode_graphs is None
+    assert graphs.entries == {}
+    assert events == ["sync", "reset"]
+
+    events.clear()
+    graphs.max_shapes = 1
+    graphs.entries[("evicted",)] = [(_FakeGraph(), None, None, _FakeStream())]  # type: ignore[list-item]
+    graphs._capture = lambda _z: (_FakeGraph(), None, None, _FakeStream())  # type: ignore[method-assign]
+    graphs._replicas(torch.zeros(1), 1)
+    assert ("evicted",) not in graphs.entries
+    assert events == ["sync", "reset"]
+
+    vae._decode_graphs = image_vae._TileGraphs(vae._decode_tile, autocast_dtype=torch.bfloat16)
+    dangling_graphs = vae._decode_graphs
+    vae_ref = weakref.ref(vae)
+    was_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        del vae
+        assert vae_ref() is None
+    finally:
+        if was_enabled:
+            gc.enable()
+
+    with pytest.raises(RuntimeError, match="collected"):
+        _ = dangling_graphs.fn
 
 
 def test_vae_rejects_non_image_configs():
