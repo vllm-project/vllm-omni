@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import torch
 import torch.distributed as dist
-import torch_npu
 
 from vllm_omni.diffusion.layers.mhc import (
     _FAILED_MHC_KERNELS,
@@ -16,12 +15,18 @@ from vllm_omni.diffusion.layers.mhc import (
     _mhc_kernel_key,
     sinkhorn_knopp,
 )
+from vllm_omni.platforms import current_omni_platform
 
 from ...common_layers import MHCFusedPre, MHCTensorTuple, env_flag, sinkhorn_epsilon_supported
 from ...sinkhorn_check import sinkhorn_result_usable
 from ..native.mhc import MHCHandler as NativeMHCHandler
 
-HAS_ADD_RMS_NORM_CAST = hasattr(torch_npu, "npu_add_rms_norm_cast")
+if current_omni_platform.is_npu():
+    import torch_npu
+
+    HAS_ADD_RMS_NORM_CAST = hasattr(torch_npu, "npu_add_rms_norm_cast")
+else:
+    HAS_ADD_RMS_NORM_CAST = False
 
 
 def is_contiguous_nd(tensor: torch.Tensor) -> bool:
