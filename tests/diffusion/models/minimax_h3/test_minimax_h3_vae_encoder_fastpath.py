@@ -19,6 +19,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from vllm_omni.diffusion.models.minimax_h3 import vae as vae_module
 from vllm_omni.diffusion.models.minimax_h3 import vae_encoder_fastpath as fastpath
 from vllm_omni.diffusion.models.minimax_h3 import vae_encoder_gn_triton as gn_triton
 from vllm_omni.diffusion.models.minimax_h3.vae import _VAE_ENCODE_STACK_TILES, MiniMaxH3VideoVAE
@@ -234,7 +235,8 @@ def test_triton_groupnorm_support_check():
 class _TileModel:
     def __init__(self):
         self.stack_tiling = False
-        self.calls = []
+        self.calls: list = []
+        self.encoder: nn.Module | None = None
 
     def _run_tile_tasks(self, tiles, tile_indices, forward_fn, stack_tiling, cls_agg=None):
         self.calls.append((list(tile_indices), stack_tiling))
@@ -245,12 +247,44 @@ def _fake_vae(model):
     return SimpleNamespace(model=model, _encoder_fastpath=True, _encode_bf16=False)
 
 
+def _fake_device_memory(monkeypatch, free, reserved=0, allocated=0):
+    memory = SimpleNamespace(
+        mem_get_info=lambda device: (free, 1 << 40),
+        memory_reserved=lambda device: reserved,
+        memory_allocated=lambda device: allocated,
+    )
+    monkeypatch.setattr(vae_module.torch, "get_device_module", lambda device: memory)
+
+
+@pytest.mark.parametrize(
+    "free, reserved, allocated, expected",
+    [
+        (1 << 40, 0, 0, _VAE_ENCODE_STACK_TILES),
+        (10 * 8 * 8 * vae_module._VAE_ENCODE_STACK_BYTES_PER_PIXEL, 0, 0, 5),
+        (0, 6 * 8 * 8 * vae_module._VAE_ENCODE_STACK_BYTES_PER_PIXEL, 0, 3),
+        (0, 0, 0, 1),
+    ],
+)
+def test_encode_stack_size_is_bounded_by_free_memory(monkeypatch, free, reserved, allocated, expected):
+    _fake_device_memory(monkeypatch, free, reserved, allocated)
+    assert vae_module._encode_stack_size(torch.device("xpu"), torch.zeros(1, 3, 1, 8, 8)) == expected
+
+
+def test_encode_stack_size_without_memory_query_is_one(monkeypatch):
+    def no_module(device):
+        raise RuntimeError("no device module")
+
+    monkeypatch.setattr(vae_module.torch, "get_device_module", no_module)
+    assert vae_module._encode_stack_size(torch.device("xpu"), torch.zeros(1, 3, 1, 8, 8)) == 1
+
+
 @pytest.mark.parametrize("frames, expected", [(1, "stacked"), (5, "single")])
-def test_fast_encode_options_stacks_single_frame_tiles(frames, expected):
+def test_fast_encode_options_stacks_single_frame_tiles(monkeypatch, frames, expected):
+    _fake_device_memory(monkeypatch, 1 << 40)
     model = _TileModel()
     tiles = [torch.zeros(1, 3, frames, 8, 8) for _ in range(2 * _VAE_ENCODE_STACK_TILES + 3)]
     indices = list(range(len(tiles)))
-    with MiniMaxH3VideoVAE._fast_encode_options(_fake_vae(model), torch.device("cuda")):
+    with MiniMaxH3VideoVAE._fast_encode_options(_fake_vae(model), torch.device("xpu")):
         assert model.stack_tiling
         out = model._run_tile_tasks(tiles, indices, lambda t: t, False)
     assert len(out) == len(tiles)
@@ -265,7 +299,7 @@ def test_fast_encode_options_stacks_single_frame_tiles(frames, expected):
 def test_fast_encode_options_restores_on_error_and_skips_other_devices():
     model = _TileModel()
     with pytest.raises(RuntimeError):
-        with MiniMaxH3VideoVAE._fast_encode_options(_fake_vae(model), torch.device("cuda")):
+        with MiniMaxH3VideoVAE._fast_encode_options(_fake_vae(model), torch.device("xpu")):
             raise RuntimeError
     assert not model.stack_tiling and "_run_tile_tasks" not in model.__dict__
     with MiniMaxH3VideoVAE._fast_encode_options(_fake_vae(model), torch.device("cpu")):
@@ -285,7 +319,7 @@ def test_fast_encode_options_releases_cached_weights(fail):
     model = _TileModel()
     model.encoder = fast
     try:
-        with MiniMaxH3VideoVAE._fast_encode_options(_fake_vae(model), torch.device("cuda")):
+        with MiniMaxH3VideoVAE._fast_encode_options(_fake_vae(model), torch.device("xpu")):
             with torch.inference_mode():
                 fast(torch.randn(1, 3, 1, 32, 32))
                 with torch.autocast("cpu", dtype=torch.bfloat16):

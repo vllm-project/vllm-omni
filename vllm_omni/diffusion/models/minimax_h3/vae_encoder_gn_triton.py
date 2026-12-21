@@ -1,27 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Fused GroupNorm -> SiLU for the MiniMax H3 video VAE encoder (Triton).
-
-``fused_group_norm_silu(x, norm, out, per_frame)`` writes
-``silu(group_norm(x))`` into ``out`` (any strided (B, C, D, H, W) view, e.g.
-the interior of a padded conv input buffer), reading ``x`` twice and writing
-once. The checkpoint path does permute -> GroupNorm -> permute -> SiLU -> pad,
-which is ~6 full passes.
-
-``per_frame=True`` is ``TemporalIsolatedSpatialParallelGroupNorm`` (statistics
-per frame and group), ``False`` the plain GroupNorm over (C/G, D, H, W).
-
-Both kernels tile [CC channels x BLOCK_HW pixels] of one frame. The tile shape
-follows the layout: few channels by many pixels for channels-first, many
-channels by few pixels for channels-last, so each tile row is contiguous. The
-stats kernel stores per-channel partial sum / sum of squares (fp32). Torch
-reduces them to group (and frame) statistics, which is a tiny tensor. The
-apply kernel then does normalise + affine + SiLU and stores in ``out``'s dtype.
-
-Numerics: fp32 accumulation like the reference, but a different summation
-order and E[x^2] - E[x]^2 variance, so results are close to the reference
-but not bitwise identical.
-"""
+"""Fused GroupNorm + SiLU (+ spatial pad) for the MiniMax H3 video VAE encoder fast path (Triton)."""
 
 from __future__ import annotations
 
@@ -40,7 +19,6 @@ def available() -> bool:
 
 
 def supports(x: torch.Tensor, norm: nn.GroupNorm) -> bool:
-    """Whether ``fused_group_norm_silu`` takes this input: Triton present, 5D, power-of-two channels per group."""
     if not _HAVE_TRITON or x.dim() != 5 or x.shape[1] % norm.num_groups:
         return False
     cpg = x.shape[1] // norm.num_groups
@@ -53,6 +31,7 @@ if _HAVE_TRITON:
     def _gn_partial_kernel(
         x_ptr,
         part_ptr,
+        pivot_ptr,
         n_ch,
         width,
         n_hw,
@@ -64,6 +43,8 @@ if _HAVE_TRITON:
         s_w,
         cc: tl.constexpr,
         block_hw: tl.constexpr,
+        cpg: tl.constexpr,
+        per_frame: tl.constexpr,
     ):
         d = tl.program_id(0)
         cb = tl.program_id(1)
@@ -72,6 +53,12 @@ if _HAVE_TRITON:
         cmask = c < n_ch
         base = x_ptr + d.to(tl.int64) * s_d
         c_off = c.to(tl.int64) * s_c
+        # Sums are taken around the group's first value, so the variance does not cancel for large means.
+        pivot_off = ((c // cpg) * cpg).to(tl.int64) * s_c
+        if per_frame:
+            pivot_off += d.to(tl.int64) * s_d
+        pivot = tl.load(x_ptr + pivot_off, mask=cmask, other=0.0).to(tl.float32)
+        tl.store(pivot_ptr + d * n_ch + c, pivot, mask=cmask & (sp == 0))
         hw_start = sp * chunk
         hw_end = tl.minimum(hw_start + chunk, n_hw)
         acc = tl.zeros([cc, block_hw], dtype=tl.float32)
@@ -82,7 +69,9 @@ if _HAVE_TRITON:
             h = hw // width
             w = hw - h * width
             off = c_off[:, None] + (h.to(tl.int64) * s_h + w.to(tl.int64) * s_w)[None, :]
-            v = tl.load(base + off, mask=cmask[:, None] & hmask[None, :], other=0.0).to(tl.float32)
+            m = cmask[:, None] & hmask[None, :]
+            v = tl.load(base + off, mask=m, other=0.0).to(tl.float32)
+            v = tl.where(m, v - pivot[:, None], 0.0)
             acc += v
             acc2 += v * v
         s1 = tl.sum(acc, axis=1)
@@ -117,8 +106,6 @@ if _HAVE_TRITON:
         block_hw: tl.constexpr,
         reflect: tl.constexpr,
     ):
-        """Writes every pixel of the (optionally spatially padded) output frame: border pixels read their
-        reflected source pixel (``reflect``) or are zero, which is F.pad of the SiLU output."""
         d = tl.program_id(0)
         cb = tl.program_id(1)
         sp = tl.program_id(2)
@@ -162,6 +149,7 @@ if _HAVE_TRITON:
     @triton.jit
     def _gn_finalize_kernel(
         part_ptr,
+        pivot_ptr,
         gamma_ptr,
         beta_ptr,
         scale_ptr,
@@ -177,7 +165,6 @@ if _HAVE_TRITON:
         has_gamma: tl.constexpr,
         has_beta: tl.constexpr,
     ):
-        """part [D, C, n_split, 2] -> scale/shift [D, C] for one (frame, group), or one group if not per_frame."""
         d = tl.program_id(0)
         g = tl.program_id(1)
         c = g * cpg + tl.arange(0, cpg)
@@ -195,8 +182,9 @@ if _HAVE_TRITON:
                 off = ((dd * n_ch + c)[:, None] * n_split + (s0 + sp)[None, :]) * 2
                 s1 += tl.load(part_ptr + off, mask=m[None, :], other=0.0)
                 s2 += tl.load(part_ptr + off + 1, mask=m[None, :], other=0.0)
-        mean = tl.sum(tl.sum(s1, axis=1), axis=0) * inv_count
-        var = tl.maximum(tl.sum(tl.sum(s2, axis=1), axis=0) * inv_count - mean * mean, 0.0)
+        shifted_mean = tl.sum(tl.sum(s1, axis=1), axis=0) * inv_count
+        var = tl.maximum(tl.sum(tl.sum(s2, axis=1), axis=0) * inv_count - shifted_mean * shifted_mean, 0.0)
+        mean = tl.load(pivot_ptr + d_lo * n_ch + g * cpg) + shifted_mean
         rstd = 1.0 / tl.sqrt(var + eps)
         scale = tl.zeros([cpg], dtype=tl.float32) + rstd
         if has_gamma:
@@ -210,7 +198,6 @@ if _HAVE_TRITON:
 
 
 def _tiling(x: torch.Tensor) -> tuple[int, int, int]:
-    """(channels per tile, pixels per tile, warps), tuned on Intel XPU for the H3 encoder shapes."""
     channels, hw = x.shape[1], x.shape[3] * x.shape[4]
     if x.stride(1) == 1:
         if hw >= 4096 and channels >= 128:
@@ -222,7 +209,6 @@ def _tiling(x: torch.Tensor) -> tuple[int, int, int]:
 
 
 def _grid(depth: int, channels: int, hw: int, cc: int, block_hw: int) -> tuple[int, int]:
-    """(chunk, n_split): pixels per program and programs per (frame, channel block)."""
     base = depth * triton.cdiv(channels, cc)
     n_split = max(1, min(triton.cdiv(hw, block_hw), triton.cdiv(_TARGET_PROGRAMS, base)))
     chunk = triton.cdiv(triton.cdiv(hw, n_split), block_hw) * block_hw
@@ -238,10 +224,7 @@ def fused_group_norm_silu(
     pads: tuple[int, int, int, int] = (0, 0, 0, 0),
     reflect: bool = False,
 ) -> None:
-    """``out.copy_(F.pad(silu(group_norm(x)), pads, "reflect" if reflect else "constant"))``.
-
-    ``pads`` = (left, right, top, bottom) on H/W; group statistics per frame if ``per_frame``.
-    """
+    """``out.copy_(F.pad(silu(group_norm(x)), pads, "reflect" if reflect else "constant"))``, pads = (l, r, t, b)."""
     left, right, top, bottom = pads
     expect = (*x.shape[:3], x.shape[3] + top + bottom, x.shape[4] + left + right)
     if tuple(out.shape) != expect:
@@ -287,15 +270,28 @@ def _fused(
     for b in range(batch):
         xb, ob = x[b], out[b]
         n_part = depth * channels * n_split * 2
-        work = torch.empty(n_part + 2 * depth * channels, dtype=torch.float32, device=x.device)
+        work = torch.empty(n_part + 3 * depth * channels, dtype=torch.float32, device=x.device)
         part = work[:n_part]
-        scale = work[n_part : n_part + depth * channels]
-        shift = work[n_part + depth * channels :]
+        scale, shift, pivot = work[n_part:].view(3, depth * channels).unbind(0)
         _gn_partial_kernel[grid](
-            xb, part, channels, width, hw, chunk, n_split, *xb.stride(), cc=cc, block_hw=block_hw, num_warps=warps
+            xb,
+            part,
+            pivot,
+            channels,
+            width,
+            hw,
+            chunk,
+            n_split,
+            *xb.stride(),
+            cc=cc,
+            block_hw=block_hw,
+            cpg=cpg,
+            per_frame=per_frame,
+            num_warps=warps,
         )
         _gn_finalize_kernel[(depth if per_frame else 1, groups)](
             part,
+            pivot,
             part if norm.weight is None else norm.weight,
             part if norm.bias is None else norm.bias,
             scale,

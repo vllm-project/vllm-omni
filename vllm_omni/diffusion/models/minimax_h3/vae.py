@@ -53,6 +53,9 @@ _VAE_ENCODER_FUSION_ENV = "VLLM_OMNI_H3_VAE_ENCODER_FUSION"
 _VAE_ENCODE_FASTPATH_DEVICES = ("xpu",)
 _VAE_ENCODE_BF16_ENV = "VLLM_OMNI_H3_VAE_ENCODE_BF16"
 _VAE_ENCODE_STACK_TILES = 39
+# Peak encoder memory added per stacked single-frame tile pixel (FP32 Ref2VA encoder on B70: ~1.55 KB).
+_VAE_ENCODE_STACK_BYTES_PER_PIXEL = 1600
+_VAE_ENCODE_STACK_FREE_FRACTION = 0.5
 
 
 logger = init_logger(__name__)
@@ -84,6 +87,18 @@ def _minimax_h3_keyframe_encode_context(
         allow_tf32=allow_tf32,
     ):
         yield
+
+
+def _encode_stack_size(device: torch.device, tile: torch.Tensor) -> int:
+    """Single-frame tiles per encoder call that fit in half the device's free memory, at most the tile cap."""
+    try:
+        device_module = torch.get_device_module(device)
+        free, _ = device_module.mem_get_info(device)
+        free += device_module.memory_reserved(device) - device_module.memory_allocated(device)
+    except Exception:
+        return 1
+    per_tile = _VAE_ENCODE_STACK_BYTES_PER_PIXEL * int(tile.shape[-2]) * int(tile.shape[-1])
+    return max(1, min(_VAE_ENCODE_STACK_TILES, int(free * _VAE_ENCODE_STACK_FREE_FRACTION) // max(1, per_tile)))
 
 
 def _encode_bf16_enabled() -> bool:
@@ -1008,13 +1023,7 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
 
     @contextmanager
     def _fast_encode_options(self, device: torch.device) -> Iterator[None]:
-        """Encode-call settings for the encoder fast path.
-
-        Stacks single-frame spatial tiles (up to ``_VAE_ENCODE_STACK_TILES`` per encoder call; multi-frame clips
-        stay one tile per call) and, with ``VLLM_OMNI_H3_VAE_ENCODE_BF16=1``, runs the encode under bf16
-        autocast. Wraps only ``model.encode_images`` / ``model.encode_videos`` and restores every checkpoint
-        attribute it touches.
-        """
+        """Stack single-frame tiles (bounded by free memory) and apply the bf16 opt-in around one encode call."""
         if device.type not in _VAE_ENCODE_FASTPATH_DEVICES or not getattr(self, "_encoder_fastpath", False):
             yield
             return
@@ -1022,7 +1031,6 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
         saved_stack = getattr(model, "stack_tiling", False)
         saved_runner = model.__dict__.get("_run_tile_tasks")
         run_tile_tasks = getattr(model, "_run_tile_tasks", None)
-        cap = _VAE_ENCODE_STACK_TILES
         try:
             if callable(run_tile_tasks):
 
@@ -1030,6 +1038,7 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
                     same = len({tuple(tiles[i].shape) for i in tile_indices}) == 1
                     if not tile_indices or not same or tiles[tile_indices[0]].shape[2] != 1:
                         return run_tile_tasks(tiles, tile_indices, forward_fn, False, cls_agg)
+                    cap = _encode_stack_size(device, tiles[tile_indices[0]])
                     outputs = []
                     for start in range(0, len(tile_indices), cap):
                         outputs.extend(

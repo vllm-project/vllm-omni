@@ -1,27 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""GPU fast path for the MiniMax H3 video VAE encoder (``EncoderFCN3D``, a causal 3D CNN).
-
-The checkpoint's encoder runs channels-first FP32 and, per norm -> SiLU -> conv, makes six full-tensor
-passes (permute, GroupNorm, permute back, SiLU, reflect pad, causal pad), four of which only move bytes.
-The conv library then reorders every channels-first conv input into its preferred layout.
-``install_h3_vae_encoder_fastpath`` rebinds the encoder's forwards to:
-
-* one padded conv input per conv, in channels_last_3d (as are the conv weights), so the convs run channels-last
-  without reorders and the whole encoder stays channels-last;
-* GroupNorm + SiLU as fused Triton kernels (``vae_encoder_gn_triton``) that write the padded buffer, border
-  included (two reads and one write);
-* for single-frame inputs (image references, keyframes): no causal zero frames, only the last temporal tap of
-  each temporal-3 conv (the other taps multiply zeros), i.e. 1/3 of the conv work, exact in real arithmetic;
-* under bf16 autocast (applied by the caller): conv weights cast to bf16 once and cached, instead of
-  autocast's cast on every call.
-
-FP32 numerics: same convolutions on the same values; the fused GroupNorm sums in another order (measured
-max abs 2e-3 on the 2112x2624 image latent, cosine 1.0). Only the single-rank layout is handled
-(``spatial_parallel`` off, causal constant temporal padding, reflect/constant spatial padding, the non-fused
-GroupNorm classes, ``zq is None``); every other call runs the checkpoint's original forward. The module
-structure is validated once and nothing is installed if it does not match.
-"""
+"""Channels-last fast path for the MiniMax H3 video VAE encoder (``EncoderFCN3D``); see the user guide."""
 
 from __future__ import annotations
 
@@ -63,12 +42,7 @@ def _conv_ok(conv: nn.Conv3d) -> bool:
 
 
 def _spatial_pads(conv: nn.Conv3d, extra: tuple[int, int, int, int]) -> tuple[int, int, int, int] | None:
-    """(left, right, top, bottom) of one equivalent pad, or None if not one pad.
-
-    Two successive reflect pads are not one reflect pad of the summed width,
-    so a pre-pad (``Downsample3D``) is only folded in when the conv itself
-    has no spatial padding (true for the checkpoint: ``padding=(1, 0, 0)``).
-    """
+    """(left, right, top, bottom) of one equivalent pad, or None if not one pad."""
     conv_h = conv_w = 0
     if sum(conv.padding) != 0:
         conv_h, conv_w = int(conv.padding[1]), int(conv.padding[2])
@@ -79,12 +53,7 @@ def _spatial_pads(conv: nn.Conv3d, extra: tuple[int, int, int, int]) -> tuple[in
 
 
 def _fill_spatial_border(body: torch.Tensor, h: int, w: int, pads: tuple[int, int, int, int], mode: str) -> None:
-    """Fill the H/W border of ``body`` around its already-written interior.
-
-    ``torch`` reflect padding maps each axis independently, so rows are
-    reflected first (interior columns only) and columns second over the full
-    padded height, which also produces the corners.
-    """
+    """Fill the H/W border of ``body`` around its already-written interior."""
     left, right, top, bottom = pads
     if mode == "constant":
         if top:
@@ -114,12 +83,7 @@ def build_padded_input(
     extra: tuple[int, int, int, int] = (0, 0, 0, 0),
     dtype: torch.dtype | None = None,
 ) -> torch.Tensor | None:
-    """One-allocation equivalent of ``conv._apply_padding(F.pad(src, extra))``.
-
-    ``src`` is any (B, C, D, H, W) view (it may be a permuted, non-contiguous
-    view of a time-major buffer). Returns a contiguous NCDHW tensor, or None
-    when the layout is outside the supported envelope.
-    """
+    """One-allocation equivalent of ``conv._apply_padding(F.pad(src, extra))``."""
     if src.dim() != 5 or not _conv_ok(conv):
         return None
     pads = _spatial_pads(conv, extra)
@@ -184,12 +148,7 @@ def _single_frame(conv: nn.Conv3d, padded: torch.Tensor) -> bool:
 
 
 def _bf16_weights(conv: nn.Conv3d, single: bool) -> tuple[torch.Tensor, torch.Tensor | None]:
-    """(bf16 weight, bf16 bias), cached on the conv.
-
-    The bf16 weight is the autocast cast (round to nearest) of the FP32 one, so the conv sees the same operands
-    as under autocast. ``single`` keeps only the last temporal tap (the one that meets the real frame when the
-    other taps meet causal zeros).
-    """
+    """(bf16 weight, bf16 bias), cached on the conv."""
     w = conv.weight
     key = (w.data_ptr(), None if w.is_inference() else w._version)
     cache = getattr(conv, _BF16_CACHE_ATTR, None)
@@ -217,12 +176,7 @@ def _fp32_single_weight(conv: nn.Conv3d) -> torch.Tensor:
 
 
 def clear_h3_vae_encoder_fastpath_cache(encoder: nn.Module | None) -> None:
-    """Drop the derived conv weights cached by the fast path.
-
-    They are plain attributes, not parameters or buffers, so module offload (``PinnedModuleStager``,
-    ``SequentialOffloadHook``) would leave them on the device. Called when an encode call exits; the cache
-    only needs to live across the tiles of one call.
-    """
+    """Drop the derived conv weights cached by the fast path."""
     if not isinstance(encoder, nn.Module):
         return
     for module in encoder.modules():
@@ -231,8 +185,7 @@ def clear_h3_vae_encoder_fastpath_cache(encoder: nn.Module | None) -> None:
 
 
 def _conv_weights(conv: nn.Conv3d, x: torch.Tensor, single: bool) -> tuple[torch.Tensor, torch.Tensor | None]:
-    """(weight, bias) for a conv call: cached bf16 under bf16 autocast (same rounding as autocast's per-call
-    cast, minus the cast kernels); the last temporal tap if ``single``."""
+    """(weight, bias) for a conv call: cached bf16 under bf16 autocast, the last temporal tap if ``single``."""
     if (
         x.dtype == torch.bfloat16
         and conv.weight.dtype == torch.float32
@@ -295,11 +248,7 @@ def _norm_kind(norm: nn.Module) -> str | None:
 
 
 def _norm_silu_padded(norm: nn.Module, conv: nn.Conv3d, x: torch.Tensor) -> torch.Tensor | None:
-    """``conv._apply_padding(F.silu(norm(x)))`` as one padded conv input.
-
-    Fused (Triton, on GPU): one stats read, one normalise + SiLU + pad pass. Otherwise the checkpoint's own
-    GroupNorm and an in-place SiLU on the same contiguous tensor (exact), then one pad build.
-    """
+    """``conv._apply_padding(F.silu(norm(x)))`` as one padded conv input."""
     kind = _norm_kind(norm)
     if kind is None or x.dim() != 5 or not _conv_ok(conv) or sum(conv.padding) == 0:
         return None
@@ -435,11 +384,7 @@ def _validate_encoder(encoder: nn.Module) -> str | None:
 
 
 def install_h3_vae_encoder_fastpath(encoder: nn.Module | None) -> bool:
-    """Rebind the checkpoint encoder's forwards to the fast path.
-
-    Channels-last, single-frame tap skip, fused GroupNorm + SiLU on GPU. Under bf16 autocast (applied by the
-    caller) the convs use cached bf16 weights.
-    """
+    """Rebind the checkpoint encoder's forwards to the fast path."""
     if encoder is None:
         return False
     if getattr(encoder, _INSTALLED_ATTR, None) is not None:
