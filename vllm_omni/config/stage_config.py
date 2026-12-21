@@ -228,6 +228,25 @@ def normalize_pipeline_cli_overrides(
                     combined = {**options, **(global_options if explicit is None else explicit)}
                     normalized[stage_key] = _normalize_stage_deploy_options(combined, pipeline, stage_id)
     selected_stage_id = normalized.get("stage_id") if normalized.get(SERVE_CLI_SCOPE_KEY) else None
+    startup_merge = normalized.get("lora_application") == "startup-merge"
+    if startup_merge and isinstance(selected_stage_id, int) and selected_stage_id < 0:
+        raise ValueError(
+            "--lora-application startup-merge cannot be used with --stage-id none. "
+            "Use the LoRA flags on the DiT process or configure them in its stage's deploy YAML or --stage-overrides."
+        )
+    startup_lora_stage_id = pipeline.startup_lora_stage_id
+    if startup_merge and startup_lora_stage_id is not None:
+        if isinstance(selected_stage_id, int) and selected_stage_id != startup_lora_stage_id:
+            raise ValueError(
+                f"--lora-application startup-merge is not used by stage {selected_stage_id} of "
+                f"pipeline {pipeline.model_type!r}. Use the LoRA flags on stage {startup_lora_stage_id} "
+                "or configure them in that stage's deploy YAML or --stage-overrides."
+            )
+        for name in ("lora_application", "lora_backend", "lora_path", "lora_scale"):
+            value = normalized.pop(name, None)
+            stage_key = f"stage_{startup_lora_stage_id}_{name}"
+            if value is not None and normalized.get(stage_key) is None:
+                normalized[stage_key] = value
     for source, (stage_id, target) in pipeline.stage_cli_aliases.items():
         invalid_stage_keys = [
             key
@@ -617,6 +636,7 @@ class PipelineConfig:
     stage_cli_aliases: dict[str, tuple[int, str]] = field(default_factory=dict)
     deploy_config_key_aliases: dict[str, str] = field(default_factory=dict)
     stage_deploy_config_key_aliases: dict[int, dict[str, str]] = field(default_factory=dict)
+    startup_lora_stage_id: int | None = None
 
     def __post_init__(self) -> None:
         errors = self.get_validation_errors()
@@ -642,6 +662,10 @@ class PipelineConfig:
         if not self.stages:
             errors.append("Pipeline has no stages defined")
             return errors
+        if self.startup_lora_stage_id is not None:
+            owner = self.get_stage(self.startup_lora_stage_id)
+            if owner is None or owner.execution_type != StageExecutionType.DIFFUSION:
+                errors.append("startup_lora_stage_id must identify a diffusion stage")
         stage_ids = [s.stage_id for s in self.stages]
         if len(stage_ids) != len(set(stage_ids)):
             errors.append("Duplicate stage IDs found")
@@ -763,6 +787,7 @@ class StageDeployConfig:
     lora_backend: str | None = None
     lora_application: str | None = None
     lora_scale: float | None = None
+    enable_moe_lora: bool | None = None
     diffusers_load_kwargs: dict[str, Any] | None = None
     diffusers_call_kwargs: dict[str, Any] | None = None
     diffusion_quantization_config: str | None = None
@@ -1076,6 +1101,7 @@ class DeployConfig:
     pipeline_parallel_size: int | None = None
     custom_voice_dir: str | None = None
     weight_transfer_config: dict[str, Any] | None = None
+    lingbot_explicit_topology: bool = False
 
 
 _STAGE_RESERVED_KEYS = frozenset(
@@ -1405,6 +1431,11 @@ def resolve_deploy_yaml(path: str | Path) -> dict[str, Any]:
     base_path = raw_dict.pop("base_config", None)
     if base_path is None:
         _normalize_deploy_overlay(raw_dict, raw_dict.get("pipeline"))
+        if raw_dict.get("pipeline") == "lingbot_world" and _DEPLOY_DIR not in Path(path).resolve().parents:
+            from vllm_omni.config.lingbot_world import declares_topology
+
+            if declares_topology([raw_dict, *(raw_dict.get("stages") or ())]):
+                raw_dict["lingbot_explicit_topology"] = True
         return raw_dict
 
     # Resolve relative to the overlay file's directory
@@ -1426,6 +1457,11 @@ def resolve_deploy_yaml(path: str | Path) -> dict[str, Any]:
     merged_platforms = _merge_platforms(base_dict.get("platforms"), raw_dict.get("platforms"))
     if merged_platforms is not None:
         merged["platforms"] = merged_platforms
+    if merged.get("pipeline") == "lingbot_world":
+        from vllm_omni.config.lingbot_world import declares_topology
+
+        if declares_topology([raw_dict, *(raw_dict.get("stages") or ())]):
+            merged["lingbot_explicit_topology"] = True
 
     return merged
 
@@ -1467,6 +1503,7 @@ def load_deploy_config(path: str | Path) -> DeployConfig:
         "stages": stages,
         "platforms": raw_dict.get("platforms", None),
         "pipeline": raw_dict.get("pipeline", None),
+        "lingbot_explicit_topology": bool(raw_dict.get("lingbot_explicit_topology", False)),
     }
     # Pipeline-wide engine settings: only set if explicitly present in YAML
     # so the DeployConfig dataclass defaults take effect otherwise.
@@ -1593,6 +1630,9 @@ def _resolve_platform_engine_defaults(shared: dict, overrides: dict) -> dict:
 def _apply_platform_overrides(
     deploy: DeployConfig,
     platform: str | None = None,
+    *,
+    cli_overrides: dict[str, Any] | None = None,
+    allow_auto_lingbot_profile: bool = True,
 ) -> DeployConfig:
     """Merge platform-specific overrides into deploy config."""
     if platform is None:
@@ -1619,13 +1659,32 @@ def _apply_platform_overrides(
     if platform_section is not None and "model_runner" in platform_section:
         _warn_retired_model_runner(f"platforms.{platform}")
     platform_stages = platform_section.get("stages", []) if platform_section else []
+    lingbot_profile_start = len(platform_stages)
+    if deploy.pipeline == "lingbot_world" and deploy.platforms:
+        from vllm_omni.config.lingbot_world import declares_topology, rejects_fast_path, select_profile
+
+        stage_0_overrides = [_extract_platform_overrides(ps).overrides for ps in platform_stages if ps["stage_id"] == 0]
+        allow_auto = allow_auto_lingbot_profile and not (
+            deploy.lingbot_explicit_topology
+            or declares_topology(platform_stages)
+            or rejects_fast_path(deploy, stage_0_overrides, cli_overrides, platform)
+        )
+        platform_stages = [
+            *platform_stages,
+            *select_profile(deploy.platforms, platform, cli_overrides, allow_auto=allow_auto),
+        ]
     base_by_id = {s.stage_id: s for s in deploy.stages}
 
-    for ps in platform_stages:
+    for index, ps in enumerate(platform_stages):
         base = base_by_id.get(ps["stage_id"])
         if base is None:
             continue
         po = _extract_platform_overrides(ps)
+        if index >= lingbot_profile_start:
+            inherited_model = base.engine_extras.get("model_config")
+            profile_model = po.overrides.get("model_config")
+            if isinstance(inherited_model, dict) and isinstance(profile_model, dict):
+                po.overrides["model_config"] = _get_recursively_merged_dict(inherited_model, profile_model)
         _validate_gpu_memory_utilization_mapping(po.overrides.get("gpu_memory_utilization"), stage_id=base.stage_id)
         resolved_defaults = _resolve_platform_engine_defaults(base.engine_extras, po.overrides)
         if po.devices is not None:
@@ -2061,9 +2120,14 @@ def validate_stage_async_chunk_edges(pipeline: PipelineConfig, deploy: DeployCon
 def merge_pipeline_deploy(
     pipeline: PipelineConfig,
     deploy: DeployConfig,
+    *,
+    cli_overrides: dict[str, Any] | None = None,
+    allow_auto_lingbot_profile: bool = True,
 ) -> list[StageConfig]:
     """Merge pipeline + deploy + platform overrides → list[StageConfig]."""
-    deploy = _apply_platform_overrides(deploy)
+    deploy = _apply_platform_overrides(
+        deploy, cli_overrides=cli_overrides, allow_auto_lingbot_profile=allow_auto_lingbot_profile
+    )
     deploy_by_id = {s.stage_id: s for s in deploy.stages}
 
     # NOTE: The CLI override is applied to the Deployconfig for async chunk prior
