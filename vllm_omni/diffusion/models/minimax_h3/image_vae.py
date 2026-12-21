@@ -245,9 +245,22 @@ class _TransformerBlock(nn.Module):
         self.ff = _FeedForward(dim)
         self.scale2 = nn.Parameter(torch.zeros(dim))
 
+    @staticmethod
+    def _scaled_residual(x: torch.Tensor, branch: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
+        if (
+            not torch.is_grad_enabled()
+            and not torch.compiler.is_compiling()
+            and branch.is_contiguous()
+            and branch.shape == x.shape
+            and branch.dtype == x.dtype == scale.dtype
+            and branch.untyped_storage().data_ptr() != x.untyped_storage().data_ptr()
+        ):
+            return branch.mul_(scale).add_(x)
+        return x + branch * scale
+
     def forward(self, x: torch.Tensor, rope: tuple[torch.Tensor, torch.Tensor]) -> torch.Tensor:
-        x = x + self.attn(_fp32_norm(self.norm1, x), rope) * self.scale1
-        return x + self.ff(_fp32_norm(self.norm2, x)) * self.scale2
+        x = self._scaled_residual(x, self.attn(_fp32_norm(self.norm1, x), rope), self.scale1)
+        return self._scaled_residual(x, self.ff(_fp32_norm(self.norm2, x)), self.scale2)
 
 
 class _ViT2dDecoder(nn.Module):
@@ -583,7 +596,12 @@ class MiniMaxH3ImageVAE(nn.Module):
             else:
                 decoded = decode_tile(raw)
             decoded = decoded.squeeze(2)
-            pixels = decoded * self.pixel_std.to(decoded.dtype) + self.pixel_mean.to(decoded.dtype)
+            pixel_std = self.pixel_std.to(decoded.dtype)
+            pixel_mean = self.pixel_mean.to(decoded.dtype)
+            if decoded.is_contiguous():
+                pixels = decoded.mul_(pixel_std).add_(pixel_mean)
+            else:
+                pixels = decoded * pixel_std + pixel_mean
         return pixels.float().clamp_(0, 1)
 
 
