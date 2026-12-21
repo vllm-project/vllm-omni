@@ -110,6 +110,17 @@ the first frame accompanies the 1000 ms reservation, then each subsequent
 1000 ms reservation. MiniCPM-o supplies the first mel window's padding inside
 Stage 0; clients do not delay the first camera frame to 1030 ms.
 
+With `extra_body.unit_receipts=true`, Omni-DuplexEval keeps the default
+clock and commit path. Each client audio unit is timed from the send that
+completes its input to delivery of `input_audio_buffer.unit_done`. The final
+partial unit becomes ready when the commit and last packet have both been
+sent. Server-generated continuation units consume no client audio.
+
+The replay sends fixed-size packets except for the tail. With 80 ms
+packets and one-second model units, packets 13 and 25 complete the first
+two units. Count the clip before reserving the commit residual or sending
+drain padding. A missing completion counts as a miss.
+
 With `extra_body.clock=input`, Omni-DuplexEval sends one padded audio unit
 per append. The client times each unit from send completion to its processed
 receipt. Missing and late units count against the clip's expected unit count.

@@ -92,6 +92,102 @@ def seed_summary(state, text):
     state.summary_node_id = node.node_id
 
 
+@pytest.mark.parametrize("policy", ["incremental", "bounded_recent"])
+@pytest.mark.parametrize("deleted", ["earlier", "question"])
+@pytest.mark.parametrize("owned", [False, True])
+def test_tool_source_survives_history_renumbering(policy, deleted, owned):
+    plugin = Qwen3OmniDuplexPlugin(lambda *args: "")
+    owner = plugin._history_runtime = runtime(policy)
+    config = DuplexSessionConfig(model="test")
+    session = DuplexEngineSession(session_id="tool-source", config=config)
+    session.register_history_item("earlier", {"role": "user", "content": "Earlier"})
+    session.register_history_item("question", {"role": "user", "content": "Taipei"})
+    length, source = session.tool_history_anchor()
+    pending = plugin.note_published_function_call({}, call_id="a", history_len=length, source_id=source)
+    session.register_history_item("next", {"role": "user", "content": "Tokyo"})
+    session.delete_history_item(deleted)
+    session.register_history_item(deleted, {"role": "user", "content": "Paris"})
+    active = plugin.runtime_config_for_function_output(
+        config,
+        pending,
+        {"call_id": "a", "name": "weather", "arguments": "{}", "output": "sun"},
+        history_len=len(session.history),
+    )
+    if owned:
+        turn = active.pop("qwen_tool_turns")[0]
+        active["qwen_tool_turns_inflight"] = [dict(turn, response_id="old")]
+    state = plugin.create_session_state().history_policy_state
+    sync_history(state, list(session.history), session=session)
+    prompt = owner.build_foreground(owner.foreground(state, {}), active, 32)
+    messages = json.loads(prompt["prompt"])
+    inflight = prompt["_qwen_tool_turns_inflight"]
+    if deleted == "earlier":
+        assert messages[0]["content"][0]["text"] == "Taipei"
+        assert messages[1]["tool_calls"][0]["id"] == "a"
+        assert messages[2]["content"] == "sun"
+        assert messages[3]["content"][0]["text"] == "Tokyo"
+        assert len(inflight) == 1
+    else:
+        assert [m["content"][0]["text"] for m in messages] == ["Earlier", "Tokyo", "Paris"]
+        assert [turn.get("response_id") for turn in inflight] == (["old"] if owned else [])
+
+
+@pytest.mark.parametrize("policy", ["incremental", "bounded_recent"])
+@pytest.mark.parametrize("clipped,late", [(False, False), (True, False), (True, True)])
+def test_active_tool_history_order(policy, clipped, late):
+    from vllm_omni.model_executor.models.qwen3_omni.duplex.plugin import _tool_turn
+
+    plugin = Qwen3OmniDuplexPlugin(lambda *args: "")
+    owner = plugin._history_runtime = runtime(policy)
+    history = [{"role": "user", "content": "Taipei"}]
+    if clipped:
+        history.append({"role": "assistant", "content": "x" * 4096})
+        owner.max_model_len = 512
+    history.append({"role": "user", "content": "Tokyo"})
+    state = plugin.create_session_state().history_policy_state
+    sync_history(state, history)
+    context = owner.foreground(state, {})
+    assert len(context.groups) == (2 if clipped else 1)
+    first = _tool_turn(1, "a", "weather", "{}", "sun")
+    if not late:
+        first["response_id"] = "first"
+    second = _tool_turn(len(history), "b", "weather", "{}", "rain")
+    config = {
+        "qwen_tool_turns_inflight": [] if late else [first],
+        "qwen_tool_turns": [first, second] if late else [second],
+        "initial_user_text": "last",
+    }
+    prompt = plugin.plan_append(
+        request_id="test",
+        fence=None,
+        session_config={HISTORY_PROMPT: context},
+        runtime_config=config,
+        seq=1,
+        turn_seq=1,
+        payload={"type": "conversation"},
+        final=True,
+        sampling_params=Mock(max_tokens=32),
+    ).prompt
+    rendered = json.loads(prompt["prompt"])
+    assert [m["role"] for m in rendered] == ["user", "assistant", "tool"] * (1 if clipped else 2) + ["user"]
+    assert rendered[-1]["content"] == "last"
+    assert rendered[-2]["content"] == "rain"
+    if not clipped:
+        assert rendered[2]["content"] == "sun"
+    assert "_src" not in prompt["prompt"]
+    patch = plugin.runtime_patch_for_submitted_prompt(prompt)
+    submitted = plugin.reconcile_submitted_runtime(config, patch) or patch
+    assert not submitted.get("qwen_tool_turns")
+    assert submitted["qwen_tool_turns_inflight"] == ([second] if late else [first, second])
+    bound = plugin.bind_inflight_response(submitted, response_id="second")
+    if late:
+        settled = plugin.runtime_config_after_response(bound, committed=True, response_id="second")
+        assert [turn["messages"] for turn in settled["qwen_completed_tools"]] == [second["messages"]]
+        return
+    settled = plugin.runtime_config_after_response(bound, committed=True, response_id="first")
+    assert settled["qwen_tool_turns_inflight"] == [dict(second, response_id="second")]
+
+
 def text_history(n=20):
     return [{"role": "user" if i % 2 == 0 else "assistant", "content": f"message {i}"} for i in range(n)]
 
@@ -407,13 +503,12 @@ def test_media_pool_deduplicates_bindings_and_enforces_single_item_limit():
     assert state.audio_bytes <= 1500
 
 
-def test_policy_accepts_images_but_rejects_tools_and_video_files():
+def test_policy_accepts_images_and_tools_but_rejects_video_files():
     plugin = Qwen3OmniDuplexPlugin(lambda *args: "")
     assert plugin.capabilities(max_sessions=1).supports_image_input
     plugin.configure_server(DuplexSessionRuntimeConfig(model_custom_options={"history_policy": "incremental"}))
     assert plugin.capabilities(max_sessions=1).supports_image_input
-    with pytest.raises(DuplexRuntimeConfigError, match="tools"):
-        plugin.validate_client_extra_body({"realtime_tools": [{"name": "refund"}]})
+    plugin.validate_client_extra_body({"realtime_tools": [{"name": "refund"}]})
     with pytest.raises(DuplexRuntimeConfigError, match="video frames"):
         plugin._history_runtime.validate_history([{"role": "user", "content": [{"type": "video_url"}]}])
 
