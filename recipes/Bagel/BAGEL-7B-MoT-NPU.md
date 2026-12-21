@@ -154,36 +154,36 @@ Select explicitly for benchmarking or reproducibility:
 export DIFFUSION_ATTENTION_BACKEND=TORCH_SDPA   # or FLASH_ATTN
 ```
 
-Both backends agree closely: on 1024x1024 / 10 steps / seed 42 the two outputs
-have MAE 0.47/255 and a full-image correlation of 0.9999.
+Both backends agree: on 1024x1024 / 10 steps / seed 42 the two outputs are
+byte-identical (MAE 0/255, full-image correlation 1.0000).
 
 ## Benchmarks (Atlas 800I A2, 1x 910B3)
 
 Offline generation wall time, batch size 1; model load is ~27.5 GiB and ~16 s.
-Single-stage topology, BF16, verified on the 0.30.0 pins above. The timing column
-is the examples' `Total generation time`, i.e. the wall time of the
+Single-stage topology, BF16, verified on the 0.30.0 pins above (measured
+2026-12-21). The timing column is the examples' `Total generation time`, i.e. the wall time of the
 `omni.generate()` call **excluding** model load and PNG writing; it is not a
 denoise-only measurement. Peak HBM is the maximum device memory reported by
 `npu-smi info` sampled during the run; the `—` entry (I2I peak HBM) was not
 measured. Runs are reproducible with the commands and `--seed` above; sample
-outputs and raw run records are linked in the PR conversation rather than
-committed here.
+outputs and raw run records are available in the
+[evidence branch](https://github.com/hereisaway/vllm-omni/tree/a24f5399869dbe6d1383e1f2769bd48d12cd315c/evidence/bagel-7b-mot-ascend-npu).
 
 | Task | Resolution | Steps | Backend | Offline gen. wall time | s/step | Peak HBM |
 | --- | --- | --- | --- | --- | --- | --- |
-| T2I | 512x512 | 4 | SDPA | 1.13 s | 0.28 | 30.1 GB |
-| T2I | 1024x1024 | 10 | SDPA | 9.32 s | 0.93 | 32.4 GB |
-| T2I | 1024x1024 | 10 | FLASH_ATTN | 8.98 s | 0.90 | 32.4 GB |
-| T2I | 1024x1024 | 50 | SDPA | 55.7 s | 1.11 | 32.4 GB |
-| I2I | 512x512 | 10 | SDPA | 9.87 s | 0.99 | — |
+| T2I | 512x512 | 4 | SDPA | 1.22 s | 0.31 | 30.1 GB |
+| T2I | 1024x1024 | 10 | SDPA | 10.90 s | 1.09 | 32.4 GB |
+| T2I | 1024x1024 | 10 | FLASH_ATTN | 10.65 s | 1.06 | 32.4 GB |
+| T2I | 1024x1024 | 50 | SDPA | 54.88 s | 1.10 | 32.4 GB |
+| I2I | 512x512 | 10 | SDPA | 7.13 s | 0.71 | — |
 
 ## Verification
 
 - Weight loading keeps 1467/1467 tensors (no shape mismatch).
 - Two runs with the same `--seed` produce byte-identical images (sha256 match).
-- `TORCH_SDPA` and `FLASH_ATTN` outputs match within attention-kernel noise
-  (MAE 0.47/255, correlation 0.9999, computed by a pixel-wise comparison of the
-  two output PNGs generated with the same seed).
+- `TORCH_SDPA` and `FLASH_ATTN` outputs are byte-identical on the verified
+  stack (MAE 0/255, correlation 1.0000, computed by a pixel-wise comparison of
+  the two output PNGs generated with the same seed).
 - Generated images contain no NaN/Inf and have expected size and value range.
 
 ## Known limitations
