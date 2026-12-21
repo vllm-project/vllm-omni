@@ -131,13 +131,18 @@ class MageVLDuplexAdapter(DuplexAdapter):
         async for chunk in _iter_generate_result(self._generate(session, windows, query, gate)):
             yield _as_output_chunk(chunk, self._output_modality)
 
-    async def on_barge_in(self, session: DuplexSession) -> None:
+    async def on_barge_in(self, session: DuplexSession, *, replacement: bool = True) -> None:
         state = self._state_for(session)
-        # The runtime delivers the interrupting input to on_input() before it
-        # cancels the in-flight response here, so pending_query carries the
-        # user's new question for the replacing response — keep it. Only the
-        # gate state is cleared: a queued decision describes the stale video
-        # windows of the cancelled response.
+        # A replacing barge-in follows on_input() in the runtime loop, so
+        # pending_query carries the user's new question for the replacing
+        # response — keep it. An explicit cancellation schedules no
+        # replacement, so a question that was queued but never answered is
+        # discarded here rather than being generated when the next window
+        # arrives. Only the gate state is cleared in both cases: a queued
+        # decision describes the stale video windows of the cancelled
+        # response.
+        if not replacement:
+            state.pending_query = None
         state.pending_gate = None
         for task in tuple(state.gate_tasks):
             task.cancel()

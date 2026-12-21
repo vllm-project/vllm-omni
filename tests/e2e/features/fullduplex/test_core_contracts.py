@@ -76,7 +76,7 @@ class _TurnAdapter(DuplexAdapter):
     def should_respond(self, session) -> bool:
         return True
 
-    async def on_barge_in(self, session) -> None:
+    async def on_barge_in(self, session, *, replacement: bool = True) -> None:
         self.barge_ins += 1
 
     async def respond(self, session):

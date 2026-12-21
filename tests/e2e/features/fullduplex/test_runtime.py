@@ -48,7 +48,7 @@ class _FakeAdapter:
                 session.barge_in()
             yield OutputChunk("text", c)
 
-    async def on_barge_in(self, session):
+    async def on_barge_in(self, session, *, replacement: bool = True):
         pass
 
     async def on_playback_ack(self, session, cursor):
@@ -92,7 +92,7 @@ class _SlowAdapter:
             await asyncio.sleep(0.02)
             yield OutputChunk("text", c)
 
-    async def on_barge_in(self, session):
+    async def on_barge_in(self, session, *, replacement: bool = True):
         pass
 
     async def on_playback_ack(self, session, cursor):

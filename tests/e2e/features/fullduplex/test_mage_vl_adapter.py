@@ -249,3 +249,46 @@ async def test_mage_vl_barge_in_still_clears_gate_state():
     state.pending_query = "kept question"
     await adapter.on_barge_in(session)
     assert state.pending_query == "kept question"
+
+
+@pytest.mark.asyncio
+async def test_mage_vl_explicit_cancel_discards_queued_question():
+    """RESPONSE_CANCEL (no replacement) discards a text question queued before any window.
+
+    The question is queued with no windows yet, so no response starts; the
+    explicit cancellation drops it, and the window that arrives afterwards
+    (gate silent) must not generate the cancelled question.
+    """
+    queries: list[str | None] = []
+
+    async def generate(session, windows, query, gate_decision):
+        del session, windows, gate_decision
+        queries.append(query)
+        yield "ok"
+
+    async def gate(session, windows):
+        del session, windows
+        return MageVLGateDecision(False)
+
+    adapter = MageVLDuplexAdapter(gate=gate, generate=generate, window_size=1)
+    session = DuplexSession(
+        "mage",
+        DuplexSessionConfig(input_modalities=("video", "text"), output_modalities=("text",), proactive=True),
+    )
+    rt = MageVLDuplexRuntime(session, adapter)
+    out, emit = _collector()
+
+    await rt.run(
+        _feed(
+            [
+                {"type": ev.INPUT_APPEND, "modality": "text", "data": "queued question"},
+                {"type": ev.RESPONSE_CANCEL},
+                {"type": ev.INPUT_APPEND, "modality": "video", "data": {"segment_id": "s0", "frames": ["f0"]}},
+                {"type": ev.CLOSE},
+            ]
+        ),
+        emit,
+    )
+
+    assert queries == []
+    assert [event["type"] for event in out if event["type"] == ev.RESPONSE_DELTA] == []

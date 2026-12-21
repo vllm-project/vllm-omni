@@ -83,7 +83,7 @@ class DuplexRuntime:
         if self._closed:
             return
         async with self._response_lock:
-            await self._barge_in()
+            await self._barge_in(replacement=False)
             await self._cancel(self._response_task)
             self._response_task = None
 
@@ -135,6 +135,6 @@ class DuplexRuntime:
             if self._response_task is asyncio.current_task():
                 self._response_task = None
 
-    async def _barge_in(self) -> None:
+    async def _barge_in(self, *, replacement: bool = True) -> None:
         self.session.barge_in()
-        await self.adapter.on_barge_in(self.session)
+        await self.adapter.on_barge_in(self.session, replacement=replacement)
