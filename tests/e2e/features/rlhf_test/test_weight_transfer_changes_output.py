@@ -244,7 +244,7 @@ async def test_weight_transfer_changes_generation():
 
         # Step 3: Ship perturbed weights -> image2 must differ
         await _transfer_weights(engine, perturbed_tensors, update_id="perturb")
-        assert engine.get_weight_version() == "1"
+        assert await engine.get_weight_version() == "1"
 
         # Direct check that the shipped tensors actually landed in the live
         # parameters (separates "transfer delivered" from "output changed").
@@ -270,7 +270,7 @@ async def test_weight_transfer_changes_generation():
         # (near) image1.
         restored_tensors = [(name, tensor.clone()) for name, tensor in pristine_tensors]
         await _transfer_weights(engine, restored_tensors)
-        assert engine.get_weight_version() == "2"
+        assert await engine.get_weight_version() == "2"
 
         output3 = await _generate_once(
             engine, prompt, request_id=f"restored_{uuid.uuid4().hex[:8]}", sampling_params=sampling_params

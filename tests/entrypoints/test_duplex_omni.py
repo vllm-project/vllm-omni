@@ -10,6 +10,7 @@ import logging
 import threading
 from collections.abc import Callable
 from dataclasses import replace
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -73,6 +74,7 @@ class FakeDuplexEngine(FakeAsyncOmniEngine):
         self.close_error: DuplexSessionError | None = None
         #: The real fence: the overrides under test are the engine's frontend.
         self.duplex_weight_sync_fence = DuplexWeightSyncFence()
+        self.stage_pools[0].stage_vllm_config = SimpleNamespace(weight_transfer_config={"backend": "ipc"})
 
     def _result(self, operation: str, session_id: str, **fields: Any) -> DuplexControlResultMessage:
         return DuplexControlResultMessage(control_id="c", operation=operation, session_id=session_id, ok=True, **fields)

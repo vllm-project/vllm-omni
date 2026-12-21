@@ -94,6 +94,7 @@ class _SubmitRevokedError(Exception):
 CACHE_RESET_TIMEOUT_S = 60.0
 
 WEIGHT_TRANSFER_TIMEOUT_S = 300.0
+WEIGHT_ABORT_TIMEOUT_S = 30.0
 UNNAMED_UPDATE_ID = "__unnamed__"
 
 
@@ -305,7 +306,7 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
     async def _idle_switch(self, *, wake: bool, timer: asyncio.TimerHandle | None = None) -> None:
         started = time.monotonic()
         try:
-            with anyio.fail_after(_idle_control_timeout_s()):
+            async with asyncio.timeout(_idle_control_timeout_s()):
                 self._check_idle_available()
                 if wake:
                     await self.wake_up()
@@ -1001,6 +1002,7 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
                 "Stage-by-stage /v1/run requests are not supported when automatic idle sleep is enabled",
                 status_code=409,
             )
+        self._check_weight_readiness()
         request_id = f"{self._get_unique_request_id(external_request_id)}-{stage_id}"
         req_state = ClientRequestState(request_id, external_request_id=external_request_id)
         try:
@@ -1964,34 +1966,23 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
         )
 
     def _weight_transfer_stage_ids(self) -> list[int]:
-        """Positional stage indices that have weight transfer configured.
-
-        Mirrors the deploy semantics: pipeline-wide ``weight_transfer_config``
-        enables every stage; a stage-level override restricts it to that stage.
-        Stages without the feature must not receive lifecycle RPCs — their
-        workers would reject the methods.
-
-        Stage types expose the resolved config differently:
-        - AR/generation: ``pool.stage_vllm_config`` is an upstream
-          ``VllmConfig`` (its ``weight_transfer_config`` field).
-        - Diffusion (inline): ``pool.stage_client.od_config``.
-        - Diffusion (subprocess): ``pool.stage_client.proc_manager.od_config``.
-        """
+        """Resolve participants from deployment config even when a replica is offline."""
         enabled: list[int] = []
-        for index, pool in enumerate(getattr(self.engine, "stage_pools", [])):
+        configs = getattr(self.engine, "stage_configs", ())
+        for index, pool in enumerate(getattr(self.engine, "stage_pools", ())):
+            stage = configs[index] if index < len(configs) else None
             cfg = getattr(pool, "stage_vllm_config", None)
-            if getattr(cfg, "weight_transfer_config", None) is not None:
-                enabled.append(index)
-                continue
-            diffusion_cfg = getattr(cfg, "diffusion_config", None)
-            if getattr(diffusion_cfg, "weight_transfer_config", None) is not None:
-                enabled.append(index)
-                continue
-            client = getattr(pool, "stage_client", None)
-            od_config = getattr(client, "od_config", None)
-            if od_config is None:
-                od_config = getattr(getattr(client, "proc_manager", None), "od_config", None)
-            if getattr(od_config, "weight_transfer_config", None) is not None:
+            if any(
+                getattr(source, "weight_transfer_config", None) is not None
+                for source in (
+                    stage,
+                    getattr(stage, "diffusion_config", None),
+                    getattr(stage, "engine_args", None),
+                    cfg,
+                    getattr(cfg, "diffusion_config", None),
+                    getattr(getattr(pool, "stage_client", None), "od_config", None),
+                )
+            ):
                 enabled.append(index)
         return enabled
 
@@ -2019,7 +2010,7 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
 
     @cached_property
     def _published_weight_versions(self) -> set[str]:
-        return {self.get_weight_version()}
+        return {self._committed_weight_version()}
 
     @contextmanager
     def _weight_operation(self) -> Iterator[None]:
@@ -2032,6 +2023,8 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
             self._weight_rpc_busy = False
 
     def _weight_transfer_targets(self, stage_ids: list[int]) -> tuple[tuple[int, int, int], ...]:
+        if not stage_ids:
+            raise RuntimeError("No stage has weight transfer enabled. Set weight_transfer_config in the deploy config.")
         targets: list[tuple[int, int, int]] = []
         for stage_id in stage_ids:
             pool = self.engine.stage_pools[stage_id]
@@ -2047,16 +2040,16 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
         abort confirms that the previous weights are still usable.
         """
         stage_ids = self._weight_transfer_stage_ids()
-        if not stage_ids:
-            raise RuntimeError("No stage has weight transfer enabled. Set weight_transfer_config in the deploy config.")
         targets = self._weight_transfer_targets(stage_ids)
         if self._weight_targets and targets != self._weight_targets:
             raise WeightUpdateUnavailableError("Weight transfer replicas changed during the update")
         if self._active_update_id is not None:
             self._weight_targets = targets
 
-        with anyio.fail_after(WEIGHT_TRANSFER_TIMEOUT_S):
-            results = await self.collective_rpc(method=method, args=args, stage_ids=stage_ids)
+        aborting = method == "abort_weight_update"
+        timeout = WEIGHT_ABORT_TIMEOUT_S if aborting else WEIGHT_TRANSFER_TIMEOUT_S
+        with anyio.fail_after(timeout, shield=aborting):
+            results = await self.collective_rpc(method=method, timeout=timeout, args=args, stage_ids=stage_ids)
         if len(results) != len(targets) or self._weight_transfer_targets(stage_ids) != targets:
             raise WeightUpdateUnavailableError("Missing weight transfer replica confirmation")
 
@@ -2066,7 +2059,9 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
             replies = list(_weight_rpc_replies(result))
             counts.append(len(replies))
             for reply in replies:
-                if reply is False and method == "abort_weight_update":
+                if isinstance(reply, dict) and reply.get("supported") is False:
+                    raise WeightUpdateUnavailableError(f"{method} unavailable on a replica: {reply.get('error')}")
+                if reply is False and aborting:
                     raise WeightUpdateConflictError("Worker rejected the weight update ID")
                 if reply is not None and reply is not True:
                     raise RuntimeError(f"{method} failed on a worker: {reply}")
@@ -2084,7 +2079,11 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
                 raise WeightUpdateConflictError("Cannot initialize during a weight update")
             await self._weight_transfer_rpc("init_weight_transfer_engine", (init_info,))
 
-    def get_weight_version(self) -> str:
+    async def get_weight_version(self) -> str:
+        """Return the committed version to the upstream EngineClient API."""
+        return self._committed_weight_version()
+
+    def _committed_weight_version(self) -> str:
         """Return the last committed policy version, even during an update."""
         return str(getattr(self, "_weight_version", "0"))
 
@@ -2099,7 +2098,7 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
 
     def weight_transfer_status(self) -> dict[str, object]:
         return {
-            "weight_version": self.get_weight_version(),
+            "weight_version": self._committed_weight_version(),
             "active_update_id": self._active_update_id,
             "inference_ready": not self._weight_reload_required and self._active_update_id is None,
             "requires_recovery": self._weight_reload_required,
@@ -2118,14 +2117,13 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
 
     async def _abort_stages(self) -> bool:
         args = () if self._active_update_id == UNNAMED_UPDATE_ID else (self._active_update_id,)
-        with anyio.fail_after(ABORT_TIMEOUT_S, shield=True):
-            return await self._weight_transfer_rpc("abort_weight_update", args)
+        return await self._weight_transfer_rpc("abort_weight_update", args)
 
-    async def _fail_weight_update(self, *, finishing: bool = False) -> None:
+    async def _fail_weight_update(self, *, uncertain: bool = False) -> None:
         self._weight_reload_required = True
         try:
             untouched = await self._abort_stages()
-            if untouched and not finishing:
+            if untouched and not uncertain:
                 self._weight_reload_required = False
             self._last_aborted_id = self._active_update_id
         except Exception:
@@ -2155,6 +2153,7 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
             else:
                 if getattr(self, "_admitting", 0) or getattr(self, "request_states", None):
                     raise WeightUpdateConflictError("Drain generation before starting a weight update")
+                self._weight_targets = self._weight_transfer_targets(self._weight_transfer_stage_ids())
                 self._active_update_id = session
                 self._last_aborted_id = None
                 try:
@@ -2162,10 +2161,13 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
                         await self._weight_transfer_rpc("start_weight_update")
                     else:
                         await self._weight_transfer_rpc("start_weight_update_with_id", (update_id,))
-                except BaseException:
-                    await self._fail_weight_update()
+                except BaseException as exc:
+                    await self._fail_weight_update(
+                        uncertain=isinstance(exc, (TimeoutError, WeightUpdateUnavailableError))
+                    )
                     raise
-            return {"outcome": "IN_PROGRESS", "weight_version": self.get_weight_version(), "update_id": session}
+                logger.info("Weight update started on %d replicas", len(self._weight_targets))
+            return {"outcome": "IN_PROGRESS", "weight_version": self._committed_weight_version(), "update_id": session}
 
     async def update_weights(self, update_info: dict) -> None:
         """Check chunk ownership before forwarding the backend payload."""
@@ -2179,8 +2181,10 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
             try:
                 await self._weight_transfer_rpc("update_weights", (update_info,))
                 self._weight_chunk_received = True
-            except BaseException:
-                await self._fail_weight_update()
+            except BaseException as exc:
+                await self._fail_weight_update(
+                    uncertain=isinstance(exc, (TimeoutError, WeightUpdateUnavailableError, asyncio.CancelledError))
+                )
                 raise
 
     async def finish_weight_update(
@@ -2202,7 +2206,7 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
                 raise WeightUpdateConflictError("Cannot publish a weight update without a chunk")
             version = str(weight_version) if weight_version is not None else ""
             if not version.strip():
-                version = self.get_weight_version()
+                version = self._committed_weight_version()
                 while version in self._published_weight_versions:
                     version = str(int(version) + 1) if version.isdecimal() else f"{version}+1"
             elif version in self._published_weight_versions:
@@ -2213,10 +2217,11 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
                 else:
                     await self._weight_transfer_rpc("finish_weight_update_with_id", (update_id,))
             except BaseException:
-                await self._fail_weight_update(finishing=True)
+                await self._fail_weight_update(uncertain=True)
                 raise
             self._published_weight_versions.add(version)
             self._weight_version = version
+            logger.info("Published weight version %r", version)
             if update_id is not None:
                 self._committed_update_ids[update_id] = version
             self._clear_weight_update()
@@ -2235,6 +2240,7 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
                     self._weight_reload_required = True
                     raise
                 self._weight_reload_required |= not untouched
+                logger.info("Weight update aborted, recovery required: %s", self._weight_reload_required)
                 self._last_aborted_id = self._active_update_id
                 self._clear_weight_update()
                 aborted = True

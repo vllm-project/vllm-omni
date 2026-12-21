@@ -166,6 +166,31 @@ def test_weight_transfer_api_start_weight_update_optional_update_id():
     engine.start_weight_update.assert_not_awaited()
 
 
+def test_dev_routes_use_omni_lifecycle_and_upstream_weight_info():
+    from vllm.entrypoints.rl.online.api_router import router as upstream_router
+
+    from vllm_omni.entrypoints.async_omni import AsyncOmni
+
+    app = FastAPI()
+    app.include_router(upstream_router)
+    register_routes(app, api_server_count=1)
+    omni = object.__new__(AsyncOmni)
+    cfg = SimpleNamespace(weight_transfer_config={"backend": "ipc"})
+    omni.engine = SimpleNamespace(stage_pools=[SimpleNamespace(stage_vllm_config=cfg, clients=[object()])])
+    omni.collective_rpc = AsyncMock(return_value=[[True]])
+    app.state.engine_client = omni
+    with TestClient(app) as client:
+        assert client.post("/init_weight_transfer_engine", json={"init_info": {}}).status_code == 200
+        assert client.post("/start_weight_update", json={"update_id": "A"}).json()["update_id"] == "A"
+        assert client.post("/update_weights", json={"update_info": {"names": ["w"]}}).status_code == 409
+        chunk = {"update_id": "A", "names": ["w"]}
+        assert client.post("/update_weights", json={"update_info": chunk}).status_code == 200
+        receipt = client.post("/finish_weight_update", json={"update_id": "A", "weight_version": "18"})
+        assert receipt.json()["outcome"] == "COMMITTED"
+        assert client.get("/weight_info").json() == {"weight_version": "18"}
+        assert client.get("/get_weight_version").json()["inference_ready"]
+
+
 def test_named_session_abort_retry_and_commit():
     from vllm_omni.entrypoints.async_omni import AsyncOmni
 
@@ -225,9 +250,9 @@ def test_http_client_can_abort_after_lost_start_response(monkeypatch):
         with pytest.raises(requests.exceptions.ReadTimeout):
             trainer.start_weight_update("A")
         assert trainer.abort_weight_update("A")
-        omni.collective_rpc.assert_awaited_with(method="abort_weight_update", args=("A",), stage_ids=[0])
+        omni.collective_rpc.assert_awaited_with(method="abort_weight_update", args=("A",), timeout=30.0, stage_ids=[0])
         assert omni.weight_transfer_status()["inference_ready"]
         trainer.start_weight_update("B")
         trainer.update_weights({"names": ["weight"], "update_id": "B"})
         trainer.finish_weight_update("18", update_id="B")
-        assert omni.get_weight_version() == "18"
+        assert omni.weight_transfer_status()["weight_version"] == "18"

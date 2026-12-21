@@ -48,15 +48,11 @@ class WeightUpdateConflictError(OmniClientError):
         )
 
 
-class WeightUpdateUnavailableError(OmniClientError):
+class WeightUpdateUnavailableError(RuntimeError):
     """The rollout cannot safely serve or publish weights."""
 
-    def __init__(self, message: str) -> None:
-        super().__init__(
-            message,
-            status_code=HTTPStatus.SERVICE_UNAVAILABLE.value,
-            error_type="WeightUpdateUnavailableError",
-        )
+    status_code = HTTPStatus.SERVICE_UNAVAILABLE.value
+    error_type = "WeightUpdateUnavailableError"
 
 
 def client_error_metadata(exc: BaseException) -> tuple[int | None, str | None]:

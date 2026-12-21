@@ -107,6 +107,13 @@ before dispatching more work. An abort cannot undo a partial dense write.
 
 The `init_info` / `update_info` bodies are opaque to the HTTP layer; their schema is defined by the chosen backend (see `IPCWeightTransferInitInfo` / `IPCWeightTransferUpdateInfo` in upstream vLLM for the IPC shapes). Use the trainer-side engines above to produce them.
 
+When weight transfer is enabled, Omni handles these routes even in vLLM
+developer mode. `GET /weight_info` reports the committed version. Use
+`GET /get_weight_version` to check readiness as well. Both generation and
+stage-by-stage `/v1/run` requests are blocked during updates and recovery.
+A missing replica at start returns HTTP 503 before any worker is contacted.
+If the engine is still ready, retry start once the replica is available.
+
 ### Python API (orchestrator level)
 
 `AsyncOmni` exposes the same four phases for in-process use (tests, colocated rollouts):
@@ -120,6 +127,7 @@ await engine.init_weight_transfer_engine({"packed": False})  # IPC handshake
 await engine.start_weight_update()
 await engine.update_weights(update_info)   # backend payload, as above
 await engine.finish_weight_update()
+version = await engine.get_weight_version()
 ```
 
 ## Error Semantics

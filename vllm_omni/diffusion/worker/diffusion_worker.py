@@ -123,17 +123,6 @@ _ASYNC_OUTPUT_DRAIN_TIMEOUT_S = 10.0
 
 # Worker entry points that release device memory. Background D2H/SHM packing
 # still reads model output tensors, so it must finish before these run.
-_WEIGHT_TRANSFER_METHODS = frozenset(
-    {
-        "init_weight_transfer_engine",
-        "start_weight_update",
-        "start_weight_update_with_id",
-        "update_weights",
-        "finish_weight_update",
-        "finish_weight_update_with_id",
-        "abort_weight_update",
-    }
-)
 _MEMORY_RELEASING_METHODS = frozenset({"sleep", "handle_sleep_task"})
 _REQUEST_CHUNK_EXECUTE_METHODS = frozenset({"execute_model", "execute_model_batch"})
 
@@ -475,6 +464,18 @@ class DiffusionWorker:
     All model-related operations (loading, compilation, execution) are
     delegated to DiffusionModelRunner.
     """
+
+    rank_vote_methods = frozenset(
+        {
+            "init_weight_transfer_engine",
+            "start_weight_update",
+            "start_weight_update_with_id",
+            "update_weights",
+            "finish_weight_update",
+            "finish_weight_update_with_id",
+            "abort_weight_update",
+        }
+    )
 
     def weight_sharing_control(self, operation: str, messages: tuple[bytes, ...] = ()) -> dict[str, object]:
         from vllm_omni.distributed.weight_sharing.worker_session import control_runner
@@ -2323,6 +2324,7 @@ class WorkerProc:
             "bool_result": None,
         }
 
+        rank_vote = method in getattr(self.worker, "rank_vote_methods", ())
         try:
             if method == "synchronize_device" and not self.drain_async_outputs(timeout=kwargs.get("timeout")):
                 raise TimeoutError("Diffusion async outputs did not drain before pause")
@@ -2330,6 +2332,8 @@ class WorkerProc:
                 self.drain_async_outputs()
             with self._request_chunk_transport(method, should_reply):
                 result = self.worker.execute_method(method, *args, **kwargs)
+                if rank_vote and result is not None and not isinstance(result, bool):
+                    raise TypeError(f"{method} returned an invalid rank vote: {type(result).__name__}")
         except Exception as e:
             logger.error(f"Error executing RPC: {e}", exc_info=True)
             status.update(
@@ -2354,7 +2358,7 @@ class WorkerProc:
                 status[RANK_RESULTS_KEY] = result
             rank_statuses = self._gather_rpc_rank_statuses(status)
             if should_reply:
-                if method in _WEIGHT_TRANSFER_METHODS:
+                if rank_vote:
                     world_size = torch.distributed.get_world_size() if torch.distributed.is_initialized() else 1
                     result = [item["bool_result"] for item in rank_statuses] if len(rank_statuses) == world_size else []
                 elif method == CONTROL_METHOD:
@@ -2522,10 +2526,9 @@ class WorkerProc:
             return  # Parent sealed the sharing group before this worker started.
 
         # Register first, then catch a parent that exited before registration.
-        if sys.platform == "linux":
-            set_death_signal(signal.SIGKILL)
-            if parent_pid is not None and os.getppid() != parent_pid:
-                os.kill(os.getpid(), signal.SIGKILL)
+        set_death_signal(signal.SIGKILL)
+        if sys.platform == "linux" and parent_pid is not None and os.getppid() != parent_pid:
+            os.kill(os.getpid(), signal.SIGKILL)
 
         from vllm_omni.plugins import load_omni_general_plugins
 

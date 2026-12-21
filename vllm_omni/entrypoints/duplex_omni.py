@@ -536,13 +536,14 @@ class DuplexOmni(AsyncOmni):
         fence.arm()
         try:
             self._refuse_sessions_open(fence, operation)
-            owner = self._active_update_id
+            owner = self.weight_transfer_status()["active_update_id"]
             try:
                 yield fence
             except BaseException as exc:
-                if self._weight_reload_required:
+                status = self.weight_transfer_status()
+                if status["requires_recovery"]:
                     fence.mark_failed()
-                elif owner is not None and self._active_update_id is None:
+                elif owner is not None and status["active_update_id"] is None:
                     fence.end_update()
                 elif not isinstance(exc, WeightUpdateConflictError) and operation in (
                     "update_weights",

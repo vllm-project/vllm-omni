@@ -81,10 +81,17 @@ flag alone does not establish support for every DiT model or backend.
 One publisher owns the session. A named start reserves an `update_id` before
 the first RPC. Each chunk must carry that ID in `update_info`. The frontend
 checks ownership and removes the ID before forwarding the backend payload.
+This check also covers merged LoRA chunks. On the `AsyncOmni` path the
+frontend alone enforces chunk ownership so that IPC and NCCL receive only
+their transport fields. Direct callers of the merged LoRA engine can pass
+`update_id` to enable its worker-side check.
 Finish and abort must carry the same ID at the top level.
 Legacy clients can still omit the ID throughout. They must serialize requests
 and drain outstanding chunks before retrying.
 
+The frontend uses deployment configuration to include subprocess diffusion
+stages even when a client is offline. A missing replica before start returns
+HTTP 503 without reserving a session. Retry when all replicas are available.
 The frontend records the participating replicas at start and checks the reply
 count for each replica throughout the session. A successful worker method can
 return `None`. Empty replies, explicit rejection, an error on any rank, or a
@@ -98,7 +105,14 @@ An explicit conflict returns HTTP 409 before the finish RPC. Since chunks
 may already have modified live weights, the session stays active and
 inference stays blocked until the owner finishes with a fresh version or
 aborts and follows the recovery protocol. A matching committed retry still
-returns the original receipt. The history is in memory and resets on restart.
+returns the original receipt. Retaining each published version and named
+receipt prevents stale retries from being accepted as new updates. Memory
+use grows linearly with publications and resets on frontend restart.
+
+Each transfer RPC has a 300-second deadline. Abort has a separate 30-second
+deadline. Both limits apply to the frontend wait and the collective RPC.
+After a timeout, a worker can still be writing. Even a clean abort cannot
+prove that the model will stay unchanged, so the frontend requires recovery.
 
 Abort distinguishes three worker results. `True` confirms untouched weights,
 `False` rejects the session ID, and `None` means the worker cannot establish

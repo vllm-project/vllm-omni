@@ -23,8 +23,10 @@ from typing import Any
 
 from fastapi import APIRouter, FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
+from fastapi.routing import APIRoute
 from vllm.logger import init_logger
 
+from vllm_omni.entrypoints.serve.utils.routes import remove_route_from_app
 from vllm_omni.errors import WeightUpdateConflictError, WeightUpdateUnavailableError
 
 logger = init_logger(__name__)
@@ -43,6 +45,9 @@ def register_routes(app: FastAPI, api_server_count: int) -> None:
         "These mutate model weights and must not be exposed in "
         "untrusted environments."
     )
+    for route in router.routes:
+        if isinstance(route, APIRoute):
+            remove_route_from_app(app, route.path, route.methods)
     app.include_router(router)
 
 
@@ -98,6 +103,8 @@ def _weight_version_from_body(body: dict[str, Any] | None) -> str | None:
 
 def _engine_error(message: str, err: Exception) -> JSONResponse:
     """Keep worker diagnostics, including IPC handles, in the server log."""
+    if isinstance(err, (WeightUpdateConflictError, WeightUpdateUnavailableError)):
+        logger.warning("%s: %s", message, err)
     if isinstance(err, WeightUpdateConflictError):
         return JSONResponse(content={"error": "Weight update conflict"}, status_code=HTTPStatus.CONFLICT)
     if isinstance(err, WeightUpdateUnavailableError):

@@ -266,7 +266,7 @@ from vllm_omni.entrypoints.serve.utils.routes import (
     remove_route_from_app,
 )
 from vllm_omni.entrypoints.utils import PureDiffusionLauncherAdapter, mark_serve_cli_args
-from vllm_omni.errors import OmniClientError
+from vllm_omni.errors import OmniClientError, WeightUpdateUnavailableError
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams, OmniTextPrompt, absorb_attention_schedule_extra_args
 from vllm_omni.utils.forced_aligner import build_forced_aligner_config
 from vllm_omni.utils.tracking_parser import TrackingArgumentParser, TrackingNamespace
@@ -2229,6 +2229,8 @@ async def run_stage(request: RunRequest, raw_request: Request):
     raw_request.state.request_metadata = RequestResponseMetadata(request_id=request_id)
     try:
         response = await serving.run(request, request_id=request_id)
+    except WeightUpdateUnavailableError as exc:
+        raise HTTPException(status_code=HTTPStatus.SERVICE_UNAVAILABLE, detail=str(exc)) from exc
     except (EngineGenerateError, EngineDeadError) as exc:
         return _create_engine_error_json_response(raw_request, exc)
     except OmniClientError as exc:

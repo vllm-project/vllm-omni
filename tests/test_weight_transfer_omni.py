@@ -519,6 +519,7 @@ def test_orchestrator_routes_only_to_configured_stages():
     omni.collective_rpc.assert_awaited_once_with(
         method="init_weight_transfer_engine",
         args=({"packed": False},),
+        timeout=300.0,
         stage_ids=[1],
     )
 
@@ -543,6 +544,7 @@ def test_orchestrator_start_weight_update_with_id_routes_to_tagged_rpc():
     omni.collective_rpc.assert_awaited_once_with(
         method="start_weight_update",
         args=(),
+        timeout=300.0,
         stage_ids=[0],
     )
 
@@ -552,6 +554,7 @@ def test_orchestrator_start_weight_update_with_id_routes_to_tagged_rpc():
     omni.collective_rpc.assert_awaited_once_with(
         method="start_weight_update_with_id",
         args=("tok-123",),
+        timeout=300.0,
         stage_ids=[0],
     )
 
@@ -562,6 +565,90 @@ def _omni_with_rpc(rpc):
     omni = _omni_with_stages([enabled])
     omni.collective_rpc = rpc
     return omni
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("offline", [False, True])
+async def test_subprocess_diffusion_is_required_even_without_client_config(offline):
+    from vllm_omni.errors import WeightUpdateUnavailableError
+
+    rpc = AsyncMock(return_value=[[True], [True]])
+    omni = _omni_with_rpc(rpc)
+    diffusion = SimpleNamespace(diffusion_config=SimpleNamespace(weight_transfer_config={"backend": "ipc"}))
+    omni.engine.stage_configs = [SimpleNamespace(), diffusion]
+    client = None if offline else SimpleNamespace(_proc_manager=object())
+    omni.engine.stage_pools.append(SimpleNamespace(stage_vllm_config=None, stage_client=client, clients=[client]))
+    if offline:
+        with pytest.raises(WeightUpdateUnavailableError):
+            await omni.start_weight_update("A")
+        rpc.assert_not_awaited()
+        assert omni.weight_transfer_status()["inference_ready"]
+    else:
+        await omni.start_weight_update("A")
+        assert rpc.await_args is not None
+        assert rpc.await_args.kwargs["stage_ids"] == [0, 1]
+
+
+@pytest.mark.asyncio
+async def test_start_preflight_can_retry_when_missing_replica_returns():
+    from vllm_omni.errors import WeightUpdateUnavailableError
+
+    rpc = AsyncMock(return_value=[[True], [True]])
+    omni = _omni_with_rpc(rpc)
+    clients = omni.engine.stage_pools[0].clients
+    clients.append(None)
+    with pytest.raises(WeightUpdateUnavailableError):
+        await omni.start_weight_update("A")
+    rpc.assert_not_awaited()
+    assert omni.weight_transfer_status()["active_update_id"] is None
+    assert not omni.weight_transfer_status()["requires_recovery"]
+    clients[1] = object()
+    await omni.start_weight_update("B")
+    rpc.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("recovering", [False, True])
+async def test_run_stage_refuses_requests_before_registration(recovering):
+    from vllm_omni.errors import WeightUpdateUnavailableError
+
+    omni = _omni_with_rpc(AsyncMock(return_value=[True]))
+    omni._idle_timeout_s = None
+    omni.request_states = {}
+    if recovering:
+        omni._weight_reload_required = True
+    else:
+        await omni.start_weight_update("A")
+    with pytest.raises(WeightUpdateUnavailableError):
+        async with omni._stage_request("blocked", stage_id=0):
+            pytest.fail("stage request admitted")
+    assert not omni.request_states
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pool_timeout", [False, True])
+async def test_weight_rpc_forwards_deadlines_and_fences_a_late_chunk(monkeypatch, pool_timeout):
+    from vllm_omni.entrypoints import async_omni
+    from vllm_omni.errors import WeightUpdateUnavailableError
+
+    monkeypatch.setattr(async_omni, "WEIGHT_TRANSFER_TIMEOUT_S", 0.25)
+    monkeypatch.setattr(async_omni, "WEIGHT_ABORT_TIMEOUT_S", 5.0)
+
+    async def dispatch(method, timeout, args, stage_ids):
+        if method == "update_weights":
+            if pool_timeout:
+                return [{"supported": False, "error": "TimeoutError: update_weights timed out"}]
+            await asyncio.Event().wait()
+        return [True]
+
+    rpc = AsyncMock(side_effect=dispatch)
+    omni = _omni_with_rpc(rpc)
+    await omni.start_weight_update("A")
+    with pytest.raises(WeightUpdateUnavailableError if pool_timeout else TimeoutError):
+        await omni.update_weights({"update_id": "A", "names": ["w"]})
+    assert [call.kwargs["timeout"] for call in rpc.await_args_list] == [0.25, 0.25, 5.0]
+    assert omni.weight_transfer_status()["requires_recovery"]
+    assert not omni.weight_transfer_status()["inference_ready"]
 
 
 def test_orchestrator_rejects_second_concurrent_session():
@@ -590,7 +677,7 @@ def test_orchestrator_finish_with_wrong_id_keeps_session():
         asyncio.run(omni.finish_weight_update(update_id="B"))
     omni.collective_rpc.assert_not_awaited()
     assert omni._active_update_id == "A"
-    assert omni.get_weight_version() == "0"
+    assert omni.weight_transfer_status()["weight_version"] == "0"
 
 
 def test_orchestrator_abort_with_wrong_id_keeps_session():
@@ -669,7 +756,7 @@ def test_orchestrator_chunk_failure_closes_session_on_both_sides():
         asyncio.run(omni.update_weights({"update_id": "A", "names": []}))
 
     assert omni._active_update_id is None
-    assert omni.get_weight_version() == "0"
+    assert omni.weight_transfer_status()["weight_version"] == "0"
     assert omni.weight_transfer_status()["requires_recovery"] is True
 
     with pytest.raises(WeightUpdateUnavailableError):
@@ -687,6 +774,7 @@ def test_orchestrator_finish_forwards_session_id_to_stages():
     omni.collective_rpc.assert_awaited_once_with(
         method="finish_weight_update_with_id",
         args=("A",),
+        timeout=300.0,
         stage_ids=[0],
     )
     assert info["outcome"] == "COMMITTED"
@@ -707,7 +795,7 @@ def test_orchestrator_finish_is_idempotent_per_update_id():
     omni.collective_rpc.assert_not_awaited()
 
     assert asyncio.run(omni.start_weight_update(update_id="A"))["outcome"] == "COMMITTED"
-    assert omni.get_weight_version() == "18"
+    assert omni.weight_transfer_status()["weight_version"] == "18"
 
 
 @pytest.mark.asyncio
@@ -725,7 +813,7 @@ async def test_named_session_rejects_untagged_chunk_before_rpc():
     assert omni.weight_transfer_status()["active_update_id"] == "B"
 
     await omni.update_weights({"update_id": "B", "names": ["w"]})
-    rpc.assert_awaited_once_with(method="update_weights", args=({"names": ["w"]},), stage_ids=[0])
+    rpc.assert_awaited_once_with(method="update_weights", args=({"names": ["w"]},), timeout=300.0, stage_ids=[0])
 
 
 @pytest.mark.asyncio
@@ -784,7 +872,7 @@ def test_orchestrator_failed_finish_does_not_advance_version():
     with pytest.raises(RuntimeError, match="reply lost"):
         asyncio.run(omni.finish_weight_update(update_id="A"))
 
-    assert omni.get_weight_version() == "0"
+    assert omni.weight_transfer_status()["weight_version"] == "0"
     assert omni._active_update_id is None
     assert omni.weight_transfer_status()["inference_ready"] is False
 
@@ -800,7 +888,7 @@ async def test_finish_requires_all_worker_replies(reply):
     await omni.update_weights({"update_id": "A", "names": ["w"]})
     with pytest.raises((RuntimeError, WeightUpdateUnavailableError)):
         await omni.finish_weight_update("18", "A")
-    assert omni.get_weight_version() == "0"
+    assert omni.weight_transfer_status()["weight_version"] == "0"
     assert omni.weight_transfer_status()["requires_recovery"]
 
 
@@ -814,7 +902,7 @@ async def test_replaced_replica_cannot_confirm_an_update():
     omni.engine.stage_pools[0].clients[0] = object()
     with pytest.raises(WeightUpdateUnavailableError):
         await omni.finish_weight_update("18", "A")
-    assert omni.get_weight_version() == "0"
+    assert omni.weight_transfer_status()["weight_version"] == "0"
     assert not omni.weight_transfer_status()["inference_ready"]
 
 
@@ -850,7 +938,7 @@ async def test_partial_write_blocks_admission_and_resume():
     engine.update_weights.side_effect = load_chunk
     worker = _bare_diffusion_worker(engine, SimpleNamespace(supports_inplace_weight_reload=True))
 
-    async def dispatch(method, args, stage_ids):
+    async def dispatch(method, args, stage_ids, timeout):
         return [getattr(worker, method)(*args)]
 
     omni = _omni_with_rpc(dispatch)
@@ -866,7 +954,7 @@ async def test_partial_write_blocks_admission_and_resume():
     assert live.tolist() == [10, 2, 3]
     assert not worker._weight_update_active
     assert (await omni.abort_weight_update("A"))["outcome"] == "RELOAD_REQUIRED"
-    assert omni.get_weight_version() == "17"
+    assert omni.weight_transfer_status()["weight_version"] == "17"
     with pytest.raises(WeightUpdateUnavailableError):
         omni._generation_admission_ready()
     with pytest.raises(WeightUpdateUnavailableError):
@@ -881,7 +969,7 @@ async def test_cancelled_start_releases_session_after_confirmed_cleanup():
 
     started = asyncio.Event()
 
-    async def dispatch(method, args, stage_ids):
+    async def dispatch(method, args, stage_ids, timeout):
         if method == "start_weight_update_with_id":
             started.set()
             await asyncio.Event().wait()
@@ -922,12 +1010,14 @@ def test_diffusion_rpc_preserves_weight_votes(monkeypatch, method, peer_votes, e
     import torch
 
     from vllm_omni.diffusion.executor.multiproc_executor import MultiprocDiffusionExecutor
-    from vllm_omni.diffusion.worker.diffusion_worker import WorkerProc
+    from vllm_omni.diffusion.worker.diffusion_worker import DiffusionWorker, WorkerProc
 
     proc = object.__new__(WorkerProc)
     proc.gpu_id = 0
     proc.result_mq = object()
-    proc.worker = SimpleNamespace(execute_method=MagicMock(return_value=True))
+    proc.worker = SimpleNamespace(
+        execute_method=MagicMock(return_value=True), rank_vote_methods=DiffusionWorker.rank_vote_methods
+    )
     monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
     monkeypatch.setattr(torch.distributed, "get_world_size", lambda: 2)
     peers = [{"rank": 1, "ok": True, "bool_result": vote} for vote in peer_votes]
@@ -936,6 +1026,13 @@ def test_diffusion_rpc_preserves_weight_votes(monkeypatch, method, peer_votes, e
         {"method": method, "output_rank": 0, "exec_all_ranks": True, "collect_rank_status": True}
     )
     assert MultiprocDiffusionExecutor._handle_rpc_response(response) == expected
+
+    proc.worker.execute_method.return_value = {"unexpected": True}
+    response, _ = proc._execute_rpc(
+        {"method": method, "output_rank": 0, "exec_all_ranks": True, "collect_rank_status": True}
+    )
+    with pytest.raises(RuntimeError, match="invalid rank vote"):
+        MultiprocDiffusionExecutor._handle_rpc_response(response)
 
 
 def test_diffusion_inplace_capability_requires_explicit_true():
