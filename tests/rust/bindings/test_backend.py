@@ -13,9 +13,7 @@ pytestmark = [pytest.mark.local_model, pytest.mark.cpu]
 
 
 @pytest.fixture
-def loader(monkeypatch):
-    for name in ("OMNI_CONTROL_BACKEND", "OMNI_WIRE_BACKEND"):
-        monkeypatch.delenv(name, raising=False)
+def loader():
     path = Path(__file__).resolve().parents[3] / "vllm_omni" / "_rust_control.py"
     spec = importlib.util.spec_from_file_location("_rust_control", path)
     assert spec is not None and spec.loader is not None
@@ -25,6 +23,8 @@ def loader(monkeypatch):
 
 
 def test_default_never_imports_extension(loader, monkeypatch):
+    for name in ("OMNI_CONTROL_BACKEND", "OMNI_WIRE_BACKEND"):
+        monkeypatch.delenv(name, raising=False)
     monkeypatch.setattr(loader, "import_module", lambda _: pytest.fail("unexpected native import"))
     assert loader.native_control() is None
     assert loader.native_wire() is None
@@ -33,12 +33,12 @@ def test_default_never_imports_extension(loader, monkeypatch):
 @pytest.mark.parametrize("control", ["python", "rust"])
 @pytest.mark.parametrize("wire", ["python", "rust"])
 def test_independent_backends(loader, monkeypatch, control, wire):
-    _omni_control = require_native()
+    native = require_native() if "rust" in (control, wire) else None
 
     monkeypatch.setenv("OMNI_CONTROL_BACKEND", control)
     monkeypatch.setenv("OMNI_WIRE_BACKEND", wire)
-    assert loader.native_control() is (_omni_control if control == "rust" else None)
-    assert loader.native_wire() is (_omni_control if wire == "rust" else None)
+    assert loader.native_control() is (native if control == "rust" else None)
+    assert loader.native_wire() is (native if wire == "rust" else None)
 
 
 @pytest.mark.parametrize(
