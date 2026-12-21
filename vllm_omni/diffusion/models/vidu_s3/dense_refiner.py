@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import hashlib
 import math
-from collections.abc import Callable
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -27,6 +27,7 @@ from .kernels.rope import (
 )
 from .layers import GatedMLP, Int8Linear, RMSNorm, TimestepEmbedding, move_adaln_to_device, vidu_attention
 from .overlap import yield_launch_turn
+from .segment_graph import SegmentedGraph, last_carry
 from .utils import (
     ViduS3AvatarRefinerRequest,
     ViduS3EditingRefinerRequest,
@@ -52,85 +53,86 @@ class ViduS3DenseRefiner(nn.Module):
 
     ALLOWED_GEMM_BACKENDS = frozenset({"int8", "bf16"})
     DEFAULT_GEMM_BACKEND = "int8"
-    refiner_graph: GraphedForward | None = None
-
-    def _make_refiner_graph_segments(self, segment_blocks: int) -> tuple[Callable[..., Any], ...]:
-        """Partition refiner blocks into piecewise CUDA-graph segments."""
-        depth = len(self.vidu_blocks)
-        if depth == 0:
-            return (
-                lambda *, video, audio, selector, video_rope, audio_rope: self.final_layer(video, selector),
-            )
-        ranges = [(start, min(start + segment_blocks, depth)) for start in range(0, depth, segment_blocks)]
-        segments: list[Callable[..., Any]] = []
-        for idx, (start, end) in enumerate(ranges):
-            blocks = tuple(self.vidu_blocks[start:end])
-            is_last = idx + 1 == len(ranges)
-            if idx == 0:
-
-                def _first(
-                    *,
-                    video: Tensor,
-                    audio: Tensor | None,
-                    selector: Tensor | int,
-                    video_rope: RotaryPhases,
-                    audio_rope: RotaryPhases | None,
-                    _blocks=blocks,
-                    _is_last=is_last,
-                ):
-                    for block in _blocks:
-                        video, audio = block(video, audio, selector, video_rope, audio_rope)
-                    return self.final_layer(video, selector) if _is_last else (video, audio)
-
-                segments.append(_first)
-            else:
-
-                def _rest(
-                    state: tuple[Tensor, Tensor | None],
-                    *,
-                    video: Tensor,
-                    audio: Tensor | None,
-                    selector: Tensor | int,
-                    video_rope: RotaryPhases,
-                    audio_rope: RotaryPhases | None,
-                    _blocks=blocks,
-                    _is_last=is_last,
-                ):
-                    del video, audio
-                    cur_video, cur_audio = state
-                    for block in _blocks:
-                        cur_video, cur_audio = block(cur_video, cur_audio, selector, video_rope, audio_rope)
-                    return self.final_layer(cur_video, selector) if _is_last else (cur_video, cur_audio)
-
-                segments.append(_rest)
-        return tuple(segments)
+    refiner_graph: GraphedForward | SegmentedGraph | None = None
 
     def enable_refiner_graph(self, *, segment_blocks: int | None = None) -> None:
-        """Capture and replay the refiner transformer blocks with GraphedForward.
+        """Capture and replay the refiner transformer blocks as device graphs.
 
-        When *segment_blocks* is given, the blocks are split into piecewise
-        CUDA-graph segments and ``yield_launch_turn`` runs between segment
-        replays so chunk overlap stays interleaved across NCCL communicators.
+        With *segment_blocks*, every *segment_blocks* blocks are one graph and
+        the launch turn of an overlapped chunk moves between segment replays.
         """
-        if segment_blocks is not None and segment_blocks < 1:
-            raise ValueError("segment_blocks must be at least 1")
-        graph_cls = current_omni_platform.get_graphed_forward_cls()
-        kwargs: dict[str, Any] = {}
-        if segment_blocks is not None:
-            kwargs["segments"] = self._make_refiner_graph_segments(segment_blocks)
-            kwargs["between_segments"] = yield_launch_turn
-        self.refiner_graph = graph_cls(
-            self._forward_blocks,
+        if segment_blocks is None:
+            graph_cls = current_omni_platform.get_graphed_forward_cls()
+            self.refiner_graph = graph_cls(
+                self._forward_blocks,
+                device=self.device,
+                max_entries=8,
+                group=self.cp_group,
+                name="vidu-s3-refiner",
+            )
+            return
+        depth = len(self.vidu_blocks)
+        segments = []
+        for start in range(0, depth, segment_blocks):
+            end = min(start + segment_blocks, depth)
+            if start == 0:
+                segments.append(partial(self._first_refiner_segment, start, end))
+            else:
+                segments.append(partial(self._next_refiner_segment, start, end))
+        self.refiner_graph = SegmentedGraph(
+            segments,
+            carried=("selector", "video_rope", "audio_rope"),
+            combine=last_carry,
             device=self.device,
             max_entries=8,
             group=self.cp_group,
             name="vidu-s3-refiner",
-            **kwargs,
         )
 
-    def is_graph_ready_for_overlap(
-        self, request: ViduS3AvatarRefinerRequest | ViduS3EditingRefinerRequest
-    ) -> bool:
+    def _first_refiner_segment(
+        self,
+        start: int,
+        end: int,
+        *,
+        video: Tensor,
+        audio: Tensor | None,
+        selector: Tensor | int,
+        video_rope: RotaryPhases,
+        audio_rope: RotaryPhases | None,
+    ) -> tuple[Any, None]:
+        return self._refiner_segment(start, end, video, audio, selector, video_rope, audio_rope)
+
+    def _next_refiner_segment(
+        self,
+        start: int,
+        end: int,
+        *,
+        state: tuple[Tensor, Tensor | None],
+        selector: Tensor | int,
+        video_rope: RotaryPhases,
+        audio_rope: RotaryPhases | None,
+    ) -> tuple[Any, None]:
+        video, audio = state
+        return self._refiner_segment(start, end, video, audio, selector, video_rope, audio_rope)
+
+    def _refiner_segment(
+        self,
+        start: int,
+        end: int,
+        video: Tensor,
+        audio: Tensor | None,
+        selector: Tensor | int,
+        video_rope: RotaryPhases,
+        audio_rope: RotaryPhases | None,
+    ) -> tuple[Any, None]:
+        """Run blocks ``start:end``; the last segment also runs the final projection."""
+        for block in self.vidu_blocks[start:end]:
+            video, audio = block(video, audio, selector, video_rope, audio_rope)
+        if end == len(self.vidu_blocks):
+            return self.final_layer(video, selector), None
+        return (video, audio), None
+
+    def is_graph_ready_for_overlap(self, request: ViduS3AvatarRefinerRequest | ViduS3EditingRefinerRequest) -> bool:
         """Whether *request* will replay a resident refiner graph without capturing."""
         if self.refiner_graph is None or not self.refiner_graph.enabled:
             return True

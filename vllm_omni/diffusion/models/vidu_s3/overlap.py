@@ -69,6 +69,11 @@ class LaunchTurns:
             self._condition.wait_for(lambda: self._turn == side)
 
 
+def captures_allowed() -> bool:
+    """Whether this thread may capture a graph: no other thread launches until it returns."""
+    return getattr(_CURRENT, "turns", None) is None and not getattr(_CURRENT, "concurrent", False)
+
+
 def yield_launch_turn() -> None:
     """Let the other model launch one block; does nothing outside an overlapped chunk."""
     if current_omni_platform.is_graph_capturing():
@@ -100,10 +105,13 @@ class BackboneLane:
         *,
         turns: LaunchTurns | None = None,
         inputs: tuple[Tensor, ...] = (),
+        concurrent: bool = False,
     ) -> Future:
         """Launch ``produce`` after the work already queued on the caller's stream.
 
         ``inputs`` are tensors the caller may release before the lane is done.
+        ``concurrent`` says the caller keeps launching work meanwhile without
+        ``turns``, so ``produce`` must not capture graphs.
         """
         ready = None
         if self.stream is not None:
@@ -113,7 +121,7 @@ class BackboneLane:
                 if tensor.is_cuda:
                     tensor.record_stream(self.stream)
         context = get_forward_context() if is_forward_context_available() else None
-        return self._executor.submit(self._run, produce, turns, ready, context)
+        return self._executor.submit(self._run, produce, turns, ready, context, concurrent)
 
     def _run(
         self,
@@ -121,15 +129,20 @@ class BackboneLane:
         turns: LaunchTurns | None,
         ready: torch.cuda.Event | None,
         context: ForwardContext | None,
+        concurrent: bool,
     ) -> tuple[Tensor, torch.cuda.Event | None]:
         turn = nullcontext() if turns is None else turns.hold(BACKBONE_SIDE)
-        with turn, torch.inference_mode(), thread_forward_context(context):
-            if self.stream is None:
-                return produce(), None
-            with torch.cuda.stream(self.stream):
-                self.stream.wait_event(ready)
-                window = produce()
-                return window, self.stream.record_event()
+        _CURRENT.concurrent = concurrent
+        try:
+            with turn, torch.inference_mode(), thread_forward_context(context):
+                if self.stream is None:
+                    return produce(), None
+                with torch.cuda.stream(self.stream):
+                    self.stream.wait_event(ready)
+                    window = produce()
+                    return window, self.stream.record_event()
+        finally:
+            _CURRENT.concurrent = False
 
     def take(self, future: Future) -> Tensor:
         """Surface device errors before handing the completed window to the refiner."""

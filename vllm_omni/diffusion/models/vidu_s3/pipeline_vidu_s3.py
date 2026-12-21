@@ -1282,21 +1282,28 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         self, state: StepRequestState, rollout: _ViduS3Rollout, lr: torch.Tensor, index: int
     ) -> tuple[bool, bool]:
         """Return ``(refiner_ready, backbone_ready)`` for overlapping chunk *index* with *index + 1*."""
+        refiner_ready = True
         refiner_check = getattr(self.refiner, "is_graph_ready_for_overlap", None)
-        refiner_ready = True if refiner_check is None else refiner_check(self._build_refiner_request(rollout, lr, index))
+        if refiner_check is not None:
+            refiner_ready = refiner_check(self._build_refiner_request(rollout, lr, index))
+        # The Pro MoE backbone captures no graphs.
+        backbone_ready = True
         backbone_check = getattr(self.backbone, "is_graph_ready_for_overlap", None)
-        backbone_ready = (
-            True
-            if backbone_check is None
-            else backbone_check(
+        if backbone_check is not None:
+            backbone_ready = backbone_check(
                 has_prompt_change=self._has_pending_prompt_change(state, rollout, index + 1),
                 ar_kv=self._bound_ar_kv,
             )
-        )
         return refiner_ready, backbone_ready
 
-    def _launch_window(self, state: StepRequestState, index: int, *, turns: LaunchTurns | None = None) -> Future:
-        """Start chunk ``index`` on the backbone lane; the KV binding may end before it does."""
+    def _launch_window(
+        self, state: StepRequestState, index: int, *, turns: LaunchTurns | None = None, concurrent: bool = False
+    ) -> Future:
+        """Start chunk ``index`` on the backbone lane; the KV binding may end before it does.
+
+        ``concurrent`` marks a window that runs while this thread goes on
+        without launch turns; it then replays graphs but never captures one.
+        """
         rollout: _ViduS3Rollout = state.extra["vidu_s3"]
         live_prompt = self._take_live_prompt(state)
         ar_kv = self._bound_ar_kv
@@ -1304,6 +1311,7 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
             lambda: self._denoise_window(rollout, index, live_prompt, ar_kv=ar_kv),
             turns=turns,
             inputs=() if live_prompt is None else (live_prompt,),
+            concurrent=concurrent,
         )
 
     def denoise_step(
@@ -1361,7 +1369,7 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
             # captured a new CUDA graph: prefetch the next backbone window only
             # when it will replay without capturing, so capture never races with
             # frames_to_host_rgb on the main thread.
-            self._next_window = self._launch_window(state, index + 1)
+            self._next_window = self._launch_window(state, index + 1, concurrent=True)
         if frames.size(2) != expected_frames:
             raise RuntimeError(f"Vidu S3 decoded {frames.size(2)} frames; expected {expected_frames}")
         n = expected_frames if rollout.output_rank else 0

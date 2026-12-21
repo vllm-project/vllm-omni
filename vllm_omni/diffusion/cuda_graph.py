@@ -34,7 +34,7 @@ from __future__ import annotations
 import dataclasses
 import traceback
 from collections import OrderedDict
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass
 from typing import Any
@@ -134,13 +134,9 @@ def copy_into(static: Any, current: Any) -> int:
 
 @dataclass
 class _Entry:
-    graphs: tuple[Any, ...]
+    graph: Any
     static_kwargs: dict[str, Any]
     outputs: Any
-    # Intermediate tensors handed from one piecewise segment graph to the next.
-    # Keeping them alive guarantees their addresses inside the shared graph
-    # pool are never freed or reused while the segment graphs stay resident.
-    intermediates: tuple[Any, ...] = ()
     # Objects whose tensors the captured kernels read by address although
     # they are not among the kwargs (for example an embedding plan installed
     # through a context variable). The entry owns a reference so the memory
@@ -149,10 +145,6 @@ class _Entry:
     # Pinned entries (captured up front for a configured shape range) are
     # never evicted by later, unpinned shapes.
     pinned: bool = False
-
-    @property
-    def graph(self) -> Any:
-        return self.graphs[0]
 
 
 @contextmanager
@@ -190,13 +182,9 @@ class GraphedForward:
         name: str = "taomate_h3",
         enabled: bool = True,
         capture_context: Callable[[], AbstractContextManager] | None = None,
-        segments: Sequence[Callable[..., Any]] | None = None,
-        between_segments: Callable[[], None] | None = None,
     ) -> None:
         if max_entries < 1:
             raise ValueError("max_entries must be at least 1")
-        if segments is not None and len(segments) == 0:
-            raise ValueError("segments must be non-empty when provided")
         self.module = module
         self.device = torch.device(device)
         self.max_entries = int(max_entries)
@@ -205,8 +193,6 @@ class GraphedForward:
         self.name = name
         # Entered around the probe, warm-up and capture forwards.
         self.capture_context = capture_context or nullcontext
-        self.segments: tuple[Callable[..., Any], ...] | None = tuple(segments) if segments is not None else None
-        self.between_segments = between_segments
         self.enabled = bool(enabled) and self._graphs_supported()
         self._entries: OrderedDict[Any, _Entry] = OrderedDict()
         self._pool: Any = None
@@ -251,24 +237,9 @@ class GraphedForward:
             entry.pinned = entry.pinned or pin
             copy_into(entry.static_kwargs, kwargs)
             self._entries.move_to_end(key)
-        for graph in entry.graphs:
-            graph.replay()
-            if self.between_segments is not None:
-                self.between_segments()
+        entry.graph.replay()
         self.replays += 1
         return _clone_outputs(entry.outputs)
-
-    def has_variant(self, variant: Any) -> bool:
-        """Whether at least one resident graph entry matches *variant*."""
-        if not self.enabled:
-            return True
-        sig = kwargs_signature(variant)
-        return any(key[0] == sig for key in self._entries)
-
-    def count_variant(self, variant: Any) -> int:
-        """Number of resident graph entries matching *variant*."""
-        sig = kwargs_signature(variant)
-        return sum(1 for key in self._entries if key[0] == sig)
 
     @property
     def num_graphs(self) -> int:
@@ -296,31 +267,6 @@ class GraphedForward:
 
     # -- capture -------------------------------------------------------------
 
-    def _run_eager_for_capture(self, static: dict[str, Any]) -> Any:
-        if self.segments is None:
-            return self.module(**static)
-        state = self.segments[0](**static)
-        for seg in self.segments[1:]:
-            state = seg(state, **static)
-        return state
-
-    def _capture_segments(self, static: dict[str, Any]) -> tuple[tuple[Any, ...], tuple[Any, ...], Any]:
-        assert self.segments is not None
-        graphs: list[Any] = []
-        intermediates: list[Any] = []
-        state: Any = None
-        with self._capture_stream():
-            for i, seg in enumerate(self.segments):
-                if i == 0:
-                    graph, state = self._capture_graph(lambda _seg=seg: _seg(**static))
-                else:
-                    prev = state
-                    graph, state = self._capture_graph(lambda _seg=seg, _prev=prev: _seg(_prev, **static))
-                graphs.append(graph)
-                if i + 1 < len(self.segments):
-                    intermediates.append(state)
-        return tuple(graphs), tuple(intermediates), state
-
     def _capture(
         self,
         key: Any,
@@ -332,8 +278,7 @@ class GraphedForward:
     ) -> _Entry | None:
         failure: str | None = None
         static: dict[str, Any] = {}
-        graphs: tuple[Any, ...] = ()
-        intermediates: tuple[Any, ...] = ()
+        graph: Any = None
         outputs: Any = None
         try:
             static = clone_static(kwargs)
@@ -342,25 +287,21 @@ class GraphedForward:
                     # A synchronizing operator raises here on every rank at
                     # the same point, before any capture starts.
                     with _sync_debug_mode("error"):
-                        self._run_eager_for_capture(static)
+                        self.module(**static)
                     self._probe_pending = False
                 # The first capture warms lazy kernel/library state for the
                 # whole process; later shapes need a single warm forward.
                 warmups = self.warmup_iters if self.captures == 0 else min(self.warmup_iters, 1)
                 with self._warmup_stream():
                     for _ in range(warmups):
-                        self._run_eager_for_capture(static)
-                if self.segments is None:
-                    graph, outputs = self._capture_graph(lambda: self.module(**static))
-                    graphs = (graph,)
-                else:
-                    graphs, intermediates, outputs = self._capture_segments(static)
+                        self.module(**static)
+                graph, outputs = self._capture_graph(lambda: self.module(**static))
         except Exception as exc:  # noqa: BLE001 - any capture failure means eager from now on
             failure = f"{type(exc).__name__}: {exc}"
             logger.warning("%s %s graph capture failed:\n%s", self.name, self.graph_kind, traceback.format_exc())
         ok = self._agree(failure is None)
         if not ok:
-            del graphs, intermediates, outputs, static
+            del graph, outputs, static
             self.disable(failure or "a peer rank failed to capture")
             return None
         if len(self._entries) >= self.max_entries:
@@ -377,14 +318,7 @@ class GraphedForward:
             else:
                 del self._entries[victim]
                 self.evictions += 1
-        entry = _Entry(
-            graphs=graphs,
-            static_kwargs=static,
-            outputs=outputs,
-            intermediates=intermediates,
-            keep_alive=tuple(keep_alive),
-            pinned=pin,
-        )
+        entry = _Entry(graph=graph, static_kwargs=static, outputs=outputs, keep_alive=tuple(keep_alive), pinned=pin)
         self._entries[key] = entry
         self.captures += 1
         logger.info(
@@ -399,43 +333,18 @@ class GraphedForward:
 
     @contextmanager
     def _warmup_stream(self) -> Iterator[None]:
-        """Run the warm-up forwards on a non-default stream, ordered after current work."""
-        current = torch.cuda.current_stream(self.device)
-        if current != torch.cuda.default_stream(self.device):
-            yield
-            return
+        """Run the warm-up forwards on a side stream, ordered after the current work."""
         side = torch.cuda.Stream(device=self.device)
-        side.wait_stream(current)
+        side.wait_stream(torch.cuda.current_stream(self.device))
         with torch.cuda.stream(side):
             yield
-        current.wait_stream(side)
-
-    @contextmanager
-    def _capture_stream(self) -> Iterator[None]:
-        """Keep all piecewise segment captures on one non-default CUDA stream."""
-        if self.device.type != "cuda":
-            yield
-            return
-        current = torch.cuda.current_stream(self.device)
-        if current != torch.cuda.default_stream(self.device):
-            yield
-            return
-        side = torch.cuda.Stream(device=self.device)
-        side.wait_stream(current)
-        with torch.cuda.stream(side):
-            yield
-        current.wait_stream(side)
+        torch.cuda.current_stream(self.device).wait_stream(side)
 
     def _capture_graph(self, body: Callable[[], Any]) -> tuple[Any, Any]:
         """Capture ``body`` into a graph; return the graph and the outputs it writes."""
         graph = torch.cuda.CUDAGraph()
-        current = torch.cuda.current_stream(self.device)
-        if current == torch.cuda.default_stream(self.device):
-            with torch.cuda.graph(graph, pool=self._pool):
-                outputs = body()
-        else:
-            with torch.cuda.graph(graph, pool=self._pool, stream=current):
-                outputs = body()
+        with torch.cuda.graph(graph, pool=self._pool):
+            outputs = body()
         if self._pool is None:
             self._pool = graph.pool()
         return graph, outputs

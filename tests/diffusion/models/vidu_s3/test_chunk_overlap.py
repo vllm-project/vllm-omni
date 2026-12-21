@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 import threading
 import time
+from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -15,12 +16,14 @@ from vllm_omni.diffusion.forward_context import (
     is_forward_context_available,
     set_forward_context,
 )
-from vllm_omni.diffusion.models.vidu_s3 import dense_backbone
+from vllm_omni.diffusion.models.vidu_s3 import dense_backbone, overlap, segment_graph
 from vllm_omni.diffusion.models.vidu_s3.dense_backbone import ViduS3DenseBackbone
+from vllm_omni.diffusion.models.vidu_s3.dense_refiner import ViduS3DenseRefiner
 from vllm_omni.diffusion.models.vidu_s3.overlap import (
     REFINER_SIDE,
     BackboneLane,
     LaunchTurns,
+    captures_allowed,
     yield_launch_turn,
 )
 
@@ -270,100 +273,239 @@ def test_overlap_accepts_cuda_graph_configurations(avatar_cuda_graph, refiner_cu
 def test_yield_launch_turn_is_noop_during_graph_capture(monkeypatch):
     monkeypatch.setattr(vidu.current_omni_platform, "is_graph_capturing", lambda: True)
     turns = Mock()
-    from vllm_omni.diffusion.models.vidu_s3 import overlap as overlap_mod
-
-    overlap_mod._CURRENT.turns = (turns, REFINER_SIDE)
+    overlap._CURRENT.turns = (turns, REFINER_SIDE)
     try:
         yield_launch_turn()
     finally:
-        overlap_mod._CURRENT.turns = None
+        overlap._CURRENT.turns = None
     turns.switch.assert_not_called()
 
 
-class _FakeSegmentGraph:
-    def __init__(self, fn):
-        self._fn = fn
-        self.replays = 0
+class _FakeGraph:
+    def __init__(self, body, outputs):
+        self.body = body
+        self.outputs = outputs
 
     def replay(self):
-        self.replays += 1
-        self._fn()
+        fresh = self.body()
+        if isinstance(self.outputs, torch.Tensor):
+            self.outputs.copy_(fresh)
+            return
+        for target, value in zip(self.outputs, fresh, strict=True):
+            if isinstance(target, torch.Tensor):
+                target.copy_(value)
 
 
-class _FakePiecewiseGraphedForward:
-    """CPU test subclass of GraphedForward exercising piecewise capture/replay."""
+@pytest.fixture
+def cpu_segment_graphs(monkeypatch):
+    """Make segment graphs capture on the CPU: a capture runs the body once, a replay reruns it in place."""
+    captures = []
 
-    def __new__(cls, *args, **kwargs):
-        from vllm_omni.diffusion.cuda_graph import GraphedForward
+    def capture(self, body):
+        captures.append(self.name)
+        outputs = body()
+        return _FakeGraph(body, outputs), outputs
 
-        class _Impl(GraphedForward):
-            _sync_probe = False
-
-            def _graphs_supported(self) -> bool:
-                return True
-
-            def _warmup_stream(self):
-                from contextlib import nullcontext
-
-                return nullcontext()
-
-            def _capture_graph(self, body):
-                out = body()
-
-                def _replay():
-                    nonlocal out
-                    new_out = body()
-                    if isinstance(out, torch.Tensor):
-                        out.copy_(new_out)
-                    elif isinstance(out, tuple):
-                        for dst, src in zip(out, new_out, strict=True):
-                            if isinstance(dst, torch.Tensor):
-                                dst.copy_(src)
-
-                return _FakeSegmentGraph(_replay), out
-
-        return _Impl(*args, **kwargs)
+    monkeypatch.setattr(segment_graph._SegmentGraphedForward, "_sync_probe", False)
+    monkeypatch.setattr(segment_graph._SegmentGraphedForward, "_graphs_supported", lambda self: True)
+    monkeypatch.setattr(segment_graph._SegmentGraphedForward, "_warmup_stream", lambda self: nullcontext())
+    monkeypatch.setattr(segment_graph._SegmentGraphedForward, "_capture_graph", capture)
+    return captures
 
 
-def test_piecewise_graphed_forward_interleaves_between_segments():
-    events: list[str] = []
+def _three_segment_graph(events):
+    def first(*, x, scale):
+        events.append("first")
+        return x + 1, "a"
 
-    def seg0(*, x):
-        return x + 1
+    def middle(*, state, scale):
+        events.append("middle")
+        return state * scale, "b"
 
-    def seg1(state, *, x):
-        del x
-        return state * 2
+    def last(*, state, scale):
+        events.append("last")
+        return state + 3, "c"
 
-    def seg2(state, *, x):
-        del x
-        return state + 3
-
-    graph = _FakePiecewiseGraphedForward(
-        lambda *, x: (x + 1) * 2 + 3,
+    return segment_graph.SegmentedGraph(
+        (first, middle, last),
+        carried=("scale",),
+        combine=lambda carry, extras: (carry, extras),
         device=torch.device("cpu"),
-        max_entries=2,
-        warmup_iters=1,
-        segments=(seg0, seg1, seg2),
-        between_segments=lambda: events.append("yield"),
+        max_entries=4,
+        group=None,
+        name="test",
     )
-    assert not graph.has_variant("v1")
-    assert graph.count_variant("v1") == 0
 
-    out1 = graph(x=torch.tensor([2.0]), variant="v1")
-    assert torch.equal(out1, torch.tensor([9.0]))
-    assert graph.captures == 1
-    assert graph.replays == 1
-    assert graph.has_variant("v1")
-    assert graph.count_variant("v1") == 1
-    assert events == ["yield", "yield", "yield"]
+
+def test_segmented_graph_yields_after_every_segment_and_replays(monkeypatch, cpu_segment_graphs):
+    events = []
+    monkeypatch.setattr(segment_graph, "yield_launch_turn", lambda: events.append("yield"))
+    graph = _three_segment_graph(events)
+    assert not graph.has_variant("v")
+
+    out, extras = graph(x=torch.tensor([2.0]), scale=torch.tensor([2.0]), variant="v")
+
+    assert torch.equal(out, torch.tensor([9.0]))
+    assert extras == ["a", "b", "c"]
+    assert cpu_segment_graphs == ["test[0]", "test[1]", "test[2]"]
+    assert graph.has_variant("v")
+    assert graph.count_variant("v") == 1
 
     events.clear()
-    out2 = graph(x=torch.tensor([5.0]), variant="v1")
-    assert torch.equal(out2, torch.tensor([15.0]))
-    assert graph.captures == 1
-    assert graph.replays == 2
-    assert events == ["yield", "yield", "yield"]
+    out, _ = graph(x=torch.tensor([5.0]), scale=torch.tensor([3.0]), variant="v")
+
+    assert torch.equal(out, torch.tensor([21.0]))
+    assert len(cpu_segment_graphs) == 3
+    # A replay reruns the bodies here; the turn still moves after each segment.
+    assert events == ["first", "yield", "middle", "yield", "last", "yield"]
+
+
+def test_segmented_graph_never_captures_while_another_thread_launches(cpu_segment_graphs):
+    events = []
+    graph = _three_segment_graph(events)
+    overlap._CURRENT.concurrent = True
+    try:
+        out, _ = graph(x=torch.tensor([2.0]), scale=torch.tensor([2.0]), variant="v")
+    finally:
+        overlap._CURRENT.concurrent = False
+
+    assert torch.equal(out, torch.tensor([9.0]))
+    assert cpu_segment_graphs == []
+    assert graph.eager_fallbacks == 1
+    assert not graph.has_variant("v")
+
+    graph(x=torch.tensor([2.0]), scale=torch.tensor([2.0]), variant="v")
+    assert len(cpu_segment_graphs) == 3
+    overlap._CURRENT.concurrent = True
+    try:
+        out, _ = graph(x=torch.tensor([5.0]), scale=torch.tensor([3.0]), variant="v")
+    finally:
+        overlap._CURRENT.concurrent = False
+
+    # A resident key replays even while the other thread launches.
+    assert torch.equal(out, torch.tensor([21.0]))
+    assert len(cpu_segment_graphs) == 3
+    assert graph.eager_fallbacks == 1
+
+
+def test_segmented_graph_forgets_keys_after_an_eviction(cpu_segment_graphs):
+    graph = _three_segment_graph([])
+    for value in range(5):
+        graph(x=torch.ones(value + 1), scale=torch.ones(1), variant=value)
+
+    # max_entries=4: the fifth shape evicted the first, so no key is trusted until it runs again.
+    assert graph.count_variant(4) == 1
+    assert not graph.has_variant(0)
+    assert not graph.has_variant(3)
+
+
+class _ArithmeticBlock:
+    """Stand-in block whose outputs depend on its position, so a misplaced segment boundary changes them."""
+
+    prepare_audio_conditions = forward_avatar = None
+
+    def __init__(self, index):
+        self.index = index
+
+    def __call__(self, first, *args, **kwargs):
+        if isinstance(first, torch.Tensor):
+            # Refiner block: (video, audio, selector, video_rope, audio_rope).
+            audio, selector = args[:2]
+            return first * selector + self.index, audio
+        if "prepared_kv" in kwargs:
+            video = args[0] * 2 + kwargs["prepared_kv"]
+            return video, dense_backbone.KV(video, video + self.index)
+        audio, cap_k, _, hist_k = args[:4]
+        audio = audio + self.index + cap_k.sum() + hist_k.sum()
+        return audio, audio * 2, audio * 3, audio * 4
+
+
+def _arithmetic_backbone(depth):
+    backbone = object.__new__(ViduS3DenseBackbone)
+    torch.nn.Module.__init__(backbone)
+    backbone.device = torch.device("cpu")
+    backbone.cp_group = None
+    backbone.vidu_blocks = [_ArithmeticBlock(index) for index in range(depth)]
+    backbone.patch_embed = lambda video: video + 0.5
+    backbone.a_embed = lambda audio: audio - 0.5
+    backbone.final_layer = lambda video, step: video * step
+    backbone.timesteps = (0.0, 0.5, 1.0)
+    backbone.window_chunks = 2
+    return backbone
+
+
+@pytest.mark.parametrize("write", [False, True])
+def test_segmented_avatar_step_matches_the_whole_step(write):
+    backbone = _arithmetic_backbone(depth=5)
+    prepared_kv = tuple(torch.full((3,), float(index)) for index in range(5))
+    video = torch.arange(3.0)
+    expected = ViduS3DenseBackbone._avatar_step(backbone, video, 2, prepared_kv, None, write=write)
+
+    ViduS3DenseBackbone.enable_avatar_graph(backbone, segment_blocks=2)
+    backbone._active_prepared_kv = prepared_kv
+    actual = backbone.avatar_graph(video=video, step=2, video_rope=None, write=write, variant="sig")
+
+    assert len(backbone.avatar_graph.graphs) == 3
+    assert torch.equal(actual[0], expected[0])
+    assert len(actual[1]) == len(expected[1])
+    for got, want in zip(actual[1], expected[1], strict=True):
+        assert torch.equal(got.key, want.key)
+        assert torch.equal(got.value, want.value)
+
+
+def test_segmented_audio_conditions_match_the_whole_pass():
+    backbone = _arithmetic_backbone(depth=5)
+    buffers = tuple(tuple(torch.full((4, 2), float(index + kind)) for index in range(5)) for kind in range(4))
+    backbone._avatar_cond_static_bufs = buffers
+    kwargs = {"audio": torch.ones(3, 2), "audio_rope": None, "audio_history_rope": None, "hist_len": 3, "cap_len": 2}
+    expected = ViduS3DenseBackbone._prepare_audio_conditions_graphed(backbone, **kwargs)
+
+    ViduS3DenseBackbone.enable_avatar_graph(backbone, segment_blocks=2)
+    actual = backbone.avatar_cond_graph(variant="sig", **kwargs)
+
+    for got, want in zip(actual, expected, strict=True):
+        assert torch.equal(got, want)
+
+
+def test_segmented_refiner_matches_the_whole_pass():
+    refiner = object.__new__(ViduS3DenseRefiner)
+    torch.nn.Module.__init__(refiner)
+    refiner.device = torch.device("cpu")
+    refiner.cp_group = None
+    refiner.vidu_blocks = [_ArithmeticBlock(index) for index in range(5)]
+    refiner.final_layer = lambda video, selector: video - selector
+    video = torch.arange(3.0)
+    expected = ViduS3DenseRefiner._forward_blocks(refiner, video, None, 2, None, None)
+
+    ViduS3DenseRefiner.enable_refiner_graph(refiner, segment_blocks=2)
+    actual = refiner.refiner_graph(video=video, audio=None, selector=2, video_rope=None, audio_rope=None, variant="v")
+
+    assert torch.equal(actual, expected)
+
+
+def test_captures_are_refused_on_both_sides_of_an_overlapped_chunk():
+    seen = {}
+    turns = LaunchTurns()
+
+    def backbone():
+        seen["backbone"] = captures_allowed()
+        return torch.zeros(1)
+
+    lane = BackboneLane(torch.device("cpu"))
+    future = lane.submit(backbone, turns=turns)
+    with turns.hold(REFINER_SIDE):
+        seen["refiner"] = captures_allowed()
+    lane.take(future)
+    seen["after"] = captures_allowed()
+
+    def record(name):
+        seen[name] = captures_allowed()
+        return torch.zeros(1)
+
+    lane.take(lane.submit(lambda: record("prefetch"), concurrent=True))
+    lane.take(lane.submit(lambda: record("serial")))
+
+    assert seen == {"backbone": False, "refiner": False, "after": True, "prefetch": False, "serial": True}
 
 
 @pytest.mark.parametrize(
@@ -389,7 +531,9 @@ def test_post_decode_serializes_graph_capture_chunks(
     pipe._next_window = None
     pipe._graphs_ready_for_overlap = lambda state, rollout, lr, index: (refiner_ready, backbone_ready)
 
-    def fake_launch(state, index, *, turns=None):
+    def fake_launch(state, index, *, turns=None, concurrent=False):
+        # Every window launched from post_decode runs beside this thread.
+        assert turns is not None or concurrent
         launched.append((index, turns is not None))
         return f"future-{index}"
 
