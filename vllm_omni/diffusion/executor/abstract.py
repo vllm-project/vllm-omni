@@ -17,6 +17,8 @@ from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
 from vllm_omni.diffusion.sched.interface import CachedRequestData
 
 if TYPE_CHECKING:
+    import threading
+
     from vllm_omni.diffusion.request import OmniDiffusionRequest
     from vllm_omni.diffusion.sched.interface import DiffusionSchedulerOutput
     from vllm_omni.diffusion.worker.utils import BaseRunnerOutput
@@ -128,7 +130,13 @@ class DiffusionExecutor(ABC):
         """Execute step-mode work from a scheduler output."""
         pass
 
-    def submit_step(self, scheduler_output: DiffusionSchedulerOutput) -> PipelineStepFutures:
+    def submit_step(
+        self,
+        scheduler_output: DiffusionSchedulerOutput,
+        *,
+        timeout: float | None = None,
+        stop_event: threading.Event | None = None,
+    ) -> PipelineStepFutures:
         """Asynchronously submit a step-mode batch for execution.
 
         Returns independent futures for PP0 entry readiness and full step

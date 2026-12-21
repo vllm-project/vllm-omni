@@ -771,3 +771,105 @@ async def test_close_with_stalled_pipeline_batch_exits_bounded_and_shuts_down_ex
         assert isinstance(step_done.exception(timeout=0), RuntimeError)
         terminal = await asyncio.wait_for(output.get(), timeout=1.0)
         assert terminal.error == "DiffusionEngine is closed."
+
+
+@pytest.mark.parametrize("raw_value", ["abc", "nan", "inf", "-inf", "0", "-1.5"])
+def test_pipeline_step_timeout_rejects_non_finite_or_non_positive_env(monkeypatch: pytest.MonkeyPatch, raw_value: str):
+    from vllm_omni.diffusion.diffusion_engine import _PIPELINE_STEP_TIMEOUT_DEFAULT, _pipeline_step_timeout
+
+    monkeypatch.setenv("VLLM_OMNI_PIPELINE_STEP_TIMEOUT", raw_value)
+    monkeypatch.delenv("VLLM_OMNI_DLO_DP_WAVE_TIMEOUT", raising=False)
+    assert _pipeline_step_timeout() == _PIPELINE_STEP_TIMEOUT_DEFAULT
+
+
+def test_pipeline_step_timeout_parses_valid_env_and_fallback(monkeypatch: pytest.MonkeyPatch):
+    from vllm_omni.diffusion.diffusion_engine import _pipeline_step_timeout
+
+    monkeypatch.delenv("VLLM_OMNI_PIPELINE_STEP_TIMEOUT", raising=False)
+    monkeypatch.setenv("VLLM_OMNI_DLO_DP_WAVE_TIMEOUT", "42.5")
+    assert _pipeline_step_timeout() == 42.5
+
+    monkeypatch.setenv("VLLM_OMNI_PIPELINE_STEP_TIMEOUT", "15.25")
+    assert _pipeline_step_timeout() == 15.25
+
+
+@pytest.mark.asyncio
+async def test_submit_step_releases_cv_and_close_interrupts_saturated_enqueue():
+    entered = threading.Event()
+    observed_timeouts: list[float | None] = []
+
+    with _running_engine(max_concurrent_batches=2) as engine:
+        engine._pipeline_step_timeout_s = 30.0
+        engine._pipeline_close_drain_timeout_s = 0.05
+
+        def blocking_submit(sched_output, *, timeout=None, stop_event=None):
+            observed_timeouts.append(timeout)
+            entered.set()
+            assert stop_event is not None
+            deadline = time.monotonic() + (0.5 if timeout is None else min(timeout, 2.0))
+            while not stop_event.is_set() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            if stop_event.is_set():
+                raise RuntimeError("DiffusionEngine is shutting down.")
+            raise TimeoutError("Timed out enqueuing Step-PP batch to broadcast queue.")
+
+        engine.executor.submit_step = blocking_submit  # type: ignore[method-assign]
+        output = _add_request(engine, "saturated")
+        await _wait_until(entered.is_set)
+
+        engine.abort("saturated")
+        pause_task = asyncio.create_task(engine.async_collective_rpc("pause_scheduler", kwargs={"mode": "keep"}))
+        await asyncio.sleep(0.02)
+
+        started = time.monotonic()
+        await asyncio.wait_for(asyncio.to_thread(engine.close), timeout=2.0)
+        elapsed = time.monotonic() - started
+
+        assert elapsed < 1.5
+        assert observed_timeouts and observed_timeouts[0] is not None and 0 < observed_timeouts[0] <= 30.0
+        assert not engine.worker_thread.is_alive()
+        assert engine._shutdown_complete is True
+        assert engine.executor.shutdown_calls == 1
+        terminal = await asyncio.wait_for(output.get(), timeout=1.0)
+        assert terminal.error == "DiffusionEngine is closed."
+        with pytest.raises(RuntimeError, match="shutting down"):
+            await asyncio.wait_for(pause_task, timeout=1.0)
+
+
+@pytest.mark.asyncio
+async def test_submit_step_uses_head_deadline_and_fails_closed_on_enqueue_timeout():
+    second_submit_timeouts: list[float | None] = []
+
+    with _running_engine(max_concurrent_batches=2) as engine:
+        engine._pipeline_step_timeout_s = 0.12
+        orig_submit = engine.executor.submit_step
+        calls = 0
+
+        def second_blocks_until_timeout(sched_output, *, timeout=None, stop_event=None):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                return orig_submit(sched_output)
+            second_submit_timeouts.append(timeout)
+            assert timeout is not None
+            time.sleep(min(timeout, 0.2))
+            raise TimeoutError("Timed out enqueuing Step-PP batch to broadcast queue.")
+
+        engine.executor.submit_step = second_blocks_until_timeout  # type: ignore[method-assign]
+        out_a = _add_request(engine, "a")
+        await _wait_until(lambda: len(engine.executor.batches) == 1)
+        _, pp0_a, step_a = engine.executor.batches[0]
+        pp0_a.set_result(None)
+
+        out_b = _add_request(engine, "b")
+        term_a = await asyncio.wait_for(out_a.get(), timeout=2.0)
+        term_b = await asyncio.wait_for(out_b.get(), timeout=2.0)
+
+        assert term_a.error is not None and "Timed out" in term_a.error
+        assert term_b.error is not None and "Timed out" in term_b.error
+        assert second_submit_timeouts and second_submit_timeouts[0] is not None
+        assert second_submit_timeouts[0] <= 0.12
+        await _wait_until(lambda: not engine.worker_thread.is_alive())
+        assert engine._shutdown_complete is True
+        assert engine.executor.shutdown_calls >= 1
+        assert isinstance(step_a.exception(timeout=0), TimeoutError)
