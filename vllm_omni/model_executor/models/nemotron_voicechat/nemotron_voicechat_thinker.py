@@ -709,10 +709,10 @@ class NemotronVoiceChatThinkerForConditionalGeneration(nn.Module, HasInnerState,
                 if queue_valid:
                     for call_id in order:
                         queue = queues.get(call_id)
-                        if isinstance(queue, list) and queue:
-                            # Speak the client's on-hold message in place of this
-                            # frame's text token: the phrase reaches the talker
-                            # and transcript through the ordinary sampled path.
+                        if isinstance(queue, list) and any(token != pad_id for token in queue):
+                            # A completed phrase leaves its trailing PADs queued.
+                            # Advance to the next call's words instead of making
+                            # one call's silence block another acknowledgement.
                             sampled[row_idx] = queue.pop(0)
                             spoken_ack = True
                             break

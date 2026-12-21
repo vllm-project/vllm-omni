@@ -570,6 +570,11 @@ class DuplexModelPlugin(ABC):
     two halves is impossible by construction.
     """
 
+    def has_pending_tool_ack(self, runtime_config: DuplexSessionRuntimeConfig) -> bool:
+        """Whether a newly published call should start model-owned ACK playback."""
+        del runtime_config
+        return False
+
     def history_calibrator(self, runtime_config: DuplexSessionRuntimeConfig) -> HistoryCalibrationPolicy | None:
         """Optional original-text offset policy, shared per plugin.
 

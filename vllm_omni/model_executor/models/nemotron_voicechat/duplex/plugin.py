@@ -372,8 +372,6 @@ class NemotronVoiceChatDuplexPlugin(DuplexModelPlugin):
         self._tokenizer_lock = asyncio.Lock()
         # Fast-path steps already issued per request, reset when its call ends.
         self._fast_path_steps: dict[str, int] = {}
-        # Paced ACK steps already issued per request, reset when ACK drains.
-        self._ack_path_steps: dict[str, int] = {}
 
     # ---- engine policy (the frame-locked resumable Stage-0 request) ----
 
@@ -537,14 +535,7 @@ class NemotronVoiceChatDuplexPlugin(DuplexModelPlugin):
             active = int(flag) == 1
         except (TypeError, ValueError):
             active = False
-        if not active:
-            self._ack_path_steps.pop(request_id, None)
-            return False
-        steps = self._ack_path_steps.get(request_id, 0)
-        if steps >= _ACK_PATH_MAX_STEPS:
-            return False
-        self._ack_path_steps[request_id] = steps + 1
-        return True
+        return self.data_plane.advance_ack_path(request_id, active=active, max_steps=_ACK_PATH_MAX_STEPS)
 
     # ---- session policy ----
 
@@ -696,6 +687,14 @@ class NemotronVoiceChatDuplexPlugin(DuplexModelPlugin):
         if not isinstance(arguments, str):
             arguments = json.dumps(arguments if arguments is not None else {}, ensure_ascii=False)
         return {"call_id": call_id, "name": name, "arguments": arguments}
+
+    def has_pending_tool_ack(self, runtime_config: Mapping[str, object]) -> bool:
+        """Whether publication should bootstrap paced ACK playback."""
+        batches = runtime_config.get("nvc_tool_ack_batches")
+        batch = runtime_config.get("nvc_tool_ack_batch")
+        return (isinstance(batches, list) and any(isinstance(item, dict) for item in batches)) or isinstance(
+            batch, dict
+        )
 
     def note_function_call_decision(self, runtime_config: Mapping[str, object]) -> dict[str, object]:
         """Record that the session decided one projected function-call span.

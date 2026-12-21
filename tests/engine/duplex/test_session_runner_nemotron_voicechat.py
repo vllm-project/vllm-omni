@@ -18,6 +18,7 @@ harness in ``test_session_runner.py`` does, and everything below the stage port
 """
 
 import asyncio
+import json
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from types import SimpleNamespace
@@ -1481,6 +1482,88 @@ async def test_publication_bootstraps_ack_playback_without_prior_speech(monkeypa
 
 
 @pytest.mark.asyncio
+async def test_publication_bootstraps_one_ack_frame_for_calls_in_one_toolcall(monkeypatch):
+    paced: list[dict[str, object]] = []
+
+    def immediate_deadline(**kwargs):
+        paced.append(kwargs)
+        return 0.0, 0.0
+
+    monkeypatch.setattr(runner_module, "compute_silence_continuation_deadline", immediate_deadline)
+    tools = [
+        {"type": "function", "name": "lookup_a", "ack_messages": ["One moment."]},
+        {"type": "function", "name": "lookup_b", "ack_messages": ["One second."]},
+    ]
+    async with open_nemotron_harness(monkeypatch, extra_body={"realtime_tools": tools}) as h:
+        await h.run(append_audio(samples=1280))
+        before = len(h.port.submissions)
+        real_decode = h.tokenizer.decode
+
+        def two_calls(ids, **kwargs):
+            if list(ids) == [7]:
+                return json.dumps(
+                    [
+                        {"name": "lookup_a", "arguments": {"x": 1}},
+                        {"name": "lookup_b", "arguments": {"x": 2}},
+                    ]
+                )
+            return real_decode(ids, **kwargs)
+
+        h.tokenizer.decode = two_calls
+        call_a, events = await expose_function_call(h)
+        await h.settle()
+
+        done_calls = [event for event in events if event.type == "response.function_call_arguments.done"]
+        call_ids = [event.call_id for event in done_calls]
+        assert call_a in call_ids and len(call_ids) == 2
+        call_b = call_ids[1]
+        assert call_a != call_b
+        origins = [h.runner.tool_calls.record(call_id).origin for call_id in call_ids]
+        assert [(origin.name, origin.arguments) for origin in origins] == [
+            ("lookup_a", '{"x":1}'),
+            ("lookup_b", '{"x":2}'),
+        ]
+        assert set(h.session.runtime_config["nvc_outstanding_tool_calls"]) == {call_a, call_b}
+        assert len(h.session.runtime_config["nvc_tool_ack_batches"]) == 2
+
+        assert h.runner.run.ack_path_active is True
+        assert len(h.port.submissions) == before + 1
+        payload = submitted_payloads(h)[-1]
+        assert payload.get("fast_path") is not True
+        assert not any(decode_pcm_f32le(payload))
+
+        runtime = dict(h.session.runtime_config)
+        client_payload = thinker_ack_client_payload_from_runtime(runtime, forced=False)
+        before = len(h.port.submissions)
+        events = await deliver(h, token_id=0, **client_payload)
+        assert error_codes(events) == []
+        assert h.runner.run.ack_path_active is True
+        assert len(h.port.submissions) == before + 1
+
+        h.tokenizer.decode = real_decode
+
+        def first_ack(ids, **kwargs):
+            return "One moment." if list(ids) == [101] else real_decode(ids, **kwargs)
+
+        h.tokenizer.decode = first_ack
+        events = await deliver(h, token_id=101, **client_payload)
+        assert error_codes(events) == []
+        text = "".join(
+            str(value)
+            for event in events
+            for value in (getattr(event, "delta", None), getattr(event, "text", None))
+            if isinstance(value, str)
+        )
+        assert "One moment." in text
+        assert paced
+
+        result_a = await answer(h, call_a)
+        result_b = await answer(h, call_b)
+        assert error_codes(result_a) == []
+        assert error_codes(result_b) == []
+
+
+@pytest.mark.asyncio
 async def test_a_forced_result_does_not_exhaust_another_call_ack_budget(monkeypatch):
     paced: list[dict[str, object]] = []
 
@@ -1521,7 +1604,7 @@ async def test_a_forced_result_does_not_exhaust_another_call_ack_budget(monkeypa
             assert error_codes(events) == []
             assert h.runner.run.fast_path_active is True
             assert h.runner.run.ack_path_active is False
-        assert h.stage0_request_id() not in h.runner.plugin._ack_path_steps
+        assert h.runner.plugin.data_plane._requests[h.stage0_request_id()].ack_path_steps == 0
 
         # B's BOS still owns the ACK budget and can schedule its first word
         # without waiting for microphone input.

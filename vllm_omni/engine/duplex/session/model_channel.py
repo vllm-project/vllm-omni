@@ -1289,6 +1289,7 @@ class ModelChannel:
             return None, False
         close_reason: str | None = None
         emitted_response = False
+        published_request_ids: set[str] = set()
         request_id, _ = duplex_data_plane_request_info(result) if isinstance(result, dict) else (None, None)
         if self._ctx.plugin.data_plane.is_terminal(request_id):
             return None, False
@@ -1340,11 +1341,19 @@ class ModelChannel:
                 model_result,
                 expected_epoch=expected_epoch,
                 stage_turn_id=model_turn_id,
+                published_request_ids=published_request_ids,
             )
             emitted_response = emitted_response or did_emit
             close_reason = close_reason or close_reason_for_result
             if self._ctx.run.closing or (expected_epoch is not None and session.epoch != expected_epoch):
                 return None, emitted_response
+        if published_request_ids:
+            bootstrap_request_id = next(iter(published_request_ids))
+            self._bootstrap_ack_path(
+                request_id=bootstrap_request_id,
+                expected_epoch=expected_epoch,
+                model_turn_id=model_turn_id,
+            )
         pending = self._deferred_text_listen
         if pending is not None and session.active_response_id is None and not self._ctx.run.interruption_pending:
             self._deferred_text_listen = None
@@ -1784,29 +1793,6 @@ class ModelChannel:
             return
         if updated_runtime is not None:
             session.replace_runtime_config(updated_runtime)
-            batches = updated_runtime.get("nvc_tool_ack_batches")
-            batch = updated_runtime.get("nvc_tool_ack_batch")
-            has_ack = (isinstance(batches, list) and any(isinstance(item, dict) for item in batches)) or isinstance(
-                batch, dict
-            )
-            if (
-                has_ack
-                and request_id is not None
-                and session.active_request_id == request_id
-                and self._silence_continuation_enabled()
-                and not self._ctx.run.ack_path_active
-            ):
-                self._ctx.run.ack_path_active = True
-                self._ctx.run.ack_path_config_generation = session.config_generation
-                turn_id = model_turn_id if model_turn_id is not None else session.turn_id
-                self._ctx.services.spawn(
-                    self._continue_ack_path(
-                        request_id=request_id,
-                        expected_epoch=session.epoch,
-                        model_turn_id=turn_id,
-                    ),
-                    name="duplex-ack-path",
-                )
         event: dict[str, object] = {
             "type": "function_call.done",
             "session_id": session.session_id,
@@ -1876,6 +1862,7 @@ class ModelChannel:
         expected_epoch: int | None = None,
         replaying_listen: bool = False,
         stage_turn_id: int | None = None,
+        published_request_ids: set[str] | None = None,
     ) -> tuple[str | None, bool]:
         session = self._ctx.session
         data_plane = self._ctx.plugin.data_plane
@@ -1931,6 +1918,8 @@ class ModelChannel:
             return close_reason, True
         if isinstance(function_call, dict):
             request_id = data_plane_request_id if isinstance(data_plane_request_id, str) else None
+            if published_request_ids is not None and request_id is not None:
+                published_request_ids.add(request_id)
             if (
                 not session.capabilities.supports_core_resumable_request
                 and self._ctx.plugin.function_call_releases_turn(model_result)
@@ -2640,6 +2629,38 @@ class ModelChannel:
         self._ctx.run.ack_path_active = active
         self._ctx.run.ack_path_config_generation = self._ctx.session.config_generation if active else None
         return active
+
+    def _bootstrap_ack_path(
+        self,
+        *,
+        request_id: str,
+        expected_epoch: int | None,
+        model_turn_id: int | None,
+    ) -> None:
+        session = self._ctx.session
+        has_pending_ack = getattr(self._ctx.plugin, "has_pending_tool_ack", None)
+        pending = callable(has_pending_ack) and bool(has_pending_ack(session.runtime_config))
+        if (
+            session.state == DuplexSessionState.CLOSED
+            or self._ctx.run.closing
+            or (expected_epoch is not None and session.epoch != expected_epoch)
+            or not pending
+            or session.active_request_id != request_id
+            or not self._silence_continuation_enabled()
+            or self._ctx.run.ack_path_active
+        ):
+            return
+        self._ctx.run.ack_path_active = True
+        self._ctx.run.ack_path_config_generation = session.config_generation
+        turn_id = model_turn_id if model_turn_id is not None else session.turn_id
+        self._ctx.services.spawn(
+            self._continue_ack_path(
+                request_id=request_id,
+                expected_epoch=expected_epoch,
+                model_turn_id=turn_id,
+            ),
+            name="duplex-ack-path",
+        )
 
     async def _continue_ack_path(
         self,

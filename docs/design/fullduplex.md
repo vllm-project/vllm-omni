@@ -2317,6 +2317,16 @@ Every hook that the session installs returns the complete runtime, not just its
 own keys: the session replaces the whole config, so a partial return would drop
 the model's TTS and prompt settings.
 
+Nemotron tool definitions may carry client-declared `ack_messages`. The plugin
+tokenizes the selected phrase once at session open and queues it per published
+call. While a call is pending, the thinker substitutes one queued text token per
+frame; after the phrase finishes it emits PAD until the result, cancellation, or
+timeout settles the call. Publication starts one paced continuation frame when
+the microphone is paused, and a forced tool response takes priority over a
+phrase that is still playing. Calls are independent: one call's trailing
+silence does not block another call's phrase, and returning one call removes
+only that call's acknowledgement.
+
 Nemotron's function-channel wire output is request-aligned. In runtime batches,the worker-provided spans select each request's last scheduled hidden row rather
 than CUDA-graph padding; the worker's payload split preserves that mapping for
 the session data plane. Intermediate prefill chunks expose no function token
