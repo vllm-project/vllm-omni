@@ -471,20 +471,22 @@ both generate at 2048², and the only difference is the final resize.
 
 #### Phase breakdown (2 dies)
 
-With `--enable-diffusion-pipeline-profiler`, a T2I 4096² request on the
-2-die profile spends 18.55 s in the six-step denoise, 6.0 s in the VAE
-decode (tile-parallel over both dies) and 0.17 s in text encoding, out of
-about 24.8 s end-to-end. The denoise cost is dominated by compute at 4096²:
-a whole-configuration comparison that replaces Ulysses SP2 + DiT DLO with
-resident DiT TP2 and also moves text encoding to offload measured about 0.8 s
-less end-to-end for the same request. That 0.8 s is a difference between
-those two configurations as a whole, not an isolated measurement of the DiT
-transfer cost.
+With `--enable-diffusion-pipeline-profiler`, a T2I 4096² request shows a
+pipeline `forward` time of 24.8 s, of which the six-step denoise stage is the
+largest measured stage at 18.55 s, followed by VAE decode at 6.0 s
+(tile-parallel over both dies) and text encoding at 0.17 s. These are stage
+timers: the denoise figure covers the whole stage and is not a
+compute-versus-transfer breakdown. A whole-configuration comparison that
+replaces Ulysses SP2 + DiT DLO with resident DiT TP2 and also moves text
+encoding to offload measured about 0.8 s less end-to-end for the same
+request; that 0.8 s is a difference between those two configurations as a
+whole, not an isolated measurement of the DiT transfer cost.
 
 An independent run of the `2 npus` command above on one Atlas 800T A3 card
-(vLLM 0.33.0 + vLLM-Omni 0.1.dev1+geb8b991ff.npu) measured 24.78 s mean over
-two 4096² prompts (24.892 s / 24.667 s), consistent with the 24.01 s value in
-the table. Raw timings, profiler output and image checksums:
+(vLLM 0.33.0 + vLLM-Omni 0.1.dev1+geb8b991ff.npu) measured 24.78 s mean
+client-side end-to-end over two 4096² prompts (24.892 s / 24.667 s),
+consistent with the 24.01 s value in the table. Raw timings, profiler output,
+image checksums and the two 4096² PNGs:
 https://github.com/WSY435/h3-image-a3-2die-evidence
 
 ### Atlas 800I A2 performance
