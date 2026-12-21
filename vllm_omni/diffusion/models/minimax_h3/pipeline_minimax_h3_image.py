@@ -764,7 +764,7 @@ class MiniMaxH3ImagePipeline(
                 hidden = self.text_encoder.encode_ids(ids, **vision)
             hidden = hidden[:text_len]
         hidden = _broadcast_tensor(hidden, dtype=torch.bfloat16, device=self.device)
-        return hidden.cpu(), tags
+        return hidden, tags
 
     def _encode_references(
         self, references: list[Image.Image], grids: list[tuple[int, int]], generator: torch.Generator

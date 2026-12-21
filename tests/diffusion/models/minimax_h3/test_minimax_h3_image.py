@@ -711,6 +711,28 @@ def test_offloaded_text_encoder_is_released_after_the_encode(monkeypatch, offloa
     assert pipe.text_encoder.calls == (["load", "encode", "offload"] if offloaded else ["load", "encode"])
 
 
+def test_encode_text_keeps_device_tensor_without_cpu_bounce(monkeypatch, mocker):
+    pipe = h3i.MiniMaxH3ImagePipeline.__new__(h3i.MiniMaxH3ImagePipeline)
+    torch.nn.Module.__init__(pipe)
+    pipe.text_encoder = _RecordingEncoder()
+    pipe.tokenizer = None
+    pipe._dit_rank = 0
+    pipe.text_encoder_tp_size = 1
+    pipe.device = torch.device("cpu")
+    monkeypatch.setattr(
+        h3i, "minimax_h3_image_presentation", lambda *a, **k: (torch.zeros(5, dtype=torch.long), torch.zeros(5), 3)
+    )
+    broadcasted = torch.zeros(3, 4, dtype=torch.bfloat16)
+    cpu_spy = mocker.spy(broadcasted, "cpu")
+    monkeypatch.setattr(h3i, "_broadcast_tensor", lambda tensor, **k: broadcasted)
+    monkeypatch.setattr(h3i.MiniMaxH3ImagePipeline, "_uses_manual_component_offload", lambda self, c: False)
+
+    hidden, _ = pipe._encode_text("a prompt", [])
+
+    assert hidden is broadcasted
+    assert cpu_spy.call_count == 0
+
+
 def test_reference_limit_matches_model_metadata():
     from vllm_omni.diffusion.model_metadata import get_diffusion_model_metadata
 
