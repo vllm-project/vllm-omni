@@ -208,9 +208,12 @@ def _render_tier_section(variants: list[Variant]) -> list[str]:
                 f"No variant documents a minimum in this band; {total} already fit at {previous} GiB or below."
             )
         elif previous:
-            lines.append(f"{total} variants documented at or below this tier; {len(new)} first fit here.")
+            noun = "variant" if total == 1 else "variants"
+            verb = "fits" if len(new) == 1 else "fit"
+            lines.append(f"{total} {noun} documented at or below this tier; {len(new)} first {verb} here.")
         else:
-            lines.append(f"{total} variants documented at or below this tier.")
+            noun = "variant" if total == 1 else "variants"
+            lines.append(f"{total} {noun} documented at or below this tier.")
         if new:
             lines.append("")
             for variant in new:
@@ -309,7 +312,7 @@ def create_parser() -> argparse.ArgumentParser:
     parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT, help="Markdown page to write")
     parser.add_argument("--json-output", type=Path, default=DEFAULT_JSON_OUTPUT, help="Packaged JSON to write")
     parser.add_argument("--format", choices=("markdown", "json"), default="markdown")
-    parser.add_argument("--check", action="store_true", help="exit 1 when --output is out of date")
+    parser.add_argument("--check", action="store_true", help="exit 1 when either generated artifact is out of date")
     return parser
 
 

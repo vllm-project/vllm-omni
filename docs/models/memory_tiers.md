@@ -23,9 +23,9 @@ for your device before downloading weights or starting servers.
 
 ## Coverage
 
-- 47 variants of 40 models declare a minimum device memory.
-- 33 structured recipe sources were read from `recipes/models/`.
-- 136 Markdown recipes are free-form prose and are not indexed here;
+- 50 variants of 42 models declare a minimum device memory.
+- 35 structured recipe sources were read from `recipes/models/`.
+- 171 Markdown recipes are free-form prose and are not indexed here;
   they remain the source of truth for commands and qualification evidence.
 
 Run `vllm-omni doctor` to compare your machine against this index.
@@ -103,6 +103,7 @@ No variant documents a minimum in this band; 3 already fit at 8 GiB or below.
 | 24 | `stabilityai/stable-diffusion-3.5-large` | large | bf16 | not declared | - | Text-to-image | <gh-file:recipes/models/stabilityai/stable-diffusion-3.5-medium.yaml> |
 | 24 | `stabilityai/stable-diffusion-3.5-large-turbo` | large_turbo | bf16 | not declared | - | Text-to-image | <gh-file:recipes/models/stabilityai/stable-diffusion-3.5-medium.yaml> |
 | 24 | `zai-org/GLM-TTS` | default | bf16 | not declared | - | Text → Speech | <gh-file:recipes/models/zai-org/GLM-TTS.yaml> |
+| 28 | `GensPI/Vidu-S3` | default | int8 | not declared | - | avatar, editing | <gh-file:recipes/models/GensPI/Vidu-S3.yaml> |
 | 32 | `OpenMOSS-Team/MOSS-SoundEffect` | default | bf16 | not declared | - | Text → Sound | <gh-file:recipes/models/OpenMOSS-Team/MOSS-SoundEffect.yaml> |
 | 32 | `OpenMOSS-Team/MOSS-TTS` | default | bf16 | not declared | - | Text → Speech | <gh-file:recipes/models/OpenMOSS-Team/MOSS-TTS.yaml> |
 | 32 | `OpenMOSS-Team/MOSS-TTSD-v1.0` | default | bf16 | not declared | - | Text → Speech | <gh-file:recipes/models/OpenMOSS-Team/MOSS-TTSD-v1.0.yaml> |
@@ -121,7 +122,9 @@ No variant documents a minimum in this band; 3 already fit at 8 GiB or below.
 | 80 | `Lightricks/LTX-2.5-Diffusers` | default | bf16 | cuda, rocm | h100, h200, b200, gb200, b300, gb300, rtx_pro_6000, mi300x, mi325x, mi355x | Full one-stage T2V, Full one-stage I2V, Distilled one-stage T2V, Distilled one-stage I2V, Distilled two-stage T2V, Distilled two-stage I2V, Full two-stage T2V, Full two-stage I2V | <gh-file:recipes/models/Lightricks/LTX-2.5-Diffusers.yaml> |
 | 80 | `adventists-ai/Sophon-Realtime-32B-Tag` | default | fp8 | not declared | - | Speech → Speech (full duplex) | <gh-file:recipes/models/adventists-ai/Sophon-Realtime-32B-Tag.yaml> |
 | 96 | `IndexTeam/IndexTTS-2.5` | default | bf16 | not declared | - | Text → Speech | <gh-file:recipes/models/IndexTeam/IndexTTS-2.5.yaml> |
+| 100 | `IFM/FastPAN2` | default | bf16 | not declared | - | t2v, i2v | <gh-file:recipes/models/IFM/FastPAN2.yaml> |
 | 108 | `IFM/PAN2` | default | bf16 | not declared | - | t2v, i2v | <gh-file:recipes/models/IFM/PAN2.yaml> |
+| 112 | `GensPI/Vidu-S3` | pro | w4a8 | not declared | - | avatar, editing | <gh-file:recipes/models/GensPI/Vidu-S3.yaml> |
 | 152 | `Wan-AI/Wan2.2-T2V-A14B-Diffusers` | default | bf16 | not declared | - | t2v, i2v, ti2v | <gh-file:recipes/models/Wan-AI/Wan2.2-T2V-A14B-Diffusers.yaml> |
 | 153 | `MiniMaxAI/MiniMax-H3-Image` | default | bf16 | not declared | - | Text-to-image, Image-to-image | <gh-file:recipes/models/MiniMaxAI/MiniMax-H3-Image.yaml> |
 | 154 | `nvidia/Cosmos3-Super` | default | bf16 | not declared | - | t2v, i2v | <gh-file:recipes/models/nvidia/Cosmos3-Super.yaml> |

@@ -92,7 +92,7 @@ def test_cuda_positive_is_a_fit():
     device = _device(16 * 1024, name="NVIDIA GeForce RTX 4060 Ti")
 
     assert [variant["model_id"] for variant in doctor.fitting_variants(device, VARIANTS)] == ["acme/cuda-tts"]
-    assert "1 documented variant across 1 model fit" in doctor.render_report([device], VARIANTS)
+    assert "1 documented variant across 1 model fits" in doctor.render_report([device], VARIANTS)
 
 
 @pytest.mark.parametrize(
@@ -164,7 +164,7 @@ def test_unlisted_hardware_is_not_assumed_to_match():
 def test_report_names_the_fitting_models():
     report = doctor.render_report([_device(16 * 1024, name="NVIDIA GeForce RTX 4060 Ti")], VARIANTS)
 
-    assert "1 documented variant across 1 model fit" in report
+    assert "1 documented variant across 1 model fits" in report
     assert "`acme/cuda-tts`" in report
     assert "`acme/tiny-tts`" in report  # capacity only, never in the fit list
     assert "acme/big-video" not in report
@@ -173,7 +173,7 @@ def test_report_names_the_fitting_models():
 def test_report_uses_singular_counts():
     report = doctor.render_report([_device(8 * 1024, kind="rocm", name="AMD Radeon RX 7900")], VARIANTS)
 
-    assert "1 documented variant across 1 model fit" in report
+    assert "1 documented variant across 1 model fits" in report
     assert "1 more variant fits on capacity alone" in report
 
 

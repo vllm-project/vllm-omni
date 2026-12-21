@@ -390,6 +390,23 @@
     "source": "recipes/models/zai-org/GLM-TTS.yaml"
   },
   {
+    "model_id": "GensPI/Vidu-S3",
+    "provider": "Vidu (Shengshu Technology)",
+    "variant": "default",
+    "minimum_gib": 28,
+    "precision": "int8",
+    "tasks": [
+      "avatar",
+      "editing"
+    ],
+    "backends": [],
+    "memory_kind": "dedicated",
+    "hardware": [],
+    "brand": "",
+    "tuned_for": [],
+    "source": "recipes/models/GensPI/Vidu-S3.yaml"
+  },
+  {
     "model_id": "OpenMOSS-Team/MOSS-SoundEffect",
     "provider": "OpenMOSS",
     "variant": "default",
@@ -746,6 +763,23 @@
     "source": "recipes/models/IndexTeam/IndexTTS-2.5.yaml"
   },
   {
+    "model_id": "IFM/FastPAN2",
+    "provider": "IFM",
+    "variant": "default",
+    "minimum_gib": 100,
+    "precision": "bf16",
+    "tasks": [
+      "t2v",
+      "i2v"
+    ],
+    "backends": [],
+    "memory_kind": "dedicated",
+    "hardware": [],
+    "brand": "",
+    "tuned_for": [],
+    "source": "recipes/models/IFM/FastPAN2.yaml"
+  },
+  {
     "model_id": "IFM/PAN2",
     "provider": "IFM",
     "variant": "default",
@@ -761,6 +795,23 @@
     "brand": "",
     "tuned_for": [],
     "source": "recipes/models/IFM/PAN2.yaml"
+  },
+  {
+    "model_id": "GensPI/Vidu-S3",
+    "provider": "Vidu (Shengshu Technology)",
+    "variant": "pro",
+    "minimum_gib": 112,
+    "precision": "w4a8",
+    "tasks": [
+      "avatar",
+      "editing"
+    ],
+    "backends": [],
+    "memory_kind": "dedicated",
+    "hardware": [],
+    "brand": "",
+    "tuned_for": [],
+    "source": "recipes/models/GensPI/Vidu-S3.yaml"
   },
   {
     "model_id": "Wan-AI/Wan2.2-T2V-A14B-Diffusers",

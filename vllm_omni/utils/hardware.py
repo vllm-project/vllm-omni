@@ -10,7 +10,6 @@ fails should cost one line of output, not the command.
 
 from __future__ import annotations
 
-import json
 import os
 import platform
 import shutil
@@ -162,7 +161,7 @@ def _from_torch() -> list[Device]:
     if torch.cuda.is_available():
         kind = "rocm" if getattr(torch.version, "hip", None) else "cuda"
         devices = []
-        for index in range(torch.accelerator.device_count()):
+        for index in range(torch.cuda.device_count()):
             properties = torch.cuda.get_device_properties(index)
             devices.append(Device(kind=kind, name=properties.name, total_mib=properties.total_memory // (1024 * 1024)))
         return devices
@@ -210,7 +209,3 @@ def detect_devices() -> list[Device]:
     memory_mib = _apple_memory_mib() if platform.system() == "Darwin" else _cpu_memory_mib()
     cpu_name = platform.processor() or platform.machine() or "cpu"
     return [Device(kind="cpu", name=f"CPU ({cpu_name})", total_mib=memory_mib)]
-
-
-def detect_devices_json() -> str:
-    return json.dumps([device.as_dict() for device in detect_devices()], indent=2)

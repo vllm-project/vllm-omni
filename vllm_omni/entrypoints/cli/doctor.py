@@ -180,7 +180,7 @@ def render_device(device: Device, variants: list[dict[str, object]]) -> list[str
         models = _models(compatible)
         lines.append(
             f"  {_counted(len(compatible), 'documented variant')} across {_counted(len(models), 'model')}"
-            f" fit: {_shown(compatible)}"
+            f" {_verb(len(compatible), 'fits', 'fit')}: {_shown(compatible)}"
         )
     else:
         lines.append(f"  no variant is documented for this device at or below {tier} GiB")

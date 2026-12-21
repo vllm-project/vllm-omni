@@ -69,11 +69,15 @@ def test_render_groups_variants_into_the_first_tier_that_fits(recipes):
     twenty_four = page.split("### 24 GiB")[1].split("## All documented minimums")[0]
 
     assert "`acme/small`" in eight
+    assert "1 variant documented at or below this tier." in eight
+    assert "1 variants" not in eight
+    assert "first fit here" not in eight
     assert "`acme/big`" not in eight
     # The 16 GiB band is empty for this fixture, so it only reports the backlog.
     assert "`acme/small`" not in sixteen
     assert "No variant documents a minimum in this band" in sixteen
     assert "`acme/big`" in twenty_four
+    assert "2 variants documented at or below this tier; 1 first fits here." in twenty_four
     assert "`acme/small`" not in twenty_four
 
 
