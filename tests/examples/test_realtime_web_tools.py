@@ -687,9 +687,7 @@ async def test_unrelated_commit_aborted_does_not_retire_a_pending_client_commit(
     pump = asyncio.create_task(server._pump_backend_to_client(_NullClient(), backend, _FrameTools(), state))
     try:
         server._note_client_event(state, {"type": "input_audio_buffer.append", "video_frames": ["frame-a"]})
-        server._note_client_event(
-            state, {"type": "input_audio_buffer.commit", "event_id": "web-commit-1"}
-        )
+        server._note_client_event(state, {"type": "input_audio_buffer.commit", "event_id": "web-commit-1"})
         backend.push(
             {
                 "type": "error",
