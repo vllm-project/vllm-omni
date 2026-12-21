@@ -5,6 +5,8 @@
 from __future__ import annotations
 
 import ast
+import concurrent.futures
+import inspect
 import logging
 import shutil
 from collections import namedtuple
@@ -98,6 +100,13 @@ def test_reads_disk_usage_when_free_bytes_omitted(monkeypatch: pytest.MonkeyPatc
     assert b_total + 8 * r_total + ns["_MIN_SHM_HEADROOM_BYTES"] <= 64 * _MIB
 
 
+def _call_with_timeout(fn: Any, *args: Any, timeout: float = 10.0) -> Any:
+    params = inspect.signature(fn).parameters
+    if "timeout" in params or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return fn(*args, timeout=timeout)
+    return fn(*args)
+
+
 def test_real_message_queue_roundtrip_above_chunk_size() -> None:
     shm_mod = pytest.importorskip("vllm.distributed.device_communicators.shm_broadcast")
     message_queue_cls = shm_mod.MessageQueue
@@ -110,20 +119,42 @@ def test_real_message_queue_roundtrip_above_chunk_size() -> None:
     reader0 = message_queue_cls.create_from_handle(b_handle, 0)
     reader1 = message_queue_cls.create_from_handle(b_handle, 1)
 
+    with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+        ready = [pool.submit(q.wait_until_ready) for q in (broadcast_writer, reader0, reader1)]
+        for fut in ready:
+            fut.result(timeout=10.0)
+
+    small_payload = {"kind": "small", "data": b"ok"}
+    large_payload = {"kind": "large", "data": b"x" * (b_kwargs["max_chunk_bytes"] + 4096)}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+        for payload in (small_payload, large_payload):
+            r0_fut = pool.submit(_call_with_timeout, reader0.dequeue, timeout=10.0)
+            r1_fut = pool.submit(_call_with_timeout, reader1.dequeue, timeout=10.0)
+            w_fut = pool.submit(_call_with_timeout, broadcast_writer.enqueue, payload, timeout=10.0)
+            w_fut.result(timeout=10.0)
+            assert r0_fut.result(timeout=10.0) == payload
+            assert r1_fut.result(timeout=10.0) == payload
+
     result_writer0 = message_queue_cls(n_reader=1, n_local_reader=1, local_reader_ranks=[0], **r_kwargs)
     result_writer1 = message_queue_cls(n_reader=1, n_local_reader=1, local_reader_ranks=[0], **r_kwargs)
     result_reader0 = message_queue_cls.create_from_handle(result_writer0.export_handle(), 0)
     result_reader1 = message_queue_cls.create_from_handle(result_writer1.export_handle(), 0)
 
-    small_payload = {"kind": "small", "data": b"ok"}
-    large_payload = {"kind": "large", "data": b"x" * (b_kwargs["max_chunk_bytes"] + 4096)}
-    for payload in (small_payload, large_payload):
-        broadcast_writer.enqueue(payload)
-        assert reader0.dequeue() == payload
-        assert reader1.dequeue() == payload
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+        ready = [
+            pool.submit(q.wait_until_ready) for q in (result_writer0, result_reader0, result_writer1, result_reader1)
+        ]
+        for fut in ready:
+            fut.result(timeout=10.0)
 
     large_reply = {"rank": 0, "data": b"y" * (r_kwargs["max_chunk_bytes"] + 4096)}
-    result_writer0.enqueue(large_reply)
-    result_writer1.enqueue({"rank": 1, "data": b"z"})
-    assert result_reader0.dequeue() == large_reply
-    assert result_reader1.dequeue() == {"rank": 1, "data": b"z"}
+    small_reply = {"rank": 1, "data": b"z"}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+        rr0_fut = pool.submit(_call_with_timeout, result_reader0.dequeue, timeout=10.0)
+        rr1_fut = pool.submit(_call_with_timeout, result_reader1.dequeue, timeout=10.0)
+        rw0_fut = pool.submit(_call_with_timeout, result_writer0.enqueue, large_reply, timeout=10.0)
+        rw1_fut = pool.submit(_call_with_timeout, result_writer1.enqueue, small_reply, timeout=10.0)
+        rw0_fut.result(timeout=10.0)
+        rw1_fut.result(timeout=10.0)
+        assert rr0_fut.result(timeout=10.0) == large_reply
+        assert rr1_fut.result(timeout=10.0) == small_reply
