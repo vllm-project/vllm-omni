@@ -6,6 +6,7 @@ import socket
 import subprocess
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import ExitStack
+from dataclasses import replace
 from threading import Event, RLock, Thread
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock
@@ -183,14 +184,20 @@ def test_owner_eof_stops_encoder_before_another_batch(tmp_path):
         engine.step.assert_not_called()
 
 
+def _slot_model(works):
+    model = MiniCPMODuplexEncoder.__new__(MiniCPMODuplexEncoder)
+    torch.nn.Module.__init__(model)
+    model.config = SimpleNamespace(query_num=64, hidden_size=2)
+    model.parameters = lambda: iter([torch.ones(1)])
+    model.runtime = Mock(sessions={}, thinker=SimpleNamespace(vision_packed_encode=True))
+    model.pending = works
+    return model
+
+
 def test_scheduler_matches_ec_results_by_id_and_handles_a_failed_batch():
-    runtime = Mock(sessions={"closed": object()})
-    model = SimpleNamespace(
-        runtime=runtime,
-        config=SimpleNamespace(query_num=64, hidden_size=2),
-        pending=[],
-        parameters=lambda: iter([torch.ones(1)]),
-    )
+    model = _slot_model([])
+    runtime = model.runtime
+    runtime.sessions["closed"] = object()
     engine = Mock()
     engine.vllm_config.scheduler_config.max_num_batched_tokens = 128
     vision = _Work("vision", [{"pixel_values": [[1, 2]]}])
@@ -207,7 +214,7 @@ def test_scheduler_matches_ec_results_by_id_and_handles_a_failed_batch():
         for i in (1, 0, 2):
             work = model.pending[i]
             assert work.key == requests[i].mm_features[0].identifier
-            MiniCPMODuplexEncoder._encode(model, work)
+            model._encode(work)
             metadata: dict[str, dict] = {work.key: {}} if work is not missing else {}
             outputs.append(SimpleNamespace(finished=True, request_id=work.key, ec_transfer_params=metadata))
         return {0: SimpleNamespace(outputs=outputs)}, True
@@ -519,8 +526,9 @@ def pipeline(monkeypatch):
     runtime = ExternalEncoderRuntime.__new__(ExternalEncoderRuntime)
     vars(runtime).update(vars(stage0_vision_runtime()))
     runtime._audio_stream = MagicMock()
-    runtime._audio_stream.record_event.return_value.query.return_value = True
-    runtime._audio_busy = None
+    runtime._batch_audio = True
+    runtime._audio_budget = 16384
+    runtime._queued_audio = []
     runtime._pending_audio = {}
     runtime._main_channels = [Mock()]
     runtime._early_vision_frames = {}
@@ -561,16 +569,15 @@ def test_pending_audio_runs_once_and_preserves_carry(pipeline):
     runtime._call = Mock(side_effect=encode)
     try:
         assert not runtime.input_ready("request", buffer)
+        runtime.flush_encoder_inputs()
         assert started.wait(timeout=5)
         assert not runtime.input_ready("request", buffer)
         assert state.audio_encoder_chunk_idx == 1
         assert runtime.input_ready("other", {})
     finally:
         resume.set()
-    runtime._audio_busy.result(timeout=5)
+    runtime._pending_audio["session"].result.result(timeout=5)
     runtime._audio_stream.record_event.return_value.query.return_value = False
-    assert not runtime.input_ready("request", buffer)
-    runtime._audio_stream.record_event.return_value.query.return_value = True
     assert runtime.input_ready("request", buffer)
     runtime.stage_prefill_batch([(state, waveform, {"epoch": 1, "seq": 6})])
     result = runtime.take_staged_prefill(state, 1, 6)
@@ -591,10 +598,12 @@ def test_pending_audio_is_never_replayed(pipeline, case):
     if case == "failed":
         runtime._call.side_effect = EncoderRequestError("lost reply")
     assert not runtime.input_ready("request", buffer)
+    pending = runtime._pending_audio["session"]
+    runtime.flush_encoder_inputs()
     if case == "release":
         runtime.release_encoder_state("session")
         runtime._main_channels[0].release.assert_called_once_with("session")
-        assert runtime._audio_busy.done() and not runtime._pending_audio
+        assert pending.result.done() and not runtime._pending_audio
         return
     result = runtime._stage_prefill_embeddings_only(state, waveform, epoch=1, seq=7 if case == "mismatch" else 6)
     assert (
@@ -621,9 +630,113 @@ def test_pipeline_checks_vision_completion_and_session_ownership(pipeline):
     assert not runtime.input_ready("request", buffer)
     frame.ready.query.return_value = False
     frame.result.set_result([torch.ones(1, 2)])
-    assert not runtime.input_ready("request", buffer)
-    frame.ready.query.return_value = True
     state.audio_encoder_chunk_idx = 0
     assert runtime.input_ready("request", buffer)
-    assert runtime._audio_busy is None
+    frame.ready.query.assert_not_called()
     assert not runtime._pending_audio
+
+
+@pytest.mark.parametrize("case", ["batch", "budget", "cancel", "mel_error", "short_reply", "no_batch"])
+def test_pending_audio_groups_distinct_sessions_and_isolates_failures(pipeline, case):
+    runtime, state, buffer, _ = pipeline
+    runtime.stage_model._minicpmo45_duplex_request_session_map = lambda: {"request": "session", "other": "second"}
+    runtime.sessions["second"] = replace(state, session_id="second", audio_encoder_chunk_idx=2)
+    second = {"duplex": dict(buffer["duplex"], session_id="second")}
+    runtime._batch_audio = case != "no_batch"
+    runtime._audio_budget = 1 if case == "budget" else 2
+    if case == "mel_error":
+        runtime._streaming_audio_feature = Mock(
+            side_effect=[ValueError("mel"), {"audio_features": torch.zeros(4), "audio_feature_lens": [4]}]
+        )
+    runtime._call = Mock(side_effect=lambda op, units: [] if case == "short_reply" else [idx for _, idx, _ in units])
+    assert not runtime.input_ready("request", buffer)
+    assert not runtime.input_ready("other", second)
+    assert not runtime.input_ready("request", buffer)
+    first, last = runtime._pending_audio.values()
+    if case == "cancel":
+        runtime.release_encoder_state("session")
+    runtime.flush_encoder_inputs()
+    runtime.flush_encoder_inputs()
+    if case == "short_reply":
+        for item in (first, last):
+            with pytest.raises(EncoderRequestError, match="incomplete"):
+                item.result.result(timeout=5)
+    else:
+        assert last.result.result(timeout=5)[1] == 2
+        if case == "cancel":
+            assert first.result.cancelled()
+        elif case == "mel_error":
+            with pytest.raises(ValueError, match="mel"):
+                first.result.result(timeout=5)
+        else:
+            assert first.result.result(timeout=5)[1] == 1
+    batches = [[sid for sid, _, _ in call.args[1]] for call in runtime._call.call_args_list]
+    if case in ("cancel", "mel_error"):
+        assert batches == [["second"]]
+    elif case in ("budget", "no_batch"):
+        assert batches == [["session"], ["second"]]
+    else:
+        assert batches == [["session", "second"]]
+
+
+def test_audio_submit_failure_leaves_foreground_path_available(pipeline):
+    runtime, _, buffer, _ = pipeline
+    assert not runtime.input_ready("request", buffer)
+    runtime._audio_executor.shutdown()
+    runtime.flush_encoder_inputs()
+    assert not runtime._pending_audio
+    assert runtime.input_ready("request", buffer)
+
+
+@pytest.mark.parametrize("operation", ["audio", "vision"])
+def test_encoder_fuses_slots_and_restores_each_ec_payload(operation):
+    items: list = [(sid, 0, {}) for sid in ("a", "b", "c")] if operation == "audio" else ["frame0", "frame1", "frame2"]
+    first = _Work(operation, items[:2])
+    last = _Work(operation, items[2:])
+    model = _slot_model([first, last])
+    values = [torch.full((n, 2), n) for n in (3, 1, 2)]
+    model.runtime.dispatch.return_value = values if operation == "audio" else [[v] for v in values]
+    outputs = model.embed_multimodal(duplex_slot=torch.tensor([1, 0]))
+    model.runtime.dispatch.assert_called_once_with(operation, items[2:] + items[:2])
+    torch.testing.assert_close(outputs[0], values[0])
+    torch.testing.assert_close(outputs[1], torch.cat(values[1:]))
+    assert first.descriptor[0] == first.key and first.descriptor[2] == [1, 2]
+    assert last.descriptor[0] == last.key and last.descriptor[2] == [3]
+
+
+def test_encoder_does_not_replay_failed_stateful_batch_or_mix_missing_sessions():
+    works = [_Work("audio", [(sid, 1, {})]) for sid in ("a", "b", "missing", "c")]
+    model = _slot_model(works)
+    model.runtime.sessions = dict.fromkeys(["a", "b", "c"], object())
+    model.runtime.dispatch.side_effect = [RuntimeError("failed"), KeyError("missing"), [torch.ones(1, 2)]]
+    outputs = model.embed_multimodal(duplex_slot=torch.arange(4))
+    assert [len(t) for t in outputs] == [0, 0, 0, 1]
+    assert [w.error for w in works] == ["failed", "failed", "'missing'", None]
+    assert list(model.runtime.sessions) == ["c"]
+    assert model.runtime.dispatch.call_count == 3
+
+
+def test_next_session_can_queue_while_audio_rpc_runs(pipeline):
+    runtime, state, buffer, _ = pipeline
+    runtime.stage_model._minicpmo45_duplex_request_session_map = lambda: {"request": "session", "other": "second"}
+    runtime.sessions["second"] = replace(state, session_id="second")
+    started, resume = Event(), Event()
+
+    def encode(operation, units):
+        started.set()
+        assert resume.wait(timeout=5)
+        return [units[0][0]]
+
+    runtime._call = Mock(side_effect=encode)
+    assert not runtime.input_ready("request", buffer)
+    runtime.flush_encoder_inputs()
+    try:
+        assert started.wait(timeout=5)
+        assert not runtime.input_ready("other", {"duplex": dict(buffer["duplex"], session_id="second")})
+        runtime.flush_encoder_inputs()
+        assert len(runtime._pending_audio) == 2
+    finally:
+        resume.set()
+    for sid, item in runtime._pending_audio.items():
+        assert item.result.result(timeout=5)[1] == sid
+    assert runtime._call.call_count == 2

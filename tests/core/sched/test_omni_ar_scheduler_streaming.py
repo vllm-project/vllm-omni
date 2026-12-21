@@ -2922,7 +2922,8 @@ def test_mrv2_talker_reuses_confirmed_prompt_window(attention_type, prompt_len, 
 
 
 @pytest.mark.parametrize("async_scheduling", [False, True])
-def test_encoder_wait_does_not_block_decode_or_idle_pd(route_scheduler_factory, async_scheduling):
+@pytest.mark.parametrize("idle", [False, True])
+def test_encoder_wait_is_bounded_with_busy_or_idle_pd(route_scheduler_factory, async_scheduling, idle):
     scheduler = route_scheduler_factory(async_scheduling=async_scheduling)
     decode = _route_request("decode", max_tokens=5)
     scheduler.add_request(decode)
@@ -2931,12 +2932,15 @@ def test_encoder_wait_does_not_block_decode_or_idle_pd(route_scheduler_factory, 
     waiting.model_intermediate_buffer = {"duplex": {"seq": 1}}
     scheduler.add_request(waiting)
     scheduler.input_ready = MagicMock(return_value=False)
+    scheduler.flush_encoder_inputs = MagicMock()
     step = scheduler.schedule()
+    scheduler.flush_encoder_inputs.assert_called_once_with()
     assert set(step.num_scheduled_tokens) == {"decode"}
     scheduler.input_ready.assert_called_once_with("prefill", waiting.model_intermediate_buffer)
     assert list(scheduler.waiting) == [waiting]
     _complete_route_step(scheduler, step)
-    scheduler.finish_requests(["decode"], RequestStatus.FINISHED_ABORTED)
+    if idle:
+        scheduler.finish_requests(["decode"], RequestStatus.FINISHED_ABORTED)
     step = scheduler.schedule()
-    assert set(step.num_scheduled_tokens) == {"prefill"}
+    assert set(step.num_scheduled_tokens) == ({"prefill"} if idle else {"prefill", "decode"})
     assert scheduler.input_ready.call_count == 1

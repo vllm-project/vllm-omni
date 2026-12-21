@@ -44,6 +44,8 @@ from vllm_omni.engine.arg_utils import OmniEngineArgs
 from ..config import patch_minicpmo_remote_config
 from ..minicpmo_4_5_omni_llm import MiniCPMO45OmniLLMForConditionalGeneration
 from .encoder_instance import (
+    _DEFAULT_ENCODER_TOKEN_BUDGET,
+    _audio_rows,
     _check_socket_directory,
     _IpcSlot,
     _mapped_vision_inputs,
@@ -77,7 +79,7 @@ class _Work:
         if self.operation == "vision":
             rows = query_num * sum(len(slices) for frame in self.payload for slices in frame["pixel_values"])
         elif self.operation == "audio":
-            rows = sum((features["audio_features"].shape[-1] + 3) // 4 for _, _, features in self.payload)
+            rows = sum(_audio_rows(features) for _, _, features in self.payload)
         elif self.operation == "reference":
             rows = (len(self.payload) + 639) // 640
         elif self.operation == "multimodal":
@@ -147,20 +149,74 @@ class MiniCPMODuplexEncoder(MiniCPMO45OmniLLMForConditionalGeneration):
     def embed_multimodal(self, *, duplex_slot=None, **kwargs):
         if duplex_slot is None:
             return super().embed_multimodal(**kwargs)
-        return [self._encode(self.pending[i]) for i in duplex_slot.tolist()]
+        works = [self.pending[i] for i in duplex_slot.tolist()]
+        if len(works) == 1:
+            return [self._encode(works[0])]
+        results = []
+        group: list[_Work] = []
+        sessions = set()
+        for work in works:
+            compatible = work.operation == "vision" and self.runtime.thinker.vision_packed_encode
+            owners = set()
+            if work.operation == "audio":
+                owners = {sid for sid, _, _ in work.payload}
+                compatible = (
+                    None not in owners
+                    and len(owners) == len(work.payload)
+                    and all(idx == 0 or sid in self.runtime.sessions for sid, idx, _ in work.payload)
+                )
+            if group and (not compatible or work.operation != group[0].operation or sessions.intersection(owners)):
+                results.extend(self._encode_group(group))
+                group.clear()
+                sessions.clear()
+            if compatible:
+                group.append(work)
+                sessions.update(owners)
+            else:
+                results.append(self._encode(work))
+        if group:
+            results.extend(self._encode_group(group))
+        return results
 
-    def _encode(self, work: _Work) -> torch.Tensor:
+    def _encode_group(self, group: list[_Work]) -> list[torch.Tensor]:
+        """Run compatible slots once, keeping the EC descriptor private to each request."""
+        if len(group) == 1:
+            return [self._encode(group[0])]
+        operation = group[0].operation
+        payload = [item for work in group for item in work.payload]
         try:
-            output = self.runtime.dispatch(work.operation, work.payload)
+            output = self.runtime.dispatch(operation, payload)
+            if output is None or len(output) != len(payload):
+                raise ValueError("MiniCPM-o encoder returned an incomplete batch")
+        except (ValueError, KeyError, OSError, RuntimeError) as exc:
+            if operation == "vision":
+                return [self._encode(work) for work in group]
+            return [self._failed_work(work, exc) for work in group]
+        results = []
+        start = 0
+        for work in group:
+            end = start + len(work.payload)
+            results.append(self._encode(work, output[start:end]))
+            start = end
+        return results
+
+    def _encode(self, work: _Work, output=None) -> torch.Tensor:
+        try:
+            if output is None:
+                output = self.runtime.dispatch(work.operation, work.payload)
             packed, layout, rows = _publish(None, output)
             work.descriptor = (work.key if packed is not None else None, layout, rows)
             if packed is not None:
                 return packed
         except (ValueError, KeyError, OSError, RuntimeError) as exc:
-            work.error = str(exc)
-            if work.operation == "audio":
-                for session, _, _ in work.payload:
-                    self.runtime.sessions.pop(session, None)
+            return self._failed_work(work, exc)
+        return next(self.parameters()).new_empty((0, self.config.hidden_size))
+
+    def _failed_work(self, work, exc):
+        work.error = str(exc)
+        if work.operation == "audio":
+            for session, _, _ in work.payload:
+                self.runtime.sessions.pop(session, None)
         return next(self.parameters()).new_empty((0, self.config.hidden_size))
 
 
@@ -243,7 +299,7 @@ def _parse_args():
     parser.add_argument("--dtype", default="auto")
     parser.add_argument("--gpu-memory-utilization", type=float, default=0.2)
     parser.add_argument("--max-num-seqs", type=int, default=16)
-    parser.add_argument("--max-num-batched-tokens", type=int, default=16384)
+    parser.add_argument("--max-num-batched-tokens", type=int, default=_DEFAULT_ENCODER_TOKEN_BUDGET)
     parser.add_argument("--ec-transfer-config", type=json.loads)
     return parser.parse_args()
 

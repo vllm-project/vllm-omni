@@ -187,6 +187,7 @@ class StageEngineCoreProc(EngineCoreProc):
             input_ready = getattr(model, "input_ready", None)
             if callable(input_ready) and hasattr(self.scheduler, "input_ready"):
                 self.scheduler.input_ready = input_ready
+                self.scheduler.flush_encoder_inputs = getattr(model, "flush_encoder_inputs", None)
         _bind_first_audio_sink(self.model_executor, self.output_queue, self.scheduler)
         if _bind_native_data_plane_ready_sink(self.model_executor, self.scheduler, self.input_queue):
             logger.info("Bound native MRv2 connector readiness directly to the scheduler inbox.")

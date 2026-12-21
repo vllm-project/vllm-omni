@@ -103,21 +103,26 @@ input event and records an output event before replying. Stage 0 copies the
 result into its own storage before reusing the buffer. This lets the GPU
 order data transfers without a host copy of the embeddings. Each RPC still waits for a reply on its calling thread.
 
-For a managed single-rank encoder, the PD scheduler checks input readiness
-after vLLM has accepted a streaming update. When another request is running,
-it can skip a row waiting for packed vision and let the other request advance.
-The skipped row stays in vLLM's waiting queue with its KV ownership intact.
-When PD has no other work, it admits the row and joins outstanding work
-during prefill.
+For a managed single-rank encoder, PD can defer an accepted streaming update
+once while other requests run. The update retains its place in vLLM's waiting
+queue and its KV ownership. The next admission attempt for that segment joins
+any unfinished work during prefill. Idle PD admits it immediately. Consumers
+wait on CUDA events on their own stream, so admission needs no GPU polling.
 
-Once the frames are ready, one background worker can prepare and encode the
-next complete audio unit of an existing session. Only the immediate successor
-of that session's last prepared append is eligible. The worker borrows the
-session's streaming mel processor and uses the same ordered connection as
-foreground audio. It does not update the Thinker's token or window history.
-There is at most one background audio operation in flight per PD engine.
+Once packed vision has produced its result, PD can queue one complete audio
+unit per session for the immediate successor of its last prepared append.
+At the end of the scheduling pass, a worker prepares the queued units and
+sends compatible sessions together over the ordered audio connection. It
+splits batches at the encoder token budget. One encoder request can therefore
+carry several sessions even with `max_num_seqs=1`. The worker borrows each
+session's mel processor and leaves token and window history to prefill.
 First chunks, interrupts, incomplete input, foreground vision misses and
 additional units use the existing prefill path.
+
+When vLLM schedules several encoder requests together, the encoder combines
+compatible audio or packed vision inputs in slot order and splits the results
+back into separate EC entries. Audio entries sharing a session are kept apart.
+Only stateless vision can fall back to individual calls after a batch failure.
 
 Prefill checks the session, epoch, sequence and PCM before consuming the
 embedding on its own stream. An ambiguous audio failure ends the request

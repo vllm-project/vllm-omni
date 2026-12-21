@@ -426,6 +426,7 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
                 self.early_input_prefetch = helper.prefetch_vision_cpu
                 if getattr(helper, "pipelines_audio", False) is True:
                     self.input_ready = helper.input_ready
+                    self.flush_encoder_inputs = helper.flush_encoder_inputs
 
     @property
     def tts_model(self) -> nn.Module | None:

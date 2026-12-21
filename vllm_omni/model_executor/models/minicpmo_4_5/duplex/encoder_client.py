@@ -12,7 +12,7 @@ import sys
 import weakref
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from contextlib import ExitStack, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from itertools import cycle
 from pathlib import Path
 from threading import Lock
@@ -23,7 +23,9 @@ from torch.utils._pytree import tree_flatten, tree_unflatten
 from vllm.logger import init_logger
 
 from .encoder_instance import (
+    _DEFAULT_ENCODER_TOKEN_BUDGET,
     _RPC_TIMEOUT_S,
+    _audio_rows,
     _Channel,
     _check_socket_directory,
     _EncoderRPC,
@@ -185,7 +187,8 @@ class _PendingAudio:
     state: _MiniCPMO45Stage0SessionState
     identity: tuple[int | None, int]
     waveform: np.ndarray
-    result: Future
+    chunk: np.ndarray
+    result: Future = field(default_factory=Future)
 
 
 class ExternalEncoderRuntime(_EncoderRPC):
@@ -204,7 +207,7 @@ class ExternalEncoderRuntime(_EncoderRPC):
         self._early_channels = []
         self._batch_audio = True
         self._pending_audio: dict[str, _PendingAudio] = {}
-        self._audio_busy: Future | None = None
+        self._queued_audio: list[_PendingAudio] = []
         self.pipelines_audio = (
             not self.thinker.encoder_endpoints and self._tp is None and torch.device(self.device).type == "cuda"
         )
@@ -246,6 +249,9 @@ class ExternalEncoderRuntime(_EncoderRPC):
             self._prefetch = cycle(self._early_channels)
             self._init_vision(vc.model_config.dtype, background=bool(self._early_channels))
             if self.pipelines_audio:
+                self._audio_budget = self.thinker.encoder_config.get(
+                    "max_num_batched_tokens", _DEFAULT_ENCODER_TOKEN_BUDGET
+                )
                 self._audio_stream = torch.Stream(device=self.device)
                 self._audio_executor = resources.enter_context(
                     ThreadPoolExecutor(max_workers=1, thread_name_prefix="minicpmo-audio")
@@ -324,8 +330,6 @@ class ExternalEncoderRuntime(_EncoderRPC):
                 return False
             if item.result.cancelled() or item.result.exception() is not None or not item.result.result():
                 return None
-            if item.ready is not None and not item.ready.query():
-                return False
         return True
 
     def input_ready(self, request_id, buffer):
@@ -340,11 +344,7 @@ class ExternalEncoderRuntime(_EncoderRPC):
         session_id, epoch, seq = key
         pending = self._pending_audio.get(session_id)
         if pending is not None:
-            if not pending.result.done():
-                return False
-            if pending.result.cancelled() or pending.result.exception() is not None:
-                return True
-            return pending.result.result()[2].query()
+            return pending.result.done()
         ready = self._vision_ready(key, payload.get("video_frames"))
         if ready is not True:
             return ready is None
@@ -358,7 +358,6 @@ class ExternalEncoderRuntime(_EncoderRPC):
             or state.prepared_append_identity != (epoch, seq - 1)
             or state.attempted_append_identity != state.prepared_append_identity
             or self.stage_model._minicpmo45_duplex_request_session_map().get(request_id) != session_id
-            or (self._audio_busy is not None and not self._audio_busy.done())
         ):
             return True
         try:
@@ -369,28 +368,74 @@ class ExternalEncoderRuntime(_EncoderRPC):
         if not len(waveform) or len(state.audio_buffer) + len(waveform) < size:
             return True
         chunk = np.concatenate((state.audio_buffer, waveform))[:size]
-        try:
-            result = self._audio_executor.submit(
-                self._encode_audio_unit, session_id, state.streaming_processor, state.audio_encoder_chunk_idx, chunk
-            )
-        except (OSError, RuntimeError):
-            self._audio_executor.shutdown(wait=False, cancel_futures=True)
-            self._audio_executor = None
-            logger.warning_once("MiniCPM-o audio worker unavailable, using scheduled audio")
-            return True
-        self._audio_busy = result
-        self._pending_audio[session_id] = _PendingAudio(state, (epoch, seq), waveform, result)
+        pending = _PendingAudio(state, (epoch, seq), waveform, chunk)
+        self._pending_audio[session_id] = pending
+        self._queued_audio.append(pending)
         return False
 
+    def flush_encoder_inputs(self):
+        """Submit the accepted sessions together before PD executes the scheduled rows."""
+        if not self._queued_audio:
+            return
+        batch, self._queued_audio = self._queued_audio, []
+        try:
+            self._audio_executor.submit(self._encode_queued_audio, batch)
+        except (OSError, RuntimeError):
+            for item in batch:
+                if item.result.cancel() and self._pending_audio.get(item.state.session_id) is item:
+                    del self._pending_audio[item.state.session_id]
+            self._audio_executor.shutdown(wait=False)
+            self._audio_executor = None
+            logger.warning_once("MiniCPM-o audio worker unavailable, using scheduled audio")
+
     @torch.inference_mode()
-    def _encode_audio_unit(self, session_id, processor, index, chunk):
-        with self._audio_stream:
-            feature = self._streaming_audio_feature(chunk, index, processor)
-            inputs = {k: feature[k] for k in ("audio_features", "audio_feature_lens")}
-            (embedding,) = self._call("audio", [(session_id, index, inputs)])
+    def _encode_queued_audio(self, batch: list[_PendingAudio]):
+        active = [item for item in batch if item.result.set_running_or_notify_cancel()]
+        try:
+            with self._audio_stream:
+                group: list[_PendingAudio] = []
+                units = []
+                rows = 0
+                for item in active:
+                    state = item.state
+                    index = state.audio_encoder_chunk_idx
+                    try:
+                        feature = self._streaming_audio_feature(item.chunk, index, state.streaming_processor)
+                        inputs = {k: feature[k] for k in ("audio_features", "audio_feature_lens")}
+                        cost = _audio_rows(inputs)
+                    except Exception as exc:
+                        item.result.set_exception(exc)
+                        continue
+                    if group and (not self._batch_audio or rows + cost > self._audio_budget):
+                        self._send_audio_batch(group, units)
+                        group, units, rows = [], [], 0
+                    group.append(item)
+                    units.append((state.session_id, index, inputs))
+                    rows += cost
+                if group:
+                    self._send_audio_batch(group, units)
+        except Exception as exc:
+            for item in active:
+                if not item.result.done():
+                    item.result.set_exception(exc)
+
+    def _send_audio_batch(self, group, units):
+        try:
+            embeddings = self._call("audio", units)
+            if len(embeddings) != len(group):
+                raise EncoderRequestError("MiniCPM-o encoder returned an incomplete audio batch")
+            ready = self._audio_stream.record_event()
+        except Exception as exc:
+            for item in group:
+                item.result.set_exception(exc)
+            return
+        if len(group) > 1:
+            logger.info_once("MiniCPM-o batched pipelined audio across %d sessions", len(group))
+        for item, embedding in zip(group, embeddings, strict=True):
             if embedding is None:
-                raise EncoderRequestError("MiniCPM-o streaming audio embedding returned empty")
-            return len(chunk), embedding, self._audio_stream.record_event()
+                item.result.set_exception(EncoderRequestError("MiniCPM-o streaming audio embedding returned empty"))
+            else:
+                item.result.set_result((len(item.chunk), embedding, ready))
 
     def _stage_prefill_steps(self, state, audio_waveform, **kwargs):
         pending = self._pending_audio.pop(state.session_id, None)

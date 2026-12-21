@@ -86,6 +86,7 @@ _encoder = OmniMsgpackEncoder()
 _decoder = OmniMsgpackDecoder()
 
 
+_DEFAULT_ENCODER_TOKEN_BUDGET = 16384
 _RPC_TIMEOUT_S = 600
 _RELEASE_TIMEOUT_S = 1
 
@@ -178,6 +179,10 @@ def _mapped_vision_inputs(descriptor, buffer):
     views = buffer.view(getattr(torch, dtype))[: sum(sizes)].split(sizes)
     pixels = tree_unflatten([v.view(s) for v, s in zip(views, shapes, strict=True)], treespec_loads(layout))
     return [{"pixel_values": p, "tgt_sizes": t} for p, t in zip(pixels, targets, strict=True)]
+
+
+def _audio_rows(features):
+    return (features["audio_features"].shape[-1] + 3) // 4
 
 
 def _publish(connector, output, ipc_buffer=None):
