@@ -226,3 +226,51 @@ def test_a3_uniform_scores_against_analytic_mean():
     expected[:128] = 1 / 129
     expected[128:used] = 1 / 16
     torch.testing.assert_close(out, expected, rtol=0.01, atol=0)
+
+
+@hardware_test(res={"npu": "A3"}, num_cards=1)
+def test_a3_per_head_partial_blocks_against_sdpa():
+    """Check both heads in raster order against an independent token mask.
+
+    A 129-token prefix protects two blocks and leaves a single valid row
+    in the final block. Four keys per image block leave one free choice
+    after the two prefix blocks and the diagonal. Opposite key slopes
+    force the heads to choose the highest and lowest remaining block.
+    """
+    pytest.importorskip("torch_npu")
+    device = torch.device("npu", 0)
+    layout = _layout(129)
+    plan = bsa.ImageSpatialBSA.prepare(layout, 129, 1 / 32, device)
+    assert plan is not None
+    assert (plan.prefix_blocks, plan.keep_blocks) == (2, 4)
+
+    used = layout.used_len
+    order = plan.order.cpu()
+    block = torch.empty_like(order)
+    block[order] = torch.arange(used) // 128
+    q = torch.zeros(used + 15, 2, 128, dtype=torch.bfloat16)
+    k = torch.zeros_like(q)
+    q[::2, :, 0], q[1::2, :, 0] = 4, 12
+    k[:used, 0, 0] = block / 64
+    k[:used, 1, 0] = -block / 64
+    v = torch.randn(q.shape, generator=torch.Generator().manual_seed(42), dtype=q.dtype)
+    v[order[-1], :, 0] = 128
+    v[used:] = -128
+    scale = 128**-0.5
+    actual = plan.run(q.to(device), k.to(device), v.to(device), scale).cpu()
+
+    rows = torch.cat((order[::128], order[1::128], order[127::128]))
+    query = block[rows, None]
+    key = block[None, :]
+    high = torch.where(query == 129, 128, 129)
+    low = torch.where(query == 2, 3, 2)
+    mask = (query < 2) | (key < 2) | (key == query) | (key == torch.stack((high, low)))
+    expected = torch.nn.functional.scaled_dot_product_attention(
+        q[rows].transpose(0, 1).float(),
+        k[:used].transpose(0, 1).float(),
+        v[:used].transpose(0, 1).float(),
+        attn_mask=mask,
+        scale=scale,
+    )
+    torch.testing.assert_close(actual[rows].float(), expected.transpose(0, 1), rtol=0.02, atol=0.002)
+    assert not actual[used:].count_nonzero()

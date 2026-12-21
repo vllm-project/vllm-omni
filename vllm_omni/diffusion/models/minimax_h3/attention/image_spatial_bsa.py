@@ -19,12 +19,17 @@ _Operator = Callable[..., tuple[torch.Tensor, torch.Tensor]]
 
 
 def parse_spatial_keep(value: object) -> float:
+    """Return a keep fraction in (0, 1], where 1 disables spatial BSA.
+
+    Raise ValueError for booleans, non-numeric values or values outside the interval.
+    """
     if isinstance(value, bool) or not isinstance(value, (float, int)) or not 0 < value <= 1:
         raise ValueError("npu_h3_image_spatial_keep must be a number in (0, 1]")
     return float(value)
 
 
 def _resolve_op(device: torch.device) -> _Operator | None:
+    """Return the native sparse operator on a supported NPU, or None for ordinary attention."""
     if device.type != "npu":
         return None
     try:
@@ -38,6 +43,10 @@ def _resolve_op(device: torch.device) -> _Operator | None:
 
 
 def _pool(x: torch.Tensor) -> torch.Tensor:
+    """Average unpadded [tokens, heads, dim] rows into [heads, blocks, dim].
+
+    The last block divides by its valid row count, even for a one-token tail.
+    """
     stop = x.size(0) // _BLOCK * _BLOCK
     means = x[:stop].unflatten(0, (-1, _BLOCK)).mean(dim=1)
     if stop < x.size(0):
@@ -46,6 +55,12 @@ def _pool(x: torch.Tensor) -> torch.Tensor:
 
 
 def _block_mask(q: torch.Tensor, k: torch.Tensor, prefix: int, count: int) -> torch.Tensor:
+    """Select keys per head from unpadded, tiled Q/K in token-major order.
+
+    Return an int8 [1, heads, query blocks, key blocks] mask with 1 for kept pairs.
+    The first `prefix` blocks, including any mixed text/image block, attend densely.
+    Each other row's `count` includes all prefix keys and its own diagonal.
+    """
     scores = torch.bmm(_pool(q), _pool(k).transpose(1, 2))
     heads, blocks, _ = scores.shape
     diagonal = torch.arange(blocks, device=q.device)
@@ -72,6 +87,14 @@ class ImageSpatialBSA:
     def prepare(
         cls, layout: VideoTokenLayout, text_len: int, keep: float, device: torch.device
     ) -> ImageSpatialBSA | None:
+        """Build request-local token indices on `device` for a validated keep fraction.
+
+        The valid layout must contain `text_len` prefix rows followed by one raster
+        128x128 target. The last tile fills any partial prefix block so complete
+        tiles start at block boundaries. Suffix padding is excluded from both maps.
+        Return None for unsupported layouts or devices, a missing operator, or a
+        budget that selects every block.
+        """
         if (
             keep == 1
             or text_len <= 0
@@ -108,9 +131,15 @@ class ImageSpatialBSA:
         return cls(order.to(device), inverse.to(device), prefix, count, op)
 
     def forward_kwargs(self) -> dict[str, ImageSpatialBSA]:
+        """Pass this plan to eligible DiT calls without changing the default call signature."""
         return {"image_spatial_bsa": self}
 
     def supports(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, used: int, total: int) -> bool:
+        """Check BF16 Q/K/V shaped [1, total, heads, 128] on the plan's device.
+
+        `used` counts valid text and image tokens and must match the permutation.
+        `total` also counts suffix padding. False leaves the existing dispatch in control.
+        """
         return (
             q.device == k.device == v.device == self.order.device
             and q.dtype == k.dtype == v.dtype == torch.bfloat16
@@ -120,6 +149,13 @@ class ImageSpatialBSA:
         )
 
     def run(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, scale: float) -> torch.Tensor:
+        """Apply sparse attention to BF16 [total, heads, 128] Q/K/V in raster order.
+
+        Gather valid tokens, recompute the per-head mask and pass `scale` to the
+        native operator. Return the original tensor layout with suffix padding zeroed.
+        Operator errors propagate. An incompatible output shape, dtype or device
+        raises RuntimeError without retrying dense attention.
+        """
         total = q.size(0)
         q, k, v = (x.index_select(0, self.order) for x in (q, k, v))
         mask = _block_mask(q, k, self.prefix_blocks, self.keep_blocks)
