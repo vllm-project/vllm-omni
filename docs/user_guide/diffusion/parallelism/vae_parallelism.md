@@ -111,10 +111,10 @@ vllm serve Tongyi-MAI/Z-Image-Turbo --omni --port 8091 \
 
 In `DiffusionParallelConfig`:
 
-| Parameter                 | Type   | Default   | Description                                                                                                                                                                                                                                                                                  |
-| ------------------------- | ------ | --------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `vae_patch_parallel_size` | int    | 1         | Number of ranks requested for VAE parallelism, including batch mode. Set to 2 or higher to enable. Batch mode caps this degree at the existing worker group size.                                                                                                                            |
-| `vae_parallel_mode`       | str    | `"tile"`  | `"tile"` for tile/patch decode, `"batch"` for complete-image batch decode, `"spatial_shard_height"` / `"spatial_shard_width"` for Wan and Qwen-Image spatial-shard decode (see [Spatially-Sharded Decode](#spatially-sharded-decode-wan-and-qwen-image)), or `"crop"` for Wan crop decode. |
+| Parameter                 | Type | Default  | Description                                                                                                                                                                                                                                                                                |
+| ------------------------- | ---- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `vae_patch_parallel_size` | int  | 1        | Number of ranks requested for VAE parallelism, including batch mode. Set to 2 or higher to enable. Batch mode caps this degree at the existing worker group size.                                                                                                                          |
+| `vae_parallel_mode`       | str  | `"tile"` | `"tile"` for tile/patch decode, `"batch"` for complete-image batch decode, `"spatial_shard_height"` / `"spatial_shard_width"` for Wan and Qwen-Image spatial-shard decode (see [Spatially-Sharded Decode](#spatially-sharded-decode-wan-and-qwen-image)), or `"crop"` for Wan crop decode. |
 
 In `OmniDiffusionConfig` (CLI `--vae-tile-per-rank` / `--no-vae-tile-per-rank`):
 
