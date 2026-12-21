@@ -481,6 +481,7 @@ class PinnedModuleStager:
         self.cache_retention = cache_retention
         self.retain_device_storage = retain_device_storage
         self.loaded = False
+        self._offload_pending = False
         if _prepared_groups is None:
             _prepared_groups = self._snapshot_groups(
                 modules,
@@ -594,6 +595,8 @@ class PinnedModuleStager:
         self._release_cache(force=True)
 
     def load(self) -> None:
+        if self._offload_pending:
+            self.offload(force_cache_release=True)
         if self.loaded:
             return
         if self._device_storages:
@@ -621,16 +624,10 @@ class PinnedModuleStager:
         if not self.loaded:
             return
 
-        # The module has completed on the compute stream. Synchronize once at
-        # the stage boundary, then discard device storage without any D2H copy.
-        try:
-            current_omni_platform.synchronize()
-            self._restore_masters()
-        except BaseException:
-            self._device_storages.clear()
-            self.loaded = False
-            self._release_cache(force=True)
-            raise
+        self._offload_pending = True
+        current_omni_platform.synchronize()
+        self._restore_masters()
+        self._offload_pending = False
         if not self.retain_device_storage:
             self._device_storages.clear()
         self.loaded = False

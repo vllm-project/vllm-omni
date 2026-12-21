@@ -3748,7 +3748,7 @@ class MiniMaxH3Pipeline(
         Only rank 0 supplies the broadcast. On NPU, the other encoder ranks
         drop their local hidden states before allocating receive buffers.
         """
-        _, rank, _ = _dit_cpu_rank_world()
+        _, rank, world_size = _dit_cpu_rank_world()
         cache = self._prompt_embed_cache
         if cache is not None and not cache.enabled:
             cache = None
@@ -3832,6 +3832,8 @@ class MiniMaxH3Pipeline(
                 try:
                     ids = self._distribute_encode_inputs(ids, vision_kwargs)
                     hidden = self._encode_text_hidden(ids, vision_kwargs)
+                    if self.device.type == "npu" and world_size > 1:
+                        current_omni_platform.current_stream().synchronize()
                 except Exception as exc:
                     encode_error = exc
             # Every rank calls this helper, including the ranks that did not run

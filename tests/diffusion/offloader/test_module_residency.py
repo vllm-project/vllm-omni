@@ -409,3 +409,27 @@ def test_failed_sequential_encode_forces_cache_release_before_retry(patched_runt
         assert stager.loaded
     assert encoder.weight.data_ptr() == master
     cache.release_if_needed.assert_called_once_with(force=False)
+
+
+@pytest.mark.parametrize("retry_load", [False, True])
+def test_offload_sync_failure_keeps_device_ownership_until_rebound(patched_runtime, retry_load):
+    empty_cache, synchronize = patched_runtime
+    encoder = nn.Linear(2, 2)
+    stager = PinnedModuleStager(encoder, torch.device("cpu"), pin_memory=False)
+    master = encoder.weight.data_ptr()
+    stager.load()
+    resident = encoder.weight.data_ptr()
+    assert resident != master
+    synchronize.side_effect = [RuntimeError("delayed device error"), None, None]
+    with pytest.raises(RuntimeError, match="delayed device error"):
+        stager.offload()
+    assert stager.loaded and encoder.weight.data_ptr() == resident
+    assert any(storage.data_ptr() == resident for storage in stager._device_storages)
+    empty_cache.assert_not_called()
+    if retry_load:
+        stager.load()
+        assert synchronize.call_count == 2
+        assert stager.loaded
+    stager.offload()
+    assert not stager.loaded and not stager._device_storages
+    assert encoder.weight.data_ptr() == master

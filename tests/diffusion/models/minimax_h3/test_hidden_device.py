@@ -110,6 +110,8 @@ def test_real_module_hooks_and_component_cleanup(mocker, pipeline, encoder, bran
     "device_type,rank,tp_size", [("npu", 0, 1), ("npu", 0, 2), ("npu", 1, 2), ("npu", 2, 2), ("cuda", 1, 2)]
 )
 def test_encode_prompt_preserves_backend_hidden_lifetime(mocker, pipeline, device_type, rank, tp_size):
+    stream = mocker.Mock()
+    mocker.patch.object(pipeline_minimax_h3.current_omni_platform, "current_stream", return_value=stream)
     expected_hidden = torch.arange(12).reshape(3, 4).to(torch.bfloat16)
     expected_tags = torch.tensor([0, 1, 2])
     output_ref = None
@@ -149,3 +151,5 @@ def test_encode_prompt_preserves_backend_hidden_lifetime(mocker, pipeline, devic
     hidden, tags = pipeline.encode_prompt(prepared if rank == 0 else None)
     assert torch.equal(hidden, expected_hidden) and torch.equal(tags, expected_tags)
     assert pipeline._encode_text_hidden.call_count == int(rank < tp_size)
+    needs_sync = device_type == "npu" and rank < tp_size and max(rank + 1, tp_size) > 1
+    assert stream.synchronize.call_count == int(needs_sync)
