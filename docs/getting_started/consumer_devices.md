@@ -3,10 +3,11 @@
 vLLM-Omni is usually documented on data-centre GPUs. This page collects what has actually been
 measured to fit on a single small consumer GPU, and how to run it.
 
-All numbers below come from one machine, one configuration and one run: **1× RTX 3060 Laptop, 6 GiB
-(6144 MiB) of device memory, driver 617.42, vLLM 0.34.0**, with one sentence in, one reference clip
-cloned, and one `nvidia-smi` poller sampling. It is a starting point for other 8 GiB cards, not a
-bound on what they can run.
+All numbers below come from one machine, one configuration and one manual run: **1× RTX 3060 Laptop,
+6 GiB (6144 MiB) of device memory, driver 617.42, vLLM 0.34.0**, with one sentence in, one reference
+clip cloned, and `nvidia-smi` sampled during that run. The sampler trace was not retained in the
+repository, so treat these as single-run observations rather than a reproducible benchmark; they are
+a starting point for other 8 GiB cards, not a bound on what they can run.
 
 Structured recipes record a minimum device memory per variant, and this page keeps to what one such
 machine was measured to do. Anything a recipe does not bound is *not yet measured*, not unsupported,
@@ -16,7 +17,8 @@ so the absence of a number below is not evidence either way.
 
 Speech is the only modality that fits comfortably here. Two localhost services cover it: text to
 speech from vLLM-Omni, and speech to text from vLLM itself, which already ships the audio encoder
-path. Both numbers were sampled with one `nvidia-smi` poller while both servers were under load.
+path. Both memory figures were read from `nvidia-smi` during that single run while both servers were
+under load.
 
 | Role | Model | Weights | Latency measured |
 | --- | --- | --- | --- |
