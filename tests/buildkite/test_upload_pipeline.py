@@ -6,6 +6,7 @@ import json
 import os
 import subprocess
 import sys
+from io import StringIO
 from pathlib import Path
 
 import pytest
@@ -92,6 +93,7 @@ def test_comment_job_upload(monkeypatch, capsys, bootstrap, body, expected, imag
     monkeypatch.delenv("BUILDKITE_PULL_REQUEST_LABELS", raising=False)
     monkeypatch.delenv("MIRROR_HW", raising=False)
     monkeypatch.setattr(sys, "argv", ["upload_pipeline.py", "--upload", str(bootstrap)])
+    monkeypatch.setattr(upload_pipeline, "_declared_ready_jobs", lambda platform, payload: None)
 
     def read_webhook(args, **kwargs):
         assert args == ["buildkite-agent", "meta-data", "get", "buildkite:webhook"]
@@ -134,6 +136,39 @@ def test_comment_job_upload(monkeypatch, capsys, bootstrap, body, expected, imag
         assert job["timeout_in_minutes"] == source["timeout_in_minutes"]
 
 
+@pytest.mark.parametrize(
+    ("bootstrap", "body", "expected"),
+    [
+        (
+            CUDA_BOOTSTRAP_STEPS,
+            "/ci-cuda Simple Test | merge/Distributed Test",
+            ["image-build", "Simple Test", "Distributed Test"],
+        ),
+        (
+            NPU_BOOTSTRAP_STEPS,
+            "/ci-npu ready-platforms-test | ready-npu-ipc-weight-sharing",
+            ["image-build-a3", "image-build-a2", "ready-platforms-test", "ready-npu-ipc-weight-sharing"],
+        ),
+        (CUDA_BOOTSTRAP_STEPS, "/ci-cuda Simple Test | unknown-job", []),
+        (CUDA_BOOTSTRAP_STEPS, "/ci-cuda Simple Test | ready/Simple Test", []),
+        (CUDA_BOOTSTRAP_STEPS, "/ci-cuda ready | Simple Test", []),
+    ],
+)
+def test_comment_selects_multiple_jobs(monkeypatch, bootstrap, body, expected):
+    code, uploads, _ = _comment_upload(monkeypatch, bootstrap, body)
+    if not expected:
+        assert code == 1
+        assert uploads == []
+        return
+
+    assert code == 0
+    (upload,) = uploads
+    steps = yaml.safe_load(upload)["steps"]
+    assert [step.get("key") or step["label"].removesuffix(" · Shard %N/%t") for step in steps] == expected
+    image_count = 2 if bootstrap == NPU_BOOTSTRAP_STEPS else 1
+    assert [step["depends_on"] for step in steps[image_count:]] == [expected[index % image_count] for index in range(2)]
+
+
 def _comment_upload(
     monkeypatch,
     bootstrap: Path,
@@ -144,6 +179,7 @@ def _comment_upload(
 ) -> tuple[int, list[str], str]:
     monkeypatch.setenv("BUILDKITE_GITHUB_EVENT", "issue_comment")
     monkeypatch.setenv("BUILDKITE_PULL_REQUEST", "123")
+    monkeypatch.setattr(upload_pipeline, "_declared_ready_jobs", lambda platform, payload: None)
     monkeypatch.setattr(
         upload_pipeline,
         "resolve_ci_context_from_git",
@@ -218,6 +254,13 @@ def _comment_upload(
             "/ci-cuda weekly",
             "weekly",
             {"image-build"},
+            set(),
+        ),
+        (
+            NPU_BOOTSTRAP_STEPS,
+            "/ci-npu",
+            "ready",
+            {"image-build-a2", "image-build-a3", "image-build-a5", "image-build-310p"},
             set(),
         ),
         (
@@ -488,6 +531,7 @@ def test_label_event_uses_regular_bootstrap(monkeypatch, bootstrap):
     monkeypatch.setenv("BUILDKITE_GITHUB_EVENT", "pull_request")
     monkeypatch.setenv("BUILDKITE_GITHUB_ACTION", "labeled")
     monkeypatch.setenv("BUILDKITE_PULL_REQUEST_LABELS", "ready")
+    monkeypatch.setattr(upload_pipeline, "_github_webhook_payload", lambda: {"label": {"name": "npu-test"}})
     monkeypatch.setattr(sys, "argv", ["upload_pipeline.py", "--upload", str(bootstrap)])
     uploads: list[str] = []
 
@@ -500,6 +544,109 @@ def test_label_event_uses_regular_bootstrap(monkeypatch, bootstrap):
     monkeypatch.setattr(upload_pipeline, "_upload_to_buildkite", uploads.append)
     assert upload_pipeline.main() == 0
     assert uploads == ["regular bootstrap"]
+
+
+@pytest.mark.parametrize(
+    ("bootstrap", "trigger", "mode", "selectors"),
+    [
+        (bootstrap, trigger, mode, selectors)
+        for bootstrap, triggers, cases in [
+            (
+                CUDA_BOOTSTRAP_STEPS,
+                ["ready-label", "/ci-cuda", "/ci-cuda merge-test", "/ci-cuda Simple Test"],
+                [
+                    ("selected", "Simple Test | ready/Diffusion · Cache Test"),
+                    ("old-head", "Simple Test"),
+                    ("invalid-job", "unknown-job"),
+                    ("invalid-job", "Simple Test | merge/Distributed Test"),
+                    ("invalid-job", "Simple Test | Distributed Test"),
+                    ("invalid-job", "nightly/:full_moon: Entrypoint Test with H100"),
+                ],
+            ),
+            (
+                NPU_BOOTSTRAP_STEPS,
+                ["ready-label", "npu-label", "/ci-npu", "/ci-npu nightly", "/ci-npu ready-platforms-test"],
+                [
+                    ("selected", "ready-platforms-test | ready/ready-npu-ipc-weight-sharing"),
+                    ("old-head", "ready-platforms-test"),
+                    ("invalid-job", "nightly/nightly-omni-performance-async-chunk"),
+                    ("invalid-job", "nightly-omni-performance-async-chunk"),
+                ],
+            ),
+        ]
+        for trigger in triggers
+        for mode, selectors in cases
+    ],
+)
+def test_ready_label_uses_job_declaration_for_build_head(monkeypatch, bootstrap, trigger, mode, selectors):
+    head = "a" * 40
+    old_head = "b" * 40
+    platform = bootstrap.parent.name
+    other_platform = "npu" if platform == "cuda" else "cuda"
+    label_event = trigger.endswith("-label")
+    monkeypatch.setenv("BUILDKITE_GITHUB_EVENT", "pull_request" if label_event else "issue_comment")
+    monkeypatch.setenv("BUILDKITE_GITHUB_ACTION", "labeled" if label_event else "created")
+    monkeypatch.setenv("BUILDKITE_PULL_REQUEST", "123")
+    monkeypatch.setenv("BUILDKITE_COMMIT", head)
+    monkeypatch.setattr(sys, "argv", ["upload_pipeline.py", "--upload", str(bootstrap)])
+    monkeypatch.setattr(
+        upload_pipeline,
+        "_github_webhook_payload",
+        lambda: {
+            "repository": {"full_name": "vllm-project/vllm-omni"},
+            **(
+                {
+                    "label": {"name": "ready" if trigger == "ready-label" else "npu-test"},
+                    "pull_request": {
+                        "number": 123,
+                        "head": {"sha": head},
+                        "labels": [{"name": "ready"}] + ([{"name": "npu-test"}] if platform == "npu" else []),
+                    },
+                }
+                if label_event
+                else {"action": "created", "issue": {"number": 123}, "comment": {"body": trigger}}
+            ),
+        },
+    )
+    selected_head = old_head if mode == "old-head" else head
+    comments = [
+        {"author_association": "OWNER", "body": f"ci-{platform} {selected_head} earlier-selection"},
+        {"author_association": "OWNER", "body": f"ci-{platform} {selected_head} {selectors}"},
+        {"author_association": "MEMBER", "body": f"ci-{other_platform} {head} ignored"},
+        {"author_association": "MEMBER", "body": f"/ci-{platform} {head} ignored"},
+        {"author_association": "CONTRIBUTOR", "body": f"ci-{platform} {head} untrusted"},
+        {"author_association": "COLLABORATOR", "body": f"ci-{platform} {old_head} stale"},
+    ]
+
+    def list_comments(request, *, timeout):
+        assert (
+            request.full_url
+            == "https://api.github.com/repos/vllm-project/vllm-omni/issues/123/comments?per_page=100&page=1"
+        )
+        return StringIO(json.dumps(comments))
+
+    uploads = []
+    monkeypatch.setattr(upload_pipeline, "urlopen", list_comments)
+    monkeypatch.setattr(upload_pipeline, "_render_pipeline", lambda *args, **kwargs: "regular bootstrap")
+    monkeypatch.setattr(upload_pipeline, "_render_comment_pipeline", lambda selector, path: f"ordinary {selector}")
+    monkeypatch.setattr(upload_pipeline, "_upload_shard_file_lists", lambda: None)
+    monkeypatch.setattr(upload_pipeline, "_upload_to_buildkite", uploads.append)
+    monkeypatch.setattr(upload_pipeline, "_shard_timings", lambda: None)
+    monkeypatch.setattr(runtime_shard, "discover_test_files", lambda command, root: [])
+
+    assert upload_pipeline.main() == (1 if mode == "invalid-job" else 0)
+    if mode == "selected":
+        (upload,) = uploads
+        steps = yaml.safe_load(upload)["steps"]
+        expected = (
+            ["image-build", "Simple Test", "Diffusion · Cache Test"]
+            if platform == "cuda"
+            else ["image-build-a3", "image-build-a2", "ready-platforms-test", "ready-npu-ipc-weight-sharing"]
+        )
+        assert [step.get("key") or step["label"] for step in steps] == expected
+    else:
+        fallback = "regular bootstrap" if label_event else f"ordinary {trigger.partition(' ')[2] or 'ready'}"
+        assert uploads == ([fallback] if mode == "old-head" else [])
 
 
 @pytest.mark.parametrize("pytest_exit", [0, 1, 124])

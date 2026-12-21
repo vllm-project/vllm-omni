@@ -7,12 +7,11 @@ For CI levels (L1–L5) and triggers, see [Test System Overview](./test_system_o
 ## Run CUDA or NPU CI from a PR comment
 
 In the PR conversation, a commenter trusted by Buildkite can post one command
-on one line. Matching is case-sensitive. The comment selects the tier or job
+on one line. Matching is case-sensitive. The comment selects a tier or jobs
 without requiring the matching PR label. A whole-tier comment build still
 applies the same changed-file filter as a PR-label upload of that tier. A
-single-job comment still skips that changed-file filter, because the comment
-names that one job. Both pipelines continue to handle their regular label and
-schedule triggers. Retry/rebuild of an earlier Buildkite build is not
+job-selection comment skips that changed-file filter. Both pipelines continue
+to handle their regular label and schedule triggers. Retry/rebuild of an earlier Buildkite build is not
 supported from comments.
 
 ### Whole tier
@@ -42,7 +41,7 @@ nightly `Simple · CPU Coverage Test` and `:email: Nightly Collection & Email`
 `NON_CRITICAL=1`. Child steps that still require another label (for example NPU
 LingBot jobs gated on `npu-test`) keep that gate.
 
-### Single job
+### Selected jobs
 
 Post `/ci-cuda Simple Test` or `/ci-npu ready-platforms-test` with the exact YAML
 `key` or `label` of a command step in CUDA ready, merge, nightly, or weekly,
@@ -56,6 +55,40 @@ sharding, the same shard planner determines how many parallel jobs to run. Each
 shard keeps the step's timeout and hardware configuration. NPU builds only the
 image used by the selected job.
 
+Select multiple jobs on the same platform with ` | ` between selectors, as in
+`/ci-cuda Simple Test | merge/Distributed Test`. The build uploads the selected
+steps together and builds each required image once. Each step retains its own
+automatic sharding. All selectors must resolve before the pipeline is uploaded.
+Use a separate comment for each whole-tier selector or platform.
+
+### Choose Ready jobs for CUDA and NPU comments and labels
+
+To choose the Ready tests that subsequent CUDA or NPU builds will run, post a PR
+conversation comment with the full head commit SHA and the desired job names.
+For example:
+
+```text
+ci-cuda 0123456789abcdef0123456789abcdef01234567 Simple Test | Diffusion · Cache Test
+ci-npu 0123456789abcdef0123456789abcdef01234567 ready-platforms-test | ready-npu-ipc-weight-sharing
+```
+
+The declaration starts with `ci-cuda` or `ci-npu` without a slash. Add the `ready`
+label or post the corresponding `/ci-cuda` or `/ci-npu` command after posting it.
+For NPU, adding `npu-test` when `ready` is already present also uses the declaration.
+Each uploader uses the latest declaration for its own platform and the build's
+head SHA from a GitHub owner, member, or collaborator. Job selectors are restricted
+to the platform's Ready YAML, including selectors with the optional `ready/`
+prefix. A matching declaration takes precedence over the platform's slash command
+tier or job selector and over the Ready label trigger. Without a matching declaration,
+`ready` and a bare `/ci-cuda` or `/ci-npu` use the normal Ready changed-file filter, and other
+slash commands use their specified tier or job. A declaration with an invalid
+job selector fails the build. A new commit requires a declaration with its SHA.
+A build triggered by the Ready label combination reports the normal platform commit status,
+so the declared jobs are its merge gate. A slash comment build reports the
+comment status. The bootstrap
+queue needs access to `api.github.com`. An optional `GITHUB_TOKEN` with permission
+to read PR comments can be supplied to avoid the anonymous rate limit.
+
 In each existing pipeline's GitHub settings, use Code trigger mode and enable
 **Build on new pull request comment** with **contains** matching. Set the CUDA
 command word to `/ci-cuda` and the NPU command word to `/ci-npu` so a comment
@@ -64,6 +97,8 @@ Enable **Issue comments** and **Pull requests** on the GitHub webhook. To allow
 multiple targeted runs on one PR head, disable **Skip when pull request has
 existing build for commit and branch**. The existing bootstrap reads the
 original webhook body from Buildkite build metadata for `issue_comment` events.
+With duplicate-build skipping disabled, adding a tier label after a comment
+can start another build on the same commit and repeat overlapping tests.
 
 Before enabling the comment trigger, switch off **Update commit statuses** for
 each pipeline and add a top-level `notify` block to its existing Buildkite

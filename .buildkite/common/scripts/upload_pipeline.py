@@ -61,6 +61,7 @@ import sys
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Literal
+from urllib.request import Request, urlopen
 
 try:
     import yaml
@@ -1018,19 +1019,59 @@ def _comment_collect_image_keys(steps: list[Any]) -> set[str]:
     return needed
 
 
-def _comment_job_selector(platform: str) -> str:
-    if not os.environ.get("BUILDKITE_PULL_REQUEST", "").isdigit():
-        raise ValueError("comment builds require a GitHub PR conversation comment")
+def _github_webhook_payload() -> dict[str, Any]:
     webhook = subprocess.check_output(
         ["buildkite-agent", "meta-data", "get", "buildkite:webhook"], text=True, encoding="utf-8"
     )
-    payload = json.loads(webhook)
+    return json.loads(webhook)
+
+
+def _comment_job_selector(platform: str, payload: dict[str, Any]) -> str:
+    if not os.environ.get("BUILDKITE_PULL_REQUEST", "").isdigit():
+        raise ValueError("comment builds require a GitHub PR conversation comment")
     body = payload["comment"]["body"].strip()
     command = f"/ci-{platform}"
+    if payload.get("action") == "created" and body == command:
+        return "ready"
     match = re.fullmatch(rf"{command}[ \t]+([^\r\n]+)", body)
     if payload.get("action") != "created" or not match:
         raise ValueError(f"expected a new PR comment of the form {command} <tier|step key|exact YAML label>")
     return match[1]
+
+
+def _declared_ready_jobs(platform: str, payload: dict[str, Any]) -> str | None:
+    repository = payload["repository"]["full_name"]
+    pull_request = payload.get("pull_request") or payload["issue"]
+    number = str(pull_request["number"])
+    head = os.environ.get("BUILDKITE_COMMIT", "").lower()
+    if (
+        not re.fullmatch(r"[\w.-]+/[\w.-]+", repository)
+        or not re.fullmatch(r"[0-9]+", number)
+        or number != os.environ.get("BUILDKITE_PULL_REQUEST")
+        or not re.fullmatch(r"[0-9a-f]{40}", head)
+        or ("head" in pull_request and pull_request["head"]["sha"].lower() != head)
+    ):
+        raise ValueError("webhook does not match the build's PR and head commit")
+
+    headers = {"Accept": "application/vnd.github+json"}
+    if token := os.environ.get("GITHUB_TOKEN"):
+        headers["Authorization"] = f"Bearer {token}"
+    url = f"https://api.github.com/repos/{repository}/issues/{number}/comments"
+    selector = None
+    page = 1
+    while True:
+        request = Request(f"{url}?per_page=100&page={page}", headers=headers)
+        with urlopen(request, timeout=15) as response:
+            comments = json.load(response)
+        for comment in comments:
+            if comment.get("author_association") not in {"OWNER", "MEMBER", "COLLABORATOR"}:
+                continue
+            match = re.fullmatch(rf"ci-{platform}[ \t]+([0-9a-fA-F]{{40}})[ \t]+([^\r\n]+)", comment["body"].strip())
+            if match and match[1].lower() == head:
+                selector = match[2].strip()
+        if len(comments) < 100:
+            return selector
+        page += 1
 
 
 def _render_comment_pipeline(selector: str, bootstrap_path: Path) -> str:
@@ -1042,7 +1083,46 @@ def _render_comment_pipeline(selector: str, bootstrap_path: Path) -> str:
             available = ", ".join(("ready", "nightly-test", "nightly"))
             raise ValueError(f"{platform.upper()} has no {tier} pipeline; use {available}")
         return _render_comment_tier(tier, bootstrap_path)
-    return _render_comment_job(selector, bootstrap_path)
+    return _render_selected_comment_jobs(selector, bootstrap_path)
+
+
+def _render_selected_comment_jobs(selector: str, bootstrap_path: Path, *, required_tier: str | None = None) -> str:
+    selectors = [part.strip() for part in selector.split(" | ")]
+    if any(not part for part in selectors) or len(set(selectors)) != len(selectors):
+        raise ValueError("select distinct, non-empty job names separated by ' | '")
+    if _COMMENT_TIER_ALIASES.keys() & set(selectors):
+        raise ValueError("select job names; a whole-tier selector cannot be used here")
+
+    rendered = [_render_comment_job(part, bootstrap_path, required_tier=required_tier) for part in selectors]
+    if len(rendered) == 1:
+        return yaml.safe_dump(rendered[0], sort_keys=False, width=4096)
+
+    from runtime_shard import _shard_slug
+
+    images = {}
+    jobs = []
+    job_keys = set()
+    shard_slugs = set()
+    for pipeline in rendered:
+        image, job = pipeline["steps"]
+        key = job.get("key")
+        label = job.get("label") or key or "<step>"
+        if job in jobs or (key is not None and key in job_keys):
+            raise ValueError(f"multiple selectors resolve to the same job or step key: {label!r}")
+        if key is not None:
+            job_keys.add(key)
+        if job.get("parallelism", 1) > 1:
+            slug = _shard_slug(label)
+            if slug in shard_slugs:
+                raise ValueError(f"selected jobs share a shard file name: {label!r}")
+            shard_slugs.add(slug)
+        images[image["key"]] = image
+        jobs.append(job)
+
+    metadata = [{key: value for key, value in pipeline.items() if key != "steps"} for pipeline in rendered]
+    if any(entry != metadata[0] for entry in metadata[1:]):
+        raise ValueError("selected jobs use different pipeline settings; select them in separate comments")
+    return yaml.safe_dump({**metadata[0], "steps": [*images.values(), *jobs]}, sort_keys=False, width=4096)
 
 
 def _select_comment_tier_entries(
@@ -1157,14 +1237,18 @@ def _render_comment_tier(tier: str, bootstrap_path: Path) -> str:
     return yaml.safe_dump(doc, sort_keys=False, width=4096)
 
 
-def _render_comment_job(selector: str, bootstrap_path: Path) -> str:
+def _render_comment_job(selector: str, bootstrap_path: Path, *, required_tier: str | None = None) -> dict[str, Any]:
     """Upload one command step plus its image prerequisite, independent of PR labels."""
     platform = _get_bootstrap_platform(bootstrap_path)
     tiers = _comment_platform_tiers(platform)
     prefix, separator, name = selector.partition("/")
     if separator and prefix in tiers:
+        if required_tier is not None and prefix != required_tier:
+            raise ValueError(f"job {selector!r} must belong to the {required_tier} CI tier")
         tiers = (prefix,)
         selector = name
+    if required_tier is not None:
+        tiers = (required_tier,)
 
     matches = []
     for tier in tiers:
@@ -1229,7 +1313,7 @@ def _render_comment_job(selector: str, bootstrap_path: Path) -> str:
         raise ValueError(f"step {selector!r} declares a dependency that does not match its CI image")
     job["depends_on"] = image["key"]
     selected["steps"].insert(0, image)
-    return yaml.safe_dump(selected, sort_keys=False, width=4096)
+    return selected
 
 
 # --- CLI ---
@@ -1272,13 +1356,40 @@ def main() -> int:
     platform_dir = path.resolve().parent in (ROOT / ".buildkite/cuda", ROOT / ".buildkite/npu")
     if comment_event and platform_dir and path.name == BOOTSTRAP_STEPS_FILENAME:
         try:
-            rendered = _render_comment_pipeline(_comment_job_selector(_get_bootstrap_platform(path)), path)
-        except (ValueError, KeyError, subprocess.CalledProcessError) as exc:
+            platform = _get_bootstrap_platform(path)
+            payload = _github_webhook_payload()
+            selector = _comment_job_selector(platform, payload)
+            declared = _declared_ready_jobs(platform, payload)
+            if declared is None:
+                rendered = _render_comment_pipeline(selector, path)
+            else:
+                rendered = _render_selected_comment_jobs(declared, path, required_tier="ready")
+        except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as exc:
+            _log(str(exc))
+            return 1
+    elif (
+        platform_dir
+        and path.name == BOOTSTRAP_STEPS_FILENAME
+        and os.environ.get("BUILDKITE_GITHUB_EVENT") == "pull_request"
+        and os.environ.get("BUILDKITE_GITHUB_ACTION") == "labeled"
+    ):
+        try:
+            payload = _github_webhook_payload()
+            platform = _get_bootstrap_platform(path)
+            label = payload.get("label", {}).get("name")
+            labels = {entry["name"] for entry in payload.get("pull_request", {}).get("labels", [])}
+            ready_trigger = label == "ready" or (platform == "npu" and label == "npu-test" and "ready" in labels)
+            selector = _declared_ready_jobs(platform, payload) if ready_trigger else None
+            if selector is None:
+                rendered = _render_pipeline(path, force_all=args.all, e2e_only=args.e2e)
+            else:
+                rendered = _render_selected_comment_jobs(selector, path, required_tier="ready")
+        except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as exc:
             _log(str(exc))
             return 1
     elif comment_event and platform_dir and (tier := _comment_tier_for_test_yaml(path)) is not None:
         try:
-            selector = _comment_job_selector(_get_bootstrap_platform(path))
+            selector = _comment_job_selector(_get_bootstrap_platform(path), _github_webhook_payload())
         except (ValueError, KeyError, subprocess.CalledProcessError) as exc:
             _log(str(exc))
             return 1
