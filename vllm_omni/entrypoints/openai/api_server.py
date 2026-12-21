@@ -2620,7 +2620,7 @@ async def generate_images(
                 )
             flat_images, stage_durations, peak_memory_mb, _, response_metrics = generation_result
             return await asyncio.to_thread(
-                _build_image_generation_response,
+                _encode_image_generation_json_response,
                 images=flat_images,
                 request=request,
                 stage_durations=stage_durations,
