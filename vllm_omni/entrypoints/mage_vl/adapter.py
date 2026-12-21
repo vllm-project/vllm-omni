@@ -133,7 +133,11 @@ class MageVLDuplexAdapter(DuplexAdapter):
 
     async def on_barge_in(self, session: DuplexSession) -> None:
         state = self._state_for(session)
-        state.pending_query = None
+        # The runtime delivers the interrupting input to on_input() before it
+        # cancels the in-flight response here, so pending_query carries the
+        # user's new question for the replacing response — keep it. Only the
+        # gate state is cleared: a queued decision describes the stale video
+        # windows of the cancelled response.
         state.pending_gate = None
         for task in tuple(state.gate_tasks):
             task.cancel()

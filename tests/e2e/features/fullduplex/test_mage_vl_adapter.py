@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import asyncio
+
 import pytest
 
 from vllm_omni.entrypoints.mage_vl import (
@@ -165,3 +167,85 @@ async def test_mage_vl_session_state_is_isolated():
         pass
     assert [window.segment_id for window in seen["mage-a"]] == ["a"]
     assert [window.segment_id for window in seen["mage-b"]] == ["b"]
+
+
+@pytest.mark.asyncio
+async def test_mage_vl_barge_in_preserves_interrupting_query():
+    """An interrupting question survives the barge-in that cancels the in-flight response.
+
+    The runtime calls on_input() (which stores the new question) before
+    _start_response() invokes on_barge_in(), so the replacing response must
+    see the new query rather than a generic describe-everything prompt.
+    """
+    queries: list[str | None] = []
+    release = asyncio.Event()
+
+    async def generate(session, windows, query, gate_decision):
+        del session, windows, gate_decision
+        queries.append(query)
+        if not queries[:-1]:
+            # The first response hangs until it is barged in; later ones finish.
+            await release.wait()
+        yield "ok"
+
+    async def gate(session, windows):
+        del session, windows
+        return MageVLGateDecision(False)
+
+    adapter = MageVLDuplexAdapter(gate=gate, generate=generate, window_size=1)
+    session = DuplexSession(
+        "mage",
+        DuplexSessionConfig(input_modalities=("video", "text"), output_modalities=("text",), proactive=True),
+    )
+    rt = MageVLDuplexRuntime(session, adapter)
+    out, emit = _collector()
+
+    async def inputs():
+        yield {"type": ev.INPUT_APPEND, "modality": "text", "data": "first question"}
+        yield {"type": ev.INPUT_APPEND, "modality": "video", "data": {"segment_id": "s0", "frames": ["f0"]}}
+        # Let the first response start and reach its generate() call.
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        # The interrupting question: delivered to on_input(), then the runtime
+        # barge-ins the in-flight response and starts the replacing one.
+        yield {"type": ev.INPUT_APPEND, "modality": "text", "data": "What color is the bus?"}
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        release.set()
+        yield {"type": ev.CLOSE}
+
+    await rt.run(inputs(), emit)
+
+    assert queries[0] == "first question"
+    assert queries[1] == "What color is the bus?"
+
+
+@pytest.mark.asyncio
+async def test_mage_vl_barge_in_still_clears_gate_state():
+    """The barge-in still cancels queued gate decisions and pending gate tasks."""
+
+    async def gate(session, windows):
+        del session, windows
+        return MageVLGateDecision(False)
+
+    adapter = MageVLDuplexAdapter(gate=gate, window_size=1)
+    session = DuplexSession(
+        "mage",
+        DuplexSessionConfig(input_modalities=("video", "text"), output_modalities=("text",), proactive=True),
+    )
+    state = adapter._state_for(session)
+    state.pending_gate = MageVLGateDecision(True, text="stale")
+    task = asyncio.get_running_loop().create_future()
+    state.gate_tasks.add(task)
+    state.gate_ready.put_nowait(None)
+
+    await adapter.on_barge_in(session)
+
+    assert state.pending_gate is None
+    assert task.cancelled()
+    assert state.gate_ready.empty()
+    # The interrupting query (if any) is preserved for the replacing response.
+    state.pending_query = "kept question"
+    await adapter.on_barge_in(session)
+    assert state.pending_query == "kept question"
