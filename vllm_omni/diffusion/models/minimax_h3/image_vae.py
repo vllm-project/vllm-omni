@@ -345,7 +345,13 @@ def _blend(a: torch.Tensor, b: torch.Tensor, extent: int, dim: int) -> torch.Ten
     return blended
 
 
-def _assemble_tiles(rows: list[list[torch.Tensor]], y_overlap: Sequence[int], x_overlap: Sequence[int]) -> torch.Tensor:
+def _assemble_tiles(
+    rows: list[list[torch.Tensor]],
+    y_overlap: Sequence[int],
+    x_overlap: Sequence[int],
+    *,
+    vectorize: bool = False,
+) -> torch.Tensor:
     ny, nx = len(rows), len(rows[0])
     first = rows[0][0]
     if ny * nx == 1:
@@ -355,12 +361,11 @@ def _assemble_tiles(rows: list[list[torch.Tensor]], y_overlap: Sequence[int], x_
         lead = first.shape[:-2]
         orig = torch.stack([tile for row in rows for tile in row]).view(ny, nx, *first.shape)
         grid = orig.clone()
-        # Uniform positive overlaps allow a single vectorized blend per axis
-        # and four direct slice writes instead of ny + nx loop iterations.
         oy_uniform = min(th, y_overlap[0]) if ny > 1 and len(y_overlap) == ny - 1 else 0
         ox_uniform = min(tw, x_overlap[0]) if nx > 1 and len(x_overlap) == nx - 1 else 0
         if (
-            ny > 1
+            vectorize
+            and ny > 1
             and nx > 1
             and 0 < oy_uniform < th
             and 0 < ox_uniform < tw
@@ -377,7 +382,6 @@ def _assemble_tiles(rows: list[list[torch.Tensor]], y_overlap: Sequence[int], x_
                 if ox_uniform == oy_uniform
                 else torch.arange(ox_uniform, device=first.device, dtype=first.dtype)
             )
-            # Keep unblended left-neighbor semantics matching the loop path.
             grid[:, 1:, ..., :, :ox_uniform] = orig[:, :-1, ..., :, st_x:] * (1 - px / ox_uniform) + grid[
                 :, 1:, ..., :, :ox_uniform
             ] * (px / ox_uniform)
@@ -523,7 +527,8 @@ class MiniMaxH3ImageVAE(nn.Module):
         columns = len(x_idx)
         rows = [outputs[row * columns : (row + 1) * columns] for row in range(len(y_idx))]
         if latent_in:
-            return _assemble_tiles(rows, y_overlap, x_overlap)
+            use_vectorized = bool(getattr(self.decoder, "_h3_image_vit_npu_ops_installed", False))
+            return _assemble_tiles(rows, y_overlap, x_overlap, vectorize=use_vectorized)
         return _assemble_tiles(rows, [o // ratio for o in y_overlap], [o // ratio for o in x_overlap])
 
     def _encode_moments(self, x: torch.Tensor) -> torch.Tensor:

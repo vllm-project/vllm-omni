@@ -132,8 +132,6 @@ if HAS_TRITON:
                 inv_q = tl.rsqrt(
                     (tl.sum(q0 * q0, axis=1) + tl.sum(q1 * q1, axis=1) + tl.sum(qp * qp, axis=1)) / 64.0 + eps
                 )[:, None]
-                # Match the native _fp32_norm -> BF16 -> _apply_rope rounding boundary:
-                # rotated = t_rot * cos; rotated.add_(_rotate_half(t_rot) * sin).
                 n0q = (q0 * inv_q).to(tl.bfloat16).to(tl.float32)
                 n1q = (q1 * inv_q).to(tl.bfloat16).to(tl.float32)
                 q_r0 = ((n0q * c0).to(tl.bfloat16).to(tl.float32) + ((-n1q) * s0).to(tl.bfloat16).to(tl.float32)).to(
@@ -194,7 +192,6 @@ if HAS_TRITON:
             offs = t_offs[:, None] * D + d_offs[None, :]
             xf = tl.load(x_ptr + offs, mask=rm, other=0.0).to(tl.float32)
             bf = tl.load(br_ptr + offs, mask=rm, other=0.0).to(tl.float32)
-            # Match native BF16 rounding of (branch * scale) before residual add.
             scaled_bf = (bf * scf).to(tl.bfloat16).to(tl.float32)
             x_new_bf = (xf + scaled_bf).to(tl.bfloat16)
             tl.store(x_out_ptr + offs, x_new_bf, mask=rm)
@@ -227,7 +224,6 @@ if HAS_TRITON:
             base = r_offs[:, None] * (2 * H_DIM) + col_offs[None, :]
             g = tl.load(gate_up_ptr + base, mask=rmask, other=0.0).to(tl.float32)
             u = tl.load(gate_up_ptr + base + H_DIM, mask=rmask, other=0.0).to(tl.float32)
-            # Match F.silu(gate).mul_(up) BF16 intermediate rounding boundary.
             silu_bf = (g / (1.0 + tl.exp(-g))).to(tl.bfloat16).to(tl.float32)
             out = (silu_bf * u).to(tl.bfloat16)
             tl.store(out_ptr + r_offs[:, None] * H_DIM + col_offs[None, :], out, mask=rmask)
@@ -526,13 +522,6 @@ def _make_npu_ff_forward(orig_forward: Callable[..., torch.Tensor]) -> Callable[
             act = triton_vae_swiglu(gate_up)
             if act is not None:
                 return self.w2(act)
-            try:
-                import torch_npu
-            except ImportError:
-                return orig_forward(x)
-            swiglu = getattr(torch_npu, "npu_swiglu", None)
-            if callable(swiglu):
-                return self.w2(swiglu(gate_up, dim=-1))
         return orig_forward(x)
 
     return fast_ff_forward

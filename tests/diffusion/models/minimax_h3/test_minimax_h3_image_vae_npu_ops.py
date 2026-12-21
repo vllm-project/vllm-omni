@@ -94,34 +94,28 @@ def test_wrappers_return_none_on_cpu_and_unsupported_inputs():
 @pytest.mark.core_model
 @pytest.mark.cpu
 def test_installer_rejects_incompatible_decoder_structures():
-    # rope_dim != 32
     vae_rope = image_vae.MiniMaxH3ImageVAE(_make_test_vae_config(rope_dim_ratio=0.25))
     orig_rope = vae_rope.decoder.forward
     assert not image_vit_npu.install_h3_image_vae_npu_ops(vae_rope)
     assert vae_rope.decoder.forward == orig_rope
 
-    # dim_head != 64
     vae_hd = image_vae.MiniMaxH3ImageVAE(_make_test_vae_config(dim_head=32, rope_dim_ratio=1.0))
     orig_hd = vae_hd.decoder.forward
     assert not image_vit_npu.install_h3_image_vae_npu_ops(vae_hd)
     assert vae_hd.decoder.forward == orig_hd
 
-    # affine norm_q
     vae_aff = image_vae.MiniMaxH3ImageVAE(_make_test_vae_config())
     vae_aff.decoder.transformer_blocks[0].attn.norm_q.weight = torch.nn.Parameter(torch.ones(64))
     assert not image_vit_npu.install_h3_image_vae_npu_ops(vae_aff)
 
-    # mismatched norm_q.eps != norm_k.eps
     vae_eps = image_vae.MiniMaxH3ImageVAE(_make_test_vae_config())
     vae_eps.decoder.transformer_blocks[0].attn.norm_k.eps = 1e-6
     assert not image_vit_npu.install_h3_image_vae_npu_ops(vae_eps)
 
-    # empty transformer_blocks
     vae_empty = image_vae.MiniMaxH3ImageVAE(_make_test_vae_config())
     vae_empty.decoder.transformer_blocks = torch.nn.ModuleList()
     assert not image_vit_npu.install_h3_image_vae_npu_ops(vae_empty)
 
-    # missing decoder
     assert not image_vit_npu.install_h3_image_vae_npu_ops(SimpleNamespace())
 
 
@@ -137,7 +131,6 @@ def test_installer_idempotent_and_cpu_fallback_exact():
 
     assert image_vit_npu.install_h3_image_vae_npu_ops(vae)
     installed_fwd = vae.decoder.forward
-    # Idempotent re-install keeps same bound wrapper
     assert image_vit_npu.install_h3_image_vae_npu_ops(vae)
     assert vae.decoder.forward == installed_fwd
 
@@ -145,7 +138,6 @@ def test_installer_idempotent_and_cpu_fallback_exact():
         actual_eval = vae.decoder(x)
     assert torch.equal(actual_eval, expected)
 
-    # Grad mode and train mode fall back cleanly
     vae.decoder.train()
     with torch.enable_grad():
         actual_train = vae.decoder(x.clone().requires_grad_(True))
@@ -169,9 +161,9 @@ def test_uniform_overlap_assemble_tiles_matches_reference(dtype, tile_shape, ny,
     rows = [[torch.randn(tile_shape, generator=gen, dtype=dtype) for _ in range(nx)] for _ in range(ny)]
     y_ov = [oy] * (ny - 1)
     x_ov = [ox] * (nx - 1)
-    actual = image_vae._assemble_tiles(rows, y_ov, x_ov)
     expected = _reference_loop_assemble_tiles(rows, y_ov, x_ov)
-    assert torch.equal(actual, expected)
+    assert torch.equal(image_vae._assemble_tiles(rows, y_ov, x_ov), expected)
+    assert torch.equal(image_vae._assemble_tiles(rows, y_ov, x_ov, vectorize=True), expected)
 
 
 @pytest.mark.npu
@@ -200,7 +192,7 @@ def test_triton_vae_fp32_rms_norm_matches_reference_npu(shape, has_weight):
         actual = image_vit_npu.triton_vae_fp32_rms_norm(x, w, eps)
     assert actual is not None
     assert actual.dtype == torch.bfloat16
-    torch.testing.assert_close(actual, expected, rtol=1e-2, atol=2e-2)
+    assert torch.equal(actual, expected)
 
 
 @pytest.mark.npu
@@ -236,8 +228,8 @@ def test_triton_vae_qkv_rmsnorm_2drope_bnsd_matches_reference_npu(batch, seq, he
     assert actual is not None
     q_act, k_act, v_act = actual
     assert q_act.is_contiguous() and k_act.is_contiguous() and v_act.is_contiguous()
-    torch.testing.assert_close(q_act, q_ref, rtol=1e-2, atol=2e-2)
-    torch.testing.assert_close(k_act, k_ref, rtol=1e-2, atol=2e-2)
+    assert torch.equal(q_act, q_ref)
+    assert torch.equal(k_act, k_ref)
     assert torch.equal(v_act, v_ref)
 
 
@@ -262,7 +254,7 @@ def test_triton_vae_res_scale_rmsnorm_matches_reference_npu(batch, seq, dim):
     assert actual is not None
     x_act, n_act = actual
     assert torch.equal(x_act, x_ref)
-    torch.testing.assert_close(n_act, n_ref, rtol=1e-2, atol=2e-2)
+    assert torch.equal(n_act, n_ref)
 
 
 @pytest.mark.npu
@@ -281,7 +273,7 @@ def test_triton_vae_swiglu_matches_reference_npu(batch, seq, last_dim):
     assert actual is not None
     assert actual.shape == expected.shape
     assert actual.dtype == torch.bfloat16
-    torch.testing.assert_close(actual, expected, rtol=1e-2, atol=2e-2)
+    assert torch.equal(actual, expected)
 
 
 @pytest.mark.npu
@@ -294,7 +286,7 @@ def test_installed_image_vit_decoder_matches_reference_and_npugraph_npu():
     torch.npu.config.allow_internal_format = False
     torch.npu.set_compile_mode(jit_compile=False)
 
-    vae = image_vae.MiniMaxH3ImageVAE(_make_test_vae_config(heads=4, dim_head=64, rope_dim_ratio=0.5, num_layers=2))
+    vae = image_vae.MiniMaxH3ImageVAE(_make_test_vae_config(heads=16, dim_head=64, rope_dim_ratio=0.5, num_layers=2))
     vae.eval().to(device)
     vae.prepare_decoder_weights(torch.bfloat16)
     with torch.no_grad():
@@ -309,7 +301,7 @@ def test_installed_image_vit_decoder_matches_reference_and_npugraph_npu():
     assert image_vit_npu.install_h3_image_vae_npu_ops(vae)
     with torch.inference_mode(), torch.autocast("npu", dtype=torch.bfloat16):
         fused_eager = vae.decoder(x).clone()
-    torch.testing.assert_close(fused_eager, ref, rtol=2e-2, atol=2e-2)
+    torch.testing.assert_close(fused_eager, ref, rtol=0, atol=0)
 
     if NPUExactGraphRunner.is_supported():
         runner = NPUExactGraphRunner(max_graphs=4, component_name="test_h3_vit_vae")
@@ -317,10 +309,42 @@ def test_installed_image_vit_decoder_matches_reference_and_npugraph_npu():
             _ = runner.run("decode", (x,), (), lambda inp: (vae.decoder(inp),))[0]
             fused_graph = runner.run("decode", (x,), (), lambda inp: (vae.decoder(inp),))[0]
         torch.testing.assert_close(fused_graph, fused_eager, rtol=0, atol=0)
+        torch.testing.assert_close(fused_graph, ref, rtol=0, atol=0)
 
-    # Weight mutation invalidates cached FP32 norm weights cleanly.
     with torch.no_grad():
         vae.decoder.transformer_blocks[0].norm1.weight.mul_(2.0)
     with torch.inference_mode(), torch.autocast("npu", dtype=torch.bfloat16):
         after_mut = vae.decoder(x).clone()
     assert not torch.equal(after_mut, fused_eager)
+
+
+@pytest.mark.npu
+@pytest.mark.skipif(not _has_npu_triton(), reason="requires Ascend NPU and Triton")
+def test_installed_decoder_fallback_matches_reference_when_triton_declines_npu(monkeypatch):
+    device = torch.device("npu:0")
+    torch.manual_seed(43)
+    torch.npu.config.allow_internal_format = False
+    torch.npu.set_compile_mode(jit_compile=False)
+
+    vae = image_vae.MiniMaxH3ImageVAE(_make_test_vae_config(heads=16, dim_head=64, rope_dim_ratio=0.5, num_layers=2))
+    vae.eval().to(device)
+    vae.prepare_decoder_weights(torch.bfloat16)
+    with torch.no_grad():
+        for blk in vae.decoder.transformer_blocks:
+            blk.scale1.fill_(0.25)
+            blk.scale2.fill_(0.25)
+
+    x = torch.randn(2, 24, 16, 16, device=device, dtype=torch.bfloat16)
+    with torch.inference_mode(), torch.autocast("npu", dtype=torch.bfloat16):
+        ref = vae.decoder(x).clone()
+
+    assert image_vit_npu.install_h3_image_vae_npu_ops(vae)
+    monkeypatch.setattr(image_vit_npu, "triton_vae_swiglu", lambda _gu: None)
+    with torch.inference_mode(), torch.autocast("npu", dtype=torch.bfloat16):
+        swiglu_fallback = vae.decoder(x).clone()
+    torch.testing.assert_close(swiglu_fallback, ref, rtol=0, atol=0)
+
+    monkeypatch.setattr(image_vit_npu, "triton_vae_fp32_rms_norm", lambda *_args, **_kw: None)
+    with torch.inference_mode(), torch.autocast("npu", dtype=torch.bfloat16):
+        full_fallback = vae.decoder(x).clone()
+    torch.testing.assert_close(full_fallback, ref, rtol=0, atol=0)
