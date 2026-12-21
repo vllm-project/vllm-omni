@@ -421,7 +421,8 @@ def _get_attr_or_item(obj: Any, key: str, default: Any = None) -> Any:
 
 
 def is_cpu_runtime_devices(runtime_cfg: Any) -> bool:
-    return _get_attr_or_item(runtime_cfg, "devices", None) == "cpu"
+    devices = _get_attr_or_item(runtime_cfg, "devices", None)
+    return isinstance(devices, str) and devices.strip().lower() == "cpu"
 
 
 def is_cpu_diffusion_encode_replica(replica: ReplicaInitPlan) -> bool:

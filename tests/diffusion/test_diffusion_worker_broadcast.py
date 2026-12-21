@@ -129,14 +129,16 @@ def test_cleanup_after_execution_error_tolerates_missing_device_cache(monkeypatc
     gc_collect.assert_called_once_with()
 
 
-def test_cleanup_after_execution_error_skips_device_cache_when_disabled(monkeypatch):
+def test_cleanup_after_execution_error_skips_device_cache_on_cpu(monkeypatch):
+    from vllm_omni.diffusion.worker.device_ops import CpuDeviceOps
+
     original = RuntimeError("CPU execution failed")
     gc_collect = Mock()
     mock_platform = Mock()
     monkeypatch.setattr(diffusion_worker_module.gc, "collect", gc_collect)
     monkeypatch.setattr(diffusion_worker_module, "current_omni_platform", mock_platform)
 
-    diffusion_worker_module._cleanup_after_execution_error(original, clear_device_cache=False)
+    diffusion_worker_module._cleanup_after_execution_error(original, CpuDeviceOps())
 
     assert original.__traceback__ is None
     gc_collect.assert_called_once_with()

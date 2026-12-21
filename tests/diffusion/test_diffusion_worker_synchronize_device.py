@@ -84,8 +84,7 @@ def test_cpu_worker_pause_resume_drains_without_touching_accelerator(mocker):
 
     proc = WorkerProc.__new__(WorkerProc)
     proc.gpu_id = 0
-    proc.execution_device = "cpu"
-    proc.od_config = SimpleNamespace(step_execution=False)
+    proc.od_config = SimpleNamespace(step_execution=False, execution_device="cpu")
     proc.result_mq = object()
     proc.drain_async_outputs = MagicMock(side_effect=lambda timeout=None: events.append(f"drain:{timeout}") or True)
     proc.worker = SimpleNamespace(

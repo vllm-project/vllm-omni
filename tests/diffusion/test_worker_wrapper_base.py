@@ -689,7 +689,8 @@ class TestCustomPipelineWorkerExtension:
 
     @pytest.fixture
     def pipeline_cleanup(self, mocker: MockerFixture):
-        return mocker.patch("gc.collect"), mocker.patch("torch.accelerator.empty_cache")
+        platform = mocker.patch("vllm_omni.diffusion.worker.diffusion_worker.current_omni_platform")
+        return mocker.patch("gc.collect"), platform.empty_cache
 
     @pytest.fixture
     def pipeline_worker(self, mocker: MockerFixture, mock_od_config, pipeline_cleanup):
@@ -952,6 +953,8 @@ def test_worker_rendezvous_preserves_local_device_rank(
         rank=rank,
         distributed_init_method=init_method or "env://",
         local_rank=local_rank,
+        backend=None,
+        device=torch.device("cuda:0"),
     )
     platform.get_torch_device.assert_called_once_with(local_rank)
     assert os.environ["MASTER_ADDR"] == expected_addr

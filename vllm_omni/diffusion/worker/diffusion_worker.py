@@ -94,6 +94,8 @@ from vllm_omni.diffusion.weight_management.startup import (
     parse_weight_stack,
     set_process_weight_stack,
 )
+from vllm_omni.diffusion.worker.device_ops import DeviceOps
+from vllm_omni.diffusion.worker.device_ops import device_ops_for as _device_ops_for
 from vllm_omni.diffusion.worker.diffusion_model_runner import DiffusionModelRunner, WorkerMemoryPools
 from vllm_omni.diffusion.worker.utils import BaseRunnerOutput, BatchRunnerOutput
 from vllm_omni.engine.stage_init_utils import set_death_signal
@@ -151,15 +153,17 @@ def _coerce_async_output_job(item: Any) -> _AsyncOutputJob:
     return _AsyncOutputJob(output=output, async_output_id=async_output_id, gpu_event=gpu_event)
 
 
-def _cleanup_after_execution_error(exc: Exception, *, clear_device_cache: bool = True) -> None:
+def device_ops_for(od_config: Any = None, device: torch.device | None = None) -> DeviceOps:
+    # Bind this module's current_omni_platform at call time (tests patch it).
+    return _device_ops_for(od_config, device, platform=current_omni_platform)
+
+
+def _cleanup_after_execution_error(exc: Exception, device_ops: DeviceOps | None = None) -> None:
     """Release device tensors retained by a failed execution traceback."""
     exc.__traceback__ = None
     try:
         gc.collect()
-        if clear_device_cache:
-            empty_cache = current_omni_platform.empty_cache
-            if callable(empty_cache):
-                empty_cache()
+        (device_ops or device_ops_for()).empty_cache()
     except Exception:
         logger.warning("Failed to release device memory after an execution error", exc_info=True)
 
@@ -468,6 +472,11 @@ class DiffusionWorker:
     delegated to DiffusionModelRunner.
     """
 
+    @property
+    def device_ops(self) -> DeviceOps:
+        """Device operations for this worker's execution device (CPU or accelerator)."""
+        return device_ops_for(getattr(self, "od_config", None), getattr(self, "device", None))
+
     def weight_sharing_control(self, operation: str, messages: tuple[bytes, ...] = ()) -> dict[str, object]:
         from vllm_omni.distributed.weight_sharing.worker_session import control_runner
 
@@ -596,14 +605,9 @@ class DiffusionWorker:
         os.environ["WORLD_SIZE"] = str(world_size)
 
         # Setup device
-        execution_device = getattr(self.od_config, "execution_device", None)
-        self.device = (
-            torch.device("cpu")
-            if execution_device == "cpu"
-            else current_omni_platform.get_torch_device(self.local_rank)
-        )
-        if self.device.type != "cpu":
-            current_omni_platform.set_device(self.device)
+        device_ops = device_ops_for(self.od_config)
+        self.device = device_ops.torch_device(self.local_rank)
+        device_ops.set_device(self.device)
 
         hccl_mode = (getattr(self.od_config, "additional_config", None) or {}).get("hccl_expansion_mode")
         if hccl_mode is not None:
@@ -626,13 +630,13 @@ class DiffusionWorker:
             set_forward_context(vllm_config=self.vllm_config, omni_diffusion_config=self.od_config),
             set_current_vllm_config(self.vllm_config),
         ):
-            cpu_distributed_args = {"backend": "gloo", "device": self.device} if self.device.type == "cpu" else {}
             init_distributed_environment(
                 world_size=world_size,
                 rank=rank,
                 distributed_init_method=self.distributed_init_method or "env://",
                 local_rank=self.local_rank,
-                **cpu_distributed_args,
+                backend=device_ops.dist_backend,
+                device=self.device,
             )
             logger.info(f"Worker {self.rank}: Initialized device and distributed environment.")
 
@@ -651,7 +655,7 @@ class DiffusionWorker:
                 enable_expert_parallel=parallel_config.enable_expert_parallel,
                 use_hsdp=parallel_config.use_hsdp,
                 hsdp_data_parallel=getattr(parallel_config, "hsdp_data_parallel", False),
-                backend="gloo" if self.device.type == "cpu" else None,
+                backend=device_ops.dist_backend,
             )
             _setup_diffusion_worker_proc_title_and_log_prefix(
                 enable_ep=parallel_config.enable_expert_parallel,
@@ -883,10 +887,9 @@ class DiffusionWorker:
                     custom_pipeline_name=custom_pipeline_name,
                     initialize_lora=self.init_lora_manager,
                 )
-            if self.device.type != "cpu":
-                current_omni_platform.synchronize()
+            self.device_ops.synchronize()
             gc.collect()
-        process_memory = get_process_gpu_memory(self.local_rank) if self.device.type != "cpu" else None
+        process_memory = None if self.device_ops.is_cpu else get_process_gpu_memory(self.local_rank)
         if process_memory is not None:
             logger.info(
                 "Worker %d: Process-scoped GPU memory after model loading: %.2f GiB.",
@@ -911,7 +914,7 @@ class DiffusionWorker:
             self.od_config,
             role="consumer",
             rank=self.rank,
-            device_index=0 if self.device.type == "cpu" else current_omni_platform.current_device(),
+            device_index=self.device_ops.current_device_index(),
             detach=detach_shared_model,
         )
 
@@ -1648,12 +1651,7 @@ class DiffusionWorker:
         manager = getattr(self.model_runner, "kv_transfer_manager", None)
         if manager is not None and not manager.wait_prefetch(timeout=timeout):
             raise TimeoutError("Diffusion KV prefetch did not finish before pause")
-        is_cpu = (
-            getattr(getattr(self, "device", None), "type", None) == "cpu"
-            or getattr(getattr(self, "od_config", None), "execution_device", None) == "cpu"
-        )
-        if not is_cpu:
-            current_omni_platform.synchronize()
+        self.device_ops.synchronize()
 
     def handle_sleep_task(self, task: OmniSleepTask | dict) -> OmniACK | None:
         from vllm_omni.platforms import current_omni_platform
@@ -1944,23 +1942,18 @@ class CustomPipelineWorkerExtension:
 
         # Clean up old pipeline
         model_runner = cast(DiffusionModelRunner, worker.model_runner)
-        is_cpu = (
-            getattr(getattr(worker, "device", None), "type", None) == "cpu"
-            or getattr(worker.od_config, "execution_device", None) == "cpu"
-        )
+        device_ops = worker.device_ops
         if is_unified(worker.od_config):
             if worker.lora_manager is not None:
                 worker.lora_manager.close()
                 worker.lora_manager = None
             model_runner.close_weight_stack()
             gc.collect()
-            if not is_cpu:
-                current_omni_platform.empty_cache()
+            device_ops.empty_cache()
         elif model_runner.pipeline is not None:
             del model_runner.pipeline
             gc.collect()
-            if not is_cpu:
-                torch.accelerator.empty_cache()
+            device_ops.empty_cache()
 
         # Get custom pipeline class name
         custom_pipeline_name = custom_pipeline_args["pipeline_class"]
@@ -1977,6 +1970,9 @@ class CustomPipelineWorkerExtension:
 class WorkerProc:
     """Wrapper that runs one Worker in a separate process."""
 
+    def _device_ops(self) -> DeviceOps:
+        return device_ops_for(getattr(self, "od_config", None))
+
     def __init__(
         self,
         od_config: OmniDiffusionConfig,
@@ -1988,7 +1984,6 @@ class WorkerProc:
     ):
         self.od_config = od_config
         self.gpu_id = gpu_id
-        self.execution_device = getattr(od_config, "execution_device", None)
         self.wake_event = wake_event
 
         # Inter-process Communication
@@ -2077,9 +2072,7 @@ class WorkerProc:
         # first so the result pump delivers them before the RPC future resolves.
         if not self.od_config.step_execution and isinstance(output, (DiffusionOutput, BatchRunnerOutput)):
             async_output_id = WorkerProc._generate_async_output_id()
-            gpu_event = (
-                None if self.execution_device == "cpu" else current_omni_platform.record_device_event()
-            )
+            gpu_event = self._device_ops().record_event()
             with self._async_output_done:
                 self._async_output_pending += 1
             assert self._async_output_queue is not None, "Async output queue not initialized"
@@ -2116,14 +2109,8 @@ class WorkerProc:
         """
         # init_device() already selected the worker's device. gpu_id is the
         # worker rank, which need not be the device index on every platform.
-        # Platforms whose get_torch_device() omits the index (e.g. TPU) use
-        # the index that set_device() selected.
-        d2h_stream = None
-        if self.execution_device != "cpu":
-            device = self.worker.device
-            if device.index is None and device.type != "cpu":
-                device = torch.device(device.type, torch.accelerator.current_device_index())
-            d2h_stream = torch.Stream(device=device)
+        # CPU execution has no side stream; packing then runs synchronously.
+        d2h_stream = self._device_ops().make_side_stream(self.worker.device)
         transport_options = {}
         if self.od_config.video_output_transport.enable_registered_shm is True:
             transport_options["enable_registered_shm"] = True
@@ -2217,9 +2204,7 @@ class WorkerProc:
                 raise RuntimeError("request chunk emit requires the async output queue")
             async_output_id = WorkerProc._generate_async_output_id()
             output.async_output_id = async_output_id
-            gpu_event = (
-                None if getattr(self, "execution_device", None) == "cpu" else current_omni_platform.record_device_event()
-            )
+            gpu_event = self._device_ops().record_event()
             with self._async_output_done:
                 self._async_output_pending += 1
                 self._chunk_output_pending = getattr(self, "_chunk_output_pending", 0) + 1
@@ -2407,7 +2392,7 @@ class WorkerProc:
             )
             if not collect_rank_status:
                 raise
-            _cleanup_after_execution_error(e, clear_device_cache=getattr(self, "execution_device", None) != "cpu")
+            _cleanup_after_execution_error(e, self._device_ops())
 
         if isinstance(result, bool):
             status["bool_result"] = result
@@ -2490,9 +2475,7 @@ class WorkerProc:
                 except Exception as e:
                     logger.error(f"Error processing RPC: {e}", exc_info=True)
                     error = str(e)
-                    _cleanup_after_execution_error(
-                        e, clear_device_cache=getattr(self, "execution_device", None) != "cpu"
-                    )
+                    _cleanup_after_execution_error(e, self._device_ops())
                     # Apply the same reply gate as the success path so
                     # non-output ranks don't enqueue stale error replies
                     # that compete with the expected responder's message.
@@ -2558,9 +2541,7 @@ class WorkerProc:
                         exc_info=True,
                     )
                     output = DiffusionOutput.from_exception(e)
-                    _cleanup_after_execution_error(
-                        e, clear_device_cache=getattr(self, "execution_device", None) != "cpu"
-                    )
+                    _cleanup_after_execution_error(e, self._device_ops())
 
                 try:
                     self._return_result(output)
