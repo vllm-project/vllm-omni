@@ -507,9 +507,7 @@
       ? profile.visionFollowAppend(frames)
       : profile.append(int16ToBase64(new Int16Array(SILENT_PCM_SAMPLES)), frames, { isSpeech: false });
     socket.send(JSON.stringify(event));
-    for (const message of profile.commitMessages({ visionFollow: true })) {
-      socket.send(JSON.stringify(message));
-    }
+    sendCommitMessages({ visionFollow: true });
   }
 
   function releaseVisionTurn(responseId) {
@@ -588,7 +586,7 @@
       pendingCapture = [];
       return;
     }
-    if (profile.requireVideoFrames && !(cameraPendingFrame || cameraLastFrame) && !userVadActive) {
+    if (profile.requireVideoFrames && !(cameraPendingFrame || cameraLastFrame)) {
       pendingCapture = [];
       return;
     }
@@ -633,10 +631,26 @@
     submitTurn();
   }
 
+  function assignCommitEventId(event) {
+    if (!event || event.type !== 'input_audio_buffer.commit') return event;
+    if (typeof event.event_id !== 'string' || !event.event_id) {
+      event.event_id = `web-commit-${++commitCounter}`;
+    }
+    return event;
+  }
+
+  function sendCommitMessages(opts) {
+    if (!socket || socket.readyState !== WebSocket.OPEN) return;
+    for (const event of profile.commitMessages(opts)) {
+      assignCommitEventId(event);
+      socket.send(JSON.stringify(event));
+    }
+  }
+
   function submitTurn() {
     for (const event of profile.commitMessages()) {
+      assignCommitEventId(event);
       if (event.type === 'input_audio_buffer.commit') {
-        event.event_id = `web-commit-${++commitCounter}`;
         pendingCommits.add(event.event_id);
         if (!assistantActive && !turnSubmitted) pendingCommitsOwnBusy = true;
       }
@@ -670,7 +684,7 @@
     const committed = pttUploadedInput && socket && socket.readyState === WebSocket.OPEN;
     if (committed) {
       if (profile.cameraObservations) submitTurn();
-      else for (const event of profile.commitMessages()) socket.send(JSON.stringify(event));
+      else sendCommitMessages();
     }
     // Lock vision before clearing pttHeld. Stage0/1 are max_num_seqs=1: a
     // vision-follow commit in the gap before response.begin aborts the speech
@@ -1006,7 +1020,6 @@
       const pcm = new Int16Array(message.data);
       updateMeter(pcm);
       if (profile.requireVideoFrames && !(cameraPendingFrame || cameraLastFrame)) {
-        if (running && userVadActive) pendingCapture.push(new Int16Array(pcm.length));
         return;
       }
       if (microphoneUploadEnabled()) pendingCapture.push(pcm);
@@ -1220,9 +1233,17 @@
       for (const track of cameraStream.getTracks()) track.stop();
     }
     cameraStream = null;
+    if (profile.requireVideoFrames) {
+      // AURA rejects audio-only silence. Drop the open VAD utterance instead
+      // of padding zeros after the last JPEG is gone.
+      if (userVadActive && socket && socket.readyState === WebSocket.OPEN) {
+        socket.send(JSON.stringify({ type: 'input_audio_buffer.clear' }));
+      }
+      pendingCapture = [];
+      userVadActive = false;
+    }
     cameraPendingFrame = null;
     cameraLastFrame = null;
-    if (profile.requireVideoFrames) pendingCapture = [];
     cameraPreview.srcObject = null;
     cameraPreview.style.display = 'none';
     cameraButton.textContent = 'Camera';

@@ -169,6 +169,7 @@
     mapEvent(event) {
       if (vad && event.type === 'input_audio_buffer.speech_started') return { kind: 'interrupt', userSpeech: true };
       if (vad && event.type === 'input_audio_buffer.speech_stopped') return { kind: 'vadIdle' };
+      if (vad && event.type === 'input_audio_buffer.cleared') return { kind: 'vadIdle' };
       if (vad && (event.type === 'output_audio_buffer.cleared' ||
           (event.type === 'response.done' && event.response?.status === 'cancelled'))) {
         return { kind: 'interrupt', responseId: event.response_id || event.response?.id || null };

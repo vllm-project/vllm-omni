@@ -984,3 +984,52 @@ async def test_vad_ack_keeps_the_speech_frame_when_an_observation_queues_first()
     assert state["frames_by_response"]["resp_vad"] == "frame-a"
     assert state["frames_by_response"]["resp_obs"] == "frame-b"
     assert state["client_commit_acks"] == 0
+
+
+@pytest.mark.asyncio
+async def test_tagged_vision_follow_commit_binds_its_frame_and_drains_the_queue() -> None:
+    seen: list[str] = []
+
+    class _FrameTools(_Tools):
+        uses_latest_frame = True
+
+        async def run(self, name: str, arguments: str, frame_b64: str = "") -> str:
+            seen.append(frame_b64)
+            return await super().run(name, arguments)
+
+    backend = _QueueBackend()
+    state = _proxy_state()
+    pump = asyncio.create_task(server._pump_backend_to_client(_NullClient(), backend, _FrameTools(), state))
+    try:
+        server._note_client_event(
+            state,
+            {
+                "type": "input_audio_buffer.append",
+                "video_frames": ["frame-obs"],
+                "is_speech": False,
+            },
+        )
+        server._note_client_event(
+            state,
+            {
+                "type": "input_audio_buffer.commit",
+                "event_id": "web-commit-obs",
+                "is_speech": False,
+            },
+        )
+        backend.push(
+            {
+                "type": "input_audio_buffer.committed",
+                "event": {"realtime_event_id": "web-commit-obs"},
+            }
+        )
+        backend.push({"type": "response.created", "response_id": "resp_obs"})
+        backend.push(_call_event("call_obs", "resp_obs"))
+        await _settle()
+    finally:
+        pump.cancel()
+        await asyncio.gather(pump, return_exceptions=True)
+    assert seen == ["frame-obs"]
+    assert state["frames_by_response"]["resp_obs"] == "frame-obs"
+    assert state["client_commit_ack_ids"] == []
+    assert state["client_commit_acks"] == 0

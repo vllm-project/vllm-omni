@@ -964,6 +964,7 @@ test('AURA VAD vision-follow commit is non-speech and speech committed still beg
   assert.equal(aura.mapEvent({ type: 'input_audio_buffer.committed' }).kind, 'begin');
   assert.equal(aura.mapEvent({ type: 'input_audio_buffer.speech_started' }).kind, 'interrupt');
   assert.equal(aura.mapEvent({ type: 'input_audio_buffer.speech_started' }).userSpeech, true);
+  assert.equal(aura.mapEvent({ type: 'input_audio_buffer.cleared' }).kind, 'vadIdle');
 });
 
 test('AURA does not open a second bubble for the same sentence after response.done', async () => {
@@ -1091,6 +1092,48 @@ test('playback worklet at 1.5x shortens audio without raising its pitch', () => 
 function visionAppends(app) {
   return app.sockets[0].sent.filter(e => e.type === 'input_audio_buffer.append' && e.is_speech === false);
 }
+
+test('AURA vision-follow and PTT commits stamp unique event ids', async () => {
+  const app = shell('aura-ptt');
+  await app.ui.startSession();
+  app.ui.setPendingFrame('IDLE1');
+  app.ui.flushCapture();
+  app.ui.setPendingFrame('IDLE2');
+  app.ui.flushCapture();
+  const first = app.sockets[0].sent.filter((event) => event.type === 'input_audio_buffer.commit').at(-1);
+  assert.equal(first.event_id, 'web-commit-1');
+  assert.equal(first.is_speech, false);
+  app.ui.setPttHeld(true);
+  app.ui.capture();
+  app.ui.flushCapture();
+  app.ui.setPttHeld(false);
+  const second = app.sockets[0].sent.filter((event) => event.type === 'input_audio_buffer.commit').at(-1);
+  assert.equal(second.event_id, 'web-commit-2');
+  assert.notEqual(second.event_id, first.event_id);
+  await app.ui.stopSession({ terminal: false });
+});
+
+test('AURA VAD idle vision-follow commits stamp unique event ids', async () => {
+  const app = shell('aura-ptt', 'vad');
+  app.elements.get('cameraPreview').videoWidth = 64;
+  app.elements.get('cameraPreview').videoHeight = 64;
+  await app.until(app.ui.startSession());
+  app.ui.setPendingFrame('IDLE1');
+  app.ui.flushCapture();
+  app.ui.setPendingFrame('IDLE2');
+  app.ui.flushCapture();
+  const first = app.sockets[0].sent.filter((event) => event.type === 'input_audio_buffer.commit').at(-1);
+  assert.equal(first.event_id, 'web-commit-1');
+  assert.equal(first.is_speech, false);
+  app.ui.setPendingFrame('IDLE3');
+  app.ui.flushCapture();
+  app.ui.setPendingFrame('IDLE4');
+  app.ui.flushCapture();
+  const commits = app.sockets[0].sent.filter((event) => event.type === 'input_audio_buffer.commit');
+  assert.equal(commits.at(-1).event_id, 'web-commit-2');
+  assert.equal(new Set(commits.map((event) => event.event_id)).size, commits.length);
+  await app.ui.stopSession({ terminal: false });
+});
 
 test('AURA shell holds speech until PTT and opens one vision turn per two frames', async () => {
   const app = shell('aura-ptt');
@@ -1697,7 +1740,7 @@ test('AURA VAD camera-off drops queued microphone audio', async () => {
   await app.ui.stopSession({ terminal: false });
 });
 
-test('AURA VAD camera-off mid-utterance sends silence until speech_stopped', async () => {
+test('AURA VAD camera-off mid-utterance clears the turn so reopen starts fresh', async () => {
   const app = shell('aura-ptt', 'vad');
   app.elements.get('cameraPreview').videoWidth = 64;
   app.elements.get('cameraPreview').videoHeight = 64;
@@ -1708,21 +1751,18 @@ test('AURA VAD camera-off mid-utterance sends silence until speech_stopped', asy
   app.ui.capture([11, 22]);
   app.ui.stopCamera();
   assert.equal(app.ui.pendingCaptureLength(), 0);
+  assert.equal(app.ui.state().userVadActive, false);
+  assert.equal(app.sockets[0].sent.at(-1).type, 'input_audio_buffer.clear');
   const capture = app.nodes.find((node) => node.name === 'fullduplex-pcm-capture');
   capture.port.onmessage({ data: new Int16Array(160).fill(16384).buffer });
   app.ui.flushCapture();
-  const last = app.sockets[0].sent.filter((event) => event.type === 'input_audio_buffer.append').at(-1);
-  assert.ok(last);
-  assert.ok(Buffer.from(last.audio, 'base64').every((byte) => byte === 0));
-  await app.ui.handleEvent({ type: 'input_audio_buffer.speech_stopped' });
-  assert.equal(app.ui.state().userVadActive, false);
-  const sent = app.sockets[0].sent.filter((event) => event.type === 'input_audio_buffer.append').length;
-  capture.port.onmessage({ data: new Int16Array(160).fill(16384).buffer });
+  const afterOff = app.sockets[0].sent.filter((event) => event.type === 'input_audio_buffer.append');
+  assert.ok(afterOff.every((event) => Array.isArray(event.video_frames) && event.video_frames.length));
+  app.ui.setPendingFrame('AFTER');
+  app.ui.capture([55, 66]);
   app.ui.flushCapture();
-  assert.equal(
-    app.sockets[0].sent.filter((event) => event.type === 'input_audio_buffer.append').length,
-    sent,
-  );
+  const last = app.sockets[0].sent.filter((event) => event.type === 'input_audio_buffer.append').at(-1);
+  assert.equal(last.video_frames[0], 'AFTER');
   await app.ui.stopSession({ terminal: false });
 });
 
