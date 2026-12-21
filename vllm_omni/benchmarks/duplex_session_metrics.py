@@ -42,10 +42,8 @@ DUPLEX_RESPONSE_LATENCY_FIELDS = (
     ("busy_rtf", "duplex_busy_rtf", "busy RTF", 6, ""),
     ("stall_ratio", "duplex_stall_ratio", "stall ratio", 6, ""),
 )
-#: Thinker is checked first so the protocol-fallback marker cannot match it.
 _TTFT_ORIGIN_THINKER_MARKER = "Thinker text (before protocol emission)"
 _TTFT_ORIGIN_FALLBACK_MARKER = "first non-empty text output"
-#: ``(bucket, flatten name, console label, sample-count heading)``.
 _DUPLEX_RESPONSE_TTFT_ORIGIN_FIELDS = (
     ("thinker", "duplex_response_thinker_ttft_ms", "server Thinker TTFT", "Thinker TTFT samples:"),
     ("fallback", "duplex_response_fallback_ttft_ms", "server fallback TTFT", "Fallback TTFT samples:"),
@@ -410,6 +408,7 @@ def _finite_nonnegative(rows: Sequence[Mapping[str, object]], field: str) -> lis
 
 
 def _ttft_origin_bucket(row: Mapping[str, object]) -> str | None:
+    """Map ``measurement_origin.ttft`` to Thinker or protocol-fallback."""
     origin = row.get("measurement_origin")
     if not isinstance(origin, Mapping):
         return None

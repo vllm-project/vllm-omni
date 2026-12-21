@@ -196,9 +196,14 @@ for their measurement origins.
 
 Server TTFT is the native-append start to the first non-empty Thinker text,
 including when MiniCPM-o holds that transcript until Code2Wav and does not emit
-it on the protocol wire. Server TTFP is the same origin to the first audio
-packet. They share one origin timestamp, so TTFT is slightly earlier than TTFP
-by the Talker and Code2Wav first-chunk delay. Client envelope fields such as
+it on the protocol wire. The engine records that observation once per producer
+turn on the resident Stage-0 request (first-writer-wins); a later protocol
+packet then fills TTFP only. Server TTFP is the same origin to the first audio
+packet, so TTFT is slightly earlier than TTFP by the Talker and Code2Wav
+first-chunk delay. Qwen3-Omni does not set this pre-protocol observation and
+keeps protocol-first-text TTFT. Flattened `duplex_response_ttft_ms` still
+pools both origins; `duplex_response_thinker_ttft_ms` and
+`duplex_response_fallback_ttft_ms` split them. Client envelope fields such as
 `response_created_to_first_text_ms` still follow the protocol packet, which
 carries transcript and PCM together. Engine-side Thinker token timing remains
 in the per-response `stage0_tokens` metrics.

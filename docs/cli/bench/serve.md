@@ -757,8 +757,8 @@ length because input is paced in real time.
 
 | Result key suffix | Starts at | Ends at |
 | --- | --- | --- |
-| `duplex_response_ttft_ms` / `duplex_response_ttfp_ms` | server: request accepted by the engine | first text / audio output. TTFT may mix Thinker-first-text and protocol-first-text; compare `duplex_response_thinker_ttft_ms` / `duplex_response_fallback_ttft_ms` when both origins are present |
-| `duplex_response_thinker_ttft_ms` | server: request accepted by the engine | first non-empty Thinker text, before protocol emission |
+| `duplex_response_ttft_ms` / `duplex_response_ttfp_ms` | server: request accepted by the engine | first text / audio output. Pooled TTFT mixes Thinker-first-text and protocol-first-text; compare `duplex_response_thinker_ttft_ms` / `duplex_response_fallback_ttft_ms` when both origins are present |
+| `duplex_response_thinker_ttft_ms` | server: request accepted by the engine | first non-empty Thinker text, before protocol emission (MiniCPM-o 4.5 stamps this once per producer turn) |
 | `duplex_response_fallback_ttft_ms` | server: request accepted by the engine | first non-empty protocol text packet |
 | `duplex_client_ttfp_ms` | client: last `input_audio_buffer.append` send before this `response.created` (after the previous `response.created` or stream start), when that send was recorded | first audio delta |
 | `duplex_client_rtf` | same append-send start as `duplex_client_ttfp_ms` | last audio delta, divided by emitted audio duration |

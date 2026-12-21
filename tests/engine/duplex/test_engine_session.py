@@ -1182,7 +1182,6 @@ def test_pending_pre_protocol_ttft_survives_begin_response_and_freezes_origin():
     session = _session()
     session.mark_model_turn_request_started(0, 10.0)
     assert session.mark_turn_first_text(0, observed_at_s=10.2, origin="plugin-pre-protocol-origin") == {}
-    # Later overlapping speech must not move the origin after first text.
     session.mark_model_turn_request_started(0, 10.5)
     session.begin_response(turn_id=0)
 

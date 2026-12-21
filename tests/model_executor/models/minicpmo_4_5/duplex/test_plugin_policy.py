@@ -213,7 +213,6 @@ def test_project_intermediate_output_speech_text_until_first_observation() -> No
     )
     assert any(result.get("observes_first_text") is True for result in results)
     assert plugin.data_plane.has_observed_first_text(output.request_id, turn_id=0)
-    # Same-turn hops continue so the cumulative token cursor can advance.
     assert plugin.project_intermediate_output(stage_id=0, output=output, context=None)
     assert (
         list(

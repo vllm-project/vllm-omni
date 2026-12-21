@@ -74,9 +74,6 @@ class _RequestState:
     stage0_decoder: DecodeStream | None = None
     #: A skipped stale snapshot ended inside a unit; drop the rest of it up to its terminator.
     stage0_skip_open_unit: bool = False
-    #: Producer turns whose first speakable Thinker text was already stamped.
-    #: Resident Stage-0 requests span auto-response replies; a request-level
-    #: latch would skip later speech and mix protocol-packet TTFT into the session.
     observed_first_text_turns: set[int] = field(default_factory=set)
     eos_cursors: dict[int | None, _EOSCursor] = field(default_factory=dict)
 
@@ -187,6 +184,7 @@ class MiniCPMO45DataPlaneSession(DuplexDataPlane):
         self._requests.pop(request_id, None)
 
     def has_observed_first_text(self, request_id: str | None, *, turn_id: int | None = None) -> bool:
+        """Whether this resident request has stamped Thinker first-text for ``turn_id``."""
         if not isinstance(request_id, str):
             return False
         state = self._requests.get(request_id)
@@ -273,10 +271,6 @@ class MiniCPMO45DataPlaneSession(DuplexDataPlane):
                         mm_output = inner_mm_output
         mm_output = dict(mm_output) if isinstance(mm_output, Mapping) else {}
 
-        # Stage 0 does not write duplex_turn_id; Talker/Code2Wav do. Mailbox hops
-        # pass DuplexOutputContext.model_turn_id instead. Stale/producer labels
-        # must use that captured turn, not an interruption rewrite to the session
-        # model turn (which may already be the next auto-response).
         producer_turn_id = output_turn_id_from_metadata(mm_output)
         if producer_turn_id is None:
             producer_turn_id = context.model_turn_id
@@ -337,10 +331,6 @@ class MiniCPMO45DataPlaneSession(DuplexDataPlane):
             and request_state is not None
             and (stale or (interruption and direct_decision is None))
         ):
-            # Advance the resident text cursor before returning, matching
-            # Thinker-only. Queued cancelled snapshots often carry
-            # duplex_interruption; returning first would leave A unconsumed
-            # so the next hop stamps it as the new reply's TTFT.
             self._consume_stale_stage0_text(
                 self._project_stage0_text(
                     request_id=request_id,
@@ -369,8 +359,6 @@ class MiniCPMO45DataPlaneSession(DuplexDataPlane):
         ):
             return
         if stale:
-            # Stage 0 already returned after advancing its cursor. A late TTS
-            # snapshot still contributes PCM to this request's next waveform.
             if not stale_epoch and stage_id != 0 and request_state is not None and raw_audio is not None:
                 if not isinstance(raw_audio, list) and (num_samples := _audio_num_samples(raw_audio)):
                     request_state.discard_stale_audio(num_samples, output_turn_id)
@@ -412,8 +400,6 @@ class MiniCPMO45DataPlaneSession(DuplexDataPlane):
             return
 
         if not self.thinker_only and stage_id == 0:
-            # Observe first speakable Thinker text for server TTFT. Do not emit
-            # it on the wire or encode Stage 0 hidden states as PCM.
             yield from self._observe_stage0_first_text(
                 request_id=request_id,
                 request_state=request_state,
@@ -762,6 +748,7 @@ class MiniCPMO45DataPlaneSession(DuplexDataPlane):
         runtime_result: Callable[..., dict[str, object]],
         output_turn_id: int | None,
     ) -> Iterator[dict[str, object]]:
+        """Yield one pre-protocol Thinker first-text observation per producer turn."""
         if request_state is None or self.tokenizer is None:
             return
         fallback_turn_id = output_turn_id

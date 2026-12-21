@@ -1898,7 +1898,7 @@ class ModelChannel:
                     origin=origin if isinstance(origin, str) else None,
                 )
         if model_result.get("requires_stage_handoff") is True or model_result.get("requires_tts_stage") is True:
-            # Reserve the protocol response only when a later stage emits text/audio.
+            # Reserve the protocol response only when Stage1 emits text/audio.
             return close_reason, False
         is_listen = model_result.get("is_listen")
         if model_result.get("is_buffering") is True or model_result.get("prefill_success") is False:

@@ -1030,10 +1030,7 @@ class MiniCPMO45DuplexPlugin(DuplexModelPlugin):
         )
 
     def project_intermediate_output(self, *, stage_id: int, output: object, context: object) -> bool:
-        # Text-input units still need a mailbox hop for continuation ownership.
-        # Speech units hop while Stage 0 still has text or token ids so the
-        # decoder cursor can advance across auto-response turns; Talker/Code2Wav
-        # still own the protocol response.
+        """Hop Stage-0 text-input units and speech completions that still have text or token ids."""
         if stage_id != 0:
             return False
         completion = _first_completion(output)
@@ -1042,15 +1039,9 @@ class MiniCPMO45DuplexPlugin(DuplexModelPlugin):
             return True
         if self.data_plane.thinker_only:
             return False
-        # Keep hopping after the first stamp so the cumulative Stage-0 cursor
-        # advances; otherwise leftover tokens of this turn become the next
-        # turn's first-text. Data plane emits observes_first_text once per turn
-        # with an explicit Thinker ttft_origin; handoff is independent.
         text = getattr(completion, "text", "") if completion is not None else ""
         if isinstance(text, str) and text:
             return True
-        # Stage 0 often streams specials first; hop on token ids so TTFT is
-        # stamped from the decoder, not from a later detokenized snapshot.
         return bool(_completion_token_ids(completion))
 
     # ---- session policy ----
@@ -1162,7 +1153,6 @@ class MiniCPMO45DuplexPlugin(DuplexModelPlugin):
         runtime_config[TOKENIZER_KEY] = _tokenizer_key(model_config)
         backend = getattr(tokenizer, "backend_tokenizer", None)
         if isinstance(backend, Tokenizer):
-            # Full-pipeline server TTFT also decodes Stage 0 tokens before Code2Wav.
             self.data_plane.tokenizer = backend
         elif self.data_plane.thinker_only:
             raise DuplexRuntimeConfigError("MiniCPM-o Thinker-only output requires a fast tokenizer.")
