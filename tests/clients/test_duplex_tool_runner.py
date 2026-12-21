@@ -648,3 +648,78 @@ async def test_hard_truncate_releases_playback_without_another_ack(truncate_befo
         await settle()
         assert len(sent(sock, "response.create")) == 2
         sock.feed(SESSION_CLOSED)
+
+
+@pytest.mark.asyncio
+async def test_correlated_error_clears_awaiting_response_so_batch_continues():
+    sock = FakeSocket()
+    sock.feed(session_with("client_response_create"))
+    client, _ = make_client(sock)
+    gate = asyncio.Event()
+    calls: list[str] = []
+
+    async def lookup(args):
+        city = str(args["city"])
+        calls.append(city)
+        if city == "Tokyo":
+            await gate.wait()
+        return city
+
+    async with client:
+        runner = DuplexToolRunner(client, {"get_weather": lookup})
+        runner.handle_event(wrap_event(call_event("a", arguments='{"city":"Paris"}')))
+        runner.handle_event(wrap_event(call_event("b", arguments='{"city":"Tokyo"}')))
+        await settle()
+        first = sent(sock, "response.create")[0]
+        runner.handle_event(
+            wrap_event(
+                {
+                    "type": "error",
+                    "error": {
+                        "event_id": first["event_id"],
+                        "code": "response_create_without_input",
+                        "message": "Incomplete batch",
+                    },
+                }
+            )
+        )
+        gate.set()
+        await settle()
+        assert len(sent(sock, "conversation.item.create")) == 2
+        assert len(sent(sock, "response.create")) == 2
+        assert calls == ["Paris", "Tokyo"]
+        assert runner.pending_continuations == set()
+        assert runner._awaiting_response is True
+        sock.feed(SESSION_CLOSED)
+
+
+@pytest.mark.asyncio
+async def test_unrelated_error_does_not_clear_awaiting_response():
+    sock = FakeSocket()
+    sock.feed(session_with("client_response_create"))
+    client, _ = make_client(sock)
+    gate = asyncio.Event()
+
+    async def lookup(args):
+        if args["city"] == "Tokyo":
+            await gate.wait()
+        return str(args["city"])
+
+    async with client:
+        runner = DuplexToolRunner(client, {"get_weather": lookup})
+        runner.handle_event(wrap_event(call_event("a", arguments='{"city":"Paris"}')))
+        runner.handle_event(wrap_event(call_event("b", arguments='{"city":"Tokyo"}')))
+        await settle()
+        assert len(sent(sock, "response.create")) == 1
+        # Uncorrelated error (different or missing event_id) must not release the wait.
+        runner.handle_event(
+            wrap_event({"type": "error", "error": {"event_id": "evt_other", "code": "invalid_request"}})
+        )
+        runner.handle_event(wrap_event({"type": "error", "error": {"code": "server_error"}}))
+        gate.set()
+        await settle()
+        assert len(sent(sock, "conversation.item.create")) == 2
+        assert len(sent(sock, "response.create")) == 1
+        assert runner._awaiting_response is True
+        assert runner.pending_continuations == {"b"}
+        sock.feed(SESSION_CLOSED)

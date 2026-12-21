@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import json
 from collections.abc import Awaitable, Callable, Mapping
+from uuid import uuid4
 
 from vllm.logger import init_logger
 
@@ -57,6 +58,7 @@ class DuplexToolRunner:
         self._ready.set()
         self._continuation_lock = asyncio.Lock()
         self._awaiting_response = False
+        self._pending_response_create_id: str | None = None
 
     async def run(self) -> None:
         """Handle calls until the session ends; running tools are then cancelled.
@@ -82,7 +84,18 @@ class DuplexToolRunner:
         response_id = event.response_id
         if event.type == "response.created" and response_id:
             self._awaiting_response = False
+            self._pending_response_create_id = None
             self._active_responses.add(response_id)
+        elif event.type == "error":
+            error = event.raw.get("error")
+            err_event_id = error.get("event_id") if isinstance(error, dict) else None
+            if (
+                self._awaiting_response
+                and self._pending_response_create_id is not None
+                and err_event_id == self._pending_response_create_id
+            ):
+                self._awaiting_response = False
+                self._pending_response_create_id = None
         elif event.type == "response.done" and response_id:
             self._active_responses.discard(response_id)
             response = event.raw.get("response", {})
@@ -265,13 +278,16 @@ class DuplexToolRunner:
             if call_id in self._settled:
                 return False
             covered = set(self.pending_continuations)
-            # The reader can observe created/done before send() returns. Its
-            # lifecycle updates must win over our pre-send reservation.
+            # The reader can observe created/done/error before send() returns.
+            # Stamp the event_id up front so a correlated rejection can clear
+            # the reservation even if it arrives before send() finishes.
+            create_event_id = f"evt_{uuid4().hex}"
             self._awaiting_response = True
+            self._pending_response_create_id = create_event_id
             self._ready.clear()
             written = False
             try:
-                await self._client.send({"type": "response.create"})
+                await self._client.send({"type": "response.create", "event_id": create_event_id})
                 written = True
             except DuplexClientError as exc:
                 for pending in covered & self.pending_continuations:
@@ -283,6 +299,7 @@ class DuplexToolRunner:
                 # observed active responses and playback remain authoritative.
                 if not written:
                     self._awaiting_response = False
+                    self._pending_response_create_id = None
                     self._update_readiness()
             self.pending_continuations.difference_update(covered)
             for pending in covered:
