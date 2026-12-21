@@ -28,6 +28,9 @@ curl --fail-with-body http://127.0.0.1:8091/v1/videos/sync \
   -o lance.mp4
 ```
 
+Omit `seed` to sample a fresh seed for each request. Set it explicitly
+(for example, `seed=42` above) to reuse the same initial noise.
+
 ## Send a request
 
 ```bash

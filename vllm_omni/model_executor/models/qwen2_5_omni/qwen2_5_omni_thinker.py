@@ -20,6 +20,7 @@ from transformers.models.qwen2_5_omni.configuration_qwen2_5_omni import (
 from transformers.models.qwen2_5_omni.modeling_qwen2_5_omni import (
     Qwen2_5OmniAudioEncoder,
 )
+from transformers.utils import is_flash_attn_2_available
 from vllm.config import VllmConfig
 from vllm.forward_context import set_forward_context
 from vllm.inputs import MultiModalHashes
@@ -95,10 +96,6 @@ from vllm_omni.quantization.component_config import (
     resolve_encoder_quant_config,
 )
 
-try:
-    import flash_attn
-except (ImportError, ModuleNotFoundError):
-    flash_attn = None
 logger = init_logger(__name__)
 
 _PER_VIDEO_USE_AUDIO_IN_VIDEO_KEY = "_vllm_omni_per_video_use_audio_in_video"
@@ -1053,7 +1050,12 @@ class Qwen2_5OmniThinkerForConditionalGeneration(
 
         # force "use_flash_attention_2=True" to audio tower to align
         # the results.
-        if flash_attn is not None:
+        # NOTE: availability must match transformers' own dispatch decision.
+        # A bare `import flash_attn` succeeds spuriously when a namespace
+        # package (e.g. flashinfer's flash_attn/cute) is installed without
+        # the flash-attn distribution, and transformers would then raise
+        # ImportError while building the audio tower.
+        if is_flash_attn_2_available():
             audio_config = thinker_config.audio_config
             audio_config._attn_implementation_autoset = True
             audio_config._attn_implementation = "flash_attention_2"
