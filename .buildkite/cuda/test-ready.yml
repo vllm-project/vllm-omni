@@ -19,6 +19,8 @@
 # runs when BUILDKITE_PARALLEL_JOB is unset or 0.
 
 env:
+  OMNI_CONTROL_BACKEND: rust
+  OMNI_WIRE_BACKEND: rust
   VLLM_WORKER_MULTIPROC_METHOD: spawn
   HF_HUB_DOWNLOAD_TIMEOUT: 300
   HF_HUB_ETAG_TIMEOUT: 60
@@ -35,6 +37,15 @@ steps:
         timeout_in_minutes: 25
         automatic_shard: true
         commands:
+          - |
+            python3 - <<'PY'
+            import _omni_control
+            from vllm_omni._rust_control import native_control, native_wire
+
+            if native_control() is not _omni_control or native_wire() is not _omni_control:
+                raise SystemExit("CUDA Ready requires Rust control and wire backends")
+            print("Rust control and wire backends loaded from", _omni_control.__file__)
+            PY
           - "pytest -sv tests/ -m 'core_model and cpu' -n 4 --dist loadgroup"
         mirror_hardwares: l4_1
 
