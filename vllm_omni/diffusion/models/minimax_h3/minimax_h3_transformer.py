@@ -10,7 +10,6 @@ layout.
 from __future__ import annotations
 
 import math
-import os
 from bisect import bisect_left
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field, replace
@@ -30,6 +29,7 @@ from vllm.model_executor.layers.linear import (
 )
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 
+from vllm_omni.diffusion import envs as diffusion_envs
 from vllm_omni.diffusion.attention.backends.abstract import (
     VideoTokenLayout,
     VideoTokenSpan,
@@ -143,10 +143,18 @@ def convert_minimax_h3_dit_weights_to_npu_fractal_nz(model: nn.Module, *, strict
 
     try:
         import torch_npu
-    except ImportError:
+    except ImportError as exc:
+        if strict:
+            raise RuntimeError(
+                f"{_FRACTAL_NZ_ENV_VAR}=1 requires torch_npu.npu_format_cast, which is unavailable in this runtime."
+            ) from exc
         return 0
     format_cast = getattr(torch_npu, "npu_format_cast", None)
     if format_cast is None:
+        if strict:
+            raise RuntimeError(
+                f"{_FRACTAL_NZ_ENV_VAR}=1 requires torch_npu.npu_format_cast, which is unavailable in this runtime."
+            )
         return 0
 
     converted = 0
@@ -1390,7 +1398,7 @@ class MiniMaxH3DiTModel(nn.Module):
         for name, buffer in self.named_buffers():
             if name in MINIMAX_H3_FP32_BUFFER_NAMES and buffer.dtype != _FP32_DTYPE:
                 raise ValueError(f"{name} must stay fp32 after load, got {buffer.dtype}.")
-        if os.environ.get(_FRACTAL_NZ_ENV_VAR, "0").lower() in ("1", "true") and current_omni_platform.is_npu():
+        if diffusion_envs.VLLM_OMNI_MINIMAX_H3_FRACTAL_NZ and current_omni_platform.is_npu():
             converted = convert_minimax_h3_dit_weights_to_npu_fractal_nz(self, strict=True)
             logger.info(
                 "Converted %d MiniMax-H3 DiT weights to BF16 FRACTAL_NZ (format=%d).",

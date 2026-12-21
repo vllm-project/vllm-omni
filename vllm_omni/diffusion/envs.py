@@ -47,9 +47,6 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # kernels for the GPU arch (hipErrorInvalidImage); off by default.
     "VLLM_OMNI_ROCM_NATIVE_DIFFUSION_OPS": lambda: os.environ.get("VLLM_OMNI_ROCM_NATIVE_DIFFUSION_OPS", "0").lower()
     in ("1", "true"),
-    # Opt-in Ascend FRACTAL_NZ (format=29) layout cast for resident NPU BF16
-    # MiniMax-H3 DiT projections during post_load_weights(); unsupported with
-    # CPU or layerwise offload. Pair with ATB_MATMUL_SHUFFLE_K_ENABLE=0.
     "VLLM_OMNI_MINIMAX_H3_FRACTAL_NZ": lambda: (
         os.environ.get("VLLM_OMNI_MINIMAX_H3_FRACTAL_NZ", "0").lower() in ("1", "true")
     ),

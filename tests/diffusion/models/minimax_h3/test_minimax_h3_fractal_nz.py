@@ -15,11 +15,33 @@ import pytest
 import torch
 from torch import nn
 
-_TRANSFORMER_FILE = (
-    Path(__file__).resolve().parents[4] / "vllm_omni/diffusion/models/minimax_h3/minimax_h3_transformer.py"
-)
+_REPO_ROOT = Path(__file__).resolve().parents[4]
+_TRANSFORMER_FILE = _REPO_ROOT / "vllm_omni/diffusion/models/minimax_h3/minimax_h3_transformer.py"
+_ENVS_FILE = _REPO_ROOT / "vllm_omni/diffusion/envs.py"
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
+
+
+def _load_diffusion_envs_proxy() -> Any:
+    source = _ENVS_FILE.read_text(encoding="utf-8")
+    tree = ast.parse(source, filename=str(_ENVS_FILE))
+    env_map_node = next(
+        node
+        for node in tree.body
+        if isinstance(node, ast.AnnAssign)
+        and isinstance(node.target, ast.Name)
+        and node.target.id == "environment_variables"
+    )
+    ns: dict[str, Any] = {"os": os, "Any": Any, "Callable": Any}
+    mod = ast.fix_missing_locations(ast.Module(body=[env_map_node], type_ignores=[]))
+    exec(compile(mod, str(_ENVS_FILE), "exec"), ns)
+    env_vars = ns["environment_variables"]
+
+    class _EnvsProxy:
+        def __getattr__(self, name: str) -> Any:
+            return env_vars[name]()
+
+    return _EnvsProxy()
 
 
 def _load_fractal_nz_namespace() -> dict[str, Any]:
@@ -46,7 +68,7 @@ def _load_fractal_nz_namespace() -> dict[str, Any]:
     ]
     wrapper = ast.ClassDef(name="_StubDiT", bases=[], keywords=[], body=[post_load_fn], decorator_list=[])
     ns: dict[str, Any] = {
-        "os": os,
+        "diffusion_envs": _load_diffusion_envs_proxy(),
         "nn": nn,
         "_BF16_DTYPE": torch.bfloat16,
         "_FP32_DTYPE": torch.float32,
@@ -85,9 +107,16 @@ def _make_stub_model(ns: dict[str, Any], params: dict[str, _FakeParam]):
     return model
 
 
-def test_post_load_weights_default_off_skips_conversion(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("env_value", [None, "0"])
+def test_post_load_weights_default_or_explicit_off_skips_conversion(
+    env_value: str | None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     ns = _load_fractal_nz_namespace()
-    monkeypatch.delenv(ns["_FRACTAL_NZ_ENV_VAR"], raising=False)
+    if env_value is None:
+        monkeypatch.delenv(ns["_FRACTAL_NZ_ENV_VAR"], raising=False)
+    else:
+        monkeypatch.setenv(ns["_FRACTAL_NZ_ENV_VAR"], env_value)
     cast_calls: list[tuple[str, int, bool]] = []
     monkeypatch.setitem(
         sys.modules,
@@ -138,7 +167,20 @@ def test_post_load_weights_opt_in_rejects_cpu_offloaded_weights(monkeypatch: pyt
         model.post_load_weights()
 
 
-def test_returns_zero_when_torch_npu_unavailable(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("fake_module", [None, SimpleNamespace()])
+def test_post_load_weights_opt_in_raises_when_format_cast_unavailable(
+    fake_module: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ns = _load_fractal_nz_namespace()
+    monkeypatch.setenv(ns["_FRACTAL_NZ_ENV_VAR"], "1")
+    monkeypatch.setitem(sys.modules, "torch_npu", fake_module)
+    model = _make_stub_model(ns, {"blocks.0.mlp.fc1.weight": _FakeParam(2, torch.bfloat16, "npu", "fc1")})
+    with pytest.raises(RuntimeError, match="requires torch_npu.npu_format_cast"):
+        model.post_load_weights()
+
+
+def test_non_strict_returns_zero_when_torch_npu_unavailable(monkeypatch: pytest.MonkeyPatch) -> None:
     ns = _load_fractal_nz_namespace()
     monkeypatch.setitem(sys.modules, "torch_npu", None)
     model = _make_stub_model(ns, {"blocks.0.mlp.fc1.weight": _FakeParam(2, torch.bfloat16, "npu", "fc1")})
