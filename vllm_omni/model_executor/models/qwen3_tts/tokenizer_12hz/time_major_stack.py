@@ -88,6 +88,7 @@ class TimeMajorConvStack:
         weight = dw.weight[:, 0, :].float()
         h = dw.bias.float() + sum(xp[:, j : j + t].float() * weight[:, j] for j in range(k))
         h = block.act(block.pwconv1(block.norm(h.to(x.dtype))))
+        # Preserve the full pwconv2 GEMM row count to avoid BF16 rounding changes.
         if full_rows > t:
             h = torch.nn.functional.pad(h, (0, 0, full_rows - t, 0))
             h = block.pwconv2(h)[:, -t:]
