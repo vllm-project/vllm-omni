@@ -534,6 +534,9 @@ class DuplexSessionRunner:
             perf.mark_handled(context.perf_chunks)
         if self.memory.on_output(request_id, output, finished=context.segment_finished):
             return True
+        self.memory.on_foreground_stage_output(
+            stage_id, request_id, context, finished=bool(getattr(output, "finished", False))
+        )
         if self.model.is_input_transcription(request_id):
             self._mailbox.put_nowait(
                 StageOutput(
@@ -2577,13 +2580,13 @@ class DuplexSessionRunner:
         append_epoch = session.epoch
         append_fence = helpers.append_fence(session, payload, epoch=append_epoch)
         append_turn_id = append_fence.turn_id
-        if interactive:
-            self.memory.bind_interaction_turn(append_turn_id)
         request_id = self.ctx.manager.stage_request_id(
             append_fence,
             stage_id=0,
             resumable=session.capabilities.supports_core_resumable_request,
         )
+        if interactive:
+            self.memory.bind_interaction_turn(append_turn_id, request_id=request_id)
         if final or precreate_response:
             session.bind_request(request_id)
         if precreate_response:
@@ -3886,13 +3889,15 @@ class DuplexSessionRunner:
                 unanswered_source_ids=unanswered_source_ids,
             )
             return
-        if session.capabilities.supports_text_only_turn and self.plugin.has_pending_tool_followup(
-            session.runtime_config
-        ):
-            # The plugin drops the waiting result only after this append is
-            # accepted, so a failed submit leaves the next response.create armed.
-            await self._start_append({"type": "conversation"}, final=True, precreate_response=True)
-            return
+        if session.capabilities.supports_text_only_turn:
+            runtime = session.runtime_config
+            updated = self.plugin.prune_tool_followups(runtime, history_source_ids=session.history_source_ids)
+            if updated is not None:
+                session.replace_runtime_config(updated)
+                runtime = updated
+            if self.plugin.has_pending_tool_followup(runtime):
+                await self._start_append({"type": "conversation"}, final=True, precreate_response=True)
+                return
         if session.unanswered_user_items():
             # Conversation items are context, not a turn. A model-native model
             # decides to speak from the audio it hears, and there is no audio
