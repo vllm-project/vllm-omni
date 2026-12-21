@@ -71,6 +71,8 @@ class LaunchTurns:
 
 def yield_launch_turn() -> None:
     """Let the other model launch one block; does nothing outside an overlapped chunk."""
+    if current_omni_platform.is_graph_capturing():
+        return
     current = getattr(_CURRENT, "turns", None)
     if current is not None:
         turns, side = current

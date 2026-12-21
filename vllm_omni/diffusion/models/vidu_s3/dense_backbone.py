@@ -4,9 +4,9 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
-from typing import NamedTuple
+from typing import Any, NamedTuple
 
 import torch
 import torch.distributed as dist
@@ -55,18 +55,207 @@ class ViduS3DenseBackbone(nn.Module):
     avatar_cond_graph: GraphedForward | None = None
     _active_prepared_kv: tuple[PreparedAvatarKV, ...] | None = None
 
-    def enable_avatar_graph(self) -> None:
-        """Enable reusable static KV buffers and CUDA-graph capture for Avatar decode."""
+    def _make_avatar_step_segments(self, segment_blocks: int) -> tuple[Callable[..., Any], ...]:
+        """Partition Avatar denoising blocks into piecewise CUDA-graph segments."""
+        depth = len(self.vidu_blocks)
+        if depth == 0:
+            return (
+                lambda *, video, step, video_rope, write: (self.final_layer(self.patch_embed(video), step), []),
+            )
+        ranges = [(start, min(start + segment_blocks, depth)) for start in range(0, depth, segment_blocks)]
+        segments: list[Callable[..., Any]] = []
+        for idx, (start, end) in enumerate(ranges):
+            is_last = idx + 1 == len(ranges)
+            if idx == 0:
+
+                def _first(
+                    *,
+                    video: Tensor,
+                    step: int,
+                    video_rope: RotaryPhases,
+                    write: bool,
+                    _start=start,
+                    _end=end,
+                    _is_last=is_last,
+                ):
+                    prepared_kv = self._active_prepared_kv
+                    assert prepared_kv is not None
+                    cur_video = self.patch_embed(video)
+                    saved: list[KV] = []
+                    for block, static_kv in zip(
+                        self.vidu_blocks[_start:_end], prepared_kv[_start:_end], strict=True
+                    ):
+                        cur_video, kv = block(
+                            block.forward_avatar,
+                            cur_video,
+                            step,
+                            None,
+                            None,
+                            video_rope,
+                            None,
+                            prepared_kv=static_kv,
+                            write=write,
+                        )
+                        if write:
+                            saved.append(kv)
+                    if _is_last:
+                        return self.final_layer(cur_video, step), saved
+                    return cur_video, saved
+
+                segments.append(_first)
+            else:
+
+                def _rest(
+                    state: tuple[Tensor, list[KV]],
+                    *,
+                    video: Tensor,
+                    step: int,
+                    video_rope: RotaryPhases,
+                    write: bool,
+                    _start=start,
+                    _end=end,
+                    _is_last=is_last,
+                ):
+                    del video
+                    prepared_kv = self._active_prepared_kv
+                    assert prepared_kv is not None
+                    cur_video, prev_saved = state
+                    saved = list(prev_saved)
+                    for block, static_kv in zip(
+                        self.vidu_blocks[_start:_end], prepared_kv[_start:_end], strict=True
+                    ):
+                        cur_video, kv = block(
+                            block.forward_avatar,
+                            cur_video,
+                            step,
+                            None,
+                            None,
+                            video_rope,
+                            None,
+                            prepared_kv=static_kv,
+                            write=write,
+                        )
+                        if write:
+                            saved.append(kv)
+                    if _is_last:
+                        return self.final_layer(cur_video, step), saved
+                    return cur_video, saved
+
+                segments.append(_rest)
+        return tuple(segments)
+
+    def _make_avatar_cond_segments(self, segment_blocks: int) -> tuple[Callable[..., Any], ...]:
+        """Partition Avatar audio-conditioning blocks into piecewise CUDA-graph segments."""
+        depth = len(self.vidu_blocks)
+        if depth == 0:
+            return (self._prepare_audio_conditions_graphed,)
+        ranges = [(start, min(start + segment_blocks, depth)) for start in range(0, depth, segment_blocks)]
+        segments: list[Callable[..., Any]] = []
+        for idx, (start, end) in enumerate(ranges):
+            is_last = idx + 1 == len(ranges)
+            if idx == 0:
+
+                def _first(
+                    *,
+                    audio: Tensor,
+                    audio_rope: RotaryPhases,
+                    audio_history_rope: RotaryPhases,
+                    hist_len: int,
+                    cap_len: int,
+                    _start=start,
+                    _end=end,
+                    _is_last=is_last,
+                ):
+                    hist_k, hist_v, cap_k, cap_v = self._avatar_cond_static_bufs
+                    audio_tokens = self.a_embed(audio)
+                    audio_ks, audio_vs, raw_ks = [], [], []
+                    for i in range(_start, _end):
+                        block = self.vidu_blocks[i]
+                        audio_tokens, ak, av, raw_k = block(
+                            block.prepare_audio_conditions,
+                            audio_tokens,
+                            cap_k[i].narrow(0, 0, cap_len),
+                            cap_v[i].narrow(0, 0, cap_len),
+                            hist_k[i].narrow(0, 0, hist_len),
+                            hist_v[i].narrow(0, 0, hist_len),
+                            audio_rope,
+                            audio_history_rope,
+                        )
+                        audio_ks.append(ak)
+                        audio_vs.append(av)
+                        raw_ks.append(raw_k)
+                    if _is_last:
+                        return torch.stack(audio_ks), torch.stack(audio_vs), torch.stack(raw_ks)
+                    return audio_tokens, audio_ks, audio_vs, raw_ks
+
+                segments.append(_first)
+            else:
+
+                def _rest(
+                    state: tuple[Tensor, list[Tensor], list[Tensor], list[Tensor]],
+                    *,
+                    audio: Tensor,
+                    audio_rope: RotaryPhases,
+                    audio_history_rope: RotaryPhases,
+                    hist_len: int,
+                    cap_len: int,
+                    _start=start,
+                    _end=end,
+                    _is_last=is_last,
+                ):
+                    del audio
+                    hist_k, hist_v, cap_k, cap_v = self._avatar_cond_static_bufs
+                    audio_tokens, prev_ks, prev_vs, prev_raw = state
+                    audio_ks, audio_vs, raw_ks = list(prev_ks), list(prev_vs), list(prev_raw)
+                    for i in range(_start, _end):
+                        block = self.vidu_blocks[i]
+                        audio_tokens, ak, av, raw_k = block(
+                            block.prepare_audio_conditions,
+                            audio_tokens,
+                            cap_k[i].narrow(0, 0, cap_len),
+                            cap_v[i].narrow(0, 0, cap_len),
+                            hist_k[i].narrow(0, 0, hist_len),
+                            hist_v[i].narrow(0, 0, hist_len),
+                            audio_rope,
+                            audio_history_rope,
+                        )
+                        audio_ks.append(ak)
+                        audio_vs.append(av)
+                        raw_ks.append(raw_k)
+                    if _is_last:
+                        return torch.stack(audio_ks), torch.stack(audio_vs), torch.stack(raw_ks)
+                    return audio_tokens, audio_ks, audio_vs, raw_ks
+
+                segments.append(_rest)
+        return tuple(segments)
+
+    def enable_avatar_graph(self, *, segment_blocks: int | None = None) -> None:
+        """Enable reusable static KV buffers and CUDA-graph capture for Avatar decode.
+
+        When *segment_blocks* is given, both the denoising step and audio
+        conditioning forwards are captured as piecewise CUDA-graph segments and
+        call ``yield_launch_turn`` between segment replays.
+        """
+        if segment_blocks is not None and segment_blocks < 1:
+            raise ValueError("segment_blocks must be at least 1")
         graph_cls = current_omni_platform.get_graphed_forward_cls()
         window_chunks = getattr(self, "window_chunks", 6)
         num_steps = max(1, len(getattr(self, "timesteps", (0.0, 0.75, 0.953125, 1.0))) - 1)
         step_entries = (window_chunks + 1) * num_steps
+        step_kwargs: dict[str, Any] = {}
+        cond_kwargs: dict[str, Any] = {}
+        if segment_blocks is not None:
+            step_kwargs["segments"] = self._make_avatar_step_segments(segment_blocks)
+            step_kwargs["between_segments"] = yield_launch_turn
+            cond_kwargs["segments"] = self._make_avatar_cond_segments(segment_blocks)
+            cond_kwargs["between_segments"] = yield_launch_turn
         self.avatar_graph = graph_cls(
             self._avatar_step_graphed,
             device=self.device,
             max_entries=max(24, step_entries),
             group=self.cp_group,
             name="vidu-s3-avatar",
+            **step_kwargs,
         )
         self.avatar_cond_graph = graph_cls(
             self._prepare_audio_conditions_graphed,
@@ -74,7 +263,49 @@ class ViduS3DenseBackbone(nn.Module):
             max_entries=max(8, window_chunks + 2),
             group=self.cp_group,
             name="vidu-s3-avatar-cond",
+            **cond_kwargs,
         )
+
+    def is_graph_ready_for_overlap(
+        self,
+        *,
+        has_prompt_change: bool = False,
+        has_references: bool = False,
+        ar_kv: ARDiffusionSegmentedKVState | None = None,
+    ) -> bool:
+        """Whether the next decode chunk will replay resident graphs without capturing."""
+        if self.task != "avatar":
+            return True
+        cond_enabled = self.avatar_cond_graph is not None and self.avatar_cond_graph.enabled
+        step_enabled = self.avatar_graph is not None and self.avatar_graph.enabled
+        if not cond_enabled and not step_enabled:
+            return True
+        if has_prompt_change or has_references or self.grid is None or self.generator is None:
+            return False
+        caption_kv = self.caption_kv
+        if not caption_kv:
+            return False
+        cap_len = caption_kv[0].key.shape[0]
+        if ar_kv is not None:
+            lengths = [handle.num_tokens for handle in ar_kv.handles]
+            hist_audio = sum(HEAD_AUDIO if i == 0 else BODY_AUDIO for i in range(len(lengths)))
+            hist_video = sum(lengths) - hist_audio
+        else:
+            hist_audio = sum(len(part.audio[0].key) for part in self.cache)
+            hist_video = sum(len(part.video[0].key) for part in self.cache)
+        if cond_enabled and not self.avatar_cond_graph.has_variant((hist_audio, cap_len, BODY_AUDIO)):
+            return False
+        if step_enabled and self.chunk_index >= self.sink_chunks:
+            height, width = self.grid
+            curr_tokens = BODY_FRAMES * height * width
+            total = hist_video + curr_tokens + BODY_AUDIO + cap_len
+            local_heads = self.vidu_blocks[0].self_attention.local_heads
+            head_dim = self.patch_embed[0].out_features // self.num_heads
+            kv_sig = (total, local_heads, head_dim, hist_video, curr_tokens)
+            num_steps = max(1, len(self.timesteps) - 1)
+            if self.avatar_graph.count_variant(kv_sig) < num_steps:
+                return False
+        return True
 
     def enable_fp8_linear(self) -> None:
         """Convert every quantized ``Int8Linear`` layer in the backbone to per-channel W8A8 FP8."""
@@ -341,6 +572,7 @@ class ViduS3DenseBackbone(nn.Module):
                 audio_history_rope=audio_history_rope,
                 hist_len=hist_len,
                 cap_len=cap_len,
+                variant=(hist_len, cap_len, audio.shape[0]),
                 keep_alive=(self._avatar_cond_static_bufs,),
             )
             conditions = [

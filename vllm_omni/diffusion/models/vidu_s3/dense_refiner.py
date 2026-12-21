@@ -5,7 +5,9 @@ from __future__ import annotations
 
 import hashlib
 import math
+from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 import torch
 import torch.distributed as dist
@@ -52,16 +54,95 @@ class ViduS3DenseRefiner(nn.Module):
     DEFAULT_GEMM_BACKEND = "int8"
     refiner_graph: GraphedForward | None = None
 
-    def enable_refiner_graph(self) -> None:
-        """Capture and replay the refiner transformer blocks with GraphedForward."""
+    def _make_refiner_graph_segments(self, segment_blocks: int) -> tuple[Callable[..., Any], ...]:
+        """Partition refiner blocks into piecewise CUDA-graph segments."""
+        depth = len(self.vidu_blocks)
+        if depth == 0:
+            return (
+                lambda *, video, audio, selector, video_rope, audio_rope: self.final_layer(video, selector),
+            )
+        ranges = [(start, min(start + segment_blocks, depth)) for start in range(0, depth, segment_blocks)]
+        segments: list[Callable[..., Any]] = []
+        for idx, (start, end) in enumerate(ranges):
+            blocks = tuple(self.vidu_blocks[start:end])
+            is_last = idx + 1 == len(ranges)
+            if idx == 0:
+
+                def _first(
+                    *,
+                    video: Tensor,
+                    audio: Tensor | None,
+                    selector: Tensor | int,
+                    video_rope: RotaryPhases,
+                    audio_rope: RotaryPhases | None,
+                    _blocks=blocks,
+                    _is_last=is_last,
+                ):
+                    for block in _blocks:
+                        video, audio = block(video, audio, selector, video_rope, audio_rope)
+                    return self.final_layer(video, selector) if _is_last else (video, audio)
+
+                segments.append(_first)
+            else:
+
+                def _rest(
+                    state: tuple[Tensor, Tensor | None],
+                    *,
+                    video: Tensor,
+                    audio: Tensor | None,
+                    selector: Tensor | int,
+                    video_rope: RotaryPhases,
+                    audio_rope: RotaryPhases | None,
+                    _blocks=blocks,
+                    _is_last=is_last,
+                ):
+                    del video, audio
+                    cur_video, cur_audio = state
+                    for block in _blocks:
+                        cur_video, cur_audio = block(cur_video, cur_audio, selector, video_rope, audio_rope)
+                    return self.final_layer(cur_video, selector) if _is_last else (cur_video, cur_audio)
+
+                segments.append(_rest)
+        return tuple(segments)
+
+    def enable_refiner_graph(self, *, segment_blocks: int | None = None) -> None:
+        """Capture and replay the refiner transformer blocks with GraphedForward.
+
+        When *segment_blocks* is given, the blocks are split into piecewise
+        CUDA-graph segments and ``yield_launch_turn`` runs between segment
+        replays so chunk overlap stays interleaved across NCCL communicators.
+        """
+        if segment_blocks is not None and segment_blocks < 1:
+            raise ValueError("segment_blocks must be at least 1")
         graph_cls = current_omni_platform.get_graphed_forward_cls()
+        kwargs: dict[str, Any] = {}
+        if segment_blocks is not None:
+            kwargs["segments"] = self._make_refiner_graph_segments(segment_blocks)
+            kwargs["between_segments"] = yield_launch_turn
         self.refiner_graph = graph_cls(
             self._forward_blocks,
             device=self.device,
             max_entries=8,
             group=self.cp_group,
             name="vidu-s3-refiner",
+            **kwargs,
         )
+
+    def is_graph_ready_for_overlap(
+        self, request: ViduS3AvatarRefinerRequest | ViduS3EditingRefinerRequest
+    ) -> bool:
+        """Whether *request* will replay a resident refiner graph without capturing."""
+        if self.refiner_graph is None or not self.refiner_graph.enabled:
+            return True
+        first = self.previous_lr is None
+        video = request.video_latent
+        frames = video.shape[2] + (0 if first else 1)
+        height, width = 2 * video.shape[3], 2 * video.shape[4]
+        audio_len: int | None = None
+        if self.task == "avatar" and request.audio_ref is not None:
+            tail = 0 if self.dac_tail is None else self.dac_tail.shape[-1]
+            audio_len = tail + request.audio_ref.shape[-1]
+        return self.refiner_graph.has_variant((frames, height, width, audio_len))
 
     def enable_fp8_linear(self) -> None:
         """Convert every quantized ``Int8Linear`` layer in the refiner to per-channel W8A8 FP8."""
@@ -297,12 +378,14 @@ class ViduS3DenseRefiner(nn.Module):
             audio = audio_ref.permute(2, 0, 1).to(self.dtype)
             audio = self.a_embed(audio.transpose(0, 1))
         if self.refiner_graph is not None:
+            audio_len = None if audio_ref is None else audio_ref.shape[-1]
             velocity = self.refiner_graph(
                 video=video,
                 audio=audio,
                 selector=selector,
                 video_rope=video_rope,
                 audio_rope=audio_rope,
+                variant=(frames, height, width, audio_len),
             ).transpose(0, 1)
         else:
             velocity = self._forward_blocks(video, audio, selector, video_rope, audio_rope).transpose(0, 1)

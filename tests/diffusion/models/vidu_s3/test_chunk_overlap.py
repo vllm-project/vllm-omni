@@ -237,8 +237,6 @@ def test_mini_backbone_gets_its_own_communicator_only_for_overlap(tmp_path, monk
     [
         ({"device": torch.device("cpu")}, "realtime serving on CUDA"),
         ({"stage_residency": "cpu_offload"}, "cpu_offload"),
-        ({"avatar_cuda_graph": True}, "CUDA graph"),
-        ({"refiner_cuda_graph": True}, "CUDA graph"),
     ],
 )
 def test_overlap_rejects_unsupported_configurations(overrides, message):
@@ -252,6 +250,170 @@ def test_overlap_rejects_unsupported_configurations(overrides, message):
     vidu.ViduS3Pipeline._validate_overlap_chunks(SimpleNamespace(**pipe), config)
     with pytest.raises(ValueError, match=message):
         vidu.ViduS3Pipeline._validate_overlap_chunks(SimpleNamespace(**{**pipe, **overrides}), config)
+
+
+@pytest.mark.parametrize(
+    ("avatar_cuda_graph", "refiner_cuda_graph"),
+    [(True, False), (False, True), (True, True)],
+)
+def test_overlap_accepts_cuda_graph_configurations(avatar_cuda_graph, refiner_cuda_graph):
+    pipe = SimpleNamespace(
+        device=torch.device("cuda"),
+        stage_residency="resident",
+        avatar_cuda_graph=avatar_cuda_graph,
+        refiner_cuda_graph=refiner_cuda_graph,
+    )
+    config = SimpleNamespace(step_execution=True, parallel_config=SimpleNamespace(world_size=4))
+    vidu.ViduS3Pipeline._validate_overlap_chunks(pipe, config)
+
+
+def test_yield_launch_turn_is_noop_during_graph_capture(monkeypatch):
+    monkeypatch.setattr(vidu.current_omni_platform, "is_graph_capturing", lambda: True)
+    turns = Mock()
+    from vllm_omni.diffusion.models.vidu_s3 import overlap as overlap_mod
+
+    overlap_mod._CURRENT.turns = (turns, REFINER_SIDE)
+    try:
+        yield_launch_turn()
+    finally:
+        overlap_mod._CURRENT.turns = None
+    turns.switch.assert_not_called()
+
+
+class _FakeSegmentGraph:
+    def __init__(self, fn):
+        self._fn = fn
+        self.replays = 0
+
+    def replay(self):
+        self.replays += 1
+        self._fn()
+
+
+class _FakePiecewiseGraphedForward:
+    """CPU test subclass of GraphedForward exercising piecewise capture/replay."""
+
+    def __new__(cls, *args, **kwargs):
+        from vllm_omni.diffusion.cuda_graph import GraphedForward
+
+        class _Impl(GraphedForward):
+            _sync_probe = False
+
+            def _graphs_supported(self) -> bool:
+                return True
+
+            def _warmup_stream(self):
+                from contextlib import nullcontext
+
+                return nullcontext()
+
+            def _capture_graph(self, body):
+                out = body()
+
+                def _replay():
+                    nonlocal out
+                    new_out = body()
+                    if isinstance(out, torch.Tensor):
+                        out.copy_(new_out)
+                    elif isinstance(out, tuple):
+                        for dst, src in zip(out, new_out, strict=True):
+                            if isinstance(dst, torch.Tensor):
+                                dst.copy_(src)
+
+                return _FakeSegmentGraph(_replay), out
+
+        return _Impl(*args, **kwargs)
+
+
+def test_piecewise_graphed_forward_interleaves_between_segments():
+    events: list[str] = []
+
+    def seg0(*, x):
+        return x + 1
+
+    def seg1(state, *, x):
+        del x
+        return state * 2
+
+    def seg2(state, *, x):
+        del x
+        return state + 3
+
+    graph = _FakePiecewiseGraphedForward(
+        lambda *, x: (x + 1) * 2 + 3,
+        device=torch.device("cpu"),
+        max_entries=2,
+        warmup_iters=1,
+        segments=(seg0, seg1, seg2),
+        between_segments=lambda: events.append("yield"),
+    )
+    assert not graph.has_variant("v1")
+    assert graph.count_variant("v1") == 0
+
+    out1 = graph(x=torch.tensor([2.0]), variant="v1")
+    assert torch.equal(out1, torch.tensor([9.0]))
+    assert graph.captures == 1
+    assert graph.replays == 1
+    assert graph.has_variant("v1")
+    assert graph.count_variant("v1") == 1
+    assert events == ["yield", "yield", "yield"]
+
+    events.clear()
+    out2 = graph(x=torch.tensor([5.0]), variant="v1")
+    assert torch.equal(out2, torch.tensor([15.0]))
+    assert graph.captures == 1
+    assert graph.replays == 2
+    assert events == ["yield", "yield", "yield"]
+
+
+@pytest.mark.parametrize(
+    ("refiner_ready", "backbone_ready", "expect_overlap", "expect_prefetch"),
+    [
+        (True, True, True, True),
+        (False, True, False, True),
+        (True, False, False, False),
+        (False, False, False, False),
+    ],
+)
+def test_post_decode_serializes_graph_capture_chunks(
+    monkeypatch, refiner_ready, backbone_ready, expect_overlap, expect_prefetch
+):
+    launched: list[tuple[int, bool]] = []
+    pipe = object.__new__(vidu.ViduS3Pipeline)
+    torch.nn.Module.__init__(pipe)
+    pipe.device = torch.device("cpu")
+    pipe.stage_residency = "resident"
+    pipe.task = "avatar"
+    pipe.variant = "mini"
+    pipe._backbone_lane = object()
+    pipe._next_window = None
+    pipe._graphs_ready_for_overlap = lambda state, rollout, lr, index: (refiner_ready, backbone_ready)
+
+    def fake_launch(state, index, *, turns=None):
+        launched.append((index, turns is not None))
+        return f"future-{index}"
+
+    pipe._launch_window = fake_launch
+    pipe._refine_window = lambda rollout, lr, index, *, last: torch.zeros(1, 3, 2, 4, 4)
+    pipe.peek_chunk_media = lambda state: SimpleNamespace(num_media_frames=2)
+    monkeypatch.setattr(vidu, "frames_to_host_rgb", lambda frames: frames)
+
+    rollout = SimpleNamespace(
+        pending_window=torch.zeros(1, 16, 3, 2, 2),
+        emitted_frames=4,
+        output_rank=True,
+        soundtrack=None,
+    )
+    state = SimpleNamespace(chunk_index=1, total_chunks=4, extra={"vidu_s3": rollout})
+
+    vidu.ViduS3Pipeline.post_decode(pipe, state)
+
+    if expect_prefetch:
+        assert launched == [(2, expect_overlap)]
+        assert pipe._next_window == "future-2"
+    else:
+        assert launched == []
+        assert pipe._next_window is None
 
 
 @pytest.mark.parametrize(
