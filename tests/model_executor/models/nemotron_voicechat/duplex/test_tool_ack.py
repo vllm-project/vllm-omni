@@ -546,6 +546,63 @@ def test_sampler_speaks_ack_then_pads_while_call_is_outstanding() -> None:
     assert int(out.sampled_token_ids[0, 0].item()) == 12
 
 
+def test_sampler_drains_ack_pads_and_releases_the_paced_ack_path() -> None:
+    import torch
+
+    session = _sampler_session({"call_1": [101, 12, 12]})
+    model = _sampler_model(session)
+    model._dtype = torch.float32
+
+    class FunctionHead:
+        def __call__(self, _hidden: object) -> torch.Tensor:
+            return torch.tensor([[12]], dtype=torch.int64)
+
+    model.function_head = FunctionHead()
+    model_outputs = torch.zeros(1, 1, dtype=torch.float32)
+    info = {"request_id": "req-1"}
+    logits = torch.zeros(1, 1000)
+    logits[0, 999] = 10.0
+
+    data_plane = NemotronVoiceChatDataPlaneSession(lambda *_args, **_kwargs: None)
+    data_plane.configure_runtime(
+        {
+            "nvc_text_bos_id": 1,
+            "nvc_text_eos_id": 2,
+            "nvc_text_pad_id": 12,
+            "nvc_function_sotc_id": 20,
+            "nvc_function_eotc_id": 21,
+            "nvc_tokenizer_ref": "test",
+        },
+        tokenizer=SimpleNamespace(decode=lambda *_args, **_kwargs: ""),
+    )
+    plugin = _plugin()
+    plugin.data_plane = data_plane
+    request_id = duplex_resource_request_id(DuplexFence("session-a", epoch=1), "stage0")
+    data_plane.begin_request(request_id)
+
+    expected = [(1, 101, 1), (1, 12, 2), (0, 12, 0)]
+    for expected_flag, expected_token, expected_steps in expected:
+        output = model.make_omni_output(model_outputs, model_intermediate_buffer=[info])
+        if expected_flag:
+            assert "nvc_ack_continuation" in output.multimodal_outputs
+            continuation = output.multimodal_outputs["nvc_ack_continuation"][0]
+        else:
+            assert "nvc_ack_continuation" not in output.multimodal_outputs
+            continuation = torch.tensor([0], dtype=torch.int64)
+        assert int(continuation.item()) == expected_flag
+
+        active = plugin.ack_path_active(request_id, {"nvc_ack_continuation": continuation})
+        assert active is bool(expected_flag)
+        assert data_plane._requests[request_id].ack_path_steps == expected_steps
+
+        model._duplex_sampling_rows = {0: "req-1"}
+        model._nvc_function_sampling_tokens = torch.tensor([12], dtype=torch.int64)
+        sampled = model.sample(logits, None)
+        assert int(sampled.sampled_token_ids[0, 0].item()) == expected_token
+
+    assert session["nvc_tool_ack_queues"] == {"call_1": []}
+
+
 def test_next_ack_starts_after_a_completed_phrase_leaves_only_pads() -> None:
     import torch
 

@@ -716,6 +716,15 @@ class NemotronVoiceChatThinkerForConditionalGeneration(nn.Module, HasInnerState,
                             sampled[row_idx] = queue.pop(0)
                             spoken_ack = True
                             break
+                    if not spoken_ack:
+                        for call_id in order:
+                            queue = queues.get(call_id)
+                            if isinstance(queue, list) and queue:
+                                # Once no queue contains words, drain one PAD per
+                                # paced frame so the continuation flag can clear.
+                                sampled[row_idx] = queue.pop(0)
+                                spoken_ack = True
+                                break
                 if not spoken_ack and outstanding_valid and outstanding:
                     # Keep the text channel silent after an ack clip drains while
                     # a published call is still waiting for its client result.
