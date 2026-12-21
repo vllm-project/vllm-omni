@@ -982,6 +982,27 @@ def test_audio_only_is_speech_false_commit_closes_the_speech_item() -> None:
     assert state.input_audio_buffer_has_audio is False
 
 
+def test_mixed_av_is_speech_false_commit_closes_the_speech_item() -> None:
+    state = RealtimeProjectionState(session_id="aura", model="aura")
+    note_input_append(
+        state,
+        {"audio": "pcm", "video_frames": ["jpeg"]},
+        allows_video_without_audio=True,
+    )
+    assert state.input_speech_started is True
+    assert state.input_audio_buffer_has_video is True
+    assert state.input_audio_buffer_has_independent_video is False
+    speech_item_id = state.active_input_item_id
+    resolved = resolve_commit(state, Commit(is_speech=False, create_response=True))
+    assert resolved.reset_vad is True
+    assert resolved.payload is not None
+    assert resolved.payload["realtime_item_id"] == speech_item_id
+    assert state.input_speech_started is False
+    assert state.active_input_item_id is None
+    assert state.input_audio_buffer_has_audio is False
+    assert state.input_audio_buffer_has_independent_video is False
+
+
 def test_video_observation_during_speech_does_not_stop_or_reset_vad() -> None:
     state = RealtimeProjectionState(session_id="aura", model="aura")
     state.input_speech_started = True
@@ -991,6 +1012,7 @@ def test_video_observation_during_speech_does_not_stop_or_reset_vad() -> None:
         {"audio": "", "video_frames": ["jpeg"], "is_speech": False},
         allows_video_without_audio=True,
     )
+    assert state.input_audio_buffer_has_independent_video is True
     resolved = resolve_commit(state, Commit(is_speech=False, create_response=True))
     assert resolved.reset_vad is False
     assert resolved.events == []
@@ -1001,6 +1023,7 @@ def test_video_observation_during_speech_does_not_stop_or_reset_vad() -> None:
     assert state.active_input_item_id == "item_speech"
     assert state.input_audio_buffer_has_audio is True
     assert state.input_audio_buffer_has_video is False
+    assert state.input_audio_buffer_has_independent_video is False
 
 
 def test_frames_only_commit_then_empty_commit_is_buffer_empty() -> None:

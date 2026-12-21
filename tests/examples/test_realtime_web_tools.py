@@ -579,9 +579,14 @@ async def test_client_commit_ack_keeps_the_committed_frame_when_a_newer_append_a
     pump = asyncio.create_task(server._pump_backend_to_client(_NullClient(), backend, _FrameTools(), state))
     try:
         server._note_client_event(state, {"type": "input_audio_buffer.append", "video_frames": ["frame-a"]})
-        server._note_client_event(state, {"type": "input_audio_buffer.commit"})
+        server._note_client_event(state, {"type": "input_audio_buffer.commit", "event_id": "web-commit-a"})
         server._note_client_event(state, {"type": "input_audio_buffer.append", "video_frames": ["frame-b"]})
-        backend.push({"type": "input_audio_buffer.committed"})
+        backend.push(
+            {
+                "type": "input_audio_buffer.committed",
+                "event": {"realtime_event_id": "web-commit-a"},
+            }
+        )
         backend.push({"type": "response.created", "response_id": "resp_obs"})
         backend.push(_call_event("call_a", "resp_obs"))
         await _settle()
@@ -611,11 +616,21 @@ async def test_two_client_commits_keep_their_own_frames_until_the_first_ack() ->
         server._note_client_event(state, {"type": "input_audio_buffer.commit", "event_id": "web-commit-1"})
         server._note_client_event(state, {"type": "input_audio_buffer.append", "video_frames": ["frame-b"]})
         server._note_client_event(state, {"type": "input_audio_buffer.commit", "event_id": "web-commit-2"})
-        backend.push({"type": "input_audio_buffer.committed"})
+        backend.push(
+            {
+                "type": "input_audio_buffer.committed",
+                "event": {"realtime_event_id": "web-commit-1"},
+            }
+        )
         backend.push({"type": "response.created", "response_id": "resp_a"})
         backend.push(_call_event("call_a", "resp_a"))
         await _settle()
-        backend.push({"type": "input_audio_buffer.committed"})
+        backend.push(
+            {
+                "type": "input_audio_buffer.committed",
+                "event": {"realtime_event_id": "web-commit-2"},
+            }
+        )
         backend.push({"type": "response.created", "response_id": "resp_b"})
         backend.push(_call_event("call_b", "resp_b"))
         await _settle()
@@ -655,8 +670,13 @@ async def test_rejected_empty_commit_does_not_steal_the_next_camera_frame() -> N
         )
         await _settle()
         server._note_client_event(state, {"type": "input_audio_buffer.append", "video_frames": ["frame-a"]})
-        server._note_client_event(state, {"type": "input_audio_buffer.commit"})
-        backend.push({"type": "input_audio_buffer.committed"})
+        server._note_client_event(state, {"type": "input_audio_buffer.commit", "event_id": "web-commit-a"})
+        backend.push(
+            {
+                "type": "input_audio_buffer.committed",
+                "event": {"realtime_event_id": "web-commit-a"},
+            }
+        )
         backend.push({"type": "response.created", "response_id": "resp_ok"})
         backend.push(_call_event("call_ok", "resp_ok"))
         await _settle()
@@ -738,7 +758,12 @@ async def test_unrelated_commit_aborted_does_not_retire_a_pending_client_commit(
             }
         )
         await _settle()
-        backend.push({"type": "input_audio_buffer.committed"})
+        backend.push(
+            {
+                "type": "input_audio_buffer.committed",
+                "event": {"realtime_event_id": "web-commit-1"},
+            }
+        )
         backend.push({"type": "response.created", "response_id": "resp_obs"})
         backend.push(_call_event("call_obs", "resp_obs"))
         await _settle()
@@ -861,7 +886,12 @@ async def test_overlap_ack_does_not_steal_a_pending_observation_frame() -> None:
             }
         )
         await _settle()
-        backend.push({"type": "input_audio_buffer.committed"})
+        backend.push(
+            {
+                "type": "input_audio_buffer.committed",
+                "event": {"realtime_event_id": "web-commit-a"},
+            }
+        )
         backend.push({"type": "response.created", "response_id": "resp_obs"})
         backend.push(_call_event("call_a", "resp_obs"))
         await _settle()
@@ -870,3 +900,43 @@ async def test_overlap_ack_does_not_steal_a_pending_observation_frame() -> None:
         await asyncio.gather(pump, return_exceptions=True)
     assert seen == ["frame-a"]
     assert state["frames_by_response"]["resp_obs"] == "frame-a"
+
+
+@pytest.mark.asyncio
+async def test_vad_committed_does_not_steal_a_queued_observation_frame() -> None:
+    seen: list[str] = []
+
+    class _FrameTools(_Tools):
+        uses_latest_frame = True
+
+        async def run(self, name: str, arguments: str, frame_b64: str = "") -> str:
+            seen.append(frame_b64)
+            return await super().run(name, arguments)
+
+    backend = _QueueBackend()
+    state = _proxy_state()
+    pump = asyncio.create_task(server._pump_backend_to_client(_NullClient(), backend, _FrameTools(), state))
+    try:
+        server._note_client_event(state, {"type": "input_audio_buffer.append", "video_frames": ["frame-a"]})
+        server._note_client_event(state, {"type": "input_audio_buffer.commit", "event_id": "web-commit-a"})
+        server._note_client_event(state, {"type": "input_audio_buffer.append", "video_frames": ["frame-b"]})
+        backend.push({"type": "input_audio_buffer.committed"})
+        backend.push({"type": "response.created", "response_id": "resp_vad"})
+        backend.push(_call_event("call_vad", "resp_vad"))
+        await _settle()
+        backend.push(
+            {
+                "type": "input_audio_buffer.committed",
+                "event": {"realtime_event_id": "web-commit-a"},
+            }
+        )
+        backend.push({"type": "response.created", "response_id": "resp_obs"})
+        backend.push(_call_event("call_obs", "resp_obs"))
+        await _settle()
+    finally:
+        pump.cancel()
+        await asyncio.gather(pump, return_exceptions=True)
+    assert seen == ["frame-b", "frame-a"]
+    assert state["frames_by_response"]["resp_vad"] == "frame-b"
+    assert state["frames_by_response"]["resp_obs"] == "frame-a"
+    assert state["client_commit_acks"] == 0

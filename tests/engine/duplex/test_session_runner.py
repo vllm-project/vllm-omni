@@ -1474,7 +1474,7 @@ async def test_empty_silent_commit_acks_without_opening_response() -> None:
         # resolve_commit only admits empty silent commits after non-speech was seen.
         projector = h.runner._require_projector()
         projector.input_audio_buffer_had_non_speech = True
-        events = await h.run(commands.Commit())
+        events = await h.run(commands.Commit(event_id="evt-silent"))
         assert "error" not in types(events), types(events)
         assert "input_audio_buffer.committed" in types(events), types(events)
         assert "response.listen" in types(events), types(events)
@@ -1483,6 +1483,7 @@ async def test_empty_silent_commit_acks_without_opening_response() -> None:
         committed = next(event for event in events if event.type == "input_audio_buffer.committed")
         assert committed.details.get("empty") is True
         assert committed.details.get("no_response") is True
+        assert committed.details.get("realtime_event_id") == "evt-silent"
         assert h.port.submissions == []
     finally:
         await close_harness(h)
@@ -1515,6 +1516,7 @@ async def test_trailing_commit_after_consumed_speech_units_is_a_user_turn() -> N
         committed = find(events, "input_audio_buffer.committed")
         assert committed.details.get("empty") is not True
         assert committed.details.get("no_response") is not True
+        assert committed.details.get("realtime_event_id") == "evt-commit"
         assert h.session.history[-1]["role"] == "user"
         assert len(h.port.submissions) == submitted_before
         assert h.runner.model_state.speech_since_commit is False
@@ -1587,7 +1589,7 @@ async def test_commit_projects_the_user_item_and_does_not_resubmit_consumed_audi
     h = await open_harness()
     try:
         await h.run(append_audio())
-        events = await h.run(commands.Commit())
+        events = await h.run(commands.Commit(event_id="evt-commit"))
         assert types(events) == [
             "input_audio_buffer.speech_stopped",
             "conversation.item.added",
@@ -1596,6 +1598,7 @@ async def test_commit_projects_the_user_item_and_does_not_resubmit_consumed_audi
             "conversation.item.done",
         ]
         committed = find(events, "input_audio_buffer.committed")
+        assert committed.details.get("realtime_event_id") == "evt-commit"
         assert committed.item_id == find(events, "conversation.item.added").item_id
         # The unit already reached Stage0; a commit is only a turn marker here.
         assert len(h.port.submissions) == 1
@@ -4677,6 +4680,8 @@ async def test_server_vad_speech_stopped_still_commits_a_turn_mode_session() -> 
         events = await h.run(append_audio(is_speech=False, value=0.0))
         assert "input_audio_buffer.speech_stopped" in types(events)
         assert "input_audio_buffer.committed" in types(events)
+        committed = find(events, "input_audio_buffer.committed")
+        assert "realtime_event_id" not in committed.details
         assert len(_final_submissions(h)) == 1, "the detector's stop commits the turn and starts the response"
     finally:
         await close_harness(h)

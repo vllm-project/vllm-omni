@@ -192,25 +192,29 @@ def _commit_creates_response(event: dict[str, Any]) -> bool:
 
 def _commit_client_event_id(event: dict[str, Any]) -> str | None:
     related = _commit_details(event).get("realtime_event_id")
+    if isinstance(related, str) and related:
+        return related
+    related = event.get("realtime_event_id")
     return related if isinstance(related, str) and related else None
 
 
-def _admit_server_commit(state: dict[str, Any]) -> None:
+def _admit_server_commit(state: dict[str, Any], event: dict[str, Any] | None = None) -> None:
     """Queue a snapshot for a backend-admitted commit.
 
-    VAD speech turns send no client commit, so ``last_frame`` still holds the
-    sticky JPEG from appends. A client vision-follow already rotated that frame
-    into ``pending_frame`` and must not rotate again: a newer append in between
-    would otherwise replace the snapshot the model already saw.
+    A client commit id consumes that snapshot. Server-VAD speech turns send no
+    client commit, so ``last_frame`` still holds the sticky JPEG from appends;
+    they must not FIFO-steal a later observation that is already queued.
     """
-    frame = _consume_client_commit_ack(state)
-    if frame is not None:
-        _queue_admitted_frame(state, frame)
+    related = _commit_client_event_id(event) if event else None
+    if related is not None:
+        frame = _consume_client_commit_ack(state, related)
+        if frame is not None:
+            _queue_admitted_frame(state, frame)
         return
     last = str(state.get("last_frame") or "")
     if last:
         _rotate_committed_frame(state, frame=last)
-        _queue_admitted_frame(state, last)
+    _queue_admitted_frame(state, last)
 
 
 def _retire_commit_without_response(state: dict[str, Any], event: dict[str, Any]) -> None:
@@ -493,7 +497,7 @@ async def _pump_backend_to_client(
             kind = event.get("type")
             if tool_followups is not None and kind == "input_audio_buffer.committed":
                 if _commit_creates_response(event):
-                    _admit_server_commit(tool_followups)
+                    _admit_server_commit(tool_followups, event)
                 else:
                     _retire_commit_without_response(tool_followups, event)
             if tool_followups is not None and _realtime_error_code(event) in _REJECTED_COMMIT_CODES:

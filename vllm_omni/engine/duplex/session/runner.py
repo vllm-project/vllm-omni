@@ -3794,6 +3794,7 @@ class DuplexSessionRunner:
                 realtime_item_id=realtime_item_id,
                 transcript=event.get("transcript"),
                 submitted_payload=flushed if should_create_response else None,
+                realtime_event_id=event.get("realtime_event_id"),
             )
         )
         operation_id = commit_reservation.operation_id if commit_reservation is not None else uuid.uuid4().hex
@@ -4024,11 +4025,10 @@ class DuplexSessionRunner:
             committed=committed,
             realtime_item_id=realtime_item_id,
             transcript=event.get("transcript"),
+            realtime_event_id=event.get("realtime_event_id"),
         )
         committed_payload["overlap_deferred"] = True
         committed_payload["response_create_deferred"] = should_create_response
-        if isinstance(event.get("realtime_event_id"), str):
-            committed_payload["realtime_event_id"] = event["realtime_event_id"]
         self.emit(committed_payload)
         clock = self._input_clock
         if clock is not None and should_create_response:
@@ -4104,6 +4104,7 @@ class DuplexSessionRunner:
                 realtime_item_id=realtime_item_id,
                 transcript=event.get("transcript"),
                 submitted_payload=final_payload,
+                realtime_event_id=event.get("realtime_event_id"),
             )
         )
         if final_payload is not None:
@@ -4312,6 +4313,7 @@ class DuplexSessionRunner:
                 committed=committed,
                 realtime_item_id=realtime_item_id,
                 transcript=event.get("transcript"),
+                realtime_event_id=event.get("realtime_event_id"),
             )
         )
 
