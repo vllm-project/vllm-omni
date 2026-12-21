@@ -29,6 +29,17 @@ transaction, replica-wide coordination, implementation selector, error hierarchy
 and shared interfaces for the unified Loader, Host Weight Manager, and Offloader
 (RFC #9536 / RFC #9874).
 
+## Backend selection and runtime ownership
+
+The `weight_backend` configuration field selects a `WeightBackend` and
+defaults to `legacy`. The process selector tracks worker ownership
+independently of the active model.
+
+A successful unified startup returns a `WeightRuntime`. The runner owns it
+until `close_weight_runtime()` releases the model, catalog and offload runtime.
+Startup errors derive from `WeightManagementError` and use the
+`[weight-management]` prefix. The existing rendezvous keys are unchanged.
+
 ## Candidate invariants
 
 ### WM-INV-001: Explicit ownership chain
