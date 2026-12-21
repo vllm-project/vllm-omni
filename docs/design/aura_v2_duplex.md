@@ -144,7 +144,8 @@ process. Each finished turn commits the assistant text (silent turns commit
 placeholder. Tool results are appended as `<tool_response>` user turns before
 the follow-up. When stored clips plus the pending clip pass 32 videos, the
 oldest 16 lose pixels, matching the Qwen3-VL prompt cap (17 clips remain,
-including the pending one).
+including the pending one). A Stage1 ``limit_mm_per_prompt.video`` smaller
+than 32 lowers that cap the same way (pending counts toward it).
 
 ## Startup warmup
 

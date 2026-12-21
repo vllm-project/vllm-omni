@@ -550,10 +550,12 @@ def asr2aura(
         tool_followup = bool(additional_info.get("aura_tool_followup"))
         if additional_info.get("aura_duplex") and isinstance(session_id, str) and session_id:
             from vllm_omni.model_executor.models.aura_omni.duplex.history import (
+                apply_stage1_video_limit,
                 get_or_create_session_history,
             )
 
             history = get_or_create_session_history(session_id)
+            apply_stage1_video_limit(history)
             current_video = _one_video_item(multi_modal_data.get("video"))
             if not tool_followup:
                 if history.pending_user is not None:

@@ -560,9 +560,11 @@
     }
 
     // VAD idle watch: video-only commits, never mic silence + JPEG (that was
-    // dropped as echo). Locked while the user is speaking or a reply is in flight.
+    // dropped as echo). Locked while the user is speaking, a reply is in
+    // flight, or that reply still has audio in the worklet. playbackPlaying
+    // follows the display label and goes false on every Buffering delta.
     if (!profile.pushToTalk && profile.visionFollowWhileSpeaking) {
-      const idleWatch = !userVadActive && !visionTurnLocked && !playbackPlaying;
+      const idleWatch = !userVadActive && !visionTurnLocked && playbackComplete;
       if (idleWatch && cameraPendingFrame) {
         queueVisionFrame(cameraPendingFrame);
         cameraPendingFrame = null;

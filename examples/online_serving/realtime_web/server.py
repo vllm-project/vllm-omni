@@ -94,6 +94,35 @@ def _rotate_committed_frame(state: dict[str, Any], *, frame: str) -> None:
     state["final_answer"] = False
 
 
+def _admitted_frame_queue(state: dict[str, Any]) -> list[str]:
+    queued = state.get("admitted_frames")
+    if isinstance(queued, list):
+        return queued
+    queued = []
+    state["admitted_frames"] = queued
+    return queued
+
+
+def _queue_admitted_frame(state: dict[str, Any], frame: str) -> None:
+    _admitted_frame_queue(state).append(frame)
+
+
+def _take_admitted_frame(state: dict[str, Any]) -> str | None:
+    queued = _admitted_frame_queue(state)
+    if not queued:
+        return None
+    return str(queued.pop(0) or "")
+
+
+def _consume_client_commit_ack(state: dict[str, Any]) -> bool:
+    """True when this event acknowledges a client commit already snapshotted."""
+    acks = int(state.get("client_commit_acks") or 0)
+    if acks <= 0:
+        return False
+    state["client_commit_acks"] = acks - 1
+    return True
+
+
 def _note_client_event(state: dict[str, Any], event: dict[str, Any]) -> None:
     """Reset a follow-up on a user commit, and keep the newest camera frame.
 
@@ -105,7 +134,10 @@ def _note_client_event(state: dict[str, Any], event: dict[str, Any]) -> None:
     response only when that response is created.
     """
     if event.get("type") == "input_audio_buffer.commit":
-        _rotate_committed_frame(state, frame=str(state.get("last_frame") or ""))
+        frame = str(state.get("last_frame") or "")
+        _rotate_committed_frame(state, frame=frame)
+        _queue_admitted_frame(state, frame)
+        state["client_commit_acks"] = int(state.get("client_commit_acks") or 0) + 1
         return
     if event.get("type") != "input_audio_buffer.append":
         return
@@ -122,12 +154,16 @@ def _admit_server_commit(state: dict[str, Any]) -> None:
     """Rotate a speech frame the client never committed.
 
     VAD speech turns send no client commit, so ``last_frame`` still holds the
-    sticky JPEG from appends. A client vision-follow already moved that frame
-    to ``pending_frame`` and cleared ``last_frame``.
+    sticky JPEG from appends. A client vision-follow already queued that frame
+    and must not rotate again when this acknowledgement arrives: a newer append
+    in between would otherwise replace the snapshot the model already saw.
     """
+    if _consume_client_commit_ack(state):
+        return
     last = str(state.get("last_frame") or "")
     if last:
         _rotate_committed_frame(state, frame=last)
+        _queue_admitted_frame(state, last)
 
 
 def _begin_tool_call(state: dict[str, Any]) -> None:
@@ -174,12 +210,18 @@ def _bind_admitted_frame(state: dict[str, Any], response_id: str | None) -> None
 
     Client commits rotate ``pending_frame`` before the backend decides whether
     to submit them. A video-only commit that stays unsubmitted therefore leaves
-    the previous response's frame alone.
+    the previous response's frame alone. The snapshot queued at commit time is
+    used when one exists, so a later append cannot replace the admitted item.
     """
     if response_id is None:
         return
     frames = state.setdefault("frames_by_response", {})
     if response_id in frames:
+        return
+    queued = _take_admitted_frame(state)
+    if queued is not None:
+        _consume_client_commit_ack(state)
+        frames[response_id] = queued
         return
     frames[response_id] = str(state.get("pending_frame") or "")
 
@@ -504,6 +546,8 @@ def build_app(
                     "turn_frame": "",
                     "pending_frame": "",
                     "frames_by_response": {},
+                    "admitted_frames": [],
+                    "client_commit_acks": 0,
                     "pending_response_id": None,
                 }
                 tasks = {

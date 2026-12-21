@@ -26,8 +26,10 @@ from vllm_omni.model_executor.models.aura_omni.duplex.data_plane import (
     AuraDataPlaneSession,
 )
 from vllm_omni.model_executor.models.aura_omni.duplex.history import (
+    apply_stage1_video_limit,
     drop_session_history,
     get_or_create_session_history,
+    video_rounds_for_limit,
 )
 from vllm_omni.model_executor.models.aura_omni.duplex.input import AuraPcmAppendBuffer
 from vllm_omni.model_executor.models.aura_omni.duplex.plugin import (
@@ -521,6 +523,31 @@ def test_thirty_third_clip_is_trimmed_before_it_enters_the_prompt() -> None:
     assert len(kept) == 17
     assert kept[-1] == ("clip-32",)
     drop_session_history("hist-cap")
+
+
+def test_stage1_video_limit_overrides_the_qwen_default() -> None:
+    assert video_rounds_for_limit(None) == (32, 16)
+    assert video_rounds_for_limit(999) == (32, 16)
+    assert video_rounds_for_limit(64) == (32, 16)
+    assert video_rounds_for_limit(8) == (8, 4)
+    assert video_rounds_for_limit(0) == (32, 16)
+
+
+def test_ninth_clip_respects_configured_stage1_video_limit() -> None:
+    drop_session_history("hist-limit8")
+    history = get_or_create_session_history("hist-limit8")
+    apply_stage1_video_limit(history, 8)
+    assert history.max_video_rounds == 8
+    assert history.video_rounds_to_remove == 4
+    for index in range(8):
+        history.begin_user_turn("", video=(f"clip-{index}",))
+        history.commit_turn(SILENT_TEXT)
+    assert len(history.retained_videos()) == 8
+    history.begin_user_turn("", video=("clip-8",))
+    assert history.pending_video == ("clip-8",)
+    assert len(history.retained_videos()) + 1 <= 8
+    assert history.retained_videos()[0] == ("clip-4",)
+    drop_session_history("hist-limit8")
 
 
 def test_pipeline_declares_aura_duplex_plugin() -> None:

@@ -262,7 +262,7 @@ function shell(profileName, turnMode = 'manual', options = {}) {
       setPendingFrame(frame) { cameraPendingFrame = frame; if (profile.stickyCamera) cameraLastFrame = frame; },
       state() {
         return { running, connectionReady, assistantActive, pttHeld, turnSubmitted, visionTurnLocked,
-          userVadActive, cameraTimer, cameraStream: Boolean(cameraStream) };
+          userVadActive, cameraTimer, cameraStream: Boolean(cameraStream), playbackComplete };
       }
     };
   })();`);
@@ -1624,6 +1624,49 @@ test('AURA VAD mute sends silence until speech_stopped', async () => {
   await app.ui.handleEvent({ type: 'input_audio_buffer.speech_stopped' });
   assert.equal(app.ui.state().userVadActive, false);
   app.ui.toggleMute();
+  await app.ui.stopSession({ terminal: false });
+});
+
+test('AURA VAD idle watch waits for playback drain after a later audio delta', async () => {
+  const app = shell('aura-ptt', 'vad');
+  app.elements.get('cameraPreview').videoWidth = 64;
+  app.elements.get('cameraPreview').videoHeight = 64;
+  await app.until(app.ui.startSession());
+  await app.ui.handleEvent({ type: 'input_audio_buffer.committed' });
+  await app.ui.handleEvent({ type: 'response.created', response: { id: 'r1' } });
+  await app.ui.handleEvent({
+    type: 'response.output_audio.delta', delta: 'AAAAAA==', response_id: 'r1',
+  });
+  await app.ui.awaitQueue();
+  const playback = app.nodes.find((node) => node.name === 'fullduplex-pcm-playback');
+  playback.port.onmessage({ data: { type: 'playback-started', responseId: 'r1' } });
+  await app.ui.handleEvent({
+    type: 'response.output_audio.delta', delta: 'AAAAAA==', response_id: 'r1',
+  });
+  await app.ui.awaitQueue();
+  await app.ui.handleEvent({ type: 'response.done', response: { id: 'r1', status: 'completed' } });
+  assert.equal(app.ui.state().visionTurnLocked, false);
+  assert.equal(app.ui.state().playbackComplete, false);
+  const visionBefore = visionAppends(app).length;
+  app.ui.setPendingFrame('TICK1');
+  app.ui.flushCapture();
+  app.ui.setPendingFrame('TICK2');
+  app.ui.flushCapture();
+  assert.equal(visionAppends(app).length, visionBefore, 'no vision commit until drain');
+  assert.equal(app.ui.microphoneUploadEnabled(), true);
+  const sentBeforeMic = app.sockets[0].sent.length;
+  app.ui.capture([11, 22]);
+  app.ui.flushCapture();
+  assert.ok(app.sockets[0].sent.length > sentBeforeMic);
+  playback.port.onmessage({
+    data: { type: 'playback-drained', responseId: 'r1', playedMs: 20, underrunMs: 0 },
+  });
+  assert.equal(app.ui.state().playbackComplete, true);
+  app.ui.setPendingFrame('AFTER1');
+  app.ui.flushCapture();
+  app.ui.setPendingFrame('AFTER2');
+  app.ui.flushCapture();
+  assert.ok(visionAppends(app).length > visionBefore);
   await app.ui.stopSession({ terminal: false });
 });
 

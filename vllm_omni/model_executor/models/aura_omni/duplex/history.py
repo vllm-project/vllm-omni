@@ -12,8 +12,10 @@ import regex as re
 
 # Qwen3-VL rejects a prompt with more than 32 videos. Crossing 32 stored
 # clips plus the pending clip drops the oldest 16, so the prompt holds 17,
-# not 33. Empty user + <|silent|> after the strip is dropped as a pair.
-# Message-count trim runs on every prune (Native default 999 rounds).
+# not 33. A smaller Stage1 ``limit_mm_per_prompt.video`` lowers that cap
+# (half the clips lose pixels on overflow). Empty user + <|silent|> after
+# the strip is dropped as a pair. Message-count trim runs on every prune
+# (Native default 999 rounds).
 _MAX_VIDEO_ROUNDS = 32
 _VIDEO_ROUNDS_TO_REMOVE = 16
 _MAX_CONVERSATION_ROUNDS = 999
@@ -182,6 +184,50 @@ class SessionHistory:
             self.messages = self.messages[remove:]
 
 
+def video_rounds_for_limit(limit: object | None) -> tuple[int, int]:
+    """``(max_video_rounds, video_rounds_to_remove)`` for a Stage1 video cap.
+
+    Unset, non-positive, or oversized values stay at the Qwen3-VL default
+    32/16. A configured 8 becomes 8/4 so the ninth pending clip cannot send 9.
+    """
+    cap = _MAX_VIDEO_ROUNDS
+    if isinstance(limit, int) and 0 < limit < _MAX_VIDEO_ROUNDS:
+        cap = limit
+    remove = _VIDEO_ROUNDS_TO_REMOVE if cap == _MAX_VIDEO_ROUNDS else max(1, cap // 2)
+    return cap, remove
+
+
+def _stage1_configured_video_limit() -> int | None:
+    try:
+        from vllm.config import get_current_vllm_config_or_none  # noqa: PLC0415
+    except ImportError:
+        return None
+    cfg = get_current_vllm_config_or_none()
+    if cfg is None:
+        return None
+    model_config = getattr(cfg, "model_config", None)
+    multimodal = getattr(model_config, "multimodal_config", None)
+    getter = getattr(multimodal, "get_limit_per_prompt", None)
+    if callable(getter):
+        value = getter("video")
+        return value if isinstance(value, int) else None
+    limits = getattr(model_config, "limit_mm_per_prompt", None)
+    if isinstance(limits, dict):
+        value = limits.get("video")
+        return value if isinstance(value, int) else None
+    return None
+
+
+def apply_stage1_video_limit(history: SessionHistory, limit: object | None = None) -> None:
+    """Point this session at Stage1's video ceiling when one is configured."""
+    configured = limit if limit is not None else _stage1_configured_video_limit()
+    if configured is None:
+        return
+    cap, remove = video_rounds_for_limit(configured)
+    history.max_video_rounds = cap
+    history.video_rounds_to_remove = remove
+
+
 def get_or_create_session_history(session_id: str) -> SessionHistory:
     with _LOCK:
         history = _STORE.get(session_id)
@@ -198,6 +244,8 @@ def drop_session_history(session_id: str) -> None:
 
 __all__ = [
     "SessionHistory",
+    "apply_stage1_video_limit",
     "drop_session_history",
     "get_or_create_session_history",
+    "video_rounds_for_limit",
 ]

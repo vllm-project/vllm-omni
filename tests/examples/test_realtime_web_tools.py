@@ -371,6 +371,8 @@ def _proxy_state() -> dict:
         "turn_frame": "",
         "pending_frame": "",
         "frames_by_response": {},
+        "admitted_frames": [],
+        "client_commit_acks": 0,
         "pending_response_id": None,
     }
 
@@ -556,3 +558,32 @@ async def test_server_commit_binds_speech_frame_not_the_observation() -> None:
     assert seen == ["frame-b"]
     assert state["frames_by_response"]["resp_obs"] == "frame-a"
     assert state["frames_by_response"]["resp_speech"] == "frame-b"
+
+
+@pytest.mark.asyncio
+async def test_client_commit_ack_keeps_the_committed_frame_when_a_newer_append_arrives() -> None:
+    seen: list[str] = []
+
+    class _FrameTools(_Tools):
+        uses_latest_frame = True
+
+        async def run(self, name: str, arguments: str, frame_b64: str = "") -> str:
+            seen.append(frame_b64)
+            return await super().run(name, arguments)
+
+    backend = _QueueBackend()
+    state = _proxy_state()
+    pump = asyncio.create_task(server._pump_backend_to_client(_NullClient(), backend, _FrameTools(), state))
+    try:
+        server._note_client_event(state, {"type": "input_audio_buffer.append", "video_frames": ["frame-a"]})
+        server._note_client_event(state, {"type": "input_audio_buffer.commit"})
+        server._note_client_event(state, {"type": "input_audio_buffer.append", "video_frames": ["frame-b"]})
+        backend.push({"type": "input_audio_buffer.committed"})
+        backend.push({"type": "response.created", "response_id": "resp_obs"})
+        backend.push(_call_event("call_a", "resp_obs"))
+        await _settle()
+    finally:
+        pump.cancel()
+        await asyncio.gather(pump, return_exceptions=True)
+    assert seen == ["frame-a"]
+    assert state["frames_by_response"]["resp_obs"] == "frame-a"
