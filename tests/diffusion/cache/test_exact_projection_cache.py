@@ -342,9 +342,14 @@ def _gloo_vote_worker(rank: int, port: int, result_queue) -> None:
         vllm.distributed.get_tp_group = lambda: SimpleNamespace(cpu_group=cpu_group, all_reduce=fail_device_all_reduce)
         with torch.no_grad():
             cache.prepare(x)
+            # Seed ONLY rank 0 with the exact 3-tuple cache entry before TP=2 voting so call 1
+            # exercises a true divergent vote (rank 0 hit=1 vs rank 1 miss=0 -> sum=1 != 2 -> both recompute).
             if rank == 0:
-                cache._entries["a"] = (cache._key, linear(x).clone(), None, None)
+                vllm.distributed.get_tensor_model_parallel_world_size = lambda: 1
+                cache.project("a", linear, x, lambda: linear(x).clone())
+                vllm.distributed.get_tensor_model_parallel_world_size = lambda: 2
             out1 = cache.project("a", linear, x, compute)
+            assert cache.hits == 0, f"rank {rank}: divergent 1/2 vote must not hit"
             out2 = cache.project("a", linear, x, compute)
         result_queue.put(
             (
