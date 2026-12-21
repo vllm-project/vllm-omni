@@ -13,6 +13,7 @@ to support new models.
 from __future__ import annotations
 
 import math
+from collections.abc import Callable
 from typing import Any
 
 import numpy as np
@@ -87,7 +88,7 @@ class TeaCacheHook(ModelHook):
         self.config = config
         self.rescale_func = np.poly1d(config.coefficients)
         self.state_manager = StateManager(TeaCacheState)
-        self.extractor_fn = None
+        self.extractor_fn: Callable[..., Any] | None = None
         self._forward_cnt = 0
 
     def initialize_hook(self, module: torch.nn.Module) -> torch.nn.Module:
@@ -137,6 +138,7 @@ class TeaCacheHook(ModelHook):
         """
         # Get model-specific context from extractor
         # The extractor encapsulates ALL model-specific logic
+        assert self.extractor_fn is not None, "initialize_hook() must run before new_forward()"
         ctx = self.extractor_fn(module, *args, **kwargs)
 
         # ============================================================================

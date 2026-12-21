@@ -155,7 +155,12 @@ def _calibration_candidate(campaign, prompts, *, limit=None, timing="matched", c
             results = json.loads((run / mode / "results.json").read_text())
             results["args"]["limit"] = limit
             (run / mode / "results.json").write_text(json.dumps(results))
-    metrics = {"mean_ssim": 0.99, "min_video_ssim": 0.98, "mean_temporal_error_ratio": 0.01, "latency_ratio": 0.8}
+    metrics: dict[str, float | str] = {
+        "mean_ssim": 0.99,
+        "min_video_ssim": 0.98,
+        "mean_temporal_error_ratio": 0.01,
+        "latency_ratio": 0.8,
+    }
     metrics["passed"] = True
     if timing is not None:
         minimal = campaign / "tune-0.1-timing"

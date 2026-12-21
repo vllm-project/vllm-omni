@@ -31,7 +31,7 @@ def stage_config(
     if path.is_dir():
         resolved = path.resolve()
         if resolved.parent.name == "snapshots":
-            actual_revision = resolved.name
+            actual_revision: str | None = resolved.name
         else:
             metadata = path / ".cache/huggingface/download/model_index.json.metadata"
             metadata_lines = metadata.read_text().splitlines() if metadata.is_file() else []

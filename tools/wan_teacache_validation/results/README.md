@@ -38,7 +38,7 @@ native runs do not do. Same source, profile and prompts, held-out split, median
 of paired request ratios:
 
 | Topology | detailed trace | minimal trace |
-|---|---|---|
+| --- | --- | --- |
 | PP1/CFG1 | 0.973 | 0.951 |
 | PP1/CFG2 | 0.979 | 0.953 |
 | PP2/CFG1 | 0.989 | 0.943 |
@@ -55,7 +55,7 @@ with latency <= 0.90 and worst-video SSIM >= 0.94.
 PP1/CFG1 sweep (source `169ef799d`):
 
 | warmup / threshold | latency | SSIM mean / min | temporal |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | 30 / 0.10 | 0.855 | 0.976 / 0.947 | 0.282 |
 | **30 / 0.13** | **0.837** | **0.975 / 0.946** | **0.288** |
 | 30 / 0.16 | 0.800 | 0.966 / 0.906 | 0.335 |
@@ -69,7 +69,7 @@ latency 0.840, SSIM 0.976 / 0.941 and temporal 0.283.
 PP2/CFG1 sweep (source `c6241144f`, PP2 coefficients):
 
 | warmup / threshold | latency | SSIM mean / min | temporal |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | 30 / 0.10 | 0.931 | 0.973 / 0.899 | 0.292 |
 | 30 / 0.115 | 0.910 | 0.973 / 0.924 | 0.297 |
 | 30 / 0.13 | 0.884 | 0.962 / 0.872 | 0.356 |
@@ -84,7 +84,7 @@ has no calibration-qualified profile.
 ## 3. Held-out evaluation of warmup 30 / threshold 0.13 (12 prompts x 3 seeds, `c6241144f`)
 
 | Topology | latency | SSIM mean / min | temporal | motion / jitter ratio per video | skips per branch |
-|---|---|---|---|---|---|
+| --- | --- | --- | --- | --- | --- |
 | PP1/CFG1 | 0.836 | 0.976 / 0.937 | 0.239 | 0.957–1.011 | 321 / 1800 |
 | PP1/CFG2 | 0.848 | 0.976 / 0.937 | 0.239 | 0.957–1.011 | 321 / 1800 |
 | PP2/CFG1 * | 0.892 | 0.974 / 0.938 | 0.251 | 0.942–1.009 | 289 (stage 0), 323–324 (stage 1) / 1800 |
@@ -114,7 +114,7 @@ pair ran on the same GPUs, so the ratios are self-consistent, but they are not
 directly comparable with the RTX PRO 6000 table.
 
 | Topology | GPUs | native median | latency | SSIM mean / min | temporal | motion / jitter ratio per video | skips per branch |
-|---|---|---|---|---|---|---|---|
+| --- | --- | --- | --- | --- | --- | --- | --- |
 | PP2/CFG1 | 2 | 3.18 s | 0.872 | 0.973 / 0.882 | 0.242 | 0.955–1.001 | 288 (stage 0), 325–327 (stage 1) / 1800 |
 | PP2/CFG2 | 4 | 1.77 s | 0.902 | 0.973 / 0.882 | 0.242 | 0.955–1.001 | 288 (stage 0), 325–327 (stage 1) / 1800 |
 
@@ -135,7 +135,7 @@ alters one step's transformer output while computing every step. The patch is
 not part of this PR and can be shared on request.
 
 | change | temporal | SSIM mean / min |
-|---|---|---|
+| --- | --- | --- |
 | cache path, nothing skipped * | 0.000 (12/12 identical) | 1.000 / 1.000 |
 | one skipped step at 20 / 30 / 38 / 45 / 48 * | 0.319 / 0.187 / 0.161 / 0.149 / 0.184 | 0.959–0.993 / >=0.869 |
 | step 45 moved 30% / 10% / 3% toward the cached residual * | 0.143 / 0.142 / 0.142 | 0.993 / 0.989 |

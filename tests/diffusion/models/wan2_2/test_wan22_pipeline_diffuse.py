@@ -716,7 +716,7 @@ def test_diffuse_clears_the_scheduled_step_on_any_exit(fail, kind) -> None:
     published = [(0, pytest.approx(0.007), 3), (1, pytest.approx(0.003), 3), (2, pytest.approx(0.001), 3)]
     assert seen == (published[:2] if fail else published)
     # Sigma windows publish the scheduler noise at each step; step ranges never compute it.
-    expected_sigmas = [1.0, 0.5, 0.25] if kind == "sigma" else [None] * 3
+    expected_sigmas: list[float | None] = [1.0, 0.5, 0.25] if kind == "sigma" else [None] * 3
     assert sigmas_seen == expected_sigmas[: len(seen)]
     assert after == (None, None, None, None)
 
