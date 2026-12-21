@@ -7,7 +7,7 @@ import torch
 from tests.helpers.mark import hardware_marks
 from vllm_omni.diffusion.layers import swiglu7 as kernel_module
 from vllm_omni.diffusion.layers.swiglu7 import SwiGLU7
-from vllm_omni.diffusion.models.magi2 import layers as magi2_layers
+from vllm_omni.diffusion.models.magi2 import common_layers as magi2_layers
 
 pytestmark = [pytest.mark.diffusion, pytest.mark.core_model]
 
@@ -108,7 +108,7 @@ def test_compile_keeps_native_pointwise_graph(monkeypatch):
 
 
 GPU_DEVICES = [
-    pytest.param("cuda", marks=hardware_marks(res={"cuda": "L4"}, num_cards=1)),
+    pytest.param("cuda", marks=hardware_marks(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)),
     pytest.param("musa", marks=hardware_marks(res={"musa": "S5000"}, num_cards=1)),
 ]
 

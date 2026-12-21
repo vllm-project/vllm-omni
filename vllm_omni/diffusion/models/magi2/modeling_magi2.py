@@ -23,19 +23,25 @@ import torch.nn as nn
 
 from vllm_omni.diffusion.attention.backends.abstract import AttentionMetadata
 from vllm_omni.diffusion.attention.layer import Attention
+from vllm_omni.diffusion.utils.torch_utils import add_stored_gemm_outputs
 
-from .attention import Magi2PackedAttentionKernel, VarlenHandler, apply_rotary_emb
-from .configuration_magi2 import Magi2PreviewConfig
-from .layers import (
+from .attention import Magi2PackedAttentionKernel, VarlenHandler
+from .common_layers import (
     ElementWiseFourierEmbed,
-    MHCHandler,
     MHCTensorTuple,
     ModalityDispatcher,
-    MultiModalityRMSNorm,
     make_grouped_linear,
     swiglu7,
 )
-from .mh_moe import Magi2MultiHeadMoE, Magi2MultiHeadMoEConfig
+from .configuration_magi2 import Magi2PreviewConfig
+from .layers import (
+    Magi2MultiHeadMoE,
+    Magi2MultiHeadMoEConfig,
+    MHCHandler,
+    MultiModalityRMSNorm,
+    apply_rotary_emb,
+    try_fused_qkv,
+)
 from .parallel import Magi2SequenceDispatcher
 
 
@@ -141,11 +147,22 @@ class Magi2Attention(nn.Module):
         normalized = self.pre_norm(hidden_states, modality_dispatcher)
         gates = self.linear_g(normalized, modality_dispatcher)
         qkv = self.linear_qkv(normalized, modality_dispatcher)
+        gates = gates.view(-1, self.num_heads_q, 1)
+        if (
+            try_fused_qkv is not None
+            and not torch.compiler.is_compiling()
+            and self.tp_group.world_size == 1
+            and self.num_heads_q == self.num_heads_kv == 24
+            and self.head_dim == 128
+        ):
+            fused = try_fused_qkv(qkv, rope, modality_dispatcher, self.q_norm, self.k_norm, self.config.params_dtype)
+            if fused is not None:
+                return (*fused, gates)
+
         q, k, v = torch.split(qkv, (self.q_size, self.kv_size, self.kv_size), dim=-1)
         q = q.view(-1, self.num_heads_q, self.head_dim)
         k = k.view(-1, self.num_heads_kv, self.head_dim)
         v = v.view(-1, self.num_heads_kv, self.head_dim)
-        gates = gates.view(-1, self.num_heads_q, 1)
 
         q = self.q_norm(q, modality_dispatcher)
         k = self.k_norm(k, modality_dispatcher)
@@ -311,7 +328,10 @@ class Magi2MultiHeadMoELayer(nn.Module):
         # separately keeps both GEMM outputs and the down-projection inputs dense.
         shared = swiglu7(self.shared_expert_fc1(normalized))
         modality = swiglu7(self.modality_specific_shared_expert_fc1(normalized, dispatcher))
-        return self.shared_expert_fc2(shared) + self.modality_specific_shared_expert_fc2(modality, dispatcher)
+        return add_stored_gemm_outputs(
+            self.shared_expert_fc2(shared),
+            self.modality_specific_shared_expert_fc2(modality, dispatcher),
+        )
 
     def route_input(
         self,
@@ -327,7 +347,10 @@ class Magi2MultiHeadMoELayer(nn.Module):
         routed: torch.Tensor,
         dispatcher: ModalityDispatcher,
     ) -> torch.Tensor:
-        return self.merge_linear(routed) + self._shared_experts(normalized, dispatcher)
+        return add_stored_gemm_outputs(
+            self.merge_linear(routed),
+            self._shared_experts(normalized, dispatcher),
+        )
 
 
 class Magi2PreAdapter(nn.Module):
