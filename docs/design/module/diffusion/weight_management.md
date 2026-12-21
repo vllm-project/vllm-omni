@@ -70,3 +70,11 @@ A missing partition requests a complete write.
 
 `tests/diffusion/weight_management/test_interfaces.py` checks the shared
 protocols, fingerprint defaults and storage spans.
+
+## Component ownership
+
+`components.py` records component declarations and canonical tensor layouts.
+The catalog indexes aliases under their owner and keeps declaration order
+separate from sorted lookup order. `require_complete()` reports ownership
+and dtype errors together before placement. `test_components.py` covers the
+index and deferred diagnostics.
