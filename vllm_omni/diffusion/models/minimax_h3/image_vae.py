@@ -44,6 +44,7 @@ _ENCODER_SPACE_DOWN = (2, 2, 2, 2, 1, 1)
 _ENCODER_TIME_DOWN = (1, 2, 2, 1, 1, 1)
 _ENCODER_RES_BLOCKS = 2
 _MAX_ROPE_CACHE_ENTRIES = 64
+_MAX_ROPE_CACHE_BYTES = 16 * 1024 * 1024
 
 
 # ---------------------------------------------------------------------------
@@ -283,6 +284,15 @@ class _ViT2dDecoder(nn.Module):
             tuple[int, int, int, torch.device, torch.dtype, torch.dtype],
             tuple[torch.Tensor, torch.Tensor],
         ] = {}
+        self._rope_cache_bytes = 0
+
+    def clear_rope_cache(self) -> None:
+        self._rope_cache.clear()
+        self._rope_cache_bytes = 0
+
+    def _apply(self, fn: Any, recurse: bool = True) -> Any:
+        self.clear_rope_cache()
+        return super()._apply(fn, recurse=recurse)
 
     def _get_rope(
         self,
@@ -305,9 +315,19 @@ class _ViT2dDecoder(nn.Module):
         cos, sin = self.pos_embed(ids)
         rope = (cos.to(rope_dtype), sin.to(rope_dtype))
         if use_cache:
-            if len(self._rope_cache) >= _MAX_ROPE_CACHE_ENTRIES:
-                self._rope_cache.pop(next(iter(self._rope_cache)))
-            self._rope_cache[key] = rope
+            entry_bytes = rope[0].numel() * rope[0].element_size() + rope[1].numel() * rope[1].element_size()
+            if entry_bytes <= _MAX_ROPE_CACHE_BYTES:
+                while self._rope_cache and (
+                    len(self._rope_cache) >= _MAX_ROPE_CACHE_ENTRIES
+                    or self._rope_cache_bytes + entry_bytes > _MAX_ROPE_CACHE_BYTES
+                ):
+                    old_key = next(iter(self._rope_cache))
+                    evicted = self._rope_cache.pop(old_key)
+                    self._rope_cache_bytes -= (
+                        evicted[0].numel() * evicted[0].element_size() + evicted[1].numel() * evicted[1].element_size()
+                    )
+                self._rope_cache[key] = rope
+                self._rope_cache_bytes += entry_bytes
         return rope
 
     @staticmethod
@@ -566,6 +586,8 @@ class MiniMaxH3ImageVAE(nn.Module):
                 for m in ropes:
                     m.restore_fp32_inv_freq()
                 self._decode_graphs = None
+                if module is self.decoder:
+                    self.decoder.clear_rope_cache()
 
     @torch.inference_mode()
     def decode_latent(self, latent: torch.Tensor, *, group: Any = None, use_cuda_graph: bool = False) -> torch.Tensor:
