@@ -451,9 +451,12 @@ class DiffusionParallelConfig:
       convolutions.
     - "spatial_shard_width": Same as "spatial_shard_height" but sharded along width.
 
-    The "spatial_shard_*" modes are decode-only and currently require
-    ``vae_patch_parallel_size`` to match the DiT group size; otherwise the VAE
-    falls back to tile-parallel decode at runtime.
+    The "spatial_shard_*" modes are decode-only. Wan requires
+    ``vae_patch_parallel_size`` to match the DiT group size; a mismatch uses
+    its tile-parallel fallback for non-streaming decode above the tile threshold.
+    Qwen-Image VAEs (including Ming-Image) require the size to match the VAE
+    executor process-group size and raise ValueError on mismatch, without
+    falling back to tile decode.
     """
 
     use_hsdp: bool = False
@@ -2773,6 +2776,7 @@ class BlockSparseSpec:
     sparse_type: str = "rf_v2"
     bsa_backend: str | None = None
     parallel: dict | None = None
+    image_sparsity: float = 0.0
 
     def __post_init__(self) -> None:
         if self.sparse_type not in ("rf_v2", "rf_v3"):
@@ -2780,6 +2784,7 @@ class BlockSparseSpec:
         if self.parallel is not None:
             MindIEParallelConfig(**self.parallel)
         self.sparsity = _in_range(self.sparsity, "block_sparse.sparsity", 0.0, 1.0) or 0.0
+        self.image_sparsity = _in_range(self.image_sparsity, "block_sparse.image_sparsity", 0.0, 1.0) or 0.0
         if self.start_step < 0:
             raise ValueError(f"block_sparse.start_step must be >= 0; got {self.start_step!r}.")
         if self.end_step < 0:
@@ -2939,6 +2944,8 @@ class AttentionSpec:
         if self.block_sparse is not None:
             bs = self.block_sparse
             kw["sparsity"] = bs.sparsity
+            if bs.image_sparsity:
+                kw["image_sparsity"] = bs.image_sparsity
             kw["start_step"] = bs.start_step
             kw["end_step"] = bs.end_step
             kw["precision"] = bs.precision
@@ -3438,6 +3445,7 @@ class CuMemTag(str, Enum):
     """Tags representing specific CuMem allocations for sleep/wake state tracking."""
 
     WEIGHTS = "weights"
+    WEIGHT_SLOTS = "weight_slots"
     KV_CACHE = "kv_cache"
 
 
