@@ -55,7 +55,13 @@ class _PipelineExecutor:
 
 
 @contextlib.contextmanager
-def _running_engine(*, max_concurrent_batches: int = 2, max_num_seqs: int = 1, scheduler: StepScheduler | None = None):
+def _running_engine(
+    *,
+    max_concurrent_batches: int = 2,
+    max_num_seqs: int = 1,
+    scheduler: StepScheduler | None = None,
+    executor=None,
+):
     engine = DiffusionEngine.__new__(DiffusionEngine)
     engine.od_config = OmniDiffusionConfig(
         model="test",
@@ -66,7 +72,7 @@ def _running_engine(*, max_concurrent_batches: int = 2, max_num_seqs: int = 1, s
         diffusion_kv_mode=scheduler.od_config.diffusion_kv_mode if scheduler else DiffusionKVCacheMode.DENSE_LEGACY,
         diffusion_kv_max_rows_per_request=2 if scheduler else None,
     )
-    engine.executor = _PipelineExecutor()
+    engine.executor = executor if executor is not None else _PipelineExecutor()
     if scheduler is None:
         scheduler = StepScheduler()
         scheduler.initialize(engine.od_config)
@@ -95,7 +101,7 @@ def _running_engine(*, max_concurrent_batches: int = 2, max_num_seqs: int = 1, s
     try:
         yield engine
     finally:
-        for batch, entry, result in list(engine.executor.batches):
+        for batch, entry, result in list(getattr(engine.executor, "batches", ())):
             if not entry.done():
                 entry.set_result(None)
             if not result.done():
@@ -105,8 +111,9 @@ def _running_engine(*, max_concurrent_batches: int = 2, max_num_seqs: int = 1, s
             engine._cv.notify_all()
         engine.worker_thread.join(timeout=3)
         assert not engine.worker_thread.is_alive()
-        engine.executor.shutdown()
-        engine.scheduler.close()
+        if not engine._shutdown_complete:
+            engine.executor.shutdown()
+            engine.scheduler.close()
 
 
 @pytest.mark.parametrize(("configured", "expected"), [(None, 2), (1, 1), (3, 3)])
@@ -888,12 +895,16 @@ async def test_enqueue_timeout_with_concurrent_close_and_slow_shutdown_completes
     release_timeout = threading.Event()
     shutdown_started = threading.Event()
     scheduler_closed = threading.Event()
+    shutdown_owner: list[tuple[bool, bool]] = []
 
     with _running_engine(max_concurrent_batches=2) as engine:
         engine._pipeline_step_timeout_s = 30.0
         orig_scheduler_close = engine.scheduler.close
 
         def slow_shutdown() -> None:
+            shutdown_owner.append((engine._shutting_down, threading.current_thread() is engine.worker_thread))
+            assert engine._shutting_down
+            assert threading.current_thread() is engine.worker_thread
             shutdown_started.set()
             time.sleep(0.15)
             engine.executor.shutdown_calls += 1
@@ -920,9 +931,66 @@ async def test_enqueue_timeout_with_concurrent_close_and_slow_shutdown_completes
 
         await asyncio.wait_for(close_task, timeout=3.0)
         assert shutdown_started.is_set()
+        assert shutdown_owner == [(True, True)]
         assert scheduler_closed.is_set()
         assert not engine.worker_thread.is_alive()
         assert engine._shutdown_complete is True
         assert engine.executor.shutdown_calls == 1
         terminal = await asyncio.wait_for(output.get(), timeout=1.0)
         assert terminal.error == "DiffusionEngine is closed."
+
+
+@pytest.mark.asyncio
+async def test_async_enqueue_timeout_notifies_inline_client_once_without_health_check(monkeypatch):
+    from vllm.v1.engine.exceptions import EngineDeadError
+
+    from tests.diffusion.test_step_pp_result_pump import _make_real_ring_buffer_executor
+    from vllm_omni.diffusion.inline_stage_diffusion_client import InlineStageDiffusionClient
+    from vllm_omni.engine.stage_init_utils import StageMetadata
+
+    executor, mq = _make_real_ring_buffer_executor(max_chunks=2)
+    mq.enqueue({"type": "noop"})
+    mq.enqueue({"type": "noop"})
+    callbacks: list[int] = []
+    executor.register_failure_callback(lambda: callbacks.append(1))
+
+    metadata = StageMetadata(
+        stage_id=0,
+        stage_type="diffusion",
+        engine_output_type="image",
+        is_comprehension=False,
+        requires_multimodal_data=False,
+        engine_input_source="prompt",
+        final_output=True,
+        final_output_type="image",
+        default_sampling_params={},
+        custom_process_input_func=None,
+        model_stage=None,
+        runtime_cfg=None,
+    )
+    with _running_engine(max_concurrent_batches=2, executor=executor) as engine:
+        engine._pipeline_step_timeout_s = 0.06
+        monkeypatch.setattr(DiffusionEngine, "make_engine", classmethod(lambda cls, cfg: engine))
+        monkeypatch.setattr(InlineStageDiffusionClient, "_enrich_config", lambda self: None)
+        client = InlineStageDiffusionClient(model="test", od_config=engine.od_config, metadata=metadata)
+        try:
+            await client.add_request_async("req-m7", "prompt", OmniDiffusionSamplingParams(num_inference_steps=2))
+            await _wait_until(lambda: not engine.worker_thread.is_alive(), timeout=3.0)
+            await _wait_until(lambda: "req-m7" not in client._tasks, timeout=3.0)
+
+            buffered = client.get_diffusion_output_nowait()
+            assert buffered is not None and buffered.request_id == "req-m7"
+            assert buffered.finished is True and "broadcast queue" in (buffered.error or "")
+
+            with pytest.raises(EngineDeadError):
+                client.get_diffusion_output_nowait()
+            assert client._engine_dead is True
+            assert callbacks == [1]
+
+            executor.shutdown()
+            assert callbacks == [1]
+        finally:
+            client.shutdown()
+            if executor._finalizer.alive:
+                executor._finalizer.detach()
+            del mq
