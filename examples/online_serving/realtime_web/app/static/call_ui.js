@@ -109,7 +109,7 @@
   theme.addEventListener('click', () => {
     const next = root.dataset.theme === 'dark' ? 'light' : 'dark';
     setTheme(next);
-    try { localStorage.setItem('omni-agent-theme', next); } catch { /* Theme still applies in this tab. */ }
+    try { localStorage.setItem('omni-agent-theme', next); } catch {}
   });
   join.addEventListener('click', () => {
     settings.open = false;

@@ -117,7 +117,9 @@ Camera grounding overlays with a separate `--ws-backend` require a backend
 that echoes the commit's `event_id` as `event.realtime_event_id` in
 `input_audio_buffer.committed`. The UI uses that ID to match the reply to the
 camera that supplied its frames. With an older backend that omits the ID,
-the transcript still appears and the UI hides the boxes.
+the transcript still appears and the UI hides the boxes. The UI keeps up to
+32 unmatched commits. A reply whose commit ID has expired also shows only
+the transcript.
 
 ## JoyAI: camera observations and spoken replies
 

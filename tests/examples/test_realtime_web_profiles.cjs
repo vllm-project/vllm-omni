@@ -811,6 +811,43 @@ test('AURA draws a box-only reply even after a newer commit from the same camera
   await app.ui.stopSession({ terminal: false });
 });
 
+test('AURA expires old camera commits when the backend omits client IDs', async () => {
+  const track = { stop() {} };
+  const app = shell('aura-ptt', 'manual', {
+    mediaDevices: {
+      getUserMedia: async () => ({ getTracks: () => [track], getVideoTracks: () => [track] }),
+    },
+  });
+  await app.ui.startSession();
+  await app.ui.startCamera();
+  app.elements.get('cameraPreview').getBoundingClientRect = () => ({ left: 0, top: 0, width: 400, height: 300 });
+  const ids = [];
+  for (let turn = 1; turn <= 33; turn++) {
+    for (const frame of ['first', 'second']) {
+      app.ui.setPendingFrame(frame);
+      app.ui.flushCapture();
+    }
+    ids.push(app.sockets[0].sent.at(-1).event_id);
+    if (turn > 2) await app.ui.handleEvent({ type: 'input_audio_buffer.committed', event: { turn_id: turn } });
+  }
+  for (const turn of [1, 2]) {
+    await app.ui.handleEvent({
+      type: 'input_audio_buffer.committed', event: { turn_id: turn, realtime_event_id: ids[turn - 1] },
+    });
+    const responseId = `delayed-${turn}`;
+    await app.ui.handleEvent({ type: 'response.created', response_id: responseId });
+    await app.ui.handleEvent({
+      type: 'response.output_text.done', response_id: responseId,
+      text: `View ${turn} <|box_start|>(100,100),(500,500)<|box_end|>`,
+      metadata: { vllm_omni: { model_turn_id: turn } },
+    });
+    assert.equal(app.elements.get('conversation').children.at(-1).children[1].textContent, `View ${turn}`);
+    assert.equal(app.elements.get('highlightLayer')?.children.length ?? 0, turn === 1 ? 0 : 1);
+    await app.ui.handleEvent({ type: 'response.done', response_id: responseId });
+  }
+  await app.ui.stopSession({ terminal: false });
+});
+
 for (const switchAfterRelease of [false, true]) {
   test(`AURA locks the lens during PTT and ${switchAfterRelease ? 'switches' : 'stays'} after release`, async () => {
     const app = shell('aura-ptt', 'manual', {

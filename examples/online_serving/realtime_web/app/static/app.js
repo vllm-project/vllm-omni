@@ -482,9 +482,14 @@
     if (visionFollowQueue.length > 2) visionFollowQueue.shift();
   }
 
+  function rememberCameraGeneration(history, id, generation) {
+    history.set(id, generation);
+    if (history.size > MAX_RECENT_CAMERA_TURNS) history.delete(history.keys().next().value);
+  }
+
   function commitAuraTurn(generation) {
     const eventId = `web-camera-${++commitCounter}`;
-    cameraCommitGenerations.set(eventId, generation);
+    rememberCameraGeneration(cameraCommitGenerations, eventId, generation);
     for (const event of profile.commitMessages()) {
       socket.send(JSON.stringify({ ...event, event_id: eventId }));
     }
@@ -498,10 +503,8 @@
       const { turn_id: turnId, no_response: noResponse, overlap_deferred: deferred } = event.event;
       if (noResponse || deferred || !Number.isInteger(turnId)) return;
       const previous = recentCameraTurns.get(turnId);
-      recentCameraTurns.set(turnId, previous === undefined || previous === generation ? generation : null);
-      if (recentCameraTurns.size > MAX_RECENT_CAMERA_TURNS) {
-        recentCameraTurns.delete(recentCameraTurns.keys().next().value);
-      }
+      const sameCamera = previous === undefined || previous === generation;
+      rememberCameraGeneration(recentCameraTurns, turnId, sameCamera ? generation : null);
       return;
     }
     if (event.type === 'error') {
@@ -622,7 +625,6 @@
       : profile.append(int16ToBase64(pcm), frame);
     socket.send(JSON.stringify(appendEvent));
     if (profile.pushToTalk) pttUploadedInput = true;
-    // AURA replaces the buffered frame batch when an append carries new frames.
     if (appendEvent.video_frames?.length && profile.visionFollowWhileSpeaking) {
       speechCameraGeneration = cameraRequest;
     }
@@ -1241,7 +1243,6 @@
   }
 
   function updateCameraSwitchButton() {
-    // A camera can finish opening while an AURA speech turn is in progress.
     cameraSwitchButton.disabled = cameraSwitchButton.hidden || cameraTimer === null
       || (profile.visionFollowWhileSpeaking && pttHeld);
     const label = cameraFacing === 'environment' ? 'Switch to front camera' : 'Switch to rear camera';
@@ -1397,7 +1398,6 @@
     if (clockTimer !== null) clearInterval(clockTimer);
     sendTimer = null;
     clockTimer = null;
-    // Release local capture before the page can freeze during the close handshake.
     if (mediaStream) {
       for (const track of mediaStream.getTracks()) track.stop();
     }
@@ -1497,7 +1497,6 @@
     eventCount.textContent = '0 events';
   });
   window.addEventListener('pagehide', () => {
-    // The page can be frozen or discarded before the acknowledgement arrives.
     void stopSession({ waitForCloseAck: false });
   });
 })();
