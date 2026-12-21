@@ -475,3 +475,93 @@ def test_worker_proc_signal_shutdown_skips_process_group_teardown_and_releases_i
     result_mq.shutdown.assert_called_once_with()
     assert worker_proc.mq is None
     assert worker_proc.result_mq is None
+
+
+def _make_real_ring_buffer_executor(max_chunks: int = 2):
+    import weakref
+    from collections import OrderedDict
+
+    from vllm.distributed.device_communicators.shm_broadcast import MessageQueue
+
+    mq = MessageQueue(
+        n_reader=1,
+        n_local_reader=1,
+        local_reader_ranks=[0],
+        max_chunk_bytes=4096,
+        max_chunks=max_chunks,
+    )
+    executor = MultiprocDiffusionExecutor.__new__(MultiprocDiffusionExecutor)
+    executor.od_config = SimpleNamespace(step_execution=True, parallel_config=SimpleNamespace(pipeline_parallel_size=2))
+    executor._closed = False
+    executor._is_failed = False
+    executor._failure_callbacks = []
+    executor._processes = []
+    executor._shutdown_cleaner = None
+    executor._finalizer = weakref.finalize(executor, lambda: None)
+    executor._pump_stop = threading.Event()
+    executor._pump_running = False
+    executor._result_pump_threads = []
+    executor._broadcast_mq = mq
+    executor._result_mq = SimpleNamespace()
+    executor._result_mqs = []
+    executor._futures_lock = threading.RLock()
+    executor._rpc_futures = {}
+    executor._output_futures = {}
+    executor._batch_split_map = {}
+    executor._completed_outputs = {}
+    executor._dropped_output_ids = OrderedDict()
+    executor._rpc_id_lock = threading.Lock()
+    executor._rpc_id_counter = 0
+    return executor, mq
+
+
+def test_submit_step_bounded_enqueue_times_out_on_saturated_ring_buffer():
+    executor, mq = _make_real_ring_buffer_executor(max_chunks=2)
+    try:
+        executor.submit_step(SimpleNamespace(scheduled_request_ids=["q0"]), timeout=1.0)
+        executor.submit_step(SimpleNamespace(scheduled_request_ids=["q1"]), timeout=1.0)
+        assert len(executor._rpc_futures) == 4
+
+        started = time.monotonic()
+        with pytest.raises(TimeoutError, match="broadcast queue"):
+            executor.submit_step(SimpleNamespace(scheduled_request_ids=["q2"]), timeout=0.06)
+        elapsed = time.monotonic() - started
+
+        assert elapsed < 1.0
+        assert executor._is_failed is True
+        assert executor._closed is True
+        assert executor._rpc_futures == {}
+    finally:
+        if executor._finalizer.alive:
+            executor._finalizer.detach()
+        del mq
+
+
+def test_submit_step_bounded_enqueue_wakes_on_stop_event_when_ring_buffer_full():
+    executor, mq = _make_real_ring_buffer_executor(max_chunks=2)
+    stop_event = threading.Event()
+    try:
+        executor.submit_step(SimpleNamespace(scheduled_request_ids=["q0"]), timeout=1.0)
+        executor.submit_step(SimpleNamespace(scheduled_request_ids=["q1"]), timeout=1.0)
+        before_ids = set(executor._rpc_futures)
+
+        timer = threading.Timer(0.05, stop_event.set)
+        timer.start()
+        try:
+            started = time.monotonic()
+            with pytest.raises(RuntimeError, match="shutting down"):
+                executor.submit_step(
+                    SimpleNamespace(scheduled_request_ids=["q2"]),
+                    timeout=30.0,
+                    stop_event=stop_event,
+                )
+            elapsed = time.monotonic() - started
+        finally:
+            timer.cancel()
+
+        assert elapsed < 1.0
+        assert set(executor._rpc_futures) == before_ids
+    finally:
+        if executor._finalizer.alive:
+            executor._finalizer.detach()
+        del mq

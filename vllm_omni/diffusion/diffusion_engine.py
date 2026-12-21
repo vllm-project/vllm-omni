@@ -101,13 +101,41 @@ logger = init_logger(__name__)
 
 _ASYNC_OUTPUT_TIMEOUT_ENV = "VLLM_OMNI_ASYNC_OUTPUT_TIMEOUT"
 _ASYNC_OUTPUT_TIMEOUT_DEFAULT = 600.0  # seconds
-_PIPELINE_STEP_TIMEOUT_S = float(
-    os.environ.get(
-        "VLLM_OMNI_PIPELINE_STEP_TIMEOUT",
-        os.environ.get("VLLM_OMNI_DLO_DP_WAVE_TIMEOUT", 600.0),
-    )
-)
+_PIPELINE_STEP_TIMEOUT_ENV = "VLLM_OMNI_PIPELINE_STEP_TIMEOUT"
+_PIPELINE_STEP_TIMEOUT_FALLBACK_ENV = "VLLM_OMNI_DLO_DP_WAVE_TIMEOUT"
+_PIPELINE_STEP_TIMEOUT_DEFAULT = 600.0
 _PIPELINE_CLOSE_DRAIN_TIMEOUT_S = 5.0
+
+
+def _pipeline_step_timeout() -> float:
+    """Resolve the finite positive Step-PP batch completion timeout in seconds."""
+    for env_name in (_PIPELINE_STEP_TIMEOUT_ENV, _PIPELINE_STEP_TIMEOUT_FALLBACK_ENV):
+        raw = os.environ.get(env_name)
+        if raw is None:
+            continue
+        try:
+            timeout = float(raw)
+        except ValueError:
+            logger.warning_once(
+                "Ignoring %s=%r: not a finite positive number. Using the default %.1fs.",
+                env_name,
+                raw,
+                _PIPELINE_STEP_TIMEOUT_DEFAULT,
+            )
+            return _PIPELINE_STEP_TIMEOUT_DEFAULT
+        if not math.isfinite(timeout) or timeout <= 0:
+            logger.warning_once(
+                "Ignoring %s=%r: must be finite and positive. Using the default %.1fs.",
+                env_name,
+                raw,
+                _PIPELINE_STEP_TIMEOUT_DEFAULT,
+            )
+            return _PIPELINE_STEP_TIMEOUT_DEFAULT
+        return timeout
+    return _PIPELINE_STEP_TIMEOUT_DEFAULT
+
+
+_PIPELINE_STEP_TIMEOUT_S = _pipeline_step_timeout()
 
 
 @dataclass(slots=True)
@@ -546,7 +574,7 @@ class DiffusionEngine:
         else:
             self._max_concurrent_batches = pipeline_parallel_size
         self._pending_batches: deque[_PendingPipelineBatch] = deque()
-        self._pipeline_step_timeout_s: float = _PIPELINE_STEP_TIMEOUT_S
+        self._pipeline_step_timeout_s: float = _pipeline_step_timeout()
         self._pipeline_close_drain_timeout_s: float = _PIPELINE_CLOSE_DRAIN_TIMEOUT_S
         self._close_drain_deadline: float | None = None
         self._pp0_ready = True
@@ -920,6 +948,8 @@ class DiffusionEngine:
                 try:
                     self._submit_pipeline_batch(sched_output)
                 except Exception as exc:
+                    if self._closed:
+                        break
                     self._fail_engine(exc)
                     return
                 continue
@@ -1039,11 +1069,28 @@ class DiffusionEngine:
             self._emit_outputs(finished_ids, [], runner_output, worker_execution_completed=True)
             return
 
+        now = time.monotonic()
         with self._cv:
+            if self._closed or self._shutting_down or (self.stop_event is not None and self.stop_event.is_set()):
+                raise RuntimeError("DiffusionEngine is shutting down.")
+            if self._pipeline_failure is not None:
+                raise self._pipeline_failure
+            step_deadline = now + self._pipeline_step_timeout_s
+            enqueue_deadline = (
+                min(step_deadline, self._pending_batches[0].deadline) if self._pending_batches else step_deadline
+            )
             self._pp0_ready = False
-            futures = self.executor.submit_step(sched_output)
-            deadline = time.monotonic() + self._pipeline_step_timeout_s
-            self._pending_batches.append(_PendingPipelineBatch(sched_output, futures, deadline))
+
+        submit_kwargs: dict[str, Any] = {}
+        if _func_accepts_parameter(self.executor.submit_step, "timeout"):
+            submit_kwargs["timeout"] = max(0.0, enqueue_deadline - time.monotonic())
+        if _func_accepts_parameter(self.executor.submit_step, "stop_event"):
+            submit_kwargs["stop_event"] = self.stop_event
+
+        futures = self.executor.submit_step(sched_output, **submit_kwargs)
+        with self._cv:
+            self._pending_batches.append(_PendingPipelineBatch(sched_output, futures, step_deadline))
+            self._cv.notify_all()
         futures.pp0_done.add_done_callback(lambda future: self._pipeline_future_done(future, is_pp0=True))
         futures.step_done.add_done_callback(self._pipeline_future_done)
 

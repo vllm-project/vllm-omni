@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import concurrent.futures
+import inspect
 import multiprocessing as mp
 import multiprocessing.connection
 import os
@@ -60,6 +61,17 @@ _NPU_WORKER_SHUTDOWN_GRACE_S = 60.0
 _WORKER_TERMINATE_GRACE_S = 5.0
 _WORKER_KILL_GRACE_S = 5.0
 _RESULT_PUMP_JOIN_TIMEOUT_S = 2.0
+_BROADCAST_ENQUEUE_POLL_INTERVAL_S = 0.05
+
+
+def _enqueue_accepts_timeout(enqueue_fn: Callable[..., Any]) -> bool:
+    try:
+        parameters = inspect.signature(enqueue_fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return "timeout" in parameters or any(
+        parameter.kind == inspect.Parameter.VAR_KEYWORD for parameter in parameters.values()
+    )
 
 
 @dataclass
@@ -767,8 +779,13 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
         pipeline_parallel_size = max(1, int(getattr(parallel_config, "pipeline_parallel_size", 1) or 1))
         try:
             if getattr(self.od_config, "step_execution", False) and pipeline_parallel_size > 1:
-                step_done = self.submit_step(scheduler_output).step_done
-                result = step_done.result(timeout=_DLO_DP_WAVE_TIMEOUT_S)
+                deadline = time.monotonic() + _DLO_DP_WAVE_TIMEOUT_S
+                submit_kwargs: dict[str, Any] = {}
+                if _enqueue_accepts_timeout(self.submit_step):
+                    submit_kwargs["timeout"] = _DLO_DP_WAVE_TIMEOUT_S
+                step_done = self.submit_step(scheduler_output, **submit_kwargs).step_done
+                remaining = max(0.0, deadline - time.monotonic())
+                result = step_done.result(timeout=remaining)
             else:
                 result = self.collective_rpc(
                     "execute_stepwise",
@@ -778,14 +795,55 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
                     timeout=_DLO_DP_WAVE_TIMEOUT_S,
                 )
         except TimeoutError as exc:
-            self._fail_closed_on_dp_wave_timeout(exc)
+            if not self._is_failed:
+                self._fail_closed_on_dp_wave_timeout(exc)
             raise
 
         if isinstance(result, BaseRunnerOutput):
             return result
         raise RuntimeError(f"Unexpected response type for execute_step: {type(result)!r}")
 
-    def submit_step(self, scheduler_output: DiffusionSchedulerOutput) -> PipelineStepFutures:
+    def _enqueue_broadcast_bounded(
+        self,
+        payload: dict[str, Any],
+        *,
+        timeout: float | None = None,
+        stop_event: threading.Event | None = None,
+    ) -> None:
+        deadline = None if timeout is None else time.monotonic() + max(0.0, timeout)
+        while True:
+            self._ensure_open()
+            if self._is_failed:
+                raise EngineDeadError("DiffusionExecutor has failed.")
+            if stop_event is not None and stop_event.is_set():
+                raise RuntimeError("DiffusionEngine is shutting down.")
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("Timed out enqueuing Step-PP batch to broadcast queue.")
+                slice_timeout = min(_BROADCAST_ENQUEUE_POLL_INTERVAL_S, remaining)
+            else:
+                slice_timeout = _BROADCAST_ENQUEUE_POLL_INTERVAL_S
+            broadcast_mq = self._broadcast_mq
+            if broadcast_mq is None:
+                raise RuntimeError("Broadcast queue is closed")
+            try:
+                if _enqueue_accepts_timeout(broadcast_mq.enqueue):
+                    broadcast_mq.enqueue(payload, timeout=slice_timeout)
+                else:
+                    broadcast_mq.enqueue(payload)
+                return
+            except TimeoutError:
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise TimeoutError("Timed out enqueuing Step-PP batch to broadcast queue.") from None
+
+    def submit_step(
+        self,
+        scheduler_output: DiffusionSchedulerOutput,
+        *,
+        timeout: float | None = None,
+        stop_event: threading.Event | None = None,
+    ) -> PipelineStepFutures:
         """Asynchronously submit one step-mode batch for two-phase PP completion.
 
         Returns independent futures:
@@ -806,20 +864,24 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
                 self._rpc_futures[rpc_id] = fut
 
         try:
-            self._broadcast_mq.enqueue(
-                {  # pyright: ignore[reportOptionalMemberAccess]
+            self._enqueue_broadcast_bounded(
+                {
                     "type": "rpc",
                     "method": "execute_stepwise",
                     "args": (scheduler_output,),
                     "kwargs": {},
                     "exec_all_ranks": True,
                     "reply_roles": ids,
-                }
+                },
+                timeout=timeout,
+                stop_event=stop_event,
             )
-        except BaseException:
+        except BaseException as exc:
             with self._futures_lock:
                 for rpc_id in ids.values():
                     self._rpc_futures.pop(rpc_id, None)
+            if isinstance(exc, TimeoutError) and not self._is_failed:
+                self._fail_closed_on_dp_wave_timeout(exc)
             raise
 
         def _chain_completion(f: concurrent.futures.Future) -> None:  # type: ignore[type-arg]
