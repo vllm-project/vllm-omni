@@ -40,7 +40,7 @@ but the changes are correct — stage the modified files and re-commit.
 | `check-buildkite` | Invalid `.buildkite/*.yml` | Fix the YAML; do not grow `SKIP_FILES` without review |
 | `shellcheck` | No `shellcheck` on PATH, or script warning | `apt-get`/`dnf`/`brew install shellcheck`, or `shellcheck.exe` on Windows PATH |
 
-Canonical policy, CI `SKIP` list, and allowlist locations:
+Canonical policy, CI coverage, and allowlist locations:
 [docs/contributing/README.md](../../../docs/contributing/README.md#linting).
 
 ## DCO sign-off
