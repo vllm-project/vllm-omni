@@ -234,3 +234,150 @@ def test_parallel_b64_helpers_match_stdlib(size):
     written = b64encode_into(payload, memoryview(out))
     assert written == len(expected)
     assert bytes(out[:written]) == expected
+
+
+def _reset_png_pool(monkeypatch, image_api_utils, threads: int = 2) -> None:
+    old_pool = image_api_utils._PNG_POOL
+    monkeypatch.setattr(image_api_utils, "_PNG_THREADS", threads)
+    monkeypatch.setattr(image_api_utils, "_PNG_POOL", None)
+    if old_pool is not None:
+        old_pool.shutdown(wait=True)
+
+
+def _run_two_request_barrier_regression(
+    monkeypatch,
+    image_api_utils,
+    *,
+    encode_fn,
+    lock,
+    cache_attr: str,
+    shape: tuple[int, int, int],
+    seed: int,
+    error_msg: str,
+    verify_png: bool,
+    extra_setup=None,
+) -> None:
+    import numpy as np
+
+    _reset_png_pool(monkeypatch, image_api_utils, threads=2)
+    monkeypatch.setattr(image_api_utils, cache_attr, {})
+    if extra_setup is not None:
+        extra_setup()
+
+    orig_adler32 = image_api_utils.zlib.adler32
+    orig_pool_map_all = image_api_utils._pool_map_all
+    arr_fail = np.full(shape, 7, dtype=np.uint8)
+    arr_ok = np.random.default_rng(seed).integers(0, 256, shape, dtype=np.uint8)
+    img_fail = Image.fromarray(arr_fail, mode="RGB")
+    img_ok = Image.fromarray(arr_ok, mode="RGB")
+
+    # Request 1 spawns 2 strips on a 2-worker pool. Strip 0 raises after the barrier;
+    # strip 1 stays blocked behind release_worker while Request 2 runs concurrently.
+    both_started = threading.Barrier(2, timeout=5.0)
+    worker_holding = threading.Event()
+    release_worker = threading.Event()
+    call_counter = 0
+    counter_lock = threading.Lock()
+    req1_threads: set[int] = set()
+    req1_lock = threading.Lock()
+    req1_error: list[BaseException] = []
+
+    def tagged_pool_map_all(fn, items):
+        def wrapped(item):
+            with req1_lock:
+                if len(req1_threads) < 2 and not worker_holding.is_set():
+                    req1_threads.add(threading.get_ident())
+            return fn(item)
+
+        return orig_pool_map_all(wrapped, items)
+
+    def gated_adler32(data, value=1):
+        nonlocal call_counter
+        tid = threading.get_ident()
+        is_req1 = False
+        with counter_lock:
+            if tid in req1_threads and call_counter < 2:
+                idx = call_counter
+                call_counter += 1
+                is_req1 = True
+        if is_req1:
+            both_started.wait()
+            if idx == 0:
+                raise RuntimeError(error_msg)
+            worker_holding.set()
+            assert release_worker.wait(timeout=5.0)
+        return orig_adler32(data, value)
+
+    def run_req1() -> None:
+        try:
+            encode_fn(img_fail)
+        except BaseException as exc:
+            req1_error.append(exc)
+
+    def assert_decodes_exact(payload: bytes) -> None:
+        if verify_png:
+            with Image.open(io.BytesIO(payload)) as png:
+                png.verify()
+        with Image.open(io.BytesIO(payload)) as decoded:
+            decoded.load()
+            assert np.array_equal(np.asarray(decoded), arr_ok)
+
+    monkeypatch.setattr(image_api_utils, "_pool_map_all", tagged_pool_map_all)
+    monkeypatch.setattr(image_api_utils.zlib, "adler32", gated_adler32)
+
+    t1 = threading.Thread(target=run_req1)
+    t1.start()
+    try:
+        assert worker_holding.wait(timeout=5.0)
+        # Lock must remain held until the blocked strip finishes, so Request 2 cannot
+        # reuse Request 1's shared scratch buffers while worker 1 is still active.
+        assert lock.locked()
+        monkeypatch.setattr(image_api_utils, "_pool_map_all", lambda fn, items: [fn(x) for x in items])
+        out2 = bytes(encode_fn(img_ok))
+        assert_decodes_exact(out2)
+    finally:
+        release_worker.set()
+        t1.join(timeout=5.0)
+
+    assert not t1.is_alive()
+    assert len(req1_error) == 1 and isinstance(req1_error[0], RuntimeError)
+    assert error_msg in str(req1_error[0])
+    assert not lock.locked()
+    assert (shape[0], shape[1], shape[2]) not in getattr(image_api_utils, cache_attr)
+
+    # Restore pool helper and confirm a subsequent request also decodes pixel-exactly.
+    monkeypatch.setattr(image_api_utils, "_pool_map_all", orig_pool_map_all)
+    assert_decodes_exact(bytes(encode_fn(img_ok)))
+
+
+def test_fast_zlib_scratch_not_reused_while_worker_running_after_failure(monkeypatch):
+    from vllm_omni.entrypoints.openai import image_api_utils
+
+    _run_two_request_barrier_regression(
+        monkeypatch,
+        image_api_utils,
+        encode_fn=image_api_utils.encode_png_fast_zlib,
+        lock=image_api_utils._FAST_ZLIB_SCRATCH_LOCK,
+        cache_attr="_FAST_ZLIB_SCRATCH_CACHE",
+        shape=(128, 128, 3),
+        seed=21,
+        error_msg="injected strip failure",
+        verify_png=False,
+    )
+
+
+def test_uncompressed_multi_idat_scratch_not_reused_while_worker_running_after_failure(monkeypatch):
+    from vllm_omni.entrypoints.openai import image_api_utils
+
+    _run_two_request_barrier_regression(
+        monkeypatch,
+        image_api_utils,
+        encode_fn=image_api_utils.encode_png_uncompressed,
+        lock=image_api_utils._UNCOMPRESSED_SCRATCH_LOCK,
+        cache_attr="_UNCOMPRESSED_SCRATCH_CACHE",
+        shape=(256, 256, 3),
+        seed=22,
+        error_msg="injected fill_rows failure",
+        verify_png=True,
+        extra_setup=lambda: monkeypatch.setattr(image_api_utils, "_IDAT_CHUNK", 64 * 1024),
+    )

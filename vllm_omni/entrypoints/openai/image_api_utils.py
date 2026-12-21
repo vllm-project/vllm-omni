@@ -28,7 +28,7 @@ import struct
 import sys
 import threading
 import zlib
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
 
 import numpy as np
 import PIL.Image
@@ -135,7 +135,7 @@ def _b64_encode_large_parallel(mv: memoryview, out: memoryview) -> None:
         encoded = base64.b64encode(mv[start:stop])
         out[dst_off : dst_off + len(encoded)] = encoded
 
-    list(_png_pool().map(_encode_slice, ranges))
+    _pool_map_all(_encode_slice, ranges)
 
 
 def b64encode_into(data: bytes | bytearray | memoryview, out: memoryview) -> int:
@@ -291,13 +291,25 @@ if hasattr(os, "register_at_fork"):
     os.register_at_fork(after_in_child=_drop_png_pool_after_fork)
 
 
+def _pool_map_all(fn, items):
+    """Submit all items to ``_png_pool()`` and wait for every running task before returning or raising."""
+    pool = _png_pool()
+    futures = [pool.submit(fn, item) for item in items]
+    try:
+        return [fut.result() for fut in futures]
+    finally:
+        for fut in futures:
+            fut.cancel()
+        wait(futures)
+
+
 def _parallel_ranges(fn, total: int) -> None:
     """Run ``fn(start, stop)`` over ``total`` items split across the pool (numpy
     copies and zlib checksums release the GIL)."""
     if total <= 0:
         return
     step = -(-total // _PNG_THREADS)
-    list(_png_pool().map(lambda index: fn(index * step, min(total, (index + 1) * step)), range(-(-total // step))))
+    _pool_map_all(lambda index: fn(index * step, min(total, (index + 1) * step)), range(-(-total // step)))
 
 
 def _encode_rgb_png_single_idat(image: PIL.Image.Image, stream_size: int) -> memoryview:
@@ -403,7 +415,11 @@ def encode_png_fast_zlib(
         if n_strips == 1:
             results = [_encode_strip(0)]
         else:
-            results = list(_png_pool().map(_encode_strip, range(n_strips)))
+            results = _pool_map_all(_encode_strip, range(n_strips))
+    except BaseException:
+        if lock_held:
+            _FAST_ZLIB_SCRATCH_CACHE.pop(cache_key, None)
+        raise
     finally:
         if lock_held:
             _FAST_ZLIB_SCRATCH_LOCK.release()
@@ -471,7 +487,7 @@ def encode_png_uncompressed(image: PIL.Image.Image) -> memoryview:
             if len(row_ranges) == 1:
                 adler_parts = [fill_rows(row_ranges[0])]
             else:
-                adler_parts = list(_png_pool().map(fill_rows, row_ranges))
+                adler_parts = _pool_map_all(fill_rows, row_ranges)
             full_adl = adler_parts[0][0]
             for adl, seg_len in adler_parts[1:]:
                 full_adl = _adler32_combine(full_adl, adl, seg_len)
@@ -523,8 +539,12 @@ def encode_png_uncompressed(image: PIL.Image.Image) -> memoryview:
                 struct.pack(">I", crc), dtype=np.uint8
             )
 
-        list(_png_pool().map(write_chunk, range(chunks)))
+        _pool_map_all(write_chunk, range(chunks))
         return output.data.cast("B")
+    except BaseException:
+        if lock_held:
+            _UNCOMPRESSED_SCRATCH_CACHE.pop(cache_key, None)
+        raise
     finally:
         if lock_held:
             _UNCOMPRESSED_SCRATCH_LOCK.release()
