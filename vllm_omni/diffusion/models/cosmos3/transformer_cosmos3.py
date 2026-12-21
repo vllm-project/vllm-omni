@@ -2094,24 +2094,19 @@ class Cosmos3VFMTransformer(nn.Module):
 
     def prepare_cfg_text(
         self,
-        cond_mask: torch.Tensor,
-        uncond_mask: torch.Tensor,
-        lengths: tuple[int, int],
+        mask: torch.Tensor,
+        length: int,
         video_shape: tuple[int, int, int],
         fps: float | None,
         dtype: torch.dtype,
-    ) -> tuple[_PreparedText, _PreparedText]:
-        """Prepare both single-row branches before queuing the positive DiT forward."""
+    ) -> _PreparedText:
+        """Prepare one single-row CFG branch before its first denoising step."""
+        if not 0 < length <= mask.shape[1]:
+            raise ValueError("Cosmos3 prompts must contain a valid number of real text tokens.")
         t, h, w = video_shape
         hp, wp, _, _ = self._pad_to_patch_size(h, w)
-
-        def prepare(mask: torch.Tensor, length: int) -> _PreparedText:
-            if not 0 < length <= mask.shape[1]:
-                raise ValueError("Cosmos3 prompts must contain a valid number of real text tokens.")
-            und, gen = self._compute_rope_freqs(mask, t, hp, wp, fps, mask.device, dtype, prepared_length=length)
-            return _PreparedText(length, und, gen)
-
-        return prepare(cond_mask, lengths[0]), prepare(uncond_mask, lengths[1])
+        und, gen = self._compute_rope_freqs(mask, t, hp, wp, fps, mask.device, dtype, prepared_length=length)
+        return _PreparedText(length, und, gen)
 
     def _compute_rope_freqs(
         self,

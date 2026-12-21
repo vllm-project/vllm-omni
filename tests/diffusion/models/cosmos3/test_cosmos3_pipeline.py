@@ -3264,93 +3264,6 @@ def test_prepare_inverse_dynamics_latents_encodes_full_video(make_cosmos3_pipeli
     assert torch.count_nonzero(velocity_mask) == 0
 
 
-@pytest.mark.parametrize("frames", [1, 3])
-@pytest.mark.parametrize("mode", ["prepared", "mask", "strategy", "offload"])
-def test_diffuse_cfg_text_with_padded_masks(make_cosmos3_pipeline, monkeypatch, frames, mode):
-    from vllm_omni.diffusion.models.cosmos3.transformer_cosmos3 import Cosmos3VFMTransformer
-
-    pipeline = make_cosmos3_pipeline()
-    model = Cosmos3VFMTransformer.__new__(Cosmos3VFMTransformer)
-    nn.Module.__init__(model)
-    model.latent_patch_size = 2
-    model.temporal_modality_margin = 100
-    model.base_fps = 24.0
-    model.temporal_compression_factor = 4
-    model.enable_fps_modulation = False
-    model.attention_execution = AttentionExecutionEnvironment(strategy_enabled=mode == "strategy")
-    model._model_cpu_offload_enabled = mode == "offload"
-    monkeypatch.setattr(model, "_activate_model_cpu_offload_component", lambda name: None)
-    model.mixed_precision_runtime = None
-    monkeypatch.setattr(
-        "vllm_omni.diffusion.models.cosmos3.transformer_cosmos3._get_ulysses_state", lambda: (1, 0, None)
-    )
-    pipeline.transformer = model
-    positions = []
-
-    class Reasoner:
-        def rotary_emb(self, x, position_ids):
-            positions.append(position_ids)
-            values = position_ids.permute(1, 2, 0).to(x)
-            return values, values + 1
-
-        def __call__(self, ids, freqs):
-            kv = ids[..., None, None].float()
-            return [(kv, kv)]
-
-    model.language_model = Reasoner()
-    shape = (frames, 3, 4)
-    shared = {"video_shape": shape, "fps": 24.0}
-    seen = []
-
-    def predict(*, _cache_context, shared_kwargs, **kw):
-        if mode != "prepared":
-            assert "prepared_text" not in shared_kwargs
-            req = model._prepare_gen_request(**kw, **shared_kwargs)
-            assert req.cached_kv[0][0].shape[1] == int(kw["text_mask"].sum())
-            seen.append(req.freqs_gen)
-            return torch.zeros_like(kw["hidden_states"])
-        assert len(positions) == 4
-        prepared = shared_kwargs["prepared_text"]
-        seen.append(prepared)
-        with monkeypatch.context() as patch:
-            patch.setattr(torch.Tensor, "item", lambda self: pytest.fail("unexpected text length sync"))
-            req = model._prepare_gen_request(**kw, **shared_kwargs)
-        assert req.cached_kv[0][0].shape[1] == prepared.length
-        assert req.freqs_gen is prepared.freqs_gen
-        return torch.zeros_like(kw["hidden_states"])
-
-    monkeypatch.setattr(pipeline, "_predict_noise_via_pp_driver", predict)
-    for length in (2, 3):
-        pos = torch.tensor([[1, 1, int(length == 3), 0]])
-        neg = torch.tensor([[1, 0]])
-        expected = [
-            model._compute_rope_freqs(mask, frames, 2, 2, 24.0, mask.device, pipeline.dtype) for mask in (pos, neg)
-        ]
-        positions.clear()
-        seen.clear()
-        pipeline.diffuse(
-            latents=torch.zeros(1, 2, *shape),
-            timesteps=torch.tensor([900, 700, 100]),
-            cond_ids=torch.ones_like(pos),
-            cond_mask=pos,
-            uncond_ids=torch.ones_like(neg),
-            uncond_mask=neg,
-            prompt_lengths=None if mode == "mask" else (length, 1),
-            guidance_scale=3.0,
-            shared_kwargs=shared,
-            guidance_interval=(500.0, 1000.0),
-        )
-        if mode != "prepared":
-            for actual, idx in zip(seen, (0, 1, 0, 1, 0), strict=True):
-                torch.testing.assert_close(actual, expected[idx][1], rtol=0, atol=0)
-            continue
-        assert [p.length for p in seen] == [length, 1, length, 1, length]
-        assert seen[0] is seen[2] is seen[4] and seen[1] is seen[3]
-        assert "prepared_text" not in shared
-        for prepared, reference in zip(seen[:2], expected, strict=True):
-            torch.testing.assert_close((prepared.freqs_und, prepared.freqs_gen), reference, rtol=0, atol=0)
-
-
 def test_diffuse_covers_cfg_i2v_and_multimodal_steps(make_cosmos3_pipeline) -> None:
     pipeline = make_cosmos3_pipeline()
     pipeline.dtype = torch.bfloat16
@@ -3492,56 +3405,114 @@ def tiny_real_cosmos3_transformer(monkeypatch: pytest.MonkeyPatch) -> nn.Module:
     selector._cached_get_backend_cls.cache_clear()
 
 
-@pytest.mark.parametrize(("modality", "frames"), [("image", 1), ("video", 5)])
-def test_forward_prepares_cfg_text_only_on_npu(
-    make_cosmos3_pipeline, tiny_real_cosmos3_transformer, monkeypatch, modality, frames
+@pytest.mark.parametrize("mode", ["prepared", "mask", "strategy", "offload"])
+def test_diffuse_cfg_text_with_padded_masks(
+    make_cosmos3_pipeline, tiny_real_cosmos3_transformer, monkeypatch, mocker, mode
 ) -> None:
     pipeline = make_cosmos3_pipeline()
     model = tiny_real_cosmos3_transformer
     pipeline.transformer = model
-    pos, neg = torch.tensor([[1, 2, 3]]), torch.tensor([[4, 5]])
-    pipeline._format_and_tokenize_prompts = Mock(return_value=(pos, torch.ones_like(pos), neg, torch.ones_like(neg)))
-    prepare = Mock(wraps=model._prepare_gen_request)
-    monkeypatch.setattr(model, "_prepare_gen_request", prepare)
-    decode = Mock(wraps=pipeline._decode_latents)
-    monkeypatch.setattr(pipeline, "_decode_latents", decode)
+    model.latent_patch_size = 2
+    model.attention_execution = AttentionExecutionEnvironment(strategy_enabled=mode == "strategy")
+    model._model_cpu_offload_enabled = mode == "offload"
+    monkeypatch.setattr(model, "_activate_model_cpu_offload_component", lambda name: None)
+    rope = mocker.spy(model, "_compute_rope_freqs")
+    shared = {"video_shape": (3, 3, 4), "fps": 24.0}
+    seen = []
 
-    def run() -> torch.Tensor:
-        params = make_sampling_params(
-            height=16,
-            width=16,
-            num_frames=frames,
-            num_inference_steps=2,
+    def predict(*, _cache_context, shared_kwargs, **kw):
+        prepared = shared_kwargs.get("prepared_text")
+        assert (prepared is not None) == (mode == "prepared")
+        with monkeypatch.context() as patch:
+            if prepared is not None:
+                assert rope.call_count == 2
+                patch.setattr(torch.Tensor, "item", lambda self: pytest.fail("unexpected text length sync"))
+            req = model._prepare_gen_request(**kw, **shared_kwargs)
+        assert req.cached_kv[0][0].shape[1] == int(kw["text_mask"].sum())
+        if prepared is not None:
+            assert req.freqs_gen is prepared.freqs_gen
+        seen.append((prepared, req.freqs_gen))
+        return torch.zeros_like(kw["hidden_states"])
+
+    monkeypatch.setattr(pipeline, "_predict_noise_via_pp_driver", predict)
+    for length in (2, 3):
+        pos, neg = torch.tensor([[1, 1, int(length == 3), 0]]), torch.tensor([[1, 0]])
+        seen.clear()
+        rope.reset_mock()
+        pipeline.diffuse(
+            latents=torch.zeros(1, 2, *shared["video_shape"]),
+            timesteps=torch.tensor([900, 700, 100]),
+            cond_ids=torch.ones_like(pos),
+            cond_mask=pos,
+            uncond_ids=torch.ones_like(neg),
+            uncond_mask=neg,
+            prompt_lengths=None if mode == "mask" else (length, 1),
             guidance_scale=3.0,
-            guidance_scale_provided=True,
-            extra_args={"guidance_interval": (0, 1000)},
+            shared_kwargs=shared,
+            guidance_interval=(500.0, 1000.0),
         )
-        pipeline.forward(make_request_batch({"prompt": "A robot", "modalities": [modality]}, params))
-        return decode.call_args.args[0]
+        assert "prepared_text" not in shared
+        references = [model._compute_rope_freqs(m, 3, 2, 2, 24.0, m.device, pipeline.dtype) for m in (pos, neg)]
+        for (prepared, gen), idx in zip(seen, (0, 1, 0, 1, 0), strict=True):
+            und_ref, gen_ref = references[idx]
+            torch.testing.assert_close(gen, gen_ref, rtol=0, atol=0)
+            if prepared is not None:
+                torch.testing.assert_close(prepared.freqs_und, und_ref, rtol=0, atol=0)
 
-    expected = run()
-    assert prepare.call_count == 4
+
+@pytest.mark.parametrize(
+    ("modality", "frames", "interval", "lengths"),
+    [
+        ("image", 1, (0, 1000), [3, 2, 3, 2]),
+        ("video", 5, (0, 1000), [3, 2, 3, 2]),
+        ("image", 1, (1.25, 1.75), [3, 3]),
+        ("image", 1, (1, 1), [3, 3, 2]),
+    ],
+    ids=["image", "video", "between-steps", "last-step-only"],
+)
+def test_forward_prepares_cfg_text_only_on_npu(
+    make_cosmos3_pipeline, tiny_real_cosmos3_transformer, mocker, modality, frames, interval, lengths
+) -> None:
+    pipeline = make_cosmos3_pipeline()
+    pipeline.transformer = tiny_real_cosmos3_transformer
+    pos, neg = torch.tensor([[1, 2, 3]]), torch.tensor([[4, 5]])
+    prompts = pos, torch.ones_like(pos), neg, torch.ones_like(neg)
+    mocker.patch.object(pipeline, "_format_and_tokenize_prompts", return_value=prompts)
+    prepare = mocker.spy(pipeline.transformer, "_prepare_gen_request")
+    decode = mocker.spy(pipeline, "_decode_latents")
+
+    params = make_sampling_params(
+        height=16,
+        width=16,
+        num_frames=frames,
+        num_inference_steps=2,
+        guidance_scale=3.0,
+        guidance_scale_provided=True,
+        extra_args={"guidance_interval": interval},
+    )
+    prompt = {"prompt": "A robot", "modalities": [modality]}
+    pipeline.forward(make_request_batch(prompt, params))
+    expected = decode.call_args.args[0]
+    assert prepare.call_count == len(lengths)
     assert all(call.kwargs.get("prepared_text") is None for call in prepare.call_args_list)
     prepare.reset_mock()
 
-    prepare_latents = pipeline._prepare_latents
-    diffuse = pipeline.diffuse
+    prepare_latents, diffuse = pipeline._prepare_latents, pipeline.diffuse
 
     def npu_latents(*args, **kwargs):
         cpu = prepare_latents(*args, **kwargs)
-        latents = Mock(spec=torch.Tensor, shape=cpu.shape, device=Mock(spec=torch.device, type="npu"))
-        latents.cpu.return_value = cpu
-        return latents
+        return mocker.Mock(shape=cpu.shape, device=mocker.Mock(type="npu"), cpu=lambda: cpu)
 
-    def diffuse_on_cpu(*, latents, **kwargs):
-        return diffuse(latents=latents.cpu(), **kwargs)
-
-    monkeypatch.setattr(pipeline, "_prepare_latents", npu_latents)
-    monkeypatch.setattr(pipeline, "diffuse", diffuse_on_cpu)
-    actual = run()
+    mocker.patch.object(pipeline, "_prepare_latents", npu_latents)
+    mocker.patch.object(pipeline, "diffuse", lambda *, latents, **kw: diffuse(latents=latents.cpu(), **kw))
+    rope = mocker.spy(pipeline.transformer, "_compute_rope_freqs")
+    pipeline.forward(make_request_batch(prompt, params))
+    assert decode.call_count == 2
+    actual = decode.call_args.args[0]
     branches = [call.kwargs["prepared_text"] for call in prepare.call_args_list]
-    assert [branch.length for branch in branches] == [3, 2, 3, 2]
-    assert branches[0] is branches[2] and branches[1] is branches[3]
+    assert [branch.length for branch in branches] == lengths
+    assert [call.kwargs["prepared_length"] for call in rope.call_args_list] == list(dict.fromkeys(lengths))
+    assert len({id(branch) for branch in branches}) == rope.call_count
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
