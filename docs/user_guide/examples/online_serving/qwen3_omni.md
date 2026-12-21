@@ -470,35 +470,39 @@ prefill chunk size, while `max_model_len` bounds each request's total context.
 A ready stage input exceeding that stage's context limit ends with a
 request-local error containing the prompt length and configured limit.
 
-### Ascend graph sizing for DFlash
+### Optional Ascend graph sizing for DFlash
 
-Graph sizing is opt-in even when DFlash is enabled. The NPU stage 0
-profile in `qwen3_omni_moe.yaml` defaults to an empty list.
-Only PIECEWISE execution with fixed-length DFlash uses this list.
-Other speculative methods, non-speculative requests and eager execution
-keep their existing settings. Explicit compilation sizes and limits win.
-
-The list contains token counts, including ordinary decode sizes. It must
-cover one verification request and a full batch. With four draft tokens,
-these sizes are 5 and `5 * max_num_seqs`. The example below covers 32
-sequences (160 tokens), but not 64 (320 tokens). If either size is absent
-or the largest entry exceeds the stage token budget, framework sizing
-applies. The list does not enable DFlash.
-
-To opt in, set positive integer token counts on the NPU Thinker.
-Omit the override or set it to `[]` to keep framework sizing.
+The default NPU profile uses PIECEWISE with framework-selected graph sizes.
+Enabling DFlash alone preserves those defaults. To try the measured TP2
+configuration with four draft tokens and 32 sequences, save this separate
+deployment overlay and replace both paths. Repeat `cudagraph_mode` because
+the overlay replaces the entire `compilation_config` mapping.
 
 ```yaml
+base_config: /path/to/qwen3_omni_moe.yaml
 platforms:
   npu:
     stages:
       - stage_id: 0
-        additional_config:
-          dflash_capture_sizes: [1, 2, 4, 5, 8, 10, 16, 20, 32, 40, 60, 80, 120, 160]
+        max_num_seqs: 32
+        async_scheduling: false
+        speculative_config:
+          method: dflash
+          model: /path/to/dflash-draft
+          num_speculative_tokens: 4
+        compilation_config:
+          cudagraph_mode: PIECEWISE
+          cudagraph_capture_sizes: [1, 2, 4, 5, 8, 10, 16, 20, 32, 40, 60, 80, 120, 160]
 ```
 
-Check batched output repeatability and first-audio latency on your
-workload. The compact list can reduce throughput at low concurrency.
+vLLM applies explicit graph sizes independently of speculation. To disable
+DFlash and restore framework sizing, remove the entire overlay. Removing
+only `speculative_config` leaves the explicit sizes active. To keep DFlash
+with framework sizing, omit the `compilation_config` override.
+
+Check output repeatability and first-audio latency on your workload.
+This list improved C32 throughput in our tests but reduced throughput at
+C1 and C8 and sometimes increased C16 first-audio latency.
 
 ## Other Thinker speculation with async_chunk
 
