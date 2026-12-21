@@ -333,9 +333,11 @@ def _int8_tile(
 
     Hopper, Ada (SM89) and Ampere (SM80) take three-stage rectangular tiles
     tuned to their shared-memory budgets. Only the CUDA Pro refiner supplies
-    pro_k; Hopper uses measured FFN tiles for it without online tuning. None of
-    these choices changes the per-group INT32 dots or the order of the FP32
-    accumulation, so the output does not depend on the choice.
+    pro_k; Hopper uses measured FFN tiles for it without online tuning, and
+    Ampere is measured for the Mini path only, so the SM80 tile is selected
+    only when pro_k is None. None of these choices changes the per-group INT32
+    dots or the order of the FP32 accumulation, so the output does not depend
+    on the choice.
     """
     if device.type == "musa":
         if m >= 512 and n >= 256 and group_size % 32 == 0:
@@ -346,7 +348,7 @@ def _int8_tile(
         return 16, 128 if n >= 128 else 64, 64, 4, 1
     block_k = max(32, triton.next_power_of_2(group_size))
     capability = cuda_capability(device)
-    if capability in ((8, 0), (8, 9)) and group_size in (64, 128):
+    if group_size in (64, 128) and (capability == (8, 9) or (capability == (8, 0) and pro_k is None)):
         if min(m, n) < 128:
             return 16, 64, block_k, 4, 3
         if group_size == 128 or m >= n:
