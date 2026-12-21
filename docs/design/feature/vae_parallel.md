@@ -10,6 +10,7 @@ We use **Qwen-Image** as the reference implementation for decode parallel, and *
 - [Overview](#overview)
 - [Step-by-Step Implementation (Decode)](#step-by-step-implementation-decode)
 - [Encode Parallel Implementation](#encode-parallel-implementation)
+- [MiniMax H3 Video Decoder Overrides](#minimax-h3-video-decoder-overrides)
 - [Testing](#testing)
 - [Reference Implementations](#reference-implementations)
 - [Summary](#summary)
@@ -439,6 +440,27 @@ def tiled_encode(self, x: torch.Tensor) -> torch.Tensor:
 | `broadcast_result` | Often `False` (only rank 0 needs output) | `True` (all ranks need latents for diffusion) |
 | Patchify | Applied in merge (unpatchify) | Handled by parent `_encode()` before `tiled_encode()` |
 | Temporal chunking | Frame-by-frame | Chunk-based (e.g., 1 + 4n frames) |
+
+## MiniMax H3 Video Decoder Overrides
+
+The native MiniMax H3 Video VAE reads `video_vae_decode` from
+`--additional-config` in both the full and decoder-only pipelines. It accepts
+only `tile_size`, `tile_min_overlap` and `tile_batch_size`.
+
+`tile_size` and `tile_min_overlap` override the decoder grid in output pixels.
+The resolved pair must be divisible by the spatial VAE ratio and satisfy
+`0 < tile_min_overlap < tile_size`; omitted values retain checkpoint geometry.
+Changing either value can change decoded pixels and does not affect encoder
+tiling.
+
+An explicit positive `tile_batch_size` enables cross-chunk scheduling and caps
+packed tiles per rank, independently of the latent sample batch. Omission
+retains native scheduling. `1` prevents cross-chunk batched forwards, not
+native stacked forwards; it is not a hard cap on native fallback. Scheduling is
+NPU-only and preserves native group membership, order and shape-sensitive
+projection batches. Native fallback keeps the original groups, including when
+they exceed the requested limit. LiteVAE and replacement decoders do not
+install this scheduler.
 
 ## Testing
 
