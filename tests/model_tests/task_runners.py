@@ -18,7 +18,7 @@ from PIL import Image
 from benchmarks.accuracy.common import pil_to_png_bytes
 from tests.helpers.assertions import assert_images_generations_response
 from tests.helpers.runtime import DiffusionResponse, OmniServer, OnlineOmniClient, dummy_messages_from_mix_data
-from tests.model_tests.diffusion.config_types import DiffusionTasks
+from tests.model_tests.config_types import ModelTasks
 from vllm_omni.entrypoints.omni import Omni
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 from vllm_omni.outputs import OmniRequestOutput
@@ -278,24 +278,24 @@ def run_and_validate_text_to_audio_request(omni: Omni):
     assert int(sample_rate) > 0
 
 
-def run_and_validate_determinism(omni: Omni, task_type: DiffusionTasks):
+def run_and_validate_determinism(omni: Omni, task_type: ModelTasks):
     """Checks for determinism, dispatching by task type."""
-    if task_type == DiffusionTasks.TEXT_TO_IMAGE:
+    if task_type == ModelTasks.TEXT_TO_IMAGE:
         _validate_image_gen_determinism(
             _get_offline_images(_run_offline_t2i(omni)),
             _get_offline_images(_run_offline_t2i(omni)),
         )
-    elif task_type == DiffusionTasks.IMAGE_TO_IMAGE:
+    elif task_type == ModelTasks.IMAGE_TO_IMAGE:
         _validate_image_gen_determinism(
             _get_offline_images(_run_offline_i2i(omni)),
             _get_offline_images(_run_offline_i2i(omni)),
         )
-    elif task_type == DiffusionTasks.TEXT_TO_VIDEO:
+    elif task_type == ModelTasks.TEXT_TO_VIDEO:
         _validate_video_gen_determinism(
             _get_offline_videos(_run_offline_t2v(omni)),
             _get_offline_videos(_run_offline_t2v(omni)),
         )
-    elif task_type == DiffusionTasks.IMAGE_TO_VIDEO:
+    elif task_type == ModelTasks.IMAGE_TO_VIDEO:
         _validate_video_gen_determinism(
             _get_offline_videos(_run_offline_i2v(omni)),
             _get_offline_videos(_run_offline_i2v(omni)),
@@ -304,18 +304,18 @@ def run_and_validate_determinism(omni: Omni, task_type: DiffusionTasks):
         raise ValueError(f"Task type {task_type} is not yet supported for determinism checks")
 
 
-def run_and_validate_multi_output(omni: Omni, task_type: DiffusionTasks):
+def run_and_validate_multi_output(omni: Omni, task_type: ModelTasks):
     """Checks for multi-output, dispatching by task type."""
-    if task_type == DiffusionTasks.TEXT_TO_IMAGE:
+    if task_type == ModelTasks.TEXT_TO_IMAGE:
         params = replace(IMAGE_GEN_SAMPLING_PARAMS, num_outputs_per_prompt=2)
         _validate_images(_get_offline_images(_run_offline_t2i(omni, params)), expected_n=2)
-    elif task_type == DiffusionTasks.IMAGE_TO_IMAGE:
+    elif task_type == ModelTasks.IMAGE_TO_IMAGE:
         params = replace(IMAGE_GEN_SAMPLING_PARAMS, num_outputs_per_prompt=2)
         _validate_images(_get_offline_images(_run_offline_i2i(omni, params)), expected_n=2)
-    elif task_type == DiffusionTasks.TEXT_TO_VIDEO:
+    elif task_type == ModelTasks.TEXT_TO_VIDEO:
         params = replace(VIDEO_GEN_SAMPLING_PARAMS, num_outputs_per_prompt=2)
         _validate_video_frames(_get_offline_videos(_run_offline_t2v(omni, params)), expected_n=2)
-    elif task_type == DiffusionTasks.IMAGE_TO_VIDEO:
+    elif task_type == ModelTasks.IMAGE_TO_VIDEO:
         params = replace(VIDEO_GEN_SAMPLING_PARAMS, num_outputs_per_prompt=2)
         _validate_video_frames(_get_offline_videos(_run_offline_i2v(omni, params)), expected_n=2)
     else:
@@ -411,7 +411,7 @@ def run_and_validate_online_image_edits(
         )
 
 
-def run_and_validate_online_determinism(server: OmniServer, client: OnlineOmniClient, task_type: DiffusionTasks):
+def run_and_validate_online_determinism(server: OmniServer, client: OnlineOmniClient, task_type: ModelTasks):
     """Checks for determinism through the server, dispatching by task type.
 
     Video is skipped online only: send_video_diffusion_request returns encoded
@@ -421,23 +421,23 @@ def run_and_validate_online_determinism(server: OmniServer, client: OnlineOmniCl
     offline determinism check (run_and_validate_determinism) does cover
     video, since it has direct access to the raw frame arrays.
     """
-    if task_type == DiffusionTasks.TEXT_TO_IMAGE:
+    if task_type == ModelTasks.TEXT_TO_IMAGE:
         _validate_image_gen_determinism(
             _get_online_images(_run_online_t2i(server, client)),
             _get_online_images(_run_online_t2i(server, client)),
         )
-    elif task_type == DiffusionTasks.IMAGE_TO_IMAGE:
+    elif task_type == ModelTasks.IMAGE_TO_IMAGE:
         _validate_image_gen_determinism(
             _get_online_images(_run_online_i2i(server, client)),
             _get_online_images(_run_online_i2i(server, client)),
         )
-    elif task_type in (DiffusionTasks.TEXT_TO_VIDEO, DiffusionTasks.IMAGE_TO_VIDEO):
+    elif task_type in (ModelTasks.TEXT_TO_VIDEO, ModelTasks.IMAGE_TO_VIDEO):
         pytest.skip(f"Online determinism isn't supported for {task_type}.")
     else:
         raise ValueError(f"Task type {task_type} is not yet supported for determinism checks")
 
 
-def run_and_validate_online_multi_output(server: OmniServer, client: OnlineOmniClient, task_type: DiffusionTasks):
+def run_and_validate_online_multi_output(server: OmniServer, client: OnlineOmniClient, task_type: ModelTasks):
     """Checks for multi-output through the server, dispatching by task type.
 
     Video is skipped online only: send_video_diffusion_request explicitly
@@ -445,19 +445,19 @@ def run_and_validate_online_multi_output(server: OmniServer, client: OnlineOmniC
     check (run_and_validate_multi_output) does cover video, since
     Omni.generate() supports num_outputs_per_prompt directly.
     """
-    if task_type == DiffusionTasks.TEXT_TO_IMAGE:
+    if task_type == ModelTasks.TEXT_TO_IMAGE:
         extra_body = {**IMAGE_GEN_EXTRA_BODY, "num_outputs_per_prompt": 2}
         _validate_images(
             _get_online_images(_run_online_t2i(server, client, extra_body=extra_body)),
             expected_n=2,
         )
-    elif task_type == DiffusionTasks.IMAGE_TO_IMAGE:
+    elif task_type == ModelTasks.IMAGE_TO_IMAGE:
         extra_body = {**IMAGE_GEN_EXTRA_BODY, "num_outputs_per_prompt": 2}
         _validate_images(
             _get_online_images(_run_online_i2i(server, client, extra_body=extra_body)),
             expected_n=2,
         )
-    elif task_type in (DiffusionTasks.TEXT_TO_VIDEO, DiffusionTasks.IMAGE_TO_VIDEO):
+    elif task_type in (ModelTasks.TEXT_TO_VIDEO, ModelTasks.IMAGE_TO_VIDEO):
         pytest.skip(f"Online multi-output isn't supported for {task_type}.")
     else:
         raise ValueError(f"Task type {task_type} is not yet supported for multi-output checks")

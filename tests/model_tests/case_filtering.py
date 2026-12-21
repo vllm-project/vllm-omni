@@ -20,26 +20,26 @@ import itertools
 import pytest
 
 from tests.helpers.mark import hardware_marks
-from tests.model_tests.diffusion.config_types import (
-    DiffusionAccs,
-    DiffusionModelTestOpts,
+from tests.model_tests.config_types import (
+    ModelAccs,
+    ModelTestOpts,
     ModelTypeMarker,
-    get_required_device_count,
 )
+from tests.model_tests.model_builders.utils import get_required_device_count
 from vllm_omni.platforms import current_omni_platform
 
 # These parallelism smoke tests use tiny weights on CUDA L4/B200 and ROCm MI325
 # workers so they can validate multi-GPU wiring without downloading real model
 # weights in CI.
 #
-# As such, no DiffusionAccs may require more than 4 GPUs, since we would otherwise skip
+# As such, no ModelAccs may require more than 4 GPUs, since we would otherwise skip
 # them in the CI.
 MAX_CI_DEVICES = 4
 
 
 def get_test_group_marks(
     model_name: str,
-    test_group: list[DiffusionAccs] | None,
+    test_group: list[ModelAccs] | None,
     model_marks: list | None,
     model_type_marker: ModelTypeMarker,
     rocm_multigpu: bool = True,
@@ -89,13 +89,13 @@ def get_test_group_marks(
     return marks
 
 
-def get_model_parametrization(model_name: str, test_info: DiffusionModelTestOpts, online: bool):
+def get_model_parametrization(model_name: str, test_info: ModelTestOpts, online: bool):
     """Given a model & its corresponding test options, build the list of pytest params
     to be run for this model. The base case (no accelerations) is always included. Extra
     test groups are always appended for offline tests, but are only added to the online
     tests if online_base_only is overridden to False to avoid redundant testing.
     """
-    test_groups: list[list[DiffusionAccs] | None] = [None]
+    test_groups: list[list[ModelAccs] | None] = [None]
     if not (online and test_info.online_base_only) and test_info.extra_test_groups:
         test_groups.extend(test_info.extra_test_groups)
 
@@ -123,10 +123,10 @@ def get_model_parametrization(model_name: str, test_info: DiffusionModelTestOpts
 
 
 def get_parametrized_options(
-    test_settings: dict[str, DiffusionModelTestOpts],
+    test_settings: dict[str, ModelTestOpts],
     online: bool = False,
 ):
-    """Converts all the DiffusionModelTestOpts into an expanded list of parameters
+    """Converts all the ModelTestOpts into an expanded list of parameters
     based on which accelerations are available.
 
     When online=True and a model has online_base_only=True, only the base case

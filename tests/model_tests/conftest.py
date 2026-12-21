@@ -12,7 +12,7 @@ from shutil import rmtree
 import pytest
 from filelock import FileLock, ReadWriteLock, Timeout
 
-from tests.model_tests.diffusion.model_settings import DIFFUSION_TEST_SETTINGS
+from tests.model_tests.model_settings import DIFFUSION_TEST_SETTINGS
 
 
 @pytest.fixture(scope="session")

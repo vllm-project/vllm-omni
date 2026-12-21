@@ -14,9 +14,9 @@ from diffusers import (
 )
 from transformers import Gemma2Config, Gemma2Model, GemmaTokenizerFast
 
-from tests.helpers.tiny_model import _get_tiny_model_path, build_tiny_from_configs
+from .utils import build_tiny_from_configs, get_tiny_model_path
 
-TINY_CONFIGS_DIR = Path(__file__).parent / "tiny_configs"
+TINY_CONFIGS_DIR = Path(__file__).parent.parent / "tiny_configs"
 
 
 def _shrink_dit_rope_config(
@@ -75,7 +75,7 @@ def _build_tiny_sana_video(pipeline_name: str) -> str:
     and only rewrites model_index.json's ``_class_name`` to its own class.
     """
     model_id = "Efficient-Large-Model/SANA-Video_2B_480p_diffusers"
-    model_dir = _get_tiny_model_path(pipeline_name)
+    model_dir = get_tiny_model_path(pipeline_name)
 
     tokenizer = GemmaTokenizerFast.from_pretrained(model_id, subfolder="tokenizer")
     scheduler = DPMSolverMultistepScheduler(

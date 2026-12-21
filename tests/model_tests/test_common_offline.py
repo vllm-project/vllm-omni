@@ -5,14 +5,14 @@ from pathlib import Path
 
 import pytest
 
-from tests.model_tests.diffusion.case_filtering import get_parametrized_options
-from tests.model_tests.diffusion.config_types import (
-    DiffusionAccs,
-    DiffusionTasks,
-    build_omni_from_diff_accelerations,
+from tests.model_tests.case_filtering import get_parametrized_options
+from tests.model_tests.config_types import (
+    ModelAccs,
+    ModelTasks,
 )
-from tests.model_tests.diffusion.model_settings import DIFFUSION_TEST_SETTINGS
-from tests.model_tests.diffusion.task_runners import (
+from tests.model_tests.model_builders.utils import build_omni_from_diff_accelerations
+from tests.model_tests.model_settings import DIFFUSION_TEST_SETTINGS
+from tests.model_tests.task_runners import (
     run_and_validate_determinism,
     run_and_validate_image_to_image_request,
     run_and_validate_image_to_video_request,
@@ -32,8 +32,8 @@ pytestmark = [pytest.mark.xdist, pytest.mark.usefixtures("diffusion_master_port"
 )
 def test_pipeline_on_supported_tasks(
     model_name,
-    accelerations: list[DiffusionAccs] | None,
-    supported_tasks: list[DiffusionTasks],
+    accelerations: list[ModelAccs] | None,
+    supported_tasks: list[ModelTasks],
     check_multioutput: bool,
     check_determinism: bool,
     check_i2v_t2v_divergence: bool,
@@ -67,15 +67,15 @@ def test_pipeline_on_supported_tasks(
     try:
         for task_type in supported_tasks:
             with subtests.test(msg=task_type.value):
-                if task_type == DiffusionTasks.TEXT_TO_IMAGE:
+                if task_type == ModelTasks.TEXT_TO_IMAGE:
                     run_and_validate_text_to_image_request(omni)
-                elif task_type == DiffusionTasks.IMAGE_TO_IMAGE:
+                elif task_type == ModelTasks.IMAGE_TO_IMAGE:
                     run_and_validate_image_to_image_request(omni)
-                elif task_type == DiffusionTasks.TEXT_TO_VIDEO:
+                elif task_type == ModelTasks.TEXT_TO_VIDEO:
                     run_and_validate_text_to_video_request(omni)
-                elif task_type == DiffusionTasks.IMAGE_TO_VIDEO:
+                elif task_type == ModelTasks.IMAGE_TO_VIDEO:
                     run_and_validate_image_to_video_request(omni, check_t2v_divergence=check_i2v_t2v_divergence)
-                elif task_type == DiffusionTasks.TEXT_TO_AUDIO:
+                elif task_type == ModelTasks.TEXT_TO_AUDIO:
                     run_and_validate_text_to_audio_request(omni)
                 else:
                     raise ValueError(f"Task type {task_type} is not yet supported")

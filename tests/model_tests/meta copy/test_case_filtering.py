@@ -3,8 +3,8 @@
 
 import pytest
 
-from tests.model_tests.diffusion import case_filtering
-from tests.model_tests.diffusion.config_types import DiffusionAccs, ModelTypeMarker
+from tests.model_tests import case_filtering
+from tests.model_tests.config_types import ModelAccs, ModelTypeMarker
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -12,9 +12,9 @@ pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 @pytest.mark.parametrize(
     ("test_group", "cards_mark", "other_cards_mark"),
     [
-        ([DiffusionAccs.HSDP], "cards_2", "cards_4"),
-        ([DiffusionAccs.PIPELINE_PARALLEL], "cards_2", "cards_4"),
-        ([DiffusionAccs.CFG_PARALLEL, DiffusionAccs.TENSOR_PARALLEL], "cards_4", "cards_2"),
+        ([ModelAccs.HSDP], "cards_2", "cards_4"),
+        ([ModelAccs.PIPELINE_PARALLEL], "cards_2", "cards_4"),
+        ([ModelAccs.CFG_PARALLEL, ModelAccs.TENSOR_PARALLEL], "cards_4", "cards_2"),
     ],
 )
 def test_multigpu_groups_keep_cuda_marks_and_add_rocm(monkeypatch, test_group, cards_mark, other_cards_mark):
@@ -64,7 +64,7 @@ def test_unqualified_multigpu_model_keeps_cuda_marks_without_rocm(monkeypatch):
 
     marks = case_filtering.get_test_group_marks(
         "LTX2Pipeline",
-        [DiffusionAccs.CFG_PARALLEL, DiffusionAccs.TENSOR_PARALLEL],
+        [ModelAccs.CFG_PARALLEL, ModelAccs.TENSOR_PARALLEL],
         model_marks=None,
         model_type_marker=ModelTypeMarker.DIFFUSION,
         rocm_multigpu=False,
@@ -91,7 +91,7 @@ def test_single_device_groups_add_rocm_at_the_cuda_card_count(monkeypatch):
         OneDeviceForeignPlatform(),
     )
 
-    for test_group in (None, [DiffusionAccs.CPU_OFFLOAD], [DiffusionAccs.TEA_CACHE]):
+    for test_group in (None, [ModelAccs.CPU_OFFLOAD], [ModelAccs.TEA_CACHE]):
         marks = case_filtering.get_test_group_marks(
             "ProbePipeline",
             test_group,
