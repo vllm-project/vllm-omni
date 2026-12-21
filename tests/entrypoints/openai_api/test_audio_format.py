@@ -475,7 +475,7 @@ def test_chat_channels_last_mono_chunks_preserve_time_axis(stream, shape):
         audio={"format": "wav", "voice": "alloy"},
     )
     serving_chat = object.__new__(OmniOpenAIServingChat)
-    header_sent = set()
+    header_sent: set[int] = set()
     packets = []
     for audio_data, frame_count in audio_steps:
         output = MultimodalCompletionOutput(

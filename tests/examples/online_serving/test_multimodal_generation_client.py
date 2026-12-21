@@ -93,6 +93,7 @@ def test_streaming_clients_save_one_wav_per_request_and_choice(client_dir, tmp_p
     # MiniCPM imports the shared client by its script name; restore both import
     # paths and the module alias after this test.
     shared = _load_client_module()
+    assert shared.__file__ is not None
     monkeypatch.syspath_prepend(str(Path(shared.__file__).parent))
     monkeypatch.setitem(sys.modules, "openai_chat_completion_client_for_multimodal_generation", shared)
     module = _load_client_module(client_dir)
