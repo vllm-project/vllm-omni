@@ -3465,7 +3465,7 @@ class MiniCPMO45OmniLLMForConditionalGeneration(
         else:
             self.rope_row_offsets = None
 
-        embed_dim = config.hidden_size
+        embed_dim = self.llm.config.hidden_size if self.llm is not None else config.hidden_size
 
         # Initialize 3D Resampler
         self.resampler_max_frames = resolve_vision_resampler_max_frames(

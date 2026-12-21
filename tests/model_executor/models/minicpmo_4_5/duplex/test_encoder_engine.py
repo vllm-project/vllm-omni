@@ -1527,3 +1527,37 @@ def test_encoder_engine_main_installs_death_signal_and_handles_startup_sigterm(t
         ("create_engine",),
     ]
     assert len(created_dir) == 1 and not (tmp_path / created_dir[0]).exists()
+
+
+def test_embed_dim_prefers_llm_config_and_falls_back_when_encoder_only(monkeypatch):
+    from vllm_omni.model_executor.models.minicpmo_4_5.config import patch_minicpmo_remote_config
+
+    cfg = MiniCPMOConfig(hidden_size=256, init_vision=False, init_audio=True)
+    cfg.audio_config = SimpleNamespace(encoder_ffn_dim=64)
+    patch_minicpmo_remote_config(cfg)
+    assert cfg.hidden_size == 256
+    vc = SimpleNamespace(
+        model_config=SimpleNamespace(
+            hf_config=cfg,
+            multimodal_config=SimpleNamespace(get_limit_per_prompt=lambda modality: 1),
+            session_mode="duplex",
+            enforce_eager=True,
+        ),
+        parallel_config=SimpleNamespace(tensor_parallel_size=1),
+        additional_config={},
+    )
+    fake_llm = SimpleNamespace(
+        config=SimpleNamespace(hidden_size=512),
+        make_empty_intermediate_tensors=Mock(),
+    )
+    monkeypatch.setattr(MiniCPMO45OmniLLMForConditionalGeneration, "_init_language_model", lambda *args: fake_llm)
+    monkeypatch.setattr(
+        "vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni_llm.MiniCPMWhisperEncoder",
+        lambda audio_cfg: SimpleNamespace(config=SimpleNamespace(encoder_ffn_dim=64)),
+    )
+    default_model = MiniCPMO45OmniLLMForConditionalGeneration(vllm_config=vc)
+    assert default_model.audio_projection_layer.linear1.out_features == 512
+
+    encoder_only = MiniCPMO45OmniLLMForConditionalGeneration(vllm_config=vc, encoder_only=True)
+    assert encoder_only.llm is None
+    assert encoder_only.audio_projection_layer.linear1.out_features == 256
