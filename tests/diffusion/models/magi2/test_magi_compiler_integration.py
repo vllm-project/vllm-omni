@@ -337,12 +337,16 @@ def test_pipeline_setup_compile_routes_magi_none_and_torch(monkeypatch: pytest.M
     )
     pipe.transformer = _DummyTransformer()  # type: ignore[assignment]
 
-    pipe.setup_compile()
-    assert len(torch_calls) == 1
+    with patch(
+        "vllm_omni.diffusion.models.magi2.magi_compile_integration._ensure_dynamo_autocast_constant_fold"
+    ) as setup:
+        pipe.setup_compile()
+        assert len(torch_calls) == 1
 
-    monkeypatch.setenv("MAGI2_COMPILER_BACKEND", "none")
-    pipe.setup_compile()
-    assert len(torch_calls) == 1
+        monkeypatch.setenv("MAGI2_COMPILER_BACKEND", "none")
+        pipe.setup_compile()
+        assert len(torch_calls) == 1
+        setup.assert_not_called()
 
     real_model = _tiny_magi_model(seed=13)
     real_pipe = object.__new__(Magi2Pipeline)
@@ -447,19 +451,57 @@ def test_boundary_custom_ops_work_without_magi_compiler(monkeypatch: pytest.Monk
     ephemeral_model = _tiny_magi_model(seed=29)
     attn_weak = weakref.ref(ephemeral_model.block.layers[0].attention)
     moe_weak = weakref.ref(ephemeral_model.block.layers[1].mlp.moe_mlp)  # type: ignore[arg-type]
-    attn_count_before = len(magi_compile_boundaries._ATTN_BOUNDARY_REGISTRY)
-    moe_count_before = len(magi_compile_boundaries._MOE_BOUNDARY_REGISTRY)
+    attn_before = set(magi_compile_boundaries._ATTN_BOUNDARY_REGISTRY)
+    moe_before = set(magi_compile_boundaries._MOE_BOUNDARY_REGISTRY)
     for layer in ephemeral_model.block.layers:
         install_layer_boundary_ops(layer, pass_moe_weights=True)
-    assert len(magi_compile_boundaries._ATTN_BOUNDARY_REGISTRY) > attn_count_before
-    assert len(magi_compile_boundaries._MOE_BOUNDARY_REGISTRY) > moe_count_before
+    attn_ids = set(magi_compile_boundaries._ATTN_BOUNDARY_REGISTRY) - attn_before
+    assert len(attn_ids) == len(ephemeral_model.block.layers)
+    moe_ids = set(magi_compile_boundaries._MOE_BOUNDARY_REGISTRY) - moe_before
+    assert len(moe_ids) == 1
     del layer
     del ephemeral_model
     gc.collect()
     assert attn_weak() is None
     assert moe_weak() is None
-    assert len(magi_compile_boundaries._ATTN_BOUNDARY_REGISTRY) == attn_count_before
-    assert len(magi_compile_boundaries._MOE_BOUNDARY_REGISTRY) == moe_count_before
+    assert attn_ids.isdisjoint(magi_compile_boundaries._ATTN_BOUNDARY_REGISTRY)
+    assert moe_ids.isdisjoint(magi_compile_boundaries._MOE_BOUNDARY_REGISTRY)
+
+
+@pytest.mark.cpu
+def test_bound_attention_traces_without_magi_compiler() -> None:
+    from vllm_omni.diffusion.models.magi2.attention import VarlenHandler
+
+    model = _tiny_magi_model(seed=19)
+    layer = model.block.layers[0]
+    inputs = torch.randn(3, 8, 4, 64, generator=torch.Generator().manual_seed(0))
+    q, k, v = inputs.unbind()
+    cu = torch.tensor([0, 8], dtype=torch.int32)
+    varlen = VarlenHandler(cu, cu, 8, 8)
+    with torch.inference_mode():
+        expected = layer.attention.attend(q, k, v, varlen, [8])
+        install_layer_boundary_ops(layer, pass_moe_weights=False)
+        compiled = torch.compile(layer.attention.attend, backend="eager", fullgraph=True)
+        with bind_block_exec_context(varlen, [8]):
+            actual = compiled(q, k, v, varlen, [8])
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+@pytest.mark.cpu
+def test_conditioning_invalidates_peer_graphs_only_when_staging() -> None:
+    pipe = object.__new__(Magi2Pipeline)
+    nn.Module.__init__(pipe)
+    pipe._is_output_rank = False
+    pipe._transformer_is_layerwise_offloaded = False
+    pipe.transformer = _tiny_magi_model()
+    pipe.transformer.block._magi2_graph_manager = manager = object()
+    pipe._text_encoder_tp = 2
+    with pipe._conditioning_memory_window():
+        assert pipe.transformer.block._magi2_graph_manager is manager
+    pipe._text_encoder_tp = 1
+    with patch.object(pipe.transformer, "to") as move, pipe._conditioning_memory_window():
+        assert not hasattr(pipe.transformer.block, "_magi2_graph_manager")
+    move.assert_not_called()
 
 
 @pytest.mark.cpu
@@ -839,6 +881,55 @@ def test_whole_block_piecewise_compile_splits_boundaries_without_cpu_branch_mist
 
 
 @pytest.mark.cpu
+def test_static_regions_disable_dynamic_dim_inference() -> None:
+    model = _tiny_magi_model()
+    sampler = _tiny_magi_sampler(model)
+    settings = Magi2CompilerSettings(backend="magi", cudagraph_mode="NONE")
+    compiled_regions = []
+
+    def compile_region(region, *, dynamic_arg_dims, **kwargs):
+        assert dynamic_arg_dims
+        assert all(dims == [] for dims in dynamic_arg_dims.values())
+        compiled_regions.append(region)
+        return region
+
+    with patch(
+        "vllm_omni.diffusion.models.magi2.magi_compile_integration._import_magi_compiler",
+        return_value=(compile_region, None, None, None, None, None),
+    ):
+        assert maybe_compile_magi2_transformer(model, settings=settings, dynamic=False)
+        step = sampler.prepare_model_input(**_sample_inputs(0), t=torch.tensor([900.0]), cfg_config=CFGConfig())
+        with torch.inference_mode():
+            sampler.forward(step)
+    assert len(compiled_regions) == 2 + sum(len(layer.region_methods) for layer in model.block.layers)
+
+
+@pytest.mark.cpu
+def test_static_whole_block_decorator_failure_preserves_eager_methods() -> None:
+    model = _tiny_magi_model()
+    settings = Magi2CompilerSettings(backend="magi", cudagraph_mode="FULL")
+    modules = (model.pre_adapter, model.post_adapter, model.block, model.block.layers[1].mlp.moe_mlp)
+    forwards = [module.forward for module in modules]
+    attends = [layer.attention.attend for layer in model.block.layers]
+
+    def reject_compile(*, dynamic_arg_dims, **kwargs):
+        assert dynamic_arg_dims == {"hidden_states": []}
+        raise RuntimeError("compiler setup failed")
+
+    with (
+        patch(
+            "vllm_omni.diffusion.models.magi2.magi_compile_integration._import_magi_compiler",
+            return_value=(reject_compile, None, None, None, None, None),
+        ),
+        pytest.raises(RuntimeError, match="compiler setup failed"),
+    ):
+        maybe_compile_magi2_transformer(model, settings=settings, dynamic=False)
+    assert [module.forward for module in modules] == forwards
+    assert [layer.attention.attend for layer in model.block.layers] == attends
+    assert not hasattr(model.block, "_magi2_whole_block")
+
+
+@pytest.mark.cpu
 def test_whole_block_full_cudagraph_keeps_adapters_uncaptured_and_preserves_static_topology(
     tmp_path: Path,
 ) -> None:
@@ -904,6 +995,54 @@ def test_whole_block_full_cudagraph_keeps_adapters_uncaptured_and_preserves_stat
         assert compilation_counter.num_models_seen > seen_after_step0
     torch.testing.assert_close(vid_s2, vid_e2, rtol=1e-4, atol=1e-4)
     torch.testing.assert_close(aud_s2, aud_e2, rtol=1e-4, atol=1e-4)
+
+
+@hardware_test(res={"cuda": "L4"}, num_cards=1)
+@pytest.mark.parametrize("mode", ["FULL", "PIECEWISE"])
+def test_cuda_recaptures_after_conditioning(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str) -> None:
+    if not current_omni_platform.is_cuda() or not current_omni_platform.is_available():
+        pytest.skip("requires CUDA")
+    _require_magi_compiler()
+    from magi_compiler.magi_backend.cuda_graph_mgr import cuda_graph_mgr
+
+    monkeypatch.setenv("MAGI2_DETERMINISTIC", "0")
+    device = torch.device("cuda", 0)
+    pipe = object.__new__(Magi2Pipeline)
+    nn.Module.__init__(pipe)
+    pipe.device_str = str(device)
+    pipe._is_output_rank = True
+    pipe._transformer_is_layerwise_offloaded = False
+    pipe._text_encoder_tp = 1
+    pipe.transformer = _tiny_magi_model(seed=131, params_dtype=torch.bfloat16).to(device)
+    sampler = _tiny_magi_sampler(pipe.transformer)
+    step = sampler.prepare_model_input(
+        **_sample_inputs(0, txt_tokens=24, device=device, dtype=torch.bfloat16),
+        t=torch.tensor([900.0]),
+        cfg_config=CFGConfig(),
+    )
+    with torch.inference_mode():
+        expected = [value.clone() for value in sampler.forward(step)]
+
+    torch._dynamo.reset()
+    settings = Magi2CompilerSettings(backend="magi", cudagraph_mode=mode, cache_root_dir=str(tmp_path))
+    assert maybe_compile_magi2_transformer(
+        pipe.transformer, settings=settings, options={"emulate_precision_casts": True}
+    )
+    global_count = cuda_graph_mgr().graph_count
+
+    def check_capture_and_replay() -> None:
+        for _ in range(2):
+            for actual, target in zip(sampler.forward(step), expected, strict=True):
+                torch.testing.assert_close(actual, target, rtol=2e-2, atol=2e-2)
+        assert pipe.transformer.block._magi2_graph_manager.graph_count > 0
+        assert cuda_graph_mgr().graph_count == global_count
+
+    with torch.inference_mode():
+        check_capture_and_replay()
+        with pipe._conditioning_memory_window():
+            assert not hasattr(pipe.transformer.block, "_magi2_graph_manager")
+            assert next(pipe.transformer.block.parameters()).device.type == "cpu"
+        check_capture_and_replay()
 
 
 @hardware_test(res={"musa": "S5000"}, num_cards=1)

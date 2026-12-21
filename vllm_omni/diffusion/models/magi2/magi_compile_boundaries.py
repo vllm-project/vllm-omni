@@ -31,7 +31,7 @@ class _BlockExecutionContext(threading.local):
         super().__init__()
         self.varlen_handler: VarlenHandler | None = None
         self.host_varlen_handler: VarlenHandler | None = None
-        self.cp_split_sizes: list[int] | torch.Tensor | None = None
+        self.cp_split_sizes: list[int] | None = None
 
 
 _BLOCK_EXEC_CTX = _BlockExecutionContext()
@@ -71,7 +71,7 @@ def bind_block_exec_context(varlen_handler: VarlenHandler, cp_split_sizes: list[
     prev_host_varlen = _BLOCK_EXEC_CTX.host_varlen_handler
     prev_splits = _BLOCK_EXEC_CTX.cp_split_sizes
     if isinstance(cp_split_sizes, torch.Tensor):
-        resolved_splits: list[int] | torch.Tensor = [int(v) for v in cp_split_sizes.detach().cpu().tolist()]
+        resolved_splits = [int(v) for v in cp_split_sizes.detach().cpu().tolist()]
     else:
         resolved_splits = cp_split_sizes
     _BLOCK_EXEC_CTX.varlen_handler = varlen_handler
@@ -104,7 +104,7 @@ class _AttnBoundaryEntry:
 @dataclass
 class _MoeBoundaryEntry:
     moe_ref: weakref.ReferenceType[nn.Module]
-    orig_forward_ref: Callable[[], Callable[[torch.Tensor], torch.Tensor] | None]
+    orig_forward_ref: Callable[[], Callable[[torch.Tensor, list[int]], torch.Tensor] | None]
     slots: tuple[tuple[weakref.ReferenceType[nn.Module], str, bool], ...]
 
 
@@ -196,7 +196,8 @@ def _run_moe_boundary_impl(routed: torch.Tensor, tensors: list[torch.Tensor], mo
     orig_forward = None if entry is None else entry.orig_forward_ref()
     if entry is None or moe_mod is None or orig_forward is None:
         raise RuntimeError(f"Invalid or expired MAGI-2 MoE boundary id={moe_id}")
-    if _BLOCK_EXEC_CTX.cp_split_sizes is None:
+    cp_splits = _BLOCK_EXEC_CTX.cp_split_sizes
+    if cp_splits is None:
         raise RuntimeError("MAGI-2 block execution context is not bound for moe_boundary")
     if len(tensors) != len(entry.slots):
         raise RuntimeError(f"MAGI-2 MoE boundary expected {len(entry.slots)} tensors, got {len(tensors)}")
@@ -215,7 +216,7 @@ def _run_moe_boundary_impl(routed: torch.Tensor, tensors: list[torch.Tensor], mo
                     swapped_from_cpu = True
                 saved.append((owner, attr_name, is_param, orig_val))
                 table[attr_name] = tensor  # type: ignore[assignment]
-        return orig_forward(routed).contiguous()
+        return orig_forward(routed, cp_splits).contiguous()
     finally:
         for owner, attr_name, is_param, orig_val in reversed(saved):
             (owner._parameters if is_param else owner._buffers)[attr_name] = orig_val  # type: ignore[assignment]
@@ -228,9 +229,10 @@ def _run_moe_resident_boundary_impl(routed: torch.Tensor, moe_id: int) -> torch.
     orig_forward = None if entry is None else entry.orig_forward_ref()
     if entry is None or entry.moe_ref() is None or orig_forward is None:
         raise RuntimeError(f"Invalid or expired MAGI-2 MoE boundary id={moe_id}")
-    if _BLOCK_EXEC_CTX.cp_split_sizes is None:
+    cp_splits = _BLOCK_EXEC_CTX.cp_split_sizes
+    if cp_splits is None:
         raise RuntimeError("MAGI-2 block execution context is not bound for moe_resident_boundary")
-    return orig_forward(routed).contiguous()
+    return orig_forward(routed, cp_splits).contiguous()
 
 
 def ensure_boundary_custom_ops_registered() -> None:
@@ -369,10 +371,12 @@ def install_layer_boundary_ops(layer: Magi2TransformerLayer, *, pass_moe_weights
             ] = orig_attend_ref,
         ) -> torch.Tensor:
             attn_owner = _attn_ref()
-            orig_fn = _orig_ref()
-            if attn_owner is None or orig_fn is None:
+            if attn_owner is None:
                 raise RuntimeError(f"Expired MAGI-2 attention boundary id={_attn_id}")
             if _BLOCK_EXEC_CTX.varlen_handler is None:
+                orig_fn = _orig_ref()
+                if orig_fn is None:
+                    raise RuntimeError(f"Expired MAGI-2 attention boundary id={_attn_id}")
                 assert varlen_handler is not None
                 return orig_fn(q, k, v, varlen_handler, cp_split_sizes)
             sinks = cast(torch.Tensor, attn_owner.sinks)

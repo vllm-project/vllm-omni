@@ -15,6 +15,7 @@ import sys
 import types
 from collections.abc import Callable, Mapping
 from contextlib import contextmanager, suppress
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal, cast
 
@@ -318,6 +319,36 @@ def _make_config_patch(
     return _patch
 
 
+_GRAPH_OWNER: ContextVar[nn.Module | None] = ContextVar("magi2_graph_owner", default=None)
+
+
+def _scope_block_graphs(block: Magi2TransformerBlock) -> None:
+    """Scope parameter-dependent captures to this block, including its regional calls."""
+    forward = block.forward
+
+    def _forward(
+        hidden_states: torch.Tensor,
+        rope: torch.Tensor,
+        varlen_handler: VarlenHandler,
+        modality_dispatcher: ModalityDispatcher,
+        cp_split_sizes: list[int] | torch.Tensor,
+    ) -> torch.Tensor:
+        token = _GRAPH_OWNER.set(block)
+        try:
+            return forward(hidden_states, rope, varlen_handler, modality_dispatcher, cp_split_sizes)
+        finally:
+            _GRAPH_OWNER.reset(token)
+
+    block.forward = _forward  # type: ignore[method-assign]
+
+
+def invalidate_magi2_graphs(transformer: Magi2PreviewTransformer) -> None:
+    """Drop this model's captures, including any compiler-specific fast replay entries."""
+    block = getattr(transformer, "block", None)
+    if block is not None:
+        block.__dict__.pop("_magi2_graph_manager", None)
+
+
 def _ensure_dynamo_autocast_constant_fold() -> None:
     with suppress(ImportError, ModuleNotFoundError, AttributeError, TypeError):
         import torch._dynamo.variables.torch as dynamo_torch_vars  # noqa: PLC0415
@@ -389,9 +420,19 @@ def _ensure_dynamo_autocast_constant_fold() -> None:
                 return expanded
 
             def _patched_run(self, func, *args, **kwargs):
+                manager = self
+                owner = _GRAPH_OWNER.get()
+                if owner is not None:
+                    manager = getattr(owner, "_magi2_graph_manager", None)
+                    if manager is None:
+                        manager = mgr_cls()
+                        manager.graph_mem_pool = torch.get_device_module(
+                            current_omni_platform.device_type
+                        ).graph_pool_handle()
+                        owner._magi2_graph_manager = manager
                 torch.empty_like = _preserve_stride_empty_like
                 try:
-                    return orig_run(self, func, *args, **kwargs)
+                    return orig_run(manager, func, *args, **kwargs)
                 finally:
                     torch.empty_like = orig_empty_like
 
@@ -502,12 +543,13 @@ def _wrap_lazy_region(
         if any(t.ndim >= 1 and t.shape[0] == 0 for t in dyn_tensors.values()):
             return fallback_fn(*args)
         if not holder:
+            dyn_dims: Mapping[str, int | list[int]] | None
             if dynamic:
                 dyn_dims = _select_dynamic_dims(dyn_tensors)
                 if dyn_dims is None:
                     return fallback_fn(*args)
             else:
-                dyn_dims = {}
+                dyn_dims = {name: [] for name in dyn_tensors}
             holder.append(magi_compile(region, model_tag=tag_fn, dynamic_arg_dims=dyn_dims, config_patch=config_patch))
         call_args = flatten_args(*args) if flatten_args is not None else args
         if dynamic:
@@ -795,8 +837,8 @@ def _build_offloaded_layer_slice(
     magi_compile_fn, *_ = _import_magi_compiler()
     magi_compile = cast(Callable[..., Callable[[type[nn.Module]], type[nn.Module]]], magi_compile_fn)
     use_static_topology = not dynamic and not enable_cpu_offload
-    dyn_dims = (
-        {}
+    dyn_dims: dict[str, int | list[int]] = (
+        {"hidden_states": []}
         if use_static_topology
         else {
             "hidden_states": 0,
@@ -995,7 +1037,6 @@ def maybe_compile_magi2_transformer(
     """Apply ``none`` or ``magi`` compilation when configured; return ``False`` for ``torch``."""
 
     resolved = settings or resolve_magi2_compiler_settings(od_config)
-    _ensure_dynamo_autocast_constant_fold()
     if resolved.backend == "torch" and not resolved.cpu_offload:
         return False
     if resolved.backend == "none":
@@ -1024,6 +1065,13 @@ def maybe_compile_magi2_transformer(
             resolved.aot,
             dynamic,
         )
+        whole_block = _build_offloaded_layer_slice(
+            list(transformer.block.layers),
+            resolved,
+            permute_io=True,
+            enable_cpu_offload=False,
+            dynamic=dynamic,
+        )
         _wrap_pre_adapter_region(transformer.pre_adapter, resolved, dynamic=dynamic)
         _wrap_post_adapter_region(transformer.post_adapter, resolved, dynamic=dynamic)
         for module in transformer.block.modules():
@@ -1032,27 +1080,21 @@ def maybe_compile_magi2_transformer(
                 prepare_fn()
         for layer in transformer.block.layers:
             install_layer_boundary_ops(layer, pass_moe_weights=False)
-        whole_block = _build_offloaded_layer_slice(
-            list(transformer.block.layers),
-            resolved,
-            permute_io=True,
-            enable_cpu_offload=False,
-            dynamic=dynamic,
-        )
         object.__setattr__(transformer.block, "_magi2_whole_block", whole_block)
         transformer.block.forward = whole_block.forward  # type: ignore[method-assign]
-        return True
-
-    logger.info(
-        "Compiling MAGI-2 Preview regions with MagiCompiler (cudagraph_mode=%s, aot=%s, dynamic=%s).",
-        resolved.cudagraph_mode,
-        resolved.aot,
-        dynamic,
-    )
-    _wrap_pre_adapter_region(transformer.pre_adapter, resolved, dynamic=dynamic)
-    _wrap_post_adapter_region(transformer.post_adapter, resolved, dynamic=dynamic)
-    for layer_index, layer in enumerate(transformer.block.layers):
-        _compile_layer_regions(layer, layer_index, resolved, dynamic=dynamic)
+    else:
+        logger.info(
+            "Compiling MAGI-2 Preview regions with MagiCompiler (cudagraph_mode=%s, aot=%s, dynamic=%s).",
+            resolved.cudagraph_mode,
+            resolved.aot,
+            dynamic,
+        )
+        _wrap_pre_adapter_region(transformer.pre_adapter, resolved, dynamic=dynamic)
+        _wrap_post_adapter_region(transformer.post_adapter, resolved, dynamic=dynamic)
+        for layer_index, layer in enumerate(transformer.block.layers):
+            _compile_layer_regions(layer, layer_index, resolved, dynamic=dynamic)
+    if resolved.cudagraph_mode != "NONE":
+        _scope_block_graphs(transformer.block)
     return True
 
 
@@ -1063,6 +1105,7 @@ __all__ = [
     "Magi2CompilerSettings",
     "ensure_magi2_compiler_available",
     "install_magi2_preload_cpu_guard",
+    "invalidate_magi2_graphs",
     "is_magi2_cpu_offload_enabled",
     "is_magi2_whole_block_enabled",
     "maybe_compile_magi2_transformer",

@@ -67,6 +67,7 @@ from .configuration_magi2 import (
 from .magi_compile_integration import (
     ensure_magi2_compiler_available,
     install_magi2_preload_cpu_guard,
+    invalidate_magi2_graphs,
     is_magi2_whole_block_enabled,
     maybe_compile_magi2_transformer,
     resolve_magi2_compiler_settings,
@@ -817,15 +818,18 @@ class Magi2Pipeline(
         the qualified devices.  Layerwise offloading already keeps the DiT on
         the host; otherwise stage the output rank's shard to CPU for the two
         prompt encodes and restore it before any model collective begins.
+        Captured collectives must be recaptured on every rank after staging.
         """
 
-        stage_transformer = (
-            self._is_output_rank
-            and not self._transformer_is_layerwise_offloaded
+        stages_output_shard = (
+            not self._transformer_is_layerwise_offloaded
             and not getattr(self, "_transformer_is_hsdp", False)
             and not getattr(self, "_transformer_is_magi_offloaded", False)
             and self._text_encoder_tp == 1
         )
+        if stages_output_shard:
+            invalidate_magi2_graphs(self.transformer)
+        stage_transformer = self._is_output_rank and stages_output_shard
         if stage_transformer:
             self.transformer.to("cpu")
             torch.accelerator.empty_cache()
