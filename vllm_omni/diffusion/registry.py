@@ -739,9 +739,9 @@ def initialize_model(
             od_config.vae_use_tiling = True
 
         vae = distributed_vae if distributed_vae is not None else getattr(model, "vae", None)
-        if hasattr(vae, "use_slicing"):
+        if vae is not None and hasattr(vae, "use_slicing"):
             vae.use_slicing = od_config.vae_use_slicing
-        if hasattr(vae, "use_tiling"):
+        if vae is not None and hasattr(vae, "use_tiling"):
             vae.use_tiling = od_config.vae_use_tiling
 
         from vllm_omni.diffusion.distributed.autoencoders.autoencoder_kl_wan import DistributedAutoencoderKLWan
