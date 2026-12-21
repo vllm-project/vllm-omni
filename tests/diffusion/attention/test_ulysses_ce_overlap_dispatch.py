@@ -158,7 +158,8 @@ def _verifying_layer(monkeypatch, *, match=True, fail=None):
         calls.append("overlap")
         if fail == "overlap":
             raise RuntimeError("overlap failed")
-        return reference.clone() if match else reference + 1
+        matches = match(m) if callable(match) else match
+        return reference.clone() if matches else reference + 1
 
     def standard(q, k, v, m):
         # The reference run re-enters the dispatch; the pending verdict sends it down the standard exchange.
@@ -189,12 +190,22 @@ def test_overlap_is_verified_once_then_reused(monkeypatch, match):
         assert second is None and calls == []
 
 
-@pytest.mark.parametrize("match", [True, False])
-def test_verdict_is_keyed_by_valid_kv_length(monkeypatch, match):
-    _, call, calls, _, _ = _verifying_layer(monkeypatch, match=match)
-    for length, expected_checks in [(13, 1), (15, 2), (13, 2), (15, 2)]:
-        call(AttentionMetadata(extra={"valid_kv_length": length}))
-        assert calls.count("all_reduce") == expected_checks
+def test_verdict_is_keyed_by_valid_kv_length(monkeypatch):
+    _, call, calls, reference, _ = _verifying_layer(monkeypatch, match=lambda meta: meta.extra["valid_kv_length"] == 13)
+
+    def run(length):
+        return call(AttentionMetadata(extra={"valid_kv_length": length}))
+
+    assert run(13) is reference
+    assert run(15) is reference
+    assert calls.count("all_reduce") == 2
+
+    verified = len(calls)
+    assert run(13) is not None
+    assert calls[verified:] == ["overlap"]
+    assert run(15) is None
+    assert calls[verified:] == ["overlap"]
+    assert calls.count("all_reduce") == 2
 
 
 def test_verdict_is_keyed_by_ordered_chunk_sizes(monkeypatch):
