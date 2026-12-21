@@ -49,7 +49,8 @@ from vllm_omni.model_executor.models.chatterbox.conditioning import VoiceConditi
 from vllm_omni.model_executor.models.chatterbox.pipeline import CHATTERBOX_TURBO_PIPELINE
 from vllm_omni.transformers_utils.configs.chatterbox import ChatterboxConfig
 
-pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
+# The real reference encoders share the CI host's CPU cores with other xdist workers.
+pytestmark = [pytest.mark.core_model, pytest.mark.cpu, pytest.mark.usefixtures("single_threaded_cpu")]
 
 BUILTIN = {
     "t3": {"cond_prompt_speech_tokens": torch.tensor([[1, 2, 3]]), "speaker_emb": torch.ones(1, 256)},
@@ -409,7 +410,9 @@ async def test_a_whole_admission_of_references_is_encoded_together_and_cached(
 
     lengths = [voice.prompt_token.shape[1] for voice in voices]
     assert lengths == list(range(lengths[0], lengths[0] + ADMISSION))
-    assert encoded == [encoded[0], ADMISSION - encoded[0]]
+    # The worker thread takes whatever is pending when it starts; under load that
+    # can already be the whole admission, leaving nothing for a second batch.
+    assert encoded == ([ADMISSION] if encoded[0] == ADMISSION else [encoded[0], ADMISSION - encoded[0]])
     assert batches.most_active == 1
     # Served from the speaker cache: the same tensors, and no further encoder batch.
     assert all(left.prompt_feat is right.prompt_feat for left, right in zip(voices, cached, strict=True))

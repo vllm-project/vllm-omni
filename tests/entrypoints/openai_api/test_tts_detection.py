@@ -122,6 +122,7 @@ def _legacy_detect(model_stage, model_arch):
 # ``test_pipeline_stage_list_is_complete`` enforces the adapter half.
 _PIPELINE_STAGES = [
     "AR",
+    "ace_music_flash_ar",
     "ar",
     "asr",
     "audex_code2wav",
@@ -165,9 +166,11 @@ _PIPELINE_STAGES = [
     "lfm3_code2wav",
     "lfm3_temporal",
     "llm",
+    "mimi",
     "minimax_music3_ar",
     "ming_tts",
     "ming3_tts",
+    "miso_tts",
     "moss_tts",
     "moss_tts_codec",
     "moss_tts_local",
