@@ -7,7 +7,10 @@ Single-stage AR TTS on a vLLM-native Qwen3.5 backbone. Each step samples one
 side-channel. Generation ends on a learned binary stop head, not an EOS token.
 The NeMo NanoCodec decodes committed frames to a waveform outside vLLM.
 
-Zero-shot only, and ``enforce_eager``; CUDA graph is a perf follow-up.
+Zero-shot only. CUDA graphs: ``forward`` runs the backbone alone, so Model
+Runner V2 captures it as a FULL decode CUDA graph; the 32-head sampling and
+per-request bookkeeping live in ``postprocess``, which the runner calls
+eagerly per request every step — including after a FULL graph replay.
 """
 
 from __future__ import annotations
@@ -91,7 +94,12 @@ class GepardTalkerForConditionalGeneration(nn.Module):
 
     have_multimodal_outputs = True
     has_preprocess = True
-    has_postprocess = False
+    has_postprocess = True
+    # forward() returns the backbone hidden states and nothing else: the audio
+    # payload is built from the live batch in make_omni_output(), so Model
+    # Runner V2 may capture forward() as a FULL CUDA graph and replay it
+    # without re-running any Python.
+    mrv2_forward_returns_tensor = True
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__()
@@ -421,58 +429,73 @@ class GepardTalkerForConditionalGeneration(nn.Module):
     ) -> torch.Tensor | OmniOutput:
         # positions is plain 1D: Gepard uses default RoPE, not mRoPE. input_ids
         # passes through only when no embeds were spliced (the profile run).
-        hidden = self.model(
+        # Deliberately the backbone and nothing else: host syncs and Python
+        # bookkeeping are illegal inside a FULL CUDA graph capture; see the
+        # postprocess docstring.
+        return self.model(
             input_ids=input_ids if inputs_embeds is None else None,
             positions=positions,
             intermediate_tensors=intermediate_tensors,
             inputs_embeds=inputs_embeds,
         )
-        # Empty _pending_requests means the engine-init profile run: skip.
-        if self._pending_requests:
-            # One sampling row per request: the last scheduled position of its
-            # span. Same row set compute_logits sees at logits_indices.
-            ends, generators, offset = [], [], 0
-            for req_id, span, _samples_frame, _is_last in self._pending_requests:
-                offset += span
-                ends.append(offset - 1)
-                state = self._active_states.get(req_id)
-                generators.append(state.generator if state is not None else None)
-            rows = hidden[torch.tensor(ends, device=hidden.device)]
-            head0, heads_1_31, want_stop = self._sample_frame(rows, generators)
-            frame_embeds = self._audio_frame_embed(head0, heads_1_31)
-            head0_l = head0.tolist()
-            stop_l = want_stop.tolist()
-            for i, (req_id, _span, samples_frame, is_last_token) in enumerate(self._pending_requests):
-                if not samples_frame:
-                    # Partial prefill chunk: vLLM discards this row's token.
-                    self._results_queue.append((req_id, -1, False))
-                    continue
-                state = self._get_or_create_state(req_id)
-                if state.is_stopping:
-                    # Async scheduling runs one more step after a stop token —
-                    # only the max_tokens finish is guarded against it. This
-                    # step's output is discarded, so a frame committed here
-                    # would be stranded and reported as lost audio.
-                    self._results_queue.append((req_id, int(head0_l[i]), True))
-                    continue
-                # Stop may only fire past the first audio frame, so the
-                # prefill-sampled frame and the one after it always commit.
-                do_stop = bool(stop_l[i]) and state.past_first_step
-                if do_stop:
-                    state.is_stopping = True
-                else:
-                    state.frames.append(torch.cat([head0[i : i + 1], heads_1_31[i]]))
-                    state.frame_count += 1
-                    state.curr_embed_for_next = frame_embeds[i]
-                    state.past_first_step = True
-                self._results_queue.append((req_id, int(head0_l[i]), do_stop))
-                # Both ways a request ends have to flush here: this is the last
-                # step on which it is still in the output batch, and a payload
-                # queued after it is dropped by routing.
-                self._emit_audio(state, is_final=do_stop or is_last_token)
-            self._pending_requests.clear()
+
+    def postprocess(self, hidden_states: torch.Tensor, **kwargs: Any):
+        """Sample this request's frame and run its bookkeeping.
+
+        The runner calls this once per request after forward (or FULL graph
+        replay), so the CPU-side reads stay out of the captured region while
+        still running every step. ``hidden_states`` is the request's scheduled
+        token span; its last row is the one whose frame is sampled.
+        """
+        req_id = kwargs.get("req_id")
+        if req_id is None:
+            # A missing id would silently route one request's bookkeeping into
+            # another's state, so fail fast instead of guessing.
+            raise KeyError(
+                "gepard postprocess requires 'req_id' in hook kwargs; "
+                f"got keys {sorted(kwargs)}"
+            )
+        req_id = str(req_id)
+        pending = next(
+            (entry for entry in self._pending_requests if entry[0] == req_id),
+            None,
+        )
+        if pending is not None:
+            self._pending_requests.remove(pending)
+        _req_id, _span, samples_frame, is_last_token = pending if pending is not None else (req_id, 1, False, False)
+
+        state = self._get_or_create_state(req_id)
+        if samples_frame:
+            row = hidden_states[-1:]
+            head0, heads_1_31, want_stop = self._sample_frame(row, [state.generator])
+            frame_embed = self._audio_frame_embed(head0, heads_1_31)
+            head0_val = int(head0[0])
+            do_stop = bool(want_stop[0]) and state.past_first_step
+            if state.is_stopping:
+                # Async scheduling runs one more step after a stop token —
+                # only the max_tokens finish is guarded against it. This
+                # step's output is discarded, so a frame committed here
+                # would be stranded and reported as lost audio. Queue the
+                # stop defensively, as the pre-graph forward did.
+                do_stop = True
+            elif do_stop:
+                state.is_stopping = True
+            else:
+                state.frames.append(torch.cat([head0[0:1], heads_1_31[0]]))
+                state.frame_count += 1
+                state.curr_embed_for_next = frame_embed
+                state.past_first_step = True
+            # Both ways a request ends have to flush here: this is the last
+            # step on which it is still in the output batch, and a payload
+            # queued after it is dropped by routing.
+            self._emit_audio(state, is_final=do_stop or is_last_token)
+        else:
+            # Partial prefill chunk: vLLM discards this row's token.
+            head0_val = -1
+            do_stop = False
+        self._results_queue.append((req_id, head0_val, do_stop))
         self._flush_deferred_cleanup()
-        return hidden
+        return None
 
     def compute_logits(self, hidden_states: torch.Tensor | OmniOutput, sampling_metadata: Any = None):
         # Vocab-wide logits carrying head0, or STOP for a stopped row. Requires

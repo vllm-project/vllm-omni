@@ -717,7 +717,7 @@ python examples/offline_inference/text_to_speech/qwen3_tts/end2end.py \
 
 ## Gepard-1.0
 
-Single-stage native AR TTS at 22.05 kHz. Pipeline: `Qwen3.5 backbone → 32 FSQ codebook heads (one frame/step) → NeMo NanoCodec`. Backbone runs under vLLM paged attention; the 32-head sampling + learned embedding feedback ride the native-AR runner hooks. `enforce_eager` (CUDA graph is a perf follow-up).
+Single-stage native AR TTS at 22.05 kHz. Pipeline: `Qwen3.5 backbone → 32 FSQ codebook heads (one frame/step) → NeMo NanoCodec`. Backbone runs under vLLM paged attention; the 32-head sampling + learned embedding feedback ride the native-AR runner hooks. CUDA graphs are on by default: the talker's `forward` runs the backbone alone and is captured as a FULL decode graph under Model Runner V2, while the 32-head sampling and per-request bookkeeping run in `postprocess` (see `gepard_talker.py`).
 
 ### Prerequisites
 
