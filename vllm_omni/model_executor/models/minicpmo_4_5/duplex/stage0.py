@@ -377,8 +377,7 @@ class MiniCPMO45Stage0DuplexRuntime:
         if (
             colocated_npu_duplex
             or early_cpu_preprocessing
-            or getattr(self.thinker, "uses_encoder_worker", False) is True
-            or getattr(self.thinker, "uses_encoder_stream", False) is True
+            or getattr(self.thinker, "uses_encoder_engine", False) is True
         ):
             total_workers = _vision_cpu_budget()
             self._vision_prefetch_workers = total_workers // 2 if total_workers >= 4 else 0

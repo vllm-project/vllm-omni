@@ -201,7 +201,7 @@ command starts and stops both engines along with Talker and Code2Wav.
 ```bash
 CUDA_VISIBLE_DEVICES=0 vllm serve openbmb/MiniCPM-o-4_5 --omni --trust-remote-code \
   --deploy-config vllm_omni/deploy/minicpmo_4_5.yaml --port 8091 \
-  --stage-overrides '{"0":{"additional_config":{"duplex_encoder_config":{"max_num_seqs":8,"max_num_batched_tokens":8192,"gpu_memory_utilization":0.15}}}}'
+  --stage-overrides '{"0":{"additional_config":{"duplex_encoder_config":{"max_num_seqs":1,"max_num_batched_tokens":16384,"gpu_memory_utilization":0.15}}}}'
 ```
 
 Use `"duplex_encoder_config": {}` for the encoder defaults. Omit the key
@@ -219,50 +219,21 @@ admission and PD scheduling. Both engines use TP1 and the same model,
 revision, dtype and CUDA device. By default, each of the scheduled and
 background vision channels can use one 16 MiB CUDA IPC buffer. CUDA events
 order the GPU copies. An unavailable channel or oversized output falls back
-to the host-backed EC connector under `/dev/shm`. Vision can run ahead of
-prefill. Streaming audio stays ordered and PD waits for the corresponding
-reply before building the language input.
-
-Restart the service to change these settings or recover
-from an encoder process failure. Keep `duplex_encoder_endpoints` and
-`duplex_encoder_instance` unset in this mode.
-
-### Other single-GPU options
-
-For the following options, append one override to the original quick start
-command. Both require a single-rank CUDA Thinker.
-
-To run audio and vision in a child process on the Thinker's GPU, use
-
-```bash
---stage-overrides '{"0":{"hf_overrides":{"duplex_encoder_instance":true}}}'
-```
-
-The child requires a standard Hugging Face safetensors checkpoint loaded
-with `auto` or `safetensors`. Unsupported configurations keep the encoders in
-the Thinker. The child shares Stage 0's device and session limit. It has no
-separate stage ID or independent parallelism settings.
-
-Scheduled work and speculative vision each use up to 16 MiB of CUDA IPC
-memory. Allow space in `/dev/shm` for embedding batches if IPC memory or
-events are unavailable or a batch exceeds its slot. If the worker cannot create a
-directory there, it uses the system temporary directory.
-
-To keep both encoders in the Thinker and prefetch packed vision on a
-dedicated CUDA stream, use
-
-```bash
---stage-overrides '{"0":{"hf_overrides":{"duplex_encoder_instance":"stream"}}}'
-```
-
-The stream mode disables vision graph capture and keeps audio in scheduled
-order. Restart the deployment to change weights in either opt-in mode.
-Omit the override or set it to `false` to restore the default.
+to the host-backed EC connector under `/dev/shm` (or the system temporary
+directory if `/dev/shm` is unavailable). Vision can run ahead of prefill,
+and managed single-rank PD can pipeline the next complete streaming audio
+unit per session while deferring admission for up to 40 ms when other PD
+requests are running. Streaming audio stays ordered and PD joins any
+in-flight work before building the language input.
 
 The default CUDA deployment sets `cuda_mps: true`. The stage launcher tries
 to start a private NVIDIA MPS daemon for colocated stages and continues
 without MPS if it is unavailable. Check the startup log for
 `Started private MPS` to verify that the daemon started.
+
+Restart the service to change these settings, reload weights, or recover
+from an encoder process failure. Keep `duplex_encoder_endpoints` unset in
+this mode.
 
 ### Run independent MiniCPM-o encoder engines
 
@@ -290,14 +261,13 @@ E uses one CUDA GPU per process. Set its `--max-num-seqs`,
 These limits govern encoder work. The deployment's duplex session limit
 still governs admission. To add a replica, launch another E with its own
 device and socket and add that absolute socket path to the list. Use the
-same model, revision and dtype on both sides. Leave `duplex_encoder_instance`
-unset. Restart the service and its encoders together when changing weights
-or the endpoint list. If E goes down, restore it at the same socket path
-and reopen affected audio sessions. Remove a stale socket file only after
-confirming the old E process has stopped. The PD worker reconnects on the
-next request. A failed connection loses its audio history. Other connections
-stay open. A scheduled batch containing a failed audio request must be
-resubmitted as new sessions.
+same model, revision and dtype on both sides. Restart the service and its
+encoders together when changing weights or the endpoint list. If E goes
+down, restore it at the same socket path and reopen affected audio
+sessions. Remove a stale socket file only after confirming the old E
+process has stopped. The PD worker reconnects on the next request. A
+failed connection loses its audio history, while sessions owned by other
+healthy replicas continue unaffected.
 
 This mode uses vLLM's `ECExampleConnector` on a single host. The default
 cache root is `/dev/shm`. To use another shared directory, pass E

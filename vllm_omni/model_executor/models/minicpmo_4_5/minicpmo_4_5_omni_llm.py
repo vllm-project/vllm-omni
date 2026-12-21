@@ -56,8 +56,6 @@ from transformers.modeling_utils import PreTrainedModel
 from transformers.models.qwen2.configuration_qwen2 import Qwen2Config
 from transformers.models.whisper.modeling_whisper import ACT2FN, WhisperAttention, WhisperConfig, WhisperEncoder
 from transformers.utils import (
-    SAFE_WEIGHTS_INDEX_NAME,
-    SAFE_WEIGHTS_NAME,
     TensorType,
     add_start_docstrings,
     add_start_docstrings_to_model_forward,
@@ -115,7 +113,6 @@ from vllm.multimodal.processing import (
     PromptUpdateDetails,
 )
 from vllm.sequence import IntermediateTensors
-from vllm.transformers_utils.repo_utils import file_or_path_exists
 
 from vllm_omni.model_executor.models.minicpmo_4_5.config import (
     DEFAULT_VISION_BATCH_SIZE,
@@ -3361,8 +3358,8 @@ class MiniCPMO45OmniLLMForConditionalGeneration(
     """
 
     def validate_weight_reload(self) -> None:
-        if self.uses_encoder_worker or getattr(self, "uses_encoder_stream", False) is True:
-            raise RuntimeError("MiniCPM-o with a separate encoder or stream requires a restart to reload weights")
+        if self.uses_encoder_engine:
+            raise RuntimeError("MiniCPM-o with a separate encoder requires a restart to reload weights")
 
     @classmethod
     def get_placeholder_str(cls, modality: str, i: int) -> str | None:
@@ -3403,35 +3400,13 @@ class MiniCPMO45OmniLLMForConditionalGeneration(
                 raise ValueError("duplex_encoder_endpoints requires distinct absolute Unix socket paths")
         self.encoder_endpoints = tuple(endpoints or ())
         self.uses_encoder_engine = self.encoder_config is not None or bool(self.encoder_endpoints)
-        if self.uses_encoder_engine:
-            if (
-                encoder_only
-                or getattr(model_config, "session_mode", "turn") != "duplex"
-                or not current_omni_platform.is_cuda()
-            ):
-                raise ValueError("An independent encoder engine requires a CUDA duplex Thinker")
-            if getattr(config, "duplex_encoder_instance", False):
-                raise ValueError("Choose either an independent encoder engine or duplex_encoder_instance")
-        consumer = self.uses_encoder_engine or (
-            getattr(config, "duplex_encoder_instance", False) is True
-            and not encoder_only
-            and getattr(model_config, "session_mode", "turn") == "duplex"
-            and current_omni_platform.is_cuda()
-            and vllm_config.parallel_config.tensor_parallel_size == 1
-            and vllm_config.load_config.load_format in ("auto", "safetensors")
-            and any(
-                file_or_path_exists(model_config.model, filename, model_config.revision)
-                for filename in (SAFE_WEIGHTS_INDEX_NAME, SAFE_WEIGHTS_NAME)
-            )
-        )
-        self.uses_encoder_worker = consumer
-        self.uses_encoder_stream = (
-            getattr(config, "duplex_encoder_instance", False) == "stream"
-            and not encoder_only
-            and getattr(model_config, "session_mode", "turn") == "duplex"
-            and current_omni_platform.is_cuda()
-            and vllm_config.parallel_config.tensor_parallel_size == 1
-        )
+        if self.uses_encoder_engine and (
+            encoder_only
+            or getattr(model_config, "session_mode", "turn") != "duplex"
+            or not current_omni_platform.is_cuda()
+        ):
+            raise ValueError("An independent encoder engine requires a CUDA duplex Thinker")
+        consumer = self.uses_encoder_engine
         self.config = config
         self._duplex_max_sessions = int(getattr(vllm_config.model_config, "duplex_max_sessions", 1) or 1)
         self._enforce_eager = bool(vllm_config.model_config.enforce_eager)
@@ -3510,8 +3485,6 @@ class MiniCPMO45OmniLLMForConditionalGeneration(
         if self.vpm is not None:
             self.vpm.fused_layers = bool(getattr(config, "vision_fused_layers", False))
         self.vision_packed_encode, self.vision_cuda_graph = _vision_encode_paths(config, encoder_graphs=encoder_graphs)
-        if self.uses_encoder_stream:
-            self.vision_packed_encode, self.vision_cuda_graph = True, False
         self._vision_graph_encoder: VisionGraphEncoder | None = None
 
         # Initialize audio encoder (APM) and audio projection
@@ -4289,7 +4262,7 @@ class MiniCPMO45OmniLLMForConditionalGeneration(
             loaded_weights.update("resampler." + k for k, _ in clean)
 
         # --- 语言模型 (strip "llm." → "model.*" / "lm_head.*") ---
-        if language_model_weights:
+        if self.llm is not None and language_model_weights:
             stripped = [(k.replace("llm.", "", 1), v) for k, v in language_model_weights]
             lm_loaded = self.llm.load_weights(stripped)
             loaded_weights.update("llm." + k for k in lm_loaded)

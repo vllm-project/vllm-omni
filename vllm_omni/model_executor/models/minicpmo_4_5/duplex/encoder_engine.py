@@ -11,18 +11,20 @@ import shutil
 import signal
 import socket
 import socketserver
-import tempfile
 import threading
 from collections.abc import Sequence
 from concurrent.futures import Future
 from contextlib import ExitStack
 from dataclasses import dataclass, field
 from pathlib import Path
+from types import SimpleNamespace
 from typing import cast
 from uuid import uuid4
 
 import torch
 from safetensors import SafetensorError
+from torch.utils._pytree import tree_map_only
+from transformers import BatchFeature
 from vllm import SamplingParams
 from vllm.config import ECTransferConfig
 from vllm.distributed.ec_transfer import get_ec_transfer
@@ -44,19 +46,55 @@ from vllm_omni.engine.arg_utils import OmniEngineArgs
 
 from ..config import patch_minicpmo_remote_config
 from ..minicpmo_4_5_omni_llm import MiniCPMO45OmniLLMForConditionalGeneration
-from .encoder_instance import (
+from .encoder_transport import (
     _DEFAULT_ENCODER_TOKEN_BUDGET,
     _audio_rows,
     _check_socket_directory,
+    _ec_temp_dir,
     _IpcSlot,
     _mapped_vision_inputs,
-    _ProducerRuntime,
-    _publish,
+    _pack_embeddings,
     _receive,
     _send,
 )
+from .stage0 import MiniCPMO45Stage0DuplexRuntime, _MiniCPMO45AudioEncodeRequest
 
 logger = init_logger(__name__)
+
+
+class _ProducerRuntime(MiniCPMO45Stage0DuplexRuntime):
+    def _token_embedding_dtype(self):
+        return next(self.thinker.parameters()).dtype
+
+    def dispatch(self, operation, payload):
+        if operation == "audio":
+            created = set()
+            for session_id, idx, _ in payload:
+                if session_id is None:
+                    continue
+                if idx == 0:
+                    created.add(session_id)
+                elif session_id not in self.sessions and session_id not in created:
+                    raise KeyError(session_id)
+            requests = []
+            for session_id, idx, features in payload:
+                state = None
+                if session_id is not None:
+                    if idx == 0:
+                        self.sessions[session_id] = SimpleNamespace(audio_past_key_values=None)
+                    state = self.sessions[session_id]
+                feature = BatchFeature(features)
+                feature.chunk_idx = idx
+                requests.append(_MiniCPMO45AudioEncodeRequest(feature, state))
+            return self._stage_audio_embeddings_batch(requests)
+        if operation == "vision":
+            return self._encode_processed_vision_batch(payload)
+        if operation == "reference":
+            return self._stage_ref_audio_embeddings(payload)
+        if operation == "multimodal":
+            inputs = tree_map_only(torch.Tensor, lambda t: t.to(self.device), payload)
+            return self.thinker.get_multimodal_embeddings(**inputs)
+        raise ValueError(f"Unknown duplex encoder operation {operation!r}")
 
 
 @dataclass
@@ -127,7 +165,7 @@ class MiniCPMOIPCConnector(ECExampleConnector):
             # abort the entire engine step, including unrelated publications.
             try:
                 super().save_caches(encoder_cache, mm_hash, **kwargs)
-            except (OSError, SafetensorError, torch.OutOfMemoryError) as exc:
+            except (OSError, SafetensorError, RuntimeError) as exc:
                 work.error = f"Failed to publish MiniCPM-o encoder embeddings: {exc}"
             return
         buffer[: packed.nbytes].view(packed.dtype).view_as(packed).copy_(packed)
@@ -168,7 +206,8 @@ class MiniCPMODuplexEncoder(MiniCPMO45OmniLLMForConditionalGeneration):
             if work.operation == "audio":
                 owners = {sid for sid, _, _ in work.payload}
                 compatible = (
-                    None not in owners
+                    self.runtime.batches_audio_encoder()
+                    and None not in owners
                     and len(owners) == len(work.payload)
                     and all(idx == 0 or sid in self.runtime.sessions for sid, idx, _ in work.payload)
                 )
@@ -211,7 +250,7 @@ class MiniCPMODuplexEncoder(MiniCPMO45OmniLLMForConditionalGeneration):
         try:
             if output is None:
                 output = self.runtime.dispatch(work.operation, work.payload)
-            packed, layout, rows = _publish(None, output)
+            packed, layout, rows = _pack_embeddings(output)
             work.descriptor = (work.key if packed is not None else None, layout, rows)
             if packed is not None:
                 return packed
@@ -232,7 +271,7 @@ def _create_engine(args, transfer: ECTransferConfig) -> EngineCore:
         model_arch="MiniCPMODuplexEncoder",
         model_stage="llm",
         session_mode="duplex",
-        duplex_max_sessions=args.max_num_seqs,
+        duplex_max_sessions=max(args.max_num_seqs, 16),
         trust_remote_code=args.trust_remote_code,
         dtype=args.dtype,
         worker_cls="auto",
@@ -425,9 +464,9 @@ def main() -> None:
     ipc = args.control_fd is not None and args.ec_transfer_config is None
     transfer.ec_connector = "MiniCPMOIPCConnector"
     transfer.ec_connector_module_path = f"{__package__}.encoder_engine"
-    root = transfer.ec_connector_extra_config.get("shared_storage_path", "/dev/shm")
+    root = transfer.ec_connector_extra_config.get("shared_storage_path")
     with ExitStack() as resources:
-        directory = resources.enter_context(tempfile.TemporaryDirectory(prefix="minicpmo-ec-", dir=root))
+        directory = resources.enter_context(_ec_temp_dir(root))
         owner = None
         if args.control_fd is not None:
             owner = resources.enter_context(socket.socket(fileno=args.control_fd))

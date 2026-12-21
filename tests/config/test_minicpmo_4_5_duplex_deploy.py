@@ -58,8 +58,7 @@ def _resolve_stages(monkeypatch, platform: str, deploy_name: str = _DEPLOY):
 
 @pytest.mark.parametrize(
     "override",
-    [{"hf_overrides": {"duplex_encoder_instance": placement}} for placement in (False, True, "stream")]
-    + [
+    [
         {"additional_config": {"duplex_encoder_endpoints": ["/tmp/encoder/e.sock"]}},
         {"additional_config": {"duplex_encoder_config": {}}},
         {"additional_config": {"duplex_encoder_config": {"max_num_seqs": 8, "gpu_memory_utilization": 0.15}}},
@@ -87,14 +86,11 @@ def test_default_duplex_encoder_stage_override(monkeypatch, override) -> None:
     assert thinker["hf_overrides"] == {
         "vision_cuda_graph": True,
         "duplex_overlap_encoders": True,
-        **override.get("hf_overrides", {}),
     }
-    for key, expected in override.get("additional_config", {}).items():
+    for key, expected in override["additional_config"].items():
         assert thinker["additional_config"][key] == expected
         for stage in (talker, vocoder):
             assert key not in (stage.get("additional_config") or {})
-    assert "duplex_encoder_instance" not in talker["hf_overrides"]
-    assert "duplex_encoder_instance" not in (vocoder.get("hf_overrides") or {})
 
 
 @pytest.mark.parametrize("deploy_name", [_DEPLOY, "minicpmo_4_5_duplex_h200.yaml"])
