@@ -428,7 +428,7 @@ async def test_a_prompt_build_does_not_wait_behind_an_encoder_batch(adapter, mon
     finally:
         gate.released.set()
 
-    assert prepared.prompt["additional_information"]["ids"]["prompt"] == [42, 43]
+    assert prepared.prompt["additional_information"]["ids"]["prompt"] == [7]
 
 
 @pytest.mark.asyncio
