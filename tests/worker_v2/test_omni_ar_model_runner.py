@@ -1035,7 +1035,7 @@ def test_build_async_chunk_outputs_slices_padded_axis_and_splits_channels() -> N
 
 @pytest.mark.cpu
 def test_async_output_preserves_declared_client_side_channel(monkeypatch):
-    monkeypatch.setattr(torch.cuda, "set_stream", lambda _stream: None)
+    monkeypatch.setattr(torch.accelerator, "set_stream", lambda _stream: None)
     function_tokens = [torch.tensor([20]), torch.tensor([21])]
     acknowledgements = [torch.tensor([3]), torch.tensor([5])]
     fast_paths = [torch.tensor([1]), torch.tensor([0])]
