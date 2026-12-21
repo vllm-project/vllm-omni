@@ -16,6 +16,7 @@ from contextlib import ExitStack
 
 from openai import OpenAI
 
+from vllm_omni.utils.pcm_wave import open_streaming_wav
 from vllm_omni.utils.tracking_parser import TrackingArgumentParser
 
 # Reuse prompt builders / URL helpers from the shared online client.
@@ -141,7 +142,9 @@ def run_multimodal_generation(args, client: OpenAI) -> None:
                             if choice.index not in audio_files:
                                 request_id = getattr(chunk, "id", None)
                                 audio_file_path = make_audio_output_filename(request_id=request_id, index=count)
-                                audio_files[choice.index] = audio_stack.enter_context(open(audio_file_path, "wb"))
+                                audio_files[choice.index] = audio_stack.enter_context(
+                                    open_streaming_wav(audio_file_path)
+                                )
                                 print(f"\nAudio saved to {audio_file_path}")
                                 count += 1
                             audio_files[choice.index].write(audio_data)

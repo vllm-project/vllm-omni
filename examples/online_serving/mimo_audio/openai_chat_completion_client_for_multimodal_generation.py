@@ -17,6 +17,7 @@ import requests
 from openai import OpenAI
 from vllm.assets.audio import AudioAsset
 
+from vllm_omni.utils.pcm_wave import open_streaming_wav
 from vllm_omni.utils.tracking_parser import TrackingArgumentParser
 
 # Modify OpenAI's API key and API base to use vLLM's API server.
@@ -458,7 +459,7 @@ def run_multimodal_generation(args) -> None:
                             )
                             os.makedirs(audio_dir, exist_ok=True)
                             audio_file_path = f"{audio_dir}/audio_{request_id}_{choice.index}.wav"
-                            audio_files[audio_key] = audio_stack.enter_context(open(audio_file_path, "wb"))
+                            audio_files[audio_key] = audio_stack.enter_context(open_streaming_wav(audio_file_path))
                             print(
                                 f"\n[{elapsed:7.2f}s][req {request_id}_{chat_completion_id}] Audio saved to {audio_file_path}",
                                 file=sys.stderr,

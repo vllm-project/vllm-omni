@@ -60,8 +60,10 @@ per channel). The WAV header matches this metadata; stereo PCM16 samples are
 interleaved in frame order.
 
 Base64-decode each audio chunk and append its bytes, in arrival order, to one
-WAV file per choice in the request. Do not save each chunk as a separate WAV
-file: chunks after the first do not have a header. The
+WAV file per choice in the request. The streaming header uses `0xFFFFFFFF` for
+both unknown lengths. Before closing the file, replace the RIFF size with the
+file size minus 8 bytes and the `data` size with the PCM byte count so readers
+report the correct frame count. The
 [multimodal Chat client](https://github.com/vllm-project/vllm-omni/blob/main/examples/online_serving/openai_chat_completion_client_for_multimodal_generation.py)
 demonstrates this pattern.
 

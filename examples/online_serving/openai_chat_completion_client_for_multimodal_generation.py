@@ -4,12 +4,14 @@
 import base64
 import concurrent.futures
 import os
+from contextlib import ExitStack
 from typing import NamedTuple
 
 import requests
 from openai import OpenAI
 from vllm.assets.audio import AudioAsset
 
+from vllm_omni.utils.pcm_wave import open_streaming_wav
 from vllm_omni.utils.tracking_parser import TrackingArgumentParser
 
 
@@ -479,7 +481,7 @@ def run_multimodal_generation(args, client: OpenAI) -> None:
             # Each choice is one WAV stream: its first audio chunk contains
             # the header and later chunks contain PCM for the same file.
             audio_files = {}
-            try:
+            with ExitStack() as audio_stack:
                 for chunk in chat_completion:
                     for choice in chunk.choices:
                         if hasattr(choice, "delta"):
@@ -492,7 +494,9 @@ def run_multimodal_generation(args, client: OpenAI) -> None:
                             if choice.index not in audio_files:
                                 request_id = getattr(chunk, "id", None)
                                 audio_file_path = make_audio_output_filename(request_id=request_id, index=count)
-                                audio_files[choice.index] = open(audio_file_path, "wb")
+                                audio_files[choice.index] = audio_stack.enter_context(
+                                    open_streaming_wav(audio_file_path)
+                                )
                                 print(f"\nAudio saved to {audio_file_path}")
                                 count += 1
                             audio_files[choice.index].write(audio_data)
@@ -502,9 +506,6 @@ def run_multimodal_generation(args, client: OpenAI) -> None:
                                 printed_content = True
                                 print("\ncontent:", end="", flush=True)
                             print(content, end="", flush=True)
-            finally:
-                for audio_file in audio_files.values():
-                    audio_file.close()
 
 
 def parse_args():

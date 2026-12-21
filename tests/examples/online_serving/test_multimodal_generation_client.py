@@ -5,6 +5,7 @@
 import base64
 import importlib.util
 import sys
+import wave
 from dataclasses import dataclass
 from pathlib import Path
 from types import ModuleType
@@ -78,7 +79,7 @@ def test_multimodal_generation_forwards_explicit_sampling(mocker) -> None:
     assert request["temperature"] == 0
 
 
-@pytest.mark.parametrize("client_dir", ["minicpmo", "mimo_audio"])
+@pytest.mark.parametrize("client_dir", [pytest.param("", id="shared"), "minicpmo", "mimo_audio"])
 def test_streaming_clients_save_one_wav_per_request_and_choice(client_dir, tmp_path, monkeypatch, mocker) -> None:
     from vllm.entrypoints.generate.base.protocol import DeltaMessage
 
@@ -121,7 +122,7 @@ def test_streaming_clients_save_one_wav_per_request_and_choice(client_dir, tmp_p
             waveforms[index] = waveform
             sample_rate = 22050 + request_index * 1950
             header = create_wav_header(sample_rate, waveform.shape[1])
-            expected_files[header + waveform.astype("<i2").tobytes()] = (request_id, sample_rate, waveform)
+            expected_files[waveform.astype("<i2").tobytes()] = (request_id, sample_rate, waveform)
             chunks.append(event(index, base64.b64encode(header + waveform[:2].astype("<i2").tobytes()).decode()))
         # Reverse choice order for the next chunks and interleave text/empty audio.
         chunks.extend([event(1, ""), event(0, "more text", "text")])
@@ -140,8 +141,13 @@ def test_streaming_clients_save_one_wav_per_request_and_choice(client_dir, tmp_p
     files = list(tmp_path.rglob("*.wav"))
     assert len(files) == len(expected_files) == 4
     for path in files:
-        request_id, sample_rate, waveform = expected_files.pop(path.read_bytes())
+        raw = path.read_bytes()
+        request_id, sample_rate, waveform = expected_files.pop(raw[44:])
         assert request_id in str(path)
+        with wave.open(str(path), "rb") as wav:
+            assert wav.getnframes() == len(waveform)
+        assert int.from_bytes(raw[4:8], "little") == len(raw) - 8
+        assert int.from_bytes(raw[40:44], "little") == waveform.nbytes
         decoded, rate = soundfile.read(path, dtype="int16", always_2d=True)
         assert rate == sample_rate
         np.testing.assert_array_equal(decoded, waveform)
