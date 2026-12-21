@@ -69,8 +69,9 @@ reference in memory, checks the fixtures, and runs the opt-in ZMQ test explicitl
 
 Pull requests touching the Rust workspace or its workflow run pinned replay
 and the native checks. Changes confined to the monitored Python engine paths
-run the native checks without fetching a historical checkout. Matching pushes
-to `main` and manual runs still execute the full suite.
+run `scripts/check.sh --head-only` and the native checks. They compare current
+Python decisions against the fixtures and Rust without fetching a historical
+checkout. Matching pushes to `main` and manual runs execute the full suite.
 
 ## Compare decisions during execution
 

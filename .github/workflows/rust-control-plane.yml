@@ -48,12 +48,13 @@ jobs:
         run: |
           rustup component add clippy rustfmt
           python3 -m pip install -r tests/requirements.txt
-      - name: Replay Rust changes against the pinned reference
+      - name: Check current decisions and replay Rust changes against the pinned reference
         run: |
           if [[ "$GITHUB_EVENT_NAME" == pull_request ]] && git diff --quiet HEAD^1 HEAD -- . ../.github/workflows/rust-control-plane.yml; then
-            exit 0
+            scripts/check.sh --head-only
+          else
+            scripts/fetch-reference.sh "$RUNNER_TEMP/omni"
+            OMNI_SRC="$RUNNER_TEMP/omni" scripts/check.sh
           fi
-          scripts/fetch-reference.sh "$RUNNER_TEMP/omni"
-          OMNI_SRC="$RUNNER_TEMP/omni" scripts/check.sh
       - name: Check live scheduling decisions and wire bindings
         run: scripts/check-native.sh

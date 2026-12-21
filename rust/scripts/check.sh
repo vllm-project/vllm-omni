@@ -31,16 +31,18 @@ if [[ "${1:-}" == --offline ]]; then
     echo "Offline checks only. Reference regeneration and live ZMQ interoperability skipped."
     exit 0
 fi
-: "${OMNI_SRC:?Set OMNI_SRC to the pinned vllm-omni checkout or use --offline}"
-python3 tests/compat/gen_traces.py --check
-OMNI_COMPARE_HEAD=1 OMNI_SRC="$PWD/.." python3 tests/compat/gen_traces.py --check
-python3 tests/check_interleavings.py "$CARGO_TARGET_DIR/debug/omni-replay"
-OMNI_COMPAT_RUST=1 \
-OMNI_COMPAT_CODEC_CMD="\"$CARGO_TARGET_DIR/debug/examples/codec\"" \
-OMNI_COMPAT_REPLAY_CMD="\"$CARGO_TARGET_DIR/debug/omni-replay\"" \
-    python3 -m unittest discover -s tests/compat -v
-cargo test --locked -p omni-coordinator --features client --test python_interop -- --ignored --nocapture
-python3 tests/shadow/check_subscribers.py "$CARGO_TARGET_DIR/debug/examples/coord_subscriber"
 shadow_check=(python3 tests/shadow/check_differential.py "$CARGO_TARGET_DIR/debug/omni-shadow" "$CARGO_TARGET_DIR/debug/omni-replay")
-"${shadow_check[@]}"
+if [[ "${1:-}" != --head-only ]]; then
+    : "${OMNI_SRC:?Set OMNI_SRC to the pinned vllm-omni checkout or use --offline}"
+    python3 tests/compat/gen_traces.py --check
+    python3 tests/check_interleavings.py "$CARGO_TARGET_DIR/debug/omni-replay"
+    OMNI_COMPAT_RUST=1 \
+    OMNI_COMPAT_CODEC_CMD="\"$CARGO_TARGET_DIR/debug/examples/codec\"" \
+    OMNI_COMPAT_REPLAY_CMD="\"$CARGO_TARGET_DIR/debug/omni-replay\"" \
+        python3 -m unittest discover -s tests/compat -v
+    cargo test --locked -p omni-coordinator --features client --test python_interop -- --ignored --nocapture
+    python3 tests/shadow/check_subscribers.py "$CARGO_TARGET_DIR/debug/examples/coord_subscriber"
+    "${shadow_check[@]}"
+fi
+OMNI_COMPARE_HEAD=1 OMNI_SRC="$PWD/.." python3 tests/compat/gen_traces.py --check
 OMNI_COMPARE_HEAD=1 OMNI_SRC="$PWD/.." "${shadow_check[@]}"
