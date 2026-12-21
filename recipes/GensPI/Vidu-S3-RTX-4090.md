@@ -10,7 +10,7 @@ second RTX 4090 (`text_encoder_device="cuda:1"`).
 
 | Component | Tested version |
 | --- | --- |
-| GPUs | 2× NVIDIA GeForce RTX 4090 (`24,564 MiB` / `23.52 GiB` each, SM 8.9) |
+| GPUs | 2× NVIDIA GeForce RTX 4090 (`24,564 MiB` / `23.99 GiB` each, SM 8.9) |
 | NVIDIA driver | `595.112.07` |
 | Python / CUDA | `3.12.3` / `13.2` |
 | PyTorch / Triton | `2.14.0+cu132` / `3.8.0` |
@@ -42,9 +42,9 @@ second RTX 4090 (`text_encoder_device="cuda:1"`).
 >    export LD_LIBRARY_PATH="$(python3 -c 'import nvidia.cudnn, pathlib; print(pathlib.Path(next(iter(nvidia.cudnn.__path__))) / "lib")'):${LD_LIBRARY_PATH}"
 >    ```
 >
->    With that path prepended, all 41 CUDA tests in
->    `tests/diffusion/models/vidu_s3/test_kernels.py` and
->    `test_cuda_kernels.py` pass (38 NPU/SM90 tests skipped).
+>    With that path prepended, 41 tests passed and 38 were skipped (NPU/SM90)
+>    across `tests/diffusion/models/vidu_s3/test_kernels.py` and
+>    `test_cuda_kernels.py`.
 
 ## Prepare weights and sample inputs
 
@@ -177,7 +177,10 @@ def main() -> None:
             output = omni.generate(prompt, params, use_tqdm=False)
             elapsed_s = time.perf_counter() - t0
             peaks = poller.stop()
-            out_path = Path(f"{args.task}_{label}.mp4")
+            te_tag = args.te_device.replace(":", "")
+            out_path = Path(
+                f"{args.task}_te-{te_tag}_r{args.resolution}_c{args.conditioning_cache_size}_{label}.mp4"
+            )
             out_path.write_bytes(output[0].images[0])
             print(f"{label}: wall={elapsed_s:.2f}s nvml_peaks_mib={peaks} out={out_path}")
     finally:
@@ -195,13 +198,25 @@ export VIDU_S3_ROOT=/data/models/Vidu-S3
 export VIDU_S3_ASSETS=/data/models/Vidu-S3-assets
 export CUDA_VISIBLE_DEVICES=0,1 HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1
 python3 run_vidu_4090.py editing --te-device cuda:1 --num-frames 37 --resolution 512 --conditioning-cache-size 0 --num-runs 2
+python3 run_vidu_4090.py editing --te-device cuda:1 --num-frames 37 --resolution 512 --conditioning-cache-size 4 --num-runs 2
+python3 run_vidu_4090.py editing --te-device cuda:1 --num-frames 37 --resolution 768 --conditioning-cache-size 0 --num-runs 1
 python3 run_vidu_4090.py avatar  --te-device cuda:1 --num-frames 37 --resolution 512 --conditioning-cache-size 0 --num-runs 2
+```
+
+### Single RTX 4090 (text encoder on CPU)
+
+```bash
+export VIDU_S3_ROOT=/data/models/Vidu-S3
+export VIDU_S3_ASSETS=/data/models/Vidu-S3-assets
+export CUDA_VISIBLE_DEVICES=0 HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1
+python3 run_vidu_4090.py editing --te-device cpu --num-frames 37 --resolution 512 --conditioning-cache-size 0 --num-runs 2
+python3 run_vidu_4090.py avatar  --te-device cpu --num-frames 37 --resolution 512 --conditioning-cache-size 0 --num-runs 2
 ```
 
 ### Verify output streams
 
 ```bash
-for video in editing_warm_1.mp4 avatar_warm_1.mp4; do
+for video in editing_te-cuda1_r512_c0_warm_1.mp4 avatar_te-cuda1_r512_c0_warm_1.mp4; do
   ffprobe -v error -count_frames -show_entries \
     stream=codec_type,codec_name,width,height,avg_frame_rate,nb_read_frames,duration,sample_rate \
     -of json "$video"
@@ -225,7 +240,7 @@ resident together, every request reloads each stage once (two VAE loads).
 | `editing-mini` | `cuda:1` | `4` | `832×1248`, 37f, 24 fps | — | `22.82`† | `18.33` | `16,962 MiB` | `18,142 MiB` | `3.87×` |
 | `editing-mini` (768 probe) | `cuda:1` | `0` | `1248×1856`, 37f, 24 fps | — | `60.48`† | — | `22,642 MiB` | `18,232 MiB` | — |
 | `avatar-mini` | `cpu`* | `0` | `768×1376`, 37f + 48 kHz AAC | `31.32 s` | `142.91` | `80.43` | `22,242 MiB` | `1 MiB` | `1.00×` |
-| `avatar-mini` | `cuda:1` | `0` | `768×1376`, 37f + 48 kHz AAC | `20.12 s` | `32.94` | `24.26` | `22,242 MiB` | `18,550 MiB` | `3.31×` |
+| `avatar-mini` | `cuda:1` | `0` | `768×1376`, 37f + 48 kHz AAC | `20.12 s` | `32.94` | `24.26` | `22,242 MiB` | `18,550 MiB` | `3.32×` |
 
 \* Benchmark rows were measured with an equivalent `forward_static` CPU RoPE
 hook before commit `46b7c99d` landed; `editing-mini` `te=cpu` was re-verified
@@ -278,9 +293,28 @@ output.
 | `stage_model(vae)` (2nd) | `0.30 s` | `0.27 s` | `10.90 GB` | Reloaded for decode |
 | `mp4_encoder` (push / finish) | `0.23 / 0.72 s` | `0.25 / 0.70 s` | — | Video `1.541667 s`, audio `1.541000 s` |
 | `refine_to_mp4` (total) | `14.51 s` | `12.97 s` | `13.83 GB` | |
-| **Total (`request_done`)** | **`80.43 s`** | **`24.26 s`** | — | **`3.31×` speedup** |
+| **Total (`request_done`)** | **`80.43 s`** | **`24.26 s`** | — | **`3.32×` speedup** |
 
 ## Output parity (pre-encoder RGB24 frames)
+
+`run_vidu_4090.py` reproduces end-to-end latency and per-GPU NVML peak memory.
+The stage-by-stage timings above and the parity metrics below were captured
+with an external `sitecustomize.py` hook wrapping `ViduS3Pipeline` stage
+methods (with CUDA sync) and `ChunkedMP4Encoder.push` to hash/dump raw RGB24
+`[T, H, W, 3]` frames before H.264 encoding. To compare two decoded MP4s
+without the hook, extract raw RGB24 frames with `ffmpeg` and compute MSE/PSNR:
+
+```bash
+ffmpeg -i editing_te-cpu_r512_c0_warm_1.mp4 -f rawvideo -pix_fmt rgb24 a.rgb24
+ffmpeg -i editing_te-cuda1_r512_c0_warm_1.mp4 -f rawvideo -pix_fmt rgb24 b.rgb24
+python3 -c "
+import math, numpy as np
+a = np.fromfile('a.rgb24', np.uint8).astype(np.float64)
+b = np.fromfile('b.rgb24', np.uint8).astype(np.float64)
+mse = float(np.mean((a - b) ** 2))
+print('PSNR:', float('inf') if mse == 0 else 10 * math.log10(255.0**2 / mse), 'dB')
+"
+```
 
 Within each placement (`te=cpu` or `te=cuda:1`), repeated runs (`req_0` vs
 `req_1`) are bit-identical. Moving T5Gemma-9B between CPU and `cuda:1`
