@@ -68,8 +68,8 @@ also limits prompts to eight images. Evicted audio can cause its whole group to
 leave model input when no text view is available. These transformations affect
 only the model-input view and do not delete client-addressable source items.
 
-For budget-based clipping or incremental compression, explicitly select
-`bounded_recent` or `incremental`. Configuration, policy hooks and resource
+Select `incremental` to compress older turns and fit recent turns into the
+remaining context. Configuration, policy hooks and resource
 behavior are described in [Qwen history policies](../design/fullduplex.md#experimental-qwen-history-policy).
 
 ### Qwen3-Omni voice selection
