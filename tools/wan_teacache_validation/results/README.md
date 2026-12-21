@@ -5,7 +5,7 @@ TeaCache profile is enabled. For PP=1, a profile selected on calibration prompts
 passes the latency and both SSIM gates on held-out prompts. It fails the
 temporal-error gate, as does every other change to the BF16 computation tested
 here (section 4). For PP=2, no calibration profile has passed the latency and
-SSIM gates together.
+SSIM gates together, and the diagnostic B200 runs fail the worst-video SSIM gate.
 
 Generated videos, frames, traces, fitted profiles and machine snapshots are kept
 outside the source tree and can be shared on request. See the
@@ -26,7 +26,10 @@ outside the source tree and can be shared on request. See the
   from the `--trace-detail minimal` run. Each reported profile also has a
   `--trace-detail detailed` run with the same profile bytes and source hashes;
   it produces identical videos and is used for `audit.py`.
-- PP2/CFG2 needs four GPUs and was not run in this round.
+- PP2/CFG2 needs four GPUs. It was run, together with a PP2/CFG1 comparison, on
+  NVIDIA B200 (driver 580.126.20) at source `4e95c1d03`, which differs from
+  `c6241144f` only in documentation. The vLLM, Torch and model versions are the
+  same, but the default attention backend there is `TRTLLM_ATTN`, not cuDNN.
 
 ## 1. Trace overhead in earlier latency numbers
 
@@ -103,6 +106,26 @@ diagnostics, not gates. On the calibration prompts the PP1 profile ranges
 that fail any calibration gate, by design. These runs therefore used
 `generate.py`, `compare.py` and `audit.py` directly. They are diagnostic
 evidence, not a frozen acceptance.
+
+### PP2 on B200 (same prompts, seeds and profile, source `4e95c1d03`)
+
+Diagnostic only, for the same reason as the PP2 row above. Each native/cached
+pair ran on the same GPUs, so the ratios are self-consistent, but they are not
+directly comparable with the RTX PRO 6000 table.
+
+| Topology | GPUs | native median | latency | SSIM mean / min | temporal | motion / jitter ratio per video | skips per branch |
+|---|---|---|---|---|---|---|---|
+| PP2/CFG1 | 2 | 3.18 s | 0.872 | 0.973 / 0.882 | 0.242 | 0.955–1.001 | 288 (stage 0), 325–327 (stage 1) / 1800 |
+| PP2/CFG2 | 4 | 1.77 s | 0.902 | 0.973 / 0.882 | 0.242 | 0.955–1.001 | 288 (stage 0), 325–327 (stage 1) / 1800 |
+
+- Both topologies fail the worst-video SSIM gate (one video of 36 is below 0.90)
+  and temporal error. PP2/CFG1 passes latency.
+- PP2/CFG2 misses the latency gate by 0.002. Resampling its 36 requests gives a
+  95% interval of 0.893–0.913, so this run does not settle that gate.
+- PP2/CFG2 output is bit-identical to PP2/CFG1, so CFG parallelism does not cause
+  the lower SSIM. These runs do not separate the GPU from the attention backend.
+- `audit.py` passes on the detailed runs, whose videos are identical to those of
+  the timing runs. With detailed tracing the latency ratios are 0.980 and 1.031.
 
 ## 4. Sensitivity of the temporal-error metric (source `169ef799d`)
 
