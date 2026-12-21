@@ -23,6 +23,7 @@ import base64
 import json
 import time
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 from fastapi import WebSocketDisconnect
@@ -1051,7 +1052,7 @@ async def test_prompt_preparation_failure_is_a_per_item_event() -> None:
     async def _failing_prompt(tools=None, *, instructions=None, items=None, **_kwargs):
         raise RuntimeError("prompt rendering exploded")
 
-    connection._build_full_prompt = _failing_prompt
+    connection._build_full_prompt = _failing_prompt  # type: ignore[method-assign]
     audio = base64.b64encode(b"\x01\x02" * 100).decode("ascii")
     item = types.RealtimeConversationItemUserMessage(
         type="message",
@@ -1227,7 +1228,7 @@ class _RecordingEngine(SimpleNamespace):
             default_sampling_params_list=[SamplingParams()],
         )
         self.text_chunks = list(text_chunks)
-        self.prompts = []
+        self.prompts: list[Any] = []
 
     def generate(self, *, prompt, request_id, sampling_params_list, output_modalities):
         self.prompts.append(prompt)
@@ -1277,6 +1278,7 @@ async def test_model_transcription_interface_drives_the_turn() -> None:
     # The model's interface received the snapshotted knobs and the
     # resampled audio, and its prompt reached the engine unchanged.
     stt = _FakeInterfaceASR.last_stt_params
+    assert stt is not None
     assert stt.language == "en"
     assert stt.request_prompt == "board meeting"
     assert stt.task_type == "transcribe"

@@ -1088,7 +1088,7 @@ class OpenAIFullDuplexConnection:
                 output_modalities=["text"],
             )
             async for output in gen:
-                outputs = getattr(output, "outputs", None) or ()
+                outputs: Any = getattr(output, "outputs", None) or ()
                 delta = (outputs[0].text or "") if outputs else ""
                 finished = bool(outputs) and getattr(outputs[0], "finish_reason", None) is not None
                 if streaming_cleaner is not None:
