@@ -509,6 +509,80 @@ def test_tiles_spread_over_ranks_keep_their_order(monkeypatch, world, count):
         assert all(torch.equal(a, b) for a, b in zip(got, expected))
 
 
+def test_vae_passes_tile_packer_only_for_decode(monkeypatch, mocker):
+    with torch.device("meta"):
+        vae = image_vae.MiniMaxH3ImageVAE(_tiny_vae_config())
+    assert vae._pack_decode_tiles is None
+    vae._pack_decode_tiles = mocker.Mock(return_value=None)
+    vae.tile_error_group = object()
+    sync = mocker.patch.object(image_vae.dist, "all_reduce")
+    monkeypatch.setattr(image_vae, "_group_world", lambda group: (2, 0))
+    monkeypatch.setattr(image_vae.dist, "all_gather_into_tensor", lambda out, inp, group: out.copy_(inp))
+
+    pixels = torch.ones(1, 3, 1, 32, 48)
+    latent = vae._tiled(pixels, lambda x: x[..., ::16, ::16], latent_in=False)
+    vae._pack_decode_tiles.assert_not_called()
+    sync.assert_not_called()
+    decoded = vae._tiled(latent, lambda x: x.repeat_interleave(16, -1).repeat_interleave(16, -2), latent_in=True)
+    vae._pack_decode_tiles.assert_called_once()
+    sync.assert_called_once()
+    assert torch.equal(decoded, pixels)
+
+
+@pytest.mark.parametrize("mode", ["local", "few", "batch", "mixed_shape", "mixed_dtype", "mixed_device", "declined"])
+def test_vae_tile_packing_fallback(monkeypatch, mocker, mode):
+    tiles = [torch.tensor([[float(i)]]) for i in range(1 if mode == "few" else 5)]
+    if mode == "mixed_shape":
+        tiles[1] = tiles[1].expand(1, 2)
+    if mode == "mixed_dtype":
+        tiles[1] = tiles[1].double()
+    if mode == "mixed_device":
+        tiles[1] = tiles[1].to("meta")
+
+    def decode(x):
+        return x[:, :1].float() + 1
+
+    def gather(out, inp, group):
+        out[:3].copy_(inp)
+        out[3:5].copy_(torch.tensor([2.0, 4.0]).view(2, 1, 1))
+
+    monkeypatch.setattr(image_vae, "_group_world", lambda group: (1 if mode == "local" else 2, 0))
+    monkeypatch.setattr(image_vae.dist, "all_gather_into_tensor", gather)
+    pack = mocker.Mock(return_value=None)
+    batch = 2 if mode == "batch" else 1
+    results = image_vae._run_tiles(tiles, decode, object(), tile_batch_size=batch, pack_tiles=pack)
+    assert pack.call_count == int(mode == "declined")
+    assert torch.equal(torch.stack(results).flatten(), torch.arange(1, len(tiles) + 1, dtype=torch.float32))
+
+
+@pytest.mark.parametrize("failure", ["pack", "receive", "peer_oom", "peer_error", "no_packer"])
+def test_vae_tile_packing_syncs_errors_before_gather(monkeypatch, mocker, failure):
+    error_group = object()
+    tiles = [torch.ones(1, 2) for _ in range(3)]
+    packed = torch.stack(tiles[::2])
+    pack = mocker.Mock(return_value=packed)
+    if failure == "pack":
+        pack.side_effect = torch.OutOfMemoryError("pack allocation")
+    elif failure == "receive":
+        mocker.patch.object(packed, "new_empty", side_effect=torch.OutOfMemoryError("receive allocation"))
+    elif failure == "no_packer":
+        pack = None
+
+    def sync(status, op, group):
+        assert group is error_group and op == torch.distributed.ReduceOp.MAX
+        assert status.item() == int(failure in {"pack", "receive"})
+        status.fill_(2 if failure == "peer_error" else 1)
+
+    monkeypatch.setattr(image_vae, "_group_world", lambda group: (2, 0))
+    reduce = mocker.patch.object(image_vae.dist, "all_reduce", side_effect=sync)
+    gather = mocker.patch.object(image_vae.dist, "all_gather_into_tensor")
+    error = RuntimeError if failure == "peer_error" else torch.OutOfMemoryError
+    with pytest.raises(error, match="MiniMax H3 image VAE tiles failed"):
+        image_vae._run_tiles(tiles, lambda tile: tile, object(), pack_tiles=pack, error_group=error_group)
+    reduce.assert_called_once()
+    gather.assert_not_called()
+
+
 @pytest.mark.parametrize(("rank", "count"), [(0, 9), (1, 9), (0, 1), (1, 1)])
 def test_batched_vae_tiles_sync_oom_before_gather(monkeypatch, rank, count):
     tiles = [torch.ones(1, 2) for _ in range(count)]

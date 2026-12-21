@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import json
 import math
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
@@ -36,6 +36,7 @@ from vllm_omni.platforms import current_omni_platform
 MINIMAX_H3_IMAGE_VAE_RATIO = 16
 _IMAGENET_MEAN = (0.485, 0.456, 0.406)
 _IMAGENET_STD = (0.229, 0.224, 0.225)
+_TilePacker = Callable[[list[torch.Tensor], int], torch.Tensor | None]
 
 # Fixed architecture of the released H3 visual VAE encoder.
 _ENCODER_CH = 128
@@ -424,6 +425,7 @@ class MiniMaxH3ImageVAE(nn.Module):
         self.quant_conv = nn.Conv3d(2 * channels, 2 * channels, 1)
         self.post_quant_conv = nn.Conv2d(channels, channels, 1)
         self._decode_graphs: _TileGraphs | None = None
+        self._pack_decode_tiles: _TilePacker | None = None
         self.decoder = _ViT2dDecoder(config["vit_decoder_kwargs"], in_channels=channels)
         fp32 = torch.float32
         self.register_buffer(
@@ -474,7 +476,14 @@ class MiniMaxH3ImageVAE(nn.Module):
             for top, tile_h in zip(y_idx, y_len)
             for left, tile_w in zip(x_idx, x_len)
         ]
-        outputs = _run_tiles(tiles, fn, group, tile_batch_size=tile_batch_size, error_group=self.tile_error_group)
+        outputs = _run_tiles(
+            tiles,
+            fn,
+            group,
+            tile_batch_size=tile_batch_size,
+            error_group=self.tile_error_group if latent_in else None,
+            pack_tiles=self._pack_decode_tiles if latent_in else None,
+        )
         columns = len(x_idx)
         rows = [outputs[row * columns : (row + 1) * columns] for row in range(len(y_idx))]
         if latent_in:
@@ -583,35 +592,47 @@ def _group_world(group: Any) -> tuple[int, int]:
 
 
 def _run_tiles(
-    tiles: list[torch.Tensor], fn, group: Any, *, tile_batch_size: int = 1, error_group: dist.ProcessGroup | None = None
+    tiles: list[torch.Tensor],
+    fn,
+    group: Any,
+    *,
+    tile_batch_size: int = 1,
+    error_group: dist.ProcessGroup | None = None,
+    pack_tiles: _TilePacker | None = None,
 ) -> list[torch.Tensor]:
     """Execute and gather tiles in the original spatial order."""
     world, rank = _group_world(group)
     local_only = world == 1 or len(tiles) < world
     mine = tiles if local_only else tiles[rank::world]
+    per_rank = -(-len(tiles) // world)
     local_stage = (
         sync_stage_errors("MiniMax H3 image VAE tiles", error_group, torch.zeros(1, dtype=torch.int32, device="cpu"))
-        if tile_batch_size > 1 and error_group is not None and world > 1
+        if error_group is not None and world > 1
         else nullcontext()
     )
     with local_stage:
-        if tile_batch_size > 1:
-            local = []
-            for start in range(0, len(mine), tile_batch_size):
-                batch = mine[start : start + tile_batch_size]
-                decoded = fn(torch.cat(batch, dim=0))
-                local.extend(decoded.split(batch[0].shape[0], dim=0))
-        else:
-            local = fn.map(mine) if hasattr(fn, "map") else [fn(tile) for tile in mine]
-        if local_only:
-            return local
-        shape, dtype = local[0].shape, local[0].dtype
-        if any(output.shape != shape or output.dtype != dtype for output in local):
-            raise ValueError("MiniMax H3 image VAE tiles must share one output shape")
-        per_rank = -(-len(tiles) // world)
-        stacked = local[0].new_zeros((per_rank, *shape))
-        torch.stack(local, out=stacked[: len(local)])
-        gathered = stacked.new_empty((world * per_rank, *shape))
+        stacked = None
+        if not local_only and tile_batch_size == 1 and pack_tiles is not None:
+            first = tiles[0]
+            if all(t.shape == first.shape and t.dtype == first.dtype and t.device == first.device for t in tiles):
+                stacked = pack_tiles(mine, per_rank)
+        if stacked is None:
+            if tile_batch_size > 1:
+                local = []
+                for start in range(0, len(mine), tile_batch_size):
+                    batch = mine[start : start + tile_batch_size]
+                    decoded = fn(torch.cat(batch, dim=0))
+                    local.extend(decoded.split(batch[0].shape[0], dim=0))
+            else:
+                local = fn.map(mine) if hasattr(fn, "map") else [fn(tile) for tile in mine]
+            if local_only:
+                return local
+            shape, dtype = local[0].shape, local[0].dtype
+            if any(output.shape != shape or output.dtype != dtype for output in local):
+                raise ValueError("MiniMax H3 image VAE tiles must share one output shape")
+            stacked = local[0].new_zeros((per_rank, *shape))
+            torch.stack(local, out=stacked[: len(local)])
+        gathered = stacked.new_empty((world * per_rank, *stacked.shape[1:]))
     dist.all_gather_into_tensor(gathered, stacked, group=group)
     return [gathered[(index % world) * per_rank + index // world] for index in range(len(tiles))]
 
