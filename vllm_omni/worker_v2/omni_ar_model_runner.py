@@ -56,6 +56,7 @@ logger = init_logger(__name__)
 _ASYNC_MM_SNAPSHOT_MAX_BUCKETS_PER_SLOT = 64
 _SPARSE_AUDIO_META_FIELDS = frozenset({"req_id", "sparse_audio"})
 _SPARSE_AUDIO_PROTOCOL_KEYS = frozenset({"meta.req_id", "meta.sparse_audio"})
+_PREPROCESS_FAILURE_FALLBACK = "Model preprocess failed for this request"
 # Per-request last-layer hidden states for opted-in requests ride the
 # ``multimodal_output`` channel (``CompletionOutput.multimodal_output``) under
 # this key. It is the name RL teacher consumers already read, and unlike
@@ -226,6 +227,108 @@ class OmniARModelRunner(OmniGPUModelRunner):
     # execute_model: KV transfer pre-hook + delegate to super
     # ------------------------------------------------------------------
 
+    def _cache_mamba_block_ids(self, scheduler_output: SchedulerOutput) -> None:
+        """Record per-group Mamba/GDN physical block indices directly from scheduled_new_reqs."""
+        mamba_group_ids = getattr(self.model_state, "_mamba_kv_group_ids", ())
+        if not mamba_group_ids:
+            return
+        cache: dict[str, dict[int, int]] | None = getattr(self, "_req_mamba_block_ids", None)
+        if cache is None:
+            cache = {}
+            self._req_mamba_block_ids: dict[str, dict[int, int]] = cache
+        for req_id in getattr(scheduler_output, "finished_req_ids", ()):
+            cache.pop(req_id, None)
+        for new_req in getattr(scheduler_output, "scheduled_new_reqs", ()):
+            block_ids = getattr(new_req, "block_ids", None)
+            if not block_ids:
+                continue
+            gid_map: dict[int, int] = {}
+            for gid in mamba_group_ids:
+                if gid < len(block_ids) and block_ids[gid]:
+                    gid_map[gid] = int(block_ids[gid][0])
+            if gid_map:
+                cache[new_req.req_id] = gid_map
+
+    def _apply_hybrid_checkpoint_ops(
+        self,
+        scheduler_output: SchedulerOutput,
+        *,
+        phase: str,
+        truncate_block_tables: bool = True,
+    ) -> None:
+        """Execute scheduler-emitted hybrid (KV + GDN/Mamba) checkpoint ops on the CUDA stream."""
+        ops = getattr(scheduler_output, "omni_checkpoint_ops", None)
+        if not ops:
+            return
+        apply_fn = getattr(self.model_state, "apply_checkpoint_ops", None)
+        if not callable(apply_fn):
+            return
+        mamba_group_ids = set(getattr(self.model_state, "_mamba_kv_group_ids", ()))
+        tensor_group_ids = list(getattr(self.model_state, "_mamba_tensor_group_ids", ()))
+        block_tables = getattr(self, "block_tables", None)
+        raw_tables = getattr(block_tables, "block_tables", ()) if block_tables is not None else ()
+        full_attn_tables = [bt for idx, bt in enumerate(raw_tables) if idx not in mamba_group_ids]
+        cached_mamba_blocks = getattr(self, "_req_mamba_block_ids", None) or {}
+        new_req_ids = {r.req_id for r in getattr(scheduler_output, "scheduled_new_reqs", ())}
+
+        def _mamba_block_idx(req_id: str) -> list[int] | None:
+            if not mamba_group_ids or not tensor_group_ids:
+                return None
+            gid_map = cached_mamba_blocks.get(req_id)
+            if gid_map and all(gid in gid_map for gid in tensor_group_ids):
+                return [gid_map[gid] for gid in tensor_group_ids]
+            if not raw_tables:
+                return None
+            req_idx = self.req_states.req_id_to_index.get(req_id)
+            if req_idx is None:
+                return None
+            indices: list[int] = []
+            for gid in tensor_group_ids:
+                if gid >= len(raw_tables):
+                    return None
+                bt = raw_tables[gid]
+                if hasattr(bt, "block_table_np"):
+                    indices.append(int(bt.block_table_np[req_idx, 0]))
+                elif hasattr(bt, "np"):
+                    indices.append(int(bt.np[req_idx, 0]))
+                elif hasattr(bt, "gpu"):
+                    indices.append(int(bt.gpu[req_idx, 0].item()))
+                else:
+                    return None
+            return indices
+
+        # Requests re-added in scheduled_new_reqs already had add_requests() apply
+        # exact tokens/sampling_params/block_tables(overwrite=True); only cached
+        # updates need pre_update_requests truncation or req_states re-sync.
+        filtered_ops = [op for op in ops if not (phase == "pre_update_requests" and op.request_id in new_req_ids)]
+        if not filtered_ops:
+            return
+        sync_req_states = not all(op.request_id in new_req_ids for op in filtered_ops if op.op == "restore")
+
+        apply_bt = getattr(self, "_apply_block_table_staged_writes_if_available", None)
+        apply_fn(
+            filtered_ops,
+            phase=phase,
+            mamba_block_idx_for_req=_mamba_block_idx,
+            req_states=self.req_states if sync_req_states else None,
+            full_attn_block_tables=full_attn_tables if sync_req_states else (),
+            apply_block_table_writes=apply_bt if (callable(apply_bt) and sync_req_states) else None,
+            mtp_state=getattr(self, "mtp_model_state", None),
+            data_plane=getattr(self, "_omni_data_plane", None),
+            truncate_block_tables=truncate_block_tables and sync_req_states,
+        )
+
+    def add_requests(self, scheduler_output: SchedulerOutput) -> None:
+        super().add_requests(scheduler_output)
+        self._cache_mamba_block_ids(scheduler_output)
+
+    def update_requests(self, scheduler_output: SchedulerOutput) -> None:
+        """Apply hybrid checkpoint block truncation before and state restore after MRv2 updates."""
+        self._cache_mamba_block_ids(scheduler_output)
+        self._apply_hybrid_checkpoint_ops(scheduler_output, phase="pre_update_requests")
+        super().update_requests(scheduler_output)
+        self._apply_hybrid_checkpoint_ops(scheduler_output, phase="pre_forward", truncate_block_tables=False)
+
     def execute_model(
         self,
         scheduler_output: SchedulerOutput,
@@ -255,6 +358,8 @@ class OmniARModelRunner(OmniGPUModelRunner):
             valid_dummy_state_slots=valid_dummy_state_slots,
             randomize_inputs=randomize_inputs,
         )
+        if not dummy_run:
+            self._apply_hybrid_checkpoint_ops(scheduler_output, phase="post_forward")
         state = self.execute_model_state
         if not dummy_run and state is not None and state is not previous_state:
             # Preserve model-owned RoPE metadata in the actual forward order
@@ -545,6 +650,22 @@ class OmniARModelRunner(OmniGPUModelRunner):
             and getattr(self, "_omni_data_plane", None) is not None
             and bool(getattr(self._omni_data_plane, "_can_send", False))
         )
+        frame_hook = getattr(self.model, "make_frame_finalizer", None)
+        if (
+            callable(frame_hook)
+            and materialize_native
+            and async_chunk
+            and publish_multimodal
+            and not client_output_keys
+            and finalize_multimodal is None
+            and finalize_pooler_payload is None
+            and streaming_audio is None
+            and draft_inputs is None
+            and prefix_cache_rewrite is None
+            and mooncake_rewrite is None
+            and getattr(self.model, "eager_frames_active", False)
+        ):
+            finalize_multimodal = frame_hook(input_batch)
         async_output = OmniAsyncOutput(
             model_runner_output=model_runner_output,
             sampler_output=sampler_output,
@@ -1244,9 +1365,9 @@ class OmniAsyncOutput(AsyncModelRunnerOutput):
         model_runner_output: OmniModelRunnerOutput,
         sampler_output: Any,
         num_sampled_tokens: torch.Tensor,
-        main_stream: torch.cuda.Stream,
-        copy_stream: torch.cuda.Stream,
-        copy_event: torch.cuda.Event | None = None,
+        main_stream: torch.Stream,
+        copy_stream: torch.Stream,
+        copy_event: torch.Event | None = None,
         text_hidden: torch.Tensor | None = None,
         multimodal_outputs: dict | None = None,
         input_batch: Any | None = None,
@@ -1262,7 +1383,7 @@ class OmniAsyncOutput(AsyncModelRunnerOutput):
         pending_aux_output: Any | None = None,
         streaming_audio: StreamingAudioSnapshot | None = None,
         extra_multimodal_outputs: tuple[dict[str, Any], torch.cuda.Event] | None = None,
-        request_errors: tuple[torch.Tensor, str] | None = None,
+        request_errors: tuple[torch.Tensor, str | dict[str, str]] | None = None,
         num_rejected_tokens: torch.Tensor | None = None,
         hidden_state_slices: dict[str, torch.Tensor] | None = None,
     ):
@@ -1270,7 +1391,7 @@ class OmniAsyncOutput(AsyncModelRunnerOutput):
         self.sampler_output = sampler_output
         self.num_sampled_tokens = num_sampled_tokens
         self.pending_aux_output = pending_aux_output
-        self.copy_event = copy_event if copy_event is not None else torch.cuda.Event(blocking=True)
+        self.copy_event = copy_event if copy_event is not None else torch.Event(blocking=True)
         self._async_chunk = bool(async_chunk)
         self._engine_output_type = engine_output_type
         # None preserves the historical split whenever async_chunk is on.
@@ -1315,10 +1436,10 @@ class OmniAsyncOutput(AsyncModelRunnerOutput):
         @contextlib.contextmanager
         def _stream(to_stream, from_stream):
             try:
-                torch.cuda.set_stream(to_stream)
+                torch.accelerator.set_stream(to_stream)
                 yield
             finally:
-                torch.cuda.set_stream(from_stream)
+                torch.accelerator.set_stream(from_stream)
 
         with _stream(copy_stream, main_stream):
             copy_stream.wait_stream(main_stream)
@@ -1597,7 +1718,9 @@ class OmniAsyncOutput(AsyncModelRunnerOutput):
             for index, (req_id, failed) in enumerate(zip(output.req_ids, flags.tolist(), strict=True)):
                 if not failed:
                     continue
-                output.request_errors[req_id] = reason
+                output.request_errors[req_id] = (
+                    reason if isinstance(reason, str) else reason.get(req_id, _PREPROCESS_FAILURE_FALLBACK)
+                )
                 # Never publish failed audio or an ordinary EOS to the native
                 # data plane; the scheduler supplies the ERROR termination.
                 output.sampled_token_ids[index] = []
