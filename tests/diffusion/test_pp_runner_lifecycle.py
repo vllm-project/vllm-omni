@@ -257,12 +257,7 @@ def _make_step_runner(pipeline, *, pp_size: int) -> DiffusionModelRunner:
     return runner
 
 
-def _make_step_pipeline_class(
-    *,
-    failing_request_ids: set[str],
-    feedback_required_override: bool | None = None,
-    error_message: str = "scheduler step boom",
-):
+def _make_step_pipeline_class(*, failing_request_ids: set[str]):
     from vllm_omni.diffusion.data import DiffusionOutput
 
     class _StepScheduler:
@@ -271,7 +266,7 @@ def _make_step_pipeline_class(
 
         def step(self, noise_pred, timestep, latents, return_dict):
             if self._should_fail:
-                raise RuntimeError(error_message)
+                raise RuntimeError("scheduler step boom")
             return (latents + noise_pred,)
 
     class _StepPPPipeline(PipelineParallelMixin, CFGParallelMixin):
@@ -292,18 +287,13 @@ def _make_step_pipeline_class(
 
         def step_scheduler(self, state, noise_pred, **kwargs):
             del kwargs
-            feedback_required = (
-                state.step_index + 1 < state.total_steps
-                if feedback_required_override is None
-                else feedback_required_override
-            )
             state.latents = self.scheduler_step_maybe_with_cfg(
                 noise_pred,
                 state.current_timestep,
                 state.latents,
                 False,
                 per_request_scheduler=state.scheduler,
-                feedback_required=feedback_required,
+                feedback_required=state.step_index + 1 < state.total_steps,
             )
             state.step_index += 1
 

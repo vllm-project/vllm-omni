@@ -53,10 +53,30 @@ class _Queue:
         return None
 
 
+def _init_step_pp_executor(
+    monkeypatch,
+    *,
+    num_gpus: int,
+    parallel_config,
+    handles,
+    enqueue=lambda *args, **kwargs: None,
+    init_result_queue=None,
+) -> MultiprocDiffusionExecutor:
+    broadcast = SimpleNamespace(export_handle=lambda: None, enqueue=enqueue)
+    monkeypatch.setattr(MultiprocDiffusionExecutor, "_init_broadcast_queue", lambda *_: broadcast)
+    monkeypatch.setattr(MultiprocDiffusionExecutor, "_launch_workers", lambda *_: ([], handles))
+    monkeypatch.setattr(MultiprocDiffusionExecutor, "_start_worker_monitor", lambda _: None)
+    if init_result_queue is not None:
+        monkeypatch.setattr(MultiprocDiffusionExecutor, "_init_result_queue", init_result_queue)
+    executor = object.__new__(MultiprocDiffusionExecutor)
+    executor.od_config = SimpleNamespace(num_gpus=num_gpus, step_execution=True, parallel_config=parallel_config)
+    executor._init_executor()
+    return executor
+
+
 @pytest.mark.parametrize("worker_error", [None, ""])
 def test_step_pp_receives_both_roles_then_control_reply(monkeypatch, worker_error):
     writers = [MessageQueue(n_reader=1, n_local_reader=1, max_chunk_bytes=4096, max_chunks=4) for _ in range(4)]
-    handles = [writer.export_handle() for writer in writers]
     expected = BatchRunnerOutput.from_list([])
     roles = {}
 
@@ -67,17 +87,13 @@ def test_step_pp_receives_both_roles_then_control_reply(monkeypatch, worker_erro
         elif isinstance(message, dict) and message.get("method") == "synchronize_device":
             writers[0].enqueue(True)
 
-    broadcast = SimpleNamespace(export_handle=lambda: None, enqueue=enqueue)
-    monkeypatch.setattr(MultiprocDiffusionExecutor, "_init_broadcast_queue", lambda *_: broadcast)
-    monkeypatch.setattr(MultiprocDiffusionExecutor, "_launch_workers", lambda *_: ([], handles))
-    monkeypatch.setattr(MultiprocDiffusionExecutor, "_start_worker_monitor", lambda _: None)
-    executor = object.__new__(MultiprocDiffusionExecutor)
-    executor.od_config = SimpleNamespace(
+    executor = _init_step_pp_executor(
+        monkeypatch,
         num_gpus=4,
-        step_execution=True,
         parallel_config=SimpleNamespace(pipeline_parallel_size=2, tensor_parallel_size=2),
+        handles=[writer.export_handle() for writer in writers],
+        enqueue=enqueue,
     )
-    executor._init_executor()
     pump_threads = executor._result_pump_threads
     try:
         futures = executor.submit_step(SimpleNamespace(scheduled_request_ids=["q0"]))
@@ -104,19 +120,13 @@ def test_step_pp_receives_both_roles_then_control_reply(monkeypatch, worker_erro
 
 def test_step_pp_shutdown_fails_pending_futures(monkeypatch):
     queues = [_Queue(), _Queue()]
-
-    broadcast = SimpleNamespace(export_handle=lambda: None, enqueue=lambda *args, **kwargs: None)
-    monkeypatch.setattr(MultiprocDiffusionExecutor, "_init_broadcast_queue", lambda *_: broadcast)
-    monkeypatch.setattr(MultiprocDiffusionExecutor, "_launch_workers", lambda *_: ([], [0, 1]))
-    monkeypatch.setattr(MultiprocDiffusionExecutor, "_init_result_queue", lambda _, index: queues[index])
-    monkeypatch.setattr(MultiprocDiffusionExecutor, "_start_worker_monitor", lambda _: None)
-    executor = object.__new__(MultiprocDiffusionExecutor)
-    executor.od_config = SimpleNamespace(
+    executor = _init_step_pp_executor(
+        monkeypatch,
         num_gpus=2,
-        step_execution=True,
         parallel_config=DiffusionParallelConfig(pipeline_parallel_size=2),
+        handles=[0, 1],
+        init_result_queue=lambda _, index: queues[index],
     )
-    executor._init_executor()
     try:
         pending = executor.submit_step(SimpleNamespace(scheduled_request_ids=["q1"]))
         executor.shutdown()
@@ -129,11 +139,37 @@ def test_step_pp_shutdown_fails_pending_futures(monkeypatch):
             executor.shutdown()
 
 
-def test_execute_step_waits_for_last_stage_reply_in_step_pp(monkeypatch):
-    import threading
+def test_late_unknown_rpc_error_reply_notifies_failure_callbacks_once(monkeypatch):
+    queues = [_Queue(), _Queue()]
+    executor = _init_step_pp_executor(
+        monkeypatch,
+        num_gpus=2,
+        parallel_config=DiffusionParallelConfig(pipeline_parallel_size=2),
+        handles=[0, 1],
+        init_result_queue=lambda _, index: queues[index],
+    )
+    notified = threading.Event()
+    calls: list[int] = []
 
+    def _on_failure() -> None:
+        calls.append(1)
+        notified.set()
+
+    executor.register_failure_callback(_on_failure)
+    try:
+        queues[0].queue.put(RpcReply(rpc_id="stale-entry", error="worker boom"))
+        queues[1].queue.put(RpcReply(rpc_id="stale-result", error="worker boom"))
+        assert notified.wait(timeout=2.0)
+        assert executor._is_failed is True
+        executor.shutdown()
+        assert calls == [1]
+    finally:
+        if not executor._closed:
+            executor.shutdown()
+
+
+def test_execute_step_waits_for_last_stage_reply_in_step_pp(monkeypatch):
     writers = [MessageQueue(n_reader=1, n_local_reader=1, max_chunk_bytes=4096, max_chunks=4) for _ in range(2)]
-    handles = [writer.export_handle() for writer in writers]
     expected = BatchRunnerOutput.from_list([])
     roles: dict[str, str] = {}
     pp0_replied = threading.Event()
@@ -144,17 +180,13 @@ def test_execute_step_waits_for_last_stage_reply_in_step_pp(monkeypatch):
             writers[0].enqueue(RpcReply(rpc_id=roles["entry"], result=None))
             pp0_replied.set()
 
-    broadcast = SimpleNamespace(export_handle=lambda: None, enqueue=enqueue)
-    monkeypatch.setattr(MultiprocDiffusionExecutor, "_init_broadcast_queue", lambda *_: broadcast)
-    monkeypatch.setattr(MultiprocDiffusionExecutor, "_launch_workers", lambda *_: ([], handles))
-    monkeypatch.setattr(MultiprocDiffusionExecutor, "_start_worker_monitor", lambda _: None)
-    executor = object.__new__(MultiprocDiffusionExecutor)
-    executor.od_config = SimpleNamespace(
+    executor = _init_step_pp_executor(
+        monkeypatch,
         num_gpus=2,
-        step_execution=True,
         parallel_config=DiffusionParallelConfig(pipeline_parallel_size=2),
+        handles=[writer.export_handle() for writer in writers],
+        enqueue=enqueue,
     )
-    executor._init_executor()
     result_box: list[object] = []
     error_box: list[BaseException] = []
 

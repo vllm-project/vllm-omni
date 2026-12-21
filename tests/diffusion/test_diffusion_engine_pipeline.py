@@ -6,7 +6,6 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import contextlib
-import queue
 import threading
 import time
 from typing import Any
@@ -80,19 +79,6 @@ def _running_engine(
     engine.execution_mode = DiffusionExecutionMode.STEP_BATCH
     engine._pipeline_async_enabled = True
     engine._init_runtime_state()
-    engine._out_streams = {}
-    engine._request_chunk_states = {}
-    engine._unclaimed_async_outputs = {}
-    engine._shutdown_output_futures = {}
-    engine._closed = False
-    engine._shutting_down = False
-    engine._shutdown_complete = False
-    engine.abort_queue = queue.Queue()
-    engine._rpc_queue = queue.Queue()
-    engine._scheduling_paused = False
-    engine._streaming_playback = {}
-    engine._scheduler_num_waiting_reqs = 0
-    engine._request_cancellations = None
     engine.main_loop = asyncio.get_running_loop()
     engine.stop_event = threading.Event()
     engine._loop_started = True
@@ -114,6 +100,8 @@ def _running_engine(
         if not engine._shutdown_complete:
             engine.executor.shutdown()
             engine.scheduler.close()
+        if engine._request_cancellations is not None:
+            engine._request_cancellations.close()
 
 
 @pytest.mark.parametrize(("configured", "expected"), [(None, 2), (1, 1), (3, 3)])

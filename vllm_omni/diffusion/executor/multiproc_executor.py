@@ -1165,11 +1165,7 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
                         msg.error,
                     )
                     self._is_failed = True
-                    for callback in self._failure_callbacks:
-                        try:
-                            callback()
-                        except Exception:
-                            logger.exception("Failure callback raised exception")
+                    self._notify_failure_callbacks()
                 continue
 
             if not isinstance(msg, AsyncDiffusionOutput):
