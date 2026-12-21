@@ -11,6 +11,11 @@ Collectives of the two models use separate communicators, and every rank must
 launch them in the same order. ``LaunchTurns`` fixes that order: exactly one
 thread launches at a time, and the turn moves only at block boundaries, never
 according to timing.
+
+A rank-local failure leaves peers with collectives the failed rank never
+launched. Every rank therefore votes on each overlapped step's outcome before it
+waits on the device; if any rank failed, all ranks abort the backbone
+communicator together and refuse further overlapped sessions.
 """
 
 from __future__ import annotations
@@ -19,8 +24,10 @@ import threading
 from collections.abc import Callable, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from contextlib import contextmanager, nullcontext
+from datetime import timedelta
 
 import torch
+import torch.distributed as dist
 from torch import Tensor
 
 from vllm_omni.diffusion.forward_context import (
@@ -34,7 +41,13 @@ from vllm_omni.platforms import current_omni_platform
 REFINER_SIDE = 0
 BACKBONE_SIDE = 1
 
+VOTE_TIMEOUT = timedelta(minutes=5)
+
 _CURRENT = threading.local()
+
+
+class ChunkOverlapAbortedError(RuntimeError):
+    """An overlapped step failed on at least one rank."""
 
 
 class LaunchTurns:
@@ -78,17 +91,30 @@ def yield_launch_turn() -> None:
 
 
 class BackboneLane:
-    """One host thread and one CUDA stream that own every backbone launch of a session."""
+    """One host thread and one CUDA stream that own every backbone launch of a session.
 
-    def __init__(self, device: torch.device) -> None:
+    ``communicator`` is the backbone's private group, aborted when the ranks
+    disagree; ``vote_group`` is a CPU group that every rank uses to agree on
+    each step's outcome.
+    """
+
+    def __init__(
+        self,
+        device: torch.device,
+        *,
+        communicator: dist.ProcessGroup | None = None,
+        vote_group: dist.ProcessGroup | None = None,
+    ) -> None:
         self.device = device
         self.stream = torch.cuda.Stream(device=device) if device.type == "cuda" else None
+        self.communicator = communicator
+        self.vote_group = vote_group
+        self.aborted = False
         self._executor = ThreadPoolExecutor(
             max_workers=1, thread_name_prefix="vidu-s3-backbone", initializer=self._bind_thread
         )
 
     def _bind_thread(self) -> None:
-        # The current CUDA device belongs to the host thread.
         if self.stream is not None:
             current_omni_platform.set_device(self.device)
 
@@ -103,11 +129,12 @@ class BackboneLane:
 
         ``inputs`` are tensors the caller may release before the lane is done.
         """
+        if self.aborted:
+            raise ChunkOverlapAbortedError("Vidu S3 chunk overlap was aborted on every rank; restart the server")
         ready = None
         if self.stream is not None:
             ready = torch.cuda.current_stream(self.device).record_event()
             for tensor in inputs:
-                # Live prompt embeddings may still be on the host until prepare_caption.
                 if tensor.is_cuda:
                     tensor.record_stream(self.stream)
         context = get_forward_context() if is_forward_context_available() else None
@@ -129,16 +156,59 @@ class BackboneLane:
                 window = produce()
                 return window, self.stream.record_event()
 
+    def settle(self, step: Callable[[], object], *, pending: Future | None = None) -> object:
+        """Run ``step`` and return its result only if it succeeded on every rank.
+
+        Otherwise wait for ``pending`` to stop launching, abort the backbone
+        communicator and raise :class:`ChunkOverlapAbortedError` on every rank.
+        """
+        if self.aborted:
+            raise ChunkOverlapAbortedError("Vidu S3 chunk overlap was aborted on every rank; restart the server")
+        error = None
+        result = None
+        try:
+            result = step()
+        except Exception as exc:  # noqa: BLE001 - every rank must vote before any rank raises
+            error = exc
+        try:
+            agreed = self._all_ranks_succeeded(error is None)
+        except Exception as exc:  # noqa: BLE001 - a missing peer is a failure too
+            agreed = False
+            error = error or exc
+        if not agreed:
+            self._abort(pending)
+            raise ChunkOverlapAbortedError("Vidu S3 chunk overlap failed on at least one rank") from error
+        return result
+
+    def _all_ranks_succeeded(self, succeeded: bool) -> bool:
+        vote = torch.tensor(int(succeeded))
+        if self.vote_group is not None:
+            dist.all_reduce(vote, op=dist.ReduceOp.MIN, group=self.vote_group)
+        return bool(vote.item())
+
+    def _abort(self, pending: Future | None) -> None:
+        self.aborted = True
+        if pending is not None:
+            wait((pending,))
+        if self.communicator is not None:
+            dist.distributed_c10d._abort_process_group(self.communicator)
+            self.communicator = None
+        if self.stream is not None:
+            self.stream.synchronize()
+
     def take(self, future: Future) -> Tensor:
-        """Surface device errors before handing the completed window to the refiner."""
-        window, done = future.result()
+        """Agree on the window's outcome, then hand it to the refiner."""
+        window, done = self.settle(future.result)
         if done is not None:
-            done.synchronize()
+            self.settle(done.synchronize)
             window.record_stream(torch.cuda.current_stream(self.device))
         return window
 
     def drain(self, future: Future) -> None:
-        """Wait until the host and the device are both done, whatever the outcome."""
-        wait((future,))
+        """Wait until the host and the device are both done; raise on every rank if one failed."""
+        if self.aborted:
+            wait((future,))
+            return
+        self.settle(future.result)
         if self.stream is not None:
-            self.stream.synchronize()
+            self.settle(self.stream.synchronize)

@@ -14,7 +14,7 @@ from tests.diffusion.models.vidu_s3.test_pipeline import _batch, _config_for
 from vllm_omni.diffusion.models.vidu_s3 import pipeline_vidu_s3 as vidu
 from vllm_omni.diffusion.models.vidu_s3.interaction import ViduS3PromptInteractionHandler
 from vllm_omni.diffusion.models.vidu_s3.kv_history import BODY_AUDIO, BODY_FRAMES, HEAD_AUDIO, ViduS3PagedHistory
-from vllm_omni.diffusion.models.vidu_s3.overlap import BackboneLane
+from vllm_omni.diffusion.models.vidu_s3.overlap import BackboneLane, ChunkOverlapAbortedError
 from vllm_omni.diffusion.models.vidu_s3.weights import validate_export
 from vllm_omni.diffusion.worker.diffusion_model_runner import DiffusionModelRunner
 from vllm_omni.diffusion.worker.input_batch import InputBatch
@@ -184,8 +184,10 @@ def test_vidu_realtime_runner_owns_pages_and_causal_state(tmp_path, monkeypatch,
             completion_event.synchronize.side_effect = RuntimeError(error)
             window, _ = pipe._next_window.result()
             monkeypatch.setattr(pipe._next_window, "result", lambda: (window, completion_event))
-        with pytest.raises(RuntimeError, match=error):
+        with pytest.raises(ChunkOverlapAbortedError) as aborted:
             runner.execute_stepwise(scheduler_output())
+        assert str(aborted.value.__cause__) == error
+        assert lane.aborted
         assert state.request_id not in runner.state_cache
         assert state.request_id not in runner._sessions
         assert state.request_id not in runner._stepwise_chunk_started
@@ -224,7 +226,6 @@ def test_vidu_realtime_runner_owns_pages_and_causal_state(tmp_path, monkeypatch,
         if task == "avatar":
             assert len(payload["audio"]) == 24_000
             if overlap:
-                # The last window was already running when the prompt changed.
                 assert chunks[-1].prompt is None
             else:
                 assert chunks[-1].prompt.size(-2) == 3

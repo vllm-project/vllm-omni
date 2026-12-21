@@ -109,7 +109,7 @@ from .conditioning import (
     probe_editing_source,
 )
 from .kv_history import BODY_AUDIO, BODY_FRAMES, CACHE_FRAME_LIMITS, HEAD_AUDIO
-from .overlap import REFINER_SIDE, BackboneLane, LaunchTurns
+from .overlap import REFINER_SIDE, VOTE_TIMEOUT, BackboneLane, LaunchTurns
 from .utils import (
     ViduS3AvatarBackboneRequest,
     ViduS3AvatarRefinerRequest,
@@ -610,9 +610,9 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
             world = get_world_group()
             tp_group = world.device_group
             if self.overlap_chunks:
-                # The Refiner and VAE launch on the world communicator meanwhile.
                 tp_group = torch.distributed.new_group(world.ranks, backend=torch.distributed.get_backend(tp_group))
-                self._backbone_lane = BackboneLane(self.device)
+                vote_group = torch.distributed.new_group(world.ranks, backend="gloo", timeout=VOTE_TIMEOUT)
+                self._backbone_lane = BackboneLane(self.device, communicator=tp_group, vote_group=vote_group)
             with set_current_diffusion_config(self.od_config):
                 backbone = ViduS3MoEBackbone(
                     path=self.checkpoint.backbone,
@@ -800,13 +800,10 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
 
     def synchronize_ar_diffusion_chunk(self) -> None:
         """Finish the current chunk without waiting for the next backbone window."""
-        prefetch = self._next_window
-        if prefetch is None or self.device.type != "cuda":
+        if self._next_window is None or self.device.type != "cuda":
             current_omni_platform.synchronize()
             return
         torch.cuda.current_stream(self.device).synchronize()
-        if prefetch.done():
-            prefetch.result()
 
     def close_ar_diffusion_session(self, session_id: str) -> None:
         if self._active_session != session_id:
@@ -883,8 +880,6 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
 
     def encode_prompt(self, prompt: str, **_kwargs) -> tuple[torch.Tensor, torch.Tensor]:
         if self._next_window is not None:
-            # The text encoder has collectives too; keep their launch order the
-            # same on every rank by letting the backbone launch all of its own.
             wait((self._next_window,))
         embeds, masks = self._encode_text([prompt], get_world_group())
         return embeds[0], masks[0]
@@ -1258,6 +1253,25 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
             inputs=() if live_prompt is None else (live_prompt,),
         )
 
+    def _refine_overlapped(
+        self, state: StepRequestState, rollout: _ViduS3Rollout, lr: torch.Tensor, index: int, *, finished: bool
+    ) -> torch.Tensor:
+        """Refine chunk ``index`` beside the next backbone window; chunk 0 refines alone."""
+        turn = nullcontext()
+        if not finished and index > 0:
+            turns = LaunchTurns()
+            self._next_window = self._launch_window(state, index + 1, turns=turns)
+            turn = turns.hold(REFINER_SIDE)
+
+        def refine() -> torch.Tensor:
+            with turn:
+                return self._refine_window(rollout, lr, index, last=finished)
+
+        frames = self._backbone_lane.settle(refine, pending=self._next_window)
+        if not finished and index == 0:
+            self._next_window = self._launch_window(state, 1)
+        return frames
+
     def denoise_step(
         self, input_batch: InputBatch, *, states: Sequence[StepRequestState] | None = None
     ) -> dict[str, Exception | None]:
@@ -1296,18 +1310,10 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         frame_start = rollout.emitted_frames
         finished = index + 1 == state.total_chunks
         expected_frames = self.peek_chunk_media(state).num_media_frames
-        overlap = self._backbone_lane is not None and not finished
-        turn = nullcontext()
-        if overlap and index > 0:
-            turns = LaunchTurns()
-            self._next_window = self._launch_window(state, index + 1, turns=turns)
-            turn = turns.hold(REFINER_SIDE)
-        with turn:
+        if self._backbone_lane is None:
             frames = self._refine_window(rollout, lr, index, last=finished)
-        if overlap and index == 0:
-            # Nothing competes with the first chunk: its latency is the wait
-            # before playback starts.
-            self._next_window = self._launch_window(state, 1)
+        else:
+            frames = self._refine_overlapped(state, rollout, lr, index, finished=finished)
         if frames.size(2) != expected_frames:
             raise RuntimeError(f"Vidu S3 decoded {frames.size(2)} frames; expected {expected_frames}")
         n = expected_frames if rollout.output_rank else 0
