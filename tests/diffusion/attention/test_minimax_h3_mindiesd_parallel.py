@@ -209,7 +209,7 @@ def test_rf_hoist_preserves_modalities_and_declines_an_unresolved_plan(adapter, 
     use_cp(adapter, 4)
     config = adapter.impl.rainfusion
     config.enabled, config.skip_layers, config.start_step, config.end_step = True, frozenset(), 1, 0
-    adapter.impl.layer_idx = 0
+    adapter.impl.layer_idx, adapter.impl._rf_skip_layer = 0, False
     adapter.impl._resolve_plan = lambda metadata: RainFusionAttentionImpl._resolve_plan(adapter.impl, metadata)
     adapter.impl._resolve_layout_plan = lambda _: None
     assert not helper.maybe_hoist_branch(branch, model)
