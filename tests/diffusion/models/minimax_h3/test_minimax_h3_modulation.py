@@ -370,6 +370,7 @@ class _CompactFakeNpuTensor(torch.Tensor):
         return SimpleNamespace(type="npu", index=0)
 
 
+@pytest.mark.cpu
 def test_compact_npu_guard_accepts_strided_chunk6_adaln_and_rejects_bad_layout(monkeypatch):
     from vllm_omni.diffusion.layers import indexed_modulation as mod
 
@@ -393,6 +394,7 @@ def test_compact_npu_guard_accepts_strided_chunk6_adaln_and_rejects_bad_layout(m
     assert not mod._can_use_npu_compact_gate_rms_mod(residual, gate, branch, weight, shift, scale, h)
 
 
+@pytest.mark.cpu
 def test_compact_npu_dispatch_and_launch_failure_fallback(monkeypatch):
     from vllm_omni.diffusion.layers import indexed_modulation as mod
 
@@ -431,8 +433,9 @@ def test_compact_npu_dispatch_and_launch_failure_fallback(monkeypatch):
     assert launched[3][0] is mod._indexed_gate_rms_norm_scale_shift_npu_kernel
 
 
+@pytest.mark.parametrize("_hw", [pytest.param(None, marks=hardware_marks(res={"npu": "A3"}, num_cards=1))])
 @pytest.mark.skipif(not (hasattr(torch, "npu") and torch.npu.is_available()), reason="Requires Ascend NPU")
-def test_compact_npu_kernel_executes_with_tiled_parity_on_npu():
+def test_compact_npu_kernel_executes_with_tiled_parity_on_npu(_hw):
     from vllm_omni.diffusion.layers import indexed_modulation as mod
 
     torch.manual_seed(42)
