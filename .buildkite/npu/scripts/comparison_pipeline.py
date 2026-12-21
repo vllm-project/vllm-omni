@@ -88,7 +88,14 @@ def render_pipeline(env: dict[str, str], checkout: str, lock: dict | None = None
             image=lock["image_reference"],
             env={"BACKEND_COMPARISON_COMMIT": commit},
             timeout_in_minutes=75,
-            artifact_paths=f"{RESULTS}/**/*",
+            artifact_paths=[
+                f"{RESULTS}/**/*.json",
+                f"{RESULTS}/**/*.jsonl",
+                f"{RESULTS}/**/*.yaml",
+                f"{RESULTS}/**/*.yml",
+                f"{RESULTS}/**/*.log",
+                f"{RESULTS}/**/*.txt",
+            ],
             command="\n".join(
                 [
                     "bash -e <<'BACKEND_SMOKE'",

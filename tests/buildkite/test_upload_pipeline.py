@@ -219,6 +219,14 @@ def test_comment_job_upload(monkeypatch, capsys, bootstrap, body, expected, imag
     assert "if" not in job and "if" not in image
     assert "automatic_shard" not in job
     if str(expected).startswith("perf-sglang-"):
+        assert job["artifact_paths"] == [
+            "tests/dfx/perf/results/**/*.json",
+            "tests/dfx/perf/results/**/*.jsonl",
+            "tests/dfx/perf/results/**/*.yaml",
+            "tests/dfx/perf/results/**/*.yml",
+            "tests/dfx/perf/results/**/*.log",
+            "tests/dfx/perf/results/**/*.txt",
+        ]
         assert uploaded["env"]["BACKEND_COMPARISON_COMMIT"] == "${BUILDKITE_COMMIT}"
         command = str(job.get("command", ""))
         assert "BACKEND_COMPARISON_COMMIT" in command
@@ -406,10 +414,6 @@ def test_backend_comparison_pipeline_has_only_required_jobs() -> None:
             "tests/dfx/perf/adapters/qwen3_omni_duplex_eval_c1_h100.json",
             "h100_3",
         ),
-        "perf-sglang-minicpm-o-duplex-eval-c8": (
-            "tests/dfx/perf/adapters/minicpmo_duplex_eval_c8_h100.json",
-            "h100_2",
-        ),
         "perf-sglang-qwen3-omni-duplex-eval-c8": (
             "tests/dfx/perf/adapters/qwen3_omni_duplex_eval_c8_h100.json",
             "h100_3",
@@ -479,6 +483,43 @@ def test_backend_comparison_pipeline_has_only_required_jobs() -> None:
         assert "test_qwen3_tts_sglang.json" not in rendered
         assert "test_cosmos3_t2i_sglang.json" not in rendered
         assert "test_hunyuanvideo15_sglang.json" not in rendered
+
+
+def test_comparison_artifacts_exclude_media(tmp_path: Path) -> None:
+    comparison = yaml.safe_load(Path(".buildkite/cuda/test-sglang-omni.yml").read_text())
+    perf_steps = [step for step in comparison["steps"] if step["key"].startswith("perf-sglang-")]
+    assert perf_steps
+    result_paths = [
+        "tests/dfx/perf/results/result_test.json",
+        "tests/dfx/perf/results/generated/case/target-deploy.yaml",
+        "tests/dfx/perf/results/case/responses/run-1/duplex_metrics.json",
+        "tests/dfx/perf/results/case/responses/run-1/PR_correction/25.meta.json",
+    ]
+    media_paths = [
+        "tests/dfx/perf/results/case/responses/run-1/PR_correction/.media/25/25.mp4",
+        "tests/dfx/perf/results/case/responses/run-1/PR_correction/.media/25/25.mp3",
+        "tests/dfx/perf/results/generated/case/output.wav",
+        "tests/dfx/perf/results/generated/case/output.png",
+    ]
+    for name in result_paths + media_paths:
+        path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch()
+    for step in perf_steps:
+        assert step["artifact_paths"] == [
+            "tests/dfx/perf/results/**/*.json",
+            "tests/dfx/perf/results/**/*.jsonl",
+            "tests/dfx/perf/results/**/*.yaml",
+            "tests/dfx/perf/results/**/*.yml",
+            "tests/dfx/perf/results/**/*.log",
+            "tests/dfx/perf/results/**/*.txt",
+        ]
+        matched = {
+            path.relative_to(tmp_path).as_posix()
+            for pattern in step["artifact_paths"]
+            for path in tmp_path.glob(pattern)
+        }
+        assert matched == set(result_paths)
 
 
 def test_npu_comparison_cases_ride_sglang_omni_yaml() -> None:

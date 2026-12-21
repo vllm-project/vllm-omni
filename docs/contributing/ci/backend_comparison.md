@@ -74,7 +74,6 @@ rows that already have a matching source JSON. Each job calls
 | MiniCPM Seed-TTS C1/C64 | `perf-sglang-minicpm-o-seed-tts` | `h100_1` | `tests/dfx/perf/adapters/minicpmo_seed_tts_h100.json` |
 | MiniCPM duplexEval C1 | `perf-sglang-minicpm-o-duplex-eval-c1` | `h100_2` | `tests/dfx/perf/adapters/minicpmo_duplex_eval_c1_h100.json` |
 | Qwen3-Omni duplexEval C1 | `perf-sglang-qwen3-omni-duplex-eval-c1` | `h100_3` | `tests/dfx/perf/adapters/qwen3_omni_duplex_eval_c1_h100.json` |
-| MiniCPM duplexEval C8 | `perf-sglang-minicpm-o-duplex-eval-c8` | `h100_2` | `tests/dfx/perf/adapters/minicpmo_duplex_eval_c8_h100.json` |
 | Qwen3-Omni duplexEval C8 | `perf-sglang-qwen3-omni-duplex-eval-c8` | `h100_3` | `tests/dfx/perf/adapters/qwen3_omni_duplex_eval_c8_h100.json` |
 | Qwen-Image 2.1 Turbo T2I | `perf-sglang-qwen-image-21-turbo-t2i` | `h100_1` | `tests/dfx/perf/adapters/qwen_image_21_turbo_t2i_h100.json` |
 | Qwen-Image 2.1 Turbo edit | `perf-sglang-qwen-image-21-turbo-edit` | `h100_1` | `tests/dfx/perf/adapters/qwen_image_21_turbo_edit_h100.json` |
@@ -125,8 +124,8 @@ Busy RTF remains a vLLM-Omni diagnostic based on server stage spans.
 
 These adapters are manual candidates. The transport was exercised with weekly
 SGLang revision `de9722c40626` on H800. The issue 192 DuplexEval jobs on the weekly
-SGLang comparison schedule are MiniCPM and Qwen3-Omni on H100 at C1 and C8,
-and MiniCPM on A3 at C1 and C8. Qwen3-Omni on A3 is not a SGLang comparison
+SGLang comparison schedule are MiniCPM C1 and Qwen3-Omni C1/C8 on H100,
+and MiniCPM C1/C8 on A3. Qwen3-Omni on A3 is not a SGLang comparison
 job. The MiniCPM A3 C1 job
 `perf-sglang-npu-minicpm-o-duplex-eval-c1` replays the same 15 audiovisual
 samples at C1 using the native Session on one inference device. The source

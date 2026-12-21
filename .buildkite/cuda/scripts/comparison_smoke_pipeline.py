@@ -36,7 +36,6 @@ WEEKLY_MODEL_KEYS = {
     "minicpm-o-seed-tts": "perf-sglang-minicpm-o-seed-tts",
     "minicpm-o-duplex-eval-c1": "perf-sglang-minicpm-o-duplex-eval-c1",
     "qwen3-omni-duplex-eval-c1": "perf-sglang-qwen3-omni-duplex-eval-c1",
-    "minicpm-o-duplex-eval-c8": "perf-sglang-minicpm-o-duplex-eval-c8",
     "qwen3-omni-duplex-eval-c8": "perf-sglang-qwen3-omni-duplex-eval-c8",
 }
 

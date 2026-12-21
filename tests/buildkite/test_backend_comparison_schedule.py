@@ -228,7 +228,7 @@ def test_issue_192_omni_job_resolves_one_replica_adapter(comparison_runner, tmp_
     assert all(item["omni_isolate_prefix_cache"] is True for item in by_name.values())
 
 
-def test_duplex_c8_is_selectable(comparison_runner):
+def test_retired_minicpm_h100_duplex_c8_is_not_selectable(comparison_runner):
     result, calls = comparison_runner(
         {
             "BACKEND_COMPARISON_ONLY": "refresh",
@@ -236,8 +236,8 @@ def test_duplex_c8_is_selectable(comparison_runner):
             "BACKEND_COMPARISON_CASES": "minicpm-o-duplex-eval-c8",
         }
     )
-    assert result.returncode == 0, result.stderr
-    assert calls == ["buildkite-agent pipeline upload"]
+    assert result.returncode != 0
+    assert calls == []
 
 
 def test_schedule_first_uploads_cuda_image_and_npu_cases(comparison_runner, tmp_path):
@@ -298,6 +298,15 @@ def test_schedule_first_uploads_cuda_image_and_npu_cases(comparison_runner, tmp_
     assert "sha256:e48aa4d5616bcd0c6e817a91625b0664148b389be8d542fc987021ac8a0a2475" in diffusion["command"]
     assert "build_weekly_comparison.py" in by_key["image-build-sglang-omni"]["command"]
     diffusion_cases = [step for step in steps if step.get("depends_on") == "image-build-sglang-diffusion"]
+    for step in npu_cases + npu_diffusion_cases + diffusion_cases:
+        assert step["artifact_paths"] == [
+            "tests/dfx/perf/results/**/*.json",
+            "tests/dfx/perf/results/**/*.jsonl",
+            "tests/dfx/perf/results/**/*.yaml",
+            "tests/dfx/perf/results/**/*.yml",
+            "tests/dfx/perf/results/**/*.log",
+            "tests/dfx/perf/results/**/*.txt",
+        ]
     assert [step["key"] for step in diffusion_cases] == [
         "perf-sglang-qwen-image-21-turbo-t2i",
         "perf-sglang-qwen-image-21-turbo-edit",
@@ -376,7 +385,6 @@ def test_built_weekly_image_uploads_only_validated_sglang_workloads(comparison_r
         "perf-sglang-minicpm-o-seed-tts",
         "perf-sglang-minicpm-o-duplex-eval-c1",
         "perf-sglang-qwen3-omni-duplex-eval-c1",
-        "perf-sglang-minicpm-o-duplex-eval-c8",
         "perf-sglang-qwen3-omni-duplex-eval-c8",
     }
     for key, cards in (
@@ -386,10 +394,17 @@ def test_built_weekly_image_uploads_only_validated_sglang_workloads(comparison_r
         ("perf-sglang-minicpm-o-seed-tts", 1),
         ("perf-sglang-minicpm-o-duplex-eval-c1", 2),
         ("perf-sglang-qwen3-omni-duplex-eval-c1", 3),
-        ("perf-sglang-minicpm-o-duplex-eval-c8", 2),
         ("perf-sglang-qwen3-omni-duplex-eval-c8", 3),
     ):
         job = jobs[key]
+        assert job["artifact_paths"] == [
+            "tests/dfx/perf/results/**/*.json",
+            "tests/dfx/perf/results/**/*.jsonl",
+            "tests/dfx/perf/results/**/*.yaml",
+            "tests/dfx/perf/results/**/*.yml",
+            "tests/dfx/perf/results/**/*.log",
+            "tests/dfx/perf/results/**/*.txt",
+        ]
         assert job["agents"] == {"queue": "mithril-h100-pool"}
         assert "concurrency" not in job
         assert "concurrency_group" not in job
@@ -679,7 +694,6 @@ def test_locked_omni_part_still_uploads_cuda_sglang_omni_jobs(comparison_runner,
         "perf-sglang-minicpm-o-seed-tts",
         "perf-sglang-minicpm-o-duplex-eval-c1",
         "perf-sglang-qwen3-omni-duplex-eval-c1",
-        "perf-sglang-minicpm-o-duplex-eval-c8",
         "perf-sglang-qwen3-omni-duplex-eval-c8",
     }
 

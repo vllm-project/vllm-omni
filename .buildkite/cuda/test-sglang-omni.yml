@@ -52,8 +52,14 @@ steps:
     mirror_hardwares: h100_2
     depends_on: image-build-sglang-omni
     timeout_in_minutes: 240
-    artifact_paths:
-      - tests/dfx/perf/results/**/*
+    # Upload metrics, configuration and text diagnostics only.
+    artifact_paths: &comparison_artifacts
+      - tests/dfx/perf/results/**/*.json
+      - tests/dfx/perf/results/**/*.jsonl
+      - tests/dfx/perf/results/**/*.yaml
+      - tests/dfx/perf/results/**/*.yml
+      - tests/dfx/perf/results/**/*.log
+      - tests/dfx/perf/results/**/*.txt
     commands:
       - 'test "$$(git rev-parse HEAD)" = "$${BACKEND_COMPARISON_COMMIT}"'
       - python3 -m tests.dfx.perf.scripts.resolve_comparison_config --adapter tests/dfx/perf/adapters/qwen3_omni_seed_tts_h100.json --output-dir tests/dfx/perf/results/generated/qwen3-omni-seed-tts
@@ -111,16 +117,6 @@ steps:
       - python3 -m pytest -s -v tests/dfx/perf/scripts/run_benchmark.py --test-config-file tests/dfx/perf/results/generated/qwen3-omni-duplex-eval-c1/resolved.json --run-level full_model
 
   - <<: *cuda_case
-    label: ":speaker: SGLang-Omni · MiniCPM-o audiovisual DuplexEval · 2 H100 · C8"
-    key: perf-sglang-minicpm-o-duplex-eval-c8
-    mirror_hardwares: h100_2
-    commands:
-      - 'test "$$(git rev-parse HEAD)" = "$${BACKEND_COMPARISON_COMMIT}"'
-      - python3 -m tests.dfx.perf.scripts.resolve_comparison_config --adapter tests/dfx/perf/adapters/minicpmo_duplex_eval_c8_h100.json --output-dir tests/dfx/perf/results/generated/minicpm-o-duplex-eval-c8
-      - export BENCHMARK_DIR=tests/dfx/perf/results
-      - python3 -m pytest -s -v tests/dfx/perf/scripts/run_benchmark.py --test-config-file tests/dfx/perf/results/generated/minicpm-o-duplex-eval-c8/resolved.json --run-level full_model
-
-  - <<: *cuda_case
     label: ":speaker: SGLang-Omni · Qwen3-Omni audiovisual DuplexEval · 3 H100 · C8"
     key: perf-sglang-qwen3-omni-duplex-eval-c8
     mirror_hardwares: h100_3
@@ -149,8 +145,7 @@ steps:
     mirror_hardwares: h100_1
     depends_on: image-build-sglang-diffusion
     timeout_in_minutes: 240
-    artifact_paths:
-      - tests/dfx/perf/results/**/*
+    artifact_paths: *comparison_artifacts
     commands:
       - 'test "$$(git rev-parse HEAD)" = "$${BACKEND_COMPARISON_COMMIT}"'
       - python3 -m tests.dfx.perf.scripts.resolve_comparison_config --adapter tests/dfx/perf/adapters/qwen_image_21_turbo_t2i_h100.json --output-dir tests/dfx/perf/results/generated/qwen-image-21-turbo-t2i
@@ -219,7 +214,7 @@ steps:
       - export BENCHMARK_DIR=tests/dfx/perf/results
       - python3 -m pytest -s -v tests/dfx/perf/scripts/run_benchmark.py --test-config-file tests/dfx/perf/tests/test_wan22_ti2v_5b_h100_sglang.json --run-level full_model
 
-  # Issue 192 DuplexEval: MiniCPM and Qwen3-Omni on H100 at C1 and C8, and MiniCPM on A3 at C1 and C8.
+  # Issue 192 DuplexEval: MiniCPM C1 and Qwen3-Omni C1/C8 on H100, and MiniCPM C1/C8 on A3.
 
   # A3 SGLang-Omni comparison image for MiniCPM Seed-TTS and Qwen3-TTS.
   # comparison_image.py still resolves sglang-omni main and that checkout's
@@ -291,8 +286,7 @@ steps:
     mirror_hardwares: a3_npu_2
     depends_on: image-build-sglang-omni-npu
     timeout_in_minutes: 240
-    artifact_paths:
-      - tests/dfx/perf/results/**/*
+    artifact_paths: *comparison_artifacts
     commands:
       - 'test "$$(git rev-parse HEAD)" = "$${BACKEND_COMPARISON_COMMIT}"'
       - |

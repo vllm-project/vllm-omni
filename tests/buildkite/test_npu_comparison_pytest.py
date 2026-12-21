@@ -29,10 +29,10 @@ CUDA_CASE_KEYS = (
     "perf-sglang-minicpm-o-seed-tts",
     "perf-sglang-minicpm-o-duplex-eval-c1",
     "perf-sglang-qwen3-omni-duplex-eval-c1",
-    "perf-sglang-minicpm-o-duplex-eval-c8",
     "perf-sglang-qwen3-omni-duplex-eval-c8",
 )
 DROPPED_DUPLEX_KEYS = (
+    "perf-sglang-minicpm-o-duplex-eval-c8",
     "perf-sglang-npu-qwen3-omni-duplex-eval-c1",
     "perf-sglang-npu-qwen3-omni-seed-tts-c64",
 )
