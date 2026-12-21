@@ -413,6 +413,43 @@ async def test_old_stream_cleanup_preserves_reused_request_outputs() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("reused", [False, True])
+@pytest.mark.parametrize("drop_fails", [False, True])
+async def test_terminal_failure_releases_stream_before_error_delivery(reused: bool, drop_fails: bool) -> None:
+    engine = _make_engine()
+    request = _make_request("failed-trial")
+    engine._check_and_start_background_loop = AsyncMock()
+    engine._prepare_request_for_admission = Mock(return_value=request)
+    original: asyncio.Queue[DiffusionOutput] = asyncio.Queue()
+    successor: asyncio.Queue[DiffusionOutput] = asyncio.Queue()
+    error = RuntimeError("trial failed")
+    drop_error = RuntimeError("drop failed") if drop_fails else None
+
+    def admit(req):
+        engine._out_streams[req.request_id] = original
+        engine._unclaimed_async_outputs[original] = {"old"}
+        original.put_nowait(DiffusionOutput(finished=True, error="trial failed"))
+        return req.request_id
+
+    def reject(req, output):
+        if reused:
+            engine._out_streams[req.request_id] = successor
+        raise error
+
+    engine._add_prepared_request = Mock(side_effect=admit)
+    engine.postprocess_output = Mock(side_effect=reject)
+    with patch.object(engine.executor, "drop_output", side_effect=drop_error) as drop:
+        with pytest.raises(RuntimeError, match="trial failed") as caught:
+            await anext(engine.step_streaming(request))
+        assert caught.value is error and hasattr(error, "diffusion_metrics")
+        assert original not in engine._unclaimed_async_outputs
+        assert error.__cause__ is drop_error
+        drop.assert_called_once_with("old")
+    assert engine._out_streams.get(request.request_id) is (successor if reused else None)
+    assert engine.abort_queue.empty()
+
+
+@pytest.mark.asyncio
 async def test_real_stream_records_output_wait_and_excludes_it_from_execution() -> None:
     engine = _make_engine()
     engine.main_loop = None

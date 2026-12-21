@@ -589,6 +589,11 @@ class DiffusionEngine:
                 # Preserve the latest scheduler snapshot across terminal
                 # abort/error paths, which do not produce formatted outputs.
                 setattr(exc, "diffusion_metrics", scheduler_metrics)
+                if output.finished:
+                    try:
+                        await generator.aclose()
+                    except Exception as close_error:
+                        raise exc from close_error
                 raise
             execution = None
             if log_execution:
