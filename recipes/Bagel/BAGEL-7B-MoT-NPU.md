@@ -160,21 +160,23 @@ byte-identical (MAE 0/255, full-image correlation 1.0000).
 ## Benchmarks (Atlas 800I A2, 1x 910B3)
 
 Offline generation wall time, batch size 1; model load is ~27.5 GiB and ~16 s.
-Single-stage topology, BF16, verified on the 0.30.0 pins above (measured
-2026-12-21). The timing column is the examples' `Total generation time`, i.e. the wall time of the
-`omni.generate()` call **excluding** model load and PNG writing; it is not a
-denoise-only measurement. Peak HBM is the maximum device memory reported by
-`npu-smi info` sampled during the run; the `—` entry (I2I peak HBM) was not
-measured. Runs are reproducible with the commands and `--seed` above; sample
-outputs and raw run records are available in the
-[evidence branch](https://github.com/hereisaway/vllm-omni/tree/a24f5399869dbe6d1383e1f2769bd48d12cd315c/evidence/bagel-7b-mot-ascend-npu).
+Single-stage topology, BF16, verified on the 0.30.0 pins above (vLLM-Omni
+checkout `a8576cc`, measured 2026-12-21). The timing column is the examples'
+`Total generation time`, i.e. the wall time of the `omni.generate()` call
+**excluding** model load and PNG writing; it is not a denoise-only measurement.
+Peak memory is the allocator peak reserved memory (`OmniRequestOutput.peak_memory_mb`,
+`max_memory_reserved() / 1024**2`) in MiB, not total device HBM usage; the `—`
+entry (I2I peak memory) was not captured in this run. Runs are reproducible with
+the commands and `--seed` above; sample outputs and raw run records are
+available in the
+[evidence branch](https://github.com/hereisaway/vllm-omni/tree/2013de8eaed7adfed79fbc37bd026664c091321a/evidence/bagel-7b-mot-ascend-npu).
 
-| Task | Resolution | Steps | Backend | Offline gen. wall time | s/step | Peak HBM |
+| Task | Resolution | Steps | Backend | Offline gen. wall time | s/step | Peak reserved memory |
 | --- | --- | --- | --- | --- | --- | --- |
-| T2I | 512x512 | 4 | SDPA | 1.22 s | 0.31 | 30.1 GB |
-| T2I | 1024x1024 | 10 | SDPA | 10.90 s | 1.09 | 32.4 GB |
-| T2I | 1024x1024 | 10 | FLASH_ATTN | 10.65 s | 1.06 | 32.4 GB |
-| T2I | 1024x1024 | 50 | SDPA | 54.88 s | 1.10 | 32.4 GB |
+| T2I | 512x512 | 4 | SDPA | 1.22 s | 0.31 | 30,096 MiB |
+| T2I | 1024x1024 | 10 | SDPA | 10.90 s | 1.09 | 32,390 MiB |
+| T2I | 1024x1024 | 10 | FLASH_ATTN | 10.65 s | 1.06 | 32,390 MiB |
+| T2I | 1024x1024 | 50 | SDPA | 54.88 s | 1.10 | 32,390 MiB |
 | I2I | 512x512 | 10 | SDPA | 7.13 s | 0.71 | — |
 
 ## Verification
@@ -185,11 +187,13 @@ outputs and raw run records are available in the
   stack (MAE 0/255, correlation 1.0000, computed by a pixel-wise comparison of
   the two output PNGs generated with the same seed).
 - Generated images contain no NaN/Inf and have expected size and value range.
+- I2I conditioning image `t2i_1024_50_sdpa.png` sha256:
+  `24210eb34f4eb5f064f1a7f39f830af30ed4452ac8e1509120f9f0e4958130a0`.
 
 ## Known limitations
 
-- Single 64 GB card: use the single-stage topology. 1024x1024 peaks at ~32.4 GB;
-  larger canvases or the two-stage config can exceed HBM.
+- Single 64 GB card: use the single-stage topology. 1024x1024 reserves ~32,390 MiB
+  of allocator memory; larger canvases or the two-stage config can exceed HBM.
 - The `NVML init failed, will use profiling fallback` warning is expected on NPU
   and does not affect generation.
 - The MoT fused GEMM path is CUDA-only; NPU uses the gather/scatter fallback.
