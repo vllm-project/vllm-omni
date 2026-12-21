@@ -845,7 +845,7 @@ def discard_pending_commit_item(state: RealtimeProjectionState, item_id: str | N
 
 
 def realtime_session_payload(state: RealtimeProjectionState, session: object) -> dict[str, object]:
-    """Fill the Realtime ``session`` object defaults for session.created/updated."""
+    """Fill Realtime session defaults for session.created, session.updated and session.resumed."""
     payload = dict(session) if isinstance(session, Mapping) else {}
     payload.setdefault("object", "realtime.session")
     payload.setdefault("type", "realtime")
@@ -967,7 +967,12 @@ def _project(state: RealtimeProjectionState, event: dict[str, object]) -> list[D
             events.extend(_ensure_response_audio_part_added(state, response_id))
         return events
     if event_type == "response.listen":
-        return [Listen(response_id=_str_or_none(event.get("response_id")), details=event)]
+        response_id = _str_or_none(event.get("response_id"))
+        projection = _response_state(state, response_id)
+        # The SDK closes the response's audio iterator on a listen carrying its ID.
+        events = _flush_pcm16(projection, response_id, event) if projection is not None else []
+        events.append(Listen(response_id=response_id, details=event))
+        return events
     if event_type == "response.speak":
         response_id = event.get("response_id")
         projection = _response_state(state, response_id)

@@ -466,6 +466,43 @@ def test_pcm16_rate_only_update_distinguishes_invalid_and_omitted_rates():
     assert state.output_sample_rate_hz == 16_000
 
 
+def test_pcm16_rejects_an_invalid_rate_inherited_from_wav():
+    wav = {"audio": {"output": {"format": {"type": "audio/wav", "rate": 7_999}}}}
+    state = RealtimeProjectionState(session_id="s", default_payload=wav)
+    assert (state.output_audio_format, state.output_sample_rate_hz) == ("wav", 7_999)
+    before = state.defaults
+    with pytest.raises(DuplexConfigError) as exc:
+        state.apply_session_defaults({"output_audio_format": "pcm16"})
+    assert exc.value.code == "bad_event"
+    assert state.defaults == before
+    state.apply_session_defaults({"audio": {"output": {"format": {"type": "audio/pcm", "rate": 16_000}}}})
+    assert (state.output_audio_format, state.output_sample_rate_hz) == ("pcm16", 16_000)
+
+
+@pytest.mark.parametrize("fmt", ["g711_ulaw", "g711_alaw"])
+def test_g711_rejects_non_8khz_output_rates_without_changing_session(fmt: str) -> None:
+    sdk = SessionConfig(output_audio=AudioFormat(fmt, 24_000)).to_session_payload(model="m")
+    config = DuplexSessionConfig.from_realtime(sdk)
+    with pytest.raises(DuplexConfigError):
+        RealtimeProjectionState(session_id="new", default_payload=config.extra_body["realtime_session_payload"])
+
+    state = RealtimeProjectionState(session_id="s", default_payload=SessionConfig().to_session_payload(model="m"))
+    before = state.defaults
+    nested = {"audio": {"output": {"format": {"type": f"audio/{fmt}", "rate": 16_000}}}}
+    for patch in (nested, {"output_audio_format": fmt, **nested}):
+        with pytest.raises(DuplexConfigError) as exc:
+            state.apply_session_defaults(patch)
+        assert exc.value.code == "bad_event"
+        assert state.defaults == before
+
+    state.apply_session_defaults(SessionConfig(output_audio=AudioFormat(fmt, 8_000)).to_session_payload(model="m"))
+    assert (state.output_audio_format, state.output_sample_rate_hz) == (fmt, 8_000)
+    before = state.defaults
+    with pytest.raises(DuplexConfigError):
+        state.apply_session_defaults({"audio": {"output": {"sample_rate_hz": 8_000.5}}})
+    assert state.defaults == before
+
+
 @pytest.mark.parametrize("fmt,encode", [("g711_ulaw", encode_g711_ulaw), ("g711_alaw", encode_g711_alaw)])
 @pytest.mark.parametrize("initial_payload", [None, SessionConfig().to_session_payload(model="m")], ids=["fresh", "sdk"])
 @pytest.mark.parametrize("end_of_turn", [False, True])
