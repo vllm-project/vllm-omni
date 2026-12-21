@@ -55,6 +55,14 @@ existing `get_diffusion_attn_backend_cls()` implementation. It must:
 - account for head size and other platform-visible constraints; and
 - return a qualified class path implementing `AttentionBackend`.
 
+Model metadata `default_attention_backends` keys match either a CUDA compute
+capability major or a non-CUDA `OmniPlatformEnum` value (such as `"npu"`), with
+`None` as the cross-platform default. On Ascend NPUs,
+`FlashAttentionImpl.forward_fa_npu` runs native `torch_npu.npu_fusion_attention`
+in `BSND` layout for unmasked, noncausal 4D dense calls when `mindiesd` is
+absent, while retaining `mindiesd.attention_forward` when `mindiesd` is
+installed.
+
 Hub preflight and execution share the same version resolver. FlashAttention 2
 tries versions 1, 2, then 3 so Torch stable-ABI builds remain available when
 older per-Torch builds do not match. An explicit selection still fails when

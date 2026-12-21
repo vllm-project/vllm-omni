@@ -276,7 +276,7 @@ def test_ascend_g16_cache_loads_column_sharded_tp4_x_qkv(tmp_path, monkeypatch):
     from vllm_omni.diffusion.models.vidu_s3 import moe_backbone
     from vllm_omni.platforms.npu.models.vidu_s3 import load_native_w4_cache
 
-    monkeypatch.setattr(moe_backbone, "current_omni_platform", SimpleNamespace(is_npu=lambda: True))
+    monkeypatch.setattr(moe_backbone, "build_vidu_attention", lambda *a, **kw: torch.nn.Identity())
     monkeypatch.setattr(moe_backbone.dist, "get_world_size", lambda group: 4)
     monkeypatch.setattr(moe_backbone.dist, "get_rank", lambda group: 2)
     attention = moe_backbone.MoEAttention(128, 4, 1, avatar=True, last=False, tp_group=object())

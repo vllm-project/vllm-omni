@@ -12,7 +12,6 @@ import torch
 import torch.distributed as dist
 from torch import Tensor, nn
 
-from vllm_omni.diffusion.attention.layer import Attention
 from vllm_omni.diffusion.cuda_graph import GraphedForward
 from vllm_omni.experimental.ar_diffusion.kv_cache.segmented import ARDiffusionSegmentedKVState
 from vllm_omni.platforms import current_omni_platform
@@ -28,8 +27,8 @@ from .layers import (
     RMSNorm,
     TimestepEmbedding,
     ViduS3BackboneBlock,
+    build_vidu_attention,
     precompute_adaln,
-    vidu_attention,
 )
 from .utils import (
     ViduS3AvatarBackboneRequest,
@@ -922,19 +921,7 @@ class DenseAttention(nn.Module):
         self.cp_group = cp_group
         self.local_heads = heads // (dist.get_world_size(cp_group) if cp_group is not None else 1)
         self.head_start = self.local_heads * (dist.get_rank(cp_group) if cp_group is not None else 0)
-        self._attention = (
-            None
-            if current_omni_platform.is_npu()
-            else Attention(
-                self.local_heads,
-                self.head_dim,
-                causal=False,
-                softmax_scale=self.head_dim**-0.5,
-                role="vidu_s3.backbone",
-                role_category="self",
-                skip_sequence_parallel=True,
-            )
-        )
+        self._attention = build_vidu_attention(self.local_heads, self.head_dim, role="vidu_s3.backbone")
         linear = Int8Linear if quantized else nn.Linear
         self.x_qkv = linear(hidden, 3 * hidden, bias=False, dtype=dtype)
         if avatar:
@@ -959,12 +946,6 @@ class DenseAttention(nn.Module):
         self.c_proj = None if last else nn.Linear(hidden, hidden, bias=False, dtype=dtype)
         self.r_embed = nn.Embedding(reference_embeddings, self.head_dim, dtype=dtype) if reference_embeddings else None
 
-    def attend(self, q: Tensor, k: Tensor, v: Tensor) -> Tensor:
-        """Attention over ``[batch, tokens, heads, head_dim]``."""
-        if q.device.type == "npu" or self._attention is None:
-            return vidu_attention(q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)).transpose(1, 2)
-        return self._attention(q, k, v)
-
     def prepare_conditions(
         self,
         caption,
@@ -987,7 +968,7 @@ class DenseAttention(nn.Module):
             cq, ck, cv = cqkv.unbind(-2)
             cq, ck, cv = self.c_q_layernorm(cq), self.c_k_layernorm(ck), cv.contiguous()
             if self.c_proj is not None:
-                out = self.attend(cq[None], ck[None], cv[None])[0]
+                out = self._attention(cq[None], ck[None], cv[None])[0]
                 caption_out = self.c_proj(heads_to_sequence(out, caption_counts, self.cp_group).flatten(1))
 
         band = slice(self.head_start, self.head_start + self.local_heads)
@@ -1003,7 +984,7 @@ class DenseAttention(nn.Module):
             hk, hv = (torch.cat(parts) for parts in zip(*history))
             keys.insert(0, apply_rotary(hk, history_rope))
             values.insert(0, hv)
-        out = self.attend(aq[None], torch.cat(keys)[None], torch.cat(values)[None])[0]
+        out = self._attention(aq[None], torch.cat(keys)[None], torch.cat(values)[None])[0]
         audio_out = self.a_proj(gather_heads(out, self.cp_group).flatten(1))
 
         reference_out, ref_kv = None, None
@@ -1018,7 +999,7 @@ class DenseAttention(nn.Module):
                 identity = self.r_embed(reference_ids).unsqueeze(1)
                 rq, rk = rq + identity, rk + identity
             ref_kv = KV(rk, rv)
-            out = self.attend(rq[None], rk[None], rv[None])[0]
+            out = self._attention(rq[None], rk[None], rv[None])[0]
             reference_out = self.x_proj(heads_to_sequence(out, ref_counts, self.cp_group).flatten(1))
         return (
             caption_out,
@@ -1052,7 +1033,7 @@ class DenseAttention(nn.Module):
         else:
             keys = torch.cat((ak, ck))
             values = torch.cat((av, cv))
-        out = self.attend(aq[None], keys[None], values[None])[0]
+        out = self._attention(aq[None], keys[None], values[None])[0]
         audio_out = self.a_proj(gather_heads(out, self.cp_group).flatten(1))
         return audio_out, ak, av, ak_raw
 
@@ -1130,7 +1111,7 @@ class DenseAttention(nn.Module):
             else:
                 v_slot.copy_(v)
                 current = None
-            out = self.attend(q[None], prepared_kv.key[None], prepared_kv.value[None])[0]
+            out = self._attention(q[None], prepared_kv.key[None], prepared_kv.value[None])[0]
             return self.x_proj(heads_to_sequence(out, counts, self.cp_group).flatten(1)), current
         k, v = self.k_layernorm(k), v.contiguous()
         current = KV(k, v)
@@ -1154,7 +1135,7 @@ class DenseAttention(nn.Module):
             values.append(hv)
         keys.extend((k, conditions.audio.key, conditions.caption.key))
         values.extend((v, conditions.audio.value, conditions.caption.value))
-        out = self.attend(q[None], torch.cat(keys)[None], torch.cat(values)[None])[0]
+        out = self._attention(q[None], torch.cat(keys)[None], torch.cat(values)[None])[0]
         return self.x_proj(heads_to_sequence(out, counts, self.cp_group).flatten(1)), current
 
     def prefill_editing(self, reference, caption, reference_rope, reference_segment):
@@ -1167,11 +1148,11 @@ class DenseAttention(nn.Module):
         rv = rv.contiguous()
         cq, ck, cv = self.c_qkv(caption).unflatten(-1, shape).unbind(-2)
         cq, ck, cv = self.c_q_layernorm(cq), self.c_k_layernorm(ck), cv.contiguous()
-        out = self.attend(rq[None], torch.cat((rk, ck))[None], torch.cat((rv, cv))[None])[0].flatten(1)
+        out = self._attention(rq[None], torch.cat((rk, ck))[None], torch.cat((rv, cv))[None])[0].flatten(1)
         reference_out = self.x_proj(out)
         caption_out = None
         if self.c_proj is not None:
-            out = self.attend(cq[None], ck[None], cv[None])[0].flatten(1)
+            out = self._attention(cq[None], ck[None], cv[None])[0].flatten(1)
             caption_out = self.c_proj(out)
         # Static prefill runs replicated full-head attention; only the cache is sharded.
         band = slice(self.head_start, self.head_start + self.local_heads)
@@ -1225,11 +1206,11 @@ class DenseAttention(nn.Module):
         keys, values = history_parts(history, pos)
         keys.extend((conditions.reference.key, conditions.caption.key, xk, nk))
         values.extend((conditions.reference.value, conditions.caption.value, xv, nv))
-        out = self.attend(xq[None], torch.cat(keys)[None], torch.cat(values)[None])[0]
+        out = self._attention(xq[None], torch.cat(keys)[None], torch.cat(values)[None])[0]
         target_out = self.x_proj(heads_to_sequence(out, counts, self.cp_group).flatten(1))
         source_out = None
         if source_kv is None:
-            out = self.attend(nq[None], nk[None], nv[None])[0]
+            out = self._attention(nq[None], nk[None], nv[None])[0]
             source_out = self.x_proj(heads_to_sequence(out, counts, self.cp_group).flatten(1))
         # Sink positions stay fixed; rolling keys are re-rotated after eviction.
         current_video = KV(xk, xv) if cache_sink else raw_video
