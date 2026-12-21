@@ -19,6 +19,7 @@ if TYPE_CHECKING:
     VLLM_OMNI_ROCM_FUSED_QKV_PACK: bool = False
     VLLM_OMNI_FUSED_QK_NORM_ROPE_MIN_TOKENS: str | None = None
     VLLM_OMNI_ROCM_NATIVE_DIFFUSION_OPS: bool = False
+    VLLM_OMNI_NPU_IMAGE_VAE_SWIGLU: bool = False
 
 environment_variables: dict[str, Callable[[], Any]] = {
     # ================== Runtime Env Vars ==================
@@ -46,6 +47,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # kernels for the GPU arch (hipErrorInvalidImage); off by default.
     "VLLM_OMNI_ROCM_NATIVE_DIFFUSION_OPS": lambda: os.environ.get("VLLM_OMNI_ROCM_NATIVE_DIFFUSION_OPS", "0").lower()
     in ("1", "true"),
+    # On Ascend NPU, opt in to torch_npu.npu_swiglu for MiniMax-H3-Image 2D ViT
+    # VAE FeedForward BF16/FP16 activations; off by default pending device parity runs.
+    "VLLM_OMNI_NPU_IMAGE_VAE_SWIGLU": lambda: (
+        os.environ.get("VLLM_OMNI_NPU_IMAGE_VAE_SWIGLU", "0").lower() in ("1", "true")
+    ),
 }
 
 
