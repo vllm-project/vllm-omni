@@ -435,7 +435,7 @@ class _EarlyVisionRuntime(MiniCPMO45Stage0DuplexRuntime):
                 encoded = self._encode_frames([item.frame for item in active], early=True)
                 ready = self._vision_stream.record_event()
             if encoded is not None and len(encoded) != len(active):
-                raise RuntimeError("MiniCPM-o encoder returned an incomplete vision batch")
+                raise EncoderRequestError("MiniCPM-o encoder returned an incomplete vision batch")
         except EncoderRequestError:
             ready = encoded = None
         except Exception as exc:
@@ -468,7 +468,7 @@ class _EarlyVisionRuntime(MiniCPMO45Stage0DuplexRuntime):
         if not missing:
             return slots
         encoded = self._encode_frames(missing)
-        if encoded is None:
+        if encoded is None or len(encoded) != len(missing):
             return None
         results = iter(encoded)
         return [next(results) if blocks is None else blocks for blocks in slots]

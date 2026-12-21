@@ -963,10 +963,18 @@ class MiniCPMO45Stage0DuplexRuntime:
                 except EncoderRequestError as exc:
                     state.encoder_error = str(exc)
                     return encoder_failure()
-            if encoded_frames is None or len(encoded_frames) != num_frames:
-                return self._stage_prefill_result(False, start_time, "streaming vision embedding failed")
-            if any(not slices for slices in encoded_frames):
-                return self._stage_prefill_result(False, start_time, "streaming vision embedding failed")
+            if (
+                encoded_frames is None
+                or len(encoded_frames) != num_frames
+                or any(not slices for slices in encoded_frames)
+            ):
+                reason = "streaming vision embedding failed"
+                if first_audio is not None:
+                    # The streaming processor and encoder have already advanced.
+                    # Buffering this PCM would encode the same chunk twice.
+                    state.encoder_error = reason
+                    return encoder_failure()
+                return self._stage_prefill_result(False, start_time, reason)
             frame_blocks = encoded_frames
 
         embed_parts: list[torch.Tensor] = []

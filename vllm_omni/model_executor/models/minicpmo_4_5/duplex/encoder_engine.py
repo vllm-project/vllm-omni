@@ -22,6 +22,7 @@ from typing import cast
 from uuid import uuid4
 
 import torch
+from safetensors import SafetensorError
 from vllm import SamplingParams
 from vllm.config import ECTransferConfig
 from vllm.distributed.ec_transfer import get_ec_transfer
@@ -109,20 +110,26 @@ class _Work:
 
 
 class MiniCPMOIPCConnector(ECExampleConnector):
-    """Publish scheduled encoder outputs into the requesting channel's CUDA slot."""
+    """Publish each scheduled output to its CUDA slot or host EC entry."""
 
     pending: Sequence[_Work] = ()
 
     def save_caches(self, encoder_cache, mm_hash, **kwargs) -> None:
         work = next((item for item in self.pending if item.key == mm_hash), None)
-        if work is None or work.slot is None:
+        if work is None:
             return super().save_caches(encoder_cache, mm_hash, **kwargs)
         if work.descriptor is None or work.descriptor[0] is None:
             return
         packed = encoder_cache[mm_hash]
-        buffer = work.slot.buffer
-        if packed.nbytes > buffer.numel() or packed.device != buffer.device:
-            return super().save_caches(encoder_cache, mm_hash, **kwargs)
+        buffer = work.slot.buffer if work.slot is not None else None
+        if buffer is None or packed.nbytes > buffer.numel() or packed.device != buffer.device:
+            # vLLM saves caches after model execution. An exception here would
+            # abort the entire engine step, including unrelated publications.
+            try:
+                super().save_caches(encoder_cache, mm_hash, **kwargs)
+            except (OSError, SafetensorError, torch.OutOfMemoryError) as exc:
+                work.error = f"Failed to publish MiniCPM-o encoder embeddings: {exc}"
+            return
         buffer[: packed.nbytes].view(packed.dtype).view_as(packed).copy_(packed)
         location = {"dtype": str(packed.dtype).removeprefix("torch."), "shape": tuple(packed.shape)}
         work.descriptor = (location, *work.descriptor[1:])
@@ -214,9 +221,6 @@ class MiniCPMODuplexEncoder(MiniCPMO45OmniLLMForConditionalGeneration):
 
     def _failed_work(self, work, exc):
         work.error = str(exc)
-        if work.operation == "audio":
-            for session, _, _ in work.payload:
-                self.runtime.sessions.pop(session, None)
         return next(self.parameters()).new_empty((0, self.config.hidden_size))
 
 
@@ -277,10 +281,13 @@ def _step(engine: EngineCore, model: MiniCPMODuplexEncoder, batch: list[_Work]) 
                 if not item.finished:
                     continue
                 work = waiting.pop(item.request_id)
+                if work.error is None and (work.descriptor is None or work.key not in (item.ec_transfer_params or {})):
+                    work.error = "Encoder did not publish the requested embeddings"
                 if work.error is not None:
+                    if work.operation == "audio":
+                        for session, _, _ in work.payload:
+                            model.runtime.sessions.pop(session, None)
                     work.reply(False, work.error)
-                elif work.descriptor is None or work.key not in (item.ec_transfer_params or {}):
-                    work.reply(False, "Encoder did not publish the requested embeddings")
                 else:
                     work.reply(True, work.descriptor)
         if not executed and waiting:
@@ -366,8 +373,6 @@ class _EncoderServer(socketserver.ThreadingUnixStreamServer):
         self.model = engine.model_executor.driver_worker.worker.get_model()
         mc = engine.vllm_config.model_config
         self.ipc = ipc
-        if ipc:
-            cast(MiniCPMOIPCConnector, get_ec_transfer()).pending = self.model.pending
         self.info = (mc.model, mc.revision, str(mc.dtype), str(directory), self.model.runtime.batches_audio_encoder())
         super().__init__(str(path), _Connection)
 
@@ -418,9 +423,8 @@ def main() -> None:
     if not transfer.is_encode_only or transfer.ec_connector != "ECExampleConnector":
         raise ValueError("MiniCPM-o requires an ECExampleConnector ec_producer")
     ipc = args.control_fd is not None and args.ec_transfer_config is None
-    if ipc:
-        transfer.ec_connector = "MiniCPMOIPCConnector"
-        transfer.ec_connector_module_path = f"{__package__}.encoder_engine"
+    transfer.ec_connector = "MiniCPMOIPCConnector"
+    transfer.ec_connector_module_path = f"{__package__}.encoder_engine"
     root = transfer.ec_connector_extra_config.get("shared_storage_path", "/dev/shm")
     with ExitStack() as resources:
         directory = resources.enter_context(tempfile.TemporaryDirectory(prefix="minicpmo-ec-", dir=root))
@@ -435,6 +439,7 @@ def main() -> None:
         engine = _create_engine(args, transfer)
         try:
             with _EncoderServer(path, Path(directory), engine, ipc=ipc) as server:
+                cast(MiniCPMOIPCConnector, get_ec_transfer()).pending = server.model.pending
                 signal.signal(signal.SIGTERM, signal.default_int_handler)
                 try:
                     server.run(owner)

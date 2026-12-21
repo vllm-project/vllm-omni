@@ -10,7 +10,7 @@ import socket
 import subprocess
 import sys
 import weakref
-from concurrent.futures import Future, ThreadPoolExecutor, wait
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from itertools import cycle
@@ -208,6 +208,9 @@ class ExternalEncoderRuntime(_EncoderRPC):
         self._batch_audio = True
         self._pending_audio: dict[str, _PendingAudio] = {}
         self._queued_audio: list[_PendingAudio] = []
+        self._audio_executor: ThreadPoolExecutor | None = None
+        self._audio_releases: dict[str, Future] = {}
+        self._release_lock = Lock()
         self.pipelines_audio = (
             not self.thinker.encoder_endpoints and self._tp is None and torch.device(self.device).type == "cuda"
         )
@@ -273,6 +276,14 @@ class ExternalEncoderRuntime(_EncoderRPC):
                 except (OSError, EOFError):
                     continue
             return next(channels).call(operation, payload, self.device)
+        # Only the foreground can start a session. A reused ID must follow
+        # its old release on the wire, even if the endpoint is currently idle.
+        for session_id, index, _ in payload:
+            if index == 0:
+                with self._release_lock:
+                    release = self._audio_releases.get(session_id)
+                if release is not None:
+                    release.result()
         if len(self._main_channels) == 1:
             return self._main_channels[0].call(operation, payload, self.device)
         groups = {}
@@ -378,6 +389,7 @@ class ExternalEncoderRuntime(_EncoderRPC):
         """Submit the accepted sessions together before PD executes the scheduled rows."""
         if not self._queued_audio:
             return
+        assert self._audio_executor is not None
         batch, self._queued_audio = self._queued_audio, []
         try:
             self._audio_executor.submit(self._encode_queued_audio, batch)
@@ -459,7 +471,28 @@ class ExternalEncoderRuntime(_EncoderRPC):
 
     def release_encoder_state(self, session_id):
         pending = self._pending_audio.pop(session_id, None)
-        if pending is not None and not pending.result.cancel():
-            wait([pending.result])
-        if self._main_channels:
-            self._owner(session_id).release(session_id)
+        if pending is not None:
+            pending.result.cancel()
+        if not self._main_channels:
+            return
+        owner = self._owner(session_id)
+        if self._audio_executor is None:
+            owner.release(session_id)
+            return
+
+        # The single audio worker orders release after any in-flight RPC.
+        # Never take the busy endpoint lock on the scheduler thread.
+        try:
+            release = self._audio_executor.submit(owner.release, session_id)
+        except (OSError, RuntimeError):
+            owner.release(session_id)
+            return
+        with self._release_lock:
+            self._audio_releases[session_id] = release
+
+        def forget(done):
+            with self._release_lock:
+                if self._audio_releases.get(session_id) is done:
+                    del self._audio_releases[session_id]
+
+        release.add_done_callback(forget)

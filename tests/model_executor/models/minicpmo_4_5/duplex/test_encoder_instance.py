@@ -559,7 +559,7 @@ def test_scheduler_claims_queued_vision_without_duplicate_encoding(early_vision)
     runtime._encode_frames.assert_called_once_with(["frame"])
 
 
-@pytest.mark.parametrize("failure", [None, EncoderRequestError("failed batch")])
+@pytest.mark.parametrize("failure", [None, [["incomplete"]], EncoderRequestError("failed batch")])
 def test_failed_early_vision_can_retry_separately(early_vision, failure):
     runtime = early_vision
     queued = runtime._prepare_early_vision_payload(("first", "second"), Event())

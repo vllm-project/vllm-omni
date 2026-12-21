@@ -127,14 +127,19 @@ Only stateless vision can fall back to individual calls after a batch failure.
 
 Prefill checks the session, epoch, sequence and PCM before consuming the
 embedding on its own stream. An ambiguous audio failure ends the request
-without replay. Cancellation drains or cancels the work before releasing
-the encoder cache. External endpoints and integrated encoders keep their
-existing scheduling behavior.
+without replay. A failed vision result also ends the request if pipelined
+audio has already advanced the streaming state. Cancellation skips queued
+audio and schedules cache release behind in-flight audio on the same worker,
+so the scheduler can continue serving other requests. The first audio chunk
+for a reused session ID waits for the previous release. External endpoints
+and integrated encoders keep their existing scheduling behavior.
 
 External endpoints, explicit `ECExampleConnector` configurations, channels
 without an IPC mapping and oversized outputs use the host-backed connector.
-Stage 0 removes the corresponding entry after loading it. The managed
-encoder shuts down before Stage 0 frees the exported buffers.
+Stage 0 removes the corresponding entry after loading it. If a host write
+fails, the encoder removes the partial entry, discards the affected audio
+history and reports an error only to that request. The managed encoder
+shuts down before Stage 0 frees the exported buffers.
 
 #### Colocated encoder worker
 

@@ -18,12 +18,14 @@ import torch
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.encoder_client import (
     ExternalEncoderRuntime,
     _connect,
+    _Endpoint,
     _local_encoder,
     validate_encoder_config,
 )
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.encoder_engine import (
     MiniCPMODuplexEncoder,
     MiniCPMOIPCConnector,
+    _Connection,
     _EncoderServer,
     _step,
     _Work,
@@ -382,6 +384,7 @@ def test_ipc_connector_routes_by_id_and_falls_back_on_overflow(tmp_path, monkeyp
     tensors = [torch.arange(6).reshape(2, 3).float(), None, torch.ones(1, 3)]
     packed, layout, rows = _publish(None, tensors)
     vision.descriptor = (vision.key, layout, rows)
+    external.descriptor = (external.key, layout, rows)
     cache = {vision.key: packed, audio.key: torch.ones(2, 2), external.key: torch.ones(1)}
     connector.save_caches(cache, vision.key)
     save.assert_called_once_with(cache, vision.key)
@@ -396,6 +399,83 @@ def test_ipc_connector_routes_by_id_and_falls_back_on_overflow(tmp_path, monkeyp
     save.assert_called_with(cache, external.key)
     connector.save_caches(cache, audio.key)
     assert save.call_count == 2
+
+
+def _finished_step(model):
+    outputs = [SimpleNamespace(finished=True, request_id=w.key, ec_transfer_params={w.key: {}}) for w in model.pending]
+    return {0: SimpleNamespace(outputs=outputs)}, True
+
+
+@pytest.mark.parametrize("overflow", [False, True])
+def test_native_ec_save_error_only_fails_its_audio_session(tmp_path, monkeypatch, overflow):
+    import safetensors.torch
+    from vllm.config import ECTransferConfig
+    from vllm.distributed.ec_transfer.ec_connector.base import ECConnectorRole
+    from vllm.v1.worker.gpu import ec_connector
+
+    from vllm_omni.model_executor.models.minicpmo_4_5.duplex import encoder_engine
+
+    model = _slot_model([])
+    model.runtime.sessions = {"good": object()}
+    model.runtime.dispatch.side_effect = lambda op, units: [torch.ones(2, 2) for _ in units]
+    config = SimpleNamespace(
+        model_config=None,
+        ec_transfer_config=ECTransferConfig(
+            ec_connector="ECExampleConnector",
+            ec_role="ec_producer",
+            ec_connector_extra_config={"shared_storage_path": str(tmp_path)},
+        ),
+    )
+    connector = MiniCPMOIPCConnector(config, ECConnectorRole.WORKER)
+    connector.pending = model.pending
+    monkeypatch.setattr(ec_connector, "get_ec_transfer", lambda: connector)
+    cache: dict[str, torch.Tensor] = {}
+    publisher = ec_connector.ActiveECConnector(config, cache)
+    engine = Mock()
+    engine.vllm_config.scheduler_config.max_num_batched_tokens = 128
+    inputs = {"audio_features": torch.zeros(1, 80, 100)}
+    good = _Work("audio", [("good", 1, inputs)])
+    save = safetensors.torch.save_file
+
+    def fail_one(tensors, filename):
+        if "bad-entry" in filename:
+            (tmp_path / "bad-entry" / "partial").touch()
+            raise (safetensors.SafetensorError if overflow else OSError)("tmpfs full")
+        save(tensors, filename)
+
+    def step():
+        with publisher.maybe_get_output(SimpleNamespace(ec_connector_metadata=Mock(), finished_req_ids=set())):
+            for work in model.pending:
+                cache[work.key] = model._encode(work)
+        return _finished_step(model)
+
+    def enqueue(work):
+        if work.operation == "release":
+            return
+        work.key = "bad-entry"
+        model.runtime.sessions[work.payload[0][0]] = object()
+        if overflow:
+            work.slot = Mock(buffer=torch.empty(1, dtype=torch.uint8))
+        _step(engine, model, [work, good])
+
+    monkeypatch.setattr(safetensors.torch, "save_file", fail_one)
+    engine.step.side_effect = step
+    server = Mock(directory=tmp_path)
+    server.inbox.put.side_effect = enqueue
+    monkeypatch.setattr(encoder_engine, "_receive", Mock(side_effect=[("audio", [("bad", 1, inputs)]), EOFError]))
+    send = Mock()
+    monkeypatch.setattr(encoder_engine, "_send", send)
+    _Connection(Mock(), None, server)
+    ok, error = send.call_args.args[1]
+    assert not ok and "tmpfs full" in error
+    assert not (tmp_path / "bad-entry").exists()
+    assert set(model.runtime.sessions) == {"good"}
+    assert good.result.result() == (True, good.descriptor)
+    assert (tmp_path / good.key / "encoder_cache.safetensors").is_file()
+    following = _Work("audio", [("good", 2, inputs)])
+    _step(engine, model, [following])
+    assert following.result.result() == (True, following.descriptor)
+    assert model.runtime.dispatch.call_count == 3
 
 
 def test_ipc_step_waits_for_input_and_records_output_before_reply():
@@ -530,6 +610,8 @@ def pipeline(monkeypatch):
     runtime._audio_budget = 16384
     runtime._queued_audio = []
     runtime._pending_audio = {}
+    runtime._audio_releases = {}
+    runtime._release_lock = RLock()
     runtime._main_channels = [Mock()]
     runtime._early_vision_frames = {}
     runtime._early_vision_frames_lock = RLock()
@@ -602,6 +684,7 @@ def test_pending_audio_is_never_replayed(pipeline, case):
     runtime.flush_encoder_inputs()
     if case == "release":
         runtime.release_encoder_state("session")
+        runtime._audio_executor.submit(lambda: None).result(timeout=5)
         runtime._main_channels[0].release.assert_called_once_with("session")
         assert pending.result.done() and not runtime._pending_audio
         return
@@ -613,6 +696,77 @@ def test_pending_audio_is_never_replayed(pipeline, case):
     )
     runtime._call.assert_called_once()
     assert not runtime._pending_audio
+
+
+@pytest.mark.parametrize("failed_vision", [None, [], [[]]])
+def test_failed_vision_after_pipelined_audio_ends_request(pipeline, failed_vision):
+    runtime, state, buffer, waveform = pipeline
+    buffer["duplex"]["payload"]["video_frames"] = ["frame"]
+    future: Future[list[_PendingFrame]] = Future()
+    frame = _PendingFrame({}, Event())
+    future.set_result([frame])
+    runtime._early_vision_frames[("session", 1, 6)] = (("frame",), future, Event())
+    runtime._call = Mock(return_value=[torch.ones(1, 2)])
+    assert not runtime.input_ready("request", buffer)
+    runtime.flush_encoder_inputs()
+    runtime._pending_audio["session"].result.result(timeout=5)
+    frame.result.set_result(None)
+    runtime._encode_frames = Mock(return_value=failed_vision)
+    result = runtime._stage_prefill_embeddings_only(state, waveform, epoch=1, seq=6, prepared_frames=[frame])
+    assert result["request_error"] == "streaming vision embedding failed"
+    assert not result["is_buffering"]
+    runtime._encode_frames.assert_called_once_with([frame.frame])
+    again = runtime._stage_prefill_embeddings_only(state, waveform, epoch=1, seq=7)
+    assert again["request_error"] == result["request_error"]
+    runtime._call.assert_called_once()
+
+
+@pytest.mark.parametrize("cancelled", ["session", "unrelated"])
+def test_finish_does_not_block_on_audio_rpc(pipeline, cancelled):
+    runtime, _, buffer, _ = pipeline
+    runtime._tp = None
+    endpoint = _Endpoint.__new__(_Endpoint)
+    endpoint.lock, endpoint.channel, endpoint.closed = RLock(), Mock(), False
+    runtime._main_channels = [endpoint]
+    started, resume = Event(), Event()
+    events = []
+
+    def encode(operation, units, device):
+        sid, index, _ = units[0]
+        if index:
+            started.set()
+            assert resume.wait(timeout=10)
+        events.append((sid, index))
+        return [torch.ones(1, 2)]
+
+    endpoint.channel.call.side_effect = encode
+    endpoint.channel.exchange.side_effect = lambda message, **kw: events.append(message)
+    assert not runtime.input_ready("request", buffer)
+    runtime.flush_encoder_inputs()
+    with ThreadPoolExecutor(1) as runner:
+        try:
+            assert started.wait(timeout=5)
+            runner.submit(runtime.release_encoder_state, cancelled).result(timeout=2)
+            assert not events
+            # A foreground first chunk can bypass the audio worker. It must
+            # not race ahead of release when a session ID is reused.
+            waiting = Event()
+            release = runtime._audio_releases[cancelled]
+            result = release.result
+
+            def wait_for_release():
+                waiting.set()
+                return result(timeout=5)
+
+            release.result = wait_for_release
+            next_audio = runner.submit(runtime._call, "audio", [(cancelled, 0, {})])
+            assert waiting.wait(timeout=5)
+        finally:
+            resume.set()
+        next_audio.result(timeout=5)
+    runtime._audio_executor.submit(lambda: None).result(timeout=5)
+    assert events == [("session", 1), ("release", cancelled), (cancelled, 0)]
+    assert not runtime._audio_releases
 
 
 def test_pipeline_checks_vision_completion_and_session_ownership(pipeline):
@@ -724,12 +878,21 @@ def test_encoder_fuses_slots_and_restores_each_ec_payload(operation):
 
 
 def test_encoder_does_not_replay_failed_stateful_batch_or_mix_missing_sessions():
-    works = [_Work("audio", [(sid, 1, {})]) for sid in ("a", "b", "missing", "c")]
-    model = _slot_model(works)
+    inputs = {"audio_features": torch.zeros(1, 80, 100)}
+    works = [_Work("audio", [(sid, 1, inputs)]) for sid in ("a", "b", "missing", "c")]
+    model = _slot_model([])
     model.runtime.sessions = dict.fromkeys(["a", "b", "c"], object())
     model.runtime.dispatch.side_effect = [RuntimeError("failed"), KeyError("missing"), [torch.ones(1, 2)]]
-    outputs = model.embed_multimodal(duplex_slot=torch.arange(4))
-    assert [len(t) for t in outputs] == [0, 0, 0, 1]
+    engine = Mock()
+    engine.vllm_config.scheduler_config.max_num_batched_tokens = 128
+
+    def step():
+        outputs = model.embed_multimodal(duplex_slot=torch.arange(4))
+        assert [len(t) for t in outputs] == [0, 0, 0, 1]
+        return _finished_step(model)
+
+    engine.step.side_effect = step
+    _step(engine, model, works)
     assert [w.error for w in works] == ["failed", "failed", "'missing'", None]
     assert list(model.runtime.sessions) == ["c"]
     assert model.runtime.dispatch.call_count == 3
