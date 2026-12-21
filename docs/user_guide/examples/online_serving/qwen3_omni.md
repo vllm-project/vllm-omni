@@ -470,6 +470,30 @@ prefill chunk size, while `max_model_len` bounds each request's total context.
 A ready stage input exceeding that stage's context limit ends with a
 request-local error containing the prompt length and configured limit.
 
+### Optional Ascend graph sizing for DFlash
+
+Ascend uses the framework's graph sizes by default. For TP2 Thinker
+experiments with PIECEWISE execution, add the following setting to the
+existing NPU stage 0 configuration. This setting does not enable DFlash
+or change eager execution.
+
+```yaml
+platforms:
+  npu:
+    stages:
+      - stage_id: 0
+        additional_config:
+          dflash_compact_capture_sizes: true
+```
+
+The compact grid applies only to a fixed draft length when
+`max_num_seqs * (num_speculative_tokens + 1)` fits both the stage token
+budget and 160 tokens. For example, 32 sequences with four draft tokens
+fit this limit. Explicit capture sizes or limits take precedence.
+Check speech completeness, first-audio latency and repeatability with
+your workload before deploying. To restore framework sizing, set the
+flag to `false` and remove any explicit capture sizes and limits.
+
 ## Other Thinker speculation with async_chunk
 
 With `async_chunk: true`, speech supports DFlash and `ngram_gpu` on the

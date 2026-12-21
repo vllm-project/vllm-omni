@@ -855,6 +855,10 @@ def _maybe_set_qwen3_omni_moe_backend(
 
 def _maybe_set_qwen3_dflash_capture_sizes(args: dict[str, Any]) -> None:
     """Bound Ascend graph count for TP2 Thinker decode and DFlash verification."""
+    options = args.get("additional_config")
+    if not isinstance(options, Mapping) or options.get("dflash_compact_capture_sizes") is not True:
+        return
+
     spec = args.get("speculative_config")
     config = args.get("compilation_config")
     if (

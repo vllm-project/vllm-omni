@@ -192,6 +192,7 @@ def _dflash_capture_config(monkeypatch, batch=32, draft=4, *, npu=True, **overri
         model_arch="Qwen3OmniMoeForConditionalGeneration",
         model_stage="thinker",
         speculative_config={"method": "dflash", "num_speculative_tokens": draft},
+        additional_config={"dflash_compact_capture_sizes": True},
         tensor_parallel_size=2,
         max_num_seqs=batch,
         compilation_config={"cudagraph_mode": "PIECEWISE"},
@@ -218,6 +219,9 @@ def test_qwen3_dflash_npu_typed_capture_grid(monkeypatch):
 @pytest.mark.parametrize(
     "override",
     [
+        {"additional_config": {}},
+        {"additional_config": {"dflash_compact_capture_sizes": False}},
+        {"additional_config": {"dflash_compact_capture_sizes": "false"}},
         {"npu": False},
         {"model_arch": "Other"},
         {"model_stage": "talker"},
@@ -243,6 +247,32 @@ def test_qwen3_dflash_npu_typed_capture_grid(monkeypatch):
 def test_qwen3_dflash_preserves_capture_config(monkeypatch, override):
     expected = override.get("compilation_config", {"cudagraph_mode": "PIECEWISE"})
     assert _dflash_capture_config(monkeypatch, **override) == expected
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_qwen3_dflash_capture_yaml_opt_in(tmp_path, monkeypatch, enabled):
+    monkeypatch.setattr(stage_init_utils.current_omni_platform, "device_name", "npu")
+    monkeypatch.setattr(stage_init_utils.current_omni_platform, "is_npu", lambda: True)
+    pipeline = resolve_pipeline_config("qwen3_omni_moe", Qwen3OmniMoeConfig(enable_audio_output=True))
+    assert pipeline is not None
+    path = tmp_path / "deploy.yaml"
+    path.write_text(
+        f"base_config: {get_deploy_config_path('qwen3_omni_moe.yaml')}\n"
+        "platforms:\n  npu:\n    stages:\n      - stage_id: 0\n"
+        "        max_num_seqs: 32\n"
+        "        speculative_config: {method: dflash, num_speculative_tokens: 4, model: draft}\n"
+        + ("        additional_config: {dflash_compact_capture_sizes: true}\n" if enabled else "")
+    )
+    legacy, typed = _legacy_and_typed_stages(pipeline, load_deploy_config(path), str(tmp_path))
+    for args in (
+        build_engine_args_dict(legacy[0], str(tmp_path)),
+        build_engine_args_dict_from_omni_stage_config(typed.stage_by_id(0), str(tmp_path)),
+    ):
+        sizes = stage_init_utils._get_attr_or_item(args["compilation_config"], "cudagraph_capture_sizes")
+        if enabled:
+            assert sizes and sizes[-1] == 160
+        else:
+            assert sizes is None
 
 
 def test_qwen3_omni_nvfp4_ci_config_preserves_auto_moe_backend(tmp_path):
