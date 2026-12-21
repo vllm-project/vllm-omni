@@ -959,7 +959,9 @@ class MLP(nn.Module):
     def forward(self, x: Tensor, counts: tuple[int, ...] | None = None) -> Tensor:
         if counts is not None:
             x = gather_sequence(x, counts, self.tp_group)
-        out = self.linear_fc2(F.gelu(self.linear_fc1(x)))
+        hidden = self.linear_fc1(x)
+        fc2 = self.linear_fc2
+        out = fc2.forward_gelu(hidden) if isinstance(fc2, W4A8Linear) else fc2(F.gelu(hidden))
         if self.tp_group is not None:
             if counts is not None:
                 return reduce_scatter_sequence(out, counts, self.tp_group)

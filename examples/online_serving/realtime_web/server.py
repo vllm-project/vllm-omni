@@ -509,6 +509,7 @@ def build_app(
     ref_audio: str | None = None,
     profile: str = "minicpm-native",
     turn_mode: str = "manual",
+    server_camera_history: bool = False,
     speech_input: bool = False,
     tool_executor: ToolExecutor | None = None,
 ) -> FastAPI:
@@ -571,6 +572,7 @@ def build_app(
                 "model": model,
                 "profile": profile,
                 "turnMode": turn_mode,
+                "serverCameraHistory": server_camera_history,
                 "speechInput": speech_input,
                 "realtimePath": public_realtime_url or "v1/realtime",
                 "refAudio": ref_audio_uri,
@@ -679,6 +681,11 @@ def main(default_profile: str = "minicpm-native", tool_executor: ToolExecutor | 
         help="Semantic turn detection for Qwen3 or AURA (requires the Smart Turn artifact).",
     )
     parser.set_defaults(turn_mode="manual")
+    parser.add_argument(
+        "--server-camera-history",
+        action="store_true",
+        help="Keep Qwen camera items on the server. Configure server-side image count and byte capacity first.",
+    )
     parser.add_argument("--speech-input", action="store_true", help="Enable JoyAI microphone input (ASR deployment).")
     parser.add_argument(
         "--public-realtime-url",
@@ -705,6 +712,7 @@ def main(default_profile: str = "minicpm-native", tool_executor: ToolExecutor | 
             ref_audio=args.ref_audio,
             profile=args.profile,
             turn_mode=args.turn_mode,
+            server_camera_history=args.server_camera_history,
             speech_input=args.speech_input,
             tool_executor=tool_executor,
         ),

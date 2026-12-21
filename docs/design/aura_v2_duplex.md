@@ -46,8 +46,8 @@ It does not claim:
 - server-side VAD (the client commits).
 
 Stage1 prefix caching is on. The thinker sets `uses_native_kv_cache_only`,
-and the deploy profiles set `mamba_cache_mode: align`, so a hit restores both
-the attention KV and the GDN state through vLLM's own cache. The omni
+so a prefix hit restores both the attention KV and the GDN state through
+vLLM's own cache. The omni
 single-group output cache stays off: hybrid attention has more than one KV
 group, and Stage1 only needs the text.
 
@@ -70,6 +70,15 @@ false`; whether V2 still needs that setting is not measured. Stage1 keeps the
 temperature from the deploy profile (the shipped profile uses 0.2). The plugin
 forces ``min_tokens`` to 0 and the penalty fields to their no-penalty values so
 a penalty cannot push the control token; it does not override temperature.
+
+### Optional DFlash verification
+
+The experimental `aura_omni_v2_2gpu_dflash.yaml` profile inherits the
+two-GPU deployment and enables DFlash only on Stage1. The draft model
+proposes up to three tokens per step. The AURA thinker verifies them using
+the existing control-token processor. Stage0, Talker and Code2Wav retain
+their baseline configuration. See the [two-GPU recipe](https://github.com/vllm-project/vllm-omni/blob/main/recipes/AURA/AURA_v2-H200.md)
+for the checkpoint and launch options.
 
 ## Control-token families
 
@@ -145,7 +154,8 @@ placeholder. Tool results are appended as `<tool_response>` user turns before
 the follow-up. When stored clips plus the pending clip pass 32 videos, the
 oldest 16 lose pixels, matching the Qwen3-VL prompt cap (17 clips remain,
 including the pending one). A Stage1 ``limit_mm_per_prompt.video`` smaller
-than 32 lowers that cap the same way (pending counts toward it).
+than 32 lowers that cap the same way (pending counts toward it). Deploy yaml
+may set 45; that is above the processor default and does not raise the cap.
 
 ## Startup warmup
 
