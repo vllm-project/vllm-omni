@@ -470,31 +470,6 @@ prefill chunk size, while `max_model_len` bounds each request's total context.
 A ready stage input exceeding that stage's context limit ends with a
 request-local error containing the prompt length and configured limit.
 
-### Ascend TP2 graph experiments
-
-Use `vllm_omni/deploy/qwen3_omni_moe_dflash_npu.yaml` directly for the
-non-speculative baseline. To enable DFlash, pass the following overlay to
-`--deploy-config` after replacing both paths. The Thinker uses devices 0 and
-1, and the speech stages share device 2.
-
-```yaml
-base_config: /path/to/vllm_omni/deploy/qwen3_omni_moe_dflash_npu.yaml
-platforms:
-  npu:
-    stages:
-      - stage_id: 0
-        speculative_config:
-          method: dflash
-          model: /path/to/thinker-dflash
-          num_speculative_tokens: 4
-```
-
-With four draft tokens, a full verification step at batch sizes 8, 16
-and 32 processes 40, 80 and 160 token positions. The profile limits
-PIECEWISE capture to a short list that includes these sizes. Revisit the
-list when changing the draft length or concurrency limit. Verify speech
-quality separately before deploying this experimental profile.
-
 ## Other Thinker speculation with async_chunk
 
 With `async_chunk: true`, speech supports DFlash and `ngram_gpu` on the

@@ -186,6 +186,44 @@ def test_qwen3_omni_preserves_explicit_auto_moe_backend():
     assert engine_args["moe_backend"] == "auto"
 
 
+@pytest.mark.parametrize("typed", [False, True])
+def test_qwen3_dflash_npu_capture_defaults(monkeypatch, typed):
+    config = {"cudagraph_mode": "PIECEWISE"}
+    args = dict(
+        model_arch="Qwen3OmniMoeForConditionalGeneration",
+        model_stage="thinker",
+        speculative_config={"method": "dflash", "num_speculative_tokens": 4},
+        tensor_parallel_size=2,
+        max_num_seqs=32,
+        compilation_config=VllmCompilationConfig(**config) if typed else config,
+    )
+    monkeypatch.setattr(stage_init_utils.current_omni_platform, "is_npu", lambda: False)
+    stage_init_utils._maybe_set_qwen3_dflash_capture_sizes(args)
+    assert stage_init_utils._get_attr_or_item(args["compilation_config"], "cudagraph_capture_sizes") is None
+    monkeypatch.setattr(stage_init_utils.current_omni_platform, "is_npu", lambda: True)
+    for override in (
+        {"model_arch": "Other"},
+        {"model_stage": "talker"},
+        {"speculative_config": None},
+        {"speculative_config": {"method": "dflash", "num_speculative_tokens": 2}},
+        {"tensor_parallel_size": 1},
+        {"max_num_seqs": 64},
+        {"enforce_eager": True},
+        {"max_cudagraph_capture_size": 64},
+        {"compilation_config": {"cudagraph_mode": "FULL"}},
+        {"compilation_config": {**config, "cudagraph_capture_sizes": [8]}},
+        {"compilation_config": {**config, "decode_cudagraph_capture_request_sizes": [1]}},
+    ):
+        candidate = {**args, **override}
+        before = copy.deepcopy(candidate["compilation_config"])
+        stage_init_utils._maybe_set_qwen3_dflash_capture_sizes(candidate)
+        assert candidate["compilation_config"] == before
+
+    stage_init_utils._maybe_set_qwen3_dflash_capture_sizes(args)
+    sizes = stage_init_utils._get_attr_or_item(args["compilation_config"], "cudagraph_capture_sizes")
+    assert len(sizes) == 14 and {40, 80, 160} <= set(sizes)
+
+
 def test_qwen3_omni_nvfp4_ci_config_preserves_auto_moe_backend(tmp_path):
     """The NVFP4 CI deploy opts stage 0 into vLLM's auto backend selection."""
     hf_config = Qwen3OmniMoeConfig(enable_audio_output=True)

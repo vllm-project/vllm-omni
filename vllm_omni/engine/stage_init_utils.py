@@ -853,6 +853,44 @@ def _maybe_set_qwen3_omni_moe_backend(
         logger.info("[stage_init] Set moe_backend=triton for Qwen3-Omni stage")
 
 
+def _maybe_set_qwen3_dflash_capture_sizes(args: dict[str, Any]) -> None:
+    """Bound Ascend graph count for TP2 Thinker verification at 32 sequences."""
+    spec = args.get("speculative_config")
+    config = args.get("compilation_config")
+    if (
+        args.get("model_arch") != "Qwen3OmniMoeForConditionalGeneration"
+        or args.get("model_stage") != "thinker"
+        or _get_attr_or_item(spec, "method") != "dflash"
+        or _get_attr_or_item(spec, "num_speculative_tokens") != 4
+        or args.get("tensor_parallel_size") != 2
+        or args.get("max_num_seqs") != 32
+        or args.get("enforce_eager")
+        or config is None
+        or str(_get_attr_or_item(config, "cudagraph_mode")) != "PIECEWISE"
+        or not current_omni_platform.is_npu()
+    ):
+        return
+
+    for key in (
+        "cudagraph_capture_sizes",
+        "max_cudagraph_capture_size",
+        "prefill_cudagraph_capture_token_sizes",
+        "max_prefill_cudagraph_capture_tokens",
+        "decode_cudagraph_capture_request_sizes",
+        "max_decode_cudagraph_capture_requests",
+        "max_decode_cudagraph_capture_tokens",
+    ):
+        if args.get(key) is not None or _get_attr_or_item(config, key) is not None:
+            return
+
+    sizes = [1, 2, 4, 5, 8, 10, 16, 20, 32, 40, 60, 80, 120, 160]
+    if isinstance(config, Mapping):
+        args["compilation_config"] = {**config, "cudagraph_capture_sizes": sizes}
+    else:
+        config.cudagraph_capture_sizes = sizes
+    logger.info("Using compact Qwen3-Omni DFlash NPU capture sizes: %s", sizes)
+
+
 def split_devices_for_replicas(
     devices_str: str | None,
     num_replicas: int,
@@ -1457,6 +1495,7 @@ def _finalize_engine_args_dict(
     engine_args_dict["sampling_extra_args_keys"] = sampling_extra_args_keys
 
     _maybe_set_qwen3_omni_moe_backend(engine_args_dict)
+    _maybe_set_qwen3_dflash_capture_sizes(engine_args_dict)
     return engine_args_dict
 
 
