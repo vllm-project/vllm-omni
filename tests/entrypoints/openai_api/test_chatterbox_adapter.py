@@ -66,9 +66,7 @@ def model_dir(tmp_path_factory: pytest.TempPathFactory) -> str:
     """A Chatterbox Original model directory with every file the serving adapter reads."""
     directory = write_model_dir(tmp_path_factory.mktemp("chatterbox"))
     torch.save(BUILTIN, Path(directory) / "conds.pt")
-    Tokenizer(WordLevel({"[UNK]": 0, "Hello.": 7, "hello.": 7}, unk_token="[UNK]")).save(
-        str(Path(directory) / "tokenizer.json")
-    )
+    Tokenizer(WordLevel({"[UNK]": 0, "Hello.": 7}, unk_token="[UNK]")).save(str(Path(directory) / "tokenizer.json"))
     write_voice_encoder(directory, seed=0)
     write_s3gen_checkpoint(directory, ChatterboxConfig("original"), seed=1, encoders_only=True)
     return directory
