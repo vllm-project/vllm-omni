@@ -130,6 +130,19 @@ def test_check_flags_a_missing_artifact(recipes, tmp_path):
     assert _run_cli(recipes, tmp_path, "--check") == 1
 
 
+def test_check_runs_even_when_format_json_is_set(recipes, tmp_path, capsys):
+    assert _run_cli(recipes, tmp_path) == 0
+    (tmp_path / "memory_tiers.md").write_text("stale", encoding="utf-8")
+    capsys.readouterr()
+
+    assert _run_cli(recipes, tmp_path, "--check", "--format", "json") == 1
+    assert capsys.readouterr().out == ""
+
+    assert _run_cli(recipes, tmp_path) == 0
+    assert _run_cli(recipes, tmp_path, "--check", "--format", "json") == 0
+    assert "generated artifacts are up to date" in capsys.readouterr().out
+
+
 def test_checked_in_artifacts_match_the_rendered_output():
     """The docs page and the packaged index must track recipes/models/."""
     page, variants = cli.build()

@@ -320,10 +320,6 @@ def main(argv: list[str] | None = None) -> int:
     args = create_parser().parse_args(argv)
     page, variants = build(args.recipes_dir)
 
-    if args.format == "json":
-        print(json.dumps([variant.as_dict() for variant in variants], indent=2))
-        return 0
-
     artifacts = ((args.output, page), (args.json_output, render_json(variants)))
 
     if args.check:
@@ -335,6 +331,10 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"{path} is out of date; run: python tools/gen_memory_tiers.py", file=sys.stderr)
             return 1
         print("generated artifacts are up to date")
+        return 0
+
+    if args.format == "json":
+        print(json.dumps([variant.as_dict() for variant in variants], indent=2))
         return 0
 
     for path, content in artifacts:

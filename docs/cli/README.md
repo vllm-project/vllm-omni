@@ -90,6 +90,12 @@ where it lists hardware, to include your card; capacity alone is reported apart.
 Full index: docs/models/memory_tiers.md
 ```
 
+`CUDA_VISIBLE_DEVICES` and `NVIDIA_VISIBLE_DEVICES` are honoured so hidden cards
+are not recommended. Numeric entries follow `nvidia-smi`'s index order; on a
+heterogeneous multi-GPU host, prefer GPU UUIDs or set
+`CUDA_DEVICE_ORDER=PCI_BUS_ID` so `doctor` reports the card the server actually
+uses.
+
 Memory is only the first gate. A variant is reported as a fit only when all of
 the following hold, and anything that fails a gate is reported with its reason
 instead of being counted:

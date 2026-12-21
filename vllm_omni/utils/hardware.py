@@ -91,6 +91,12 @@ def _visible_gpu_tokens() -> list[str] | None:
     runtime's ``NVIDIA_VISIBLE_DEVICES``), so a card hidden from it cannot be
     used for serving and must not be recommended. CUDA treats an empty value
     and ``-1`` as "no devices".
+
+    Numeric entries are matched against ``nvidia-smi``'s index order. On a
+    heterogeneous multi-GPU host, CUDA's default ``FASTEST_FIRST`` order can
+    differ from that PCI order; use GPU UUIDs (or set
+    ``CUDA_DEVICE_ORDER=PCI_BUS_ID``) there so the reported card matches the
+    one the server uses.
     """
     for variable in ("CUDA_VISIBLE_DEVICES", "NVIDIA_VISIBLE_DEVICES"):
         raw = os.environ.get(variable)
