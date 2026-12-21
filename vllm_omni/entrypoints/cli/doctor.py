@@ -182,12 +182,15 @@ def render_device(device: Device, variants: list[dict[str, object]]) -> list[str
             f"  {_counted(len(compatible), 'documented variant')} across {_counted(len(models), 'model')}"
             f" {_verb(len(compatible), 'fits', 'fit')}: {_shown(compatible)}"
         )
+    elif rows:
+        lines.append(f"  no compatible variant is documented for this device at or below {tier} GiB")
     else:
         lines.append(f"  no variant is documented for this device at or below {tier} GiB")
 
     if capacity:
+        noun = "more variant" if compatible else "variant"
         lines.append(
-            f"  {_counted(len(capacity), 'more variant')} {_verb(len(capacity), 'fits', 'fit')}"
+            f"  {_counted(len(capacity), noun)} {_verb(len(capacity), 'fits', 'fit')}"
             f" on capacity alone, compatibility unknown"
             f" ({_reasons(capacity)}): {_shown(capacity)}"
         )

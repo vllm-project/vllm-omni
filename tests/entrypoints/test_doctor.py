@@ -87,6 +87,27 @@ def test_device_below_every_documented_minimum_says_unmeasured():
     assert "not yet measured, not unsupported" in report
 
 
+def test_packaged_tier_with_only_gated_variants_does_not_claim_none_are_documented():
+    variants = doctor.load_documented_variants()
+    device = _device(24564, name="NVIDIA GeForce RTX 4090")
+    rows = doctor.classify_variants(device, variants)
+
+    assert rows
+    assert not any(status == doctor.COMPATIBLE for _, status, _ in rows)
+
+    report = doctor.render_report([device], variants)
+    assert "no compatible variant is documented for this device at or below 24 GiB" in report
+    assert "no variant is documented" not in report
+    assert "more variant" not in report
+
+
+def test_device_below_every_packaged_minimum_says_unmeasured():
+    report = doctor.render_report([_device(4 * 1024)], doctor.load_documented_variants())
+
+    assert "no variant is documented for this device at or below 4 GiB" in report
+    assert "not yet measured, not unsupported" in report
+
+
 def test_cuda_positive_is_a_fit():
     """A CUDA card whose recipe declares CUDA is the positive control."""
     device = _device(16 * 1024, name="NVIDIA GeForce RTX 4060 Ti")
@@ -111,7 +132,8 @@ def test_cpu_and_unified_memory_are_never_fits(device, reason):
     assert {why for _, _, why in rows} == {reason}
 
     report = doctor.render_report([device], VARIANTS)
-    assert " no variant is documented for this device" in report
+    assert "no compatible variant is documented for this device at or below 32 GiB" in report
+    assert "no variant is documented" not in report
     assert " fit: " not in report
 
 
