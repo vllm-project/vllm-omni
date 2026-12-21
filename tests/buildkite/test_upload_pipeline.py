@@ -625,7 +625,7 @@ def test_ready_label_uses_job_declaration_for_build_head(monkeypatch, bootstrap,
         )
         return StringIO(json.dumps(comments))
 
-    uploads = []
+    uploads: list[str] = []
     monkeypatch.setattr(upload_pipeline, "urlopen", list_comments)
     monkeypatch.setattr(upload_pipeline, "_render_pipeline", lambda *args, **kwargs: "regular bootstrap")
     monkeypatch.setattr(upload_pipeline, "_render_comment_pipeline", lambda selector, path: f"ordinary {selector}")
