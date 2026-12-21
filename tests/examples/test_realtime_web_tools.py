@@ -373,6 +373,7 @@ def _proxy_state() -> dict:
         "frames_by_response": {},
         "admitted_frames": [],
         "client_commit_acks": 0,
+        "client_commit_ack_ids": [],
         "pending_response_id": None,
     }
 
@@ -627,3 +628,87 @@ async def test_rejected_empty_commit_does_not_steal_the_next_camera_frame() -> N
         await asyncio.gather(pump, return_exceptions=True)
     assert seen == ["frame-a"]
     assert state["frames_by_response"]["resp_ok"] == "frame-a"
+
+
+@pytest.mark.asyncio
+async def test_aborted_client_commit_does_not_steal_the_next_vad_speech_frame() -> None:
+    seen: list[str] = []
+
+    class _FrameTools(_Tools):
+        uses_latest_frame = True
+
+        async def run(self, name: str, arguments: str, frame_b64: str = "") -> str:
+            seen.append(frame_b64)
+            return await super().run(name, arguments)
+
+    backend = _QueueBackend()
+    state = _proxy_state()
+    pump = asyncio.create_task(server._pump_backend_to_client(_NullClient(), backend, _FrameTools(), state))
+    try:
+        server._note_client_event(state, {"type": "input_audio_buffer.append", "video_frames": ["frame-a"]})
+        server._note_client_event(state, {"type": "input_audio_buffer.commit"})
+        backend.push(
+            {
+                "type": "error",
+                "error": {
+                    "type": "server_error",
+                    "code": "commit_aborted",
+                    "message": "the commit was not applied because the preceding append failed",
+                },
+            }
+        )
+        await _settle()
+        server._note_client_event(state, {"type": "input_audio_buffer.append", "video_frames": ["frame-b"]})
+        backend.push({"type": "input_audio_buffer.committed"})
+        backend.push({"type": "response.created", "response_id": "resp_speech"})
+        backend.push(_call_event("call_speech", "resp_speech"))
+        await _settle()
+    finally:
+        pump.cancel()
+        await asyncio.gather(pump, return_exceptions=True)
+    assert seen == ["frame-b"]
+    assert state["frames_by_response"]["resp_speech"] == "frame-b"
+    assert state["client_commit_acks"] == 0
+
+
+@pytest.mark.asyncio
+async def test_unrelated_commit_aborted_does_not_retire_a_pending_client_commit() -> None:
+    seen: list[str] = []
+
+    class _FrameTools(_Tools):
+        uses_latest_frame = True
+
+        async def run(self, name: str, arguments: str, frame_b64: str = "") -> str:
+            seen.append(frame_b64)
+            return await super().run(name, arguments)
+
+    backend = _QueueBackend()
+    state = _proxy_state()
+    pump = asyncio.create_task(server._pump_backend_to_client(_NullClient(), backend, _FrameTools(), state))
+    try:
+        server._note_client_event(state, {"type": "input_audio_buffer.append", "video_frames": ["frame-a"]})
+        server._note_client_event(
+            state, {"type": "input_audio_buffer.commit", "event_id": "web-commit-1"}
+        )
+        backend.push(
+            {
+                "type": "error",
+                "event_id": "evt_server",
+                "error": {
+                    "type": "server_error",
+                    "code": "commit_aborted",
+                    "message": "the function_call_output could not be prepared",
+                    "event_id": "tool-output-1",
+                },
+            }
+        )
+        await _settle()
+        backend.push({"type": "input_audio_buffer.committed"})
+        backend.push({"type": "response.created", "response_id": "resp_obs"})
+        backend.push(_call_event("call_obs", "resp_obs"))
+        await _settle()
+    finally:
+        pump.cancel()
+        await asyncio.gather(pump, return_exceptions=True)
+    assert seen == ["frame-a"]
+    assert state["frames_by_response"]["resp_obs"] == "frame-a"

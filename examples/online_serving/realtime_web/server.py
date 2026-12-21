@@ -114,12 +114,39 @@ def _take_admitted_frame(state: dict[str, Any]) -> str | None:
     return str(queued.pop(0) or "")
 
 
-def _consume_client_commit_ack(state: dict[str, Any]) -> bool:
-    """True when this event acknowledges a client commit already snapshotted."""
-    acks = int(state.get("client_commit_acks") or 0)
-    if acks <= 0:
+def _client_commit_ack_ids(state: dict[str, Any]) -> list[str]:
+    queued = state.get("client_commit_ack_ids")
+    if isinstance(queued, list):
+        return queued
+    queued = [""] * int(state.get("client_commit_acks") or 0)
+    state["client_commit_ack_ids"] = queued
+    return queued
+
+
+def _set_client_commit_acks(state: dict[str, Any], ids: list[str]) -> None:
+    state["client_commit_ack_ids"] = ids
+    state["client_commit_acks"] = len(ids)
+
+
+def _consume_client_commit_ack(state: dict[str, Any], event_id: str | None = None) -> bool:
+    """True when this event acknowledges a client commit already snapshotted.
+
+    A matching ``event_id`` retires that commit only. An error without an id
+    (AURA VAD vision-follow) falls back to FIFO so a rejected snapshot cannot
+    occupy the next server-VAD turn.
+    """
+    ids = _client_commit_ack_ids(state)
+    if event_id is not None:
+        try:
+            ids.remove(event_id)
+        except ValueError:
+            return False
+        _set_client_commit_acks(state, ids)
+        return True
+    if not ids:
         return False
-    state["client_commit_acks"] = acks - 1
+    ids.pop(0)
+    _set_client_commit_acks(state, ids)
     return True
 
 
@@ -136,10 +163,13 @@ def _note_client_event(state: dict[str, Any], event: dict[str, Any]) -> None:
     if event.get("type") == "input_audio_buffer.commit":
         frame = str(state.get("last_frame") or "")
         _rotate_committed_frame(state, frame=frame)
-        # Queue only after the backend admits this commit. An empty commit is
-        # rejected with no ``committed`` event; pushing here would leave that
-        # empty snapshot at the head for the next real turn.
-        state["client_commit_acks"] = int(state.get("client_commit_acks") or 0) + 1
+        # Queue only after the backend admits this commit. An empty or aborted
+        # commit is rejected with no ``committed`` event; pushing here would
+        # leave that snapshot at the head for the next real turn.
+        event_id = event.get("event_id")
+        ids = _client_commit_ack_ids(state)
+        ids.append(event_id if isinstance(event_id, str) and event_id else "")
+        _set_client_commit_acks(state, ids)
         return
     if event.get("type") != "input_audio_buffer.append":
         return
@@ -169,7 +199,7 @@ def _admit_server_commit(state: dict[str, Any]) -> None:
         _queue_admitted_frame(state, last)
 
 
-_REJECTED_COMMIT_CODE = "input_audio_buffer_empty"
+_REJECTED_COMMIT_CODES = frozenset({"input_audio_buffer_empty", "commit_aborted"})
 
 
 def _realtime_error_code(event: dict[str, Any]) -> str | None:
@@ -184,9 +214,19 @@ def _realtime_error_code(event: dict[str, Any]) -> str | None:
     return None
 
 
-def _reject_unadmitted_client_commit(state: dict[str, Any]) -> None:
+def _realtime_error_related_event_id(event: dict[str, Any]) -> str | None:
+    """The client ``event_id`` this error answers, not the server event's own id."""
+    nested = event.get("error")
+    if isinstance(nested, dict):
+        related = nested.get("event_id")
+        if isinstance(related, str) and related:
+            return related
+    return None
+
+
+def _reject_unadmitted_client_commit(state: dict[str, Any], event_id: str | None = None) -> None:
     """Forget a client commit the backend refused, so it cannot occupy the next response."""
-    _consume_client_commit_ack(state)
+    _consume_client_commit_ack(state, event_id)
 
 
 def _begin_tool_call(state: dict[str, Any]) -> None:
@@ -400,8 +440,8 @@ async def _pump_backend_to_client(
             kind = event.get("type")
             if tool_followups is not None and kind == "input_audio_buffer.committed":
                 _admit_server_commit(tool_followups)
-            if tool_followups is not None and _realtime_error_code(event) == _REJECTED_COMMIT_CODE:
-                _reject_unadmitted_client_commit(tool_followups)
+            if tool_followups is not None and _realtime_error_code(event) in _REJECTED_COMMIT_CODES:
+                _reject_unadmitted_client_commit(tool_followups, _realtime_error_related_event_id(event))
             if tool_followups is not None and kind == "response.created":
                 _bind_admitted_frame(tool_followups, _event_response_id(event))
             if tool_followups is not None and kind == "response.done":
@@ -575,6 +615,7 @@ def build_app(
                     "frames_by_response": {},
                     "admitted_frames": [],
                     "client_commit_acks": 0,
+                    "client_commit_ack_ids": [],
                     "pending_response_id": None,
                 }
                 tasks = {
