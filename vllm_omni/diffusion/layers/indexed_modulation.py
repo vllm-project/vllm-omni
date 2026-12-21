@@ -775,7 +775,7 @@ def _mindiesd_indexed_adaln_module():
     return indexed_adaln
 
 
-def _validate_mod_index_range(mod_index: torch.Tensor, table_rows: int) -> None:
+def validate_mod_index_range(mod_index: torch.Tensor, table_rows: int) -> None:
     if mod_index.numel() == 0:
         return
     min_index = int(mod_index.min().item())
@@ -803,7 +803,7 @@ def layernorm_scale_shift_indexed(
     so negative indices are rejected consistently regardless of fusion eligibility.
     """
     if validate_mod_index:
-        _validate_mod_index_range(mod_index, min(scale_table.shape[1], shift_table.shape[1]))
+        validate_mod_index_range(mod_index, min(scale_table.shape[1], shift_table.shape[1]))
     if (
         fused
         and x.ndim == 3
@@ -865,4 +865,5 @@ __all__ = [
     "indexed_scale_shift_",
     "layernorm_scale_shift_indexed",
     "rms_norm_indexed_scale_shift",
+    "validate_mod_index_range",
 ]

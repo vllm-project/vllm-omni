@@ -311,12 +311,10 @@ def _gather_indexed_modulation(
     *,
     validate_mod_index: bool,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    if validate_mod_index and mod_index.numel() > 0:
-        table_rows = min(scale.shape[1], shift.shape[1])
-        min_index = int(mod_index.min().item())
-        max_index = int(mod_index.max().item())
-        if min_index < 0 or max_index >= table_rows:
-            raise ValueError(f"mod_index values must be in [0, {table_rows}), got min={min_index}, max={max_index}.")
+    if validate_mod_index:
+        from vllm_omni.diffusion.layers.indexed_modulation import validate_mod_index_range
+
+        validate_mod_index_range(mod_index, min(scale.shape[1], shift.shape[1]))
     return scale[:, mod_index], shift[:, mod_index]
 
 
