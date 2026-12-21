@@ -55,6 +55,7 @@ from vllm_omni.diffusion.diffusion_kv.kv_connector import (
     shutdown_kv_connector,
 )
 from vllm_omni.diffusion.diffusion_kv.metadata import DiffusionKVMetadata
+from vllm_omni.diffusion.distributed.errors import DistributedExecutionError
 from vllm_omni.diffusion.distributed.parallel_state import (
     BorrowedWorld,
     destroy_distributed_env,
@@ -89,11 +90,12 @@ from vllm_omni.diffusion.sched.interface import (
 )
 from vllm_omni.diffusion.vllm_config import create_diffusion_vllm_config, resolve_diffusion_moe_lora_token_capacity
 from vllm_omni.diffusion.weight_management.startup import (
-    clear_process_weight_stack,
-    parse_weight_stack,
-    set_process_weight_stack,
+    clear_process_weight_backend,
+    is_unified,
+    parse_weight_backend,
+    set_process_weight_backend,
 )
-from vllm_omni.diffusion.worker.diffusion_model_runner import DiffusionModelRunner
+from vllm_omni.diffusion.worker.diffusion_model_runner import DiffusionModelRunner, WorkerMemoryPools
 from vllm_omni.diffusion.worker.utils import BaseRunnerOutput, BatchRunnerOutput
 from vllm_omni.engine.stage_init_utils import set_death_signal
 from vllm_omni.inputs.data import OmniInteractionPrompt
@@ -499,10 +501,10 @@ class DiffusionWorker:
         self.stage_id = getattr(od_config, "stage_id", 0)
         self.weight_transfer_engine: WeightTransferEngine | None = None
         self._weight_update_active = False
-        stack = parse_weight_stack(vars(od_config).get("weight_backend"))
+        backend = parse_weight_backend(vars(od_config).get("weight_backend"))
         inherited_group = torch.distributed.is_initialized()
         inherited_parallel = model_parallel_is_initialized()
-        first_owner = set_process_weight_stack(stack, owner=self)
+        first_owner = set_process_weight_backend(backend, owner=self)
         self._owns_world = first_owner and not inherited_group
         self._owns_parallel = first_owner and not inherited_parallel
         self._borrowed_world = BorrowedWorld() if first_owner and inherited_group else None
@@ -544,7 +546,7 @@ class DiffusionWorker:
                 except Exception:
                     logger.exception("Worker %s: cleanup after initialization failure failed", self.rank)
             else:
-                clear_process_weight_stack(owner=self)
+                clear_process_weight_backend(owner=self)
             raise
         logger.info(f"Worker {self.rank}: Initialization complete.")
 
@@ -834,8 +836,6 @@ class DiffusionWorker:
 
     def load_model(self, load_format: str = "default", custom_pipeline_name: str | None = None, **kwargs) -> None:
         """Load the diffusion model using DiffusionModelRunner."""
-        if getattr(self.od_config, "weight_backend", "legacy") == "unified":
-            raise RuntimeError("Unified loader is not available in this build")
         from vllm_omni.distributed.weight_sharing.worker_session import (
             detach_diffusion_runner,
             install_runner_session,
@@ -858,12 +858,20 @@ class DiffusionWorker:
             set_current_vllm_config(self.vllm_config),
             cutlass_fp8_context,
         ):
-            self.model_runner.load_model(
-                memory_pool_context_fn=self._maybe_get_memory_pool_context,
-                load_format=load_format,
-                custom_pipeline_name=custom_pipeline_name,
-                initialize_lora=self.init_lora_manager,
-            )
+            if is_unified(self.od_config):
+                self.model_runner.load_model(
+                    memory_pools=self._build_unified_memory_pools(),
+                    load_format=load_format,
+                    custom_pipeline_name=custom_pipeline_name,
+                    initialize_lora=self.init_lora_manager,
+                )
+            else:
+                self.model_runner.load_model(
+                    memory_pool_context_fn=self._maybe_get_memory_pool_context,
+                    load_format=load_format,
+                    custom_pipeline_name=custom_pipeline_name,
+                    initialize_lora=self.init_lora_manager,
+                )
             current_omni_platform.synchronize()
             gc.collect()
         process_memory = get_process_gpu_memory(self.local_rank)
@@ -1044,11 +1052,14 @@ class DiffusionWorker:
         pipeline = self.model_runner.pipeline
         if pipeline is None:
             return
+        supports_dynamic_lora = getattr(pipeline, "supports_dynamic_lora", True) is not False
         if self.lora_manager is not None:
-            if self.lora_manager.pipeline is pipeline:
+            if self.lora_manager.pipeline is pipeline and supports_dynamic_lora:
                 return
             self.lora_manager.close()
             self.lora_manager = None
+        if not supports_dynamic_lora:
+            return
 
         # A release whose weights cannot be expressed as switchable LoRA layers
         # is fused into the checkpoint while the pipeline loads. There is then
@@ -1543,6 +1554,12 @@ class DiffusionWorker:
             assert model is not None, "Pipeline not initialized"
             self._sleep_saved_buffers = {name: buffer.cpu().clone() for name, buffer in model.named_buffers()}
 
+        if is_unified(self.od_config) and self.model_runner is not None:
+            weight_runtime = getattr(self.model_runner, "weight_runtime", None)
+            runtime = getattr(weight_runtime, "runtime", None)
+            if runtime is not None:
+                runtime.before_sleep()
+
         free_mem_before = current_omni_platform.get_free_memory()
 
         # Level 1: Offload weights; Level 2: Total Discard
@@ -1584,7 +1601,11 @@ class DiffusionWorker:
                   to match Level 1 sleep). If None, all pools are re-activated.
         """
         allocator = _get_mem_allocator_instance()
-        allocator.wake_up(tags)
+        wake_tags = tags
+        if is_unified(self.od_config):
+            if wake_tags is not None and "weights" in wake_tags and "weight_slots" not in wake_tags:
+                wake_tags = [*wake_tags, "weight_slots"]
+        allocator.wake_up(wake_tags)
         current_omni_platform.synchronize()
         if self.model_runner is not None and (tags is None or "kv_cache" in tags):
             self.model_runner.refresh_diffusion_kv_block_table_layout()
@@ -1596,6 +1617,11 @@ class DiffusionWorker:
                     buffer.data.copy_(self._sleep_saved_buffers[name].data)
             self._sleep_saved_buffers = {}
             logger.info(f"[Worker {self.rank}] Buffers restored from CPU.")
+        if is_unified(self.od_config) and self.model_runner is not None:
+            weight_runtime = getattr(self.model_runner, "weight_runtime", None)
+            runtime = getattr(weight_runtime, "runtime", None)
+            if runtime is not None:
+                runtime.after_wake()
         logger.info(f"[Worker {self.rank}] Wake-up complete.")
         return True
 
@@ -1716,23 +1742,30 @@ class DiffusionWorker:
                     pass
             return OmniACK(task_id=task_id, status="ERROR", error_msg=str(e))
 
+    def _sleep_allocator(self, tag: str) -> Any:
+        if not getattr(self.od_config, "enable_sleep_mode", False):
+            return None
+        current_omni_platform.synchronize()
+        gc.collect()
+        allocator = _get_mem_allocator_instance()
+        if tag == "weights":
+            assert allocator.get_current_usage() == 0, "Sleep mode can only be used for one instance per process."
+            self._owns_sleep_pool = True
+        return allocator
+
+    def _build_unified_memory_pools(self) -> WorkerMemoryPools:
+        return WorkerMemoryPools(self._sleep_allocator("weights"))
+
     def _maybe_get_memory_pool_context(self, tag: str) -> AbstractContextManager:
-        """Get memory pool context for sleep mode support."""
-        is_sleep_enabled = getattr(self.od_config, "enable_sleep_mode", False)
-        if is_sleep_enabled:
-            current_omni_platform.synchronize()
-            gc.collect()
-            allocator = _get_mem_allocator_instance()
-            if tag == "weights":
-                assert allocator.get_current_usage() == 0, "Sleep mode can only be used for one instance per process."
-                self._owns_sleep_pool = True
-            logger.info(f"[Worker {self.rank}] Activating Diffusion CuMem pool for tag: {tag}")
-            return allocator.use_memory_pool(tag=tag)
-        return nullcontext()
+        allocator = self._sleep_allocator(tag)
+        if allocator is None:
+            return nullcontext()
+        logger.info(f"[Worker {self.rank}] Activating Diffusion CuMem pool for tag: {tag}")
+        return allocator.use_memory_pool(tag=tag)
 
     def shutdown(self) -> None:
         """Shutdown the worker and release process-global resources."""
-        clear_process_weight_stack(owner=self)
+        clear_process_weight_backend(owner=self)
         if getattr(self, "_shutdown_complete", False):
             return
         self._shutdown_complete = True
@@ -1767,10 +1800,18 @@ class DiffusionWorker:
         finally:
             del weight_transfer_engine
 
+        unified_mode = is_unified(getattr(self, "od_config", None))
         if model_runner is not None:
             mgr = getattr(model_runner, "kv_transfer_manager", None)
             if mgr is None:
                 mgr = getattr(model_runner, "_kv_transfer_manager", None)
+            if unified_mode:
+                try:
+                    close_weight_runtime = getattr(model_runner, "close_weight_runtime", None)
+                    if close_weight_runtime is not None:
+                        close_weight_runtime()
+                except Exception:
+                    logger.exception("Failed to close the unified weight runtime during shutdown")
             try:
                 offload_backend = getattr(model_runner, "offload_backend", None)
                 if offload_backend is not None:
@@ -1796,6 +1837,14 @@ class DiffusionWorker:
                 a2a_permute.clear_a2a_permute_workspaces()
         except Exception:
             logger.exception("Failed to release fused Ulysses symmetric-memory workspaces")
+
+        if unified_mode and owns_parallel:
+            try:
+                from vllm_omni.diffusion.weight_management.group import destroy_allgather_groups
+
+                destroy_allgather_groups()
+            except Exception:
+                logger.exception("Failed to destroy diffusion AllGather groups during shutdown")
 
         try:
             if getattr(self, "_owns_world", True):
@@ -1878,7 +1927,14 @@ class CustomPipelineWorkerExtension:
 
         # Clean up old pipeline
         model_runner = cast(DiffusionModelRunner, worker.model_runner)
-        if model_runner.pipeline is not None:
+        if is_unified(worker.od_config):
+            if worker.lora_manager is not None:
+                worker.lora_manager.close()
+                worker.lora_manager = None
+            model_runner.close_weight_runtime()
+            gc.collect()
+            current_omni_platform.empty_cache()
+        elif model_runner.pipeline is not None:
             del model_runner.pipeline
             gc.collect()
             torch.accelerator.empty_cache()
@@ -2400,6 +2456,9 @@ class WorkerProc:
                     result, should_reply = self._execute_rpc(msg)
                     if should_reply:
                         self._return_result(result, rpc_id=rpc_id)
+                except DistributedExecutionError:
+                    logger.exception("Fatal distributed execution failure on worker %s", self.gpu_id)
+                    os._exit(1)
                 except Exception as e:
                     logger.error(f"Error processing RPC: {e}", exc_info=True)
                     error = str(e)
@@ -2463,6 +2522,9 @@ class WorkerProc:
                     if not isinstance(msg, (OmniDiffusionRequest, list)):
                         raise TypeError(f"Unsupported generation request type: {type(msg).__name__}")
                     output = self.worker.execute_model(msg, self.od_config)
+                except DistributedExecutionError:
+                    logger.exception("Fatal distributed execution failure on worker %s", self.gpu_id)
+                    os._exit(1)
                 except Exception as e:
                     logger.error(
                         f"Error executing forward in event loop: {e}",

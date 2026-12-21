@@ -143,6 +143,7 @@ _PLATFORM_EXTERNAL = (
     "CUDA_MPS_LOG_DIRECTORY",
     "CUDA_MPS_PIPE_DIRECTORY",
     "FLASHINFER_DISABLE_VERSION_CHECK",
+    "HCCL_OP_EXPANSION_MODE",
     "HF_HOME",
     "HF_HUB_DISABLE_XET",
     "HF_TOKEN",
@@ -165,6 +166,8 @@ _PLATFORM_EXTERNAL = (
     "OTEL_EXPORTER_OTLP_TRACES_PROTOCOL",
     "OTEL_SERVICE_NAME",
     "PYTHONPATH",
+    "PYTORCH_ALLOC_CONF",
+    "PYTORCH_NPU_ALLOC_CONF",
     "QUACK_CACHE_DIR",
     "RANK",
     "RANK_ID",
@@ -207,6 +210,7 @@ _MODEL_PROMOTE = (
     "INTERNVLA_A1_PROCESSOR_DIR",
     "MAGI2_DETERMINISTIC",
     "MAGI2_FLASH_ATTN_VERSION",
+    "MAGI2_NORM_ROPE",
     "MIMO_AUDIO_TOKENIZER_CUDA_GRAPH",
     "MIMO_AUDIO_TOKENIZER_DEVICE",
     "MIMO_AUDIO_TOKENIZER_PATH",
@@ -319,6 +323,7 @@ _MODEL_DEPRECATE_REMOVE = (
 _BENCHMARK_TRANSITIONAL = (
     "DAILY_OMNI_EXTRACT_MODE",
     "DAILY_OMNI_SAVE_EVAL_ITEMS",
+    "SOVBENCH_O_SAVE_EVAL_ITEMS",
     "MAX_NUM_FRAMES",
     "SEED_TTS_EVAL_DEVICE",
     "SEED_TTS_HF_WHISPER_MODEL",
@@ -339,6 +344,7 @@ _BENCHMARK_TRANSITIONAL = (
     "VLLM_OMNI_BENCH_AUDIO_CHANNELS",
     "VLLM_OMNI_BENCH_AUDIO_CONTINUITY_THRESHOLD_S",
     "VLLM_OMNI_BENCH_AUDIO_SAMPLE_RATE",
+    "VLLM_SOVBENCH_O_JSONL",
 )
 
 _INTERNAL = (
@@ -384,13 +390,21 @@ def _build_inventory() -> Mapping[str, EnvironmentVariableClassification]:
     add(_PUBLIC_OMNI, EnvironmentVariableCategory.PUBLIC_OMNI)
     add(_INHERITED_VLLM, EnvironmentVariableCategory.INHERITED_VLLM)
     add(_PLATFORM_EXTERNAL, EnvironmentVariableCategory.PLATFORM_EXTERNAL)
-    add(_MODEL_PROMOTE, EnvironmentVariableCategory.MODEL_SPECIFIC, ModelEnvironmentVariableDisposition.PROMOTE)
+    add(
+        _MODEL_PROMOTE,
+        EnvironmentVariableCategory.MODEL_SPECIFIC,
+        ModelEnvironmentVariableDisposition.PROMOTE,
+    )
     add(
         _MODEL_REQUEST_SCOPE,
         EnvironmentVariableCategory.MODEL_SPECIFIC,
         ModelEnvironmentVariableDisposition.REQUEST_SCOPE,
     )
-    add(_MODEL_EXTERNAL, EnvironmentVariableCategory.MODEL_SPECIFIC, ModelEnvironmentVariableDisposition.EXTERNAL)
+    add(
+        _MODEL_EXTERNAL,
+        EnvironmentVariableCategory.MODEL_SPECIFIC,
+        ModelEnvironmentVariableDisposition.EXTERNAL,
+    )
     add(
         _MODEL_INTERNALIZE,
         EnvironmentVariableCategory.MODEL_SPECIFIC,

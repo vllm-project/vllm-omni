@@ -28,12 +28,12 @@ def uses_native_mrv2_data_plane(
     return bool(getattr(model_config, "supports_native_mrv2_data_plane", False))
 
 
-def uses_native_qwen3_omni_resumable(model_config: Any) -> bool:
+def uses_native_resumable_speech(model_config: Any) -> bool:
     return (
         uses_native_mrv2_data_plane(model_config)
         and getattr(model_config, "async_chunk", False)
         and getattr(model_config, "session_mode", "turn") == "turn"
-        and getattr(getattr(model_config, "hf_config", None), "model_type", None) == "qwen3_omni_moe"
+        and getattr(model_config, "supports_resumable_speech", False)
     )
 
 
