@@ -11,6 +11,9 @@ second RTX 4090 (`text_encoder_device="cuda:1"`).
 | Component | Tested version |
 | --- | --- |
 | GPUs | 2× NVIDIA GeForce RTX 4090 (`24,564 MiB` / `23.99 GiB` each, SM 8.9) |
+| Host CPU | 2× AMD EPYC 7542 32-Core (64 cores / 128 threads) |
+| Host RAM | `125 GiB` (`8 GiB` swap) |
+| Storage | OS: `953.9 GiB` NVMe (`SAMSUNG MZVL21T0HCLR-00B00`); weights (`/data/models`): `1.8 TiB` external USB SSD (`SN7100 2TB`) |
 | NVIDIA driver | `595.112.07` |
 | Python / CUDA | `3.12.3` / `13.2` |
 | PyTorch / Triton | `2.14.0+cu132` / `3.8.0` |
@@ -29,9 +32,11 @@ second RTX 4090 (`text_encoder_device="cuda:1"`).
 >    CUDA-only `ir.ops.rotary_embedding` (`_C::rotary_embedding`), raising
 >    `NotImplementedError: Could not run '_C::rotary_embedding' with arguments from the 'CPU' backend.`
 >    This branch routes CPU calls to `RotaryEmbedding.forward_static(...)`
->    directly (`46b7c99d`, verified with `test_t5_gemma_cpu_rope.py` and an
->    unpatched `editing-mini` `te=cpu` run: `86.78 s`, GPU 0 peak `16,940 MiB`,
->    `decode_ok=True`). On dual-GPU hosts, `text_encoder_device="cuda:1"` is
+>    directly (`46b7c99d`, verified with `test_t5_gemma_cpu_rope.py` and
+>    unhooked runs of both `editing-mini` `te=cpu`: `86.78 s`, GPU 0 peak
+>    `16,940 MiB`, `decode_ok=True`; and `avatar-mini` `te=cpu` via verbatim
+>    `run_vidu_4090.py`: `74.36 s` run 0 / `67.41 s` warm 1, GPU 0 peak
+>    `22,242 MiB`, `decode_ok=True`). On dual-GPU hosts, `text_encoder_device="cuda:1"` is
 >    still recommended for lower text-encoding latency.
 > 2. **cuDNN library search order (container images):**
 >    If `test_kernels.py` reports `CUDNN_STATUS_SUBLIBRARY_LOADING_FAILED`
@@ -231,24 +236,45 @@ decode verification, and polled per-GPU driver memory every `200 ms` with
 `nvidia-smi`. Because 24 GB cards cannot keep the VAE, backbone, and refiner
 resident together, every request reloads each stage once (two VAE loads).
 
-### End-to-end latency and peak VRAM
+### End-to-end latency and peak VRAM (profiled comparison, single warm observation per row)
 
 | Task | TE device | Cache | Output | Startup | Run 0 (s) | Warm `req_1` (s) | GPU 0 NVML Peak | GPU 1 NVML Peak | Speedup (warm) |
 | --- | --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | `editing-mini` | `cpu`* | `0` | `832×1248`, 37f, 24 fps | `26.32 s` | `67.19`† | `70.99` | `16,962 MiB` | `1 MiB` | `1.00×` |
 | `editing-mini` | `cuda:1` | `0` | `832×1248`, 37f, 24 fps | `17.47 s` | `22.58`† | `21.65` | `16,962 MiB` | `18,232 MiB` | `3.28×` |
-| `editing-mini` | `cuda:1` | `4` | `832×1248`, 37f, 24 fps | — | `22.82`† | `18.33` | `16,962 MiB` | `18,142 MiB` | `3.87×` |
-| `editing-mini` (768 probe) | `cuda:1` | `0` | `1248×1856`, 37f, 24 fps | — | `60.48`† | — | `22,642 MiB` | `18,232 MiB` | — |
+| `editing-mini` | `cuda:1` | `4` | `832×1248`, 37f, 24 fps | — | `22.82`† | `18.33` | `16,962 MiB` | `18,142 MiB` | `3.87×`‡ |
 | `avatar-mini` | `cpu`* | `0` | `768×1376`, 37f + 48 kHz AAC | `31.32 s` | `142.91` | `80.43` | `22,242 MiB` | `1 MiB` | `1.00×` |
 | `avatar-mini` | `cuda:1` | `0` | `768×1376`, 37f + 48 kHz AAC | `20.12 s` | `32.94` | `24.26` | `22,242 MiB` | `18,550 MiB` | `3.32×` |
 
-\* Benchmark rows were measured with an equivalent `forward_static` CPU RoPE
-hook before commit `46b7c99d` landed; `editing-mini` `te=cpu` was re-verified
-natively after `46b7c99d` (`86.78 s`, GPU 0 peak `16,940 MiB`,
-`decode_ok=True`).
+\* Profiled comparison rows were measured with an equivalent `forward_static`
+CPU RoPE hook before commit `46b7c99d` landed. Post-`46b7c99d` unhooked runs
+are recorded immediately below.
 † First-ever cold Triton compilation for `editing-mini` (`te=cuda:1`, initial
 unprofiled run) was `110.93 s`; subsequent runs reused the persistent Triton
 disk cache.
+‡ **Combined gain** from both `te=cuda:1` placement (`3.28×` vs `te=cpu`) and
+`conditioning_cache_size=4` warm cache hit (`1.18×` over `cache=0` on `cuda:1`).
+
+### Separate `backbone_resolution="768"` VRAM probe (single Run 0, no warm repeat)
+
+| Task | TE device | Cache | Output | Run 0 (s) | GPU 0 NVML Peak | GPU 1 NVML Peak | Decode |
+| --- | --- | ---: | --- | ---: | ---: | ---: | --- |
+| `editing-mini` (`768`) | `cuda:1` | `0` | `1248×1856`, 37f, 24 fps | `60.48`† | `22,642 MiB` | `18,232 MiB` | Pass |
+
+### Verbatim `run_vidu_4090.py` verification (post-`46b7c99d`, no hook)
+
+Running the exact `run_vidu_4090.py` script above with the documented cuDNN
+`LD_LIBRARY_PATH` override produced:
+
+- **`avatar-mini` (`te=cpu`, `cache=0`, `--num-runs 2`):**
+  `startup=42.93 s`, `run_0=74.36 s` (`gpu0: 22,240 MiB`),
+  `warm_1=67.41 s` (`gpu0: 22,242 MiB`); `768×1376` 37f + `48 kHz` AAC,
+  `ffmpeg -v error -xerror` passed.
+- **`editing-mini` (`te=cuda:1`, `cache=0`, `--num-runs 4`):**
+  `startup=30.80 s`, `run_0=24.62 s` (`gpu0: 16,940 MiB`, `gpu1: 18,232 MiB`),
+  3 warm samples: `20.55 s`, `20.49 s`, `20.66 s` (**mean `20.57 s`**,
+  `gpu0: 16,962 MiB`, `gpu1: 18,232 MiB`); `832×1248` 37f,
+  `ffmpeg -v error -xerror` passed.
 
 **24 GB headroom note:** Avatar Mini's backbone shards total `24.49 GiB` on
 disk, yet after CPU-side `precompute_adaln` pruning the module loads at
