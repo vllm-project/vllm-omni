@@ -358,6 +358,22 @@ _OMNI_MODELS = {
         "fish_omni_model",
         "FishOmniForConditionalGeneration",
     ),
+    ## fish_realtime (Fish Audio Realtime1-Mini Thinker & ATD)
+    "FishOmniModel": (
+        "fish_realtime",
+        "thinker",
+        "FishRealtimeThinkerForConditionalGeneration",
+    ),
+    "FishRealtimeThinkerMTP": (
+        "fish_realtime",
+        "thinker",
+        "FishRealtimeThinkerMTP",
+    ),
+    "FishAtdForConditionalGeneration": (
+        "fish_realtime",
+        "atd",
+        "FishAtdForConditionalGeneration",
+    ),
     ## fish_speech (Fish Speech S2 Pro)
     "FishSpeechSlowARForConditionalGeneration": (
         "fish_speech",
@@ -585,6 +601,11 @@ _OMNI_MODELS = {
         "minimax_h3",
         "encoder",
         "MiniMaxH3Encoder",
+    ),
+    "MiniMaxH3StandaloneEncoder": (
+        "minimax_h3",
+        "encoder",
+        "MiniMaxH3StandaloneEncoder",
     ),
     ## MiniMax-Music3 (text-to-music; AR talker -> flow-matching acoustic decoder)
     "MiniMaxMusic3TalkerForConditionalGeneration": (

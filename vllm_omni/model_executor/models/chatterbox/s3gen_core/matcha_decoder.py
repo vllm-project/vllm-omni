@@ -18,16 +18,23 @@ class SinusoidalPosEmb(torch.nn.Module):
     def __init__(self, dim: int):
         super().__init__()
         self.dim = dim
+        self._freqs: torch.Tensor | None = None
 
     def forward(self, x, scale=1000):
-        """Embed times ``x``, shape (B,) or a scalar, as shape (B, dim)."""
+        """Embed times ``x``, shape (B,) or a scalar, as shape (B, dim).
+
+        The phase and its sine and cosine are computed in FP32, whatever ``x``'s dtype.
+        """
         if x.ndim < 1:
             x = x.unsqueeze(0)
         device = x.device
-        half_dim = self.dim // 2
-        emb = math.log(10000) / (half_dim - 1)
-        emb = torch.exp(torch.arange(half_dim, device=device).float() * -emb)
-        emb = scale * x.unsqueeze(1) * emb.unsqueeze(0)
+        freqs = self._freqs
+        if freqs is None or freqs.device != device:
+            half_dim = self.dim // 2
+            step = math.log(10000) / (half_dim - 1)
+            freqs = torch.exp(torch.arange(half_dim, device=device, dtype=torch.float32) * -step)
+            self._freqs = freqs
+        emb = scale * x.float().unsqueeze(1) * freqs.unsqueeze(0)
         emb = torch.cat((emb.sin(), emb.cos()), dim=-1)
         return emb
 
@@ -51,6 +58,8 @@ class Block1D(torch.nn.Module):
 
     def forward(self, x, mask):
         """Shape (B, dim, T) to (B, dim_out, T), zero outside ``mask``."""
+        if mask is None:
+            return self.block(x)
         output = self.block(x * mask)
         return output * mask
 
@@ -79,5 +88,5 @@ class ResnetBlock1D(torch.nn.Module):
         h = self.block1(x, mask)
         h += self.mlp(time_emb).unsqueeze(-1)
         h = self.block2(h, mask)
-        output = h + self.res_conv(x * mask)
+        output = h + self.res_conv(x if mask is None else x * mask)
         return output
