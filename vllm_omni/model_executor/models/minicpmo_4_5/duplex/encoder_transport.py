@@ -34,13 +34,20 @@ from .stage0 import EncoderRequestError
 
 logger = init_logger(__name__)
 
-_encoder = OmniMsgpackEncoder()
-_decoder = OmniMsgpackDecoder()
+_codec_local = threading.local()
 
 _DEFAULT_ENCODER_TOKEN_BUDGET = 16384
 _RPC_TIMEOUT_S = 600
 _RELEASE_TIMEOUT_S = 1
 _IPC_BUFFER_BYTES = 16 * 1024 * 1024
+
+
+def _thread_codec() -> tuple[OmniMsgpackEncoder, OmniMsgpackDecoder]:
+    codec = getattr(_codec_local, "codec", None)
+    if codec is None:
+        codec = (OmniMsgpackEncoder(), OmniMsgpackDecoder())
+        _codec_local.codec = codec
+    return codec
 
 
 def _check_socket_directory(path: Path) -> None:
@@ -76,7 +83,8 @@ def _set_remaining_timeout(channel: socket.socket, deadline: float | None) -> No
 
 
 def _send(channel: socket.socket, value: object, deadline: float | None = None) -> None:
-    data = _encoder.encode(value)
+    encoder, _ = _thread_codec()
+    data = encoder.encode(value)
     for part in (len(data).to_bytes(4, "big"), data):
         _set_remaining_timeout(channel, deadline)
         channel.sendall(part)
@@ -94,8 +102,9 @@ def _receive(channel: socket.socket, deadline: float | None = None):
             remaining = remaining[count:]
         return data
 
+    _, decoder = _thread_codec()
     size = int.from_bytes(read_exactly(4), "big")
-    return _decoder.decode(read_exactly(size))
+    return decoder.decode(read_exactly(size))
 
 
 @contextmanager
@@ -140,9 +149,12 @@ def _stage_vision_inputs(frames, buffer):
         return None
     shapes = [t.shape for t in pixels]
     sizes = [t.numel() for t in pixels]
-    views = buffer.view(dtype)[: sum(sizes)].split(sizes)
-    for view, pixel in zip(views, pixels, strict=True):
-        view.view(pixel.shape).copy_(pixel, non_blocking=True)
+    total = sum(sizes)
+    if len(pixels) == 1:
+        buffer.view(dtype)[:total].view(shapes[0]).copy_(pixels[0], non_blocking=True)
+    else:
+        flat = torch.cat([p.reshape(-1) for p in pixels])
+        buffer.view(dtype)[:total].copy_(flat, non_blocking=True)
     return str(dtype).removeprefix("torch."), shapes, treespec_dumps(layout), [f["tgt_sizes"] for f in frames]
 
 
@@ -165,10 +177,11 @@ def _pack_embeddings(output):
     if not tensors:
         return None, layout, [None] * len(leaves)
     rows = [None if t is None else t.shape[0] for t in leaves]
-    return torch.cat(tensors).contiguous(), layout, rows
+    packed = tensors[0].contiguous() if len(tensors) == 1 else torch.cat(tensors)
+    return packed, layout, rows
 
 
-def _consume(connector, directory, descriptor, ipc_buffer=None):
+def _consume(connector, directory, descriptor, ipc_buffer=None, *, record_stream=None):
     """Return embeddings owned by the caller so window replay can outlive the IPC slot."""
     location, layout, rows = descriptor
     layout = treespec_loads(layout)
@@ -182,6 +195,8 @@ def _consume(connector, directory, descriptor, ipc_buffer=None):
             packed = ipc_buffer.view(dtype)[:count].view(shape).clone()
         except torch.OutOfMemoryError as exc:
             raise EncoderRequestError("Failed to copy MiniCPM-o encoder embeddings") from exc
+        if record_stream is not None:
+            packed.record_stream(record_stream)
     else:
         packed = _load_ec_batch(connector, directory, location, rows)
     pieces = iter(packed.split([r for r in rows if r is not None]))
@@ -298,9 +313,6 @@ class _Channel:
                 return _consume(self.consumer, self.directory, result)
             owner = torch.accelerator.current_stream(slot.buffer.device)
             with slot.stream:
-                output = _consume(self.consumer, self.directory, result, slot.buffer)
+                output = _consume(self.consumer, self.directory, result, slot.buffer, record_stream=owner)
             owner.wait_stream(slot.stream)
-            for tensor in tree_flatten(output)[0]:
-                if tensor is not None:
-                    tensor.record_stream(owner)
             return output

@@ -10,6 +10,7 @@ import socket
 import subprocess
 import sys
 import threading
+import time
 import weakref
 import zlib
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -43,6 +44,8 @@ from .stage0 import (
 )
 
 logger = init_logger(__name__)
+
+_FAILOVER_COOLDOWN_S = 1.0
 
 
 def validate_encoder_config(config) -> None:
@@ -137,6 +140,7 @@ class _Endpoint:
         self.mc = mc
         self.lock = Lock()
         self.closed = False
+        self.retry_after = 0.0
         self.channel: _Channel | None = None
         self.batch_audio = self._open()
 
@@ -145,6 +149,7 @@ class _Endpoint:
             channel, batch_audio = _connect(self.path, self.mc, resources)
             self.resources = resources.pop_all()
             self.channel = channel
+            self.retry_after = 0.0
             return batch_audio
 
     def enable_ipc(self, resources: ExitStack, device: torch.device) -> None:
@@ -180,17 +185,18 @@ class _Endpoint:
         with self.lock:
             if self.closed:
                 raise OSError("MiniCPM-o encoder endpoint is closed")
-            if self.channel is None and self._open() != self.batch_audio:
-                self._disconnect()
-                raise ValueError("MiniCPM-o encoder batching changed, restart the PD service")
-            if self.closed:
-                self._disconnect()
-                raise OSError("MiniCPM-o encoder endpoint is closed")
-            assert self.channel is not None
             try:
+                if self.channel is None and self._open() != self.batch_audio:
+                    self._disconnect()
+                    raise ValueError("MiniCPM-o encoder batching changed, restart the PD service")
+                if self.closed:
+                    self._disconnect()
+                    raise OSError("MiniCPM-o encoder endpoint is closed")
+                assert self.channel is not None
                 return self.channel.call(operation, payload)
             except (OSError, EOFError):
                 self._disconnect()
+                self.retry_after = time.monotonic() + _FAILOVER_COOLDOWN_S
                 raise
 
     def release(self, session_id):
@@ -201,6 +207,7 @@ class _Endpoint:
                 self.channel.exchange(("release", session_id), one_way=True)
             except OSError:
                 self._disconnect()
+                self.retry_after = time.monotonic() + _FAILOVER_COOLDOWN_S
                 logger.warning("MiniCPM-o encoder release failed for %s", session_id, exc_info=True)
 
 
@@ -240,6 +247,7 @@ class ExternalEncoderRuntime(MiniCPMO45Stage0DuplexRuntime):
         self._pending_audio: dict[str, _PendingAudio] = {}
         self._queued_audio: list[_PendingAudio] = []
         self._audio_executor: ThreadPoolExecutor | None = None
+        self._replica_executor: ThreadPoolExecutor | None = None
         self._audio_releases: dict[str, Future] = {}
         self._release_lock = Lock()
         self.pipelines_audio = (
@@ -282,6 +290,10 @@ class ExternalEncoderRuntime(MiniCPMO45Stage0DuplexRuntime):
             self._stateless = cycle(self._main_channels)
             self._prefetch = cycle(self._early_channels)
             self._init_vision(vc.model_config.dtype, background=bool(self._early_channels), resources=resources)
+            if self._tp is None and len(self._main_channels) > 1:
+                self._replica_executor = resources.enter_context(
+                    ThreadPoolExecutor(max_workers=len(self._main_channels), thread_name_prefix="minicpmo-replica")
+                )
             if self.pipelines_audio:
                 self._audio_budget = self.thinker.encoder_config.get(
                     "max_num_batched_tokens", _DEFAULT_ENCODER_TOKEN_BUDGET
@@ -421,6 +433,27 @@ class ExternalEncoderRuntime(MiniCPMO45Stage0DuplexRuntime):
         if len(groups) <= 1:
             return self._encode_audio_requests(requests)
         results: list[torch.Tensor | None] = [None] * len(requests)
+        executor = getattr(self, "_replica_executor", None) if self._tp is None else None
+        if executor is not None:
+            futures = [
+                (
+                    indices,
+                    [requests[i] for i in indices],
+                    executor.submit(self._encode_audio_requests, [requests[i] for i in indices]),
+                )
+                for indices in groups.values()
+            ]
+            for indices, sub, future in futures:
+                try:
+                    embeds = future.result()
+                except EncoderRequestError as exc:
+                    for req in sub:
+                        if req.state is not None:
+                            req.state.encoder_error = str(exc)
+                    continue
+                for i, embed in zip(indices, embeds, strict=True):
+                    results[i] = embed
+            return results
         for indices in groups.values():
             sub = [requests[i] for i in indices]
             try:
@@ -450,13 +483,23 @@ class ExternalEncoderRuntime(MiniCPMO45Stage0DuplexRuntime):
 
     def _route(self, operation, payload, early):
         if operation != "audio":
+            pool = self._early_channels if early else self._main_channels
             channels = self._prefetch if early else self._stateless
-            for _ in range(len(self._main_channels) - 1):
+            if len(pool) == 1:
+                return next(channels).call(operation, payload)
+            first = next(channels)
+            start = pool.index(first)
+            candidates = pool[start:] + pool[:start]
+            now = time.monotonic()
+            ordered = [ep for ep in candidates if now >= ep.retry_after] + [
+                ep for ep in candidates if now < ep.retry_after
+            ]
+            for endpoint in ordered[:-1]:
                 try:
-                    return next(channels).call(operation, payload)
+                    return endpoint.call(operation, payload)
                 except (OSError, EOFError):
                     continue
-            return next(channels).call(operation, payload)
+            return ordered[-1].call(operation, payload)
         # Only the foreground can start a session. A reused ID must follow
         # its old release on the wire, even if the endpoint is currently idle.
         for session_id, index, _ in payload:

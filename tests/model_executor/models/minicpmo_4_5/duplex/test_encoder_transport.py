@@ -22,10 +22,12 @@ from vllm_omni.model_executor.models.minicpmo_4_5.duplex.encoder_transport impor
     _consume,
     _cuda_ipc_buffer,
     _IpcSlot,
+    _mapped_vision_inputs,
     _pack_embeddings,
     _receive,
     _send,
     _stage_vision_inputs,
+    _thread_codec,
 )
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.stage0 import (
     EncoderRequestError,
@@ -378,3 +380,27 @@ def test_early_vision_joins_in_flight_encoding_once(early_vision):
         finish.set()
         assert runtime._encode_processed_vision_batch(queued) == [[block]]
     runtime._encode_frames.assert_called_once_with(["a"], early=True)
+
+
+def test_thread_local_msgpack_codec_isolates_threads():
+    main_codec = _thread_codec()
+    assert _thread_codec() is main_codec
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        other = pool.submit(_thread_codec).result(timeout=5)
+    assert other[0] is not main_codec[0] and other[1] is not main_codec[1]
+
+
+def test_pack_single_tensor_and_flat_multi_slice_vision_staging():
+    single = torch.arange(6, dtype=torch.bfloat16).view(2, 3)
+    packed, _, rows = _pack_embeddings([single])
+    assert packed is single and rows == [2]
+
+    slot = torch.empty(128, dtype=torch.uint8)
+    a = torch.arange(6, dtype=torch.bfloat16).view(2, 3)
+    b = torch.arange(6, 12, dtype=torch.bfloat16).view(3, 2)
+    frames = [{"pixel_values": [[a, b]], "tgt_sizes": [torch.tensor([[1, 2]])]}]
+    desc = _stage_vision_inputs(frames, slot)
+    assert desc is not None
+    restored = _mapped_vision_inputs(desc, slot)
+    torch.testing.assert_close(restored[0]["pixel_values"][0][0], a)
+    torch.testing.assert_close(restored[0]["pixel_values"][0][1], b)

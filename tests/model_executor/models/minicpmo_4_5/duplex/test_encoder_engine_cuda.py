@@ -96,7 +96,9 @@ def _run_encoder_server(directory: str, owner_sock: socket.socket) -> None:
         ec_role="ec_producer",
         ec_connector_extra_config={"shared_storage_path": directory},
     )
-    connector = MiniCPMOIPCConnector(SimpleNamespace(model_config=None, ec_transfer_config=transfer), ECConnectorRole.WORKER)
+    connector = MiniCPMOIPCConnector(
+        SimpleNamespace(model_config=None, ec_transfer_config=transfer), ECConnectorRole.WORKER
+    )
     model = MiniCPMODuplexEncoder.__new__(MiniCPMODuplexEncoder)
     torch.nn.Module.__init__(model)
     model.config = SimpleNamespace(query_num=64, hidden_size=7)
@@ -104,7 +106,9 @@ def _run_encoder_server(directory: str, owner_sock: socket.socket) -> None:
     model.register_parameter("dummy", param)
     model.runtime = _EchoRuntime(device)
     model.pending = []
+    model.pending_by_key = {}
     connector.pending = model.pending
+    connector.pending_by_key = model.pending_by_key
     engine = _FakeEngine(model, connector, mc)
     sock_path = Path(directory) / "encoder.sock"
     with owner_sock, _EncoderServer(sock_path, Path(directory), engine, ipc=True) as server:

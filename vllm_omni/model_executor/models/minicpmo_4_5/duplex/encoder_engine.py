@@ -151,9 +151,13 @@ class MiniCPMOIPCConnector(ECExampleConnector):
     """Publish each scheduled output to its CUDA slot or host EC entry."""
 
     pending: Sequence[_Work] = ()
+    pending_by_key: dict[str, _Work] | None = None
 
     def save_caches(self, encoder_cache, mm_hash, **kwargs) -> None:
-        work = next((item for item in self.pending if item.key == mm_hash), None)
+        if self.pending_by_key is not None:
+            work = self.pending_by_key.get(mm_hash)
+        else:
+            work = next((item for item in self.pending if item.key == mm_hash), None)
         if work is None:
             return super().save_caches(encoder_cache, mm_hash, **kwargs)
         if work.descriptor is None or work.descriptor[0] is None:
@@ -183,6 +187,7 @@ class MiniCPMODuplexEncoder(MiniCPMO45OmniLLMForConditionalGeneration):
             self, model_path=vllm_config.model_config.model, device=str(vllm_config.device_config.device)
         )
         self.pending: list[_Work] = []
+        self.pending_by_key: dict[str, _Work] = {}
 
     def load_weights(self, weights):
         return super().load_weights(
@@ -295,43 +300,52 @@ def _create_engine(args, transfer: ECTransferConfig) -> EngineCore:
 def _step(engine: EngineCore, model: MiniCPMODuplexEncoder, batch: list[_Work]) -> None:
     budget = engine.vllm_config.scheduler_config.max_num_batched_tokens
     pending = model.pending
-    for work in batch:
-        if work.operation == "release":
-            model.runtime.sessions.pop(work.payload, None)
-            continue
-        if work.slot is not None:
-            work.slot.received.wait()
-        try:
-            if work.operation == "vision_ipc" and work.slot is not None:
-                work.payload = _mapped_vision_inputs(work.payload, work.slot.buffer)
-                work.operation = "vision"
-            request = work.request(len(pending), model.config.query_num, budget)
-        except (ValueError, KeyError, TypeError, AttributeError, RuntimeError) as exc:
-            work.reply(False, str(exc))
-            continue
-        engine.add_request(request)
-        pending.append(work)
-    waiting = {work.key: work for work in pending}
-    while waiting:
-        outputs, executed = engine.step()
-        engine.post_step(executed)
-        for response in outputs.values():
-            for item in response.outputs:
-                if not item.finished:
-                    continue
-                work = waiting.pop(item.request_id)
-                if work.error is None and (work.descriptor is None or work.key not in (item.ec_transfer_params or {})):
-                    work.error = "Encoder did not publish the requested embeddings"
-                if work.error is not None:
-                    if work.operation == "audio":
-                        for session, _, _ in work.payload:
-                            model.runtime.sessions.pop(session, None)
-                    work.reply(False, work.error)
-                else:
-                    work.reply(True, work.descriptor)
-        if not executed and waiting:
-            raise RuntimeError("Encoder scheduler made no progress")
-    pending.clear()
+    pending_by_key = getattr(model, "pending_by_key", None)
+    try:
+        for work in batch:
+            if work.operation == "release":
+                model.runtime.sessions.pop(work.payload, None)
+                continue
+            if work.slot is not None:
+                work.slot.received.wait()
+            try:
+                if work.operation == "vision_ipc" and work.slot is not None:
+                    work.payload = _mapped_vision_inputs(work.payload, work.slot.buffer)
+                    work.operation = "vision"
+                request = work.request(len(pending), model.config.query_num, budget)
+            except (ValueError, KeyError, TypeError, AttributeError, RuntimeError) as exc:
+                work.reply(False, str(exc))
+                continue
+            engine.add_request(request)
+            pending.append(work)
+            if pending_by_key is not None:
+                pending_by_key[work.key] = work
+        waiting = {work.key: work for work in pending}
+        while waiting:
+            outputs, executed = engine.step()
+            engine.post_step(executed)
+            for response in outputs.values():
+                for item in response.outputs:
+                    if not item.finished:
+                        continue
+                    work = waiting.pop(item.request_id)
+                    if work.error is None and (
+                        work.descriptor is None or work.key not in (item.ec_transfer_params or {})
+                    ):
+                        work.error = "Encoder did not publish the requested embeddings"
+                    if work.error is not None:
+                        if work.operation == "audio":
+                            for session, _, _ in work.payload:
+                                model.runtime.sessions.pop(session, None)
+                        work.reply(False, work.error)
+                    else:
+                        work.reply(True, work.descriptor)
+            if not executed and waiting:
+                raise RuntimeError("Encoder scheduler made no progress")
+    finally:
+        pending.clear()
+        if pending_by_key is not None:
+            pending_by_key.clear()
 
 
 def _parse_args():
@@ -389,6 +403,8 @@ class _Connection(socketserver.BaseRequestHandler):
                 elif reply[0] and reply[1][0] is not None:
                     last_key = work.key
                 else:
+                    if operation == "audio":
+                        sessions.difference_update(sid for sid, _, _ in payload if sid is not None)
                     shutil.rmtree(self.server.directory / work.key, ignore_errors=True)
                     last_key = None
                 _send(self.request, reply)
@@ -436,7 +452,8 @@ class _EncoderServer(socketserver.ThreadingUnixStreamServer):
         try:
             while (first := self.inbox.get()) is not None:
                 batch = [first]
-                while len(batch) < limit:
+                scheduled = 0 if first.operation == "release" else 1
+                while scheduled < limit:
                     try:
                         work = self.inbox.get_nowait()
                     except queue.Empty:
@@ -444,6 +461,8 @@ class _EncoderServer(socketserver.ThreadingUnixStreamServer):
                     if work is None:
                         return
                     batch.append(work)
+                    if work.operation != "release":
+                        scheduled += 1
                 _step(self.engine, self.model, batch)
         finally:
             self.shutdown()
@@ -478,7 +497,9 @@ def main() -> None:
         engine = _create_engine(args, transfer)
         try:
             with _EncoderServer(path, Path(directory), engine, ipc=ipc) as server:
-                cast(MiniCPMOIPCConnector, get_ec_transfer()).pending = server.model.pending
+                connector = cast(MiniCPMOIPCConnector, get_ec_transfer())
+                connector.pending = server.model.pending
+                connector.pending_by_key = server.model.pending_by_key
                 signal.signal(signal.SIGTERM, signal.default_int_handler)
                 try:
                     server.run(owner)

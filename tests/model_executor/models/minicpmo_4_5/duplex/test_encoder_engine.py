@@ -1077,9 +1077,21 @@ def test_multi_replica_audio_batch_isolates_failing_replica_from_healthy_replica
     from vllm_omni.model_executor.models.minicpmo_4_5.duplex import encoder_client
     from vllm_omni.model_executor.models.minicpmo_4_5.duplex.stage0 import _MiniCPMO45AudioEncodeRequest
 
+    entered = [Event(), Event()]
     channels = [Mock(lock=RLock()), Mock(lock=RLock())]
-    channels[0].call.side_effect = OSError("replica 0 down")
-    channels[1].call.side_effect = lambda op, payload: [torch.full((1, 2), float(u[1])) for u in payload]
+
+    def fail_replica_0(op, payload):
+        entered[0].set()
+        assert entered[1].wait(timeout=5), "replicas should execute concurrently"
+        raise OSError("replica 0 down")
+
+    def run_replica_1(op, payload):
+        entered[1].set()
+        assert entered[0].wait(timeout=5), "replicas should execute concurrently"
+        return [torch.full((1, 2), float(u[1])) for u in payload]
+
+    channels[0].call.side_effect = fail_replica_0
+    channels[1].call.side_effect = run_replica_1
     monkeypatch.setattr(encoder_client, "_connect", Mock(side_effect=[(c, True) for c in channels]))
     runtime = _two_replicas()
     try:
@@ -1095,6 +1107,68 @@ def test_multi_replica_audio_batch_isolates_failing_replica_from_healthy_replica
         torch.testing.assert_close(embeds[1], torch.full((1, 2), 3.0))
     finally:
         runtime.close()
+
+
+def test_stateless_failover_skips_cooled_down_replica_until_cooldown_expires(monkeypatch):
+    from vllm_omni.model_executor.models.minicpmo_4_5.duplex import encoder_client
+
+    now = [10.0]
+    monkeypatch.setattr(encoder_client.time, "monotonic", lambda: now[0])
+    channels = [Mock(lock=RLock()), Mock(lock=RLock())]
+    channels[0].call.side_effect = OSError("replica 0 down")
+    channels[1].call.return_value = ["ok"]
+    reconnected = Mock(lock=RLock())
+    reconnected.call.return_value = ["recovered"]
+    connect = Mock(side_effect=[(channels[0], True), (channels[1], True), (reconnected, True)])
+    monkeypatch.setattr(encoder_client, "_connect", connect)
+    runtime = _two_replicas()
+    try:
+        assert runtime._call("vision", []) == ["ok"]
+        assert connect.call_count == 2
+        # Within cooldown, alternating round-robin turns skip replica 0 without reconnecting.
+        assert runtime._call("vision", []) == ["ok"]
+        assert runtime._call("vision", []) == ["ok"]
+        assert connect.call_count == 2
+        # After cooldown expires, replica 0 is probed and recovers.
+        now[0] += encoder_client._FAILOVER_COOLDOWN_S + 0.1
+        assert runtime._call("vision", []) == ["ok"]
+        assert runtime._call("vision", []) == ["recovered"]
+        assert connect.call_count == 3
+    finally:
+        runtime.close()
+
+
+def test_encoder_server_coalesces_releases_without_consuming_batch_limit(tmp_path, monkeypatch):
+    from vllm_omni.model_executor.models.minicpmo_4_5.duplex import encoder_engine
+
+    engine = Mock()
+    engine.vllm_config.scheduler_config.max_num_seqs = 1
+    engine.vllm_config.model_config = SimpleNamespace(model="mini", revision=None, dtype=torch.float32)
+    seen_batches: list[list[str]] = []
+
+    def fake_step(_engine, _model, batch):
+        seen_batches.append([work.operation for work in batch])
+
+    monkeypatch.setattr(encoder_engine, "_step", fake_step)
+    with _EncoderServer(tmp_path / "e", tmp_path, engine) as server:
+        server.inbox.put(_Work("release", "s1"))
+        server.inbox.put(_Work("release", "s2"))
+        server.inbox.put(_Work("vision", []))
+        server.inbox.put(None)
+        server.run()
+    assert seen_batches == [["release", "release", "vision"]]
+
+
+def test_step_clears_pending_and_pending_by_key_on_error():
+    model = _slot_model([])
+    model.pending_by_key = {}
+    engine = Mock()
+    engine.vllm_config.scheduler_config.max_num_batched_tokens = 64
+    engine.step.side_effect = RuntimeError("scheduler crash")
+    work = _Work("reference", [0] * 640)
+    with pytest.raises(RuntimeError, match="scheduler crash"):
+        _step(engine, model, [work])
+    assert not model.pending and not model.pending_by_key
 
 
 @pytest.mark.parametrize(("visible", "device", "expected"), [("   ", 1, "1"), ("0", 2, None)])
