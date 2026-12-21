@@ -1923,6 +1923,26 @@ def device_overlap_group_keys(device_sets: Sequence[frozenset[int] | None]) -> l
     return [key_of[next(iter(devices))] for devices in resolved]
 
 
+def resolve_lock_device_ids(visible_devices: str | None = None) -> list[int]:
+    """Resolve device aliases to physical lock IDs in visibility order, before DP slicing."""
+    from vllm.platforms import current_platform
+
+    if visible_devices is None:
+        env_var = current_omni_platform.device_control_env_var
+        visible_devices = os.environ.get(env_var) if env_var else None
+
+    physical = []
+    for entry in (visible_devices or "").split(","):
+        device = entry.strip()
+        if not device:
+            continue
+        if device.isdecimal():
+            physical.append(int(device))
+        else:
+            physical.append(current_platform.device_control_id_to_physical_device_id(device))
+    return physical or list(range(current_omni_platform.get_device_count()))
+
+
 def acquire_device_locks(
     stage_id: int,
     engine_args_dict: dict[str, Any],
@@ -1937,6 +1957,7 @@ def acquire_device_locks(
     environment while waiting. When omitted, use the device-control environment.
     Returns list of lock file descriptors that must be released after init.
     """
+    physical_devices = resolve_lock_device_ids(visible_devices)
     lock_fds: list[int] = []
     try:
         # Get parallel sizes
@@ -1964,21 +1985,6 @@ def acquire_device_locks(
             * sequence_parallel_size
             * cfg_parallel_size
         )
-
-        # Get physical device IDs
-        device_control_env = current_omni_platform.device_control_env_var
-        visible_devices_str = visible_devices if visible_devices is not None else os.environ.get(device_control_env)
-        physical_devices: list[int] = []
-
-        if visible_devices_str:
-            try:
-                physical_devices = [int(x.strip()) for x in visible_devices_str.split(",") if x.strip()]
-            except (ValueError, IndexError):
-                pass
-
-        if not physical_devices:
-            num_devices = current_omni_platform.get_device_count()
-            physical_devices = list(range(num_devices))
 
         if len(physical_devices) < num_devices_per_stage:
             raise RuntimeError(

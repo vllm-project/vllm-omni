@@ -93,7 +93,9 @@ the head, which receives the readiness handshake. Each headless EngineCore
 child therefore takes the same exclusive locks on its local device slice
 during construction. This keeps weight loading and warmup out of a
 co-located stage's KV profiling window. Stages on disjoint devices can
-still initialize concurrently.
+still initialize concurrently. The launcher and child resolve GPU UUIDs
+to physical device numbers before selecting each rank's devices, so
+ordinal and UUID views of the same GPU share one lock file.
 
 Before registering a headless replica, the launcher checks existing lock
 files for each local data-parallel rank. If an old lock is unreadable,

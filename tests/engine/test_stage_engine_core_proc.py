@@ -146,6 +146,33 @@ def test_headless_device_lock_covers_only_engine_initialization(
         process.close()
 
 
+@pytest.mark.parametrize("local,headless", [("4", "GPU-four"), ("GPU-four", "4")])
+def test_headless_uuid_and_ordinal_share_device_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, local: str, headless: str
+) -> None:
+    from vllm.platforms import current_platform
+
+    from vllm_omni.engine import stage_init_utils, stage_phase_lock
+    from vllm_omni.platforms import current_omni_platform
+
+    monkeypatch.setattr(current_platform, "device_control_id_to_physical_device_id", {"GPU-four": 4}.__getitem__)
+    monkeypatch.setattr(current_omni_platform, "get_device_count", lambda: 1)
+    monkeypatch.setenv(current_omni_platform.device_control_env_var, f"0,{headless}")
+    monkeypatch.setattr(stage_init_utils, "device_init_lock_path", lambda device: str(tmp_path / str(device)))
+    monkeypatch.setattr(stage_phase_lock, "device_init_lock_path", lambda device, _: str(tmp_path / str(device)))
+    config = VllmConfig()
+    fds = stage_init_utils.acquire_device_locks(0, {}, 1, visible_devices=local)
+    try:
+        assert len(fds) == 1
+        peer = stage_phase_lock.DevicePhaseLock.from_child(config, local_dp_rank=1, timeout_s=0)
+        with pytest.raises(stage_phase_lock.DeviceLockTimeoutError), peer.exclusive():
+            pass
+        with stage_phase_lock.DevicePhaseLock.from_child(config, local_dp_rank=0, timeout_s=0).exclusive():
+            pass
+    finally:
+        stage_init_utils.release_device_locks(fds)
+
+
 def test_headless_checks_legacy_device_lock_before_registration(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mocker: MockerFixture
 ) -> None:
