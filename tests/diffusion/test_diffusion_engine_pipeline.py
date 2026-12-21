@@ -333,7 +333,6 @@ async def test_deferred_abort_in_flight_batch_retires_as_aborted():
 
         engine.abort("a")
         await asyncio.sleep(0.03)
-        # Abort of an in-flight batch member stays deferred until step retirement.
         assert stream_a.empty()
         assert "a" in engine._deferred_pipeline_aborts
 
@@ -553,8 +552,6 @@ async def test_queued_abort_before_final_retirement_wins_over_completion():
         sched_0, pp0_0, step_0 = engine.executor.batches[0]
         assert sched_0.scheduled_request_ids == ["a", "b"]
 
-        # Hold the condition lock so abort and final step completion become visible
-        # together before the busy loop enters Phase 1 retirement.
         with engine._cv:
             engine.abort("a")
             pp0_0.set_result(None)
@@ -565,7 +562,6 @@ async def test_queued_abort_before_final_retirement_wins_over_completion():
         assert out_a.aborted is True and out_a.finished is True
         assert out_b.aborted is False and out_b.finished is True
 
-        # Aborting after terminal commit must not duplicate output delivery.
         engine.abort("b")
         await asyncio.sleep(0.03)
         assert stream_a.empty() and stream_b.empty()

@@ -119,7 +119,6 @@ def test_step_pp_shutdown_fails_pending_futures(monkeypatch):
     )
     executor._init_executor()
     try:
-        # Shutdown while step_done is pending must fail both futures cleanly without deadlock.
         pending = executor.submit_step(SimpleNamespace(scheduled_request_ids=["q1"]))
         executor.shutdown()
         with pytest.raises(RuntimeError, match="Executor shut down"):
@@ -171,7 +170,6 @@ def test_execute_step_waits_for_last_stage_reply_in_step_pp(monkeypatch):
         worker.start()
         assert pp0_replied.wait(2)
         worker.join(timeout=0.05)
-        # PP0 replied, but execute_step must keep waiting for the last stage.
         assert worker.is_alive()
 
         writers[1].enqueue(RpcReply(rpc_id=roles["result"], result=expected))
@@ -180,7 +178,6 @@ def test_execute_step_waits_for_last_stage_reply_in_step_pp(monkeypatch):
         assert not error_box
         assert result_box == [expected]
 
-        # Last-stage error must propagate out of execute_step.
         roles.clear()
         pp0_replied.clear()
         error_worker = threading.Thread(target=run_execute_step, daemon=True)

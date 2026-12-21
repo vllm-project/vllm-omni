@@ -300,7 +300,6 @@ def _request(rid):
 async def test_step_pipeline_drains_timed_out_receive_before_reusing_pages(
     monkeypatch, num_blocks, queue_b_immediately
 ):
-    # One sentinel plus four pages per request.
     scheduler, connector = _scheduler(monkeypatch, num_blocks, scheduler_cls=StepScheduler, native_prefetch=False)
     manager = scheduler._diffusion_kv_manager
     polls = iter([_completed(), _completed("A/1")])

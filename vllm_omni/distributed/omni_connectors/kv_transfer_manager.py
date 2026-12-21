@@ -1904,8 +1904,6 @@ class OmniKVTransferManager:
         """
         pt = self.topo_config
         group = pt.tp_group
-        # PP0's shard readers must agree before forwarding their payloads to
-        # the remaining PP stages, just as independent pure-TP readers do.
         local_reader = pt.is_local or (pt.is_leader and pt.pp_size > 1)
         if not (local_reader and pt.tp_active) or group is None or pt.tp_size <= 1:
             return received
@@ -2018,8 +2016,6 @@ class OmniKVTransferManager:
         if pt.tp_active and (pt.cfg_active or pt.sp_active or pt.pp_size > 1):
             kv_payload: dict[str, object] | None = None
             if pt.pp_rank != 0:
-                # PP0 first distributes each TP shard across its CFG/SP
-                # coordinates; the matching PP group then fans it downstream.
                 return self._broadcast_kv_payload(pt.pp_group, None, device, src=0) or None
             if pt.is_leader:
                 if pt.cfg_active:

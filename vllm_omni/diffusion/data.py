@@ -1429,7 +1429,6 @@ class OmniDiffusionConfig:
 
     # Maximum number of sequences to generate in a batch
     max_num_seqs: int = 1
-    # Maximum submitted Step-PP batches awaiting FIFO retirement.
     max_concurrent_batches: int | None = None
 
     # Native vLLM KV-cache sizing inputs used only by paged_scheduler mode.

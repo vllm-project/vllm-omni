@@ -1457,7 +1457,6 @@ class DiffusionWorker:
         finally:
             for request_id in request_ids:
                 self._step_lora_state.pop(request_id, None)
-            # These requests did not complete tuning their shapes.
             self._finish_flashinfer_tuning(request_ids, completed=False)
 
     def _activate_step_lora(self, scheduler_output: DiffusionSchedulerOutput) -> None:
@@ -2100,7 +2099,7 @@ class WorkerProc:
         # init_device() already selected the worker's device. gpu_id is the
         # worker rank, which need not be the device index on every platform.
         # Platforms whose get_torch_device() omits the index (e.g. TPU) use
-        # the index that set_device() selected on the worker thread.
+        # the index that set_device() selected.
         device = self.worker.device
         if device.index is None and device.type != "cpu":
             device = torch.device(device.type, torch.accelerator.current_device_index())
@@ -2175,8 +2174,6 @@ class WorkerProc:
                     job.output.async_output_id = job.async_output_id
 
                 if isinstance(job.output, RpcReply):
-                    # PP step_done still means the final payload is ready. Only
-                    # the worker RPC loop is released early, not the Future.
                     self._enqueue_result(job.output)
                 else:
                     self._enqueue_result(self._async_output_message(job))
@@ -2196,8 +2193,6 @@ class WorkerProc:
                     )
             finally:
                 with self._async_output_done:
-                    # Clamped: only items enqueued by _return_result, emit_chunk,
-                    # and deferred PP role replies are counted.
                     self._async_output_pending = max(0, self._async_output_pending - 1)
                     if job.kind == AsyncOutputKind.CHUNK_READY:
                         self._chunk_output_pending = max(0, getattr(self, "_chunk_output_pending", 0) - 1)
@@ -2424,7 +2419,6 @@ class WorkerProc:
             logger.warning("_execute_role_rpc called without reply_roles; ignoring")
             return
 
-        # Determine this worker's role
         pp_rank = get_pipeline_parallel_rank()
         pp_size = get_pipeline_parallel_world_size()
         is_leader = self._is_stage_leader()
@@ -2433,14 +2427,10 @@ class WorkerProc:
         is_last_stage_leader = (pp_rank == pp_size - 1) and is_leader
 
         try:
-            # Role selection owns reply routing. Preserve this rank's result;
-            # legacy primary-only routing drops the last PP rank's output.
             local_rpc_request = {**rpc_request, "output_rank": self.gpu_id}
             result, _ = self._execute_rpc(local_rpc_request)
 
-            # Send role-based replies
             if is_first_stage_leader and self.result_mq is not None:
-                # PP0 done: entry readiness with None result
                 self._enqueue_result(RpcReply(rpc_id=reply_roles["entry"], result=None))
 
             if is_last_stage_leader and self.result_mq is not None:
@@ -2452,22 +2442,11 @@ class WorkerProc:
                 )
                 deferred_job: tuple[RpcReply, str, Any] | None = None
                 if self._async_output_queue is not None and not self.od_config.streaming_output and is_all_terminal:
-                    # Terminal states have been retired by the runner, so their
-                    # output tensors cannot be reused by the next input batch.
-                    # Streaming/mixed batches keep synchronous transport because
-                    # their live states may still own mutable output storage.
                     gpu_event = current_omni_platform.record_device_event()
                     if gpu_event is None and not current_omni_platform.is_cpu() and torch.accelerator.is_available():
-                        # Without a cross-stream event, fence producer writes
-                        # before the side stream starts D2H.
                         current_omni_platform.synchronize()
                     deferred_job = (reply, reply.rpc_id, gpu_event)
                 elif self._async_output_queue is not None and is_non_terminal_step:
-                    # Non-terminal steps carry no output tensors to pack, but
-                    # their GPU forward and latent send are asynchronous. Wait
-                    # on a non-blocking device event in the background thread so
-                    # the Engine does not schedule the request's next step
-                    # before this stage completes device execution.
                     step_event = self._record_nonblocking_step_event()
                     if step_event is not None:
                         deferred_job = (reply, reply.rpc_id, _PendingStepEvent(step_event))
@@ -2487,7 +2466,6 @@ class WorkerProc:
             logger.error("Role-based RPC %s failed: %s", rpc_request.get("method"), error_str, exc_info=True)
             _cleanup_after_execution_error(exc)
 
-            # Fan out error to all roles so both futures complete
             if self.result_mq is not None:
                 for role_id in reply_roles.values():
                     self._enqueue_result(RpcReply(rpc_id=role_id, error=error_str))
@@ -2636,11 +2614,9 @@ class WorkerProc:
             # Route message based on type
             elif isinstance(msg, dict) and msg.get("type") == "rpc":
                 try:
-                    # Two-phase Step-PP: check for reply_roles first
                     if "reply_roles" in msg:
                         self._execute_role_rpc(msg)
                     else:
-                        # Legacy single-reply RPC path
                         rpc_id = msg.get("rpc_id")
                         result, should_reply = self._execute_rpc(msg)
                         if should_reply:

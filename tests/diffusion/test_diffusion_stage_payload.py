@@ -682,7 +682,6 @@ def test_production_pp_coordinator_broadcasts_stage_payload_recv_and_send(monkey
         assert coord.shm_broadcaster is None
         coordinators.append(coord)
 
-    # Receive direction: leader fetches once and fans out via production PipelineGroupCoordinator.
     recv_connector = _FakeConnector(_conditioning())
     recv_reqs = []
     for rank in range(2):
@@ -701,7 +700,6 @@ def test_production_pp_coordinator_broadcasts_stage_payload_recv_and_send(monkey
         got = req.prompt["additional_information"]["text_encoder_output"]["hidden_states"]
         assert torch.equal(got, expected)
 
-    # Send direction: leader puts once and broadcasts handles via production PipelineGroupCoordinator.
     object_state.clear()
     send_connector = _FakeConnector(_conditioning())
     send_outputs = []

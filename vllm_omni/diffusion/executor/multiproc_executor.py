@@ -222,7 +222,6 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
             and getattr(self.od_config.parallel_config, "pipeline_parallel_size", 1) > 1
             and result_mq._spin_condition is not None
         ):
-            # Let the scheduler run after an entry ACK by parking idle result pumps.
             result_mq._spin_condition.busy_loop_s = 0.0
         return result_mq
 
@@ -797,13 +796,11 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
         """
         self._ensure_open()
 
-        # Allocate independent rpc_ids for entry and result roles
         ids = {"entry": self._next_rpc_id(), "result": self._next_rpc_id()}
         futs: dict[str, concurrent.futures.Future] = {  # type: ignore[type-arg]
             role_id: concurrent.futures.Future() for role_id in ids.values()
         }
 
-        # Register both futures before enqueuing
         with self._futures_lock:
             for rpc_id, fut in futs.items():
                 self._rpc_futures[rpc_id] = fut
@@ -820,13 +817,11 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
                 }
             )
         except BaseException:
-            # Enqueue failed: revoke both registrations and propagate
             with self._futures_lock:
                 for rpc_id in ids.values():
                     self._rpc_futures.pop(rpc_id, None)
             raise
 
-        # Chain step_done -> pp0_done as a fallback (e.g., PP=1 or entry reply lost)
         def _chain_completion(f: concurrent.futures.Future) -> None:  # type: ignore[type-arg]
             entry_fut = futs[ids["entry"]]
             if not entry_fut.done():
@@ -1025,13 +1020,9 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
                     break
                 continue
 
-            # ── RpcReply: two-phase Step-PP protocol ──
-            # Process role-based replies before AsyncDiffusionOutput so
-            # submit_step() futures complete independently of the legacy envelope.
             from vllm_omni.diffusion.data import RpcReply
 
             if isinstance(msg, RpcReply):
-                # If msg.result is BaseRunnerOutput, unpack its SHM first
                 from vllm_omni.diffusion.worker.utils import BaseRunnerOutput
 
                 if isinstance(msg.result, BaseRunnerOutput):
@@ -1052,10 +1043,6 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
                     else:
                         try_set_result(fut, msg.result)
                 elif msg.error is not None and fut is None:
-                    # Error arrived but Future already gone (another rank reported
-                    # error first, or success already completed). Still mark executor
-                    # as failed and trigger callbacks so we don't silently drop
-                    # a fatal PP step error.
                     logger.error(
                         "RpcReply error for unknown/completed rpc_id=%s: %s. Marking executor as failed.",
                         msg.rpc_id,

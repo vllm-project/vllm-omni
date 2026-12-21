@@ -809,14 +809,12 @@ class DiffusionEngine:
     def _busy_loop(self):
         assert self.stop_event is not None
         while True:
-            # Phase 1: PP async result retirement (PP mode only)
             if self._pipeline_async_enabled:
                 try:
                     self._retire_ready_results()
                 except Exception:
                     break
 
-            # Phase 2: Shared control flow
             self._process_aborts_queue()
             self._process_rpc_queue()
             if self._pipeline_async_enabled and self._shutting_down:
@@ -830,9 +828,7 @@ class DiffusionEngine:
                     pending_finished = self.scheduler.pending_finished_request_ids()
                 self._emit_finished_outputs(pending_finished, None)
 
-            # Phase 3: Wait condition & gate check
             with self._cv:
-                # A completion may have arrived since the retirement phase.
                 if self._pipeline_async_enabled and (
                     self._pipeline_failure is not None or self._has_ready_or_expired_pending_batch_locked()
                 ):
@@ -845,7 +841,6 @@ class DiffusionEngine:
                         continue
 
                 if self.stop_event.is_set():
-                    # PP mode: drain all in-flight batches before exiting
                     if self._pipeline_async_enabled and self._pending_batches:
                         now = time.monotonic()
                         if self._close_drain_deadline is None:
@@ -858,7 +853,6 @@ class DiffusionEngine:
                             break
                         self._cv.wait(timeout=remaining)
                         continue
-                    # Sync mode or no pending batches: exit immediately
                     break
 
                 if (
@@ -871,7 +865,6 @@ class DiffusionEngine:
                     # Only RPC / abort work pending; loop back to drain it.
                     continue
 
-                # PP mode: early check for submission eligibility
                 if self._pipeline_async_enabled and (
                     not self._can_submit_batch_locked()
                     or self.scheduler.get_execution_wait_timeout(time.monotonic()) != 0.0
@@ -883,7 +876,6 @@ class DiffusionEngine:
                     # The gate closed while the batching wait released the lock.
                     continue
 
-                # Phase 4: Scheduling (shared)
                 try:
                     self._drain_abort_queue()
                     if self._pipeline_async_enabled and (
@@ -913,7 +905,6 @@ class DiffusionEngine:
                     return
                 self._scheduler_num_waiting_reqs = max(int(sched_output.num_waiting_reqs), 0)
 
-            # Phase 5: Execution (branched by mode)
             self._emit_request_started_outputs(sched_output)
 
             if sched_output.is_empty:
@@ -925,7 +916,6 @@ class DiffusionEngine:
                 self._emit_finished_outputs(finished_ids, None)
                 continue
 
-            # A sync KV-only poll uses the preparation and idle wait below.
             if self._pipeline_async_enabled and sched_output.scheduled_request_ids:
                 try:
                     self._submit_pipeline_batch(sched_output)
@@ -992,7 +982,6 @@ class DiffusionEngine:
                     if self._rpc_queue.empty() and self.abort_queue.empty() and not self.stop_event.is_set():
                         self._cv.wait(timeout=0.01)
 
-        # Phase 6: Shared exit cleanup
         shutdown_error = RuntimeError("DiffusionEngine is shutting down.")
         self._fail_pending_batches(shutdown_error)
         self._fail_pending_rpcs(shutdown_error)
@@ -1000,7 +989,7 @@ class DiffusionEngine:
     def _pipeline_future_done(self, future: concurrent.futures.Future, *, is_pp0: bool = False) -> None:
         try:
             error = future.exception()
-        except BaseException as exc:  # Future cancellation is a pipeline failure too.
+        except BaseException as exc:
             error = exc
         with self._cv:
             if error is not None and self._pipeline_failure is None:
@@ -1064,20 +1053,17 @@ class DiffusionEngine:
         timeout: float | None = None
 
         if self._pipeline_async_enabled:
-            # PP mode: consider scheduler + pending batches
             if self._can_submit_batch_locked() and self.scheduler.has_requests():
                 timeout = self.scheduler.get_execution_wait_timeout(now)
             if self._pending_batches:
                 pending_timeout = max(0.0, self._pending_batches[0].deadline - now)
                 timeout = pending_timeout if timeout is None else min(timeout, pending_timeout)
         else:
-            # Sync mode
             if self._scheduling_paused or self._playback_blocked() or not self.scheduler.has_requests():
                 timeout = 1.0
             else:
                 timeout = self.scheduler.get_execution_wait_timeout(now)
 
-        # Shared: streaming deadline calculation
         deadlines = [
             state.next_ready_at - now
             for state in (self._streaming_playback or {}).values()
@@ -1110,8 +1096,6 @@ class DiffusionEngine:
                     return
                 runner_output = pending.futures.step_done.result()
                 with self._cv:
-                    # Inspect queued aborts before popping the head so aborts
-                    # enqueued before terminal commit still win over completion.
                     abort_ids = self._take_abort_ids_locked()
                     for request_id in self._defer_inflight_aborts_locked(abort_ids):
                         self.abort_queue.put(request_id)
@@ -1124,7 +1108,7 @@ class DiffusionEngine:
                     finished_ids = self.scheduler.update_from_output(pending.sched_output, runner_output)
                 self._poll_native_kv()
                 self._emit_outputs(finished_ids, request_ids, runner_output, worker_execution_completed=True)
-        except BaseException as exc:  # noqa: BLE001 - Worker futures can carry non-Exception failures.
+        except BaseException as exc:  # noqa: BLE001
             error = exc if isinstance(exc, Exception) else RuntimeError(f"Pipeline step failed: {exc}")
             self._fail_engine(error)
             if error is exc:
@@ -1476,8 +1460,6 @@ class DiffusionEngine:
                 if not fut.done():
                     fut.set_result(None)
                 return
-            # PP drain consumes part of the RPC budget. Sync execution can
-            # call the executor immediately with the remaining timeout.
             deadline = task.deadline if self._pipeline_async_enabled else None
             if task.method == "pause_scheduler":
                 self._run_pause_barrier(remaining, deadline=deadline)
@@ -2743,7 +2725,6 @@ class DiffusionEngine:
             return
 
         self._poll_native_kv(drain_all=True)
-        # A timed-out receive may still own pages even when prefetch is disabled.
         self.executor.shutdown()
         self.scheduler.close()
         if self._request_cancellations is not None:
@@ -2809,8 +2790,6 @@ class DiffusionEngine:
         request_ids = [request_ids] if isinstance(request_ids, str) else list(request_ids)
         request_ids = list(dict.fromkeys(request_ids))
 
-        # Record in-flight PP aborts before any KV drain that could re-enter
-        # _retire_ready_results() and commit terminal completion.
         request_ids = self._defer_inflight_aborts_locked(request_ids)
         if not request_ids:
             return

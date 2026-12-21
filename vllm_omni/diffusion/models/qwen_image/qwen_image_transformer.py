@@ -1543,7 +1543,7 @@ class QwenImageTransformer2DModel(CachedTransformer):
 
         # Final modulation and output projection are kept full precision —
         # they produce the output latent and are precision-sensitive
-        # (see #2728). Only instantiated on the last PP stage.
+        # (see #2728).
         if is_pipeline_last_stage():
             self.norm_out = AdaLayerNormContinuous(self.inner_dim, self.inner_dim, elementwise_affine=False, eps=1e-6)
             self.norm_out.linear = ReplicatedLinear(
@@ -1663,8 +1663,6 @@ class QwenImageTransformer2DModel(CachedTransformer):
         if not is_pipeline_first_stage():
             if intermediate_tensors is None:
                 raise ValueError("Qwen-Image non-first PP stage requires intermediate_tensors")
-            # Every block updates both streams. Re-encoding the prompt here
-            # would discard all text attention work from the preceding stage.
             hidden_states = intermediate_tensors["hidden_states"]
             encoder_hidden_states = intermediate_tensors["encoder_hidden_states"]
 

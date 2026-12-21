@@ -1549,16 +1549,14 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
             state = cached_state or batch_state
             if state is None:
                 continue
-            # Unused final feedback still owns an in-flight receive buffer.
-            # Keep the state alive locally and drain it before the model hook.
             try:
                 self._drain_pending_latents(state)
-            except Exception as exc:  # noqa: BLE001 - still run model hook and finish retiring the batch
+            except Exception as exc:  # noqa: BLE001
                 _record_error(exc, "draining pending latents", request_id)
             if callable(release):
                 try:
                     release(state)
-                except Exception as exc:  # noqa: BLE001 - finish retiring the rest of the batch
+                except Exception as exc:  # noqa: BLE001
                     _record_error(exc, "releasing", request_id)
         if batch is not None and any(request_id in batch.request_ids for request_id in request_ids):
             self.input_batch = None
@@ -1663,7 +1661,6 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
         prepared_states: list[StepRequestState] = []
         error_outputs: list[RunnerOutput] = []
         for state in states:
-            # Consume PP feedback only when the next step gathers the latents.
             self._drain_pending_latents(state)
             if state.request_id in new_request_ids or state.pending_chunk_boundary:
                 # Everything that requires rank-synchronization must be called
@@ -1746,8 +1743,6 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
         interrupted: bool = False,
     ) -> None:
         """Step-after update: clear cached state for completed request."""
-        # Gathering pending PP feedback would block PP0 before it can accept
-        # another batch. The next prepare gathers it after resolving the receive.
         if not any(isinstance(state.latents, AsyncLatents) for state in states):
             if isinstance(input_batch.latents, list):
                 input_batch.latents = [state.latents for state in states]
@@ -1888,12 +1883,12 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
         except Exception:
             try:
                 self.release_step_requests(scheduler_output.scheduled_request_ids)
-            except Exception:  # noqa: BLE001 - preserve the original step failure
+            except Exception:  # noqa: BLE001
                 logger.exception("Error releasing step requests after a failed step")
             if installed_request_ids:
                 try:
                     self.remove_diffusion_kv_requests(installed_request_ids)
-                except Exception:  # noqa: BLE001 - preserve the original step failure
+                except Exception:  # noqa: BLE001
                     logger.exception("Error removing diffusion KV after a failed step")
             raise
 

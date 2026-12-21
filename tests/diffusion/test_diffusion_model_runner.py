@@ -877,7 +877,6 @@ def test_update_states_only_receives_configured_kv(need_recv_cache, payload_avai
         pp_group=pp_group,
         world=world,
     )
-    # Exercise object transport with CPU tensors, without starting a process group.
     manager._pack_kv_payload = Mock(return_value=None)
     manager.receive_kv_cache_for_request = Mock(
         return_value=({"layer_blocks": vars(kv), "metadata": metadata}, 16) if payload_available else (None, 0)

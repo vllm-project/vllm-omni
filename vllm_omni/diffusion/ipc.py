@@ -336,9 +336,6 @@ def _pack_tensor_if_large(
         storage_bytes = val.untyped_storage().nbytes()
     except Exception:
         storage_bytes = view_bytes
-    # Side-stream output must materialize even small device tensors here.
-    # Otherwise MessageQueue pickling performs their D2H on the default
-    # stream, potentially waiting for the next batch's queued compute.
     if max(view_bytes, storage_bytes) > _SHM_TENSOR_THRESHOLD or (d2h_stream is not None and val.device.type != "cpu"):
         return _tensor_to_shm(val, d2h_stream=d2h_stream, created=created, enable_registered_shm=enable_registered_shm)
     if val.device.type != "cpu":

@@ -1049,8 +1049,6 @@ class QwenImagePipeline(
             state.latents,
             state.do_true_cfg,
             per_request_scheduler=state.scheduler,
-            # Final latents are decoded on the last stage. Posting an unused
-            # receive on PP0 would stall its next batch when state is retired.
             feedback_required=state.step_index + 1 < state.total_steps,
         )
 
@@ -1064,7 +1062,6 @@ class QwenImagePipeline(
         """Decode final latents from *state*."""
         self._current_timestep = None
         if not is_pipeline_last_stage():
-            # The runner drains this stage's sends when it releases the request.
             return DiffusionOutput()
 
         self._sync_pp_send()

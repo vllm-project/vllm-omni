@@ -135,8 +135,6 @@ def test_terminal_steps_drain_existing_sends_before_decode(monkeypatch):
 
     pipeline._decode_latents = decode
     for index in range(3):
-        # An older transfer still needs its drain even when the current final
-        # step itself does not post feedback.
         pending = Work()
         works.append(pending)
         pipeline._pp_send_work = [pending]
@@ -284,10 +282,8 @@ def test_mixfusion_hooks_skip_pp_missing_layers_and_match_single_stage(monkeypat
             ctx = model_module.get_forward_context()
             step = getattr(ctx, "mixfusion_step", None)
             if step is not None and step.plan is not None:
-                # Re-index text stream per chunk so dual-stream coupling matches per-request execution.
                 chunk_text = encoder_hidden_states.index_select(0, step.plan.chunk_to_request)
                 img_out = hidden_states + mod.unsqueeze(1) + chunk_text.mean(dim=1, keepdim=True)
-                # Update each request's text stream from its own image chunks only.
                 txt_updates = [
                     hidden_states[start:end].mean(dim=(0, 1), keepdim=True)
                     for start, end in step.plan.request_chunk_ranges
@@ -337,7 +333,6 @@ def test_mixfusion_hooks_skip_pp_missing_layers_and_match_single_stage(monkeypat
     encoder_hidden_states_mask = torch.ones(2, 3, dtype=torch.bool)
     timestep = torch.tensor([1.0, 2.0])
 
-    # Single-stage unbatched reference per request.
     reference = _build_stage(0, 4, last_stage=True)
     expected = []
     with override_forward_context(ForwardContext()):
@@ -352,7 +347,6 @@ def test_mixfusion_hooks_skip_pp_missing_layers_and_match_single_stage(monkeypat
             )
             expected.append(out.sample)
 
-    # 2-stage PP with PPMissingLayer on both stages + MixFusion hooks mounted.
     stage0 = _build_stage(0, 2, last_stage=False)
     stage1 = _build_stage(2, 4, last_stage=True)
     apply_mixfusion(stage0, stage0._mixfusion_plan)
@@ -411,7 +405,6 @@ def test_pipeline_parallel_predict_noise_preserves_mixfusion_list_and_cfg_branch
 
     pipeline.predict_noise = fake_predict_noise
 
-    # 1-request MixFusion batch without CFG must stay a list.
     single_out = [torch.ones(1, 2, 4)]
     got_single = pipeline.predict_noise_maybe_with_cfg(
         do_true_cfg=False,
@@ -424,7 +417,6 @@ def test_pipeline_parallel_predict_noise_preserves_mixfusion_list_and_cfg_branch
     assert torch.equal(got_single[0], single_out[0])
     assert seen_branches == ["positive"]
 
-    # 2-request MixFusion batch with sequential CFG stamps both branches and returns a list.
     seen_branches.clear()
     pos_out = [torch.full((1, 2, 4), 2.0), torch.full((1, 4, 4), 3.0)]
     neg_out = [torch.ones(1, 2, 4), torch.ones(1, 4, 4)]
@@ -621,7 +613,6 @@ def test_pp_serial_cfg_modulation_cache_with_mixfusion_and_interrupted_pair(monk
 
     try:
         with torch.inference_mode():
-            # Two batches x two steps: each completed pair invokes img_mod/txt_mod once per local block.
             for seed in (1, 2, 3, 4):
                 pos, neg = _make_batch(seed)
                 for branch in (pos, neg):
@@ -634,7 +625,6 @@ def test_pp_serial_cfg_modulation_cache_with_mixfusion_and_interrupted_pair(monk
                 assert block.img_mod.calls == 4
                 assert block.txt_mod.calls == 4
 
-            # Interrupt after the positive branch, then run a fresh batch.
             pos_interrupted, _ = _make_batch(5)
             _run_pp2_branch(pos_interrupted)
             pos_fresh, neg_fresh = _make_batch(6)
@@ -662,7 +652,6 @@ def test_qwen_merged_lora_spec_rejected_under_pipeline_parallelism():
     with pytest.raises(MergedLoRACapabilityError, match="pipeline parallelism"):
         pipeline.merged_lora_spec()
 
-    # Also fail closed if PPMissingLayer is present regardless of od_config.
     pipeline_sharded = object.__new__(pipeline_module.QwenImagePipeline)
     nn.Module.__init__(pipeline_sharded)
     pipeline_sharded.od_config = SimpleNamespace(parallel_config=SimpleNamespace(pipeline_parallel_size=1))

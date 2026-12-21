@@ -133,8 +133,6 @@ def test_terminal_step_drains_feedback_before_model_hook(pending_feedback, termi
         state.step_index = state.total_steps
         assert state.request_denoise_completed
     elif terminal == "failed":
-        # Per-request failure removes the cache entry before the step tail;
-        # the cached batch must retain the state until its feedback is drained.
         runner.state_cache.pop(state.request_id)
         assert batch.states[0] is state
 

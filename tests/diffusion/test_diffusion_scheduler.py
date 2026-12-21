@@ -2133,11 +2133,8 @@ class TestStepScheduler:
             )
             return req
 
-        # Batch 1: gcd(1024, 4096) = 1024 >= 256 -> compatible in one MixFusion batch.
         self.scheduler.add_request(_make_mf_req("mf-a", 512, 512, 1024))
         self.scheduler.add_request(_make_mf_req("mf-b", 1024, 1024, 4096))
-        # Batch 2: gcd(1024, 704) = 64 < 256 -> mf-d exceeds chunk budget with mf-c,
-        # so mf-c must run alone even though mf-a/mf-b are concurrently in flight.
         self.scheduler.add_request(_make_mf_req("mf-c", 512, 512, 1024))
         self.scheduler.add_request(_make_mf_req("mf-d", 448, 416, 704))
 
@@ -2156,7 +2153,6 @@ class TestStepScheduler:
     def test_resident_capacity_alone_keeps_running_compatibility_policy(self) -> None:
         self.scheduler.max_num_running_reqs = 2
         self.scheduler.max_num_resident_reqs = 2
-        # step_pp_enabled stays False: waiting requests must still match _running.
         self.scheduler.add_request(
             _make_step_request(
                 "req-a",
@@ -2174,8 +2170,6 @@ class TestStepScheduler:
         )
         assert self.scheduler.schedule().scheduled_request_ids == ["req-a"]
 
-        # Explicitly enabling step_pp_enabled switches compatibility to per-batch,
-        # even when max_num_resident_reqs equals max_num_running_reqs (max_concurrent_batches=1).
         self.scheduler.step_pp_enabled = True
         assert self.scheduler.schedule().scheduled_request_ids == ["req-a"]
         assert self.scheduler.schedule().scheduled_request_ids == ["req-b"]
