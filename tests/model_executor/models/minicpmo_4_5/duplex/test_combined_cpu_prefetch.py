@@ -8,6 +8,9 @@ import pytest
 import torch
 from vllm.config import ModelConfig, VllmConfig
 
+from tests.model_executor.models.minicpmo_4_5.duplex.test_stage0_runtime_load import _StageModel
+from vllm_omni.model_executor.models.minicpmo_4_5 import config as model_config
+from vllm_omni.model_executor.models.minicpmo_4_5 import minicpmo_4_5_omni
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex import stage0
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.stage0 import MiniCPMO45Stage0DuplexRuntime
 from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni import MiniCPMO45OmniForConditionalGeneration
@@ -74,16 +77,31 @@ def test_combined_default_does_not_start_early_frame_work(mocker):
     runtime._prepare_vision_payload.assert_not_called()
 
 
-def test_combined_model_helper_forwards_independent_prefetch_option(monkeypatch, mocker):
-    monkeypatch.setattr(stage0, "_vision_cpu_budget", lambda: 8)
-    model = MiniCPMO45OmniForConditionalGeneration.__new__(MiniCPMO45OmniForConditionalGeneration)
-    torch.nn.Module.__init__(model)
-    model.thinker = torch.nn.Linear(1, 1)
-    model.vllm_config = mocker.Mock(spec=VllmConfig)
-    model.vllm_config.model_config = mocker.Mock(spec=ModelConfig, model=None)
-    model._duplex_early_cpu_preprocessing = True
+@pytest.mark.parametrize("backend", ["uni", "mp"])
+def test_combined_prefetch_requires_in_process_executor(monkeypatch, mocker, backend):
+    monkeypatch.setattr(stage0, "_vision_cpu_budget", lambda: 4)
+    monkeypatch.setattr(minicpmo_4_5_omni, "init_vllm_registered_model", lambda **kwargs: _StageModel())
+    monkeypatch.setattr(model_config, "patch_minicpmo_remote_config", lambda config: None)
+    config = VllmConfig()
+    config.parallel_config.distributed_executor_backend = backend
+    config.additional_config = {"minicpmo_duplex_early_cpu_preprocessing": True}
+    config.cache_config.enable_prefix_caching = False
+    config.model_config = mocker.Mock(
+        spec=ModelConfig,
+        model=None,
+        model_stage="llm",
+        session_mode="duplex",
+        max_model_len=8192,
+        hf_config=None,
+        multimodal_config=None,
+    )
+    model = MiniCPMO45OmniForConditionalGeneration(vllm_config=config)
     helper = model._duplex_data_plane_helper()
-    assert helper._vision_prefetch_workers == 4
-    assert helper._vision_cpu_workers == 4
     assert model._duplex_data_plane_helper() is helper
     assert not getattr(model.thinker, "uses_encoder_worker", False)
+    if backend == "uni":
+        assert model.early_input_prefetch == helper.prefetch_vision_cpu
+        assert (helper._vision_prefetch_workers, helper._vision_cpu_workers) == (2, 2)
+    else:
+        assert not hasattr(model, "early_input_prefetch")
+        assert (helper._vision_prefetch_workers, helper._vision_cpu_workers) == (0, None)

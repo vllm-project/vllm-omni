@@ -237,7 +237,17 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
         early_cpu_preprocessing = additional_config.get("minicpmo_duplex_early_cpu_preprocessing", False)
         if not isinstance(early_cpu_preprocessing, bool):
             raise ValueError("minicpmo_duplex_early_cpu_preprocessing must be a boolean")
-        self._duplex_early_cpu_preprocessing = is_duplex and early_cpu_preprocessing
+        self._duplex_early_cpu_preprocessing = False
+        if self.model_stage == "llm" and is_duplex and early_cpu_preprocessing:
+            from vllm.v1.executor import Executor
+            from vllm.v1.executor.uniproc_executor import UniProcExecutor
+
+            self._duplex_early_cpu_preprocessing = issubclass(Executor.get_class(vllm_config), UniProcExecutor)
+            if not self._duplex_early_cpu_preprocessing:
+                logger.warning_once(
+                    "minicpmo_duplex_early_cpu_preprocessing requires UniProcExecutor. "
+                    "Using scheduled CPU frame preparation instead."
+                )
         self._colocated_npu_duplex = False
         if self.model_stage == "llm" and is_duplex and current_omni_platform.is_npu():
             if has_colocated_npu_duplex_placement(additional_config):

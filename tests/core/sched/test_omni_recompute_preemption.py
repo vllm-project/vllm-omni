@@ -42,6 +42,7 @@ def _scheduler(
     enable_prefix_caching=False,
     sliding_window=None,
     policy="fcfs",
+    async_scheduling=None,
 ):
     config = VllmConfig()
     # Avoid downloading model weights/config; all scheduler/cache objects are real.
@@ -62,6 +63,7 @@ def _scheduler(
         max_num_batched_tokens=max_num_batched_tokens,
         is_encoder_decoder=False,
         policy=policy,
+        async_scheduling=async_scheduling,
     )
     config.aux_output_config.enable_return_routed_experts = auxiliary
     config.cache_config = CacheConfig(block_size=block_size, enable_prefix_caching=enable_prefix_caching)
@@ -88,7 +90,8 @@ def _scheduler(
             )
         ],
     )
-    scheduler = OmniARScheduler(config, kv_config, Mock(spec=StructuredOutputManager), block_size)
+    scheduler_cls = omni_ar_scheduler.OmniARAsyncScheduler if async_scheduling else OmniARScheduler
+    scheduler = scheduler_cls(config, kv_config, Mock(spec=StructuredOutputManager), block_size)
     if requires_kv_delivery:
         connector = Mock(spec=KVConnectorBase_V1)
         connector.requires_kv_delivery = True

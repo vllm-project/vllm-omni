@@ -149,9 +149,12 @@ steps. It defaults to false and does not apply to turn mode or other stages.
 Admission and preemption replay count as prefill, including a one-token
 append. A decode-only step closes new admission so a grammar becoming ready
 during booking cannot introduce a prefill. Pause state, upstream prefill
-throttling, full-input KV capacity and pending async output placeholders
-still constrain scheduling. Deferred requests retain queue and KV ownership;
-the scheduler restores their eligibility and admission limits in `finally`.
+throttling, context space for the sampled token and the output limit across
+all in-flight steps still constrain scheduling. Before holding a ready decode,
+the scheduler checks local KV capacity including the watermark for the full
+input or, when full-input reservation is off, the first prefill chunk.
+Deferred requests retain queue and KV ownership. The scheduler restores
+their eligibility and admission limits in `finally`.
 See [the duplex design](../fullduplex.md#local-pd-phase-rotation) and the
 regressions in `tests/core/sched/test_ar_generation_coalescing.py`.
 

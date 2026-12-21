@@ -1199,27 +1199,50 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
                 blocked_ids.add(request_id)
         return blocked_ids
 
+    def _first_prefill_chunk_size(self, request: Request) -> int:
+        """Match the upstream waiting budget when the running decodes are held."""
+        config = self.scheduler_config
+        spec = self.vllm_config.speculative_config
+        draft_slots = spec.max_num_new_slots_for_drafting if spec is not None else 0
+        budget = self.max_num_scheduled_tokens
+        if self.pp_microbatch_cap is not None:
+            budget = self.pp_microbatch_cap.apply(budget)
+        budget = min(budget, config.max_num_batched_tokens - draft_slots)
+        remaining = request.num_tokens - request.num_computed_tokens
+        if not config.enable_chunked_prefill and remaining > budget:
+            return 0
+        threshold = config.long_prefill_token_threshold
+        if config.enable_chunked_prefill and threshold > 0:
+            if self.adaptive_long_prefill_threshold:
+                threshold = max(threshold, config.max_num_batched_tokens // sum(self.get_request_counts()))
+            budget = min(budget, threshold)
+        return self._reserve_prefill_lookahead(request, request.num_computed_tokens, min(remaining, budget))
+
     def _waiting_prefill_fits(self, request: Request) -> bool:
-        """Check the full-input KV reservation without allocating blocks or starting transfers."""
-        if not self.scheduler_reserve_full_isl or self.connector is not None:
+        """Probe local KV admission without allocating blocks or starting transfers."""
+        if self.connector is not None:
             return True
+
         cache = self.kv_cache_manager
-        blocks = cache.empty_kv_cache_blocks.blocks
         computed = request.num_computed_tokens
-        if not computed and cache.prefix_cache_lookup_enabled(request):
-            blocks, computed, _ = cache.coordinator.find_longest_cache_hit(
-                request.block_hashes, request.get_max_cache_hit_length()
-            )
-        num_tokens = min(request.num_tokens, self.max_model_len)
+        if self.scheduler_reserve_full_isl:
+            main_tokens = slot_tokens = min(request.num_tokens, self.max_model_len)
+        else:
+            chunk = self._first_prefill_chunk_size(request)
+            if chunk <= 0:
+                return False
+            main_tokens = computed + chunk
+            slot_tokens = min(main_tokens + self.num_lookahead_tokens, self.max_model_len)
+
         required = cache.coordinator.get_num_blocks_to_allocate(
             request_id=request.request_id,
-            num_tokens=num_tokens,
-            new_computed_blocks=blocks,
+            num_tokens=slot_tokens,
+            new_computed_blocks=cache.empty_kv_cache_blocks.blocks,
             num_encoder_tokens=0,
             total_computed_tokens=min(computed, self.max_model_len),
             num_local_computed_tokens=computed,
-            num_tokens_main_model=num_tokens,
-            apply_admission_cap=True,
+            num_tokens_main_model=main_tokens,
+            apply_admission_cap=self.scheduler_reserve_full_isl,
             prefill_end=max(request.num_prompt_tokens, request.num_tokens - 1),
         )
         return required + cache.watermark_blocks <= cache.block_pool.get_num_free_blocks()
@@ -1259,12 +1282,11 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         for request in self.running:
             if request.next_decode_eligible_step > self.current_step + 1:
                 continue
-            placeholders = request.num_output_placeholders
-            if request.num_computed_tokens >= request.num_tokens_with_spec + placeholders:
+            if request.num_computed_tokens >= request.num_tokens_with_spec + request.num_output_placeholders:
                 continue
-            if placeholders > 0 and request.num_computed_tokens + 2 - placeholders >= (
-                request.num_prompt_tokens + request.max_tokens
-            ):
+            if self._needs_no_more_steps(request):
+                continue
+            if request.num_computed_tokens + self.num_sampled_tokens_per_step >= self.max_model_len:
                 continue
             if request.num_computed_tokens < request.num_prompt_tokens or request.is_prefill_chunk:
                 prefill.append(request)

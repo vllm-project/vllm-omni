@@ -15,6 +15,8 @@ from vllm.v1.request import RequestStatus
 
 from tests.core.sched.test_generation_scheduler_atomic_chunk import FakeAdapter, _make_request
 from tests.core.sched.test_generation_scheduler_init import _config
+from tests.core.sched.test_omni_recompute_preemption import _output, _request
+from tests.core.sched.test_omni_recompute_preemption import _scheduler as _real_scheduler
 from tests.helpers.stage_config import get_deploy_config_path
 from vllm_omni.config.stage_config import _apply_platform_overrides, load_deploy_config
 from vllm_omni.core.sched.omni_ar_scheduler import OmniARAsyncScheduler, OmniARScheduler, VLLMScheduler
@@ -42,7 +44,7 @@ def scheduler(*, native=False, extras=None, population=4, async_scheduling=False
     s.input_coordinator = OmniSchedulingCoordinator(stage_id=1, async_chunk=True) if native else None
     s._pause_state = PauseState.UNPAUSED
     s.scheduler_reserve_full_isl = False
-    s.local_prefill_interval = 1
+    s.num_sampled_tokens_per_step = 1
     s.prefill_capacity_bound = False
     s.requests = {str(i): _make_request(str(i), 8) for i in range(population)}
     s.running = []
@@ -620,7 +622,6 @@ def test_real_upstream_empty_step_preserves_tokens_and_emits_finished_ids(
     request.append_output_token_ids(1)
     s.running.append(request)
     s.max_model_len = 256
-    s.num_sampled_tokens_per_step = 1
     s.num_prefill_lookahead = 1
     s.num_lookahead_tokens = 0
     s.need_mamba_block_aligned_split = False
@@ -723,11 +724,9 @@ def test_split_prefill_decode_separates_newly_ready_grammar_from_decode(monkeypa
     from vllm.v1.structured_output.backend_types import StructuredOutputGrammar
     from vllm.v1.structured_output.request import StructuredOutputRequest
 
-    s = scheduler()
+    s = _real_scheduler(mode="allow", num_blocks=8)
     s._split_prefill_decode = True
-    s.current_step = 0
-    s.num_waiting_for_streaming_input = 0
-    decode, prompt, *_ = s.requests.values()
+    decode, prompt = _request("decode", 8, 4), _request("prompt", 8, 4)
     decode.status = RequestStatus.RUNNING
     decode.num_computed_tokens = decode.num_prompt_tokens
     decode.num_output_placeholders = 1
@@ -802,3 +801,51 @@ def test_split_prefill_decode_restores_eligibility_and_admission_after_failure(m
     assert s.running == [prompt, decode]
     assert s.max_num_active_reqs == s.max_num_running_reqs == 128
     assert s.prefill_capacity_bound is False
+
+
+@pytest.mark.parametrize(
+    "prompt_len,max_tokens,in_flight",
+    [pytest.param(8, 2, 2, id="output-limit"), pytest.param(63, 20, 1, id="context-limit")],
+)
+def test_split_prefill_decode_skips_exhausted_async_decode(prompt_len, max_tokens, in_flight):
+    s = _real_scheduler(mode="allow", num_blocks=8, max_model_len=64, async_scheduling=True)
+    s._split_prefill_decode = True
+    decode = _request("decode", prompt_len, max_tokens)
+    s.add_request(decode)
+    for _ in range(in_flight):
+        assert "decode" in s.schedule().num_scheduled_tokens
+    assert decode.num_output_placeholder_steps == in_flight
+    assert s._decode_next
+    s.add_request(_request("prompt", 8, 2))
+    assert s.schedule().num_scheduled_tokens == {"prompt": 8}
+
+
+@pytest.mark.parametrize(
+    "reserve_full,watermark,required",
+    [
+        pytest.param(True, 1, 2, id="full"),
+        pytest.param(False, 0, 1, id="chunk"),
+        pytest.param(False, 1, 1, id="chunk-watermark"),
+    ],
+)
+def test_split_prefill_decode_waits_for_kv_capacity(reserve_full, watermark, required):
+    s = _real_scheduler(mode="allow", num_blocks=2 + required + watermark, max_num_batched_tokens=8)
+    s._split_prefill_decode = True
+    s.scheduler_reserve_full_isl = reserve_full
+    s.kv_cache_manager.watermark_blocks = watermark
+    decode = _request("decode", 8, 4)
+    s.add_request(decode)
+    s.update_from_output(s.schedule(), _output(decode))
+    s.add_request(_request("prompt", 24, 2))
+    s._decode_next = False
+
+    pool = s.kv_cache_manager.block_pool
+    held = pool.get_new_blocks(1)
+    assert pool.get_num_free_blocks() == required + watermark - 1
+    step = s.schedule()
+    assert step.num_scheduled_tokens == {"decode": 1}
+    s.update_from_output(step, _output(decode))
+
+    pool.free_blocks(held)
+    assert pool.get_num_free_blocks() == required + watermark
+    assert s.schedule().num_scheduled_tokens == {"prompt": 8}

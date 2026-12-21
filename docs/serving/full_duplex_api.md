@@ -255,9 +255,11 @@ additional_config_defaults:
 The option defaults to `false` and accepts a boolean. It also works with the
 encoders inside the Thinker process. It changes CPU preparation timing, not
 encoder placement, model precision or the API protocol; turn mode is unchanged.
-Early preparation uses a bounded thread pool when the process CPU budget is at
-least four cores. Unfinished, failed or mismatched work falls back to scheduled
-preparation. Existing deployment-specific prefetch behavior remains enabled.
+Early preparation requires the in-process executor (`uni`, or a subclass of
+`UniProcExecutor`) and a CPU budget of at least four cores. Other executors
+such as `mp` log a warning once and keep the normal scheduled worker pool.
+Unfinished, failed or mismatched work falls back to scheduled preparation.
+Existing deployment-specific prefetch behavior remains enabled.
 Measure first-audio latency, throughput, busyRTF and output quality for the
 target workload before enabling it in production.
 
