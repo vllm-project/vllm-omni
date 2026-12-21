@@ -854,10 +854,13 @@ def _maybe_set_qwen3_omni_moe_backend(
 
 
 def _maybe_set_qwen3_dflash_capture_sizes(args: dict[str, Any]) -> None:
-    """Bound Ascend graph count for TP2 Thinker decode and DFlash verification."""
+    """Apply the Ascend profile only when it covers single and full DFlash verification batches."""
     options = args.get("additional_config")
-    if not isinstance(options, Mapping) or options.get("dflash_compact_capture_sizes") is not True:
+    if not isinstance(options, Mapping) or "dflash_capture_sizes" not in options:
         return
+    options = dict(options)
+    sizes = options.pop("dflash_capture_sizes")
+    args["additional_config"] = options
 
     spec = args.get("speculative_config")
     config = args.get("compilation_config")
@@ -890,19 +893,25 @@ def _maybe_set_qwen3_dflash_capture_sizes(args: dict[str, Any]) -> None:
     draft = _get_attr_or_item(spec, "num_speculative_tokens")
     if not isinstance(batch, int) or batch < 1 or not isinstance(draft, int) or draft < 1:
         return
+    if (
+        not isinstance(sizes, Sequence)
+        or isinstance(sizes, (str, bytes))
+        or any(type(size) is not int or size <= 0 for size in sizes)
+    ):
+        raise ValueError("dflash_capture_sizes must be a list of positive integers")
     width = draft + 1
-    max_verified_tokens = 160
-    if batch * width > min(max_verified_tokens, args.get("max_num_batched_tokens") or max_verified_tokens):
+    if width not in sizes or batch * width not in sizes:
+        return
+    budget = args.get("max_num_batched_tokens")
+    if budget is not None and max(sizes) > budget:
         return
 
-    decode = {1 << i for i in range(batch.bit_length())} | {batch}
-    verify = decode | {batch * 3 // 8, batch * 3 // 4}
-    sizes = sorted(decode | {n * width for n in verify if n})
+    sizes = sorted(set(sizes))
     if isinstance(config, Mapping):
         args["compilation_config"] = {**config, "cudagraph_capture_sizes": sizes}
     else:
         config.cudagraph_capture_sizes = sizes
-    logger.info("Using compact Qwen3-Omni DFlash NPU capture sizes: %s", sizes)
+    logger.info("Using configured Qwen3-Omni DFlash NPU capture sizes: %s", sizes)
 
 
 def split_devices_for_replicas(

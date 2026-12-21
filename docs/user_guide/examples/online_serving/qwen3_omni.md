@@ -472,19 +472,22 @@ request-local error containing the prompt length and configured limit.
 
 ### Ascend graph sizing for DFlash
 
-The bundled `qwen3_omni_moe.yaml` enables compact graph sizing for eligible
-NPU TP2 Thinker stages using PIECEWISE execution. It does not enable DFlash
-or change eager execution. Custom deployments without this setting retain
-framework sizing.
+The NPU stage 0 profile in `qwen3_omni_moe.yaml` supplies
+`additional_config_defaults.dflash_capture_sizes` for the TP2 Thinker.
+Only PIECEWISE execution with fixed-length DFlash uses this list.
+Other speculative methods, non-speculative requests and eager execution
+keep their existing settings. Explicit compilation sizes and limits win.
 
-The compact grid requires a fixed draft length and
-`max_num_seqs * (num_speculative_tokens + 1)` must fit both the stage token
-budget and 160 tokens. With four draft tokens, a limit of 32 sequences
-qualifies. The bundled limit of 64 sequences exceeds the bound even when
-fewer requests are active. Explicit capture sizes or limits take precedence.
+The list contains token counts, including ordinary decode sizes. It must
+cover one verification request and a full batch. With four draft tokens,
+these sizes are 5 and `5 * max_num_seqs`. The bundled list covers 32
+sequences (160 tokens), but not 64 (320 tokens). If either size is absent
+or the largest entry exceeds the stage token budget, framework sizing
+applies. The list does not enable DFlash.
 
-To disable compact sizing, set the following override on the NPU Thinker.
-Remove any explicit sizes and limits to restore framework-derived sizing.
+To restore framework sizing, override the list with `[]` on the NPU Thinker
+and remove any explicit compilation sizes or limits. To tune it, replace
+`[]` with positive integer token counts.
 
 ```yaml
 platforms:
@@ -492,11 +495,11 @@ platforms:
     stages:
       - stage_id: 0
         additional_config:
-          dflash_compact_capture_sizes: false
+          dflash_capture_sizes: []
 ```
 
-Graph sizing can affect batched output repeatability and first-audio
-latency. Compare both settings on representative requests before rollout.
+Check batched output repeatability and first-audio latency on your
+workload. The compact list can reduce throughput at low concurrency.
 
 ## Other Thinker speculation with async_chunk
 
