@@ -495,7 +495,12 @@ class MiniMaxH3ImageVAE(nn.Module):
         import numpy as np
 
         array = np.array(image.convert("RGB") if hasattr(image, "convert") else image, dtype=np.uint8)
-        pixels = torch.from_numpy(array).to(self.device)[None].permute(0, 3, 1, 2).to(torch.float32).div_(255.0)
+        # Materialize the NHWC->NCHW permutation before the dtype conversion. On
+        # Ascend NPU a non-contiguous transposed source makes the in-place cast
+        # dispatch to aclnnInplaceCopy with a Transpose variant whose tiling is
+        # unregistered (SpaceRegistry is nullptr). .contiguous() is numerically
+        # lossless and keeps the copy on the contiguous path.
+        pixels = torch.from_numpy(array).to(self.device)[None].permute(0, 3, 1, 2).contiguous().to(torch.float32).div_(255.0)
         pixels = (pixels - self.pixel_mean) / self.pixel_std
         ratio = MINIMAX_H3_IMAGE_VAE_RATIO
         height, width = pixels.shape[-2] // ratio * ratio, pixels.shape[-1] // ratio * ratio
