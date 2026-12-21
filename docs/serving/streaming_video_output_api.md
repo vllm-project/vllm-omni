@@ -44,7 +44,9 @@ the internal consumer drains output immediately and has no player to send
 feedback. Model sampling defaults are inherited unless the request overrides
 them. Use a synthetic image and prompt rather than private user content.
 
-For example, create a one-chunk request for the LingBot-World stepwise deployment:
+The [LingBot-World multi-GPU deployment](../design/feature/realtime_ar_diffusion.md#lingbot-sm90-serving-profile)
+uses the SM90 path with two or four compatible visible GPUs, SageAttention and Triton Gluon.
+Create a one-chunk warmup request for this deployment.
 
 ```python
 import json
@@ -124,6 +126,9 @@ bytes. If an encoding call emits no bytes yet, the server still sends its
 metadata followed by an empty binary frame (`byte_length: 0`). This preserves
 source counts and interaction events. Empty binary frames add no media to the
 stream and do not indicate completion; wait for `session.done`.
+
+A control reply waits until both frames have been sent. If the connection drops
+between them, the server stops sending and aborts unfinished generation.
 
 An append-only decoder can produce a generation chunk with no stable frames
 yet. Its metadata is still sent with `num_frames=0` and `byte_length=0`, followed
@@ -278,10 +283,11 @@ Models that implement interaction updates can change the active prompt:
 }
 ```
 
-Models that register the camera modality (for example LingBot-World) also
-accept structural SE3 payloads on `event.multi_modal_data.camera`. Coordinates
-follow Unity semantics (`+X` right, `+Y` up, `+Z` forward; same as LingBot's
-native camera frame). WASD key tokens are not admitted by the engine:
+Models that register the camera modality also accept camera updates on
+`event.multi_modal_data.camera`; the payload is model-specific. LingBot-World
+takes structural SE3 payloads. Coordinates follow Unity semantics (`+X` right,
+`+Y` up, `+Z` forward; same as LingBot's native camera frame), and WASD key
+tokens are not admitted:
 
 ```json
 {
@@ -306,6 +312,13 @@ native camera frame). WASD key tokens are not admitted by the engine:
 `mode` is `target` (lerp to an absolute pose over `transition_chunks`) or
 `velocity` (hold a per-frame SE3 delta until replaced). Prompt and camera may
 be combined in one interaction event.
+
+ABot-World instead conditions on W/A/S/D/I/J/K/L key actions, sent in `state`
+or `script` mode; see the
+[ABot-World recipe](https://github.com/vllm-project/vllm-omni/blob/main/recipes/ACVLab/ABot-World.md#realtime-serving).
+ABot-World 0.5 Iris also takes prompt switches, a `skill` modality and text
+action keys; see
+[ABot-World 0.5 Iris](https://github.com/vllm-project/vllm-omni/blob/main/recipes/ACVLab/ABot-World.md#abot-world-05-iris).
 
 The example client's `--prompt-updates` and `--camera-updates` schedules assign
 a distinct `event_id` to each entry within the session, including entries with

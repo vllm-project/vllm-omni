@@ -136,6 +136,16 @@ _TALKER_DRAFT_TOP_LEVEL_FIELDS = (
     "mask_token_id",
     "target_layer_ids",
 )
+_TALKER_DSPARK_UPDATES = {
+    "async_scheduling": True,
+    "default_sampling_params.stop_token_ids": [],
+    "speculative_config": {
+        "method": "dspark",
+        "model": str(_TALKER_DRAFT_DIR),
+        "num_speculative_tokens": 7,
+        "draft_sample_method": "probabilistic",
+    },
+}
 talker_dspark_params = [
     pytest.param(
         OmniServerParams(
@@ -143,16 +153,14 @@ talker_dspark_params = [
             stage_config_path=modify_stage_config(
                 get_deploy_config_path("minicpmo_4_5_turn.yaml"),
                 updates={
-                    # The resolved CUDA stage list places the Talker at index 1.
-                    "platforms.cuda.stages.1.async_scheduling": True,
-                    "platforms.cuda.stages.1.default_sampling_params.stop_token_ids": [],
-                    "platforms.cuda.stages.1.speculative_config": {
-                        "method": "dspark",
-                        "model": str(_TALKER_DRAFT_DIR),
-                        "num_speculative_tokens": 7,
-                        "draft_sample_method": "probabilistic",
+                    # Stage 1 is the Talker. ROCm has no Talker overlay, so it reads the draft
+                    # from the shared stage. The CUDA overlay sets ngram and wins over the
+                    # shared stage, so the draft goes there too.
+                    "stages": {
+                        0: {"default_sampling_params.max_tokens": 64},
+                        1: _TALKER_DSPARK_UPDATES,
                     },
-                    "stages": {0: {"default_sampling_params.max_tokens": 64}},
+                    **{f"platforms.cuda.stages.1.{key}": value for key, value in _TALKER_DSPARK_UPDATES.items()},
                 },
             ),
             use_stage_cli=False,
@@ -168,7 +176,7 @@ talker_dspark_params = [
                 "VLLM_LOGGING_CONFIG_PATH": str(_PROMPT_LOGGING_CONFIG_PATH),
             },
         ),
-        id="turn_mrv2_talker_dspark",
+        id="turn_talker_dspark",
     ),
 ]
 
@@ -311,7 +319,7 @@ def test_text_to_audio_001(omni_server, openai_client) -> None:
 
 @pytest.mark.advanced_model
 @pytest.mark.omni
-@hardware_test(res={"cuda": "H100", "npu": "A3"}, num_cards=1)
+@hardware_test(res={"cuda": "H100", "npu": "A3", "rocm": "MI325"}, num_cards=1)
 @pytest.mark.parametrize("omni_server", test_params, indirect=True)
 def test_text_to_audio_with_reference_audio(omni_server, openai_client) -> None:
     request_config = {
@@ -337,7 +345,7 @@ def test_text_to_audio_with_reference_audio(omni_server, openai_client) -> None:
 
 @pytest.mark.advanced_model
 @pytest.mark.omni
-@hardware_test(res={"cuda": "H100", "npu": "A3"}, num_cards=1)
+@hardware_test(res={"cuda": "H100", "npu": "A3", "rocm": "MI325"}, num_cards=1)
 @pytest.mark.parametrize("omni_server", test_params, indirect=True)
 def test_text_to_audio_with_default_reference(omni_server, openai_client) -> None:
     request_config = {
@@ -423,13 +431,13 @@ def test_text_to_text_001(omni_server, openai_client) -> None:
 
 @pytest.mark.advanced_model
 @pytest.mark.omni
-@hardware_test(res={"cuda": "H100"}, num_cards=1)
+@hardware_test(res={"cuda": "H100", "rocm": "MI325"}, num_cards=1)
 @pytest.mark.usefixtures("minicpmo_talker_draft")
 @pytest.mark.parametrize("omni_server", talker_dspark_params, indirect=True)
 def test_text_to_audio_talker_dspark(omni_server, openai_client) -> None:
     """
-    Test the MRv2 Talker verifying DSpark draft codes in turn sessions.
-    Deploy Setting: turn MRv2 profile, DSpark draft on stage 1
+    Test the Talker verifying DSpark draft codes in turn sessions.
+    Deploy Setting: turn profile, DSpark draft on stage 1
     Input Modal: text
     Output Modal: text + audio
     Input Setting: stream=True

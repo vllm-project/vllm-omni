@@ -29,11 +29,12 @@ from typing import Any
 
 import pytest
 
-from vllm_omni.diffusion.data import DiffusionOutput
+from vllm_omni.diffusion import diffusion_engine as diffusion_engine_module
+from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
 from vllm_omni.diffusion.diffusion_engine import DiffusionEngine, DiffusionExecutionMode, _RpcTask
-from vllm_omni.diffusion.sched import RequestScheduler
+from vllm_omni.diffusion.sched import DiffusionRequestStatus, RequestScheduler
 from vllm_omni.diffusion.sched.interface import RequestBatchSamplingParamsKey
-from vllm_omni.diffusion.worker.utils import RunnerOutput
+from vllm_omni.diffusion.worker.utils import BatchRunnerOutput, RunnerOutput
 
 # Default values for every batch-key field, so SimpleNamespace-based
 # sampling_params satisfy ``RequestScheduler._build_sampling_params_key``'s attribute lookups.
@@ -161,6 +162,7 @@ def _make_engine_with_loop(
     engine in its bootstrap state (no busy-loop thread).
     """
     engine = DiffusionEngine.__new__(DiffusionEngine)
+    engine._request_chunk_states = {}
     engine._closed = False
     engine.od_config = SimpleNamespace(streaming_output=False)
     engine.executor = _ConcurrencyTrackingExecutor(rpc_delay=rpc_delay)
@@ -168,7 +170,9 @@ def _make_engine_with_loop(
     sched = scheduler
     if sched is None:
         sched = RequestScheduler()
-        sched.initialize(SimpleNamespace(max_num_seqs=1, request_batch_max_wait_ms=0.0))
+        sched.initialize(
+            OmniDiffusionConfig(max_num_seqs=1, request_batch_max_wait_ms=0.0, diffusion_attention_schedule=None)
+        )
     engine.scheduler = sched
     engine.step_execution = False
     engine.supports_request_batch = False
@@ -235,7 +239,7 @@ def _start_paced_engine(execute_fn) -> DiffusionEngine:
     from vllm_omni.diffusion.sched import StepScheduler
 
     scheduler = StepScheduler()
-    scheduler.initialize(SimpleNamespace(max_num_seqs=1))
+    scheduler.initialize(OmniDiffusionConfig(max_num_seqs=1, diffusion_attention_schedule=None))
     engine = _make_engine_with_loop(asyncio.get_running_loop(), scheduler=scheduler, start_loop=False)
     engine.execution_mode = DiffusionExecutionMode.STEP_BATCH
     engine.od_config.streaming_output = True
@@ -701,6 +705,7 @@ def test_collective_rpc_before_loop_starts_calls_executor_directly():
     on the caller's thread without enqueueing.
     """
     engine = DiffusionEngine.__new__(DiffusionEngine)
+    engine._request_chunk_states = {}
     engine._closed = False
     engine._loop_started = False
     engine._rpc_lock = threading.RLock()
@@ -722,6 +727,7 @@ def test_collective_rpc_before_loop_starts_serializes_concurrent_callers():
     serialize them so they cannot race on the shared executor MQ pair.
     """
     engine = DiffusionEngine.__new__(DiffusionEngine)
+    engine._request_chunk_states = {}
     engine._closed = False
     engine._loop_started = False
     engine._rpc_lock = threading.RLock()
@@ -1072,7 +1078,9 @@ async def test_pause_rejects_unsupported_modes_without_closing_the_gate():
 async def test_keep_pause_during_batching_wait_holds_the_batch():
     loop = asyncio.get_running_loop()
     sched = _GatedAdmissionScheduler()
-    sched.initialize(SimpleNamespace(max_num_seqs=4, request_batch_max_wait_ms=1000.0))
+    sched.initialize(
+        OmniDiffusionConfig(max_num_seqs=4, request_batch_max_wait_ms=1000.0, diffusion_attention_schedule=None)
+    )
     engine = _make_engine_with_loop(loop, scheduler=sched)
     try:
         waiting = _submit(engine, "W")
@@ -1091,6 +1099,71 @@ async def test_keep_pause_during_batching_wait_holds_the_batch():
     finally:
         sched.admission_open.set()
         _stop_engine(engine)
+
+
+@pytest.mark.parametrize("fill_batch", [False, True], ids=["stable-window", "batch-full"])
+def test_abort_during_batching_wait_is_never_dispatched(monkeypatch, fill_batch: bool) -> None:
+    scheduler = RequestScheduler()
+    scheduler.initialize(
+        OmniDiffusionConfig(max_num_seqs=2, request_batch_max_wait_ms=500.0, diffusion_attention_schedule=None)
+    )
+    engine = _make_engine_with_loop(None, scheduler=scheduler, start_loop=False)
+    now = 0.0
+    interrupted = False
+    waves: list[list[str]] = []
+
+    def submit(request_id: str) -> asyncio.Queue[DiffusionOutput]:
+        request = _make_request(request_id)
+        request.sampling_params.emit_request_lifecycle = True
+        scheduler.add_request(request)
+        output: asyncio.Queue[DiffusionOutput] = asyncio.Queue()
+        engine._out_streams[request_id] = output
+        return output
+
+    cancelled = submit("cancelled")
+    peer = None
+
+    def wait(timeout=None):
+        nonlocal interrupted, now, peer
+        if interrupted:
+            assert not scheduler.has_requests()
+            engine.stop_event.set()
+            return
+        interrupted = True
+        assert scheduler.get_request_state("cancelled").status == DiffusionRequestStatus.WAITING
+        engine.abort("cancelled")
+        if fill_batch:
+            peer = submit("peer")
+        else:
+            now = 0.125
+
+    def execute(scheduled):
+        request_ids = scheduled.scheduled_request_ids
+        waves.append(list(request_ids))
+        return BatchRunnerOutput.from_list(
+            [RunnerOutput(request_id=rid, finished=True, result=DiffusionOutput(output=rid)) for rid in request_ids]
+        )
+
+    monkeypatch.setattr(
+        diffusion_engine_module, "time", SimpleNamespace(monotonic=lambda: now, perf_counter=time.perf_counter)
+    )
+    monkeypatch.setattr(engine._cv, "wait", wait)
+    monkeypatch.setattr(engine, "execute_fn", execute)
+    engine._busy_loop()
+
+    assert waves == ([["peer"]] if fill_batch else [])
+    terminal = cancelled.get_nowait()
+    assert terminal.finished and terminal.aborted and not terminal.request_started
+    assert cancelled.empty()
+    assert scheduler.get_request_state("cancelled") is None
+    if fill_batch:
+        assert peer is not None
+        started = peer.get_nowait()
+        assert started.request_started and not started.finished
+        completed = peer.get_nowait()
+        assert completed.finished and not completed.aborted and completed.output == "peer"
+        assert peer.empty()
+        assert scheduler.get_request_state("peer") is None
 
 
 @pytest.mark.asyncio

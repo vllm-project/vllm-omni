@@ -5,6 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 from vllm import SamplingParams
+from vllm.v1.core.sched.scheduler import Scheduler
 
 from vllm_omni.core.sched.omni_ar_scheduler import OmniARScheduler, _reject_kstep_async_scheduling
 from vllm_omni.engine.serialization import serialize_additional_information
@@ -39,18 +40,23 @@ def test_async_scheduler_allows_unarmed_stage():
 
 
 @pytest.mark.parametrize(
-    ("scheduler_ngram", "native_duplex", "sampling_params", "expected"),
+    ("scheduler_ngram", "native_duplex", "sampling_params", "drafts", "expected"),
     [
-        (True, False, SamplingParams(temperature=0.0), [1, 2]),
-        (True, True, SamplingParams(temperature=0.0), []),
-        (True, False, SamplingParams(temperature=0.7), []),
-        (False, False, SamplingParams(temperature=0.0), [1, 2, 3]),
-        (False, True, SamplingParams(temperature=0.0), []),
-        (False, False, SamplingParams(temperature=0.7), [1, 2, 3]),
+        (True, False, SamplingParams(temperature=0.0), [1, 2, 3], [1, 2]),
+        (True, False, SamplingParams(temperature=0.0), [-1, -1, -1], []),
+        (True, False, SamplingParams(temperature=0.0), [1, -1, -1], [1]),
+        (True, True, SamplingParams(temperature=0.0), [1, 2, 3], []),
+        (True, False, SamplingParams(temperature=0.7), [1, 2, 3], []),
+        (False, False, SamplingParams(temperature=0.0), [1, 2, 3], [1, 2, 3]),
+        (False, True, SamplingParams(temperature=0.0), [1, 2, 3], []),
+        (False, False, SamplingParams(temperature=0.7), [1, 2, 3], [1, 2, 3]),
     ],
 )
-def test_thinker_ngram_limits_drafts_before_accounting(scheduler_ngram, native_duplex, sampling_params, expected):
+def test_thinker_ngram_limits_drafts_before_accounting(
+    monkeypatch, scheduler_ngram, native_duplex, sampling_params, drafts, expected
+):
     scheduler = object.__new__(OmniARScheduler)
+    scheduler._thinker_ngram = True
     scheduler._scheduler_ngram = object() if scheduler_ngram else None
     scheduler.requests = {
         "chat": SimpleNamespace(resumable=False, sampling_params=SamplingParams(temperature=0.0)),
@@ -61,14 +67,22 @@ def test_thinker_ngram_limits_drafts_before_accounting(scheduler_ngram, native_d
         ),
     }
     output = SimpleNamespace(
-        num_scheduled_tokens={"chat": 4, "duplex": 1},
-        total_num_scheduled_tokens=5,
-        scheduled_spec_decode_tokens={"chat": [1, 2, 3]},
+        num_scheduled_tokens={"chat": 1 + len(drafts), "duplex": 1},
+        total_num_scheduled_tokens=2 + len(drafts),
+        scheduled_spec_decode_tokens={"chat": drafts},
         num_spec_tokens_to_schedule=2,
     )
 
-    scheduler._limit_thinker_drafts(output)
+    # Exercise the scheduling hook, including CUDA's worker-owned drafts,
+    # rather than bypassing its platform guard by calling the helper directly.
+    booked_tokens = {}
+    monkeypatch.setattr(
+        Scheduler, "_update_after_schedule", lambda self, out: booked_tokens.update(out.num_scheduled_tokens)
+    )
+    monkeypatch.setattr(OmniARScheduler, "_enforce_kstep_span_uniformity", lambda self, out: None)
+    scheduler._update_after_schedule(output)
 
     assert output.scheduled_spec_decode_tokens == ({"chat": expected} if expected else {})
     assert output.num_scheduled_tokens == {"chat": 1 + len(expected), "duplex": 1}
     assert output.total_num_scheduled_tokens == 2 + len(expected)
+    assert booked_tokens == output.num_scheduled_tokens

@@ -1,0 +1,102 @@
+meta:
+  title: "FastPAN2"
+  slug: "fastpan2"
+  provider: "IFM"
+  description: "8-forward distilled student of PAN 2 for text-to-video and image-to-video, with VSA2 block-sparse attention at 90% sparsity"
+  date_added: 2026-12-02
+  date_updated: 2026-12-02
+  difficulty: advanced
+  tasks:
+    - omni
+  performance_headline: "29B video DiT in 8 unguided forwards — 5 s of 704x1248 video in ~13 s on one B300"
+  hardware:
+    b300: verified
+
+model:
+  model_id: "IFM/FastPAN2"
+  min_vllm_version: "0.34.0"
+  install:
+    pip:
+      command: "uv pip install git+https://github.com/vllm-project/vllm-omni.git"
+    docker: false
+  architecture: dense
+  parameter_count: "29B"
+  active_parameters: "29B"
+  context_length: 0
+  base_args: []
+  base_env: {}
+
+dependencies:
+  - note: "PAN 2 guardrails: they may block a request with HTTP 400."
+    command: "uv pip install git+https://github.com/ifm-ai/pan2-guardrail"
+
+omni:
+  tasks:
+    - id: t2v
+      description: "Text → video (704x1248, 121 frames = 5 s at 24 fps)"
+      curl: |
+        curl -X POST http://localhost:8000/v1/videos/sync \
+          -H "Accept: video/mp4" \
+          -F "prompt=<prompt.json" \
+          -F "size=1248x704" \
+          -F "num_frames=121" \
+          -F "fps=24" \
+          -F "seed=1234" \
+          --output fastpan2_t2v.mp4
+    - id: i2v
+      description: "First frame + text → video (704x1248, 121 frames = 5 s at 24 fps)"
+      curl: |
+        curl -X POST http://localhost:8000/v1/videos/sync \
+          -H "Accept: video/mp4" \
+          -F "input_reference=@first_frame.jpg" \
+          -F "prompt=<prompt.json" \
+          -F "size=1248x704" \
+          -F "num_frames=121" \
+          -F "fps=24" \
+          -F "seed=1234" \
+          --output fastpan2_i2v.mp4
+
+features: {}
+
+opt_in_features: []
+
+variants:
+  default:
+    precision: bf16
+    vram_minimum_gb: 100
+    description: "BF16 — one B300 holds the whole pipeline, resident (about 95 GiB peak at 121 frames)"
+
+compatible_strategies: []
+
+hardware_overrides: {}
+
+strategy_overrides: {}
+
+guide: |
+  ## Overview
+
+  **FastPAN2** is the distilled student of [PAN 2](https://huggingface.co/IFM/PAN2):
+  the same 29B dual-stream video DiT, text encoder, VAE and structured-caption
+  prompt, sampled in 8 transformer forwards without classifier-free guidance
+  (PAN 2 takes 100) and with VSA2 block-sparse attention at 90% sparsity. The
+  checkpoint's `fastvideo_inference.json` fixes the sampler and the sparse
+  attention; vLLM-Omni validates it at load.
+
+  | Item | Contract |
+  | --- | --- |
+  | Tasks | T2V; I2V from one first-frame image |
+  | Prompt | One PAN 2 structured-caption prompt per request; no negative prompt |
+  | Output | 704x1248 at 24 fps, 5-20 s; `num_frames` of the form `4k+1` |
+  | Sampling | Shift 9, no CFG; 8 forwards (the trained partition) by default, 1-32 on request |
+  | Attention | VSA2, sparsity 0.9, 128-token tiles, selected automatically |
+
+  Requests with a step count outside 1-32, a guidance scale other than 1, a
+  negative prompt or another flow shift are rejected with HTTP 400. VSA2 uses
+  FastVideo's fused `vsa2_train` kernels when `FASTVIDEO_VSA2_TRAIN_DIR` points
+  at them on a B200/B300-class GPU, and its portable path otherwise.
+
+  ## References
+
+  - [Model card](https://huggingface.co/IFM/FastPAN2)
+  - [FastVideo PR #2124](https://github.com/hao-ai-lab/FastVideo/pull/2124) (reference implementation)
+  - [PAN 2 recipe](https://github.com/vllm-project/vllm-omni/blob/main/recipes/IFM/PAN2.md)

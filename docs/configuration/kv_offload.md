@@ -6,8 +6,8 @@ recipe covers the second option: spilling KV (and hidden states) to a CPU
 cache so a request can resume without recomputing prefill.
 
 The established backend is **LMCache** via vLLM's `LMCacheConnectorV1`.
-An opt-in Mooncake KV/HS backend for Qwen3-Omni MRv2 turn serving is described
-below. Hidden states are
+An opt-in Mooncake KV/HS backend for Qwen3-Omni MRv2 turn and duplex serving
+is described below. Hidden states are
 stored alongside KV because downstream stages (talker, code2wav) read the
 full thinker HS sequence — restoring KV alone would leave a hole for the
 cached prefix.
@@ -121,32 +121,43 @@ It wraps vLLM's Mooncake Store **KV connector**. It is independent of Omni's
 similarly named inter-stage `MooncakeStoreConnector`, which transports stage
 outputs and does not add prefix reuse.
 
-This is the M1 implementation of [RFC #9908](https://github.com/vllm-project/vllm-omni/issues/9908).
-Duplex serving is unsupported.
-M1 is a Mooncake-only external cache: local Thinker prefix caching is disabled,
-so the two caches do not cooperate. The
+This implements milestone M1 (turn serving) of
+[RFC #9908](https://github.com/vllm-project/vllm-omni/issues/9908) and adds
+duplex sessions from milestone M2. For turn serving, set
+`enable_prefix_caching: true` on the Thinker stage to combine local GPU KV reuse
+with Mooncake; the CUDA `qwen3_omni_moe.yaml` turn profile already sets it.
+Setting it to `false`, or leaving it unset in a profile that does not set it,
+retains the Mooncake-only mode. Duplex sessions use only the Mooncake-only mode;
+startup rejects `enable_prefix_caching: true` with `session_mode: duplex`. Without `mooncake_config`,
+local prefix caching behaves as before. The
 [design document](../design/feature/mooncake_kv_hs_cache.md) describes the
-request lifecycle and the deferred two-level mode.
+request lifecycle and two-level cooperation.
 
-The adapter targets vLLM `0.33.0` at source revision
+The original adapter integration used vLLM `0.33.0` at source revision
 `4ba787ec9959e566d3b587a796dff07673324da5` and Mooncake `0.3.12.post1`.
-Its metadata and worker lookup integration must be rechecked before upgrading
-vLLM. CPU regression tests and native host-memory Store tests do not validate
-GPU transfers or the complete serving pipeline.
+This source checkout requires vLLM `0.35.0`; use the matching runtime from the
+[installation guide](../getting_started/installation/README.md). Revalidate the
+metadata and worker lookup integration when upgrading vLLM. CPU regression tests
+and native host-memory Store tests do not validate GPU transfers or the complete
+serving pipeline.
 
 ### Configuration
 
-Use an explicit Qwen3-Omni MRv2 turn deployment with CUDA and an unquantized
-Thinker at TP=1. Runtime quantization is rejected to prevent incompatible
-effective models from sharing cached KV and hidden states.
-Keep the deployment's normal async-chunk handoff and downstream stage settings.
-Set this on the Thinker stage:
+Use a Qwen3-Omni V2 deployment with CUDA and an unquantized
+Thinker at TP=1: `qwen3_omni_moe.yaml` for turn serving or
+`qwen3_omni_duplex.yaml` for duplex sessions. Both use the default V2 runner.
+Runtime quantization is rejected
+to prevent incompatible effective models from sharing cached KV and hidden
+states. Keep the deployment's normal async-chunk handoff and downstream stage
+settings. Set this on the Thinker stage, with `enable_prefix_caching: false`
+for duplex sessions:
 
 ```yaml
 stages:
   - stage_id: 0
-    model_runner: v2
-    enable_prefix_caching: false
+    enable_prefix_caching: true
+    env:
+      VLLM_KV_CACHE_LAYOUT: BLNHC
     omni_kv_config:
       kv_store_config:
         mooncake_config:
@@ -157,6 +168,19 @@ stages:
           max_pending_transfers: 16
           load_timeout_seconds: 30.0
 ```
+
+The Thinker-only `BLNHC` setting uses a block-first physical KV layout, reducing
+the number of destination segments per restored object. Keep this override on
+the Thinker stage; the deployment's downstream layouts are independent. A layout
+change starts a distinct cache population. Benchmark on the target hardware
+and workload; external restores still copy KV and validate HS, while full local
+hits bypass those operations.
+
+Keep the multimodal processor cache enabled (vLLM's default,
+`mm_processor_cache_gb: 4`); startup rejects `mm_processor_cache_gb: 0` when
+local prefix caching is also off. With both disabled, vLLM names audio and images by a
+per-process counter instead of their content. The names repeat after a
+restart, so stored prefixes could be matched to different media.
 
 `config_file` selects the upstream Mooncake Store JSON connection configuration.
 Use a reachable Mooncake master and install the Mooncake package matching the
@@ -175,13 +199,24 @@ checkpoint identifier for different weights.
 `max_hs_bytes` bounds temporary HS data, independently of Mooncake's configured
 store capacity. `max_pending_transfers` bounds queued HS reads and, separately,
 queued HS writes. Reads and writes also use separate worker threads, so a write
-waiting for its KV object cannot delay a load. `load_timeout_seconds` bounds
+waiting for its KV object cannot delay a load. Each of the two HS readers adds
+at most one I/O prefetch worker, only when its prefix spans more than one batch,
+and at most two validation/decode workers, only when a batch holds more than
+one block: at most two I/O and four decode workers across both readers. A
+single-batch read or single-block batch runs on the reader itself. At most one
+HS batch is read ahead. Each read drains its pools before its reservation is
+released; its output and lookahead buffers remain within that reservation. KV reads use a
+96 MiB whole-object batch target on the native receivers' Store service. `load_timeout_seconds` bounds
 each prefix lookup and each HS load, and sets the KV-readiness polling budget
 after HS writes finish. It does not bound the duration of blocking Store calls.
 Lookups run asynchronously; one that
 exceeds the deadline is treated as a miss, and later requests skip lookup until
-the stalled reply returns. Account for GPU KV, temporary worker buffers, and
-Mooncake KV/HS/metadata storage separately.
+the stalled reply returns. Account for GPU KV, the local CPU hidden-state
+pool, temporary worker buffers, and Mooncake KV/HS/metadata storage separately.
+The local pool scales with the number of GPU blocks; `max_hs_bytes` does not
+bound it. Full local hits bypass external lookup and restoration. Mixed hits
+load only the suffix beyond the local block boundary, and promote its captures
+into the local pool before those KV blocks can serve another local hit.
 The output tensors handed to Talker are accounted separately from transfer
 staging. A timed-out or cancelled HS read can drain in the background,
 retaining its staging reservation until it finishes. Native KV copies must
@@ -193,8 +228,8 @@ The configuration bridge selects `OmniMooncakeStoreConnector` through vLLM's
 connector extension mechanism and explicitly sets
 `kv_load_failure_policy="recompute"`. Upstream's default is `"fail"`, which
 terminates the request; it does not provide recomputation. Selecting Mooncake
-together with LMCache, a separate `kv_transfer_config`, local Thinker prefix
-caching, or a producer-only/consumer-only role is rejected. Keep Talker prefix
+together with LMCache, a separate `kv_transfer_config`, or a
+producer-only/consumer-only role is rejected. Keep Talker prefix
 caching disabled when comparing Thinker cache behavior.
 
 Online connector reset is not supported: `reset_prefix_cache(reset_connector=True)`
@@ -203,6 +238,36 @@ returns `False`, and `POST /reset_prefix_cache?reset_external=true` reports
 reset removes every object in the Store, including other namespaces, and does
 not wait for HS writes. Entries written under earlier weights remain, so after
 changing weights, restart with a new namespace or `model_revision`.
+
+### Monitoring
+
+The connector adds its operations to the native Mooncake telemetry, exported
+as the `vllm:mooncake_store_operation_*` Prometheus families, labelled by
+`operation` and `status`. Connector records accumulate across throttled
+scheduler steps and are exported at the next statistics emission.
+
+- `joint_load`: one record per load attempt. `ok` restored its blocks (keys);
+  `hs_error`, `kv_error`, `timeout`, `rejected`, and `promotion_error` leave
+  those blocks to recompute (failed keys). Restored tokens are keys times the
+  block size.
+- `prefix_tokens`: token counts in `num_keys`, with statuses `local`,
+  `external`, and `recomputed`. External tokens count only after a successful
+  load reaches an output step; a failed load contributes recomputed tokens
+  when its retry runs.
+- `joint_lookup` and `lookup_wait`: lookups, the blocks found without usable
+  HS, and how long requests waited; a `timeout` or `skipped` wait was a miss
+  without the cache.
+- `hs_get`, `hs_put`, and `hs_commit`: HS reads, writes, and completion
+  records. `hs_put` with status `skipped` means the save queue or staging
+  budget was full, or an earlier save of the same request failed; `hs_commit`
+  failed keys are blocks left unpublished.
+- Native `load_get`, `save_put`, `lookup_exists`, and `save_exists` cover KV.
+
+vLLM's `vllm:external_prefix_cache_hits` counts lookup hits when requests are
+admitted, including loads that later fail, so it can exceed the restored
+tokens that `joint_load` reports. The
+[design document](../design/feature/mooncake_kv_hs_cache.md#telemetry) lists
+every field.
 
 ### Correctness contract
 
@@ -220,13 +285,45 @@ changing weights, restart with a new namespace or `model_revision`.
   an HS read still accesses them. A late completion must never publish output
   for a cancelled attempt.
 
+### Validation
+
 Validation must cover first writes, confirmed full/partial hits, block-boundary
 and chunked-prefill cases, corrupted/missing objects, failure recovery, and
 request cleanup. Confirm the restored row positions and resulting Talker inputs
 as well as text/audio output; matching text alone cannot validate HS restoration.
 
-The opt-in full-pipeline acceptance test requires two H100-class GPUs and a
-running Store. It runs two cache-off baselines before the cached arm, records
+The vLLM `0.35.0` scheduler passes a request list to the save hook. The CPU
+regression below exercises the real `build_connector_meta()` entry point with
+both a local hit and an external hit. It checks that only the newly computed
+complete blocks are scheduled for saving, including a case with no new block:
+
+```bash
+python -m pytest tests/distributed/test_mooncake_connector.py \
+  -k test_build_connector_meta_saves_only_new_blocks_after_mixed_hit \
+  -v --run-level core_model
+```
+
+With a running Mooncake master, separately check native Store publication and
+read validation:
+
+```bash
+MOONCAKE_CONFIG_PATH=/path/to/mooncake-store.json \
+  python -m pytest tests/distributed/test_mooncake_hs_store.py \
+    -v --run-level core_model
+```
+
+These native tests use host-memory KV sentinels. They do not transfer model KV
+on a GPU. Both native Store and GPU acceptance tests skip when
+`MOONCAKE_CONFIG_PATH` is unset; a skipped run supplies no acceptance evidence.
+
+The opt-in full-pipeline acceptance tests require two H100-class GPUs and a
+running Store. `tests/engine/test_mooncake_duplex_consistency_qwen3.py` runs
+scripted duplex sessions, including a cancelled reply, an injected HS read
+failure, a history window shift, and changed audio, against a cache-off
+server; see the design document for its assertions.
+
+The turn test, `tests/engine/test_mooncake_turn_consistency_qwen3.py`, runs
+two cache-off baselines before the cached arm, records
 the actual restore count, and compares the prompt tensors before/after Talker
 conversion, generated token IDs, and audio. It uses a fresh cache namespace
 and includes chunked prefill, a complete hit, and a shared-prefix partial hit.
@@ -248,3 +345,15 @@ directory. The test requires exact baseline reproducibility; if that fails,
 establish baseline-derived tolerances before evaluating cached results. The
 test's file writes and save barriers are correctness instrumentation and must
 not be used for performance measurements.
+
+The same test file also compares local-only and combined caching with those
+baselines, confirms the local/external token ranges, and covers mixed hits,
+promotion followed by local reuse, failed mixed reads, and changed image/audio
+content.
+
+Record the Omni commit, vLLM and Mooncake versions, model revision, hardware,
+deployment overrides, and actual test results together. After changing the
+native scheduler or worker integration, rerun the native and full-pipeline
+checks on that runtime. Earlier vLLM `0.33.0` results remain evidence for that
+environment; the CPU save-hook regression alone does not establish GPU
+correctness or performance on vLLM `0.35.0`.

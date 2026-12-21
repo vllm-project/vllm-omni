@@ -11,6 +11,15 @@ API](image_generation_api.md) or [Image Edit API](image_edit_api.md) for
 task-specific clients; their request fields and response contracts are more
 direct.
 
+Generated images are returned as PNG data URLs with Pillow's default compression
+when `output_compression` is omitted. To control PNG compression, pass an integer
+from 0 to 100, where higher values mean less compression. The mapping matches
+the Images API. For example, 33 maps to PNG level 6 and 100 maps to level 0.
+At level 0, the server writes eligible 8-bit grayscale, RGB, and RGBA images
+without metadata directly. This reduces encoding time and can increase response
+size. Images with metadata or other pixel formats use Pillow at the requested
+level. With the OpenAI Python SDK, pass `extra_body={"output_compression": 100}`.
+
 ## Basic Request
 
 ```bash
@@ -27,6 +36,7 @@ curl http://localhost:8091/v1/chat/completions \
 Use `stream: true` for Server-Sent Events. Input media syntax, supported output
 `modalities`, and response choices depend on the model; see the
 [model-specific online serving examples](../user_guide/examples/online_serving/qwen3_omni.md).
+For bilingual spoken dialogue disambiguation and multi-turn audio comprehension evaluation over `/v1/chat/completions`, see the [C3 spoken dialogue benchmark](../cli/bench/serve.md#c3-spoken-dialogue-benchmark).
 
 !!! tip
     Each server hosts one model. Query `GET /v1/models` for its served model
