@@ -8,6 +8,7 @@ import multiprocessing as mp
 import multiprocessing.connection
 import os
 import queue
+import shutil
 import threading
 import time
 import weakref
@@ -58,6 +59,31 @@ _NPU_WORKER_SHUTDOWN_GRACE_S = 60.0
 _WORKER_TERMINATE_GRACE_S = 5.0
 _WORKER_KILL_GRACE_S = 5.0
 _RESULT_PUMP_JOIN_TIMEOUT_S = 2.0
+_LOW_SHM_THRESHOLD_BYTES = 260 * 1024 * 1024
+_LOW_SHM_BROADCAST_CHUNK_BYTES = 8 * 1024 * 1024
+_LOW_SHM_BROADCAST_CHUNKS = 4
+
+
+def _constrained_shm_queue_kwargs(
+    max_chunk_bytes: int,
+    max_chunks: int,
+    threshold_bytes: int = _LOW_SHM_THRESHOLD_BYTES,
+) -> dict[str, int]:
+    """Bound MessageQueue shared-memory allocation when /dev/shm headroom is low."""
+    try:
+        free_bytes = shutil.disk_usage("/dev/shm").free
+    except OSError:
+        return {}
+    if free_bytes < threshold_bytes:
+        logger.warning(
+            "Low /dev/shm free space (%.1f MiB < %.1f MiB); capping broadcast MessageQueue to %d x %.1f MiB chunks.",
+            free_bytes / (1024 * 1024),
+            threshold_bytes / (1024 * 1024),
+            max_chunks,
+            max_chunk_bytes / (1024 * 1024),
+        )
+        return {"max_chunk_bytes": max_chunk_bytes, "max_chunks": max_chunks}
+    return {}
 
 
 @dataclass
@@ -201,10 +227,15 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
         self._start_worker_monitor()
 
     def _init_broadcast_queue(self, num_workers: int) -> MessageQueue:
+        queue_kwargs = _constrained_shm_queue_kwargs(
+            max_chunk_bytes=_LOW_SHM_BROADCAST_CHUNK_BYTES,
+            max_chunks=_LOW_SHM_BROADCAST_CHUNKS,
+        )
         return MessageQueue(
             n_reader=num_workers,
             n_local_reader=num_workers,
             local_reader_ranks=list(range(num_workers)),
+            **queue_kwargs,
         )
 
     def _init_result_queue(self, result_handle: Handle | None) -> MessageQueue:

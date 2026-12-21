@@ -14,6 +14,7 @@ import gc
 import multiprocessing as mp
 import os
 import queue
+import shutil
 import signal
 import sys
 import threading
@@ -1979,7 +1980,21 @@ class WorkerProc:
         # Each worker creates its own result MessageQueue (as writer).
         # The executor creates one reader per worker to collect responses.
         # This supports DP multi-concurrency where all ranks reply independently.
-        self.result_mq = MessageQueue(n_reader=1, n_local_reader=1, local_reader_ranks=[0])
+        result_queue_kwargs: dict[str, int] = {}
+        try:
+            shm_free = shutil.disk_usage("/dev/shm").free
+        except OSError:
+            shm_free = None
+        low_shm_threshold = 260 * 1024 * 1024
+        if shm_free is not None and shm_free < low_shm_threshold:
+            logger.warning(
+                "Low /dev/shm free space (%.1f MiB < %.1f MiB); capping worker %d result MessageQueue to 2 x 2.0 MiB.",
+                shm_free / (1024 * 1024),
+                low_shm_threshold / (1024 * 1024),
+                gpu_id,
+            )
+            result_queue_kwargs = {"max_chunk_bytes": 2 * 1024 * 1024, "max_chunks": 2}
+        self.result_mq = MessageQueue(n_reader=1, n_local_reader=1, local_reader_ranks=[0], **result_queue_kwargs)
         self.result_mq_handle = self.result_mq.export_handle()
         logger.info(f"Worker {gpu_id} created result MessageQueue")
 
