@@ -275,6 +275,9 @@ def test_model_runner_v2_embeds_a_mixed_step_through_the_hooks(runners: Callable
         )
         hook = runner.model.register_forward_pre_hook(forward_inputs, with_kwargs=True)
         try:
+            # A resumed row past its prompt takes the decode hook, which does
+            # not register guidance. Production registers on the first prefill.
+            runner.model.model.cfg_pairs[req["c"]] = admitted["c"][1].extra_args["chatterbox_cfg"]
             second = step(
                 [
                     new_request(
