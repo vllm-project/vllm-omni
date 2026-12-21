@@ -73,11 +73,14 @@ def test_prepared_encoded_frames_admit_without_encoding_or_decoding(monkeypatch)
     monkeypatch.setattr(EncodedVisualImage, "from_image", unexpected)
     monkeypatch.setattr(EncodedVisualImage, "decode", unexpected)
     memory = VisualMemory()
-    memory.check_capacity([encoded])
-    retained = memory.append(source_id="one", image=encoded, token_count=256)
-    assert retained.encoded_image is encoded
+    added = memory.append_batch([("one", encoded, 256), ("three", encoded, 128)], time_s=2.5)
+    assert all(frame.encoded_image is encoded for frame in added)
+    assert [(frame.source_id, frame.token_count, frame.time_s) for frame in added] == [
+        ("one", 256, 2.5),
+        ("three", 128, 2.5),
+    ]
     assert memory.encoded_bytes < memory.pixel_bytes / 10
-    assert memory.frame_source().covered_ids == (0,)
+    assert memory.frame_source().covered_ids == (0, 1)
 
 
 def test_default_timestamp_uses_elapsed_monotonic_time(monkeypatch):
@@ -106,9 +109,9 @@ def test_capacity_failure_is_atomic_and_successful_summary_releases_capacity(lim
 
 def test_batch_admission_checks_total_size_without_mutation():
     memory = VisualMemory(max_pixel_bytes=300)
-    images = [Image.new("RGB", (8, 8)) for _ in range(2)]
+    image = EncodedVisualImage.from_image(Image.new("RGB", (8, 8)))
     with pytest.raises(VisualMemoryCapacityError):
-        memory.check_capacity(images)
+        memory.append_batch([("a", image, 4), ("b", image, 4)])
     assert not memory.pending and memory.next_id == 0
     with pytest.raises(ValueError, match="normalized RGB"):
         memory.check_capacity([Image.new("RGBA", (8, 8))])

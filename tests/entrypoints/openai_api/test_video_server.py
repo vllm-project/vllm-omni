@@ -4647,6 +4647,25 @@ def test_sync_does_not_create_store_entry(test_client, mocker: MockerFixture):
     assert len(stored) == 0
 
 
+def test_lance_video_seed_per_request(test_client, mocker: MockerFixture):
+    from tests.helpers.stage_config import get_deploy_config_path
+    from vllm_omni.config.stage_config import load_deploy_config
+
+    _mock_encode_video_bytes(mocker)
+    engine = test_client.app.state.openai_serving_video._engine_client
+    engine.model_class_name = "LancePipeline"
+    defaults = load_deploy_config(get_deploy_config_path("lance.yaml")).stages[0].default_sampling_params
+    engine.default_sampling_params_list = [OmniDiffusionSamplingParams(**(defaults or {}))]
+    # Control only the request's random fallback so the test cannot fail on a seed collision.
+    mocker.patch("vllm_omni.diffusion.request.random").randint.side_effect = [17, 23]
+    for fields, expected in (({}, 17), ({"seed": "0"}, 0), ({}, 23)):
+        response = test_client.post("/v1/videos/sync", data={"prompt": "a cat walking", **fields})
+        assert response.status_code == 200, response.text
+        params = engine.captured_sampling_params_list[0]
+        request = OmniDiffusionRequest(prompt=engine.captured_prompt, request_id=str(expected), sampling_params=params)
+        assert request.sampling_params.seed == expected
+
+
 def test_sync_sampling_params_pass_through(test_client, mocker: MockerFixture):
     """Sampling parameters should propagate to the engine through the sync path."""
     _mock_encode_video_bytes(mocker)

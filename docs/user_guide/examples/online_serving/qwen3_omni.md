@@ -78,6 +78,23 @@ The duplex profile inherits this setting. It takes precedence over the shell env
 for the Thinker at any tensor parallel size. To use another mode, change the value in
 `platforms.npu.stages` for stage 0 in your deploy YAML. Remove the key to inherit the shell setting.
 
+On Ascend NPU, the first audio request can stall ongoing text decoding while the Thinker
+initializes its audio convolutions. To move that work to startup, save this overlay as
+`audio-warmup.yaml`, adjust the base path and add `--deploy-config audio-warmup.yaml` to
+the launch command.
+
+```yaml
+base_config: /absolute/path/to/vllm_omni/deploy/qwen3_omni_moe.yaml
+stages:
+  - stage_id: 0
+    additional_config:
+      npu_audio_warmup: true
+```
+
+Each Thinker rank runs one silent mel chunk through its audio encoder after the worker's
+standard warmup and before the server accepts requests. This adds startup time and is
+disabled by default. Leave it disabled for deployments that never accept audio.
+
 The default two-GPU CUDA deployment sends four codec frames in its first packet and 25 in each continuation. Code2Wav renders the first packet. The single-H200, duplex and non-CUDA profiles use the `[1, 2, 4, 8, 16, 25]` ramp. Eligible CUDA Talkers in the ramped profiles can deliver the first frame directly. See the [codec tuning and opt-out settings](../../../design/qwen3_omni_streaming_performance.md) for platform conditions and overrides.
 The NPU Thinker and Talker use an Ascend model state for attention metadata while retaining Omni request lifecycle and M-RoPE handling. Code2Wav uses Ascend input batches and forward context with the shared V2 chunk lifecycle. It runs without outer graph padding and copies audio to host synchronously before publishing each output. Code2Wav captures up to 32 exact-shape NPU graphs at startup for its streaming decode windows; other shapes run eagerly and nothing is captured while serving. Set `enforce_eager: true` on stage 2 to disable them.
 All AR and generation stages use Model Runner V2.
