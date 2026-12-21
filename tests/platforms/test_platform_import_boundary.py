@@ -17,8 +17,8 @@ Two rules, checked statically over the ``vllm_omni`` source tree:
 
 Existing violations are recorded in exact, named allowlists below. An allowlist
 can only shrink: a new violation fails the test, and so does an entry whose debt
-has already been paid. Each entry names the RFC #6691 migration item that
-retires it.
+has already been paid. Each entry names the migration that retires it, or
+records that no RFC #6691 group covers it yet.
 
 The subprocess test at the end covers the runtime side of the same contract:
 the platform detector and neutral connector code import with every optional
@@ -69,7 +69,8 @@ CONSUMER_IMPLEMENTATION_PREFIXES: tuple[str, ...] = (
 # Registries a platform class may import eagerly: they carry names, not implementations.
 ACCEPTED_REGISTRY_MODULES: frozenset[str] = frozenset({"vllm_omni.diffusion.attention.backends.registry"})
 
-# Rule A debt: (neutral module, concrete platform module it imports) -> RFC #6691 item.
+# Rule A debt: (neutral module, concrete platform module it imports) -> the migration that
+# retires it, or a note that no RFC #6691 group covers it yet.
 NEUTRAL_IMPORT_ALLOWLIST: dict[tuple[str, str], str] = {
     (
         "vllm_omni.diffusion.attention.backends.flash_attn",
@@ -80,9 +81,21 @@ NEUTRAL_IMPORT_ALLOWLIST: dict[tuple[str, str], str] = {
         "vllm_omni.platforms.npu",
     ): "Not covered by an RFC #6691 group (new in #10352): the Ulysses HCCL overlap check asks platforms.npu.is_a5 for the SoC; expose the A5 check as a semantic capability on the platform interface instead",
     (
+        "vllm_omni.diffusion.layers.fused_qk_norm_rope",
+        "vllm_omni.platforms.npu",
+    ): "Not covered by an RFC #6691 group (new in #12352): the MindIE-SD Eagle head-partition probe asks platforms.npu.is_a5 for the SoC; expose the A5 check as a semantic capability on the platform interface instead",
+    (
         "vllm_omni.diffusion.models.cosyvoice3_audio.cosyvoice3_dit",
         "vllm_omni.platforms.npu.models.cosyvoice3_graph",
     ): "NPU group 1 (new module from #9619): move the CosyVoice3 NPUGraph capture next to its CosyVoice3 consumers",
+    (
+        "vllm_omni.diffusion.models.hunyuan_image3.hunyuan_image3_transformer",
+        "vllm_omni.platforms.npu.platform",
+    ): "Not covered by an RFC #6691 group (new in #11867): the HunyuanImage3 MoE gate calls platforms.npu.platform.get_modelslim_layer_quant_type to keep a W8A8_MXFP8 gate quantized; serve the ModelSlim per-layer lookup through a platform hook instead",
+    (
+        "vllm_omni.diffusion.models.magi2.layers.npu.norm_rope",
+        "vllm_omni.platforms.npu",
+    ): "Not covered by an RFC #6691 group (new in #12328): the MAGI-2 NPU fused QKV post-processing imports platforms.npu.is_a5 at module level to gate its Triton path; expose the A5 check as a semantic capability on the platform interface instead",
     (
         "vllm_omni.diffusion.models.minimax_h3.ops.vae",
         "vllm_omni.platforms.npu",
@@ -91,6 +104,42 @@ NEUTRAL_IMPORT_ALLOWLIST: dict[tuple[str, str], str] = {
         "vllm_omni.diffusion.models.minimax_h3.vae_mxfp8",
         "vllm_omni.platforms.npu",
     ): "Not covered by an RFC #6691 group (new in #10298): the MiniMax H3 VAE MXFP8 gate imports platforms.npu.is_a5 at module level; expose the A5 check as a semantic capability on the platform interface instead",
+    (
+        "vllm_omni.diffusion.models.vidu_s3.dense_refiner",
+        "vllm_omni.platforms.npu.models.vidu_s3",
+    ): "NPU group 1 (new module from #11831): move the Vidu S3 Ascend kernel and layout adapters out of platforms/npu/models to the vidu_s3 consumer package",
+    (
+        "vllm_omni.diffusion.models.vidu_s3.kernels.gemm",
+        "vllm_omni.platforms.npu.models.vidu_s3",
+    ): "NPU group 1 (new module from #11831): move the Vidu S3 Ascend kernel and layout adapters out of platforms/npu/models to the vidu_s3 consumer package",
+    (
+        "vllm_omni.diffusion.models.vidu_s3.kernels.moe_gemm",
+        "vllm_omni.platforms.npu.models.vidu_s3",
+    ): "NPU group 1 (new module from #11831): move the Vidu S3 Ascend kernel and layout adapters out of platforms/npu/models to the vidu_s3 consumer package",
+    (
+        "vllm_omni.diffusion.models.vidu_s3.kernels.rope",
+        "vllm_omni.platforms.npu.models.vidu_s3",
+    ): "NPU group 1 (new module from #11831): move the Vidu S3 Ascend kernel and layout adapters out of platforms/npu/models to the vidu_s3 consumer package",
+    (
+        "vllm_omni.diffusion.models.vidu_s3.kernels.shuffle_weighted_sum",
+        "vllm_omni.platforms.npu.models.vidu_s3",
+    ): "NPU group 1 (new module from #11831): move the Vidu S3 Ascend kernel and layout adapters out of platforms/npu/models to the vidu_s3 consumer package",
+    (
+        "vllm_omni.diffusion.models.vidu_s3.layers",
+        "vllm_omni.platforms.npu.models.vidu_s3",
+    ): "NPU group 1 (new module from #11831): move the Vidu S3 Ascend kernel and layout adapters out of platforms/npu/models to the vidu_s3 consumer package",
+    (
+        "vllm_omni.diffusion.models.vidu_s3.moe_backbone",
+        "vllm_omni.platforms.npu.models.vidu_s3",
+    ): "NPU group 1 (new module from #11831): move the Vidu S3 Ascend kernel and layout adapters out of platforms/npu/models to the vidu_s3 consumer package",
+    (
+        "vllm_omni.diffusion.models.vidu_s3.pipeline_vidu_s3",
+        "vllm_omni.platforms.npu",
+    ): "Not covered by an RFC #6691 group (new in #12362): the Vidu S3 avatar audio loader asks platforms.npu.is_a5 whether to run DAC encoding on the NPU; expose the A5 check as a semantic capability on the platform interface instead",
+    (
+        "vllm_omni.diffusion.models.vidu_s3.pipeline_vidu_s3",
+        "vllm_omni.platforms.npu.models.vidu_s3",
+    ): "NPU group 1 (new module from #11831): move the Vidu S3 Ascend kernel and layout adapters out of platforms/npu/models to the vidu_s3 consumer package",
     (
         "vllm_omni.distributed.omni_connectors",
         "vllm_omni.platforms.npu.omni_connectors.yuanrong_transfer_engine_connector",
@@ -103,10 +152,6 @@ NEUTRAL_IMPORT_ALLOWLIST: dict[tuple[str, str], str] = {
         "vllm_omni.distributed.omni_connectors.factory",
         "vllm_omni.platforms.npu.omni_connectors",
     ): "NPU group 3 / rollout step 9: the connector factory should resolve the consumer-owned module",
-    (
-        "vllm_omni.entrypoints.openai.api_server",
-        "vllm_omni.platforms.npu.worker.prefill_startup",
-    ): "Not covered by an RFC #6691 group (new in #10595): the API server lifespan calls the MiniCPM-o prefill precapture in platforms/npu/worker; start it through a platform hook instead",
     (
         "vllm_omni.model_executor.models.common.qwen3_code_predictor",
         "vllm_omni.platforms.npu.layers.predictor_rope_cache",
@@ -169,6 +214,10 @@ NEUTRAL_IMPORT_ALLOWLIST: dict[tuple[str, str], str] = {
     ): "NPU group 1 (new consumers from #8515): graph_tools is now shared by MiniCPM-o, LFM3, MOSS-TTS and VoxCPM2, so it needs a neutral owner rather than one model package",
     (
         "vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni",
+        "vllm_omni.platforms.npu.models.minicpmo_dspark_sampler",
+    ): "NPU group 1 (new module from #11550): move the MiniCPM-o MRv2 DSpark NPU rejection sampler next to the MiniCPM-o consumer package",
+    (
+        "vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni",
         "vllm_omni.platforms.npu.models.minicpmo_visual_precision",
     ): "NPU group 1 (new module from #10595): move the MiniCPM-o Thinker BF16 visual-prefill linear method next to the MiniCPM-o consumer package",
     (
@@ -229,6 +278,10 @@ NEUTRAL_IMPORT_ALLOWLIST: dict[tuple[str, str], str] = {
     ): "XPU housekeeping: the detector sets XPUOmniPlatform.dist_backend during detection instead of in the platform's own setup",
     (
         "vllm_omni.quantization.int8_config",
+        "vllm_omni.platforms.npu._310p",
+    ): "Not covered by an RFC #6691 group (new in #11063): the diffusion INT8 config asks platforms.npu._310p.is_310p for the SoC to select the 310P FP16 path; expose the 310P check as a semantic capability on the platform interface instead",
+    (
+        "vllm_omni.quantization.int8_config",
         "vllm_omni.platforms.npu.layers.moe.online_moe",
     ): "Quant-provider follow-up (RFC step 9; new module from #11496): the Ascend online MoE quant method belongs with the quantization provider work, not platforms/npu/layers/moe",
     (
@@ -241,7 +294,8 @@ NEUTRAL_IMPORT_ALLOWLIST: dict[tuple[str, str], str] = {
     ): "Not covered by an RFC #6691 group (new in #10062): the model-state factory picks NPUOmniModelState by device.type; select it through a platform hook instead",
 }
 
-# Rule B debt: (backend, importing module, eagerly imported implementation module) -> RFC #6691 item.
+# Rule B debt: (backend, importing module, eagerly imported implementation module) -> the
+# migration that retires it, or a note that no RFC #6691 group covers it yet.
 PLATFORM_EAGER_IMPORT_ALLOWLIST: dict[tuple[str, str, str], str] = {}
 
 
@@ -394,8 +448,9 @@ def _neutral_violations() -> dict[tuple[str, str], list[ImportSite]]:
             target = _concrete_platform_module(site.target)
             if target is None:
                 continue
-            # ``from a.b import c`` yields ``a.b`` and ``a.b.c``; keep the longest
-            # candidate that is a real module so the report names the module.
+            # ``_walk_imports`` already resolved ``from pkg import name`` to the submodule
+            # when it exists on disk, else to ``pkg`` itself; drop targets that are not
+            # real modules so the report names a module.
             if _module_path(target) is None:
                 continue
             found.setdefault((site.module, target), []).append(site)
@@ -419,7 +474,8 @@ def test_neutral_modules_do_not_import_concrete_platforms() -> None:
             "Neutral modules import concrete platform modules (RFC #6691 R2). Route the call "
             "through current_omni_platform, a semantic capability, or a platform-owned hook that "
             "returns a qualified name. Only tracked migration debt may be added to "
-            "NEUTRAL_IMPORT_ALLOWLIST, with the RFC item that retires it:\n" + _format_sites(sites)
+            "NEUTRAL_IMPORT_ALLOWLIST, with the migration that retires it or a note that no "
+            "RFC #6691 group covers it yet:\n" + _format_sites(sites)
         )
     if stale:
         problems.append(
@@ -466,7 +522,7 @@ def _eager_platform_closure(backend: str) -> dict[tuple[str, str], list[ImportSi
             target = site.target
             if _is_platform_implementation(target) or _is_consumer_implementation(target):
                 if _module_path(target) is None:
-                    continue  # attribute candidate, the module candidate is reported separately
+                    continue  # not a module file on disk; report only real modules
                 found.setdefault((module, target), []).append(site)
             elif _is_under(target, PLATFORMS_PACKAGE) and _module_path(target) is not None:
                 queue.append(target)
