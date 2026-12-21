@@ -817,11 +817,13 @@ class DuplexSessionManager:
             except ValueError as exc:
                 raise DuplexRuntimeConfigError(str(exc)) from exc
             validate_session_tools(capabilities, config.extra_body)
+            created = self._clock()
             session = DuplexEngineSession(
                 session_id=session_id,
+                created_monotonic=created,
                 config=config,
                 capabilities=capabilities,
-                lease=DuplexLeaseState(config=self._lease_config, generation=0, last_activity=self._clock()),
+                lease=DuplexLeaseState(config=self._lease_config, generation=0, last_activity=created),
                 _clock=self._clock,
                 _runtime_config=dict(runtime_config),
                 num_stages=self.stage_port.stage_count,

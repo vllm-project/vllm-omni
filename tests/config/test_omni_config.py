@@ -65,10 +65,13 @@ from vllm_omni.config.stage_config import (
     resolve_deploy_yaml,
     update_deploy_config_async_chunk_enabled,
 )
-from vllm_omni.diffusion.data import OmniDiffusionConfig
+from vllm_omni.diffusion.data import DiffusionParallelConfig, OmniDiffusionConfig
 from vllm_omni.diffusion.diffusion_kv.config import DiffusionKVCacheMode
 from vllm_omni.engine.stage_engine_startup import _serialize_stage_config
-from vllm_omni.engine.stage_init_utils import build_legacy_engine_args_dict
+from vllm_omni.engine.stage_init_utils import (
+    build_engine_args_dict_from_omni_stage_config,
+    build_legacy_engine_args_dict,
+)
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -131,6 +134,64 @@ def _from_pipeline_key(
         deploy_config_path=deploy_config_path,
         cli_overrides=cli_overrides,
     )
+
+
+def test_aura_v2_dflash_only_overrides_thinker() -> None:
+    from vllm_omni.engine.stage_init_utils import _project_omni_stage_engine_args
+
+    base = _from_pipeline_key("aura_omni", deploy_config_path=get_deploy_config_path("aura_omni_v2_2gpu.yaml"))
+    dflash = _from_pipeline_key("aura_omni", deploy_config_path=get_deploy_config_path("aura_omni_v2_2gpu_dflash.yaml"))
+    for stage_id in range(4):
+        original = base.stage_by_id(stage_id)
+        candidate = dflash.stage_by_id(stage_id)
+        expected = _project_omni_stage_engine_args(original)
+        assert not expected.get("speculative_config")
+        if stage_id == 1:
+            expected["speculative_config"] = {
+                "method": "dflash",
+                "model": "z-lab/Qwen3.5-9B-DFlash",
+                "revision": "5fc3b3d474760f18c516db87d84c37edbfd3ede6",
+                "num_speculative_tokens": 3,
+            }
+        assert _project_omni_stage_engine_args(candidate) == expected
+        assert candidate.model_config.default_sampling_params == original.model_config.default_sampling_params
+
+
+@pytest.mark.parametrize("deploy_name", ["aura_omni_v2.yaml", "aura_omni_v2_2gpu.yaml"])
+def test_aura_v2_thinker_projects_native_prefix_caching(deploy_name):
+    from vllm_omni.engine.stage_init_utils import _project_omni_stage_engine_args
+
+    plan = _from_pipeline_key("aura_omni", deploy_config_path=get_deploy_config_path(deploy_name))
+    thinker = plan.stage_by_id(1)
+    assert thinker.cache_config.enable_prefix_caching is True
+    args = _project_omni_stage_engine_args(thinker)
+    assert args["enable_prefix_caching"] is True
+    assert "mamba_cache_mode" not in args
+
+
+@pytest.mark.parametrize("deploy_name", ["aura_omni_v2.yaml", "aura_omni_v2_2gpu.yaml"])
+def test_aura_v2_thinker_admits_video_history_through_pruning(deploy_name):
+    from vllm.config.multimodal import MultiModalConfig
+
+    from vllm_omni.engine.stage_init_utils import _project_omni_stage_engine_args
+    from vllm_omni.model_executor.models.aura_omni.duplex.history import SessionHistory
+    from vllm_omni.model_executor.models.aura_omni.qwen3_5 import AuraQwen3_5ProcessingInfo
+
+    plan = _from_pipeline_key("aura_omni", deploy_config_path=get_deploy_config_path(deploy_name))
+    args = _project_omni_stage_engine_args(plan.stage_by_id(1))
+    mm_config = MultiModalConfig(limit_per_prompt=args.get("limit_mm_per_prompt") or {})
+    info = AuraQwen3_5ProcessingInfo(SimpleNamespace(get_mm_config=lambda: mm_config))
+    history = SessionHistory(session_id="aura-video")
+    sizes = []
+    for _ in range(history.max_video_rounds + 1):
+        history.begin_user_turn("", video=object())
+        clip_count = len(history.retained_videos()) + 1
+        info.validate_num_items("video", clip_count)
+        sizes.append(clip_count)
+        history.commit_turn("<|silent|>")
+
+    assert info.allowed_mm_limits["video"] == max(sizes) == history.max_video_rounds
+    assert sizes[-1] == history.max_video_rounds + 1 - history.video_rounds_to_remove
 
 
 @pytest.mark.parametrize("platform", ["cuda", "npu", "xpu"])
@@ -1726,6 +1787,8 @@ def test_qwen3_omni_cuda_projects_one_replica_per_stage(monkeypatch, tmp_path, i
     structured = VllmOmniConfig.from_pipeline_config(pipeline, deploy_config_path=str(path))
     assert [s.yaml_runtime["devices"] for s in legacy] == ["0", "1", "0"]
     assert [s.runtime_config.devices for s in structured.stage_configs] == ["0", "1", "0"]
+    for stage in structured.stage_configs:
+        assert stage.runtime_config.env["PYTORCH_CUDA_ALLOC_CONF"] == "expandable_segments:True"
     assert legacy[0].yaml_engine_args["block_size"] == 16
     thinker_args = build_engine_args_dict_from_omni_stage_config(structured.stage_configs[0], model="test-model")
     assert thinker_args["block_size"] == 16
@@ -1825,6 +1888,7 @@ def test_qwen3_omni_default_keeps_throughput_settings_cuda_only(platform):
     expected = {"npu": ("2", 0.3), "xpu": ("4", 0.3)}.get(platform, ("1", 0.1))
     assert (deploy.stages[2].devices, deploy.stages[2].gpu_memory_utilization) == expected
     assert not deploy.cuda_mps
+    assert all("PYTORCH_CUDA_ALLOC_CONF" not in (s.env or {}) for s in deploy.stages)
     assert "codec_state_slots" not in extra
     assert not any(extra.get(flag) for flag in ("atomic_chunk_shm", "inline_short_text", "talker_compact_frames"))
     assert all("prefill_cudagraph_capture_token_sizes" not in (s.compilation_config or {}) for s in deploy.stages)
@@ -1856,6 +1920,8 @@ def test_qwen3_omni_derived_cuda_profiles_keep_codec_ramp(monkeypatch, profile):
         _qwen3_omni_pipeline(), deploy_config_path=str(path), cli_overrides={"model": "/checkpoint"}
     )
     stages = config.stage_configs
+    for stage in stages:
+        assert stage.runtime_config.env["PYTORCH_CUDA_ALLOC_CONF"] == "expandable_segments:True"
     transfer = load_omni_transfer_config_for_model("/checkpoint", str(path))
     spec = get_stage_connector_spec(transfer, 1, True, stage_config=stages[1], local_stages=stages)
     assert spec["extra"]["talker_first_audio"] is True
@@ -2592,8 +2658,6 @@ def test_structured_diffusion_torch_dtype_is_msgpack_transport_safe():
 
 
 def test_diffusion_parallel_config_fields_cover_legacy_surface():
-    from vllm_omni.diffusion.data import DiffusionParallelConfig
-
     legacy_fields = {f.name for f in fields(DiffusionParallelConfig)}
     structured_fields = {f.name for f in fields(OmniStageDiffusionParallelConfig)}
     expected_upstream_fields = {"mask_sp_padding"}
@@ -2601,6 +2665,26 @@ def test_diffusion_parallel_config_fields_cover_legacy_surface():
 
     assert legacy_fields | expected_upstream_fields <= structured_fields
     assert structured_fields - legacy_fields - expected_upstream_fields - vllm_parallel_fields == set()
+
+
+@pytest.mark.parametrize(
+    ("profile", "expected_tp", "expected_ulysses", "expected_vae_parallel"),
+    [
+        ("invoker_render_streaming", 1, 8, 1),
+        ("invoker_render_streaming_4gpu", 4, 1, 4),
+        ("invoker_render_streaming_4gpu_fp8", 4, 1, 4),
+    ],
+)
+def test_invoker_render_deploy_projects_parallelism(profile, expected_tp, expected_ulysses, expected_vae_parallel):
+    config = _from_pipeline_key("invoker_render", deploy_config_path=str(_DEPLOY_DIR / f"{profile}.yaml"))
+    stage = config.stage_by_id(0)
+    assert isinstance(stage, VllmOmniDiffusionStageConfig)
+
+    engine_args = build_engine_args_dict_from_omni_stage_config(stage, "test-model")
+    parallel = DiffusionParallelConfig.from_stage_overrides(engine_args)
+    assert parallel.tensor_parallel_size == expected_tp
+    assert parallel.ulysses_degree == expected_ulysses
+    assert parallel.vae_patch_parallel_size == expected_vae_parallel
 
 
 def test_diffusion_parallel_config_keeps_current_diffusion_parallel_surface():
