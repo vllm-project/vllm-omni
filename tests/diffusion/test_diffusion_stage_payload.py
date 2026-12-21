@@ -592,12 +592,31 @@ def test_payload_reaches_full_tp_sp_grid_once(monkeypatch, delivered):
         assert 1 < len(connector.calls) <= 41
 
 
-@pytest.mark.parametrize("tp_size", [1, 2])
-@pytest.mark.parametrize("delivered", [True, False])
-def test_payload_reaches_pp_and_tp_pp_grid_once(monkeypatch, tp_size, delivered):
+@pytest.mark.parametrize(
+    ("peer_dim", "peer_size", "delivered", "consumable"),
+    [
+        ("tp", 1, True, False),
+        ("tp", 1, False, False),
+        ("tp", 2, True, False),
+        ("tp", 2, False, False),
+        ("cfg", 2, True, True),
+    ],
+)
+def test_payload_reaches_pp_grid_once(monkeypatch, peer_dim, peer_size, delivered, consumable):
     from vllm_omni.diffusion.distributed import parallel_state
 
-    connector = _FakeConnector(_conditioning() if delivered else None)
+    class _ConsumableConnector(_FakeConnector):
+        def get_with_deadline(self, from_stage, to_stage, get_key, metadata=None, deadline=None):
+            self.calls.append((from_stage, to_stage, get_key, metadata))
+            if self._payload is None:
+                return None
+            payload = self._payload
+            self._payload = None
+            return payload, 128
+
+    expected = _conditioning()["text_encoder_output"]["hidden_states"].clone() if delivered else None
+    connector_cls = _ConsumableConnector if consumable else _FakeConnector
+    connector = connector_cls(_conditioning() if delivered else None)
     packets = {}
 
     class GridGroup:
@@ -617,19 +636,22 @@ def test_payload_reaches_pp_and_tp_pp_grid_once(monkeypatch, tp_size, delivered)
             return packets[self.key, "payload"]
 
     for pp_rank in range(2):
-        for tp_rank in range(tp_size):
+        for peer_rank in range(peer_size):
             runner = _make_runner(connector)
-            runner._local_rank = pp_rank * tp_size + tp_rank
-            tp_group = GridGroup("tp", pp_rank, tp_rank, tp_size) if tp_size > 1 else None
-            pp_group = GridGroup("pp", tp_rank, pp_rank, 2)
+            runner._local_rank = pp_rank * peer_size + peer_rank
+            tp_group = GridGroup("tp", pp_rank, peer_rank, peer_size) if peer_dim == "tp" and peer_size > 1 else None
+            pp_group = GridGroup("pp", peer_rank, pp_rank, 2)
             monkeypatch.setattr(runner, "_get_local_tp_group", lambda tp_group=tp_group: tp_group)
             monkeypatch.setattr(parallel_state, "get_pp_group", lambda pp_group=pp_group: pp_group)
+            if peer_dim == "cfg":
+                cfg_group = GridGroup("cfg", pp_rank, peer_rank, peer_size)
+                monkeypatch.setattr(parallel_state, "get_cfg_group", lambda cfg_group=cfg_group: cfg_group)
             request = _make_request({"prompt": "a cat"})
 
             if delivered:
                 runner._maybe_recv_stage_payload(request)
                 output = request.prompt["additional_information"]["text_encoder_output"]
-                assert torch.equal(output["hidden_states"], connector._payload["text_encoder_output"]["hidden_states"])
+                assert expected is not None and torch.equal(output["hidden_states"], expected)
             else:
                 with pytest.raises(RuntimeError, match="Stage payload unavailable"):
                     runner._maybe_recv_stage_payload(request)
@@ -720,56 +742,6 @@ def test_production_pp_coordinator_broadcasts_stage_payload_recv_and_send(monkey
     )
     assert "prompt_embeds" not in send_outputs[0].custom_output
     assert "prompt_embeds" not in send_outputs[1].custom_output
-
-
-def test_payload_reaches_pp_cfg_grid_with_single_consumable_read(monkeypatch):
-    from vllm_omni.diffusion.distributed import parallel_state
-
-    class _ConsumableConnector(_FakeConnector):
-        def get_with_deadline(self, from_stage, to_stage, get_key, metadata=None, deadline=None):
-            self.calls.append((from_stage, to_stage, get_key, metadata))
-            if self._payload is None:
-                return None
-            payload = self._payload
-            self._payload = None
-            return payload, 128
-
-    expected = _conditioning()["text_encoder_output"]["hidden_states"].clone()
-    connector = _ConsumableConnector(_conditioning())
-    packets = {}
-
-    class GridGroup:
-        world_size = 2
-
-        def __init__(self, dimension, peer_rank, rank):
-            self.key = (dimension, peer_rank)
-            self.rank_in_group = rank
-
-        def broadcast_object(self, value, src=0):
-            if self.rank_in_group == src:
-                packets[self.key, "delivered"] = value
-            return packets[self.key, "delivered"]
-
-        def broadcast_tensor_dict(self, value, src=0):
-            if self.rank_in_group == src:
-                packets[self.key, "payload"] = value
-            return packets[self.key, "payload"]
-
-    for pp_rank in range(2):
-        for cfg_rank in range(2):
-            runner = _make_runner(connector)
-            runner._local_rank = pp_rank * 2 + cfg_rank
-            cfg_group = GridGroup("cfg", pp_rank, cfg_rank)
-            pp_group = GridGroup("pp", cfg_rank, pp_rank)
-            monkeypatch.setattr(runner, "_get_local_tp_group", lambda: None)
-            monkeypatch.setattr(parallel_state, "get_cfg_group", lambda cfg_group=cfg_group: cfg_group)
-            monkeypatch.setattr(parallel_state, "get_pp_group", lambda pp_group=pp_group: pp_group)
-            request = _make_request({"prompt": "a cat"})
-            runner._maybe_recv_stage_payload(request)
-            output = request.prompt["additional_information"]["text_encoder_output"]["hidden_states"]
-            assert torch.equal(output, expected)
-
-    assert len(connector.calls) == 1
 
 
 def test_native_kv_runner_keeps_synchronous_payload_transport(monkeypatch):

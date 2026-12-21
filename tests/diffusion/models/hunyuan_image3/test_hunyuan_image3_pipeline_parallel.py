@@ -31,11 +31,6 @@ class _PPGroup:
     is_last_rank = False
 
 
-class _FinalPPGroup:
-    is_first_rank = False
-    is_last_rank = True
-
-
 def _model() -> HunyuanImage3Model:
     model = torch.nn.Module.__new__(HunyuanImage3Model)
     torch.nn.Module.__init__(model)
@@ -104,57 +99,6 @@ def test_hunyuan_loader_skips_pp_missing_embedding_and_norm(checkpoint_name):
     loaded = model.load_weights([(checkpoint_name, torch.ones(2, 2))])
 
     assert loaded == set()
-
-
-def test_hunyuan_forward_call_runs_ragged_final_layer_after_last_pp_stage(monkeypatch):
-    class _FinalModel(torch.nn.Module):
-        def forward(self, **kwargs):
-            assert isinstance(kwargs["intermediate_tensors"], IntermediateTensors)
-            return BaseModelOutputWithPast(last_hidden_state=torch.full((1, 4, 2), 3.0))
-
-    pipeline = torch.nn.Module.__new__(HunyuanImage3Pipeline)
-    torch.nn.Module.__init__(pipeline)
-    pipeline.config = SimpleNamespace(use_return_dict=True)
-    pipeline.hf_config = SimpleNamespace(patch_size=1)
-    pipeline.vllm_config = object()
-    pipeline.model = _FinalModel()
-    final_layer_args: dict[str, object] = {}
-
-    def final_layer(hidden_states, image_mask, timestep, token_h, token_w, first_step, num_special_tokens):
-        final_layer_args.update(
-            hidden_states=hidden_states,
-            token_h=token_h,
-            token_w=token_w,
-            first_step=first_step,
-        )
-        return torch.ones(1, 1, 2, 2)
-
-    pipeline.ragged_final_layer = final_layer
-    monkeypatch.setattr(transformer_module, "get_pp_group", lambda: _FinalPPGroup())
-    monkeypatch.setattr("vllm.forward_context.set_forward_context", lambda *_args, **_kwargs: nullcontext())
-
-    result = HunyuanImage3Pipeline.forward_call(
-        pipeline,
-        input_ids=None,
-        attention_mask=torch.ones(1, 1, 4, 4),
-        position_ids=torch.arange(4).unsqueeze(0),
-        custom_pos_emb=(torch.ones(1, 4, 2), torch.ones(1, 4, 2)),
-        mode="gen_image",
-        first_step=True,
-        images=torch.ones(1, 1, 2, 2),
-        image_mask=torch.tensor([[False, False, True, True]]),
-        timestep=torch.tensor([1.0]),
-        gen_timestep_scatter_index=torch.tensor([[1]]),
-        query_lens=[4],
-        seq_lens=[4],
-        intermediate_tensors=IntermediateTensors({"hidden_states": torch.zeros(1, 4, 2)}),
-    )
-
-    assert result.diffusion_prediction.shape == (1, 1, 2, 2)
-    assert final_layer_args["token_h"] == 2
-    assert final_layer_args["token_w"] == 2
-    assert final_layer_args["first_step"] is True
-    torch.testing.assert_close(final_layer_args["hidden_states"], torch.full((1, 4, 2), 3.0))
 
 
 @pytest.mark.parametrize("missing_prefix_layers", [0, 2])
@@ -253,7 +197,13 @@ def test_forward_call_preserves_single_stage_and_split_stage_outputs(monkeypatch
     pipeline.time_embed = lambda timestep: timestep
     pipeline.patch_embed = lambda images, timestep: (images.flatten(2).transpose(1, 2).expand(-1, -1, 2), 2, 2)
     pipeline.timestep_emb = lambda timestep: torch.ones(1, 1, 2)
-    pipeline.ragged_final_layer = lambda hidden, *args: hidden
+    final_layer_args: dict[str, object] = {}
+
+    def _capture_final_layer(hidden, image_mask, timestep, token_h, token_w, first_step_flag, num_special_tokens):
+        final_layer_args.update(hidden=hidden, token_h=token_h, token_w=token_w, first_step=first_step_flag)
+        return hidden
+
+    pipeline.ragged_final_layer = _capture_final_layer
     monkeypatch.setattr("vllm.forward_context.set_forward_context", lambda *args, **kwargs: nullcontext())
     token_count = 4 if first_step else 5
     kwargs = dict(
@@ -275,10 +225,14 @@ def test_forward_call_preserves_single_stage_and_split_stage_outputs(monkeypatch
     pipeline.model.last_stage = False
     intermediate = pipeline.forward_call(**kwargs)
     assert isinstance(intermediate, IntermediateTensors)
+    final_layer_args.clear()
     pipeline.model.last_stage = True
     result = pipeline.forward_call(**kwargs, intermediate_tensors=intermediate)
 
     torch.testing.assert_close(result.diffusion_prediction, expected, rtol=0, atol=0)
+    assert final_layer_args["token_h"] == 2 and final_layer_args["token_w"] == 2
+    assert final_layer_args["first_step"] is first_step
+    torch.testing.assert_close(final_layer_args["hidden"], expected, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("pp_size", [1, 2])

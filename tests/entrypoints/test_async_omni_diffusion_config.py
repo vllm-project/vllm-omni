@@ -821,71 +821,45 @@ def test_serve_cli_rejects_invalid_request_batch_max_wait_ms(bad_wait: str):
         )
 
 
-def test_serve_cli_propagates_max_concurrent_batches() -> None:
-    """Ensure --max-concurrent-batches flows from serve CLI through stage config to OmniDiffusionConfig."""
+def _serve_parser() -> TrackingArgumentParser:
+    parser = TrackingArgumentParser()
+    subparsers = parser.add_subparsers(dest="command")
+    OmniServeCommand().subparser_init(subparsers)
+    return parser
+
+
+@pytest.mark.parametrize(
+    ("extra_cli", "expected_arg", "expected_cap"),
+    [
+        (["--step-execution", "--max-concurrent-batches", "4"], 4, 4),
+        ([], None, 2),
+    ],
+)
+def test_serve_cli_max_concurrent_batches_propagation_and_default(extra_cli, expected_arg, expected_cap) -> None:
+    """Ensure --max-concurrent-batches propagates when set and defaults to pipeline_parallel_size when omitted."""
     from vllm_omni.config.omni_config import StageExecutionType, _stage_cli_overrides
 
-    parser = TrackingArgumentParser()
-    subparsers = parser.add_subparsers(dest="command")
-    OmniServeCommand().subparser_init(subparsers)
-
-    args = parser.parse_args(
-        [
-            "serve",
-            "Qwen/Qwen-Image",
-            "--omni",
-            "--step-execution",
-            "--pipeline-parallel-size",
-            "2",
-            "--max-concurrent-batches",
-            "4",
-        ]
+    args = _serve_parser().parse_args(
+        ["serve", "Qwen/Qwen-Image", "--omni", "--pipeline-parallel-size", "2", *extra_cli]
     )
-
-    explicit_kwargs = args.get_explicit_kwargs_dict()
-    stage_overrides = _stage_cli_overrides(0, explicit_kwargs, execution_type=StageExecutionType.DIFFUSION)
-    stage_cfg = StageConfigFactory.create_default_diffusion(explicit_kwargs)[0]
-    od_config = _terminal_config(stage_cfg)
-
-    assert args.max_concurrent_batches == 4
-    assert stage_overrides["max_concurrent_batches"] == 4
-    assert stage_cfg["engine_args"]["max_concurrent_batches"] == 4
-    assert od_config.max_concurrent_batches == 4
-
-
-def test_serve_cli_unset_max_concurrent_batches_defaults_to_pp_size() -> None:
-    """Omitting --max-concurrent-batches leaves explicit kwargs unset and defaults to pipeline_parallel_size."""
-    parser = TrackingArgumentParser()
-    subparsers = parser.add_subparsers(dest="command")
-    OmniServeCommand().subparser_init(subparsers)
-
-    args = parser.parse_args(["serve", "Qwen/Qwen-Image", "--omni", "--pipeline-parallel-size", "2"])
-
     explicit_kwargs = args.get_explicit_kwargs_dict()
     stage_cfg = StageConfigFactory.create_default_diffusion(explicit_kwargs)[0]
     od_config = _terminal_config(stage_cfg)
 
-    assert args.max_concurrent_batches is None
-    assert "max_concurrent_batches" not in explicit_kwargs
-    assert od_config.max_concurrent_batches == 2
+    assert args.max_concurrent_batches == expected_arg
+    assert od_config.max_concurrent_batches == expected_cap
+    if expected_arg is None:
+        assert "max_concurrent_batches" not in explicit_kwargs
+    else:
+        stage_overrides = _stage_cli_overrides(0, explicit_kwargs, execution_type=StageExecutionType.DIFFUSION)
+        assert stage_overrides["max_concurrent_batches"] == expected_arg
+        assert stage_cfg["engine_args"]["max_concurrent_batches"] == expected_arg
 
 
 @pytest.mark.parametrize("bad_cap", ["0", "-1", "abc"])
 def test_serve_cli_rejects_invalid_max_concurrent_batches(bad_cap: str) -> None:
-    parser = TrackingArgumentParser()
-    subparsers = parser.add_subparsers(dest="command")
-    OmniServeCommand().subparser_init(subparsers)
-
     with pytest.raises(SystemExit):
-        parser.parse_args(
-            [
-                "serve",
-                "Qwen/Qwen-Image",
-                "--omni",
-                "--max-concurrent-batches",
-                bad_cap,
-            ]
-        )
+        _serve_parser().parse_args(["serve", "Qwen/Qwen-Image", "--omni", "--max-concurrent-batches", bad_cap])
 
 
 def test_stage_yaml_and_projection_validate_max_concurrent_batches(tmp_path) -> None:
