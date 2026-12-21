@@ -8,7 +8,7 @@ import os
 import random
 import warnings
 from collections.abc import Callable, Iterator, Mapping
-from dataclasses import dataclass, field, fields
+from dataclasses import asdict, dataclass, field, fields
 from enum import Enum
 from typing import TYPE_CHECKING, Any
 
@@ -27,6 +27,7 @@ from vllm.model_executor.layers.quantization.base_config import (
 )
 from vllm.transformers_utils.repo_utils import get_model_path
 
+from vllm_omni.diffusion.attention.backends.sla_attention.config import SLASpec
 from vllm_omni.diffusion.attention.backends.trtllm_calibration import (
     collect_calibration_specs,
     propagate_skip_softmax_calibration,
@@ -55,6 +56,7 @@ from vllm_omni.quantization import build_quant_config
 if TYPE_CHECKING:
     from vllm.config import KVTransferConfig, ProfilerConfig
 
+    from vllm_omni.distributed.weight_sharing.session import SharedWeightGroupConfig
     from vllm_omni.experimental.ar_diffusion.tick_protocol import ARDiffusionTickRequest
 
 # Import after TYPE_CHECKING to avoid circular imports at runtime
@@ -80,13 +82,13 @@ HSDP_DATA_PARALLEL_DEFAULT_BATCH_WAIT_MS = 500.0
 
 def uses_rank_local_dp_concurrency(od_config: object) -> bool:
     """Whether sharded weights serve different requests on each rank."""
-    from vllm_omni.diffusion.offloader.config import any_selected_component_uses_allgather
+    from vllm_omni.diffusion.weight_management.startup import execution_offload_facts
 
     parallel_config = getattr(od_config, "parallel_config", None)
     if (getattr(parallel_config, "data_parallel_size", 1) or 1) <= 1:
         return False
     return bool(
-        getattr(parallel_config, "hsdp_data_parallel", False) or any_selected_component_uses_allgather(od_config)
+        getattr(parallel_config, "hsdp_data_parallel", False) or execution_offload_facts(od_config).weight_collectives
     )
 
 
@@ -106,6 +108,66 @@ def _move_diffusion_alias(
         stacklevel=3,
     )
     normalized[canonical_name] = legacy_value
+
+
+_UNIFIED_UNSUPPORTED_FLAGS = (
+    "enable_cpu_offload",
+    "enable_submodule_offload",
+    "enable_prompt_embed_cache",
+    "enable_layerwise_offload",
+    "enable_distributed_layerwise_offload",
+)
+
+
+def _as_bool(value: object) -> bool:
+    if isinstance(value, str):
+        lowered = value.strip().lower()
+        if lowered in ("0", "false", "no", "off", "n", "f", ""):
+            return False
+        if lowered in ("1", "true", "yes", "on", "y", "t"):
+            return True
+    return bool(value)
+
+
+def validate_weight_backend(config: object) -> str:
+    """Validate the selector and temporary unified admission limits (RFC 01-2)."""
+    from vllm_omni.diffusion.weight_management.errors import ConfigError
+    from vllm_omni.diffusion.weight_management.startup import WeightStack, parse_weight_stack
+
+    values = config if isinstance(config, Mapping) else vars(config)
+    stack = parse_weight_stack(values.get("weight_backend"))
+    if stack is WeightStack.UNIFIED:
+        unsupported = [name for name in _UNIFIED_UNSUPPORTED_FLAGS if _as_bool(values.get(name, False))]
+        additional = values.get("additional_config")
+        if isinstance(additional, Mapping) and additional.get("minimax_h3_file_backed_offload"):
+            unsupported.append("minimax_h3_file_backed_offload")
+        if values.get("diffusion_offload_config", None) is not None:
+            unsupported.append("diffusion_offload_config")
+        limit = values.get("dlo_host_registration_limit_gib", 0)
+        if limit is not None:
+            try:
+                if float(limit) > 0:
+                    unsupported.append("dlo_host_registration_limit_gib")
+            except (TypeError, ValueError) as exc:
+                raise ConfigError(
+                    f"dlo_host_registration_limit_gib must be a number, got {limit!r}",
+                    fix="use --weight-backend legacy",
+                ) from exc
+        if values.get("host_weight_runtime_mode", "disabled") != "disabled":
+            unsupported.append("host_weight_runtime_mode")
+        if values.get("host_weight_runtime_root", None) is not None:
+            unsupported.append("host_weight_runtime_root")
+        unsupported.extend(
+            name
+            for name in ("OMNI_DIFFUSION_PROMPT_EMBED_CACHE", "OMNI_DIFFUSION_PROMPT_EMBED_CACHE_SIZE")
+            if name in os.environ
+        )
+        if unsupported:
+            raise ConfigError(
+                f"unified does not yet support {', '.join(unsupported)}",
+                fix="use --weight-backend legacy",
+            )
+    return stack.value
 
 
 def normalize_omni_diffusion_kwargs(
@@ -389,9 +451,12 @@ class DiffusionParallelConfig:
       convolutions.
     - "spatial_shard_width": Same as "spatial_shard_height" but sharded along width.
 
-    The "spatial_shard_*" modes are decode-only and currently require
-    ``vae_patch_parallel_size`` to match the DiT group size; otherwise the VAE
-    falls back to tile-parallel decode at runtime.
+    The "spatial_shard_*" modes are decode-only. Wan requires
+    ``vae_patch_parallel_size`` to match the DiT group size; a mismatch uses
+    its tile-parallel fallback for non-streaming decode above the tile threshold.
+    Qwen-Image VAEs (including Ming-Image) require the size to match the VAE
+    executor process-group size and raise ValueError on mismatch, without
+    falling back to tile decode.
     """
 
     use_hsdp: bool = False
@@ -1103,6 +1168,7 @@ class OmniDiffusionConfig:
     lora_scale: float | list[float] = 1.0
     lora_backend: LoRABackend = LoRABackend.PEFT  # available choices: ["peft", "distill"]
     lora_application: str = "runtime"
+    enable_moe_lora: bool = False
     max_cpu_loras: int | None = None
 
     output_type: str = "pil"
@@ -1216,7 +1282,8 @@ class OmniDiffusionConfig:
     enable_broadcast_weight_load: bool = False
     num_weight_load_threads: int = 4
 
-    # Shard meta parameters before reading rank-local HF safetensors slices.
+    weight_backend: str = "legacy"
+    # Read rank-local checkpoint slices into sharded storage.
     hsdp_weight_load_strategy: str = "full"
 
     # Enable sleep mode
@@ -1380,6 +1447,7 @@ class OmniDiffusionConfig:
 
     # Supplementary model specific parameters
     extras: dict[str, Any] = field(default_factory=dict)
+    weight_sharing: "SharedWeightGroupConfig | None" = field(default=None, init=False, repr=False, compare=False)
 
     @property
     def is_moe(self) -> bool:
@@ -1449,6 +1517,10 @@ class OmniDiffusionConfig:
         )
 
     def __post_init__(self):
+        self.weight_backend = validate_weight_backend(self)
+        if self.weight_backend == "unified":
+            for name in _UNIFIED_UNSUPPORTED_FLAGS:
+                setattr(self, name, False)
         from vllm_omni.diffusion.kv_offload_config import parse_reference_kv_config, validate_kv_isolate
 
         if type(self.dlo_chunk_size_mb) is not int or self.dlo_chunk_size_mb <= 0:
@@ -1462,8 +1534,10 @@ class OmniDiffusionConfig:
                 f"hsdp_weight_load_strategy must be 'full' or 'pre_sharded', got {self.hsdp_weight_load_strategy!r}"
             )
         from vllm_omni.diffusion.offloader.config import (
+            DIT_COMPONENT,
             OffloadStrategy,
             materialize_legacy_offload_flags,
+            resolve_offload,
         )
 
         self.stage_input_payload_keys = tuple(self.stage_input_payload_keys)
@@ -1617,7 +1691,12 @@ class OmniDiffusionConfig:
             )
         # Resolve offload only after DP/SP normalization so cached policy
         # validation observes the actual execution topology.
-        offload_strategy = materialize_legacy_offload_flags(self)
+        from vllm_omni.diffusion.weight_management.startup import is_unified
+
+        offload_strategy = OffloadStrategy.NONE if is_unified(self) else materialize_legacy_offload_flags(self)
+        # Match vLLM's config flow: parse entrypoint shorthands before the
+        # config object is built, and keep a single runtime truth source.
+        self.diffusion_attention_config = build_attention_config(self.diffusion_attention_config)
         # Parsed before the 'full' check, which needs the normalized value: a schedule without
         # profiles parses to None.
         self.diffusion_attention_schedule = parse_attention_schedule_config(self.diffusion_attention_schedule)
@@ -1627,7 +1706,11 @@ class OmniDiffusionConfig:
             assert self.parallel_config.sequence_parallel_size is not None
             if self.parallel_config.use_hsdp:
                 incompatible_features.append("HSDP")
-            if self.parallel_config.sequence_parallel_size > 1:
+            ring_recipe = (
+                self.diffusion_attention_config.strategy is not None
+                and self.parallel_config.ring_degree == self.parallel_config.sequence_parallel_size
+            )
+            if self.parallel_config.sequence_parallel_size > 1 and not ring_recipe:
                 incompatible_features.append("sequence parallelism")
             if offload_strategy is not OffloadStrategy.NONE:
                 incompatible_features.append(
@@ -1703,9 +1786,6 @@ class OmniDiffusionConfig:
                     f"got {type(self.quantization_config)!r}"
                 )
 
-        # Match vLLM's config flow: parse entrypoint shorthands before the
-        # config object is built, and keep a single runtime truth source.
-        self.diffusion_attention_config = build_attention_config(self.diffusion_attention_config)
         if self.diffusion_attention_schedule is not None:
             configs = {"baseline": self.diffusion_attention_config}
             configs.update(
@@ -1740,8 +1820,8 @@ class OmniDiffusionConfig:
         self.diffusion_kv_cache_skip_step_indices = parse_kv_cache_skip_selector(self.diffusion_kv_cache_skip_steps)
         self.diffusion_kv_cache_skip_layer_indices = parse_kv_cache_skip_selector(self.diffusion_kv_cache_skip_layers)
 
-        if self.lora_application not in ("runtime", "merged"):
-            raise ValueError("lora_application must be 'runtime' or 'merged'")
+        if self.lora_application not in ("runtime", "merged", "startup-merge"):
+            raise ValueError("lora_application must be runtime, merged, or startup-merge")
         if self.lora_application == "merged":
             if self.lora_backend != LoRABackend.PEFT:
                 raise ValueError("Merged LoRA requires lora_backend='peft'")
@@ -1758,6 +1838,31 @@ class OmniDiffusionConfig:
                 raise ValueError("Merged LoRA weight updates require backend='omni_lora_ipc'")
         elif self.weight_transfer_config is not None and self.weight_transfer_config.get("backend") == "omni_lora_ipc":
             raise ValueError("omni_lora_ipc requires lora_application='merged'")
+        if self.lora_application == "startup-merge":
+            if self.lora_backend != LoRABackend.PEFT:
+                raise ValueError("startup-merge requires lora_backend='peft'")
+            if isinstance(self.lora_path, list) and len(self.lora_path) == 1:
+                self.lora_path = self.lora_path[0]
+            if not isinstance(self.lora_path, str) or not self.lora_path:
+                raise ValueError("startup-merge requires exactly one startup lora_path")
+            if isinstance(self.lora_scale, list) and len(self.lora_scale) == 1:
+                self.lora_scale = self.lora_scale[0]
+            if isinstance(self.lora_scale, list) or not math.isfinite(self.lora_scale):
+                raise ValueError("startup-merge requires one finite lora_scale")
+            if self.parallel_config.use_hsdp or self.enable_sleep_mode:
+                raise ValueError("startup-merge does not support HSDP or sleep mode")
+            if offload_strategy in (
+                OffloadStrategy.MODEL_LEVEL,
+                OffloadStrategy.LAYER_WISE,
+                OffloadStrategy.SUBMODULE,
+            ) and resolve_offload(self).offloads(DIT_COMPONENT):
+                raise ValueError("startup-merge only supports distributed layerwise offload (DLO) for the DiT")
+            if offload_strategy is OffloadStrategy.DISTRIBUTED_LAYER_WISE and (
+                self.step_execution or self.streaming_output
+            ):
+                raise ValueError("startup-merge with DLO requires request-mode generation")
+            if self.weight_transfer_config is not None or self.host_weight_runtime_mode != "disabled":
+                raise ValueError("startup-merge does not support weight transfer or host weight artifacts")
         if self.max_cpu_loras is None:
             self.max_cpu_loras = 1
         elif self.max_cpu_loras < 1:
@@ -1916,9 +2021,9 @@ class OmniDiffusionConfig:
     def enrich_config(self) -> None:
         """Load model metadata from HuggingFace and populate config fields.
 
-        Diffusers-style models expose a pipeline index with ``_class_name``.
-        Non-diffusers models (e.g. Bagel, NextStep) only have ``config.json``,
-        so we fall back to reading that and mapping model_type manually.
+        Diffusers models expose a pipeline index with ``_class_name``. Native
+        checkpoints can resolve their pipeline from their layout. Other models
+        fall back to their root ``config.json``.
         """
         from vllm.transformers_utils.config import get_hf_file_to_dict
 
@@ -1998,13 +2103,22 @@ class OmniDiffusionConfig:
                     "that require additional inputs."
                 )
             else:
-                cfg = get_hf_file_to_dict("config.json", self.model, revision=self.revision)
                 native_model_class = resolve_native_diffusion_model_class(self.model)
                 if native_model_class is not None:
-                    self.model_class_name = native_model_class
-                    self.set_tf_model_config(TransformerConfig())
+                    if self.model_class_name is None:
+                        self.model_class_name = native_model_class
+                    config_path = get_diffusion_model_metadata(self.model_class_name).native_transformer_config_path
+                    if config_path is not None:
+                        transformer_config = get_hf_file_to_dict(config_path, self.model, revision=self.revision)
+                        if transformer_config is None:
+                            raise ValueError(f"{self.model_class_name} requires {config_path}")
+                        self.set_tf_model_config(TransformerConfig.from_dict(transformer_config))
+                    elif self.model_class_name == native_model_class or not self._load_component_transformer_config():
+                        self.set_tf_model_config(TransformerConfig())
                     self.update_multimodal_support()
                     return
+
+                cfg = get_hf_file_to_dict("config.json", self.model, revision=self.revision)
                 if cfg is None:
                     # Lance ships its top-level config.json one directory above
                     # the per-checkpoint subfolders (``Lance_3B/`` or
@@ -2171,7 +2285,7 @@ class OmniDiffusionConfig:
 
     @classmethod
     def normalize_init_kwargs(cls, raw_kwargs: Mapping[str, Any]) -> dict[str, Any]:
-        valid_fields = frozenset(f.name for f in fields(cls))
+        valid_fields = frozenset(f.name for f in fields(cls) if f.init)
         config_kwargs = normalize_omni_diffusion_kwargs(raw_kwargs)
         validate_omni_diffusion_kwargs(config_kwargs, valid_fields)
         # Remaining ``None`` values mean "unset" at the CLI/deploy boundary.
@@ -2255,7 +2369,7 @@ class DiffusionOutput:
     # Streaming info (the defaults should make sense for non-streaming mode)
     finished: bool = True
     chunk_index: int = 0
-    total_chunks: int = 1
+    total_chunks: int | None = 1
     started_event_ids: list[str] = field(default_factory=list)
     active_event_ids: list[str] = field(default_factory=list)
     completed_event_ids: list[str] = field(default_factory=list)
@@ -2662,6 +2776,7 @@ class BlockSparseSpec:
     sparse_type: str = "rf_v2"
     bsa_backend: str | None = None
     parallel: dict | None = None
+    image_sparsity: float = 0.0
 
     def __post_init__(self) -> None:
         if self.sparse_type not in ("rf_v2", "rf_v3"):
@@ -2669,6 +2784,7 @@ class BlockSparseSpec:
         if self.parallel is not None:
             MindIEParallelConfig(**self.parallel)
         self.sparsity = _in_range(self.sparsity, "block_sparse.sparsity", 0.0, 1.0) or 0.0
+        self.image_sparsity = _in_range(self.image_sparsity, "block_sparse.image_sparsity", 0.0, 1.0) or 0.0
         if self.start_step < 0:
             raise ValueError(f"block_sparse.start_step must be >= 0; got {self.start_step!r}.")
         if self.end_step < 0:
@@ -2697,6 +2813,7 @@ class AttentionSpec:
     fastvideo_vsa_precision: str = "bf16"
     sparge: SpargeAttnSpec | None = None
     block_sparse: BlockSparseSpec | None = None
+    sla: SLASpec | None = None
     skip_calibration: dict | None = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
@@ -2706,6 +2823,11 @@ class AttentionSpec:
         self.quant = self._coerce(self.quant, AttnQuantSpec, "quant")
         self.sparge = self._coerce(self.sparge, SpargeAttnSpec, "sparge")
         self.block_sparse = self._coerce(self.block_sparse, BlockSparseSpec, "block_sparse")
+        self.sla = self._coerce(self.sla, SLASpec, "sla")
+        if self.backend.upper() == "SLA_ATTN":
+            self.sla = self.sla or SLASpec()
+        elif self.sla is not None:
+            raise ValueError("sla options require the SLA_ATTN backend.")
         if self.skip_softmax is not None and self.backend.upper() != "TRTLLM_ATTN":
             raise ValueError(
                 f"skip_softmax is only supported by the TRTLLM_ATTN backend, but backend={self.backend!r}. "
@@ -2777,6 +2899,8 @@ class AttentionSpec:
     def backend_kwargs(self) -> dict[str, Any] | None:
         """Serialize typed backend config into the kwargs dict the backend impl consumes."""
         kw: dict[str, Any] = {}
+        if self.sla is not None:
+            kw["sla"] = asdict(self.sla)
         if self.backend.upper() == "FASTVIDEO_VSA" and self.fastvideo_vsa_provider != "auto":
             kw["provider"] = self.fastvideo_vsa_provider
         if self.fastvideo_vsa_precision != "bf16":
@@ -2820,6 +2944,8 @@ class AttentionSpec:
         if self.block_sparse is not None:
             bs = self.block_sparse
             kw["sparsity"] = bs.sparsity
+            if bs.image_sparsity:
+                kw["image_sparsity"] = bs.image_sparsity
             kw["start_step"] = bs.start_step
             kw["end_step"] = bs.end_step
             kw["precision"] = bs.precision
@@ -2927,6 +3053,7 @@ class AttentionConfig:
     layouts: dict[str, Any] | None = None
     schedule: dict[str, Any] | None = None
     small_request: dict[str, Any] | None = None
+    additional_schedules: dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         active = any(value is not None for value in (self.layout, self.layouts, self.schedule))
@@ -2955,8 +3082,10 @@ class AttentionConfig:
             from vllm_omni.diffusion.attention.strategy import AttentionStrategy
 
             self.strategy = AttentionStrategy(
-                self.presets, self.layout, self.layouts, self.schedule, self.small_request
+                self.presets, self.layout, self.layouts, self.schedule, self.small_request, self.additional_schedules
             )
+        elif self.additional_schedules:
+            raise ValueError("Named schedules require an active attention strategy")
         elif self.small_request is not None:
             raise ValueError("small_request requires an active strategy with layouts and a schedule")
 
@@ -3014,6 +3143,7 @@ class AttentionConfig:
             "fastvideo_vsa_precision",
             "sparge",
             "block_sparse",
+            "sla",
             "name",
             "config",
         }
@@ -3315,6 +3445,7 @@ class CuMemTag(str, Enum):
     """Tags representing specific CuMem allocations for sleep/wake state tracking."""
 
     WEIGHTS = "weights"
+    WEIGHT_SLOTS = "weight_slots"
     KV_CACHE = "kv_cache"
 
 

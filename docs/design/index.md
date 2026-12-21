@@ -50,6 +50,7 @@ implementation contract; it is not, by itself, a general support claim.
 ### Quantization
 
 - [Quantization](feature/quantization.md)
+- [MiniMax-H3 QAT and SLA Inference](feature/minimax_h3_qat_sla.md)
 
 ### Diffusion acceleration
 
@@ -76,6 +77,7 @@ The design contracts separate selection mechanics from backend algorithms:
 
 - [Attention Backend Selection](feature/attention_backend_selection.md)
 - [Attention Execution Contract PoC](feature/attention_execution_contract_poc.md)
+- [MiniMax H3 Attention Strategies](feature/minimax_h3_attention_strategies.md)
 - [Skip-Softmax](feature/skip_softmax.md)
 
 #### CPU offloading
@@ -112,6 +114,7 @@ The design contracts separate selection mechanics from backend algorithms:
     - [Continuous Batching](module/diffusion/continuous_batching.md)
     - [Parallelism](module/diffusion/parallelism.md)
     - [Offloader](module/diffusion/offloader.md)
+    - [Weight Management](module/diffusion/weight_management.md)
 - [Execution Platforms](module/execution_platforms.md)
 - [Cache Management](module/cache_management.md)
 - [Host Weight Runtime](module/host_weight_runtime.md)

@@ -1,5 +1,4 @@
 # Qwen3-Omni-MoE default deploy with streaming codec tuning.
-# Two-GPU placement: stage 0 on cuda:0, stages 1+2 on cuda:1.
 #
 #   The Thinker prefix cache is on for CUDA (stage 0). Other platforms, the
 #   duplex and H200 profiles, and the Talker and Code2Wav stages keep it off.
@@ -62,6 +61,10 @@ stages:
     max_num_batched_tokens: 32768
     max_num_seqs: 64
     gpu_memory_utilization: 0.6
+    compilation_config:
+      default: null
+      cuda:
+        prefill_cudagraph_capture_token_sizes: [1, 2, 4, 8, 16, 24, 32, 40, 48, 56, 64, 72, 80, 88, 96, 104, 112, 120, 128, 144, 160, 176, 192, 208, 224]
     moe_backend: triton
     trust_remote_code: true
     enable_prefix_caching: false
@@ -87,13 +90,17 @@ stages:
   - stage_id: 2
     max_num_batched_tokens: 65536
     max_num_seqs: 64
-    gpu_memory_utilization: 0.1
+    gpu_memory_utilization:
+      default: 0.10
+      cuda: 0.06
     enforce_eager: false
     trust_remote_code: true
     enable_prefix_caching: false
     enable_chunked_prefill: false
     async_scheduling: false
-    devices: "1"
+    devices:
+      default: "1"
+      cuda: "0"
     input_connectors:
       from_stage_1: connector_of_shared_memory
     default_sampling_params:
@@ -120,14 +127,26 @@ platforms:
           code_predictor_fused_seeded_uniforms: true
           codec_cudnn_benchmark: true
           codec_time_major_conv: true
-          codec_state_slots: 32
+          codec_state_slots: 64
+          atomic_chunk_shm: true
+          talker_compact_frames: true
+          inline_short_text: true
           talker_text_projection_cache: true
           talker_text_projection_verify_hits: 64
     stages:
       - stage_id: 0
         block_size: 16
+        env:
+          PYTORCH_CUDA_ALLOC_CONF: "expandable_segments:True"
         compilation_config:
           custom_ops: ["+rotary_embedding"]
+          prefill_cudagraph_capture_token_sizes: [1, 2, 4, 8, 16, 24, 32, 40, 48, 56, 64, 72, 80, 88, 96, 104, 112, 120, 128, 144, 160, 176, 192, 224, 256, 288, 320, 384, 448, 512, 640, 768, 896, 1024]
+      - stage_id: 1
+        env:
+          PYTORCH_CUDA_ALLOC_CONF: "expandable_segments:True"
+      - stage_id: 2
+        env:
+          PYTORCH_CUDA_ALLOC_CONF: "expandable_segments:True"
 
   # The supported Qwen3-Omni ModelOpt checkpoint quantizes the thinker only. Clear the
   # checkpoint-level metadata for the BF16 audio stages on the verified MUSA
@@ -155,6 +174,8 @@ platforms:
         gpu_memory_utilization: 0.6
         tensor_parallel_size: 2
         max_num_batched_tokens: 8192
+        env:
+          HCCL_OP_EXPANSION_MODE: AIV
         compilation_config:
           cudagraph_mode: PIECEWISE   # Qwen3-Omni not FULL-cudagraph-safe on NPU
         devices: "0,1"
