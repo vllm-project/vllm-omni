@@ -568,7 +568,8 @@ curl -s http://localhost:8091/v1/videos \
   exists, so a job that fails, is cancelled or is deleted leaves no `.pt`, even
   when rank 0 finishes writing it later. `DELETE` removes the `.pt` and its
   marker; if a file cannot be removed it returns 500, and repeating the
-  `DELETE` finishes the removal. For an id the server no
+  `DELETE` finishes the removal. If storage expiration cannot remove them,
+  the job stays `failed` until a `DELETE` does. For an id the server no
   longer holds, such as one from before a restart, it removes them only when
   `<id>.done` exists and returns 404 otherwise. After a restart, an id is
   accepted as `continue_from` only when both files exist. The API server and

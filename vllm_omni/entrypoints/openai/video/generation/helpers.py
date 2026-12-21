@@ -709,6 +709,10 @@ def _discard_latent_source(handler: OmniOpenAIServingVideo | None, video_id: str
         _forget_latent_source(handler, video_id)
     except (OSError, ValueError) as exc:
         logger.warning("Could not remove the persisted latents of video %s: %s", video_id, exc)
+        with suppress(OSError, ValueError):
+            done = persisted_clip_path(_latent_directory(handler), video_id, LATENT_SOURCE_DONE)
+            if done is not None:
+                done.unlink(missing_ok=True)
         return False
     return True
 
@@ -731,9 +735,17 @@ def _video_expiry(handler: OmniOpenAIServingVideo | None) -> Callable[[list[str]
         return VIDEO_STORE.remove_many
 
     async def expire(video_ids: list[str]) -> None:
+        expired = []
         for video_id in video_ids:
-            await _on_latent_files(_discard_latent_source, handler, video_id)
-        await VIDEO_STORE.remove_many(video_ids)
+            if await _on_latent_files(_discard_latent_source, handler, video_id):
+                expired.append(video_id)
+                continue
+            error = VideoError(
+                code=HTTPStatus.INTERNAL_SERVER_ERROR.value,
+                message="This video expired, but its persisted latents could not be removed. Delete it to retry.",
+            )
+            await VIDEO_STORE.update_fields(video_id, {"status": VideoGenerationStatus.FAILED, "error": error})
+        await VIDEO_STORE.remove_many(expired)
 
     return expire
 
