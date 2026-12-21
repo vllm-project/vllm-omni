@@ -55,6 +55,11 @@ from vllm_omni.diffusion.model_loader.host_weight_plan import (
     build_checkpoint_mmap_plan,
     has_online_quantization,
 )
+from vllm_omni.diffusion.model_loader.shm_safetensors import (
+    is_shm_ring_weight_load_enabled,
+    resolve_shared_shm_source_flags,
+    shm_ring_safetensors_weights_iterator,
+)
 from vllm_omni.diffusion.model_loader.weight_reload import prepare_model_for_weight_reload
 from vllm_omni.diffusion.models.diffusers_adapter.pipeline_diffusers_adapter import DiffusersAdapterPipeline
 from vllm_omni.diffusion.offloader.component_utils import encoder_component_type
@@ -489,18 +494,35 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
         self,
         source: "ComponentSource",
         model: nn.Module | None = None,
+        *,
+        use_distributed_shm: bool | None = None,
     ) -> Generator[tuple[str, torch.Tensor], None, None]:
         """Get an iterator for the model weights based on the load format."""
         hf_folder, hf_weights_files, use_safetensors = self.prepare_source(source)
         source._prepared_weights = None
         self._notify_weight_source_resolved(model, source.prefix, hf_folder, hf_weights_files)
-        use_multithread = (
+        use_shm_ring = (
             use_safetensors
+            and is_shm_ring_weight_load_enabled()
+            and self.load_config.safetensors_load_strategy != "torchao"
+        )
+        use_multithread = (
+            not use_shm_ring
+            and use_safetensors
             and source.weight_name_patterns is None
             and self.od_config.enable_multithread_weight_load
             and self.load_config.safetensors_load_strategy != "torchao"
         )
-        if use_multithread:
+        if use_shm_ring:
+            num_threads = max(1, int(getattr(self.od_config, "num_weight_load_threads", 4)))
+            sorted_hf_weights_files = sorted(hf_weights_files, key=_natural_sort_key)
+            weights_iterator = shm_ring_safetensors_weights_iterator(
+                sorted_hf_weights_files,
+                max_workers=num_threads,
+                weight_name_patterns=source.weight_name_patterns,
+                use_distributed_shm=bool(use_distributed_shm),
+            )
+        elif use_multithread:
             num_threads = self.od_config.num_weight_load_threads
             # Keep deterministic shard order before passing to vLLM helper.
             sorted_hf_weights_files = sorted(hf_weights_files, key=_natural_sort_key)
@@ -579,8 +601,20 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
     ) -> Generator[tuple[str, torch.Tensor], None, None]:
         if sources is None:
             sources = self._get_weight_sources(model)
-        for source in sources:
-            yield from self._get_weights_iterator(source, model=model)
+        shared_flags: list[bool] | None = None
+        if (
+            is_shm_ring_weight_load_enabled()
+            and torch.distributed.is_available()
+            and torch.distributed.is_initialized()
+            and torch.distributed.get_world_size() > 1
+            and not bool(getattr(self.od_config, "enable_broadcast_weight_load", False))
+        ):
+            shared_flags = resolve_shared_shm_source_flags(sources)
+        for idx, source in enumerate(sources):
+            if shared_flags is not None:
+                yield from self._get_weights_iterator(source, model=model, use_distributed_shm=shared_flags[idx])
+            else:
+                yield from self._get_weights_iterator(source, model=model)
 
     @staticmethod
     def _stream_online_quant_weights_to_cpu(
