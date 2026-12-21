@@ -165,7 +165,6 @@ def test_packed_metadata_is_rejected(fake_ark):
 
 @pytest.mark.parametrize("q_heads,kv_heads,expected", [(8, 8, True), (40, 8, True), (8, 40, False), (8, 3, False)])
 def test_cross_head_geometry(q_heads, kv_heads, expected, xpu_platform):
-    # XPU keeps grouped-query support; the CUDA case is covered separately below.
     assert SpargeAttentionBackend.supports_cross_head_geometry(q_heads, kv_heads) is expected
 
 
@@ -288,9 +287,6 @@ def test_cuda_packed_padding_is_sliced_before_the_kernel(fake_spas_cuda):
 
 
 def test_cuda_short_query_uses_dense_and_skips_the_sparse_kernel(fake_spas_cuda):
-    # The kernel needs >=128 query rows, and zero-padding a shorter query would
-    # put pad rows into the first meansim tile and change block selection for
-    # the real rows. Short calls must not enter the sparse kernel at all.
     impl = SpargeAttentionImpl(4, 128, 0.125)
     query = torch.randn(1, 64, 4, 128, dtype=torch.float16)
     key = torch.randn(1, 160, 4, 128, dtype=torch.float16)
@@ -307,8 +303,6 @@ def test_cuda_short_query_uses_dense_and_skips_the_sparse_kernel(fake_spas_cuda)
 
 
 def test_cuda_raw_cu_seqlens_without_packed_padding_is_rejected(fake_spas_cuda):
-    # max_seqlen_* is per document, not a prefix of the packed tensor: slicing it
-    # as one prefix would drop later documents or keep padding.
     impl = SpargeAttentionImpl(4, 128, 0.125)
     query = torch.randn(1, 300, 4, 128, dtype=torch.float16)
     metadata = AttentionMetadata(
@@ -336,7 +330,6 @@ def test_cuda_raw_cu_seqlens_execution_path_is_unsupported():
 
 
 def test_cuda_short_kv_matches_the_kernel_contract(fake_spas_cuda):
-    # SpargeAttn only asserts on the query length; short text K/V is legal.
     impl = SpargeAttentionImpl(4, 128, 0.125)
     query = torch.randn(1, 256, 4, 128, dtype=torch.float16)
     key = torch.randn(1, 96, 4, 128, dtype=torch.float16)
@@ -467,7 +460,6 @@ def test_cuda_sm80_arch_skips_the_sm90_entry_point_check(monkeypatch, fake_spas_
 
 
 def test_cuda_ignores_xpu_tiling_knobs(cuda_platform):
-    # XPU-only knobs must not be validated on CUDA; the CUDA kernel owns its tiling.
     impl = SpargeAttentionImpl(
         8,
         128,
@@ -502,9 +494,6 @@ def test_cuda_padding_mask_mode_is_not_advertised():
 
 
 def test_cuda_short_query_compiles_fullgraph(cuda_platform):
-    # The short-query path must stay traceable: the resolver advertises it as
-    # CompilationMode.TRACEABLE, so a fullgraph compile may not hit a graph break
-    # on the informational log line.
     impl = SpargeAttentionImpl(4, 128, 0.125)
     query = torch.randn(1, 16, 4, 128, dtype=torch.bfloat16)
     expected = impl.forward_cuda(query, query, query)
@@ -539,9 +528,6 @@ def test_cuda_mismatched_dtypes_are_rejected(fake_spas_cuda):
     reason="requires the SpargeAttn CUDA extension on a CUDA device",
 )
 def test_cuda_short_kv_real_kernel_matches_sdpa():
-    # Verifies the claim that K/V shorter than one kernel K block is safe: the
-    # kernel only asserts on the query length. Runs the real upstream kernel
-    # through forward_cuda and compares with dense attention.
     impl = SpargeAttentionImpl(8, 128, 0.125)
     query = torch.randn(1, 512, 8, 128, device="cuda", dtype=torch.bfloat16)
     for kv_len in (1, 16, 63, 64, 96, 127):
@@ -557,3 +543,101 @@ def test_cuda_short_kv_real_kernel_matches_sdpa():
         assert torch.isfinite(output).all()
         relative_l2 = (output.float() - reference).norm() / reference.norm()
         assert relative_l2 < 0.1, f"kv_len={kv_len} relative L2 {relative_l2.item():.4f}"
+
+
+@pytest.mark.skipif(
+    importlib.util.find_spec("spas_sage_attn") is None or not torch.cuda.is_available(),
+    reason="requires the SpargeAttn CUDA extension on a CUDA device",
+)
+def test_cuda_side_stream_matches_default_stream():
+    impl = SpargeAttentionImpl(8, 128, 0.125)
+    query = torch.randn(1, 4096, 8, 128, device="cuda", dtype=torch.bfloat16)
+    key = torch.randn(1, 512, 8, 128, device="cuda", dtype=torch.bfloat16)
+    value = torch.randn(1, 512, 8, 128, device="cuda", dtype=torch.bfloat16)
+    expected = impl.forward_cuda(query, key, value)
+
+    side = torch.cuda.Stream()
+    with torch.cuda.stream(side):
+        query_side = query + 0.0
+        key_side = key + 0.0
+        value_side = value + 0.0
+    with torch.cuda.stream(side):
+        actual = impl.forward_cuda(query_side, key_side, value_side)
+    side.synchronize()
+    torch.testing.assert_close(actual, expected)
+
+
+class _FakeStream:
+    def __init__(self, name, events):
+        self.name = name
+        self.events = events
+
+    def wait_stream(self, other):
+        self.events.append((self.name, "wait", other.name))
+
+
+class _FakeCudaOutput:
+    def __init__(self, events):
+        self.events = events
+        self.is_cuda = True
+
+    def record_stream(self, stream):
+        self.events.append(("record", stream.name))
+
+
+def _fake_cuda_streams(monkeypatch, events: list[tuple], same=False):
+    current = _FakeStream("current", events)
+    default = current if same else _FakeStream("default", events)
+
+    class _Ctx:
+        def __enter__(self):
+            events.append(("enter", default.name))
+
+        def __exit__(self, *exc):
+            events.append(("exit", default.name))
+            return False
+
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda device=None: current)
+    monkeypatch.setattr(torch.cuda, "default_stream", lambda device=None: default)
+    monkeypatch.setattr(torch.cuda, "stream", lambda stream: _Ctx())
+    return current, default
+
+
+def test_run_cuda_call_orders_side_stream(monkeypatch):
+    module = sys.modules["vllm_omni.diffusion.attention.backends.sparge_attn"]
+    events: list[tuple] = []
+    _fake_cuda_streams(monkeypatch, events)
+
+    def call():
+        events.append(("call",))
+        return _FakeCudaOutput(events)
+
+    module._run_cuda_call(call, torch.device("cuda", 0))
+    assert events == [
+        ("default", "wait", "current"),
+        ("enter", "default"),
+        ("call",),
+        ("exit", "default"),
+        ("current", "wait", "default"),
+        ("record", "current"),
+    ]
+
+
+def test_run_cuda_call_keeps_default_stream_inline(monkeypatch):
+    module = sys.modules["vllm_omni.diffusion.attention.backends.sparge_attn"]
+    events: list[tuple] = []
+    _fake_cuda_streams(monkeypatch, events, same=True)
+
+    def call():
+        events.append(("call",))
+        return 7
+
+    result = module._run_cuda_call(call, torch.device("cuda", 0))
+    assert result == 7
+    assert events == [("call",)]
+
+
+def test_run_cuda_call_passes_cpu_through(monkeypatch):
+    module = sys.modules["vllm_omni.diffusion.attention.backends.sparge_attn"]
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda *a, **k: pytest.fail("unexpected CUDA call"))
+    assert module._run_cuda_call(lambda: 5, torch.device("cpu")) == 5

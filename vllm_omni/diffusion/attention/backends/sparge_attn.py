@@ -37,8 +37,6 @@ _MISSING_SPAS_CUDA = (
     "csrc/qattn/qk_int_sv_f8_cuda_sm90.cuh) until that fix lands upstream: builds "
     "without it can hang on H100/H200."
 )
-# Hopper needs the natively compiled SM90 sparse kernel; an importable SM80/89-only
-# build passes a plain import check and only fails at the first sparse call.
 _SM90_SPARSE_ENTRY_POINT = "qk_int8_sv_f8_accum_f32_block_sparse_attn_inst_buf_fuse_v_scale_with_pv_threshold_sm90"
 _SUPPORTED_CUDA_ARCHS = ((8, 0), (8, 6), (8, 7), (8, 9), (9, 0))
 _UNSUPPORTED_CUDA_ARCH = (
@@ -54,9 +52,6 @@ _MISSING_SM90_KERNEL = (
 )
 _SUPPORTED_DTYPES = (torch.float16, torch.bfloat16)
 _SUPPORTED_HEAD_SIZES = (64, 128)
-# SpargeAttn's CUDA kernels tile the query sequence and assert Q has at least
-# 128 rows; K/V lengths are free (the kernel pads its own V staging buffer, and
-# K/V down to one row is covered by test_cuda_short_kv_real_kernel_matches_sdpa).
 _CUDA_MIN_SEQ_LEN = 128
 
 
@@ -79,6 +74,22 @@ def _cuda_device_capability() -> tuple[int, int] | None:
         return None
 
 
+def _run_cuda_call(call, device: torch.device):
+    if device.type != "cuda":
+        return call()
+    current = torch.cuda.current_stream(device)
+    default = torch.cuda.default_stream(device)
+    if current == default:
+        return call()
+    default.wait_stream(current)
+    with torch.cuda.stream(default):
+        output = call()
+    current.wait_stream(default)
+    if output.is_cuda:
+        output.record_stream(current)
+    return output
+
+
 def _validate_cuda_arch_support() -> None:
     """Reject a build that cannot serve the current GPU before the first call."""
     capability = _cuda_device_capability()
@@ -94,9 +105,6 @@ def _validate_cuda_arch_support() -> None:
         raise ImportError(_MISSING_SPAS_CUDA) from exc
     if not hasattr(_qattn, _SM90_SPARSE_ENTRY_POINT):
         raise ImportError(_MISSING_SM90_KERNEL)
-    # The #127 fix only adds a barrier inside the kernel, so patched and
-    # unpatched builds export the same entry point and cannot be told apart at
-    # runtime. Warn instead of pretending the check covers it.
     logger.warning_once(
         "SPARGE_ATTN on SM90 requires a SpargeAttn build with the deadlock fix from "
         "thu-ml/SpargeAttn#127 (__syncthreads() before the V load); vLLM-Omni cannot "
@@ -170,28 +178,14 @@ if not hasattr(torch.ops.vllm_omni, "sparge_attention_cuda"):
         kernel = _load_spas_cuda_kernel()
         if kernel is None:
             raise ImportError(_MISSING_SPAS_CUDA)
-        # SpargeAttn launches its CUDA kernels on the legacy default stream, not
-        # on PyTorch's current stream (upstream qk_int_sv_f8_cuda_sm90.cuh: kernel<<<...>>>
-        # without a stream argument). Order side-stream callers around it so input
-        # preparation and output reads cannot race the launch.
-        current = default = None
-        if query.is_cuda:
-            current = torch.cuda.current_stream(query.device)
-            default = torch.cuda.default_stream(query.device)
-            if current != default:
-                default.wait_stream(current)
-        output = kernel(
-            query,
-            key,
-            value,
-            is_causal=is_causal,
-            scale=scale,
-            smooth_k=True,
-            topk=topk,
-            tensor_layout="NHD",
-        )
-        if current is not None and current != default:
-            current.wait_stream(default)
+        kernel_kwargs = {
+            "is_causal": is_causal,
+            "scale": scale,
+            "smooth_k": True,
+            "topk": topk,
+            "tensor_layout": "NHD",
+        }
+        output = _run_cuda_call(lambda: kernel(query, key, value, **kernel_kwargs), query.device)
         return output.contiguous()
 
     @_sparge_attention_cuda_op.register_fake
@@ -307,9 +301,7 @@ class SpargeAttentionBackend(AttentionBackend):
 
     @classmethod
     def supports_packed_mask_free(cls) -> bool:
-        # The CUDA path slices the packed [real, pad] tail before the kernel,
-        # so it needs no padding mask. The XPU ARK kernel rejects packed
-        # metadata outright and must keep receiving the masked plan.
+        """Mask-free packing is CUDA-only and requires packed_padding metadata."""
         return current_omni_platform.is_cuda()
 
     @staticmethod
@@ -328,8 +320,6 @@ class SpargeAttentionBackend(AttentionBackend):
     def supports_cross_head_geometry(cls, q_heads: int, kv_heads: int) -> bool:
         if kv_heads <= 0 or q_heads % kv_heads:
             return False
-        # The CUDA SpargeAttn kernel requires equal Q/KV head counts; the XPU
-        # ARK kernel keeps grouped-query support.
         return q_heads == kv_heads if current_omni_platform.is_cuda() else True
 
     @classmethod
@@ -387,8 +377,6 @@ class SpargeAttentionImpl(AttentionImpl):
             "sparge_q_tile_override",
         }
         if current_omni_platform.is_cuda():
-            # The CUDA kernel owns its SM-specific tiling; only warn when the user
-            # actually asked for a tuning knob that cannot be honoured here.
             if tiling_kwargs & set(kwargs):
                 logger.warning_once(
                     "SPARGE_ATTN CUDA path uses SpargeAttn's SM-specific tiling and ignores the "
@@ -522,8 +510,6 @@ class SpargeAttentionImpl(AttentionImpl):
         if is_cuda:
             q_valid, _ = _cuda_packed_lengths(attn_metadata, query.shape[1], key.shape[1])
             if q_valid < _CUDA_MIN_SEQ_LEN:
-                # forward_cuda runs these rows through SDPA (the sparse kernel needs
-                # 128 query rows and zero padding would corrupt block selection).
                 return replace(
                     result,
                     support=CapabilityResult.supported(),
@@ -571,10 +557,6 @@ class SpargeAttentionImpl(AttentionImpl):
         key = key[:, :kv_valid].contiguous()
         value = value[:, :kv_valid].contiguous()
         if q_valid < _CUDA_MIN_SEQ_LEN:
-            # The kernel asserts >= _CUDA_MIN_SEQ_LEN query rows, and padding the
-            # short query with zeros would put pad rows into the first meansim
-            # query tile, changing which KV blocks the real rows select. Keep the
-            # exact result for this small call instead of approximating it.
             if not torch.compiler.is_compiling():
                 logger.info_once(
                     "SPARGE_ATTN: %d query rows is below the SpargeAttn CUDA minimum of %d; "

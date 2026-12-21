@@ -162,9 +162,12 @@ at the first sparse call. The entry point exists in patched and unpatched
 builds alike, so the check cannot tell whether the #127 fix is present; the
 backend logs a warning on SM90 and the patch above stays a hard requirement.
 
-The SM90 kernels launch on CUDA's legacy default stream. vLLM-Omni orders
-side-stream callers around that launch, but CUDA graph capture of these calls
-is not supported until the upstream launch takes PyTorch's current stream.
+The SM90 kernels launch on CUDA's legacy default stream, while the Python
+wrapper preprocesses on the caller's current stream. When a caller uses a side
+stream, vLLM-Omni runs the whole call on the default stream and hands the
+result back to the caller, so preprocessing and launch stay ordered. CUDA graph
+capture of these calls is still not supported until the upstream launch takes
+PyTorch's current stream.
 
 Select it globally:
 
