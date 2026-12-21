@@ -14,8 +14,8 @@ stages:
     max_num_seqs: 1
     enforce_eager: false
     model_class_name: DreamZeroPipeline
-    # DreamZero runs on the AR-Diffusion engine (engine-level paged KV cache).
-    engine_backend: vllm_omni.experimental.ar_diffusion.engine.ARDiffusionEngine
+    # DreamZero uses the AR-Diffusion runner for paged KV cache.
+    diffusion_model_runner_cls: vllm_omni.experimental.ar_diffusion.runner.ARDiffusionModelRunner
     model_config:
       default_robot_embodiment: roboarena
       policy_server_config:
@@ -30,3 +30,13 @@ stages:
       step_cache_dit_enabled: true
       velocity_sim_thresholds: [0.95, 0.93]
       velocity_skip_countdowns: [4, 2]
+
+platforms:
+  xpu:
+    stages:
+      - stage_id: 0
+        # Weights do not fit one 32 GiB card.
+        devices: "0,1,2,3"
+        parallel_config:
+          tensor_parallel_size: 4
+          cfg_parallel_size: 1

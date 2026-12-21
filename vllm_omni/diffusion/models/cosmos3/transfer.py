@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Cosmos3 transfer inference helpers.
 
 The reference Cosmos Framework transfer path accepts one or more control hints
@@ -24,6 +24,8 @@ import numpy as np
 import PIL.Image
 import torch
 import torch.nn.functional as F
+
+from vllm_omni.diffusion.utils.video_decode import decode_path_video_frames
 
 TRANSFER_HINT_KEYS: tuple[str, ...] = ("edge", "blur", "depth", "seg", "wsm")
 _TRANSFER_HINT_COMMON_FIELDS = frozenset({"control_path", "control", "control_weight"})
@@ -193,7 +195,7 @@ def _transfer_fps_param(extra: Mapping[str, Any], sp: Any, prompt_data: Any) -> 
     return _param_any(extra, sp, prompt_data, _FPS_KEYS)
 
 
-def _as_bool(value: Any, default: bool = False) -> bool:
+def as_bool(value: Any, default: bool = False) -> bool:
     if value is None:
         return default
     if isinstance(value, str):
@@ -227,6 +229,47 @@ def transfer_max_frames_from_extra_args(extra_args: Mapping[str, Any] | None) ->
     return max(1, int(value))
 
 
+def parse_transfer_hint(key: str, raw: Any) -> Cosmos3TransferHint:
+    """Parse and validate one Transfer hint using the shared Cosmos3 contract."""
+
+    if key not in _TRANSFER_HINT_FIELDS:
+        raise ValueError(f"Unsupported Cosmos3 transfer hint: {key!r}.")
+    if raw is True:
+        raw = {}
+    elif isinstance(raw, str | Path):
+        raw = {"control_path": str(raw)}
+    if not isinstance(raw, Mapping):
+        raise TypeError(f"Cosmos3 transfer hint '{key}' must be an object, path string, or true; got {type(raw)!r}.")
+    unknown_fields = set(raw) - _TRANSFER_HINT_FIELDS[key]
+    if unknown_fields:
+        raise ValueError(
+            f"Unsupported Cosmos3 transfer hint '{key}' fields: {sorted(unknown_fields)}. "
+            f"Supported fields are: {sorted(_TRANSFER_HINT_FIELDS[key])}."
+        )
+    try:
+        control_weight = float(raw.get("control_weight", 1.0))
+    except (TypeError, ValueError) as exc:
+        raise TypeError(f"Cosmos3 transfer hint '{key}' control_weight must be a finite non-negative number.") from exc
+    if not math.isfinite(control_weight) or control_weight < 0.0:
+        raise ValueError(
+            f"Cosmos3 transfer hint '{key}' control_weight must be finite and non-negative, got {control_weight!r}."
+        )
+
+    hint = Cosmos3TransferHint(
+        key=key,
+        control_path=str(raw["control_path"]) if raw.get("control_path") is not None else None,
+        control=raw.get("control"),
+        control_weight=control_weight,
+        preset_edge_threshold=str(raw.get("preset_edge_threshold") or "medium").lower(),
+        preset_blur_strength=str(raw.get("preset_blur_strength") or "medium").lower(),
+    )
+    if hint.key == "edge" and hint.preset_edge_threshold not in EDGE_PRESETS:
+        raise ValueError(f"Unsupported Cosmos3 edge preset: {hint.preset_edge_threshold!r}.")
+    if hint.key == "blur" and hint.preset_blur_strength not in BLUR_DOWNUP_PRESETS:
+        raise ValueError(f"Unsupported Cosmos3 blur preset: {hint.preset_blur_strength!r}.")
+    return hint
+
+
 def resolve_transfer_config(sp: Any, prompt_data: Any = None) -> Cosmos3TransferConfig | None:
     extra = _extra_args(sp)
     hints: dict[str, Cosmos3TransferHint] = {}
@@ -234,38 +277,7 @@ def resolve_transfer_config(sp: Any, prompt_data: Any = None) -> Cosmos3Transfer
         raw = _param(extra, sp, prompt_data, key, None)
         if raw is None:
             continue
-        if raw is True:
-            raw = {}
-        elif isinstance(raw, str | Path):
-            raw = {"control_path": str(raw)}
-        if not isinstance(raw, Mapping):
-            raise TypeError(
-                f"Cosmos3 transfer hint '{key}' must be an object, path string, or true; got {type(raw)!r}."
-            )
-        unknown_fields = set(raw) - _TRANSFER_HINT_FIELDS[key]
-        if unknown_fields:
-            raise ValueError(
-                f"Unsupported Cosmos3 transfer hint '{key}' fields: {sorted(unknown_fields)}. "
-                f"Supported fields are: {sorted(_TRANSFER_HINT_FIELDS[key])}."
-            )
-        try:
-            control_weight = float(raw.get("control_weight", 1.0))
-        except (TypeError, ValueError) as exc:
-            raise TypeError(
-                f"Cosmos3 transfer hint '{key}' control_weight must be a finite non-negative number."
-            ) from exc
-        if not math.isfinite(control_weight) or control_weight < 0.0:
-            raise ValueError(
-                f"Cosmos3 transfer hint '{key}' control_weight must be finite and non-negative, got {control_weight!r}."
-            )
-        hints[key] = Cosmos3TransferHint(
-            key=key,
-            control_path=str(raw["control_path"]) if raw.get("control_path") is not None else None,
-            control=raw.get("control"),
-            control_weight=control_weight,
-            preset_edge_threshold=str(raw.get("preset_edge_threshold") or "medium").lower(),
-            preset_blur_strength=str(raw.get("preset_blur_strength") or "medium").lower(),
-        )
+        hints[key] = parse_transfer_hint(key, raw)
 
     if not hints:
         transfer_only = (
@@ -312,11 +324,11 @@ def resolve_transfer_config(sp: Any, prompt_data: Any = None) -> Cosmos3Transfer
             _param(extra, sp, prompt_data, "num_conditional_frames", TRANSFER_SAMPLE_DEFAULTS["num_conditional_frames"])
         ),
         max_frames=int(_param(extra, sp, prompt_data, "max_frames", TRANSFER_SAMPLE_DEFAULTS["max_frames"])),
-        show_control_condition=_as_bool(
+        show_control_condition=as_bool(
             _param(extra, sp, prompt_data, "show_control_condition", None),
             bool(TRANSFER_SAMPLE_DEFAULTS["show_control_condition"]),
         ),
-        show_input=_as_bool(
+        show_input=as_bool(
             _param(extra, sp, prompt_data, "show_input", None),
             bool(TRANSFER_SAMPLE_DEFAULTS["show_input"]),
         ),
@@ -329,11 +341,11 @@ def resolve_transfer_config(sp: Any, prompt_data: Any = None) -> Cosmos3Transfer
                 TRANSFER_SAMPLE_DEFAULTS["num_first_chunk_conditional_frames"],
             )
         ),
-        share_vision_temporal_positions=_as_bool(
+        share_vision_temporal_positions=as_bool(
             _param(extra, sp, prompt_data, "share_vision_temporal_positions", None),
             bool(TRANSFER_SAMPLE_DEFAULTS["share_vision_temporal_positions"]),
         ),
-        emphasize_control_in_prompt=_as_bool(
+        emphasize_control_in_prompt=as_bool(
             _param(extra, sp, prompt_data, "emphasize_control_in_prompt", None),
             bool(TRANSFER_SAMPLE_DEFAULTS["emphasize_control_in_prompt"]),
         ),
@@ -367,11 +379,6 @@ def resolve_transfer_config(sp: Any, prompt_data: Any = None) -> Cosmos3Transfer
         raise ValueError("Cosmos3 transfer max_frames must be positive.")
     if config.num_first_chunk_conditional_frames < 0:
         raise ValueError("Cosmos3 transfer num_first_chunk_conditional_frames must be non-negative.")
-    for hint in hints.values():
-        if hint.key == "edge" and hint.preset_edge_threshold not in EDGE_PRESETS:
-            raise ValueError(f"Unsupported Cosmos3 edge preset: {hint.preset_edge_threshold!r}.")
-        if hint.key == "blur" and hint.preset_blur_strength not in BLUR_DOWNUP_PRESETS:
-            raise ValueError(f"Unsupported Cosmos3 blur preset: {hint.preset_blur_strength!r}.")
     _ = config.normalized_control_weights
     return config
 
@@ -523,9 +530,14 @@ def resize_center_crop_uint8_cthw(frames: torch.Tensor, height: int, width: int)
     resize_h = int(np.ceil(scale * orig_h))
     resize_w = int(np.ceil(scale * orig_w))
     frames_tchw = frames.permute(1, 0, 2, 3).to(dtype=torch.float32)
-    resized = F.interpolate(frames_tchw, size=(resize_h, resize_w), mode="bilinear", align_corners=False)
-    top = (resize_h - height) // 2
-    left = (resize_w - width) // 2
+    # Match torchvision resize + center_crop, which the reference and training
+    # use: antialiased bilinear (plain bilinear aliases large downscales such
+    # as 1080p WSM to 480p) and offsets rounded half to even.
+    resized = F.interpolate(
+        frames_tchw, size=(resize_h, resize_w), mode="bilinear", align_corners=False, antialias=True
+    )
+    top = int(round((resize_h - height) / 2.0))
+    left = int(round((resize_w - width) / 2.0))
     cropped = resized[:, :, top : top + height, left : left + width]
     return cropped.round().clamp(0, 255).to(torch.uint8).permute(1, 0, 2, 3).contiguous()
 
@@ -538,26 +550,20 @@ def _path_media_to_uint8_cthw(path: str | Path, max_frames: int | None) -> torch
         array = _pil_to_uint8_rgb(media_path)
         return torch.from_numpy(array).permute(2, 0, 1).unsqueeze(1).contiguous()
 
-    try:
-        import imageio.v3 as iio
-    except ImportError as exc:
-        raise ImportError(
-            "Cosmos3 transfer video control_path loading requires imageio. "
-            "Install imageio[ffmpeg] or provide decoded control frames."
-        ) from exc
-
-    frames: list[torch.Tensor] = []
-    limit = max_frames if max_frames is not None else None
-    for frame in iio.imiter(media_path):
-        frames.append(torch.from_numpy(_pil_to_uint8_rgb(frame)).permute(2, 0, 1))
-        if limit is not None and len(frames) >= int(limit):
-            break
-    if not frames:
-        raise ValueError(f"Cosmos3 transfer control_path produced no frames: {media_path}")
-    return torch.stack(frames, dim=1).contiguous()
+    rgb_frames = decode_path_video_frames(media_path, max_frames=max_frames, keep="first")
+    stacked = [torch.from_numpy(frame).permute(2, 0, 1) for frame in rgb_frames]
+    return torch.stack(stacked, dim=1).contiguous()
 
 
-def media_to_uint8_cthw(value: Any, *, height: int, width: int, max_frames: int | None = None) -> torch.Tensor:
+def media_to_uint8_cthw(
+    value: Any,
+    *,
+    height: int,
+    width: int,
+    max_frames: int | None = None,
+    direct_resize_mode: str | None = None,
+    preserve_float: bool = False,
+) -> torch.Tensor:
     if isinstance(value, str | Path):
         frames = _path_media_to_uint8_cthw(value, max_frames=max_frames)
     elif isinstance(value, torch.Tensor):
@@ -574,6 +580,20 @@ def media_to_uint8_cthw(value: Any, *, height: int, width: int, max_frames: int 
         raise TypeError(f"Unsupported Cosmos3 transfer control payload type: {type(value)!r}.")
     if max_frames is not None:
         frames = frames[:, : int(max_frames)]
+    if direct_resize_mode is not None:
+        from torchvision.transforms import functional as TF
+
+        if direct_resize_mode not in ("bicubic", "bilinear", "nearest"):
+            raise ValueError(f"Unsupported Transfer resize mode: {direct_resize_mode!r}")
+        # Preserve fractional depth values after resizing.
+        pixels = frames.permute(1, 0, 2, 3)
+        resized = TF.resize(
+            pixels.float() if preserve_float else pixels,
+            [int(height), int(width)],
+            interpolation=TF.InterpolationMode[direct_resize_mode.upper()],
+            antialias=direct_resize_mode != "nearest",
+        )
+        return resized.permute(1, 0, 2, 3).contiguous()
     return resize_center_crop_uint8_cthw(frames, int(height), int(width))
 
 
@@ -648,11 +668,29 @@ def load_or_compute_control_frames(
     width: int,
     max_frames: int,
     input_frames: torch.Tensor | None,
+    direct_resize: bool = False,
 ) -> torch.Tensor:
+    resize_mode = None
+    if direct_resize:
+        resize_mode = {"seg": "nearest", "edge": "nearest", "depth": "bilinear", "blur": "bicubic"}[hint.key]
     if hint.control is not None:
-        return media_to_uint8_cthw(hint.control, height=height, width=width, max_frames=max_frames)
+        return media_to_uint8_cthw(
+            hint.control,
+            height=height,
+            width=width,
+            max_frames=max_frames,
+            direct_resize_mode=resize_mode,
+            preserve_float=direct_resize and hint.key == "depth",
+        )
     if hint.control_path is not None:
-        return media_to_uint8_cthw(hint.control_path, height=height, width=width, max_frames=max_frames)
+        return media_to_uint8_cthw(
+            hint.control_path,
+            height=height,
+            width=width,
+            max_frames=max_frames,
+            direct_resize_mode=resize_mode,
+            preserve_float=direct_resize and hint.key == "depth",
+        )
     if hint.key == "edge":
         if input_frames is None:
             raise ValueError(

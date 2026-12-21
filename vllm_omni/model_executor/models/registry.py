@@ -9,6 +9,13 @@ from vllm.model_executor.models.registry import (
 )
 
 _OMNI_MODELS = {
+    "Alpamayo2EdgePolicy": ("alpamayo2_edge", "alpamayo2_edge", "Alpamayo2EdgePolicyForConditionalGeneration"),
+    "Alpamayo2SuperPolicy": ("alpamayo2_super", "alpamayo2_super", "Alpamayo2SuperPolicyForConditionalGeneration"),
+    "Lfm3OmniForConditionalGeneration": ("lfm3_omni", "model", "Lfm3OmniForConditionalGeneration"),
+    "Lfm3OmniCode2Wav": ("lfm3_omni", "code2wav", "Lfm3OmniCode2Wav"),
+    "Lfm3AudioForConditionalGeneration": ("lfm3_audio", "model", "Lfm3AudioForConditionalGeneration"),
+    "BreezeForConditionalGeneration": ("breeze_tts_2", "modeling_breeze", "BreezeForConditionalGeneration"),
+    "BreezeCode2Wav": ("breeze_tts_2", "code2wav", "BreezeCode2Wav"),
     "Qwen2_5OmniForConditionalGeneration": (
         "qwen2_5_omni",
         "qwen2_5_omni",
@@ -81,6 +88,12 @@ _OMNI_MODELS = {
         "step_audio2",
         "step_audio2_token2wav",
         "StepAudio2Token2WavForConditionalGeneration",
+    ),
+    ## chatterbox
+    "ChatterboxForConditionalGeneration": (
+        "chatterbox",
+        "chatterbox",
+        "ChatterboxForConditionalGeneration",
     ),
     "CosyVoice3Model": (
         "cosyvoice3",
@@ -157,6 +170,9 @@ _OMNI_MODELS = {
         "qwen3_tts_talker",
         "Qwen3TTSTalkerForConditionalGeneration",
     ),
+    "KimiAudioForConditionalGeneration": ("kimi_audio", "kimi_audio", "KimiAudioForConditionalGeneration"),
+    "KimiAudioARStage": ("kimi_audio", "kimi_audio_ar_stage", "KimiAudioARStage"),
+    "KimiAudioDecoder": ("kimi_audio", "kimi_audio_decoder", "KimiAudioDecoder"),
     "Qwen3TTSTalkerForConditionalGeneration": (
         "qwen3_tts",
         "qwen3_tts_talker",
@@ -166,6 +182,17 @@ _OMNI_MODELS = {
         "qwen3_tts",
         "qwen3_tts_code2wav",
         "Qwen3TTSCode2Wav",
+    ),
+    ## Confucius4-TTS
+    "Confucius4TTSTalkerForConditionalGeneration": (
+        "confucius4_tts",
+        "confucius4_tts_talker",
+        "Confucius4TTSTalkerForConditionalGeneration",
+    ),
+    "Confucius4TTSS2ADecoder": (
+        "confucius4_tts",
+        "confucius4_tts_decoder",
+        "Confucius4TTSS2ADecoder",
     ),
     ## personaplex (Moshi finetune, full-duplex S2S; 2-stage audio->audio offline pipeline)
     # built by lead: personaplex_talker module + PersonaPlexTalkerForConditionalGeneration.
@@ -178,6 +205,11 @@ _OMNI_MODELS = {
         "personaplex",
         "personaplex_code2wav",
         "PersonaPlexCode2Wav",
+    ),
+    "MagentaRT3ForConditionalGeneration": (
+        "magenta_realtime_3",
+        "mrt3",
+        "MagentaRT3ForConditionalGeneration",
     ),
     ## nemotron_voicechat (NVIDIA-NemotronLabs-VoiceChat-11B, full-duplex S2S;
     ## 3-stage offline speech->speech pipeline: thinker/talker/code2wav)
@@ -265,6 +297,39 @@ _OMNI_MODELS = {
         "ming_tts_audio_vae",
         "MingAudioVAEModel",
     ),
+    ## Ming3 audio
+    "BailingMoeV3AudioForConditionalGeneration": (
+        "ming3_audio",
+        "ming3_audio",
+        "BailingMoeV3AudioForConditionalGeneration",
+    ),
+    "BailingTalker2": (
+        "ming_flash_omni",
+        "ming_flash_omni_talker",
+        "MingFlashOmniTalkerForConditionalGeneration",
+    ),
+    ## Ming-3.0-TTS
+    # Architecture retained in the public HF checkpoint's config.json.
+    "LingV3TTSForConditionalGeneration": (
+        "ming3_tts",
+        "ming3_tts",
+        "Ming3TTSForConditionalGeneration",
+    ),
+    "Ming3TTSForConditionalGeneration": (
+        "ming3_tts",
+        "ming3_tts",
+        "Ming3TTSForConditionalGeneration",
+    ),
+    "Ming3TTSLLMModel": (
+        "ming3_tts",
+        "ming3_tts_llm",
+        "Ming3TTSLLMModel",
+    ),
+    "Ming3TTSAudioVAEModel": (
+        "ming3_tts",
+        "ming3_tts_audio_vae",
+        "Ming3TTSAudioVAEModel",
+    ),
     ## glm_image
     "GlmImageForConditionalGeneration": (
         "glm_image",
@@ -287,6 +352,28 @@ _OMNI_MODELS = {
         "hunyuan_image3",
         "HunyuanImage3ForConditionalGeneration",
     ),
+    ## fish_omni (Fish Audio Drama 3)
+    "FishOmniForConditionalGeneration": (
+        "fish_omni",
+        "fish_omni_model",
+        "FishOmniForConditionalGeneration",
+    ),
+    ## fish_realtime (Fish Audio Realtime1-Mini Thinker & ATD)
+    "FishOmniModel": (
+        "fish_realtime",
+        "thinker",
+        "FishRealtimeThinkerForConditionalGeneration",
+    ),
+    "FishRealtimeThinkerMTP": (
+        "fish_realtime",
+        "thinker",
+        "FishRealtimeThinkerMTP",
+    ),
+    "FishAtdForConditionalGeneration": (
+        "fish_realtime",
+        "atd",
+        "FishAtdForConditionalGeneration",
+    ),
     ## fish_speech (Fish Speech S2 Pro)
     "FishSpeechSlowARForConditionalGeneration": (
         "fish_speech",
@@ -304,6 +391,12 @@ _OMNI_MODELS = {
         "gepard_talker",
         "GepardTalkerForConditionalGeneration",
     ),
+    ## Haru-4B (higurashi-ai) — full-duplex S2S, one AR stage with in-step audio hooks
+    "HaruForConditionalGeneration": (
+        "haru",
+        "haru",
+        "HaruForConditionalGeneration",
+    ),
     ## audio8_tts (Audio8 TTS Preview 0.6B)
     "Audio8TTSSlowARForConditionalGeneration": (
         "audio8_tts",
@@ -315,6 +408,13 @@ _OMNI_MODELS = {
         "audio8_tts_codec_decoder",
         "Audio8TTSCodecDecoder",
     ),
+    ## VibeVoice
+    "VibeVoiceForConditionalGeneration": (
+        "vibevoice",
+        "vibevoice",
+        "VibeVoiceForConditionalGeneration",
+    ),
+    "PhononTalkerForConditionalGeneration": ("phonon", "phonon_talker", "PhononTalkerForConditionalGeneration"),
     ## VoxCPM2
     "VoxCPM2TalkerForConditionalGeneration": (
         "voxcpm2",
@@ -364,6 +464,22 @@ _OMNI_MODELS = {
         "moss_tts_nano",
         "modeling_moss_tts_nano",
         "MossTTSNanoForGeneration",
+    ),
+    ## Miso TTS (MisoLabs/MisoTTS, Sesame-style CSM + Mimi)
+    "MisoTTSTalkerForConditionalGeneration": (
+        "miso_tts",
+        "miso_tts_talker",
+        "MisoTTSTalkerForConditionalGeneration",
+    ),
+    "MisoTTSMimiDecoder": (
+        "miso_tts",
+        "miso_tts_mimi",
+        "MisoTTSMimiDecoder",
+    ),
+    "MisoTTSForCausalLM": (
+        "miso_tts",
+        "miso_tts_talker",
+        "MisoTTSTalkerForConditionalGeneration",
     ),
     ## MOSS-TTS (full variants: Delay + Realtime)
     # MossTTSDelayModel: MOSS-TTS (8B), MOSS-TTSD (8B), MOSS-SoundEffect (8B), MOSS-VoiceGenerator (1.7B)
@@ -423,6 +539,11 @@ _OMNI_MODELS = {
         "ming_flash_omni_thinker",
         "MingFlashOmniThinkerForConditionalGeneration",
     ),
+    "MingImageForConditionalGeneration": (
+        "ming_image",
+        "model",
+        "MingImageForConditionalGeneration",
+    ),
     "MingFlashOmniTalkerForConditionalGeneration": (
         "ming_flash_omni",
         "ming_flash_omni_talker",
@@ -460,10 +581,31 @@ _OMNI_MODELS = {
         "qwen3_vl",
         "AuraQwen3VLForConditionalGeneration",
     ),
+    "AuraQwen3_5ForConditionalGeneration": (
+        "aura_omni",
+        "qwen3_5",
+        "AuraQwen3_5ForConditionalGeneration",
+    ),
+    ## Response-judge stage models
+    "ResponseJudgeQwen3ForCausalLM": (
+        "response_judge",
+        "qwen3",
+        "ResponseJudgeQwen3ForCausalLM",
+    ),
+    "LayaDecisionModel": (
+        "response_judge",
+        "laya",
+        "LayaDecisionModel",
+    ),
     "MiniMaxH3Encoder": (
         "minimax_h3",
         "encoder",
         "MiniMaxH3Encoder",
+    ),
+    "MiniMaxH3StandaloneEncoder": (
+        "minimax_h3",
+        "encoder",
+        "MiniMaxH3StandaloneEncoder",
     ),
     ## MiniMax-Music3 (text-to-music; AR talker -> flow-matching acoustic decoder)
     "MiniMaxMusic3TalkerForConditionalGeneration": (
@@ -476,15 +618,22 @@ _OMNI_MODELS = {
         "acoustic",
         "MiniMaxMusic3AcousticForConditionalGeneration",
     ),
-    "BreezeForConditionalGeneration": (
-        "breeze_tts_2",
-        "modeling_breeze_tts_2_talker",
-        "BreezeTTS2TalkerForGeneration",
+    ## YuE2-3B (text-to-music; single-stage native-AR with terminal NAR/VAE)
+    "Yue2ForCausalLM": (
+        "yue2",
+        "runtime",
+        "Yue2ForCausalLM",
     ),
-    "BreezeTTS2MimiCodec": (
-        "breeze_tts_2",
-        "modeling_breeze_tts_2_codec",
-        "BreezeTTS2MimiCodec",
+    ## ACE-Music-V1-Flash (text-to-music; looped Qwen3.5 AR -> 2B DiT + 48 kHz SpecDecoder)
+    "AceMusicFlashARForConditionalGeneration": (
+        "ace_music_flash",
+        "loop_lm",
+        "AceMusicFlashARForConditionalGeneration",
+    ),
+    "AceMusicFlashAcousticForConditionalGeneration": (
+        "ace_music_flash",
+        "acoustic",
+        "AceMusicFlashAcousticForConditionalGeneration",
     ),
 }
 

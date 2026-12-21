@@ -22,7 +22,8 @@ import torch
 from diffusers.pipelines.pipeline_utils import DiffusionPipeline
 from torch import nn
 
-from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
+from vllm_omni.diffusion.data import BlockSparseAttentionSpec, DiffusionOutput, OmniDiffusionConfig
+from vllm_omni.diffusion.models.diffusers_adapter.dduf import cleanup_dduf_pipeline, load_diffusers_pipeline
 from vllm_omni.diffusion.models.diffusers_adapter.pipeline_utils import (
     BasePipelineUtils,
     get_pipeline_utils_for_config,
@@ -32,6 +33,10 @@ from vllm_omni.diffusion.models.diffusers_adapter.quantization_utils import (
     apply_diffusers_quantization_config,
     convert_diffusers_quantization_config,
     ensure_supported_diffusers_quantization,
+)
+from vllm_omni.diffusion.offloader.config import (
+    OffloadStrategy,
+    resolve_offload_strategy,
 )
 from vllm_omni.diffusion.profiler.diffusion_pipeline_profiler import DiffusionPipelineProfilerMixin
 from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
@@ -94,6 +99,10 @@ _UNSUPPORTED_PROMPT_FIELDS = (
     "negative_prompt_mask",
     "prompt_embeds",
     "negative_prompt_embeds",
+    "pooled_prompt_embeds",
+    "negative_pooled_prompt_embeds",
+    "prompt_embeds_mask",
+    "negative_prompt_embeds_mask",
 )
 
 
@@ -137,7 +146,16 @@ class DiffusersAdapterPipeline(nn.Module, DiffusionPipelineProfilerMixin):
 
     def load_weights(self) -> None:
         """Load the diffusers pipeline via ``DiffusionPipeline.from_pretrained()``."""
+        previous_pipeline = getattr(self, "_pipeline", None)
+        try:
+            self._load_weights()
+        except BaseException:
+            current_pipeline = getattr(self, "_pipeline", None)
+            if current_pipeline is not previous_pipeline:
+                cleanup_dduf_pipeline(current_pipeline)
+            raise
 
+    def _load_weights(self) -> None:
         model_id = self.od_config.model
         dtype = self.od_config.dtype
 
@@ -166,9 +184,10 @@ class DiffusersAdapterPipeline(nn.Module, DiffusionPipelineProfilerMixin):
         self._accept_call_kwargs = set(inspect.signature(self._pipeline.__call__).parameters.keys())
 
         # CPU offloading
-        if self.od_config.enable_layerwise_offload:
+        strategy = resolve_offload_strategy(self.od_config)
+        if strategy is OffloadStrategy.LAYER_WISE:
             self._pipeline.enable_sequential_cpu_offload()
-        elif self.od_config.enable_cpu_offload:
+        elif strategy is OffloadStrategy.MODEL_LEVEL:
             self._pipeline.enable_model_cpu_offload()
 
         # VAE slicing and tiling: try-catch because not all models have VAE
@@ -205,7 +224,7 @@ class DiffusersAdapterPipeline(nn.Module, DiffusionPipelineProfilerMixin):
             else DiffusionPipeline
         )
         logger.info("Loading Diffusers pipeline class %s", loader_class.__name__)
-        return loader_class.from_pretrained(model_id, **load_kwargs)
+        return load_diffusers_pipeline(loader_class, model_id, load_kwargs)
 
     # ------------------------------------------------------------------
     # Step-wise execution — explicitly rejected
@@ -255,6 +274,15 @@ class DiffusersAdapterPipeline(nn.Module, DiffusionPipelineProfilerMixin):
 
     def _raise_unsupported_features(self) -> None:
         """Raise an error for incompatible feature switches."""
+        attention_config = self.od_config.diffusion_attention_config
+        specs = [("default", attention_config.default), *attention_config.per_role.items()]
+        for role, spec in specs:
+            if isinstance(spec, BlockSparseAttentionSpec):
+                raise ValueError(
+                    f"Diffusers adapter does not support block_sparse attention ({role}); "
+                    "select a supported dense configuration or use a native model integration."
+                )
+
         if self.od_config.diffusion_offload_config is not None:
             raise NotImplementedError(
                 "diffusion_offload_config is not supported with the diffusers backend. "
@@ -401,7 +429,7 @@ class DiffusersAdapterPipeline(nn.Module, DiffusionPipelineProfilerMixin):
                 attention_backend_attempts.append("_native_npu")
             case "TORCH_SDPA":
                 attention_backend_attempts.append("native")
-            case "CUDNN_ATTN" | "FLASHINFER_ATTN" | "TRTLLM_ATTN":
+            case "CUDNN_ATTN" | "FLASHINFER_ATTN" | "TRTLLM_ATTN" | "SPARGE_ATTN":
                 raise ValueError(
                     f"{attention_backend_config} was explicitly selected, but Diffusers adapters do not "
                     "provide a binding for this vLLM-Omni backend. Select TORCH_SDPA or a Diffusers-native backend."
@@ -520,7 +548,7 @@ class DiffusersAdapterPipeline(nn.Module, DiffusionPipelineProfilerMixin):
     def _validate_prompt_fields(prompt_obj: list[OmniPromptType]) -> None:
         """Reject conditioning inputs that this adapter does not consume."""
         for index, prompt in enumerate(prompt_obj):
-            if isinstance(prompt, (list, tuple)):
+            if prompt is None or isinstance(prompt, (list, tuple)):
                 if not prompt:
                     raise ValueError(
                         f"DiffusersAdapterPipeline received an empty prompt at index {index}. "
@@ -571,7 +599,7 @@ class DiffusersAdapterPipeline(nn.Module, DiffusionPipelineProfilerMixin):
                 negative_prompt = obj.get("negative_prompt")
                 multi_modal_data = obj.get("multi_modal_data") or {}
                 kwargs = {
-                    "prompt": obj.get("prompt", ""),
+                    "prompt": obj["prompt"] if obj.get("prompt") is not None else "",
                     **multi_modal_data,
                 }
                 if negative_prompt is not None:
@@ -639,7 +667,7 @@ class DiffusersAdapterPipeline(nn.Module, DiffusionPipelineProfilerMixin):
                     input_kwargs[key].append(None)
             else:
                 obj = cast(OmniTextPrompt, prompt)
-                input_kwargs["prompt"].append(obj.get("prompt", ""))
+                input_kwargs["prompt"].append(obj["prompt"] if obj.get("prompt") is not None else "")
 
                 if kwargs_should_contain_negative_prompt:
                     negative_prompt: str = obj.get("negative_prompt", this_fallback_negative_prompt)

@@ -12,29 +12,29 @@ This guide will help you quickly get started with vLLM-Omni to perform:
 
 ## Installation
 
-For installation on GPU from source:
+Install the matching v0.34.0 packages in a fresh CUDA environment (Linux, CUDA 13.0):
 
 ```bash
 uv venv --python 3.12 --seed
 source .venv/bin/activate
-
-# On CUDA
-uv pip install vllm==0.29.0 --torch-backend=auto
-
-# On ROCm
-uv pip install vllm==0.29.0+rocm723 --extra-index-url https://wheels.vllm.ai/rocm/0.29.0/rocm723
-
-git clone https://github.com/vllm-project/vllm-omni.git
-cd vllm-omni
-uv pip install -e .
+uv pip install vllm==0.34.0 --torch-backend=cu130
+uv pip install vllm-omni==0.34.0
+uv pip check
 ```
 
-For additional installation methods — please see the [installation guide](installation/README.md).
+These commands install the latest published release pair. A source checkout of
+`main` targets the vLLM 0.35.0 release instead, which is installed from
+a commit-scoped CUDA 13.2 (`cu132`) wheel index with a separately selected
+PyTorch backend; follow the
+[CUDA build-from-source instructions](installation/gpu.md#build-wheel-from-source).
+
+For Docker, source builds, other platforms, or upgrades from older releases,
+see the [installation guide](installation/README.md).
 
 !!! note
     It is important to install the same major & minor version of vLLM and vLLM Omni, otherwise things may not work as expected. If the versions are misaligned, you will see a warning when you import vLLM Omni.
 
-    If you are seeing strange behavior with the `vllm` command not handling the `--omni` flag correctly, you most likely have a version mismatch with vLLM < `0.29.0` and vLLM Omni `0.29.0`, as vLLM Omni no longer hijacks the vLLM entrypoint. Updating vLLM should resolve this issue.
+    If the `vllm` command does not handle `--omni` correctly, verify that the active environment contains the matching vLLM release and vLLM-Omni installation. vLLM owns the CLI entrypoint and delegates `--omni` requests to vLLM-Omni.
 
 ## Offline Inference
 

@@ -7,6 +7,15 @@ saves more device memory but adds more transfer and setup overhead.
 For the shared factory, discovery, and lifecycle contract, see the
 [CPU Offloading design](../../design/feature/offloader/README.md).
 
+## Weight backend during rollout
+
+The default diffusion weight backend is `legacy`. The CLI accepts
+`--weight-backend legacy` and its alias `--weight_backend legacy`. Python
+and stage YAML also accept `weight_backend: unified` for integration work.
+The selector alone does not install the unified loader. Keep `legacy` for
+serving until your build provides the unified implementations. Workers in
+the same process must select the same backend.
+
 ## Choose a strategy
 
 | Strategy | Device residency | Parallel scope | Guide |
@@ -49,8 +58,11 @@ higher-priority strategy is selected.
 | StableDiffusion3Pipeline | `stabilityai/stable-diffusion-3.5-medium` | `SD3Transformer2DModel` | — | yes | — | `transformer_blocks` |
 | Wan22I2VPipeline | `Wan-AI/Wan2.2-I2V-A14B-Diffusers` | `WanTransformer3DModel` | yes | yes | — | `blocks` |
 | Wan22Pipeline | `Wan-AI/Wan2.2-T2V-A14B-Diffusers` | `WanTransformer3DModel` | yes | yes | — | `blocks` |
+| LingBotVideoPipeline | `robbyant/lingbot-video-dense-1.3b`, `robbyant/lingbot-video-moe-30b-a3b` | `LingBotVideoTransformer3DModel` | yes | yes | — | `blocks`; text encoder `model.visual.blocks`, `model.language_model.layers` |
 | BagelPipeline | `ByteDance-Seed/BAGEL-7B-MoT` | `Qwen2MoTModel` | — | yes | — | `layers`, customized modules |
 | Cosmos3OmniDiffusersPipeline | `nvidia/Cosmos3-Nano`, `nvidia/Cosmos3-Super` | `Cosmos3VFMTransformer`, `Cosmos3LanguageModel` | yes | yes | yes | `layers`, `gen_layers` |
+| HyNomasModularPipeline | `tencent/Hy-Nomas-Diffusers` | reference `CPTHYNomasDiffusionTransformer` | yes | — | — | — |
+| PAN2ModularPipeline | `IFM/PAN2` | `PAN2Transformer3DModel` | yes | yes | yes | `context_refiner`, `transformer_blocks` |
 
 Model-level support requires discoverable DiT and encoder components.
 Layerwise support requires transformer block topology. Distributed support

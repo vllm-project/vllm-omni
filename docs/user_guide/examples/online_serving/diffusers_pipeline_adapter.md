@@ -2,7 +2,6 @@
 
 Source <https://github.com/vllm-project/vllm-omni/tree/main/examples/online_serving/diffusers_pipeline_adapter>.
 
-
 vLLM-Omni supports running diffusion models with the diffusers backend, directly serving any 🤗 Diffusers pipeline online without implementing them natively.
 
 ## Limitations
@@ -19,6 +18,14 @@ implemented with clear Diffusers or vLLM-Omni behavior.
 - Component-selective `diffusion_offload_config` (the legacy whole-pipeline CPU-offload options remain supported)
 
 For these features, it is recommended to use natively supported pipelines instead.
+
+### Prompt inputs
+
+Pass a text string or a dictionary with `prompt`. Image-only inputs can omit
+the text when `multi_modal_data` supplies the image. An explicit empty string
+is valid. The adapter rejects pretokenized prompts, prompt masks and prompt
+embeddings, including pooled embeddings and their masks. Empty token-ID lists
+are treated as absent and cannot serve as the only input.
 
 ## Model Support
 
@@ -51,7 +58,13 @@ After launching the model, users send a request as usual. Refer to other documen
 
 ### `--diffusers-load-kwargs`
 
-Passed as-is to `DiffusionPipeline.from_pretrained()`.
+Passed to `DiffusionPipeline.from_pretrained()`.
+
+For Diffusers 0.42+, `dduf_file` is materialized locally before loading.
+This requires additional temporary disk space of the uncompressed archive size
+for each live pipeline in each worker. The directory is released with the pipeline
+or on load failure; normal process exit also cleans it. A forced kill can leave
+files for operating-system cleanup. Older versions retain native DDUF loading.
 
 This is suitable for model-specific configurations not available through the vLLM-Omni interface.
 For example: `--diffusers-load-kwargs '{"use_safetensors": true}'`.

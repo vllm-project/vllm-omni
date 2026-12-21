@@ -1,228 +1,89 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+"""PersonaPlex output projection: per-step Code2Wav audio and inner-monologue text into deltas."""
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator, Mapping
-from dataclasses import dataclass
+from pathlib import Path
 
-import numpy as np
-
-from vllm_omni.engine.duplex.contracts import (
-    duplex_resource_request_belongs_to_session,
-)
-
-EncodeAudio = Callable[[object, int, str, float | None], str | None]
+from vllm_omni.engine.duplex.contracts import duplex_resource_request_belongs_to_session
+from vllm_omni.engine.duplex.plugin import DuplexDataPlaneContext, EncodeAudio
+from vllm_omni.model_executor.common.duplex.data_plane import CumulativeAudioTextDataPlane
+from vllm_omni.model_executor.common.request_outputs import unwrap_request_output
+from vllm_omni.model_executor.models.personaplex.duplex.config import SAMPLE_RATE
+from vllm_omni.model_executor.models.personaplex.duplex.policy import ZERO_TEXT_TOKEN
 
 
-@dataclass(frozen=True, slots=True)
-class PersonaPlexDataPlaneContext:
-    epoch: int = 0
-    turn_id: int = 0
-    active_response_turn_id: int | None = None
-    active_response_id: str | None = None
-    auto_responds: bool = True
-    response_format: str = "wav"
-    speed: float | None = None
-    modalities: tuple[str, ...] = ("audio", "text")
+class PersonaPlexDataPlaneSession(CumulativeAudioTextDataPlane):
+    """Project staged PersonaPlex output into Realtime deltas (24 kHz by default)."""
 
-
-@dataclass(slots=True)
-class _RequestCursor:
-    audio_samples: int = 0
-    text: str = ""
-    terminal: bool = False
-
-
-class PersonaPlexDataPlaneSession:
-    """Project cumulative staged PersonaPlex output into Realtime deltas."""
+    default_sample_rate_hz = SAMPLE_RATE
+    # The plugin runs Code2Wav with DELTA output (see configure_sampling_params).
+    audio_output_is_delta = True
 
     def __init__(self, encode_audio: EncodeAudio) -> None:
-        self._encode_audio = encode_audio
-        self._requests: dict[str, _RequestCursor] = {}
+        super().__init__(encode_audio)
+        self._text_pieces: tuple[str, ...] | None = None
+        self._text_offsets: dict[str, int] = {}
 
-    def begin_request(self, request_id: str) -> None:
-        self._requests.setdefault(request_id, _RequestCursor()).terminal = False
+    @property
+    def tokenizer_loaded(self) -> bool:
+        return self._text_pieces is not None
 
-    def is_terminal(self, request_id: str | None) -> bool:
-        if request_id is None:
-            return False
-        state = self._requests.get(request_id)
-        return state is not None and state.terminal
-
-    def mark_terminal(self, request_id: str) -> None:
-        self._requests.setdefault(request_id, _RequestCursor()).terminal = True
-
-    def close_stream(self, request_id: str) -> None:
-        self._requests.pop(request_id, None)
-
-    def close_session(self, session_id: str, *, active_request_id: str | None = None) -> None:
-        if active_request_id is not None:
-            self._requests.pop(active_request_id, None)
-        for request_id in list(self._requests):
-            if duplex_resource_request_belongs_to_session(request_id, session_id):
-                self._requests.pop(request_id, None)
-
-    def project(
-        self,
-        result: object,
-        *,
-        context: PersonaPlexDataPlaneContext | None = None,
-    ) -> Iterator[dict[str, object]]:
-        if not isinstance(result, dict):
+    def load_tokenizer(self, model_path: str) -> None:
+        if self.tokenizer_loaded:
             return
-        outputs = result.get("data_plane_outputs")
-        if not isinstance(outputs, list):
-            return
-        context = context or PersonaPlexDataPlaneContext()
-        for output in outputs:
-            projected = self._project_output(output, context=context)
-            if projected is not None:
-                yield projected
+        import sentencepiece
 
-    def _project_output(
-        self,
-        output: object,
-        *,
-        context: PersonaPlexDataPlaneContext,
-    ) -> dict[str, object] | None:
-        output, completion = _unwrap_output(output)
+        tokenizer = sentencepiece.SentencePieceProcessor(str(Path(model_path) / "tokenizer_spm_32k_3.model"))
+
+        def caption_piece(token_id: int) -> str:
+            if token_id in (0, ZERO_TEXT_TOKEN):
+                return ""
+            if tokenizer.is_control(token_id) or tokenizer.is_unknown(token_id) or tokenizer.is_byte(token_id):
+                return ""
+            return tokenizer.id_to_piece(token_id).replace("▁", " ")
+
+        self._text_pieces = tuple(caption_piece(token_id) for token_id in range(tokenizer.get_piece_size()))
+
+    def _project_output(self, output: object, *, context: DuplexDataPlaneContext) -> dict[str, object] | None:
+        if getattr(output, "stage_id", None) != 0:
+            return super()._project_output(output, context=context)
+        output, completion = unwrap_request_output(output)
         request_id = getattr(output, "request_id", None)
-        if not isinstance(request_id, str) or not request_id:
-            request_id = None
-        state = self._requests.setdefault(request_id, _RequestCursor()) if request_id is not None else _RequestCursor()
-        multimodal = _multimodal_output(output, completion)
-        audio = _audio_value(multimodal)
-        audio_delta = _slice_audio(audio, state.audio_samples)
-        audio_samples = _num_samples(audio)
-        if audio_samples is not None:
-            state.audio_samples = audio_samples
-
-        text = _text_value(multimodal, completion)
-        text_delta = _text_delta(text, state.text)
-        if text:
-            state.text = text
-
-        sample_rate_hz = _sample_rate(multimodal)
-        encoded = self._encode_audio(audio_delta, sample_rate_hz, context.response_format, context.speed)
-        if not encoded and not text_delta:
+        token_ids = getattr(completion, "cumulative_token_ids", ())
+        if self._text_pieces is None or not isinstance(request_id, str) or not token_ids:
             return None
-        delta_samples = _num_samples(audio_delta) or 0
+        offset = self._text_offsets.get(request_id, 0)
+        text = "".join(
+            self._text_pieces[token_id] for token_id in token_ids[offset:] if 0 <= token_id < len(self._text_pieces)
+        )
+        self._text_offsets[request_id] = len(token_ids)
+        if not text:
+            return None
         return {
             "supported": True,
-            "stage_role": "tts",
+            "stage_role": "talker",
             "is_listen": False,
             "data_plane_request_id": request_id,
-            "text": text_delta,
-            "audio_data": encoded or "",
-            "audio_format": context.response_format,
-            "sample_rate_hz": sample_rate_hz,
-            "audio_duration_ms": round(delta_samples * 1000 / max(1, sample_rate_hz)),
+            "text": text,
+            "audio_data": "",
             "end_of_turn": False,
-            "uses_model_runner_scheduler": True,
-            "runner_kv_backed": True,
-            "runtime_impl": "scheduler_data_plane",
-            "owned_runtime": False,
+            "uses_model_runner_scheduler": self.uses_model_runner_scheduler,
+            "runner_kv_backed": self.runner_kv_backed,
+            "runtime_impl": self.runtime_impl,
+            "owned_runtime": self.owned_runtime,
         }
 
+    def close_stream(self, request_id: str) -> None:
+        super().close_stream(request_id)
+        self._text_offsets.pop(request_id, None)
 
-def _unwrap_output(output: object) -> tuple[object, object | None]:
-    inner = getattr(output, "request_output", None)
-    if inner is not None and inner is not output:
-        output = inner
-    outputs = getattr(output, "outputs", None)
-    completion = outputs[0] if isinstance(outputs, list) and outputs else None
-    return output, completion
-
-
-def _multimodal_output(output: object, completion: object | None) -> dict[str, object]:
-    for candidate in (
-        getattr(output, "multimodal_output", None),
-        getattr(completion, "multimodal_output", None) if completion is not None else None,
-    ):
-        if isinstance(candidate, Mapping) and candidate:
-            return dict(candidate)
-    return {}
+    def close_session(self, session_id: str, *, active_request_id: str | None = None) -> None:
+        super().close_session(session_id, active_request_id=active_request_id)
+        for request_id in list(self._text_offsets):
+            if request_id == active_request_id or duplex_resource_request_belongs_to_session(request_id, session_id):
+                self._text_offsets.pop(request_id, None)
 
 
-def _audio_value(multimodal: dict[str, object]) -> object | None:
-    value = next(
-        (multimodal[key] for key in ("audio", "model_outputs", "latent") if key in multimodal),
-        None,
-    )
-    if isinstance(value, list) and len(value) == 1:
-        return value[0]
-    return value
-
-
-def _text_value(multimodal: dict[str, object], completion: object | None) -> str:
-    for candidate in (
-        multimodal.get("text"),
-        multimodal.get("llm_output_text"),
-        getattr(completion, "text", None) if completion is not None else None,
-    ):
-        if isinstance(candidate, str) and candidate:
-            return candidate
-    return ""
-
-
-def _text_delta(text: str, previous: str) -> str:
-    if not text:
-        return ""
-    if text == previous:
-        return ""
-    if previous and text.startswith(previous):
-        return text[len(previous) :]
-    return text
-
-
-def _slice_audio(audio: object | None, offset: int) -> object | None:
-    samples = _num_samples(audio)
-    if samples is None or samples <= 0:
-        return None
-    if offset <= 0 or samples < offset:
-        return audio
-    if samples == offset:
-        return None
-    try:
-        import torch
-
-        if isinstance(audio, torch.Tensor):
-            return audio.reshape(-1)[offset:].contiguous()
-    except Exception:
-        pass
-    return np.asarray(audio, dtype=np.float32).reshape(-1)[offset:]
-
-
-def _num_samples(audio: object | None) -> int | None:
-    if audio is None:
-        return None
-    try:
-        import torch
-
-        if isinstance(audio, torch.Tensor):
-            return int(audio.numel())
-    except Exception:
-        pass
-    try:
-        return int(np.asarray(audio, dtype=np.float32).size)
-    except Exception:
-        return None
-
-
-def _sample_rate(multimodal: dict[str, object]) -> int:
-    value = multimodal.get("sr", multimodal.get("sample_rate_hz", 24000))
-    if isinstance(value, list) and value:
-        value = value[0]
-    if hasattr(value, "item"):
-        try:
-            value = value.item()
-        except Exception:
-            value = 24000
-    return int(value) if isinstance(value, int | float) else 24000
-
-
-__all__ = [
-    "PersonaPlexDataPlaneContext",
-    "PersonaPlexDataPlaneSession",
-]
+__all__ = ["PersonaPlexDataPlaneSession"]

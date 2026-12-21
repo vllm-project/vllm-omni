@@ -7,9 +7,13 @@ Unit tests for patch.py
 
 import asyncio
 import base64
+import io
 import json
 import time
+import wave
 from argparse import Namespace
+from contextlib import asynccontextmanager
+from itertools import count
 from types import SimpleNamespace
 
 import pytest
@@ -19,8 +23,12 @@ from vllm.benchmarks.lib.endpoint_request_func import RequestFuncInput
 from vllm_omni.benchmarks.data_modules.seed_tts_dataset import (
     SeedTTSSampleRequest,
     SeedTTSTextSampleRequest,
+    SeedTTSTurn,
 )
+from vllm_omni.benchmarks.metrics.metrics import _build_stage_metrics_from_outputs
+from vllm_omni.benchmarks.patch import patch
 from vllm_omni.benchmarks.patch.patch import (
+    MixRequestFuncInput,
     MixRequestFuncOutput,
     _add_combined_video_form_references,
     _add_video_extra_body_to_form,
@@ -31,22 +39,87 @@ from vllm_omni.benchmarks.patch.patch import (
     _attach_seed_tts_to_request_func_input,
     _build_benchmark_session,
     _extract_stage_durations_from_payload,
+    _gather_request_outputs,
     _iter_image_reference_inputs,
     _iter_video_reference_inputs,
     _omni_request_timeout_s,
+    async_request_openai_audio_speech,
     async_request_openai_chat_omni_completions,
     async_request_openai_image_edits_omni,
     async_request_openai_image_generations_omni,
     async_request_openai_realtime_duplex,
     should_request_stage_metrics,
 )
-from vllm_omni.clients.duplex import EventCollector
+from vllm_omni.clients.duplex import DuplexProtocolError, DuplexSessionClosedError, EventCollector
 
 pytestmark = [pytest.mark.core_model, pytest.mark.benchmark, pytest.mark.cpu]
 
 
-def _seed_tts_request_func_input() -> RequestFuncInput:
-    return RequestFuncInput(
+@pytest.mark.asyncio
+@pytest.mark.parametrize("explicit_modality", [False, True])
+@pytest.mark.parametrize("capture", [False, True])
+async def test_chat_wav_packets_and_cache_usage(mocker: MockerFixture, explicit_modality, capture):
+    with io.BytesIO() as buffer:
+        with wave.open(buffer, "wb") as writer:
+            writer.setnchannels(1)
+            writer.setsampwidth(2)
+            writer.setframerate(24_000)
+            writer.writeframes(b"\x00\x00" * 4)
+        encoded = base64.b64encode(buffer.getvalue()).decode()
+    text: dict[str, object] = {"choices": [{"delta": {"content": "hello"}}]}
+    audio: dict[str, object] = {"choices": [{"delta": {"content": "", "audio": {"data": encoded}}}]}
+    if explicit_modality:
+        text["modality"] = "text"
+        audio["modality"] = "audio"
+    final = {
+        "choices": [{"delta": {}, "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": 12, "completion_tokens": 2, "prompt_tokens_details": {"cached_tokens": 8}},
+    }
+    audio_event = create_sse_chunk(audio)
+    response = MockResponse(
+        200,
+        [create_sse_chunk(text), audio_event + audio_event, create_sse_chunk(final), b"data: [DONE]\n\n"],
+    )
+    session = mocker.Mock()
+    session.post.return_value = response
+    token = patch.CAPTURE_AUDIO_STREAM_DETAILS.set(capture)
+    try:
+        output = await async_request_openai_chat_omni_completions(_seed_tts_request_func_input(), session)
+    finally:
+        patch.CAPTURE_AUDIO_STREAM_DETAILS.reset(token)
+    assert output.success, output.error
+    assert output.generated_text == "hello"
+    assert output.cached_tokens == 8
+    assert output.audio_duration == pytest.approx(8 / 24_000)
+    if not capture:
+        assert output.audio_stream_details is None
+    else:
+        details = output.audio_stream_details
+        assert details["chunk_sizes_bytes"] == [8, 8]
+        assert details["chunk_arrival_times_s"] == [output.audio_ttfp] * 2
+        assert details["response_end_s"] >= details["chunk_arrival_times_s"][-1]
+
+
+@pytest.mark.asyncio
+async def test_untagged_text_token_with_empty_delta_still_contributes_to_itl(mocker: MockerFixture):
+    items = [
+        {"choices": [{"delta": {"content": "hello"}}]},
+        {"choices": [{"delta": {"content": ""}, "token_ids": [123]}]},
+        {"choices": [{"delta": {"content": " world"}}]},
+    ]
+    response = MockResponse(200, [*(create_sse_chunk(item) for item in items), b"data: [DONE]\n\n"])
+    session = mocker.Mock()
+    session.post.return_value = response
+
+    output = await async_request_openai_chat_omni_completions(_seed_tts_request_func_input(), session)
+
+    assert output.success, output.error
+    assert output.generated_text == "hello world"
+    assert len(output.itl) == 2
+
+
+def _seed_tts_request_func_input() -> MixRequestFuncInput:
+    return MixRequestFuncInput(
         model="test-model",
         model_name="test-model",
         prompt="target text",
@@ -116,6 +189,8 @@ def test_seed_tts_text_chat_messages_do_not_add_reference_audio() -> None:
 class MockResponse:
     """Mock aiohttp response for testing"""
 
+    headers: dict[str, str]
+
     def __init__(self, status, chunks, delay_between_chunks=0):
         self.status = status
         self.reason = "OK" if status == 200 else "Error"
@@ -137,7 +212,9 @@ class MockResponse:
 
 
 @pytest.mark.asyncio
-async def test_seed_tts_realtime_duplex_exports_per_request_metrics(monkeypatch):
+@pytest.mark.parametrize("save_details", [False, True])
+@pytest.mark.parametrize("missing_metrics_turn", [None, 2])
+async def test_seed_tts_realtime_duplex_exports_per_request_metrics(monkeypatch, save_details, missing_metrics_turn):
     class FakeRealtimeClient:
         last_instance = None
         instances: list = []
@@ -148,6 +225,7 @@ async def test_seed_tts_realtime_duplex_exports_per_request_metrics(monkeypatch)
             self.configure_kwargs = None
             self.sent = []
             self.response_count = 0
+            self.turn_number = len(type(self).instances) + 1
             self.ack_count = 0
             self.silence_seconds = []
             self.closed = 0
@@ -178,6 +256,11 @@ async def test_seed_tts_realtime_duplex_exports_per_request_metrics(monkeypatch)
             if event["type"] != "response.create":
                 return
             self._emit_response()
+
+        async def turn_session_stats(self, response_id):
+            # A server without duplex_session.collect_stats adds no server-side fields.
+            del response_id
+            return {}
 
         def _emit_response(self):
             self.response_count += 1
@@ -214,12 +297,17 @@ async def test_seed_tts_realtime_duplex_exports_per_request_metrics(monkeypatch)
                             "vllm_omni": {
                                 "stage_metrics": {
                                     "0": {
+                                        "stage_name": "thinker",
+                                        "final_output_type": "text",
+                                        "output_unit_type": "token",
                                         "num_tokens_out": 3,
-                                        "vllm_ttft_ms": 20.0,
+                                        "vllm_ttft_ms": 20.0 * self.turn_number,
                                         "vllm_tpot_ms": 10.0,
                                         "vllm_itls_ms": [10.0, 10.0],
                                     }
                                 }
+                                if self.turn_number != missing_metrics_turn
+                                else {}
                             }
                         },
                     },
@@ -237,7 +325,7 @@ async def test_seed_tts_realtime_duplex_exports_per_request_metrics(monkeypatch)
         "vllm_omni.benchmarks.patch.patch._RealtimeTTSProbe",
         FakeRealtimeClient,
     )
-    request_input = RequestFuncInput(
+    request_input = MixRequestFuncInput(
         model="openbmb/MiniCPM-o-4_5",
         model_name="openbmb/MiniCPM-o-4_5",
         prompt="hello",
@@ -247,7 +335,7 @@ async def test_seed_tts_realtime_duplex_exports_per_request_metrics(monkeypatch)
         logprobs=None,
         multi_modal_content=None,
         ignore_eos=False,
-        extra_body={"save_duplex_request_metrics": True},
+        extra_body={"save_duplex_request_metrics": save_details},
     )
     request_input.seed_tts_speech_extra = {"ref_audio": "data:audio/wav;base64,AAAA"}
     request_input.seed_tts_system_prompt = "Speak exactly."
@@ -286,41 +374,58 @@ async def test_seed_tts_realtime_duplex_exports_per_request_metrics(monkeypatch)
     assert output.audio_ttfp > output.ttft
     assert output.audio_rtf > 0
     assert output.latency > 0
-    assert output.output_tokens == 12
-    assert output.itl == [0.01, 0.01] * 4
-    assert output.text_latency == pytest.approx(output.ttft + 0.08)
-    assert output.tpot_measured is True
+    measured_turns = [index for index in range(1, 5) if index != missing_metrics_turn]
+    assert output.output_tokens == 3 * len(measured_turns)
+    expected_itls = [0.01, 0.01] * 4 if missing_metrics_turn is None else []
+    assert output.itl == expected_itls
+    assert output.text_latency == pytest.approx(output.ttft + sum(expected_itls))
+    assert output.tpot_measured is (missing_metrics_turn is None)
     assert output.tts_turn_pcm_bytes == [b"\x00\x00" * 2400] * 4
     assert output.tts_output_pcm_bytes == b"\x00\x00" * 9600
+    assert set(output.stage_metrics_by_response) == {f"{index - 1}:resp-1" for index in measured_turns}
+    stages = _build_stage_metrics_from_outputs([output])
+    assert len(stages) == 1
+    assert stages[0].total_output == 3 * len(measured_turns)
+    assert stages[0].vllm_ttfts == pytest.approx([0.02 * index for index in measured_turns])
+    assert stages[0].vllm_itls == [0.01, 0.01] * len(measured_turns)
+    if not save_details:
+        assert output.duplex_request_metrics is None
+        assert output.duplex_session_metrics is None
+        return
     session_id = output.duplex_request_metrics[0]["session_id"]
     assert len(output.duplex_request_metrics) == 4
     for index, metrics in enumerate(output.duplex_request_metrics):
-        assert metrics == {
+        has_tpot = index + 1 != missing_metrics_turn
+        measurement_origin = {
+            "ttft": "first silence append client send to first non-empty text delta",
+            "ttfp": "first silence append client send to first audio packet",
+            "rtf": "request-start-to-last-audio receive time divided by emitted audio duration",
+        }
+        expected_metrics = {
             "session_id": session_id,
             "request_index": index,
             "utterance_id": f"utt-{index}",
             # Response ids are per session, and each utterance now gets its own.
             "response_id": "resp-1",
             "source": "client_monotonic_receive",
-            "measurement_origin": {
-                "ttft": "first silence append client send to first non-empty text delta",
-                "ttfp": "first silence append client send to first audio packet",
-                "rtf": "request-start-to-last-audio receive time divided by emitted audio duration",
-                "tpot": "Stage-0 engine mean time per output token",
-            },
+            "measurement_origin": measurement_origin,
             "ttft_ms": pytest.approx(20.0, abs=2.0),
-            "tpot_ms": 10.0,
             "ttfp_ms": pytest.approx(30.0, abs=2.0),
             "rtf": pytest.approx(0.3, abs=0.03),
             "audio_generation_ms": pytest.approx(30.0, abs=2.0),
             "audio_duration_ms": 100.0,
         }
+        if has_tpot:
+            measurement_origin["tpot"] = "Stage-0 engine mean time per output token"
+            expected_metrics["tpot_ms"] = 10.0
+
+        assert metrics == expected_metrics
     session = output.duplex_session_metrics
     assert session["session_id"] == session_id
     assert session["audio_turn_count"] == 4
     assert session["ttft_ms"]["count"] == 4
     assert session["ttft_ms"]["mean"] == pytest.approx(20.0, abs=2.0)
-    assert session["tpot_ms"] == {"count": 4, "mean": 10.0, "p50": 10.0, "p99": 10.0}
+    assert session["tpot_ms"] == {"count": len(measured_turns), "mean": 10.0, "p50": 10.0, "p99": 10.0}
     assert session["ttfp_ms"]["count"] == 4
     assert session["ttfp_ms"]["mean"] == pytest.approx(30.0, abs=2.0)
     assert session["rtf"]["count"] == 4
@@ -343,6 +448,92 @@ def test_stage0_token_timings_use_weighted_tpot_when_itls_are_incomplete():
     assert output.itl == []
     assert output.tpot_measured is True
     assert (output.text_latency - output.ttft) / 4 == pytest.approx(0.02)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("aggregation", ["session", "response"])
+@pytest.mark.parametrize("save_metrics", [False, True])
+async def test_grouped_seed_tts_response_percentiles_without_save_flag(monkeypatch, mocker, aggregation, save_metrics):
+    from vllm.benchmarks.serve import TaskType
+
+    from vllm_omni.benchmarks.metrics.metrics import calculate_metrics
+
+    monkeypatch.setattr(patch, "_DUPLEX_METRIC_AGGREGATION", aggregation)
+    latencies = iter([100.0, 300.0, 800.0])
+    probe_type = patch._RealtimeTTSProbe
+
+    @asynccontextmanager
+    async def fake_probe(_url):
+        events = EventCollector()
+        latency = next(latencies)
+
+        async def stream_silence(**_kwargs):
+            now = time.monotonic()
+            events.add({"type": "response.created", "response": {"id": "r"}}, received_at_s=now)
+            events.add(
+                {"type": "response.output_audio_transcript.delta", "response_id": "r", "delta": "hello"},
+                received_at_s=now + latency / 1000,
+            )
+            events.add(
+                {
+                    "type": "response.output_audio.delta",
+                    "response_id": "r",
+                    "delta": base64.b64encode(b"\x00\x00" * 2400).decode(),
+                    "sample_rate_hz": 24_000,
+                    "metadata": {"audio_duration_ms": 100},
+                },
+                received_at_s=now + (latency + 100) / 1000,
+            )
+            events.add(
+                {
+                    "type": "response.done",
+                    "response": {"id": "r"},
+                    "response_request_metrics": {"ttft_ms": latency, "ttfp_ms": latency + 100},
+                },
+                received_at_s=now + 1,
+            )
+            return 1.0
+
+        probe = probe_type(_url)
+        probe.events = events
+        monkeypatch.setattr(probe, "configure", mocker.AsyncMock())
+        monkeypatch.setattr(probe, "stream_silence", stream_silence)
+        monkeypatch.setattr(probe, "acknowledge_playback", mocker.AsyncMock())
+        monkeypatch.setattr(probe, "turn_session_stats", mocker.AsyncMock(return_value={}))
+        monkeypatch.setattr(probe, "close_session", mocker.AsyncMock())
+        yield probe
+
+    monkeypatch.setattr(patch, "_RealtimeTTSProbe", fake_probe)
+    outputs = []
+    for size in (2, 1):
+        request = _seed_tts_request_func_input()
+        request.extra_body = {"save_duplex_request_metrics": True} if save_metrics else {}
+        request.seed_tts_turns = tuple(
+            SeedTTSTurn(utterance_id=str(index), target_text="hello") for index in range(size)
+        )
+        output = await async_request_openai_realtime_duplex(request, session=None)
+        assert output.success, output.error
+        assert bool(getattr(output, "duplex_request_metrics", None)) == (save_metrics or aggregation == "response")
+        outputs.append(output)
+
+    metrics, _ = calculate_metrics(
+        input_requests=[],
+        outputs=outputs,
+        dur_s=1.0,
+        tokenizer=None,
+        selected_percentiles=[50.0, 95.0],
+        duplex_metric_aggregation=aggregation,
+        goodput_config_dict={},
+        task_type=TaskType.GENERATION,
+        selected_percentile_metrics=[],
+        max_concurrency=None,
+        request_rate=float("inf"),
+        benchmark_duration=1.0,
+    )
+    count, p50, p95 = (3, 300.0, 750.0) if aggregation == "response" else (2, 500.0, 770.0)
+    assert (metrics.num_ttft_samples, metrics.num_audio_ttfp_samples, metrics.num_audio_rtf_samples) == (count,) * 3
+    assert dict(metrics.percentiles_ttft_ms) == pytest.approx({50: p50, 95: p95})
+    assert dict(metrics.percentiles_audio_ttfp_ms) == pytest.approx({50: p50 + 100, 95: p95 + 100})
 
 
 def test_stage0_zero_itls_fall_back_to_positive_tpot():
@@ -380,10 +571,11 @@ def create_sse_chunk(data_dict):
     return f"data: {json.dumps(data_dict)}\n\n".encode()
 
 
-def test_chat_text_timing_metrics_request_stage_metrics():
+@pytest.mark.parametrize("percentile_metrics", ["ttft,tpot,itl,e2el", "icl"])
+def test_chat_stage_timing_metrics_request_stage_metrics(percentile_metrics):
     args = Namespace(
         backend="openai-chat-omni",
-        percentile_metrics="ttft,tpot,itl,e2el",
+        percentile_metrics=percentile_metrics,
         print_stage=False,
         extra_body={},
     )
@@ -432,6 +624,232 @@ async def test_bundled_first_text_chunk_uses_stage0_token_timings(mocker: Mocker
     assert output.itl == pytest.approx([0.010, 0.011, 0.012])
     assert output.text_latency - output.ttft == pytest.approx(0.033)
     assert output.tpot_measured is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [200, 503], ids=["sse", "http"])
+async def test_retryable_cache_error_retries_before_output(mocker: MockerFixture, status):
+    request_input = RequestFuncInput(
+        model="test-model", prompt="test", api_url="http://test.com/v1/chat/completions", prompt_len=1, output_len=4
+    )
+    error = {"error": {"message": "Multi-modal processor cache miss.", "type": "ServiceUnavailableError", "code": 503}}
+    failed = MockResponse(
+        status,
+        [
+            create_sse_chunk({"modality": "text", "choices": [{"delta": {"role": "assistant", "content": ""}}]}),
+            create_sse_chunk({"choices": [], "usage": {"prompt_tokens_details": {"cached_tokens": 7}}}),
+            create_sse_chunk(error),
+            b"data: [DONE]\n\n",
+        ],
+    )
+    mocker.patch.object(failed, "json", new=mocker.AsyncMock(return_value=error), create=True)
+    success = MockResponse(
+        200,
+        [
+            create_sse_chunk({"modality": "text", "choices": [{"delta": {"content": "recovered"}}]}),
+            b"data: [DONE]\n\n",
+        ],
+    )
+    session = mocker.Mock()
+    session.post.side_effect = [failed, success]
+    sleep = mocker.patch.object(patch.asyncio, "sleep", new_callable=mocker.AsyncMock)
+    mocker.patch.object(patch.time, "perf_counter", side_effect=count(1.0))
+
+    output = await async_request_openai_chat_omni_completions(request_input, session)
+
+    assert output.success is True
+    assert output.generated_text == "recovered"
+    assert output.cached_tokens is None
+    assert session.post.call_count == 2
+    assert session.post.call_args_list[0] == session.post.call_args_list[1]
+    sleep.assert_awaited_once_with(0.1)
+    assert output.start_time == 1.0
+    assert output.ttft >= 2.0  # Includes the failed attempt rather than resetting its clock.
+
+
+@pytest.mark.asyncio
+async def test_retryable_cache_errors_exhaust_bounded_retry_budget(mocker: MockerFixture):
+    request_input = RequestFuncInput(
+        model="test-model", prompt="test", api_url="http://test.com/v1/chat/completions", prompt_len=1, output_len=4
+    )
+    error = {"error": {"message": "cache miss", "type": "ServiceUnavailableError", "code": 503}}
+    response = MockResponse(200, [create_sse_chunk(error), b"data: [DONE]\n\n"])
+    session = mocker.Mock()
+    session.post.return_value = response
+    sleep = mocker.patch.object(patch.asyncio, "sleep", new_callable=mocker.AsyncMock)
+
+    output = await async_request_openai_chat_omni_completions(request_input, session)
+
+    assert output.success is False
+    assert output.error == "cache miss"
+    assert session.post.call_count == 4
+    assert sleep.await_count == 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("choice_index", [0, 1])
+@pytest.mark.parametrize(
+    "delta, modality",
+    [
+        ({"content": "partial"}, "text"),
+        ({"reasoning_content": "reasoning"}, "text"),
+        ({"tool_calls": [{"index": 0, "function": {"arguments": "{"}}]}, "text"),
+        ({"audio": {"data": "AAAA"}}, "audio"),
+        ({"content": [{"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}]}, "image"),
+    ],
+)
+async def test_retryable_cache_error_never_replays_partial_output(mocker: MockerFixture, delta, modality, choice_index):
+    request_input = RequestFuncInput(
+        model="test-model", prompt="test", api_url="http://test.com/v1/chat/completions", prompt_len=1, output_len=4
+    )
+    response = MockResponse(
+        200,
+        [
+            create_sse_chunk({"modality": modality, "choices": [{"delta": {}}] * choice_index + [{"delta": delta}]}),
+            create_sse_chunk({"error": {"message": "cache miss", "type": "ServiceUnavailableError", "code": 503}}),
+            b"data: [DONE]\n\n",
+        ],
+    )
+    session = mocker.Mock()
+    session.post.return_value = response
+
+    output = await async_request_openai_chat_omni_completions(request_input, session)
+
+    assert output.success is False
+    assert session.post.call_count == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("partial_output", [False, True])
+async def test_chat_transport_retry_never_replays_partial_output(mocker: MockerFixture, partial_output):
+    request_input = RequestFuncInput(
+        model="test-model", prompt="test", api_url="http://test.com/v1/chat/completions", prompt_len=1, output_len=4
+    )
+
+    async def interrupted_stream():
+        if partial_output:
+            yield create_sse_chunk({"modality": "text", "choices": [{"delta": {"content": "partial"}}]})
+        raise patch.aiohttp.ClientPayloadError("connection dropped")
+
+    failed = MockResponse(200, [])
+    mocker.patch.object(failed, "iter_any", new=interrupted_stream)
+    recovered = MockResponse(
+        200,
+        [create_sse_chunk({"modality": "text", "choices": [{"delta": {"content": "complete"}}]})],
+    )
+    session = mocker.Mock()
+    session.post.side_effect = [failed, recovered]
+    mocker.patch.object(patch.asyncio, "sleep", new_callable=mocker.AsyncMock)
+
+    output = await async_request_openai_chat_omni_completions(request_input, session)
+
+    assert output.success is not partial_output
+    assert session.post.call_count == (1 if partial_output else 2)
+    assert output.latency > 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error",
+    [
+        {"type": "InternalServerError", "code": 503},
+        {"type": "ServiceUnavailableError", "code": 500},
+        {"type": "ServiceUnavailableError", "code": "503"},
+        "Unknown failure",
+    ],
+)
+async def test_chat_unknown_error_is_not_retryable(mocker: MockerFixture, error):
+    request_input = RequestFuncInput(
+        model="test-model", prompt="test", api_url="http://test.com/v1/chat/completions", prompt_len=1, output_len=4
+    )
+    session = mocker.Mock()
+    session.post.return_value = MockResponse(200, [create_sse_chunk({"error": error})])
+
+    output = await async_request_openai_chat_omni_completions(request_input, session)
+
+    assert output.success is False
+    assert session.post.call_count == 1
+
+
+@pytest.mark.asyncio
+async def test_streaming_error_chunk_marks_request_failed(mocker: MockerFixture):
+    """HTTP 200 streams can still terminate with an OpenAI error event."""
+    request_input = RequestFuncInput(
+        model="test-model",
+        model_name="test-model",
+        prompt="test prompt",
+        api_url="http://test.com/v1/chat/completions",
+        prompt_len=10,
+        output_len=20,
+    )
+    chunks = [
+        create_sse_chunk(
+            {
+                "choices": [{"delta": {"content": "partial response"}}],
+                "modality": "text",
+            }
+        ),
+        create_sse_chunk(
+            {
+                "error": {
+                    "message": "EngineCore encountered an issue",
+                    "type": "BadRequestError",
+                    "code": 400,
+                }
+            }
+        ),
+        b"data: [DONE]\n\n",
+    ]
+    mock_response = MockResponse(200, chunks)
+    mock_session = mocker.AsyncMock()
+    mock_session.post = mocker.MagicMock(return_value=mock_response)
+
+    output = await async_request_openai_chat_omni_completions(request_input, mock_session)
+
+    assert output.success is False
+    assert output.error == "EngineCore encountered an issue"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("headers", "env", "expected_duration_s"),
+    [
+        # Server-stated format wins over the env fallback.
+        ({"X-Audio-Sample-Rate": "48000", "X-Audio-Channels": "2"}, {}, 1.0),
+        ({"X-Audio-Sample-Rate": "48000", "X-Audio-Channels": "2"}, {"rate": "24000", "channels": "1"}, 1.0),
+        # Older servers send no headers: the env (default 24 kHz mono) applies.
+        ({}, {}, 4.0),
+        ({}, {"rate": "48000", "channels": "2"}, 1.0),
+    ],
+)
+async def test_audio_speech_stream_uses_server_pcm_format(
+    mocker: MockerFixture, monkeypatch: pytest.MonkeyPatch, headers, env, expected_duration_s
+):
+    from vllm_omni.metrics import definitions as defs
+
+    for key, var in (("rate", defs.AUDIO_SAMPLE_RATE_ENV), ("channels", defs.AUDIO_CHANNELS_ENV)):
+        if key in env:
+            monkeypatch.setenv(var, env[key])
+        else:
+            monkeypatch.delenv(var, raising=False)
+    request_input = RequestFuncInput(
+        model="test-model",
+        model_name="test-model",
+        prompt="test prompt",
+        api_url="http://test.com/v1/audio/speech",
+        prompt_len=10,
+        output_len=20,
+    )
+    # 1 s of 48 kHz stereo s16le = 192000 bytes.
+    mock_response = MockResponse(200, [b"\x00" * 96000, b"\x00" * 96000])
+    mocker.patch.object(mock_response, "headers", new=headers, create=True)
+    mock_session = mocker.AsyncMock()
+    mock_session.post = mocker.MagicMock(return_value=mock_response)
+
+    output = await async_request_openai_audio_speech(request_input, mock_session)
+
+    assert output.success is True
+    assert output.audio_duration == pytest.approx(expected_duration_s)
 
 
 @pytest.mark.asyncio
@@ -486,10 +904,11 @@ async def test_positive_client_text_timings_take_precedence_over_stage0(mocker: 
 # ============================================================================
 
 
-@pytest.mark.asyncio
-async def test_output_tokens_assigned_with_metrics(mocker: MockerFixture):
-    """Test that output.output_tokens is assigned when metrics are present"""
-    # Arrange
+def _text(content, **extra):
+    return {"choices": [{"delta": {"content": content}}], "modality": "text", **extra}
+
+
+async def _run_chat(mocker: MockerFixture, payloads):
     request_input = RequestFuncInput(
         model="test-model",
         model_name="test-model",
@@ -498,224 +917,70 @@ async def test_output_tokens_assigned_with_metrics(mocker: MockerFixture):
         prompt_len=10,
         output_len=20,
     )
-
-    # Create response chunks with metrics
-    chunks = [
-        create_sse_chunk(
-            {
-                "choices": [{"delta": {"content": "Hello"}}],
-                "modality": "text",
-            }
-        ),
-        create_sse_chunk(
-            {
-                "choices": [{"delta": {"content": " world"}}],
-                "modality": "text",
-                "metrics": {"num_tokens_out": 42, "num_tokens_in": 10},
-            }
-        ),
-        b"data: [DONE]\n\n",
-    ]
-
-    mock_response = MockResponse(200, chunks)
-    mock_session = mocker.AsyncMock()
-    mock_session.post = mocker.MagicMock(return_value=mock_response)
-
-    # Act
-    output = await async_request_openai_chat_omni_completions(request_input, mock_session)
-
-    # Assert
-    assert output.success is True
-    assert output.output_tokens == 42, "output_tokens should be assigned from metrics"
-    assert output.generated_text == "Hello world"
+    session = mocker.Mock()
+    session.post.return_value = MockResponse(200, [*(create_sse_chunk(p) for p in payloads), b"data: [DONE]\n\n"])
+    return await async_request_openai_chat_omni_completions(request_input, session)
 
 
 @pytest.mark.asyncio
-async def test_output_tokens_not_assigned_without_metrics(mocker: MockerFixture):
-    """Test that output.output_tokens defaults to 0 when no metrics present"""
-    # Arrange
-    request_input = RequestFuncInput(
-        model="test-model",
-        model_name="test-model",
-        prompt="test prompt",
-        api_url="http://test.com/v1/chat/completions",
-        prompt_len=10,
-        output_len=20,
-    )
-
-    # Create response chunks without metrics
-    chunks = [
-        create_sse_chunk(
-            {
-                "choices": [{"delta": {"content": "Hello"}}],
-                "modality": "text",
-            }
+@pytest.mark.parametrize(
+    ("payloads", "expected_tokens", "expected_text"),
+    [
+        ([_text("Hello"), _text(" world", metrics={"num_tokens_out": 42, "num_tokens_in": 10})], 42, "Hello world"),
+        ([_text("Hello"), _text(" world")], 0, "Hello world"),
+        (
+            [
+                _text("Hello", metrics={"num_tokens_out": 5}),
+                _text(" world", metrics={"num_tokens_out": 10}),
+                _text("!", metrics={"num_tokens_out": 15}),
+            ],
+            15,
+            "Hello world!",
         ),
-        create_sse_chunk(
-            {
-                "choices": [{"delta": {"content": " world"}}],
-                "modality": "text",
-            }
+        (
+            [
+                _text("Text response"),
+                {"choices": [{"delta": {"content": ""}}], "modality": "audio"},
+                {"modality": "text", "metrics": {"num_tokens_out": 25, "num_tokens_in": 10}},
+            ],
+            25,
+            None,
         ),
-        b"data: [DONE]\n\n",
-    ]
+        ([_text("Hello"), _text(" world", metrics={"num_tokens_in": 10})], 0, None),
+        (
+            [
+                _text(
+                    "Hello",
+                    metrics={"num_tokens_out": 5},
+                    usage={"prompt_tokens": 10, "completion_tokens": 8, "total_tokens": 18},
+                )
+            ],
+            8,
+            None,
+        ),
+        (
+            [_text("Text response"), {"modality": "text", "metrics": {"num_tokens_out": 25, "num_tokens_in": 10}}],
+            25,
+            None,
+        ),
+    ],
+    ids=[
+        "assigned_with_metrics",
+        "not_assigned_without_metrics",
+        "assigned_multiple_metrics",
+        "with_audio_and_text",
+        "with_missing_num_tokens_out",
+        "prefers_usage_over_metrics",
+        "metrics_only_chunk_updates_output_tokens",
+    ],
+)
+async def test_chat_output_tokens(mocker: MockerFixture, payloads, expected_tokens, expected_text):
+    output = await _run_chat(mocker, payloads)
 
-    mock_response = MockResponse(200, chunks)
-    mock_session = mocker.AsyncMock()
-    mock_session.post = mocker.MagicMock(return_value=mock_response)
-
-    # Act
-    output = await async_request_openai_chat_omni_completions(request_input, mock_session)
-
-    # Assert
     assert output.success is True
-    # Without server metrics we no longer infer count from SSE chunks because
-    # one chunk may carry multiple tokens. output_tokens stays 0 here.
-    assert output.output_tokens == 0, "output_tokens should be 0 when no server metrics are present"
-    assert output.generated_text == "Hello world"
-
-
-@pytest.mark.asyncio
-async def test_output_tokens_assigned_multiple_metrics(mocker: MockerFixture):
-    """Test that output.output_tokens is updated with the latest metrics value"""
-    # Arrange
-    request_input = RequestFuncInput(
-        model="test-model",
-        model_name="test-model",
-        prompt="test prompt",
-        api_url="http://test.com/v1/chat/completions",
-        prompt_len=10,
-        output_len=20,
-    )
-
-    # Create response chunks with multiple metrics updates
-    chunks = [
-        create_sse_chunk(
-            {
-                "choices": [{"delta": {"content": "Hello"}}],
-                "modality": "text",
-                "metrics": {"num_tokens_out": 5},
-            }
-        ),
-        create_sse_chunk(
-            {
-                "choices": [{"delta": {"content": " world"}}],
-                "modality": "text",
-                "metrics": {"num_tokens_out": 10},
-            }
-        ),
-        create_sse_chunk(
-            {
-                "choices": [{"delta": {"content": "!"}}],
-                "modality": "text",
-                "metrics": {"num_tokens_out": 15},
-            }
-        ),
-        b"data: [DONE]\n\n",
-    ]
-
-    mock_response = MockResponse(200, chunks)
-    mock_session = mocker.AsyncMock()
-    mock_session.post = mocker.MagicMock(return_value=mock_response)
-
-    # Act
-    output = await async_request_openai_chat_omni_completions(request_input, mock_session)
-
-    # Assert
-    assert output.success is True
-    assert output.output_tokens == 15, "output_tokens should be updated to the latest value"
-    assert output.generated_text == "Hello world!"
-
-
-@pytest.mark.asyncio
-async def test_output_tokens_with_audio_and_text(mocker: MockerFixture):
-    """Test output_tokens assignment in mixed audio and text response"""
-    # Arrange
-    request_input = RequestFuncInput(
-        model="test-model",
-        model_name="test-model",
-        prompt="test prompt",
-        api_url="http://test.com/v1/chat/completions",
-        prompt_len=10,
-        output_len=20,
-    )
-
-    # Create response chunks with both audio and text, with metrics
-    chunks = [
-        create_sse_chunk(
-            {
-                "choices": [{"delta": {"content": "Text response"}}],
-                "modality": "text",
-            }
-        ),
-        create_sse_chunk(
-            {
-                "choices": [{"delta": {"content": ""}}],
-                "modality": "audio",
-            }
-        ),
-        create_sse_chunk(
-            {
-                "modality": "text",
-                "metrics": {"num_tokens_out": 25, "num_tokens_in": 10},
-            }
-        ),
-        b"data: [DONE]\n\n",
-    ]
-
-    mock_response = MockResponse(200, chunks)
-    mock_session = mocker.AsyncMock()
-    mock_session.post = mocker.MagicMock(return_value=mock_response)
-
-    # Act
-    output = await async_request_openai_chat_omni_completions(request_input, mock_session)
-
-    # Assert
-    assert output.success is True
-    assert output.output_tokens == 25, "output_tokens should be assigned even with audio modality"
-
-
-@pytest.mark.asyncio
-async def test_output_tokens_with_missing_num_tokens_out(mocker: MockerFixture):
-    """Test that output_tokens defaults to 0 when num_tokens_out is missing in metrics"""
-    # Arrange
-    request_input = RequestFuncInput(
-        model="test-model",
-        model_name="test-model",
-        prompt="test prompt",
-        api_url="http://test.com/v1/chat/completions",
-        prompt_len=10,
-        output_len=20,
-    )
-
-    # Create response chunks with metrics but without num_tokens_out
-    chunks = [
-        create_sse_chunk(
-            {
-                "choices": [{"delta": {"content": "Hello"}}],
-                "modality": "text",
-            }
-        ),
-        create_sse_chunk(
-            {
-                "choices": [{"delta": {"content": " world"}}],
-                "modality": "text",
-                "metrics": {"num_tokens_in": 10},  # Missing num_tokens_out
-            }
-        ),
-        b"data: [DONE]\n\n",
-    ]
-
-    mock_response = MockResponse(200, chunks)
-    mock_session = mocker.AsyncMock()
-    mock_session.post = mocker.MagicMock(return_value=mock_response)
-
-    # Act
-    output = await async_request_openai_chat_omni_completions(request_input, mock_session)
-
-    # Assert
-    assert output.success is True
-    assert output.output_tokens == 0, "output_tokens should be 0 when num_tokens_out is missing"
+    assert output.output_tokens == expected_tokens
+    if expected_text is not None:
+        assert output.generated_text == expected_text
 
 
 @pytest.mark.asyncio
@@ -742,97 +1007,11 @@ class TestTextLatencyAttribute:
         output = MixRequestFuncOutput()
         assert hasattr(output, "text_latency"), "MixRequestFuncOutput should have text_latency attribute"
 
-    def test_text_latency_initial_value(self):
-        """Test that text_latency initializes to a default value"""
-        output = MixRequestFuncOutput()
-        # Check if attribute exists and has a value (should be 0.0 or similar default)
-        text_latency = getattr(output, "text_latency", None)
-        assert text_latency is not None or hasattr(output, "text_latency"), "text_latency attribute should exist"
-
-    @pytest.mark.asyncio
-    async def test_text_latency_assigned_with_text_response(self, mocker: MockerFixture):
-        """Test that text_latency is assigned when text response is received"""
-        request_input = RequestFuncInput(
-            model="test-model",
-            model_name="test-model",
-            prompt="test prompt",
-            api_url="http://test.com/v1/chat/completions",
-            prompt_len=10,
-            output_len=20,
-        )
-
-        # Create response chunks with text modality
-        chunks = [
-            create_sse_chunk(
-                {
-                    "choices": [{"delta": {"content": "Hello"}}],
-                    "modality": "text",
-                }
-            ),
-            create_sse_chunk(
-                {
-                    "choices": [{"delta": {"content": " world"}}],
-                    "modality": "text",
-                }
-            ),
-            b"data: [DONE]\n\n",
-        ]
-
-        mock_response = MockResponse(200, chunks)
-        mock_session = mocker.AsyncMock()
-        mock_session.post = mocker.MagicMock(return_value=mock_response)
-
-        # Act
-        output = await async_request_openai_chat_omni_completions(request_input, mock_session)
-
-        # Assert
-        assert output.success is True
-        assert hasattr(output, "text_latency"), "Output should have text_latency attribute"
-        assert output.text_latency > 0, "text_latency should be greater than 0 for text response"
-
     @pytest.mark.asyncio
     async def test_text_latency_updated_with_multiple_text_chunks(self, mocker: MockerFixture):
         """Test that text_latency is updated as more text chunks arrive"""
-        request_input = RequestFuncInput(
-            model="test-model",
-            model_name="test-model",
-            prompt="test prompt",
-            api_url="http://test.com/v1/chat/completions",
-            prompt_len=10,
-            output_len=20,
-        )
+        output = await _run_chat(mocker, [_text("First"), _text(" second"), _text(" third")])
 
-        # Create response chunks with small delays to simulate streaming
-        chunks = [
-            create_sse_chunk(
-                {
-                    "choices": [{"delta": {"content": "First"}}],
-                    "modality": "text",
-                }
-            ),
-            create_sse_chunk(
-                {
-                    "choices": [{"delta": {"content": " second"}}],
-                    "modality": "text",
-                }
-            ),
-            create_sse_chunk(
-                {
-                    "choices": [{"delta": {"content": " third"}}],
-                    "modality": "text",
-                }
-            ),
-            b"data: [DONE]\n\n",
-        ]
-
-        mock_response = MockResponse(200, chunks)
-        mock_session = mocker.AsyncMock()
-        mock_session.post = mocker.MagicMock(return_value=mock_response)
-
-        # Act
-        output = await async_request_openai_chat_omni_completions(request_input, mock_session)
-
-        # Assert
         assert output.success is True
         assert hasattr(output, "text_latency"), "Output should have text_latency attribute"
         assert output.text_latency > 0, "text_latency should accumulate"
@@ -841,34 +1020,8 @@ class TestTextLatencyAttribute:
     @pytest.mark.asyncio
     async def test_text_latency_with_only_audio_response(self, mocker: MockerFixture):
         """Test text_latency behavior when only audio is received"""
-        request_input = RequestFuncInput(
-            model="test-model",
-            model_name="test-model",
-            prompt="test prompt",
-            api_url="http://test.com/v1/chat/completions",
-            prompt_len=10,
-            output_len=20,
-        )
+        output = await _run_chat(mocker, [{"choices": [{"delta": {"content": ""}}], "modality": "audio"}])
 
-        # Create response chunks with only audio modality (no text)
-        chunks = [
-            create_sse_chunk(
-                {
-                    "choices": [{"delta": {"content": ""}}],
-                    "modality": "audio",
-                }
-            ),
-            b"data: [DONE]\n\n",
-        ]
-
-        mock_response = MockResponse(200, chunks)
-        mock_session = mocker.AsyncMock()
-        mock_session.post = mocker.MagicMock(return_value=mock_response)
-
-        # Act
-        output = await async_request_openai_chat_omni_completions(request_input, mock_session)
-
-        # Assert
         assert output.success is True
         assert hasattr(output, "text_latency"), "Output should have text_latency attribute even with audio-only"
         # text_latency should either be 0 or the initial value since no text was processed
@@ -877,41 +1030,10 @@ class TestTextLatencyAttribute:
     @pytest.mark.asyncio
     async def test_text_latency_not_affected_by_metrics(self, mocker: MockerFixture):
         """Test that text_latency is independent of metrics data"""
-        request_input = RequestFuncInput(
-            model="test-model",
-            model_name="test-model",
-            prompt="test prompt",
-            api_url="http://test.com/v1/chat/completions",
-            prompt_len=10,
-            output_len=20,
+        output = await _run_chat(
+            mocker, [_text("Response text"), _text("", metrics={"num_tokens_out": 100, "num_tokens_in": 20})]
         )
 
-        # Create response with text and metrics
-        chunks = [
-            create_sse_chunk(
-                {
-                    "choices": [{"delta": {"content": "Response text"}}],
-                    "modality": "text",
-                }
-            ),
-            create_sse_chunk(
-                {
-                    "choices": [{"delta": {"content": ""}}],
-                    "modality": "text",
-                    "metrics": {"num_tokens_out": 100, "num_tokens_in": 20},
-                }
-            ),
-            b"data: [DONE]\n\n",
-        ]
-
-        mock_response = MockResponse(200, chunks)
-        mock_session = mocker.AsyncMock()
-        mock_session.post = mocker.MagicMock(return_value=mock_response)
-
-        # Act
-        output = await async_request_openai_chat_omni_completions(request_input, mock_session)
-
-        # Assert
         assert output.success is True
         assert hasattr(output, "text_latency"), "text_latency should exist"
         assert output.text_latency > 0, "text_latency should be set for text response"
@@ -921,46 +1043,11 @@ class TestTextLatencyAttribute:
     @pytest.mark.asyncio
     async def test_text_latency_mixed_modalities(self, mocker: MockerFixture):
         """Test text_latency with mixed text and audio modalities"""
-        request_input = RequestFuncInput(
-            model="test-model",
-            model_name="test-model",
-            prompt="test prompt",
-            api_url="http://test.com/v1/chat/completions",
-            prompt_len=10,
-            output_len=20,
+        output = await _run_chat(
+            mocker,
+            [_text("Text"), {"choices": [{"delta": {"content": ""}}], "modality": "audio"}, _text(" more text")],
         )
 
-        # Create response with both text and audio
-        chunks = [
-            create_sse_chunk(
-                {
-                    "choices": [{"delta": {"content": "Text"}}],
-                    "modality": "text",
-                }
-            ),
-            create_sse_chunk(
-                {
-                    "choices": [{"delta": {"content": ""}}],
-                    "modality": "audio",
-                }
-            ),
-            create_sse_chunk(
-                {
-                    "choices": [{"delta": {"content": " more text"}}],
-                    "modality": "text",
-                }
-            ),
-            b"data: [DONE]\n\n",
-        ]
-
-        mock_response = MockResponse(200, chunks)
-        mock_session = mocker.AsyncMock()
-        mock_session.post = mocker.MagicMock(return_value=mock_response)
-
-        # Act
-        output = await async_request_openai_chat_omni_completions(request_input, mock_session)
-
-        # Assert
         assert output.success is True
         assert hasattr(output, "text_latency"), "text_latency should exist with mixed modalities"
         assert output.text_latency > 0, "text_latency should be set when text is present"
@@ -968,40 +1055,9 @@ class TestTextLatencyAttribute:
 
     @pytest.mark.asyncio
     async def test_text_latency_value_consistency(self, mocker: MockerFixture):
-        """Test that text_latency matches latency minus ttft relationship"""
-        request_input = RequestFuncInput(
-            model="test-model",
-            model_name="test-model",
-            prompt="test prompt",
-            api_url="http://test.com/v1/chat/completions",
-            prompt_len=10,
-            output_len=20,
-        )
+        """Text latency is positive and lies between TTFT and total latency"""
+        output = await _run_chat(mocker, [_text("Hello"), _text(" world")])
 
-        chunks = [
-            create_sse_chunk(
-                {
-                    "choices": [{"delta": {"content": "Hello"}}],
-                    "modality": "text",
-                }
-            ),
-            create_sse_chunk(
-                {
-                    "choices": [{"delta": {"content": " world"}}],
-                    "modality": "text",
-                }
-            ),
-            b"data: [DONE]\n\n",
-        ]
-
-        mock_response = MockResponse(200, chunks)
-        mock_session = mocker.AsyncMock()
-        mock_session.post = mocker.MagicMock(return_value=mock_response)
-
-        # Act
-        output = await async_request_openai_chat_omni_completions(request_input, mock_session)
-
-        # Assert
         assert output.success is True
         assert hasattr(output, "text_latency"), "text_latency should exist"
         assert hasattr(output, "ttft"), "ttft should exist"
@@ -1010,6 +1066,8 @@ class TestTextLatencyAttribute:
         assert output.ttft <= output.text_latency <= output.latency, (
             "text_latency should be between ttft and total latency"
         )
+
+        assert output.text_latency > 0, "text_latency should be greater than 0 for text response"
 
 
 # ============================================================================
@@ -1106,76 +1164,6 @@ async def test_bundled_tokens_split_itl_from_usage(mocker: MockerFixture):
     assert output.output_tokens == 4
     assert len(output.itl) == 3
     assert output.text_latency - output.ttft == pytest.approx(sum(output.itl), rel=1e-6, abs=1e-6)
-
-
-@pytest.mark.asyncio
-async def test_output_tokens_prefers_usage_over_metrics(mocker: MockerFixture):
-    request_input = RequestFuncInput(
-        model="test-model",
-        model_name="test-model",
-        prompt="test prompt",
-        api_url="http://test.com/v1/chat/completions",
-        prompt_len=10,
-        output_len=20,
-    )
-
-    chunks = [
-        create_sse_chunk(
-            {
-                "choices": [{"delta": {"content": "Hello"}}],
-                "modality": "text",
-                "metrics": {"num_tokens_out": 5},
-                "usage": {"prompt_tokens": 10, "completion_tokens": 8, "total_tokens": 18},
-            }
-        ),
-        b"data: [DONE]\n\n",
-    ]
-
-    mock_response = MockResponse(200, chunks)
-    mock_session = mocker.AsyncMock()
-    mock_session.post = mocker.MagicMock(return_value=mock_response)
-
-    output = await async_request_openai_chat_omni_completions(request_input, mock_session)
-
-    assert output.success is True
-    assert output.output_tokens == 8
-
-
-@pytest.mark.asyncio
-async def test_metrics_only_chunk_updates_output_tokens(mocker: MockerFixture):
-    request_input = RequestFuncInput(
-        model="test-model",
-        model_name="test-model",
-        prompt="test prompt",
-        api_url="http://test.com/v1/chat/completions",
-        prompt_len=10,
-        output_len=20,
-    )
-
-    chunks = [
-        create_sse_chunk(
-            {
-                "choices": [{"delta": {"content": "Text response"}}],
-                "modality": "text",
-            }
-        ),
-        create_sse_chunk(
-            {
-                "modality": "text",
-                "metrics": {"num_tokens_out": 25, "num_tokens_in": 10},
-            }
-        ),
-        b"data: [DONE]\n\n",
-    ]
-
-    mock_response = MockResponse(200, chunks)
-    mock_session = mocker.AsyncMock()
-    mock_session.post = mocker.MagicMock(return_value=mock_response)
-
-    output = await async_request_openai_chat_omni_completions(request_input, mock_session)
-
-    assert output.success is True
-    assert output.output_tokens == 25
 
 
 @pytest.mark.asyncio
@@ -1285,11 +1273,125 @@ class TestOmniRequestTimeout:
             request_input.api_url = f"http://127.0.0.1:{port}/v1/chat/completions"
             output = await async_request_openai_chat_omni_completions(request_input, session)
             assert output.success is False
+            assert output.timed_out is True
             assert output.error
         finally:
             await session.close()
             server.close()
             await server.wait_closed()
+
+
+@pytest.mark.asyncio
+async def test_seed_tts_chat_audio_icl_uses_only_nonempty_audio_chunks(mocker: MockerFixture) -> None:
+    buffer = io.BytesIO()
+    with wave.open(buffer, "wb") as pcm:
+        pcm.setparams((1, 2, 24000, 0, "NONE", "not compressed"))
+        pcm.writeframes(b"\x00\x00" * 240)
+    audio = base64.b64encode(buffer.getvalue()).decode()
+    stream = [
+        create_sse_chunk({"modality": modality, "choices": [{"delta": {"content": content}}]})
+        for modality, content in [
+            ("audio", audio),
+            ("audio", ""),
+            ("text", "hello"),
+            ("audio", audio),
+            ("audio", audio),
+        ]
+    ]
+    stream.append(b"data: [DONE]\n\n")
+    session = mocker.Mock()
+    session.post.return_value = MockResponse(200, stream)
+    now = 10.0
+
+    async def timed_reads():
+        nonlocal now
+        for now, chunk in zip([10.2, 10.23, 10.25, 10.26, 10.41, 10.5], stream, strict=True):
+            yield chunk
+
+    mocker.patch.object(session.post.return_value, "iter_any", timed_reads)
+    mocker.patch.object(patch, "time", SimpleNamespace(perf_counter=lambda: now))
+
+    output = await async_request_openai_chat_omni_completions(_seed_tts_request_func_input(), session)
+
+    assert output.success
+    assert output.audio_ttfp == pytest.approx(0.2)
+    assert output.audio_chunk_intervals_s == pytest.approx([0.06, 0.15])
+
+
+@pytest.mark.asyncio
+async def test_chat_timeout_is_structurally_marked(mocker: MockerFixture) -> None:
+    session = mocker.Mock()
+    session.post.side_effect = TimeoutError("request deadline expired")
+
+    output = await async_request_openai_chat_omni_completions(_seed_tts_request_func_input(), session)
+
+    assert output.success is False
+    assert output.timed_out is True
+    assert output.cancelled_after_timeout is False
+    assert "TimeoutError" in output.error
+
+
+@pytest.mark.asyncio
+async def test_chat_aiohttp_server_timeout_is_structurally_marked(mocker: MockerFixture) -> None:
+    session = mocker.Mock()
+    session.post.side_effect = patch.aiohttp.ServerTimeoutError("request deadline expired")
+
+    output = await async_request_openai_chat_omni_completions(_seed_tts_request_func_input(), session)
+
+    assert output.success is False
+    assert output.timed_out is True
+    assert output.cancelled_after_timeout is False
+    assert "ServerTimeoutError" in output.error
+
+
+@pytest.mark.asyncio
+async def test_timeout_gather_cancels_pending_tasks_and_retains_order(mocker: MockerFixture) -> None:
+    pending_started = [asyncio.Event(), asyncio.Event()]
+    cancellation_finished = [asyncio.Event(), asyncio.Event()]
+    completed_output = MixRequestFuncOutput(success=True, prompt_len=22)
+    timeout_output = MixRequestFuncOutput(success=False, prompt_len=33, timed_out=True, error="timed out")
+
+    async def pending(index: int) -> MixRequestFuncOutput:
+        pending_started[index].set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            await asyncio.sleep(0)
+            cancellation_finished[index].set()
+
+    async def completed() -> MixRequestFuncOutput:
+        return completed_output
+
+    async def timed_out() -> MixRequestFuncOutput:
+        await pending_started[0].wait()
+        await pending_started[1].wait()
+        await asyncio.sleep(0)
+        return timeout_output
+
+    request_inputs = []
+    for prompt_len in (11, 22, 33, 44):
+        request = _seed_tts_request_func_input()
+        request.prompt_len = prompt_len
+        request_inputs.append(request)
+    tasks = [
+        asyncio.create_task(pending(0)),
+        asyncio.create_task(completed()),
+        asyncio.create_task(timed_out()),
+        asyncio.create_task(pending(1)),
+    ]
+    pbar = mocker.Mock()
+
+    outputs = await _gather_request_outputs(tasks, request_inputs, pbar=pbar)
+
+    assert outputs[0].cancelled_after_timeout is True
+    assert outputs[0].prompt_len == 11
+    assert outputs[1] is completed_output
+    assert outputs[2] is timeout_output
+    assert outputs[3].cancelled_after_timeout is True
+    assert outputs[3].prompt_len == 44
+    assert all(event.is_set() for event in cancellation_finished)
+    assert all(task.done() for task in tasks)
+    assert pbar.update.call_count == 2
 
 
 def test_video_rtf_prefers_generation_time_over_poll_latency():
@@ -1334,7 +1436,50 @@ _MIN_PNG_B64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQ
 
 
 @pytest.mark.asyncio
-async def test_image_edits_defaults_to_non_streaming_json(mocker: MockerFixture) -> None:
+@pytest.mark.parametrize("size", [64, 1024 * 1024 + 1])
+@pytest.mark.parametrize("encoding", ["base64", "BASE64"])
+async def test_image_edit_data_url_is_a_file_part(size: int, encoding: str) -> None:
+    """Inline images must survive the server's 1 MiB multipart text limit."""
+    import aiohttp
+    from starlette.datastructures import Headers, UploadFile
+    from starlette.formparsers import MultiPartParser
+
+    image_bytes = b"x" * size
+    form = aiohttp.FormData()
+    patch._add_image_edit_input_to_form(form, f"data:image/png;{encoding}," + base64.b64encode(image_bytes).decode())
+    payload = form()
+    buffer = io.BytesIO()
+
+    class Writer:
+        async def write(self, chunk: bytes) -> None:
+            buffer.write(chunk)
+
+    await payload.write(Writer())
+
+    async def stream():
+        yield buffer.getvalue()
+
+    parsed = await MultiPartParser(Headers({"content-type": payload.content_type}), stream()).parse()
+    try:
+        assert "url" not in parsed
+        image = parsed["image"]
+        assert isinstance(image, UploadFile)
+        assert image.content_type == "image/png"
+        assert await image.read() == image_bytes
+    finally:
+        await parsed.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "references",
+    [
+        [f"data:image/png;base64,{_MIN_PNG_B64}"],
+        ["https://example.com/a.png", f"data:image/png;base64,{_MIN_PNG_B64}"],
+        [f"data:image/png;base64,{_MIN_PNG_B64}", "https://example.com/a.png"],
+    ],
+)
+async def test_image_edits_defaults_to_non_streaming_json(mocker: MockerFixture, references: list[str]) -> None:
     """Single-stage servers reject stream=true; default path must send stream=false + JSON."""
 
     class MockJsonResponse:
@@ -1364,6 +1509,7 @@ async def test_image_edits_defaults_to_non_streaming_json(mocker: MockerFixture)
             return None
 
     captured_stream: list[str] = []
+    captured_images: list[tuple[str, object]] = []
     import aiohttp
 
     real_add_field = aiohttp.FormData.add_field
@@ -1371,6 +1517,8 @@ async def test_image_edits_defaults_to_non_streaming_json(mocker: MockerFixture)
     def tracking_add_field(self, name, value=None, **kwargs):
         if name == "stream":
             captured_stream.append(str(value))
+        if name in {"image", "url"}:
+            captured_images.append((name, value))
         return real_add_field(self, name, value, **kwargs)
 
     mocker.patch.object(aiohttp.FormData, "add_field", tracking_add_field)
@@ -1385,12 +1533,16 @@ async def test_image_edits_defaults_to_non_streaming_json(mocker: MockerFixture)
         api_url="http://test.com/v1/images/edits",
         prompt_len=4,
         output_len=1,
-        multi_modal_content=[{"type": "image_url", "image_url": {"url": f"data:image/png;base64,{_MIN_PNG_B64}"}}],
+        multi_modal_content=[{"type": "image_url", "image_url": {"url": reference}} for reference in references],
         extra_body={"num_inference_steps": 4},
     )
     output = await async_request_openai_image_edits_omni(request, mock_session, pbar=None)
 
     assert captured_stream == ["false"]
+    if any(reference.startswith("https://") for reference in references):
+        assert captured_images == [("url", reference) for reference in references]
+    else:
+        assert captured_images == [("image", base64.b64decode(_MIN_PNG_B64))]
     assert output.success is True
     assert not output.error
     assert output.image_count == 1
@@ -1435,6 +1587,42 @@ async def test_image_edits_stream_true_uses_sse_path(mocker: MockerFixture) -> N
     assert captured_stream == ["true"]
     assert output.success is True
     assert output.image_count == 1
+
+
+@pytest.mark.asyncio
+async def test_image_edits_stream_error_marks_request_failed(mocker: MockerFixture) -> None:
+    """HTTP 200 image-edit streams can terminate with an error event."""
+    sse_chunk = (
+        b'data: {"object":"image.edit.chunk","type":"ar_delta","delta":"partial"}\n\n'
+        b'data: {"object":"error","error":{"message":"image generation failed",'
+        b'"type":"server_error","code":500}}\n\n'
+        b"data: [DONE]\n\n"
+    )
+    mock_response = MockResponse(200, [sse_chunk])
+    mock_session = mocker.AsyncMock()
+    mock_session.post = mocker.MagicMock(return_value=mock_response)
+
+    request = RequestFuncInput(
+        model="multi-stage-edit",
+        model_name="multi-stage-edit",
+        prompt="edit",
+        api_url="http://test.com/v1/images/edits",
+        prompt_len=2,
+        output_len=1,
+        multi_modal_content=[
+            {
+                "type": "image_url",
+                "image_url": {"url": f"data:image/png;base64,{_MIN_PNG_B64}"},
+            }
+        ],
+        extra_body={"stream": True},
+    )
+
+    output = await async_request_openai_image_edits_omni(request, mock_session, pbar=None)
+
+    assert output.success is False
+    assert output.error == "image generation failed"
+    assert output.generated_text == "partial"
 
 
 @pytest.mark.asyncio
@@ -1936,3 +2124,343 @@ def test_image_metrics_persist_stage_durations_from_metrics() -> None:
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v", "-s"])
+
+
+def test_get_samples_forwards_upstream_multimodal_backends_kwarg(mocker: MockerFixture) -> None:
+    """The patched ``datasets.get_samples`` must stay call-compatible upstream.
+
+    Upstream ``vllm.benchmarks.datasets.get_samples`` takes a keyword-only
+    ``multimodal_backends`` (``vllm/benchmarks/throughput.py`` passes it) and
+    ``patch.py`` rebinds that symbol module-wide, so a non-omni request must
+    forward the keyword to the original implementation instead of raising
+    ``TypeError`` or silently dropping it.
+    """
+    calls: list[tuple[Namespace, object, dict]] = []
+
+    def fake_get_samples_old(args, tokenizer, **kwargs):
+        calls.append((args, tokenizer, kwargs))
+        return ["delegated"]
+
+    mocker.patch.object(patch, "get_samples_old", fake_get_samples_old)
+
+    args = Namespace(
+        dataset_name="random",
+        backend="vllm-chat",
+        dataset_path=None,
+        hf_name=None,
+    )
+    sentinel = object()
+    mm_backends = ("openai-chat", "openai-audio")
+
+    assert patch.get_samples(args, sentinel, multimodal_backends=mm_backends) == ["delegated"]
+    assert calls == [(args, sentinel, {"multimodal_backends": mm_backends})]
+    # No upstream kwargs: unchanged legacy delegate call.
+    assert patch.get_samples(args, sentinel) == ["delegated"]
+    assert calls[-1] == (args, sentinel, {})
+
+
+@pytest.mark.asyncio
+async def test_benchmark_preserves_stage_metrics_request_order_and_missing_snapshots(monkeypatch):
+    """Persist ordered compact snapshots and summarize measured internal chunk intervals."""
+    second_finished = asyncio.Event()
+    completion_order = []
+    # Request 1 carries the empty dict that openai-chat-omni initializes before any SSE merge.
+    snapshots = [
+        {
+            "0": {"output_unit_type": "text", "inter_output_latencies_ms": [999.0]},
+            "1": {
+                "num_tokens_out": 1536,
+                "finish_reason": "length",
+                "vllm_itls_ms": [8.0, 9.0],
+                "output_unit_type": "stream",
+                "inter_output_latencies_ms": [10.0, 20.0],
+            },
+        },
+        {},
+        {
+            "1": {
+                "num_tokens_out": 486,
+                "finish_reason": "stop",
+                "output_unit_type": "stream",
+                "inter_output_latencies_ms": [30.0, float("inf")],
+            },
+            "2": {"audio_frames": 24000, "audio_duration_s": 1.0},
+        },
+    ]
+    expected = [
+        {"1": {"num_tokens_out": 1536, "finish_reason": "length"}},
+        None,
+        {"1": {"num_tokens_out": 486, "finish_reason": "stop"}, "2": {"audio_frames": 24000, "audio_duration_s": 1.0}},
+    ]
+
+    async def request_func(request_func_input, session, pbar=None):
+        request_id = request_func_input.request_id
+        if not request_id:
+            return MixRequestFuncOutput(success=True, stage_metrics={"1": {"num_tokens_out": 999}})
+        index = int(request_id)
+        if index == 0:
+            await second_finished.wait()
+        elif index == 1:
+            second_finished.set()
+        completion_order.append(index)
+        return MixRequestFuncOutput(
+            success=index != 1,
+            audio_ttfp=(0.0, 0.1, 0.4)[index],
+            stage_metrics=snapshots[index],
+            prompt_len=1,
+            output_tokens=900,
+            ttft=0.01,
+            text_latency=0.1,
+            latency=0.1,
+        )
+
+    monkeypatch.setitem(patch.ASYNC_REQUEST_FUNCS, "test-stage-metrics", request_func)
+    result = await patch.benchmark(
+        task_type=patch.TaskType.GENERATION,
+        endpoint_type="test-stage-metrics",
+        api_url="http://unused/v1/chat/completions",
+        base_url="http://unused",
+        model_id="test-model",
+        model_name="test-model",
+        tokenizer=None,
+        input_requests=[
+            patch.SampleRequest(prompt="hello", prompt_len=1, expected_output_len=900, request_id=str(i))
+            for i in range(3)
+        ],
+        logprobs=None,
+        request_rate=float("inf"),
+        burstiness=1.0,
+        disable_tqdm=True,
+        num_warmups=2,
+        profile=False,
+        selected_percentile_metrics=["icl"],
+        selected_percentiles=[95.0],
+        ignore_eos=True,
+        goodput_config_dict={},
+        max_concurrency=3,
+        lora_modules=None,
+        extra_headers=None,
+        extra_body={"return_stage_metrics": True},
+        ready_check_timeout_sec=0,
+    )
+    assert completion_order.index(1) < completion_order.index(0)
+    assert result["request_audio_ttfp_s"] == [None, None, 0.4]
+    assert result["request_stage_metrics"] == expected
+    assert result["stage_icl_ms"] == {"1": {"count": 3, "mean": 20.0, "median": 20.0, "p95": 29.0}}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("endpoint_type", "speech_extra"),
+    [("openai-chat-omni", None), ("openai-chat-omni", {"ref_audio": "x"}), ("openai-audio-speech", {"ref_audio": "x"})],
+)
+@pytest.mark.parametrize("isolate", [False, True])
+async def test_benchmark_warmups_do_not_seed_prefix_cache(monkeypatch, endpoint_type, speech_extra, isolate):
+    """The ready check and each warmup carry a private cache_salt; measured requests and dataset fields are unchanged."""
+    sent = []
+    if isolate and endpoint_type not in patch.CACHE_SALT_BACKENDS:
+        pytest.skip("This backend does not accept cache_salt")
+    monkeypatch.setattr(patch, "_ISOLATE_PREFIX_CACHE", isolate)
+
+    async def request_func(request_func_input, session, pbar=None):
+        sent.append((request_func_input.request_id, request_func_input.extra_body or {}))
+        return MixRequestFuncOutput(
+            success=True, prompt_len=1, output_tokens=1, ttft=0.01, text_latency=0.1, latency=0.1
+        )
+
+    monkeypatch.setitem(patch.ASYNC_REQUEST_FUNCS, endpoint_type, request_func)
+    extra_body = {"return_stage_metrics": True}
+    await patch.benchmark(
+        task_type=patch.TaskType.GENERATION,
+        endpoint_type=endpoint_type,
+        api_url="http://unused/v1/unused",
+        base_url="http://unused",
+        model_id="test-model",
+        model_name="test-model",
+        tokenizer=None,
+        input_requests=[
+            SeedTTSSampleRequest(
+                prompt="hello",
+                prompt_len=1,
+                expected_output_len=1,
+                request_id=str(i),
+                seed_tts_speech_extra=speech_extra,
+            )
+            for i in range(2)
+        ],
+        logprobs=None,
+        request_rate=float("inf"),
+        burstiness=1.0,
+        disable_tqdm=True,
+        num_warmups=3,
+        profile=False,
+        selected_percentile_metrics=[],
+        selected_percentiles=[],
+        ignore_eos=True,
+        goodput_config_dict={},
+        max_concurrency=2,
+        lora_modules=None,
+        extra_headers=None,
+        extra_body=extra_body,
+        ready_check_timeout_sec=5,
+    )
+    assert extra_body == {"return_stage_metrics": True}
+    warmup_salts = [body.get("cache_salt") for request_id, body in sent if not request_id]
+    measured = [body for request_id, body in sent if request_id]
+    assert len(warmup_salts) == 4 and len(measured) == 2
+    if isolate:
+        salts = {body["cache_salt"] for body in measured}
+        assert len(salts) == 1
+        assert salts.isdisjoint(warmup_salts)
+    else:
+        assert all("cache_salt" not in body for body in measured)
+    if speech_extra:
+        assert all(body["ref_audio"] == "x" for _, body in sent)
+    if endpoint_type in patch.CACHE_SALT_BACKENDS:
+        assert all(warmup_salts) and len(set(warmup_salts)) == 4
+    else:
+        assert warmup_salts == [None] * 4
+
+
+@pytest.mark.parametrize("snapshot", [None, {}, "not-a-dict", {"0": {"vllm_itls_ms": [1.0, 2.0]}}])
+def test_compact_request_stage_metrics_drops_empty_snapshots(snapshot):
+    """Empty chat-omni snapshots must not make every result persist request_stage_metrics."""
+    assert patch._compact_request_stage_metrics(snapshot) is None
+
+
+def test_compact_request_stage_metrics_keeps_bounded_latency_diagnostics():
+    snapshot = {
+        "2": {
+            "num_tokens_out": 512,
+            "stage_gen_time_ms": 9000.0,
+            "rx_transfer_bytes": 2048,
+            "rx_decode_time_ms": 3.0,
+            "rx_in_flight_time_ms": 4.0,
+            "scheduler_queue_wait_ms": 5.0,
+            "vllm_queued_ms": 6.0,
+            "vllm_prefill_ms": 7.0,
+            "vllm_decode_ms": 8000.0,
+            "vllm_num_preemptions": 1,
+            "orchestrator_dispatch_wait_ms": 8.0,
+            "orchestrator_dispatch_wait_max_ms": 3.0,
+            "orchestrator_dispatch_batches": 4,
+            "pipeline_timings": {"queue_wait_ms": 9.0},
+            "orchestrator_snapshot": {"dispatch_queue_high_water": 2},
+            "vllm_itls_ms": [1.0, 2.0],
+        }
+    }
+
+    compacted = patch._compact_request_stage_metrics(snapshot)
+
+    assert compacted == {
+        "2": {
+            "num_tokens_out": 512,
+            "stage_gen_time_ms": 9000.0,
+            "rx_transfer_bytes": 2048,
+            "rx_decode_time_ms": 3.0,
+            "rx_in_flight_time_ms": 4.0,
+            "scheduler_queue_wait_ms": 5.0,
+            "vllm_queued_ms": 6.0,
+            "vllm_prefill_ms": 7.0,
+            "vllm_decode_ms": 8000.0,
+            "vllm_num_preemptions": 1,
+            "orchestrator_dispatch_wait_ms": 8.0,
+            "orchestrator_dispatch_wait_max_ms": 3.0,
+            "orchestrator_dispatch_batches": 4,
+            "pipeline_timings": {"queue_wait_ms": 9.0},
+            "orchestrator_snapshot": {"dispatch_queue_high_water": 2},
+        }
+    }
+
+
+# --------------------------------------------------------------------------- #
+# Server-side session stats in the Seed-TTS probe (RFC #8325)                 #
+# --------------------------------------------------------------------------- #
+
+
+def _stats_turn(response_id: str, *, final: bool = True) -> dict:
+    return {
+        "response_ids": [response_id],
+        "final": final,
+        "status": "done",
+        "chunks": [
+            {"submitted_ns": 0, "done_ns": 20_000_000, "stage_work": [{"stage_id": 0, "spans": [[0, 10_000_000]]}]}
+        ],
+        "audio": [{"duration_ms": 100.0}],
+    }
+
+
+class _StatsClient:
+    """Answers ``get_session_stats`` from a script of replies, exceptions or delays."""
+
+    def __init__(self, replies):
+        self.session_info = {"capabilities": {"supports_session_stats": True}}
+        self.replies = list(replies)
+        self.timeouts: list[float] = []
+
+    async def get_session_stats(self, *, timeout_s: float):
+        self.timeouts.append(timeout_s)
+        reply = self.replies.pop(0) if self.replies else {"turns": [_stats_turn("r1", final=False)]}
+        if isinstance(reply, BaseException):
+            raise reply
+        if isinstance(reply, float):
+            # Like the real client: a reply slower than the timeout is a timeout.
+            await asyncio.sleep(min(reply, timeout_s))
+            if reply > timeout_s:
+                raise asyncio.TimeoutError("timed out waiting for session.stats")
+            return {"turns": [_stats_turn("r1", final=False)]}
+        return reply
+
+
+def _probe(client) -> patch._RealtimeTTSProbe:
+    probe = patch._RealtimeTTSProbe("ws://unused")
+    probe._client = client
+    return probe
+
+
+@pytest.mark.asyncio
+async def test_turn_session_stats_polls_until_final_and_reports_the_stages() -> None:
+    client = _StatsClient([{"turns": [_stats_turn("r1", final=False)]}, {"turns": [_stats_turn("r1")]}])
+    stats = await _probe(client).turn_session_stats("r1", timeout_s=2.0)
+    assert stats["server_stats_final"] is True
+    assert stats["busy_rtf"] == 0.1
+    assert stats["server_stage_ids"] == [0]
+
+
+@pytest.mark.asyncio
+async def test_turn_session_stats_stops_without_numbers_when_a_stage_reported_no_work() -> None:
+    reply = {"stages": [{"stage_id": stage_id} for stage_id in (0, 1, 2)], "turns": [_stats_turn("r1")]}
+    client = _StatsClient([reply])
+    stats = await _probe(client).turn_session_stats("r1", timeout_s=2.0)
+    assert (stats["server_stats_final"], stats["busy_rtf"]) == (False, None)
+    assert stats["server_missing_stage_ids"] == [1, 2]
+    # The turn is already final, so polling stops at once.
+    assert len(client.timeouts) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "failure",
+    [
+        asyncio.TimeoutError("no reply"),
+        DuplexSessionClosedError("closed"),
+        DuplexProtocolError("stats disabled", code="session_stats_disabled"),
+    ],
+)
+async def test_a_failed_stats_query_leaves_the_turn_without_server_numbers(failure: Exception) -> None:
+    stats = await _probe(_StatsClient([failure])).turn_session_stats("r1", timeout_s=2.0)
+    assert stats["server_stats_final"] is False
+    assert stats["busy_rtf"] is None
+
+
+@pytest.mark.asyncio
+async def test_a_late_non_final_reply_stops_at_the_overall_deadline() -> None:
+    client = _StatsClient([0.15, 0.15, 0.15])
+    started = time.monotonic()
+    stats = await _probe(client).turn_session_stats("r1", timeout_s=0.3)
+    elapsed = time.monotonic() - started
+    assert stats["server_stats_final"] is False
+    assert elapsed < 0.45
+    # Each query gets only the time left, never a fresh full timeout.
+    assert client.timeouts[0] == pytest.approx(0.3, abs=0.02)
+    assert all(later < client.timeouts[0] for later in client.timeouts[1:])

@@ -16,7 +16,8 @@ from vllm.v1.attention.backend import AttentionType
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.attention.backends.utils import get_dcp_local_seq_lens
 from vllm.v1.attention.selector import get_attn_backend
-from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheLayerConfig
 from vllm.v1.worker.gpu.attn_utils import build_slot_mappings_by_layer
 from vllm.v1.worker.gpu.block_table import BlockTables
 
@@ -84,14 +85,18 @@ class DiffusionPagedAttentionLayerAdapter(AttentionLayerBase):
         attention_config = vllm_config.attention_config
         previous_backend = attention_config.backend
         previous_backend_per_kind = attention_config.backend_per_kind
-        previous_pcp_size = vllm_config.parallel_config.prefill_context_parallel_size
+        parallel_config = vllm_config.parallel_config
+        previous_pcp_size = parallel_config.prefill_context_parallel_size
         try:
             # This is a portable vLLM backend request. The active platform
             # resolves it to its native implementation, such as FlashAttention
             # on CUDA or AscendAttentionBackend on NPU.
             attention_config.backend = AttentionBackendEnum.FLASH_ATTN
             attention_config.backend_per_kind = {}
-            vllm_config.parallel_config.prefill_context_parallel_size = 1
+            # Diffusion maps SP to PCP for MoE, not for attention. Omni's
+            # Ulysses hooks gather the sequence and shard heads before this
+            # native kernel, so backend selection must not request PCP.
+            parallel_config.prefill_context_parallel_size = 1
             with set_current_vllm_config(vllm_config):
                 attn_backend = get_attn_backend(
                     head_size=spec.head_size,
@@ -103,7 +108,7 @@ class DiffusionPagedAttentionLayerAdapter(AttentionLayerBase):
         finally:
             attention_config.backend = previous_backend
             attention_config.backend_per_kind = previous_backend_per_kind
-            vllm_config.parallel_config.prefill_context_parallel_size = previous_pcp_size
+            parallel_config.prefill_context_parallel_size = previous_pcp_size
         attn_backend = current_omni_platform.get_diffusion_paged_kv_attn_backend(
             attn_backend,
             ulysses_degree=ulysses_degree,
@@ -177,6 +182,15 @@ class DiffusionPagedAttentionLayerAdapter(AttentionLayerBase):
     def get_kv_cache_spec(self, vllm_config: VllmConfig) -> AttentionSpec:
         del vllm_config
         return self.spec
+
+    def get_kv_cache_config(self, vllm_config: VllmConfig) -> KVCacheLayerConfig:
+        # Upstream #61452 retired the spec-only contract: AttentionLayerBase
+        # now requires the layer config (manager policy + spec) instead. The
+        # diffusion paged adapter pages full attention, so its pages are
+        # allocated by the full-attention manager over the same spec; omni's
+        # own diffusion runners keep consuming get_kv_cache_spec directly.
+        del vllm_config
+        return FullAttentionManager.layer_config(self.spec)
 
 
 @dataclass(frozen=True)
@@ -426,7 +440,10 @@ class DiffusionPagedAttentionAdapter:
         row_indices: list[int],
     ) -> None:
         native_num_blocks = self.block_tables.num_blocks.np
-        blocks_per_kv_block = self.block_tables.blocks_per_kv_block
+        # 02e55d2af3 (#57169): BlockTables pages directly at each group's
+        # block_size; the kernel-block subdivision ratio no longer exists,
+        # so the per-group multiplier below is identity.
+        blocks_per_kv_block = [1] * len(self.block_tables.block_sizes)
         for row, row_index in zip(rows, row_indices, strict=True):
             if type(row_index) is not int or not 0 <= row_index < self.block_tables.max_num_reqs:
                 raise ValueError(f"Paged attention row {row.identity!r} resolved to invalid Worker row {row_index!r}")

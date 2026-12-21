@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+
 """Background KV prefetch — CPU-testable mechanism.
 
 Covers opt-in gating, the start_prefetch / consume_prefetched_kv round trip over a
@@ -205,6 +208,25 @@ def test_start_prefetch_sweeps_orphan():
     assert "rid-next" in receiver._prefetch_futures
 
 
+def test_manager_close_stops_prefetch_before_connector_and_is_idempotent():
+    receiver = object.__new__(OmniKVTransferManager)
+    events = []
+    receiver.shutdown_prefetch = lambda: events.append("prefetch")
+    receiver._connector = SimpleNamespace(close=lambda: events.append("connector"))
+    receiver.close()
+    receiver.close()
+    assert events == ["prefetch", "connector", "prefetch"]
+    assert receiver.connector is None
+
+
+def test_manager_close_does_not_initialize_unused_connector():
+    receiver = object.__new__(OmniKVTransferManager)
+    receiver.shutdown_prefetch = lambda: None
+    receiver._connector = None
+    receiver.close()
+    assert receiver.connector is None
+
+
 def test_shutdown_prefetch_clears_state():
     sender, receiver, _ = _make_sender_receiver()
     _seed_payload(sender, "rid-sd")
@@ -286,16 +308,6 @@ def test_recv_role_cfg_leader_and_follower(monkeypatch):
 
 
 def test_recv_role_sp_leader_and_follower(monkeypatch):
-    mgr = OmniKVTransferManager(OmniKVCacheConfig())
-    _set_tp(mgr, 2, 2)
-    _patch_topo(monkeypatch, world_size=4, sp_size=2, sp_rank=0)
-    assert _role(mgr) is ReceiveRole.LEADER
-    _patch_topo(monkeypatch, world_size=4, sp_size=2, sp_rank=1)
-    assert _role(mgr) is ReceiveRole.FOLLOWER
-
-
-def test_recv_role_tp_and_sp_leader_per_tp_rank(monkeypatch):
-    # TP=2 + SP=2: sp_rank 0 is leader (pulls), sp_rank 1 is follower (gets broadcast).
     mgr = OmniKVTransferManager(OmniKVCacheConfig())
     _set_tp(mgr, 2, 2)
     _patch_topo(monkeypatch, world_size=4, sp_size=2, sp_rank=0)

@@ -6,8 +6,8 @@ from __future__ import annotations
 
 import functools
 import json
-from collections.abc import Mapping
-from dataclasses import asdict, dataclass, fields
+from collections.abc import Iterable, Mapping
+from dataclasses import asdict, dataclass, fields, replace
 from pathlib import Path
 from typing import Any
 
@@ -96,6 +96,17 @@ def _name_match_candidate(model: str) -> str:
     return model.rstrip("/").rsplit("/", 1)[-1]
 
 
+def _match_pipeline_key(model: str, keys: Iterable[str]) -> str | None:
+    model_lower = _name_match_candidate(model).lower().replace("-", "").replace("_", "")
+    best: str | None = None
+    best_len = 0
+    for key in keys:
+        candidate = key.lower().replace("-", "").replace("_", "")
+        if candidate and candidate in model_lower and len(candidate) > best_len:
+            best, best_len = key, len(candidate)
+    return best
+
+
 def with_trust_remote_code_override(
     overrides: Mapping[str, Any],
     trust_remote_code: bool | None,
@@ -161,26 +172,87 @@ class StageConfigFactory:
 
     @classmethod
     @functools.cache
-    def get_hf_config(cls, model: str, trust_remote_code: bool) -> PretrainedConfig | None:
+    def get_hf_config(
+        cls, model: str, trust_remote_code: bool, *, revision: str | None = None
+    ) -> PretrainedConfig | None:
         """Fetch the HF config (if it exists) from the model directory.
 
         Args:
             model: Model name or path.
             trust_remote_code: Whether to trust remote code for HF config loading.
+            revision: Model revision to use for config discovery.
 
         Returns:
             the model's config or None.
         """
         hf_config = None
         try:
-            return get_config(_materialize_object_storage_configs(model), trust_remote_code=trust_remote_code)
+            # Upstream `get_config` requires a bool; treat an unspecified (None) flag as False.
+            return get_config(
+                _materialize_object_storage_configs(model),
+                trust_remote_code=bool(trust_remote_code),
+                revision=revision,
+            )
         except Exception as e:
             logger.debug(f"`get_config` failed with exception {e}; inferred HF config is None")
         return hf_config
 
     @classmethod
     @functools.cache
-    def try_infer_model_type(cls, model: str, trust_remote_code: bool) -> str | None:
+    def get_top_level_hf_config(
+        cls, model: str, trust_remote_code: bool, *, revision: str | None = None
+    ) -> PretrainedConfig | None:
+        """Rebuild the checkpoint's top-level config when upstream unwrapped it.
+
+        Reads ``config.json`` from the source and revision ``get_hf_config``
+        used, so top-level fields such as ``enable_audio_output`` are available
+        without a second hub round trip. No remote code is loaded.
+
+        Returns:
+            The top-level config, or None when the checkpoint was not
+            unwrapped or the top-level config cannot be rebuilt.
+        """
+        hf_config = cls.get_hf_config(model=model, trust_remote_code=trust_remote_code, revision=revision)
+        if hf_config is None:
+            return None
+        try:
+            config_source = _materialize_object_storage_configs(model)
+            config_dict = get_hf_file_to_dict("config.json", config_source, revision=revision)
+            if not config_dict or "thinker_config" not in config_dict:
+                return None
+            top_model_type = config_dict.get("model_type")
+            if not top_model_type or top_model_type == hf_config.model_type:
+                return None
+            from transformers import CONFIG_MAPPING
+
+            return CONFIG_MAPPING[top_model_type].from_dict(config_dict, name_or_path=str(config_source))
+        except Exception as e:
+            logger.debug(f"Failed to rebuild the top-level config for {model}: {e}")
+            return None
+
+    @classmethod
+    def _hf_config_for_resolver(
+        cls,
+        pipeline_key: str | None,
+        hf_config: PretrainedConfig | None,
+        *,
+        model: str,
+        trust_remote_code: bool,
+        revision: str | None,
+    ) -> PretrainedConfig | None:
+        """Give resolver-backed registry keys the pinned top-level config.
+
+        Static ``PipelineConfig`` entries ignore the HF config, so the extra
+        ``config.json`` read only happens for keys registered to a resolver.
+        """
+        if hf_config is None or pipeline_key is None or not callable(OMNI_PIPELINES.get(pipeline_key)):
+            return hf_config
+        top_config = cls.get_top_level_hf_config(model=model, trust_remote_code=trust_remote_code, revision=revision)
+        return hf_config if top_config is None else top_config
+
+    @classmethod
+    @functools.cache
+    def try_infer_model_type(cls, model: str, trust_remote_code: bool, *, revision: str | None = None) -> str | None:
         """Auto-detect model_type from model directory and apply any model
         specific patches to get the correct model_type str. If we are unable
         to infer it from the model directory, we fall back to the PipelineConfig.
@@ -188,6 +260,7 @@ class StageConfigFactory:
         Args:
             model: Model name or path.
             trust_remote_code: Whether to trust remote code for HF config loading.
+            revision: Model revision to use for config discovery.
 
         Returns:
             model_type as a string; may be None on failure.
@@ -195,19 +268,20 @@ class StageConfigFactory:
         model_type = cls._try_infer_model_type(
             model=model,
             trust_remote_code=trust_remote_code,
+            revision=revision,
         )
-        if model_type == "vla":
-            if _looks_like_dreamzero(model):
-                model_type = "dreamzero"
+        if model_type == "vla" and _looks_like_dreamzero(model, revision=revision):
+            model_type = "dreamzero"
         return model_type
 
     @classmethod
-    def _try_infer_model_type(cls, model: str, trust_remote_code: bool) -> str | None:
+    def _try_infer_model_type(cls, model: str, trust_remote_code: bool, *, revision: str | None = None) -> str | None:
         """Auto-detect model_type from model directory.
 
         Args:
             model: Model name or path.
             trust_remote_code: Whether to trust remote code for HF config loading.
+            revision: Model revision to use for config discovery.
 
         Returns:
             model_type as a string; may be None on failure.
@@ -215,35 +289,47 @@ class StageConfigFactory:
         hf_config = cls.get_hf_config(
             model=model,
             trust_remote_code=trust_remote_code,
+            revision=revision,
         )
-        if hf_config is not None:
-            return hf_config.model_type
+        model_type = hf_config.model_type if hf_config is not None else None
+        if model_type in OMNI_PIPELINES:
+            return model_type
 
         config_source = _materialize_object_storage_configs(model)
 
         # Fallback: read config.json directly for custom model types that
         # are not registered with transformers (e.g. qwen3_tts).
-        try:
-            config_dict = get_hf_file_to_dict("config.json", config_source, revision=None)
-            if config_dict:
-                if "model_type" in config_dict:
-                    return config_dict["model_type"]
-                # VoxCPM2-style configs use singular ``architecture`` rather
-                # than HF's standard ``model_type`` / ``architectures``. Accept
-                # it as a fallback so the pipeline registry can still match.
-                if "architecture" in config_dict and isinstance(config_dict["architecture"], str):
-                    return config_dict["architecture"]
-        except Exception as e:
-            logger.debug(f"Failed to auto-detect model type for {model}: {e}")
+        if hf_config is None:
+            try:
+                config_dict = get_hf_file_to_dict("config.json", config_source, revision=revision)
+                if config_dict:
+                    if "model_type" in config_dict:
+                        model_type = config_dict["model_type"]
+                    # VoxCPM2-style configs use singular ``architecture`` rather
+                    # than HF's standard ``model_type`` / ``architectures``. Accept
+                    # it as a fallback so the pipeline registry can still match.
+                    elif "architecture" in config_dict and isinstance(config_dict["architecture"], str):
+                        model_type = config_dict["architecture"]
+                    elif "model" in config_dict and isinstance(config_dict["model"], str):
+                        candidate = config_dict["model"].replace("-", "_")
+                        if candidate in OMNI_PIPELINES:
+                            model_type = candidate
+            except Exception as e:
+                logger.debug(f"Failed to auto-detect model type for {model}: {e}")
+            if model_type in OMNI_PIPELINES:
+                return model_type
 
         # Fallback for diffusers-style models: check model_index.json.
         # Some models (e.g. GLM-Image) have no root config.json but ship a
         # model_index.json with _class_name that maps to a pipeline key via
         # PipelineConfig.diffusers_class_name.
+        # Others (e.g. Cosmos3-Nano-Sim-Auto) have an unregistered shared HF
+        # model_type but identify their specific pipeline in model_index.json.
         try:
-            model_index = get_hf_file_to_dict("model_index.json", config_source, revision=None)
-            if model_index and "_class_name" in model_index:
+            model_index = get_hf_file_to_dict("model_index.json", config_source, revision=revision)
+            if model_index and isinstance(model_index.get("_class_name"), str):
                 class_name = model_index["_class_name"]
+                matches: list[PipelineConfig] = []
                 for obj in OMNI_PIPELINES.values():
                     # If we have a resolver, call it with the optional hf_config
                     # to get the default pipeline config for this key
@@ -252,14 +338,24 @@ class StageConfigFactory:
                         pipeline_cfg.diffusers_class_name,
                         *pipeline_cfg.diffusers_class_aliases,
                     ):
-                        logger.info(
-                            "Detected pipeline %r from model_index.json (_class_name=%r)",
-                            pipeline_cfg.model_type,
-                            class_name,
-                        )
-                        return pipeline_cfg.model_type
+                        matches.append(pipeline_cfg)
+                if matches:
+                    # Disambiguate a shared Diffusers class by basename; keep the default for ordinary Wan.
+                    matched_key = _match_pipeline_key(model, (cfg.model_type for cfg in matches))
+                    pipeline_cfg = next((cfg for cfg in matches if cfg.model_type == matched_key), matches[0])
+                    logger.info(
+                        "Detected pipeline %r from model_index.json (_class_name=%r)",
+                        pipeline_cfg.model_type,
+                        class_name,
+                    )
+                    return pipeline_cfg.model_type
         except Exception as e:
             logger.debug(f"Failed to detect model type for diffusers-style models: {e}")
+
+        # Preserve explicit HF metadata when no pipeline class matches. Model
+        # directory names must not override an unregistered root model_type.
+        if model_type is not None:
+            return model_type
 
         # Final fallback: some models (e.g. CosyVoice3) ship an empty
         # config.json and rely on naming conventions. Match the model path
@@ -267,18 +363,7 @@ class StageConfigFactory:
         # so "cosyvoice3" (length 10) beats "cosyvoice" (length 9). Only
         # the basename is scanned so URI segments such as the bucket name
         # cannot select an unrelated pipeline.
-        model_lower = _name_match_candidate(model).lower().replace("-", "").replace("_", "")
-        best: str | None = None
-        best_len = 0
-        for registered_key in OMNI_PIPELINES.keys():
-            candidate = registered_key.lower().replace("-", "").replace("_", "")
-            if candidate and candidate in model_lower and len(candidate) > best_len:
-                best = registered_key
-                best_len = len(candidate)
-        if best is not None:
-            return best
-
-        return None
+        return _match_pipeline_key(model, OMNI_PIPELINES.keys())
 
     @classmethod
     def get_pipeline_config(
@@ -287,22 +372,42 @@ class StageConfigFactory:
         trust_remote_code: bool,
         deploy_config_path: str | None = None,
         user_deploy_config: DeployConfig | None = None,
+        *,
+        revision: str | None = None,
     ) -> PipelineConfig | None:
         """Resolve the PipelineConfig for a model path/name."""
-        model_type = cls.try_infer_model_type(model=model, trust_remote_code=trust_remote_code)
-        hf_config = cls.get_hf_config(model=model, trust_remote_code=trust_remote_code)
+        model_type = cls.try_infer_model_type(model=model, trust_remote_code=trust_remote_code, revision=revision)
+        hf_config = cls.get_hf_config(model=model, trust_remote_code=trust_remote_code, revision=revision)
 
         # Resolve the deploy config & check if the user set the pipeline;
         # If the pipeline is explicitly set, it takes highest priority
         if user_deploy_config is None:
             user_deploy_config = cls._load_user_deploy_config(deploy_config_path)
-        deploy_config_pipe = cls._get_deploy_override_pipe_config(hf_config, user_deploy_config)
+        deploy_config_pipe = cls._get_deploy_override_pipe_config(
+            cls._hf_config_for_resolver(
+                user_deploy_config.pipeline if user_deploy_config is not None else None,
+                hf_config,
+                model=model,
+                trust_remote_code=trust_remote_code,
+                revision=revision,
+            ),
+            user_deploy_config,
+        )
         if deploy_config_pipe is not None:
             return deploy_config_pipe
 
         # Pipeline isn't set in the yaml spec, so we need infer it ourselves.
         if model_type and model_type in OMNI_PIPELINES:
-            pipeline_cfg = resolve_pipeline_config(model_type, hf_config)
+            pipeline_cfg = resolve_pipeline_config(
+                model_type,
+                cls._hf_config_for_resolver(
+                    model_type,
+                    hf_config,
+                    model=model,
+                    trust_remote_code=trust_remote_code,
+                    revision=revision,
+                ),
+            )
             if pipeline_cfg is not None:
                 return pipeline_cfg
 
@@ -371,6 +476,19 @@ class StageConfigFactory:
             raise FileNotFoundError(f"Deploy config not found: {deploy_path}")
         return load_deploy_config(deploy_path)
 
+    @staticmethod
+    def _resolve_lance_checkpoint_output(pipeline_cfg: PipelineConfig, model: str) -> PipelineConfig:
+        """Label the Lance video checkpoint as video without changing image Lance."""
+        if pipeline_cfg.model_type != "lance" or _name_match_candidate(model) != "Lance_3B_Video":
+            return pipeline_cfg
+        return replace(
+            pipeline_cfg,
+            stages=tuple(
+                replace(stage, final_output_type="video") if stage.final_output else stage
+                for stage in pipeline_cfg.stages
+            ),
+        )
+
     @classmethod
     def create_from_model(
         cls,
@@ -390,9 +508,11 @@ class StageConfigFactory:
             trust_remote_code=bool(trust_remote_code),
             deploy_config_path=deploy_config_path,
             user_deploy_config=user_deploy_config,
+            revision=cli_overrides.get("revision"),
         )
         if pipeline_cfg is None:
             return None
+        pipeline_cfg = cls._resolve_lance_checkpoint_output(pipeline_cfg, model)
 
         # Keep the typed representation's topology in lockstep with the
         # compatibility launch representation. The aligner is a real extra
@@ -445,9 +565,11 @@ class StageConfigFactory:
             trust_remote_code=bool(trust_remote_code),
             deploy_config_path=deploy_config_path,
             user_deploy_config=user_deploy_config,
+            revision=cli_overrides.get("revision"),
         )
         if pipeline_cfg is None:
             return None, None
+        pipeline_cfg = cls._resolve_lance_checkpoint_output(pipeline_cfg, model)
 
         legacy_cli_overrides = with_trust_remote_code_override(cli_overrides, trust_remote_code)
         return cls._create_legacy_from_registry(
@@ -514,7 +636,9 @@ class StageConfigFactory:
 
         pipeline_cfg, deploy_cfg = inject_forced_aligner_stage(pipeline_cfg, deploy_cfg, cli_overrides)
 
-        stages = merge_pipeline_deploy(pipeline_cfg, deploy_cfg, cli_overrides)
+        stages = merge_pipeline_deploy(
+            pipeline_cfg, deploy_cfg, cli_overrides=cli_overrides, allow_auto_lingbot_profile=not strategy_specs
+        )
 
         # Overlay declarative parallel strategies (opt-in) before CLI overrides.
         applied = cls._apply_strategy_specs(stages, strategy_specs)
@@ -554,7 +678,9 @@ class StageConfigFactory:
             return None
         from vllm_omni.config.composable_parallel import apply_strategy_specs
 
-        applied = apply_strategy_specs(stages, strategy_specs)
+        # Device counts are checked in _reconcile_strategy_with_cli, after CLI
+        # overrides (e.g. --stage-overrides devices) are merged.
+        applied = apply_strategy_specs(stages, strategy_specs, check_devices=False)
         if applied.omni_lb_policy is not None:
             logger.info(
                 "[composable_parallel] strategy derived omni_lb_policy=%r; it will be applied "
@@ -648,21 +774,10 @@ class StageConfigFactory:
         kwargs: dict[str, Any],
     ) -> tuple[dict[str, Any], DiffusionParallelConfig, dict[str, Any], str]:
         """Normalize inputs shared by typed and compatibility diffusion builders."""
-        # Preserve the default builder's explicit top-level override of model
-        # extras before the strict same-source alias validator runs.
-        if kwargs.get("auxiliary_text_encoder") is not None:
-            kwargs = dict(kwargs)
-            extras = dict(kwargs.get("extras") or {})
-            extras.pop("auxiliary_text_encoder", None)
-            kwargs["extras"] = extras
         kwargs = normalize_and_validate_diffusion_engine_ingress_kwargs(kwargs, stage_id=0)
         raw_sampling_params = kwargs.get("default_sampling_params")
         if isinstance(raw_sampling_params, str):
-            try:
-                raw_sampling_params = json.loads(raw_sampling_params)
-            except json.JSONDecodeError:
-                logger.warning("Invalid default_sampling_params JSON, ignoring stage defaults.")
-                raw_sampling_params = None
+            raw_sampling_params = json.loads(raw_sampling_params)
         if not isinstance(raw_sampling_params, Mapping):
             raw_sampling_params = None
         default_sampling_params = dict(raw_sampling_params.get("0", {})) if raw_sampling_params else {}
@@ -679,18 +794,6 @@ class StageConfigFactory:
         engine_args = OmniDiffusionConfig.normalize_init_kwargs(
             {name: value for name, value in kwargs.items() if name in diffusion_config_fields}
         )
-
-        extras = dict(engine_args.get("extras") or {})
-        for key, default in (
-            ("auxiliary_text_encoder", None),
-            ("default_llama_model_id", "meta-llama/Meta-Llama-3.1-8B-Instruct"),
-        ):
-            value = kwargs.get(key)
-            if value is not None:
-                extras[key] = value
-            else:
-                extras.setdefault(key, default)
-        engine_args["extras"] = extras
 
         model_class_name = engine_args.get("model_class_name")
         final_output_type = get_diffusion_output_type(model_class_name)
@@ -735,8 +838,40 @@ class StageConfigFactory:
         cls,
         model: str,
         kwargs: dict[str, Any],
+        *,
+        deploy_config_path: str | None = None,
     ) -> VllmOmniConfig:
         """Build generic diffusion directly into the structured runtime config."""
+        deploy = cls._load_user_deploy_config(deploy_config_path) or DeployConfig()
+        stage_deploy = next((stage for stage in deploy.stages if stage.stage_id == 0), None)
+        if stage_deploy is None:
+            stage_deploy = StageDeployConfig(stage_id=0)
+            deploy.stages.append(stage_deploy)
+
+        # Resolve deploy parallel degrees before inserting defaults. Otherwise
+        # the CLI-default degrees would overwrite YAML and leave SP/world size
+        # inconsistent with the requested device layout.
+        parallel_fields = {item.name for item in fields(DiffusionParallelConfig) if item.init}
+        deploy_parallel = {
+            name: value
+            for source in (deploy, stage_deploy)
+            for name in parallel_fields
+            if (value := getattr(source, name, None)) is not None
+        }
+        if deploy_parallel:
+            cli_parallel = {name: kwargs[name] for name in parallel_fields if kwargs.get(name) is not None}
+            nested_parallel = kwargs.get("parallel_config")
+            if isinstance(nested_parallel, Mapping):
+                cli_parallel.update({name: value for name, value in nested_parallel.items() if value is not None})
+            elif nested_parallel is not None:
+                cli_parallel.update(asdict(DiffusionParallelConfig.from_stage_overrides(kwargs)))
+            merged_parallel = {**deploy_parallel, **cli_parallel}
+            if any(name in cli_parallel for name in ("ulysses_degree", "ring_degree", "allgather_degree")):
+                if "sequence_parallel_size" not in cli_parallel:
+                    merged_parallel.pop("sequence_parallel_size", None)
+            merged_parallel.pop("world_size", None)
+            kwargs = {**kwargs, "parallel_config": merged_parallel}
+
         engine_overrides, parallel_config, default_sampling_params, final_output_type = (
             cls._normalize_default_diffusion(kwargs)
         )
@@ -765,13 +900,23 @@ class StageConfigFactory:
         stage_overrides["stage_0_devices"] = (
             kwargs.get("stage_0_devices")
             or kwargs.get("devices")
+            or stage_deploy.devices
             or ",".join(str(i) for i in range(parallel_config.world_size))
         )
+        for name in ("num_replicas", "env"):
+            if kwargs.get(name) is not None:
+                stage_overrides[f"stage_0_{name}"] = kwargs[name]
         # Caller defaults belong to deployment, not immutable pipeline constraints:
         # explicit request sampling parameters must still be able to override them.
-        deploy = DeployConfig(stages=[StageDeployConfig(stage_id=0, default_sampling_params=default_sampling_params)])
         return VllmOmniConfig.from_pipeline_config(
-            pipeline, user_deploy_config=deploy, cli_overrides={"model": model, **stage_overrides}
+            pipeline,
+            user_deploy_config=deploy,
+            deploy_config_path=deploy_config_path,
+            cli_overrides={
+                "model": model,
+                **stage_overrides,
+                "default_sampling_params": {"0": default_sampling_params},
+            },
         )
 
     @classmethod
