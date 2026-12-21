@@ -2,10 +2,13 @@
 
 Reference sketch for capturing the 16-step code-predictor AR loop as a single
 CUDA graph. Adapt the shapes, number of steps, and KV-head layout to your
-model.
+model. Run the loop eagerly to warm up first, and capture through the platform,
+which pauses automatic garbage collection.
 
 ```python
 import torch
+
+from vllm_omni.platforms import current_omni_platform
 
 class CodePredictorGraph:
     """Captures the 16-step code predictor AR loop as a single CUDA graph."""
@@ -17,7 +20,9 @@ class CodePredictorGraph:
         self.causal_mask = torch.tril(torch.ones(self.num_steps, self.num_steps, device=device))
         self.input_buf = torch.zeros(1, 1, kv_heads * head_dim, device=device)
         self.output_buf = torch.zeros(1, self.num_steps, device=device, dtype=torch.long)
-        # Warm up, then: self.graph = torch.cuda.CUDAGraph(); self.graph.capture(...)
+        self.graph = torch.cuda.CUDAGraph()
+        with current_omni_platform.guarded_graph_capture(self.graph):
+            ...
 
     def run_graph(self, initial_input: torch.Tensor) -> torch.Tensor:
         self.input_buf.copy_(initial_input)

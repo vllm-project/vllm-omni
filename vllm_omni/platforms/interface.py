@@ -550,6 +550,31 @@ class OmniPlatform(Platform):
 
         return GraphedForward
 
+    @classmethod
+    @contextmanager
+    def guarded_graph_capture(
+        cls,
+        graph: torch.cuda.CUDAGraph,
+        *,
+        pool: Any = None,
+        stream: torch.cuda.Stream | None = None,
+        capture_error_mode: str = "global",
+    ) -> Iterator[None]:
+        """Capture the ``with`` body into ``graph`` with automatic GC paused.
+
+        Takes the options of ``torch.cuda.graph(...)`` with the same defaults, for
+        models that own their graph, pool or stream. ``capture_graph`` covers a
+        callable captured into the shared pool.
+
+        Covers devices that ``torch.cuda`` drives and XPU, which ignores ``pool``
+        and ``capture_error_mode``. NPU needs its own override.
+        """
+        with (
+            pause_gc_during_capture(),
+            torch.cuda.graph(graph, pool=pool, stream=stream, capture_error_mode=capture_error_mode),
+        ):
+            yield
+
     def capture_graph(
         self, capture: Callable[[], None], generators: Sequence[torch.Generator] = ()
     ) -> torch.cuda.CUDAGraph | None:
@@ -566,9 +591,8 @@ class OmniPlatform(Platform):
         for generator in generators:
             graph.register_generator_state(generator)
         # Share vLLM's pool, which is cached per platform class, with the runner's graphs.
-        with (
-            pause_gc_during_capture(),
-            torch.cuda.graph(graph, pool=current_platform.get_global_graph_pool(), capture_error_mode="thread_local"),
+        with self.guarded_graph_capture(
+            graph, pool=current_platform.get_global_graph_pool(), capture_error_mode="thread_local"
         ):
             capture()
         return graph

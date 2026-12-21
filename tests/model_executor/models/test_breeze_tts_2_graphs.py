@@ -2,6 +2,10 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Check captured cache ownership and padded text masking against eager models."""
 
+import gc
+import weakref
+from types import SimpleNamespace
+
 import pytest
 import torch
 from transformers import LlamaConfig, T5Gemma2TextConfig
@@ -109,7 +113,7 @@ def test_text_graph_masks_padding_and_local_attention_across_replays(
             torch.testing.assert_close(actual, expected, atol=2e-6, rtol=2e-5)
 
 
-def _make_depth_decoder(vocab_size: int = 35) -> BreezeDepthDecoder:
+def _make_depth_decoder(vocab_size: int = 35, device: str = DEVICE) -> BreezeDepthDecoder:
     config = LlamaConfig(
         hidden_size=32,
         intermediate_size=64,
@@ -130,9 +134,44 @@ def _make_depth_decoder(vocab_size: int = 35) -> BreezeDepthDecoder:
     )
     config.num_codebooks = 16
     config.audio_embed_size = 48
-    depth = BreezeDepthDecoder(config).to(DEVICE).eval()
+    depth = BreezeDepthDecoder(config).to(device).eval()
     torch.nn.init.normal_(depth.codebooks_head, std=0.1)
     return depth
+
+
+@pytest.mark.cpu
+@torch.inference_mode()
+@pytest.mark.parametrize("captured", [True, False], ids=["graph", "eager"])
+def test_dropped_depth_decoder_frees_its_graphs_without_gc(monkeypatch, captured: bool) -> None:
+    def capture_graph(capture, generators=()):
+        if not captured:
+            return None
+        capture()
+        return SimpleNamespace(replay=lambda: None)
+
+    monkeypatch.setattr(current_omni_platform, "capture_graph", capture_graph)
+    monkeypatch.setattr(current_omni_platform, "synchronize", lambda: None)
+    monkeypatch.setattr(torch, "compile", lambda fn, **kwargs: fn)
+    depth = _make_depth_decoder(device="cpu")
+    depth.generate_frames(
+        torch.randn(1, 48),
+        torch.tensor([7]),
+        temperature=0,
+        top_k=0,
+        top_p=1,
+        generators=[torch.Generator().manual_seed(42)],
+    )
+    decoder = weakref.ref(depth)
+    (entry,) = map(weakref.ref, depth._graphs.values())
+    was_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        del depth
+        assert decoder() is None
+        assert entry() is None
+    finally:
+        if was_enabled:
+            gc.enable()
 
 
 @hardware_test(res={"cuda": "L4", "xpu": "B60", "rocm": "MI325"}, num_cards=1)
