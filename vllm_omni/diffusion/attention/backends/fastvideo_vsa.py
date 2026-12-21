@@ -171,27 +171,41 @@ class FastVideoVSASparseAdapter(BlockSparseAdapter):
     def validate_inputs(self, query: torch.Tensor, key: torch.Tensor, value: torch.Tensor) -> None:
         if query.dtype != torch.bfloat16 or key.dtype != torch.bfloat16 or value.dtype != torch.bfloat16:
             raise ValueError(f"FASTVIDEO_VSA Triton block_sparse requires bfloat16 inputs; got {query.dtype}")
-        if query.shape[-1] != 128 or value.shape[-1] != 128:
+        if query.shape[2] != key.shape[2] or key.shape[2] != value.shape[2]:
+            raise ValueError(
+                "FASTVIDEO_VSA Triton block_sparse requires equal Q and KV heads; "
+                f"got Q={query.shape[2]}, K={key.shape[2]}, V={value.shape[2]}"
+            )
+        if query.shape[-1] != 128 or key.shape[-1] != 128 or value.shape[-1] != 128:
             raise ValueError(
                 "FASTVIDEO_VSA Triton block_sparse requires head_size=128; "
-                f"got Q={query.shape[-1]}, V={value.shape[-1]}"
+                f"got Q={query.shape[-1]}, K={key.shape[-1]}, V={value.shape[-1]}"
             )
 
     @staticmethod
     def _selection_to_block_map(selection: BlockSelection, key_blocks: int) -> torch.Tensor:
-        """Convert packed ``BlockSelection(indices, counts)`` to a boolean ``[B, H, Q_blk, KV_blk]`` map."""
+        """Convert packed ``BlockSelection(indices, counts)`` to a boolean ``[B, H, Q_blk, KV_blk]`` map.
+
+        Per the ``BlockSelection`` contract, only the first ``counts`` entries per
+        row are active; trailing slots are ignored even when they contain
+        duplicate, negative, or out-of-range padding values colliding with a
+        selected block.
+        """
         indices = selection.indices.to(dtype=torch.long)
         counts = selection.counts
         slot_positions = torch.arange(indices.shape[-1], device=indices.device, dtype=counts.dtype)
         active = slot_positions < counts.unsqueeze(-1)
-        safe_indices = indices.clamp(0, max(key_blocks - 1, 0))
+        # Route inactive slots to a trailing sink column and slice it off so
+        # scatter_ only writes True and inactive slots can never clear or race
+        # with an active block selection.
+        safe_indices = torch.where(active, indices, key_blocks)
         block_map = torch.zeros(
-            (*indices.shape[:-1], key_blocks),
+            (*indices.shape[:-1], key_blocks + 1),
             dtype=torch.bool,
             device=indices.device,
         )
-        block_map.scatter_(-1, safe_indices, active)
-        return block_map
+        block_map.scatter_(-1, safe_indices, True)
+        return block_map[..., :key_blocks].contiguous()
 
     def execute(
         self,
