@@ -2249,6 +2249,8 @@ class DuplexSessionRunner:
             payload["format"] = fmt
             payload["sample_rate_hz"] = sample_rate_hz
             payload["is_speech"] = False
+            if self._unit_tracker is not None and event.get("realtime_event_id"):
+                payload["realtime_event_id"] = event["realtime_event_id"]
         else:
             payload["audio"] = audio
             payload["format"] = fmt
@@ -2628,6 +2630,9 @@ class DuplexSessionRunner:
                 unanswered_source_ids = tuple(
                     dict.fromkeys((*unanswered_source_ids, *session.user_source_ids_for_items(item_ids)))
                 )
+        raw_event_id = payload.get("realtime_event_id")
+        if raw_event_id is not None:
+            payload = {k: v for k, v in payload.items() if k != "realtime_event_id"}
         attempt = AppendAttempt(
             ctx=self.ctx,
             out=self.out,
@@ -2666,6 +2671,9 @@ class DuplexSessionRunner:
                 # A deferred turn the end of a response submits belongs to no client input.
                 from_input=self._current_input_ack is not None,
             )
+            if _is_vision_unit(payload):
+                clock_unit.modality = "vision"
+                clock_unit.request_event_id = raw_event_id if isinstance(raw_event_id, str) else None
         task = asyncio.create_task(attempt.run_in_wire_order(self.tasks.append_tail))
         task.add_done_callback(attempt.release_on_failure)
         if clock_unit is not None:
@@ -3680,9 +3688,9 @@ class DuplexSessionRunner:
         prefix_bytes = getattr(model_state, "commit_prefix_reserved_bytes", None)
         if retained is not None and terminal_payload is not None and (prefixes or replay_vision):
             held.append({**retained, "force_listen": True})
-            # Already charged on the committed-audio ledger.
             if isinstance(prefix_bytes, list):
-                prefix_bytes.append(0)
+                prefix_bytes.append(model_state.committed_audio_reserved_bytes)
+                model_state.committed_audio_reserved_bytes = 0
             model_state.committed_audio_payload = None
         for reservation in prefixes:
             assert reservation.payload is not None

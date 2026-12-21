@@ -1457,6 +1457,13 @@ Continue sending audio at the usual pace. The session keeps its existing
 commit, silence continuation and cancellation behavior. A receipt covers
 output available for that unit, including any audio emitted by the vocoder.
 
+A standalone vision append (`video_frames` with no audio) also gets a receipt
+when its unit completes with `listen` or `speak`. The receipt carries
+`modality: "vision"`, leaves `audio_end_us` unchanged and echoes the append's
+`event_id` as `request_event_id` when one was sent. A unit that is cancelled
+or times out sends no receipt, and a vision-only commit merged into retained
+speech completes as that audio unit.
+
 #### Input-clocked sessions
 
 By default a duplex session runs on wall-clock time: the client paces its

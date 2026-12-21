@@ -184,6 +184,7 @@ def test_native_unit_deadlines_pool_units_and_ignore_drain_padding():
     from vllm_omni.benchmarks.duplex_session_metrics import collect_unit_metrics, duplex_stream_metrics
 
     collector = EventCollector()
+    collector.note_client_append({"event_id": "cam", "sent_at_s": 9.0}, has_audio=False)
     for i in range(4):
         collector.note_client_append({"event_id": str(i), "sent_at_s": 10.0 + i})
 
@@ -559,3 +560,54 @@ def test_wall_clock_bad_receipt_cannot_be_replaced_by_duplicate_or_drain():
     )
     assert row["units_missed"] == 1
     assert duplex_stream_metrics([row])["unit_timing_errors"] == 1
+
+
+@pytest.mark.asyncio
+async def test_wall_clock_unit_metrics_ignore_standalone_vision_receipts(monkeypatch: pytest.MonkeyPatch) -> None:
+    from vllm_omni.benchmarks.duplex_session_metrics import collect_unit_metrics
+    from vllm_omni.clients import realtime as realtime_mod
+
+    class _NoopWs:
+        async def send(self, _: str) -> None:
+            return None
+
+    now = 0.0
+    monkeypatch.setattr(realtime_mod.time, "monotonic", lambda: now)
+    client = realtime_mod.RealtimeDuplexClient("ws://localhost:0/v1/realtime")
+    client._ws = _NoopWs()
+    for t, payload in (
+        (0.2, {"type": "input_audio_buffer.append", "event_id": "cam-0", "video_frames": ["f0"]}),
+        (1.0, {"type": "input_audio_buffer.append", "event_id": "a0", "audio": "AAAA"}),
+        (1.1, {"type": "input_audio_buffer.append", "event_id": "cam-1", "audio": "", "video_frames": ["f1"]}),
+        (2.0, {"type": "input_audio_buffer.append", "event_id": "a1", "delta": "AAAA"}),
+    ):
+        now = t
+        await client.send(payload)
+
+    assert len(client.events.client_appends) == 4
+    assert all(r.keys() == {"sent_at_s", "event_id"} for r in client.events.client_appends)
+    assert client.events.audio_append_sent_at_s == [1.0, 2.0]
+
+    for ev, at in (
+        ({"type": "input_audio_buffer.unit_done", "audio_end_us": 0, "decision": "listen", "modality": "vision"}, 0.5),
+        ({"type": "input_audio_buffer.unit_done", "audio_end_us": 1_000_000, "decision": "listen"}, 1.25),
+        (
+            {
+                "type": "input_audio_buffer.unit_done",
+                "audio_end_us": 1_000_000,
+                "decision": "speak",
+                "modality": "vision",
+                "request_event_id": "cam-1",
+            },
+            1.3,
+        ),
+        ({"type": "input_audio_buffer.unit_done", "audio_end_us": 2_000_000, "decision": "speak"}, 2.3),
+    ):
+        client.events.add(ev, received_at_s=at)
+
+    row = collect_unit_metrics(
+        client.events, expected=2, period_ms=1000, packet_ms=1000, clip_end_us=2_000_000, success=True
+    )
+    assert "unit_timing_errors" not in row
+    assert row["unit_lags_s"] == pytest.approx([0.25, 0.30])
+    assert row["units_missed"] == 0

@@ -481,7 +481,11 @@ def _wall_clock_lags(
     lags = []
     errors = 0
     for event, arrived in zip(collector.events, collector.event_received_at_s, strict=True):
-        if event.get("type") != "input_audio_buffer.unit_done" or event.get("decision") not in {"listen", "speak"}:
+        if (
+            event.get("type") != "input_audio_buffer.unit_done"
+            or event.get("modality") is not None
+            or event.get("decision") not in {"listen", "speak"}
+        ):
             continue
         end_us = event.get("audio_end_us")
         if not isinstance(end_us, int) or end_us <= 0:
@@ -496,10 +500,10 @@ def _wall_clock_lags(
             continue
         seen.add(number)
         packet = (end_us - 1) // (packet_ms * 1000)
-        if packet >= len(collector.client_appends):
+        if packet >= len(collector.audio_append_sent_at_s):
             errors += 1
             continue
-        ready = collector.client_appends[packet]["sent_at_s"]
+        ready = collector.audio_append_sent_at_s[packet]
         if end_us % (period_ms * 1000):
             if number != expected - 1 or end_us != clip_end_us or collector.commit_sent_at_s is None:
                 errors += 1
@@ -526,8 +530,8 @@ def _input_clock_lags(collector: EventCollector, expected: int, period_ms: int) 
             number, remainder = divmod(unit["end_ms"], period_ms)
             if remainder or not 1 <= number <= expected or number in lags:
                 continue
-            if number <= len(collector.client_appends):
-                lag = arrived - collector.client_appends[number - 1]["sent_at_s"]
+            if number <= len(collector.audio_append_sent_at_s):
+                lag = arrived - collector.audio_append_sent_at_s[number - 1]
                 if lag >= 0:
                     lags[number] = lag
     return list(lags.values())

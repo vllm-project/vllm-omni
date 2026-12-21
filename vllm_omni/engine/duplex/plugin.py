@@ -325,10 +325,6 @@ class DefaultDuplexModelSessionState(DuplexModelSessionState):
     silence_deadline_monotonic: float | None = None
     # Listen-only units peeled off a commit that had to wait for the active
     # response. Promotion submits these before the retained terminal payload.
-    # Parallel to the payloads: bytes still charged against the session until
-    # that prefix is submitted or the retained turn is discarded. A moved
-    # retained payload contributes 0 here; its charge stays on
-    # ``committed_audio_reserved_bytes``.
     commit_prefix_payloads: list[dict[str, object]] = field(default_factory=list)
     commit_prefix_reserved_bytes: list[int] = field(default_factory=list)
 
