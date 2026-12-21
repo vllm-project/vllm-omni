@@ -373,23 +373,26 @@ def test_h3_lora_expand_slice(monkeypatch, rows, expected):
 
 
 @pytest.mark.parametrize(
-    "device,rank,width,contiguous,expected",
+    "device,rank,width,contiguous,weight_contiguous,dtype,stride1,expected",
     [
-        ("npu", 128, 5376, True, True),
-        ("cpu", 128, 5376, True, False),
-        ("npu", 16, 5376, True, False),
-        ("npu", 128, 1024, True, False),
-        ("npu", 128, 5376, False, False),
+        ("npu", 128, 5376, True, True, torch.bfloat16, 1, True),
+        ("cpu", 128, 5376, True, True, torch.bfloat16, 1, False),
+        ("npu", 16, 5376, True, True, torch.bfloat16, 1, False),
+        ("npu", 128, 1024, True, True, torch.bfloat16, 1, False),
+        ("npu", 128, 5376, False, True, torch.bfloat16, 1, False),
+        ("npu", 128, 5376, True, False, torch.bfloat16, 1, False),
+        ("npu", 128, 5376, True, True, torch.float16, 1, False),
+        ("npu", 128, 5376, True, True, torch.bfloat16, 2, False),
     ],
 )
-def test_h3_lora_layout_gate(device, rank, width, contiguous, expected):
+def test_h3_lora_layout_gate(device, rank, width, contiguous, weight_contiguous, dtype, stride1, expected):
     from types import SimpleNamespace
 
     from vllm_omni.diffusion.models.minimax_h3.npu.lora_expand import _eligible_layout
 
     y = SimpleNamespace(
-        device=SimpleNamespace(type=device), dtype=torch.bfloat16, stride=lambda _: 1, size=lambda _: width
+        device=SimpleNamespace(type=device), dtype=dtype, stride=lambda _: stride1, size=lambda _: width
     )
     buffer = SimpleNamespace(size=lambda _: rank, is_contiguous=lambda: contiguous)
-    weight = SimpleNamespace(is_contiguous=lambda: True)
+    weight = SimpleNamespace(is_contiguous=lambda: weight_contiguous)
     assert _eligible_layout(y, buffer, weight) is expected
