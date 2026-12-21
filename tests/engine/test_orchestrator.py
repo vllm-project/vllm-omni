@@ -5305,28 +5305,30 @@ def test_diffusion_params_carry_the_sample_count(n: int, per_sample_kv: bool, co
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("resumable", "model_type", "method", "final_stage_id", "async_chunk", "runner", "prefix_cache", "accepted"),
+    ("resumable", "capable", "method", "final_stage_id", "async_chunk", "runner", "prefix_cache", "accepted"),
     [
-        (True, "qwen3_omni_moe", "dflash", 1, False, "v1", False, False),
-        (True, "qwen3_omni_moe", "dflash", 1, True, "v1", False, True),
-        (True, "qwen3_omni_moe", "dflash", 1, True, "v2-scheduler", False, True),
-        (True, "qwen3_omni_moe", "dflash", 1, True, "v2-native", False, True),
-        (True, "qwen3_omni_moe", "dflash", 1, True, "v2-native", True, False),
-        (True, "qwen3_omni_moe_thinker", "dflash", 1, True, "v2-native", False, True),
-        (True, "qwen3_omni_moe_thinker", "dflash", 1, True, "v2-native", True, False),
-        (True, "qwen3_omni_moe", "dflash", 1, True, "v2-mixed", False, False),
-        (True, "qwen3_omni_moe", "dflash", 0, False, "v1", False, True),
-        (False, "qwen3_omni_moe", "dflash", 1, False, "v1", False, True),
-        (True, "qwen3_omni_moe", None, 1, False, "v1", False, True),
-        (True, "qwen3_omni_moe", "mtp", 1, False, "v1", False, True),
-        (True, "other_model", "dflash", 1, False, "v1", False, True),
+        (True, True, "dflash", 1, False, "scheduler", False, False),
+        (True, True, "dflash", 1, True, "scheduler", False, True),
+        (True, True, "dflash", 1, True, "scheduler", True, False),
+        (True, True, "dflash", 1, True, "native", False, True),
+        (True, True, "dflash", 1, True, "native", True, False),
+        (True, True, "dflash", 1, True, "mixed", False, False),
+        (True, True, "dflash", 1, True, "duplex", False, False),
+        (True, True, "dflash", 1, True, "async-scheduling", False, False),
+        (True, True, "dflash", 1, True, "no-receiver", False, False),
+        (True, True, "dflash", 1, True, "undeclared-receiver", False, False),
+        (True, True, "dflash", 0, False, "scheduler", True, True),
+        (False, True, "dflash", 1, False, "scheduler", False, True),
+        (True, True, None, 1, False, "scheduler", False, True),
+        (True, True, "mtp", 1, False, "scheduler", False, True),
+        (True, False, "dflash", 1, False, "scheduler", False, True),
     ],
 )
-async def test_qwen3_omni_dflash_resumable_admission(
+async def test_dflash_resumable_speech_admission(
     mocker,
     tmp_path,
     resumable: bool,
-    model_type: str,
+    capable: bool,
     method: str | None,
     final_stage_id: int,
     async_chunk: bool,
@@ -5341,17 +5343,22 @@ async def test_qwen3_omni_dflash_resumable_admission(
         FakeStageClient(),
         stage_vllm_config=SimpleNamespace(
             model_config=SimpleNamespace(
-                hf_config=SimpleNamespace(model_type=model_type),
-                use_v2_model_runner=runner.startswith("v2"),
-                supports_native_mrv2_data_plane=runner in {"v2-native", "v2-mixed"},
+                supports_resumable_speech=capable,
+                session_mode="duplex" if runner == "duplex" else "turn",
+                supports_native_mrv2_data_plane=runner != "scheduler",
                 async_chunk=async_chunk,
             ),
+            scheduler_config=SimpleNamespace(async_scheduling=runner == "async-scheduling"),
             cache_config=SimpleNamespace(enable_prefix_caching=prefix_cache),
             speculative_config=SimpleNamespace(method=method) if method else None,
         ),
     )
-    downstream_config = (
-        SimpleNamespace(model_config=pool.stage_vllm_config.model_config) if runner == "v2-native" else None
+    downstream_config = SimpleNamespace(
+        model_config=SimpleNamespace(
+            supports_resumable_speech=capable and runner != "undeclared-receiver",
+            supports_native_mrv2_data_plane=runner not in {"scheduler", "mixed"},
+            async_chunk=async_chunk,
+        )
     )
     output_queue: asyncio.Queue = asyncio.Queue()
     pools = [pool, StagePool(1, FakeStageClient(), stage_vllm_config=downstream_config)]
@@ -5364,6 +5371,8 @@ async def test_qwen3_omni_dflash_resumable_admission(
         async_chunk=async_chunk,
     )
     mocker.patch.object(orchestrator, "_prewarm_async_chunk_stages", new_callable=mocker.AsyncMock)
+    if runner == "no-receiver":
+        mocker.patch.object(orchestrator, "_stage_receives_async_chunks", return_value=False)
     dispatch = mocker.patch.object(pool, "submit_initial", new_callable=mocker.AsyncMock, return_value=0)
     await orchestrator._handle_add_request(
         StageSubmissionMessage(
@@ -5391,7 +5400,7 @@ async def test_qwen3_omni_dflash_resumable_admission(
         error = output_queue.get_nowait()
         assert isinstance(error, ErrorMessage)
         assert error.status_code == 400 and error.fatal is False
-        assert "streaming (resumable) input is not supported with Qwen3-Omni DFlash" in error.error
+        assert "streaming (resumable) input is not supported with DFlash" in error.error
         assert "req" not in orchestrator.request_states
         assert pool.get_bound_replica_id("req") is None
         assert not artifact_dir.exists()

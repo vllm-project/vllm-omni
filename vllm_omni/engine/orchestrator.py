@@ -44,9 +44,8 @@ from vllm.v1.engine.exceptions import EngineDeadError
 from vllm.v1.metrics.stats import IterationStats
 
 from vllm_omni.core.sched.omni_scheduling_coordinator import (
-    is_qwen3_omni_thinker_config,
     uses_native_mrv2_data_plane,
-    uses_native_qwen3_omni_resumable,
+    uses_native_resumable_speech,
 )
 from vllm_omni.data_entry_keys import (
     ASYNC_CHUNK_PREWARM_NS,
@@ -4583,7 +4582,7 @@ class Orchestrator(OrchestratorBase):
                 entry_spec_config is not None
                 and entry_spec_config.method == "dflash"
                 and all(
-                    uses_native_qwen3_omni_resumable(getattr(config, "model_config", None))
+                    uses_native_resumable_speech(getattr(config, "model_config", None))
                     and not getattr(getattr(config, "scheduler_config", None), "async_scheduling", False)
                     for config in active_configs
                 )
@@ -4594,13 +4593,14 @@ class Orchestrator(OrchestratorBase):
                     vllm_config = getattr(self.stage_pools[active_stage_id], "stage_vllm_config", None)
                     model_config = getattr(vllm_config, "model_config", None)
                     spec_config = getattr(vllm_config, "speculative_config", None)
-                    if not is_qwen3_omni_thinker_config(model_config):
+                    if not getattr(model_config, "supports_resumable_speech", False):
                         continue
                     if spec_config is None or spec_config.method != "dflash":
                         continue
                     if (
                         self.async_chunk
                         and active_stage_id == stage_id
+                        and getattr(model_config, "session_mode", "turn") == "turn"
                         and (native_resume or not uses_native_mrv2_data_plane(model_config))
                         and not getattr(getattr(vllm_config, "scheduler_config", None), "async_scheduling", False)
                         and not getattr(getattr(vllm_config, "cache_config", None), "enable_prefix_caching", False)
@@ -4611,9 +4611,10 @@ class Orchestrator(OrchestratorBase):
                     await self._fail_request_client_error(
                         request_id,
                         stage_id,
-                        f"streaming (resumable) input is not supported with Qwen3-Omni DFlash on stage "
-                        f"{active_stage_id} in this configuration; speech requires async_chunk, "
-                        "synchronous Thinker scheduling and disabled Thinker prefix caching",
+                        "streaming (resumable) input is not supported with DFlash on stage "
+                        f"{active_stage_id} in this configuration. Speech requires turn mode, async_chunk, "
+                        "synchronous entry-stage scheduling, disabled entry-stage prefix caching "
+                        "and an async chunk receiver",
                     )
                     return
             mrv2_stage_id = self._native_mrv2_receiver_stage(final_stage_id)

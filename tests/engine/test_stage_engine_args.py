@@ -9,6 +9,7 @@ import sys
 import types
 from dataclasses import fields, replace
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -111,6 +112,7 @@ _OMNI_ONLY_LLM_STAGE_ENGINE_FIELDS = frozenset(
         "silence_ban_frames",
         "subtalker_sampling_params",
         "supports_duplex_mrv2",
+        "supports_resumable_speech",
         "supports_live_sessions",
         "supports_native_mrv2_data_plane",
         "task_type",
@@ -190,8 +192,6 @@ def test_qwen3_omni_preserves_explicit_auto_moe_backend():
 def dflash_capture_args(monkeypatch):
     monkeypatch.setattr(stage_init_utils.current_omni_platform, "is_npu", lambda: True)
     return dict(
-        model_arch="Qwen3OmniMoeForConditionalGeneration",
-        model_stage="thinker",
         speculative_config={"method": "dflash", "num_speculative_tokens": 2},
         additional_config={"dflash_capture_sizes": [12, 3, 1, 3], "prefer_hccl_aiv": True},
         tensor_parallel_size=2,
@@ -217,8 +217,7 @@ def dflash_capture_args(monkeypatch):
             },
             None,
         ),
-        ({"model_stage": "talker"}, None),
-        ({"model_arch": "Other"}, None),
+        ({"additional_config": {"prefer_hccl_aiv": True}}, None),
         ({"tensor_parallel_size": 1}, None),
         ({"max_num_batched_tokens": 8}, None),
         ({"enforce_eager": True}, None),
@@ -230,14 +229,14 @@ def dflash_capture_args(monkeypatch):
 )
 def test_qwen3_dflash_capture_scope(dflash_capture_args, override, expected):
     args = {**dflash_capture_args, **override}
-    stage_init_utils._maybe_set_qwen3_dflash_capture_sizes(args)
+    stage_init_utils._maybe_set_dflash_capture_sizes(args)
     assert args["compilation_config"].get("cudagraph_capture_sizes") == expected
     assert args["additional_config"] == {"prefer_hccl_aiv": True}
 
 
 def test_dflash_capture_sizes_are_npu_only(monkeypatch, dflash_capture_args):
     monkeypatch.setattr(stage_init_utils.current_omni_platform, "is_npu", lambda: False)
-    stage_init_utils._maybe_set_qwen3_dflash_capture_sizes(dflash_capture_args)
+    stage_init_utils._maybe_set_dflash_capture_sizes(dflash_capture_args)
     assert "cudagraph_capture_sizes" not in dflash_capture_args["compilation_config"]
 
 
@@ -245,7 +244,7 @@ def test_dflash_capture_sizes_are_npu_only(monkeypatch, dflash_capture_args):
 def test_invalid_dflash_capture_sizes(dflash_capture_args, invalid):
     dflash_capture_args["additional_config"]["dflash_capture_sizes"] = invalid
     with pytest.raises(ValueError, match="dflash_capture_sizes"):
-        stage_init_utils._maybe_set_qwen3_dflash_capture_sizes(dflash_capture_args)
+        stage_init_utils._maybe_set_dflash_capture_sizes(dflash_capture_args)
 
 
 @pytest.mark.parametrize(
@@ -275,6 +274,28 @@ def test_qwen3_dflash_capture_yaml(tmp_path, monkeypatch, batch, setting, expect
             assert sizes and {5, 40, 80, 160} <= set(sizes)
         else:
             assert sizes == expected
+
+
+@pytest.mark.parametrize("scheduler_owned", [False, True])
+def test_resumable_speech_pipeline_projections(tmp_path, scheduler_owned):
+    from vllm_omni.core.sched.omni_scheduling_coordinator import uses_native_resumable_speech
+    from vllm_omni.model_executor.models.qwen3_omni.pipeline import (
+        QWEN3_OMNI_PIPELINE,
+        QWEN3_OMNI_RESUMABLE_PIPELINE,
+        QWEN3_OMNI_THINKER_ONLY_PIPELINE,
+    )
+
+    pipeline = QWEN3_OMNI_RESUMABLE_PIPELINE if scheduler_owned else QWEN3_OMNI_PIPELINE
+    deploy = load_deploy_config(get_deploy_config_path("qwen3_omni_moe.yaml"))
+    legacy, typed = _legacy_and_typed_stages(pipeline, deploy, str(tmp_path))
+    assert not QWEN3_OMNI_THINKER_ONLY_PIPELINE.stages[0].supports_resumable_speech
+    for stage in pipeline.stages:
+        for args in (
+            build_engine_args_dict(legacy[stage.stage_id], str(tmp_path)),
+            build_engine_args_dict_from_omni_stage_config(typed.stage_by_id(stage.stage_id), str(tmp_path)),
+        ):
+            assert args["supports_resumable_speech"] is True
+            assert uses_native_resumable_speech(SimpleNamespace(**args)) is not scheduler_owned
 
 
 def test_qwen3_omni_nvfp4_ci_config_preserves_auto_moe_backend(tmp_path):

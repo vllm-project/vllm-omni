@@ -2435,6 +2435,7 @@ def test_sub_config_fields_match_structured_scopes():
         "codec_frame_rate_hz",
         "supports_native_mrv2_data_plane",
         "supports_duplex_mrv2",
+        "supports_resumable_speech",
         "supports_live_sessions",
         "enforce_eager",
         "max_cudagraph_capture_size",

@@ -853,7 +853,7 @@ def _maybe_set_qwen3_omni_moe_backend(
         logger.info("[stage_init] Set moe_backend=triton for Qwen3-Omni stage")
 
 
-def _maybe_set_qwen3_dflash_capture_sizes(args: dict[str, Any]) -> None:
+def _maybe_set_dflash_capture_sizes(args: dict[str, Any]) -> None:
     """Apply the Ascend profile only when it covers single and full DFlash verification batches."""
     options = args.get("additional_config")
     if not isinstance(options, Mapping) or "dflash_capture_sizes" not in options:
@@ -865,9 +865,7 @@ def _maybe_set_qwen3_dflash_capture_sizes(args: dict[str, Any]) -> None:
     spec = args.get("speculative_config")
     config = args.get("compilation_config")
     if (
-        args.get("model_arch") != "Qwen3OmniMoeForConditionalGeneration"
-        or args.get("model_stage") != "thinker"
-        or _get_attr_or_item(spec, "method") != "dflash"
+        _get_attr_or_item(spec, "method") != "dflash"
         or _get_attr_or_item(spec, "num_speculative_tokens_per_batch_size") is not None
         or args.get("tensor_parallel_size") != 2
         or args.get("enforce_eager")
@@ -911,7 +909,7 @@ def _maybe_set_qwen3_dflash_capture_sizes(args: dict[str, Any]) -> None:
         args["compilation_config"] = {**config, "cudagraph_capture_sizes": sizes}
     else:
         config.cudagraph_capture_sizes = sizes
-    logger.info("Using configured Qwen3-Omni DFlash NPU capture sizes: %s", sizes)
+    logger.info("Using configured DFlash NPU capture sizes: %s", sizes)
 
 
 def split_devices_for_replicas(
@@ -1518,7 +1516,7 @@ def _finalize_engine_args_dict(
     engine_args_dict["sampling_extra_args_keys"] = sampling_extra_args_keys
 
     _maybe_set_qwen3_omni_moe_backend(engine_args_dict)
-    _maybe_set_qwen3_dflash_capture_sizes(engine_args_dict)
+    _maybe_set_dflash_capture_sizes(engine_args_dict)
     return engine_args_dict
 
 
