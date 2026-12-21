@@ -1320,6 +1320,24 @@ def _consume_input_transcript_hint(state: RealtimeProjectionState) -> str:
     return transcript
 
 
+def _independent_video_observation(
+    payload: dict[str, object],
+    *,
+    vad_result: TurnDetectionResult | None,
+    has_audio: bool,
+) -> bool:
+    """True for vision-follow frames, not detector-tagged mic silence with a sticky JPEG.
+
+    Matches ``overlap_policy.is_vision_follow_observation``: frames-only, or
+    silent+JPEG that never went through the turn detector. ``apply_turn_detection_result``
+    overwrites ``is_speech`` before this runs, so a VAD silence chunk cannot be
+    classified from that flag alone.
+    """
+    if not has_audio:
+        return True
+    return vad_result is None and payload.get("is_speech") is False
+
+
 def note_input_append(
     state: RealtimeProjectionState,
     payload: dict[str, object],
@@ -1352,7 +1370,7 @@ def note_input_append(
         not looks_like_speech and has_audio and not (has_video and allows_video_without_audio)
     )
     state.input_audio_buffer_has_video = state.input_audio_buffer_has_video or has_video
-    if has_video and payload.get("is_speech") is False:
+    if has_video and _independent_video_observation(payload, vad_result=vad_result, has_audio=has_audio):
         state.input_audio_buffer_has_independent_video = True
     events: list[DuplexEvent] = []
     stop_ms: object = payload.get("audio_end_ms", payload.get("audio_ms", 0))

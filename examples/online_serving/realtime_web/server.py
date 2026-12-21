@@ -174,6 +174,10 @@ def _note_client_event(state: dict[str, Any], event: dict[str, Any]) -> None:
     for frame in reversed(frames):
         if isinstance(frame, str) and frame:
             state["last_frame"] = frame
+            # Vision-follow appends must not replace the JPEG of an in-flight
+            # server-VAD turn that has no client commit of its own.
+            if event.get("is_speech") is not False:
+                state["speech_turn_frame"] = frame
             return
 
 
@@ -202,8 +206,9 @@ def _admit_server_commit(state: dict[str, Any], event: dict[str, Any] | None = N
     """Queue a snapshot for a backend-admitted commit.
 
     A client commit id consumes that snapshot. Server-VAD speech turns send no
-    client commit, so ``last_frame`` still holds the sticky JPEG from appends;
-    they must not FIFO-steal a later observation that is already queued.
+    client commit; ``speech_turn_frame`` is the sticky JPEG from mic appends,
+    which a later observation must not replace. They must not FIFO-steal a
+    queued client snapshot either.
     """
     related = _commit_client_event_id(event) if event else None
     if related is not None:
@@ -211,7 +216,7 @@ def _admit_server_commit(state: dict[str, Any], event: dict[str, Any] | None = N
         if frame is not None:
             _queue_admitted_frame(state, frame)
         return
-    last = str(state.get("last_frame") or "")
+    last = str(state.get("speech_turn_frame") or state.get("last_frame") or "")
     if last:
         _rotate_committed_frame(state, frame=last)
     _queue_admitted_frame(state, last)
@@ -305,6 +310,7 @@ def _tool_followup_state(tools: ToolExecutor | None) -> dict[str, Any] | None:
         "inflight": 0,
         "inflight_gen": None,
         "last_frame": "",
+        "speech_turn_frame": "",
         "turn_frame": "",
         "pending_frame": "",
         "frames_by_response": {},

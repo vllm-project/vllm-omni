@@ -54,6 +54,7 @@ from vllm_omni.engine.duplex.realtime_events import (
     resolve_truncate_item,
     retrieve_item_events,
 )
+from vllm_omni.engine.duplex.turn_detection import TurnDetectionResult, apply_turn_detection_result
 from vllm_omni.protocol.realtime.session import RealtimeInputDefaults
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
@@ -980,6 +981,29 @@ def test_audio_only_is_speech_false_commit_closes_the_speech_item() -> None:
     assert state.input_speech_started is False
     assert state.active_input_item_id is None
     assert state.input_audio_buffer_has_audio is False
+
+
+def test_detector_tagged_silence_with_sticky_jpeg_is_not_an_independent_observation() -> None:
+    state = RealtimeProjectionState(session_id="aura", model="aura")
+    note_input_append(
+        state,
+        {"audio": "pcm-speech", "video_frames": ["jpeg-speech"]},
+        allows_video_without_audio=True,
+    )
+    speech_item_id = state.active_input_item_id
+    payload = {"audio": "pcm-silence", "video_frames": ["jpeg-sticky"], "is_speech": True}
+    vad_result = TurnDetectionResult(is_speech=False, speech_active=False)
+    apply_turn_detection_result(payload, vad_result)
+    note_input_append(state, payload, vad_result=vad_result, allows_video_without_audio=True)
+    assert payload["is_speech"] is False
+    assert state.input_audio_buffer_has_video is True
+    assert state.input_audio_buffer_has_independent_video is False
+    resolved = resolve_commit(state, Commit(is_speech=False, create_response=True))
+    assert resolved.reset_vad is True
+    assert resolved.payload is not None
+    assert resolved.payload["realtime_item_id"] == speech_item_id
+    assert state.input_speech_started is False
+    assert state.input_audio_buffer_has_independent_video is False
 
 
 def test_mixed_av_is_speech_false_commit_closes_the_speech_item() -> None:

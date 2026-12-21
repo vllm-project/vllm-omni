@@ -368,6 +368,7 @@ def _proxy_state() -> dict:
         "inflight": 0,
         "inflight_gen": None,
         "last_frame": "",
+        "speech_turn_frame": "",
         "turn_frame": "",
         "pending_frame": "",
         "frames_by_response": {},
@@ -939,4 +940,47 @@ async def test_vad_committed_does_not_steal_a_queued_observation_frame() -> None
     assert seen == ["frame-b", "frame-a"]
     assert state["frames_by_response"]["resp_vad"] == "frame-b"
     assert state["frames_by_response"]["resp_obs"] == "frame-a"
+    assert state["client_commit_acks"] == 0
+
+
+@pytest.mark.asyncio
+async def test_vad_ack_keeps_the_speech_frame_when_an_observation_queues_first() -> None:
+    seen: list[str] = []
+
+    class _FrameTools(_Tools):
+        uses_latest_frame = True
+
+        async def run(self, name: str, arguments: str, frame_b64: str = "") -> str:
+            seen.append(frame_b64)
+            return await super().run(name, arguments)
+
+    backend = _QueueBackend()
+    state = _proxy_state()
+    pump = asyncio.create_task(server._pump_backend_to_client(_NullClient(), backend, _FrameTools(), state))
+    try:
+        server._note_client_event(state, {"type": "input_audio_buffer.append", "video_frames": ["frame-a"]})
+        server._note_client_event(
+            state,
+            {"type": "input_audio_buffer.append", "video_frames": ["frame-b"], "is_speech": False},
+        )
+        server._note_client_event(state, {"type": "input_audio_buffer.commit", "event_id": "web-commit-b"})
+        backend.push({"type": "input_audio_buffer.committed"})
+        backend.push({"type": "response.created", "response_id": "resp_vad"})
+        backend.push(_call_event("call_vad", "resp_vad"))
+        await _settle()
+        backend.push(
+            {
+                "type": "input_audio_buffer.committed",
+                "event": {"realtime_event_id": "web-commit-b"},
+            }
+        )
+        backend.push({"type": "response.created", "response_id": "resp_obs"})
+        backend.push(_call_event("call_obs", "resp_obs"))
+        await _settle()
+    finally:
+        pump.cancel()
+        await asyncio.gather(pump, return_exceptions=True)
+    assert seen == ["frame-a", "frame-b"]
+    assert state["frames_by_response"]["resp_vad"] == "frame-a"
+    assert state["frames_by_response"]["resp_obs"] == "frame-b"
     assert state["client_commit_acks"] == 0
