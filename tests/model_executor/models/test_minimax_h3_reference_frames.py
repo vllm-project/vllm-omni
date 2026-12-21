@@ -295,15 +295,17 @@ def test_ffmpeg_reader_retries_only_removed_vsync(monkeypatch, unsupported):
         if len(calls) == 1:
             error = b"Unrecognized option 'vsync'.\n" if unsupported else b"Invalid data found when processing input"
             raise subprocess.CalledProcessError(1, command, stderr=error)
-        return subprocess.CompletedProcess(command, 0, stdout=bytes(12))
+        return subprocess.CompletedProcess(command, 0, stdout=bytes(24))
 
     monkeypatch.setattr(reference_video.subprocess, "run", run)
     if unsupported:
-        frames = reference_video._decode_video_frames_ffmpeg("a.mp4", frame_count=1, width=2, height=2)
-        assert frames.shape == (1, 2, 2, 3)
+        frames = reference_video._decode_video_frames_ffmpeg("a.mp4", frame_count=6, width=2, height=2, indices=[1, 4])
+        assert frames.shape == (2, 2, 2, 3)
         first, retry = calls
         index = first.index("-vsync")
         assert retry == [*first[:index], "-fps_mode", "passthrough", *first[index + 2 :]]
+        assert retry[retry.index("-vf") + 1] == r"select=eq(n\,1)+eq(n\,4)"
+        assert retry[retry.index("-frames:v") + 1] == "2"
     else:
         with pytest.raises(subprocess.CalledProcessError):
             reference_video._decode_video_frames_ffmpeg("a.mp4", frame_count=1, width=2, height=2)
