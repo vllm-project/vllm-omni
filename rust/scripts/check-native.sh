@@ -10,9 +10,7 @@ cargo clippy --locked --manifest-path "$manifest" --all-targets -- -D warnings
 native=$(rust/scripts/build-native.sh)
 export PYTHONPATH="$native:$PWD${PYTHONPATH:+:$PYTHONPATH}"
 unset OMNI_CONTROL_BACKEND OMNI_WIRE_BACKEND
-# A missing or unloadable build must fail even if pytest would skip optional cases.
 python3 -c 'import _omni_control'
-# Skip the parent tests/conftest.py bootstrap in the lightweight CPU job.
 python3 -m pytest -q --confcutdir=tests/rust -o addopts= tests/rust/bindings
 if [[ "${1:-}" == --integration ]]; then
     for control in python rust; do

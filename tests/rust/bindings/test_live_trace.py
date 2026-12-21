@@ -98,7 +98,6 @@ if TYPE_CHECKING:
     from vllm_omni.engine._native_outputs import NativeOutputPort
     from vllm_omni.engine._native_requests import NativeRequestPort
 else:
-    # The ports are loaded from source with stub dependencies; mypy sees the engine classes.
     NativeRequestPort = request_port.NativeRequestPort
     NativeOutputPort = output_port.NativeOutputPort
 
@@ -303,7 +302,7 @@ class Host:
         self._native_abort_latches = None
 
     if TYPE_CHECKING:
-        # Lifted from ``OrchestratorBase`` into ``Turn``, which every concrete host mixes in.
+
         def _resolve_next_stage_id(self, src_stage_id: int, target_stage_id: int | None = None) -> int: ...
 
         def _capture_registration(self, state: ReqState, request_id: str | None = None) -> SubmissionIdentity: ...

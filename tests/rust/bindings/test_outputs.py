@@ -191,7 +191,6 @@ def make_host(port, stages, *, event_driven=False, stop_after=2, python=False, o
     if TYPE_CHECKING:
         from vllm_omni.engine._native_outputs import NativeOutputPort
     else:
-        # Each fixture loads a fresh port module, so the base is resolved per call.
         NativeOutputPort = port.NativeOutputPort
 
     class Host(NativeOutputPort, SharedSource):

@@ -332,7 +332,7 @@ class Orchestrator:
         self.output_async_queue = Queue(self.log)
 
     if TYPE_CHECKING:
-        # Installed from ``OrchestratorBase`` by ``load_drivers`` below.
+
         async def _route_output(
             self, stage_id: int, replica_id: int, output: Any, req_state: ReqState, stage_metrics: Any
         ) -> None: ...

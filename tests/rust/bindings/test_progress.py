@@ -209,7 +209,6 @@ def test_submit_view_matches_dict():
         assert dict(view) == reference and view.copy() == reference
         assert set(view) == set(reference) and len(view) == len(reference)
         assert any(s > 1 for s in view) == any(s > 1 for s in reference)
-    # Exercise invalid keys against the native mapping.
     assert "x" not in view and view.get("x", 7) == 7 and view.pop("x", 7) == 7  # type: ignore[call-overload]
     with pytest.raises(TypeError):
         view["x"] = 1.0  # type: ignore[index]

@@ -239,7 +239,7 @@ def test_reregistration_and_removal_release_references(registry):
 def test_registry_cycles_are_collected():
     registry = _omni_control.RequestRegistry()
     state = State("r")
-    state.registry = registry  # type: ignore[attr-defined]  # Deliberate reference cycle.
+    state.registry = registry  # type: ignore[attr-defined]
     registry["r"] = state
     state_ref = weakref.ref(state)
     del registry, state

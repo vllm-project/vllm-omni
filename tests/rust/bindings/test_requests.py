@@ -108,7 +108,6 @@ port = _load_port()
 if TYPE_CHECKING:
     from vllm_omni.engine._native_requests import NativeRequestPort
 else:
-    # Loaded from source with stand-in messages; mypy sees the engine class.
     NativeRequestPort = port.NativeRequestPort
 
 
