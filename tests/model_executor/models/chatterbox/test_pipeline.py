@@ -31,12 +31,19 @@ def test_original_has_its_pipeline() -> None:
 
 
 def test_a_config_less_checkout_is_matched_by_its_directory_name(tmp_path: Path) -> None:
-    turbo, original = tmp_path / "chatterbox-turbo", tmp_path / "chatterbox"
-    turbo.mkdir()
-    original.mkdir()
+    turbo, turbo_underscore, original, incidental = (
+        tmp_path / "chatterbox-turbo",
+        tmp_path / "chatterbox_turbo",
+        tmp_path / "chatterbox",
+        tmp_path / "chatterbox_original_turbo_backup",
+    )
+    for directory in (turbo, turbo_underscore, original, incidental):
+        directory.mkdir()
     try:
         assert StageConfigFactory.try_infer_model_type(str(turbo), trust_remote_code=False) is None
+        assert StageConfigFactory.try_infer_model_type(str(turbo_underscore), trust_remote_code=False) is None
         assert StageConfigFactory.try_infer_model_type(str(original), trust_remote_code=False) == "chatterbox"
+        assert StageConfigFactory.try_infer_model_type(str(incidental), trust_remote_code=False) == "chatterbox"
     finally:
         StageConfigFactory.get_hf_config.cache_clear()
         StageConfigFactory.try_infer_model_type.cache_clear()

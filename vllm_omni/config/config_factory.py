@@ -364,10 +364,11 @@ class StageConfigFactory:
         # the basename is scanned so URI segments such as the bucket name
         # cannot select an unrelated pipeline.
         matched = _match_pipeline_key(model, OMNI_PIPELINES.keys())
-        if matched == "chatterbox":
-            basename = _name_match_candidate(model).lower().replace("-", "").replace("_", "")
-            if "turbo" in basename:
-                return None
+        if matched == "chatterbox" and _name_match_candidate(model).lower() in {
+            "chatterbox-turbo",
+            "chatterbox_turbo",
+        }:
+            return None
         return matched
 
     @classmethod

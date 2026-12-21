@@ -232,9 +232,3 @@ class ChatterboxAdapter(ARTTSAdapter):
 @register_tts_adapter
 class ChatterboxOriginalAdapter(ChatterboxAdapter):
     """English Original with its released tokenizer and per-request CFG controls."""
-
-    name = "chatterbox_original"
-    stage_keys = frozenset({"chatterbox_original_t3"})
-    variant = "original"
-    sequences_per_request = 2
-    controls = CONTROLS
