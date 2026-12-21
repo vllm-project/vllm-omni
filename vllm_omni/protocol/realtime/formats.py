@@ -20,9 +20,11 @@ from __future__ import annotations
 from collections.abc import Collection, Mapping
 
 __all__ = [
+    "G711_INPUT_AUDIO_FORMATS",
     "REALTIME_INPUT_AUDIO_FORMATS",
     "REALTIME_OUTPUT_AUDIO_FORMATS",
     "is_supported_realtime_input_format",
+    "native_input_sample_rate",
     "parse_realtime_audio_format",
     "realtime_audio_format_object",
     "realtime_output_format",
@@ -30,6 +32,8 @@ __all__ = [
     "validate_realtime_response_audio_formats",
     "validate_realtime_session_audio_formats",
 ]
+
+G711_INPUT_AUDIO_FORMATS = {"g711_ulaw", "g711_alaw"}
 
 REALTIME_INPUT_AUDIO_FORMATS = {
     "pcm16",
@@ -89,6 +93,13 @@ def realtime_output_format(duplex_format: object) -> str:
 
 def is_supported_realtime_input_format(fmt: object) -> bool:
     return isinstance(fmt, str) and fmt.lower() in REALTIME_INPUT_AUDIO_FORMATS
+
+
+def native_input_sample_rate(fmt: object) -> int:
+    """Sample rate an input encoding uses when no rate is declared."""
+    if isinstance(fmt, str) and fmt.lower() in G711_INPUT_AUDIO_FORMATS:
+        return 8_000
+    return 16_000
 
 
 def realtime_audio_format_object(fmt: object, *, sample_rate_hz: int | None = None) -> dict[str, object]:
