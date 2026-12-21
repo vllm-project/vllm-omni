@@ -25,6 +25,7 @@ from torch import nn
 from transformers import AutoConfig, AutoModelForImageTextToText, Qwen3VLForConditionalGeneration, Qwen3VLProcessor
 from vllm.model_executor.models.utils import AutoWeightsLoader
 
+from vllm_omni.diffusion.cache.cachedit import set_separate_cfg
 from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
 from vllm_omni.diffusion.distributed.autoencoders.autoencoder_kl_qwenimage21 import (
     DistributedAutoencoderKLQwenImage21,
@@ -359,6 +360,9 @@ class QwenImage21Pipeline(
 
     supports_request_batch = True
     supports_step_execution: ClassVar[bool] = True
+    # Cache-DiT can skip repeated blocks while the transformer keeps its own
+    # prefix KV cache; other cache backends are still rejected for this pipeline.
+    supports_cache_dit = True
     _dit_modules: ClassVar[list[str]] = ["transformer"]
     _encoder_modules: ClassVar[list[str]] = ["text_encoder"]
     _vae_modules: ClassVar[list[str]] = ["vae"]
@@ -1269,6 +1273,10 @@ class QwenImage21Pipeline(
             latents=latents,
             attention_kwargs=attention_kwargs,
         )
+        # Cache-DiT distinguishes CFG branches by transformer-forward parity.  Unlike
+        # the other diffusion pipelines this one learns the CFG mode per request, so
+        # update the installed cache context before the denoise loop starts.
+        set_separate_cfg(self.transformer, ctx["do_true_cfg"])
 
         latents = self.diffuse(
             ctx["prompt_embeds"],
@@ -1362,8 +1370,11 @@ class QwenImage21Pipeline(
         state.extra["width"] = width
         cache_enabled = getattr(self.transformer, "causal_condition", False)
         state.extra["kv_cache"] = (
-            QwenImage21KVCache({} for _ in self.transformer.transformer_blocks) if cache_enabled else None
+            QwenImage21KVCache({} for _ in range(self.transformer.num_transformer_blocks)) if cache_enabled else None
         )
+        # Step execution prepares one request at a time; set the CFG mode before the
+        # denoise loop.  The value is refreshed for every request (see set_separate_cfg).
+        set_separate_cfg(self.transformer, state.do_true_cfg)
 
         return state
 

@@ -24,6 +24,29 @@ def test_pipeline_declares_request_batching_and_step_execution():
     assert QwenImage21Pipeline.supports_step_execution
 
 
+def test_pipeline_declares_cache_dit_opt_in():
+    from vllm_omni.diffusion.models.qwen_image_21 import QwenImage21Pipeline
+    from vllm_omni.diffusion.registry import _NO_CACHE_ACCELERATION
+
+    assert QwenImage21Pipeline.supports_cache_dit
+    # The model stays in the conservative list; Cache-DiT is the only backend
+    # allowed through the pipeline's explicit opt-in.
+    assert "QwenImage21Pipeline" in _NO_CACHE_ACCELERATION
+
+
+def test_transformer_declares_cache_dit_adapter_config():
+    from cache_dit import ForwardPattern
+
+    from vllm_omni.diffusion.models.qwen_image_21.qwen_image_21_transformer import (
+        QwenImage21Transformer2DModel,
+    )
+
+    config = QwenImage21Transformer2DModel._cache_dit_adapter_config
+    assert config.block_forward_patterns == {"transformer_blocks": ForwardPattern.Pattern_3}
+    assert config.has_separate_cfg is False
+    assert config.check_forward_pattern is False
+
+
 def test_process_funcs_resolve_to_the_pipeline_module():
     from vllm_omni.diffusion.models.qwen_image_21 import pipeline_qwen_image_21
     from vllm_omni.diffusion.registry import _DIFFUSION_POST_PROCESS_FUNCS, _DIFFUSION_PRE_PROCESS_FUNCS
