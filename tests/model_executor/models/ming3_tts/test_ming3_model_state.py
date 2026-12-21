@@ -493,7 +493,7 @@ def test_async_model_error_discards_only_failed_rows(monkeypatch):
 
     from tests.worker_v2.test_omni_ar_model_runner import _async_output
 
-    monkeypatch.setattr(torch.cuda, "set_stream", lambda _stream: None)
+    monkeypatch.setattr(torch.accelerator, "set_stream", lambda _stream: None)
     batch = SimpleNamespace(query_start_loc_np=np.array([0, 1, 2]), num_scheduled_tokens=[1, 1], num_reqs=2)
     flags = torch.tensor([True, False])
     sampler = SamplerOutput(torch.tensor([[7], [8]]), None, None, torch.tensor([1, 1]), torch.tensor([0, 0]))

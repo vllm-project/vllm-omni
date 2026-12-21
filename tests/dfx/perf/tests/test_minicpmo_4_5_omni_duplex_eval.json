@@ -78,6 +78,7 @@
         "duplex_eval_response_root": "tests/dfx/perf/results/minicpmo-omni-duplex-eval-c1/responses",
         "percentile-metrics": "ttft,audio_ttfp,audio_rtf,e2el,audio_duration",
         "metric-percentiles": "50,95",
+        "extra_body": {"unit_receipts": true},
         "duplex_metric_aggregation": "response",
         "required_duplex_metrics": [
           "duplex_client_rtf",
@@ -230,6 +231,7 @@
         "duplex_eval_response_root": "tests/dfx/perf/results/omni_duplex_eval_minicpmo_4_5/PR_correction",
         "percentile-metrics": "ttft,audio_ttfp,audio_rtf,e2el,audio_duration",
         "metric-percentiles": "50,95",
+        "extra_body": {"unit_receipts": true},
         "duplex_metric_aggregation": "response",
         "required_duplex_metrics": [
           "duplex_client_rtf",
