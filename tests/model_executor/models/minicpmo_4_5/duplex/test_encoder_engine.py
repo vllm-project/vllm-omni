@@ -20,6 +20,7 @@ from vllm_omni.model_executor.models.minicpmo_4_5.duplex.encoder_client import (
 )
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.encoder_engine import (
     MiniCPMODuplexEncoder,
+    MiniCPMOIPCConnector,
     _EncoderServer,
     _step,
     _Work,
@@ -27,9 +28,11 @@ from vllm_omni.model_executor.models.minicpmo_4_5.duplex.encoder_engine import (
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.encoder_instance import (
     _Channel,
     _connector,
+    _consume,
     _publish,
     _receive,
     _send,
+    _stage_vision_inputs,
 )
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.stage0 import EncoderRequestError
 from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni_llm import (
@@ -351,3 +354,107 @@ def test_only_tp_leader_contacts_encoder_and_all_ranks_receive_errors():
     with pytest.raises(EncoderRequestError, match="failed"):
         replica._call("audio", [])
     assert runtime._route.call_count == 2
+
+
+def test_ipc_connector_routes_by_id_and_falls_back_on_overflow(tmp_path, monkeypatch):
+    from vllm.distributed.ec_transfer.ec_connector.example_connector import ECExampleConnector
+
+    save = Mock()
+    monkeypatch.setattr(ECExampleConnector, "save_caches", save)
+    connector = MiniCPMOIPCConnector.__new__(MiniCPMOIPCConnector)
+    audio, vision, external = [_Work(op, []) for op in ("audio", "vision", "reference")]
+    connector.pending = [audio, vision, external]
+    for work in [audio, vision]:
+        work.slot = Mock(buffer=torch.full((32,), 7, dtype=torch.uint8))
+    tensors = [torch.arange(6).reshape(2, 3).float(), None, torch.ones(1, 3)]
+    packed, layout, rows = _publish(None, tensors)
+    vision.descriptor = (vision.key, layout, rows)
+    cache = {vision.key: packed, audio.key: torch.ones(2, 2), external.key: torch.ones(1)}
+    connector.save_caches(cache, vision.key)
+    save.assert_called_once_with(cache, vision.key)
+    assert (vision.slot.buffer == 7).all()
+    vision.slot.buffer = torch.empty(packed.nbytes, dtype=torch.uint8)
+    connector.save_caches(cache, vision.key)
+    assert (audio.slot.buffer == 7).all()
+    result = _consume(None, tmp_path, vision.descriptor, vision.slot.buffer)
+    vision.slot.buffer.zero_()
+    torch.testing.assert_close(result, tensors)
+    connector.save_caches(cache, external.key)
+    save.assert_called_with(cache, external.key)
+    connector.save_caches(cache, audio.key)
+    assert save.call_count == 2
+
+
+def test_ipc_step_waits_for_input_and_records_output_before_reply():
+    engine = Mock()
+    engine.vllm_config.scheduler_config.max_num_batched_tokens = 64
+    slot = Mock(buffer=torch.empty(2048, dtype=torch.uint8))
+    pixels = torch.arange(12, dtype=torch.float32)
+    frames = [dict(pixel_values=[[pixels]], tgt_sizes=[torch.tensor([[1, 1]])])]
+    work = _Work("vision_ipc", _stage_vision_inputs(frames, slot.buffer), slot=slot)
+    model = SimpleNamespace(config=SimpleNamespace(query_num=64), pending=[])
+    observed = []
+    work.result.add_done_callback(lambda _: observed.append(slot.sent.record.called))
+
+    def step():
+        slot.received.wait.assert_called_once_with()
+        slot.sent.record.assert_not_called()
+        assert work.operation == "vision"
+        torch.testing.assert_close(work.payload, frames)
+        work.descriptor = (work.key, "layout", [64])
+        item = SimpleNamespace(finished=True, request_id=work.key, ec_transfer_params={work.key: {}})
+        return {0: SimpleNamespace(outputs=[item])}, True
+
+    engine.step.side_effect = step
+    _step(engine, model, [work])
+    assert observed == [True]
+    assert work.result.result() == (True, work.descriptor)
+    rejected = _Work("reference", [0] * 640 * 65, slot=slot)
+    _step(engine, model, [rejected])
+    assert not rejected.result.result()[0]
+    invalid = _Work("vision_ipc", (), slot=slot)
+    _step(engine, model, [invalid])
+    assert not invalid.result.result()[0]
+    assert slot.sent.record.call_count == slot.received.wait.call_count == 3
+
+
+@pytest.mark.parametrize("explicit_ec", [False, True])
+def test_managed_slots_outlive_encoder_and_respect_explicit_ec(monkeypatch, explicit_ec):
+    from contextlib import contextmanager
+
+    from vllm_omni.model_executor.models.minicpmo_4_5.duplex import encoder_client
+
+    events = []
+
+    @contextmanager
+    def local(mc, config):
+        yield "/local"
+        events.append("stop")
+
+    def open_slot(resources, device, exchange):
+        resources.callback(events.append, "free")
+        return object()
+
+    monkeypatch.setattr(encoder_client, "_local_encoder", local)
+    monkeypatch.setattr(encoder_client, "_connect", lambda *args: (Mock(slot=None), True))
+    monkeypatch.setattr(encoder_client._IpcSlot, "open", open_slot)
+    monkeypatch.setattr(ExternalEncoderRuntime, "_init_vision", Mock())
+    monkeypatch.setattr("vllm_omni.model_executor.models.minicpmo_4_5.duplex.stage0._vision_cpu_budget", lambda: 4)
+    cfg = {"ec_transfer_config": {"ec_connector": "ECExampleConnector"}} if explicit_ec else {}
+    stage = SimpleNamespace(
+        vllm_config=SimpleNamespace(
+            parallel_config=SimpleNamespace(tensor_parallel_size=1), model_config=SimpleNamespace(dtype=torch.float32)
+        ),
+        thinker=SimpleNamespace(
+            encoder_endpoints=(), encoder_config=cfg, uses_encoder_worker=True, vision_packed_encode=True
+        ),
+        processor=SimpleNamespace(),
+    )
+    runtime = ExternalEncoderRuntime(stage, device="cpu")
+    main, early = runtime._main_channels[0].channel, runtime._early_channels[0].channel
+    if explicit_ec:
+        assert main.slot is early.slot is None
+    else:
+        assert main.slot is not None and early.slot is not None and main.slot is not early.slot
+    runtime.close()
+    assert events == (["stop"] if explicit_ec else ["stop", "free", "free"])

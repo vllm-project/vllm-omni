@@ -13,15 +13,19 @@ import socket
 import socketserver
 import tempfile
 import threading
+from collections.abc import Sequence
 from concurrent.futures import Future
 from contextlib import ExitStack
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import cast
 from uuid import uuid4
 
 import torch
 from vllm import SamplingParams
 from vllm.config import ECTransferConfig
+from vllm.distributed.ec_transfer import get_ec_transfer
+from vllm.distributed.ec_transfer.ec_connector.example_connector import ECExampleConnector
 from vllm.logger import init_logger
 from vllm.model_executor.models.registry import ModelRegistry
 from vllm.multimodal.inputs import (
@@ -39,7 +43,15 @@ from vllm_omni.engine.arg_utils import OmniEngineArgs
 
 from ..config import patch_minicpmo_remote_config
 from ..minicpmo_4_5_omni_llm import MiniCPMO45OmniLLMForConditionalGeneration
-from .encoder_instance import _check_socket_directory, _ProducerRuntime, _publish, _receive, _send
+from .encoder_instance import (
+    _check_socket_directory,
+    _IpcSlot,
+    _mapped_vision_inputs,
+    _ProducerRuntime,
+    _publish,
+    _receive,
+    _send,
+)
 
 logger = init_logger(__name__)
 
@@ -52,6 +64,12 @@ class _Work:
     result: Future = field(default_factory=Future)
     descriptor: tuple | None = None
     error: str | None = None
+    slot: _IpcSlot | None = None
+
+    def reply(self, ok: bool, value: object) -> None:
+        if self.slot is not None:
+            self.slot.sent.record()
+        self.result.set_result((ok, value))
 
     def request(self, index: int, query_num: int, budget: int) -> Request:
         """Reserve encoder rows for an atomic duplex batch in the V1 scheduler."""
@@ -86,6 +104,26 @@ class _Work:
             pooling_params=None,
             mm_features=[feature],
         )
+
+
+class MiniCPMOIPCConnector(ECExampleConnector):
+    """Publish scheduled encoder outputs into the requesting channel's CUDA slot."""
+
+    pending: Sequence[_Work] = ()
+
+    def save_caches(self, encoder_cache, mm_hash, **kwargs) -> None:
+        work = next((item for item in self.pending if item.key == mm_hash), None)
+        if work is None or work.slot is None:
+            return super().save_caches(encoder_cache, mm_hash, **kwargs)
+        if work.descriptor is None or work.descriptor[0] is None:
+            return
+        packed = encoder_cache[mm_hash]
+        buffer = work.slot.buffer
+        if packed.nbytes > buffer.numel() or packed.device != buffer.device:
+            return super().save_caches(encoder_cache, mm_hash, **kwargs)
+        buffer[: packed.nbytes].view(packed.dtype).view_as(packed).copy_(packed)
+        location = {"dtype": str(packed.dtype).removeprefix("torch."), "shape": tuple(packed.shape)}
+        work.descriptor = (location, *work.descriptor[1:])
 
 
 class MiniCPMODuplexEncoder(MiniCPMO45OmniLLMForConditionalGeneration):
@@ -162,10 +200,15 @@ def _step(engine: EngineCore, model: MiniCPMODuplexEncoder, batch: list[_Work]) 
         if work.operation == "release":
             model.runtime.sessions.pop(work.payload, None)
             continue
+        if work.slot is not None:
+            work.slot.received.wait()
         try:
+            if work.operation == "vision_ipc" and work.slot is not None:
+                work.payload = _mapped_vision_inputs(work.payload, work.slot.buffer)
+                work.operation = "vision"
             request = work.request(len(pending), model.config.query_num, budget)
-        except (ValueError, KeyError, TypeError, AttributeError) as exc:
-            work.result.set_result((False, str(exc)))
+        except (ValueError, KeyError, TypeError, AttributeError, RuntimeError) as exc:
+            work.reply(False, str(exc))
             continue
         engine.add_request(request)
         pending.append(work)
@@ -179,11 +222,11 @@ def _step(engine: EngineCore, model: MiniCPMODuplexEncoder, batch: list[_Work]) 
                     continue
                 work = waiting.pop(item.request_id)
                 if work.error is not None:
-                    work.result.set_result((False, work.error))
+                    work.reply(False, work.error)
                 elif work.descriptor is None or work.key not in (item.ec_transfer_params or {}):
-                    work.result.set_result((False, "Encoder did not publish the requested embeddings"))
+                    work.reply(False, "Encoder did not publish the requested embeddings")
                 else:
-                    work.result.set_result((True, work.descriptor))
+                    work.reply(True, work.descriptor)
         if not executed and waiting:
             raise RuntimeError("Encoder scheduler made no progress")
     pending.clear()
@@ -209,6 +252,8 @@ class _Connection(socketserver.BaseRequestHandler):
     """Keep each PD connection's audio history private, including on disconnect."""
 
     def handle(self) -> None:
+        slot = None
+        resources = ExitStack()
         peer = uuid4().hex
         sessions = set()
         last_key = None
@@ -216,6 +261,14 @@ class _Connection(socketserver.BaseRequestHandler):
             _send(self.request, self.server.info)
             while True:
                 operation, payload = _receive(self.request)
+                if operation == "open_ipc":
+                    if not self.server.ipc or slot is not None:
+                        return
+                    slot, handle = _IpcSlot.accept(resources, self.server.model.runtime.device, payload)
+                    if slot is not None:
+                        resources.callback(slot.sent.synchronize)
+                    _send(self.request, (True, handle))
+                    continue
                 if operation == "release":
                     session = (peer, payload)
                     sessions.discard(session)
@@ -226,10 +279,12 @@ class _Connection(socketserver.BaseRequestHandler):
                         (None if sid is None else (peer, sid), index, features) for sid, index, features in payload
                     ]
                     sessions.update(sid for sid, _, _ in payload if sid is not None)
-                work = _Work(operation, payload)
+                work = _Work(operation, payload, slot=slot)
                 self.server.inbox.put(work)
                 reply = work.result.result()
-                if reply[0] and reply[1][0] is not None:
+                if reply[0] and isinstance(reply[1][0], dict):
+                    last_key = None
+                elif reply[0] and reply[1][0] is not None:
                     last_key = work.key
                 else:
                     shutil.rmtree(self.server.directory / work.key, ignore_errors=True)
@@ -242,17 +297,21 @@ class _Connection(socketserver.BaseRequestHandler):
                 self.server.inbox.put(_Work("release", session))
             if last_key:
                 shutil.rmtree(self.server.directory / last_key, ignore_errors=True)
+            resources.close()
 
 
 class _EncoderServer(socketserver.ThreadingUnixStreamServer):
     daemon_threads = True
 
-    def __init__(self, path: Path, directory: Path, engine: EngineCore):
+    def __init__(self, path: Path, directory: Path, engine: EngineCore, *, ipc: bool = False):
         self.inbox: queue.Queue[_Work | None] = queue.Queue()
         self.directory = directory
         self.engine = engine
         self.model = engine.model_executor.driver_worker.worker.get_model()
         mc = engine.vllm_config.model_config
+        self.ipc = ipc
+        if ipc:
+            cast(MiniCPMOIPCConnector, get_ec_transfer()).pending = self.model.pending
         self.info = (mc.model, mc.revision, str(mc.dtype), str(directory), self.model.runtime.batches_audio_encoder())
         super().__init__(str(path), _Connection)
 
@@ -302,6 +361,10 @@ def main() -> None:
     )
     if not transfer.is_encode_only or transfer.ec_connector != "ECExampleConnector":
         raise ValueError("MiniCPM-o requires an ECExampleConnector ec_producer")
+    ipc = args.control_fd is not None and args.ec_transfer_config is None
+    if ipc:
+        transfer.ec_connector = "MiniCPMOIPCConnector"
+        transfer.ec_connector_module_path = f"{__package__}.encoder_engine"
     root = transfer.ec_connector_extra_config.get("shared_storage_path", "/dev/shm")
     with ExitStack() as resources:
         directory = resources.enter_context(tempfile.TemporaryDirectory(prefix="minicpmo-ec-", dir=root))
@@ -315,7 +378,7 @@ def main() -> None:
         transfer.ec_connector_extra_config["shared_storage_path"] = directory
         engine = _create_engine(args, transfer)
         try:
-            with _EncoderServer(path, Path(directory), engine) as server:
+            with _EncoderServer(path, Path(directory), engine, ipc=ipc) as server:
                 signal.signal(signal.SIGTERM, signal.default_int_handler)
                 try:
                     server.run(owner)

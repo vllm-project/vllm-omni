@@ -69,7 +69,7 @@ Stage 0 supports two ways to place a native encoder engine on a CUDA host.
 
 Each encoder runs
 vLLM V1's encoder-only EngineCore, scheduler, MMEncoderModelRunner and
-`ECExampleConnector` producer. The unsharded audio and vision towers live
+an EC producer. The unsharded audio and vision towers live
 only on E. Each E has its own device, memory budget and scheduler limits.
 Stage 0 uses its own parallel configuration. Only its first tensor parallel
 rank contacts E and broadcasts the resulting embeddings to its peers.
@@ -91,11 +91,24 @@ in a private directory shared by the two processes.
 Each scheduled item represents one already batched duplex operation. A CPU
 slot indexes its payload in the single-process executor. A unique identifier
 per operation prevents reuse across different audio histories. The native
-producer publishes the packed tensor. Stage 0 uses the consumer connector
-to load it, restores frame and request boundaries, then removes the cache
-entry. This happens before the Thinker's duplex prefill because it builds
+producer publishes the packed tensor. Stage 0 restores the frame and request
+boundaries. This happens before the Thinker's duplex prefill because it builds
 the language input from the returned embeddings. See the
 [launch commands](../serving/full_duplex_api.md#run-independent-minicpm-o-encoder-engines).
+
+The managed encoder uses `MiniCPMOIPCConnector` by default. Stage 0 owns
+separate CUDA IPC buffers for scheduled requests and background vision.
+The producer matches each scheduled cache key to its channel, waits on the
+input event and records an output event before replying. Stage 0 copies the
+result into its own storage before reusing the buffer. This lets the GPU
+order data transfers without a host copy of the embeddings. The RPC still
+waits for a reply. Only stateless vision can run ahead of its scheduled
+append. Audio cache updates stay in session order.
+
+External endpoints, explicit `ECExampleConnector` configurations, channels
+without an IPC mapping and oversized outputs use the host-backed connector.
+Stage 0 removes the corresponding entry after loading it. The managed
+encoder shuts down before Stage 0 frees the exported buffers.
 
 #### Colocated encoder worker
 

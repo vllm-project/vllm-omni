@@ -15,10 +15,11 @@ from itertools import cycle
 from pathlib import Path
 from threading import Lock
 
+import torch
 from torch.utils._pytree import tree_flatten, tree_unflatten
 from vllm.logger import init_logger
 
-from .encoder_instance import _RPC_TIMEOUT_S, _Channel, _check_socket_directory, _EncoderRPC, _receive
+from .encoder_instance import _RPC_TIMEOUT_S, _Channel, _check_socket_directory, _EncoderRPC, _IpcSlot, _receive
 from .stage0 import EncoderRequestError
 
 logger = init_logger(__name__)
@@ -120,6 +121,13 @@ class _Endpoint:
             self.channel = channel
             return batch_audio
 
+    def enable_ipc(self, resources: ExitStack, device: torch.device) -> None:
+        """The exporter must outlive the encoder, including during teardown."""
+        assert self.channel is not None
+        self.channel.slot = _IpcSlot.open(resources, device, self.channel.exchange)
+        if self.channel.slot is not None:
+            logger.info("MiniCPM-o native encoder using CUDA IPC for embedding batches")
+
     def _disconnect(self):
         self.channel = None
         self.resources.close()
@@ -174,18 +182,25 @@ class ExternalEncoderRuntime(_EncoderRPC):
             try:
                 if self._tp is None or self._tp.is_first_rank:
                     endpoints = self.thinker.encoder_endpoints
+                    ipc = None
                     if not endpoints:
+                        if "ec_transfer_config" not in self.thinker.encoder_config:
+                            ipc = resources.enter_context(ExitStack())
                         endpoints = (
                             resources.enter_context(_local_encoder(vc.model_config, self.thinker.encoder_config)),
                         )
                     for path in endpoints:
                         channel = _Endpoint(path, vc.model_config)
                         resources.callback(channel.close)
+                        if ipc is not None:
+                            channel.enable_ipc(ipc, torch.device(self.device))
                         self._main_channels.append(channel)
                         self._batch_audio &= channel.batch_audio
                         if self._tp is None and self._vision_prefetch_workers and self.thinker.vision_packed_encode:
                             early = _Endpoint(path, vc.model_config)
                             resources.callback(early.close)
+                            if ipc is not None:
+                                early.enable_ipc(ipc, torch.device(self.device))
                             self._early_channels.append(early)
                         logger.info("MiniCPM-o PD connected to independent encoder engine at %s", path)
             except (ValueError, OSError, EOFError) as exc:

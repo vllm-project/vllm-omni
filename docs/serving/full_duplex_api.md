@@ -212,12 +212,18 @@ to return to integrated encoding.
 | `max_num_seqs` | `16` | Maximum number of encoder requests scheduled together. A request may already contain multiple sessions. |
 | `max_num_batched_tokens` | `16384` | Token budget for an encoder step. A single duplex batch must fit this budget. |
 | `gpu_memory_utilization` | `0.2` | Memory fraction passed to the E engine. Leave headroom for the other stages on the same GPU. |
-| `ec_transfer_config` | `ECExampleConnector` producer | Optional vLLM EC configuration object with role `ec_producer`. The default storage root is `/dev/shm`. |
+| `ec_transfer_config` | Automatic CUDA IPC with host fallback | Set an explicit `ECExampleConnector` producer configuration to use host storage only. |
 
 These settings apply only to E. The default deployment still governs session
 admission and PD scheduling. Both engines use TP1 and the same model,
-revision, dtype and CUDA device. The encoder uses the host-backed EC path
-even on one card. Restart the service to change these settings or recover
+revision, dtype and CUDA device. By default, each of the scheduled and
+background vision channels can use one 16 MiB CUDA IPC buffer. CUDA events
+order the GPU copies. An unavailable channel or oversized output falls back
+to the host-backed EC connector under `/dev/shm`. Vision can run ahead of
+prefill. Streaming audio stays ordered and PD waits for the corresponding
+reply before building the language input.
+
+Restart the service to change these settings or recover
 from an encoder process failure. Keep `duplex_encoder_endpoints` and
 `duplex_encoder_instance` unset in this mode.
 
