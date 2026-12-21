@@ -78,3 +78,9 @@ The catalog indexes aliases under their owner and keeps declaration order
 separate from sorted lookup order. `require_complete()` reports ownership
 and dtype errors together before placement. `test_components.py` covers the
 index and deferred diagnostics.
+
+`declare_components()` records one explicit sequence per pipeline in a weak
+table. An explicit empty sequence also replaces discovery. Otherwise
+`loader/catalog.py` follows the pipeline's discovery attributes or the legacy
+fallback order. `loader/test_declarations.py` checks alias handling, role
+selection and pipeline lifetime.

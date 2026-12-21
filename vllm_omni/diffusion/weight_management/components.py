@@ -5,15 +5,17 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from functools import cached_property
 from types import MappingProxyType
 from typing import Literal
+from weakref import WeakKeyDictionary
 
 import torch
+from torch import nn
 
-from vllm_omni.diffusion.weight_management.errors import PlanningError
+from vllm_omni.diffusion.weight_management.errors import ConstructionError, PlanningError
 from vllm_omni.diffusion.weight_management.interfaces import storage_span
 
 Role = Literal["dit", "text_encoder", "image_encoder", "audio_encoder", "vae", "other"]
@@ -157,3 +159,16 @@ class ComponentCatalog:
             return self._module_owners[module_path]
         except KeyError as exc:
             raise PlanningError("module has no unique component owner", where=module_path) from exc
+
+
+_DECLARATIONS: WeakKeyDictionary[nn.Module, tuple[ComponentDecl, ...]] = WeakKeyDictionary()
+
+
+def declare_components(pipeline: nn.Module, decls: Sequence[ComponentDecl]) -> None:
+    """Record this pipeline instance's declaration sequence without attaching state.
+
+    Explicit declarations replace inference, including an empty sequence.
+    Raise ConstructionError on a repeated call; field checks occur at assembly."""
+    if pipeline in _DECLARATIONS:
+        raise ConstructionError("declare_components may be called only once")
+    _DECLARATIONS[pipeline] = tuple(decls)
