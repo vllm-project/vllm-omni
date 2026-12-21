@@ -110,6 +110,11 @@ where
 }
 
 impl Event {
+    pub fn has_valid_identifiers(&self) -> bool {
+        !self.id().trim().is_empty()
+            && !matches!(self, Self::Bind { input_addr, .. } if input_addr.trim().is_empty())
+    }
+
     pub fn id(&self) -> &str {
         match self {
             Event::Bind { id, .. }

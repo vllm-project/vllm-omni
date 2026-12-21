@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
+#![cfg(feature = "replay")]
+
 use omni_orchestrator::replay::{
     Action, AttachmentError, ClusterView, Event, Invariants, Orchestrator, Phase, ReplicaView,
     Stage, TerminalStatus,

@@ -18,11 +18,3 @@ thiserror.workspace = true
 name = "omni-replay"
 path = "src/bin/omni-replay.rs"
 required-features = ["replay"]
-
-[[test]]
-name = "replay"
-required-features = ["replay"]
-
-[[test]]
-name = "state_machine"
-required-features = ["replay"]

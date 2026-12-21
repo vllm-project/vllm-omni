@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
+#![cfg(feature = "replay")]
+
 use std::collections::BTreeMap;
 use std::process::Command;
 
@@ -368,6 +370,21 @@ fn wrong_expected_contents_fail_replay() {
             "{field}: {err}"
         );
     }
+}
+
+#[test]
+fn blank_binding_is_rejected_even_when_it_causes_no_actions() {
+    let mut b = Builder::new();
+    let ok = b.healthy();
+    b.step(
+        &ok,
+        json!({"kind":"bind","id":"r","stage":0,"input_addr":" \t"}),
+        vec![],
+    );
+    assert!(matches!(
+        replay_bytes(&b.bytes()),
+        Err(ReplayError::Step { step: 0, .. })
+    ));
 }
 
 #[test]

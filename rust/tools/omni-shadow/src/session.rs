@@ -132,7 +132,9 @@ impl Session {
                 .map(|a| (a.stage_id, a.input_addr, a.replica_id)),
         )
         .map_err(|_| Reject::Attachment)?;
-        validate_event(&event)?;
+        if !event.has_valid_identifiers() {
+            return Err(Reject::Event);
+        }
         if !self.requests.contains(event.id()) {
             if self.requests.len() >= self.max_requests {
                 return Err(Reject::RequestLimit);
@@ -158,15 +160,6 @@ impl Session {
             .collect();
         Ok(core.handle(&view.with_replicas(members), event))
     }
-}
-
-fn validate_event(event: &Event) -> Result<(), Reject> {
-    let blank_addr =
-        matches!(event, Event::Bind { input_addr, .. } if input_addr.trim().is_empty());
-    if event.id().trim().is_empty() || blank_addr {
-        return Err(Reject::Event);
-    }
-    Ok(())
 }
 
 #[cfg(test)]

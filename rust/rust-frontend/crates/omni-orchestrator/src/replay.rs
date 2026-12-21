@@ -104,6 +104,9 @@ fn replay_validated(trace: &TraceV1) -> Result<Report, ReplayError> {
             .with_replicas(replicas.clone());
         let event: Event = serde_json::from_value(step.event.clone())
             .map_err(|e| invalid(format!("bad event {}: {e}", step.event)))?;
+        if !event.has_valid_identifiers() {
+            return Err(invalid("blank event identifier or binding address".into()));
+        }
 
         let actions = core.handle(&view, event);
         let violated = |reason: String| ReplayError::Invariant {
