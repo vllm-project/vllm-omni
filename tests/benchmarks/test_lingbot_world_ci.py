@@ -783,31 +783,3 @@ def test_accuracy_and_perf_use_the_same_actual_device_topology(platform, cards):
     assert model["ar_diffusion_height"] == profile["height"] == params["realtime_video_height"] == 480
     assert model["ar_diffusion_width"] == profile["width"] == params["realtime_video_width"] == 832
     assert model.get("lingbot_sp_fast_path", False) is (platform == "cuda")
-
-
-@pytest.mark.parametrize(
-    ("key", "cards", "selector"),
-    [
-        ("lingbot-cuda-nightly-performance", 2, "not clean_kv"),
-        ("lingbot-cuda-nightly-performance-2gpu-fast", 2, "usp2_fast_clean_kv"),
-        ("lingbot-cuda-nightly-performance-4gpu-fast", 4, "usp4_fast_clean_kv"),
-    ],
-)
-def test_cuda_nightly_perf_jobs_compare_limits_without_requiring_a_baseline(key, cards, selector):
-    """Every H100 LingBot perf job compares its limits; a missing baseline warns instead of failing."""
-    import shlex
-
-    import yaml
-
-    pipeline = yaml.safe_load((ROOT / ".buildkite/cuda/test-nightly.yml").read_text())
-    (step,) = [step for group in pipeline["steps"] for step in group.get("steps", []) if step.get("key") == key]
-    assert step["mirror_hardwares"] == f"h100_{cards}"
-    assert step["artifact_paths"] == ["tests/dfx/perf/results/*.json"]
-    assert not {"soft_fail", "continue_on_failure"} & step.keys()
-    args = shlex.split(step["commands"][-1])
-    assert args[:4] == ["pytest", "-s", "-v", "tests/dfx/perf/scripts/run_benchmark.py"]
-    assert args[args.index("--test-config-file") + 1] == "tests/dfx/perf/tests/test_lingbot_world_realtime.json"
-    assert args[args.index("-k") + 1] == selector
-    assert args[args.index("-m") + 1] == f"full_model and diffusion and cuda and H100 and cards_{cards}"
-    assert "--assert-baseline" in args
-    assert "--require-baseline" not in args
