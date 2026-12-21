@@ -26,6 +26,8 @@ CONTINUE_FROM = "continue_from"
 CONTINUE_OVERLAP_FRAMES = "continue_overlap_frames"
 DEFAULT_CONTINUE_OVERLAP_FRAMES = 22
 LATENT_CACHE_DIR_CONFIG = "latent_cache_dir"
+LATENT_SOURCE_PENDING = ".pending"
+LATENT_SOURCE_DONE = ".done"
 # The hidden overlap sits on the 17n+5 grid, so the new frames after it come in
 # whole 17-frame groups of five latents each.
 _NEW_FRAME_GROUP = 17

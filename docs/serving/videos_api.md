@@ -562,9 +562,13 @@ curl -s http://localhost:8091/v1/videos \
 - To keep sources across evictions and restarts, set an absolute
   `latent_cache_dir` in `--additional-config`. Rank 0 writes each cached clip to
   `<dir>/<job id>.pt`, and every DiT rank reloads a clip it no longer holds
-  from there. Each completed `POST /v1/videos` job is marked with
-  `<dir>/<job id>.done`; a job that fails or is cancelled removes its `.pt`.
-  `DELETE` removes both files. For an id the server no
+  from there. While a `POST /v1/videos` job runs, the API server keeps
+  `<dir>/<job id>.pending`, and a completed job is marked with
+  `<dir>/<job id>.done` instead. Rank 0 keeps a `.pt` only while one of the two
+  exists, so a job that fails, is cancelled or is deleted leaves no `.pt`, even
+  when rank 0 finishes writing it later. `DELETE` removes the `.pt` and its
+  marker; if a file cannot be removed it returns 500, and repeating the
+  `DELETE` finishes the removal. For an id the server no
   longer holds, such as one from before a restart, it removes them only when
   `<id>.done` exists and returns 404 otherwise. After a restart, an id is
   accepted as `continue_from` only when both files exist. The API server and
