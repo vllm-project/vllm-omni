@@ -23,7 +23,6 @@ from vllm_omni.config.omni_config import (
     normalize_and_validate_diffusion_engine_ingress_kwargs,
 )
 from vllm_omni.config.pipeline_registry import OMNI_PIPELINES, resolve_pipeline_config
-from vllm_omni.config.qwen3_tts import configure_talker_prefill_grid
 from vllm_omni.config.stage_config import (
     _DEPLOY_DIR,
     DeployConfig,
@@ -41,6 +40,7 @@ from vllm_omni.config.stage_config import (
 from vllm_omni.diffusion.data import DiffusionParallelConfig, OmniDiffusionConfig
 from vllm_omni.diffusion.io_support import get_diffusion_output_type
 from vllm_omni.diffusion.utils.hf_utils import _looks_like_dreamzero
+from vllm_omni.model_executor.models.qwen3_tts.prefill_grid import configure_talker_prefill_grid
 
 logger = init_logger(__name__)
 

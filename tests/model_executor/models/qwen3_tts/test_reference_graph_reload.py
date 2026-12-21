@@ -6,8 +6,9 @@ from unittest.mock import Mock
 
 import pytest
 import torch
-from transformers.models.mimi.modeling_mimi import MimiEuclideanCodebook
+from vllm.config import LoadConfig
 from vllm.model_executor.model_loader.reload import inplace
+from vllm.model_executor.model_loader.reload.layerwise import record_metadata_for_reloading
 from vllm.model_executor.model_loader.weight_utils import finalize_model_weights
 
 from tests.helpers.mark import hardware_marks, hardware_test
@@ -30,14 +31,13 @@ def model(monkeypatch):
     model.vllm_config = SimpleNamespace(
         model_config=SimpleNamespace(model="A", revision=None, enforce_eager=False, quantization=None),
         device_config=SimpleNamespace(device=torch.device("cuda")),
-        load_config=None,
+        load_config=LoadConfig(),
         lora_config=None,
     )
     model.config = SimpleNamespace(tts_model_type="base", speaker_encoder_config=SimpleNamespace(mel_dim=128))
     model.encoder = Mock()
     model.encoder.modules.return_value = []
-    model.encoder.named_buffers.return_value = []
-    model.speaker_encoder = Mock()
+    model.speaker_encoder = torch.nn.LayerNorm(1, bias=False)
     model._encoder_downsample_rate = 1920
     model._encoder_valid_num_quantizers = 16
     model.text_embedding = torch.nn.Embedding(8, 4)
@@ -64,21 +64,8 @@ def model(monkeypatch):
     model.stream_prime_graphs = None
     model.stream_prime_pieces = {}
 
-    class Loader:
-        Source = SimpleNamespace
-
-        def __init__(self, *args):
-            pass
-
-        def load_weights(self, weights, mapper):
-            return {k for k, _ in weights}
-
-        def _get_weights_iterator(self, source):
-            return iter(())
-
     monkeypatch.setattr(talker, "current_platform", SimpleNamespace(is_cuda=lambda: True))
-    monkeypatch.setattr(talker, "AutoWeightsLoader", Loader)
-    monkeypatch.setattr(talker, "DefaultModelLoader", Loader)
+    monkeypatch.setattr(talker.DefaultModelLoader, "_get_weights_iterator", lambda loader, source: iter(()))
     monkeypatch.setattr(talker, "talker_first_audio_enabled", lambda _: False)
     monkeypatch.setattr(mimi_encoder_graph, "CUDAMimiEncoderGraphRunner", Mock(side_effect=graph))
     monkeypatch.setattr(speaker_encoder_graph, "ECAPASpeakerGraphRunner", Mock(side_effect=graph))
@@ -288,21 +275,28 @@ def test_mtp_residual_embeddings_survive_kernel_reload(model, device):
 
 @pytest.mark.cpu
 @torch.inference_mode()
-def test_checkpoint_reload_uses_active_speech_tokenizer(model, monkeypatch):
+@pytest.mark.parametrize("flat", [True, False])
+def test_checkpoint_reload_uses_active_speech_tokenizer(model, monkeypatch, flat):
     torch.manual_seed(42)
     model.vllm_config.device_config.device = torch.device("cpu")
     model.encoder = tiny_mimi()
-    books = {name: book for name, book in model.encoder.named_modules() if isinstance(book, MimiEuclideanCodebook)}
+    state = model.encoder.state_dict()
     sources = []
 
     def checkpoint_weights(loader, source):
         sources.append((source.model_or_path, source.subfolder))
         index = {"A": 1, "B": 2}[source.model_or_path]
-        for name, book in books.items():
-            table = torch.full_like(book.embed_sum, 100)
-            table[index].zero_()
-            yield f"encoder.{name}.embed_sum", table
-            yield f"encoder.{name}.cluster_usage", torch.ones_like(book.cluster_usage)
+        for name, tensor in state.items():
+            if name.endswith(".embed_sum"):
+                tensor = torch.full_like(tensor, 100)
+                tensor[index].zero_()
+            elif name.endswith(".cluster_usage"):
+                tensor = torch.ones_like(tensor)
+            if flat:
+                name = name.replace("encoder.encoder_seanet.", "encoder.")
+                name = name.replace("encoder.encoder_transformer.", "encoder_transformer.")
+                name = name.replace("encoder.downsample.", "downsample.")
+            yield f"encoder.{name}", tensor
 
     monkeypatch.setattr(talker.DefaultModelLoader, "_get_weights_iterator", checkpoint_weights)
     monkeypatch.setattr(talker, "talker_first_audio_enabled", lambda _: True)
@@ -310,13 +304,17 @@ def test_checkpoint_reload_uses_active_speech_tokenizer(model, monkeypatch):
     decoder.return_value.load.return_value = set()
     monkeypatch.setattr(first_frame_decoder, "Qwen3TTSFirstFrameDecoder", decoder)
     values = torch.randn(1, 1, 831, dtype=torch.bfloat16)
+    record_metadata_for_reloading(model)
     for path, index in (("A", 1), ("B", 2)):
         model.vllm_config.model_config.model = path
-        load_checkpoint(model, weights())
+        if path == "A":
+            load_checkpoint(model, weights())
+        else:
+            inplace.reload_weights(model.vllm_config, model, weights(), None, is_checkpoint_format=True)
         decoder.assert_called_with(path)
-        assert sources[-2:] == [(path, "speech_tokenizer")] * 2
         codes = model.encoder.encode(input_values=values, num_quantizers=3, return_dict=True).audio_codes
         assert codes.numel() and (codes == index).all()
+    assert sources == [("A", "speech_tokenizer"), ("B", "speech_tokenizer")]
 
 
 @hardware_test(res={"cuda": "L4"})

@@ -1553,27 +1553,9 @@ class Qwen3TTSTalkerForConditionalGeneration(nn.Module, WeightReloadValidator):
             revision=self.vllm_config.model_config.revision,
             subfolder="speech_tokenizer",
         )
-        subfolder_weights = model_loader._get_weights_iterator(source)
-        enc_loaded = AutoWeightsLoader(self).load_weights(
-            subfolder_weights, mapper=WeightsMapper(orig_to_new_prefix={"decoder.": None})
+        loaded |= loader.load_weights(
+            model_loader._get_weights_iterator(source), mapper=WeightsMapper(orig_to_new_prefix={"decoder.": None})
         )
-        loaded |= enc_loaded
-
-        # AutoWeightsLoader only loads parameters; the encoder's VQ
-        # codebook state (embed, embed_sum, cluster_usage, initialized)
-        # are registered as buffers. Load them from the checkpoint
-        # directly so the quantizer produces correct codes.
-        encoder_buffers = dict(self.encoder.named_buffers())
-        for name, tensor in model_loader._get_weights_iterator(source):
-            if not name.startswith("encoder."):
-                continue
-            buf_name = name[len("encoder.") :]
-            if buf_name in encoder_buffers:
-                encoder_buffers[buf_name].copy_(tensor)
-                loaded.add(name)
-
-        device = self.vllm_config.device_config.device
-        self.encoder.to(device=device, dtype=torch.bfloat16).eval()
 
         logger.info("Loaded %d weights for Qwen3TTSTalkerForConditionalGeneration", len(loaded))
         if talker_first_audio_enabled(self.vllm_config):
@@ -1601,6 +1583,9 @@ class Qwen3TTSTalkerForConditionalGeneration(nn.Module, WeightReloadValidator):
 
     @torch.no_grad()
     def process_weights_after_loading(self) -> None:
+        # Layerwise reload restores non-persistent Mimi buffers only during finalization.
+        device = self.vllm_config.device_config.device
+        self.encoder.to(device=device, dtype=torch.bfloat16).eval()
         self._init_runtime_buffers()
         self._init_silence_mask()
         self._build_stacked_codec_embed()
@@ -1608,7 +1593,7 @@ class Qwen3TTSTalkerForConditionalGeneration(nn.Module, WeightReloadValidator):
             self._prompt_builder.build_projected_text_table()
             if self.stream_graph_batch_sizes:
                 self.capture_stream_decode_graphs(self.stream_graph_batch_sizes)
-        self.capture_reference_graphs(self.vllm_config.device_config.device)
+        self.capture_reference_graphs(device)
 
     def capture_reference_graphs(self, device: torch.device) -> None:
         if self.vllm_config.model_config.enforce_eager or self.config.tts_model_type != "base":
