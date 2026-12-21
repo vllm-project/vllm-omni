@@ -63,6 +63,21 @@ Use a separate comment for each whole-tier selector or platform.
 
 ### Choose Ready jobs for CUDA and NPU comments and labels
 
+In each pipeline's Buildkite **Settings → Steps** editor, add
+`OMNI_CI_DECLARATION_USER_IDS` to the existing bootstrap upload step's `env`.
+Use a comma-separated list of numeric GitHub user IDs. For example, replace
+the sample IDs below with the accounts authorized to select Ready jobs.
+
+```yaml
+env:
+  OMNI_CI_DECLARATION_USER_IDS: "123456,789012"
+```
+
+An unset, empty, or entirely invalid list disables declarations. Buildkite
+controls who can trigger slash commands separately. The uploader runs from
+the checked-out revision, so enforcing this rule against changes to the
+uploader itself requires a trusted bootstrap outside the PR.
+
 To choose the Ready tests that subsequent CUDA or NPU builds will run, post a PR
 conversation comment with the full head commit SHA and the desired job names.
 For example:
@@ -78,8 +93,8 @@ When the PR has `ready`, adding a hardware label (`cuda-test`, `npu-test`,
 `amd-test`, or `intel-test`) can also start a Ready build. Each CUDA or NPU
 pipeline that Buildkite starts uses its own declaration, even when a different
 hardware label triggered the build.
-Each uploader uses the latest declaration for its own platform and the build's
-head SHA from a GitHub owner, member, or collaborator. Job selectors are restricted
+Each uploader uses the latest declaration from a listed GitHub user for its
+own platform and the build's head SHA. Job selectors are restricted
 to the platform's Ready YAML, including selectors with the optional `ready/`
 prefix. A matching declaration takes precedence over the platform's slash command
 tier or job selector and over the Ready label trigger. Without a matching declaration,
@@ -88,8 +103,8 @@ slash commands use their specified tier or job. A declaration with an invalid
 job selector fails the build. A new commit requires a declaration with its SHA.
 A build triggered by the Ready label combination reports the normal platform commit status,
 so the declared jobs are its merge gate. A slash comment build reports the
-comment status. The bootstrap
-queue needs access to `api.github.com`. An optional `GITHUB_TOKEN` with permission
+comment status. When declarations are enabled, the bootstrap queue needs
+access to `api.github.com`. An optional `GITHUB_TOKEN` with permission
 to read PR comments can be supplied to avoid the anonymous rate limit.
 
 In each existing pipeline's GitHub settings, use Code trigger mode and enable

@@ -93,7 +93,7 @@ def test_comment_job_upload(monkeypatch, capsys, bootstrap, body, expected, imag
     monkeypatch.delenv("BUILDKITE_PULL_REQUEST_LABELS", raising=False)
     monkeypatch.delenv("MIRROR_HW", raising=False)
     monkeypatch.setattr(sys, "argv", ["upload_pipeline.py", "--upload", str(bootstrap)])
-    monkeypatch.setattr(upload_pipeline, "_declared_ready_jobs", lambda platform, payload: None)
+    monkeypatch.delenv("OMNI_CI_DECLARATION_USER_IDS", raising=False)
 
     def read_webhook(args, **kwargs):
         assert args == ["buildkite-agent", "meta-data", "get", "buildkite:webhook"]
@@ -179,7 +179,7 @@ def _comment_upload(
 ) -> tuple[int, list[str], str]:
     monkeypatch.setenv("BUILDKITE_GITHUB_EVENT", "issue_comment")
     monkeypatch.setenv("BUILDKITE_PULL_REQUEST", "123")
-    monkeypatch.setattr(upload_pipeline, "_declared_ready_jobs", lambda platform, payload: None)
+    monkeypatch.delenv("OMNI_CI_DECLARATION_USER_IDS", raising=False)
     monkeypatch.setattr(
         upload_pipeline,
         "resolve_ci_context_from_git",
@@ -532,6 +532,7 @@ def test_comment_tier_rejects_unsupported(monkeypatch, capsys, bootstrap, body):
     [("npu-test", ["npu-test"]), ("nightly-test", ["ready", "nightly-test"]), ("docs", ["ready", "docs"])],
 )
 def test_label_event_uses_regular_bootstrap(monkeypatch, bootstrap, label, labels):
+    monkeypatch.setenv("OMNI_CI_DECLARATION_USER_IDS", "101")
     monkeypatch.setenv("BUILDKITE_GITHUB_EVENT", "pull_request")
     monkeypatch.setenv("BUILDKITE_GITHUB_ACTION", "labeled")
     payload = {"label": {"name": label}, "pull_request": {"labels": [{"name": name} for name in labels]}}
@@ -545,6 +546,24 @@ def test_label_event_uses_regular_bootstrap(monkeypatch, bootstrap, label, label
         return "regular bootstrap"
 
     monkeypatch.setattr(upload_pipeline, "_render_pipeline", render_pipeline)
+    monkeypatch.setattr(upload_pipeline, "_upload_to_buildkite", uploads.append)
+    assert upload_pipeline.main() == 0
+    assert uploads == ["regular bootstrap"]
+
+
+@pytest.mark.parametrize("configured_ids", [None, "", " , ", "OWNER,*,invalid"])
+def test_ready_label_without_declaration_ids_skips_lookup(monkeypatch, configured_ids):
+    monkeypatch.setenv("BUILDKITE_GITHUB_EVENT", "pull_request")
+    monkeypatch.setenv("BUILDKITE_GITHUB_ACTION", "labeled")
+    if configured_ids is None:
+        monkeypatch.delenv("OMNI_CI_DECLARATION_USER_IDS", raising=False)
+    else:
+        monkeypatch.setenv("OMNI_CI_DECLARATION_USER_IDS", configured_ids)
+    monkeypatch.setattr(sys, "argv", ["upload_pipeline.py", "--upload", str(CUDA_BOOTSTRAP_STEPS)])
+    monkeypatch.setattr(upload_pipeline, "_github_webhook_payload", lambda: pytest.fail("unexpected webhook lookup"))
+    monkeypatch.setattr(upload_pipeline, "_render_pipeline", lambda *args, **kwargs: "regular bootstrap")
+    monkeypatch.setattr(upload_pipeline, "_upload_shard_file_lists", lambda: None)
+    uploads: list[str] = []
     monkeypatch.setattr(upload_pipeline, "_upload_to_buildkite", uploads.append)
     assert upload_pipeline.main() == 0
     assert uploads == ["regular bootstrap"]
@@ -592,6 +611,7 @@ def test_ready_label_uses_job_declaration_for_build_head(monkeypatch, bootstrap,
     monkeypatch.setenv("BUILDKITE_GITHUB_ACTION", "labeled" if label_event else "created")
     monkeypatch.setenv("BUILDKITE_PULL_REQUEST", "123")
     monkeypatch.setenv("BUILDKITE_COMMIT", head)
+    monkeypatch.setenv("OMNI_CI_DECLARATION_USER_IDS", "101, 202, ")
     monkeypatch.setattr(sys, "argv", ["upload_pipeline.py", "--upload", str(bootstrap)])
     payload: dict[str, object] = {"repository": {"full_name": "vllm-project/vllm-omni"}}
     if label_event:
@@ -606,13 +626,15 @@ def test_ready_label_uses_job_declaration_for_build_head(monkeypatch, bootstrap,
         payload.update(action="created", issue={"number": 123}, comment={"body": trigger})
     monkeypatch.setattr(upload_pipeline, "_github_webhook_payload", lambda: payload)
     selected_head = old_head if mode == "old-head" else head
+    author = {"id": 101 if platform == "cuda" else 202}
     comments = [
-        {"author_association": "OWNER", "body": f"ci-{platform} {selected_head} earlier-selection"},
-        {"author_association": "OWNER", "body": f"ci-{platform} {selected_head} {selectors}"},
-        {"author_association": "MEMBER", "body": f"ci-{other_platform} {head} ignored"},
-        {"author_association": "MEMBER", "body": f"/ci-{platform} {head} ignored"},
-        {"author_association": "CONTRIBUTOR", "body": f"ci-{platform} {head} untrusted"},
-        {"author_association": "COLLABORATOR", "body": f"ci-{platform} {old_head} stale"},
+        {"user": author, "body": f"ci-{platform} {selected_head} earlier-selection"},
+        {"user": author, "author_association": "NONE", "body": f"ci-{platform} {selected_head} {selectors}"},
+        {"user": author, "body": f"ci-{other_platform} {head} ignored"},
+        {"user": author, "body": f"/ci-{platform} {head} ignored"},
+        {"user": {"id": 303}, "author_association": "OWNER", "body": f"ci-{platform} {head} untrusted"},
+        {"user": None, "body": f"ci-{platform} {head} deleted-user"},
+        {"user": author, "body": f"ci-{platform} {old_head} stale"},
     ]
 
     def list_comments(request, *, timeout):

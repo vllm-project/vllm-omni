@@ -1039,7 +1039,11 @@ def _comment_job_selector(platform: str, payload: dict[str, Any]) -> str:
     return match[1]
 
 
-def _declared_ready_jobs(platform: str, payload: dict[str, Any]) -> str | None:
+def _declared_ready_jobs(platform: str, payload: dict[str, Any], allowed_ids: set[str]) -> str | None:
+    """Find the latest Ready declaration by an allowed GitHub user for this platform and commit."""
+    if not allowed_ids:
+        return None
+
     repository = payload["repository"]["full_name"]
     pull_request = payload.get("pull_request") or payload["issue"]
     number = str(pull_request["number"])
@@ -1064,7 +1068,7 @@ def _declared_ready_jobs(platform: str, payload: dict[str, Any]) -> str | None:
         with urlopen(request, timeout=15) as response:
             comments = json.load(response)
         for comment in comments:
-            if comment.get("author_association") not in {"OWNER", "MEMBER", "COLLABORATOR"}:
+            if str((comment.get("user") or {}).get("id")) not in allowed_ids:
                 continue
             match = re.fullmatch(rf"ci-{platform}[ \t]+([0-9a-fA-F]{{40}})[ \t]+([^\r\n]+)", comment["body"].strip())
             if match and match[1].lower() == head:
@@ -1354,12 +1358,14 @@ def main() -> int:
 
     comment_event = os.environ.get("BUILDKITE_GITHUB_EVENT") == "issue_comment"
     platform_dir = path.resolve().parent in (ROOT / ".buildkite/cuda", ROOT / ".buildkite/npu")
+    configured_ids = os.environ.get("OMNI_CI_DECLARATION_USER_IDS", "").split(",")
+    allowed_ids = {value.strip() for value in configured_ids if value.strip().isdecimal()}
     if comment_event and platform_dir and path.name == BOOTSTRAP_STEPS_FILENAME:
         try:
             platform = _get_bootstrap_platform(path)
             payload = _github_webhook_payload()
             selector = _comment_job_selector(platform, payload)
-            declared = _declared_ready_jobs(platform, payload)
+            declared = _declared_ready_jobs(platform, payload, allowed_ids)
             if declared is None:
                 rendered = _render_comment_pipeline(selector, path)
             else:
@@ -1368,7 +1374,8 @@ def main() -> int:
             _log(str(exc))
             return 1
     elif (
-        platform_dir
+        allowed_ids
+        and platform_dir
         and path.name == BOOTSTRAP_STEPS_FILENAME
         and os.environ.get("BUILDKITE_GITHUB_EVENT") == "pull_request"
         and os.environ.get("BUILDKITE_GITHUB_ACTION") == "labeled"
@@ -1381,7 +1388,7 @@ def main() -> int:
             ready_trigger = label == "ready" or (
                 "ready" in labels and label in {"cuda-test", "npu-test", "amd-test", "intel-test"}
             )
-            selector = _declared_ready_jobs(platform, payload) if ready_trigger else None
+            selector = _declared_ready_jobs(platform, payload, allowed_ids) if ready_trigger else None
             _log(f"{platform} label={label!r}, ready_trigger={ready_trigger}, matched={selector is not None}")
             if selector is None:
                 rendered = _render_pipeline(path, force_all=args.all, e2e_only=args.e2e)
