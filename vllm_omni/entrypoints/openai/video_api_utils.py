@@ -276,13 +276,22 @@ def _decode_media_bytes(
             ) from video_exc
 
 
+def _base64_payload(reference: str, *, media_type: str, source: str) -> str:
+    """Extract the payload from a media data URL, or pass through raw base64."""
+    if not reference.startswith("data:"):
+        return reference
+
+    header, separator, payload = reference.partition(",")
+    if not separator:
+        raise InvalidInputReferenceError(f"Invalid {source}: malformed data URL (missing ',' separator).")
+    if not header.startswith(f"data:{media_type}"):
+        raise InvalidInputReferenceError(f"Invalid {source}: expected a {media_type} data URL.")
+    return payload
+
+
 def _decode_base64_image(input_reference: str, *, source: str) -> Image.Image:
     if input_reference:
-        if input_reference.startswith("data:image"):
-            _, b64_data = input_reference.split(",", 1)
-        else:
-            b64_data = input_reference
-
+        b64_data = _base64_payload(input_reference, media_type="image", source=source)
         image_bytes = decode_base64_media(b64_data, max_bytes=MAX_IMAGE_INPUT_BYTES, source=source)
         return _decode_image_bytes(image_bytes, source=source)
     raise InvalidInputReferenceError(f"Invalid {source}: image data is empty.")
@@ -326,11 +335,7 @@ def _decode_base64_video(
     source_path: str | None = None,
 ) -> VideoFrames:
     if video_reference:
-        if video_reference.startswith("data:video"):
-            _, b64_data = video_reference.split(",", 1)
-        else:
-            b64_data = video_reference
-
+        b64_data = _base64_payload(video_reference, media_type="video", source=source)
         video_bytes = decode_base64_media(b64_data, max_bytes=MAX_VIDEO_INPUT_BYTES, source=source)
         if source_path is not None:
             with open(source_path, "wb") as output:
@@ -406,9 +411,7 @@ async def decode_audio_url(audio_url: str) -> str:
     audio_bytes: bytes | None = None
 
     if audio_url.startswith("data:audio"):
-        _, b64_data = audio_url.split(",", 1)
-        if not b64_data:
-            raise InvalidInputReferenceError("Invalid audio_reference: audio data is empty.")
+        b64_data = _base64_payload(audio_url, media_type="audio", source="audio_reference.audio_url")
         audio_bytes = decode_base64_media(
             b64_data,
             max_bytes=MAX_AUDIO_INPUT_BYTES,

@@ -303,6 +303,28 @@ async def test_decode_image_url_keeps_data_urls_local(monkeypatch):
     assert image.mode == "RGB"
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("decode", "mime"),
+    [
+        (video_api_utils.decode_image_url, "image/png"),
+        (video_api_utils.decode_video_url, "video/mp4"),
+        (video_api_utils.decode_audio_url, "audio/wav"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("suffix", "message"),
+    [
+        ("", "missing ',' separator"),
+        (",", "media data is empty"),
+        (",not-base64!", "not valid base64"),
+    ],
+)
+async def test_rejects_malformed_media_data_url(decode, mime, suffix, message):
+    with pytest.raises(InvalidInputReferenceError, match=message):
+        await decode(f"data:{mime};base64{suffix}")
+
+
 def test_decode_base64_image_rejects_oversized_data_url_before_decode(monkeypatch):
     monkeypatch.setattr(video_api_utils, "MAX_IMAGE_INPUT_BYTES", 4)
     encoded = base64.b64encode(b"12345").decode()
