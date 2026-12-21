@@ -9,6 +9,7 @@ from contextlib import nullcontext
 from pathlib import Path
 
 import pytest
+from websockets.exceptions import ConnectionClosedError
 
 from tests.benchmarks.test_lingbot_world_realtime import _serve
 from tests.e2e.online_serving import test_lingbot_world_v2_stepwise as lifecycle
@@ -18,17 +19,21 @@ pytestmark = [pytest.mark.core_model, pytest.mark.cpu, pytest.mark.diffusion]
 
 
 @pytest.mark.parametrize("abrupt", [False, True])
-@pytest.mark.parametrize("followup", ["valid", "truncated", "reused_id", "reordered", "stopped", "error"])
+@pytest.mark.parametrize("followup", ["valid", "truncated", "reused_id", "reordered", "stopped", "error", "disconnect"])
 def test_disconnect_probe_requires_complete_distinct_followup(tmp_path, monkeypatch, mocker, abrupt, followup):
     image = tmp_path / "image.jpg"
     image.write_bytes(b"scripted image")
-    monkeypatch.setattr(lifecycle, "_IMAGE_PATH_OVERRIDE", str(image))
+    image_ref = "https://example.test/boardwalk.jpg" if followup == "valid" else str(image)
+    monkeypatch.setattr(lifecycle, "_IMAGE_PATH_OVERRIDE", image_ref)
     closed = []
     starts = []
 
     async def script(ws, payload):
         starts.append(payload)
         connection = len(starts)
+        if connection == 2 and followup == "disconnect":
+            ws.transport.abort()
+            return
         if connection == 2 and followup == "error":
             await ws.send(json.dumps({"type": "error", "message": "follow-up failed"}))
             return
@@ -67,10 +72,15 @@ def test_disconnect_probe_requires_complete_distinct_followup(tmp_path, monkeypa
                 lifecycle.test_lingbot_world_v2_stepwise_disconnect_releases_session, server, abrupt
             )
 
-    expected_error = pytest.fail.Exception if followup == "error" else AssertionError
+    expected_error = {
+        "disconnect": ConnectionClosedError,
+        "error": pytest.fail.Exception,
+    }.get(followup, AssertionError)
     with nullcontext() if followup == "valid" else pytest.raises(expected_error):
         asyncio.run(asyncio.wait_for(scenario(), timeout=5))
     assert len(starts) == 2
+    if followup == "valid":
+        assert all(payload["image_reference"]["image_url"] == image_ref for payload in starts)
     assert starts[0]["streaming_pacing"] == {"max_lead_ms": lifecycle._PACED_MAX_LEAD_MS}
     assert closed == [1006 if abrupt else 1000]
 
@@ -140,7 +150,7 @@ def test_stability_probe_retains_memory_and_failure_verdicts(tmp_path, mocker, f
     destination = tmp_path / "lifecycle.json"
     passed = failure in {None, "growth"}
     with nullcontext() if passed else pytest.raises((AssertionError, OSError)):
-        probes.run_lifecycle_checks("localhost", 8000, "model", image, destination, memory_threshold=100)
+        probes.run_lifecycle_checks("localhost", 8000, "model", str(image), destination, memory_threshold=100)
     report = json.loads(destination.read_text())
     assert report["passed"] is passed
     assert report["device_memory_growth_threshold_bytes"] == 100
@@ -172,11 +182,26 @@ def test_stability_probe_rejects_invalid_threshold_before_serving(tmp_path, thre
 
     with pytest.raises(ValueError, match="nonnegative integer"):
         run_lifecycle_checks(
-            "localhost", 1, "model", tmp_path / "missing.jpg", tmp_path / "report.json", memory_threshold=threshold
+            "localhost", 1, "model", str(tmp_path / "missing.jpg"), tmp_path / "report.json", memory_threshold=threshold
         )
 
 
-@pytest.mark.parametrize("failure", [None, "process", "missing", "malformed", "empty", "lifecycle", "pytest_fail"])
+@pytest.mark.parametrize(
+    "failure",
+    [
+        None,
+        "process",
+        "missing",
+        "malformed",
+        "empty",
+        "lifecycle",
+        "pytest_fail",
+        "connection_closed",
+        "bad_event",
+        "timeout",
+        "interrupt",
+    ],
+)
 @pytest.mark.parametrize("enabled", [False, True])
 def test_shared_stability_batch_retains_raw_results_and_gates_recovery(tmp_path, mocker, monkeypatch, failure, enabled):
     import subprocess
@@ -218,27 +243,45 @@ def test_shared_stability_batch_retains_raw_results_and_gates_recovery(tmp_path,
             raise AssertionError("recovery failed")
         if failure == "pytest_fail":
             pytest.fail("server returned an error event")
+        if failure == "connection_closed":
+            raise ConnectionClosedError(None, None)
+        if failure == "bad_event":
+            raise KeyError("request_id")
+        if failure == "timeout":
+            raise asyncio.TimeoutError("follow-up timed out")
+        if failure == "interrupt":
+            raise KeyboardInterrupt
 
     check = mocker.patch.object(probes, "run_lifecycle_checks", side_effect=run_probes)
-    result = helpers._run_one_lingbot_world_batch(
-        "localhost",
-        8000,
-        "model",
-        {
-            "image": str(image),
-            "num_chunks": 40,
-            **({"lifecycle_checks": True, "lifecycle_memory_growth_threshold_bytes": 100} if enabled else {}),
-        },
-        1,
-        None,
-        1,
-        str(tmp_path / "results"),
-        0,
-    )
-    bad = failure in {"process", "missing", "malformed", "empty"} or failure in {"lifecycle", "pytest_fail"} and enabled
+    with pytest.raises(KeyboardInterrupt) if enabled and failure == "interrupt" else nullcontext():
+        result = helpers._run_one_lingbot_world_batch(
+            "localhost",
+            8000,
+            "model",
+            {
+                "image": str(image),
+                "num_chunks": 40,
+                **({"lifecycle_checks": True, "lifecycle_memory_growth_threshold_bytes": 100} if enabled else {}),
+            },
+            1,
+            None,
+            1,
+            str(tmp_path / "results"),
+            0,
+        )
+    if enabled and failure == "interrupt":
+        return
+    probe_errors = {
+        "lifecycle": "AssertionError: recovery failed",
+        "pytest_fail": "Failed: server returned an error event",
+        "connection_closed": "ConnectionClosedError: no close frame received or sent",
+        "bad_event": "KeyError: 'request_id'",
+        "timeout": f"{asyncio.TimeoutError.__name__}: follow-up timed out",
+    }
+    bad = failure in {"process", "missing", "malformed", "empty"} or (enabled and failure in probe_errors)
     assert result["failed"] == int(bad)
-    if failure == "pytest_fail" and enabled:
-        assert result["errors"] == ["LingBot-World batch failed: Failed: server returned an error event"]
+    if enabled and failure in probe_errors:
+        assert result["errors"] == [f"LingBot-World batch failed: {probe_errors[failure]}"]
     assert result["completed"] == (0 if bad else 1)
     assert check.call_count == int(enabled and failure not in {"process", "missing", "malformed", "empty"})
     assert len(outputs) == 1
@@ -292,9 +335,49 @@ def test_stability_loop_retains_latest_batches_per_outcome(tmp_path, mocker):
 def test_lifecycle_enabled_only_in_cuda_stability_profile():
     root = Path(__file__).resolve().parents[2]
     cases = json.loads((root / "tests/dfx/stability/tests/test_lingbot_world.json").read_text())
-    assert cases[0]["benchmark_params"][0]["lifecycle_checks"] is True
-    assert cases[0]["benchmark_params"][0]["lifecycle_memory_growth_threshold_bytes"] == 256 * 2**20
-    assert "lifecycle_checks" not in cases[1]["benchmark_params"][0]
+    for case in cases:
+        hardware = case["mark"][0]["hardware_marks"]["res"]
+        workload = case["benchmark_params"][0]
+        if "cuda" in hardware:
+            assert workload["lifecycle_checks"] is True
+            assert workload["lifecycle_memory_growth_threshold_bytes"] == 256 * 2**20
+        else:
+            assert "lifecycle_checks" not in workload
+
+
+def test_sm90_stability_case_matches_fast_clean_kv_rollout(monkeypatch):
+    root = Path(__file__).resolve().parents[2]
+    stability = json.loads((root / "tests/dfx/stability/tests/test_lingbot_world.json").read_text())
+    nightly = json.loads((root / "tests/dfx/perf/tests/test_lingbot_world_realtime.json").read_text())
+    case = next(
+        case for case in stability if case["test_name"] == "test_lingbot_world_realtime_stability_cuda_sm90_sp2"
+    )
+    fast = next(case for case in nightly if case["test_name"] == "test_lingbot_world_realtime_cuda_usp2_fast_clean_kv")
+    assert case["mark"][0] == fast["mark"][0]
+    assert case["server_params"] == fast["server_params"]
+
+    workload = case["benchmark_params"][0]
+    reference = fast["benchmark_params"][0]
+    for key in (
+        "num_chunks",
+        "width",
+        "height",
+        "fps",
+        "target_fps",
+        "seed",
+        "camera_pattern",
+        "prompt",
+        "image",
+        "flow_shift",
+        "warmup_chunks",
+        "first_chunk_timeout",
+        "chunk_timeout",
+    ):
+        assert workload[key] == reference[f"realtime_video_{key}"]
+    assert workload["num_chunks"] == 40
+    monkeypatch.setattr(lifecycle, "_IMAGE_PATH_OVERRIDE", workload["image"])
+    payload = lifecycle._session_start(case["server_params"]["model"], lifecycle._first_frame())
+    assert payload["image_reference"]["image_url"] == workload["image"]
 
 
 @pytest.mark.parametrize("failed", [False, True])

@@ -91,9 +91,11 @@ The script only generates `report.html` and CSV files. If you need to keep the r
 
 ## LingBot CUDA lifecycle checks
 
-The existing CUDA case in `tests/test_lingbot_world.json` enables
-`lifecycle_checks` after each completed rollout. It retains its 24-hour duration,
-40-chunk sessions and eight-H800 topology. The NPU case is unchanged.
+Both CUDA cases in `tests/test_lingbot_world.json` enable `lifecycle_checks`
+after each completed 40-chunk rollout for 24 hours. The eight-H800 case uses
+the compiled SP8 topology. The two-H100 case uses `sm90_sp2` with the deployment
+config, pinned model revision and Boardwalk workload from the nightly Fast Clean
+KV case.
 The probes stop a paced session, close an active WebSocket, and abort an active
 transport. Each interruption must permit a complete, ordered fresh rollout with
 a distinct request ID on the same server. Each probe samples device-wide memory
@@ -118,10 +120,11 @@ CPU regression checks need development dependencies, no checkpoint or GPU:
 python -m pytest -q tests/benchmarks/test_lingbot_world_lifecycle.py -m 'core_model and cpu' --run-level core_model
 ```
 
-On the configured eight-H800 host with model access, run the existing case:
+Run each case on its matching GPU host with model access. The two-H100 case also requires access to the Boardwalk image URL.
 
 ```bash
-python -m pytest -sv tests/dfx/stability/scripts/run_stability_benchmark.py --test-config-file tests/dfx/stability/tests/test_lingbot_world.json -k test_lingbot_world_realtime_stability -m cuda
+python -m pytest -sv tests/dfx/stability/scripts/run_stability_benchmark.py --test-config-file tests/dfx/stability/tests/test_lingbot_world.json -m "cuda and H800 and cards_8"
+python -m pytest -sv tests/dfx/stability/scripts/run_stability_benchmark.py --test-config-file tests/dfx/stability/tests/test_lingbot_world.json -m "cuda and H100 and cards_2"
 ```
 
 CPU and scripted WebSocket tests validate the harness only. Real-checkpoint

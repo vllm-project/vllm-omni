@@ -47,6 +47,57 @@
         ]
     },
     {
+        "test_name": "test_lingbot_world_realtime_stability_cuda_sm90_sp2",
+        "description": "LingBot-World 2.0 realtime streaming 24h on 2x H100 SM90 Fast Clean KV. Each 40-chunk Boardwalk rollout is followed by stop/close/transport-loss recovery probes.",
+        "mark": [
+            {
+                "hardware_marks": {
+                    "res": {
+                        "cuda": "H100"
+                    },
+                    "num_cards": 2
+                }
+            },
+            "local_model",
+            "diffusion"
+        ],
+        "server_params": {
+            "model": "robbyant/lingbot-world-v2-14b-causal-fast-diffusers",
+            "serve_args": {
+                "deploy-config": "vllm_omni/deploy/lingbot_world_v2_stepwise.yaml",
+                "revision": "59cccf49f2d2dd27418ae7a04b82b10868d455c2"
+            },
+            "stage_overrides": {
+                "0": {
+                    "lingbot_profile": "sm90_sp2"
+                }
+            }
+        },
+        "benchmark_params": [
+            {
+                "dataset": "lingbot_world_realtime",
+                "duration_sec": 86400,
+                "max_concurrency": 1,
+                "num_prompts_per_batch": 50,
+                "num_chunks": 40,
+                "width": 832,
+                "height": 480,
+                "fps": 16,
+                "target_fps": 12,
+                "seed": 42,
+                "camera_pattern": "forward",
+                "prompt": "The camera moves through a wooden boardwalk in a green wetland.",
+                "image": "https://vllm-public-assets.s3.us-west-2.amazonaws.com/vision_model_images/2560px-Gfp-wisconsin-madison-the-nature-boardwalk.jpg",
+                "flow_shift": 5.0,
+                "warmup_chunks": 6,
+                "first_chunk_timeout": 900,
+                "chunk_timeout": 120,
+                "lifecycle_checks": true,
+                "lifecycle_memory_growth_threshold_bytes": 268435456
+            }
+        ]
+    },
+    {
         "test_name": "test_lingbot_world_realtime_stability_a3",
         "description": "LingBot-World 2.0 realtime streaming 24h on NPU A3: 8-card Ulysses SP-8 eager topology (npu_usp4_eager.yaml base + SP8 stage_overrides), one WS /v1/realtime/video session per batch, 40 chunks/session at 16 fps (12 fps real-time basis).",
         "mark": [

@@ -561,26 +561,36 @@ def _run_lingbot_world_batch(
                 "duration": 0.0,
                 "errors": ["No LingBot-World session completed"],
             }
-        if params.get("lifecycle_checks", False):
-            from tests.dfx.stability.lingbot_world import run_lifecycle_checks
-
-            run_lifecycle_checks(
-                host,
-                port,
-                model,
-                Path(image),
-                artifact_dir / "lifecycle.json",
-                memory_threshold=params.get("lifecycle_memory_growth_threshold_bytes", 256 * 2**20),
-            )
         duration = float((document.get("metrics") or {}).get("wall_seconds", 0.0) or 0.0)
-        return {"completed": completed, "failed": 0, "duration": duration, "errors": []}
-    except (OSError, ValueError, AssertionError, pytest.fail.Exception) as exc:
+    except (OSError, ValueError, AssertionError) as exc:
         return {
             "completed": 0,
             "failed": 1,
             "duration": 0.0,
             "errors": [f"LingBot-World batch failed: {type(exc).__name__}: {exc}"],
         }
+
+    if params.get("lifecycle_checks", False):
+        from tests.dfx.stability.lingbot_world import run_lifecycle_checks
+
+        try:
+            run_lifecycle_checks(
+                host,
+                port,
+                model,
+                str(image),
+                artifact_dir / "lifecycle.json",
+                memory_threshold=params.get("lifecycle_memory_growth_threshold_bytes", 256 * 2**20),
+            )
+        # Count probe failures in the report and let process interrupts propagate.
+        except (Exception, pytest.fail.Exception) as exc:
+            return {
+                "completed": 0,
+                "failed": 1,
+                "duration": 0.0,
+                "errors": [f"LingBot-World batch failed: {type(exc).__name__}: {exc}"],
+            }
+    return {"completed": completed, "failed": 0, "duration": duration, "errors": []}
 
 
 def merge_batch_results(batch_results: list[dict[str, Any]], total_duration_sec: float) -> dict[str, Any]:

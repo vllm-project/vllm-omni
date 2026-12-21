@@ -20,12 +20,10 @@ class _Endpoint:
     model: str
 
 
-def run_lifecycle_checks(host: str, port: int, model: str, image: Path, output: Path, *, memory_threshold: int) -> None:
+def run_lifecycle_checks(host: str, port: int, model: str, image: str, output: Path, *, memory_threshold: int) -> None:
     """Require usable follow-up sessions and record device-wide memory observations."""
     if type(memory_threshold) is not int or memory_threshold < 0:
         raise ValueError("Lifecycle memory threshold must be a nonnegative integer")
-    if not image.is_file():
-        raise ValueError("Lifecycle checks require a local image file")
     dies = platform.get_device_count()
     if dies < 1:
         raise ValueError("Lifecycle memory checks require visible devices")
@@ -58,7 +56,7 @@ def run_lifecycle_checks(host: str, port: int, model: str, image: Path, output: 
 
     try:
         with pytest.MonkeyPatch.context() as patch:
-            patch.setattr(lifecycle, "_IMAGE_PATH_OVERRIDE", str(image))
+            patch.setattr(lifecycle, "_IMAGE_PATH_OVERRIDE", image)
             for name, check in cases:
                 verdicts[name] = {"status": "failed"}
                 try:
