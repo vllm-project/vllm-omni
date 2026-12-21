@@ -170,6 +170,7 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
         self._sleeping_tags: set[str] = set()
         self._stage_sleeping_tags: dict[int, set[str]] = {}
         self._level2_sleeping: bool = False
+        self._pending_level2_sleeps: set[asyncio.Task[list[OmniACK]]] = set()
         # Paced interaction ingress is stamped before ordered worker delivery.
         self._interaction_reservations: dict[tuple[str, str], float | None] = {}
 
@@ -1676,18 +1677,30 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
                 self._level2_sleeping = True
 
         if diffusion_stage_ids:
-            acks: list[OmniACK] = []
             try:
-                acks = await self._sleep_diffusion(diffusion_stage_ids, level)
+                sleep = self._sleep_diffusion(diffusion_stage_ids, level)
+                if level == 2:
+                    task = asyncio.create_task(sleep)
+                    self._pending_level2_sleeps.add(task)
+                    task.add_done_callback(self._finish_level2_sleep)
+                    acks = await asyncio.shield(task)
+                else:
+                    acks = await sleep
             finally:
-                # A failed sleep may have released part of a stage, so wake_up must still reach it.
                 self._record_stage_sleep(diffusion_stage_ids, sleep_tags)
-                if level == 2 and any(self._diffusion_discarded_weights(ack) for ack in acks):
-                    self._level2_sleeping = True
             self._raise_on_diffusion_errors("handle_sleep_task", acks)
             final_acks.extend(acks)
 
         return final_acks
+
+    def _finish_level2_sleep(self, task: asyncio.Task[list[OmniACK]]) -> None:
+        """Keep wake blocked unless every stage confirms it retained its weights."""
+        self._pending_level2_sleeps.discard(task)
+        if task.cancelled() or task.exception() is not None:
+            self._level2_sleeping = True
+            return
+        if any(self._diffusion_discarded_weights(ack) for ack in task.result()):
+            self._level2_sleeping = True
 
     async def _sleep_diffusion(self, stage_ids: list[int], level: int) -> list[OmniACK]:
         """Worker-level sleep RPC for diffusion stages only."""
@@ -1698,7 +1711,10 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
         logger.info("[%s] Sleep (diffusion) initiated (Task: %s).", self._name, task_id)
         task = OmniSleepTask(level=level, task_id=task_id)
         rpc_results = await self.collective_rpc(method="handle_sleep_task", args=(task,), stage_ids=stage_ids)
-        return await self._resolve_diffusion_acks(rpc_results)
+        acks = await self._resolve_diffusion_acks(rpc_results)
+        if level == 2 and len(acks) < total_workers:
+            raise RuntimeError(f"Expected {total_workers} diffusion sleep acknowledgements, got {len(acks)}")
+        return acks
 
     async def _resolve_diffusion_acks(self, rpc_results: list[Any]) -> list[OmniACK]:
         """Resolve the ACKs of a diffusion worker RPC."""
@@ -1726,7 +1742,7 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
         if cls._diffusion_ack_error(ack) is None:
             return True
         metadata = ack.get("metadata") if isinstance(ack, dict) else getattr(ack, "metadata", None)
-        return bool(metadata and metadata.get("weights_discarded"))
+        return not metadata or metadata.get("weights_discarded") is not False
 
     @staticmethod
     def _diffusion_ack_error(ack: OmniACK | dict[str, Any]) -> str | None:
@@ -1760,9 +1776,11 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
         self._check_idle_lifecycle()
         self._final_output_handler()
 
+        if self._pending_level2_sleeps:
+            raise RuntimeError("wake_up() is blocked while sleep(level=2) is pending")
         if getattr(self, "_level2_sleeping", False):
             raise NotImplementedError(
-                "wake_up() after sleep(level=2) is not yet implemented: weights were "
+                "wake_up() after sleep(level=2) is not yet implemented: weights may have been "
                 "discarded from GPU and reloading from disk is not yet supported. "
                 "Use sleep(level=1) instead, which offloads weights to CPU RAM "
                 "and supports fast DMA restore. AR-only callers that rewrite every "

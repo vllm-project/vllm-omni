@@ -30,6 +30,7 @@ def _make_omni(*, stage_types: list[str]) -> AsyncOmni:
     omni._sleeping_tags = set()
     omni._stage_sleeping_tags = {}
     omni._level2_sleeping = False
+    omni._pending_level2_sleeps = set()
     omni.event_resolver = SimpleNamespace(watch_task=lambda *a, **k: None, resolve=AsyncMock())
     omni._final_output_handler = lambda: None
     omni._check_frontend_admission = lambda: None
@@ -1118,10 +1119,67 @@ def test_sleep_raises_with_reason_of_rpc_error_envelope():
 
 
 @pytest.mark.cpu
+@pytest.mark.parametrize("discarded", [True, False])
+def test_cancelled_level2_sleep_reconciles_late_reply(discarded):
+    async def run() -> None:
+        omni = _make_omni(stage_types=["diffusion"])
+        started, release = asyncio.Event(), asyncio.Event()
+
+        async def rpc(method, **kwargs):
+            if method == "handle_sleep_task":
+                started.set()
+                await release.wait()
+                return [OmniACK(task_id="t", status="ERROR", metadata={"weights_discarded": discarded})]
+            return [OmniACK(task_id="w", status="SUCCESS", stage_id=0, rank=0)]
+
+        omni.collective_rpc = AsyncMock(side_effect=rpc)
+        caller = asyncio.create_task(omni.sleep(level=2))
+        await asyncio.wait_for(started.wait(), timeout=5)
+        caller.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await caller
+        with pytest.raises(RuntimeError, match="pending"):
+            await omni.wake_up()
+        assert omni._paused
+        omni.collective_rpc.assert_awaited_once()
+
+        release.set()
+        await asyncio.gather(*omni._pending_level2_sleeps)
+        assert not omni._pending_level2_sleeps
+        if discarded:
+            with pytest.raises(NotImplementedError):
+                await omni.wake_up()
+            omni.collective_rpc.assert_awaited_once()
+        else:
+            await omni.wake_up()
+            assert omni.collective_rpc.await_args_list[-1].kwargs["method"] == "handle_wake_task"
+        assert omni._paused is discarded
+
+    asyncio.run(run())
+
+
+@pytest.mark.cpu
+@pytest.mark.parametrize("reply", [[], [{"error": True, "reason": "RPC failed"}], TimeoutError()])
+def test_unknown_level2_sleep_outcome_blocks_wake(reply):
+    async def run() -> None:
+        omni = _make_omni(stage_types=["diffusion"])
+        omni.collective_rpc = AsyncMock(side_effect=[reply])
+        with pytest.raises((RuntimeError, TimeoutError)):
+            await omni.sleep(level=2)
+        with pytest.raises(NotImplementedError):
+            await omni.wake_up()
+        assert omni._paused
+        omni.collective_rpc.assert_awaited_once()
+
+    asyncio.run(run())
+
+
+@pytest.mark.cpu
 def test_failed_level2_sleep_can_still_be_woken():
     async def run() -> None:
         omni = _make_omni(stage_types=["diffusion"])
-        omni.collective_rpc = AsyncMock(return_value=[OmniACK(task_id="t", status="ERROR", error_msg="out of memory")])
+        ack = OmniACK(task_id="t", status="ERROR", error_msg="out of memory", metadata={"weights_discarded": False})
+        omni.collective_rpc = AsyncMock(return_value=[ack])
         with pytest.raises(RuntimeError, match="out of memory"):
             await omni.sleep(level=2)
 

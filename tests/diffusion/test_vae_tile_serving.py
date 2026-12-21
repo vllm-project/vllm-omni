@@ -770,12 +770,13 @@ def test_only_pending_paged_kv_reduces_tile_budget(image_vae, mocker, fixed):
     assert _vae_tile_runtime_of(worker).budget.limit_bytes == 9 * 2**30
 
 
-def _mixed_encode_rank(rank, rendezvous):
+def _mixed_tile_rank(rank, rendezvous):
     from datetime import timedelta
     from unittest.mock import patch
 
     import torch.distributed as dist
 
+    from vllm_omni.diffusion import registry
     from vllm_omni.diffusion.models.hunyuan_image3.layers.native import ResnetBlock
 
     dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2, timeout=timedelta(seconds=45))
@@ -791,16 +792,23 @@ def _mixed_encode_rank(rank, rendezvous):
         ):
             vae = _small_vae()
         image = torch.randn(1, 3, 16, 16)
+        latent = torch.randn(1, 16, 1, 8, 8)
         expected = vae.encode(image).latent_dist.parameters
-        vae.set_parallel_size(2)
-        worker = DiffusionWorker.__new__(DiffusionWorker)
-        worker.rank = rank
-        worker.model_runner = SimpleNamespace(pipeline=SimpleNamespace(vae=vae))
-        worker.od_config = SimpleNamespace(
-            vae_use_tiling=True,
-            vae_tile_graph=False,
+        expected_decode = vae.decode(latent).sample
+        vae.use_tiling = False
+        config = OmniDiffusionConfig(
             additional_config={"diffusion_kv_profile_height": 16, "diffusion_kv_profile_width": 16},
         )
+        config.parallel_config.vae_patch_parallel_size = 2
+        assert not config.vae_use_tiling
+        pipeline = SimpleNamespace(vae=vae)
+        with patch.object(registry.DiffusionModelRegistry, "_try_load_model_cls", return_value=lambda **kw: pipeline):
+            registry.initialize_model(config)
+        assert config.vae_use_tiling and vae.use_tiling and not config.vae_tile_graph
+        worker = DiffusionWorker.__new__(DiffusionWorker)
+        worker.rank = rank
+        worker.model_runner = SimpleNamespace(pipeline=pipeline)
+        worker.od_config = config
         with (
             patch(
                 "vllm_omni.diffusion.vae_tile_serving.current_omni_platform.get_free_memory",
@@ -814,8 +822,14 @@ def _mixed_encode_rank(rank, rendezvous):
         ):
             setup_vae_tile_runners(worker)
         runner = vae.vae_tile_encode_runner
+        decoder = vae.vae_tile_runner
         assert (runner is None) == (rank == 1)
+        assert (decoder is None) == (rank == 1)
         actual = vae.encode(image).latent_dist.parameters
+        decoded = vae.decode(latent).sample
+        torch.testing.assert_close(decoded, expected_decode, atol=1e-4, rtol=1e-4)
+        if decoder is not None:
+            assert 0 < decoder.last_run["tiles"] < 9
         torch.testing.assert_close(actual, expected, atol=1e-4, rtol=1e-4)
         if runner is not None:
             assert 0 < runner.last_run["tiles"] < 9
@@ -831,5 +845,5 @@ def _mixed_encode_rank(rank, rendezvous):
 
 
 @pytest.mark.skipif(not torch.distributed.is_gloo_available(), reason="requires Gloo")
-def test_mixed_encode_admission_across_ranks(tmp_path):
-    torch.multiprocessing.spawn(_mixed_encode_rank, args=((tmp_path / "gloo").as_uri(),), nprocs=2)
+def test_mixed_tile_admission_across_ranks(tmp_path):
+    torch.multiprocessing.spawn(_mixed_tile_rank, args=((tmp_path / "gloo").as_uri(),), nprocs=2)
