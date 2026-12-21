@@ -55,8 +55,15 @@ class MiniMaxH3DiTOffloader(FileBackedBlockOffloader):
 
         manifest = {"model_path": str(root), "shards": shards, "blocks": blocks, "resident_tensors": resident}
         super().__init__(model, model.blocks, manifest, device, num_slots=num_slots)
+        self._disable_block_laser_weight_fold()
         self._layer_contexts = {}
         self._run_context = None
+
+    def _disable_block_laser_weight_fold(self) -> None:
+        for block in self.model.blocks:
+            disable_fold = getattr(getattr(block, "attn", None), "disable_laser_weight_fold", None)
+            if callable(disable_fold):
+                disable_fold()
 
     def _convert_weight_layout(self, entry: dict, storage: torch.Tensor) -> None:
         if entry["runtime_name"].endswith(".attn.qkv_proj.weight"):
@@ -94,6 +101,7 @@ class MiniMaxH3DiTOffloader(FileBackedBlockOffloader):
             context.__exit__(*(sys.exc_info() if output is None else (None, None, None)))
 
     def install_hooks(self) -> None:
+        self._disable_block_laser_weight_fold()
         self.model.register_forward_pre_hook(self._start_run)
         self.model.register_forward_hook(self._finish_run, always_call=True)
         for index, block in enumerate(self.model.blocks):
