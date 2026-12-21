@@ -363,7 +363,12 @@ class StageConfigFactory:
         # so "cosyvoice3" (length 10) beats "cosyvoice" (length 9). Only
         # the basename is scanned so URI segments such as the bucket name
         # cannot select an unrelated pipeline.
-        return _match_pipeline_key(model, OMNI_PIPELINES.keys())
+        matched = _match_pipeline_key(model, OMNI_PIPELINES.keys())
+        if matched == "chatterbox":
+            basename = _name_match_candidate(model).lower().replace("-", "").replace("_", "")
+            if "turbo" in basename:
+                return None
+        return matched
 
     @classmethod
     def get_pipeline_config(

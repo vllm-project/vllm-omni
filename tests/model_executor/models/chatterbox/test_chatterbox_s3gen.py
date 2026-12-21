@@ -810,7 +810,7 @@ def test_a_step_budget_that_can_split_an_utterance_is_refused_at_startup(
     """
     config = stage_vllm_config(
         model_dir,
-        DEPLOY["turbo"],
+        DEPLOY["original"],
         1,
         max_num_batched_tokens=max_num_batched_tokens,
         max_num_scheduled_tokens=max_num_scheduled_tokens,
@@ -824,7 +824,7 @@ def test_a_step_budget_that_can_split_an_utterance_is_refused_at_startup(
 @pytest.fixture(scope="module")
 def stage(built_stage: Callable[[str, int], ChatterboxForConditionalGeneration]) -> ChatterboxS3Gen:
     """Stage 1 as the engine builds it from the deploy file."""
-    return built_stage("turbo", 1).model
+    return built_stage("original", 1).model
 
 
 def test_the_deploy_files_stage_loads_its_own_weights_and_draws_the_shared_noise(
@@ -838,7 +838,7 @@ def test_the_deploy_files_stage_loads_its_own_weights_and_draws_the_shared_noise
 def test_a_largest_chunk_below_the_first_is_refused_at_startup(model_dir: str) -> None:
     """The schedule grows from codec_chunk_frames to codec_max_chunk_frames; a cap below the start is a typo."""
     deploy = modify_stage_config(
-        get_deploy_config_path(DEPLOY["turbo"]),
+        get_deploy_config_path(DEPLOY["original"]),
         updates={"connectors.connector_of_shared_memory.extra.codec_max_chunk_frames": 10},
     )
     with pytest.raises(ValueError, match="codec_max_chunk_frames"):
@@ -847,7 +847,7 @@ def test_a_largest_chunk_below_the_first_is_refused_at_startup(model_dir: str) -
 
 def test_the_stage_seeds_its_flow_noise_with_its_own_seed(model_dir: str) -> None:
     """The flow noise is the draw of stage 1's vLLM ``seed``, as ``--stage-overrides`` gives it."""
-    config = stage_vllm_config(model_dir, DEPLOY["turbo"], 1, seed=7)
+    config = stage_vllm_config(model_dir, DEPLOY["original"], 1, seed=7)
     stage = build_stage(config, "cpu")
 
     expected = S3GenDecoder(config.model_config.hf_config, config.model_config.max_model_len, 7)
@@ -912,7 +912,7 @@ def test_load_weights_fills_every_parameter_and_skips_the_reference_encoders(tmp
     loader, which fails on any parameter the stage reports it did not fill.
     """
     directory = write_model_dir(tmp_path)
-    config = stage_vllm_config(directory, DEPLOY["turbo"], 1)
+    config = stage_vllm_config(directory, DEPLOY["original"], 1)
     unified = build_stage(config, "cpu")
     checkpoint = write_s3gen_checkpoint(directory, config.model_config.hf_config, seed=0)
 
@@ -1050,7 +1050,7 @@ def test_profile_with_64_slots_skips_neural_decode(decoder: S3GenDecoder) -> Non
     assert all(audio.numel() == 0 for audio in audios)
 
 
-@pytest.mark.parametrize("variant", ["turbo", "original"])
+@pytest.mark.parametrize("variant", ["original"])
 def test_each_profiles_stage_1_passes_its_startup_budget_check(model_dir: str, variant: str) -> None:
     """Stage 1 refuses at startup a step budget that could split an utterance; each profile's must pass.
 

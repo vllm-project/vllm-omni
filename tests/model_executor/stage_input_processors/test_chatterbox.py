@@ -59,7 +59,9 @@ DELIVERY_SECONDS = 10.0
 
 
 def request_prompt(prompt_tokens: int) -> dict:
-    return build_prompt([5, 6, 7], random_voice(375, prompt_tokens), ChatterboxConfig())
+    return build_prompt(
+        [5, 6, 7], random_voice(150, prompt_tokens), ChatterboxConfig(), exaggeration=0.5, cfg_weight=0.0
+    )
 
 
 def talker_output(token_ids: list[int], finished: bool = True) -> RequestOutput:
@@ -144,7 +146,7 @@ def stage_configs(tmp_path_factory: pytest.TempPathFactory) -> list:
     # One deployment shares one scope. Two loads without it mint two, and
     # stage 0 then refuses the put because stage 1 is not in its directory.
     scope = uuid.uuid4().hex
-    return [stage_vllm_config(model_dir, DEPLOY["turbo"], stage_id, deployment_scope=scope) for stage_id in (0, 1)]
+    return [stage_vllm_config(model_dir, DEPLOY["original"], stage_id, deployment_scope=scope) for stage_id in (0, 1)]
 
 
 @pytest.fixture(scope="module")
@@ -635,7 +637,7 @@ def test_a_deploy_file_without_a_chunk_setting_is_an_error(stage_configs: list, 
     transport is built from it.
     """
     deploy = modify_stage_config(
-        get_deploy_config_path(DEPLOY["turbo"]), deletes={f"connectors.connector_of_shared_memory.extra.{key}": None}
+        get_deploy_config_path(DEPLOY["original"]), deletes={f"connectors.connector_of_shared_memory.extra.{key}": None}
     )
     config = stage_vllm_config(stage_configs[0].model_config.model, deploy, 0)
     assert key not in config.model_config.stage_connector_config["extra"]
