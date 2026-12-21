@@ -20,7 +20,7 @@ path. Both numbers were sampled with one `nvidia-smi` poller while both servers 
 
 | Role | Model | Weights | Latency measured |
 | --- | --- | --- | --- |
-| Text to speech | `OpenMOSS-Team/MOSS-TTS-Nano-100M` | 0.31 GiB | 6.0 s for 5.5 s of audio (RTF ≈ 1.1) |
+| Text to speech | `OpenMOSS-Team/MOSS-TTS-Nano` | 0.31 GiB | 6.0 s for 5.5 s of audio (RTF ≈ 1.1) |
 | Speech to text | `Qwen/Qwen3-ASR-0.6B` | 1.53 GiB + 0.58 GiB KV | 0.76 s for 7.9 s of audio (RTF ≈ 0.10) |
 
 With both services up, `nvidia-smi` reports **3,212 MiB** while idle and peaks at **3,246 MiB** with
@@ -32,7 +32,7 @@ costs latency on both sides, each a single sample: TTS 6.0 s → 9.2 s, speech t
 ### 1. Text to speech
 
 ```bash
-vllm-omni serve OpenMOSS-Team/MOSS-TTS-Nano-100M --omni --port 8123
+vllm-omni serve OpenMOSS-Team/MOSS-TTS-Nano --omni --port 8123
 ```
 
 The 100M talker plus the `MOSS-Audio-Tokenizer-Nano` codec load in about two minutes on a cold cache,
@@ -40,18 +40,18 @@ most of it downloading the codec. It is voice-cloned: `ref_audio` is required an
 URL, a `file://` URI under `--allowed-local-media-path`, or a base64 data URL.
 
 ```bash
-# data URL, so no extra flags are needed; supply your own 3-10 s reference clip
+# data URL, so no extra flags are needed; supply your own 10-30 s reference clip
 REF=$(base64 -w0 reference.wav)
 curl -X POST http://localhost:8123/v1/audio/speech \
   -H "Content-Type: application/json" \
-  -d "{\"model\": \"OpenMOSS-Team/MOSS-TTS-Nano-100M\",
+  -d "{\"model\": \"OpenMOSS-Team/MOSS-TTS-Nano\",
        \"input\": \"Hello from a 6 GiB laptop.\",
        \"ref_audio\": \"data:audio/wav;base64,${REF}\",
        \"response_format\": \"wav\"}" --output reply.wav
 ```
 
-The recipe `recipes/models/OpenMOSS-Team/MOSS-TTS-Nano.yaml` records the same numbers once it is in
-your checkout; it is the authoritative source for flags.
+The shipped deploy config `vllm_omni/deploy/moss_tts_nano.yaml` pins `max_num_seqs: 1`,
+`gpu_memory_utilization: 0.3` and `enforce_eager: true`; it is the authoritative source for flags.
 
 ### 2. Speech to text
 
@@ -81,8 +81,8 @@ strip both before handing the text to a user or to a downstream pipeline:
 language Chinese<asr_text>...</asr_text>
 ```
 
-`--gpu-memory-utilization 0.55` leaves room for the TTS service. Lower it further when both run
-together, and prefer `--max-num-seqs 1` on cards this small.
+`--gpu-memory-utilization 0.55` is what the measured stack used with both services up; lower it if a
+desktop or other workload shares the card, and prefer `--max-num-seqs 1` on cards this small.
 
 ## What does not fit
 
@@ -90,7 +90,8 @@ together, and prefer `--max-num-seqs 1` on cards this small.
   `flux-3-image-klein` in nvfp4), which no 6 GiB card can hold. Nothing below that has been measured.
 - **Multi-stage audio models** need per-stage budgets. Qwen3-TTS-0.6B, for example, only starts on
   6 GiB when both stages are pinned explicitly, because the default single value cannot be shared
-  across stages:
+  across stages (the recipe's recorded 8 GiB minimum assumes the default single-value budget; the
+  pinned overrides below bring it to 6 GiB):
 
   ```bash
   vllm-omni serve Qwen/Qwen3-TTS-12Hz-0.6B-Base --omni --port 8124 \
@@ -101,13 +102,12 @@ together, and prefer `--max-num-seqs 1` on cards this small.
   Its 1.7B sibling does not fit at any setting tried on 6 GiB: weights alone take 4.11 GiB and the
   remaining memory is below the KV cache floor.
 - **Apple Silicon and CPU** are not serving targets yet: MPS has no platform plugin, and the CPU
-  platform only exists as a fallback for argument parsing. No tier in the ladder is reachable from
-  either.
+  platform only exists as a fallback for argument parsing. No recipe's recorded minimum is
+  reachable from either.
 
 ## Reporting your own numbers
 
 The numbers above are measurements, not recipe bounds. If you measure a model on a small card, record
 it by adding `vram_minimum_gb` to its variant in `recipes/models/<vendor>/<model>.yaml`, and say what
-the machine was so the next reader can tell whether it applies to them. The TTS numbers on this page
-are the ones recorded in the MOSS-TTS-Nano recipe; the speech-to-text numbers were measured for this
-page only and are not yet a recipe.
+the machine was so the next reader can tell whether it applies to them. The TTS and speech-to-text
+numbers on this page were measured for this page and are not yet recorded in an in-tree recipe.
