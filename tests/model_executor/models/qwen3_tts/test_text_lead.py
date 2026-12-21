@@ -46,7 +46,7 @@ def test_a_missing_text_lead_is_the_stock_layout():
     ("info", "message"),
     [
         ({"non_streaming_mode": [False]}, None),
-        ({}, "non_streaming_mode=false"),  # CustomVoice defaults to the non-streaming prompt
+        ({}, None),  # CustomVoice defaults to the streaming prompt
         ({"non_streaming_mode": [True]}, "non_streaming_mode=false"),
         ({"task_type": ["Base"], "non_streaming_mode": [False]}, "only valid for CustomVoice"),
         ({"task_type": ["VoiceDesign"], "non_streaming_mode": [False]}, "only valid for CustomVoice"),

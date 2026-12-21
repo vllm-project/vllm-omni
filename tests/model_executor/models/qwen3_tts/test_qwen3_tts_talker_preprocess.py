@@ -718,15 +718,28 @@ def test_base_voice_clone_normalizes_ref_audio_once_for_ref_code_and_speaker():
 
     normalize_calls = []
     ref_audio = np.arange(1024, dtype=np.float32)
-    builder.normalize_ref_audio = lambda raw: normalize_calls.append(raw) or (ref_audio, 16000)
+
+    def _normalize_ref_audio(raw):
+        normalize_calls.append(raw)
+        return ref_audio, 16000
+
+    builder.normalize_ref_audio = _normalize_ref_audio
 
     ref_audio_ids = []
-    builder._encode_ref_audio_batch_fn = lambda wavs, sr, *, device: (
-        [ref_audio_ids.append(id(w)) or torch.ones((2, 2), dtype=torch.long) for w in wavs]
-    )
-    builder.extract_speaker_embedding = lambda wav, _sr: (
-        ref_audio_ids.append(id(wav)) or torch.ones(4, dtype=torch.bfloat16)
-    )
+
+    def _encode_ref_audio_batch(wavs, sr, *, device):
+        out = []
+        for w in wavs:
+            ref_audio_ids.append(id(w))
+            out.append(torch.ones((2, 2), dtype=torch.long))
+        return out
+
+    def _extract_speaker_embedding(wav, _sr):
+        ref_audio_ids.append(id(wav))
+        return torch.ones(4, dtype=torch.bfloat16)
+
+    builder._encode_ref_audio_batch_fn = _encode_ref_audio_batch
+    builder.extract_speaker_embedding = _extract_speaker_embedding
 
     _prompt, _trailing, ref_code_len, ref_code = builder.build_prompt_embeds(
         task_type="Base",
@@ -777,13 +790,12 @@ def test_base_voice_clone_batch_preprocess_encodes_ref_code_by_sample_rate():
     wav1 = np.arange(2048, dtype=np.float32)
     wav2 = np.arange(3072, dtype=np.float32)
     normalize_calls = []
-    builder.normalize_ref_audio = lambda raw: (
+
+    def _normalize_batch_ref_audio(raw):
         normalize_calls.append(raw)
-        or (
-            wav1 if raw == "a.wav" else wav2,
-            16000,
-        )
-    )
+        return (wav1 if raw == "a.wav" else wav2, 16000)
+
+    builder.normalize_ref_audio = _normalize_batch_ref_audio
 
     encode_calls = []
 
@@ -980,9 +992,12 @@ def test_base_voice_clone_uses_batched_ref_code_without_serial_encode():
         AssertionError("serial encode not expected")
     )
     speaker_wav_ids = []
-    builder.extract_speaker_embedding = lambda wav, _sr: (
-        speaker_wav_ids.append(id(wav)) or torch.ones(4, dtype=torch.bfloat16)
-    )
+
+    def _extract_cached_speaker_embedding(wav, _sr):
+        speaker_wav_ids.append(id(wav))
+        return torch.ones(4, dtype=torch.bfloat16)
+
+    builder.extract_speaker_embedding = _extract_cached_speaker_embedding
 
     _prompt, _trailing, ref_code_len, out_ref_code = builder.build_prompt_embeds(
         task_type="Base",
@@ -1131,9 +1146,15 @@ def test_evicted_ref_audio_cache_key_with_payload_recomputes_artifacts():
     ref_audio = np.arange(1024, dtype=np.float32)
     builder.normalize_ref_audio = lambda _raw: (ref_audio, 16000)
     encoded = []
-    builder._encode_ref_audio_batch_fn = lambda wavs, _sr, *, device: [
-        encoded.append(len(w)) or torch.ones((2, 2), dtype=torch.long) for w in wavs
-    ]
+
+    def _encode_evicted_ref_audio_batch(wavs, _sr, *, device):
+        out = []
+        for w in wavs:
+            encoded.append(len(w))
+            out.append(torch.ones((2, 2), dtype=torch.long))
+        return out
+
+    builder._encode_ref_audio_batch_fn = _encode_evicted_ref_audio_batch
     builder.extract_speaker_embedding = lambda _wav, _sr: torch.ones(4, dtype=torch.bfloat16)
 
     stale = {"ref_code": torch.zeros((3, 2), dtype=torch.long), "ref_spk_embedding": torch.zeros(4)}
@@ -1177,3 +1198,78 @@ def test_serving_ref_audio_wire_form_survives_engine_ipc_and_normalizes():
     assert out_sr == 24000
     assert out_wav.dtype == np.float32
     assert np.array_equal(out_wav, wav)
+
+
+@pytest.mark.parametrize("task_type", ["CustomVoice", "VoiceDesign"])
+@pytest.mark.parametrize("instruct", ["", "Warm and cheerful tone"])
+@pytest.mark.parametrize("language", ["Auto", "Chinese"])
+@pytest.mark.parametrize("non_streaming_mode", [None, False, True])
+def test_build_prompt_embeds_length_matches_estimator_for_cv_and_vd(
+    task_type: str,
+    instruct: str,
+    language: str,
+    non_streaming_mode: bool | None,
+):
+    builder = _make_minimal_builder()
+    builder._talker_config = SimpleNamespace(
+        codec_nothink_id=10,
+        codec_think_bos_id=11,
+        codec_think_eos_id=12,
+        codec_think_id=13,
+        codec_language_id={"chinese": 20, "english": 21, "sichuan_dialect": 22},
+        codec_pad_id=7,
+        codec_bos_id=8,
+        num_code_groups=2,
+        spk_id={"vivian": 30, "eric": 31},
+        spk_is_dialect={"eric": "sichuan_dialect"},
+        hidden_size=4,
+    )
+    device_param = torch.nn.Parameter(torch.empty(0))
+    builder._text_embedding = _stub_text_embedding(device_param)
+    builder._text_projection = lambda embeds: embeds
+    builder._speaker_embed_cache = {}
+    builder._custom_voice_prompt_cache = {}
+    builder._batched_text_embeds = {}
+
+    def fake_tokenize(s: str) -> list[int]:
+        if "<|im_start|>assistant\n" in s:
+            return list(range(12))
+        return list(range(len(s.split()) + 6))
+
+    class FakeTokenizer:
+        def __call__(self, s: str, **_kwargs):
+            ids = fake_tokenize(s)
+            return {"input_ids": torch.tensor([ids], dtype=torch.long)}
+
+    builder._text_tokenizer = FakeTokenizer()
+
+    info: dict[str, Any] = {
+        "text": ["hello world"],
+        "task_type": [task_type],
+        "language": [language],
+        "instruct": [instruct],
+    }
+    if task_type == "CustomVoice":
+        info["speaker"] = ["Eric" if language == "Chinese" else "Vivian"]
+    if non_streaming_mode is not None:
+        info["non_streaming_mode"] = [non_streaming_mode]
+
+    est = Qwen3TTSPromptEmbedsBuilder.estimate_prompt_len_from_additional_information(
+        additional_information=info,
+        task_type=task_type,
+        tokenize_prompt=fake_tokenize,
+        codec_language_id=builder._talker_config.codec_language_id,
+        spk_is_dialect=builder._talker_config.spk_is_dialect,
+    )
+    prompt, trailing, ref_len, ref_code = builder.build_prompt_embeds(
+        task_type=task_type,
+        info_dict=dict(info),
+    )
+
+    assert ref_len is None and ref_code is None
+    assert prompt.shape[0] == est
+    if non_streaming_mode is True:
+        assert trailing.shape[0] == 1
+    else:
+        # 12 assistant tokens - 3 role - 5 suffix = 4 text tokens -> 3 trailing + 1 eos
+        assert trailing.shape[0] == 4
