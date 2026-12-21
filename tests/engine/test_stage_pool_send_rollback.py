@@ -196,9 +196,10 @@ async def test_update_displaced_by_new_replica_address(rejected):
 
 
 @pytest.mark.parametrize("operation", ["append", "update", "pinned"])
-async def test_replaced_client_cannot_continue_an_admitted_request(operation):
+async def test_replaced_client_cannot_continue_an_admitted_request(operation, monkeypatch):
     original, replacement = turn.FakeStageClient(), turn.FakeStageClient()
-    replacement.append_text_async = AsyncMock()
+    append_text = AsyncMock()
+    monkeypatch.setattr(replacement, "append_text_async", append_text, raising=False)
     processor = EntryProcessor()
     pool = StagePool(0, original, output_processor=processor)
     state = _state()
@@ -214,7 +215,7 @@ async def test_replaced_client_cannot_continue_an_admitted_request(operation):
     assert pool.get_bound_replica_id(REQUEST_ID) is None
     assert not processor.request_states
     assert not replacement.add_request_calls and not replacement.abort_calls
-    replacement.append_text_async.assert_not_awaited()
+    append_text.assert_not_awaited()
 
 
 @pytest.mark.parametrize("when", ["before", "during"])

@@ -32,7 +32,7 @@ class ReadSignallingStageClient(turn.FakeStageClient):
         super().__init__(**kwargs)
         self.read_events: dict[int, threading.Event] = {}
 
-    def push_diffusion_output(self, output) -> threading.Event:
+    def push_and_track(self, output) -> threading.Event:
         read = self.read_events[id(output)] = threading.Event()
         super().push_diffusion_output(output)
         return read
@@ -88,10 +88,10 @@ async def test_stale_diffusion_output_is_dropped_after_same_id_reuse(monkeypatch
         await turn._wait_for(lambda: len(dit.add_request_calls) == 2)
         old = orchestrator.request_states[REQUEST_ID]
 
-        dit.push_diffusion_output(turn.OmniRequestOutput(request_id=BLOCKER_ID, finished=True, images=["blocker"]))
+        dit.push_and_track(turn.OmniRequestOutput(request_id=BLOCKER_ID, finished=True, images=["blocker"]))
         await _wait_event(dispatcher_busy)
         stale = turn.OmniRequestOutput(request_id=REQUEST_ID, finished=True, images=["stale"])
-        await _wait_event(dit.push_diffusion_output(stale))
+        await _wait_event(dit.push_and_track(stale))
 
         await turn._enqueue_abort_request(fixture, [REQUEST_ID])
         await _add(fixture, REQUEST_ID)
@@ -101,7 +101,7 @@ async def test_stale_diffusion_output_is_dropped_after_same_id_reuse(monkeypatch
         assert replacement is not old
 
         fresh = turn.OmniRequestOutput(request_id=REQUEST_ID, finished=True, images=["fresh"])
-        await _wait_event(dit.push_diffusion_output(fresh))
+        await _wait_event(dit.push_and_track(fresh))
         release.set()
 
         blocker_output = await turn._get_output_message(fixture)
