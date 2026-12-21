@@ -243,6 +243,7 @@ class InputClockUnit:
     # Pipeline view, kept after the unit was settled so its late output stays its own.
     upstream_segment_finished: bool = False
     final_segment_finished: bool = False
+    reserved_input_us: int | Fraction = 0
 
     @property
     def index(self) -> int:
@@ -553,6 +554,13 @@ class InputClock:
             return True
         return turn is not None and turn in self._settled_turns
 
+    def _assign_ordinal(self, unit: InputClockUnit, ordinal: int) -> None:
+        unit.ordinal = ordinal
+        if unit.reserved_input_us:
+            unit.input_us += unit.reserved_input_us
+            if unit.seq <= self._units_completed:
+                self._unit_end += unit.reserved_input_us
+
     def unit_submitted(self, unit: InputClockUnit) -> None:
         """Stage 0 accepted the unit's submission: it takes the next ordinal of its epoch.
 
@@ -565,7 +573,7 @@ class InputClock:
             return
         ordinal = self._accepted.get(unit.epoch, 0) + 1
         self._accepted[unit.epoch] = ordinal
-        unit.ordinal = ordinal
+        self._assign_ordinal(unit, ordinal)
         self._undecided[(unit.epoch, ordinal)] = unit
 
     def append_finished(self, unit: InputClockUnit) -> None:
@@ -849,7 +857,7 @@ class InputClock:
         for unit in self._in_submission:
             if unit.epoch == epoch and unit.ordinal is None:
                 self._in_submission.remove(unit)
-                unit.ordinal = ordinal
+                self._assign_ordinal(unit, ordinal)
                 self._accepted[epoch] = max(self._accepted.get(epoch, 0), ordinal)
                 return unit
         return None

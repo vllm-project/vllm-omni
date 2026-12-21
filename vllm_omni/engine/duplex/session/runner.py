@@ -2572,6 +2572,16 @@ class DuplexSessionRunner:
         clock_unit: InputClockUnit | None = None
         if clock is not None:
             inner_accepted = on_append_accepted
+            if prepare_pcm_reservation is not None:
+                reserve = prepare_pcm_reservation
+
+                def _reserve_tracked_pcm() -> PcmAppendReservation | None:
+                    reservation = reserve()
+                    if clock_unit is not None and reservation is not None:
+                        clock_unit.reserved_input_us = self._unit_input_us(payload, reservation, None)
+                    return reservation
+
+                prepare_pcm_reservation = _reserve_tracked_pcm
 
             def _accepted_by_runtime(submit_time: float) -> None:
                 if clock_unit is not None:
