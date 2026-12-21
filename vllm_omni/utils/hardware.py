@@ -160,8 +160,13 @@ def _from_torch() -> list[Device]:
 
     if torch.cuda.is_available():
         kind = "rocm" if getattr(torch.version, "hip", None) else "cuda"
+        count = (
+            torch.accelerator.device_count()
+            if hasattr(torch, "accelerator")
+            else torch.cuda.device_count()  # noqa: TID251 - fallback for PyTorch < 2.7
+        )
         devices = []
-        for index in range(torch.cuda.device_count()):
+        for index in range(count):
             properties = torch.cuda.get_device_properties(index)
             devices.append(Device(kind=kind, name=properties.name, total_mib=properties.total_memory // (1024 * 1024)))
         return devices

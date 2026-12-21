@@ -2,7 +2,7 @@ meta:
   title: "MOSS-TTS-Nano"
   slug: "moss-tts-nano"
   provider: "OpenMOSS"
-  description: "OpenMOSS's 0.1B voice-cloning TTS — a single-stage autoregressive LM paired with the MOSS-Audio-Tokenizer-Nano codec, served via vLLM-Omni through the OpenAI /v1/audio/speech API (48 kHz mono). Small enough for a 6 GiB laptop GPU."
+  description: "OpenMOSS's 0.1B voice-cloning TTS — a single-stage autoregressive LM paired with the MOSS-Audio-Tokenizer-Nano codec, served via vLLM-Omni through the OpenAI /v1/audio/speech API (48 kHz mono). Targets 6 GiB laptop-class GPUs."
   date_added: 2026-11-23
   date_updated: 2026-11-23
   tasks:
@@ -51,7 +51,7 @@ variants:
   default:
     precision: bf16
     vram_minimum_gb: 6
-    description: "MOSS-TTS-Nano 0.1B (bf16), single stage — verified on 1x RTX 3060 Laptop 6 GiB with the stock deploy config: 0.73 GiB peak device memory, ~60 s startup, RTF ~3 on that laptop"
+    description: "MOSS-TTS-Nano 0.1B (bf16), single stage — 6 GiB is a conservative planning target, not a measured peak; this recipe does not include a measured memory, startup, or RTF record"
 
 compatible_strategies: []
 
@@ -61,7 +61,7 @@ strategy_overrides: {}
 guide: |
   ## Overview
 
-  [MOSS-TTS-Nano](https://huggingface.co/OpenMOSS-Team/MOSS-TTS-Nano-100M) is the
+  [MOSS-TTS-Nano](https://huggingface.co/OpenMOSS-Team/MOSS-TTS-Nano) is the
   **0.1B** member of OpenMOSS's MOSS-TTS Family. It pairs a small autoregressive
   language model (`MossTTSNanoForCausalLM`) with the
   `OpenMOSS-Team/MOSS-Audio-Tokenizer-Nano` codec and serves through
@@ -69,16 +69,15 @@ guide: |
   **48 kHz mono**.
 
   Every request needs reference audio: the model clones the voice it is given
-  and has no preset speaker list, so `voice` and `ref_text` are ignored. The
-  Hub repository is published as `MOSS-TTS-Nano-100M`; the shorter
-  `MOSS-TTS-Nano` id redirects to it.
+  and has no preset speaker list, so `voice` and `ref_text` are ignored.
 
   ## Prerequisites
 
-  - **Hardware**: one CUDA GPU with at least 6 GiB. The variant above is
-    qualified on an RTX 3060 Laptop 6 GiB: 0.73 GiB peak device memory,
-    ~60 s cold start, and a real-time factor of ~3 (about 8 s of compute for
-    2.8 s of audio) on that laptop, dominated by generation rather than loading.
+  - **Hardware**: one CUDA GPU with at least 6 GiB. This 6 GiB threshold is a
+    conservative planning target for the 0.1B bf16 variant, not a measured
+    peak; this recipe does not ship a benchmark record. Measure peak device
+    memory, startup time, and real-time factor on your GPU with the stock
+    deploy config before relying on a tight-memory host.
   - **vLLM-Omni** targeting vLLM >= 0.28 (the NPU qualification used 0.28.0).
 
   ## Installation
@@ -134,5 +133,5 @@ guide: |
 
   ## References
 
-  - [Model card](https://huggingface.co/OpenMOSS-Team/MOSS-TTS-Nano-100M)
+  - [Model card](https://huggingface.co/OpenMOSS-Team/MOSS-TTS-Nano)
   - [MOSS-TTS Family](https://huggingface.co/OpenMOSS-Team/MOSS-TTS) · [GitHub](https://github.com/OpenMOSS/MOSS-TTS)
