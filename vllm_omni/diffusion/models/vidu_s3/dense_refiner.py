@@ -30,8 +30,8 @@ from .utils import (
     gather_heads,
     gather_sequence,
     heads_to_sequence,
-    is_gpu_collective_backend,
-    is_gpu_device,
+    is_accelerator_device,
+    is_compatible_collective_backend,
     resolve_gpu_device,
     sequence_counts,
     sequence_to_heads,
@@ -104,7 +104,7 @@ class ViduS3DenseRefiner(nn.Module):
         if dtype != torch.bfloat16 and not (isinstance(dtype, str) and dtype.lower() == "bf16"):
             raise ValueError("Refiner requires BF16 activations")
         self.device = resolve_gpu_device(device)
-        if self.device.type != "npu" and not is_gpu_device(self.device):
+        if not is_accelerator_device(self.device):
             raise ValueError("Refiner requires a GPU or Ascend NPU device")
         self.task, self.gemm_backend, self.dtype = task, gemm_backend, torch.bfloat16
         self.cp_group = cp_group
@@ -127,9 +127,8 @@ class ViduS3DenseRefiner(nn.Module):
             self.cp_group = cp_group = None
         else:
             backend = dist.get_backend(cp_group)
-            compatible = backend == "hccl" if self.device.type == "npu" else is_gpu_collective_backend(backend)
-            if not compatible:
-                raise ValueError("Refiner requires an HCCL CP group on NPU or NCCL/MCCL on GPU")
+            if not is_compatible_collective_backend(backend, self.device):
+                raise ValueError("Refiner requires a compatible accelerator CP collective backend")
         self.rope_interpolate_factor = config["rope_interpolate_factor"] if avatar else 1.0
         if not math.isfinite(self.rope_interpolate_factor) or self.rope_interpolate_factor <= 0:
             raise ValueError("rope_interpolate_factor must be positive and finite")

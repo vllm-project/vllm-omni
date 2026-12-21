@@ -739,10 +739,11 @@ def test_rope_accepts_musa_device_and_rejects_cpu():
 def test_int8_tile_follows_the_product_size_and_the_card(
     monkeypatch, is_cuda, capability, m, n, group_size, expected, expected_musa
 ):
+    from vllm_omni.diffusion.models.vidu_s3 import utils as vidu_utils
     from vllm_omni.diffusion.models.vidu_s3.kernels import gemm
 
     monkeypatch.setattr(
-        gemm,
+        vidu_utils,
         "current_omni_platform",
         SimpleNamespace(is_cuda=lambda: is_cuda, get_device_capability=lambda device_id=0: capability),
     )
@@ -1588,6 +1589,12 @@ def test_vidu_s3_lazy_loaders_propagate_diffusion_config(tmp_path, monkeypatch):
     pipe.variant = "mini"
     pipe.task = "avatar"
     pipe.device = torch.device("cpu")
+    pipe.stage_residency = "auto"
+    pipe.expert_int8_weights = False
+    pipe.fp8_linear = "off"
+    pipe.sm90_int8_kernel = False
+    pipe.avatar_cuda_graph = False
+    pipe.refiner_cuda_graph = False
     pipe.checkpoint = ViduS3Checkpoint.from_snapshot(tmp_path, "avatar-mini", backbone_precision="bf16", validate=False)
 
     seen: list[object] = []
@@ -2301,6 +2308,9 @@ def test_refiner_autotune_is_local_to_cuda_pro(tmp_path, monkeypatch, variant, c
     pipe.variant = variant
     pipe.task = "avatar"
     pipe.device = torch.device("cuda")
+    pipe.fp8_linear = "off"
+    pipe.sm90_int8_kernel = False
+    pipe.refiner_cuda_graph = False
     pipe.checkpoint = SimpleNamespace(refiner="ref", refiner_precision="int8")
     calls = []
 
@@ -2476,6 +2486,49 @@ def test_vidu_s3_fp8_linear_and_sm90_int8_config_validation(tmp_path, monkeypatc
     )
     with pytest.raises(ValueError, match="sm90_int8_kernel must be a boolean"):
         ViduS3Pipeline(od_config=bad_sm90_config)
+
+    from vllm_omni.diffusion.models.vidu_s3 import utils as vidu_utils
+    from vllm_omni.diffusion.models.vidu_s3.kernels import int8_sm90
+
+    def _build(**mc):
+        return ViduS3Pipeline(
+            od_config=OmniDiffusionConfig(
+                model=str(root),
+                dtype=torch.bfloat16,
+                enforce_eager=True,
+                model_config={"model_variant": "avatar-mini", **mc},
+            )
+        )
+
+    devices = (_DeviceDouble("cuda", 0), _DeviceDouble("musa", 0), _DeviceDouble("npu", 0), torch.device("cpu"))
+    assert [vidu_utils.is_accelerator_device(d) for d in devices] == [True, True, True, False]
+    monkeypatch.setattr(vidu_utils, "current_omni_platform", _FakePlatform(cuda=True))
+    assert vidu_utils.is_nvidia_cuda_device(_DeviceDouble("cuda", 0)) is True
+    assert not vidu_utils.is_nvidia_cuda_device(torch.device("cpu"))
+    assert not vidu_utils.is_nvidia_cuda_device(_DeviceDouble("npu", 0))
+    monkeypatch.setattr(vidu_utils, "current_omni_platform", _FakePlatform(rocm=True))
+    assert not vidu_utils.is_nvidia_cuda_device(_DeviceDouble("cuda", 0))
+
+    for cap, want_fp8, want_sm90 in (((8, 0), False, False), ((8, 9), True, False), ((9, 0), True, True)):
+        monkeypatch.setattr(
+            vidu_utils,
+            "current_omni_platform",
+            SimpleNamespace(is_cuda=lambda: True, get_device_capability=lambda i=0, c=cap: c),
+        )
+        assert int8_sm90.fp8_linear_supported(_DeviceDouble("cuda", 0)) is want_fp8
+        assert int8_sm90.sm90_int8_supported(_DeviceDouble("cuda", 0)) is want_sm90
+
+    with pytest.raises(ValueError, match="SM90"):
+        _build(sm90_int8_kernel=True)
+    monkeypatch.setattr(int8_sm90, "sm90_int8_supported", lambda device: True)
+    monkeypatch.setattr(int8_sm90, "fp8_linear_supported", lambda device: True)
+    with pytest.raises(ValueError, match="INT8 stage"):
+        _build(backbone_precision="bf16", refiner_precision="bf16", sm90_int8_kernel=True)
+    with pytest.raises(ValueError, match="INT8 stage"):
+        _build(fp8_linear="all", sm90_int8_kernel=True)
+    assert _build(fp8_linear="refiner", sm90_int8_kernel=True).sm90_int8_kernel is True
+    with pytest.raises(ValueError, match="stage_residency"):
+        _build(stage_residency="typo")
 
     default_pipe = ViduS3Pipeline(
         od_config=OmniDiffusionConfig(

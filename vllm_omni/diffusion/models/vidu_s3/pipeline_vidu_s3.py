@@ -325,6 +325,13 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
     # Empty: all weights loaded lazily; loader skips the strict check.
     weights_sources: ClassVar[list] = []
 
+    def _validate_cuda_graph_residency(self) -> None:
+        if self.stage_residency != "cpu_offload":
+            return
+        for option in ("avatar_cuda_graph", "refiner_cuda_graph"):
+            if getattr(self, option):
+                raise ValueError(f"model_config.{option} cannot be combined with stage_residency='cpu_offload'")
+
     def __init__(self, *, od_config: OmniDiffusionConfig, prefix: str = "") -> None:
         del prefix
         super().__init__()
@@ -394,24 +401,20 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         if od_config.step_execution and (type(self.ar_grid_tokens) is not int or self.ar_grid_tokens <= 0):
             raise ValueError("ar_diffusion_max_grid_tokens must be a positive integer")
         self.stage_residency = cfg.get("stage_residency", "auto")
-        if od_config.step_execution and self.stage_residency not in ("auto", "resident", "cpu_offload"):
-            raise ValueError("Vidu S3 realtime stage_residency must be auto, resident or cpu_offload")
+        if self.stage_residency not in ("auto", "resident", "cpu_offload"):
+            raise ValueError("Vidu S3 stage_residency must be auto, resident or cpu_offload")
         self.avatar_cuda_graph = cfg.get("avatar_cuda_graph", False)
         if type(self.avatar_cuda_graph) is not bool:
             raise ValueError("model_config.avatar_cuda_graph must be a boolean")
-        if self.avatar_cuda_graph:
-            if self.variant != "mini" or self.task != "avatar":
-                raise ValueError("model_config.avatar_cuda_graph is only supported for avatar-mini")
-            if self.stage_residency == "cpu_offload":
-                raise ValueError("model_config.avatar_cuda_graph cannot be combined with stage_residency='cpu_offload'")
+        if self.avatar_cuda_graph and (self.variant != "mini" or self.task != "avatar"):
+            raise ValueError("model_config.avatar_cuda_graph is only supported for avatar-mini")
         self.expert_int8_weights = cfg.get("expert_int8_weights", True)
         if type(self.expert_int8_weights) is not bool:
             raise ValueError("model_config.expert_int8_weights must be a boolean")
         self.refiner_cuda_graph = cfg.get("refiner_cuda_graph", False)
         if type(self.refiner_cuda_graph) is not bool:
             raise ValueError("model_config.refiner_cuda_graph must be a boolean")
-        if self.refiner_cuda_graph and self.stage_residency == "cpu_offload":
-            raise ValueError("model_config.refiner_cuda_graph cannot be combined with stage_residency='cpu_offload'")
+        self._validate_cuda_graph_residency()
         self.fp8_linear = str(cfg.get("fp8_linear", "off"))
         if self.fp8_linear not in ("off", "refiner", "all"):
             raise ValueError(f"Vidu S3 fp8_linear must be 'off', 'refiner' or 'all', got {self.fp8_linear!r}")
@@ -433,6 +436,15 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         sm90_int8_kernel = cfg.get("sm90_int8_kernel", False)
         if not isinstance(sm90_int8_kernel, bool):
             raise ValueError("sm90_int8_kernel must be a boolean")
+        if sm90_int8_kernel:
+            from .kernels.int8_sm90 import sm90_int8_supported
+
+            if not sm90_int8_supported(self.device):
+                raise ValueError("Vidu S3 sm90_int8_kernel requires an NVIDIA SM90 CUDA GPU")
+            backbone_uses_int8 = self.checkpoint.backbone_precision == "int8" and self.fp8_linear != "all"
+            refiner_uses_int8 = self.checkpoint.refiner_precision == "int8" and self.fp8_linear == "off"
+            if not (backbone_uses_int8 or refiner_uses_int8):
+                raise ValueError("Vidu S3 sm90_int8_kernel=True requires an INT8 stage not overridden by fp8_linear")
         self.sm90_int8_kernel = sm90_int8_kernel
         enable_vae_fast_path = cfg.get(
             "enable_vae_fast_path",
@@ -653,10 +665,7 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
             group=group,
             device=self.device,
         )
-        enable_vae_fast_path = getattr(self, "enable_vae_fast_path", None)
-        if enable_vae_fast_path is None:
-            enable_vae_fast_path = _default_enable_vae_fast_path(self.variant, self.od_config)
-        if enable_vae_fast_path:
+        if self.enable_vae_fast_path:
             apply_vae_fast_paths(codec, self.od_config, platform=current_omni_platform)
         return codec
 
@@ -672,10 +681,10 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
                     tp_group=get_world_group().device_group,
                 )
             if (
-                getattr(self, "expert_int8_weights", False)
+                self.expert_int8_weights
                 and self.checkpoint.backbone_precision == "w4a8"
                 and current_omni_platform.is_cuda()
-                and getattr(self, "stage_residency", "auto") == "resident"
+                and self.stage_residency == "resident"
             ):
                 backbone.use_int8_expert_weights()
                 current_omni_platform.empty_cache()
@@ -684,8 +693,6 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
 
         sp_group = get_sp_group()
         cp_group = sp_group.device_group if sp_group.world_size > 1 else None
-        if getattr(self, "avatar_cuda_graph", False) and getattr(self, "stage_residency", "auto") == "cpu_offload":
-            raise ValueError("model_config.avatar_cuda_graph cannot be combined with stage_residency='cpu_offload'")
         with set_current_diffusion_config(self.od_config):
             backbone = ViduS3DenseBackbone(
                 path=self.checkpoint.backbone,
@@ -694,13 +701,12 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
                 task=self.task,
                 cp_group=cp_group,
             )
-        fp8_linear = getattr(self, "fp8_linear", "off")
-        if fp8_linear == "all":
+        if self.fp8_linear == "all":
             backbone.enable_fp8_linear()
             current_omni_platform.empty_cache()
-        elif getattr(self, "sm90_int8_kernel", False):
+        elif self.sm90_int8_kernel:
             backbone.enable_sm90_int8()
-        if getattr(self, "avatar_cuda_graph", False):
+        if self.avatar_cuda_graph:
             backbone.enable_avatar_graph()
         return backbone
 
@@ -718,19 +724,14 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
                 task=self.task,
                 cp_group=get_world_group().device_group,
             )
-        fp8_linear = getattr(self, "fp8_linear", "off")
-        if fp8_linear in ("refiner", "all"):
+        if self.fp8_linear in ("refiner", "all"):
             refiner.enable_fp8_linear()
             current_omni_platform.empty_cache()
-        elif getattr(self, "sm90_int8_kernel", False):
+        elif self.sm90_int8_kernel:
             refiner.enable_sm90_int8()
         elif self.variant == "pro" and current_omni_platform.is_cuda():
             refiner.enable_int8_autotune()
-        if getattr(self, "refiner_cuda_graph", False):
-            if getattr(self, "stage_residency", "auto") == "cpu_offload":
-                raise ValueError(
-                    "model_config.refiner_cuda_graph cannot be combined with stage_residency='cpu_offload'"
-                )
+        if self.refiner_cuda_graph:
             refiner.enable_refiner_graph()
         return refiner
 
@@ -743,12 +744,7 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
             if self.stage_residency == "auto":
                 _, total_bytes = current_omni_platform.get_device_memory(self.device)
                 self.stage_residency = "resident" if total_bytes >= 64 * 1024**3 else "cpu_offload"
-            if self.avatar_cuda_graph and self.stage_residency == "cpu_offload":
-                raise ValueError("model_config.avatar_cuda_graph cannot be combined with stage_residency='cpu_offload'")
-            if self.refiner_cuda_graph and self.stage_residency == "cpu_offload":
-                raise ValueError(
-                    "model_config.refiner_cuda_graph cannot be combined with stage_residency='cpu_offload'"
-                )
+            self._validate_cuda_graph_residency()
             self.vae = self.load_vae()
             self.backbone = self.load_backbone()
             if self.checkpoint.backbone_precision == "w4a8" and current_omni_platform.is_cuda():
@@ -798,7 +794,7 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         condition_bytes = 4 * layers * heads * head_size * static_tokens
         media_bytes = self.ar_grid_tokens * (2 * 1024**2 + 4 * 48 * ((MAX_REALTIME_FRAMES + 3) // 4))
         graph_kv_bytes = 0
-        if getattr(self, "avatar_cuda_graph", False):
+        if self.avatar_cuda_graph:
             static_kv_tokens = (limit + frames) * self.ar_grid_tokens + BODY_AUDIO + MAX_TEXT_TOKENS
             cond_kv_tokens = HEAD_AUDIO + segments * BODY_AUDIO + MAX_TEXT_TOKENS
             graph_kv_bytes = (
@@ -807,7 +803,7 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         elif avatar and self.variant == "mini" and self.device.type == "musa":
             static_kv_tokens = (limit + frames) * self.ar_grid_tokens + BODY_AUDIO + MAX_TEXT_TOKENS
             graph_kv_bytes = 4 * layers * heads * head_size * static_kv_tokens
-        refiner_graph_bytes = REFINER_GRAPH_POOL_BYTES if getattr(self, "refiner_cuda_graph", False) else 0
+        refiner_graph_bytes = REFINER_GRAPH_POOL_BYTES if self.refiner_cuda_graph else 0
         return ARDiffusionKVCacheSpec(
             num_layers=layers,
             num_kv_heads=heads,
