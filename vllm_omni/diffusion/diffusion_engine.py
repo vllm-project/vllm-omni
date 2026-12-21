@@ -109,7 +109,10 @@ def _skip_startup_warmup() -> bool:
     Opt-in via ``VLLM_OMNI_SKIP_STARTUP_WARMUP=1`` for deployments that follow
     the readiness endpoint with their own warmup request and prefer a shorter
     time-to-ready. Model outputs are unchanged; the first real request pays
-    the one-time compilation the dummy run would otherwise have paid.
+    the one-time compilation the dummy run would otherwise have paid, and
+    validation failures that would surface during the dummy run move to that
+    first request. Incompatible with ``diffusion_attention_config.strategy``,
+    whose warmup is performed by the dummy run.
     """
     return os.environ.get(_SKIP_STARTUP_WARMUP_ENV, "").strip().lower() in ("1", "true", "yes", "on")
 
@@ -1994,6 +1997,15 @@ class DiffusionEngine:
 
     def run_startup_warmup(self) -> None:
         if _skip_startup_warmup():
+            attention_config = getattr(self.od_config, "diffusion_attention_config", None)
+            if getattr(attention_config, "strategy", None) is not None:
+                message = (
+                    f"{_SKIP_STARTUP_WARMUP_ENV}=1 is incompatible with diffusion_attention_config.strategy: "
+                    "the startup dummy warmup run performs the attention-strategy warmup."
+                )
+                logger.error(message)
+                self.close()
+                raise ValueError(message)
             logger.info("Skipping the startup dummy warmup run (%s is set)", _SKIP_STARTUP_WARMUP_ENV)
         else:
             try:
