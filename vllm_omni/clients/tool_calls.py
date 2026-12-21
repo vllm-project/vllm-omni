@@ -274,7 +274,8 @@ class DuplexToolRunner:
             # A prior follow-up may already cover this result.
             if call_id not in self.pending_continuations:
                 return True
-            await self._ready.wait()
+            while not self._ready.is_set():
+                await self._ready.wait()
             if call_id in self._settled:
                 return False
             covered = set(self.pending_continuations)

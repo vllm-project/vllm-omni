@@ -722,4 +722,76 @@ async def test_unrelated_error_does_not_clear_awaiting_response():
         assert len(sent(sock, "response.create")) == 1
         assert runner._awaiting_response is True
         assert runner.pending_continuations == {"b"}
+        # Matching rejection afterward must still wake B (correlation ID intact).
+        task_b = runner._tasks["b"]
+        first = sent(sock, "response.create")[0]
+        runner.handle_event(
+            wrap_event(
+                {
+                    "type": "error",
+                    "error": {
+                        "event_id": first["event_id"],
+                        "code": "response_create_without_input",
+                        "message": "Incomplete batch",
+                    },
+                }
+            )
+        )
+        await asyncio.wait_for(task_b, timeout=1.0)
+        assert len(sent(sock, "response.create")) == 2
+        assert runner.pending_continuations == set()
+        sock.feed(SESSION_CLOSED)
+
+
+@pytest.mark.asyncio
+async def test_error_followed_by_response_created_does_not_send_during_active_turn():
+    sock = FakeSocket()
+    sock.feed(session_with("client_response_create"))
+    client, _ = make_client(sock)
+    gate = asyncio.Event()
+
+    async def lookup(args):
+        if args["city"] == "Tokyo":
+            await gate.wait()
+        return str(args["city"])
+
+    async with client:
+        runner = DuplexToolRunner(client, {"get_weather": lookup})
+        runner.handle_event(wrap_event(call_event("a", arguments='{"city":"Paris"}')))
+        runner.handle_event(wrap_event(call_event("b", arguments='{"city":"Tokyo"}')))
+        await settle()
+        first = sent(sock, "response.create")[0]
+
+        # Park B on _ready.wait() while A's response.create is still pending.
+        gate.set()
+        await settle()
+        assert len(sent(sock, "conversation.item.create")) == 2
+        assert len(sent(sock, "response.create")) == 1
+        assert runner.pending_continuations == {"b"}
+        task_b = runner._tasks["b"]
+
+        # Deliver A's rejection and another turn's response.created back-to-back without yielding.
+        runner.handle_event(
+            wrap_event(
+                {
+                    "type": "error",
+                    "error": {
+                        "event_id": first["event_id"],
+                        "code": "response_create_without_input",
+                        "message": "Incomplete batch",
+                    },
+                }
+            )
+        )
+        runner.handle_event(wrap_event({"type": "response.created", "response": {"id": "resp_other"}}))
+        await settle()
+        assert len(sent(sock, "response.create")) == 1
+        assert runner.pending_continuations == {"b"}
+
+        # Once the active response finishes, B should send the second response.create.
+        runner.handle_event(wrap_event({"type": "response.done", "response": {"id": "resp_other"}}))
+        await asyncio.wait_for(task_b, timeout=1.0)
+        assert len(sent(sock, "conversation.item.create")) == 2
+        assert len(sent(sock, "response.create")) == 2
+        assert runner.pending_continuations == set()
         sock.feed(SESSION_CLOSED)
