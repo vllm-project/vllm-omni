@@ -18,6 +18,7 @@ pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 def disable_vllm_fa_ring_path(monkeypatch):
     """Keep fallback-selection tests independent of the installed vLLM wheel."""
     monkeypatch.setattr(ring, "_can_use_vllm_flash_attn", lambda _device: False)
+    monkeypatch.setattr(ring, "IS_PPU", False)
 
 
 def test_source_build_fa3_is_hopper_only(monkeypatch):
@@ -28,6 +29,7 @@ def test_source_build_fa3_is_hopper_only(monkeypatch):
     try:
         with monkeypatch.context() as context:
             context.setitem(sys.modules, "flash_attn_interface", fake_interface)
+            context.setattr("vllm_omni.platforms._current_omni_platform", SimpleNamespace(is_ppu=lambda: False))
             reloaded = importlib.reload(ring_globals)
             assert reloaded.HAS_FA3
             assert reloaded.FA3_SUPPORTED_CUDA_MAJORS == frozenset({9})
