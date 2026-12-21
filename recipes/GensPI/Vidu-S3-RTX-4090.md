@@ -22,18 +22,17 @@ second RTX 4090 (`text_encoder_device="cuda:1"`).
 
 > **Compatibility notes observed on this stack**
 >
-> 1. **`text_encoder_device="cpu"` on vLLM `0.35.0`:**
->    `vllm_omni/diffusion/models/t5_encoder/t5_gemma_encoder.py` calls
+> 1. **`text_encoder_device="cpu"` on vLLM `0.35.0` (fixed in this branch):**
+>    `vllm_omni/diffusion/models/t5_encoder/t5_gemma_encoder.py` previously called
 >    `self.rotary_emb.forward_native(positions, q, k)` when `q.device.type == "cpu"`.
 >    In vLLM `0.35.0`, `RotaryEmbedding.forward_native()` dispatches to the
 >    CUDA-only `ir.ops.rotary_embedding` (`_C::rotary_embedding`), raising
 >    `NotImplementedError: Could not run '_C::rotary_embedding' with arguments from the 'CPU' backend.`
->    The pure-PyTorch reference implementation lives in
->    `RotaryEmbedding.forward_static(...)`. The `te=cpu` measurements below were
->    collected by routing CPU calls to `forward_static` through a non-invasive
->    `sitecustomize.py` hook (without modifying source files in this checkout).
->    Use `text_encoder_device="cuda:1"` on dual-GPU hosts to avoid both this
->    issue and CPU text-encoding latency.
+>    This branch routes CPU calls to `RotaryEmbedding.forward_static(...)`
+>    directly (`3dd0ad78`, verified with `test_t5_gemma_cpu_rope.py` and an
+>    unpatched `editing-mini` `te=cpu` run: `86.78 s`, GPU 0 peak `16,940 MiB`,
+>    `decode_ok=True`). On dual-GPU hosts, `text_encoder_device="cuda:1"` is
+>    still recommended for lower text-encoding latency.
 > 2. **cuDNN library search order (container images):**
 >    If `test_kernels.py` reports `CUDNN_STATUS_SUBLIBRARY_LOADING_FAILED`
 >    looking for `libcudnn_engines_runtime_compiled.so.9.24.0`, prepend
@@ -169,8 +168,10 @@ resident together, every request reloads each stage once (two VAE loads).
 | `avatar-mini` | `cpu`* | `0` | `768×1376`, 37f + 48 kHz AAC | `31.32 s` | `142.91` | `80.43` | `22,242 MiB` | `1 MiB` | `1.00×` |
 | `avatar-mini` | `cuda:1` | `0` | `768×1376`, 37f + 48 kHz AAC | `20.12 s` | `32.94` | `24.26` | `22,242 MiB` | `18,550 MiB` | `3.31×` |
 
-\* Measured with a non-invasive `forward_static` CPU RoPE workaround for the
-vLLM `0.35.0` issue noted above.
+\* Benchmark rows were measured with an equivalent `forward_static` CPU RoPE
+hook before commit `3dd0ad78` landed; `editing-mini` `te=cpu` was re-verified
+natively after `3dd0ad78` (`86.78 s`, GPU 0 peak `16,940 MiB`,
+`decode_ok=True`).
 † First-ever cold Triton compilation for `editing-mini` (`te=cuda:1`, initial
 unprofiled run) was `110.93 s`; subsequent runs reused the persistent Triton
 disk cache.
@@ -235,8 +236,8 @@ diffusion:
 
 ## Limitations
 
-- Single-GPU `text_encoder_device="cpu"` requires fixing the vLLM `0.35.0`
-  CPU RoPE dispatch in `t5_gemma_encoder.py` before it runs out of the box.
+- Single-GPU `text_encoder_device="cpu"` on vLLM `0.35.0` requires the CPU
+  RoPE fix (`3dd0ad78`) included on this branch.
 - Measurements cover short offline Mini clips (`37 frames`). Longer clips,
   realtime WebSocket streaming, Ulysses sequence parallelism, and Pro TP4 are
   outside the scope of this recipe.
