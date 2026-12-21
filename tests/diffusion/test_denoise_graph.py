@@ -94,7 +94,7 @@ def _affine(*, x: torch.Tensor, scale: float = 2.0) -> torch.Tensor:
 
 
 class _OwnerPipeline(torch.nn.Module):
-    diffusion_graph_owner_paths = ("_denoise_graph_runner", "decoder.tiles")
+    diffusion_graph_owner_paths: tuple[str, ...] = ("_denoise_graph_runner", "decoder.tiles")
 
     def __init__(self):
         super().__init__()
@@ -104,6 +104,165 @@ class _OwnerPipeline(torch.nn.Module):
 
     def step(self, *, x):
         return x + 1
+
+
+class _FrozenStepGraph(_CPUGraphedForward):
+    _pool: object | None
+    fail_capture = False
+
+    def _capture_graph(self, body):
+        if self.fail_capture:
+            raise RuntimeError("injected capture failure")
+        fn = self.module._fn
+        inputs = {}
+        with self.module.register_forward_pre_hook(lambda mod, args, kwargs: inputs.update(kwargs), with_kwargs=True):
+            output = body()
+        if self._pool is None:
+            self._pool = object()
+        return SimpleNamespace(replay=lambda: output.copy_(fn(**inputs))), output
+
+
+class _StepPipeline(_OwnerPipeline):
+    diffusion_graph_owner_paths = ("_denoise_graph_runner",)
+
+    def other(self, *, x):
+        return x + 10
+
+
+@pytest.fixture
+def step_pipeline(platform):
+    platform.graph_cls = _FrozenStepGraph
+    return _StepPipeline()
+
+
+def test_rebind_denoise_graph_fresh_pool_and_changed_inputs(step_pipeline):
+    pipeline, sibling = step_pipeline, _StepPipeline()
+    runner = pipeline._denoise_graph_runner
+    peer = sibling._denoise_graph_runner
+    peer(x=torch.tensor([3]))
+    peer_pool = peer._pool
+    revision = graph_mod.denoise_graph_revision(pipeline)
+    fences = []
+
+    def fence():
+        fences.append((runner.num_graphs, runner.pool_epoch))
+
+    def pair():
+        return [runner(x=torch.tensor([v])).item() for v in (3, 5)]
+
+    assert pair() == [4, 6]
+    start = runner._pool
+    same = graph_mod.rebind_denoise_graph(pipeline, expected=revision, replacement=pipeline.step, synchronize=fence)
+    assert same == revision
+    assert not fences and runner._pool is start
+    for epoch, (fn, values) in enumerate(((pipeline.other, [13, 15]), (pipeline.step, [4, 6])), 1):
+        previous = runner._pool
+        revision = graph_mod.rebind_denoise_graph(pipeline, expected=revision, replacement=fn, synchronize=fence)
+        assert (revision.pool_epoch, revision.binding) == (epoch, epoch)
+        assert runner._pool is None and runner.num_graphs == 0 and runner.captures == epoch
+        assert pair() == values
+        assert runner._pool is not None and runner._pool is not previous
+        assert peer(x=torch.tensor([5])).item() == 6
+        assert peer._pool is peer_pool and peer.captures == 1
+    assert fences == [(1, 0), (1, 1)]
+    assert (runner.captures, runner.replays, runner.eager_calls) == (3, 6, 0)
+    assert pipeline.step(x=torch.tensor([5])).item() == 6
+
+
+def test_rebind_denoise_graph_control_freezes_captured_method(step_pipeline):
+    runner = step_pipeline._denoise_graph_runner
+    assert runner(x=torch.tensor([3])).item() == 4
+    runner.module._fn = step_pipeline.other
+    x = torch.tensor([5])
+    assert runner.module(x=x).item() == 15
+    assert runner(x=x).item() == 6
+
+
+def test_rebind_denoise_graph_rearms_sync_probe(step_pipeline, monkeypatch):
+    pipeline = step_pipeline
+    runner = pipeline._denoise_graph_runner
+    runner(x=torch.tensor([3]))
+    monkeypatch.setattr(runner, "_sync_probe", True)
+    assert not runner._probe_pending
+    graph_mod.rebind_denoise_graph(
+        pipeline,
+        expected=graph_mod.denoise_graph_revision(pipeline),
+        replacement=pipeline.other,
+        synchronize=lambda: None,
+    )
+    assert runner._probe_pending and runner.captures == 1 and runner.num_graphs == 0
+
+
+def test_rebind_denoise_graph_requires_retired_pool(step_pipeline):
+    runner = step_pipeline._denoise_graph_runner
+    runner(x=torch.tensor([3]))
+    with pytest.raises(RuntimeError, match="retired"):
+        runner.module.rebind(runner, step_pipeline.other)
+    runner.clear()
+    with pytest.raises(RuntimeError, match="retired"):
+        runner.module.rebind(runner, step_pipeline.other)
+    assert runner.pool_epoch == 0
+    runner.release_captured_graphs()
+    runner.release_captured_graphs()
+    assert runner.pool_epoch == 1
+    assert runner.module._fn == step_pipeline.step
+
+
+@pytest.mark.parametrize("reason", ["foreign", "stale", "busy", "drift", "extra", "group", "capture"])
+def test_rebind_denoise_graph_rejects_before_retirement(step_pipeline, platform, reason):
+    pipeline, peer = step_pipeline, _StepPipeline()
+    runner = pipeline._denoise_graph_runner
+    runner(x=torch.tensor([3]))
+    pool = runner._pool
+    revision = graph_mod.denoise_graph_revision(pipeline)
+    replacement = pipeline.other
+    if reason == "foreign":
+        replacement = peer.other
+    elif reason == "stale":
+        revision = revision._replace(binding=revision.binding + 1)
+    elif reason == "extra":
+        pipeline.extra = peer._denoise_graph_runner
+    elif reason == "group":
+        runner.group = object()
+    elif reason == "capture":
+        platform.outer_capture = True
+
+    def fence():
+        if reason == "busy":
+            raise TimeoutError("worker still busy")
+        if reason == "drift":
+            pipeline._denoise_graph_runner = None
+            return
+        pytest.fail("invalid request reached fence")
+
+    with pytest.raises((ValueError, RuntimeError, TimeoutError)):
+        graph_mod.rebind_denoise_graph(pipeline, expected=revision, replacement=replacement, synchronize=fence)
+    assert runner.module._fn == pipeline.step and runner.num_graphs == 1
+    assert runner._pool is pool and runner.pool_epoch == 0
+
+
+def test_rebind_denoise_graph_rejects_stale_revision_without_capture(step_pipeline):
+    pipeline = step_pipeline
+    rev = graph_mod.denoise_graph_revision(pipeline)
+    new = graph_mod.rebind_denoise_graph(pipeline, expected=rev, replacement=pipeline.other, synchronize=lambda: None)
+    assert new.pool_epoch == rev.pool_epoch and new.binding == rev.binding + 1
+    with pytest.raises(RuntimeError, match="Stale"):
+        graph_mod.rebind_denoise_graph(pipeline, expected=rev, replacement=pipeline.step, synchronize=lambda: None)
+
+
+@pytest.mark.parametrize("failure", [False, True])
+def test_rebind_denoise_graph_never_enables_disabled_runner(step_pipeline, failure):
+    pipeline = step_pipeline
+    runner = pipeline._denoise_graph_runner
+    rev = graph_mod.denoise_graph_revision(pipeline)
+    if failure:
+        runner.fail_capture = True
+        assert runner(x=torch.tensor([3])).item() == 4 and runner.eager_calls == 1
+    else:
+        runner.disable("policy")
+    with pytest.raises(RuntimeError, match="disabled"):
+        graph_mod.rebind_denoise_graph(pipeline, expected=rev, replacement=pipeline.other, synchronize=lambda: None)
+    assert not runner.enabled and runner.module._fn == pipeline.step
 
 
 def test_graph_inventory_tracks_live_local_owners_without_retaining_them(platform):

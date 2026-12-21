@@ -481,6 +481,29 @@ that graphs can be rebuilt. The number of resident graphs is not evidence
 that a particular request replayed one. Do not infer cross-rank coverage from
 one worker's reply.
 
+### Rebinding one idle denoise step
+
+`denoise_graph_revision()` identifies the declared standard builder runner,
+its pool generation and the revision of the retained step. These values are
+local to one live worker. Clearing entries for LoRA keeps the pool generation;
+retiring the entries and pool advances it once. Even without a capture,
+changing the retained method advances the binding revision.
+
+`rebind_denoise_graph()` is an in-process operation for an exclusive caller
+that has stopped admission and drained requests. The caller supplies the
+worker's device fence and a prevalidated bound method on the same pipeline.
+The operation refuses ambiguous ownership, stale revisions, capture groups,
+outer capture and disabled runners. It rechecks the owner after the fence,
+retires the pool and changes only the retained step. Selecting the current
+method leaves the warm runner intact. An unchanged method is not a signal
+that its weights or nested callables can safely be changed.
+
+The returned revision is **not** evidence of capture or replay. Keep admission
+closed until a real request captures and a second request with different
+values reuses the intended entry. A disabled or failed runner cannot be
+re-enabled by this operation. It provides no service drain, distributed
+agreement, remote code installation or automatic recovery.
+
 ### Cancellation
 
 `abort()` places request IDs on an abort queue. The busy loop marks those

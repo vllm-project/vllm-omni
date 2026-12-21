@@ -31,7 +31,7 @@ from contextlib import contextmanager
 from inspect import getattr_static
 from itertools import count
 from types import BuiltinMethodType, FunctionType, MethodType
-from typing import Any, Literal, TypedDict, cast
+from typing import Any, Literal, NamedTuple, TypedDict, cast
 
 import torch
 import torch.nn as nn
@@ -59,9 +59,26 @@ class _StepForward(nn.Module):
     def __init__(self, fn: Callable[..., Any]) -> None:
         super().__init__()
         self._fn = fn
+        self.revision = 0
 
     def forward(self, **kwargs: Any) -> Any:
         return self._fn(**kwargs)
+
+    def rebind(self, runner: GraphedForward, fn: MethodType) -> None:
+        """Replace only this adapter's saved method after full retirement."""
+        if runner.module is not self or type(self._fn) is not MethodType or fn.__self__ is not self._fn.__self__:
+            raise ValueError("Expected a method on the original pipeline")
+        runner.arm_fresh_capture()
+        self._fn = fn
+        self.revision += 1
+
+
+class DenoiseGraphRevision(NamedTuple):
+    """Worker-local identity of a retained step and its graph resource generation."""
+
+    owner_id: int
+    pool_epoch: int
+    binding: int
 
 
 _OWNER_IDS = WeakIdKeyDictionary()
@@ -158,6 +175,54 @@ def inspect_diffusion_graph_state(pipeline: nn.Module, *, rank: int) -> Diffusio
         unresolved=sorted(unresolved),
         has_release_hook=callable(release),
     )
+
+
+def _denoise_binding(pipeline: nn.Module) -> tuple[GraphedForward, _StepForward, DenoiseGraphRevision]:
+    state = inspect_diffusion_graph_state(pipeline, rank=0)
+    if state["coverage"] != "declared" or state["idle"] or len(state["owners"]) != 1:
+        raise ValueError("Expected one declared, live denoise graph owner")
+    (owner,) = state["owners"]
+    if owner["path"] != "_denoise_graph_runner":
+        raise ValueError("Unsupported denoise graph slot")
+    runner: GraphedForward = vars(pipeline)[owner["path"]]
+    step = runner.module
+    if runner not in _RUNNERS or runner.group is not None or type(step) is not _StepForward:
+        raise ValueError("Expected a single-rank builder-owned denoise graph")
+    if type(step._fn) is not MethodType or step._fn.__self__ is not pipeline:
+        raise ValueError("Expected a local pipeline method")
+    if not runner.enabled or current_omni_platform.is_graph_capturing():
+        raise RuntimeError("Cannot rebind a disabled runner or during graph capture")
+    return runner, step, DenoiseGraphRevision(owner["owner_id"], runner.pool_epoch, step.revision)
+
+
+def denoise_graph_revision(pipeline: nn.Module) -> DenoiseGraphRevision:
+    """Read the current generation for a single-rank, standard denoise step."""
+    return _denoise_binding(pipeline)[2]
+
+
+def rebind_denoise_graph(
+    pipeline: nn.Module,
+    *,
+    expected: DenoiseGraphRevision,
+    replacement: MethodType,
+    synchronize: Callable[[], None],
+) -> DenoiseGraphRevision:
+    """Rebind under the coordinator's exclusive, drained worker gate. This does not run a request."""
+    runner, step, revision = _denoise_binding(pipeline)
+    if revision != expected:
+        raise RuntimeError("Stale denoise graph revision")
+    if type(replacement) is not MethodType or replacement.__self__ is not pipeline:
+        raise ValueError("Expected a replacement method on the same pipeline")
+    previous = step._fn
+    if replacement.__func__ is cast(MethodType, previous).__func__:
+        return revision
+    synchronize()
+    active, adapter, current = _denoise_binding(pipeline)
+    if active is not runner or adapter is not step or current != revision or step._fn is not previous:
+        raise RuntimeError("Denoise graph changed during synchronization")
+    runner.release_captured_graphs()
+    step.rebind(runner, replacement)
+    return DenoiseGraphRevision(revision.owner_id, runner.pool_epoch, step.revision)
 
 
 def invalidate_denoise_graphs(reason: str) -> None:

@@ -196,6 +196,7 @@ class GraphedForward:
         self.enabled = bool(enabled) and self._graphs_supported()
         self._entries: OrderedDict[Any, _Entry] = OrderedDict()
         self._pool: Any = None
+        self.pool_epoch = 0
         self._probe_pending = self._sync_probe
         self._pinned_overflow_warned = False
         self.captures = 0
@@ -261,8 +262,16 @@ class GraphedForward:
 
     def release_captured_graphs(self) -> None:
         """Drop this idle runner's graphs and pool handle without re-enabling capture."""
+        if self._entries or self._pool is not None:
+            self.pool_epoch += 1
         self.clear()
         self._pool = None
+
+    def arm_fresh_capture(self) -> None:
+        """Recheck a new binding on its next call, never overriding a disabled runner."""
+        if not self.enabled or self._entries or self._pool is not None:
+            raise RuntimeError("Fresh capture requires an enabled, retired runner")
+        self._probe_pending = self._sync_probe
 
     def disable(self, reason: str) -> None:
         if self.enabled:
