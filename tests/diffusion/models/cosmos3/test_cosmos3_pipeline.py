@@ -3461,24 +3461,33 @@ def test_diffuse_cfg_text_with_padded_masks(
 
 
 @pytest.mark.parametrize(
-    ("modality", "frames", "interval", "lengths"),
+    ("modality", "frames", "interval", "lengths", "rope_counts"),
     [
-        ("image", 1, (0, 1000), [3, 2, 3, 2]),
-        ("video", 5, (0, 1000), [3, 2, 3, 2]),
-        ("image", 1, (1.25, 1.75), [3, 3]),
-        ("image", 1, (1, 1), [3, 3, 2]),
+        ("image", 1, (0, 1000), [3, 2, 3, 2], [2, 2, 2, 2]),
+        ("video", 5, (0, 1000), [3, 2, 3, 2], [2, 2, 2, 2]),
+        ("image", 1, (1.25, 1.75), [3, 3], [1, 1]),
+        ("image", 1, (1, 1), [3, 3, 2], [1, 2, 2]),
     ],
     ids=["image", "video", "between-steps", "last-step-only"],
 )
 def test_forward_prepares_cfg_text_only_on_npu(
-    make_cosmos3_pipeline, tiny_real_cosmos3_transformer, mocker, modality, frames, interval, lengths
+    make_cosmos3_pipeline, tiny_real_cosmos3_transformer, mocker, modality, frames, interval, lengths, rope_counts
 ) -> None:
     pipeline = make_cosmos3_pipeline()
     pipeline.transformer = tiny_real_cosmos3_transformer
     pos, neg = torch.tensor([[1, 2, 3]]), torch.tensor([[4, 5]])
     prompts = pos, torch.ones_like(pos), neg, torch.ones_like(neg)
     mocker.patch.object(pipeline, "_format_and_tokenize_prompts", return_value=prompts)
-    prepare = mocker.spy(pipeline.transformer, "_prepare_gen_request")
+    prepare = pipeline.transformer._prepare_gen_request
+    rope = mocker.spy(pipeline.transformer, "_compute_rope_freqs")
+    branches, counts = [], []
+
+    def observe_request(*args, **kwargs):
+        branches.append(kwargs.get("prepared_text"))
+        counts.append(rope.call_count)
+        return prepare(*args, **kwargs)
+
+    mocker.patch.object(pipeline.transformer, "_prepare_gen_request", observe_request)
     decode = mocker.spy(pipeline, "_decode_latents")
 
     params = make_sampling_params(
@@ -3493,9 +3502,10 @@ def test_forward_prepares_cfg_text_only_on_npu(
     prompt = {"prompt": "A robot", "modalities": [modality]}
     pipeline.forward(make_request_batch(prompt, params))
     expected = decode.call_args.args[0]
-    assert prepare.call_count == len(lengths)
-    assert all(call.kwargs.get("prepared_text") is None for call in prepare.call_args_list)
-    prepare.reset_mock()
+    assert branches == [None] * len(lengths)
+    branches.clear()
+    counts.clear()
+    rope.reset_mock()
 
     prepare_latents, diffuse = pipeline._prepare_latents, pipeline.diffuse
 
@@ -3505,11 +3515,10 @@ def test_forward_prepares_cfg_text_only_on_npu(
 
     mocker.patch.object(pipeline, "_prepare_latents", npu_latents)
     mocker.patch.object(pipeline, "diffuse", lambda *, latents, **kw: diffuse(latents=latents.cpu(), **kw))
-    rope = mocker.spy(pipeline.transformer, "_compute_rope_freqs")
     pipeline.forward(make_request_batch(prompt, params))
     assert decode.call_count == 2
     actual = decode.call_args.args[0]
-    branches = [call.kwargs["prepared_text"] for call in prepare.call_args_list]
+    assert counts == rope_counts
     assert [branch.length for branch in branches] == lengths
     assert [call.kwargs["prepared_length"] for call in rope.call_args_list] == list(dict.fromkeys(lengths))
     assert len({id(branch) for branch in branches}) == rope.call_count
