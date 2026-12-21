@@ -59,5 +59,10 @@ def test_bench_startup_omni(tmp_path):
     assert startup_time > 0
     # Since we only run once with cold to keep the test lighter, we only have cold metrics here
     actual_keys = list(results.keys())
-    expected_keys = ["avg_cold_startup_time", "cold_startup_times", "cold_startup_percentiles"]
+    expected_keys = [
+        "avg_cold_startup_time",
+        "cold_startup_times",
+        "cold_startup_percentiles",
+        "cold_startup_timing",
+    ]
     assert actual_keys == expected_keys

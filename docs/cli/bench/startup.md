@@ -12,4 +12,6 @@ If `--model` is not a local path, an untimed eager initialization runs first so 
 
 Each iteration constructs the pipeline in a new process and times the initialization for creating the `Omni` instance given the pre-downloaded model. Cold iterations reuse vLLM's helpers to run each iteration with a fresh Inductor & vLLM cache.
 
-Note that Omni currently reports only total startup time, not the compilation metrics that vLLM reports. Contributions for more granular metrics are welcome.
+The measured `total_startup_time` remains the end-to-end benchmark metric. The benchmark also records the upstream vLLM #74339 worker-local timing breakdown and writes its per-iteration summary to `--output-json` as `cold_startup_timing` and `warm_startup_timing`. These diagnostics are not summed or maxed to reconstruct the end-to-end time.
+
+Raw per-worker reports are written under a temporary directory by default. Set `VLLM_STARTUP_TIMING_DIR` to retain them; each iteration is isolated below that root, followed by `stage-*`, `replica-*`, and `launch-*` directories. The stage launch path passes these identities to workers without mutating a shared frontend environment while stages are starting.
