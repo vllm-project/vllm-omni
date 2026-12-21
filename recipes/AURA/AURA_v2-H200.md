@@ -120,7 +120,12 @@ vllm serve aurateam/AURA_2 --omni --trust-remote-code \
   --host 0.0.0.0 --port 8091
 ```
 
-For local checkpoints, copy the deploy file and edit each stage's `model`.
+For local checkpoints, copy the one- or two-GPU base profile and set each
+stage's `model` to its local checkpoint path. For DFlash, copy
+`aura_omni_v2_2gpu_dflash.yaml` alongside `aura_omni_v2_2gpu.yaml` so
+`base_config` resolves. Set Stage 1's `speculative_config.model` in the
+DFlash file to the local draft checkpoint and pass that file to
+`--deploy-config`.
 
 The server is ready when the log prints `Duplex warmup finished`. Startup runs
 one spoken warmup turn through all four stages.
