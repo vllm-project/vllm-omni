@@ -501,18 +501,12 @@ def _assert_openai_realtime_connection(client: TestClient, path: str) -> None:
         assert error["error"]["code"] == "invalid_event"
 
 
-@pytest.mark.parametrize("path", ["/v1/duplex", "/v1/realtime?duplex=1"])
-def test_both_duplex_routes_reach_the_session_handler(path: str) -> None:
-    """``/v1/duplex`` is an alias of ``/v1/realtime?duplex=1``: same handler, same protocol."""
+def test_removed_duplex_route_rejects_handshake() -> None:
     handler = _RecordingHandler()
-
     with TestClient(_duplex_app(handler)) as client:
-        with client.websocket_connect(path) as websocket:
-            assert websocket.receive_json()["type"] == "session.created"
-            with pytest.raises(WebSocketDisconnect):
-                websocket.receive_text()
-
-    assert len(handler.queries) == 1
+        with pytest.raises(WebSocketDisconnect), client.websocket_connect("/v1/duplex"):
+            pytest.fail("The removed duplex route accepted a WebSocket connection")
+    assert not handler.queries
 
 
 @pytest.mark.parametrize("flag", ["1", "true", "on"])

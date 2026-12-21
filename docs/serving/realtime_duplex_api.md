@@ -474,9 +474,8 @@ vllm-omni serve openbmb/MiniCPM-o-4_5 \
 `vllm_omni/deploy/minicpmo_4_5.yaml` declares `session_mode: duplex` and
 `duplex_session.max_sessions: 16`. Because the MiniCPM-o 4.5 pipeline declares a
 `duplex_plugin`, `vllm-omni serve` runs it through `DuplexOmni`: the server
-mounts `ws://<host>:8099/v1/realtime?duplex=1` (this page; `ws://<host>:8099/v1/duplex`
-is an alias of the same route), `POST /v1/chat/completions`, `/v1/models` and
-`/health`, and nothing else. The remaining turn-based HTTP routes (speech,
+mounts `ws://<host>:8099/v1/realtime?duplex=1`, `POST /v1/chat/completions`,
+`/v1/models` and `/health`. The remaining turn-based HTTP routes (speech,
 batch, embeddings, video, ...) are not served in duplex mode.
 
 `/v1/chat/completions` uses the ordinary chat service on the same engine
@@ -1334,9 +1333,9 @@ stock Realtime client needs no vendor query parameter. `?duplex=1` (`1`,
 `?duplex=0` (`0`, `false`, `off`) explicitly opts out and selects the
 turn-based Realtime handler, which a duplex server does not mount --
 that connection is answered with `Realtime API is not available`.
-`ws(s)://<host>/v1/duplex` is an alias that always selects the duplex
-handler. Optional query parameters are `model`, `autostart` (`0` means
-resume-only) and `resume`. Every message is one JSON object per WebSocket
+
+Optional query parameters are `model`, `autostart` (`0` means resume-only)
+and `resume`. Every message is one JSON object per WebSocket
 text frame, discriminated by `type`. Inbound events are applied in arrival
 order through one per-session mailbox; outbound events preserve that order
 and carry a monotonically increasing `server_event_seq`, which is the replay

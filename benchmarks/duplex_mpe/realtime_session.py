@@ -235,6 +235,8 @@ def validate_realtime_base_url(base_url: str) -> None:
         raise ValueError(
             "Realtime base_url must be an HTTP(S) or WS(S) URL without userinfo, fragment, or unknown query keys"
         )
+    if parsed.path.rstrip("/").endswith("/v1/duplex"):
+        raise ValueError("The /v1/duplex endpoint was removed. Use /v1/realtime?duplex=1 instead.")
 
 
 def sanitize_realtime_origin(endpoint_url: str) -> str:
@@ -309,35 +311,25 @@ def derive_realtime_urls(
     duplex_query = query_map.get("duplex", "").strip().lower()
 
     url_preference: Literal["auto", "duplex", "openai_turn"] = "auto"
-    if raw_path.endswith("/v1/duplex"):
-        prefix_path = raw_path[: -len("/v1/duplex")]
-        duplex_ws_path = f"{prefix_path}/v1/duplex"
-        url_preference = "duplex"
-    elif raw_path.endswith("/v1/realtime"):
-        prefix_path = raw_path[: -len("/v1/realtime")]
-        duplex_ws_path = f"{prefix_path}/v1/realtime"
+    if raw_path.endswith("/v1/realtime"):
+        prefix_path = raw_path.removesuffix("/v1/realtime")
         if duplex_query in ("1", "true", "yes", "on"):
             url_preference = "duplex"
         elif duplex_query in ("0", "false", "no", "off"):
             url_preference = "openai_turn"
-    elif raw_path.endswith("/v1"):
-        prefix_path = raw_path[: -len("/v1")]
-        duplex_ws_path = f"{prefix_path}/v1/realtime"
     else:
-        prefix_path = raw_path
-        duplex_ws_path = f"{prefix_path}/v1/realtime"
+        prefix_path = raw_path.removesuffix("/v1")
+    realtime_path = f"{prefix_path}/v1/realtime"
 
     raw_url_model = query_map.get("model", "").strip()
     url_model: str | None = raw_url_model if raw_url_model else None
-    duplex_query_params: dict[str, str] = {"autostart": "0"}
-    if not duplex_ws_path.endswith("/v1/duplex"):
-        duplex_query_params = {"duplex": "1", "autostart": "0"}
+    duplex_query_params = {"duplex": "1", "autostart": "0"}
     if url_model is not None:
         duplex_query_params["model"] = url_model
     openai_query_params: dict[str, str] = {"model": url_model} if url_model is not None else {}
 
-    duplex_ws_url = urlunsplit((ws_scheme, host, duplex_ws_path, urlencode(duplex_query_params), ""))
-    openai_turn_ws_url = urlunsplit((ws_scheme, host, f"{prefix_path}/v1/realtime", urlencode(openai_query_params), ""))
+    duplex_ws_url = urlunsplit((ws_scheme, host, realtime_path, urlencode(duplex_query_params), ""))
+    openai_turn_ws_url = urlunsplit((ws_scheme, host, realtime_path, urlencode(openai_query_params), ""))
     models_url = urlunsplit((http_scheme, host, f"{prefix_path}/v1/models", "", ""))
     return duplex_ws_url, openai_turn_ws_url, models_url, url_preference, url_model
 

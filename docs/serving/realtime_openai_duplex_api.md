@@ -1,10 +1,9 @@
 # Realtime Audio WebSocket API
 
 This page documents the OpenAI-compatible, turn-based `/v1/realtime` handler.
-It is used on deployments without a native duplex runtime and is selected with
-`duplex=0` on a duplex server. It is distinct from the vLLM-Omni full-duplex
-protocol at `/v1/realtime?duplex=1` and `/v1/duplex`; see
-[Full-Duplex WebSocket API](full_duplex_api.md).
+Turn-based deployments use this handler by default. Duplex deployments serve
+native duplex sessions on the same path. To require full duplex, connect to
+`/v1/realtime?duplex=1`. See the [Full-Duplex WebSocket API](full_duplex_api.md).
 
 The handler supports a subset of the OpenAI Realtime GA API, including streamed
 audio input, manual or server VAD turns, text and audio output, and function

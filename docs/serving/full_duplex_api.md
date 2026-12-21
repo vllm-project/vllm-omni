@@ -28,7 +28,7 @@ The deployment must resolve to `session_mode: duplex`. The option is independent
 of the model plugin, stage count, and stage worker backend.
 
 Enabling this option makes the deployment **session-only**, including when the
-model also supports chat. It serves the duplex WebSocket routes, `/v1/models`,
+model also supports chat. It serves the Realtime WebSocket, `/v1/models`,
 `/health`, and metrics. Chat and other generation routes are unavailable.
 The model's reported `DuplexCapabilities` remain unchanged. Keep the default
 `duplex_engine_backend_as_process=False` to serve chat alongside sessions.
@@ -97,8 +97,11 @@ resume support.
 | Endpoint | Protocol | Recommended use |
 | --- | --- | --- |
 | `WS /v1/realtime?duplex=1` | OpenAI Realtime-style events (the normative contract) | Applications and browser clients |
-| `WS /v1/duplex` | Alias of `/v1/realtime?duplex=1` (same protocol, same handler) | Clients that prefer a dedicated path |
 | Python: `DuplexOmni` / `InlineDuplexClient` | Typed commands and events through local session handles | Embedding the model without a server |
+
+If your client used `/v1/duplex`, change the WebSocket URL to
+`/v1/realtime?duplex=1`. Keep any other query parameters, for example
+`/v1/realtime?duplex=1&autostart=0`. The session events are unchanged.
 
 ## Enable Full Duplex
 
@@ -106,7 +109,7 @@ A model is served full duplex when its registered pipeline declares a
 `duplex_plugin` (the model's `DuplexModelPlugin`) and its deploy configuration
 sets `session_mode: duplex`. `vllm serve --omni` constructs `DuplexOmni`
 instead of `AsyncOmni`. It serves
-`/v1/realtime?duplex=1` (and its alias `/v1/duplex`),
+`/v1/realtime` (optionally with `?duplex=1`),
 `POST /v1/chat/completions`, `/v1/models` and `/health`; every other
 turn-based HTTP route (speech, batch, embeddings, video, ...) answers "not
 available". Set `session_mode: turn` to select the ordinary online serving
@@ -146,11 +149,10 @@ WebSocket query parameters cannot switch engines.
 
 !!! warning
 
-    On a deployment that is *not* duplex, `WS /v1/duplex` fails with
-    `Duplex API is not available` and `/v1/realtime?duplex=1` falls back to the
-    ordinary turn-based realtime handler. Confirm that
-    `session.created.session.capabilities` is present before treating the
-    connection as full duplex.
+    Use `/v1/realtime?duplex=1` when your client requires full duplex.
+    A turn-based deployment returns an `unsupported` error and closes the
+    WebSocket with code `1008`. A bare `/v1/realtime` connection uses the
+    deployment's default mode.
 
 **MiniCPM-o 4.5** (`vllm_omni/deploy/minicpmo_4_5.yaml`),
 **Realtime-Venus Omni** (`vllm_omni/deploy/realtime_venus_omni.yaml`, the default), **Qwen3-Omni**
