@@ -28,6 +28,13 @@ below. It does not expand the qualification scope of the separate
 
 ## Optional Ascend optimizations
 
+These options target the released MAGI-2 Preview checkpoint. Its mHC
+blocks use four streams and 4×4 residual gates. Fused PRE additionally
+requires a single modality. BF16 RMSNorm and Ulysses overlap depend on
+dtype and attention layout, respectively. Other MAGI-2 variants have
+not been qualified. The separate QKV post-processing option below is
+read at import time.
+
 Settings are resolved once at pipeline construction. The five boolean
 options in table order are `mhc_pre`, `sinkhorn`, `mhc_post`, `rms_norm_bf16`
 and `ulysses_overlap`. Set them in `custom_pipeline_args` or `additional_config`

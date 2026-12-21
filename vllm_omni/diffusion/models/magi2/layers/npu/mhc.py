@@ -1,9 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
-"""Fused four-stream MAGI-2 mHC post-processing for Ascend."""
+"""Fused four-stream MAGI-2 Preview mHC operations for Ascend."""
 
 from __future__ import annotations
+
+from collections.abc import Callable
+from typing import TYPE_CHECKING
 
 import torch
 import torch.distributed as dist
@@ -21,6 +24,9 @@ from ...common_layers import MHCFusedPre, MHCTensorTuple, sinkhorn_epsilon_suppo
 from ...configuration_magi2 import Magi2NpuOptions
 from ...sinkhorn_check import sinkhorn_result_usable
 from ..native.mhc import MHCHandler as NativeMHCHandler
+
+if TYPE_CHECKING:
+    from ...modeling_magi2 import Magi2TransformerLayer
 
 if current_omni_platform.is_npu():
     import torch_npu
@@ -186,77 +192,26 @@ def try_mhc_post_residual_split(
     return post.to(out_dtype), _checked_eager_sinkhorn(gated, iterations, epsilon).to(out_dtype)
 
 
-def try_mhc_pre_op(
-    streams: torch.Tensor,
-    phi: torch.Tensor,
-    alpha: torch.Tensor,
-    bias: torch.Tensor,
-    gamma: torch.Tensor,
-    *,
-    norm_eps: float,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
-    """RMSNorm + mHC projection + all three gate stages via ``torch_npu.mhc_pre``.
-
-    Returns ``(hin, hpost, hres)`` or ``None`` when ineligible (caller falls
-    back to the eager chain). ``alpha`` must be pre-multiplied by
-    ``matmul_scale`` (the op does not apply the scale); ``hc_eps`` is 0.0
-    because the op applies eps as an entry clamp (native gating has none).
-    Gate formulas match native bitwise (<=7.2e-7) under these conventions.
-    """
-    if (
-        streams.device.type != "npu"
-        or torch.compiler.is_compiling()
-        or torch.is_autocast_enabled(streams.device.type)
-        or (torch.is_grad_enabled() and any(t.requires_grad for t in (streams, phi, alpha, bias, gamma)))
-        or streams.ndim != 3
-        or streams.shape[1:] != (4, gamma.shape[1])
-        or streams.shape[0] == 0
-        or streams.dtype != torch.bfloat16
-        or phi.dtype != torch.float32
-        or phi.shape != (bias.shape[0], streams.shape[1] * streams.shape[2])
-        or alpha.shape != (3,)
-        or bias.shape != (streams.shape[1] * 2 + streams.shape[1] ** 2,)
-        or gamma.dtype != torch.float32
-        or gamma.shape != (streams.shape[1], streams.shape[2])
-        or not is_contiguous_nd(streams)
-        or not is_contiguous_nd(phi)
-        or not all(is_contiguous_nd(t) for t in (alpha, bias, gamma))
-    ):
-        return None
-
-    failure_key = _mhc_kernel_key(streams, "magi2_npu_op_mhc_pre")
-    if failure_key in _FAILED_MHC_KERNELS:
-        return None
-
-    try:
-        result = torch_npu.npu_mhc_pre(
-            streams,
-            phi,
-            alpha,
-            bias,
-            gamma=gamma,
-            norm_eps=norm_eps,
-            hc_eps=0.0,
-            out_flag=0,
-        )
-        hin, hpost, hres = result[0], result[1], result[2]
-    except Exception as error:
-        if _is_mhc_oom_error(error):
-            raise
-        _cache_mhc_kernel_failure(failure_key, error)
-        return None
-    return hin, hpost, hres
-
-
 class MHCHandler(NativeMHCHandler):
-    """Dispatch MAGI-2 PostResidual to opt-in Ascend kernels or torch_npu mHC ops."""
+    """Select the eligible Ascend operations once per Preview layer."""
 
     options = Magi2NpuOptions()
 
-    def can_use_pre(self, streams: torch.Tensor) -> bool:
+    def configure_pre(
+        self, options: Magi2NpuOptions, num_modality: int
+    ) -> Callable[[Magi2TransformerLayer, torch.Tensor, str], MHCFusedPre | None] | None:
+        self.options = options
+        self._pre_projections: dict[str, torch.Tensor] = {}
+        if not options.mhc_pre or num_modality != 1 or self.num_streams != 4:
+            return None
+        return self.try_pre_op
+
+    def clear_pre_cache(self) -> None:
+        self._pre_projections.clear()
+
+    def _can_use_pre(self, streams: torch.Tensor) -> bool:
         return (
-            self.options.mhc_pre
-            and not self.fp32_stream_contractions
+            not self.fp32_stream_contractions
             and streams.device.type == "npu"
             and not torch.compiler.is_compiling()
             and not torch.is_autocast_enabled(streams.device.type)
@@ -265,45 +220,67 @@ class MHCHandler(NativeMHCHandler):
             and streams.ndim == 3
             and streams.shape[0] > 0
             and streams.shape[1:] == (4, self.hidden_size)
-            and _mhc_kernel_key(streams, "magi2_npu_op_mhc_pre") not in _FAILED_MHC_KERNELS
             and hasattr(torch_npu, "npu_mhc_pre")
             and is_contiguous_nd(streams)
         )
 
-    def try_pre_op(
-        self,
-        streams: torch.Tensor,
-        *,
-        phi: torch.Tensor,
-        alphas: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
-        biases: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
-        gamma: torch.Tensor,
-        norm_eps: float,
-    ) -> MHCFusedPre | None:
-        """Fused mHC pre stage (``MAGI2_NPU_MHC_PRE=1``), single-gamma layers only.
+    def try_pre_op(self, layer: Magi2TransformerLayer, streams: torch.Tensor, branch: str) -> MHCFusedPre | None:
+        if not self._can_use_pre(streams):
+            return None
+        failure_key = _mhc_kernel_key(streams, "magi2_npu_op_mhc_pre")
+        if failure_key in _FAILED_MHC_KERNELS:
+            return None
 
-        ``alphas`` are the raw parameters; the ``matmul_scale`` fold happens here.
-        """
-        if not self.options.mhc_pre:
-            return None
-        if self.fp32_stream_contractions:
-            return None
-        alpha_pre, alpha_post, alpha_res = alphas
-        bias_pre, bias_post, bias_res = biases
-        alpha_scaled = torch.cat([alpha_pre.reshape(1), alpha_post.reshape(1), alpha_res.reshape(1)])
-        alpha_scaled = alpha_scaled * self.matmul_scale
-        bias24 = torch.cat([bias_pre.reshape(-1), bias_post.reshape(-1), bias_res.reshape(-1)])
-        output = try_mhc_pre_op(
-            streams,
-            phi,
-            alpha_scaled.contiguous(),
-            bias24.contiguous(),
-            gamma,
-            norm_eps=norm_eps,
+        phi = self._pre_projections.get(branch)
+        if phi is None:
+            phi = getattr(layer, f"mhc_phi_fused_{branch}").detach().t().contiguous()
+        gamma = (layer.mhc_norm.weight + 1.0).view(self.num_streams, self.hidden_size)
+        alpha = (
+            torch.cat(
+                [
+                    getattr(layer, f"mhc_alpha_pre_{branch}").reshape(1),
+                    getattr(layer, f"mhc_alpha_post_{branch}").reshape(1),
+                    getattr(layer, f"mhc_alpha_res_{branch}").reshape(1),
+                ]
+            )
+            * self.matmul_scale
         )
-        if output is None:
+        bias = torch.cat(
+            [
+                getattr(layer, f"mhc_bias_pre_{branch}").reshape(-1),
+                getattr(layer, f"mhc_bias_post_{branch}").reshape(-1),
+                getattr(layer, f"mhc_bias_res_{branch}").reshape(-1),
+            ]
+        )
+        if (
+            (torch.is_grad_enabled() and any(t.requires_grad for t in (alpha, bias, gamma)))
+            or phi.dtype != torch.float32
+            or phi.shape != (24, self.num_streams * self.hidden_size)
+            or bias.shape != (24,)
+            or gamma.dtype != torch.float32
+            or not all(is_contiguous_nd(t) for t in (phi, alpha, bias, gamma))
+        ):
             return None
-        hin, hpost, hres = output
+
+        # The kernel clamps entries with hc_eps. Native gating has no clamp.
+        try:
+            result = torch_npu.npu_mhc_pre(
+                streams,
+                phi,
+                alpha,
+                bias,
+                gamma=gamma,
+                norm_eps=layer.mhc_norm.eps,
+                hc_eps=0.0,
+                out_flag=0,
+            )
+            hin, hpost, hres = result[0], result[1], result[2]
+        except Exception as error:
+            if _is_mhc_oom_error(error):
+                raise
+            _cache_mhc_kernel_failure(failure_key, error)
+            return None
+        self._pre_projections[branch] = phi
         return MHCFusedPre(branch_input=hin, post_coefficients=hpost, gated_residual=hres)
 
     def compute_post_residual_from_gates(

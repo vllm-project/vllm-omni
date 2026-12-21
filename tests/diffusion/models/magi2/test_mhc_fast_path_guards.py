@@ -1,9 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
+import sys
 import time
 from contextlib import nullcontext
+from dataclasses import astuple
 from datetime import timedelta
+from itertools import product
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -12,7 +15,7 @@ import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 
-from vllm_omni.diffusion.models.magi2 import attention, sampler_magi2, sinkhorn_check
+from vllm_omni.diffusion.models.magi2 import attention, layers, modeling_magi2, sampler_magi2, sinkhorn_check
 from vllm_omni.diffusion.models.magi2.common_layers import SINKHORN_OP_MAX_EPSILON, sinkhorn_epsilon_supported
 from vllm_omni.diffusion.models.magi2.configuration_magi2 import Magi2NpuOptions, Magi2PreviewConfig
 from vllm_omni.diffusion.models.magi2.modeling_magi2 import Magi2TransformerLayer
@@ -39,17 +42,113 @@ def test_sinkhorn_epsilon_gate(epsilon, expected):
     assert sinkhorn_epsilon_supported(epsilon) is expected
 
 
-def test_disabled_pre_does_not_prepare_projections(monkeypatch):
-    with torch.device("meta"):
-        layer = Magi2TransformerLayer.__new__(Magi2TransformerLayer)
-        torch.nn.Module.__init__(layer)
-        layer.config = Magi2PreviewConfig(hidden_size=16)
-        layer._init_mhc(num_modality=1)
-    attempted = Mock(side_effect=AssertionError("PRE disabled"))
-    monkeypatch.setattr(layer.mhc_handler, "try_pre_op", attempted, raising=False)
+@pytest.fixture
+def pre_backend(monkeypatch):
+    # Other modules in the NPU package import the vendor extension at module load.
+    monkeypatch.setattr(layers, "npu", getattr(layers, "npu", None), raising=False)
+    with patch.dict(sys.modules):
+        sys.modules.setdefault("torch_npu", Mock())
+        from vllm_omni.diffusion.models.magi2.layers.npu import mhc
+
+    monkeypatch.setattr(modeling_magi2, "MHCHandler", mhc.MHCHandler)
+    monkeypatch.setattr(mhc, "_FAILED_MHC_KERNELS", set())
+    monkeypatch.setattr(mhc, "torch_npu", Mock(), raising=False)
+    return mhc
+
+
+def _pre_layer(enabled=True, modalities=1):
+    layer = Magi2TransformerLayer.__new__(Magi2TransformerLayer)
+    torch.nn.Module.__init__(layer)
+    layer.config = Magi2PreviewConfig(hidden_size=16, npu=Magi2NpuOptions(mhc_pre=enabled, mhc_post=True))
+    layer._init_mhc(num_modality=modalities)
+    return layer
+
+
+@pytest.mark.parametrize("enabled,modalities", [(False, 1), (True, 3), (True, 1)])
+def test_ineligible_pre_uses_native_logits(pre_backend, enabled, modalities):
+    layer = _pre_layer(enabled, modalities)
+    handler = layer.mhc_handler
+    assert handler.options.mhc_post
+    assert (layer._fused_pre is not None) == (enabled and modalities == 1)
+    streams = torch.empty(1, 4, 16)
+    with patch.object(handler, "compute_logits") as native:
+        assert layer._branch_logits(streams, "attn", None) is native.return_value
+        native.assert_called_once()
+    assert not handler._pre_projections
+    pre_backend.torch_npu.npu_mhc_pre.assert_not_called()
+
+
+@pytest.fixture
+def pre_layer(pre_backend, monkeypatch):
+    layer = _pre_layer()
+    monkeypatch.setattr(layer.mhc_handler, "_can_use_pre", lambda _: True)
+    monkeypatch.setattr(pre_backend, "is_contiguous_nd", lambda tensor: tensor.is_contiguous())
+    return layer
+
+
+@torch.no_grad()
+def test_pre_operands_and_cache_lifetime(pre_backend, pre_layer):
+    layer = pre_layer
+    streams = torch.zeros(2, 4, 16, dtype=torch.bfloat16)
+    vendor = pre_backend.torch_npu.npu_mhc_pre
+    vendor.return_value = (torch.empty(2, 16), torch.empty(2, 4), torch.empty(2, 4, 4))
     for branch in ("attn", "mlp"):
-        assert layer._try_mhc_pre_op(torch.empty(1, 4, 16), branch) is None
-        assert not layer._mhc_pre_op_phi
+        getattr(layer, f"mhc_phi_fused_{branch}").normal_()
+        for index, name in enumerate(("pre", "post", "res")):
+            getattr(layer, f"mhc_alpha_{name}_{branch}").fill_(index + 1)
+            getattr(layer, f"mhc_bias_{name}_{branch}").fill_(index)
+        for _ in range(2):
+            assert layer._branch_logits(streams, branch, None).branch_input is vendor.return_value[0]
+        _, phi, alpha, bias = vendor.call_args.args
+        assert vendor.call_args_list[-2].args[1] is phi
+        torch.testing.assert_close(phi, getattr(layer, f"mhc_phi_fused_{branch}").t())
+        torch.testing.assert_close(alpha, torch.tensor([1.0, 2.0, 3.0]) * layer.mhc_handler.matmul_scale)
+        torch.testing.assert_close(bias, torch.tensor([0.0] * 4 + [1.0] * 4 + [2.0] * 16))
+        torch.testing.assert_close(vendor.call_args.kwargs["gamma"], (layer.mhc_norm.weight + 1).view(4, 16))
+        assert vendor.call_args.kwargs["hc_eps"] == 0.0
+    assert vendor.call_args_list[0].args[1] is not vendor.call_args_list[2].args[1]
+    model = modeling_magi2.Magi2PreviewTransformer.__new__(modeling_magi2.Magi2PreviewTransformer)
+    torch.nn.Module.__init__(model)
+    model.block = torch.nn.Module()
+    model.block.layers = torch.nn.ModuleList([layer])
+    checkpoint = model.state_dict()
+    checkpoint["block.layers.0.mhc_phi_fused_attn"] = torch.full_like(layer.mhc_phi_fused_attn, 3)
+    model.load_weights(checkpoint.items())
+    assert not layer.mhc_handler._pre_projections
+    layer._branch_logits(streams, "attn", None)
+    torch.testing.assert_close(vendor.call_args.args[1], layer.mhc_phi_fused_attn.t())
+    layer.to("cpu")
+    assert not layer.mhc_handler._pre_projections
+
+
+@torch.no_grad()
+def test_pre_rejects_unsupported_projection_before_vendor_call(pre_backend, pre_layer):
+    layer = pre_layer
+    layer.mhc_phi_fused_mlp = torch.nn.Parameter(layer.mhc_phi_fused_mlp.bfloat16())
+    with patch.object(layer.mhc_handler, "compute_logits") as native:
+        result = layer._branch_logits(torch.ones(1, 4, 16, dtype=torch.bfloat16), "mlp", None)
+        assert result is native.return_value
+    pre_backend.torch_npu.npu_mhc_pre.assert_not_called()
+    assert not layer.mhc_handler._pre_projections
+
+
+@torch.no_grad()
+def test_pre_failure_and_oom(pre_backend, pre_layer, monkeypatch):
+    layer = pre_layer
+    vendor = pre_backend.torch_npu.npu_mhc_pre
+    vendor.side_effect = [torch.OutOfMemoryError("out of memory"), RuntimeError("unsupported")]
+    monkeypatch.setattr(
+        pre_backend, "_cache_mhc_kernel_failure", lambda key, error: pre_backend._FAILED_MHC_KERNELS.add(key)
+    )
+    streams = torch.zeros(2, 4, 16, dtype=torch.bfloat16)
+    with pytest.raises(torch.OutOfMemoryError):
+        layer._branch_logits(streams, "attn", None)
+    assert not pre_backend._FAILED_MHC_KERNELS
+    with patch.object(layer.mhc_handler, "compute_logits") as native:
+        assert layer._branch_logits(streams, "attn", None) is native.return_value
+        assert layer._branch_logits(streams, "mlp", None) is native.return_value
+    assert vendor.call_count == 2
+    assert not layer.mhc_handler._pre_projections
 
 
 def _check_ccu_failure(rank, rendezvous):
@@ -227,7 +326,8 @@ def test_one_invalid_sinkhorn_rank_rejects_step_on_both_ranks(tmp_path):
 
 
 def _sinkhorn_early_exit_worker(rank, rendezvous, voting, calls, failure):
-    dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2, timeout=timedelta(seconds=60))
+    # Gloo may detect a lost peer only at its collective timeout, before the parent's 45 s join deadline.
+    dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2, timeout=timedelta(seconds=15))
     group = Magi2ParallelGroup(dist.group.WORLD, 2, rank)
     reduce = dist.all_reduce
 
@@ -375,6 +475,28 @@ def _settings(ulysses_degree=2, **flags):
     )
 
 
+def test_preview_option_combinations_and_precedence(monkeypatch):
+    group = Magi2ParallelGroup(None, 1, 0)
+    keys = (
+        "MAGI2_NPU_MHC_PRE",
+        "MAGI2_NPU_MHC_POST",
+        "MAGI2_NPU_MHC_SINKHORN",
+        "MAGI2_NPU_RMS_NORM_BF16",
+        "MAGI2_ULYSSES_OVERLAP",
+    )
+    for key in keys:
+        monkeypatch.delenv(key, raising=False)
+    assert _npu_options(_settings(), group, "cpu") == Magi2NpuOptions()
+    for flags in product((False, True), repeat=6):
+        for key, value in zip((*keys, "MAGI2_NORM_ROPE"), flags, strict=True):
+            monkeypatch.setenv(key, str(int(value)))
+        assert astuple(_npu_options(_settings(), group, "cpu")) == flags[:5]
+    config = _settings(mhc_post="on")
+    config.additional_config = {"mhc_pre": "off", "mhc_post": "off"}
+    options = _npu_options(config, group, "cpu")
+    assert not options.mhc_pre and options.mhc_post
+
+
 def test_npu_settings_are_fixed_at_startup(monkeypatch):
     group = Magi2ParallelGroup(None, 1, 0)
     monkeypatch.setenv("MAGI2_NPU_RMS_NORM_BF16", "1")
@@ -428,6 +550,10 @@ def _partial_worker(rank, rendezvous, cached, submitted, second_sent):
         _npu_options(_settings(sinkhorn=bool(rank)), group, "cpu")
     with pytest.raises(ValueError, match="agree"):
         _npu_options(_settings(ulysses_overlap=bool(rank)), group, "cpu")
+    with pytest.raises(ValueError, match="agree"):
+        _npu_options(_settings(mhc_pre="invalid" if rank else True), group, "cpu")
+    with pytest.raises(ValueError, match="agree"):
+        _npu_options(_settings(ulysses_overlap=True, ulysses_degree=rank + 1), group, "cpu")
     opts = _npu_options(_settings(ulysses_overlap=True, sinkhorn=False), group, "cpu")
     q = torch.ones(1, 4, 2)
     cat = torch.cat

@@ -409,8 +409,8 @@ def test_pre_failure_skips_projection_in_next_layer(npu_runtime, monkeypatch, mo
             layer._init_mhc(num_modality=1)
             if idx:
                 layer.mhc_phi_fused_attn = None
-            assert layer._try_mhc_pre_op(streams, "attn") is None
-            assert not layer._mhc_pre_op_phi
+            assert layer._fused_pre(layer, streams, "attn") is None
+            assert not layer.mhc_handler._pre_projections
     vendor.assert_called_once()
 
 

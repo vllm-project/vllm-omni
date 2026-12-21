@@ -24,7 +24,6 @@ import torch.nn as nn
 from vllm_omni.diffusion.attention.backends.abstract import AttentionMetadata
 from vllm_omni.diffusion.attention.layer import Attention
 from vllm_omni.diffusion.utils.torch_utils import add_stored_gemm_outputs
-from vllm_omni.platforms import current_omni_platform
 
 from .attention import Magi2PackedAttentionKernel, VarlenHandler
 from .common_layers import (
@@ -509,56 +508,16 @@ class Magi2TransformerLayer(nn.Module):
             sinkhorn_iterations=self.config.mhc.sinkhorn_iterations,
             sinkhorn_epsilon=self.config.mhc.sinkhorn_epsilon,
         )
-        if current_omni_platform.is_npu():
-            self.mhc_handler.options = self.config.npu
-        self._mhc_pre_op_ok = num_modality == 1 and self.config.npu.mhc_pre
-        self._mhc_pre_op_phi: dict[str, torch.Tensor] = {}
+        configure = getattr(self.mhc_handler, "configure_pre", None)
+        self._fused_pre = configure(self.config.npu, num_modality) if configure else None
 
     def _apply(self, fn, recurse: bool = True):
-        """Invalidate derived buffers after any device/dtype move (e.g. offload)."""
-
         self._clear_mhc_cache()
         return super()._apply(fn, recurse)
 
     def _clear_mhc_cache(self) -> None:
-        self._mhc_pre_op_phi.clear()
-
-    def _try_mhc_pre_op(self, streams: torch.Tensor, branch: str) -> MHCFusedPre | None:
-        """One-call fused mHC pre stage (``MAGI2_NPU_MHC_PRE=1``) or ``None``.
-
-        The op returns the pre-gated branch input plus the already-gated
-        post/residual gates, skipping ``apply_pre`` and the gating stage.
-        """
-        if not self._mhc_pre_op_ok:
-            return None
-        eligible = getattr(self.mhc_handler, "can_use_pre", None)
-        if eligible is None or not eligible(streams):
-            return None
-        phi_t = self._mhc_pre_op_phi.get(branch)
-        if phi_t is None:
-            phi_t = getattr(self, f"mhc_phi_fused_{branch}").detach().t().contiguous()
-        num_streams = self.config.mhc.num_streams
-        gamma = (self.mhc_norm.weight + 1.0).view(num_streams, self.config.hidden_size)
-        output = self.mhc_handler.try_pre_op(
-            streams,
-            phi=phi_t,
-            alphas=(
-                getattr(self, f"mhc_alpha_pre_{branch}"),
-                getattr(self, f"mhc_alpha_post_{branch}"),
-                getattr(self, f"mhc_alpha_res_{branch}"),
-            ),
-            biases=(
-                getattr(self, f"mhc_bias_pre_{branch}"),
-                getattr(self, f"mhc_bias_post_{branch}"),
-                getattr(self, f"mhc_bias_res_{branch}"),
-            ),
-            gamma=gamma,
-            norm_eps=self.mhc_norm.eps,
-        )
-
-        if output is not None:
-            self._mhc_pre_op_phi[branch] = phi_t
-        return output
+        if self._fused_pre is not None:
+            self.mhc_handler.clear_pre_cache()
 
     def _branch_logits(
         self,
@@ -566,9 +525,10 @@ class Magi2TransformerLayer(nn.Module):
         branch: str,
         dispatcher: ModalityDispatcher,
     ) -> MHCTensorTuple | MHCFusedPre:
-        fused = self._try_mhc_pre_op(streams, branch)
-        if fused is not None:
-            return fused
+        if self._fused_pre is not None:
+            fused = self._fused_pre(self, streams, branch)
+            if fused is not None:
+                return fused
         return self.mhc_handler.compute_logits(
             self.mhc_handler.flatten(streams),
             partial(self.mhc_norm, modality_dispatcher=dispatcher),

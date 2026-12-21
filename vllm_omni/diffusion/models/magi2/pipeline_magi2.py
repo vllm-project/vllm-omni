@@ -24,7 +24,7 @@ import threading
 import time
 from collections.abc import Iterable, Mapping
 from contextlib import contextmanager
-from dataclasses import replace
+from dataclasses import fields, replace
 from pathlib import Path
 from typing import Any, ClassVar
 
@@ -177,24 +177,21 @@ def _npu_options(config: OmniDiffusionConfig, group: Magi2ParallelGroup, device:
             return 1
         return -1
 
-    flags = {
-        "mhc_pre": flag("mhc_pre", "MAGI2_NPU_MHC_PRE"),
-        "mhc_post": flag("mhc_post", "MAGI2_NPU_MHC_POST"),
-        "sinkhorn": flag("sinkhorn", "MAGI2_NPU_MHC_SINKHORN"),
-        "rms_norm_bf16": flag("rms_norm_bf16", "MAGI2_NPU_RMS_NORM_BF16"),
-        "ulysses_overlap": flag("ulysses_overlap", "MAGI2_ULYSSES_OVERLAP"),
-    }
+    # Exchange invalid values too, so a single malformed rank cannot strand peers in all_gather.
+    flags = {f.name: flag(f.name, f.metadata["env"]) for f in fields(Magi2NpuOptions)}
+    if flags["ulysses_overlap"] == 1 and config.parallel_config.ulysses_degree < 2:
+        flags["ulysses_overlap"] = -2
     if group.world_size > 1:
         local = torch.tensor(list(flags.values()), dtype=torch.int32, device=device)
         gathered = [torch.empty_like(local) for _ in range(group.world_size)]
         dist.all_gather(gathered, local, group=group.group)
         if not torch.stack(gathered).eq(local).all().item():
             raise ValueError("MAGI-2 NPU settings must agree across ranks")
+    if flags["ulysses_overlap"] == -2:
+        raise ValueError("MAGI-2 overlap requires ulysses_degree > 1")
     for key, value in flags.items():
         if value < 0:
             raise ValueError(f"Invalid MAGI-2 boolean setting: {key}")
-    if flags["ulysses_overlap"] and config.parallel_config.ulysses_degree < 2:
-        raise ValueError("MAGI-2 overlap requires ulysses_degree > 1")
     return Magi2NpuOptions(**{key: bool(value) for key, value in flags.items()})
 
 
