@@ -200,6 +200,27 @@ def _layer(group, heads=28):
     )
 
 
+def test_exchanged_heads_run_local_attention_with_one_batch_axis():
+    from vllm_omni.diffusion.models.minimax_h3.minimax_h3_blocks import MiniMaxH3Attention
+
+    layer = MiniMaxH3Attention.__new__(MiniMaxH3Attention)
+    torch.nn.Module.__init__(layer)
+    layer.attention = Mock(use_ring=False)
+    layer.attention.effective_attention.return_value = (None, Mock(), None)
+    q, k, v = torch.randn(3, 8, 14, 128)
+    layer.attention._run_local_attention.return_value = v.unsqueeze(0)
+    output = layer._run_packed_attention(
+        q, k, v, cu_seqlens=torch.tensor([0, 8]), max_seqlen=8, packed_total=8, local_heads=True
+    )
+    layer.attention.assert_not_called()
+    layer.attention._run_local_attention.assert_called_once()
+    query, key, value, metadata = layer.attention._run_local_attention.call_args.args
+    for actual, expected in zip((query, key, value), (q, k, v), strict=True):
+        torch.testing.assert_close(actual, expected.unsqueeze(0))
+    assert "qkv_head_partitions" not in metadata.extra
+    torch.testing.assert_close(output, v)
+
+
 def test_private_attention_contract_fails_closed():
     group = object()
     layer = _layer(group)

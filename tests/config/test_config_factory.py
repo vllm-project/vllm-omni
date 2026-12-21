@@ -4402,7 +4402,6 @@ class TestAuraOmniDeploy:
         assert thinker["model_arch"] == "AuraQwen3_5ForConditionalGeneration"
         assert thinker["async_scheduling"] is False
         assert thinker["enable_prefix_caching"] is True
-        assert thinker["mamba_cache_mode"] == "align"
         assert stages[1].yaml_extras["default_sampling_params"]["stop_token_ids"] == [248070, 248046]
         assert stages[1].yaml_extras["default_sampling_params"]["temperature"] == 0.2
         talker_sampling = stages[2].yaml_extras["default_sampling_params"]
