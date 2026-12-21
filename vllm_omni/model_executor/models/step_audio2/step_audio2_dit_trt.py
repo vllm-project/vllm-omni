@@ -38,8 +38,6 @@ from vllm.logger import init_logger
 
 logger = init_logger(__name__)
 
-_TRT_CACHE_ENV = "MINICPMO_TOKEN2WAV_TRT_CACHE"
-
 
 def _publish_atomically(
     path: Path,
@@ -376,9 +374,6 @@ class TrtDiTStepper:
 
 
 def _default_cache_dir() -> Path:
-    env = os.environ.get(_TRT_CACHE_ENV, "").strip()
-    if env:
-        return Path(env)
     hf_home = os.environ.get("HF_HOME", "").strip()
     base = Path(hf_home) if hf_home else Path.home() / ".cache" / "huggingface"
     return base / "vllm_omni" / "token2wav_trt"
@@ -390,12 +385,14 @@ def build_dit_trt_stepper(
     device: torch.device | str = "cuda",
     dtype: torch.dtype = torch.float16,
     max_batch: int = 16,
+    max_len: int = 3000,
+    max_cache_len: int = 1000,
     cache_dir: str | Path | None = None,
 ) -> TrtDiTStepper:
     """Export (if needed), build (if needed) and load the DiT TRT engine.
 
-    Artifacts are cached under ``cache_dir`` (default: ``$MINICPMO_TOKEN2WAV_TRT_CACHE``
-    or ``$HF_HOME/vllm_omni/token2wav_trt``), keyed by dtype/batch/TRT
+    Artifacts are cached under ``cache_dir`` (default:
+    ``$HF_HOME/vllm_omni/token2wav_trt``), keyed by dtype/batch/TRT
     version/GPU architecture — serialized plans are SM-specific, so a cache
     shared across heterogeneous machines must not reuse another arch's plan.
     """
@@ -409,12 +406,30 @@ def build_dit_trt_stepper(
     major, minor = torch.cuda.get_device_capability(device)
     sm_tag = f"sm{major}{minor}"
     onnx_path = cache / f"dit_chunk.d{dims['depth']}.{dtype_tag}.onnx"
-    plan_path = cache / (f"dit_chunk.d{dims['depth']}.{dtype_tag}.b{max_batch}.{sm_tag}.trt{trt.__version__}.plan")
+    bounds_tag = "" if (max_len == 3000 and max_cache_len == 1000) else f".l{max_len}.c{max_cache_len}"
+    plan_path = cache / (
+        f"dit_chunk.d{dims['depth']}.{dtype_tag}.b{max_batch}{bounds_tag}.{sm_tag}.trt{trt.__version__}.plan"
+    )
 
     if not plan_path.is_file() or plan_path.stat().st_size == 0:
         if not onnx_path.is_file() or onnx_path.stat().st_size == 0:
             export_dit_chunk_onnx(dit, onnx_path, device, dtype)
-        convert_onnx_to_trt(onnx_path, plan_path, dims, max_batch=max_batch)
+        convert_onnx_to_trt(
+            onnx_path,
+            plan_path,
+            dims,
+            max_batch=max_batch,
+            max_len=max_len,
+            max_cache_len=max_cache_len,
+        )
     else:
         logger.info("Reusing cached DiT TRT engine %s", plan_path)
-    return TrtDiTStepper(plan_path, dims, device, dtype, max_batch=max_batch)
+    return TrtDiTStepper(
+        plan_path,
+        dims,
+        device,
+        dtype,
+        max_batch=max_batch,
+        max_len=max_len,
+        max_cache_len=max_cache_len,
+    )

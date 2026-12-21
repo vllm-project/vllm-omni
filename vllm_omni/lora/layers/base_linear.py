@@ -4,7 +4,9 @@
 from __future__ import annotations
 
 import torch
+import vllm.envs as envs
 from vllm.lora.layers.base_linear import BaseLinearLayerWithLoRA
+from vllm.model_executor.determinism.batch_invariant import addmm_out_batch_invariant, mm_batch_invariant
 
 
 class OmniBaseLinearLayerWithLoRA(BaseLinearLayerWithLoRA):
@@ -38,13 +40,16 @@ class OmniBaseLinearLayerWithLoRA(BaseLinearLayerWithLoRA):
         self._diffusion_lora_buffer_device = device
         self._move_lora_buffers(device)
 
+    def _allocate_lora_buffers(self, max_loras: int, lora_config, model_config=None) -> None:
+        super().create_lora_weights(max_loras, lora_config, model_config)
+
     def create_lora_weights(
         self,
         max_loras: int,
         lora_config,
         model_config=None,
     ) -> None:
-        super().create_lora_weights(max_loras, lora_config, model_config)
+        self._allocate_lora_buffers(max_loras, lora_config, model_config)
         buffer_device = getattr(self, "_diffusion_lora_buffer_device", None)
         if buffer_device is not None:
             self._move_lora_buffers(buffer_device)
@@ -114,7 +119,10 @@ class OmniBaseLinearLayerWithLoRA(BaseLinearLayerWithLoRA):
             self._diffusion_lora_active_slices = saved
             self._diffusion_lora_suspended_slices = None
 
-    def apply(self, x: torch.Tensor, bias: torch.Tensor | None = None) -> torch.Tensor:
+    def _base_output(self, x: torch.Tensor, bias: torch.Tensor | None = None) -> torch.Tensor:
+        return self.base_layer.quant_method.apply(self.base_layer, x, bias)
+
+    def _add_lora_delta(self, x: torch.Tensor, output: torch.Tensor) -> torch.Tensor:
         """
         override: Use simple matmul instead of punica_wrapper.add_lora_linear().
 
@@ -122,8 +130,6 @@ class OmniBaseLinearLayerWithLoRA(BaseLinearLayerWithLoRA):
         for the single-LoRA case. For packed projections (e.g. fused QKV), we
         apply LoRA per-slice using `output_slices`.
         """
-        output = self.base_layer.quant_method.apply(self.base_layer, x, bias)
-
         if not hasattr(self, "lora_a_stacked") or not hasattr(self, "lora_b_stacked"):
             return output
         if not self.lora_a_stacked or not self.lora_b_stacked:
@@ -159,6 +165,13 @@ class OmniBaseLinearLayerWithLoRA(BaseLinearLayerWithLoRA):
                 f"lora_b_stacked={len(self.lora_b_stacked)}"
             )
 
+        # cuBLAS picks its kernel from the row count, so the same row can round
+        # differently when a call carries fewer rows, for example a forward
+        # that reuses cached condition tokens. VLLM_BATCH_INVARIANT switches
+        # both GEMMs to fixed-tile kernels whose result per row does not
+        # depend on the row count.
+        batch_invariant = envs.VLLM_BATCH_INVARIANT and x_flat.is_cuda
+
         offset = 0
         for slice_idx, slice_size in enumerate(output_slices):
             if active_slices is not None and slice_idx < len(active_slices) and not active_slices[slice_idx]:
@@ -176,7 +189,14 @@ class OmniBaseLinearLayerWithLoRA(BaseLinearLayerWithLoRA):
             #   buffer = (x @ A.T)
             #   y += buffer @ B.T
             epilogue_scale = getattr(self, "_diffusion_lora_epilogue_scale", None)
-            buffer = (x_flat if epilogue_scale is None else x_flat.to(A.dtype)) @ A.t()
+            if epilogue_scale is None:
+                shrink_input = x_flat
+            else:
+                shrink_input = x_flat.to(A.dtype)
+            if batch_invariant:
+                buffer = mm_batch_invariant(shrink_input, A.t())
+            else:
+                buffer = shrink_input @ A.t()
             y_slice = y_flat[:, offset : offset + slice_size]
 
             # In inference, accumulate the expand GEMM directly into the base
@@ -184,12 +204,20 @@ class OmniBaseLinearLayerWithLoRA(BaseLinearLayerWithLoRA):
             # result of the following elementwise addition. ``out=`` does not
             # support autograd, so training keeps the functional fallback.
             if not torch.is_grad_enabled() and y_slice.dtype == buffer.dtype == B.dtype:
-                if epilogue_scale is None:
+                if batch_invariant:
+                    if epilogue_scale is None:
+                        addmm_out_batch_invariant(y_slice, buffer, B.t(), out=y_slice)
+                    else:
+                        addmm_out_batch_invariant(y_slice, buffer, B.t(), alpha=epilogue_scale, out=y_slice)
+                elif epilogue_scale is None:
                     torch.addmm(y_slice, buffer, B.t(), out=y_slice)
                 else:
                     torch.addmm(y_slice, buffer, B.t(), alpha=epilogue_scale, out=y_slice)
             else:
-                delta = buffer @ B.t()
+                if batch_invariant:
+                    delta = mm_batch_invariant(buffer, B.t())
+                else:
+                    delta = buffer @ B.t()
                 if epilogue_scale is not None:
                     if epilogue_scale != 1.0:
                         delta = delta * epilogue_scale
@@ -198,6 +226,10 @@ class OmniBaseLinearLayerWithLoRA(BaseLinearLayerWithLoRA):
             offset += slice_size
 
         return y_flat.view(original_shape)
+
+    def apply(self, x: torch.Tensor, bias: torch.Tensor | None = None) -> torch.Tensor:
+        output = self._base_output(x, bias)
+        return self._add_lora_delta(x, output)
 
     def __getattr__(self, name: str):
         # The diffusion model implementations may access attributes directly

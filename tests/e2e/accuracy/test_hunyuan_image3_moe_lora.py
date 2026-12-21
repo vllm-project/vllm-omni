@@ -31,7 +31,8 @@ _EXPERT_PROJECTIONS = ("gate_proj", "down_proj", "up_proj")
 
 
 @hardware_test(res={"cuda": ["H100", "B200"], "npu": "A3"}, num_cards=4)
-def test_hunyuan_image3_dit_moe_lora_generation(tmp_path: Path):
+@pytest.mark.parametrize("enable_moe_lora", [True, False], ids=["opt-in", "default"])
+def test_hunyuan_image3_dit_moe_lora_generation(tmp_path: Path, enable_moe_lora: bool):
     # Set HUNYUAN_IMAGE3_MODEL to use local weights instead of the HF repository.
     model = os.environ.get("HUNYUAN_IMAGE3_MODEL", "tencent/HunyuanImage-3.0-Instruct")
     config_path = Path(model) / "config.json"
@@ -90,6 +91,7 @@ def test_hunyuan_image3_dit_moe_lora_generation(tmp_path: Path):
                 "stages": [
                     {
                         "stage_id": 0,
+                        **({"enable_moe_lora": True} if enable_moe_lora else {}),
                         "devices": ",".join(map(str, range(tp))),
                         "max_num_seqs": 1,
                         "enforce_eager": True,
@@ -145,6 +147,12 @@ def test_hunyuan_image3_dit_moe_lora_generation(tmp_path: Path):
             return np.asarray(image).copy()
 
         baseline = generate("baseline")
+        if not enable_moe_lora:
+            with pytest.raises(RuntimeError, match="--enable-moe-lora"):
+                generate("unexpected", request)
+            np.testing.assert_array_equal(generate("restored"), baseline)
+            return
+
         adapted = generate("adapted", request)
         restored = generate("restored")
         repeated = generate("repeated", request)

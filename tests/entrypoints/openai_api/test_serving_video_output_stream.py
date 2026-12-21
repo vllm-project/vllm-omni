@@ -7,11 +7,13 @@ from __future__ import annotations
 import asyncio
 import json
 import queue
+import threading
 from collections.abc import AsyncGenerator, Callable
 from http import HTTPStatus
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import MagicMock
+from unittest.mock import ANY, MagicMock
 
 import anyio
 import numpy as np
@@ -27,6 +29,151 @@ from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 from vllm_omni.outputs import OmniRequestOutput
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
+
+
+@pytest.mark.asyncio
+async def test_startup_warmup_drains_generation_and_encoder(mocker, tmp_path):
+    released = []
+    submitted = []
+
+    async def generate(**kwargs):
+        submitted.append(kwargs)
+        yield OmniRequestOutput.from_diffusion(
+            request_id=kwargs["request_id"],
+            images=[_fake_video_frames(2)],
+            finished=True,
+        )
+        released.append(kwargs["request_id"])
+
+    _, handler, engine = _build_test_app(
+        mocker=mocker, streaming_chunks=[(b"video", True)], mock_generate=generate, final_chunk=b"trailer"
+    )
+    closed = threading.Event()
+    factory = engine.streaming_encoder_factory.side_effect
+
+    def make_encoder(**kwargs):
+        encoder = factory(**kwargs)
+        close = encoder.close
+
+        def finish():
+            trailer = close()
+            closed.set()
+            return trailer
+
+        encoder.close = finish
+        return encoder
+
+    engine.streaming_encoder_factory.side_effect = make_encoder
+    from vllm_omni.entrypoints.openai.stage_params import build_stage_sampling_params_list
+
+    mocker.patch(
+        "vllm_omni.entrypoints.openai.serving_video_output_stream.build_stage_sampling_params_list",
+        side_effect=build_stage_sampling_params_list,
+    )
+    engine.default_sampling_params_list[0].num_inference_steps = 4
+    path = tmp_path / "warmup.json"
+    path.write_text(json.dumps({"type": "session.start", "prompt": "warmup", "num_frames": 2, "seed": 42}))
+
+    await handler.warmup(str(path), timeout=1)
+
+    assert len(submitted) == 1
+    assert released == [submitted[0]["request_id"]]
+    assert closed.is_set()
+    params = submitted[0]["sampling_params_list"][0]
+    assert params.num_frames == 2
+    assert params.seed == 42
+    assert params.num_inference_steps == 4
+    assert params.streaming_buffer_seconds is None
+    engine.abort.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("timeout", [0, -1, float("inf"), float("nan")])
+async def test_startup_warmup_rejects_invalid_deadline(mocker, tmp_path, timeout):
+    generate = mocker.MagicMock()
+    _, handler, engine = _build_test_app(mocker=mocker, streaming_chunks=[], mock_generate=generate)
+    with pytest.raises(ValueError, match="timeout"):
+        await handler.warmup(str(tmp_path / "unused.json"), timeout=timeout)
+    generate.assert_not_called()
+    engine.abort.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["encode", "close", "no_bytes"])
+async def test_startup_warmup_encoder_failure_aborts(mocker, tmp_path, failure):
+    async def generate(**kwargs):
+        yield OmniRequestOutput.from_diffusion(
+            request_id=kwargs["request_id"], images=[_fake_video_frames(2)], finished=True
+        )
+
+    _, handler, engine = _build_test_app(mocker=mocker, streaming_chunks=[], mock_generate=generate)
+
+    class Encoder:
+        def encode(self, *args, **kwargs):
+            if failure == "encode":
+                raise RuntimeError("encode failed")
+            return b"" if failure == "no_bytes" else b"media"
+
+        def close(self):
+            if failure == "close":
+                raise RuntimeError("close failed")
+            return b""
+
+    engine.streaming_encoder_factory.side_effect = lambda **kwargs: Encoder()
+    path = tmp_path / "warmup.json"
+    path.write_text(json.dumps({"prompt": "warmup", "num_frames": 2}))
+    with pytest.raises(RuntimeError):
+        await handler.warmup(str(path), timeout=1)
+    engine.abort.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["empty", "error", "timeout", "cancel"])
+async def test_startup_warmup_failure_aborts_request(mocker, tmp_path, failure):
+    entered = asyncio.Event()
+
+    async def generate(**kwargs):
+        entered.set()
+        if failure in {"timeout", "cancel"}:
+            await asyncio.Event().wait()
+        if failure == "error":
+            raise RuntimeError("generation failed")
+        if False:
+            yield
+
+    _, handler, engine = _build_test_app(mocker=mocker, streaming_chunks=[], mock_generate=generate)
+    path = tmp_path / "warmup.json"
+    path.write_text(json.dumps({"prompt": "warmup", "num_frames": 2}))
+    task = asyncio.create_task(handler.warmup(str(path), timeout=0.1 if failure == "timeout" else 1))
+    if failure == "cancel":
+        await asyncio.wait_for(entered.wait(), timeout=1)
+        task.cancel()
+    expected = {"timeout": asyncio.TimeoutError, "cancel": asyncio.CancelledError}.get(failure, RuntimeError)
+    with pytest.raises(expected):
+        await task
+    engine.abort.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"num_frames": None},
+        {"streaming_buffer_seconds": 1},
+        {"model": "wrong-model"},
+        {"format": "mp4"},
+        {"type": "session.stop"},
+    ],
+)
+async def test_startup_warmup_rejects_invalid_requests_before_generation(mocker, tmp_path, overrides):
+    generate = mocker.MagicMock()
+    _, handler, engine = _build_test_app(mocker=mocker, streaming_chunks=[], mock_generate=generate)
+    path = tmp_path / "warmup.json"
+    path.write_text(json.dumps({"prompt": "warmup", "num_frames": 2, **overrides}))
+    with pytest.raises(ValueError):
+        await handler.warmup(str(path), timeout=1)
+    generate.assert_not_called()
+    engine.abort.assert_not_awaited()
 
 
 @pytest.mark.parametrize("sample_rate", [32000, np.int32(32000), np.int64(32000)])
@@ -81,6 +228,7 @@ def _build_test_app(
     final_chunk: bytes = b"",
     stall_timeout: float = 5.0,
     stage_configs: list[object] | None = None,
+    allowed_local_media_path: str = "",
 ) -> tuple[FastAPI, OmniStreamingVideoOutputHandler, MagicMock]:
     engine_client = mocker.MagicMock()
     engine_client.abort = mocker.AsyncMock()
@@ -130,6 +278,7 @@ def _build_test_app(
         stage_configs=engine_client.stage_configs,
         stall_timeout=stall_timeout,
         start_timeout=5.0,
+        allowed_local_media_path=allowed_local_media_path,
     )
     app = FastAPI()
 
@@ -138,6 +287,187 @@ def _build_test_app(
         await handler.handle_session(websocket)
 
     return app, handler, engine_client
+
+
+def test_realtime_rejects_image_reference_list_before_decoding(mocker: MockerFixture):
+    decode_spy = mocker.patch(
+        "vllm_omni.entrypoints.openai.serving_video_output_stream.decode_input_reference",
+        new_callable=mocker.AsyncMock,
+    )
+    app, _, engine = _build_test_app(mocker=mocker, streaming_chunks=[], mock_generate=mocker.MagicMock())
+    references = [
+        {"image_url": f"data:image/jpeg;base64,{generate_synthetic_image(8, 8)['base64']}"},
+        {"image_url": f"data:image/jpeg;base64,{generate_synthetic_image(8, 8)['base64']}"},
+    ]
+
+    with TestClient(app) as client, client.websocket_connect("/v1/realtime/video") as ws:
+        ws.send_json({"type": "session.start", "prompt": "Edit this clip", "image_reference": references})
+        start = ws.receive_json()
+        assert start["type"] == "video.start"
+        error = ws.receive_json()
+
+    assert error["type"] == "error"
+    assert "single image reference" in error["message"]
+    decode_spy.assert_not_called()
+    engine.generate.assert_not_called()
+
+
+def test_realtime_stop_during_image_preparation_skips_engine_submit(mocker: MockerFixture):
+    entered = threading.Event()
+    release = asyncio.Event()
+
+    async def slow_decode(*_args, **_kwargs):
+        entered.set()
+        await release.wait()
+        return _fake_video_frames(1)
+
+    mocker.patch(
+        "vllm_omni.entrypoints.openai.serving_video_output_stream.decode_input_reference",
+        side_effect=slow_decode,
+    )
+    app, _, engine = _build_test_app(mocker=mocker, streaming_chunks=[], mock_generate=mocker.MagicMock())
+    image_url = f"data:image/jpeg;base64,{generate_synthetic_image(8, 8)['base64']}"
+
+    with TestClient(app) as client, client.websocket_connect("/v1/realtime/video") as ws:
+        ws.send_json({"type": "session.start", "prompt": "test", "image_reference": {"image_url": image_url}})
+        start = ws.receive_json()
+        assert start["type"] == "video.start"
+        assert entered.wait(timeout=5.0)
+        ws.send_json({"type": "session.stop"})
+        done = ws.receive_json()
+
+    assert done["type"] == "session.done"
+    assert done["stopped"] is True
+    assert done["chunks"] == 0
+    engine.generate.assert_not_called()
+
+
+def test_realtime_missing_allowlist_dir_is_checked_on_request_not_init(mocker: MockerFixture, tmp_path: Path):
+    missing_root = tmp_path / "not-mounted-yet"
+    app, _, engine = _build_test_app(
+        mocker=mocker,
+        streaming_chunks=[],
+        mock_generate=mocker.MagicMock(),
+        allowed_local_media_path=str(missing_root),
+    )
+
+    with TestClient(app) as client, client.websocket_connect("/v1/realtime/video") as ws:
+        ws.send_json(
+            {"type": "session.start", "prompt": "test", "extra_params": {"image_path": str(missing_root / "a.png")}}
+        )
+        error = ws.receive_json()
+
+    assert error["type"] == "error"
+    assert "--allowed-local-media-path must point to a directory" in error["message"]
+    engine.generate.assert_not_called()
+
+
+def test_realtime_video_start_omits_inline_audio_base64(mocker: MockerFixture):
+    captured: dict[str, Any] = {}
+
+    async def generate(**kwargs):
+        captured["extra_args"] = dict(kwargs["sampling_params_list"][0].extra_args)
+        yield OmniRequestOutput.from_diffusion(
+            request_id=kwargs["request_id"], images=[_fake_video_frames(2)], finished=True
+        )
+
+    app, _, _ = _build_test_app(mocker=mocker, streaming_chunks=[(b"encoded", True)], mock_generate=generate)
+    mocker.patch(
+        "vllm_omni.entrypoints.openai.serving_video_output_stream.build_stage_sampling_params_list",
+        side_effect=lambda *args, diffusion_params, **kwargs: [diffusion_params],
+    )
+
+    with TestClient(app) as client, client.websocket_connect("/v1/realtime/video") as ws:
+        ws.send_json(
+            {
+                "type": "session.start",
+                "prompt": "Speak",
+                "extra_params": {"audio_base64": "UklGRg==", "backbone_resolution": "512"},
+            }
+        )
+        start = ws.receive_json()
+        assert start["type"] == "video.start"
+        assert start["config"]["extra_params"] == {"backbone_resolution": "512"}
+        assert _receive_video_chunk(ws)[1] == b"encoded"
+        assert ws.receive_json()["type"] == "session.done"
+
+    assert captured["extra_args"]["audio_base64"] == "UklGRg=="
+
+
+@pytest.mark.parametrize(
+    ("field", "request_field"),
+    [
+        ("image_path", "extra_params"),
+        ("audio_path", "sampling_params"),
+        ("video_path", "extra_params"),
+        ("reference_image_paths", "extra_params"),
+    ],
+)
+def test_realtime_local_media_requires_allowlist(mocker, tmp_path, field, request_field):
+    media = tmp_path / "media"
+    media.touch()
+    path_value = [str(media)] if field == "reference_image_paths" else str(media)
+    app, _, engine = _build_test_app(mocker=mocker, streaming_chunks=[], mock_generate=mocker.MagicMock())
+
+    with TestClient(app) as client, client.websocket_connect("/v1/realtime/video") as ws:
+        ws.send_json({"type": "session.start", "prompt": "test", request_field: {field: path_value}})
+        error = ws.receive_json()
+
+    assert error["type"] == "error"
+    assert "requires --allowed-local-media-path" in error["message"]
+    engine.generate.assert_not_called()
+
+
+@pytest.mark.parametrize("via_symlink", [False, True], ids=["outside-directory", "symlink-outside"])
+def test_realtime_local_media_stays_inside_allowlist(mocker, tmp_path, via_symlink):
+    allowed = tmp_path / "media"
+    allowed.mkdir()
+    other_dir = tmp_path / "media-other"
+    other_dir.mkdir()
+    outside = other_dir / "image.png"
+    outside.touch()
+    if via_symlink:
+        reference = allowed / "image.png"
+        reference.symlink_to(outside)
+    else:
+        reference = outside
+    app, _, engine = _build_test_app(
+        mocker=mocker,
+        streaming_chunks=[],
+        mock_generate=mocker.MagicMock(),
+        allowed_local_media_path=str(allowed),
+    )
+
+    with TestClient(app) as client, client.websocket_connect("/v1/realtime/video") as ws:
+        ws.send_json(
+            {
+                "type": "session.start",
+                "prompt": "test",
+                "extra_params": {"reference_image_paths": [str(reference)]},
+            }
+        )
+        error = ws.receive_json()
+
+    assert error["type"] == "error"
+    assert "outside --allowed-local-media-path" in error["message"]
+    engine.generate.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_realtime_allowlisted_paths_are_resolved(mocker, tmp_path):
+    media = tmp_path / "portrait.png"
+    media.touch()
+    alias = tmp_path / "alias.png"
+    alias.symlink_to(media)
+    handler = OmniStreamingVideoOutputHandler(engine_client=mocker.MagicMock(), allowed_local_media_path=str(tmp_path))
+    websocket = _MockVideoOutputWebSocket(
+        [json.dumps({"type": "session.start", "prompt": "test", "extra_params": {"image_path": str(alias)}})]
+    )
+
+    start = await handler._receive_start(websocket)
+
+    assert start is not None
+    assert start[0].extra_params == {"image_path": str(media.resolve())}
 
 
 def test_playback_feedback_reaches_engine_and_releases_next_chunk(mocker: MockerFixture):
@@ -655,6 +985,15 @@ def _build_handler_for_async_tests(
     return handler, engine_client, ws
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("timeout", [0, -1])
+async def test_nonpositive_video_start_timeout_expires_immediately(mocker, timeout):
+    handler = OmniStreamingVideoOutputHandler(mocker.MagicMock(), start_timeout=timeout)
+    ws = _MockVideoOutputWebSocket([])
+    await asyncio.wait_for(handler.handle_session(ws), 1)
+    assert ws.sent_json == [{"type": "error", "message": "Timeout waiting for session.start"}]
+
+
 class TestStreamingVideoOutputStallTimeout:
     """Stall-timeout and session.ping behavior."""
 
@@ -851,6 +1190,7 @@ class TestStreamingVideoOutputPromptUpdate:
         engine_client.submit_interaction_async.assert_awaited_once_with(
             request_id,
             interaction={"event_id": "ui-update-42", "event": {"prompt": "new scene"}},
+            on_error=ANY,
         )
 
     def test_prompt_update_rejects_duplicate_event_id(self, mocker: MockerFixture):
@@ -908,6 +1248,7 @@ class TestStreamingVideoOutputPromptUpdate:
         engine_client.submit_interaction_async.assert_awaited_once_with(
             request_id,
             interaction={"event_id": "ui-update-42", "event": {"prompt": "new scene"}},
+            on_error=ANY,
         )
 
     def test_prompt_update_forwards_transition_chunks(self, mocker: MockerFixture):
@@ -961,6 +1302,7 @@ class TestStreamingVideoOutputPromptUpdate:
                 "event": {"prompt": "fade to sunset"},
                 "transition_chunks": 5,
             },
+            on_error=ANY,
         )
 
     def test_prompt_update_rejects_empty_prompt(self, mocker: MockerFixture):
@@ -1111,6 +1453,70 @@ class TestStreamingVideoOutputPromptUpdate:
 
         engine_client.submit_interaction_async.assert_awaited_once()
 
+    def test_prompt_update_late_rejection_returns_correlated_error(self, mocker: MockerFixture):
+        """A rejection after the queued ack is a correlated error; streaming continues."""
+
+        submissions: list[Any] = []
+
+        async def fake_submit(request_id, *, interaction, on_error=None):
+            submissions.append(on_error)
+
+        async def mock_generate(*_args, **_kwargs):
+            yield OmniRequestOutput.from_diffusion(
+                request_id="req-ws",
+                images=[_fake_video_frames(2)],
+                final_output_type="image",
+                finished=False,
+            )
+            while not submissions:
+                await asyncio.sleep(0.01)
+            await submissions[0]("ui-update-42", "Failed interaction for request req-ws: prompt embeds are not ready")
+            # The rejected event_id is free again; wait for its resubmission.
+            while len(submissions) < 2:
+                await asyncio.sleep(0.01)
+            yield OmniRequestOutput.from_diffusion(
+                request_id="req-ws",
+                images=[_fake_video_frames(2)],
+                final_output_type="image",
+                finished=True,
+            )
+
+        app, _handler, engine_client = _build_test_app(
+            mocker=mocker,
+            streaming_chunks=[(b"mp4-chunk-0", False), (b"mp4-chunk-1", True)],
+            mock_generate=mock_generate,
+        )
+        engine_client.submit_interaction_async.side_effect = fake_submit
+        interaction = {
+            "type": "session.interaction",
+            "interaction": {"event_id": "ui-update-42", "event": {"prompt": "new scene"}},
+        }
+
+        with TestClient(app) as client:
+            with client.websocket_connect("/v1/realtime/video") as ws:
+                ws.send_json({"type": "session.start", "prompt": "initial"})
+                request_id = ws.receive_json()["request_id"]
+                assert _receive_video_chunk(ws)[1] == b"mp4-chunk-0"
+
+                ws.send_json(interaction)
+                assert ws.receive_json()["type"] == "session.interaction.queued"
+                err = ws.receive_json()
+                assert err["type"] == "error"
+                assert err["code"] == "interaction_failed"
+                assert err["request_id"] == request_id
+                assert err["event_id"] == "ui-update-42"
+                assert "Failed to apply interaction" in err["message"]
+
+                ws.send_json(interaction)
+                assert ws.receive_json()["type"] == "session.interaction.queued"
+
+                assert _receive_video_chunk(ws)[1] == b"mp4-chunk-1"
+                done = ws.receive_json()
+                assert done["type"] == "session.done"
+                assert done["chunks"] == 2
+
+        assert engine_client.submit_interaction_async.await_count == 2
+
     @pytest.mark.asyncio
     async def test_prompt_update_accepted_via_async_handler(self, mocker: MockerFixture):
         """interaction acknowledgement is sent while generation is in progress."""
@@ -1163,6 +1569,7 @@ class TestStreamingVideoOutputPromptUpdate:
                 "event": {"prompt": "mid-stream update"},
                 "transition_chunks": 2,
             },
+            on_error=ANY,
         )
 
     @pytest.mark.asyncio
@@ -1191,7 +1598,7 @@ class TestStreamingVideoOutputPromptUpdate:
         engine_client.reserve_streaming_interaction = mocker.AsyncMock(return_value=12.5)
         engine_client.release_streaming_interaction = mocker.AsyncMock()
 
-        async def submit(request_id, *, interaction, track_playback):
+        async def submit(request_id, *, interaction, track_playback, on_error=None):
             del request_id
             assert track_playback is True
             delivered_ids.append(interaction["event_id"])
@@ -1304,6 +1711,7 @@ class TestStreamingVideoOutputPromptUpdate:
                 },
                 "transition_chunks": 2,
             },
+            on_error=ANY,
         )
 
 
@@ -1332,6 +1740,119 @@ class TestStreamingVideoOutputExtraParams:
         _, gen_params, _ = await self._handler()._build_prompt_and_sampling_params(request)
 
         assert gen_params.extra_args["flow_shift"] == 3.0
+
+
+@pytest.mark.asyncio
+async def test_blocked_encoder_allows_controls_and_serializes_cancel_cleanup(mocker: MockerFixture):
+    """Stop remains responsive and close never races a cancelled encode."""
+    encoding = asyncio.Event()
+    closed = asyncio.Event()
+    aborted = asyncio.Event()
+    release_encode = threading.Event()
+    operations = []
+    threads = []
+    loop = asyncio.get_running_loop()
+
+    class BlockingEncoder:
+        def encode(self, video, audio=None, *, audio_sample_rate=None):
+            operations.append("encode.start")
+            threads.append(threading.get_ident())
+            loop.call_soon_threadsafe(encoding.set)
+            assert release_encode.wait(5), "test did not release encoder"
+            operations.append("encode.end")
+            return b"media"
+
+        def close(self):
+            operations.append("close")
+            threads.append(threading.get_ident())
+            loop.call_soon_threadsafe(closed.set)
+            return b""
+
+    async def generate(*_args, **_kwargs):
+        yield OmniRequestOutput.from_diffusion(
+            request_id="req-ws", images=[_fake_video_frames(2)], final_output_type="image", finished=True
+        )
+
+    handler, engine, ws = _build_handler_for_async_tests(mocker, mock_generate=generate)
+    mocker.patch(
+        "vllm_omni.entrypoints.openai.serving_video_output_stream.create_streaming_video_encoder",
+        return_value=BlockingEncoder(),
+    )
+    engine.update_streaming_playback = mocker.AsyncMock()
+    engine.abort = mocker.AsyncMock(side_effect=lambda *_, **__: aborted.set())
+    session = asyncio.create_task(handler.handle_session(ws))
+    try:
+        await asyncio.wait_for(encoding.wait(), 1)
+        ws.enqueue(json.dumps({"type": "session.ping"}))
+        ws.enqueue(json.dumps({"type": "session.playback", "position_seconds": 0.25}))
+        ws.enqueue(json.dumps({"type": "session.stop"}))
+        await asyncio.wait_for(aborted.wait(), 1)
+        engine.update_streaming_playback.assert_awaited_once()
+        assert not release_encode.is_set()
+        session.cancel()
+        await asyncio.wait_for(asyncio.gather(session, return_exceptions=True), 1)
+        assert operations == ["encode.start"]
+    finally:
+        session.cancel()
+        release_encode.set()
+        await asyncio.gather(session, return_exceptions=True)
+        await asyncio.wait_for(closed.wait(), 1)
+    assert operations == ["encode.start", "encode.end", "close"]
+    assert len(set(threads)) == 1
+    assert threads[0] != threading.get_ident()
+
+
+@pytest.mark.asyncio
+async def test_cancel_during_encoder_close_preserves_cleanup_and_observes_failure(mocker: MockerFixture):
+    closing = asyncio.Event()
+    closed = asyncio.Event()
+    failure_logged = asyncio.Event()
+    release_close = threading.Event()
+    close_calls = []
+    loop = asyncio.get_running_loop()
+    logged = mocker.patch(
+        "vllm_omni.entrypoints.openai.serving_video_output_stream.logger.exception",
+        side_effect=lambda *_args, **_kwargs: loop.call_soon_threadsafe(failure_logged.set),
+    )
+
+    class BlockingCloseEncoder:
+        def encode(self, video, audio=None, *, audio_sample_rate=None):
+            return b"media"
+
+        def close(self):
+            close_calls.append(threading.get_ident())
+            loop.call_soon_threadsafe(closing.set)
+            try:
+                assert release_close.wait(5), "test did not release close"
+                raise RuntimeError("close failed")
+            finally:
+                loop.call_soon_threadsafe(closed.set)
+
+    async def generate(*_args, **_kwargs):
+        yield OmniRequestOutput.from_diffusion(
+            request_id="req-ws", images=[_fake_video_frames(2)], final_output_type="image", finished=True
+        )
+
+    handler, _, ws = _build_handler_for_async_tests(mocker, mock_generate=generate)
+    mocker.patch(
+        "vllm_omni.entrypoints.openai.serving_video_output_stream.create_streaming_video_encoder",
+        return_value=BlockingCloseEncoder(),
+    )
+    session = asyncio.create_task(handler.handle_session(ws))
+    try:
+        await asyncio.wait_for(closing.wait(), 1)
+        session.cancel()
+        await asyncio.wait_for(asyncio.gather(session, return_exceptions=True), 1)
+        assert not release_close.is_set()
+    finally:
+        session.cancel()
+        release_close.set()
+        await asyncio.gather(session, return_exceptions=True)
+        await asyncio.wait_for(closed.wait(), 1)
+        await asyncio.wait_for(failure_logged.wait(), 1)
+    assert len(close_calls) == 1
+    assert close_calls[0] != threading.get_ident()
+    logged.assert_called_once()
 
 
 @pytest.mark.asyncio
@@ -1376,6 +1897,72 @@ async def test_blocked_media_send_does_not_block_playback_or_stop(mocker: Mocker
 
 
 @pytest.mark.asyncio
+async def test_disconnect_between_metadata_and_bytes_stops_writes(mocker: MockerFixture):
+    metadata_sent = asyncio.Event()
+    aborted = asyncio.Event()
+
+    async def generate(*_args, **_kwargs):
+        yield OmniRequestOutput.from_diffusion(
+            request_id="req-ws", images=[_fake_video_frames(2)], final_output_type="image", finished=True
+        )
+
+    handler, engine, ws = _build_handler_for_async_tests(mocker, mock_generate=generate)
+    receive_start = ws.receive_text
+    send = ws.send_json
+
+    async def receive():
+        if not ws.sent:
+            return await receive_start()
+        await metadata_sent.wait()
+        raise WebSocketDisconnect(code=1001)
+
+    async def send_json(payload):
+        await send(payload)
+        if payload["type"] == "video.chunk_metadata":
+            metadata_sent.set()
+            await aborted.wait()
+
+    mocker.patch.object(ws, "receive_text", receive)
+    mocker.patch.object(ws, "send_json", send_json)
+    engine.abort = mocker.AsyncMock(side_effect=lambda *_, **__: aborted.set())
+    await asyncio.wait_for(handler.handle_session(ws), 2)
+
+    assert [item["type"] if isinstance(item, dict) else item for item in ws.sent] == [
+        "video.start",
+        "video.chunk_metadata",
+    ]
+    assert aborted.is_set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("failure", "error_reply"),
+    [
+        (RuntimeError('Cannot call "send" once a close message has been sent.'), False),
+        (BrokenPipeError(), False),
+        (RuntimeError("unrelated send failure"), True),
+    ],
+)
+async def test_binary_send_failure_only_reports_errors_on_an_open_socket(mocker: MockerFixture, failure, error_reply):
+    async def generate(*_args, **_kwargs):
+        yield OmniRequestOutput.from_diffusion(
+            request_id="req-ws", images=[_fake_video_frames(2)], final_output_type="image", finished=True
+        )
+
+    handler, engine, ws = _build_handler_for_async_tests(mocker, mock_generate=generate)
+    send_bytes = mocker.patch.object(ws, "send_bytes", side_effect=failure)
+    await asyncio.wait_for(handler.handle_session(ws), 2)
+
+    send_bytes.assert_awaited_once()
+    expected = ["video.start", "video.chunk_metadata"]
+    if error_reply:
+        expected.append("error")
+        assert ws.sent_json[-1]["message"] == str(failure)
+    assert [item["type"] for item in ws.sent_json] == expected
+    engine.abort.assert_awaited_once()
+
+
+@pytest.mark.asyncio
 async def test_control_ack_outbox_keeps_fifo_and_media_pair(mocker: MockerFixture):
     sending = asyncio.Event()
     release_send = asyncio.Event()
@@ -1389,7 +1976,7 @@ async def test_control_ack_outbox_keeps_fifo_and_media_pair(mocker: MockerFixtur
 
     handler, engine, ws = _build_handler_for_async_tests(mocker, mock_generate=generate)
 
-    async def submit(_request_id, *, interaction):
+    async def submit(_request_id, *, interaction, on_error=None):
         ids.append(interaction["event_id"])
         if len(ids) == 2:
             delivered.set()
@@ -1474,6 +2061,116 @@ def test_chunk_metadata_preserves_engine_pacing_fields():
     )
     assert metadata["output_chunk_index"] == 4
     assert metadata["pacing"] == pacing
+
+
+def test_chunk_metadata_forwards_model_facts_on_media_chunks_only():
+    facts = {"name": "taomate_r1", "chunk_index": 2, "lora_bank": "warm", "clean_commit": False}
+    media = OmniStreamingVideoOutputHandler._build_chunk_metadata(
+        request_id="req", kind="media", byte_length=8, num_frames=34, stream_metadata={"model": facts}
+    )
+    assert media["model"] == facts
+    trailer = OmniStreamingVideoOutputHandler._build_chunk_metadata(
+        request_id="req", kind="trailer", byte_length=8, num_frames=0, stream_metadata={"model": facts}
+    )
+    assert "model" not in trailer
+    plain = OmniStreamingVideoOutputHandler._build_chunk_metadata(
+        request_id="req", kind="media", byte_length=8, num_frames=34, stream_metadata={"model": "not-a-dict"}
+    )
+    assert "model" not in plain
+
+
+def _image_url(width: int, height: int, color: tuple[int, int, int]) -> str:
+    import base64
+    import io
+
+    from PIL import Image
+
+    buffer = io.BytesIO()
+    Image.new("RGB", (width, height), color).save(buffer, format="PNG")
+    return "data:image/png;base64," + base64.b64encode(buffer.getvalue()).decode()
+
+
+class TestStreamingOrderedImageReferences:
+    """Ordered image_reference lists reach multi_modal_data.image only for multi-image models."""
+
+    @staticmethod
+    def _handler(model_class_name: str | None) -> OmniStreamingVideoOutputHandler:
+        handler = object.__new__(OmniStreamingVideoOutputHandler)
+        handler._engine_client = SimpleNamespace(
+            default_sampling_params_list=[], od_config=SimpleNamespace(model_class_name=model_class_name)
+        )
+        handler._stage_configs = None
+        return handler
+
+    @pytest.mark.parametrize(
+        ("overrides", "frames", "seed"),
+        [({}, 240, 42), ({"num_frames": 107, "seed": 0}, 107, 0), ({"seconds": "4"}, 96, 42)],
+    )
+    async def test_r1_deploy_sampling_defaults(self, overrides, frames, seed):
+        from vllm_omni.config.stage_config import load_deploy_config
+        from vllm_omni.diffusion.request import OmniDiffusionRequest
+
+        deploy = Path(__file__).resolve().parents[3] / "vllm_omni" / "deploy" / "taomate_r1_usp4_realtime.yaml"
+        defaults = load_deploy_config(deploy).stages[0].default_sampling_params
+        handler = self._handler("TaoMateR1Pipeline")
+        handler._engine_client.default_sampling_params_list = [OmniDiffusionSamplingParams(**defaults)]
+        request = VideoGenerationRequest(
+            prompt="p", image_reference={"image_url": _image_url(4, 4, (0, 0, 0))}, **overrides
+        )
+        prompt, params, _ = await handler._build_prompt_and_sampling_params(request)
+        sampling = OmniDiffusionRequest(prompt=prompt, sampling_params=params, request_id="r1").sampling_params
+        assert (sampling.num_frames, sampling.seed) == (frames, seed)
+
+    async def test_r1_missing_image_rejected_before_generation(self, mocker):
+        generate = mocker.MagicMock()
+        handler, engine, ws = _build_handler_for_async_tests(mocker, mock_generate=generate)
+        engine.get_diffusion_od_config.return_value = SimpleNamespace(model_class_name="TaoMateR1Pipeline")
+
+        await handler.handle_session(ws)  # type: ignore[arg-type]
+
+        generate.assert_not_called()
+        assert ws.sent_json == [
+            {"type": "error", "code": 400, "message": "This model requires between 1 and 9 image references."}
+        ]
+
+    async def test_multi_image_model_keeps_reference_order(self):
+        request = VideoGenerationRequest(
+            prompt="<Picture 1> holds <Picture 2>",
+            image_reference=[
+                {"image_url": _image_url(6, 4, (255, 0, 0))},
+                {"image_url": _image_url(4, 6, (0, 0, 255))},
+            ],
+        )
+        prompt, _, _ = await self._handler("TaoMateR1Pipeline")._build_prompt_and_sampling_params(request)
+        images = prompt["multi_modal_data"]["image"]
+        assert [image.size for image in images] == [(6, 4), (4, 6)]
+        assert images[0].getpixel((0, 0))[:3] == (255, 0, 0)
+        assert images[1].getpixel((0, 0))[:3] == (0, 0, 255)
+
+    @pytest.mark.parametrize("modality", ["video", "audio"])
+    async def test_r1_rejects_mixed_references(self, modality):
+        request = VideoGenerationRequest(
+            prompt="p",
+            image_reference={"image_url": _image_url(4, 4, (0, 0, 0))},
+            **{f"{modality}_reference": {f"{modality}_url": "https://example.com/media"}},
+        )
+        with pytest.raises(HTTPException) as excinfo:
+            await self._handler("TaoMateR1Pipeline")._build_prompt_and_sampling_params(request)
+        assert excinfo.value.status_code == HTTPStatus.BAD_REQUEST.value
+        assert "only image references" in excinfo.value.detail
+
+    async def test_single_image_model_rejects_a_list(self):
+        request = VideoGenerationRequest(prompt="p", image_reference=[{"image_url": _image_url(4, 4, (0, 0, 0))}] * 2)
+        with pytest.raises(HTTPException) as excinfo:
+            await self._handler("TaoMateH3Pipeline")._build_prompt_and_sampling_params(request)
+        assert excinfo.value.status_code == HTTPStatus.BAD_REQUEST.value
+        assert "single image reference" in str(excinfo.value.detail)
+
+    async def test_list_longer_than_the_model_limit_is_rejected(self):
+        request = VideoGenerationRequest(prompt="p", image_reference=[{"image_url": _image_url(4, 4, (0, 0, 0))}] * 10)
+        with pytest.raises(HTTPException) as excinfo:
+            await self._handler("TaoMateR1Pipeline")._build_prompt_and_sampling_params(request)
+        assert "between 1 and 9" in str(excinfo.value.detail)
 
 
 @pytest.mark.asyncio
