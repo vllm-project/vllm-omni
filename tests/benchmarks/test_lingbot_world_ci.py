@@ -798,8 +798,8 @@ def test_npu_nightly_perf_jobs_stage_only_the_eight_card_comparison(key, cards, 
     (step,) = [step for group in pipeline["steps"] for step in group.get("steps", []) if step.get("key") == key]
     assert step["mirror_hardwares"] == f"a2b3_npu_{cards}"
     assert step["artifact_paths"] == ["tests/dfx/perf/results/*.json"]
-    # Both jobs run the same perf config on the same image, so they watch the same sources.
-    assert step["source_file_dependencies"] == ["lingbot_world_perf", "ci_npu"]
+    # NPU nightly no longer uses PR-label source-file routing.
+    assert "source_file_dependencies" not in step
     assert step["depends_on"] == "image-build-a2"
     assert not {"soft_fail", "continue_on_failure"} & step.keys()
     assert not any(token in command for command in step["commands"] for token in ("set +e", "||", "; true"))
