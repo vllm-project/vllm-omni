@@ -137,4 +137,30 @@ def test_time_major_decodes_only_required_waveform_tail(history, frames, monkeyp
     monkeypatch.setattr(type(conv), "__call__", record)
     actual = stack(hidden, output_samples=samples)
     assert rows == [min((history + frames) * decoder.total_upsample, samples + 6 * (1 + 3 + 9) + 6)]
-    torch.testing.assert_close(actual, expected, rtol=1e-4, atol=1e-5)
+    scale = expected.abs().max()
+    torch.testing.assert_close(actual / scale, expected / scale, rtol=1e-4, atol=1e-5)
+
+
+@pytest.mark.parametrize("prefix", [0, 7], ids=["xvector", "icl"])
+@torch.inference_mode()
+def test_time_major_decode_suffix_across_rolling_window(prefix):
+    decoder = _make_decoder()
+    decoder.enable_time_major_conv()
+    window = decoder.config.sliding_window
+    chunks = (25, 25, 25, 3)
+    codes = torch.randint(0, 32, (1, 2, prefix + 1 + sum(chunks)))
+    cache: dict = {"prefix_frames": prefix}
+    start = prefix + 1
+    decoder(codes[..., :start], caches=cache)
+    for frames in chunks:
+        end = start + frames
+        actual = decoder.decode_suffix(codes[..., start:end], cache, prefix)
+        retained = codes[..., max(prefix, start - window) : end]
+        full_cache: dict = {"prefix_frames": prefix}
+        full = decoder(torch.cat([codes[..., :prefix], retained], dim=-1), caches=full_cache)
+        expected = full[..., -frames * decoder.total_upsample :]
+        scale = expected.abs().max()
+        torch.testing.assert_close(actual / scale, expected / scale, rtol=1e-4, atol=1e-5)
+        torch.testing.assert_close(cache["suffix_quantized"], full_cache["suffix_quantized"][..., -window:])
+        torch.testing.assert_close(cache["suffix_conv"], full_cache["suffix_conv"][:, -(window - 2) :])
+        start = end
