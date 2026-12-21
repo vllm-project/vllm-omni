@@ -52,6 +52,7 @@ from .vdnh3 import VDNConfig, VDNH3HybridAttention
 if TYPE_CHECKING:
     from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
 
+    from .npu.sp_input_exchange import InputExchange
     from .reference_isolation import MiniMaxH3ReferenceIsolation
     from .reference_kv_cache import MiniMaxH3ReferenceKVTier2State
 
@@ -410,6 +411,7 @@ class MiniMaxH3Attention(nn.Module):
         reference_isolation: MiniMaxH3ReferenceIsolation | None = None,
         vdn_window: VDNLayout | None = None,
         attention_layout: int | None = None,
+        local_heads: bool = False,
     ) -> torch.Tensor:
         """Build packed metadata and run the selected attention executor.
 
@@ -542,7 +544,8 @@ class MiniMaxH3Attention(nn.Module):
             extra=extra,
             video_layout=video_layout,
         )
-        return attention(q, k, v, metadata).squeeze(0)
+        run = attention._run_local_attention if local_heads else attention
+        return run(q, k, v, metadata).squeeze(0)
 
     def _project_qkv(
         self, x: torch.Tensor, rope_table: torch.Tensor | None, vdn_window: VDNLayout | None = None
@@ -593,6 +596,7 @@ class MiniMaxH3Attention(nn.Module):
         reference_isolation: MiniMaxH3ReferenceIsolation | None = None,
         vdn_window: VDNLayout | None = None,
         attention_layout: int | None = None,
+        input_exchange: InputExchange | None = None,
     ) -> torch.Tensor:
         """x: [T, hidden] packed thd rows -> [T, hidden].
 
@@ -614,7 +618,12 @@ class MiniMaxH3Attention(nn.Module):
                 reference_kv_state.local_sequence_rows,
                 projected_rows=total,
             )
-        q, k, v, q_raw, k_raw = self._project_qkv(x, rope_table, vdn_window)
+        projected = input_exchange.project(self, x) if input_exchange is not None else None
+        if projected is None:
+            q, k, v, q_raw, k_raw = self._project_qkv(x, rope_table, vdn_window)
+        else:
+            q, k, v, group = projected
+            q_raw = k_raw = None
 
         # The gate is projected from the same local rows as Q. Pure Ulysses
         # reshards it alongside Q/K/V in UlyssesParallelAttention so each VSA
@@ -655,7 +664,10 @@ class MiniMaxH3Attention(nn.Module):
             reference_isolation=reference_isolation,
             vdn_window=vdn_window,
             **({"attention_layout": attention_layout} if attention_layout is not None else {}),
+            local_heads=projected is not None,
         )
+        if projected is not None:
+            out = input_exchange.restore(out, group)
         if self.vdn is not None:
             out = self.vdn.gate_softmax(out, x)
         out = out.reshape(total, self.num_heads * self.head_dim)
@@ -938,6 +950,7 @@ class MiniMaxH3DiTBlock(nn.Module):
         attention_layout: int | None = None,
         pending_gate: tuple[torch.Tensor, torch.Tensor] | None = None,
         defer_gate: bool = False,
+        input_exchange: InputExchange | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
         """x: [T, H]; t_emb: [M, t_dim]; combined_indices: [T]
         (= inverse_indices * modality_num + token_tags.clamp(min=0)).
@@ -992,6 +1005,7 @@ class MiniMaxH3DiTBlock(nn.Module):
             reference_isolation=reference_isolation,
             vdn_window=vdn_window,
             **({"attention_layout": attention_layout} if attention_layout is not None else {}),
+            **({"input_exchange": input_exchange} if input_exchange is not None else {}),
         )
         x, h = indexed_gate_rms_norm_scale_shift(
             residual,
