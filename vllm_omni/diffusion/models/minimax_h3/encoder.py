@@ -1194,8 +1194,9 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
             self.quant_config = quant_config
         _validate_encoder_quant_config(quant_config)
         dtype = torch.bfloat16
-        self.vision = MiniMaxH3Qwen3VLVisionModel(config.vision_config)
-        self.vision.to(dtype=dtype)
+        with torch.device("cpu"):
+            self.vision = MiniMaxH3Qwen3VLVisionModel(config.vision_config)
+            self.vision.to(dtype=dtype)
         self._vision_on_device = False
         self.text_model = MiniMaxH3Qwen3VLTextModel(
             encoder_group,
