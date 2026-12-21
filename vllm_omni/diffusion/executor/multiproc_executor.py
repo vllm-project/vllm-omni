@@ -59,31 +59,90 @@ _NPU_WORKER_SHUTDOWN_GRACE_S = 60.0
 _WORKER_TERMINATE_GRACE_S = 5.0
 _WORKER_KILL_GRACE_S = 5.0
 _RESULT_PUMP_JOIN_TIMEOUT_S = 2.0
-_LOW_SHM_THRESHOLD_BYTES = 260 * 1024 * 1024
-_LOW_SHM_BROADCAST_CHUNK_BYTES = 8 * 1024 * 1024
-_LOW_SHM_BROADCAST_CHUNKS = 4
+_MIB = 1024 * 1024
+_KIB_512 = 512 * 1024
+_DEFAULT_RING_CHUNK_BYTES = 24 * _MIB
+_DEFAULT_RING_CHUNKS = 10
+_DEFAULT_RING_TOTAL_BYTES = _DEFAULT_RING_CHUNK_BYTES * _DEFAULT_RING_CHUNKS
+_MIN_SHM_HEADROOM_BYTES = 8 * _MIB
+_MAX_SHM_HEADROOM_BYTES = 64 * _MIB
+_MIN_BROADCAST_CHUNK_BYTES = _MIB
+_MIN_BROADCAST_CHUNKS = 2
+_MIN_RESULT_CHUNK_BYTES = _KIB_512
+_MIN_RESULT_CHUNKS = 2
 
 
-def _constrained_shm_queue_kwargs(
-    max_chunk_bytes: int,
-    max_chunks: int,
-    threshold_bytes: int = _LOW_SHM_THRESHOLD_BYTES,
-) -> dict[str, int]:
-    """Bound MessageQueue shared-memory allocation when /dev/shm headroom is low."""
-    try:
-        free_bytes = shutil.disk_usage("/dev/shm").free
-    except OSError:
-        return {}
-    if free_bytes < threshold_bytes:
-        logger.warning(
-            "Low /dev/shm free space (%.1f MiB < %.1f MiB); capping broadcast MessageQueue to %d x %.1f MiB chunks.",
-            free_bytes / (1024 * 1024),
-            threshold_bytes / (1024 * 1024),
-            max_chunks,
-            max_chunk_bytes / (1024 * 1024),
+def _fit_ring_params(budget_bytes: int, min_chunk_bytes: int, min_chunks: int) -> dict[str, int]:
+    if budget_bytes < 8 * _MIB:
+        chunks = min_chunks
+    elif budget_bytes < 24 * _MIB:
+        chunks = 3
+    else:
+        chunks = 4
+    raw_chunk = budget_bytes // chunks
+    aligned = (raw_chunk // _KIB_512) * _KIB_512
+    chunk_bytes = min(_DEFAULT_RING_CHUNK_BYTES, max(min_chunk_bytes, aligned))
+    while chunks > min_chunks and chunks * chunk_bytes > budget_bytes:
+        chunks -= 1
+    return {"max_chunk_bytes": chunk_bytes, "max_chunks": chunks}
+
+
+def plan_shm_queue_budgets(
+    num_workers: int,
+    free_bytes: int | None = None,
+) -> tuple[dict[str, int], dict[str, int]]:
+    """Jointly budget the broadcast and per-worker result MessageQueue rings."""
+    if num_workers < 1:
+        return {}, {}
+    if free_bytes is None:
+        try:
+            free_bytes = shutil.disk_usage("/dev/shm").free
+        except OSError:
+            return {}, {}
+
+    default_total = (1 + num_workers) * _DEFAULT_RING_TOTAL_BYTES
+    if free_bytes >= default_total + _MAX_SHM_HEADROOM_BYTES:
+        return {}, {}
+
+    min_broadcast = _MIN_BROADCAST_CHUNK_BYTES * _MIN_BROADCAST_CHUNKS
+    min_result = _MIN_RESULT_CHUNK_BYTES * _MIN_RESULT_CHUNKS
+    min_rings_total = min_broadcast + num_workers * min_result
+    min_required = min_rings_total + _MIN_SHM_HEADROOM_BYTES
+    if free_bytes < min_required:
+        raise RuntimeError(
+            f"Insufficient /dev/shm for {num_workers} diffusion worker(s): "
+            f"{free_bytes / _MIB:.1f} MiB free, need at least {min_required / _MIB:.1f} MiB "
+            f"({min_broadcast / _MIB:.1f} MiB broadcast + {num_workers} x {min_result / _MIB:.1f} MiB result "
+            f"+ {_MIN_SHM_HEADROOM_BYTES / _MIB:.1f} MiB headroom). Increase container --shm-size."
         )
-        return {"max_chunk_bytes": max_chunk_bytes, "max_chunks": max_chunks}
-    return {}
+
+    headroom = max(_MIN_SHM_HEADROOM_BYTES, min(_MAX_SHM_HEADROOM_BYTES, free_bytes // 5))
+    headroom = min(headroom, free_bytes - min_rings_total)
+    usable = free_bytes - headroom
+
+    total_weight = 4 + num_workers
+    b_share = max(min_broadcast, min(usable - num_workers * min_result, (usable * 4) // total_weight))
+    r_share = max(min_result, (usable - b_share) // num_workers)
+
+    broadcast_kwargs = _fit_ring_params(b_share, _MIN_BROADCAST_CHUNK_BYTES, _MIN_BROADCAST_CHUNKS)
+    result_kwargs = _fit_ring_params(r_share, _MIN_RESULT_CHUNK_BYTES, _MIN_RESULT_CHUNKS)
+    allocated = (
+        broadcast_kwargs["max_chunk_bytes"] * broadcast_kwargs["max_chunks"]
+        + num_workers * result_kwargs["max_chunk_bytes"] * result_kwargs["max_chunks"]
+    )
+    logger.warning(
+        "Constrained /dev/shm (%.1f MiB free for %d worker(s)); jointly budgeted %.1f MiB "
+        "(broadcast %dx%.1f MiB, result %dx%.1f MiB each, %.1f MiB headroom).",
+        free_bytes / _MIB,
+        num_workers,
+        allocated / _MIB,
+        broadcast_kwargs["max_chunks"],
+        broadcast_kwargs["max_chunk_bytes"] / _MIB,
+        result_kwargs["max_chunks"],
+        result_kwargs["max_chunk_bytes"] / _MIB,
+        (free_bytes - allocated) / _MIB,
+    )
+    return broadcast_kwargs, result_kwargs
 
 
 @dataclass
@@ -181,11 +240,16 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
         num_workers = cast(int, self.od_config.num_gpus)
         self.wake_events = [self._mp_context.Event() for _ in range(num_workers)]
 
-        self._broadcast_mq = self._init_broadcast_queue(num_workers)
+        broadcast_kwargs, result_queue_kwargs = plan_shm_queue_budgets(num_workers)
+        self._broadcast_mq = self._init_broadcast_queue(num_workers, queue_kwargs=broadcast_kwargs)
         broadcast_handle = self._broadcast_mq.export_handle()
 
         # Launch workers
-        processes, result_handles = self._launch_workers(broadcast_handle, self.wake_events)
+        processes, result_handles = self._launch_workers(
+            broadcast_handle,
+            self.wake_events,
+            result_queue_kwargs=result_queue_kwargs,
+        )
         self._processes = processes
 
         shutdown_cleaner = _ExecutorShutdownCleaner(
@@ -226,16 +290,16 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
 
         self._start_worker_monitor()
 
-    def _init_broadcast_queue(self, num_workers: int) -> MessageQueue:
-        queue_kwargs = _constrained_shm_queue_kwargs(
-            max_chunk_bytes=_LOW_SHM_BROADCAST_CHUNK_BYTES,
-            max_chunks=_LOW_SHM_BROADCAST_CHUNKS,
-        )
+    def _init_broadcast_queue(
+        self,
+        num_workers: int,
+        queue_kwargs: dict[str, int] | None = None,
+    ) -> MessageQueue:
         return MessageQueue(
             n_reader=num_workers,
             n_local_reader=num_workers,
             local_reader_ranks=list(range(num_workers)),
-            **queue_kwargs,
+            **(queue_kwargs or {}),
         )
 
     def _init_result_queue(self, result_handle: Handle | None) -> MessageQueue:
@@ -375,6 +439,8 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
         self,
         broadcast_handle: Handle,
         wake_events: list[Event],
+        *,
+        result_queue_kwargs: dict[str, int] | None = None,
     ) -> tuple[list[mp.Process], list[Handle]]:
         od_config = self.od_config
         # The shared registry is only valid as a spawn argument. Request RPCs
@@ -414,7 +480,11 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
                     worker_extension_cls,
                     custom_pipeline_args,
                 ),
-                kwargs={"sharing_registry": sharing_registry, "parent_pid": os.getpid()},
+                kwargs={
+                    "sharing_registry": sharing_registry,
+                    "parent_pid": os.getpid(),
+                    "result_queue_kwargs": result_queue_kwargs,
+                },
                 name=f"DiffusionWorker-{i}",
                 daemon=True,
             )

@@ -14,7 +14,6 @@ import gc
 import multiprocessing as mp
 import os
 import queue
-import shutil
 import signal
 import sys
 import threading
@@ -1963,6 +1962,7 @@ class WorkerProc:
         wake_event: Event,
         worker_extension_cls: str | None = None,
         custom_pipeline_args: dict[str, Any] | None = None,
+        result_queue_kwargs: dict[str, int] | None = None,
     ):
         self.od_config = od_config
         self.gpu_id = gpu_id
@@ -1980,21 +1980,12 @@ class WorkerProc:
         # Each worker creates its own result MessageQueue (as writer).
         # The executor creates one reader per worker to collect responses.
         # This supports DP multi-concurrency where all ranks reply independently.
-        result_queue_kwargs: dict[str, int] = {}
-        try:
-            shm_free = shutil.disk_usage("/dev/shm").free
-        except OSError:
-            shm_free = None
-        low_shm_threshold = 260 * 1024 * 1024
-        if shm_free is not None and shm_free < low_shm_threshold:
-            logger.warning(
-                "Low /dev/shm free space (%.1f MiB < %.1f MiB); capping worker %d result MessageQueue to 2 x 2.0 MiB.",
-                shm_free / (1024 * 1024),
-                low_shm_threshold / (1024 * 1024),
-                gpu_id,
-            )
-            result_queue_kwargs = {"max_chunk_bytes": 2 * 1024 * 1024, "max_chunks": 2}
-        self.result_mq = MessageQueue(n_reader=1, n_local_reader=1, local_reader_ranks=[0], **result_queue_kwargs)
+        self.result_mq = MessageQueue(
+            n_reader=1,
+            n_local_reader=1,
+            local_reader_ranks=[0],
+            **(result_queue_kwargs or {}),
+        )
         self.result_mq_handle = self.result_mq.export_handle()
         logger.info(f"Worker {gpu_id} created result MessageQueue")
 
@@ -2568,6 +2559,7 @@ class WorkerProc:
         *,
         sharing_registry: ConsumerWorkerRegistry | None = None,
         parent_pid: int | None = None,
+        result_queue_kwargs: dict[str, int] | None = None,
     ) -> None:
         """Worker initialization and execution loops."""
         if sharing_registry is not None and not sharing_registry.register(rank):
@@ -2613,6 +2605,7 @@ class WorkerProc:
                 wake_event=wake_event,
                 worker_extension_cls=worker_extension_cls,
                 custom_pipeline_args=custom_pipeline_args,
+                result_queue_kwargs=result_queue_kwargs,
             )
             logger.info(f"Worker {rank}: Scheduler loop started.")
             pipe_writer.send(
