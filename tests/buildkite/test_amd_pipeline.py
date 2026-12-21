@@ -1544,7 +1544,7 @@ def test_cosyvoice_full_default_backend_suite_runs_nightly() -> None:
             "Blocking",
             [
                 "tests/e2e/offline_inference/test_yue2.py",
-                "13",
+                "11",
                 "tts",
                 "rocm-tts-full-model-additions",
                 "tests/e2e/online_serving/test_chatterbox_expansion.py",

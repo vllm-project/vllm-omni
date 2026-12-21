@@ -2799,7 +2799,7 @@ steps:
         commands:
           - >-
             bash .buildkite/amd/scripts/run-rocm-diffusion-nightly.sh
-            1 36 220m rocm-tts-omni-parity-weekly
+            1 26 220m rocm-tts-omni-parity-weekly
             tests/e2e/online_serving/test_audex_tta.py
             tests/e2e/online_serving/test_audex_tts.py
             tests/e2e/offline_inference/test_chatterbox.py
