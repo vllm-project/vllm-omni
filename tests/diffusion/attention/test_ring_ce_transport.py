@@ -22,7 +22,7 @@ import pytest
 import torch
 import torch.distributed as dist
 
-from tests.helpers.mark import hardware_test
+from tests.helpers.mark import hardware_marks, hardware_test
 from tests.helpers.runtime import get_open_port
 from vllm_omni.diffusion.attention.backends import ring_flash_attn
 from vllm_omni.diffusion.attention.backends.ring import ce_transport
@@ -30,7 +30,7 @@ from vllm_omni.diffusion.attention.backends.ring.ring_selector import AttnType
 from vllm_omni.diffusion.distributed import a2a_permute
 from vllm_omni.platforms import current_omni_platform
 
-pytestmark = [pytest.mark.core_model, pytest.mark.diffusion]
+pytestmark = [pytest.mark.diffusion]
 
 # (local sequence, heads, head dim, dtype): the workspace grows, is reused smaller, changes dtype.
 _SHAPES = [
@@ -158,23 +158,34 @@ def _spawn(fn, world_size: int, needs_peer_access: bool = False) -> None:
 
 @hardware_test(res={"cuda": ["H100", "B200"]}, num_cards=2)
 @pytest.mark.skipif(not current_omni_platform.is_cuda(), reason="the copy-engine transport requires CUDA")
+@pytest.mark.core_model
 def test_ce_transport_matches_ring_comm_2_ranks():
     _spawn(_run_ce_matches_ring_comm, 2, needs_peer_access=True)
 
 
 @hardware_test(res={"cuda": ["H100"]}, num_cards=8)
 @pytest.mark.skipif(not current_omni_platform.is_cuda(), reason="the copy-engine transport requires CUDA")
+@pytest.mark.core_model
 def test_ce_transport_matches_ring_comm_8_ranks():
     _spawn(_run_ce_matches_ring_comm, 8, needs_peer_access=True)
 
 
-@hardware_test(res={"cuda": ["L4", "H100", "B200"]}, num_cards=2)
+# check-mark allows one of L4 / H100 per test item, so each SKU gets its own parameter.
+@pytest.mark.parametrize(
+    "sku",
+    [
+        pytest.param("L4", marks=hardware_marks(res={"cuda": "L4"}, num_cards=2)),
+        pytest.param("H100", marks=hardware_marks(res={"cuda": ["H100", "B200"]}, num_cards=2)),
+    ],
+)
 @pytest.mark.skipif(not current_omni_platform.is_cuda(), reason="the copy-engine transport requires CUDA")
-def test_ce_transport_falls_back_when_peer_mapping_fails():
+@pytest.mark.core_model
+def test_ce_transport_falls_back_when_peer_mapping_fails(sku):
     _spawn(_run_ce_falls_back, 2)
 
 
 @pytest.mark.cpu
+@pytest.mark.core_model
 def test_ce_transport_falls_back_to_ring_comm_off_cuda(monkeypatch):
     """CPU tensors cannot use the copy-engine transport, so the ring keeps RingComm."""
 
@@ -284,6 +295,7 @@ def _run_rank_local_setup_failure(rank: int, rendezvous_path: str) -> None:
             patch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
             patch.setattr(torch.cuda, "Event", event)
             patch.setattr(torch.accelerator, "synchronize", lambda _device: None)
+            patch.setattr(torch.accelerator, "empty_cache", lambda: None)
             patch.setattr(ce_transport, "_copy_stream", lambda _device: stream)
             patch.setattr(
                 ce_transport.symm_mem,
@@ -356,6 +368,7 @@ def _run_rank_local_setup_failure(rank: int, rendezvous_path: str) -> None:
 
 
 @pytest.mark.cpu
+@pytest.mark.core_model
 def test_ce_rank_local_setup_failures_and_cleanup(tmp_path):
     torch.multiprocessing.spawn(
         _run_rank_local_setup_failure, args=(str(tmp_path / "gloo_store"),), nprocs=2, join=True
@@ -395,6 +408,7 @@ def _install_cpu_ring(monkeypatch, world_size: int, rank: int):
     "world_size,rank,step,stage",
     [(2, 0, 0, "attention"), (3, 1, 1, "attention"), (4, 2, 2, "merge"), (3, 0, 0, "commit"), (2, 1, 1, "finish")],
 )
+@pytest.mark.core_model
 def test_ce_execution_errors_exit_instead_of_reusing_credits(monkeypatch, world_size, rank, step, stage):
     group, qkv = _install_cpu_ring(monkeypatch, world_size, rank)
     calls = 0
@@ -434,6 +448,7 @@ def test_ce_execution_errors_exit_instead_of_reusing_credits(monkeypatch, world_
 
 @pytest.mark.cpu
 @pytest.mark.parametrize("ce", [False, True])
+@pytest.mark.core_model
 def test_ce_success_and_nccl_error_behavior_are_preserved(monkeypatch, ce):
     group, qkv = _install_cpu_ring(monkeypatch, 3, 1)
 
@@ -537,6 +552,7 @@ def _assert_ce_worker_group_exits(
 
 
 @pytest.mark.cpu
+@pytest.mark.core_model
 def test_ce_rank_local_error_terminates_worker_and_executor_group(tmp_path, monkeypatch):
     ctx = torch.multiprocessing.get_context("spawn")
     blocked = ctx.Event()
@@ -698,6 +714,7 @@ def _check_gpu_ce_execution_error(tmp_path, monkeypatch, world_size: int, fault_
 @hardware_test(res={"cuda": ["H100", "B200"]}, num_cards=2)
 @pytest.mark.skipif(not current_omni_platform.is_cuda(), reason="the copy-engine transport requires CUDA")
 @pytest.mark.parametrize("stage", ["attention", "merge"])
+@pytest.mark.core_model
 def test_ce_rank_local_execution_error_2_ranks(tmp_path, monkeypatch, stage):
     _check_gpu_ce_execution_error(tmp_path, monkeypatch, 2, fault_step=0, stage=stage)
 
@@ -705,5 +722,6 @@ def test_ce_rank_local_execution_error_2_ranks(tmp_path, monkeypatch, stage):
 @hardware_test(res={"cuda": ["H100", "B200"]}, num_cards=4)
 @pytest.mark.skipif(not current_omni_platform.is_cuda(), reason="the copy-engine transport requires CUDA")
 @pytest.mark.parametrize("stage", ["attention", "merge"])
+@pytest.mark.local_model
 def test_ce_rank_local_execution_error_4_ranks(tmp_path, monkeypatch, stage):
     _check_gpu_ce_execution_error(tmp_path, monkeypatch, 4, fault_step=1, stage=stage)

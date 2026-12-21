@@ -44,3 +44,33 @@ def test_v2_extra_rejects_unknown_names():
     ctx = SimpleNamespace(additional_kwargs={})
     with pytest.raises(AttributeError, match="not extra"):
         v2_extra_forward_attr(ctx, "not_an_extra", _EXTRA)
+
+
+@pytest.mark.parametrize(
+    ("device", "selected", "has_mask", "expected"),
+    [
+        ("A3", "MC2", False, "ALLTOALL"),
+        ("A3", "FUSED_MC2", False, "ALLTOALL"),
+        ("A3", "MC2", True, "MC2"),
+        ("A3", "FUSED_MC2", True, "FUSED_MC2"),
+        ("A2", "MC2", False, "ALLGATHER"),
+        ("A2", "ALLTOALL", False, "ALLTOALL"),
+    ],
+)
+def test_diffusion_moe_falls_back_only_for_missing_mc2_mask(monkeypatch, device, selected, has_mask, expected):
+    from vllm_ascend.ascend_forward_context import MoECommType
+
+    from vllm_omni.platforms.npu.layers.moe import fused_moe
+
+    mask = object() if has_mask else None
+    ctx = SimpleNamespace(additional_kwargs={"moe_comm_type": MoECommType[selected], "mc2_mask": mask})
+    config = SimpleNamespace(parallel_config=SimpleNamespace(enable_expert_parallel=True))
+    monkeypatch.setattr(fused_moe._vllm_fc, "get_forward_context", lambda: ctx)
+    monkeypatch.setattr(fused_moe, "omni_get_ctx", lambda: SimpleNamespace(vllm_config=config))
+    monkeypatch.setattr(fused_moe, "get_ascend_device_type", lambda: fused_moe.AscendDeviceType[device])
+    monkeypatch.setattr(fused_moe, "get_ep_group", lambda: SimpleNamespace(world_size=4))
+
+    fused_moe.fused_moe_forward_context_pre_hook(None, (), {})
+
+    assert ctx.additional_kwargs["moe_comm_type"] is MoECommType[expected]
+    assert ctx.additional_kwargs["mc2_mask"] is mask

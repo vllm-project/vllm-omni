@@ -423,33 +423,39 @@ class TestAudioMixin:
 
         assert adjusted_audio.shape == (12000,)
 
-    def test_unsupported_format_fallback(self, audio_mixin, caplog, mocker: MockerFixture):
-        mock_write = mocker.patch("soundfile.write")
+    def test_unsupported_format_fallback(self, audio_mixin, caplog):
         audio_tensor = np.random.rand(24000).astype(np.float32)
         # Use a format that is not in the list of supported formats
         audio_obj = CreateAudio(audio_tensor=audio_tensor, response_format="vorbis")
 
-        audio_mixin.create_audio(audio_obj)
+        response = audio_mixin.create_audio(audio_obj)
 
-        # Should fall back to 'wav'
-        mock_write.assert_called_once()
-        write_kwargs = mock_write.call_args.kwargs
-        assert write_kwargs["format"] == "WAV"
+        # Should fall back to 'wav' (base64_encode defaults to True on CreateAudio)
+        assert response.media_type == "audio/wav"
+        assert response.audio_metadata.format == "wav"
+        assert isinstance(response.audio_data, str)
+        wav_bytes = base64.b64decode(response.audio_data)
+        assert wav_bytes[:4] == b"RIFF"
+        assert wav_bytes[8:12] == b"WAVE"
+        assert "Unsupported response format 'vorbis', defaulting to 'wav'." in caplog.text
 
-    def test_mono_audio_preservation(self, audio_mixin, mocker: MockerFixture):
-        """Test that mono (1D) audio tensors are processed correctly and passed to writer."""
+    def test_mono_audio_preservation(self, audio_mixin):
+        """Test that mono (1D) audio tensors are processed correctly and encoded as mono WAV."""
         mono_tensor = np.random.rand(24000).astype(np.float32)
         audio_obj = CreateAudio(audio_tensor=mono_tensor)
 
-        mock_write = mocker.patch("soundfile.write")
-        audio_mixin.create_audio(audio_obj)
+        response = audio_mixin.create_audio(audio_obj)
 
-        mock_write.assert_called_once()
-        # Verify the tensor passed to soundfile.write is the exact 1D tensor
-        output_tensor = mock_write.call_args[0][1]
-        assert output_tensor.ndim == 1
-        assert output_tensor.shape == (24000,)
-        assert np.array_equal(output_tensor, mono_tensor)
+        assert response.media_type == "audio/wav"
+        assert response.audio_metadata.format == "wav"
+        assert response.audio_metadata.channels == 1
+        assert response.audio_metadata.frame_count == 24000
+        assert isinstance(response.audio_data, str)
+        wav_bytes = base64.b64decode(response.audio_data)
+        assert wav_bytes[:4] == b"RIFF"
+        assert wav_bytes[8:12] == b"WAVE"
+        assert int.from_bytes(wav_bytes[22:24], "little") == 1
+        assert len(wav_bytes) == 44 + 24000 * 2
 
     def test_stereo_audio_preservation(self, audio_mixin, mocker: MockerFixture):
         """Test that stereo (2D) audio tensors are processed correctly and preserved."""
@@ -7131,6 +7137,42 @@ class TestTTSAsyncOffloading:
         yield server
         server.shutdown()
 
+    @pytest.fixture
+    def step_audio2_server(self, mocker: MockerFixture):
+        mocker.patch(
+            "vllm_omni.entrypoints.openai.tts_adapters.base.load_supported_speakers",
+            return_value=set(),
+        )
+        mocker.patch(
+            "vllm_omni.entrypoints.openai.tts_adapters.base.load_codec_frame_rate",
+            return_value=None,
+        )
+        mock_engine_client = mocker.MagicMock()
+        mock_engine_client.errored = False
+        mock_engine_client.model_config = mocker.MagicMock(
+            model="stepfun-ai/Step-Audio-2-mini",
+            hf_config=mocker.MagicMock(step_audio2_variant="mini"),
+        )
+        mock_engine_client.default_sampling_params_list = [SimpleNamespace(max_tokens=1024)]
+        mock_engine_client.tts_batch_max_items = 32
+        mock_engine_client.generate = mocker.MagicMock(return_value="generator")
+        mock_engine_client.tts_max_instructions_length = None
+        mock_engine_client.stage_configs = [
+            SimpleNamespace(
+                engine_args=SimpleNamespace(model_stage="step_audio2_thinker"),
+                tts_args={},
+            )
+        ]
+        mock_models = mocker.MagicMock()
+        mock_models.is_base_model.return_value = True
+        server = OmniOpenAIServingSpeech(
+            engine_client=mock_engine_client,
+            models=mock_models,
+            request_logger=mocker.MagicMock(),
+        )
+        yield server
+        server.shutdown()
+
     @pytest.fixture(params=[True, False], ids=["stage-metrics-on", "stage-metrics-off"])
     def qwen3_stage_output(self, request, mocker: MockerFixture):
         """Use the real stage-stat builder and merge, not hand-written usage metadata."""
@@ -7303,6 +7345,8 @@ class TestTTSAsyncOffloading:
         adapter_model_type = "adapter_dummy_tts"
 
         class FakeAdapter:
+            sequential_full_payload = False
+
             def normalize(self, request):
                 return
 
@@ -7449,10 +7493,36 @@ class TestTTSAsyncOffloading:
 
         mock_coerce.assert_called_once_with(qwen3_tts_server.engine_client.default_sampling_params_list, False)
 
+    @pytest.mark.parametrize(
+        ("async_chunk", "expected_output_kind"),
+        [
+            (False, "FINAL_ONLY"),
+            (True, "DELTA"),
+        ],
+        ids=["sequential-final-only", "async-chunk-delta"],
+    )
+    def test_prepare_speech_generation_step_audio2_output_kind(
+        self, step_audio2_server, async_chunk: bool, expected_output_kind: str
+    ):
+        """Step-Audio2 keeps Stage-0 FINAL_ONLY when async_chunk=False and coerces to DELTA when True."""
+        from vllm.sampling_params import RequestOutputKind
+
+        defaults = [SamplingParams(max_tokens=1024)]
+        step_audio2_server.engine_client.default_sampling_params_list = defaults
+        step_audio2_server.engine_client.model_config.async_chunk = async_chunk
+        request = OpenAICreateSpeechRequest(input="hello", stream_format="audio", response_format="pcm")
+
+        asyncio.run(step_audio2_server._prepare_speech_generation(request))
+
+        params = step_audio2_server.engine_client.generate.call_args.kwargs["sampling_params_list"]
+        assert params[0].output_kind == getattr(RequestOutputKind, expected_output_kind)
+        assert defaults[0].output_kind == RequestOutputKind.CUMULATIVE
+        assert params[0] is not defaults[0]
+
     def test_prepare_speech_generation_no_async_chunk_stream_keeps_delta_for_non_qwen3(
         self, voxtral_server, mocker: MockerFixture
     ):
-        """FINAL_ONLY streaming for async_chunk=False is scoped to qwen3_tts only."""
+        """FINAL_ONLY streaming for async_chunk=False is scoped to full-payload TTS models only."""
         voxtral_server.engine_client.model_config.async_chunk = False
         mocker.patch.object(voxtral_server._get_tts_adapter(), "validate", return_value=None)
         voxtral_server._adapter._encoder_loaded = mocker.AsyncMock(return_value=False)
@@ -7631,6 +7701,7 @@ class TestTTSAsyncOffloading:
         response = await qwen3_tts_server.create_speech(OpenAICreateSpeechRequest(input="Hello", task_type="Base"))
 
         assert response.status_code == 500
+        assert "x-should-retry" not in response.headers
         qwen3_tts_server._generate_audio_bytes.assert_awaited_once()
 
     @pytest.mark.asyncio
@@ -8032,6 +8103,70 @@ class TestLengthTruncationSignal:
         "fish_omni",
         "qwen3_tts",
     ]
+
+    @pytest.mark.parametrize("limit", [None, 0, 250, 600, 800])
+    @pytest.mark.parametrize("finish_reason", ["stop", "length"])
+    @pytest.mark.parametrize("stream", [False, True])
+    async def test_ming3_decode_limit_uses_existing_error_response(
+        self, make_server, mocker, limit, finish_reason, stream
+    ):
+        from vllm_omni.model_executor.models.ming3_tts.constants import KEY_DECODE_LIMIT_REACHED
+
+        server = make_server("qwen3_tts")
+        server._tts_model_type = "ming3_tts"
+        output = self._output("req-ming3-limit", finish_reason)
+        if limit is not None:
+            output.multimodal_output[KEY_DECODE_LIMIT_REACHED] = [torch.tensor([limit])]
+
+        async def generator():
+            if stream:
+                yield self._output("req-ming3-limit", "stop")
+            yield output
+
+        prepare = mocker.patch.object(
+            server, "_prepare_speech_generation", return_value=("req-ming3-limit", generator(), {})
+        )
+        response = await server.create_speech(
+            OpenAICreateSpeechRequest(
+                input="Long text", response_format="pcm", **({"stream": True, "stream_format": "sse"} if stream else {})
+            )
+        )
+        if stream:
+            assert "x-should-retry" not in response.headers
+            events = [json.loads(event.split("data: ", 1)[1]) async for event in response.body_iterator]
+            if not limit:
+                assert events[-1]["type"] == "speech.audio.done"
+                return
+            assert events[-1]["type"] == "speech.audio.error"
+            assert events[-1]["error"]["partial_audio"] is True
+            message = events[-1]["error"]["message"]
+            assert not any(event["type"] == "speech.audio.done" for event in events)
+        else:
+            if not limit:
+                assert response.status_code == 200
+                assert "x-should-retry" not in response.headers
+                return
+            assert response.status_code == 500
+            assert response.headers["x-should-retry"] == "false"
+            message = json.loads(response.body)["error"]["message"]
+        assert f"decode limit of {limit} steps" in message
+        assert "max_new_tokens" in message and "800" in message
+        assert "split" in message.lower()
+        if limit == 800:
+            assert "Increase" not in message
+        prepare.assert_awaited_once()
+
+    @pytest.mark.parametrize("finish_reason", ["stop", "length"])
+    async def test_ming3_two_stage_without_marker_does_not_claim_completeness(self, make_server, mocker, finish_reason):
+        server = make_server("qwen3_tts")
+        server._tts_model_type = "ming3_tts"
+        server.engine_client.model_config.engine_output_type = "latent"
+        output = self._output("req-ming3-two-stage", finish_reason)
+        response = await self._create_speech(server, mocker, output)
+        assert response.status_code == 200
+        assert "x-audio-truncated" not in response.headers
+        done = await self._sse_done(server, output)
+        assert "truncated" not in done
 
     @pytest.fixture
     def make_server(self, mocker: MockerFixture):

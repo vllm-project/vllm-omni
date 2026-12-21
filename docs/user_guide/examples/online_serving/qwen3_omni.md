@@ -14,6 +14,36 @@ Please refer to [README.md](https://github.com/vllm-project/vllm-omni/tree/main/
 vllm serve Qwen/Qwen3-Omni-30B-A3B-Instruct --omni --port 8091
 ```
 
+The default two-GPU CUDA launch enables high-concurrency speech tuning.
+The Thinker and Code2Wav share GPU 0 through MPS. The Talker runs on GPU 1.
+The Thinker uses a 0.92 memory fraction. The decoder keeps 64 streams of
+codec history. All stages need a shared Linux `/dev/shm` tmpfs with
+`O_TMPFILE` support and access to `/proc/self/fd`.
+
+An overlay can set the Talker's `compilation_config` and Code2Wav's device
+and memory budget directly under `stages`. For example, this overlay disables
+Talker graphs and moves Code2Wav to GPU 1.
+
+```yaml
+base_config: /absolute/path/to/vllm_omni/deploy/qwen3_omni_moe.yaml
+stages:
+  - stage_id: 1
+    compilation_config:
+      cudagraph_mode: NONE
+      custom_ops: ["+rotary_embedding"]
+  - stage_id: 2
+    devices: "1"
+    gpu_memory_utilization: 0.10
+```
+
+An explicit Talker compilation block replaces its default prefill sizes.
+Use `platforms.cuda.stages` for CUDA-only overrides. If you raise the Thinker
+budget, account for Code2Wav's 0.06 on GPU 0 unless you also move it.
+
+For a single H200, use `--deploy-config vllm_omni/deploy/qwen3_omni_moe_h200.yaml`
+with an external MPS daemon. The CUDA memory fractions are 0.60 for the
+Thinker, 0.22 for the Talker and 0.06 for Code2Wav.
+
 For a local deployment with multiple API frontend processes sharing one set
 of stage engines, add `--api-server-count`:
 
@@ -37,6 +67,34 @@ both stages on vLLM's Triton unquantized MoE path and avoids the unstable FlashI
 some GPUs.
 Asynchronous chunk streaming is **enabled by default** within the bundled configuration.
 On CUDA and NPU the same file selects model runner v2 for all three stages. The Thinker prefix cache is enabled on CUDA only; the Talker and Code2Wav keep prefix caching disabled.
+
+All three CUDA stages set `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` to
+reduce memory fragmentation as batch sizes change. The duplex and single-H200
+profiles inherit this setting. It replaces the same shell variable in each stage.
+To use custom allocator options, edit the `env` entries under `platforms.cuda.stages`.
+
+The bundled NPU Thinker sets `HCCL_OP_EXPANSION_MODE: AIV` in its stage `env`.
+The duplex profile inherits this setting. It takes precedence over the shell environment
+for the Thinker at any tensor parallel size. To use another mode, change the value in
+`platforms.npu.stages` for stage 0 in your deploy YAML. Remove the key to inherit the shell setting.
+
+On Ascend NPU, the first audio request can stall ongoing text decoding while the Thinker
+initializes its audio convolutions. To move that work to startup, save this overlay as
+`audio-warmup.yaml`, adjust the base path and add `--deploy-config audio-warmup.yaml` to
+the launch command.
+
+```yaml
+base_config: /absolute/path/to/vllm_omni/deploy/qwen3_omni_moe.yaml
+stages:
+  - stage_id: 0
+    additional_config:
+      npu_audio_warmup: true
+```
+
+Each Thinker rank runs one silent mel chunk through its audio encoder after the worker's
+standard warmup and before the server accepts requests. This adds startup time and is
+disabled by default. Leave it disabled for deployments that never accept audio.
+
 The default two-GPU CUDA deployment sends four codec frames in its first packet and 25 in each continuation. Code2Wav renders the first packet. The single-H200, duplex and non-CUDA profiles use the `[1, 2, 4, 8, 16, 25]` ramp. Eligible CUDA Talkers in the ramped profiles can deliver the first frame directly. See the [codec tuning and opt-out settings](../../../design/qwen3_omni_streaming_performance.md) for platform conditions and overrides.
 The NPU Thinker and Talker use an Ascend model state for attention metadata while retaining Omni request lifecycle and M-RoPE handling. Code2Wav uses Ascend input batches and forward context with the shared V2 chunk lifecycle. It runs without outer graph padding and copies audio to host synchronously before publishing each output. Code2Wav captures up to 32 exact-shape NPU graphs at startup for its streaming decode windows; other shapes run eagerly and nothing is captured while serving. Set `enforce_eager: true` on stage 2 to disable them.
 All AR and generation stages use Model Runner V2.
@@ -133,7 +191,7 @@ inside its `vllm_omni/transformers_utils/chat_templates` directory.
 ### Launch individual stages (stage-based CLI)
 
 Adopt the stage-based CLI architecture to independently instantiate execution processes per functional stage.
-The example below pins Stage 0 to GPU 0 and Stage 1/2 to GPU 1 via
+The example below pins stages 0 and 2 to GPU 0 and stage 1 to GPU 1 via
 `CUDA_VISIBLE_DEVICES`.
 
 #### 1. Stage 0 (Thinker + API server)
@@ -159,7 +217,7 @@ CUDA_VISIBLE_DEVICES=1 vllm serve Qwen/Qwen3-Omni-30B-A3B-Instruct --omni \
 #### 3. Stage 2 (Code2Wav)
 
 ```bash
-CUDA_VISIBLE_DEVICES=1 vllm serve Qwen/Qwen3-Omni-30B-A3B-Instruct --omni \
+CUDA_VISIBLE_DEVICES=0 vllm serve Qwen/Qwen3-Omni-30B-A3B-Instruct --omni \
     --stage-id 2 \
     --headless \
     --omni-master-address 127.0.0.1 \
