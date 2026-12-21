@@ -124,7 +124,13 @@ class _Endpoint:
     def enable_ipc(self, resources: ExitStack, device: torch.device) -> None:
         """The exporter must outlive the encoder, including during teardown."""
         assert self.channel is not None
-        self.channel.slot = _IpcSlot.open(resources, device, self.channel.exchange)
+        try:
+            self.channel.slot = _IpcSlot.open(resources, device, self.channel.exchange)
+        except (OSError, RuntimeError) as exc:
+            self._disconnect()
+            self.batch_audio = self._open()
+            logger.warning("MiniCPM-o IPC handshake failed, reconnected with host EC: %s", exc)
+            return
         if self.channel.slot is not None:
             logger.info("MiniCPM-o native encoder using CUDA IPC for embedding batches")
 

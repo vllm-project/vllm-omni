@@ -458,3 +458,49 @@ def test_managed_slots_outlive_encoder_and_respect_explicit_ec(monkeypatch, expl
         assert main.slot is not None and early.slot is not None and main.slot is not early.slot
     runtime.close()
     assert events == (["stop"] if explicit_ec else ["stop", "free", "free"])
+
+
+@pytest.mark.parametrize("failure", ["event", "stream"])
+def test_late_ipc_failure_reconnects_before_first_request(monkeypatch, failure):
+    from contextlib import contextmanager
+
+    from vllm_omni.model_executor.models.minicpmo_4_5.duplex import encoder_client, encoder_instance
+
+    events: list[object] = []
+    first, second = Mock(slot=None), Mock(slot=None)
+    first.exchange.return_value = b"peer-event"
+    channels = iter((first, second))
+
+    def connect(path, mc, resources):
+        channel = next(channels)
+        resources.callback(events.append, channel)
+        return channel, True
+
+    @contextmanager
+    def buffer(device):
+        try:
+            yield object(), b"export"
+        finally:
+            events.append("free")
+
+    event = Mock()
+    event.return_value.ipc_handle.return_value = b"owner-event"
+    if failure == "event":
+        event.from_ipc_handle.side_effect = RuntimeError("event import failed")
+    else:
+        monkeypatch.setattr(torch, "Stream", Mock(side_effect=RuntimeError("stream failed")))
+    monkeypatch.setattr(torch, "get_device_module", Mock(return_value=Mock(Event=event)))
+    monkeypatch.setattr(encoder_instance, "_cuda_ipc_buffer", buffer)
+    monkeypatch.setattr(encoder_client, "_connect", connect)
+    with ExitStack() as exported:
+        endpoint = encoder_client._Endpoint("/local", None)
+        endpoint.enable_ipc(exported, torch.device("cpu"))
+        first.exchange.assert_called_once_with(("open_ipc", (b"export", b"owner-event")))
+        assert events == [first]
+        assert endpoint.channel is second and second.slot is None
+        endpoint.call("audio", [], "cpu")
+        first.call.assert_not_called()
+        second.call.assert_called_once_with("audio", [], "cpu")
+        endpoint.close()
+        assert events == [first, second]
+    assert events == [first, second, "free"]
