@@ -21,6 +21,7 @@ import torch
 import torch.nn.functional as F
 from cache_dit import ForwardPattern
 from torch import Tensor, nn
+from vllm.model_executor.layers.activation import SiluAndMul
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
@@ -35,7 +36,6 @@ from vllm.model_executor.models.utils import AutoWeightsLoader, WeightsMapper
 from vllm_omni.diffusion.attention.layer import Attention
 from vllm_omni.diffusion.cache.cachedit import CacheDiTAdapterConfig
 from vllm_omni.diffusion.data import DiffusionParallelConfig, OmniDiffusionConfig
-from vllm_omni.diffusion.layers.activation import SiluAndMul
 from vllm_omni.diffusion.layers.adalayernorm import AdaLayerNorm
 from vllm_omni.diffusion.layers.fused_qk_norm_rope import (
     _fused_cuda_supported,
@@ -76,6 +76,14 @@ def _nvtx_method(name: str):
         return wrapped
 
     return decorator
+
+
+def _build_mlp_act() -> nn.Module:
+    if current_omni_platform.is_npu():
+        from vllm_omni.diffusion.layers.activation import SiluAndMul as OmniSiluAndMul
+
+        return OmniSiluAndMul()
+    return SiluAndMul()
 
 
 def _join_prefix(prefix: str, name: str) -> str:
@@ -529,7 +537,7 @@ class _ModeBlock(nn.Module):
             quant_config=quant_config,
             prefix=_join_prefix(prefix, "mlp_out"),
         )
-        self.mlp_act = SiluAndMul()
+        self.mlp_act = _build_mlp_act()
 
         self.attn = Attention(
             num_heads=self.num_heads_local,
@@ -623,7 +631,7 @@ class _SingleStreamBlock(nn.Module):
             quant_config=quant_config,
             prefix=_join_prefix(prefix, "mlp_out"),
         )
-        self.mlp_act = SiluAndMul()
+        self.mlp_act = _build_mlp_act()
         self.attn = Attention(
             num_heads=self.num_heads_local,
             head_size=self.head_dim,

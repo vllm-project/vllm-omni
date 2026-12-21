@@ -11,8 +11,11 @@ from types import SimpleNamespace
 import pytest
 import torch
 import torch.nn.functional as F
+import vllm.model_executor.custom_op as vllm_custom_op
+import vllm.model_executor.layers.activation as vllm_activation
 from torch import nn
-from vllm.config import VllmConfig, set_current_vllm_config
+from vllm.config import CompilationConfig, VllmConfig, set_current_vllm_config
+from vllm.model_executor.layers.activation import SiluAndMul as VllmSiluAndMul
 from vllm.model_executor.layers.layernorm import RMSNorm
 
 from tests.helpers.mark import hardware_test
@@ -100,8 +103,57 @@ def _make_single_stream_block(
 
 
 @pytest.mark.cpu
-def test_flux3_transformer_uses_omni_silu_and_mul() -> None:
-    assert flux3_transformer.SiluAndMul is SiluAndMul
+def test_flux3_mlp_act_preserves_vllm_custom_ops_on_cuda_and_uses_omni_on_npu(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(flux3_transformer.current_omni_platform, "is_npu", lambda: True)
+    npu_act = flux3_transformer._build_mlp_act()
+    assert type(npu_act) is SiluAndMul
+
+    monkeypatch.setattr(flux3_transformer.current_omni_platform, "is_npu", lambda: False)
+    fake_cuda_platform = SimpleNamespace(
+        is_cuda=lambda: True,
+        is_cuda_alike=lambda: True,
+        is_rocm=lambda: False,
+        is_cpu=lambda: False,
+        is_tpu=lambda: False,
+        is_xpu=lambda: False,
+        is_out_of_tree=lambda: False,
+        simple_compile_backend="inductor",
+    )
+    monkeypatch.setattr(vllm_custom_op, "current_platform", fake_cuda_platform)
+    monkeypatch.setattr(vllm_activation, "current_platform", fake_cuda_platform)
+
+    cuda_calls: list[torch.Tensor] = []
+
+    def _fake_cuda_silu_and_mul(out: torch.Tensor, x: torch.Tensor) -> None:
+        cuda_calls.append(x)
+        d = x.shape[-1] // 2
+        out.copy_(F.silu(x[..., :d]) * x[..., d:])
+
+    fake_ops = SimpleNamespace(_C=SimpleNamespace(silu_and_mul=_fake_cuda_silu_and_mul))
+    monkeypatch.setattr(vllm_activation.torch, "ops", fake_ops)
+
+    packed = torch.randn(2, 8, 16)
+    expected = F.silu(packed[..., :8]) * packed[..., 8:]
+
+    native_cfg = VllmConfig(compilation_config=CompilationConfig(backend="eager", custom_ops=["none"]))
+    with set_current_vllm_config(native_cfg):
+        native_act = flux3_transformer._build_mlp_act()
+        assert type(native_act) is VllmSiluAndMul
+        assert "silu_and_mul" in native_cfg.compilation_config.disabled_custom_ops
+        assert native_act._forward_method == native_act.forward_native
+        torch.testing.assert_close(native_act(packed), expected, rtol=0, atol=0)
+    assert len(cuda_calls) == 0
+
+    kernel_cfg = VllmConfig(compilation_config=CompilationConfig(backend="eager", custom_ops=["all"]))
+    with set_current_vllm_config(kernel_cfg):
+        kernel_act = flux3_transformer._build_mlp_act()
+        assert type(kernel_act) is VllmSiluAndMul
+        assert "silu_and_mul" in kernel_cfg.compilation_config.enabled_custom_ops
+        assert kernel_act._forward_method == kernel_act.forward_cuda
+        torch.testing.assert_close(kernel_act(packed), expected, rtol=0, atol=0)
+    assert len(cuda_calls) == 1
 
 
 @pytest.mark.cpu
