@@ -513,6 +513,10 @@ for the remaining pool. The worker measures free memory after restoration,
 so the tile budget excludes memory needed to remap KV pages. Level-two
 sleep requires a successful weight commit before preparation can resume.
 
+A broadcast wake can include weight tags from another stage. If the DiT
+worker has no sleeping pools, it drains outstanding work and acknowledges
+the wake without invalidating its prepared encode and decode runners.
+
 ## Testing
 
 Verify numerical consistency between:

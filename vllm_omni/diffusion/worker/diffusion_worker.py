@@ -1692,7 +1692,7 @@ class DiffusionWorker:
             return self._wake_up(tags)
         guard = (
             runtime.gate.closed("wake_up", drain_hooks=_vae_tile_drain_hooks(self))
-            if tags and set(tags) == {"kv_cache"}
+            if not self._vae_tile_sleeping_pools or (tags and set(tags) == {"kv_cache"})
             else runtime.weight_mutation("wake_up")
         )
         with guard:

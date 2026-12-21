@@ -662,6 +662,32 @@ def test_custom_image_example_and_forward(mocker):
     assert vae.execute_tiled_encode(x, native) is x
 
 
+@pytest.mark.parametrize("tags", [None, ["weights"], ["weights", "kv_cache"]])
+@torch.inference_mode()
+def test_awake_dit_keeps_prepared_tiles_on_broadcast_wake(image_vae, mocker, tags):
+    worker = _image_worker(image_vae, mocker)
+    assert len(setup_vae_tile_runners(worker)["prepared"]) == 2
+    runtime = _vae_tile_runtime_of(worker)
+    runners = (image_vae.vae_tile_encode_runner, image_vae.vae_tile_runner)
+    reports = [runner.prepared_report for runner in runners]
+    generation = runtime.generation
+    drain = mocker.spy(worker, "_drain_vae_tile_outputs")
+    wake = mocker.patch.object(worker, "_wake_up", return_value=True)
+
+    assert worker.wake_up(tags)
+    drain.assert_called_once()
+    wake.assert_called_once_with(tags)
+    assert runtime.generation == generation
+
+    image_vae.encode(torch.randn(1, 3, 16, 16))
+    image_vae.decode(torch.randn(1, 16, 1, 8, 8))
+    for runner, report in zip(runners, reports):
+        assert runner.prepared_report is report
+        assert runner.generation == generation
+        assert runner.last_run["fallback_reason"] is None
+        assert runner.last_run["eager_batches"] == 4
+
+
 @pytest.mark.parametrize("layout", ["larger", "transposed"])
 def test_off_profile_requests_bypass_packing_and_return_to_prepared_shape(image_vae, mocker, layout):
     vae = image_vae
