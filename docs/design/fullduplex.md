@@ -2390,6 +2390,8 @@ later microphone audio. Cancellation and teardown release retained charges;
 input-buffer clear discards queued input without cancelling the tool.
 Clearing releases only the discarded commands' turn reservations; commands
 admitted behind the clear retain their quota until replay or discard.
+It also retires a refused microphone frame's pending retry, while preserving
+the retry allowance already spent by a live tool or still-inflight frame.
 The shared buffer limits call generation and reply decoding to 512 generated
 frames each. This safety limit counts frames, so its duration depends on the
 model cadence (40.96 seconds at 80 ms per frame). A capacity refusal retries

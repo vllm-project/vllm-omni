@@ -100,6 +100,8 @@ class NativeToolInput:
     def discard(self) -> None:
         while self.commands:
             self.runner._release_admission(self.commands.popleft())
+        if self.previous_mode == "input" and not self.inflight:
+            self.retrying = False
 
     def output(self, item: StageOutput) -> None:
         if not self.enabled:

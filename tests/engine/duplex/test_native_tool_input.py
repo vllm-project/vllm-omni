@@ -101,7 +101,8 @@ async def test_later_audio_is_charged_and_replayed_only_after_the_result_reply(m
 
 
 @pytest.mark.asyncio
-async def test_repeated_tool_frame_refusal_settles_queued_input(monkeypatch):
+@pytest.mark.parametrize("clear_input", [False, True])
+async def test_repeated_tool_frame_refusal_settles_queued_input(monkeypatch, clear_input):
     from vllm_omni.engine.duplex.plugin import DuplexInputCapacityError
 
     clock = FakeClock(10.0)
@@ -114,6 +115,8 @@ async def test_repeated_tool_frame_refusal_settles_queued_input(monkeypatch):
         h.port.fail_submit = DuplexInputCapacityError("full")
         await answer(h, call_id)
         assert h.session.pending_input_bytes == 5120
+        if clear_input:
+            await h.run(commands.ClearInput())
         clock.advance(0.08)
         timers.fire_all()
         await h.settle()
@@ -264,6 +267,40 @@ async def test_replayed_mic_refusal_retries_already_admitted_commit(monkeypatch,
         replayed = [decode_pcm_f32le(payload) for payload in submitted_payloads(h)]
         assert replayed.count(later.audio) == (1 if capacity_refusals == 1 else 0)
         assert h.runner.closing is (capacity_refusals == 2)
+
+
+@pytest.mark.asyncio
+async def test_clear_retires_refused_mic_retry_before_new_input(monkeypatch):
+    from vllm_omni.engine.duplex.plugin import DuplexInputCapacityError
+
+    clock = FakeClock(10.0)
+    timers = FakeTimerScheduler()
+    limits = DuplexSessionRuntimeConfig(max_pending_turns_per_session=1)
+    async with buffered(monkeypatch, clock=clock, timers=timers, runtime_config=limits) as h:
+        h.port.fail_submit = DuplexInputCapacityError("full")
+        old = append_audio(samples=1280, value=0.25)
+        h.submit(old)
+        h.submit(commands.Commit())
+        await h.settle()
+        assert h.runner.tool_input.retrying
+        await h.run(commands.ClearInput())
+        assert h.session.pending_input_bytes == h.session.pending_input_turns == 0
+        new = append_audio(samples=1280, value=0.5)
+        h.submit(new)
+        h.submit(commands.Commit())
+        await h.settle()
+        await tick(h)
+        assert not h.runner.closing
+        assert h.runner.tool_input.retrying
+        assert h.session.pending_input_turns == 1
+        h.port.fail_submit = None
+        clock.advance(0.08)
+        timers.fire_all()
+        await h.settle()
+        replayed = [decode_pcm_f32le(payload) for payload in submitted_payloads(h)]
+        assert replayed.count(old.audio) == 0
+        assert replayed.count(new.audio) == 1
+        assert h.session.pending_input_bytes == h.session.pending_input_turns == 0
 
 
 @pytest.mark.asyncio
