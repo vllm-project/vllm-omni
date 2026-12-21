@@ -87,6 +87,57 @@ class MiniMaxH3RefinedText:
     rows: torch.Tensor | None = field(default=None, init=False)
 
 
+@dataclass(slots=True, eq=False)
+class MiniMaxH3ImageResidual:
+    """Hold one gated, packed activation difference for a single image request.
+
+    The reusable blocks are (front_end, middle_end], indexed from zero.
+    All TP ranks must use the same boundaries and zero-based reuse steps.
+    """
+
+    reuse_steps: tuple[int, ...]
+    tp_cpu_group: torch.distributed.ProcessGroup | None = None
+    front_end: int = 2
+    middle_end: int = 46
+    _step: int = field(default=-1, init=False)
+    _delta: torch.Tensor | None = field(default=None, init=False)
+
+    def clear(self) -> None:
+        """Drop the residual and invalidate its source step, including on request failure."""
+        self._step = -1
+        self._delta = None
+
+    def record(self, step: int, before: torch.Tensor, after: torch.Tensor, used_rows: int) -> None:
+        """Save after minus before from a full step, excluding rows beyond used_rows."""
+        self._delta = after - before
+        self._delta[used_rows:].zero_()
+        self._step = step
+
+    def consume(self, step: int, hidden: torch.Tensor) -> torch.Tensor | None:
+        """Return updated hidden states or None if any TP rank cannot use the preceding step.
+
+        Calling this consumes the stored delta even on a miss. All TP ranks
+        enter the CPU collective before skipping any model collectives.
+        """
+        delta, previous = self._delta, self._step
+        self.clear()
+        hit = (
+            delta is not None
+            and step == previous + 1
+            and step in self.reuse_steps
+            and delta.shape == hidden.shape
+            and delta.device == hidden.device
+            and delta.dtype == hidden.dtype
+        )
+        if self.tp_cpu_group is not None:
+            vote = torch.tensor([int(hit)], dtype=torch.int32, device="cpu")
+            torch.distributed.all_reduce(vote, op=torch.distributed.ReduceOp.MIN, group=self.tp_cpu_group)
+            hit = bool(vote.item())
+        if not hit or delta is None:
+            return None
+        return hidden + delta
+
+
 @dataclass(frozen=True, slots=True, eq=False)
 class MiniMaxH3AdalnStep:
     """One step's immutable timestep embedding and its exact cache digest."""
@@ -1774,6 +1825,7 @@ class MiniMaxH3DiTModel(nn.Module):
         endpoint_timesteps: torch.Tensor | None = None,
         refined_text: MiniMaxH3RefinedText | None = None,
         adaln_step: MiniMaxH3AdalnStep | None = None,
+        image_residual: MiniMaxH3ImageResidual | None = None,
         **kwargs: Any,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Packed inference forward.
@@ -2086,8 +2138,14 @@ class MiniMaxH3DiTModel(nn.Module):
 
         last_block = len(self.blocks) - 1
         handover = {}
+        anchor = None
+        skip_middle = False
         for block_index, block in enumerate(self.blocks):
+            if image_residual is not None and skip_middle and block_index <= image_residual.middle_end:
+                continue
             defer_gate = block_index < last_block and block_index not in hints
+            if image_residual is not None and block_index in (image_residual.front_end, image_residual.middle_end):
+                defer_gate = False
             hidden = block(
                 hidden,
                 t_emb=t_emb,
@@ -2113,6 +2171,19 @@ class MiniMaxH3DiTModel(nn.Module):
                 handover = {"pending_gate": pending_gate}
             if block_index in hints:
                 hidden = hidden + hints.pop(block_index) * control_scale
+            if image_residual is not None and pdd_step is not None:
+                if block_index == image_residual.front_end:
+                    if pdd_step + 1 in image_residual.reuse_steps:
+                        anchor = hidden
+                    elif pdd_step in image_residual.reuse_steps:
+                        predicted = image_residual.consume(pdd_step, hidden)
+                        if predicted is not None:
+                            hidden = predicted
+                            skip_middle = True
+                            del predicted
+                elif block_index == image_residual.middle_end and anchor is not None:
+                    image_residual.record(pdd_step, anchor, hidden, max_seqlen)
+                    anchor = None
         if local_len == seq_len:
             if not single_device_strategy:
                 hidden = self.sp_gather(hidden)

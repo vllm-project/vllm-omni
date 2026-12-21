@@ -945,3 +945,215 @@ def test_denoise_clears_forward_context_progress_on_error():
             None,
             None,
         )
+
+
+def test_image_residual_is_single_use_and_excludes_padding():
+    """Consume a matching delta once and discard stale or incompatible packed states."""
+    before = torch.ones(3, 2, dtype=torch.bfloat16)
+    now = before * 4
+    cache = h3i.MiniMaxH3ImageResidual(reuse_steps=(1, 3))
+    cache.record(0, before, before * 3, used_rows=2)
+    expected = torch.tensor([[6, 6], [6, 6], [4, 4]], dtype=before.dtype)
+    torch.testing.assert_close(cache.consume(1, now), expected)
+    assert cache.consume(1, now) is None
+
+    for step, hidden in ((3, now), (1, now[:2]), (1, now.float()), (1, now.to("meta"))):
+        cache.record(0, before, before * 3, used_rows=2)
+        assert cache.consume(step, hidden) is None
+        assert cache.consume(1, now) is None
+
+
+def test_image_residual_configuration(monkeypatch):
+    """Keep unsupported device, offload, parallelism and model settings on the full path."""
+    model = h3i.MiniMaxH3DiTModel.__new__(h3i.MiniMaxH3DiTModel)
+    torch.nn.Module.__init__(model)
+    model._diffusers_weights = False
+    model.blocks = torch.nn.ModuleList(torch.nn.Identity() for _ in range(50))
+    pipe = _make_stub_denoise_pipeline(model).eval()
+    pipe.num_steps = 6
+    config = pipe.od_config
+    offloaded = OmniDiffusionConfig(model="dummy", enable_layerwise_offload=True)
+    monkeypatch.setattr(h3i.current_omni_platform, "is_npu", lambda: False)
+    assert not pipe._supports_image_residual(quantized=False)
+    monkeypatch.setattr(h3i.current_omni_platform, "is_npu", lambda: True)
+    assert pipe._supports_image_residual(quantized=False)
+    assert not pipe._supports_image_residual(quantized=True)
+    for owner, name, value in (
+        (pipe, "num_steps", 5),
+        (model, "_diffusers_weights", True),
+        (config, "dtype", torch.float16),
+        (config, "cache_backend", "cache_dit"),
+        (config, "kv_isolate", True),
+        (config, "lora_path", "adapter"),
+        (config.parallel_config, "sequence_parallel_size", 2),
+        (config.parallel_config, "data_parallel_size", 2),
+    ):
+        with monkeypatch.context() as m:
+            m.setattr(owner, name, value)
+            assert not pipe._supports_image_residual(quantized=False), name
+    with monkeypatch.context() as m:
+        m.setattr(pipe, "od_config", offloaded)
+        assert not pipe._supports_image_residual(quantized=False)
+    del model.blocks[-1]
+    assert not pipe._supports_image_residual(quantized=False)
+
+
+def test_image_residual_request_admission():
+    """Give each eligible denoise its own state and reject incompatible requests."""
+    model = h3i.MiniMaxH3DiTModel.__new__(h3i.MiniMaxH3DiTModel)
+    torch.nn.Module.__init__(model)
+    pipe = _make_stub_denoise_pipeline(model).eval()
+    eligible = dict(num_steps=6, has_references=False, latent_h=256, latent_w=256)
+    with torch.no_grad():
+        assert pipe._new_image_residual(**eligible) is None
+    pipe._reuse_image_residual = True
+    with torch.enable_grad():
+        assert pipe._new_image_residual(**eligible) is None
+    with torch.no_grad():
+        state = pipe._new_image_residual(**eligible)
+        assert state is not None and pipe._new_image_residual(**eligible) is not state
+        assert state.reuse_steps == (5,) and (state.front_end, state.middle_end) == (2, 46)
+        for change in (
+            {"has_references": True},
+            {"has_lora": True},
+            {"num_steps": 1},
+            {"latent_w": 128},
+            {"latent_h": 128},
+        ):
+            assert pipe._new_image_residual(**(eligible | change)) is None
+        pipe.train()
+        assert pipe._new_image_residual(**eligible) is None
+
+
+def test_image_residual_schedule_contract():
+    """Default to final-step reuse and reject invalid schedules before inference."""
+    parse = h3i.MiniMaxH3ImagePipeline._residual_schedule
+    assert parse({}) == ((5,), 3)
+    for bad in (None, [], True, "5", [0], [6], [True], [1, 1], [2, 3], [4, 1], [1.5]):
+        with pytest.raises(ValueError, match="residual_steps"):
+            parse({"minimax_h3_image_residual_steps": bad})
+    for bad_edge in (True, 0, -1, 25, 2.5):
+        with pytest.raises(ValueError, match="edge_blocks"):
+            parse({"minimax_h3_image_residual_edge_blocks": bad_edge})
+
+
+@pytest.mark.parametrize(
+    "reuse,steps,edge",
+    [(False, [1, 3, 5], 3), (True, [1, 3, 5], 3), (True, [5], 3), (True, [2, 4], 12), (True, [3, 5], 6)],
+)
+@torch.no_grad()
+def test_image_residual_keeps_all_pdd_heads_and_euler_updates(reuse, steps, edge):
+    """Exercise the packed image loop and real DiT dispatch with scalar block updates."""
+    from vllm_omni.diffusion.models.minimax_h3.minimax_h3_transformer import MiniMaxH3SPGather, MiniMaxH3SPPrepare
+
+    calls = []
+    heads: list[int] = []
+
+    class Block(torch.nn.Module):
+        """Model one gated update, optionally handing it to the next block."""
+
+        def __init__(self, index):
+            """Keep the index for the per-step execution trace."""
+            super().__init__()
+            self.index = index
+
+        def forward(self, hidden, *, pending_gate=0, defer_gate=False, **unused):
+            """Consume the pending gate and apply or defer this step's update."""
+            calls.append(self.index)
+            hidden = hidden + pending_gate
+            update = len(heads) + 1
+            return (hidden, update) if defer_gate else hidden + update
+
+    def final_layer(hidden, *, pdd_step, **unused):
+        """Record the PDD head and broadcast the scalar velocity to image channels."""
+        heads.append(pdd_step)
+        return hidden.expand(-1, 96), hidden[:, :0]
+
+    model = h3i.MiniMaxH3DiTModel.__new__(h3i.MiniMaxH3DiTModel)
+    torch.nn.Module.__init__(model)
+    model.blocks = torch.nn.ModuleList(Block(i) for i in range(50))
+    model.sp_prepare = MiniMaxH3SPPrepare()
+    model.sp_gather = MiniMaxH3SPGather()
+    model._rope_local_span = lambda length: (0, length)
+    model.prepare_rope_table = lambda positions, **unused: positions
+    model._validate_prepared_rope_table = lambda *args, **unused: None
+    model._embed = lambda *, x, **unused: (x.new_zeros((x.shape[1], 1)), x.new_zeros(1))
+    model.final_layer = final_layer
+    pipe = _make_stub_denoise_pipeline(model).eval()
+    pipe._reuse_image_residual = reuse
+    pipe._residual_steps, pipe._residual_edge_blocks = pipe._residual_schedule(
+        {"minimax_h3_image_residual_steps": steps, "minimax_h3_image_residual_edge_blocks": edge}
+    )
+    result = pipe._denoise(
+        hidden=torch.zeros(2, 1),
+        text_tags=torch.ones(2, dtype=torch.long),
+        grids=[],
+        anchors=torch.zeros(0, 96),
+        target_noise=torch.zeros(16384, 96),
+        latent_h=256,
+        latent_w=256,
+        num_steps=6,
+    )
+    assert heads == list(range(6))
+    full = list(range(50))
+    hits = steps if reuse else []
+    short = full[:edge] + full[-edge:]
+    assert calls == [i for step in range(6) for i in (short if step in hits else full)]
+    sigmas = h3i.minimax_h3_image_run_sigmas(pipe.pdd_sigmas)
+    velocities = [50 * (i + 1) - (50 - 2 * edge if i in hits else 0) for i in range(6)]
+    expected = sum((sigmas[i] - sigmas[i + 1]) * v for i, v in enumerate(velocities))
+    torch.testing.assert_close(result, torch.full_like(result, expected))
+
+
+def test_image_residual_tp_peer_miss(monkeypatch):
+    """Honor a peer miss even when the local residual matches."""
+    from unittest.mock import Mock
+
+    group = Mock(spec=torch.distributed.ProcessGroup)
+    cache = h3i.MiniMaxH3ImageResidual(reuse_steps=(1,), tp_cpu_group=group)
+    hidden = torch.ones(2, 3)
+    cache.record(0, hidden, 3 * hidden, used_rows=2)
+
+    def peer_miss(vote, *, op, group):
+        """Simulate a MIN reduction with a missing peer delta."""
+        assert group is cache.tp_cpu_group
+        assert op == torch.distributed.ReduceOp.MIN
+        assert vote.device.type == "cpu" and vote.item() == 1
+        vote.zero_()
+
+    monkeypatch.setattr(torch.distributed, "all_reduce", peer_miss)
+    assert cache.consume(1, hidden) is None
+
+
+@torch.no_grad()
+def test_image_residual_cleared_on_failure():
+    """Release a recorded delta when the denoise call raises before the next step."""
+    captured = []
+    hidden = torch.ones(2, 3)
+
+    class FailingDiT:
+        """Raise immediately after saving a matching residual."""
+
+        vdn_config = None
+
+        def __call__(self, *, image_residual, **unused):
+            """Expose the request state so cleanup can be verified after the exception."""
+            captured.append(image_residual)
+            image_residual.record(0, hidden, hidden + 1, used_rows=2)
+            raise RuntimeError("failed after recording")
+
+    pipe = _make_stub_denoise_pipeline(FailingDiT()).eval()
+    pipe._reuse_image_residual = True
+    pipe._residual_steps = (1,)
+    with pytest.raises(RuntimeError, match="failed after recording"):
+        pipe._denoise(
+            hidden=hidden,
+            text_tags=torch.ones(2, dtype=torch.long),
+            grids=[],
+            anchors=torch.zeros(0, 96),
+            target_noise=torch.zeros(16384, 96),
+            latent_h=256,
+            latent_w=256,
+            num_steps=6,
+        )
+    assert captured[0].consume(1, hidden) is None
