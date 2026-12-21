@@ -253,129 +253,106 @@ def test_qwen_posts_feedback_only_when_another_step_needs_it(monkeypatch, first_
         torch.testing.assert_close(state.latents, torch.ones(1, 4, 2))
 
 
-def test_mixfusion_hooks_skip_pp_missing_layers_and_match_single_stage(monkeypatch):
-    """MixFusion hooks mount on PP stages with PPMissingLayer and match single-stage output."""
-    from vllm_omni.diffusion.forward_context import ForwardContext, MixFusionStep, override_forward_context
-    from vllm_omni.diffusion.hooks.mixfusion import apply_mixfusion, remove_mixfusion
+class _CountingLinear(nn.Module):
+    def __init__(self, weight: torch.Tensor) -> None:
+        super().__init__()
+        self.weight = nn.Parameter(weight.clone(), requires_grad=False)
+        self.calls = 0
 
-    class _MixFusionImagePrepare(nn.Module):
-        def forward(self, hidden_states, img_shapes, txt_seq_lens):
-            seq_len = hidden_states.shape[1]
-            vid_freqs = torch.arange(seq_len, dtype=torch.float32).unsqueeze(-1).expand(-1, 2)
-            txt_freqs = torch.ones(max(txt_seq_lens), 2, dtype=torch.float32)
-            return hidden_states + 10.0, vid_freqs, txt_freqs
+    def forward(self, value: torch.Tensor) -> torch.Tensor:
+        self.calls += 1
+        return value @ self.weight
 
-    class _MixFusionTimeEmbed(nn.Module):
-        def forward(self, timestep, hidden_states, additional_t_cond=None):
-            return timestep.unsqueeze(-1).expand(-1, 4).to(dtype=hidden_states.dtype)
 
-    class _MixFusionBlock(nn.Module):
-        def __init__(self, scale: float) -> None:
-            super().__init__()
-            self.img_mod = nn.Linear(4, 4, bias=False)
-            with torch.no_grad():
-                self.img_mod.weight.fill_(scale)
+class _MixFusionImagePrepare(nn.Module):
+    def forward(self, hidden_states, img_shapes, txt_seq_lens):
+        seq_len = hidden_states.shape[1]
+        vid_freqs = torch.arange(seq_len, dtype=torch.float32).unsqueeze(-1).expand(-1, 2)
+        txt_freqs = torch.ones(max(txt_seq_lens), 2, dtype=torch.float32)
+        return hidden_states + 1.0, vid_freqs, txt_freqs
 
-        def forward(self, hidden_states, encoder_hidden_states, temb, **kwargs):
-            mod = self.img_mod(temb)
-            assert mod.shape[0] == hidden_states.shape[0]
-            ctx = model_module.get_forward_context()
-            step = getattr(ctx, "mixfusion_step", None)
-            if step is not None and step.plan is not None:
-                chunk_text = encoder_hidden_states.index_select(0, step.plan.chunk_to_request)
-                img_out = hidden_states + mod.unsqueeze(1) + chunk_text.mean(dim=1, keepdim=True)
-                txt_updates = [
+
+class _MixFusionTimeEmbed(nn.Module):
+    def forward(self, timestep, hidden_states, additional_t_cond=None):
+        return timestep.unsqueeze(-1).expand(-1, 4).to(dtype=hidden_states.dtype)
+
+
+class _MixFusionNorm(nn.Module):
+    def forward(self, x, conditioning_embedding):
+        assert conditioning_embedding.shape[0] == x.shape[0]
+        return x + conditioning_embedding.unsqueeze(1)
+
+
+class _MixFusionBlock(nn.Module):
+    def __init__(self, seed: int) -> None:
+        super().__init__()
+        gen = torch.Generator().manual_seed(seed)
+        self.img_mod = _CountingLinear(torch.randn(4, 4, generator=gen) * 0.25)
+        self.txt_mod = _CountingLinear(torch.randn(4, 4, generator=gen) * 0.25)
+        self.zero_cond_t = False
+        self._modulation_cache = None
+
+    _get_modulation_params = model_module.QwenImageTransformerBlock._get_modulation_params
+
+    def forward(
+        self,
+        hidden_states,
+        encoder_hidden_states,
+        temb,
+        *,
+        modulation_cache_enabled: bool = False,
+        modulation_timestep: torch.Tensor | None = None,
+        modulation_guidance: torch.Tensor | None = None,
+        modulation_additional_t_cond: torch.Tensor | None = None,
+        **kwargs,
+    ):
+        img_mod, txt_mod = self._get_modulation_params(
+            temb,
+            modulation_cache_enabled,
+            modulation_timestep,
+            modulation_guidance,
+            modulation_additional_t_cond,
+            hidden_states,
+        )
+        assert img_mod.shape[0] == hidden_states.shape[0]
+        ctx = model_module.get_forward_context()
+        step = getattr(ctx, "mixfusion_step", None)
+        if step is not None and step.plan is not None:
+            chunk_text = encoder_hidden_states.index_select(0, step.plan.chunk_to_request)
+            img_out = hidden_states + img_mod.unsqueeze(1) + chunk_text.mean(dim=1, keepdim=True)
+            txt_updates = torch.cat(
+                [
                     hidden_states[start:end].mean(dim=(0, 1), keepdim=True)
                     for start, end in step.plan.request_chunk_ranges
-                ]
-                txt_out = encoder_hidden_states + torch.cat(txt_updates, dim=0)
-            else:
-                img_out = hidden_states + mod.unsqueeze(1) + encoder_hidden_states.mean(dim=1, keepdim=True)
-                txt_out = encoder_hidden_states + hidden_states.mean(dim=1, keepdim=True)
-            return txt_out, img_out
-
-    class _MixFusionNorm(nn.Module):
-        def forward(self, x, conditioning_embedding):
-            assert conditioning_embedding.shape[0] == x.shape[0]
-            return x + conditioning_embedding.unsqueeze(1)
-
-    def _build_stage(start: int, end: int, *, last_stage: bool) -> QwenImageTransformer2DModel:
-        model = QwenImageTransformer2DModel.__new__(QwenImageTransformer2DModel)
-        nn.Module.__init__(model)
-        model.parallel_config = SimpleNamespace(sequence_parallel_size=1)
-        model.reference_precision = True
-        model.image_rope_prepare = _MixFusionImagePrepare()
-        model.modulate_index_prepare = _Modulate()
-        model.txt_norm = nn.Identity()
-        model.txt_in = _TextPrepare()
-        model.time_text_embed = _MixFusionTimeEmbed()
-        model.start_layer, model.end_layer = start, end
-        model.transformer_blocks = nn.ModuleList(
-            [_MixFusionBlock(0.1 * (i + 1)) if start <= i < end else PPMissingLayer() for i in range(4)]
-        )
-        if last_stage:
-            model.norm_out = _MixFusionNorm()
-            model.proj_out = nn.Identity()
-        else:
-            model.norm_out = PPMissingLayer()
-            model.proj_out = PPMissingLayer()
-        model.zero_cond_t = False
-        return model
-
-    stage = SimpleNamespace(first=True, last=True)
-    monkeypatch.setattr(model_module, "is_pipeline_first_stage", lambda: stage.first)
-    monkeypatch.setattr(model_module, "is_pipeline_last_stage", lambda: stage.last)
-
-    torch.manual_seed(0)
-    latents = [torch.randn(1, 2, 4), torch.randn(1, 4, 4)]
-    img_shapes = [[(1, 1, 2)], [(1, 2, 2)]]
-    encoder_hidden_states = torch.randn(2, 3, 4)
-    encoder_hidden_states_mask = torch.ones(2, 3, dtype=torch.bool)
-    timestep = torch.tensor([1.0, 2.0])
-
-    reference = _build_stage(0, 4, last_stage=True)
-    expected = []
-    with override_forward_context(ForwardContext()):
-        for idx in range(2):
-            out = reference(
-                hidden_states=latents[idx],
-                encoder_hidden_states=encoder_hidden_states[idx : idx + 1],
-                encoder_hidden_states_mask=encoder_hidden_states_mask[idx : idx + 1],
-                timestep=timestep[idx : idx + 1],
-                img_shapes=img_shapes[idx],
-                txt_seq_lens=[3],
+                ],
+                dim=0,
             )
-            expected.append(out.sample)
+        else:
+            img_out = hidden_states + img_mod.unsqueeze(1) + encoder_hidden_states.mean(dim=1, keepdim=True)
+            txt_updates = hidden_states.mean(dim=1, keepdim=True)
+        return encoder_hidden_states + txt_mod.unsqueeze(1) + txt_updates, img_out
 
-    stage0 = _build_stage(0, 2, last_stage=False)
-    stage1 = _build_stage(2, 4, last_stage=True)
-    apply_mixfusion(stage0, stage0._mixfusion_plan)
-    apply_mixfusion(stage1, stage1._mixfusion_plan)
 
-    packed_kwargs = dict(
-        hidden_states=latents,
-        encoder_hidden_states=encoder_hidden_states,
-        encoder_hidden_states_mask=encoder_hidden_states_mask,
-        timestep=timestep,
-        img_shapes=img_shapes,
-        txt_seq_lens=[3, 3],
+def _build_mixfusion_stage(start: int, end: int, *, last_stage: bool, do_true_cfg: bool) -> QwenImageTransformer2DModel:
+    model = QwenImageTransformer2DModel.__new__(QwenImageTransformer2DModel)
+    nn.Module.__init__(model)
+    model.parallel_config = SimpleNamespace(sequence_parallel_size=1)
+    model.reference_precision = True
+    model.do_true_cfg = do_true_cfg
+    model.image_rope_prepare = _MixFusionImagePrepare()
+    model.modulate_index_prepare = _Modulate()
+    model.txt_norm = nn.Identity()
+    model.txt_in = _TextPrepare()
+    model.time_text_embed = _MixFusionTimeEmbed()
+    model.start_layer, model.end_layer = start, end
+    model.transformer_blocks = nn.ModuleList(
+        [_MixFusionBlock(100 + i) if start <= i < end else PPMissingLayer() for i in range(4)]
     )
-    stage.first, stage.last = True, False
-    with override_forward_context(ForwardContext(mixfusion_step=MixFusionStep())):
-        intermediate = stage0(**packed_kwargs)
-    assert isinstance(intermediate, IntermediateTensors)
-    assert tuple(intermediate["hidden_states"].shape) == (3, 2, 4)
-    assert tuple(intermediate["encoder_hidden_states"].shape) == (2, 3, 4)
-
-    stage.first, stage.last = False, True
-    with override_forward_context(ForwardContext(mixfusion_step=MixFusionStep())):
-        actual = stage1(**packed_kwargs, intermediate_tensors=intermediate)
-    assert isinstance(actual, list) and len(actual) == 2
-    for got, exp in zip(actual, expected, strict=True):
-        torch.testing.assert_close(got, exp, rtol=0, atol=1e-6)
-
-    remove_mixfusion(stage0, stage0._mixfusion_plan)
-    remove_mixfusion(stage1, stage1._mixfusion_plan)
+    model.norm_out = _MixFusionNorm() if last_stage else PPMissingLayer()
+    model.proj_out = nn.Identity() if last_stage else PPMissingLayer()
+    model.zero_cond_t = False
+    model.eval()
+    return model
 
 
 def test_pipeline_parallel_predict_noise_preserves_mixfusion_list_and_cfg_branch(monkeypatch):
@@ -450,117 +427,19 @@ def test_qwen_edit_variants_reject_pipeline_parallelism(module_path, class_name)
         pipeline_cls(od_config=od_config)
 
 
-def test_pp_serial_cfg_modulation_cache_with_mixfusion_and_interrupted_pair(monkeypatch):
-    """PP2xCFG1 reuses per-block modulation across serial CFG pairs with MixFusion."""
+def test_pp_mixfusion_hooks_and_serial_cfg_modulation_cache(monkeypatch):
+    """MixFusion hooks mount on PP stages with PPMissingLayer, match single-stage output, and reuse modulation."""
     from vllm_omni.diffusion.forward_context import ForwardContext, MixFusionStep, override_forward_context
     from vllm_omni.diffusion.hooks.mixfusion import apply_mixfusion, remove_mixfusion
-    from vllm_omni.diffusion.models.qwen_image.qwen_image_transformer import QwenImageTransformerBlock
-
-    class _CountingLinear(nn.Module):
-        def __init__(self, weight: torch.Tensor) -> None:
-            super().__init__()
-            self.weight = nn.Parameter(weight.clone(), requires_grad=False)
-            self.calls = 0
-
-        def forward(self, value: torch.Tensor) -> torch.Tensor:
-            self.calls += 1
-            return value @ self.weight
-
-    class _ModCacheMixFusionBlock(nn.Module):
-        def __init__(self, seed: int) -> None:
-            super().__init__()
-            gen = torch.Generator().manual_seed(seed)
-            self.img_mod = _CountingLinear(torch.randn(4, 4, generator=gen) * 0.25)
-            self.txt_mod = _CountingLinear(torch.randn(4, 4, generator=gen) * 0.25)
-            self.zero_cond_t = False
-            self._modulation_cache = None
-
-        _get_modulation_params = QwenImageTransformerBlock._get_modulation_params
-
-        def forward(
-            self,
-            hidden_states,
-            encoder_hidden_states,
-            temb,
-            *,
-            modulation_cache_enabled: bool = False,
-            modulation_timestep: torch.Tensor | None = None,
-            modulation_guidance: torch.Tensor | None = None,
-            modulation_additional_t_cond: torch.Tensor | None = None,
-            **kwargs,
-        ):
-            img_mod_params, txt_mod_params = self._get_modulation_params(
-                temb,
-                modulation_cache_enabled,
-                modulation_timestep,
-                modulation_guidance,
-                modulation_additional_t_cond,
-                hidden_states,
-            )
-            assert img_mod_params.shape[0] == hidden_states.shape[0]
-            ctx = model_module.get_forward_context()
-            step = getattr(ctx, "mixfusion_step", None)
-            if step is not None and step.plan is not None:
-                chunk_text = encoder_hidden_states.index_select(0, step.plan.chunk_to_request)
-                img_out = hidden_states + img_mod_params.unsqueeze(1) + chunk_text.mean(dim=1, keepdim=True)
-                txt_updates = [
-                    hidden_states[start:end].mean(dim=(0, 1), keepdim=True)
-                    for start, end in step.plan.request_chunk_ranges
-                ]
-                txt_out = encoder_hidden_states + txt_mod_params.unsqueeze(1) + torch.cat(txt_updates, dim=0)
-            else:
-                img_out = hidden_states + img_mod_params.unsqueeze(1) + encoder_hidden_states.mean(dim=1, keepdim=True)
-                txt_out = encoder_hidden_states + txt_mod_params.unsqueeze(1) + hidden_states.mean(dim=1, keepdim=True)
-            return txt_out, img_out
-
-    class _MixFusionImagePrepare(nn.Module):
-        def forward(self, hidden_states, img_shapes, txt_seq_lens):
-            seq_len = hidden_states.shape[1]
-            vid_freqs = torch.arange(seq_len, dtype=torch.float32).unsqueeze(-1).expand(-1, 2)
-            txt_freqs = torch.ones(max(txt_seq_lens), 2, dtype=torch.float32)
-            return hidden_states + 1.0, vid_freqs, txt_freqs
-
-    class _MixFusionTimeEmbed(nn.Module):
-        def forward(self, timestep, hidden_states, additional_t_cond=None):
-            return timestep.unsqueeze(-1).expand(-1, 4).to(dtype=hidden_states.dtype)
-
-    class _MixFusionNorm(nn.Module):
-        def forward(self, x, conditioning_embedding):
-            return x + conditioning_embedding.unsqueeze(1)
-
-    def _build_stage(start: int, end: int, *, last_stage: bool, do_true_cfg: bool) -> QwenImageTransformer2DModel:
-        model = QwenImageTransformer2DModel.__new__(QwenImageTransformer2DModel)
-        nn.Module.__init__(model)
-        model.parallel_config = SimpleNamespace(sequence_parallel_size=1)
-        model.reference_precision = True
-        model.do_true_cfg = do_true_cfg
-        model.image_rope_prepare = _MixFusionImagePrepare()
-        model.modulate_index_prepare = _Modulate()
-        model.txt_norm = nn.Identity()
-        model.txt_in = _TextPrepare()
-        model.time_text_embed = _MixFusionTimeEmbed()
-        model.start_layer, model.end_layer = start, end
-        model.transformer_blocks = nn.ModuleList(
-            [_ModCacheMixFusionBlock(100 + i) if start <= i < end else PPMissingLayer() for i in range(4)]
-        )
-        if last_stage:
-            model.norm_out = _MixFusionNorm()
-            model.proj_out = nn.Identity()
-        else:
-            model.norm_out = PPMissingLayer()
-            model.proj_out = PPMissingLayer()
-        model.zero_cond_t = False
-        model.eval()
-        return model
 
     stage = SimpleNamespace(first=True, last=True)
     monkeypatch.setattr(model_module, "is_pipeline_first_stage", lambda: stage.first)
     monkeypatch.setattr(model_module, "is_pipeline_last_stage", lambda: stage.last)
     monkeypatch.setattr(model_module, "get_classifier_free_guidance_world_size", lambda: 1)
 
-    reference = _build_stage(0, 4, last_stage=True, do_true_cfg=False)
-    stage0 = _build_stage(0, 2, last_stage=False, do_true_cfg=True)
-    stage1 = _build_stage(2, 4, last_stage=True, do_true_cfg=True)
+    reference = _build_mixfusion_stage(0, 4, last_stage=True, do_true_cfg=False)
+    stage0 = _build_mixfusion_stage(0, 2, last_stage=False, do_true_cfg=True)
+    stage1 = _build_mixfusion_stage(2, 4, last_stage=True, do_true_cfg=True)
     apply_mixfusion(stage0, stage0._mixfusion_plan)
     apply_mixfusion(stage1, stage1._mixfusion_plan)
 
@@ -569,74 +448,63 @@ def test_pp_serial_cfg_modulation_cache_with_mixfusion_and_interrupted_pair(monk
         latents = [torch.randn(1, 2, 4, generator=gen), torch.randn(1, 4, 4, generator=gen)]
         img_shapes = [[(1, 1, 2)], [(1, 2, 2)]]
         timestep = torch.tensor([0.2 + 0.1 * seed, 0.3 + 0.1 * seed])
-        pos = dict(
-            hidden_states=latents,
-            encoder_hidden_states=torch.randn(2, 3, 4, generator=gen),
-            encoder_hidden_states_mask=torch.ones(2, 3, dtype=torch.bool),
-            timestep=timestep,
-            img_shapes=img_shapes,
-            txt_seq_lens=[3, 3],
+        return tuple(
+            dict(
+                hidden_states=latents,
+                encoder_hidden_states=torch.randn(2, txt_len, 4, generator=gen),
+                encoder_hidden_states_mask=torch.ones(2, txt_len, dtype=torch.bool),
+                timestep=timestep,
+                img_shapes=img_shapes,
+                txt_seq_lens=[txt_len, txt_len],
+            )
+            for txt_len in (3, 5)
         )
-        neg = dict(
-            hidden_states=latents,
-            encoder_hidden_states=torch.randn(2, 5, 4, generator=gen),
-            encoder_hidden_states_mask=torch.ones(2, 5, dtype=torch.bool),
-            timestep=timestep,
-            img_shapes=img_shapes,
-            txt_seq_lens=[5, 5],
-        )
-        return pos, neg
 
     def _run_pp2_branch(kwargs):
         stage.first, stage.last = True, False
         with override_forward_context(ForwardContext(mixfusion_step=MixFusionStep())):
             inter = stage0(**kwargs)
+        assert isinstance(inter, IntermediateTensors)
+        assert tuple(inter["hidden_states"].shape) == (3, 2, 4)
+        assert tuple(inter["encoder_hidden_states"].shape) == (2, kwargs["txt_seq_lens"][0], 4)
         stage.first, stage.last = False, True
         with override_forward_context(ForwardContext(mixfusion_step=MixFusionStep())):
-            return stage1(**kwargs, intermediate_tensors=inter)
+            out = stage1(**kwargs, intermediate_tensors=inter)
+        assert isinstance(out, list) and len(out) == 2
+        return out
 
     def _run_ref_branch(kwargs):
         stage.first, stage.last = True, True
-        outputs = []
         with override_forward_context(ForwardContext()):
-            for idx in range(2):
-                out = reference(
+            return [
+                reference(
                     hidden_states=kwargs["hidden_states"][idx],
                     encoder_hidden_states=kwargs["encoder_hidden_states"][idx : idx + 1],
                     encoder_hidden_states_mask=kwargs["encoder_hidden_states_mask"][idx : idx + 1],
                     timestep=kwargs["timestep"][idx : idx + 1],
                     img_shapes=kwargs["img_shapes"][idx],
                     txt_seq_lens=[kwargs["txt_seq_lens"][idx]],
-                )
-                outputs.append(out.sample)
-        return outputs
+                ).sample
+                for idx in range(2)
+            ]
 
     try:
         with torch.inference_mode():
             for seed in (1, 2, 3, 4):
-                pos, neg = _make_batch(seed)
-                for branch in (pos, neg):
-                    got = _run_pp2_branch(branch)
-                    exp = _run_ref_branch(branch)
-                    for actual_t, expected_t in zip(got, exp, strict=True):
+                for branch in _make_batch(seed):
+                    for actual_t, expected_t in zip(_run_pp2_branch(branch), _run_ref_branch(branch), strict=True):
                         torch.testing.assert_close(actual_t, expected_t, rtol=0, atol=1e-6)
 
             for block in (*stage0.transformer_blocks[:2], *stage1.transformer_blocks[2:]):
-                assert block.img_mod.calls == 4
-                assert block.txt_mod.calls == 4
+                assert block.img_mod.calls == 4 and block.txt_mod.calls == 4
 
-            pos_interrupted, _ = _make_batch(5)
-            _run_pp2_branch(pos_interrupted)
-            pos_fresh, neg_fresh = _make_batch(6)
-            for branch in (pos_fresh, neg_fresh):
-                got = _run_pp2_branch(branch)
-                exp = _run_ref_branch(branch)
-                for actual_t, expected_t in zip(got, exp, strict=True):
+            _run_pp2_branch(_make_batch(5)[0])
+            for branch in _make_batch(6):
+                for actual_t, expected_t in zip(_run_pp2_branch(branch), _run_ref_branch(branch), strict=True):
                     torch.testing.assert_close(actual_t, expected_t, rtol=0, atol=1e-6)
 
             for block in (*stage0.transformer_blocks[:2], *stage1.transformer_blocks[2:]):
-                assert block.img_mod.calls == 6
-                assert block.txt_mod.calls == 6
+                assert block.img_mod.calls == 6 and block.txt_mod.calls == 6
     finally:
         remove_mixfusion(stage0, stage0._mixfusion_plan)
         remove_mixfusion(stage1, stage1._mixfusion_plan)

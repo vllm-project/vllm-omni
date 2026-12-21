@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
-import concurrent.futures
 import os
 import queue
 import threading
@@ -281,31 +280,19 @@ def test_executor_shutdown_waits_for_all_workers_before_shutdown_complete(monkey
     from multiprocessing import shared_memory
     from unittest.mock import Mock
 
-    from vllm_omni.diffusion.data import OmniDiffusionConfig
-    from vllm_omni.diffusion.diffusion_engine import DiffusionEngine, DiffusionExecutionMode
     from vllm_omni.diffusion.executor import multiproc_executor as executor_module
-    from vllm_omni.diffusion.executor.abstract import PipelineStepFutures
-    from vllm_omni.diffusion.request import OmniDiffusionRequest
-    from vllm_omni.diffusion.sched import StepScheduler
-    from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 
     ctx = mp.get_context("fork")
-    p0_ready, p0_exit = ctx.Event(), ctx.Event()
-    p1_ready = ctx.Event()
+    p0_ready, p0_exit, p1_ready = ctx.Event(), ctx.Event(), ctx.Event()
 
     def run_peer_worker():
         p0_ready.set()
         p0_exit.wait(5)
-        time.sleep(0.15)
         os._exit(0)
 
     def run_doomed_worker():
         if loss_signal == "SIGTERM":
-
-            def _handle_sigterm(signum, _frame):
-                os._exit(128 + signum)
-
-            signal.signal(signal.SIGTERM, _handle_sigterm)
+            signal.signal(signal.SIGTERM, lambda signum, _frame: os._exit(128 + signum))
         p1_ready.set()
         while True:
             time.sleep(0.05)
@@ -318,25 +305,27 @@ def test_executor_shutdown_waits_for_all_workers_before_shutdown_complete(monkey
     shm_name = shm.name
     finalizer = None
     try:
-        assert p0_ready.wait(5)
-        assert p1_ready.wait(5)
-
+        assert p0_ready.wait(5) and p1_ready.wait(5)
         monkeypatch.setattr(executor_module, "_WORKER_SHUTDOWN_GRACE_S", 2.0)
         monkeypatch.setattr(executor_module, "_WORKER_TERMINATE_GRACE_S", 1.0)
         monkeypatch.setattr(executor_module, "_WORKER_KILL_GRACE_S", 1.0)
 
+        monitor_in_cleaner = threading.Event()
+        allow_p0_exit = threading.Event()
+
+        def _hold_cleaner(*_args, **_kwargs):
+            monitor_in_cleaner.set()
+            assert allow_p0_exit.wait(5)
+            p0_exit.set()
+
         broadcast_mq = Mock()
-        broadcast_mq.enqueue.side_effect = lambda *_args, **_kwargs: p0_exit.set()
+        broadcast_mq.enqueue.side_effect = _hold_cleaner
         cleaner = executor_module._ExecutorShutdownCleaner(broadcast_mq=broadcast_mq, num_workers=2, processes=[p0, p1])
 
         executor = object.__new__(MultiprocDiffusionExecutor)
-        executor.od_config = OmniDiffusionConfig(
-            model="test",
-            step_execution=True,
-            parallel_config={"pipeline_parallel_size": 2},
-        )
         executor._closed = False
         executor._is_failed = False
+        executor._failure_notified = False
         executor._failure_callbacks = []
         executor._processes = [p0, p1]
         executor._shutdown_cleaner = cleaner
@@ -358,81 +347,34 @@ def test_executor_shutdown_waits_for_all_workers_before_shutdown_complete(monkey
         executor._completed_outputs = {}
         executor._dropped_output_ids = OrderedDict()
 
-        step_fut_box: list[PipelineStepFutures] = []
-
-        def fake_submit(_sched, *, timeout=None, stop_event=None):
-            pp0_done: concurrent.futures.Future[None] = concurrent.futures.Future()
-            step_done: concurrent.futures.Future = concurrent.futures.Future()
-            pp0_done.set_result(None)
-            futs = PipelineStepFutures(pp0_done=pp0_done, step_done=step_done)
-            step_fut_box.append(futs)
-            with executor._futures_lock:
-                executor._rpc_futures["step-1"] = step_done
-            return futs
-
-        executor.submit_step = fake_submit  # type: ignore[method-assign]
+        failure_notifications: list[int] = []
+        executor.register_failure_callback(lambda: failure_notifications.append(1))
         executor._start_worker_monitor()
 
-        engine = DiffusionEngine.__new__(DiffusionEngine)
-        engine.od_config = executor.od_config
-        engine.executor = executor
-        engine.scheduler = StepScheduler()
-        engine.scheduler.initialize(engine.od_config)
-        engine.execution_mode = DiffusionExecutionMode.STEP_BATCH
-        engine._pipeline_async_enabled = True
-        engine._init_runtime_state()
-        engine._out_streams = {}
-        engine._request_chunk_states = {}
-        engine._unclaimed_async_outputs = {}
-        engine._shutdown_output_futures = {}
-        engine._closed = False
-        engine._shutting_down = False
-        engine._shutdown_complete = False
-        engine.abort_queue = queue.Queue()
-        engine._rpc_queue = queue.Queue()
-        engine._scheduling_paused = False
-        engine._streaming_playback = {}
-        engine._scheduler_num_waiting_reqs = 0
-        engine._request_cancellations = None
-        engine.main_loop = None
-        engine.stop_event = threading.Event()
-        engine._loop_started = True
-        engine.worker_thread = threading.Thread(target=engine._busy_loop, daemon=True)
-        engine.worker_thread.start()
+        p1.kill() if loss_signal == "SIGKILL" else p1.terminate()
+        assert monitor_in_cleaner.wait(5)
 
-        engine.add_request(
-            OmniDiffusionRequest(
-                request_id="req-loss",
-                prompt="test",
-                sampling_params=OmniDiffusionSamplingParams(num_inference_steps=2),
-            )
-        )
-        deadline = time.monotonic() + 2.0
-        while not step_fut_box and time.monotonic() < deadline:
-            time.sleep(0.01)
-        assert step_fut_box
+        concurrent_shutdown_done = threading.Event()
 
-        if loss_signal == "SIGKILL":
-            p1.kill()
-        else:
-            p1.terminate()
-        time.sleep(0.03)
-        if not step_fut_box[0].step_done.done():
-            step_fut_box[0].step_done.set_exception(RuntimeError("Connection closed by peer"))
+        def _concurrent_shutdown():
+            executor.shutdown()
+            concurrent_shutdown_done.set()
 
-        engine.worker_thread.join(timeout=5.0)
-        assert not engine.worker_thread.is_alive()
-        assert engine._shutdown_complete is True
-        assert not p0.is_alive()
-        assert not p1.is_alive()
+        shutdown_thread = threading.Thread(target=_concurrent_shutdown)
+        shutdown_thread.start()
+        assert not concurrent_shutdown_done.wait(0.08)
+        assert p0.is_alive()
+
+        allow_p0_exit.set()
+        shutdown_thread.join(timeout=5.0)
+        assert concurrent_shutdown_done.is_set()
+        assert not p0.is_alive() and not p1.is_alive()
         assert p0.exitcode == 0
         assert p1.exitcode == (-signal.SIGKILL if loss_signal == "SIGKILL" else 128 + signal.SIGTERM)
+        assert failure_notifications == [1]
 
         with pytest.raises(FileNotFoundError):
             shared_memory.SharedMemory(name=shm_name)
-
-        engine.close()
-        assert not p0.is_alive() and not p1.is_alive()
     finally:
         if finalizer is not None and finalizer.alive:
             finalizer.detach()

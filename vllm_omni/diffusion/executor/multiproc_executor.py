@@ -138,11 +138,13 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
     # Class-level defaults so tests using object.__new__ (without _init_executor)
     # don't hit AttributeError when collective_rpc accesses these.
     _rpc_wave_id: int = 0
+    _failure_notified: bool = False
 
     def _init_executor(self) -> None:
         self._processes: list[BaseProcess] = []
         self._closed = False
         self._is_failed = False
+        self._failure_notified = False
         self._failure_callbacks: list[Callable[[], None]] = []
         # The executor pins a spawn context instead of relying on the global
         # start method: wake_events below are created here, in _init_executor,
@@ -480,15 +482,29 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
                 self._is_failed = True
 
             self.shutdown()
-
-            for cb in self._failure_callbacks:
-                try:
-                    cb()
-                except Exception:
-                    logger.exception("failure_callback raised")
+            self._notify_failure_callbacks()
 
         t = threading.Thread(target=_monitor, daemon=True, name="diffusion-worker-monitor")
         t.start()
+
+    def _notify_failure_callbacks(self) -> None:
+        lock = getattr(self, "_futures_lock", None)
+        if lock is not None:
+            with lock:
+                if self._failure_notified:
+                    return
+                self._failure_notified = True
+                callbacks = list(getattr(self, "_failure_callbacks", ()))
+        else:
+            if self._failure_notified:
+                return
+            self._failure_notified = True
+            callbacks = list(getattr(self, "_failure_callbacks", ()))
+        for callback in callbacks:
+            try:
+                callback()
+            except Exception:
+                logger.exception("failure_callback raised")
 
     def _fail_closed_on_dp_wave_timeout(self, exc: TimeoutError) -> None:
         """Shut down every rank after a partial DP wave times out.
@@ -505,11 +521,7 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
         )
         self._is_failed = True
         self.shutdown()
-        for callback in self._failure_callbacks:
-            try:
-                callback()
-            except Exception:
-                logger.exception("failure_callback raised")
+        self._notify_failure_callbacks()
 
     def _fail_closed_on_step_timeout(self, exc: TimeoutError) -> None:
         """Shut down every rank after a Step-PP submission or step times out."""
@@ -519,11 +531,7 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
         )
         self._is_failed = True
         self.shutdown()
-        for callback in self._failure_callbacks:
-            try:
-                callback()
-            except Exception:
-                logger.exception("failure_callback raised")
+        self._notify_failure_callbacks()
 
     def register_failure_callback(
         self,
@@ -1380,3 +1388,5 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
             self._processes = (cleaner.processes or []) if cleaner is not None else []
             if not self._processes:
                 self._shutdown_cleaner = None
+            if getattr(self, "_is_failed", False):
+                self._notify_failure_callbacks()

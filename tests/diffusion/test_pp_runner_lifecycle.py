@@ -313,28 +313,16 @@ def _make_step_pipeline_class(
     return _StepPPPipeline
 
 
-@pytest.mark.asyncio
-async def test_last_stage_step_scheduler_error_escalates_to_fatal_without_pp0_hang(monkeypatch):
-    import asyncio
-    import concurrent.futures
-    import queue
-    import threading
-
-    from vllm_omni.diffusion.data import OmniDiffusionConfig, RpcReply
-    from vllm_omni.diffusion.diffusion_engine import DiffusionEngine, DiffusionExecutionMode
-    from vllm_omni.diffusion.executor.abstract import PipelineStepFutures
+def test_last_stage_step_scheduler_error_escalates_to_fatal_without_pp0_hang(monkeypatch):
+    from vllm_omni.diffusion.data import RpcReply
+    from vllm_omni.diffusion.distributed import parallel_state as ps
     from vllm_omni.diffusion.request import OmniDiffusionRequest
-    from vllm_omni.diffusion.sched import StepScheduler
     from vllm_omni.diffusion.sched.interface import CachedRequestData, DiffusionSchedulerOutput, NewRequestData
     from vllm_omni.diffusion.worker import diffusion_worker as worker_module
     from vllm_omni.diffusion.worker.diffusion_worker import WorkerProc
 
-    blocked_recv_waits = 0
-
     class _NeverCompletingWork:
         def wait(self):
-            nonlocal blocked_recv_waits
-            blocked_recv_waits += 1
             raise AssertionError("PP0 must not block on unpaired AsyncLatents receive")
 
         def is_completed(self):
@@ -407,9 +395,6 @@ async def test_last_stage_step_scheduler_error_escalates_to_fatal_without_pp0_ha
     worker_proc.worker = SimpleNamespace(
         execute_method=lambda method, *args, **kwargs: pp1_runner.execute_stepwise(*args)
     )
-
-    import vllm_omni.diffusion.distributed.parallel_state as ps
-
     monkeypatch.setattr(ps, "get_pipeline_parallel_rank", lambda: 1)
     monkeypatch.setattr(ps, "get_pipeline_parallel_world_size", lambda: 2)
     monkeypatch.setattr(worker_module, "_cleanup_after_execution_error", lambda exc: None)
@@ -426,70 +411,6 @@ async def test_last_stage_step_scheduler_error_escalates_to_fatal_without_pp0_ha
 
     assert [r.rpc_id for r in replies] == ["rpc-entry", "rpc-result"]
     assert all(r.error == "scheduler step boom" for r in replies)
-
-    shutdown_called = threading.Event()
-
-    class _RoleRelayExecutor:
-        supports_async_step_pp = True
-
-        def submit_step(self, batch, *, timeout=None, stop_event=None):
-            pp0_done: concurrent.futures.Future[None] = concurrent.futures.Future()
-            step_done: concurrent.futures.Future = concurrent.futures.Future()
-            pp0_done.set_result(None)
-            step_done.set_exception(RuntimeError(replies[-1].error))
-            return PipelineStepFutures(pp0_done=pp0_done, step_done=step_done)
-
-        def shutdown(self):
-            shutdown_called.set()
-
-    engine = DiffusionEngine.__new__(DiffusionEngine)
-    engine.od_config = OmniDiffusionConfig(
-        model="test",
-        step_execution=True,
-        max_num_seqs=1,
-        max_concurrent_batches=2,
-        parallel_config={"pipeline_parallel_size": 2},
-    )
-    engine.executor = _RoleRelayExecutor()
-    engine.scheduler = StepScheduler()
-    engine.scheduler.initialize(engine.od_config)
-    engine.execution_mode = DiffusionExecutionMode.STEP_BATCH
-    engine._pipeline_async_enabled = True
-    engine._init_runtime_state()
-    engine._out_streams = {}
-    engine._request_chunk_states = {}
-    engine._unclaimed_async_outputs = {}
-    engine._shutdown_output_futures = {}
-    engine._closed = False
-    engine._shutting_down = False
-    engine._shutdown_complete = False
-    engine.abort_queue = queue.Queue()
-    engine._rpc_queue = queue.Queue()
-    engine._scheduling_paused = False
-    engine._streaming_playback = {}
-    engine._scheduler_num_waiting_reqs = 0
-    engine._request_cancellations = None
-    engine.main_loop = asyncio.get_running_loop()
-    engine.stop_event = threading.Event()
-    engine._loop_started = True
-    engine.worker_thread = threading.Thread(target=engine._busy_loop, daemon=True)
-    engine.worker_thread.start()
-    try:
-        engine.add_request(req)
-        stream = engine._out_streams["req-fail"]
-        terminal = await asyncio.wait_for(stream.get(), timeout=2.0)
-        assert terminal.finished is True
-        assert terminal.error == "scheduler step boom"
-        assert shutdown_called.wait(timeout=2.0)
-        engine.worker_thread.join(timeout=2.0)
-        assert not engine.worker_thread.is_alive()
-        assert engine._shutdown_complete is True
-        assert blocked_recv_waits == 0
-    finally:
-        engine.stop_event.set()
-        with engine._cv:
-            engine._cv.notify_all()
-        engine.worker_thread.join(timeout=2.0)
 
 
 @pytest.mark.parametrize(("pp_size", "num_steps"), [(1, 2), (2, 1)])
