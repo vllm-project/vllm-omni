@@ -18,6 +18,7 @@ from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
     RowParallelLinear,
 )
+from vllm.model_executor.layers.quantization.online.fp8 import Fp8PerTensorOnlineLinearMethod
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 
 from vllm_omni.diffusion.attention.backends.abstract import AttentionMetadata
@@ -307,6 +308,11 @@ class ErnieImageAttention(nn.Module):
             quant_config=quant_config,
         )
 
+        self._qkv_uses_per_tensor_online_fp8 = any(
+            isinstance(projection.quant_method, Fp8PerTensorOnlineLinearMethod)
+            for projection in (self.to_q, self.to_k, self.to_v)
+        )
+
         self.kv_num_heads = self.heads
 
         if qk_norm is not None:
@@ -349,6 +355,9 @@ class ErnieImageAttention(nn.Module):
         image_rotary_emb: torch.Tensor | None = None,
         **kwargs,
     ) -> torch.Tensor:
+        if self._qkv_uses_per_tensor_online_fp8:
+            hidden_states = hidden_states.contiguous()
+
         query, _ = self.to_q(hidden_states)
         key, _ = self.to_k(hidden_states)
         value, _ = self.to_v(hidden_states)

@@ -27,6 +27,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
+from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import Any
 
@@ -34,7 +36,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from vllm_omni.experimental.ar_diffusion.streaming_decode import StreamingDecodeState
+from vllm_omni.diffusion.distributed.autoencoders.streaming_decode import StreamingDecodeState
 
 
 def _conv(in_channels: int, out_channels: int, **kwargs: Any) -> nn.Conv2d:
@@ -74,6 +76,20 @@ class _TGrow(nn.Module):
     def forward(self, value: torch.Tensor) -> torch.Tensor:
         batch, channels, height, width = value.shape
         return self.conv(value).reshape(batch * self.stride, channels, height, width)
+
+
+@dataclass
+class TAEW2DecodeState(StreamingDecodeState):
+    """Per-session feature history for the TAEW2.2 MemBlocks."""
+
+    memory: list[torch.Tensor | None]
+
+    def _cached_tensors(self) -> Iterable[torch.Tensor]:
+        return (entry for entry in self.memory if entry is not None)
+
+    def release(self) -> None:
+        self.memory = [None] * len(self.memory)
+        super().release()
 
 
 class TAEW2Decoder(nn.Module):
@@ -132,10 +148,10 @@ class TAEW2Decoder(nn.Module):
             patch_size=2,
         )
 
-    def new_decode_state(self, session_id: str) -> StreamingDecodeState:
+    def new_decode_state(self, session_id: str) -> TAEW2DecodeState:
         if not isinstance(session_id, str) or not session_id.strip():
             raise ValueError("session_id must be a non-empty string.")
-        return StreamingDecodeState(session_id=session_id, feat_map=[None] * len(self.decoder))
+        return TAEW2DecodeState(session_id=session_id, memory=[None] * len(self.decoder))
 
     def declared_state_bytes(self, *, height: int, width: int, dtype: torch.dtype) -> int:
         return self.persistent_state_bytes(height // 16, width // 16, dtype)
@@ -143,7 +159,7 @@ class TAEW2Decoder(nn.Module):
     def release(self, state: StreamingDecodeState) -> None:
         state.release()
 
-    def _decode_one(self, latent: torch.Tensor, state: StreamingDecodeState) -> list[torch.Tensor]:
+    def _decode_one(self, latent: torch.Tensor, state: TAEW2DecodeState) -> list[torch.Tensor]:
         queue: list[tuple[torch.Tensor, int]] = [(latent, 0)]
         output: list[torch.Tensor] = []
         while queue:
@@ -153,9 +169,9 @@ class TAEW2Decoder(nn.Module):
                 continue
             block = self.decoder[index]
             if isinstance(block, _MemBlock):
-                past = state.feat_map[index]
+                past = state.memory[index]
                 updated = block(value, torch.zeros_like(value) if past is None else past)
-                state.feat_map[index] = value.clone()
+                state.memory[index] = value.clone()
                 queue.insert(0, (updated, index + 1))
             elif isinstance(block, _TGrow):
                 grown = block(value)
@@ -166,24 +182,20 @@ class TAEW2Decoder(nn.Module):
         return output
 
     @torch.inference_mode()
-    def decode_chunk(
-        self,
-        latents: torch.Tensor,
-        state: StreamingDecodeState,
-    ) -> torch.Tensor:
-        if latents.ndim != 5 or latents.shape[0] != 1 or latents.shape[1] != 48:
+    def decode_chunk(self, latent: torch.Tensor, state: StreamingDecodeState) -> torch.Tensor:
+        if latent.ndim != 5 or latent.shape[0] != 1 or latent.shape[1] != 48:
             raise ValueError("TAEW2.2 decode requires NCTHW latents with batch size 1 and 48 channels.")
-        if latents.shape[2] == 0 or len(state.feat_map) != len(self.decoder):
+        if not isinstance(state, TAEW2DecodeState) or latent.shape[2] == 0 or len(state.memory) != len(self.decoder):
             raise ValueError("TAEW2.2 requires non-empty latents and matching decoder state.")
         frames: list[torch.Tensor] = []
-        for latent in latents.permute(0, 2, 1, 3, 4).unbind(dim=1):
-            frames.extend(self._decode_one(latent, state))
+        for frame in latent.permute(0, 2, 1, 3, 4).unbind(dim=1):
+            frames.extend(self._decode_one(frame, state))
         video = torch.stack(frames, dim=1)
         batch, time, channels, height, width = video.shape
         video = F.pixel_shuffle(video.reshape(batch * time, channels, height, width), 2)
         video = video.reshape(batch, time, 3, height * 2, width * 2).clamp_(0, 1)
         if not state.started:
             video = video[:, 3:]
-        state.frames_decoded += latents.shape[2]
+        state.frames_decoded += latent.shape[2]
         state.chunks_decoded += 1
         return video.permute(0, 2, 1, 3, 4).mul(2).sub(1)

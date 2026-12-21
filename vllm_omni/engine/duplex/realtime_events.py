@@ -1220,13 +1220,16 @@ def _function_call_done_events(state: RealtimeProjectionState, event: dict[str, 
     if open_response is not None:
         open_response.function_call_items.append(dict(item))
         return item_events
+    metadata = {}
+    if isinstance(event.get("model_turn_id"), int) and isinstance(event.get("epoch"), int):
+        metadata["duplex_event"] = {"epoch": event["epoch"], "model_turn_id": event["model_turn_id"]}
     response = {
         "id": response_id,
         "object": "realtime.response",
         "status": "completed",
         "status_details": {"type": "completed", "reason": "completed"},
         "output": [dict(item)],
-        "metadata": {},
+        "metadata": metadata,
     }
     return [
         ResponseCreated(response_id=response_id, response={**response, "status": "in_progress", "output": []}),
