@@ -821,6 +821,119 @@ def test_serve_cli_rejects_invalid_request_batch_max_wait_ms(bad_wait: str):
         )
 
 
+def test_serve_cli_propagates_max_concurrent_batches() -> None:
+    """Ensure --max-concurrent-batches flows from serve CLI through stage config to OmniDiffusionConfig."""
+    from vllm_omni.config.omni_config import StageExecutionType, _stage_cli_overrides
+
+    parser = TrackingArgumentParser()
+    subparsers = parser.add_subparsers(dest="command")
+    OmniServeCommand().subparser_init(subparsers)
+
+    args = parser.parse_args(
+        [
+            "serve",
+            "Qwen/Qwen-Image",
+            "--omni",
+            "--step-execution",
+            "--pipeline-parallel-size",
+            "2",
+            "--max-concurrent-batches",
+            "4",
+        ]
+    )
+
+    explicit_kwargs = args.get_explicit_kwargs_dict()
+    stage_overrides = _stage_cli_overrides(0, explicit_kwargs, execution_type=StageExecutionType.DIFFUSION)
+    stage_cfg = StageConfigFactory.create_default_diffusion(explicit_kwargs)[0]
+    od_config = _terminal_config(stage_cfg)
+
+    assert args.max_concurrent_batches == 4
+    assert stage_overrides["max_concurrent_batches"] == 4
+    assert stage_cfg["engine_args"]["max_concurrent_batches"] == 4
+    assert od_config.max_concurrent_batches == 4
+
+
+def test_serve_cli_unset_max_concurrent_batches_defaults_to_pp_size() -> None:
+    """Omitting --max-concurrent-batches leaves explicit kwargs unset and defaults to pipeline_parallel_size."""
+    parser = TrackingArgumentParser()
+    subparsers = parser.add_subparsers(dest="command")
+    OmniServeCommand().subparser_init(subparsers)
+
+    args = parser.parse_args(["serve", "Qwen/Qwen-Image", "--omni", "--pipeline-parallel-size", "2"])
+
+    explicit_kwargs = args.get_explicit_kwargs_dict()
+    stage_cfg = StageConfigFactory.create_default_diffusion(explicit_kwargs)[0]
+    od_config = _terminal_config(stage_cfg)
+
+    assert args.max_concurrent_batches is None
+    assert "max_concurrent_batches" not in explicit_kwargs
+    assert od_config.max_concurrent_batches == 2
+
+
+@pytest.mark.parametrize("bad_cap", ["0", "-1", "abc"])
+def test_serve_cli_rejects_invalid_max_concurrent_batches(bad_cap: str) -> None:
+    parser = TrackingArgumentParser()
+    subparsers = parser.add_subparsers(dest="command")
+    OmniServeCommand().subparser_init(subparsers)
+
+    with pytest.raises(SystemExit):
+        parser.parse_args(
+            [
+                "serve",
+                "Qwen/Qwen-Image",
+                "--omni",
+                "--max-concurrent-batches",
+                bad_cap,
+            ]
+        )
+
+
+def test_stage_yaml_and_projection_validate_max_concurrent_batches(tmp_path) -> None:
+    """Ensure deploy YAML max_concurrent_batches reaches OmniDiffusionConfig and invalid values fail fast."""
+    from vllm_omni.config.omni_config import _DiffusionConfigProjection
+    from vllm_omni.config.stage_config import load_deploy_config
+
+    yaml_path = tmp_path / "step_pp.yaml"
+    yaml_path.write_text(
+        "\n".join(
+            [
+                "stages:",
+                "  - stage_id: 0",
+                "    step_execution: true",
+                "    max_num_seqs: 1",
+                "    max_concurrent_batches: 6",
+                "    parallel_config:",
+                "      pipeline_parallel_size: 2",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    deploy = load_deploy_config(yaml_path)
+    assert deploy.stages[0].engine_extras["max_concurrent_batches"] == 6
+
+    projection = _DiffusionConfigProjection(
+        max_concurrent_batches=deploy.stages[0].engine_extras["max_concurrent_batches"]
+    )
+    assert projection.max_concurrent_batches == 6
+
+    od_config = _terminal_config(
+        {
+            "stage_id": 0,
+            "engine_args": {
+                "model": "Qwen/Qwen-Image",
+                "step_execution": True,
+                "max_num_seqs": 1,
+                **deploy.stages[0].engine_extras,
+            },
+        }
+    )
+    assert od_config.max_concurrent_batches == 6
+
+    for invalid in (0, -1, True):
+        with pytest.raises(ValidationError):
+            _DiffusionConfigProjection(max_concurrent_batches=invalid)
+
+
 @pytest.mark.parametrize("subcommand_dest", ["command", "subparser"])
 def test_serve_cli_accepts_additional_config(subcommand_dest):
     """Ensure diffusion serve CLI exposes additional_config and forwards it to stage config."""

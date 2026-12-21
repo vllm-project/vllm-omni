@@ -191,7 +191,8 @@ Constraints on the packed path:
 - **Model configuration**: the loaded model must expose a packing plan and
   a request-layout declaration. SP, CFG parallel and conflicting forward
   hooks keep requests on ordinary dense scheduling; the engine reports the
-  reason at initialization.
+  reason at initialization. MixFusion is compatible with asynchronous Step-PP
+  on `Qwen-Image`.
 - **Request inputs**: currently Qwen-Image text-to-image requests are eligible.
   Other inputs keep the ordinary pipeline's support and compatibility limits.
 - **Chunk policy**: the scheduler checks the full candidate batch. Requests
@@ -228,9 +229,9 @@ Constraints on the packed path:
 
 - **GPU Count Must Match Parallel Degrees**: Total GPU count must satisfy:
   ```text
-  total_gpus = ulysses_degree × ring_degree × allgather_degree × cfg_parallel_size × tensor_parallel_size
+  total_gpus = pipeline_parallel_size × ulysses_degree × ring_degree × allgather_degree × cfg_parallel_size × tensor_parallel_size
   ```
-  Any mismatch will cause a configuration error at startup. `allgather_degree > 1` may be combined with `ulysses_degree > 1`, but not with `ring_degree > 1`.
+  Any mismatch will cause a configuration error at startup. `allgather_degree > 1` may be combined with `ulysses_degree > 1`, but not with `ring_degree > 1`. Asynchronous Step-PP (`step_execution=True` with `pipeline_parallel_size > 1`) requires `vae_patch_parallel_size=1`.
 
 - **VAE Patch Parallel Size ≤ DiT Process Group Size**: `vae_patch_parallel_size` reuses the DiT process group and cannot exceed it. Larger values are automatically clamped with a warning.
 

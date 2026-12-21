@@ -201,6 +201,19 @@ CFG-sensitive, LoRA, `attention_schedule` (with its source), and
 `attention_sigma_schedule` fields must be compatible, resolved as in the
 request-batch key. FIFO head-of-line blocking also applies here.
 
+When asynchronous Step-PP is enabled (`step_execution=True`,
+`pipeline_parallel_size>1`, and `supports_step_pipeline_parallel=True` under
+`MultiprocDiffusionExecutor`), `StepScheduler` internally tracks in-flight
+requests, scopes compatibility checks to each candidate batch rather than all
+resident requests, and scales resident capacity to
+`max_num_seqs * max_concurrent_batches` (`max_concurrent_batches` defaults to
+`pipeline_parallel_size`). This allows batches with different resolutions or
+sampling parameters to execute concurrently in separate pipeline stages while
+retiring strictly at the FIFO head. See
+[Diffusion Runtime](../module/diffusion/diffusion_runtime.md#step-pp-completion)
+and [Pipeline Parallel](pipeline_parallel.md) for the two-phase `pp0_done` /
+`step_done` contract and send/decode drains.
+
 Chunk-capable pipelines may emit intermediate results. Final-only step
 pipelines emit when the request finishes even if `streaming_output=True`.
 
@@ -367,10 +380,13 @@ _mixfusion_plan = {
   implement configuration/preparation callbacks.
 
 The hooks stay inert unless the driver arms a `MixFusionStep`; without one
-the model runs its ordinary dense forward. They are mounted only when
-server-level `enable_mixfusion` is set, or step execution is on for a
-pipeline that supports MixFusion, because request execution never admits
-MixFusion. Model-specific eligibility is
+the model runs its ordinary dense forward. When combined with pipeline
+parallelism (`pipeline_parallel_size>1`), hook resolution skips
+`PPMissingLayer` blocks, non-final stages skip output un-chunking, and
+`MixFusionDriver` scopes failure-flag all-reduce to the in-stage TP group. They
+are mounted only when server-level `enable_mixfusion` is set, or step execution
+is on for a pipeline that supports MixFusion, because request execution never
+admits MixFusion. Model-specific eligibility is
 resolved before admission. Runtime validation rejects unexpected editing or
 reference inputs and missing `img_shapes` / `txt_seq_lens` on a scheduled
 Qwen-Image packed batch. The fused joint QK-norm-RoPE

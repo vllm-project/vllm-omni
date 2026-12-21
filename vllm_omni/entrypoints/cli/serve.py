@@ -106,6 +106,17 @@ def _nonneg_finite_float(value: str) -> float:
     return parsed
 
 
+def _positive_int(value: str) -> int:
+    """Argparse type for strictly positive integers (>= 1)."""
+    try:
+        parsed = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"invalid int value: {value!r}") from exc
+    if parsed < 1:
+        raise argparse.ArgumentTypeError(f"must be a positive integer, got {value!r}")
+    return parsed
+
+
 def _json_object(value: str) -> dict[str, object]:
     try:
         parsed = json.loads(value)
@@ -1126,7 +1137,7 @@ class OmniServeCommand(CLISubcommand):
         )
         omni_config_group.add_argument(
             "--max-concurrent-batches",
-            type=int,
+            type=_positive_int,
             default=None,
             help="Maximum in-flight diffusion Step-PP batches (default: pipeline parallel size).",
         )
