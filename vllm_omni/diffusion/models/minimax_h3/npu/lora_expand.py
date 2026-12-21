@@ -27,7 +27,7 @@ def expand(y: torch.Tensor, buffer: torch.Tensor, weight: torch.Tensor) -> None:
 
 
 def expand_default(y: torch.Tensor, buffer: torch.Tensor, weight: torch.Tensor) -> None:
-    if torch.compiler.is_compiling() or y.size(0) not in (4256, 4312):
+    if y.size(0) not in (4256, 4312):
         torch.addmm(y, buffer, weight.t(), out=y)
         return
     expand(y, buffer, weight)
