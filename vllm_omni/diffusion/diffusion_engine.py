@@ -798,6 +798,7 @@ class DiffusionEngine:
                     continue
 
                 try:
+                    self._drain_abort_queue()
                     sched_output = self.scheduler.schedule()
                     for request_id in sched_output.scheduled_request_ids:
                         playback = (self._streaming_playback or {}).get(request_id)

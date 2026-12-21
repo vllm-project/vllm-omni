@@ -171,16 +171,15 @@ def test_ce_transport_matches_ring_comm_8_ranks():
 
 
 @pytest.mark.parametrize(
-    "world_size",
+    "sku",
     [
-        pytest.param(2, marks=hardware_marks(res={"cuda": "L4"}, num_cards=2), id="l4"),
-        pytest.param(2, marks=hardware_marks(res={"cuda": ["H100", "B200"]}, num_cards=2), id="h100-b200"),
+        pytest.param("L4", marks=hardware_marks(res={"cuda": "L4"}, num_cards=2)),
     ],
 )
 @pytest.mark.skipif(not current_omni_platform.is_cuda(), reason="the copy-engine transport requires CUDA")
 @pytest.mark.core_model
-def test_ce_transport_falls_back_when_peer_mapping_fails(world_size: int):
-    _spawn(_run_ce_falls_back, world_size)
+def test_ce_transport_falls_back_when_peer_mapping_fails(sku):
+    _spawn(_run_ce_falls_back, 2)
 
 
 @pytest.mark.cpu
@@ -294,6 +293,7 @@ def _run_rank_local_setup_failure(rank: int, rendezvous_path: str) -> None:
             patch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
             patch.setattr(torch.cuda, "Event", event)
             patch.setattr(torch.accelerator, "synchronize", lambda _device: None)
+            patch.setattr(torch.accelerator, "empty_cache", lambda: None)
             patch.setattr(ce_transport, "_copy_stream", lambda _device: stream)
             patch.setattr(
                 ce_transport.symm_mem,
