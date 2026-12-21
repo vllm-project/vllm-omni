@@ -108,6 +108,8 @@ class RealtimeVenusDuplexPlugin(MiniCPMO45DuplexPlugin):
     private_runtime_config_keys = MiniCPMO45DuplexPlugin.private_runtime_config_keys | {
         _RESULTS,
         _GENERATION,
+        "duplex_preserve_tool_frames",
+        "duplex_tool_frame_lengths",
     }
     abandoned_tool_call_reasons = frozenset(
         {
@@ -134,7 +136,9 @@ class RealtimeVenusDuplexPlugin(MiniCPMO45DuplexPlugin):
         self, config: DuplexSessionConfig, *, model_config: ModelConfig | None
     ) -> dict[str, object]:
         self.validate_client_extra_body(config.extra_body)
-        return await super().prepare_runtime_config(config, model_config=model_config)
+        runtime = await super().prepare_runtime_config(config, model_config=model_config)
+        runtime["duplex_preserve_tool_frames"] = True
+        return runtime
 
     def validate_client_extra_body(self, extra_body: object) -> None:
         super().validate_client_extra_body(extra_body)
@@ -214,6 +218,7 @@ class RealtimeVenusDuplexPlugin(MiniCPMO45DuplexPlugin):
         if records:
             runtime_config = {
                 **runtime_config,
+                "duplex_tool_frame_lengths": [len(record["token_ids"]) for record in records],
                 APPEND_TEXT_TOKEN_IDS_KEY: [token_id for record in records for token_id in record["token_ids"]],
             }
         plan = super().plan_append(

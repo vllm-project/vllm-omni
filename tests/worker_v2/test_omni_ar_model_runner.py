@@ -261,17 +261,41 @@ def _async_output(req_ids=("req-0",), **overrides) -> OmniAsyncOutput:
     return OmniAsyncOutput(**(kwargs | overrides))
 
 
+@pytest.mark.parametrize(
+    "reason,expected",
+    [
+        ("stage failure", {"bad-a": "stage failure", "bad-b": "stage failure"}),
+        ({"bad-a": "missing audio", "bad-b": "empty decode"}, {"bad-a": "missing audio", "bad-b": "empty decode"}),
+        ({"bad-a": "missing audio"}, {"bad-a": "missing audio", "bad-b": "Model preprocess failed for this request"}),
+    ],
+)
+@pytest.mark.cpu
+def test_async_output_applies_per_request_failure_reasons(monkeypatch, reason, expected) -> None:
+    monkeypatch.setattr(torch.accelerator, "set_stream", lambda _stream: None)
+    flags = torch.tensor([True, True, False])
+    sampler_output = SamplerOutput(
+        torch.tensor([[123], [124], [125]]), None, None, torch.tensor([1, 1, 1]), torch.tensor([0, 0, 0])
+    )
+    pending = _async_output(
+        req_ids=("bad-a", "bad-b", "good"), sampler_output=sampler_output, request_errors=(flags, reason)
+    )
+
+    output = pending.get_output()
+    assert output.request_errors == expected
+    assert output.sampled_token_ids == [[], [], [125]]
+
+
 @pytest.mark.parametrize("compact_width", [1, 2])
 @pytest.mark.cpu
 def test_async_output_blocking_event_preserves_masks_and_aux_output(monkeypatch, compact_width) -> None:
     event_kwargs = []
-    monkeypatch.setattr(torch.cuda, "set_stream", lambda _stream: None)
+    monkeypatch.setattr(torch.accelerator, "set_stream", lambda _stream: None)
 
     def make_event(**kwargs):
         event_kwargs.append(kwargs)
         return _FakeEvent()
 
-    monkeypatch.setattr(torch.cuda, "Event", make_event)
+    monkeypatch.setattr(torch, "Event", make_event)
     masks = SamplingMaskTensors(
         token_ids=torch.tensor([[0, 2], [0, 0]], dtype=torch.int32)[:, :compact_width],
         packed_mask=torch.tensor([[5], [0]], dtype=torch.uint8),
@@ -320,7 +344,7 @@ def test_async_output_blocking_event_preserves_masks_and_aux_output(monkeypatch,
 def test_voxcpm2_streaming_output_owns_channels_and_finalizes_once(monkeypatch, has_audio, include_hidden) -> None:
     from vllm_omni.model_executor.models.voxcpm2.model_state import VoxCPM2AudioOutput
 
-    monkeypatch.setattr(torch.cuda, "set_stream", lambda _stream: None)
+    monkeypatch.setattr(torch.accelerator, "set_stream", lambda _stream: None)
     audio = torch.arange(8, dtype=torch.float32)
     input_batch = SimpleNamespace(
         query_start_loc_np=np.array([0, 3, 4]),
@@ -758,7 +782,7 @@ def test_speculative_proposal_preserves_aux_and_publishes_scheduled_drafts(monke
 
 @pytest.mark.cpu
 def test_async_output_preserves_fixed_token_scores_on_host(monkeypatch) -> None:
-    monkeypatch.setattr(torch.cuda, "set_stream", lambda _stream: None)
+    monkeypatch.setattr(torch.accelerator, "set_stream", lambda _stream: None)
     scores = torch.tensor([[-0.5, -1.5], [-0.2, -2.2]])
     mro = omni_ar_model_runner.OmniModelRunnerOutput(
         req_ids=["req-0"],
@@ -902,7 +926,7 @@ def test_guard_graph_replay_for_pooler_copy(need_pooler, async_chunk) -> None:
 def test_async_chunk_output_publishes_model_declared_client_keys(monkeypatch) -> None:
     # Regression for #11146: the MRv2 async-chunk split sent Nemotron
     # VoiceChat's function-call tokens only to the next stage.
-    monkeypatch.setattr(torch.cuda, "set_stream", lambda _stream: None)
+    monkeypatch.setattr(torch.accelerator, "set_stream", lambda _stream: None)
     batch = SimpleNamespace(
         query_start_loc_np=np.array([0, 2, 3]),
         num_scheduled_tokens=np.array([2, 1]),
@@ -939,7 +963,7 @@ def test_async_chunk_output_publishes_model_declared_client_keys(monkeypatch) ->
 @pytest.mark.parametrize("async_chunk", [False, True])
 def test_text_stage_output_publishes_only_declared_client_keys(monkeypatch, async_chunk) -> None:
     # V1 let text stages publish declared keys; nothing else may leave a text stage.
-    monkeypatch.setattr(torch.cuda, "set_stream", lambda _stream: None)
+    monkeypatch.setattr(torch.accelerator, "set_stream", lambda _stream: None)
     batch = SimpleNamespace(
         query_start_loc_np=np.array([0, 2, 3]),
         num_scheduled_tokens=np.array([2, 1]),
@@ -1017,7 +1041,7 @@ def test_scheduler_dflash_payload_preserves_prefill_and_committed_decode_rows(mo
         prepare_speculative_payload,
     )
 
-    monkeypatch.setattr(torch.cuda, "set_stream", lambda _stream: None)
+    monkeypatch.setattr(torch.accelerator, "set_stream", lambda _stream: None)
     rows = torch.arange(5).reshape(5, 1)
     batch = SimpleNamespace(
         num_reqs=2,
@@ -1080,7 +1104,7 @@ def test_async_output_slices_request_payloads_with_graph_padding(
     """Sync and async transfers must exclude other requests and graph padding."""
     from vllm.v1.worker.gpu.input_batch import InputBatch
 
-    monkeypatch.setattr(torch.cuda, "set_stream", lambda _stream: None)
+    monkeypatch.setattr(torch.accelerator, "set_stream", lambda _stream: None)
     total = sum(lengths)
     padded_total = 8 if hidden_padded or codes_padded else total
     offsets = np.cumsum([0, *lengths])
@@ -1137,7 +1161,7 @@ def test_gepard_sparse_audio_routes_by_request_id_without_hidden_fallback(monkey
     """A Gepard delta must not expose neighbour hidden state as audio."""
     from vllm.v1.worker.gpu.input_batch import InputBatch
 
-    monkeypatch.setattr(torch.cuda, "set_stream", lambda _stream: None)
+    monkeypatch.setattr(torch.accelerator, "set_stream", lambda _stream: None)
     hidden = torch.arange(8, dtype=torch.float32).reshape(2, 4)
     audio = torch.arange(10 * 1024, dtype=torch.float32)
     sample_rate = torch.tensor(22050, dtype=torch.int32)
@@ -1219,7 +1243,7 @@ def test_async_output_drops_rejected_draft_rows(monkeypatch, mocker, async_chunk
     """Only rows of accepted tokens reach the next stage after draft verification."""
     from vllm.v1.worker.gpu.input_batch import InputBatch
 
-    monkeypatch.setattr(torch.cuda, "set_stream", lambda _stream: None)
+    monkeypatch.setattr(torch.accelerator, "set_stream", lambda _stream: None)
     # Each request verified three drafts: [last sampled, d1, d2, d3].
     hidden = torch.arange(8 * 4, dtype=torch.float32).reshape(8, 4)
     ids = torch.arange(8).reshape(8, 1)
@@ -1259,7 +1283,7 @@ def test_rejected_rows_trim_latent_and_ledger_together_and_spare_prefill(monkeyp
     """A prefill request next to a verifying one keeps all its rows; the ledger stays row-aligned."""
     from vllm.v1.worker.gpu.input_batch import InputBatch
 
-    monkeypatch.setattr(torch.cuda, "set_stream", lambda _stream: None)
+    monkeypatch.setattr(torch.accelerator, "set_stream", lambda _stream: None)
     # Request 0: 3 prefill rows. Request 1: last sampled token + 3 drafts, 2 rejected.
     hidden = torch.arange(7 * 4, dtype=torch.float32).reshape(7, 4)
     ids = torch.arange(100, 107).reshape(7, 1)
@@ -1303,7 +1327,7 @@ def test_finalized_full_payload_latent_ledger_is_accumulated_once(monkeypatch):
     )
     from vllm_omni.outputs.output_modality import OutputModality
 
-    monkeypatch.setattr(torch.cuda, "set_stream", lambda _stream: None)
+    monkeypatch.setattr(torch.accelerator, "set_stream", lambda _stream: None)
     ids = torch.tensor([[11], [12], [13]])
     positions = torch.arange(3).reshape(-1, 1)
     hidden = torch.ones(3, 4)
@@ -1337,7 +1361,7 @@ def test_finalized_full_payload_latent_ledger_is_accumulated_once(monkeypatch):
 
 @pytest.mark.cpu
 def test_async_chunk_output_stages_mm_on_copy_stream_before_get_output(monkeypatch) -> None:
-    monkeypatch.setattr(torch.cuda, "set_stream", lambda _stream: None)
+    monkeypatch.setattr(torch.accelerator, "set_stream", lambda _stream: None)
     calls = []
 
     def copy_mm(mm_outputs, total_tokens, **ctx):
@@ -1630,7 +1654,7 @@ def test_model_owned_reference_context_respects_configured_boundary(mocker, cont
 @pytest.mark.parametrize("streaming", [False, True])
 @pytest.mark.cpu
 def test_model_owned_audio_finalizer_runs_after_copy_without_hidden(monkeypatch, streaming):
-    monkeypatch.setattr(torch.cuda, "set_stream", lambda _stream: None)
+    monkeypatch.setattr(torch.accelerator, "set_stream", lambda _stream: None)
     batch = SimpleNamespace(
         num_reqs=2,
         query_start_loc_np=np.array([0, 1, 4]),
@@ -1751,7 +1775,7 @@ def test_stream_audio_snapshot_skips_discarded_code_partition(monkeypatch, mocke
     from vllm_omni.worker_v2.output_snapshot import RequestOutputSnapshot
     from vllm_omni.worker_v2.streaming_audio import StreamingAudioBuffer, StreamingAudioOutput
 
-    monkeypatch.setattr(torch.cuda, "set_stream", lambda _stream: None)
+    monkeypatch.setattr(torch.accelerator, "set_stream", lambda _stream: None)
     monkeypatch.setattr(
         OmniARModelRunner,
         "_build_async_chunk_outputs_from_mm",
@@ -1809,7 +1833,7 @@ def test_stream_audio_snapshot_skips_discarded_code_partition(monkeypatch, mocke
 def test_request_owned_snapshot_skips_generic_partition(monkeypatch, streaming):
     from vllm_omni.worker_v2.output_snapshot import RequestOutputSnapshot
 
-    monkeypatch.setattr(torch.cuda, "set_stream", lambda _stream: None)
+    monkeypatch.setattr(torch.accelerator, "set_stream", lambda _stream: None)
     monkeypatch.setattr(
         OmniARModelRunner,
         "_build_async_chunk_outputs_from_mm",
@@ -1847,7 +1871,7 @@ def test_request_owned_snapshot_skips_generic_partition(monkeypatch, streaming):
 
 @pytest.mark.cpu
 def test_stage0_async_chunk_publishes_thinker_latent_once(monkeypatch):
-    monkeypatch.setattr(torch.cuda, "set_stream", lambda _stream: None)
+    monkeypatch.setattr(torch.accelerator, "set_stream", lambda _stream: None)
     batch = SimpleNamespace(
         num_reqs=1,
         query_start_loc_np=np.array([0, 2]),
