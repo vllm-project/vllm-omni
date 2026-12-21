@@ -120,13 +120,38 @@ def test_thinker_rebinds_page_table_and_slots():
     assert torch.equal(graph.slot_groups["layer"], meta.slot_mapping)
 
 
-def test_thinker_capture_restores_scratch_on_failure():
-    cache = torch.arange(512).view(4, 128)
-    expected = cache.clone()
-    with pytest.raises(RuntimeError, match="capture failed"), prefill_graph._scratch_pages([cache]):
-        cache[1:3].zero_()
-        raise RuntimeError("capture failed")
-    assert torch.equal(cache, expected)
+def test_thinker_capture_restores_scratch_on_failure(monkeypatch):
+    cache = torch.zeros(4, 128, 1, 1)
+    impl = Mock(spec=prefill_graph.OmniStaticShapeAttentionBackendImpl, use_bnsd_kv_cache=False)
+    impl.key_cache, impl.value_cache = cache, cache.clone()
+    runner = Mock(_thinker_prefill_target_attention={"layer"}, _exact_prefill_graphs={128: Mock()})
+    runner.vllm_config.compilation_config.static_forward_context = {"layer": Mock(impl=impl)}
+    meta = Mock(block_tables=torch.zeros(1, 2, dtype=torch.int32), attn_mask=object())
+    monkeypatch.setattr(prefill_graph, "get_forward_context", lambda: Mock(attn_metadata={"layer": meta}))
+    monkeypatch.setattr(torch.npu, "mem_get_info", lambda: (8 * 1024**3, 16 * 1024**3))
+
+    def fail(*args):
+        cache[1:3].fill_(1)
+        raise RuntimeError("reference failed")
+
+    monkeypatch.setattr(prefill_graph, "_capture_shape", fail)
+    prefill_graph.capture_thinker_prefills(runner)
+    assert runner._exact_prefill_disabled is True
+    assert not runner._exact_prefill_graphs
+    assert not cache.any()
+
+
+def test_failed_cached_replay_releases_graph(monkeypatch):
+    graph = Mock(skip_compiled=False, metadata={})
+    graph.bind.side_effect = ValueError("layout changed")
+    runner = Mock(_exact_prefill_graphs={8: graph}, _exact_prefill_passed={8})
+    monkeypatch.setattr(prefill_graph, "get_forward_context", lambda: Mock(skip_compiled=False))
+    inputs = dict(
+        inputs_embeds=torch.zeros(8, 4, dtype=torch.bfloat16), positions=torch.arange(8), input_ids=torch.ones(8)
+    )
+    assert prefill_graph._replay(runner, inputs, {}, 8, True, None) is None
+    assert not runner._exact_prefill_graphs
+    assert not runner._exact_prefill_passed
 
 
 @pytest.mark.parametrize("mismatch", [None, "hidden", "kv"])

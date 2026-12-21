@@ -367,6 +367,7 @@ def _replay(runner, model_inputs, metadata, size, thinker, bucket):
         graph.graph.replay()
     except (RuntimeError, ValueError, TypeError, AttributeError):
         if thinker and size in CACHED_QUERY_LENGTHS:
+            graphs.pop(size, None)
             runner._exact_prefill_passed.discard(size)
         elif bucket is None:
             runner._exact_prefill_disabled = True
@@ -505,6 +506,13 @@ def capture_thinker_prefills(runner):
     with _scratch_pages(caches):
         for prefix, lengths in ((0, THINKER_PREFILL_LENGTHS), (PREFIX_PAGE, CACHED_QUERY_LENGTHS)):
             for size in lengths:
-                _capture_shape(runner, context, names, template, table, prefix, size)
+                try:
+                    _capture_shape(runner, context, names, template, table, prefix, size)
+                except (RuntimeError, ValueError, TypeError, AttributeError, AssertionError, IndexError):
+                    runner._exact_prefill_disabled = True
+                    getattr(runner, "_exact_prefill_graphs", {}).clear()
+                    getattr(runner, "_exact_prefill_passed", set()).clear()
+                    logger.exception("Disabling Thinker prefill graphs after qualification failed at %d tokens", size)
+                    return
                 if size not in getattr(runner, "_exact_prefill_passed", ()):
                     return
