@@ -39,7 +39,7 @@ second RTX 4090 (`text_encoder_device="cuda:1"`).
 >    PyTorch's bundled cuDNN directory ahead of any system override:
 >
 >    ```bash
->    export LD_LIBRARY_PATH="$(python3 -c 'import nvidia.cudnn, pathlib; print(pathlib.Path(nvidia.cudnn.__file__).parent / "lib")'):${LD_LIBRARY_PATH}"
+>    export LD_LIBRARY_PATH="$(python3 -c 'import nvidia.cudnn, pathlib; print(pathlib.Path(next(iter(nvidia.cudnn.__path__))) / "lib")'):${LD_LIBRARY_PATH}"
 >    ```
 >
 >    With that path prepended, all 41 CUDA tests in
@@ -71,10 +71,55 @@ Save the script below as `run_vidu_4090.py`:
 ```python
 import argparse
 import os
+import subprocess
+import threading
+import time
 from pathlib import Path
 
 from vllm_omni.entrypoints.omni import Omni
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
+
+
+class GPUMemPoller:
+    """Poll per-GPU driver memory used (MiB) via nvidia-smi."""
+
+    def __init__(self, interval_s: float = 0.2) -> None:
+        self.interval_s = interval_s
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        self.peaks_mib: dict[str, int] = {}
+
+    def _poll_once(self) -> None:
+        try:
+            out = subprocess.check_output(
+                ["nvidia-smi", "--query-gpu=index,memory.used", "--format=csv,noheader,nounits"],
+                text=True,
+                timeout=2,
+            )
+            for line in out.strip().splitlines():
+                idx, used = (p.strip() for p in line.split(","))
+                key = f"gpu{idx}"
+                self.peaks_mib[key] = max(self.peaks_mib.get(key, 0), int(used))
+        except Exception:
+            pass
+
+    def _run(self) -> None:
+        while not self._stop.is_set():
+            self._poll_once()
+            self._stop.wait(self.interval_s)
+
+    def start(self) -> None:
+        self.peaks_mib = {}
+        self._stop.clear()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    def stop(self) -> dict[str, int]:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=2)
+        self._poll_once()
+        return dict(self.peaks_mib)
 
 
 def main() -> None:
@@ -84,6 +129,7 @@ def main() -> None:
     parser.add_argument("--num-frames", type=int, default=37)
     parser.add_argument("--resolution", default="512")
     parser.add_argument("--conditioning-cache-size", type=int, default=4)
+    parser.add_argument("--num-runs", type=int, default=2, help="1=run 0 only, 2=run 0 + warm repeat")
     args = parser.parse_args()
 
     assets = Path(os.environ["VIDU_S3_ASSETS"]).resolve()
@@ -108,6 +154,9 @@ def main() -> None:
         }
     params.extra_args["backbone_resolution"] = args.resolution
 
+    poller = GPUMemPoller(interval_s=0.2)
+    poller.start()
+    t_init = time.perf_counter()
     omni = Omni(
         model=os.environ["VIDU_S3_ROOT"],
         model_config={
@@ -118,9 +167,19 @@ def main() -> None:
         task_type=args.task,
         enforce_eager=True,
     )
+    startup_s = time.perf_counter() - t_init
+    print(f"startup={startup_s:.2f}s nvml_peaks_mib={poller.stop()}")
     try:
-        output = omni.generate(prompt, params, use_tqdm=False)
-        Path(f"{args.task}.mp4").write_bytes(output[0].images[0])
+        for i in range(args.num_runs):
+            label = "run_0" if i == 0 else f"warm_{i}"
+            poller.start()
+            t0 = time.perf_counter()
+            output = omni.generate(prompt, params, use_tqdm=False)
+            elapsed_s = time.perf_counter() - t0
+            peaks = poller.stop()
+            out_path = Path(f"{args.task}_{label}.mp4")
+            out_path.write_bytes(output[0].images[0])
+            print(f"{label}: wall={elapsed_s:.2f}s nvml_peaks_mib={peaks} out={out_path}")
     finally:
         omni.close()
 
@@ -135,14 +194,14 @@ if __name__ == "__main__":
 export VIDU_S3_ROOT=/data/models/Vidu-S3
 export VIDU_S3_ASSETS=/data/models/Vidu-S3-assets
 export CUDA_VISIBLE_DEVICES=0,1 HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1
-python3 run_vidu_4090.py editing --te-device cuda:1 --num-frames 37 --resolution 512
-python3 run_vidu_4090.py avatar  --te-device cuda:1 --num-frames 37 --resolution 512
+python3 run_vidu_4090.py editing --te-device cuda:1 --num-frames 37 --resolution 512 --conditioning-cache-size 0 --num-runs 2
+python3 run_vidu_4090.py avatar  --te-device cuda:1 --num-frames 37 --resolution 512 --conditioning-cache-size 0 --num-runs 2
 ```
 
 ### Verify output streams
 
 ```bash
-for video in editing.mp4 avatar.mp4; do
+for video in editing_warm_1.mp4 avatar_warm_1.mp4; do
   ffprobe -v error -count_frames -show_entries \
     stream=codec_type,codec_name,width,height,avg_frame_rate,nb_read_frames,duration,sample_rate \
     -of json "$video"
