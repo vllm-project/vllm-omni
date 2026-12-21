@@ -324,9 +324,10 @@ def derive_realtime_urls(
     raw_url_model = query_map.get("model", "").strip()
     url_model: str | None = raw_url_model if raw_url_model else None
     duplex_query_params = {"duplex": "1", "autostart": "0"}
+    openai_query_params = {"duplex": "0"} if url_preference == "openai_turn" else {}
     if url_model is not None:
         duplex_query_params["model"] = url_model
-    openai_query_params: dict[str, str] = {"model": url_model} if url_model is not None else {}
+        openai_query_params["model"] = url_model
 
     duplex_ws_url = urlunsplit((ws_scheme, host, realtime_path, urlencode(duplex_query_params), ""))
     openai_turn_ws_url = urlunsplit((ws_scheme, host, realtime_path, urlencode(openai_query_params), ""))

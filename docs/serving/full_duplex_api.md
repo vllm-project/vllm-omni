@@ -101,7 +101,10 @@ resume support.
 
 If your client used `/v1/duplex`, change the WebSocket URL to
 `/v1/realtime?duplex=1`. Keep any other query parameters, for example
-`/v1/realtime?duplex=1&autostart=0`. The session events are unchanged.
+`/v1/realtime?duplex=1&autostart=0`. With `autostart=0`, the server waits
+for the first client event even when the URL includes `model`. Send
+`session.update` to start a session or `session.resume` to reconnect.
+The session events are unchanged.
 
 ## Enable Full Duplex
 

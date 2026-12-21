@@ -553,6 +553,23 @@ def test_realtime_opted_out_of_duplex_falls_through_to_the_turn_based_route(quer
     assert handler.queries == []
 
 
+def test_realtime_opt_out_requires_chat_on_a_duplex_deployment(mocker) -> None:
+    handler = _RecordingHandler()
+    app = _turn_based_realtime_app(handler, mocker)
+    app.state.openai_serving_chat = None
+
+    with TestClient(app) as client, client.websocket_connect("/v1/realtime?duplex=0") as websocket:
+        assert websocket.receive_json() == {
+            "type": "error",
+            "code": "unsupported",
+            "error": "Realtime API is not available",
+        }
+        with pytest.raises(WebSocketDisconnect):
+            websocket.receive_text()
+
+    assert handler.queries == []
+
+
 def test_turn_based_deployment_uses_openai_realtime(mocker) -> None:
     app = _turn_based_realtime_app(None, mocker)
 

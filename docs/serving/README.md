@@ -204,16 +204,16 @@ All six routes are model- or configuration-dependent. In particular,
 pipeline declares a `duplex_plugin` and its deploy configuration sets
 `session_mode: duplex` (with `session_mode: turn` the same model boots the
 ordinary turn-based serving stack instead). On a duplex server a stock
-Realtime client needs no vendor query parameter; `duplex=0` opts out of native
-duplex and selects the turn-based Realtime handler. It runs generation on the
-same stages, alongside live websocket sessions, and opens no duplex session
-or consumes a `duplex_session.max_sessions` slot -- see
-[Full Duplex](full_duplex_api.md).
-Such a server serves the websocket route plus `POST /v1/chat/completions`,
-`/v1/models` and `/health`, and no other turn-based HTTP route. On a server
-that is not duplex, an explicit `?duplex=1` is refused rather than answered by
-the turn-based handler, so a client that requested duplex never silently gets
-the other protocol.
+Realtime client needs no vendor query parameter. When chat is enabled,
+`duplex=0` selects the turn-based Realtime handler. It runs on the same
+stages without consuming a `duplex_session.max_sessions` slot.
+Deployments without a chat handler, including those in
+[session-only mode](full_duplex_api.md#run-the-duplex-runtime-in-a-separate-process),
+return `Realtime API is not available` for `duplex=0`.
+Duplex deployments expose `/v1/models`, `/health` and, when supported,
+`POST /v1/chat/completions`. See [Full Duplex](full_duplex_api.md).
+On a turn-based deployment, an explicit `duplex=1` returns `unsupported`
+and closes the connection with code `1008`.
 
 ## Related Endpoints
 

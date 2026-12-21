@@ -1328,14 +1328,20 @@ its protocol tests.
 The endpoint is `ws(s)://<host>/v1/realtime`. On a deployment whose pipeline
 declares a `duplex_plugin` and whose deploy configuration declares
 `session_mode: duplex`, a bare connection is already a duplex session, so a
-stock Realtime client needs no vendor query parameter. `?duplex=1` (`1`,
-`true` or `on`) is the spelling this page uses and stays valid;
-`?duplex=0` (`0`, `false`, `off`) explicitly opts out and selects the
-turn-based Realtime handler, which a duplex server does not mount --
-that connection is answered with `Realtime API is not available`.
+stock Realtime client needs no vendor query parameter. Use `?duplex=1`
+(`1`, `true` or `on`) to require native duplex.
 
-Optional query parameters are `model`, `autostart` (`0` means resume-only)
-and `resume`. Every message is one JSON object per WebSocket
+Use `?duplex=0` (`0`, `false` or `off`) to select the
+[turn-based Realtime handler](realtime_openai_duplex_api.md) on a duplex
+deployment that serves chat. Deployments without a chat handler, including
+session-only deployments, return `Realtime API is not available`.
+
+For native duplex, supplying `model` in the URL starts a default session
+before the first client event. Set `autostart=0` or `resume=1` to defer
+that step. Send `session.update` to open a new session with your settings
+or `session.resume` to resume an existing session.
+
+Every message is one JSON object per WebSocket
 text frame, discriminated by `type`. Inbound events are applied in arrival
 order through one per-session mailbox; outbound events preserve that order
 and carry a monotonically increasing `server_event_seq`, which is the replay

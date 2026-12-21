@@ -548,6 +548,13 @@ def test_duplex_urls_use_realtime_under_proxy_prefix(suffix: str, preference: st
     )
 
 
+@pytest.mark.parametrize("flag", ["0", "false", "off", "no"])
+def test_realtime_url_preserves_explicit_duplex_opt_out(flag: str) -> None:
+    _, turn_url, _, preference, _ = derive_realtime_urls(f"https://example.org/proxy/v1/realtime?duplex={flag}")
+    assert preference == "openai_turn"
+    assert turn_url == "wss://example.org/proxy/v1/realtime?duplex=0"
+
+
 def test_long_scenario_timeout_scaling() -> None:
     effective = compute_effective_scenario_timeout_seconds(
         configured_timeout_seconds=120.0,
@@ -1822,6 +1829,12 @@ async def test_openai_turn_model_forwarding_and_temperature_rejection() -> None:
         )
         assert "model=Qwen%2FQwen3-Omni-30B-A3B-Instruct" in spec.websocket_url
         assert any("model=Qwen%2FQwen3-Omni-30B-A3B-Instruct" in q for q in seen_queries)
+
+        opt_out_path = "/proxy/v1/realtime?duplex=0&model=Qwen%2FQwen3-Omni-30B-A3B-Instruct"
+        spec = await negotiate_realtime_endpoint(f"http://127.0.0.1:{port}{opt_out_path}")
+        assert spec.wire_mode == "openai_turn"
+        assert seen_queries[-1] == opt_out_path
+        assert spec.websocket_url == f"ws://127.0.0.1:{port}{opt_out_path}"
 
         with pytest.raises(ProtocolSessionError, match="unsupported_model"):
             await negotiate_realtime_endpoint(
