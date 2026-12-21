@@ -93,6 +93,203 @@ def _affine(*, x: torch.Tensor, scale: float = 2.0) -> torch.Tensor:
     return x * scale + 1
 
 
+class _OwnerPipeline(torch.nn.Module):
+    diffusion_graph_owner_paths = ("_denoise_graph_runner", "decoder.tiles")
+
+    def __init__(self):
+        super().__init__()
+        self.decoder = torch.nn.Module()
+        self.decoder.tiles = None
+        self._denoise_graph_runner = build_denoise_graph_runner(_od_config(), self.step, "same name")
+
+    def step(self, *, x):
+        return x + 1
+
+
+def test_graph_inventory_tracks_live_local_owners_without_retaining_them(platform):
+    pipeline, other = _OwnerPipeline(), _OwnerPipeline()
+    other._denoise_graph_runner(x=torch.ones(1))
+    owned = pipeline._denoise_graph_runner
+    owned(x=torch.ones(1))
+    pipeline.alias = owned
+    before = graph_mod.inspect_diffusion_graph_state(pipeline, rank=3)
+    assert before["rank"] == 3 and before["coverage"] == "declared"
+    owner_id = before["owners"][0]["owner_id"]
+    assert isinstance(owner_id, int)
+    assert before["owners"] == [
+        {"owner_id": owner_id, "path": "_denoise_graph_runner", "kind": "fake", "enabled": True, "num_graphs": 1}
+    ]
+    assert not before["has_release_hook"]
+
+    pipeline.decoder.tiles = _CPUGraphedForward(_affine, device=torch.device("cpu"), name="same name")
+    late = weakref.ref(pipeline.decoder.tiles)
+    pipeline.decoder.tiles.disable("test")
+    after = graph_mod.inspect_diffusion_graph_state(pipeline, rank=3)
+    assert after["coverage"] == "declared"
+    late_id = after["owners"][1]["owner_id"]
+    assert late_id != owner_id
+    assert after["owners"] == [
+        *before["owners"],
+        {"owner_id": late_id, "path": "decoder.tiles", "kind": "fake", "enabled": False, "num_graphs": 0},
+    ]
+    pipeline.decoder.tiles = None
+    assert late() is None
+    assert graph_mod.inspect_diffusion_graph_state(pipeline, rank=3) == before
+    assert owned.num_graphs == other._denoise_graph_runner.num_graphs == 1
+
+
+def test_graph_inventory_distinguishes_replacements_without_retaining_them(platform):
+    pipeline = _OwnerPipeline()
+    seen = set()
+    for _ in range(4):
+        pipeline.decoder.tiles = _CPUGraphedForward(_affine, device=torch.device("cpu"))
+        ref = weakref.ref(pipeline.decoder.tiles)
+        state = graph_mod.inspect_diffusion_graph_state(pipeline, rank=0)
+        assert graph_mod.inspect_diffusion_graph_state(pipeline, rank=0) == state
+        owner_id = state["owners"][1]["owner_id"]
+        assert owner_id not in seen
+        seen.add(owner_id)
+        pipeline.decoder.tiles = None
+        assert ref() is None
+
+
+def test_graph_inventory_does_not_construct_lazy_parents():
+    class LazyPipeline(torch.nn.Module):
+        diffusion_graph_owner_paths = ("decoder.tiles",)
+
+        @property
+        def decoder(self):
+            pytest.fail("inspection must not materialize a child")
+
+    state = graph_mod.inspect_diffusion_graph_state(LazyPipeline(), rank=0)
+    assert state["coverage"] == "incomplete"
+    assert state["unresolved"] == ["decoder.tiles"]
+
+
+def test_graph_inventory_does_not_evaluate_release_properties():
+    class LazyPipeline(torch.nn.Module):
+        @property
+        def release_captured_graphs(self):
+            pytest.fail("inspection must not evaluate a release property")
+
+    state = graph_mod.inspect_diffusion_graph_state(LazyPipeline(), rank=0)
+    assert not state["has_release_hook"]
+    assert state["coverage"] == "unknown"
+
+
+def test_graph_inventory_does_not_probe_proxy_attributes(platform):
+    class Proxy:
+        def __getattribute__(self, name: str):
+            if name == "__class__":
+                pytest.fail("inspection must not read a proxy's apparent type")
+            return super().__getattribute__(name)
+
+    pipeline = _OwnerPipeline()
+    pipeline.__dict__["unrelated"] = weakref.proxy(Proxy())
+    pipeline.__dict__["release_captured_graphs"] = Proxy()
+    pipeline.decoder.__dict__["tiles"] = Proxy()
+    state = graph_mod.inspect_diffusion_graph_state(pipeline, rank=0)
+    assert state["unresolved"] == ["decoder.tiles"]
+    assert not state["has_release_hook"]
+
+
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_graph_inventory_rejects_opaque_callable_without_reading_binding(platform, wrapped):
+    class OpaqueCallable:
+        @property
+        def __self__(self):
+            pytest.fail("inspection must not evaluate a binding property")
+
+        def __call__(self):
+            pytest.fail("inspection must not run the target")
+
+    pipeline = _OwnerPipeline()
+    target = OpaqueCallable()
+    pipeline.decoder.tiles = _CPUGraphedForward(
+        graph_mod._StepForward(target) if wrapped else target, device=torch.device("cpu")
+    )
+    state = graph_mod.inspect_diffusion_graph_state(pipeline, rank=0)
+    assert state["coverage"] == "incomplete"
+    assert state["unresolved"] == ["decoder.tiles"]
+    assert [owner["path"] for owner in state["owners"]] == ["_denoise_graph_runner"]
+
+
+@pytest.mark.parametrize("target_kind", ["module", "method"])
+def test_graph_inventory_rejects_foreign_targets(platform, target_kind):
+    pipeline, other = _OwnerPipeline(), _OwnerPipeline()
+    target = other if target_kind == "module" else other.step
+    pipeline.decoder.tiles = _CPUGraphedForward(target, device=torch.device("cpu"))
+    state = graph_mod.inspect_diffusion_graph_state(pipeline, rank=0)
+    assert state["coverage"] == "incomplete"
+    assert state["unresolved"] == ["decoder.tiles"]
+    assert [owner["path"] for owner in state["owners"]] == ["_denoise_graph_runner"]
+
+
+def test_graph_inventory_resolves_declared_child_alias_before_deduplication(platform):
+    pipeline = _OwnerPipeline()
+    decoder = pipeline.decoder
+    del pipeline.decoder
+    pipeline.first_name = decoder
+    pipeline.decoder = decoder
+    decoder.tiles = _CPUGraphedForward(decoder.forward, device=torch.device("cpu"))
+    state = graph_mod.inspect_diffusion_graph_state(pipeline, rank=0)
+    assert state["coverage"] == "declared"
+    assert [owner["path"] for owner in state["owners"]] == ["_denoise_graph_runner", "decoder.tiles"]
+
+
+def test_graph_inventory_distinguishes_idle_slots_from_no_slots(platform):
+    pipeline = _OwnerPipeline()
+    pipeline._denoise_graph_runner = None
+    state = graph_mod.inspect_diffusion_graph_state(pipeline, rank=0)
+    assert state["coverage"] == "declared" and not state["owners"]
+    assert state["idle"] == ["_denoise_graph_runner", "decoder.tiles"]
+
+
+def test_graph_inventory_does_not_treat_unknown_as_graph_free(platform):
+    class GraphFree(torch.nn.Module):
+        diffusion_graph_owner_paths = ()
+
+    class Undeclared(GraphFree):
+        def release_captured_graphs(self):
+            pytest.fail("inspection must not call a release hook")
+
+    assert graph_mod.inspect_diffusion_graph_state(GraphFree(), rank=0)["coverage"] == "declared"
+    pipeline = Undeclared()
+    state = graph_mod.inspect_diffusion_graph_state(pipeline, rank=0)
+    assert state["coverage"] == "unknown" and state["owners"] == []
+    assert state["has_release_hook"]
+    pipeline.late = _CPUGraphedForward(_affine, device=torch.device("cpu"))
+    state = graph_mod.inspect_diffusion_graph_state(pipeline, rank=0)
+    assert state["coverage"] == "unknown"
+    assert [owner["path"] for owner in state["owners"]] == ["late"]
+
+
+@pytest.mark.parametrize("bad_paths", ["runner", ("",), (None,)])
+def test_graph_inventory_rejects_malformed_declarations(bad_paths):
+    class Malformed(torch.nn.Module):
+        diffusion_graph_owner_paths = bad_paths
+
+    with pytest.raises(TypeError, match="diffusion_graph_owner_paths"):
+        graph_mod.inspect_diffusion_graph_state(Malformed(), rank=0)
+
+
+@pytest.mark.parametrize("case", ["foreign", "missing", "custom", "extra"])
+def test_graph_inventory_reports_unresolved_ownership(platform, case):
+    pipeline = _OwnerPipeline()
+    if case == "foreign":
+        pipeline._denoise_graph_runner = _OwnerPipeline()._denoise_graph_runner
+    elif case == "missing":
+        del pipeline.decoder.tiles
+    elif case == "custom":
+        pipeline.decoder.tiles = object()
+    else:
+        pipeline.extra = _CPUGraphedForward(_affine, device=torch.device("cpu"))
+    state = graph_mod.inspect_diffusion_graph_state(pipeline, rank=0)
+    assert state["coverage"] == "incomplete"
+    expected = {"foreign": "_denoise_graph_runner", "missing": "decoder.tiles", "custom": "decoder.tiles"}
+    assert state["unresolved"] == [expected.get(case, "extra")]
+
+
 def test_runner_replays_fresh_inputs_into_fresh_outputs(platform):
     runner = build_denoise_graph_runner(_od_config(), _affine, "T")
     assert isinstance(runner, _CPUGraphedForward)

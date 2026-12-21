@@ -452,6 +452,35 @@ Profiles require graph mode and graph retention. Input
 shapes and prompt tokenization determine graph keys, and later unprofiled
 shapes can evict warmed graphs from the bounded cache.
 
+### Inspecting pipeline graph owners
+
+`DiffusionWorker.get_diffusion_graph_state()` is a read-only, rank-local
+snapshot. Query it between requests. It enumerates live `GraphedForward`
+attributes on the pipeline and registered child modules, including wrappers
+created after load. Aliases count once. The opaque `owner_id` stays stable for
+one wrapper's lifetime in a worker process, even if its path changes. Replacing
+the wrapper changes the ID, not necessarily the graph count. Never compare IDs
+across ranks or restarts. The result contains no device handles,
+input tensors or references to the wrappers. It does not run on the generation
+path and does not change startup warmup or sleep behavior.
+
+A concrete pipeline can declare its `diffusion_graph_owner_paths` as a tuple
+of relative attribute paths. Parent segments follow registered children only;
+inspection does not evaluate properties to find children or release hooks.
+An empty tuple declares no such owners. A slot
+set to `None` appears in `idle`, not among the active owners. A missing
+slot, unsupported wrapper, opaque callable, foreign bound target or extra wrapper makes
+coverage `incomplete`. Without a concrete declaration coverage is `unknown`
+unless inspection identifies an unresolved target, even if a parent declares
+its own slots. An owner hidden in a plain container needs a model adapter;
+do not claim complete coverage by inspecting only registered modules.
+
+A `declared` inventory describes the reported slots, not exclusive ownership
+of storage or eligibility for mutation. A release hook alone does not prove
+that graphs can be rebuilt. The number of resident graphs is not evidence
+that a particular request replayed one. Do not infer cross-rank coverage from
+one worker's reply.
+
 ### Cancellation
 
 `abort()` places request IDs on an abort queue. The busy loop marks those
