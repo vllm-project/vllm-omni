@@ -1122,8 +1122,12 @@ source_file_dependencies:
     - *minicpmo_4_5
     - *minicpmo_4_5_functional_runtime
     - tests/e2e/offline_inference/test_minicpmo_4_5.py
-    - tests/e2e/online_serving/test_minicpmo_4_5.py
-    - tests/e2e/online_serving/test_minicpmo_4_5_expansion.py
+    - tests/e2e/online_serving/helpers/minicpmo_4_5_online.py
+    - tests/e2e/online_serving/test_minicpmo_4_5_async_chunk.py
+    - tests/e2e/online_serving/test_minicpmo_4_5_turn_async_chunk.py
+    - tests/e2e/online_serving/test_minicpmo_4_5_turn_talker_dspark.py
+    - tests/e2e/online_serving/test_minicpmo_4_5_no_async_chunk.py
+    - tests/e2e/online_serving/test_minicpmo_4_5_plain_async_chunk.py
 
   # Alias the shared list. A bare key name here would be a path prefix.
   omni_minicpmo_4_5_npu_function:
@@ -1222,7 +1226,7 @@ source_file_dependencies:
   omni_minicpmo_4_5_duplex_function: &omni_minicpmo_4_5_duplex_function
     - *omni_runtime
     - *minicpmo_4_5_duplex
-    - tests/e2e/online_serving/test_minicpmo_4_5_duplex_three_stage_single_gpu.py
+    - tests/e2e/online_serving/test_minicpmo_4_5_trust_remote_code.py
     - tests/e2e/online_serving/helpers/minicpmo_window_e2e.py
     - tests/e2e/online_serving/test_minicpmo_4_5_duplex_recognition.py
     - tests/e2e/online_serving/test_minicpmo_duplex_recognition_contract.py
@@ -1255,6 +1259,7 @@ source_file_dependencies:
     - *live_sessions
     - vllm_omni/deploy/minicpmo_4_5_live.yaml
     - tests/e2e/online_serving/test_minicpmo_4_5_live.py
+    - tests/e2e/online_serving/test_minicpmo_4_5_live_1024_kv_1024.py
     - tests/e2e/online_serving/helpers/minicpmo_4_5_duplex.py
     - tests/assets/minicpmo_4_5/
 
@@ -1271,6 +1276,7 @@ source_file_dependencies:
     - vllm_omni/worker_v2/
     - vllm_omni/outputs/
     - tests/e2e/online_serving/test_minicpmo_4_5_duplex_concurrency.py
+    - tests/e2e/online_serving/test_minicpmo_4_5_duplex_thinker_only.py
     - tests/worker_v2/
 
   tts_kimi_audio_function:

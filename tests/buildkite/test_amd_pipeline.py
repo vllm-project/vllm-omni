@@ -1534,7 +1534,8 @@ def test_cosyvoice_full_default_backend_suite_runs_nightly() -> None:
                 "14",
                 "omni",
                 "rocm-omni-full-model-additions",
-                "tests/e2e/online_serving/test_minicpmo_4_5_expansion.py",
+                "tests/e2e/online_serving/test_minicpmo_4_5_no_async_chunk.py",
+                "tests/e2e/online_serving/test_minicpmo_4_5_plain_async_chunk.py",
                 "tests/e2e/online_serving/test_joyai_vl_interaction.py",
                 "tests/e2e/offline_inference/test_qwen3_omni.py",
             ],
@@ -5939,9 +5940,9 @@ _MINICPMO_READY_JOBS = (
         "20m",
         "artifacts/rocm-minicpmo-45-online",
         (
-            "tests/e2e/online_serving/test_minicpmo_4_5.py::test_text_to_text_001[async_chunk]",
-            "tests/e2e/online_serving/test_minicpmo_4_5.py::test_text_to_text_001[turn_async_chunk]",
-            "tests/e2e/online_serving/test_minicpmo_4_5.py::test_mix_to_text_audio_001[async_chunk]",
+            "tests/e2e/online_serving/test_minicpmo_4_5_async_chunk.py::test_text_to_text_001[async_chunk]",
+            "tests/e2e/online_serving/test_minicpmo_4_5_turn_async_chunk.py::test_text_to_text_001[turn_async_chunk]",
+            "tests/e2e/online_serving/test_minicpmo_4_5_async_chunk.py::test_mix_to_text_audio_001[async_chunk]",
         ),
         "exactly three executed MiniCPM-o online tests",
     ),
@@ -5951,7 +5952,7 @@ _MINICPMO_READY_JOBS = (
         "35m",
         "artifacts/rocm-minicpmo-45-duplex",
         (
-            "tests/e2e/online_serving/test_minicpmo_4_5_duplex_three_stage_single_gpu.py::"
+            "tests/e2e/online_serving/test_minicpmo_4_5_trust_remote_code.py::"
             "test_duplex_websocket_protocol_smoke[three-stage-single-gpu]",
             "tests/e2e/online_serving/test_duplex_client_live.py::"
             "test_duplex_client_live_session[three-stage-single-gpu]",
@@ -6000,16 +6001,16 @@ _MINICPMO_MERGE_JOBS = (
         "MERGE · MiniCPM-o 4.5 Online",
         "artifacts/rocm-minicpmo-45-merge-online",
         (
-            "tests/e2e/online_serving/test_minicpmo_4_5.py::test_text_to_text_001[async_chunk]",
-            "tests/e2e/online_serving/test_minicpmo_4_5.py::test_text_to_text_001[turn_async_chunk]",
-            "tests/e2e/online_serving/test_minicpmo_4_5.py::test_mix_to_text_audio_001[async_chunk]",
+            "tests/e2e/online_serving/test_minicpmo_4_5_async_chunk.py::test_text_to_text_001[async_chunk]",
+            "tests/e2e/online_serving/test_minicpmo_4_5_turn_async_chunk.py::test_text_to_text_001[turn_async_chunk]",
+            "tests/e2e/online_serving/test_minicpmo_4_5_async_chunk.py::test_mix_to_text_audio_001[async_chunk]",
         ),
     ),
     (
         "MERGE · MiniCPM-o 4.5 Duplex",
         "artifacts/rocm-minicpmo-45-merge-duplex",
         (
-            "tests/e2e/online_serving/test_minicpmo_4_5_duplex_three_stage_single_gpu.py::"
+            "tests/e2e/online_serving/test_minicpmo_4_5_trust_remote_code.py::"
             "test_duplex_websocket_protocol_smoke[three-stage-single-gpu]",
             "tests/e2e/online_serving/test_duplex_client_live.py::"
             "test_duplex_client_live_session[three-stage-single-gpu]",
@@ -6068,11 +6069,12 @@ def test_minicpmo_ready_core_model_cases_declare_mi325() -> None:
     """The selected cases carry MI325 so a one-card CUDA mark is not the selector."""
     cases = {
         "tests/e2e/offline_inference/test_minicpmo_4_5.py": ("def test_mix_to_audio(",),
-        "tests/e2e/online_serving/test_minicpmo_4_5.py": (
+        "tests/e2e/online_serving/test_minicpmo_4_5_async_chunk.py": (
             "def test_text_to_text_001(",
             "def test_mix_to_text_audio_001(",
         ),
-        "tests/e2e/online_serving/test_minicpmo_4_5_duplex_three_stage_single_gpu.py": (
+        "tests/e2e/online_serving/test_minicpmo_4_5_turn_async_chunk.py": ("def test_text_to_text_001(",),
+        "tests/e2e/online_serving/test_minicpmo_4_5_trust_remote_code.py": (
             "def test_duplex_websocket_protocol_smoke(",
         ),
         "tests/e2e/online_serving/test_duplex_client_live.py": ("def test_duplex_client_live_session(",),

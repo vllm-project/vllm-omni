@@ -1604,9 +1604,9 @@ steps:
         - |
           set -euo pipefail
           nodes=(
-            "tests/e2e/online_serving/test_minicpmo_4_5.py::test_text_to_text_001[async_chunk]"
-            "tests/e2e/online_serving/test_minicpmo_4_5.py::test_text_to_text_001[turn_async_chunk]"
-            "tests/e2e/online_serving/test_minicpmo_4_5.py::test_mix_to_text_audio_001[async_chunk]"
+            "tests/e2e/online_serving/test_minicpmo_4_5_async_chunk.py::test_text_to_text_001[async_chunk]"
+            "tests/e2e/online_serving/test_minicpmo_4_5_turn_async_chunk.py::test_text_to_text_001[turn_async_chunk]"
+            "tests/e2e/online_serving/test_minicpmo_4_5_async_chunk.py::test_mix_to_text_audio_001[async_chunk]"
           )
           marker="core_model and omni and rocm and MI325 and cards_1"
           pytest --collect-only -q "$${nodes[@]}" \
@@ -1628,9 +1628,9 @@ steps:
           done
         - |
           nodes=(
-            "tests/e2e/online_serving/test_minicpmo_4_5.py::test_text_to_text_001[async_chunk]"
-            "tests/e2e/online_serving/test_minicpmo_4_5.py::test_text_to_text_001[turn_async_chunk]"
-            "tests/e2e/online_serving/test_minicpmo_4_5.py::test_mix_to_text_audio_001[async_chunk]"
+            "tests/e2e/online_serving/test_minicpmo_4_5_async_chunk.py::test_text_to_text_001[async_chunk]"
+            "tests/e2e/online_serving/test_minicpmo_4_5_turn_async_chunk.py::test_text_to_text_001[turn_async_chunk]"
+            "tests/e2e/online_serving/test_minicpmo_4_5_async_chunk.py::test_mix_to_text_audio_001[async_chunk]"
           )
           status=0
           timeout --signal=TERM --kill-after=1m 20m \
@@ -1662,7 +1662,7 @@ steps:
         - |
           set -euo pipefail
           nodes=(
-            "tests/e2e/online_serving/test_minicpmo_4_5_duplex_three_stage_single_gpu.py::test_duplex_websocket_protocol_smoke[three-stage-single-gpu]"
+            "tests/e2e/online_serving/test_minicpmo_4_5_trust_remote_code.py::test_duplex_websocket_protocol_smoke[three-stage-single-gpu]"
             "tests/e2e/online_serving/test_duplex_client_live.py::test_duplex_client_live_session[three-stage-single-gpu]"
           )
           marker="core_model and omni and rocm and MI325 and cards_1"
@@ -1685,7 +1685,7 @@ steps:
           done
         - |
           nodes=(
-            "tests/e2e/online_serving/test_minicpmo_4_5_duplex_three_stage_single_gpu.py::test_duplex_websocket_protocol_smoke[three-stage-single-gpu]"
+            "tests/e2e/online_serving/test_minicpmo_4_5_trust_remote_code.py::test_duplex_websocket_protocol_smoke[three-stage-single-gpu]"
             "tests/e2e/online_serving/test_duplex_client_live.py::test_duplex_client_live_session[three-stage-single-gpu]"
           )
           status=0

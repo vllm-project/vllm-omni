@@ -264,33 +264,6 @@ def test_duplex_immediate_recall_after_interrupt(
         assert _recalls_own_secret(transcript, secret, secrets), (secret, transcript)
 
 
-@hardware_test(res={"cuda": "H100", "rocm": "MI325"}, num_cards=1)
-@pytest.mark.parametrize(
-    "omni_server",
-    [
-        OmniServerParams(
-            model=MODEL,
-            stage_config_path=get_deploy_config_path("minicpmo_4_5_duplex_thinker_only.yaml"),
-            use_stage_cli=False,
-            server_args=["--trust-remote-code"],
-        )
-    ],
-    indirect=True,
-)
-def test_thinker_only_recall_after_interrupted_continuation(omni_server, tmp_path: Path):
-    transcript = asyncio.run(
-        _run_interrupted_recall(
-            url=realtime_url(omni_server),
-            model=omni_server.model,
-            cancel="response.cancel",
-            secret="robin",
-            event_path=tmp_path / "robin.json",
-            text_only=True,
-        )
-    )
-    assert _recalls_own_secret(transcript, "robin", ("robin",)), transcript
-
-
 # The AMD READY lane checks the resolved stage configuration before running these real-weight cases.
 
 

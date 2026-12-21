@@ -1298,9 +1298,11 @@ steps:
         - >-
           bash .buildkite/amd/scripts/run-rocm-diffusion-nightly.sh
           1 29 75m rocm-merge-minicpmo-duplex-parity
-          tests/e2e/online_serving/test_minicpmo_4_5.py
-          tests/e2e/online_serving/test_minicpmo_4_5_duplex_three_stage_single_gpu.py
+          tests/e2e/online_serving/test_minicpmo_4_5_async_chunk.py
+          tests/e2e/online_serving/test_minicpmo_4_5_turn_talker_dspark.py
+          tests/e2e/online_serving/test_minicpmo_4_5_trust_remote_code.py
           tests/e2e/online_serving/test_minicpmo_4_5_duplex_concurrency.py
+          tests/e2e/online_serving/test_minicpmo_4_5_duplex_thinker_only.py
           -m 'advanced_model and rocm and MI325 and cards_1 and not nvidia_only'
           -k 'seeded or sequential_sessions or single_session_response_required
           or single_session_still_image or single_session_video or streaming_text_input
@@ -1337,10 +1339,10 @@ steps:
           bash <<'COLLECT_ADVANCED'
           set -euo pipefail
           nodes=(
-            "tests/e2e/online_serving/test_minicpmo_4_5_duplex_three_stage_single_gpu.py::test_duplex_two_sessions_resume_and_takeover[three-stage-single-gpu]"
-            "tests/e2e/online_serving/test_minicpmo_4_5_duplex_three_stage_single_gpu.py::test_window_rebuild_and_next_session[basic-False-three-stage-single-gpu]"
-            "tests/e2e/online_serving/test_minicpmo_4_5_duplex_three_stage_single_gpu.py::test_window_rebuild_and_next_session[context-False-three-stage-single-gpu]"
-            "tests/e2e/online_serving/test_minicpmo_4_5_duplex_three_stage_single_gpu.py::test_window_rebuild_and_next_session[context-True-three-stage-single-gpu]"
+            "tests/e2e/online_serving/test_minicpmo_4_5_trust_remote_code.py::test_duplex_two_sessions_resume_and_takeover[three-stage-single-gpu]"
+            "tests/e2e/online_serving/test_minicpmo_4_5_trust_remote_code.py::test_window_rebuild_and_next_session[basic-False-three-stage-single-gpu]"
+            "tests/e2e/online_serving/test_minicpmo_4_5_trust_remote_code.py::test_window_rebuild_and_next_session[context-False-three-stage-single-gpu]"
+            "tests/e2e/online_serving/test_minicpmo_4_5_trust_remote_code.py::test_window_rebuild_and_next_session[context-True-three-stage-single-gpu]"
           )
           printf '%s\n' "$${nodes[@]}" | LC_ALL=C sort > "$$ROCM_MERGE_ARTIFACT_DIR/expected.txt"
           pytest --collect-only -q "$${nodes[@]}" \
@@ -1358,10 +1360,10 @@ steps:
           # Each invocation owns its engine fixtures and its pytest temporary directory.
           timeout --signal=TERM --kill-after=2m 80m \
             pytest -s -v -ra \
-            'tests/e2e/online_serving/test_minicpmo_4_5_duplex_three_stage_single_gpu.py::test_duplex_two_sessions_resume_and_takeover[three-stage-single-gpu]' \
-            'tests/e2e/online_serving/test_minicpmo_4_5_duplex_three_stage_single_gpu.py::test_window_rebuild_and_next_session[basic-False-three-stage-single-gpu]' \
-            'tests/e2e/online_serving/test_minicpmo_4_5_duplex_three_stage_single_gpu.py::test_window_rebuild_and_next_session[context-False-three-stage-single-gpu]' \
-            'tests/e2e/online_serving/test_minicpmo_4_5_duplex_three_stage_single_gpu.py::test_window_rebuild_and_next_session[context-True-three-stage-single-gpu]' \
+            'tests/e2e/online_serving/test_minicpmo_4_5_trust_remote_code.py::test_duplex_two_sessions_resume_and_takeover[three-stage-single-gpu]' \
+            'tests/e2e/online_serving/test_minicpmo_4_5_trust_remote_code.py::test_window_rebuild_and_next_session[basic-False-three-stage-single-gpu]' \
+            'tests/e2e/online_serving/test_minicpmo_4_5_trust_remote_code.py::test_window_rebuild_and_next_session[context-False-three-stage-single-gpu]' \
+            'tests/e2e/online_serving/test_minicpmo_4_5_trust_remote_code.py::test_window_rebuild_and_next_session[context-True-three-stage-single-gpu]' \
             -m 'advanced_model and omni and rocm and MI325 and cards_1' --run-level advanced_model \
             --shard-id=0 --num-shards=1 \
             --basetemp="$$ROCM_MERGE_ARTIFACT_DIR/tmp-duplex-window" \
@@ -1470,9 +1472,9 @@ steps:
         - |
           set -euo pipefail
           nodes=(
-            "tests/e2e/online_serving/test_minicpmo_4_5.py::test_text_to_text_001[async_chunk]"
-            "tests/e2e/online_serving/test_minicpmo_4_5.py::test_text_to_text_001[turn_async_chunk]"
-            "tests/e2e/online_serving/test_minicpmo_4_5.py::test_mix_to_text_audio_001[async_chunk]"
+            "tests/e2e/online_serving/test_minicpmo_4_5_async_chunk.py::test_text_to_text_001[async_chunk]"
+            "tests/e2e/online_serving/test_minicpmo_4_5_turn_async_chunk.py::test_text_to_text_001[turn_async_chunk]"
+            "tests/e2e/online_serving/test_minicpmo_4_5_async_chunk.py::test_mix_to_text_audio_001[async_chunk]"
           )
           marker="advanced_model and omni and rocm and MI325 and cards_1"
           pytest --collect-only -q "$${nodes[@]}" \
@@ -1494,9 +1496,9 @@ steps:
           done
         - |
           nodes=(
-            "tests/e2e/online_serving/test_minicpmo_4_5.py::test_text_to_text_001[async_chunk]"
-            "tests/e2e/online_serving/test_minicpmo_4_5.py::test_text_to_text_001[turn_async_chunk]"
-            "tests/e2e/online_serving/test_minicpmo_4_5.py::test_mix_to_text_audio_001[async_chunk]"
+            "tests/e2e/online_serving/test_minicpmo_4_5_async_chunk.py::test_text_to_text_001[async_chunk]"
+            "tests/e2e/online_serving/test_minicpmo_4_5_turn_async_chunk.py::test_text_to_text_001[turn_async_chunk]"
+            "tests/e2e/online_serving/test_minicpmo_4_5_async_chunk.py::test_mix_to_text_audio_001[async_chunk]"
           )
           status=0
           timeout --signal=TERM --kill-after=1m 20m \
@@ -1528,7 +1530,7 @@ steps:
         - |
           set -euo pipefail
           nodes=(
-            "tests/e2e/online_serving/test_minicpmo_4_5_duplex_three_stage_single_gpu.py::test_duplex_websocket_protocol_smoke[three-stage-single-gpu]"
+            "tests/e2e/online_serving/test_minicpmo_4_5_trust_remote_code.py::test_duplex_websocket_protocol_smoke[three-stage-single-gpu]"
             "tests/e2e/online_serving/test_duplex_client_live.py::test_duplex_client_live_session[three-stage-single-gpu]"
           )
           marker="core_model and omni and rocm and MI325 and cards_1"
@@ -1551,7 +1553,7 @@ steps:
           done
         - |
           nodes=(
-            "tests/e2e/online_serving/test_minicpmo_4_5_duplex_three_stage_single_gpu.py::test_duplex_websocket_protocol_smoke[three-stage-single-gpu]"
+            "tests/e2e/online_serving/test_minicpmo_4_5_trust_remote_code.py::test_duplex_websocket_protocol_smoke[three-stage-single-gpu]"
             "tests/e2e/online_serving/test_duplex_client_live.py::test_duplex_client_live_session[three-stage-single-gpu]"
           )
           status=0

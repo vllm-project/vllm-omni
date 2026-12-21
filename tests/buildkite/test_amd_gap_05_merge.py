@@ -12,10 +12,10 @@ pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 LABEL = "MERGE · MiniCPM-o 4.5 Advanced Duplex/Window"
 NODES = (
-    "tests/e2e/online_serving/test_minicpmo_4_5_duplex_three_stage_single_gpu.py::test_duplex_two_sessions_resume_and_takeover[three-stage-single-gpu]",
-    "tests/e2e/online_serving/test_minicpmo_4_5_duplex_three_stage_single_gpu.py::test_window_rebuild_and_next_session[basic-False-three-stage-single-gpu]",
-    "tests/e2e/online_serving/test_minicpmo_4_5_duplex_three_stage_single_gpu.py::test_window_rebuild_and_next_session[context-False-three-stage-single-gpu]",
-    "tests/e2e/online_serving/test_minicpmo_4_5_duplex_three_stage_single_gpu.py::test_window_rebuild_and_next_session[context-True-three-stage-single-gpu]",
+    "tests/e2e/online_serving/test_minicpmo_4_5_trust_remote_code.py::test_duplex_two_sessions_resume_and_takeover[three-stage-single-gpu]",
+    "tests/e2e/online_serving/test_minicpmo_4_5_trust_remote_code.py::test_window_rebuild_and_next_session[basic-False-three-stage-single-gpu]",
+    "tests/e2e/online_serving/test_minicpmo_4_5_trust_remote_code.py::test_window_rebuild_and_next_session[context-False-three-stage-single-gpu]",
+    "tests/e2e/online_serving/test_minicpmo_4_5_trust_remote_code.py::test_window_rebuild_and_next_session[context-True-three-stage-single-gpu]",
 )
 GROUPS = (("duplex-window", 4),)
 

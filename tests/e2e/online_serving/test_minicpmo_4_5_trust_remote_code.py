@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
-"""MiniCPM-o 4.5 duplex tests sharing the three-stage, single-GPU startup.
+"""MiniCPM-o 4.5 cases for the trust_remote_code cold start.
 
-All cases use SERVER_PARAMS: minicpmo_4_5.yaml and --trust-remote-code.
-Request-level window, reference-audio and VAD options reuse that same server.
-The standard module-scoped omni_server fixture owns its lifetime."""
+All cases use SERVER_PARAMS: unmodified ``minicpmo_4_5.yaml`` and
+``--trust-remote-code``. Request-level window, reference-audio and VAD
+options reuse that same server. The module-scoped omni_server fixture
+owns its lifetime."""
 
 from __future__ import annotations
 
