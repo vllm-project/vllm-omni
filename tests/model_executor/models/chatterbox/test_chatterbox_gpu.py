@@ -322,7 +322,9 @@ def test_model_runner_v2_embeds_a_mixed_step_through_the_hooks(runners: Callable
     assert set(order[:3]) == {req["a"], req["b"], req["c"]}
     assert torch.equal(embeds["step"][: second.total_num_scheduled_tokens], torch.cat([expected[r] for r in order]))
     # The request's payload beside the runner's own two keys, as the requests arrived.
-    assert buffers == dict.fromkeys(req.values(), {"req_id", "sampling_params", "ids", "embed", "chatterbox"})
+    assert buffers == dict.fromkeys(
+        req.values(), {"req_id", "sampling_params", "ids", "embed", "chatterbox", "global_request_id"}
+    )
 
 
 @hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
