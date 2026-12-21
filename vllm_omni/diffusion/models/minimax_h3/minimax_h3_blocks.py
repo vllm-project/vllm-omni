@@ -268,6 +268,7 @@ class MiniMaxH3Attention(nn.Module):
             role = "minimax_h3.dit"
             if role_category is None:
                 role_category = "self"
+        self.is_token_refiner = role == "minimax_h3.token_refiner" or prefix.startswith("token_refiner")
 
         self.attention = build_attention(
             operation=operation,
@@ -495,7 +496,11 @@ class MiniMaxH3Attention(nn.Module):
             # Conditioning remains eligible for pruning in the sparse experiment.
             "protected_kv_prefix": 0,
             "npu_attn_varlen": not use_ring,
-            "laser_input_scale": MINIMAX_H3_LASER_INPUT_SCALE,
+            **(
+                {"npu_disable_laser": True}
+                if self.is_token_refiner
+                else {"laser_input_scale": MINIMAX_H3_LASER_INPUT_SCALE}
+            ),
             **({"vsa_h3_sparsity": self.vsa_sparsity} if self.vsa_sparsity is not None else {}),
             "vsa_h3_tile_size": self.vsa_tile_size,
             "vsa_h3_ref_policy": self.vsa_ref_policy,

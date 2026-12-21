@@ -124,6 +124,8 @@ class MiniMaxH3DenoiseBranch:
             groups[positions] = group
         self.timestep_groups_present = tuple(sorted(set(groups.tolist())))
         self.timestep_group_dev = groups.to(device)
+        self._unique_timesteps_cache: dict[tuple[float, ...], torch.Tensor] = {}
+        self._inverse_indices_cache: dict[tuple[int, ...], torch.Tensor] = {}
         self.x_base = torch.zeros(1, seq_len, MINIMAX_H3_VIDEO_ROW_WIDTH, dtype=torch.float32, device=device)
         self.audio_x_base = torch.zeros(1, seq_len, MINIMAX_H3_AUDIO_ROW_WIDTH, dtype=torch.float32, device=device)
         self.text_pos_dev = packed["text_pos"].view(-1).to(torch.long).to(device)
@@ -237,6 +239,7 @@ class MiniMaxH3DenoiseBranch:
         self.token_tags_dev = torch.cat((self.token_tags_dev, self.token_tags_dev.new_full((extra,), -1)))
         self.timestep_group_dev = torch.cat((self.timestep_group_dev, self.timestep_group_dev.new_zeros((extra,))))
         self.timestep_groups_present = tuple(sorted({0, *self.timestep_groups_present}))
+        self._inverse_indices_cache.clear()
         self.img_position_ids_dev = torch.cat(
             (self.img_position_ids_dev, self.img_position_ids_dev.new_zeros((extra, 3)))
         )
@@ -294,8 +297,11 @@ class MiniMaxH3DenoiseBranch:
             imgvid_cond_timestep = reference_isolation.condition_timestep
         x = self.x_base.clone()
         x[0].index_copy_(0, self.img_pos_dev, video_rows)
-        audio_x = self.audio_x_base.clone()
-        audio_x[0].index_copy_(0, self.audio_pos_dev, audio_rows)
+        if self.audio_pos.numel() == 0 and audio_rows.shape[0] == 0:
+            audio_x = self.audio_x_base
+        else:
+            audio_x = self.audio_x_base.clone()
+            audio_x[0].index_copy_(0, self.audio_pos_dev, audio_rows)
         if video_target_timesteps is None and audio_target_timesteps is None:
             unique_timesteps, inverse_indices = self.unique_step_timesteps(
                 t_video=t_video,
@@ -340,14 +346,38 @@ class MiniMaxH3DenoiseBranch:
         sources = (t_video, t_video, imgvid_cond_timestep, audio_timestep, audio_ref_cond_timestep)
         values = torch.tensor([float(value) for value in sources], dtype=torch.float32).tolist()
         unique = sorted({values[group] for group in self.timestep_groups_present})
+        unique_cache = self.__dict__.setdefault("_unique_timesteps_cache", {})
+        inverse_cache = self.__dict__.setdefault("_inverse_indices_cache", {})
+        unique_key = tuple(unique)
+        unique_dev = unique_cache.get(unique_key)
+        if unique_dev is None:
+            unique_dev = self._upload(torch.tensor(unique, dtype=torch.float32))
+            setattr(unique_dev, "_h3_host_key", repr(unique))
+            unique_cache[unique_key] = unique_dev
+
+        if len(unique) == 1:
+            inverse_indices = inverse_cache.get((0,))
+            if inverse_indices is None:
+                inverse_indices = torch.zeros_like(self.timestep_group_dev)
+                inverse_cache[(0,)] = inverse_indices
+            return unique_dev, inverse_indices
+
         lookup = [unique.index(value) if value in unique else 0 for value in values]
-        unique_dev = self._upload(torch.tensor(unique, dtype=torch.float32))
-        lookup_dev = self._upload(torch.tensor(lookup, dtype=torch.long))
-        setattr(unique_dev, "_h3_host_key", repr(unique))
-        return unique_dev, lookup_dev[self.timestep_group_dev]
+        inverse_key = tuple(lookup[group] for group in self.timestep_groups_present)
+        inverse_indices = inverse_cache.get(inverse_key)
+        if inverse_indices is None:
+            if len(unique) == 2 and max(self.timestep_groups_present) <= 2:
+                inverse_indices = (
+                    self.timestep_group_dev.eq(2) if lookup[2] == 1 else self.timestep_group_dev.ne(2)
+                ).to(torch.long)
+            else:
+                lookup_dev = self._upload(torch.tensor(lookup, dtype=torch.long))
+                inverse_indices = lookup_dev[self.timestep_group_dev]
+            inverse_cache[inverse_key] = inverse_indices
+        return unique_dev, inverse_indices
 
     def _upload(self, host: torch.Tensor) -> torch.Tensor:
-        if torch.device(self.device).type == "cuda":
+        if torch.device(self.device).type in {"cuda", "npu"}:
             host = host.pin_memory()
         return host.to(self.device, non_blocking=True)
 

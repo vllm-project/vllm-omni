@@ -405,6 +405,8 @@ class AttentionMetadata:
     #     the kernel scale_value is multiplied by its square, and the output
     #     is scaled back (exact for power-of-two factors). Absent means no
     #     pre-scaling. See FlashAttentionImpl._forward_prefix_kv_slice_npu.
+    #   "npu_disable_laser": bool; opt out of ascend_laser_attention on NPU
+    #     so packed varlen runs via attention_forward_varlen instead.
 
     # Piecewise attention metadata (mixed causal/full masks).
     # full_attn_spans: per-sample [start, end) spans in global coordinates using full attention.
