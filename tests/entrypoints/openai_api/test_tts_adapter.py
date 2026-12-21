@@ -1596,9 +1596,14 @@ def test_indextts_adapters_require_at_least_two_decode_steps(adapter_cls):
         extra_params=None,
         speed=1.0,
     )
-    assert adapter.validate(request) == "max_new_tokens must be at least 2"
+    # Anchor the case to the contract (the class attribute), not the exact
+    # error wording in base.py, so a wording change does not break this test.
+    assert adapter_cls.max_new_tokens_min == 2
+    assert adapter.validate(request) == (
+        f"max_new_tokens must be at least {adapter_cls.max_new_tokens_min}"
+    )
 
-    request.max_new_tokens = 2
+    request.max_new_tokens = adapter_cls.max_new_tokens_min
     assert adapter.validate(request) is None
 
 
