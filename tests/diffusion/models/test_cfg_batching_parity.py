@@ -9,6 +9,7 @@ CFG batching and once without. The batched run must make one transformer
 call and match the sequential result.
 """
 
+import gc
 from collections.abc import Callable
 from types import SimpleNamespace
 
@@ -323,6 +324,13 @@ def diffusion_env(tmp_path, monkeypatch):
             yield device, od_config, vllm_config
     finally:
         destroy_distributed_env()
+        # The SDXL cases build the full fp32 UNet (~2.6B params, about 8 GiB).
+        # Those objects sit in reference cycles, so they stay allocated until
+        # garbage collection. Without this, the next file in the same pytest
+        # process, including the Vidu grouped GEMM tests, can run out of L4 memory.
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
 
 
 def _pipeline(cls, model: torch.nn.Module, batched: bool):
