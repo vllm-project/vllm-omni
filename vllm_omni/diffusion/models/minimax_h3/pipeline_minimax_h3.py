@@ -1809,6 +1809,7 @@ class MiniMaxH3Pipeline(
                 ),
                 lightvae_decoder_path=lightvae_decoder_path,
                 stack_decode_tiles=od_config.vae_stack_tiles,
+                pair_decode_tiles=additional_config.get("video_vae_pair_tiles", False),
                 quantization_config=od_config.quantization_config,
                 allow_decoder_compile=vae_compile_allowed(
                     bool(od_config.enforce_eager),
@@ -3314,6 +3315,7 @@ class MiniMaxH3Pipeline(
                 if trim is not None:
                     # A continuation's hidden overlap is decoded for causal context, never encoded.
                     audio_np = audio_np[..., round(audio_np.shape[-1] * trim["audio_fraction"]) :]
+                pair_tiles = video_latent.device.type == "npu" and self.video_vae.can_pair_decode_tiles(video_latent)
                 session = ChunkedVideoMP4Session(
                     value_range=self.video_vae.chunk_value_range,
                     fps=MINIMAX_H3_FPS,
@@ -3321,6 +3323,7 @@ class MiniMaxH3Pipeline(
                     audio_sample_rate=MINIMAX_H3_AUDIO_SAMPLE_RATE,
                     batch_frames=batch_frames,
                     max_pending=max_pending,
+                    transfer_slots=4 if pair_tiles else 2,
                     video_codec_options=video_codec_options,
                     crop=(height, width),
                     crop_top=crop_top,
