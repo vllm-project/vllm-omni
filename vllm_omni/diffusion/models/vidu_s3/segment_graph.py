@@ -71,6 +71,7 @@ class SegmentedGraph:
         self,
         segments: Sequence[Callable[..., tuple[Any, Any]]],
         *,
+        blocks: Sequence[int],
         carried: tuple[str, ...],
         combine: Callable[[Any, list[Any]], Any],
         device: torch.device,
@@ -80,6 +81,8 @@ class SegmentedGraph:
     ) -> None:
         pool = _GraphPool()
         self.segments = tuple(segments)
+        # Model blocks in each segment, reported to the launch turn after its replay.
+        self.blocks = tuple(blocks)
         self.graphs = tuple(
             _SegmentGraphedForward(
                 segment,
@@ -134,7 +137,7 @@ class SegmentedGraph:
         carried = {name: kwargs[name] for name in self.carried}
         state = None
         extras = []
-        for index, (segment, graph) in enumerate(zip(self.segments, self.graphs, strict=True)):
+        for index, (segment, graph, blocks) in enumerate(zip(self.segments, self.graphs, self.blocks, strict=True)):
             if index == 0:
                 inputs = kwargs
             else:
@@ -144,7 +147,7 @@ class SegmentedGraph:
             else:
                 state, extra = segment(**inputs)
             extras.append(extra)
-            yield_launch_turn()
+            yield_launch_turn(blocks)
         if use_graphs:
             # A capture may have evicted another key's segment graphs.
             evictions = sum(graph.evictions for graph in self.graphs)

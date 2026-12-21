@@ -73,14 +73,17 @@ class ViduS3DenseRefiner(nn.Module):
             return
         depth = len(self.vidu_blocks)
         segments = []
+        blocks = []
         for start in range(0, depth, segment_blocks):
             end = min(start + segment_blocks, depth)
+            blocks.append(end - start)
             if start == 0:
                 segments.append(partial(self._first_refiner_segment, start, end))
             else:
                 segments.append(partial(self._next_refiner_segment, start, end))
         self.refiner_graph = SegmentedGraph(
             segments,
+            blocks=blocks,
             carried=("selector", "video_rope", "audio_rope"),
             combine=last_carry,
             device=self.device,

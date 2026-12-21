@@ -56,6 +56,36 @@ def test_launch_order_does_not_depend_on_timing(slow, backbone_blocks, refiner_b
         assert order == ["r0", "b0", "r1", "b1", "r2", "b-end", "r3", "r-end"]
 
 
+def _launch_segments(order, name, blocks, per_segment):
+    for start in range(0, blocks, per_segment):
+        end = min(start + per_segment, blocks)
+        order.append(f"{name}{start}-{end}")
+        yield_launch_turn(end - start)
+    order.append(f"{name}-end")
+    return torch.zeros(1)
+
+
+def test_turn_moves_after_the_same_number_of_blocks_on_both_sides():
+    # Segmented refiner graph (yields every 4 blocks) beside an eager backbone
+    # (yields every block): the backbone launches 4 blocks per turn as well.
+    lane = BackboneLane(torch.device("cpu"))
+    order: list[str] = []
+    turns = LaunchTurns(blocks_per_turn=4)
+    window = lane.submit(lambda: _launch(order, "b", 10, 0.0), turns=turns)
+    with turns.hold(REFINER_SIDE):
+        _launch_segments(order, "r", 10, 4)
+    lane.take(window)
+    assert order == [
+        "r0-4",
+        "b0", "b1", "b2", "b3",
+        "r4-8",
+        "b4", "b5", "b6", "b7",
+        "r8-10",
+        "r-end",
+        "b8", "b9", "b-end",
+    ]  # fmt: skip
+
+
 @pytest.mark.parametrize("failing", ["backbone", "refiner"])
 def test_a_failing_side_releases_the_other(failing):
     lane = BackboneLane(torch.device("cpu"))
@@ -328,6 +358,7 @@ def _three_segment_graph(events):
 
     return segment_graph.SegmentedGraph(
         (first, middle, last),
+        blocks=(4, 4, 2),
         carried=("scale",),
         combine=lambda carry, extras: (carry, extras),
         device=torch.device("cpu"),
@@ -339,7 +370,7 @@ def _three_segment_graph(events):
 
 def test_segmented_graph_yields_after_every_segment_and_replays(monkeypatch, cpu_segment_graphs):
     events = []
-    monkeypatch.setattr(segment_graph, "yield_launch_turn", lambda: events.append("yield"))
+    monkeypatch.setattr(segment_graph, "yield_launch_turn", lambda blocks: events.append(f"yield{blocks}"))
     graph = _three_segment_graph(events)
     assert not graph.has_variant("v")
 
@@ -357,7 +388,7 @@ def test_segmented_graph_yields_after_every_segment_and_replays(monkeypatch, cpu
     assert torch.equal(out, torch.tensor([21.0]))
     assert len(cpu_segment_graphs) == 3
     # A replay reruns the bodies here; the turn still moves after each segment.
-    assert events == ["first", "yield", "middle", "yield", "last", "yield"]
+    assert events == ["first", "yield4", "middle", "yield4", "last", "yield2"]
 
 
 def test_segmented_graph_never_captures_while_another_thread_launches(cpu_segment_graphs):
@@ -558,6 +589,21 @@ def test_post_decode_serializes_graph_capture_chunks(
     else:
         assert launched == []
         assert pipe._next_window is None
+
+
+@pytest.mark.parametrize(
+    ("refiner_cuda_graph", "avatar_cuda_graph", "blocks"),
+    [
+        (False, False, 1),
+        (True, False, vidu.OVERLAP_GRAPH_SEGMENT_BLOCKS),
+        (False, True, vidu.OVERLAP_GRAPH_SEGMENT_BLOCKS),
+    ],
+)
+def test_launch_turn_spans_one_graph_segment_when_any_model_replays_segments(
+    refiner_cuda_graph, avatar_cuda_graph, blocks
+):
+    pipe = SimpleNamespace(refiner_cuda_graph=refiner_cuda_graph, avatar_cuda_graph=avatar_cuda_graph)
+    assert vidu.ViduS3Pipeline._launch_turn_blocks(pipe) == blocks
 
 
 @pytest.mark.parametrize(

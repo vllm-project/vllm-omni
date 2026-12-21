@@ -88,8 +88,10 @@ class ViduS3DenseBackbone(nn.Module):
         depth = len(self.vidu_blocks)
         step_segments = []
         cond_segments = []
+        blocks = []
         for start in range(0, depth, segment_blocks):
             end = min(start + segment_blocks, depth)
+            blocks.append(end - start)
             if start == 0:
                 step_segments.append(partial(self._first_avatar_step_segment, start, end))
                 cond_segments.append(partial(self._first_audio_condition_segment, start, end))
@@ -98,6 +100,7 @@ class ViduS3DenseBackbone(nn.Module):
                 cond_segments.append(partial(self._next_audio_condition_segment, start, end))
         self.avatar_graph = SegmentedGraph(
             step_segments,
+            blocks=blocks,
             carried=("step", "video_rope", "write"),
             combine=_join_avatar_step,
             device=self.device,
@@ -107,6 +110,7 @@ class ViduS3DenseBackbone(nn.Module):
         )
         self.avatar_cond_graph = SegmentedGraph(
             cond_segments,
+            blocks=blocks,
             carried=("audio_rope", "audio_history_rope", "hist_len", "cap_len"),
             combine=_join_audio_conditions,
             device=self.device,

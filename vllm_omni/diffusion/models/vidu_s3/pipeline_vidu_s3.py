@@ -1278,6 +1278,16 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
                 return True
         return False
 
+    def _launch_turn_blocks(self) -> int:
+        """Blocks a model launches per turn of an overlapped chunk.
+
+        A segmented graph yields once per ``OVERLAP_GRAPH_SEGMENT_BLOCKS`` blocks;
+        the eager model beside it must launch as many before handing back the turn.
+        """
+        if getattr(self, "refiner_cuda_graph", False) or getattr(self, "avatar_cuda_graph", False):
+            return OVERLAP_GRAPH_SEGMENT_BLOCKS
+        return 1
+
     def _graphs_ready_for_overlap(
         self, state: StepRequestState, rollout: _ViduS3Rollout, lr: torch.Tensor, index: int
     ) -> tuple[bool, bool]:
@@ -1359,7 +1369,7 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         can_overlap_now = overlap and index > 0 and refiner_ready and backbone_ready
         turn = nullcontext()
         if can_overlap_now:
-            turns = LaunchTurns()
+            turns = LaunchTurns(self._launch_turn_blocks())
             self._next_window = self._launch_window(state, index + 1, turns=turns)
             turn = turns.hold(REFINER_SIDE)
         with turn:

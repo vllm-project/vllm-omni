@@ -9,8 +9,8 @@ collective, the device runs the other model's kernels.
 
 Collectives of the two models use separate communicators, and every rank must
 launch them in the same order. ``LaunchTurns`` fixes that order: exactly one
-thread launches at a time, and the turn moves only at block boundaries, never
-according to timing.
+thread launches at a time, and the turn moves only after a fixed number of
+blocks, never according to timing.
 """
 
 from __future__ import annotations
@@ -38,12 +38,21 @@ _CURRENT = threading.local()
 
 
 class LaunchTurns:
-    """Strict alternation between the Refiner thread and the backbone thread."""
+    """Strict alternation between the Refiner thread and the backbone thread.
 
-    def __init__(self) -> None:
+    The turn moves once its holder has launched ``blocks_per_turn`` blocks. An
+    eager model yields after every block and a segmented graph after every
+    segment, so counting blocks keeps both sides launching the same share of
+    their work per turn.
+    """
+
+    def __init__(self, blocks_per_turn: int = 1) -> None:
         self._condition = threading.Condition()
         self._running = [True, True]
         self._turn = REFINER_SIDE
+        self._blocks_per_turn = blocks_per_turn
+        # Each counter is touched only by the thread of its own side.
+        self._launched = [0, 0]
 
     @contextmanager
     def hold(self, side: int) -> Iterator[None]:
@@ -60,7 +69,11 @@ class LaunchTurns:
                 self._turn = 1 - side
                 self._condition.notify_all()
 
-    def switch(self, side: int) -> None:
+    def switch(self, side: int, blocks: int) -> None:
+        self._launched[side] += blocks
+        if self._launched[side] < self._blocks_per_turn:
+            return
+        self._launched[side] = 0
         with self._condition:
             if not self._running[1 - side]:
                 return
@@ -74,14 +87,17 @@ def captures_allowed() -> bool:
     return getattr(_CURRENT, "turns", None) is None and not getattr(_CURRENT, "concurrent", False)
 
 
-def yield_launch_turn() -> None:
-    """Let the other model launch one block; does nothing outside an overlapped chunk."""
+def yield_launch_turn(blocks: int = 1) -> None:
+    """Record that ``blocks`` blocks were launched and hand over the turn when it is used up.
+
+    Does nothing outside an overlapped chunk.
+    """
     if current_omni_platform.is_graph_capturing():
         return
     current = getattr(_CURRENT, "turns", None)
     if current is not None:
         turns, side = current
-        turns.switch(side)
+        turns.switch(side, blocks)
 
 
 class BackboneLane:
