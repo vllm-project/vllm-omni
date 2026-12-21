@@ -120,13 +120,16 @@ were 24 kHz mono 16-bit PCM WAV.
   requests per trial, 2 warmups, and 3 trials per concurrency (270 formal
   requests total). Values below are medians across the three trials.
 
-  | Concurrency | Successes | Throughput (req/s) | E2E p50 (ms) | E2E p95 (ms) | Audio TTFP p50 (ms) | Mean RTF |
+  | Concurrency | Successes | Throughput (req/s) | E2E p50 (ms) | E2E p95 (ms) | Time to first non-empty PCM response chunk p50 (ms) | Mean RTF |
   | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
   | 1 | 90/90 | 0.871 | 1133 | 1379 | 30.2 | 0.2115 |
   | 2 | 90/90 | 1.484 | 1309 | 1549 | 46.7 | 0.2430 |
   | 4 | 90/90 | 2.056 | 1864 | 2236 | 73.7 | 0.3418 |
 
-  Audio TTFP is time to the first valid audio payload. RTF is generation time
+  The time to first non-empty PCM response chunk is measured from request
+  initiation to the first non-empty HTTP response body chunk. PCM frame
+  completeness is checked only after the stream ends, so this metric does not
+  mean time to a validated or playable audio sample. RTF is generation time
   divided by generated audio duration.
 - Known limitations: tested only on the RTX 5070 Laptop GPU and the software
   and model revisions above. Latency and whole-device memory vary with host
@@ -139,5 +142,5 @@ were 24 kHz mono 16-bit PCM WAV.
 | --- | --- | --- |
 | Online CustomVoice synthesis | English and Chinese requests completed | Two stages on one GPU; see [Qwen3-TTS API and examples](./Qwen3-TTS.md) |
 | Preset speaker selection | Requests with a second preset speaker returned audio | CustomVoice; see [Qwen3-TTS guide](./Qwen3-TTS.md) |
-| Chunked audio streaming | WebSocket client received four chunks | Single server; see [Qwen3-TTS guide](./Qwen3-TTS.md) |
+| Chunked audio streaming | WebSocket client received five PCM chunks | Single server; see [Qwen3-TTS guide](./Qwen3-TTS.md) |
 | VoiceDesign and Base tasks; 1.7B checkpoints | Not tested | Not qualified on this profile |
