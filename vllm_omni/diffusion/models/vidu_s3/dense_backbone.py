@@ -22,6 +22,7 @@ from .kv_history import BODY_AUDIO, BODY_FRAMES, CACHE_FRAME_LIMITS, HEAD_AUDIO,
 from .layers import (
     AdaLN,
     CaptionEmbedding,
+    FinalLayer,
     GatedMLP,
     Int8Linear,
     RMSNorm,
@@ -73,23 +74,6 @@ class ViduS3DenseBackbone(nn.Module):
             group=self.cp_group,
             name="vidu-s3-avatar-cond",
         )
-
-    def enable_fp8_linear(self) -> None:
-        """Convert every quantized ``Int8Linear`` layer in the backbone to per-channel W8A8 FP8."""
-        for module in self.modules():
-            if isinstance(module, Int8Linear):
-                module.enable_fp8_linear()
-
-    def enable_sm90_int8(self) -> bool:
-        """Prepare the SM90 TMA+WGMMA INT8 extension and enable it on backbone ``Int8Linear`` layers."""
-        from .kernels.int8_sm90 import prepare_sm90_module
-
-        if prepare_sm90_module(self.device) is None:
-            return False
-        for module in self.modules():
-            if isinstance(module, Int8Linear):
-                module.enable_sm90_int8()
-        return True
 
     def __init__(
         self,
@@ -1245,34 +1229,13 @@ class DenseBlock(ViduS3BackboneBlock):
             reference_embeddings=reference_embeddings,
         )
         self.x_adamod = AdaLN(hidden, fp32_silu=avatar, dtype=dtype)
-        if avatar:
-            self.a_adamod = AdaLN(hidden, fp32_silu=avatar, dtype=dtype)
+        self.a_adamod = AdaLN(hidden, fp32_silu=avatar, dtype=dtype) if avatar else None
         self.c_adamod = AdaLN(hidden, fp32_silu=avatar, dtype=dtype)
         self.x_mlp = GatedMLP(hidden, ffn, quantized=quantized, dtype=dtype, tp_group=tp_group)
         if avatar:
             self.a_mlp = GatedMLP(hidden, ffn, quantized=quantized, dtype=dtype, tp_group=tp_group)
         self.c_mlp = None if last else GatedMLP(hidden, ffn, quantized=quantized, dtype=dtype, tp_group=tp_group)
         self.norm = RMSNorm(hidden, affine=False)
-
-    def precompute_adaln(self, embeddings: tuple[Tensor, ...]) -> None:
-        self.register_buffer(
-            "x_modulation",
-            torch.stack([torch.cat(self.x_adamod(time), dim=0) for time in embeddings]),
-            persistent=False,
-        )
-        if self.avatar:
-            self.register_buffer(
-                "a_modulation",
-                torch.cat(self.a_adamod(embeddings[0]), dim=0),
-                persistent=False,
-            )
-            self.a_adamod = None
-        self.register_buffer(
-            "c_modulation",
-            torch.cat(self.c_adamod(embeddings[0]), dim=0),
-            persistent=False,
-        )
-        self.x_adamod = self.c_adamod = None
 
     def prepare_conditions(
         self,
@@ -1430,22 +1393,3 @@ class DenseBlock(ViduS3BackboneBlock):
         target = target + self.norm(target_out) * xmg
         source = source + self.norm(source_out) * nmg
         return target, source, video_kv, source_kv
-
-
-class FinalLayer(nn.Module):
-    def __init__(self, hidden: int, video_channels: int, *, dtype: torch.dtype):
-        super().__init__()
-        self.adaln_modulation = nn.Sequential(nn.SiLU(), nn.Linear(hidden, hidden, dtype=dtype))
-        self.linear = nn.Linear(hidden, video_channels, dtype=dtype)
-        self.norm = RMSNorm(hidden, affine=False)
-
-    def precompute_adaln(self, embeddings: tuple[Tensor, ...]) -> None:
-        self.register_buffer(
-            "scale",
-            torch.cat([1 + self.adaln_modulation(time) for time in embeddings]),
-            persistent=False,
-        )
-        self.adaln_modulation = None
-
-    def forward(self, video: Tensor, step: int) -> Tensor:
-        return self.linear(self.norm(video) * self.scale[step])

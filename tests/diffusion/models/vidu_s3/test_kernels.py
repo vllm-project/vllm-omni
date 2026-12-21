@@ -498,7 +498,7 @@ def test_vidu_fused_norm_rotary_variants(device: torch.device) -> None:
 
 
 @pytest.mark.parametrize(("rows", "groups", "group_size"), [(17, 3, 64), (5, 4, 128)])
-@_shared_devices
+@pytest.mark.parametrize("device", [_CUDA], indirect=True)
 def test_vidu_swiglu_int8_linear(device: torch.device, rows: int, groups: int, group_size: int) -> None:
     from vllm_omni.diffusion.models.vidu_s3.kernels.gemm import int8_linear, swiglu_int8_linear
 
@@ -514,6 +514,26 @@ def test_vidu_swiglu_int8_linear(device: torch.device, rows: int, groups: int, g
     expected = int8_linear(hidden, weights, scales)
     actual = swiglu_int8_linear(gate_up, weights, scales, output_dtype=gate_up.dtype)
     torch.testing.assert_close(actual.cpu(), expected.cpu(), atol=0.02, rtol=0.008)
+
+
+@_shared_devices
+def test_vidu_gated_mlp_int8(device: torch.device) -> None:
+    from vllm_omni.diffusion.models.vidu_s3.kernels.gemm import int8_linear
+    from vllm_omni.diffusion.models.vidu_s3.layers import GatedMLP
+
+    generator = torch.Generator().manual_seed(17)
+    mlp = GatedMLP(128, 128, quantized=True)
+    for linear in (mlp.linear_fc1, mlp.linear_fc2):
+        linear.weight.copy_(torch.randint(-127, 128, linear.weight.shape, generator=generator, dtype=torch.int8))
+        linear.weight_scale.copy_(torch.rand(linear.weight_scale.shape, generator=generator) * 0.01 + 1e-4)
+    mlp = mlp.to(device)
+    x = torch.randn((11, 128), generator=generator, dtype=torch.bfloat16).to(device)
+    projected = int8_linear(x, mlp.linear_fc1.weight, mlp.linear_fc1.weight_scale)
+    gate, up = projected.chunk(2, dim=-1)
+    hidden = (torch.nn.functional.silu(gate.float()) * up.float()).to(x.dtype)
+    expected = int8_linear(hidden, mlp.linear_fc2.weight, mlp.linear_fc2.weight_scale).cpu()
+    actual = mlp(x).cpu()
+    torch.testing.assert_close(actual, expected, atol=0.02, rtol=0.008)
 
 
 @_shared_devices

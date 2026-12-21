@@ -104,10 +104,10 @@ from .conditioning import (
     load_editing_reference,
     load_image,
     load_video,
-    pil_to_tensor,
     probe_editing_source,
 )
 from .kv_history import BODY_AUDIO, BODY_FRAMES, CACHE_FRAME_LIMITS, HEAD_AUDIO
+from .layers import enable_fp8_linear, enable_sm90_int8
 from .utils import (
     ViduS3AvatarBackboneRequest,
     ViduS3AvatarRefinerRequest,
@@ -697,10 +697,10 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
                 cp_group=cp_group,
             )
         if self.fp8_linear == "all":
-            backbone.enable_fp8_linear()
+            enable_fp8_linear(backbone)
             current_omni_platform.empty_cache()
         elif self.sm90_int8_kernel:
-            backbone.enable_sm90_int8()
+            enable_sm90_int8(backbone, self.device)
         if self.avatar_cuda_graph:
             backbone.enable_avatar_graph()
         return backbone
@@ -720,10 +720,10 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
                 cp_group=get_world_group().device_group,
             )
         if self.fp8_linear in ("refiner", "all"):
-            refiner.enable_fp8_linear()
+            enable_fp8_linear(refiner)
             current_omni_platform.empty_cache()
         elif self.sm90_int8_kernel:
-            refiner.enable_sm90_int8()
+            enable_sm90_int8(refiner, self.device)
         elif self.variant == "pro" and current_omni_platform.is_cuda():
             refiner.enable_int8_autotune()
         if self.refiner_cuda_graph:
@@ -1117,7 +1117,7 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
                 frames = self._refine_window(rollout, lr, index, last=index + 1 == len(windows))
                 if encoder is not None and encode_error is None and frames.size(2):
                     try:
-                        encoder.push(rgb24_frames(frames).cpu().numpy())
+                        encoder.push(frames_to_host_rgb(frames[0]))
                     except Exception as error:
                         encode_error = error
         finally:
@@ -1564,12 +1564,6 @@ def build_payload(
         }
 
 
-def load_request_image(image: str | Image.Image, size: tuple[int, int], *, resample=Image.Resampling.BICUBIC):
-    if isinstance(image, Image.Image):
-        return pil_to_tensor(image, size, resample=resample)
-    return load_image(image, size=size, resample=resample)
-
-
 def load_request_audio(payload: dict, duration: float) -> torch.Tensor:
     import soundfile as sf
 
@@ -1740,8 +1734,8 @@ def encode_portrait(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Encode the Avatar portrait at the backbone canvas *size* and at the refiner's doubled canvas."""
     width, height = size
-    low = load_request_image(portrait, (width, height)).to(device)
-    high = load_request_image(portrait, (2 * width, 2 * height)).to(device)
+    low = load_image(portrait, (width, height)).to(device)
+    high = load_image(portrait, (2 * width, 2 * height)).to(device)
     return vae.encode(low, image=True), vae.encode(high, image=True)
 
 
@@ -1790,8 +1784,3 @@ class ConditioningCache:
         while len(entries) > self.capacity:
             entries.popitem(last=False)
         return value
-
-
-def rgb24_frames(video: torch.Tensor) -> torch.Tensor:
-    """Convert ``[1, 3, F, H, W]`` float32 ``[-1, 1]`` video to ``[F, H, W, 3]`` uint8 on its device."""
-    return video[0].permute(1, 2, 3, 0).clamp(-1.0, 1.0).mul(127.5).add(127.5).byte().contiguous()

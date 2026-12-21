@@ -25,6 +25,7 @@ from .kv_history import BODY_FRAMES, CACHE_FRAME_LIMITS, ViduS3PagedHistory
 from .layers import (
     AdaLN,
     CaptionEmbedding,
+    FinalLayer,
     GroupedW4A8Linear,
     TimestepEmbedding,
     ViduS3BackboneBlock,
@@ -164,7 +165,7 @@ class ViduS3MoEBackbone(nn.Module):
                 )
                 for i in range(depth)
             )
-            self.final_layer = FinalLayer(hidden, config["video_channels"])
+            self.final_layer = FinalLayer(hidden, config["video_channels"], norm=RMSNorm(hidden, affine=False))
         tp_rank = dist.get_rank(tp_group) if tp_group is not None else 0
         load_weights(self, self.path, tp_rank=tp_rank, tp_size=tp_size)
         prepare_quantized_weights(self, self.device, path=self.path, tp_rank=tp_rank, tp_size=tp_size)
@@ -1268,22 +1269,6 @@ class MoEBlock(ViduS3BackboneBlock):
         if avatar:
             self.a_mlp = MLP(hidden, condition_ffn, tp_group, quantized=quantized)
 
-    def precompute_adaln(self, times: tuple[Tensor, ...]) -> None:
-        # Each GEMM keeps its single-timestep row shape; tables are runtime activations.
-        self.register_buffer(
-            "x_modulation",
-            torch.stack([torch.cat(self.x_adamod(time), dim=0) for time in times]),
-            persistent=False,
-        )
-        self.register_buffer("c_modulation", torch.cat(self.c_adamod(times[0]), dim=0), persistent=False)
-        if self.a_adamod is not None:
-            self.register_buffer(
-                "a_modulation",
-                torch.cat(self.a_adamod(times[0]), dim=0),
-                persistent=False,
-            )
-        self.x_adamod = self.c_adamod = self.a_adamod = None
-
     def avatar(
         self,
         video,
@@ -1393,22 +1378,3 @@ class MoEBlock(ViduS3BackboneBlock):
             video = video + self.norm(x_out) * xmg
             source = source + self.norm(s_out) * smg
         return video, source, current
-
-
-class FinalLayer(nn.Module):
-    def __init__(self, hidden: int, video_channels: int):
-        super().__init__()
-        self.norm = RMSNorm(hidden, affine=False)
-        self.adaln_modulation = nn.Sequential(nn.SiLU(), nn.Linear(hidden, hidden, dtype=torch.bfloat16))
-        self.linear = nn.Linear(hidden, video_channels, dtype=torch.bfloat16)
-
-    def precompute_adaln(self, times: tuple[Tensor, ...]) -> None:
-        self.register_buffer(
-            "scale",
-            torch.cat([1 + self.adaln_modulation(time) for time in times]),
-            persistent=False,
-        )
-        self.adaln_modulation = None
-
-    def forward(self, x: Tensor, step: int) -> Tensor:
-        return self.linear(self.norm(x) * self.scale[step])

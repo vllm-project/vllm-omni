@@ -759,8 +759,11 @@ def test_vidu_int8_tile_keeps_small_groups_on_musa_fallback():
 
 def test_editing_probe_and_load_video_fallback_to_pyav_without_ffmpeg(tmp_path, monkeypatch):
     pytest.importorskip("av")
+    from vllm_omni.diffusion.models.vidu_s3 import conditioning
     from vllm_omni.diffusion.models.vidu_s3.conditioning import load_video, probe_editing_source
     from vllm_omni.diffusion.utils.media_utils import mux_video_audio_bytes
+
+    monkeypatch.setattr(conditioning, "VIDEO_BATCH", 4)
 
     video_path = tmp_path / "synthetic_24fps.mp4"
     raw_frames = np.zeros((10, 360, 640, 3), dtype=np.uint8)
@@ -3930,3 +3933,85 @@ def test_vidu_s3_npu_runtime_patches_scope_and_restore_settings(
         assert internal_writes == []
     if not initial_jit_compile:
         assert jit_calls == []
+
+
+def test_dac_audio_vae_loads_legacy_and_parametrized_weight_norm(tmp_path):
+    import warnings
+
+    from safetensors.torch import save_file
+
+    from vllm_omni.diffusion.models.vidu_s3.conditioning import DacAudioVAE, DACEncoderWrapper
+
+    enc_cfg = {"in_channels": 2, "latent_dim": 8, "d_model": 4, "strides": [2]}
+    raw = {f"encoder.{k}": v.detach().clone() for k, v in DACEncoderWrapper(**enc_cfg).state_dict().items()}
+    legacy = {
+        (
+            k
+            if k.startswith("encoder.encoder.block.0.")
+            else k.replace(".parametrizations.weight.original0", ".weight_g").replace(
+                ".parametrizations.weight.original1", ".weight_v"
+            )
+        ): v
+        for k, v in raw.items()
+    }
+    cfg = {"sample_rate": 48000, "downsampling_ratio": 2, "io_channels": 2, "latent_dim": 4, "encoder": enc_cfg}
+    audio = torch.randn(1, 2, 32)
+    outputs = []
+    for name, weights in (("parametrized", raw), ("legacy", legacy)):
+        ckpt = tmp_path / name
+        ckpt.mkdir()
+        (ckpt / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
+        save_file(weights, str(ckpt / "model.safetensors"))
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", FutureWarning)
+            dac = DacAudioVAE(str(ckpt), device="cpu")
+        assert not [w for w in caught if "weight_norm" in str(w.message)]
+        outputs.append(dac.encode(audio))
+    torch.testing.assert_close(outputs[0], outputs[1], atol=0.0, rtol=0.0)
+
+
+def test_frames_to_host_rgb_rounds_to_nearest_uint8():
+    frames = torch.tensor([-1.5, -1.0, 0.0, 1.0, 1.5], dtype=torch.float32).view(1, 5, 1, 1).expand(3, 5, 1, 1)
+    rgb = pipeline_vidu_s3.frames_to_host_rgb(frames)
+    assert rgb.shape == (5, 1, 1, 3) and rgb.dtype == np.uint8
+    assert rgb[:, 0, 0, 0].tolist() == [0, 0, 128, 255, 255]
+
+
+@pytest.mark.parametrize("avatar", [True, False])
+def test_backbone_blocks_precompute_adaln(monkeypatch, avatar):
+    from vllm_omni.diffusion.models.vidu_s3 import dense_backbone, moe_backbone
+    from vllm_omni.diffusion.models.vidu_s3.layers import TimestepEmbedding, precompute_adaln
+
+    monkeypatch.setattr(dense_backbone, "build_vidu_attention", lambda *a, **kw: torch.nn.Identity())
+    monkeypatch.setattr(moe_backbone, "build_vidu_attention", lambda *a, **kw: torch.nn.Identity())
+    dense_block = dense_backbone.DenseBlock(
+        64, 4, 128, avatar=avatar, last=False, quantized=False, dtype=torch.bfloat16
+    )
+    moe_block = moe_backbone.MoEBlock(
+        64,
+        4,
+        ffn=128,
+        condition_ffn=128,
+        num_experts=2,
+        expert_hidden_size=64,
+        top_k=1,
+        reference_embeddings=4,
+        avatar=avatar,
+        first=False,
+        last=False,
+        quantized=False,
+    )
+    precompute_adaln(
+        torch.device("cpu"),
+        TimestepEmbedding(64, dtype=torch.bfloat16),
+        (dense_block, moe_block),
+        (0.0, 0.5),
+    )
+    for block in (dense_block, moe_block):
+        assert block.x_modulation.shape == (2, 4, 64)
+        assert block.c_modulation.shape == (4, 64)
+        assert block.x_adamod is None and block.c_adamod is None and block.a_adamod is None
+        if avatar:
+            assert block.a_modulation.shape == (4, 64)
+        else:
+            assert not hasattr(block, "a_modulation")
