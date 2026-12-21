@@ -1,14 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
+import base64
 import socket
 import subprocess
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import ExitStack
-from threading import RLock, Thread
+from threading import Event, RLock, Thread
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock
 
+import numpy as np
 import pytest
 import torch
 
@@ -29,12 +31,16 @@ from vllm_omni.model_executor.models.minicpmo_4_5.duplex.encoder_instance import
     _Channel,
     _connector,
     _consume,
+    _PendingFrame,
     _publish,
     _receive,
     _send,
     _stage_vision_inputs,
 )
-from vllm_omni.model_executor.models.minicpmo_4_5.duplex.stage0 import EncoderRequestError
+from vllm_omni.model_executor.models.minicpmo_4_5.duplex.stage0 import (
+    EncoderRequestError,
+    _MiniCPMO45Stage0SessionState,
+)
 from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni_llm import (
     MiniCPMO45OmniLLMForConditionalGeneration,
     MiniCPMOConfig,
@@ -504,3 +510,120 @@ def test_late_ipc_failure_reconnects_before_first_request(monkeypatch, failure):
         endpoint.close()
         assert events == [first, second]
     assert events == [first, second, "free"]
+
+
+@pytest.fixture
+def pipeline(monkeypatch):
+    from tests.model_executor.models.minicpmo_4_5.helpers import stage0_vision_runtime
+
+    runtime = ExternalEncoderRuntime.__new__(ExternalEncoderRuntime)
+    vars(runtime).update(vars(stage0_vision_runtime()))
+    runtime._audio_stream = MagicMock()
+    runtime._audio_stream.record_event.return_value.query.return_value = True
+    runtime._audio_busy = None
+    runtime._pending_audio = {}
+    runtime._main_channels = [Mock()]
+    runtime._early_vision_frames = {}
+    runtime._early_vision_frames_lock = RLock()
+    runtime.stage_model.sample_rate = 4
+    runtime.stage_model._minicpmo45_duplex_request_session_map = lambda: {"request": "session"}
+    monkeypatch.setattr(torch.accelerator, "current_stream", lambda device: None)
+    monkeypatch.setattr(torch.Tensor, "record_stream", lambda *args: None)
+    state = _MiniCPMO45Stage0SessionState(
+        session_id="session",
+        streaming_processor=runtime.processor,
+        audio_encoder_chunk_idx=1,
+        prepared_append_identity=(1, 5),
+        attempted_append_identity=(1, 5),
+        audio_buffer=np.array([7], dtype=np.float32),
+    )
+    runtime.sessions = {"session": state}
+    waveform = np.arange(4, dtype=np.float32)
+    payload = {"audio": base64.b64encode(waveform.tobytes()).decode()}
+    buffer = {"duplex": dict(session_id="session", epoch=1, seq=6, data_plane=True, payload=payload)}
+    with ThreadPoolExecutor(max_workers=1) as runtime._audio_executor:
+        yield runtime, state, buffer, waveform
+
+
+def test_pending_audio_runs_once_and_preserves_carry(pipeline):
+    runtime, state, buffer, waveform = pipeline
+    started, resume = Event(), Event()
+
+    def encode(operation, units):
+        assert operation == "audio"
+        (unit,) = units
+        assert unit[:2] == ("session", 1)
+        np.testing.assert_array_equal(unit[2]["audio_features"], [7, 0, 1, 2])
+        started.set()
+        assert resume.wait(timeout=5)
+        return [torch.tensor([[0.75, 0.75]])]
+
+    runtime._call = Mock(side_effect=encode)
+    try:
+        assert not runtime.input_ready("request", buffer)
+        assert started.wait(timeout=5)
+        assert not runtime.input_ready("request", buffer)
+        assert state.audio_encoder_chunk_idx == 1
+        assert runtime.input_ready("other", {})
+    finally:
+        resume.set()
+    runtime._audio_busy.result(timeout=5)
+    runtime._audio_stream.record_event.return_value.query.return_value = False
+    assert not runtime.input_ready("request", buffer)
+    runtime._audio_stream.record_event.return_value.query.return_value = True
+    assert runtime.input_ready("request", buffer)
+    runtime.stage_prefill_batch([(state, waveform, {"epoch": 1, "seq": 6})])
+    result = runtime.take_staged_prefill(state, 1, 6)
+    assert result["success"]
+    assert (result["inputs_embeds"] == 0.75).all(dim=-1).any()
+    assert state.audio_encoder_chunk_idx == 2
+    np.testing.assert_array_equal(state.audio_buffer, [3])
+    runtime._call.assert_called_once()
+    runtime._audio_stream.record_event.return_value.wait.assert_called_once()
+    assert runtime.input_ready("request", buffer)
+    assert not runtime._pending_audio
+
+
+@pytest.mark.parametrize("case", ["mismatch", "failed", "release"])
+def test_pending_audio_is_never_replayed(pipeline, case):
+    runtime, state, buffer, waveform = pipeline
+    runtime._call = Mock(return_value=[torch.ones(1, 2)])
+    if case == "failed":
+        runtime._call.side_effect = EncoderRequestError("lost reply")
+    assert not runtime.input_ready("request", buffer)
+    if case == "release":
+        runtime.release_encoder_state("session")
+        runtime._main_channels[0].release.assert_called_once_with("session")
+        assert runtime._audio_busy.done() and not runtime._pending_audio
+        return
+    result = runtime._stage_prefill_embeddings_only(state, waveform, epoch=1, seq=7 if case == "mismatch" else 6)
+    assert (
+        "no longer matches" in result["request_error"]
+        if case == "mismatch"
+        else result["request_error"] == "lost reply"
+    )
+    runtime._call.assert_called_once()
+    assert not runtime._pending_audio
+
+
+def test_pipeline_checks_vision_completion_and_session_ownership(pipeline):
+    runtime, state, buffer, _ = pipeline
+    assert runtime.input_ready("other", buffer)
+    buffer["duplex"]["seq"] = 8
+    assert runtime.input_ready("request", buffer)
+    buffer["duplex"]["seq"] = 6
+    buffer["duplex"]["payload"]["video_frames"] = ["frame"]
+    future: Future = Future()
+    runtime._early_vision_frames[("session", 1, 6)] = (("frame",), future, Event())
+    assert not runtime.input_ready("request", buffer)
+    frame = _PendingFrame({}, Event(), ready=Mock())
+    future.set_result([frame])
+    assert not runtime.input_ready("request", buffer)
+    frame.ready.query.return_value = False
+    frame.result.set_result([torch.ones(1, 2)])
+    assert not runtime.input_ready("request", buffer)
+    frame.ready.query.return_value = True
+    state.audio_encoder_chunk_idx = 0
+    assert runtime.input_ready("request", buffer)
+    assert runtime._audio_busy is None
+    assert not runtime._pending_audio

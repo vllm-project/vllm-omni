@@ -238,6 +238,19 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
 
     _dtps: DTPSScheduler | None = None
     _pd_rotator: LocalPDRotator | None = None
+    input_ready: Callable[[str, dict[str, Any]], bool] | None = None
+
+    def _handle_blocked_waiting_request(self, request: Request) -> bool:
+        """Let other rows run while a local encoder prepares an accepted streaming update."""
+        if not super()._handle_blocked_waiting_request(request):
+            return False
+        if self.input_ready is None or not self.running or request.status != RequestStatus.WAITING:
+            return True
+        buffer = getattr(request, "model_intermediate_buffer", None)
+        if not isinstance(buffer, dict) or self.input_ready(request.request_id, buffer):
+            return True
+        logger.info_once("PD deferred a pending encoder input while scheduling other requests")
+        return False
 
     def _update_request_with_output(
         self, request: Request, new_token_ids: list[int], is_stale: bool = False

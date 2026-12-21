@@ -833,6 +833,7 @@ class MiniCPMO45Stage0DuplexRuntime:
         video_frames: list[Image.Image] | None = None,
         encoded_frames: list[list[torch.Tensor]] | None = None,
         prepared_frames: list[Any] | None = None,
+        first_audio: tuple[int, torch.Tensor] | None = None,
         input_text_token_ids: list[int] | None = None,
         text_before_unit: bool = False,
         epoch: int | None = None,
@@ -924,7 +925,7 @@ class MiniCPMO45Stage0DuplexRuntime:
             return self._stage_prefill_result(False, start_time, "empty audio")
         if not vision_only:
             state.audio_buffer = np.concatenate([state.audio_buffer, np.asarray(audio_waveform, dtype=np.float32)])
-        chunk_size = self._streaming_chunk_size(processor)
+        chunk_size = first_audio[0] if first_audio is not None else self._streaming_chunk_size(processor)
         if not vision_only:
             self._pad_first_audio_chunk_if_needed(state, processor)
         if not vision_only and len(state.audio_buffer) < chunk_size:
@@ -991,16 +992,11 @@ class MiniCPMO45Stage0DuplexRuntime:
                     break
                 audio_chunk = state.audio_buffer[:chunk_size]
                 encoder_chunk_idx = state.audio_encoder_chunk_idx
-                batch_feature = self._process_streaming_audio(audio_chunk, encoder_chunk_idx, processor=processor)
-                for name, value in (
-                    ("chunk_idx", encoder_chunk_idx),
-                    ("use_extra_context", True),
-                    ("prefix_extra_frames", 0 if encoder_chunk_idx == 0 else 2),
-                    ("suffix_extra_frames", 2),
-                ):
-                    with suppress(Exception):
-                        setattr(batch_feature, name, value)
-                audio_embeds = yield _MiniCPMO45AudioEncodeRequest(batch_feature, state)
+                if first_audio is not None and units_built == 0:
+                    audio_embeds = first_audio[1]
+                else:
+                    batch_feature = self._streaming_audio_feature(audio_chunk, encoder_chunk_idx, processor)
+                    audio_embeds = yield _MiniCPMO45AudioEncodeRequest(batch_feature, state)
                 if state.encoder_error:
                     return encoder_failure()
                 if audio_embeds is None:
@@ -1857,6 +1853,18 @@ class MiniCPMO45Stage0DuplexRuntime:
                 consumed_ms = int(cfg.get("effective_first_chunk_ms", self._stage_param("first_chunk_ms", 1035)))
                 return int(consumed_ms * self._sample_rate(processor) / 1000)
         return default_chunk_size
+
+    def _streaming_audio_feature(self, audio_chunk, encoder_chunk_idx, processor):
+        batch_feature = self._process_streaming_audio(audio_chunk, encoder_chunk_idx, processor=processor)
+        for name, value in (
+            ("chunk_idx", encoder_chunk_idx),
+            ("use_extra_context", True),
+            ("prefix_extra_frames", 0 if encoder_chunk_idx == 0 else 2),
+            ("suffix_extra_frames", 2),
+        ):
+            with suppress(Exception):
+                setattr(batch_feature, name, value)
+        return batch_feature
 
     def _process_streaming_audio(
         self,

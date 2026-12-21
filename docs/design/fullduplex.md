@@ -101,9 +101,29 @@ separate CUDA IPC buffers for scheduled requests and background vision.
 The producer matches each scheduled cache key to its channel, waits on the
 input event and records an output event before replying. Stage 0 copies the
 result into its own storage before reusing the buffer. This lets the GPU
-order data transfers without a host copy of the embeddings. The RPC still
-waits for a reply. Only stateless vision can run ahead of its scheduled
-append. Audio cache updates stay in session order.
+order data transfers without a host copy of the embeddings. Each RPC still waits for a reply on its calling thread.
+
+For a managed single-rank encoder, the PD scheduler checks input readiness
+after vLLM has accepted a streaming update. When another request is running,
+it can skip a row waiting for packed vision and let the other request advance.
+The skipped row stays in vLLM's waiting queue with its KV ownership intact.
+When PD has no other work, it admits the row and joins outstanding work
+during prefill.
+
+Once the frames are ready, one background worker can prepare and encode the
+next complete audio unit of an existing session. Only the immediate successor
+of that session's last prepared append is eligible. The worker borrows the
+session's streaming mel processor and uses the same ordered connection as
+foreground audio. It does not update the Thinker's token or window history.
+There is at most one background audio operation in flight per PD engine.
+First chunks, interrupts, incomplete input, foreground vision misses and
+additional units use the existing prefill path.
+
+Prefill checks the session, epoch, sequence and PCM before consuming the
+embedding on its own stream. An ambiguous audio failure ends the request
+without replay. Cancellation drains or cancels the work before releasing
+the encoder cache. External endpoints and integrated encoders keep their
+existing scheduling behavior.
 
 External endpoints, explicit `ECExampleConnector` configurations, channels
 without an IPC mapping and oversized outputs use the host-backed connector.
