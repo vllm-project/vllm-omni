@@ -1212,6 +1212,13 @@ def _render_comment_job(selector: str, bootstrap_path: Path) -> str:
     if not selected["steps"]:
         raise ValueError(f"step {selector!r} is unavailable with the configured CUDA hardware selector")
     job = selected["steps"][0]
+    if platform == "npu" and job.get("key") == "lingbot-12225-ablation":
+        job.pop("depends_on", None)
+        job["image"] = (
+            "swr.cn-southwest-2.myhuaweicloud.com/modelfoundry/vllm-omni-ci-npu"
+            "@sha256:6230db8dcfbb5af823f839e605ee2e8e32c291ddb2c59aca97e2d927c5967c2d"
+        )
+        return yaml.safe_dump(selected, sort_keys=False, width=4096)
     bootstrap = yaml.safe_load(_load_bootstrap_steps(bootstrap_path))
     image_steps = [step for step in bootstrap["steps"] if step.get("key") in BOOTSTRAP_IMAGE_BUILD_KEYS]
     if platform == "npu":
