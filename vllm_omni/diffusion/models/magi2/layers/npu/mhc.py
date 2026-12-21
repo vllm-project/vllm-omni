@@ -25,10 +25,6 @@ from ..native.mhc import MHCHandler as NativeMHCHandler
 if current_omni_platform.is_npu():
     import torch_npu
 
-    HAS_ADD_RMS_NORM_CAST = hasattr(torch_npu, "npu_add_rms_norm_cast")
-else:
-    HAS_ADD_RMS_NORM_CAST = False
-
 
 def is_contiguous_nd(tensor: torch.Tensor) -> bool:
     return tensor.is_contiguous() and torch_npu.get_npu_format(tensor) == 2
@@ -273,27 +269,6 @@ class MHCHandler(NativeMHCHandler):
             and hasattr(torch_npu, "npu_mhc_pre")
             and is_contiguous_nd(streams)
         )
-
-    def compute_logits_fused(
-        self,
-        x1: torch.Tensor,
-        x2: torch.Tensor,
-        phi_scaled: torch.Tensor,
-        eps: float,
-        ones: torch.Tensor,
-    ) -> tuple[MHCTensorTuple, torch.Tensor]:
-        """Fused add+RMSNorm+cast via ``npu_add_rms_norm_cast`` (unit gamma, fp32
-        internally), gated by ``MAGI2_NPU_ADD_RMS_NORM_CAST`` (default off);
-        falls back to the native eager chain otherwise.
-        """
-        if x1.device.type != "npu" or not HAS_ADD_RMS_NORM_CAST or not self.options.add_rms_norm_cast:
-            return super().compute_logits_fused(x1, x2, phi_scaled, eps, ones)
-        self._check_fused_operands(x1, x2, phi_scaled)
-        flat1 = x1.reshape(x1.shape[0], -1)
-        flat2 = x2.reshape(x2.shape[0], -1)
-        y1, _, _, x_sum = torch_npu.npu_add_rms_norm_cast(flat1, flat2, ones, eps)
-        fused = y1.to(self.dtype) @ phi_scaled
-        return self._split_logits(fused), x_sum.view(x1.shape)
 
     def try_pre_op(
         self,

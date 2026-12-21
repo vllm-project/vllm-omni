@@ -46,13 +46,6 @@ from .layers import (
 from .parallel import Magi2SequenceDispatcher
 
 
-def _has_npu_add_rms_norm_cast() -> bool:
-    """Resolve the vendor-op capability lazily so non-NPU hosts never import torch_npu."""
-    from .layers.npu.mhc import HAS_ADD_RMS_NORM_CAST
-
-    return HAS_ADD_RMS_NORM_CAST
-
-
 class Modality(IntEnum):
     VIDEO = 0
     AUDIO = 1
@@ -504,12 +497,6 @@ class Magi2TransformerLayer(nn.Module):
             sinkhorn_iterations=self.config.mhc.sinkhorn_iterations,
             sinkhorn_epsilon=self.config.mhc.sinkhorn_epsilon,
         )
-        self.register_buffer("mhc_phi_scaled_mlp", None, persistent=False)
-        self.register_buffer("mhc_ones", None, persistent=False)
-        self._npu_add_rms_norm_cast = (
-            current_omni_platform.is_npu() and _has_npu_add_rms_norm_cast() and self.config.npu.add_rms_norm_cast
-        )
-
         if current_omni_platform.is_npu():
             self.mhc_handler.options = self.config.npu
         self._mhc_pre_op_ok = num_modality == 1 and self.config.npu.mhc_pre
@@ -522,21 +509,7 @@ class Magi2TransformerLayer(nn.Module):
         return super()._apply(fn, recurse)
 
     def _clear_mhc_cache(self) -> None:
-        self.mhc_phi_scaled_mlp = None
-        self.mhc_ones = None
         self._mhc_pre_op_phi.clear()
-
-    @torch.no_grad()
-    def _sync_phi_scaled(self) -> None:
-        phi = self.mhc_phi_fused_mlp
-        gamma = self.mhc_norm.weight.float() + 1.0
-        self.mhc_phi_scaled_mlp = (phi.float() * gamma.unsqueeze(-1)).contiguous()
-        self.mhc_ones = torch.ones(phi.shape[0], dtype=torch.bfloat16, device=phi.device)
-
-    def _phi_scaled(self, branch: str) -> torch.Tensor:
-        """Return the precomputed ``phi_fused * (mhc_norm.weight + 1)``."""
-
-        return getattr(self, f"mhc_phi_scaled_{branch}")
 
     def _try_mhc_pre_op(self, streams: torch.Tensor, branch: str) -> MHCFusedPre | None:
         """One-call fused mHC pre stage (``MAGI2_NPU_MHC_PRE=1``) or ``None``.
@@ -589,17 +562,6 @@ class Magi2TransformerLayer(nn.Module):
             partial(self.mhc_norm, modality_dispatcher=dispatcher),
             getattr(self, f"mhc_phi_fused_{branch}"),
         )
-
-    def _branch_logits_fused(
-        self,
-        x1: torch.Tensor,
-        x2: torch.Tensor,
-        branch: str,
-        eps: float,
-    ) -> tuple[MHCTensorTuple, torch.Tensor]:
-        """Logits from a fused add+RMSNorm plus the bf16 sum for the next stream."""
-
-        return self.mhc_handler.compute_logits_fused(x1, x2, self._phi_scaled(branch), eps, self.mhc_ones)
 
     def _branch_input(
         self,
@@ -657,16 +619,6 @@ class Magi2TransformerLayer(nn.Module):
         post, residual = self._post_residual(branch, logits, streams.dtype)
         return self.mhc_handler.hyper_connect(streams, output, post, residual)
 
-    def _connect_pair(
-        self,
-        streams: torch.Tensor,
-        output: torch.Tensor,
-        branch: str,
-        logits: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        post, residual = self._post_residual(branch, logits, streams.dtype)
-        return self.mhc_handler.hyper_connect_pair(streams, output, post, residual)
-
     # The layer forward is split into compile regions around the two eager
     # kernels: packed attention and the multi-head MoE.
 
@@ -691,19 +643,8 @@ class Magi2TransformerLayer(nn.Module):
         modality_dispatcher: ModalityDispatcher,
     ) -> tuple[torch.Tensor, MHCTensorTuple | MHCFusedPre, torch.Tensor]:
         attention_output = self.attention.output(attention, gates, modality_dispatcher)
-        if (
-            self._npu_add_rms_norm_cast
-            and streams.device.type == "npu"
-            and not torch.compiler.is_compiling()
-            and streams.dtype == torch.bfloat16
-            and self.mhc_ones is not None
-            and self.mhc_norm.num_modality == 1
-        ):
-            mixed, branch = self._connect_pair(streams, attention_output, "attn", attention_logits)
-            mlp_logits, streams = self._branch_logits_fused(mixed, branch, "mlp", self.mhc_norm.eps)
-        else:
-            streams = self._connect(streams, attention_output, "attn", attention_logits)
-            mlp_logits = self._branch_logits(streams, "mlp", modality_dispatcher)
+        streams = self._connect(streams, attention_output, "attn", attention_logits)
+        mlp_logits = self._branch_logits(streams, "mlp", modality_dispatcher)
         return streams, mlp_logits, self._branch_input(streams, "mlp", mlp_logits)
 
     def _dense_output(
@@ -754,17 +695,6 @@ class Magi2TransformerLayer(nn.Module):
         modality_dispatcher: ModalityDispatcher,
         cp_split_sizes: list[int] | torch.Tensor,
     ) -> torch.Tensor:
-        if (
-            self.mhc_norm.num_modality == 1
-            and self._npu_add_rms_norm_cast
-            and hidden_states.dtype == torch.bfloat16
-            and hidden_states.device.type == "npu"
-            and self.mhc_phi_fused_mlp.device == hidden_states.device
-            and self.mhc_norm.weight.device == hidden_states.device
-            and self.mhc_phi_scaled_mlp is None
-            and not torch.compiler.is_compiling()
-        ):
-            self._sync_phi_scaled()
         streams, attention_logits, q, k, v, gates = self._attention_input(hidden_states, rope, modality_dispatcher)
         attention = self.attention.attend(q, k, v, varlen_handler, cp_split_sizes)
         if not isinstance(self.mlp, Magi2MultiHeadMoELayer):

@@ -28,15 +28,11 @@ below. It does not expand the qualification scope of the separate
 
 ## Optional Ascend optimizations
 
-Settings are resolved once at pipeline construction. The seven boolean
-options in table order (excluding the chunk count) are `mhc_pre`, `sinkhorn`,
-`mhc_post`, `add_rms_norm_cast`, `rms_norm_bf16`, `overlap_check` and `ccu`.
-Set them in `custom_pipeline_args` or `additional_config` (in that order of
-precedence). The environment variables below are startup fallbacks.
-All ranks in a replica must agree. Use `--ulysses-overlap-chunks` for the
-chunk count instead of the former `MAGI2_ULYSSES_OVERLAP_CHUNKS` variable.
-CCU and overlap validation require at least two chunks and a Ulysses group
-with more than one rank.
+Settings are resolved once at pipeline construction. The five boolean
+options in table order are `mhc_pre`, `sinkhorn`, `mhc_post`, `rms_norm_bf16`
+and `ulysses_overlap`. Set them in `custom_pipeline_args` or `additional_config`
+(in that order of precedence). The environment variables below are startup
+fallbacks. All ranks in a replica must agree.
 
 All paths below default to off. Start with the resident BF16 eager profile
 above (TP1, DP1, CFG1, Ulysses SP4). Enable one path at a time and compare
@@ -47,16 +43,13 @@ latency and generated video quality against the same revision with flags off.
 | `MAGI2_NPU_MHC_PRE=1` | Fuse four-stream projection and gating for single-modality BF16 layers. The transposed projection cache is retained only after a successful PRE call. |
 | `MAGI2_NPU_MHC_SINKHORN=1` | Use the FP32 4×4 Sinkhorn operator with either PRE or ordinary gating. See the numerical checks below. |
 | `MAGI2_NPU_MHC_POST=1` | Fuse the four-stream residual mix independently of PRE and Sinkhorn. |
-| `MAGI2_NPU_ADD_RMS_NORM_CAST=1` | Fuse the single-modality BF16 MLP input when the runtime exposes the vendor operator. |
 | `MAGI2_NPU_RMS_NORM_BF16=1` | Use BF16 inputs for eligible BF16 RMSNorm outputs. The default uses FP32 inputs. |
-| `--ulysses-overlap-chunks 2` | Overlap two QKV exchanges with attention. Each Q/K/V head count must be divisible by twice the Ulysses group size. |
-| `MAGI2_ULYSSES_OVERLAP_CHECK=1` | With overlap enabled, also run ordinary attention on the first call per layout. A mismatch on any rank selects ordinary attention for that layout. Allow memory for both outputs. |
-| `MAGI2_EP_CCU_SCHED=1` | Request CCU scheduling for overlapped exchanges only when Ulysses spans the full world. Subgroups use their original communicator. |
+| `MAGI2_ULYSSES_OVERLAP=1` | Split attention into two head chunks, overlap QKV communication with computation, request CCU when supported and validate each layout on first use. |
 
-**Choosing a fusion path.** On eligible single-modality layers, add/RMSNorm
-takes precedence at the attention-to-MLP boundary. It bypasses attention
-POST and MLP PRE there. Leave add/RMSNorm off to maximize PRE and POST
-coverage. Benchmark both paths on the target workload.
+Leave `MAGI2_ULYSSES_OVERLAP` unset or set it to `0` for ordinary unchunked
+attention. Enabling it requires a Ulysses degree greater than one. Each Q/K/V
+head count must be divisible by twice the Ulysses group size. Unsupported
+layouts use ordinary attention. Allow memory for both outputs on first use.
 
 **Sinkhorn accuracy trade-off.** Leave `MAGI2_NPU_MHC_SINKHORN` unset or
 set it to `0` to use eager normalization with the configured epsilon.
@@ -89,16 +82,19 @@ off if you require eager normalization.
 **Overlap validation.** The first check for each Ulysses group and layout
 starts a 60-second Python watchdog before the overlapped exchange. It covers
 the reference computation, group vote and cache update. A mismatch on any
-rank selects ordinary attention across the group. A partial exchange retires the worker
-without a recovery collective, including when validation is disabled or a
-layout has already passed. This also applies with Sinkhorn disabled.
-Restart the replica after a worker failure. The watchdog needs the Python
-GIL to run, so keep backend timeouts enabled. Validated layouts and runs
-with `MAGI2_ULYSSES_OVERLAP_CHECK` unset incur no validation vote or per-call watchdog on success.
+rank selects ordinary attention for that layout across the group. Validated
+layouts skip the reference, validation vote and watchdog on subsequent calls.
+A partial exchange retires the worker without a recovery collective, even
+after validation and with Sinkhorn disabled. Restart the replica after a
+worker failure. The watchdog needs the Python GIL to run, so keep backend
+timeouts enabled.
 
-If any rank cannot prepare CCU options, the group uses ordinary communication.
-If communicator creation fails, restart the replica after resolving the
-HCCL error or disabling CCU. The optional paths above are scoped to this
+Overlap automatically requests CCU when Ulysses spans the full world.
+Subgroups and graph capture use the original communicator. If any rank
+cannot prepare CCU options, the group keeps the original communicator and
+still overlaps the two chunks. If communicator creation fails, resolve the
+HCCL error or turn off overlap before restarting the replica.
+The optional paths above are scoped to this
 resident profile. DP4 and DP2/SP2 AllGather offload are tested with flags off.
 
 ## References

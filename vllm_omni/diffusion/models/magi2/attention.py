@@ -36,7 +36,6 @@ _OVERLAP_CHECK_TIMEOUT_S = 60.0
 _OVERLAP_VALIDATED: set = set()
 _OVERLAP_BAD_LAYOUTS: set = set()
 
-_CCU_SCHED_ENV = "MAGI2_EP_CCU_SCHED"
 _CCU_GROUPS: dict[dist.ProcessGroup, dist.ProcessGroup] = {}
 _CCU_SUBGROUP_WARNED = False
 
@@ -63,8 +62,7 @@ def _ccu_alltoall_group(group: Magi2ParallelGroup, device: torch.device) -> dist
     if set(ranks) != set(range(world)):
         if not _CCU_SUBGROUP_WARNED:
             logger.warning(
-                "%s ignored: group ranks %s are not the full world of %d (needs TP=1, DP=1, CFG=1).",
-                _CCU_SCHED_ENV,
+                "MAGI-2 overlap uses the original communicator for subgroup %s (world size %d).",
                 ranks,
                 world,
             )
@@ -261,7 +259,6 @@ def _ulysses_packed_attention_overlap(
     sink: torch.Tensor | None,
     group: Magi2ParallelGroup,
     chunks: int,
-    ccu: bool = False,
 ) -> torch.Tensor:
     """Chunked QKV pre exchange overlapped with attention; single post at the end.
 
@@ -283,7 +280,7 @@ def _ulysses_packed_attention_overlap(
     compute = torch.npu.current_stream(device)
     side = _get_side_stream(device)
     side.wait_stream(compute)
-    comm_group = _ccu_alltoall_group(group, device) if ccu else group.group
+    comm_group = _ccu_alltoall_group(group, device)
 
     outs = [torch.empty((s_total, fused_hc, head_dim), dtype=q.dtype, device=device) for _ in range(chunks)]
     works: list = []
@@ -345,7 +342,7 @@ def ulysses_packed_attention_with_sink(
     if isinstance(split_sizes, torch.Tensor):
         split_sizes = [int(v) for v in split_sizes.detach().cpu().tolist()]
 
-    chunks = options.chunks
+    chunks = 2 if options.ulysses_overlap else 1
     layout = _overlap_layout(q, k, v, split_sizes, group, chunks, sink=sink)
 
     def plain() -> torch.Tensor:
@@ -356,10 +353,10 @@ def ulysses_packed_attention_with_sink(
 
     def overlap() -> torch.Tensor:
         return _ulysses_packed_attention_overlap(
-            q, k, v, varlen, split_sizes, softcap=softcap, sink=sink, group=group, chunks=chunks, ccu=options.ccu
+            q, k, v, varlen, split_sizes, softcap=softcap, sink=sink, group=group, chunks=chunks
         )
 
-    if not options.overlap_check or layout in _OVERLAP_VALIDATED:
+    if layout in _OVERLAP_VALIDATED:
         try:
             return overlap()
         except Exception as exc:

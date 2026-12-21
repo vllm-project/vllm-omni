@@ -52,11 +52,8 @@ class Magi2NpuOptions:
     mhc_pre: bool = False
     mhc_post: bool = False
     sinkhorn: bool = False
-    add_rms_norm_cast: bool = False
     rms_norm_bf16: bool = False
-    overlap_check: bool = False
-    ccu: bool = False
-    chunks: int = 0
+    ulysses_overlap: bool = False
 
 
 @dataclass(frozen=True)

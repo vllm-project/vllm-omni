@@ -39,16 +39,12 @@ def test_sinkhorn_epsilon_gate(epsilon, expected):
     assert sinkhorn_epsilon_supported(epsilon) is expected
 
 
-def test_disabled_mhc_does_not_allocate_buffers_or_projections(monkeypatch):
-    monkeypatch.delenv("MAGI2_NPU_MHC_PRE", raising=False)
-    monkeypatch.delenv("MAGI2_NPU_ADD_RMS_NORM_CAST", raising=False)
+def test_disabled_pre_does_not_prepare_projections(monkeypatch):
     with torch.device("meta"):
         layer = Magi2TransformerLayer.__new__(Magi2TransformerLayer)
         torch.nn.Module.__init__(layer)
         layer.config = Magi2PreviewConfig(hidden_size=16)
         layer._init_mhc(num_modality=1)
-    assert layer.mhc_ones is None
-    assert layer.mhc_phi_scaled_mlp is None
     attempted = Mock(side_effect=AssertionError("PRE disabled"))
     monkeypatch.setattr(layer.mhc_handler, "try_pre_op", attempted, raising=False)
     for branch in ("attn", "mlp"):
@@ -107,7 +103,7 @@ def test_overlap_reference_failure_retries(monkeypatch, mismatch):
 
     def run():
         return attention.ulysses_packed_attention_with_sink(
-            q, q, q, None, [1], group=group, options=Magi2NpuOptions(overlap_check=True, chunks=2)
+            q, q, q, None, [1], group=group, options=Magi2NpuOptions(ulysses_overlap=True)
         )
 
     with pytest.raises(torch.OutOfMemoryError):
@@ -151,7 +147,7 @@ def _overlap_failure_worker(rank, rendezvous, failure):
     attention._overlap_mismatch_agreed = agree
     dist.barrier()
     result = attention.ulysses_packed_attention_with_sink(
-        output, output, output, None, [1, 1], group=group, options=Magi2NpuOptions(overlap_check=True, chunks=2)
+        output, output, output, None, [1, 1], group=group, options=Magi2NpuOptions(ulysses_overlap=True)
     )
     assert failure == "mismatch"
     assert torch.equal(result, output + rank)
@@ -371,35 +367,68 @@ def test_sampler_output_failure_retires_distributed_worker(failure):
     assert vote.call_count == proxy.process_output.call_count == int(failure == "unpacking")
 
 
-def _settings(chunks=2, **flags):
+def _settings(ulysses_degree=2, **flags):
     return SimpleNamespace(
         custom_pipeline_args=flags,
         additional_config={},
-        parallel_config=SimpleNamespace(ulysses_overlap_chunks=chunks, ulysses_degree=2),
+        parallel_config=SimpleNamespace(ulysses_degree=ulysses_degree),
     )
 
 
 def test_npu_settings_are_fixed_at_startup(monkeypatch):
     group = Magi2ParallelGroup(None, 1, 0)
+    monkeypatch.setenv("MAGI2_NPU_RMS_NORM_BF16", "1")
     monkeypatch.setenv("MAGI2_NPU_MHC_PRE", "1")
     monkeypatch.setenv("MAGI2_NPU_MHC_SINKHORN", "0")
-    opts = _npu_options(_settings(ccu=True, overlap_check=True, mhc_post=True), group, "cpu")
+    monkeypatch.setenv("MAGI2_ULYSSES_OVERLAP", "1")
+    opts = _npu_options(_settings(mhc_post=True), group, "cpu")
+    monkeypatch.setenv("MAGI2_ULYSSES_OVERLAP", "0")
     monkeypatch.setenv("MAGI2_NPU_MHC_PRE", "0")
-    assert opts.mhc_pre and opts.mhc_post and opts.ccu and opts.overlap_check and opts.chunks == 2
-    assert not opts.sinkhorn
+    assert opts.mhc_pre and opts.mhc_post and opts.ulysses_overlap
+    assert opts.rms_norm_bf16 and not opts.sinkhorn
     with pytest.raises(ValueError, match="sinkhorn"):
         _npu_options(_settings(sinkhorn="bad"), group, "cpu")
-    for flag in ("ccu", "overlap_check"):
-        with pytest.raises(ValueError, match="ulysses_overlap_chunks"):
-            _npu_options(_settings(0, **{flag: True}), group, "cpu")
+    with pytest.raises(ValueError, match="ulysses_overlap"):
+        _npu_options(_settings(ulysses_overlap="2"), group, "cpu")
+    with pytest.raises(ValueError, match="ulysses_degree"):
+        _npu_options(_settings(ulysses_degree=1, ulysses_overlap=True), group, "cpu")
 
 
-def _partial_worker(rank, rendezvous, checked, submitted, second_sent):
+@pytest.mark.parametrize("value", [None, "0", "1"])
+def test_overlap_flag_selects_two_chunks_and_validates_once(monkeypatch, value):
+    if value is None:
+        monkeypatch.delenv("MAGI2_ULYSSES_OVERLAP", raising=False)
+    else:
+        monkeypatch.setenv("MAGI2_ULYSSES_OVERLAP", value)
+    group = Magi2ParallelGroup(None, 1, 0)
+    opts = _npu_options(_settings(), group, "cpu")
+    q = torch.ones(1, 4, 2)
+    plain = Mock(return_value=q)
+    overlap = Mock(return_value=q)
+    layout = Mock(side_effect=lambda q, k, v, sizes, group, chunks, **kw: "layout" if chunks > 1 else None)
+    monkeypatch.setattr(attention, "_overlap_layout", layout)
+    monkeypatch.setattr(attention, "_OVERLAP_VALIDATED", set())
+    monkeypatch.setattr(attention, "_OVERLAP_BAD_LAYOUTS", set())
+    monkeypatch.setattr(attention, "_ulysses_packed_attention_plain", plain)
+    monkeypatch.setattr(attention, "_ulysses_packed_attention_overlap", overlap)
+    for _ in range(2):
+        attention.ulysses_packed_attention_with_sink(q, q, q, None, [1], group=group, options=opts)
+    enabled = value == "1"
+    assert layout.call_args.args[5] == (2 if enabled else 1)
+    assert plain.call_count == (1 if enabled else 2)
+    assert overlap.call_count == (2 if enabled else 0)
+    if enabled:
+        assert overlap.call_args.kwargs["chunks"] == 2
+
+
+def _partial_worker(rank, rendezvous, cached, submitted, second_sent):
     dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2, timeout=timedelta(seconds=10))
     group = Magi2ParallelGroup(dist.group.WORLD, 2, rank)
     with pytest.raises(ValueError, match="agree"):
         _npu_options(_settings(sinkhorn=bool(rank)), group, "cpu")
-    opts = _npu_options(_settings(overlap_check=checked, sinkhorn=False), group, "cpu")
+    with pytest.raises(ValueError, match="agree"):
+        _npu_options(_settings(ulysses_overlap=bool(rank)), group, "cpu")
+    opts = _npu_options(_settings(ulysses_overlap=True, sinkhorn=False), group, "cpu")
     q = torch.ones(1, 4, 2)
     cat = torch.cat
     exchange = dist.all_to_all_single
@@ -419,7 +448,8 @@ def _partial_worker(rank, rendezvous, checked, submitted, second_sent):
 
     with (
         patch.object(attention, "_overlap_layout", return_value="layout"),
-        patch.object(attention, "_OVERLAP_VALIDATED", {"layout"} if checked else set()),
+        patch.object(attention, "_OVERLAP_VALIDATED", {"layout"} if cached else set()),
+        patch.object(attention, "_ccu_alltoall_group", return_value=group.group) as ccu_group,
         patch.object(attention, "_get_side_stream", return_value=Mock()),
         patch.object(torch, "npu", SimpleNamespace(current_stream=Mock(), stream=lambda _: nullcontext()), create=True),
         patch.object(torch.Tensor, "record_stream", lambda *_: None),
@@ -431,17 +461,18 @@ def _partial_worker(rank, rendezvous, checked, submitted, second_sent):
             attention.ulysses_packed_attention_with_sink(q, q, q, None, [1, 1], group=group, options=opts)
         finally:
             dist.destroy_process_group()
+            ccu_group.assert_called_once_with(group, q.device)
     raise AssertionError("partial exchange must retire the worker")
 
 
 @pytest.mark.skipif(not dist.is_available() or not dist.is_gloo_available(), reason="requires Gloo")
-@pytest.mark.parametrize("checked", [False, True])
-def test_partial_exchange_terminates_without_sinkhorn(tmp_path, checked):
+@pytest.mark.parametrize("cached", [False, True])
+def test_partial_exchange_terminates_without_sinkhorn(tmp_path, cached):
     ctx = mp.get_context("spawn")
     submitted = ctx.Array("i", 2)
     second_sent = ctx.Event()
     workers = [
-        ctx.Process(target=_partial_worker, args=(r, (tmp_path / "partial").as_uri(), checked, submitted, second_sent))
+        ctx.Process(target=_partial_worker, args=(r, (tmp_path / "partial").as_uri(), cached, submitted, second_sent))
         for r in range(2)
     ]
     for w in workers:
@@ -459,14 +490,15 @@ def test_partial_exchange_terminates_without_sinkhorn(tmp_path, checked):
                 w.join()
 
 
-@pytest.mark.parametrize("enabled", [True, False])
-def test_add_norm_selects_competing_mlp_path(enabled):
+def test_mlp_input_passes_attention_post_result_to_mlp_pre():
     layer = Mock()
-    layer._npu_add_rms_norm_cast = enabled
-    layer.mhc_norm.num_modality = 1
-    streams = SimpleNamespace(device=SimpleNamespace(type="npu"), dtype=torch.bfloat16)
-    layer._connect_pair.return_value = (Mock(), Mock())
-    layer._branch_logits_fused.return_value = (Mock(), Mock())
-    Magi2TransformerLayer._mlp_input(layer, streams, Mock(), Mock(), Mock(), Mock())
-    assert layer._connect_pair.call_count == layer._branch_logits_fused.call_count == int(enabled)
-    assert layer._connect.call_count == layer._branch_logits.call_count == int(not enabled)
+    streams, attention, gates, logits, dispatcher = (Mock() for _ in range(5))
+    output = layer.attention.output.return_value
+    connected = layer._connect.return_value
+    mlp_logits = layer._branch_logits.return_value
+    result = Magi2TransformerLayer._mlp_input(layer, streams, attention, gates, logits, dispatcher)
+    layer.attention.output.assert_called_once_with(attention, gates, dispatcher)
+    layer._connect.assert_called_once_with(streams, output, "attn", logits)
+    layer._branch_logits.assert_called_once_with(connected, "mlp", dispatcher)
+    layer._branch_input.assert_called_once_with(connected, "mlp", mlp_logits)
+    assert result == (connected, mlp_logits, layer._branch_input.return_value)

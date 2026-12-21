@@ -177,20 +177,15 @@ def _npu_options(config: OmniDiffusionConfig, group: Magi2ParallelGroup, device:
             return 1
         return -1
 
-    chunks = config.parallel_config.ulysses_overlap_chunks
     flags = {
         "mhc_pre": flag("mhc_pre", "MAGI2_NPU_MHC_PRE"),
         "mhc_post": flag("mhc_post", "MAGI2_NPU_MHC_POST"),
         "sinkhorn": flag("sinkhorn", "MAGI2_NPU_MHC_SINKHORN"),
-        "add_rms_norm_cast": flag("add_rms_norm_cast", "MAGI2_NPU_ADD_RMS_NORM_CAST"),
         "rms_norm_bf16": flag("rms_norm_bf16", "MAGI2_NPU_RMS_NORM_BF16"),
-        "overlap_check": flag("overlap_check", "MAGI2_ULYSSES_OVERLAP_CHECK"),
-        "ccu": flag("ccu", "MAGI2_EP_CCU_SCHED"),
+        "ulysses_overlap": flag("ulysses_overlap", "MAGI2_ULYSSES_OVERLAP"),
     }
-    if type(chunks) is not int or not 0 <= chunks <= 2**31 - 1:
-        chunks = -1
     if group.world_size > 1:
-        local = torch.tensor([chunks, *flags.values()], dtype=torch.int32, device=device)
+        local = torch.tensor(list(flags.values()), dtype=torch.int32, device=device)
         gathered = [torch.empty_like(local) for _ in range(group.world_size)]
         dist.all_gather(gathered, local, group=group.group)
         if not torch.stack(gathered).eq(local).all().item():
@@ -198,13 +193,9 @@ def _npu_options(config: OmniDiffusionConfig, group: Magi2ParallelGroup, device:
     for key, value in flags.items():
         if value < 0:
             raise ValueError(f"Invalid MAGI-2 boolean setting: {key}")
-    if chunks < 0:
-        raise ValueError("ulysses_overlap_chunks must be a nonnegative integer")
-    if chunks > 1 and config.parallel_config.ulysses_degree < 2:
+    if flags["ulysses_overlap"] and config.parallel_config.ulysses_degree < 2:
         raise ValueError("MAGI-2 overlap requires ulysses_degree > 1")
-    if chunks < 2 and (flags["overlap_check"] or flags["ccu"]):
-        raise ValueError("MAGI-2 overlap_check and ccu require ulysses_overlap_chunks > 1")
-    return Magi2NpuOptions(chunks=chunks, **{key: bool(value) for key, value in flags.items()})
+    return Magi2NpuOptions(**{key: bool(value) for key, value in flags.items()})
 
 
 def _env_flag(value: object, *, default: bool = False) -> bool:

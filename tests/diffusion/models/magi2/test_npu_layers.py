@@ -69,8 +69,10 @@ def test_npu_rmsnorm_cpu_inputs_match_native():
         pytest.param((2, 0, 3), 2, None, id="multimodal-empty-group"),
     ],
 )
-def test_real_npu_rmsnorm_matches_native(mocker, npu_runtime, group_sizes, heads, out_dtype):
+@pytest.mark.parametrize("use_bf16", [False, True])
+def test_real_npu_rmsnorm_matches_native(mocker, npu_runtime, group_sizes, heads, out_dtype, use_bf16):
     reference, adapter = _norm_pair(num_modality=len(group_sizes), out_dtype=out_dtype)
+    adapter.use_bf16_input = use_bf16
     shape = (sum(group_sizes), 64) if heads is None else (sum(group_sizes), heads, 64)
     x = torch.randn(shape, generator=torch.Generator().manual_seed(11)).to(torch.bfloat16)
     modalities = torch.cat([torch.full((size,), index, dtype=torch.int64) for index, size in enumerate(group_sizes)])
@@ -87,7 +89,8 @@ def test_real_npu_rmsnorm_matches_native(mocker, npu_runtime, group_sizes, heads
     weights = reference.weight.view(len(group_sizes), 64) + 1.0
     nonempty = [index for index, size in enumerate(group_sizes) if size]
     for call, index in zip(provider.call_args_list, nonempty, strict=True):
-        assert call.args[0].dtype == torch.float32
+        expected_dtype = torch.bfloat16 if use_bf16 and out_dtype != torch.float32 else torch.float32
+        assert call.args[0].dtype == expected_dtype
         assert call.args[0].shape[0] == group_sizes[index]
         assert call.kwargs["epsilon"] == 1e-5
         assert call.kwargs["gamma"].dtype == torch.float32
@@ -101,13 +104,8 @@ def test_real_npu_rmsnorm_matches_native(mocker, npu_runtime, group_sizes, heads
 
 @hardware_test(res={"npu": "A5"}, num_cards=1)
 @pytest.mark.skipif(not current_omni_platform.is_npu(), reason="requires NPU")
-def test_real_npu_rmsnorm_bf16_input_flag_parity(mocker, npu_runtime, monkeypatch):
-    """``MAGI2_NPU_RMS_NORM_BF16`` must gate the vendor-kernel input dtype.
-
-    Flag off (default): the vendor op receives the fp32 input and the output
-    matches the native eager pipeline. Flag on: the bf16 input path must be
-    bit-exact against the fp32 path on supported CANN builds.
-    """
+def test_real_npu_rmsnorm_bf16_input_flag_parity(mocker, npu_runtime):
+    """Compare BF16 and FP32 inputs on the tested NPU runtime."""
     reference, adapter = _norm_pair(dim=64)
     x = torch.randn(17, 64, generator=torch.Generator().manual_seed(5)).to(torch.bfloat16)
     adapter = adapter.to("npu")
@@ -256,30 +254,6 @@ def test_real_npu_mhc_post_residual_split_matches_native(monkeypatch, mocker, np
 
     torch.testing.assert_close(actual[0], reference[0], rtol=0, atol=0)
     torch.testing.assert_close(actual[1], reference[1], rtol=2e-3, atol=1e-4)
-
-
-@hardware_test(res={"npu": "A5"}, num_cards=1)
-@pytest.mark.skipif(not current_omni_platform.is_npu(), reason="requires NPU")
-@pytest.mark.parametrize("enabled, available", [(False, True), (True, False)])
-def test_add_rms_norm_cast_falls_back_to_native_without_capability_or_flag(
-    monkeypatch, mocker, npu_runtime, enabled, available
-):
-    tokens, streams, hidden = 5, 4, 32
-    rng = torch.Generator().manual_seed(11)
-    x1 = torch.randn(tokens, streams, hidden, generator=rng).to("npu", torch.bfloat16)
-    x2 = torch.randn(tokens, streams, hidden, generator=rng).to("npu", torch.bfloat16)
-    phi = torch.randn(streams * hidden, streams * (streams + 2), generator=rng).to("npu")
-    ones = torch.ones(streams * hidden, dtype=torch.bfloat16, device="npu")
-    handler = npu_mhc.MHCHandler(streams, hidden)
-    native = npu_mhc.NativeMHCHandler(streams, hidden)
-    handler.options = Magi2NpuOptions(add_rms_norm_cast=enabled)
-    monkeypatch.setattr(npu_mhc, "HAS_ADD_RMS_NORM_CAST", available)
-    vendor = mocker.patch.object(npu_runtime, "npu_add_rms_norm_cast", create=True)
-    with torch.inference_mode():
-        reference = native.compute_logits_fused(x1, x2, phi, 1e-5, ones)
-        actual = handler.compute_logits_fused(x1, x2, phi, 1e-5, ones)
-    vendor.assert_not_called()
-    torch.testing.assert_close(actual, reference, rtol=0, atol=0)
 
 
 @hardware_test(res={"npu": "A5"}, num_cards=1)
