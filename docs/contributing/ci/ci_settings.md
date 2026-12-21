@@ -74,7 +74,10 @@ ci-npu 0123456789abcdef0123456789abcdef01234567 ready-platforms-test | ready-npu
 
 The declaration starts with `ci-cuda` or `ci-npu` without a slash. Add the `ready`
 label or post the corresponding `/ci-cuda` or `/ci-npu` command after posting it.
-For NPU, adding `npu-test` when `ready` is already present also uses the declaration.
+When the PR has `ready`, adding a hardware label (`cuda-test`, `npu-test`,
+`amd-test`, or `intel-test`) can also start a Ready build. Each CUDA or NPU
+pipeline that Buildkite starts uses its own declaration, even when a different
+hardware label triggered the build.
 Each uploader uses the latest declaration for its own platform and the build's
 head SHA from a GitHub owner, member, or collaborator. Job selectors are restricted
 to the platform's Ready YAML, including selectors with the optional `ready/`

@@ -1378,8 +1378,11 @@ def main() -> int:
             platform = _get_bootstrap_platform(path)
             label = payload.get("label", {}).get("name")
             labels = {entry["name"] for entry in payload.get("pull_request", {}).get("labels", [])}
-            ready_trigger = label == "ready" or (platform == "npu" and label == "npu-test" and "ready" in labels)
+            ready_trigger = label == "ready" or (
+                "ready" in labels and label in {"cuda-test", "npu-test", "amd-test", "intel-test"}
+            )
             selector = _declared_ready_jobs(platform, payload) if ready_trigger else None
+            _log(f"{platform} label={label!r}, ready_trigger={ready_trigger}, matched={selector is not None}")
             if selector is None:
                 rendered = _render_pipeline(path, force_all=args.all, e2e_only=args.e2e)
             else:

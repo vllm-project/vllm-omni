@@ -527,11 +527,15 @@ def test_comment_tier_rejects_unsupported(monkeypatch, capsys, bootstrap, body):
 
 
 @pytest.mark.parametrize("bootstrap", [CUDA_BOOTSTRAP_STEPS, NPU_BOOTSTRAP_STEPS])
-def test_label_event_uses_regular_bootstrap(monkeypatch, bootstrap):
+@pytest.mark.parametrize(
+    ("label", "labels"),
+    [("npu-test", ["npu-test"]), ("nightly-test", ["ready", "nightly-test"]), ("docs", ["ready", "docs"])],
+)
+def test_label_event_uses_regular_bootstrap(monkeypatch, bootstrap, label, labels):
     monkeypatch.setenv("BUILDKITE_GITHUB_EVENT", "pull_request")
     monkeypatch.setenv("BUILDKITE_GITHUB_ACTION", "labeled")
-    monkeypatch.setenv("BUILDKITE_PULL_REQUEST_LABELS", "ready")
-    monkeypatch.setattr(upload_pipeline, "_github_webhook_payload", lambda: {"label": {"name": "npu-test"}})
+    payload = {"label": {"name": label}, "pull_request": {"labels": [{"name": name} for name in labels]}}
+    monkeypatch.setattr(upload_pipeline, "_github_webhook_payload", lambda: payload)
     monkeypatch.setattr(sys, "argv", ["upload_pipeline.py", "--upload", str(bootstrap)])
     uploads: list[str] = []
 
@@ -553,7 +557,7 @@ def test_label_event_uses_regular_bootstrap(monkeypatch, bootstrap):
         for bootstrap, triggers, cases in [
             (
                 CUDA_BOOTSTRAP_STEPS,
-                ["ready-label", "/ci-cuda", "/ci-cuda merge-test", "/ci-cuda Simple Test"],
+                ["ready", "npu-test", "cuda-test", "/ci-cuda", "/ci-cuda merge-test", "/ci-cuda Simple Test"],
                 [
                     ("selected", "Simple Test | ready/Diffusion · Cache Test"),
                     ("old-head", "Simple Test"),
@@ -565,7 +569,7 @@ def test_label_event_uses_regular_bootstrap(monkeypatch, bootstrap):
             ),
             (
                 NPU_BOOTSTRAP_STEPS,
-                ["ready-label", "npu-label", "/ci-npu", "/ci-npu nightly", "/ci-npu ready-platforms-test"],
+                ["ready", "npu-test", "cuda-test", "/ci-npu", "/ci-npu nightly", "/ci-npu ready-platforms-test"],
                 [
                     ("selected", "ready-platforms-test | ready/ready-npu-ipc-weight-sharing"),
                     ("old-head", "ready-platforms-test"),
@@ -583,31 +587,24 @@ def test_ready_label_uses_job_declaration_for_build_head(monkeypatch, bootstrap,
     old_head = "b" * 40
     platform = bootstrap.parent.name
     other_platform = "npu" if platform == "cuda" else "cuda"
-    label_event = trigger.endswith("-label")
+    label_event = not trigger.startswith("/")
     monkeypatch.setenv("BUILDKITE_GITHUB_EVENT", "pull_request" if label_event else "issue_comment")
     monkeypatch.setenv("BUILDKITE_GITHUB_ACTION", "labeled" if label_event else "created")
     monkeypatch.setenv("BUILDKITE_PULL_REQUEST", "123")
     monkeypatch.setenv("BUILDKITE_COMMIT", head)
     monkeypatch.setattr(sys, "argv", ["upload_pipeline.py", "--upload", str(bootstrap)])
-    monkeypatch.setattr(
-        upload_pipeline,
-        "_github_webhook_payload",
-        lambda: {
-            "repository": {"full_name": "vllm-project/vllm-omni"},
-            **(
-                {
-                    "label": {"name": "ready" if trigger == "ready-label" else "npu-test"},
-                    "pull_request": {
-                        "number": 123,
-                        "head": {"sha": head},
-                        "labels": [{"name": "ready"}] + ([{"name": "npu-test"}] if platform == "npu" else []),
-                    },
-                }
-                if label_event
-                else {"action": "created", "issue": {"number": 123}, "comment": {"body": trigger}}
-            ),
-        },
-    )
+    payload: dict[str, object] = {"repository": {"full_name": "vllm-project/vllm-omni"}}
+    if label_event:
+        labels = ["ready"] if trigger == "ready" else ["ready", "npu-test", "cuda-test"]
+        payload["label"] = {"name": trigger}
+        payload["pull_request"] = {
+            "number": 123,
+            "head": {"sha": head},
+            "labels": [{"name": name} for name in labels],
+        }
+    else:
+        payload.update(action="created", issue={"number": 123}, comment={"body": trigger})
+    monkeypatch.setattr(upload_pipeline, "_github_webhook_payload", lambda: payload)
     selected_head = old_head if mode == "old-head" else head
     comments = [
         {"author_association": "OWNER", "body": f"ci-{platform} {selected_head} earlier-selection"},
@@ -637,6 +634,7 @@ def test_ready_label_uses_job_declaration_for_build_head(monkeypatch, bootstrap,
     assert upload_pipeline.main() == (1 if mode == "invalid-job" else 0)
     if mode == "selected":
         (upload,) = uploads
+        assert upload != "regular bootstrap"
         steps = yaml.safe_load(upload)["steps"]
         expected = (
             ["image-build", "Simple Test", "Diffusion · Cache Test"]
