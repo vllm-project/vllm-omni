@@ -1631,3 +1631,32 @@ def test_spatial_probe_cache_scope_and_fallback(monkeypatch) -> None:
     assert token() is None
     assert check(x) is False
     assert len(seen) == 7
+
+
+@pytest.mark.skipif(DEVICE != "cuda" or not torch.backends.cudnn.is_available(), reason="CUDA cuDNN probe cache")
+@torch.no_grad()
+def test_spatial_probe_shared_accept_rechecks_memory(monkeypatch) -> None:
+    """A shared positive verdict must not bypass a fresh layer's memory guard."""
+    from unittest.mock import Mock
+
+    monkeypatch.setattr(torch.backends.cudnn, "benchmark", False)
+    compare = Mock(return_value=True)
+    monkeypatch.setattr(fp, "_equal_on_random_operands", compare)
+    cfg = fp.FastPathConfig()
+    x = torch.randn(1, 32, 2, 8, 12, device=DEVICE, dtype=torch.float16)
+    first, second = (WanCausalConv3d(32, 32, 3, padding=1).to(x) for _ in range(2))
+    for conv in (first, second):
+        setattr(conv, fp.CFG_ATTR, cfg)
+
+    key = fp._conv_verdict_key(first, x, 0)
+    assert fp._time_assembly_allowed(first, x, None, None, {}, key)
+    verdicts = {}
+    key = fp._conv_verdict_key(second, x, 0)
+    monkeypatch.setattr(fp, "_probe_fits", lambda *args: False)
+    assert not fp._time_assembly_allowed(second, x, None, None, verdicts, key)
+    assert not verdicts
+
+    monkeypatch.setattr(fp, "_probe_fits", lambda *args: True)
+    assert fp._time_assembly_allowed(second, x, None, None, verdicts, key)
+    assert verdicts[key] is True
+    compare.assert_called_once()
