@@ -586,7 +586,7 @@ def _reference_kinds(
     order: object, images: int, videos: int, audios: int, *, drop_audio: bool = False
 ) -> tuple[str, ...]:
     kinds = ("image",) * images + ("video",) * videos + ("audio",) * audios
-    if not order:
+    if order is None:
         return kinds
     if isinstance(order, Sequence) and not isinstance(order, (str, bytes)):
         named = tuple(kind for kind in order if not (drop_audio and kind == "audio"))
@@ -602,7 +602,7 @@ def reference_order(media: MiniMaxH3EncoderMediaInput) -> list[tuple[str, int]]:
     audios = 0 if media.audio_mode == "lock_source" else len(media.audios)
     counts = dict.fromkeys(("image", "video", "audio"), 0)
     order = []
-    for kind in _reference_kinds(media.reference_order, len(media.images), len(media.videos), audios):
+    for kind in _reference_kinds(media.reference_order or None, len(media.images), len(media.videos), audios):
         order.append((kind, counts[kind]))
         counts[kind] += 1
     return order

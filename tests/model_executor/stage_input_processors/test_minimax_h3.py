@@ -337,7 +337,7 @@ def test_prepare_ref2va_packs_references_in_request_order(monkeypatch, audio_mod
     assert [tuple(image[0, 0].tolist()) for image in media.images] == [(255, 0, 0), (0, 128, 0)]
 
 
-@pytest.mark.parametrize("order", [["video"], "videoimage", ["video", 1], ["image", "video", "video"]])
+@pytest.mark.parametrize("order", [["video"], "videoimage", ["video", 1], ["image", "video", "video"], [], False, ""])
 def test_prepare_ref2va_rejects_a_reference_order_that_does_not_match(monkeypatch, order):
     _mock_ref2va_video_with_audio(monkeypatch, duration_seconds=8.0)
     multi_modal_data = {
