@@ -523,10 +523,12 @@ async def test_response_done_drops_the_bound_frame() -> None:
     assert "resp_A" not in state["frames_by_response"]
 
 
-def test_backend_ping_interval_is_disabled_only_for_aura() -> None:
-    assert server._backend_ping_interval("aura-ptt") is None
-    assert server._backend_ping_interval("qwen3-turn") == 20.0
-    assert server._backend_ping_interval("minicpm-native") == 20.0
+def test_tool_followup_state_is_omitted_without_tools() -> None:
+    assert server._tool_followup_state(None) is None
+    state = server._tool_followup_state(_Tools())
+    assert state is not None
+    assert state["client_commit_ack_ids"] == []
+    assert state["admitted_frames"] == []
 
 
 @pytest.mark.asyncio
@@ -739,6 +741,129 @@ async def test_unrelated_commit_aborted_does_not_retire_a_pending_client_commit(
         backend.push({"type": "input_audio_buffer.committed"})
         backend.push({"type": "response.created", "response_id": "resp_obs"})
         backend.push(_call_event("call_obs", "resp_obs"))
+        await _settle()
+    finally:
+        pump.cancel()
+        await asyncio.gather(pump, return_exceptions=True)
+    assert seen == ["frame-a"]
+    assert state["frames_by_response"]["resp_obs"] == "frame-a"
+
+
+class _FeedClient:
+    def __init__(self, events: list[dict]) -> None:
+        self._messages = [{"type": "websocket.receive", "text": json.dumps(event)} for event in events]
+        self._index = 0
+
+    async def receive(self) -> dict:
+        if self._index >= len(self._messages):
+            return {"type": "websocket.disconnect"}
+        message = self._messages[self._index]
+        self._index += 1
+        return message
+
+
+class _SinkBackend:
+    def __init__(self) -> None:
+        self.sent: list[str] = []
+
+    async def send(self, message: str) -> None:
+        self.sent.append(message)
+
+    async def close(self) -> None:
+        return
+
+
+@pytest.mark.asyncio
+async def test_disabled_tools_do_not_queue_repeated_camera_commits() -> None:
+    events: list[dict] = []
+    for index in range(5):
+        events.append({"type": "input_audio_buffer.append", "video_frames": [f"jpeg-{index}"]})
+        events.append({"type": "input_audio_buffer.commit", "event_id": f"c{index}"})
+    backend = _SinkBackend()
+    await server._pump_client_to_backend(_FeedClient(events), backend, None, None)
+    commits = [json.loads(message) for message in backend.sent if "commit" in message]
+    assert len(commits) == 5
+    backend_events = _QueueBackend()
+    pump = asyncio.create_task(server._pump_backend_to_client(_NullClient(), backend_events, None, None))
+    try:
+        for index in range(8):
+            backend_events.push({"type": "input_audio_buffer.committed", "item_id": f"item-{index}"})
+            backend_events.push({"type": "response.created", "response_id": f"resp-{index}"})
+        await _settle()
+    finally:
+        pump.cancel()
+        await asyncio.gather(pump, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_no_response_commit_does_not_bind_its_frame_to_the_next_turn() -> None:
+    seen: list[str] = []
+
+    class _FrameTools(_Tools):
+        uses_latest_frame = True
+
+        async def run(self, name: str, arguments: str, frame_b64: str = "") -> str:
+            seen.append(frame_b64)
+            return await super().run(name, arguments)
+
+    backend = _QueueBackend()
+    state = _proxy_state()
+    pump = asyncio.create_task(server._pump_backend_to_client(_NullClient(), backend, _FrameTools(), state))
+    try:
+        server._note_client_event(state, {"type": "input_audio_buffer.append", "video_frames": ["frame-a"]})
+        server._note_client_event(state, {"type": "input_audio_buffer.commit", "event_id": "web-commit-a"})
+        backend.push(
+            {
+                "type": "input_audio_buffer.committed",
+                "event": {
+                    "type": "input.committed",
+                    "no_response": True,
+                    "realtime_event_id": "web-commit-a",
+                },
+            }
+        )
+        await _settle()
+        server._note_client_event(state, {"type": "input_audio_buffer.append", "video_frames": ["frame-b"]})
+        backend.push({"type": "input_audio_buffer.committed"})
+        backend.push({"type": "response.created", "response_id": "resp_speech"})
+        backend.push(_call_event("call_b", "resp_speech"))
+        await _settle()
+    finally:
+        pump.cancel()
+        await asyncio.gather(pump, return_exceptions=True)
+    assert seen == ["frame-b"]
+    assert state["frames_by_response"]["resp_speech"] == "frame-b"
+    assert state["admitted_frames"] == []
+    assert state["client_commit_acks"] == 0
+
+
+@pytest.mark.asyncio
+async def test_overlap_ack_does_not_steal_a_pending_observation_frame() -> None:
+    seen: list[str] = []
+
+    class _FrameTools(_Tools):
+        uses_latest_frame = True
+
+        async def run(self, name: str, arguments: str, frame_b64: str = "") -> str:
+            seen.append(frame_b64)
+            return await super().run(name, arguments)
+
+    backend = _QueueBackend()
+    state = _proxy_state()
+    pump = asyncio.create_task(server._pump_backend_to_client(_NullClient(), backend, _FrameTools(), state))
+    try:
+        server._note_client_event(state, {"type": "input_audio_buffer.append", "video_frames": ["frame-a"]})
+        server._note_client_event(state, {"type": "input_audio_buffer.commit", "event_id": "web-commit-a"})
+        backend.push(
+            {
+                "type": "input_audio_buffer.committed",
+                "event": {"no_response": True, "overlap_ack": True, "empty": True},
+            }
+        )
+        await _settle()
+        backend.push({"type": "input_audio_buffer.committed"})
+        backend.push({"type": "response.created", "response_id": "resp_obs"})
+        backend.push(_call_event("call_a", "resp_obs"))
         await _settle()
     finally:
         pump.cancel()

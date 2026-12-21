@@ -151,11 +151,11 @@ call is the whole turn, so the follow-up `response.create` is not rejected as
 process. Each finished turn commits the assistant text (silent turns commit
 `<|silent|>`); a user turn that carried frames keeps them and renders one video
 placeholder. Tool results are appended as `<tool_response>` user turns before
-the follow-up. When stored clips plus the pending clip pass 32 videos, the
-oldest 16 lose pixels, matching the Qwen3-VL prompt cap (17 clips remain,
-including the pending one). A Stage1 ``limit_mm_per_prompt.video`` smaller
-than 32 lowers that cap the same way (pending counts toward it). Deploy yaml
-may set 45; that is above the processor default and does not raise the cap.
+the follow-up. Unset Stage1 ``limit_mm_per_prompt.video`` keeps the Qwen3-VL
+default 32/16 (17 clips remain, including the pending one). An explicit
+count is the processor's real cap: 8 becomes 8/4, and deploy yaml 45 becomes
+45/22. ``asr2aura`` reads that limit from the Stage1 ``target_model_config``
+the dispatcher injects.
 
 ## Startup warmup
 

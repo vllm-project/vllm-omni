@@ -112,7 +112,6 @@
   let pttUploadedInput = false;
   const cameraCanvas = document.createElement('canvas');
   let playbackRate = OUTPUT_RATE;
-  let playbackPlaying = false;
   let pendingCapture = [];
   let currentResponseId = null;
   let responseHasAudio = false;
@@ -269,7 +268,6 @@
   }
 
   function setPlayback(label) {
-    playbackPlaying = label === 'Playing';
     playbackState.textContent = label;
   }
 
@@ -561,8 +559,7 @@
 
     // VAD idle watch: video-only commits, never mic silence + JPEG (that was
     // dropped as echo). Locked while the user is speaking, a reply is in
-    // flight, or that reply still has audio in the worklet. playbackPlaying
-    // follows the display label and goes false on every Buffering delta.
+    // flight, or that reply still has audio in the worklet.
     if (!profile.pushToTalk && profile.visionFollowWhileSpeaking) {
       const idleWatch = !userVadActive && !visionTurnLocked && playbackComplete;
       if (idleWatch && cameraPendingFrame) {
@@ -591,7 +588,7 @@
       pendingCapture = [];
       return;
     }
-    if (profile.requireVideoFrames && !(cameraPendingFrame || cameraLastFrame)) {
+    if (profile.requireVideoFrames && !(cameraPendingFrame || cameraLastFrame) && !userVadActive) {
       pendingCapture = [];
       return;
     }
@@ -1008,7 +1005,10 @@
     captureNode.port.onmessage = (message) => {
       const pcm = new Int16Array(message.data);
       updateMeter(pcm);
-      if (profile.requireVideoFrames && !(cameraPendingFrame || cameraLastFrame)) return;
+      if (profile.requireVideoFrames && !(cameraPendingFrame || cameraLastFrame)) {
+        if (running && userVadActive) pendingCapture.push(new Int16Array(pcm.length));
+        return;
+      }
       if (microphoneUploadEnabled()) pendingCapture.push(pcm);
       else if (running && muted && (profile.silenceWhenMuted || userVadActive)) {
         pendingCapture.push(new Int16Array(pcm.length));
@@ -1222,7 +1222,7 @@
     cameraStream = null;
     cameraPendingFrame = null;
     cameraLastFrame = null;
-    pendingCapture = [];
+    if (profile.requireVideoFrames) pendingCapture = [];
     cameraPreview.srcObject = null;
     cameraPreview.style.display = 'none';
     cameraButton.textContent = 'Camera';

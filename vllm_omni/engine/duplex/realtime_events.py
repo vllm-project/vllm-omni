@@ -166,6 +166,7 @@ class RealtimeProjectionState:
     active_input_item_id: str | None = None
     input_audio_buffer_has_audio: bool = False
     input_audio_buffer_had_non_speech: bool = False
+    input_audio_buffer_has_video: bool = False
     input_audio_buffer_transcript_parts: list[str] = field(default_factory=list)
 
     def __post_init__(self) -> None:
@@ -1347,6 +1348,7 @@ def note_input_append(
     state.input_audio_buffer_had_non_speech = state.input_audio_buffer_had_non_speech or (
         not looks_like_speech and has_audio and not (has_video and allows_video_without_audio)
     )
+    state.input_audio_buffer_has_video = state.input_audio_buffer_has_video or has_video
     events: list[DuplexEvent] = []
     stop_ms: object = payload.get("audio_end_ms", payload.get("audio_ms", 0))
     if vad_result is not None:
@@ -1389,6 +1391,7 @@ def discard_pending_input_audio(state: RealtimeProjectionState, audio_end_ms: in
     state.active_input_item_id = None
     state.input_audio_buffer_has_audio = False
     state.input_audio_buffer_had_non_speech = False
+    state.input_audio_buffer_has_video = False
     state.input_audio_buffer_transcript_parts.clear()
     return events
 
@@ -1399,6 +1402,7 @@ def clear_input_buffer(state: RealtimeProjectionState) -> None:
     state.active_input_item_id = None
     state.input_audio_buffer_has_audio = False
     state.input_audio_buffer_had_non_speech = False
+    state.input_audio_buffer_has_video = False
     state.input_audio_buffer_transcript_parts.clear()
 
 
@@ -1419,6 +1423,7 @@ def resolve_commit(state: RealtimeProjectionState, command: Commit) -> ResolvedC
     if command.realtime_item_id is None and not state.input_audio_buffer_has_audio:
         if state.input_audio_buffer_had_non_speech:
             state.input_audio_buffer_had_non_speech = False
+            state.input_audio_buffer_has_video = False
             state.active_input_item_id = None
             payload: dict[str, object] = {
                 "type": "input_audio_buffer.commit",
@@ -1439,9 +1444,9 @@ def resolve_commit(state: RealtimeProjectionState, command: Commit) -> ResolvedC
                 )
             ],
         )
-    if command.is_speech is False:
-        # Vision-follow / explicit non-speech commit: do not end an in-progress
-        # VAD utterance. The model still gets this commit (video-only).
+    if command.is_speech is False and state.input_audio_buffer_has_video:
+        # Independent observation: frames in the buffer, not an audio-only
+        # is_speech=false. Do not end an in-progress VAD utterance.
         vision_item_id = command.realtime_item_id or f"item_{uuid4().hex}"
         if vision_item_id == state.active_input_item_id:
             vision_item_id = f"item_{uuid4().hex}"
@@ -1455,6 +1460,7 @@ def resolve_commit(state: RealtimeProjectionState, command: Commit) -> ResolvedC
         }
         if command.event_id is not None:
             payload["realtime_event_id"] = command.event_id
+        state.input_audio_buffer_has_video = False
         if not state.input_speech_started and state.active_input_item_id is None:
             state.input_audio_buffer_has_audio = False
             state.input_audio_buffer_had_non_speech = False
@@ -1466,6 +1472,7 @@ def resolve_commit(state: RealtimeProjectionState, command: Commit) -> ResolvedC
     state.active_input_item_id = None
     state.input_audio_buffer_has_audio = False
     state.input_audio_buffer_had_non_speech = False
+    state.input_audio_buffer_has_video = False
     payload = {
         "type": "input_audio_buffer.commit",
         "final": command.final,

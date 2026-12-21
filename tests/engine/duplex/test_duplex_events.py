@@ -968,11 +968,29 @@ def test_completed_projections_release_buffers_and_reject_late_output(terminal):
     assert not state.response_states
 
 
-def test_non_speech_commit_does_not_stop_or_reset_vad() -> None:
+def test_audio_only_is_speech_false_commit_closes_the_speech_item() -> None:
     state = RealtimeProjectionState(session_id="aura", model="aura")
     state.input_audio_buffer_has_audio = True
     state.input_speech_started = True
     state.active_input_item_id = "item_speech"
+    resolved = resolve_commit(state, Commit(is_speech=False, create_response=True))
+    assert resolved.reset_vad is True
+    assert resolved.payload is not None
+    assert resolved.payload["realtime_item_id"] == "item_speech"
+    assert state.input_speech_started is False
+    assert state.active_input_item_id is None
+    assert state.input_audio_buffer_has_audio is False
+
+
+def test_video_observation_during_speech_does_not_stop_or_reset_vad() -> None:
+    state = RealtimeProjectionState(session_id="aura", model="aura")
+    state.input_speech_started = True
+    state.active_input_item_id = "item_speech"
+    note_input_append(
+        state,
+        {"audio": "", "video_frames": ["jpeg"], "is_speech": False},
+        allows_video_without_audio=True,
+    )
     resolved = resolve_commit(state, Commit(is_speech=False, create_response=True))
     assert resolved.reset_vad is False
     assert resolved.events == []
@@ -982,6 +1000,7 @@ def test_non_speech_commit_does_not_stop_or_reset_vad() -> None:
     assert state.input_speech_started is True
     assert state.active_input_item_id == "item_speech"
     assert state.input_audio_buffer_has_audio is True
+    assert state.input_audio_buffer_has_video is False
 
 
 def test_frames_only_commit_then_empty_commit_is_buffer_empty() -> None:

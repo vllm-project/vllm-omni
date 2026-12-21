@@ -1697,6 +1697,45 @@ test('AURA VAD camera-off drops queued microphone audio', async () => {
   await app.ui.stopSession({ terminal: false });
 });
 
+test('AURA VAD camera-off mid-utterance sends silence until speech_stopped', async () => {
+  const app = shell('aura-ptt', 'vad');
+  app.elements.get('cameraPreview').videoWidth = 64;
+  app.elements.get('cameraPreview').videoHeight = 64;
+  await app.until(app.ui.startSession());
+  app.ui.setPendingFrame('LIVE');
+  await app.ui.handleEvent({ type: 'input_audio_buffer.speech_started' });
+  assert.equal(app.ui.state().userVadActive, true);
+  app.ui.capture([11, 22]);
+  app.ui.stopCamera();
+  assert.equal(app.ui.pendingCaptureLength(), 0);
+  const capture = app.nodes.find((node) => node.name === 'fullduplex-pcm-capture');
+  capture.port.onmessage({ data: new Int16Array(160).fill(16384).buffer });
+  app.ui.flushCapture();
+  const last = app.sockets[0].sent.filter((event) => event.type === 'input_audio_buffer.append').at(-1);
+  assert.ok(last);
+  assert.ok(Buffer.from(last.audio, 'base64').every((byte) => byte === 0));
+  await app.ui.handleEvent({ type: 'input_audio_buffer.speech_stopped' });
+  assert.equal(app.ui.state().userVadActive, false);
+  const sent = app.sockets[0].sent.filter((event) => event.type === 'input_audio_buffer.append').length;
+  capture.port.onmessage({ data: new Int16Array(160).fill(16384).buffer });
+  app.ui.flushCapture();
+  assert.equal(
+    app.sockets[0].sent.filter((event) => event.type === 'input_audio_buffer.append').length,
+    sent,
+  );
+  await app.ui.stopSession({ terminal: false });
+});
+
+test('Qwen3 camera-off keeps queued microphone audio', async () => {
+  const app = shell('qwen3-turn', 'vad');
+  await app.until(app.ui.startSession());
+  app.ui.capture([11, 22]);
+  assert.ok(app.ui.pendingCaptureLength() > 0);
+  app.ui.stopCamera();
+  assert.ok(app.ui.pendingCaptureLength() > 0);
+  await app.ui.stopSession({ terminal: false });
+});
+
 test('Qwen server-managed camera history keeps all sources without client timestamp injection', () => {
   const profile = profiles['qwen3-turn']({ ...config, turnMode: 'vad', serverCameraHistory: true });
   for (let i = 1; i <= 600; i++) {

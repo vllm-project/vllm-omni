@@ -10,15 +10,18 @@ from threading import Lock
 
 import regex as re
 
-# Qwen3-VL rejects a prompt with more than 32 videos. Crossing 32 stored
-# clips plus the pending clip drops the oldest 16, so the prompt holds 17,
-# not 33. A smaller Stage1 ``limit_mm_per_prompt.video`` lowers that cap
-# (half the clips lose pixels on overflow). Empty user + <|silent|> after
-# the strip is dropped as a pair. Message-count trim runs on every prune
-# (Native default 999 rounds).
+# Unset Stage1 ``limit_mm_per_prompt.video`` matches the Qwen3-VL default
+# 32. Crossing that stored count plus the pending clip drops the oldest
+# half (16), so the prompt holds 17, not 33. An explicit 8 or 45 is the
+# processor's real cap and is used as-is (pending counts toward it). Empty
+# user + <|silent|> after the strip is dropped as a pair. Message-count
+# trim runs on every prune (Native default 999 rounds).
 _MAX_VIDEO_ROUNDS = 32
 _VIDEO_ROUNDS_TO_REMOVE = 16
 _MAX_CONVERSATION_ROUNDS = 999
+# vLLM MultiModalConfig.get_limit_per_prompt returns this when the modality
+# is unspecified; allowed_mm_limits then falls back to default_mm_limits (32).
+_VLLM_UNSPECIFIED_MM_LIMIT = 999
 _SILENT = "<|silent|>"
 _RESPOND = "<|respond|>"
 # AURA_v2 was trained with ms-swift's template, whose _add_non_thinking_prefix()
@@ -187,14 +190,44 @@ class SessionHistory:
 def video_rounds_for_limit(limit: object | None) -> tuple[int, int]:
     """``(max_video_rounds, video_rounds_to_remove)`` for a Stage1 video cap.
 
-    Unset, non-positive, or oversized values stay at the Qwen3-VL default
-    32/16. A configured 8 becomes 8/4 so the ninth pending clip cannot send 9.
+    Unset, non-positive, or vLLM's unspecified sentinel (999) stay at the
+    Qwen3-VL default 32/16. A configured 8 becomes 8/4; 45 becomes 45/22
+    so the pending clip cannot exceed the processor's own limit.
     """
-    cap = _MAX_VIDEO_ROUNDS
-    if isinstance(limit, int) and 0 < limit < _MAX_VIDEO_ROUNDS:
-        cap = limit
+    cap = _configured_video_count(limit)
+    if cap is None:
+        cap = _MAX_VIDEO_ROUNDS
     remove = _VIDEO_ROUNDS_TO_REMOVE if cap == _MAX_VIDEO_ROUNDS else max(1, cap // 2)
     return cap, remove
+
+
+def _configured_video_count(value: object | None) -> int | None:
+    """A real yaml/engine video cap, not vLLM's unspecified sentinel."""
+    if not isinstance(value, int):
+        value = getattr(value, "count", None)
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    if value <= 0 or value == _VLLM_UNSPECIFIED_MM_LIMIT:
+        return None
+    return value
+
+
+def _video_limit_from_model_config(model_config: object | None) -> int | None:
+    if model_config is None:
+        return None
+    multimodal = getattr(model_config, "multimodal_config", None)
+    # Prefer the explicit ``limit_per_prompt`` entry. ``get_limit_per_prompt``
+    # returns 999 when that entry is missing, which is not the processor cap.
+    limits = getattr(multimodal, "limit_per_prompt", None)
+    if isinstance(limits, dict) and "video" in limits:
+        return _configured_video_count(limits.get("video"))
+    getter = getattr(multimodal, "get_limit_per_prompt", None)
+    if callable(getter):
+        return _configured_video_count(getter("video"))
+    limits = getattr(model_config, "limit_mm_per_prompt", None)
+    if isinstance(limits, dict):
+        return _configured_video_count(limits.get("video"))
+    return None
 
 
 def _stage1_configured_video_limit() -> int | None:
@@ -205,24 +238,25 @@ def _stage1_configured_video_limit() -> int | None:
     cfg = get_current_vllm_config_or_none()
     if cfg is None:
         return None
-    model_config = getattr(cfg, "model_config", None)
-    multimodal = getattr(model_config, "multimodal_config", None)
-    getter = getattr(multimodal, "get_limit_per_prompt", None)
-    if callable(getter):
-        value = getter("video")
-        return value if isinstance(value, int) else None
-    limits = getattr(model_config, "limit_mm_per_prompt", None)
-    if isinstance(limits, dict):
-        value = limits.get("video")
-        return value if isinstance(value, int) else None
-    return None
+    return _video_limit_from_model_config(getattr(cfg, "model_config", None))
 
 
-def apply_stage1_video_limit(history: SessionHistory, limit: object | None = None) -> None:
-    """Point this session at Stage1's video ceiling when one is configured."""
-    configured = limit if limit is not None else _stage1_configured_video_limit()
+def apply_stage1_video_limit(
+    history: SessionHistory,
+    limit: object | None = None,
+    *,
+    target_model_config: object | None = None,
+) -> None:
+    """Point this session at Stage1's video ceiling.
+
+    ``limit`` is an explicit count. Otherwise ``target_model_config`` is the
+    Stage1 config the dispatcher injects; ambient vLLM config is last resort.
+    """
+    configured = limit
     if configured is None:
-        return
+        configured = _video_limit_from_model_config(target_model_config)
+    if configured is None:
+        configured = _stage1_configured_video_limit()
     cap, remove = video_rounds_for_limit(configured)
     history.max_video_rounds = cap
     history.video_rounds_to_remove = remove

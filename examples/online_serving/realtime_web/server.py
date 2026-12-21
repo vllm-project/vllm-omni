@@ -25,12 +25,6 @@ from fastapi.staticfiles import StaticFiles
 logger = logging.getLogger(__name__)
 APP_DIR = Path(__file__).parent / "app"
 STATIC_DIR = APP_DIR / "static"
-_DEFAULT_BACKEND_PING_INTERVAL_S = 20.0
-
-
-def _backend_ping_interval(profile: str) -> float | None:
-    """Disable websocket pings only for AURA; other profiles keep a heartbeat."""
-    return None if profile == "aura-ptt" else _DEFAULT_BACKEND_PING_INTERVAL_S
 
 
 def _join_ws_url(base: str, path: str, query: str) -> str:
@@ -183,6 +177,24 @@ def _note_client_event(state: dict[str, Any], event: dict[str, Any]) -> None:
             return
 
 
+def _commit_details(event: dict[str, Any]) -> dict[str, Any]:
+    details = event.get("event")
+    return details if isinstance(details, dict) else {}
+
+
+def _commit_creates_response(event: dict[str, Any]) -> bool:
+    """False for a committed item that the runner will not open a response for."""
+    details = _commit_details(event)
+    if details.get("no_response") is True or event.get("no_response") is True:
+        return False
+    return True
+
+
+def _commit_client_event_id(event: dict[str, Any]) -> str | None:
+    related = _commit_details(event).get("realtime_event_id")
+    return related if isinstance(related, str) and related else None
+
+
 def _admit_server_commit(state: dict[str, Any]) -> None:
     """Queue a snapshot for a backend-admitted commit.
 
@@ -199,6 +211,21 @@ def _admit_server_commit(state: dict[str, Any]) -> None:
     if last:
         _rotate_committed_frame(state, frame=last)
         _queue_admitted_frame(state, last)
+
+
+def _retire_commit_without_response(state: dict[str, Any], event: dict[str, Any]) -> None:
+    """Drop a committed item that will not create a response, without enqueueing it.
+
+    A client commit id retires that snapshot. A server-VAD short-overlap ack
+    (``overlap_ack``) must not FIFO-steal a pending observation.
+    """
+    related = _commit_client_event_id(event)
+    if related is not None:
+        _reject_unadmitted_client_commit(state, related)
+        return
+    if _commit_details(event).get("overlap_ack") is True:
+        return
+    _reject_unadmitted_client_commit(state)
 
 
 _REJECTED_COMMIT_CODES = frozenset({"input_audio_buffer_empty", "commit_aborted"})
@@ -258,6 +285,30 @@ def _finished_function_call(event: dict[str, Any]) -> dict[str, Any] | None:
 # Matches the native gateway MAX_TOOL_ROUNDS=5; one extra create after the
 # cap lets AURA inject its silent+nudge answer turn.
 _MAX_TOOL_FOLLOWUPS = 5
+
+
+def _tool_followup_state(tools: ToolExecutor | None) -> dict[str, Any] | None:
+    """Per-connection frame queue. Absent when the proxy is not running tools."""
+    if tools is None:
+        return None
+    return {
+        "count": 0,
+        "gen": 0,
+        "pending_gen": 0,
+        "awaiting_done": False,
+        "ready": False,
+        "final_answer": False,
+        "inflight": 0,
+        "inflight_gen": None,
+        "last_frame": "",
+        "turn_frame": "",
+        "pending_frame": "",
+        "frames_by_response": {},
+        "admitted_frames": [],
+        "client_commit_acks": 0,
+        "client_commit_ack_ids": [],
+        "pending_response_id": None,
+    }
 
 
 def _is_user_commit(text: str) -> bool:
@@ -441,7 +492,10 @@ async def _pump_backend_to_client(
                 continue
             kind = event.get("type")
             if tool_followups is not None and kind == "input_audio_buffer.committed":
-                _admit_server_commit(tool_followups)
+                if _commit_creates_response(event):
+                    _admit_server_commit(tool_followups)
+                else:
+                    _retire_commit_without_response(tool_followups, event)
             if tool_followups is not None and _realtime_error_code(event) in _REJECTED_COMMIT_CODES:
                 _reject_unadmitted_client_commit(tool_followups, _realtime_error_related_event_id(event))
             if tool_followups is not None and kind == "response.created":
@@ -601,27 +655,9 @@ def build_app(
             async with websockets.connect(
                 backend_url,
                 max_size=64 * 1024 * 1024,
-                ping_interval=_backend_ping_interval(profile),
                 proxy=None,
             ) as backend:
-                tool_followups = {
-                    "count": 0,
-                    "gen": 0,
-                    "pending_gen": 0,
-                    "awaiting_done": False,
-                    "ready": False,
-                    "final_answer": False,
-                    "inflight": 0,
-                    "inflight_gen": None,
-                    "last_frame": "",
-                    "turn_frame": "",
-                    "pending_frame": "",
-                    "frames_by_response": {},
-                    "admitted_frames": [],
-                    "client_commit_acks": 0,
-                    "client_commit_ack_ids": [],
-                    "pending_response_id": None,
-                }
+                tool_followups = _tool_followup_state(tool_executor)
                 tasks = {
                     asyncio.create_task(_pump_client_to_backend(websocket, backend, tool_executor, tool_followups)),
                     asyncio.create_task(_pump_backend_to_client(websocket, backend, tool_executor, tool_followups)),

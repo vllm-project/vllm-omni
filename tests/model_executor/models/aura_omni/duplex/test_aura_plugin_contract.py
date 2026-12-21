@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import base64
+from dataclasses import dataclass, field
 from types import SimpleNamespace
 
 import numpy as np
@@ -527,10 +528,12 @@ def test_thirty_third_clip_is_trimmed_before_it_enters_the_prompt() -> None:
 
 def test_stage1_video_limit_overrides_the_qwen_default() -> None:
     assert video_rounds_for_limit(None) == (32, 16)
-    assert video_rounds_for_limit(999) == (32, 16)
-    assert video_rounds_for_limit(64) == (32, 16)
-    assert video_rounds_for_limit(8) == (8, 4)
     assert video_rounds_for_limit(0) == (32, 16)
+    assert video_rounds_for_limit(8) == (8, 4)
+    assert video_rounds_for_limit(32) == (32, 16)
+    assert video_rounds_for_limit(45) == (45, 22)
+    # vLLM returns 999 when the modality is unspecified; that is not a cap.
+    assert video_rounds_for_limit(999) == (32, 16)
 
 
 def test_ninth_clip_respects_configured_stage1_video_limit() -> None:
@@ -548,6 +551,142 @@ def test_ninth_clip_respects_configured_stage1_video_limit() -> None:
     assert len(history.retained_videos()) + 1 <= 8
     assert history.retained_videos()[0] == ("clip-4",)
     drop_session_history("hist-limit8")
+
+
+def test_configured_forty_five_is_the_stage1_cap() -> None:
+    drop_session_history("hist-limit45")
+    history = get_or_create_session_history("hist-limit45")
+    apply_stage1_video_limit(history, 45)
+    assert history.max_video_rounds == 45
+    assert history.video_rounds_to_remove == 22
+    for index in range(45):
+        history.begin_user_turn("", video=(f"clip-{index}",))
+        history.commit_turn(SILENT_TEXT)
+    assert len(history.retained_videos()) == 45
+    history.begin_user_turn("", video=("clip-45",))
+    assert history.pending_video == ("clip-45",)
+    assert len(history.retained_videos()) + 1 <= 45
+    drop_session_history("hist-limit45")
+
+
+@dataclass(frozen=True)
+class _VideoLimitEntry:
+    count: int | None
+
+
+@dataclass(frozen=True)
+class _FakeMultimodalConfig:
+    video_limit: int | None = None
+    limit_per_prompt: dict[str, _VideoLimitEntry] | None = None
+
+    def get_limit_per_prompt(self, modality: str) -> int | None:
+        return self.video_limit if modality == "video" else None
+
+
+@dataclass(frozen=True)
+class _FakeModelConfig:
+    multimodal_config: _FakeMultimodalConfig
+    name: str = ""
+
+
+@dataclass(frozen=True)
+class _FakeStageMetadata:
+    custom_process_input_func: object
+    stage_id: int = 1
+    requires_multimodal_data: bool = True
+
+
+@dataclass(frozen=True)
+class _FakeVllmConfig:
+    model_config: object
+
+
+@dataclass(frozen=True)
+class _FakeAsrOutput:
+    text: str = ""
+    token_ids: list[int] = field(default_factory=lambda: [1])
+
+
+@dataclass(frozen=True)
+class _FakeAsrSource:
+    request_id: str
+    outputs: list[_FakeAsrOutput]
+
+
+def test_apply_stage1_video_limit_reads_target_model_config() -> None:
+    drop_session_history("hist-cfg8")
+    history = get_or_create_session_history("hist-cfg8")
+    model_config = _FakeModelConfig(_FakeMultimodalConfig(video_limit=8))
+    apply_stage1_video_limit(history, target_model_config=model_config)
+    assert history.max_video_rounds == 8
+    assert history.video_rounds_to_remove == 4
+    drop_session_history("hist-cfg8")
+
+
+def test_unspecified_vllm_sentinel_keeps_qwen_default() -> None:
+    drop_session_history("hist-cfg999")
+    history = get_or_create_session_history("hist-cfg999")
+    model_config = _FakeModelConfig(_FakeMultimodalConfig(video_limit=999))
+    apply_stage1_video_limit(history, target_model_config=model_config)
+    assert history.max_video_rounds == 32
+    assert history.video_rounds_to_remove == 16
+    drop_session_history("hist-cfg999")
+
+
+def test_explicit_limit_per_prompt_count_is_the_stage1_cap() -> None:
+    drop_session_history("hist-cfg-entry45")
+    history = get_or_create_session_history("hist-cfg-entry45")
+    model_config = _FakeModelConfig(
+        _FakeMultimodalConfig(
+            video_limit=999,
+            limit_per_prompt={"video": _VideoLimitEntry(count=45)},
+        )
+    )
+    apply_stage1_video_limit(history, target_model_config=model_config)
+    assert history.max_video_rounds == 45
+    assert history.video_rounds_to_remove == 22
+    drop_session_history("hist-cfg-entry45")
+
+
+def test_asr2aura_requests_keyword_only_target_model_config() -> None:
+    import inspect
+
+    from vllm_omni.engine.stage_engine_core_client import StageEngineCoreClientBase
+    from vllm_omni.model_executor.stage_input_processors.aura_omni import asr2aura
+
+    param = inspect.signature(asr2aura).parameters["target_model_config"]
+    assert param.kind is inspect.Parameter.KEYWORD_ONLY
+    seen: dict[str, object] = {}
+
+    def spy(source_outputs, prompt=None, requires_multimodal_data=True, *, target_model_config=None):
+        seen["config"] = target_model_config
+        return []
+
+    metadata = _FakeStageMetadata(custom_process_input_func=spy)
+    vllm_config = _FakeVllmConfig(model_config=_FakeModelConfig(_FakeMultimodalConfig(), name="stage1"))
+    StageEngineCoreClientBase._call_custom_process_input(metadata, vllm_config, [], None, None)
+    assert seen["config"] is vllm_config.model_config
+
+
+def test_asr2aura_applies_video_limit_from_target_model_config() -> None:
+    from vllm_omni.model_executor.stage_input_processors.aura_omni import asr2aura
+
+    drop_session_history("hist-disp-8")
+    prompt = {
+        "additional_information": {
+            "aura_duplex": True,
+            "session_id": "hist-disp-8",
+            "is_speech": False,
+        },
+        "multi_modal_data": {"video": [("clip-0",)]},
+    }
+    model_config = _FakeModelConfig(_FakeMultimodalConfig(video_limit=8))
+    source = _FakeAsrSource(request_id="r0", outputs=[_FakeAsrOutput()])
+    asr2aura([source], prompt=[prompt], target_model_config=model_config)
+    history = get_or_create_session_history("hist-disp-8")
+    assert history.max_video_rounds == 8
+    assert history.video_rounds_to_remove == 4
+    drop_session_history("hist-disp-8")
 
 
 def test_pipeline_declares_aura_duplex_plugin() -> None:

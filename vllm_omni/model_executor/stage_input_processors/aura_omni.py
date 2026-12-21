@@ -519,6 +519,8 @@ def asr2aura(
     source_outputs: list[Any],
     prompt: Any = None,
     requires_multimodal_data: bool = True,
+    *,
+    target_model_config: object | None = None,
 ) -> list[dict[str, Any]]:
     """Build AURA Qwen3-VL prompts from ASR transcripts and original video payloads."""
     prompt_by_request_id = _source_prompt_by_request_id(source_outputs, prompt)
@@ -555,7 +557,7 @@ def asr2aura(
             )
 
             history = get_or_create_session_history(session_id)
-            apply_stage1_video_limit(history)
+            apply_stage1_video_limit(history, target_model_config=target_model_config)
             current_video = _one_video_item(multi_modal_data.get("video"))
             if not tool_followup:
                 if history.pending_user is not None:
