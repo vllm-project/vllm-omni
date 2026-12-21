@@ -50,8 +50,10 @@ def _npu_runtime_settings(*, disable_internal_format: bool, disable_jit_compile:
 def apply_minimax_h3_image_graphs(model: nn.Module, od_config: OmniDiffusionConfig) -> None:
     """Validate H3 graph admission and install forward-scoped runtime controls.
 
-    Implicit graphs fall back to the native VAE when the runtime is incompatible;
-    explicit graph enablement fails before model or process state is modified.
+    Implicit VAE graphs fall back to the native VAE when the runtime is
+    incompatible; explicit ``npu_vae_tile_graph=True`` fails before model or
+    process state is modified. Opt-in ``npu_text_encoder_graph=True`` logs a
+    warning and falls back to eager execution when the runtime is incompatible.
     Approximate precision and batching are opt-in. Other pipelines are unchanged.
     """
     from vllm_omni.diffusion.models.minimax_h3.pipeline_minimax_h3_image import MiniMaxH3ImagePipeline
@@ -65,6 +67,9 @@ def apply_minimax_h3_image_graphs(model: nn.Module, od_config: OmniDiffusionConf
     enabled = additional.get("npu_vae_tile_graph", True)
     if type(enabled) is not bool:
         raise ValueError("npu_vae_tile_graph must be a bool")
+    te_graph_enabled = additional.get("npu_text_encoder_graph", False)
+    if type(te_graph_enabled) is not bool:
+        raise ValueError("npu_text_encoder_graph must be a bool")
     disable_internal_format = additional.get("npu_disable_internal_format", False)
     if type(disable_internal_format) is not bool:
         raise ValueError("npu_disable_internal_format must be a bool")
@@ -72,7 +77,8 @@ def apply_minimax_h3_image_graphs(model: nn.Module, od_config: OmniDiffusionConf
     if type(disable_jit_compile) is not bool:
         raise ValueError("npu_disable_jit_compile must be a bool")
     enabled = enabled and not od_config.enforce_eager and od_config.enable_cuda_graph_decode
-    if enabled:
+    te_graph_enabled = te_graph_enabled and not od_config.enforce_eager
+    if enabled or te_graph_enabled:
         reason = None
         if os.environ.get("TASK_QUEUE_ENABLE") == "2":
             reason = "TASK_QUEUE_ENABLE=2; set TASK_QUEUE_ENABLE=1 or 0 before starting the worker"
@@ -81,10 +87,14 @@ def apply_minimax_h3_image_graphs(model: nn.Module, od_config: OmniDiffusionConf
         elif not NPUExactGraphRunner.is_supported():
             reason = "missing NPUGraph support"
         if reason is not None:
-            if additional.get("npu_vae_tile_graph") is True:
+            if enabled and additional.get("npu_vae_tile_graph") is True:
                 raise ValueError(f"npu_vae_tile_graph cannot be enabled: {reason}; or set npu_vae_tile_graph=false")
-            logger.warning("MiniMax H3 image VAE graphs disabled: %s. Using native VAE execution.", reason)
-            enabled = False
+            if enabled:
+                logger.warning("MiniMax H3 image VAE graphs disabled: %s. Using native VAE execution.", reason)
+                enabled = False
+            if te_graph_enabled:
+                logger.warning("MiniMax H3 text encoder graphs disabled: %s. Using eager execution.", reason)
+                te_graph_enabled = False
 
     # Finish validation before installing any wrapper or changing runtime state.
     encoder_precision = additional.get("npu_vae_encoder_precision", "fp32")
@@ -105,7 +115,8 @@ def apply_minimax_h3_image_graphs(model: nn.Module, od_config: OmniDiffusionConf
         if batch_size > 1 and stream_count > 1:
             raise ValueError("VAE tile batching and multiple streams must be evaluated independently")
 
-    if deterministic or enabled or disable_internal_format or disable_jit_compile:
+    any_graph_enabled = enabled or te_graph_enabled
+    if deterministic or any_graph_enabled or disable_internal_format or disable_jit_compile:
         original_forward = model.forward
 
         def runtime_forward(module: nn.Module, request: DiffusionRequestBatch) -> DiffusionOutput:
@@ -118,12 +129,16 @@ def apply_minimax_h3_image_graphs(model: nn.Module, od_config: OmniDiffusionConf
                     restore.callback(torch.use_deterministic_algorithms, previous, warn_only=warn_only)
                     torch.use_deterministic_algorithms(True)
                 with _npu_runtime_settings(
-                    disable_internal_format=enabled or disable_internal_format,
-                    disable_jit_compile=enabled or disable_jit_compile,
+                    disable_internal_format=any_graph_enabled or disable_internal_format,
+                    disable_jit_compile=any_graph_enabled or disable_jit_compile,
                 ):
                     return original_forward(request)
 
         model.forward = MethodType(runtime_forward, model)
+    if te_graph_enabled:
+        text_encoder = getattr(model, "text_encoder", None)
+        if text_encoder is not None and getattr(text_encoder, "is_loaded", False):
+            text_encoder.enable_npu_text_graph()
     if not enabled:
         return
     vae = model.vae
