@@ -521,7 +521,7 @@ shellcheck). In particular:
 - Do not add `torch.cuda.*` call sites; use `current_omni_platform`.
 - New `tests/**/test_*.py` files need a CI level mark and a hardware mark.
 - Do not expand `CHECK_IMPORTS[*].allowed_files` or `ALLOWED_FILES` without review.
-- GitHub Actions skips SPDX/shellcheck/mypy-3.10/test-marks/markdownlint; run
+- GitHub Actions skips SPDX/shellcheck/mypy-3.11/test-marks/markdownlint; run
   `pre-commit` locally.
 
 ## Iterative Development Tips

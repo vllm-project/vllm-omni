@@ -111,7 +111,7 @@ Mark early findings as preliminary and continue. This is not a GitHub comment.
   but do not publish review events without separate authorization.
 - Record DCO, pre-commit, required CI, and mergeability. Pending or unknown gates
   do not block source review.
-- GitHub Actions `SKIP` omits SPDX, shellcheck, markdownlint, mypy-3.10, and
+- GitHub Actions `SKIP` omits SPDX, shellcheck, markdownlint, mypy-3.11, and
   test-mark coverage. A green GHA pre-commit job does not prove those local
   gates passed. New files still need the full Linting list: Omni SPDX
   (`vLLM-Omni project`), no stdlib `re`/`base64` in `vllm_omni/`, no new

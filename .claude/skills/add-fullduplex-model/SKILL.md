@@ -69,7 +69,7 @@ Deliverable: golden reference artifacts + written contract note.
 
 **Goal**: Register config, model classes, and pipeline topology so `vllm serve --omni` constructs `DuplexOmni`.
 
-1. **Custom HF config** (if custom `model_type`): add `vllm_omni/transformers_utils/configs/<model>.py` calling `AutoConfig.register("<model_type>", <Model>Config)`, register it in `vllm_omni/transformers_utils/configs/__init__.py` (`_CLASS_TO_MODULE`, `__all__`, and eager bottom import), and match `PretrainedConfig.get_text_config(self, decoder: bool = False, encoder: bool = False)` for `mypy-3.10`.
+1. **Custom HF config** (if custom `model_type`): add `vllm_omni/transformers_utils/configs/<model>.py` calling `AutoConfig.register("<model_type>", <Model>Config)`, register it in `vllm_omni/transformers_utils/configs/__init__.py` (`_CLASS_TO_MODULE`, `__all__`, and eager bottom import), and match `PretrainedConfig.get_text_config(self, decoder: bool = False, encoder: bool = False)` for `mypy-3.11`.
 2. **Register architectures** in `_OMNI_MODELS` (`vllm_omni/model_executor/models/registry.py`) and add inter-stage processors in `vllm_omni/model_executor/stage_input_processors/<model>.py` (skip processors for single-stage Pattern B1).
 3. **Define `PipelineConfig`** in `vllm_omni/model_executor/models/<model>/pipeline.py` with `duplex_plugin="vllm_omni.model_executor.models.<model>.duplex.plugin.<Model>DuplexPlugin"`, `recompute_preemption="fail"` on stateful AR Stage 0, and `supports_duplex_mrv2=True` on any native MRv2 downstream stage (`input_sources` non-empty). Add `hf_config_predicate` if `architectures` overlaps an older generation.
 4. **Register in `OMNI_PIPELINES`** (`vllm_omni/config/pipeline_registry.py`, alphabetical by `model_type`).
