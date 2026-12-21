@@ -56,7 +56,6 @@ type Batch = Vec<Out>;
 enum Session {
     Open,
     Turn(i64),
-    /// Next turn of the epoch's data-plane request under the same registration.
     Advance(i64),
     Cancel,
     Close,
@@ -83,7 +82,7 @@ impl RequestPort for Front {
     type Error = Infallible;
 
     fn abort_pending(&mut self) -> Result<bool, Infallible> {
-        Ok(false) // The scripted transport aborts synchronously.
+        Ok(false)
     }
 
     fn message_class(&mut self) -> Result<MessageClass, Infallible> {
@@ -156,7 +155,6 @@ struct Stages {
     turns: Vec<usize>,
     outbox: BTreeMap<(usize, ReplicaId), VecDeque<Out>>,
     silent: HashSet<(String, i64)>,
-    /// Submissions that fail; each entry applies once.
     failing: HashSet<(String, i64)>,
     submitted: Vec<(String, i64)>,
 }
@@ -479,7 +477,6 @@ impl Runtime {
         }
     }
 
-    /// Late successes are recorded as stale by `route`; late failures here.
     fn finish(&mut self, out: &Out) {
         let Some((_, progress)) = self.registry.current_mut(&out.submission, false) else {
             if out.failed {

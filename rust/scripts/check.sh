@@ -9,7 +9,6 @@ if [[ "${1:-}" == --offline ]]; then export CARGO_NET_OFFLINE=true; fi
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target}"
 cargo fmt --all -- --check
 cargo clippy --locked --workspace --all-features --all-targets -- -D warnings
-# The shadow tool enables replay transitively in workspace builds.
 cargo test --locked -p omni-orchestrator --no-default-features --test native_runtime
 core=$(cargo tree --locked --edges normal --prefix none -p omni-orchestrator --no-default-features)
 if grep -E '^(omni-wire-schema|serde|serde_json) ' <<<"$core"; then

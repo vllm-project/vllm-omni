@@ -66,7 +66,9 @@ before lending the payload. Supply the current abort state at that point.
 A turn change can invalidate a callback even if the generation stays fixed.
 A submission captured without an entry can still match an absent entry via
 `admits`, but cannot borrow a payload. Keep snapshots with their original
-registry. Python retains its object and fence checks for the live adapter.
+registry. Give each new turn a distinct session, epoch and turn tuple within
+that registration. Reusing an old tuple would make the two turns
+indistinguishable. Python retains its object and fence checks for the live adapter.
 
 Use `RequestLoop::handler` to manage an input queue. A port with asynchronous
 abort cleanup must report held IDs, store deferred messages and implement

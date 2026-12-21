@@ -313,7 +313,7 @@ fn deferred_routes_are_retryable() {
 }
 
 #[test]
-fn cluster_view_rejects_ambiguous_attachments() {
+fn cluster_view_requires_unique_slots_and_addresses_per_stage() {
     let attach = |items: &[(u32, &str, u32)]| {
         ClusterView::new(items.iter().map(|&(s, a, id)| (s, a.to_string(), id)))
     };
@@ -338,7 +338,6 @@ fn cluster_view_rejects_ambiguous_attachments() {
         assert_eq!(attach(items), Err(err), "{items:?}");
     }
 
-    // The same slot, or the same address, may be attached once in each stage.
     let shared = attach(&[(0, "a0", 0), (1, "b0", 0), (1, "a0", 1)])
         .unwrap()
         .with_replicas(vec![rep(0, "a0", true), rep(1, "b0", true)]);
