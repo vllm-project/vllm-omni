@@ -55,7 +55,7 @@ def test_pro_int8_tiles_match(monkeypatch, dtype, group_size):
     outputs = []
     for tile in tiles:
         # Hopper runs the tile ``_int8_tile`` returns; other GPUs run the only tuning candidate.
-        fixed = (tile.kwargs["BLOCK_M"], tile.kwargs["BLOCK_N"], max(32, group_size), tile.num_warps, tile.num_stages)
+        fixed = (tile.kwargs["BLOCK_M"], tile.kwargs["BLOCK_N"], max(32, group_size), tile.num_warps, tile.num_stages, 0)
         monkeypatch.setattr(gemm, "_int8_tile", lambda *args, fixed=fixed: fixed)
         monkeypatch.setattr(gemm._grouped_matmul_tuned, "configs", [tile])
         try:

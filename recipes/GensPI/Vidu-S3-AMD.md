@@ -135,8 +135,10 @@ process (median and range). The baseline is the same checkout with only the
 
 | Task | Frames | Default launch | `gfx942` launch |
 | --- | --- | --- | --- |
-| Editing | 13 | 1.93 s (1.92 to 1.93) | 1.80 s (1.79 to 1.80), -6.7% |
-| Avatar | 49 | 5.54 s (5.53 to 5.56) | 5.26 s (5.22 to 5.28), -5.1% |
+| Editing | 13 | 1.68 s (1.67 to 1.78) | 1.60 s (1.60 to 1.61), -4.8% |
+| Avatar | 49 | 4.84 s (4.83 to 4.86) | 4.79 s (4.78 to 4.91), -1.0% |
+
+The Avatar ranges overlap, so its gain is within run-to-run noise.
 
 The timed requests repeat the same inputs, so they reuse the cached
 conditioning of the warm-up request; a request with new media also pays for
