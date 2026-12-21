@@ -10,6 +10,7 @@ layout.
 from __future__ import annotations
 
 import math
+import os
 from bisect import bisect_left
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field, replace
@@ -101,6 +102,41 @@ class MiniMaxH3AdalnStep:
 # packing, and ``_run_packed_attention`` re-checks it per forward; a name-only
 # gate would let FLASH_ATTN's NPU/XPU code paths through even though those
 # variants would silently attend across request boundaries.
+
+
+_ACL_FORMAT_FRACTAL_NZ = 29
+_FRACTAL_NZ_ENV_VAR = "VLLM_OMNI_MINIMAX_H3_FRACTAL_NZ"
+_FRACTAL_NZ_WEIGHT_SUFFIXES = (".qkv_proj.weight", ".fc1.weight", ".fc2.weight")
+_FRACTAL_NZ_EXCLUDED_SUBSTRINGS = (".out_proj.", ".o_proj.")
+
+
+def convert_minimax_h3_dit_weights_to_npu_fractal_nz(model: nn.Module) -> int:
+    """Cast eligible 2D BF16 DiT projection weights to lossless Ascend FRACTAL_NZ.
+
+    Converts only contiguous NPU ``torch.bfloat16`` 2D weights for ``qkv_proj``,
+    ``fc1``, and ``fc2`` (excluding ``out_proj`` / ``o_proj``). Callers should
+    set ``ATB_MATMUL_SHUFFLE_K_ENABLE=0`` when enabling this layout. Returns the
+    number of converted parameters, or ``0`` if ``torch_npu`` is unavailable.
+    """
+    try:
+        import torch_npu
+    except ImportError:
+        return 0
+    format_cast = getattr(torch_npu, "npu_format_cast", None)
+    if format_cast is None:
+        return 0
+
+    converted = 0
+    for name, param in model.named_parameters():
+        if not name.endswith(_FRACTAL_NZ_WEIGHT_SUFFIXES):
+            continue
+        if any(excluded in name for excluded in _FRACTAL_NZ_EXCLUDED_SUBSTRINGS):
+            continue
+        if param.ndim != 2 or param.dtype != _BF16_DTYPE or param.device.type != "npu":
+            continue
+        param.data = format_cast(param.data.contiguous(), _ACL_FORMAT_FRACTAL_NZ)
+        converted += 1
+    return converted
 
 
 def _supports_reference_kv_compaction(blocks: nn.ModuleList) -> bool:
@@ -1337,6 +1373,13 @@ class MiniMaxH3DiTModel(nn.Module):
         for name, buffer in self.named_buffers():
             if name in MINIMAX_H3_FP32_BUFFER_NAMES and buffer.dtype != _FP32_DTYPE:
                 raise ValueError(f"{name} must stay fp32 after load, got {buffer.dtype}.")
+        if os.environ.get(_FRACTAL_NZ_ENV_VAR) == "1" and current_omni_platform.is_npu():
+            converted = convert_minimax_h3_dit_weights_to_npu_fractal_nz(self)
+            logger.info(
+                "Converted %d MiniMax-H3 DiT weights to BF16 FRACTAL_NZ (format=%d).",
+                converted,
+                _ACL_FORMAT_FRACTAL_NZ,
+            )
 
     def validate_restored_host_weights(self) -> None:
         """Validate mixed-precision invariants after lease-backed restore."""
@@ -2194,4 +2237,5 @@ __all__ = [
     "MINIMAX_H3_FP32_PARAM_NAMES",
     "MiniMaxH3DiTModel",
     "_reorder_grouped_qkv_to_qkv",
+    "convert_minimax_h3_dit_weights_to_npu_fractal_nz",
 ]
