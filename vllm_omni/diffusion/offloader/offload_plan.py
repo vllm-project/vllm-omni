@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Declarative model capabilities for component layerwise offload.
+"""Declarative model capabilities for diffusion CPU offload.
 
 Models declare an ``_offload_plan`` class attribute on the pipeline. Both the
 ordinary and distributed layerwise backends consume the same plan instead of
@@ -32,7 +32,7 @@ class BackingKind(str, Enum):
 
 @dataclass(frozen=True)
 class OffloadPlan:
-    """Optional declarative metadata for component layerwise offload.
+    """Optional declarative metadata for component offload.
 
     Models declare this as a class attribute ``_offload_plan`` on the
     pipeline class. When present, both layerwise backends use it instead of
@@ -70,6 +70,9 @@ class OffloadPlan:
             device backing between denoise scopes. Defaults to stage-local.
         pack_rank_local_bf16: Use lossless packing for eligible pinned DiT BF16
             weight shards in the rank-local distributed transport.
+        immutable_component_paths: Whole modules whose parameters and buffers
+            stay constant across forwards. Model-level offload may restore
+            their CPU storage without copying device changes back.
         one_shot_component_paths: Component paths that run a single forward per
             prompt, so their weights only need to be read sequentially once.
             One-shot components qualify for sequential-read streaming; a
@@ -94,6 +97,7 @@ class OffloadPlan:
 
     one_shot_component_paths: frozenset[str] = field(default_factory=frozenset)
     component_backing: dict[str, BackingKind] = field(default_factory=dict)
+    immutable_component_paths: frozenset[str] = field(default_factory=frozenset)
 
 
 def get_offload_plan(pipeline: nn.Module) -> OffloadPlan | None:
