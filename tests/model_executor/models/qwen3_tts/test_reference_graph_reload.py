@@ -38,6 +38,7 @@ def model(monkeypatch):
     model.encoder = Mock()
     model.encoder.modules.return_value = []
     model.speaker_encoder = torch.nn.LayerNorm(1, bias=False)
+    monkeypatch.setattr(model.speaker_encoder, "to", Mock(return_value=model.speaker_encoder))
     model._encoder_downsample_rate = 1920
     model._encoder_valid_num_quantizers = 16
     model.text_embedding = torch.nn.Embedding(8, 4)
