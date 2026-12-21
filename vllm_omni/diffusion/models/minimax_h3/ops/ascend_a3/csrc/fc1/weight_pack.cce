@@ -1,0 +1,165 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+
+// Native L0A ZZ Paired Weight Packer for FC1 v2 (C^T = W * X^T).
+// Packs (W_gate[N_half, K], W_up[N_half, K]) (BF16 or FP16, raw 16-bit) into:
+//   [n_tile, k_l0(0..K/64-1), n1(0..TN_W/16-1), k1_sub(0..3), 16_n0, 16_k0]
+// where each n_tile pairs (TN_W/2 gate rows, TN_W/2 up rows).
+// Supports TN_W = 224 (112+112, default for N_half % 112 == 0 e.g. 7168) and
+// TN_W = 256 (128+128, fallback for N_half % 128 == 0).
+// Also handles tail K (K % 16 == 0, K % 64 != 0) cleanly.
+
+#include <cstdint>
+#include <cce_aicore_intrinsics.h>
+#include "../include/aiv_norm_helper.h"
+
+namespace minimax_h3 {
+namespace ascend_a3 {
+namespace fc1 {
+
+using namespace minimax_h3::ascend_a3::cce;
+
+template <int32_t TN_W>
+__aicore__ inline void PackFc1L0AZzImpl(
+    __gm__ uint16_t* w_gate,
+    __gm__ uint16_t* w_up,
+    __gm__ uint16_t* w_out,
+    int32_t N_half,
+    int32_t K) {
+#ifdef __DAV_VEC__
+    constexpr int32_t kHalfN = TN_W / 2;
+    constexpr int32_t kBlocksN = TN_W / 16;  // 14 for 224, 16 for 256
+    int32_t core_id = get_block_idx();
+    int32_t num_cores = get_block_num();
+    int32_t n_tiles = (N_half + kHalfN - 1) / kHalfN;
+    int32_t k_l0_cnt = (K + 63) / 64;
+    int32_t total_chunks = n_tiles * k_l0_cnt;
+
+    // Max chunk size = TN_W * 64 * 2 bytes (28 KiB for 224, 32 KiB for 256).
+    // 4 UB buffers (2x src + 2x dst) = 112 KiB (224) or 128 KiB (256) <= 192 KiB.
+    constexpr uint32_t kMaxChunkBytes = static_cast<uint32_t>(TN_W) * 64u * 2u;
+    __ubuf__ uint16_t* src_buf[2] = {
+        reinterpret_cast<__ubuf__ uint16_t*>(static_cast<uintptr_t>(0u)),
+        reinterpret_cast<__ubuf__ uint16_t*>(static_cast<uintptr_t>(kMaxChunkBytes))
+    };
+    __ubuf__ uint16_t* dst_buf[2] = {
+        reinterpret_cast<__ubuf__ uint16_t*>(static_cast<uintptr_t>(2u * kMaxChunkBytes)),
+        reinterpret_cast<__ubuf__ uint16_t*>(static_cast<uintptr_t>(3u * kMaxChunkBytes))
+    };
+
+    set_flag(PIPE_V, PIPE_MTE2, EVENT_ID0);
+    set_flag(PIPE_V, PIPE_MTE2, EVENT_ID1);
+    set_flag(PIPE_MTE3, PIPE_V, EVENT_ID0);
+    set_flag(PIPE_MTE3, PIPE_V, EVENT_ID1);
+
+    int32_t slot = 0;
+    for (int32_t idx = core_id; idx < total_chunks; idx += num_cores) {
+        event_t ev = (slot == 0) ? EVENT_ID0 : EVENT_ID1;
+        int32_t n_tile = idx / k_l0_cnt;
+        int32_t k_l0 = idx - n_tile * k_l0_cnt;
+        int32_t n_base = n_tile * kHalfN;
+        int32_t n_cur = N_half - n_base;
+        if (n_cur > kHalfN) n_cur = kHalfN;
+        int32_t k_base = k_l0 * 64;
+        int32_t k_cur = K - k_base;
+        if (k_cur > 64) k_cur = 64;
+        int32_t k1_cnt = k_cur / 16;  // 1..4 (K % 16 == 0)
+
+        uint16_t src_burst_blk = static_cast<uint16_t>((k_cur * 2) / 32);
+        uint16_t src_gap_blk = static_cast<uint16_t>(((K - k_cur) * 2) / 32);
+        uint16_t out_burst_blk = static_cast<uint16_t>((static_cast<uint32_t>(TN_W) * k_cur * 2u) / 32u);
+
+        wait_flag(PIPE_V, PIPE_MTE2, ev);
+        if (n_cur < kHalfN) {
+            set_flag(PIPE_MTE2, PIPE_V, EVENT_ID2);
+            wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID2);
+            AivNormHelper::ZeroB16(src_buf[slot], ((TN_W * k_cur + 127) / 128) * 128);
+            set_flag(PIPE_V, PIPE_MTE2, EVENT_ID2);
+            wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID2);
+        }
+        copy_gm_to_ubuf(
+            src_buf[slot],
+            w_gate + static_cast<int64_t>(n_base) * K + k_base,
+            0, static_cast<uint16_t>(n_cur), src_burst_blk, src_gap_blk, 0);
+        copy_gm_to_ubuf(
+            src_buf[slot] + kHalfN * k_cur,
+            w_up + static_cast<int64_t>(n_base) * K + k_base,
+            0, static_cast<uint16_t>(n_cur), src_burst_blk, src_gap_blk, 0);
+        set_flag(PIPE_MTE2, PIPE_V, ev);
+
+        wait_flag(PIPE_MTE2, PIPE_V, ev);
+        wait_flag(PIPE_MTE3, PIPE_V, ev);
+        uint16_t ub_src_gap = static_cast<uint16_t>(k1_cnt - 1);
+        for (int32_t n1 = 0; n1 < kBlocksN; ++n1) {
+            __ubuf__ uint16_t* s_n1 = src_buf[slot] + n1 * 16 * k_cur;
+            __ubuf__ uint16_t* d_n1 = dst_buf[slot] + n1 * k1_cnt * 256;
+            for (int32_t k1 = 0; k1 < k1_cnt; ++k1) {
+                copy_ubuf_to_ubuf(d_n1 + k1 * 256, s_n1 + k1 * 16, 0, 16, 1, ub_src_gap, 0);
+            }
+        }
+        set_flag(PIPE_V, PIPE_MTE2, ev);
+        set_flag(PIPE_V, PIPE_MTE3, ev);
+
+        wait_flag(PIPE_V, PIPE_MTE3, ev);
+        int64_t out_off = static_cast<int64_t>(n_tile) * K * TN_W + static_cast<int64_t>(k_base) * TN_W;
+        copy_ubuf_to_gm(w_out + out_off, dst_buf[slot], 0, 1, out_burst_blk, 0, 0);
+        set_flag(PIPE_MTE3, PIPE_V, ev);
+        slot ^= 1;
+    }
+
+    wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID0);
+    wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID1);
+    wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID0);
+    wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID1);
+    pipe_barrier(PIPE_ALL);
+#endif
+}
+
+}  // namespace fc1
+}  // namespace ascend_a3
+}  // namespace minimax_h3
+
+__global__ __aicore__ __vector__ void pack_fc1_l0a_zz_224_kernel(
+    __gm__ uint16_t* w_gate, __gm__ uint16_t* w_up, __gm__ uint16_t* w_out,
+    int32_t N_half, int32_t K) {
+    minimax_h3::ascend_a3::fc1::PackFc1L0AZzImpl<224>(w_gate, w_up, w_out, N_half, K);
+}
+
+__global__ __aicore__ __vector__ void pack_fc1_l0a_zz_256_kernel(
+    __gm__ uint16_t* w_gate, __gm__ uint16_t* w_up, __gm__ uint16_t* w_out,
+    int32_t N_half, int32_t K) {
+    minimax_h3::ascend_a3::fc1::PackFc1L0AZzImpl<256>(w_gate, w_up, w_out, N_half, K);
+}
+
+extern "C" int minimax_h3_a3_pack_fc1_weight_launch(
+    const void* w_gate,
+    const void* w_up,
+    void* w_out,
+    int32_t N_half,
+    int32_t K,
+    int32_t tn_w,
+    void* stream) {
+    auto* pg = reinterpret_cast<uint16_t*>(const_cast<void*>(w_gate));
+    auto* pu = reinterpret_cast<uint16_t*>(const_cast<void*>(w_up));
+    auto* po = reinterpret_cast<uint16_t*>(w_out);
+    if (tn_w == 224) {
+        pack_fc1_l0a_zz_224_kernel<<<40, nullptr, stream>>>(pg, pu, po, N_half, K);
+    } else if (tn_w == 256) {
+        pack_fc1_l0a_zz_256_kernel<<<40, nullptr, stream>>>(pg, pu, po, N_half, K);
+    } else {
+        return -1;
+    }
+    return 0;
+}
+
+// Drop-in C-ABI compatible packer symbol (auto-selects TN_W=224 when N_half%112==0 else 256).
+extern "C" int minimax_h3_a3_pack_fc1_weight_fp16_launch(
+    const void* w_gate,
+    const void* w_up,
+    void* w_out,
+    int32_t N_half,
+    int32_t K,
+    void* stream) {
+    int32_t tn_w = (N_half % 112 == 0) ? 224 : 256;
+    return minimax_h3_a3_pack_fc1_weight_launch(w_gate, w_up, w_out, N_half, K, tn_w, stream);
+}
