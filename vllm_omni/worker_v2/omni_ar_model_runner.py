@@ -1371,9 +1371,9 @@ class OmniAsyncOutput(AsyncModelRunnerOutput):
         model_runner_output: OmniModelRunnerOutput,
         sampler_output: Any,
         num_sampled_tokens: torch.Tensor,
-        main_stream: torch.cuda.Stream,
-        copy_stream: torch.cuda.Stream,
-        copy_event: torch.cuda.Event | None = None,
+        main_stream: torch.Stream,
+        copy_stream: torch.Stream,
+        copy_event: torch.Event | None = None,
         text_hidden: torch.Tensor | None = None,
         multimodal_outputs: dict | None = None,
         input_batch: Any | None = None,
@@ -1398,7 +1398,7 @@ class OmniAsyncOutput(AsyncModelRunnerOutput):
         self.num_sampled_tokens = num_sampled_tokens
         self.pending_aux_output = pending_aux_output
         self.copy_stream = copy_stream
-        self.copy_event = copy_event if copy_event is not None else torch.cuda.Event(blocking=True)
+        self.copy_event = copy_event if copy_event is not None else torch.Event(blocking=True)
         self._async_chunk = bool(async_chunk)
         self._engine_output_type = engine_output_type
         # None preserves the historical split whenever async_chunk is on.
@@ -1443,10 +1443,10 @@ class OmniAsyncOutput(AsyncModelRunnerOutput):
         @contextlib.contextmanager
         def _stream(to_stream, from_stream):
             try:
-                torch.cuda.set_stream(to_stream)
+                torch.accelerator.set_stream(to_stream)
                 yield
             finally:
-                torch.cuda.set_stream(from_stream)
+                torch.accelerator.set_stream(from_stream)
 
         with _stream(copy_stream, main_stream):
             copy_stream.wait_stream(main_stream)
@@ -1599,7 +1599,7 @@ class OmniAsyncOutput(AsyncModelRunnerOutput):
 
             self.copy_event.record(copy_stream)
 
-    def wait_for_stream(self, main_stream: torch.cuda.Stream) -> None:
+    def wait_for_stream(self, main_stream: torch.Stream) -> None:
         """Delay output readiness until work queued on main_stream completes.
 
         Mirrors upstream ``AsyncOutput.wait_for_stream``: the drafter's KV
