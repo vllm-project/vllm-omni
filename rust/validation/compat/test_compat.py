@@ -3,7 +3,7 @@
 
 """Compatibility checks for the RFC-1 fixtures (stdlib unittest only).
 
-  OMNI_SRC=<pinned vllm-omni checkout> python3 -m unittest discover -s tests/compat -p 'test_*.py'
+  OMNI_SRC=<pinned vllm-omni checkout> python3 -m unittest discover -s validation/compat -p 'test_*.py'
 
 Rust-side checks run only with OMNI_COMPAT_RUST=1 (they invoke cargo).
 """

@@ -49,7 +49,7 @@ jobs:
       - name: Prepare CPU checks
         run: |
           rustup component add clippy rustfmt
-          python3 -m pip install -r tests/requirements.txt
+          python3 -m pip install -r validation/requirements.txt
       - name: Check current decisions and replay Rust changes against the pinned reference
         run: |
           if [[ "$GITHUB_EVENT_NAME" == pull_request ]] && git diff --quiet HEAD^1 HEAD -- . ../tests/rust ../.github/workflows/rust-control-plane.yml; then

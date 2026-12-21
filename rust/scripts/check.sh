@@ -24,11 +24,12 @@ if grep -E '^(pyo3|tokio|zmq|zeromq)(-| )' <<<"$tree"; then
 fi
 echo "PASS core dependency boundary"
 cargo build --locked --workspace --all-features --bins --examples
-python3 tests/check_replay.py "$CARGO_TARGET_DIR/debug/omni-replay"
-python3 -m unittest discover -s tests/shadow -v
-python3 -m unittest discover -s tests/inference -v
+python3 validation/replay/check_replay.py "$CARGO_TARGET_DIR/debug/omni-replay"
+python3 -m unittest discover -s validation/shadow -v
+python3 -m unittest discover -s validation/coordinator -v
+python3 -m unittest discover -s validation/inference -v
 shopt -s nullglob
-traces=(tests/compat/fixtures/*.trace.json)
+traces=(validation/compat/fixtures/*.trace.json)
 if (("${#traces[@]}" == 0)); then echo "Missing replay fixtures" >&2; exit 1; fi
 for trace in "${traces[@]}"; do
     "$CARGO_TARGET_DIR/debug/omni-replay" "$trace"
@@ -37,18 +38,20 @@ if [[ "${1:-}" == --offline ]]; then
     echo "Offline checks only. Reference regeneration and live ZMQ interoperability skipped."
     exit 0
 fi
-shadow_check=(python3 tests/shadow/check_differential.py "$CARGO_TARGET_DIR/debug/omni-shadow" "$CARGO_TARGET_DIR/debug/omni-replay")
+shadow_check=(python3 validation/shadow/check_differential.py "$CARGO_TARGET_DIR/debug/omni-shadow" "$CARGO_TARGET_DIR/debug/omni-replay")
 if [[ "${1:-}" != --head-only ]]; then
     : "${OMNI_SRC:?Set OMNI_SRC to the pinned vllm-omni checkout or use --offline}"
-    python3 tests/compat/gen_traces.py --check
-    python3 tests/check_interleavings.py "$CARGO_TARGET_DIR/debug/omni-replay"
+    subscriber="$CARGO_TARGET_DIR/debug/examples/coord_subscriber"
+    python3 validation/compat/gen_traces.py --check
+    python3 validation/replay/check_interleavings.py "$CARGO_TARGET_DIR/debug/omni-replay"
     OMNI_COMPAT_RUST=1 \
     OMNI_COMPAT_CODEC_CMD="\"$CARGO_TARGET_DIR/debug/examples/codec\"" \
     OMNI_COMPAT_REPLAY_CMD="\"$CARGO_TARGET_DIR/debug/omni-replay\"" \
-        python3 -m unittest discover -s tests/compat -v
-    cargo test --locked -p omni-coordinator --features client --test python_interop -- --ignored --nocapture
-    python3 tests/shadow/check_subscribers.py "$CARGO_TARGET_DIR/debug/examples/coord_subscriber"
+        python3 -m unittest discover -s validation/compat -v
+    timeout -k 5s 90s python3 -I validation/coordinator/coord_interop.py --subscriber "$subscriber" \
+        | awk '{ print } $0 == "PASS" { passed = 1 } END { exit !passed }'
+    python3 validation/coordinator/check_subscribers.py "$subscriber"
     "${shadow_check[@]}"
 fi
-OMNI_COMPARE_HEAD=1 OMNI_SRC="$PWD/.." python3 tests/compat/gen_traces.py --check
+OMNI_COMPARE_HEAD=1 OMNI_SRC="$PWD/.." python3 validation/compat/gen_traces.py --check
 OMNI_COMPARE_HEAD=1 OMNI_SRC="$PWD/.." "${shadow_check[@]}"

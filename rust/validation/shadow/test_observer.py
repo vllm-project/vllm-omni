@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Tests for the shadow observer against scripted fake workers. Run with
-``python3 -m unittest discover -s tests/shadow`` from ``rust/``."""
+``python3 -m unittest discover -s validation/shadow`` from ``rust/``."""
 
 from __future__ import annotations
 
@@ -23,7 +23,7 @@ import observer  # noqa: E402
 from observer import Shadow  # noqa: E402
 
 RUST = Path(__file__).resolve().parents[2]
-FIXTURE = RUST / "tests/compat/fixtures/routing_round_robin.trace.json"
+FIXTURE = RUST / "validation/compat/fixtures/routing_round_robin.trace.json"
 FRAME = '{"replicas":[]}'
 ATTACHED = [{"stage_id": 0, "input_addr": "tcp://s0-a:7000", "replica_id": 0}]
 

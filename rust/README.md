@@ -2,10 +2,19 @@
 
 The [optional runtime adapter](docs/runtime.md) runs the Rust request and output schedulers, coordinator message schemas, or both inside the current Python engine.
 
+## Workspace layout
+
+| Directory | Responsibility | Check from `rust/` |
+| --- | --- | --- |
+| [crates/](crates/) | Rust libraries, unit tests in `src/` and public API tests in each crate’s `tests/` | `cargo test --locked --workspace --all-features` |
+| [bindings/python/](bindings/python/) | PyO3 extension in a separate Cargo workspace | `scripts/check-native.sh` |
+| [validation/](validation/) | Reference fixtures, replay, coordinator interoperability, shadow checks and optional inference tools | `scripts/check.sh` for CPU checks |
+| [../tests/rust/](../tests/rust/) | Python binding, integration and backend comparison tests | `scripts/check-native.sh --integration` |
+
 ## Choosing an API for a Rust host
 
 Use the default `omni-orchestrator` library for live control. The
-[standalone test host](rust-frontend/crates/omni-orchestrator/tests/native_runtime.rs)
+[standalone test host](crates/omni-orchestrator/tests/native_runtime.rs)
 drives the request and output loops with an in-memory stage transport.
 It covers polling, event delivery, cancellation and duplex turn changes.
 A serving frontend still supplies stage clients, payloads, asynchronous I/O
@@ -42,7 +51,7 @@ No GPU, model weights, PyO3 bindings or production configuration changes are req
 Replay and shadow validation leave Python in control. The optional extension builds separately from this workspace and the Python wheel. See the [engine orchestration](../docs/design/module/engine_orchestration.md) and [stage runtime](../docs/design/module/stage_runtime.md) contracts for the live behavior.
 
 The workspace lockfile covers the pure Rust crates and replay tools.
-The extension has its own Cargo workspace and lockfile under `python/` so
+The extension has its own Cargo workspace and lockfile under `bindings/python/` so
 the core checks can run without resolving PyO3 or a Python interpreter.
 When updating a shared crate, check both manifests with `--locked`.
 
@@ -52,23 +61,23 @@ With stable Rust and Cargo installed, run from this directory.
 
 ```bash
 cargo run --locked -p omni-orchestrator --features replay --bin omni-replay -- \
-    tests/compat/fixtures/routing_round_robin.trace.json
+    validation/compat/fixtures/routing_round_robin.trace.json
 ```
 
 A match prints the step and action counts. A mismatch identifies the step and
 the first differing action, then exits with status 1. Input and argument errors
-that prevent reading the file return 2. The checked-in compatibility cases are synthetic. The CLI also accepts a [sanitized local inference trace](tests/inference/README.md).
+that prevent reading the file return 2. The checked-in compatibility cases are synthetic. The CLI also accepts a [sanitized local inference trace](validation/inference/README.md).
 
 ## Reproduce the reference checks
 
-Use Linux, Python 3.12, Git, and stable Rust with Clippy and rustfmt.
+Use Linux, GNU Coreutils, Python 3.12, Git and stable Rust with Clippy and rustfmt.
 The reference fetch creates a new sparse checkout at
 `1729151118ce95b3afc69bbd3cee8d4f0759d5b9`. No full vLLM installation is needed.
 
 ```bash
 python3 -m venv .venv
 source .venv/bin/activate
-python3 -m pip install -r tests/requirements.txt
+python3 -m pip install -r validation/requirements.txt
 export OMNI_SRC="$(mktemp -d)/omni-reference"
 scripts/fetch-reference.sh "$OMNI_SRC"
 scripts/check.sh
@@ -76,7 +85,10 @@ scripts/check.sh
 
 Reuse an existing checkout of the pinned revision by setting `OMNI_SRC` and
 skipping the fetch. Use a trusted source tree because the suite executes Python
-from it. The live test binds ephemeral TCP ports on the loopback interface.
+from it. The [coordinator checks](validation/coordinator/) run the built
+`coord_subscriber` against the reference Python coordinator on ephemeral
+loopback ports. The isolated interop check requires a successful exit and
+a `PASS` line within 90 seconds.
 
 After the Cargo dependencies have been cached, `scripts/check.sh --offline`
 runs the Rust checks, CLI rejection tests and committed replays without fetching
@@ -92,7 +104,7 @@ checkout. Matching pushes to `main` and manual runs execute the full suite.
 
 ## Compare decisions during execution
 
-The [shadow checks](tests/shadow/README.md) feed the same inputs to Python
+The [shadow checks](validation/shadow/README.md) feed the same inputs to Python
 and a separate Rust worker. Only Python submits requests. The CPU suite includes
 the differential scenarios, a deliberate routing divergence and two subscribers
 connected to the same Python Coordinator. An optional single-host GPU check
@@ -111,15 +123,15 @@ the comparison detects a difference.
 ## Where to review
 
 - [Replay contract and assumptions](docs/prototype-contract.md)
-- [Snapshot codec and replay format](rust-common/crates/omni-wire-schema/src)
-- [Read-only coordinator client](rust-frontend/crates/omni-coordinator/src/client)
-- [Request state and routing](rust-frontend/crates/omni-orchestrator/src)
-- [Python reference generator and fixtures](tests/compat)
+- [Snapshot codec and replay format](crates/omni-wire-schema/src)
+- [Read-only coordinator client](crates/omni-coordinator/src/client)
+- [Request state and routing](crates/omni-orchestrator/src)
+- [Python reference generator and fixtures](validation/compat)
 
 ## Limits
 
 The harness runs selected pinned Python methods with stand-ins for the surrounding
-engine. It does not measure inference performance. The opt-in host is validated separately. Distributed rollout requires additional evidence. See the [opt-in local capture](tests/inference/README.md) for the narrower one-replica check. The subscriber observes freshness
+engine. It does not measure inference performance. The opt-in host is validated separately. Distributed rollout requires additional evidence. See the [opt-in local capture](validation/inference/README.md) for the narrower one-replica check. The subscriber observes freshness
 at receive time. A future service must continuously poll and rebuild its subscriber
 after prolonged stalls. A local digest or receipt counter cannot detect publisher
 restarts or order two publishers.

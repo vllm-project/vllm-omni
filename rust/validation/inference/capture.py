@@ -426,7 +426,7 @@ def provenance(routes: list[dict]) -> dict:
         for r in routes
     ]
     return {
-        "script": "tests/inference/capture.py",
+        "script": "validation/inference/capture.py",
         "scope": "local real trace; not distributed inference",
         "upstream_pin": PIN,
         "source_sha256": dict(SOURCE_SHA256),

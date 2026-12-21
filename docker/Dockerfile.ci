@@ -20,12 +20,12 @@ FROM nvidia/cuda:13.2.1-base-ubuntu24.04@sha256:7be56e69d8ae7c3648b8fca009fa3598
 FROM rust:1.90.0-slim-bookworm@sha256:64232e656c058f4468e8d024e990acff04f0fd5a5c0a88a574dc37773d7325c9 AS omni-control-native
 WORKDIR /src
 COPY rust/Cargo.toml rust/Cargo.toml
-COPY rust/rust-common/crates/omni-wire-schema/Cargo.toml rust/rust-common/crates/omni-wire-schema/Cargo.toml
-COPY rust/rust-common/crates/omni-wire-schema/src/ rust/rust-common/crates/omni-wire-schema/src/
-COPY rust/rust-frontend/crates/omni-orchestrator/Cargo.toml rust/rust-frontend/crates/omni-orchestrator/Cargo.toml
-COPY rust/rust-frontend/crates/omni-orchestrator/src/ rust/rust-frontend/crates/omni-orchestrator/src/
-COPY rust/python/Cargo.toml rust/python/Cargo.lock rust/python/
-COPY rust/python/src/ rust/python/src/
+COPY rust/crates/omni-wire-schema/Cargo.toml rust/crates/omni-wire-schema/Cargo.toml
+COPY rust/crates/omni-wire-schema/src/ rust/crates/omni-wire-schema/src/
+COPY rust/crates/omni-orchestrator/Cargo.toml rust/crates/omni-orchestrator/Cargo.toml
+COPY rust/crates/omni-orchestrator/src/ rust/crates/omni-orchestrator/src/
+COPY rust/bindings/python/Cargo.toml rust/bindings/python/Cargo.lock rust/bindings/python/
+COPY rust/bindings/python/src/ rust/bindings/python/src/
 COPY rust/scripts/build-native.sh rust/scripts/build-native.sh
 RUN PYO3_NO_PYTHON=1 rust/scripts/build-native.sh /opt/vllm-omni-native
 

@@ -3,7 +3,7 @@
 
 """Live shadow check: Rust and pinned Python subscribers on one Python OmniCoordinator.
 
-Usage: ``python3 tests/shadow/check_subscribers.py path/to/coord_subscriber``
+Usage: ``python3 validation/coordinator/check_subscribers.py path/to/coord_subscriber``
 with ``$OMNI_SRC`` holding the pinned commit (blobs verified by
 ``upstream_loader``).  Both subscribers join the coordinator's loopback PUB
 socket; frames are correlated by SHA-256 of their exact bytes (Rust reports it
@@ -24,8 +24,7 @@ from pathlib import Path
 
 import zmq
 
-RUST_ROOT = Path(__file__).resolve().parents[2]
-sys.path[:0] = [str(RUST_ROOT / "tests/compat"), str(RUST_ROOT / "rust-frontend/crates/omni-coordinator/tests/py")]
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "compat"))
 import upstream_loader  # noqa: E402
 from coord_interop import Sub, load_pinned_coordinator, replica_event  # noqa: E402
 

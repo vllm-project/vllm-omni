@@ -23,19 +23,19 @@ checkout that contains the pinned commit.
 ```bash
 export OMNI_SRC=<path to a vllm-omni checkout containing 1729151118>
 
-python3 tests/compat/gen_traces.py            # regenerate fixtures
-python3 tests/compat/gen_traces.py --check    # exit 1 if checked-in fixtures are stale
-python3 -m unittest discover -s tests/compat -p 'test_*.py'
+python3 validation/compat/gen_traces.py            # regenerate fixtures
+python3 validation/compat/gen_traces.py --check    # exit 1 if checked-in fixtures are stale
+python3 -m unittest discover -s validation/compat -p 'test_*.py'
 
-# optional: Rust codec + omni-replay (runs cargo; run from tests/compat)
-cd tests/compat && OMNI_COMPAT_RUST=1 python3 -m unittest test_compat.RustTests -v
+# optional: Rust codec + omni-replay (runs cargo; run from validation/compat)
+cd validation/compat && OMNI_COMPAT_RUST=1 python3 -m unittest test_compat.RustTests -v
 #   override commands: OMNI_COMPAT_CODEC_CMD, OMNI_COMPAT_REPLAY_CMD
 
 # codec roundtrip: Rust example output on stdin -> upstream hub decoder
-python3 tests/compat/hub_roundtrip.py --write-samples "$TMPDIR/frames"
+python3 validation/compat/hub_roundtrip.py --write-samples "$TMPDIR/frames"
 cargo run -q -p omni-wire-schema --example codec < "$TMPDIR/frames/valid-empty.json" \
-  | python3 tests/compat/hub_roundtrip.py --expect "$TMPDIR/frames/valid-empty.json"
-python3 tests/compat/hub_roundtrip.py --rust-cmd "cargo run -q -p omni-wire-schema --example codec"
+  | python3 validation/compat/hub_roundtrip.py --expect "$TMPDIR/frames/valid-empty.json"
+python3 validation/compat/hub_roundtrip.py --rust-cmd "cargo run -q -p omni-wire-schema --example codec"
 ```
 
 `hub_roundtrip.py` exit codes: 0 means OK. 1 means the frame decodes to a
@@ -68,8 +68,8 @@ upstream commit and compares them with the committed, pin-generated traces.
 Run it from this directory with a clean vllm-omni checkout:
 
 ```bash
-OMNI_COMPARE_HEAD=1 OMNI_SRC="$PWD/.." python3 tests/compat/gen_traces.py --check
-OMNI_COMPARE_HEAD=<40-hex commit> OMNI_SRC=<checkout> python3 tests/compat/gen_traces.py --check
+OMNI_COMPARE_HEAD=1 OMNI_SRC="$PWD/.." python3 validation/compat/gen_traces.py --check
+OMNI_COMPARE_HEAD=<40-hex commit> OMNI_SRC=<checkout> python3 validation/compat/gen_traces.py --check
 ```
 
 `1` resolves `HEAD` of `$OMNI_SRC` once. A full commit id names that commit
@@ -262,7 +262,7 @@ The fixtures cover these cases:
 - After an abort error, the Python runtime may retry cleanup. The test
   harness cannot establish that outcome. The [prototype contract](../../docs/prototype-contract.md)
   requires a conservative acknowledgement until release is confirmed.
-  The separate policy check in `tests/check_interleavings.py` requires the
+  The separate policy check in `validation/replay/check_interleavings.py` requires the
   original error for both the original and a new RPC ID. This is a model
   decision and is excluded from the upstream equivalence count.
 - Concurrency between Python coroutines (for example, an error output

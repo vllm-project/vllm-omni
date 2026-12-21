@@ -8,7 +8,7 @@
     "routing_round_robin.trace.json": "633f60e8c9d2041e500c032ef69d858cf6f135e9f1dc752475ff7c925c3e4f2d",
     "stage_failure.trace.json": "39dc9c2475a567ebae329f68f2caf6b455eeaaf791e4707308508dc66d1f2e8f"
   },
-  "generator": "tests/compat/gen_traces.py",
+  "generator": "validation/compat/gen_traces.py",
   "pinned_commit": "1729151118ce95b3afc69bbd3cee8d4f0759d5b9",
   "upstream_git_blobs": {
     "vllm_omni/distributed/omni_coordinator/load_balancer.py": "9f21d0b97737637b49d6f0b49a3bac4c00bb8c64",

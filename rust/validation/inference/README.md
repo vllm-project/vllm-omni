@@ -8,7 +8,7 @@ balancer or remote replica is involved or claimed. The script is not part of
 `scripts/check.sh` or CI.
 
 ```bash
-PYTHONPATH=/path/to/vllm-omni-1729151118 python3 tests/inference/capture.py \
+PYTHONPATH=/path/to/vllm-omni-1729151118 python3 validation/inference/capture.py \
     --model /path/to/Qwen3-TTS-12Hz-1.7B-CustomVoice \
     --deploy-config /path/to/single_gpu_eager_no_async_chunk.yaml \
     --example /path/to/vllm-omni-1729151118/examples/offline_inference/text_to_speech/qwen3_tts/end2end.py \

@@ -4,9 +4,9 @@
 
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
-export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$root/python/target}"
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$root/bindings/python/target}"
 dest=${1:-"$CARGO_TARGET_DIR/native"}
-cargo build --locked --release --manifest-path "$root/python/Cargo.toml"
+cargo build --locked --release --manifest-path "$root/bindings/python/Cargo.toml"
 mkdir -p "$dest"
 tmp=$(mktemp "$dest/.omni_control.XXXXXXXX")
 trap 'rm -f "$tmp"' EXIT

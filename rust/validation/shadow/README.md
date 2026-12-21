@@ -21,10 +21,11 @@ with the reference checkout in `OMNI_SRC`, run these commands.
 ```bash
 cargo build --locked --workspace --all-features --bins --examples
 bin="${CARGO_TARGET_DIR:-target}/debug"
-python3 -m unittest discover -s tests/shadow -v
-python3 -m unittest discover -s tests/inference -v
-python3 tests/shadow/check_subscribers.py "$bin/examples/coord_subscriber"
-python3 tests/shadow/check_differential.py "$bin/omni-shadow" "$bin/omni-replay"
+python3 -m unittest discover -s validation/shadow -v
+python3 -m unittest discover -s validation/coordinator -v
+python3 -m unittest discover -s validation/inference -v
+python3 validation/coordinator/check_subscribers.py "$bin/examples/coord_subscriber"
+python3 validation/shadow/check_differential.py "$bin/omni-shadow" "$bin/omni-replay"
 ```
 
 - The subscriber check uses two real SUB clients on a loopback Python
@@ -62,7 +63,7 @@ entire checkout or environment.
 cargo build --locked --release -p omni-shadow -p omni-orchestrator --features omni-orchestrator/replay --bins
 bin="${CARGO_TARGET_DIR:-target}/release"
 out="$(mktemp -d)/run.json"
-PYTHONPATH="$REF${PYTHONPATH:+:$PYTHONPATH}" python3 tests/inference/live_shadow.py \
+PYTHONPATH="$REF${PYTHONPATH:+:$PYTHONPATH}" python3 validation/inference/live_shadow.py \
     --binary "$bin/omni-shadow" --output "$out" \
     --model "$MODEL" --deploy-config "$DEPLOY" \
     --example "$REF/examples/offline_inference/text_to_speech/qwen3_tts/end2end.py"

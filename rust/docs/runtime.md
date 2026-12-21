@@ -29,7 +29,7 @@ owner. The adapter never retries a partially executed action in another backend.
 
 The `omni-orchestrator` crate has no Python dependency. Its request and
 output state machines each issue an effect and consume a reply. The native
-host in `rust/python` drives the two machines on the engine's asyncio loop.
+host in `rust/bindings/python` drives the two machines on the engine's asyncio loop.
 It passes exceptions and cancellation back through the active awaitable.
 Both modes use existing queues, stage pools and output processors. The
 event-driven scheduler compares live replicas with running readers and

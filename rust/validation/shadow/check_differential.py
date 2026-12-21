@@ -5,7 +5,7 @@
 """Shadow the Python reference harness with omni-shadow, one isolated run per scenario.
 
 Usage, from rust/ with OMNI_SRC at the pinned checkout:
-  python3 tests/shadow/check_differential.py BINARY_PATH REPLAY_PATH
+  python3 validation/shadow/check_differential.py BINARY_PATH REPLAY_PATH
 
 BINARY_PATH is omni-shadow and REPLAY_PATH is omni-replay. Each decision sends
 the snapshot bytes and attachments the harness received, plus the event, before
@@ -23,7 +23,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-sys.path.insert(0, str(HERE.parent))
+sys.path.insert(0, str(HERE.parent / "replay"))
 sys.path.insert(0, str(HERE.parent / "compat"))
 
 import check_interleavings  # noqa: E402

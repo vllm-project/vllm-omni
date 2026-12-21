@@ -10,7 +10,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent / "compat"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "compat"))
 from gen_traces import Scenario, aborted, bind, cancel, complete, fail, lost, rep, start
 
 

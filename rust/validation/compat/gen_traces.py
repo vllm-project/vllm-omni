@@ -5,9 +5,9 @@
 """Generate RFC-1 TraceV1 replay fixtures from the pinned Python reference.
 
 Usage:
-  python3 tests/compat/gen_traces.py            # (re)write tests/compat/fixtures/
-  python3 tests/compat/gen_traces.py --check    # fail if checked-in fixtures differ
-  OMNI_COMPARE_HEAD=1 python3 tests/compat/gen_traces.py --check
+  python3 validation/compat/gen_traces.py            # (re)write validation/compat/fixtures/
+  python3 validation/compat/gen_traces.py --check    # fail if checked-in fixtures differ
+  OMNI_COMPARE_HEAD=1 python3 validation/compat/gen_traces.py --check
                                                 # regenerate from OMNI_SRC HEAD, compare traces
 
 Requires OMNI_SRC to point at a vllm-omni checkout containing the pinned
@@ -359,7 +359,7 @@ def generate() -> dict[str, bytes]:
     manifest = {
         "pinned_commit": upstream_loader.PINNED_COMMIT,
         "upstream_git_blobs": blobs,
-        "generator": "tests/compat/gen_traces.py",
+        "generator": "validation/compat/gen_traces.py",
         "fixtures_sha256": {n: hashlib.sha256(b).hexdigest() for n, b in sorted(files.items())},
     }
     files["MANIFEST.json"] = canonical(manifest)

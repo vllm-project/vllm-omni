@@ -4,7 +4,7 @@
 
 set -euo pipefail
 cd "$(dirname "$0")/../.."
-manifest=rust/python/Cargo.toml
+manifest=rust/bindings/python/Cargo.toml
 cargo fmt --manifest-path "$manifest" -- --check
 cargo clippy --locked --manifest-path "$manifest" --all-targets -- -D warnings
 native=$(rust/scripts/build-native.sh)
