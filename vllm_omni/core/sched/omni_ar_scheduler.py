@@ -58,6 +58,7 @@ from vllm_omni.worker_v2.ngram_adapter import is_thinker_ngram, use_scheduler_ng
 logger = init_logger(__name__)
 
 _TEXT_INPUT_WAIT_TIMEOUT_SECONDS = 10.0
+_ENCODER_DEFER_SECONDS = 0.040
 
 
 class _ChunkSaveKwargs(TypedDict, total=False):
@@ -248,12 +249,14 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         if self.input_ready is None or not self.running or request.status != RequestStatus.WAITING:
             return True
         generation = getattr(request, "_omni_segment_generation", 0)
-        if getattr(request, "_omni_encoder_deferred_generation", None) == generation:
+        wait = getattr(request, "_omni_encoder_wait", None)
+        if wait is not None and wait[0] == generation and time.monotonic() >= wait[1]:
             return True
         buffer = getattr(request, "model_intermediate_buffer", None)
         if not isinstance(buffer, dict) or self.input_ready(request.request_id, buffer):
             return True
-        request._omni_encoder_deferred_generation = generation
+        if wait is None or wait[0] != generation:
+            request._omni_encoder_wait = (generation, time.monotonic() + _ENCODER_DEFER_SECONDS)
         logger.info_once("PD deferred a pending encoder input while scheduling other requests")
         return False
 

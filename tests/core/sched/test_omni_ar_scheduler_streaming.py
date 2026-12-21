@@ -2922,8 +2922,13 @@ def test_mrv2_talker_reuses_confirmed_prompt_window(attention_type, prompt_len, 
 
 
 @pytest.mark.parametrize("async_scheduling", [False, True])
-@pytest.mark.parametrize("idle", [False, True])
-def test_encoder_wait_is_bounded_with_busy_or_idle_pd(route_scheduler_factory, async_scheduling, idle):
+@pytest.mark.parametrize("admit", ["ready", "idle", "deadline"])
+def test_encoder_wait_is_bounded_with_busy_or_idle_pd(route_scheduler_factory, async_scheduling, admit, monkeypatch):
+    from vllm_omni.core.sched import omni_ar_scheduler
+
+    clock = MagicMock()
+    clock.monotonic.return_value = 1.0
+    monkeypatch.setattr(omni_ar_scheduler, "time", clock)
     scheduler = route_scheduler_factory(async_scheduling=async_scheduling)
     decode = _route_request("decode", max_tokens=5)
     scheduler.add_request(decode)
@@ -2939,8 +2944,16 @@ def test_encoder_wait_is_bounded_with_busy_or_idle_pd(route_scheduler_factory, a
     scheduler.input_ready.assert_called_once_with("prefill", waiting.model_intermediate_buffer)
     assert list(scheduler.waiting) == [waiting]
     _complete_route_step(scheduler, step)
-    if idle:
-        scheduler.finish_requests(["decode"], RequestStatus.FINISHED_ABORTED)
+    clock.monotonic.return_value = 1.025
     step = scheduler.schedule()
-    assert set(step.num_scheduled_tokens) == ({"prefill"} if idle else {"prefill", "decode"})
-    assert scheduler.input_ready.call_count == 1
+    assert set(step.num_scheduled_tokens) == {"decode"}
+    _complete_route_step(scheduler, step)
+    if admit == "idle":
+        scheduler.finish_requests(["decode"], RequestStatus.FINISHED_ABORTED)
+    elif admit == "deadline":
+        clock.monotonic.return_value = 1.041
+    else:
+        scheduler.input_ready.return_value = True
+    step = scheduler.schedule()
+    assert set(step.num_scheduled_tokens) == ({"prefill"} if admit == "idle" else {"prefill", "decode"})
+    assert scheduler.input_ready.call_count == (3 if admit == "ready" else 2)

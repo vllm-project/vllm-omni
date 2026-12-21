@@ -628,11 +628,30 @@ def test_pipeline_checks_vision_completion_and_session_ownership(pipeline):
     frame = _PendingFrame({}, Event(), ready=Mock())
     future.set_result([frame])
     assert not runtime.input_ready("request", buffer)
+    assert len(runtime._queued_audio) == 1
+    runtime._call = Mock(return_value=[torch.ones(1, 2)])
+    runtime.flush_encoder_inputs()
+    runtime._pending_audio["session"].result.result(timeout=5)
+    assert not runtime.input_ready("request", buffer)
     frame.ready.query.return_value = False
     frame.result.set_result([torch.ones(1, 2)])
-    state.audio_encoder_chunk_idx = 0
     assert runtime.input_ready("request", buffer)
     frame.ready.query.assert_not_called()
+    runtime._call.assert_called_once()
+
+
+def test_pipeline_keeps_first_chunk_and_vision_miss_on_foreground(pipeline):
+    runtime, state, buffer, _ = pipeline
+    buffer["duplex"]["payload"]["video_frames"] = ["frame"]
+    assert runtime.input_ready("request", buffer)
+    state.audio_encoder_chunk_idx = 0
+    future: Future = Future()
+    frame = _PendingFrame({}, Event())
+    future.set_result([frame])
+    runtime._early_vision_frames[("session", 1, 6)] = (("frame",), future, Event())
+    assert not runtime.input_ready("request", buffer)
+    frame.result.set_result([torch.ones(1, 2)])
+    assert runtime.input_ready("request", buffer)
     assert not runtime._pending_audio
 
 

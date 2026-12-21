@@ -104,12 +104,13 @@ result into its own storage before reusing the buffer. This lets the GPU
 order data transfers without a host copy of the embeddings. Each RPC still waits for a reply on its calling thread.
 
 For a managed single-rank encoder, PD can defer an accepted streaming update
-once while other requests run. The update retains its place in vLLM's waiting
-queue and its KV ownership. The next admission attempt for that segment joins
-any unfinished work during prefill. Idle PD admits it immediately. Consumers
-wait on CUDA events on their own stream, so admission needs no GPU polling.
+while other requests run. The update retains its place in vLLM's waiting
+queue and its KV ownership. At each admission attempt PD checks for completed
+work. After 40 ms from the segment's first deferral, or whenever PD is idle,
+prefill joins any unfinished work directly. This bounds deliberate deferral
+at scheduling opportunities. Consumers wait on CUDA events on their own stream.
 
-Once packed vision has produced its result, PD can queue one complete audio
+Once frame preprocessing has queued packed vision, PD can queue one complete audio
 unit per session for the immediate successor of its last prepared append.
 At the end of the scheduling pass, a worker prepares the queued units and
 sends compatible sessions together over the ordered audio connection. It

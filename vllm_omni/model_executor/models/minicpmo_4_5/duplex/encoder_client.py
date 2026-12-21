@@ -305,32 +305,33 @@ class ExternalEncoderRuntime(_EncoderRPC):
         spec = packet.pop("layout")
         return tree_unflatten([packet[str(i)] for i in range(len(packet))], spec)
 
-    def _vision_ready(self, key, frames):
-        """Return None for foreground work, False for a pending batch and True for usable embeddings."""
+    def _vision_status(self, key, frames) -> tuple[bool, bool]:
+        """Return whether audio may start and whether vision needs no further deferral."""
         if not frames:
-            return True
+            return True, True
         if not isinstance(frames, list):
-            return None
+            return False, True
         with self._early_vision_frames_lock:
             pending = self._early_vision_frames.get(key)
         if pending is None or pending[0] != tuple(frames):
-            return None
+            return False, True
         work = pending[1]
         if not work.done():
-            return False
+            return False, False
         if work.cancelled() or work.exception() is not None:
-            return None
+            return False, True
         items = work.result()
         if not items:
-            return None
+            return False, True
+        ready = True
         for item in items:
-            if not isinstance(item, _PendingFrame):
-                return None
+            if not isinstance(item, _PendingFrame) or item.discarded.is_set():
+                return False, True
             if not item.result.done():
-                return False
-            if item.result.cancelled() or item.result.exception() is not None or not item.result.result():
-                return None
-        return True
+                ready = False
+            elif item.result.cancelled() or item.result.exception() is not None or not item.result.result():
+                return False, True
+        return True, ready
 
     def input_ready(self, request_id, buffer):
         """Called on the scheduler thread only for applied updates with other PD work."""
@@ -343,11 +344,11 @@ class ExternalEncoderRuntime(_EncoderRPC):
             return True
         session_id, epoch, seq = key
         pending = self._pending_audio.get(session_id)
-        if pending is not None:
-            return pending.result.done()
-        ready = self._vision_ready(key, payload.get("video_frames"))
-        if ready is not True:
-            return ready is None
+        if pending is not None and not pending.result.done():
+            return False
+        can_start, vision_ready = self._vision_status(key, payload.get("video_frames"))
+        if pending is not None or not can_start:
+            return vision_ready
         state = self.sessions.get(session_id)
         if (
             state is None
@@ -359,14 +360,14 @@ class ExternalEncoderRuntime(_EncoderRPC):
             or state.attempted_append_identity != state.prepared_append_identity
             or self.stage_model._minicpmo45_duplex_request_session_map().get(request_id) != session_id
         ):
-            return True
+            return vision_ready
         try:
             waveform = self._decode_audio_payload(payload)
             size = self._streaming_chunk_size(state.streaming_processor)
         except (TypeError, ValueError):
-            return True
+            return vision_ready
         if not len(waveform) or len(state.audio_buffer) + len(waveform) < size:
-            return True
+            return vision_ready
         chunk = np.concatenate((state.audio_buffer, waveform))[:size]
         pending = _PendingAudio(state, (epoch, seq), waveform, chunk)
         self._pending_audio[session_id] = pending
