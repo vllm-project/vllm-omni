@@ -138,6 +138,7 @@ def indextts2_conditioning_cache_salt(
 class IndexTTS2Adapter(ARTTSAdapter):
     stage_keys = frozenset({"indextts2_talker"})
     name = "indextts2"
+    max_new_tokens_min = 2
 
     def validate(self, request: OpenAICreateSpeechRequest) -> str | None:
         server = self.ctx.server
