@@ -611,6 +611,7 @@ def test_ready_label_uses_job_declaration_for_build_head(monkeypatch, bootstrap,
     monkeypatch.setenv("BUILDKITE_GITHUB_ACTION", "labeled" if label_event else "created")
     monkeypatch.setenv("BUILDKITE_PULL_REQUEST", "123")
     monkeypatch.setenv("BUILDKITE_COMMIT", head)
+    monkeypatch.delenv("BUILDKITE_PULL_REQUEST_HEAD_COMMIT", raising=False)
     monkeypatch.setenv("OMNI_CI_DECLARATION_USER_IDS", "101, 202, ")
     monkeypatch.setattr(sys, "argv", ["upload_pipeline.py", "--upload", str(bootstrap)])
     payload: dict[str, object] = {"repository": {"full_name": "vllm-project/vllm-omni"}}
@@ -667,6 +668,48 @@ def test_ready_label_uses_job_declaration_for_build_head(monkeypatch, bootstrap,
     else:
         fallback = "regular bootstrap" if label_event else f"ordinary {trigger.partition(' ')[2] or 'ready'}"
         assert uploads == ([fallback] if mode == "old-head" else [])
+
+
+@pytest.mark.parametrize("merge_checkout", [False, True])
+@pytest.mark.parametrize("event", ["pull_request", "issue_comment"])
+def test_ready_declarations_share_one_comment_for_pr_head(monkeypatch, merge_checkout, event):
+    head, merge = "a" * 40, "b" * 40
+    monkeypatch.setenv("BUILDKITE_PULL_REQUEST", "123")
+    monkeypatch.setenv("BUILDKITE_COMMIT", merge if merge_checkout else head)
+    if merge_checkout:
+        monkeypatch.setenv("BUILDKITE_PULL_REQUEST_HEAD_COMMIT", head)
+    else:
+        monkeypatch.delenv("BUILDKITE_PULL_REQUEST_HEAD_COMMIT", raising=False)
+
+    payload: dict[str, object] = {"repository": {"full_name": "vllm-project/vllm-omni"}}
+    if event == "pull_request":
+        payload["pull_request"] = {"number": 123, "head": {"sha": head}}
+    else:
+        payload["issue"] = {"number": 123}
+    cuda = "Simple Test | Diffusion · Cache Test"
+    npu = "ready-platforms-test | ready-npu-ipc-weight-sharing"
+    comments = [
+        {"user": {"id": 101}, "body": f"ci-cuda {head} {cuda}\r\nci-npu {head} {npu}"},
+        {"user": {"id": 101}, "body": f"ci-cuda {merge} wrong-commit"},
+        {"user": {"id": 101}, "body": f"Example:\nci-npu {head} ignored"},
+        {"user": {"id": 303}, "body": f"ci-cuda {head} ignored\nci-npu {head} ignored"},
+    ]
+    monkeypatch.setattr(upload_pipeline, "urlopen", lambda request, timeout: StringIO(json.dumps(comments)))
+    assert upload_pipeline._declared_ready_jobs("cuda", payload, {"101"}) == cuda
+    assert upload_pipeline._declared_ready_jobs("npu", payload, {"101"}) == npu
+
+
+def test_ready_declaration_rejects_mismatched_webhook_head(monkeypatch):
+    monkeypatch.setenv("BUILDKITE_PULL_REQUEST", "123")
+    monkeypatch.setenv("BUILDKITE_PULL_REQUEST_HEAD_COMMIT", "a" * 40)
+    monkeypatch.setenv("BUILDKITE_COMMIT", "b" * 40)
+    payload = {
+        "repository": {"full_name": "vllm-project/vllm-omni"},
+        "pull_request": {"number": 123, "head": {"sha": "b" * 40}},
+    }
+    monkeypatch.setattr(upload_pipeline, "urlopen", lambda request, timeout: pytest.fail("unexpected lookup"))
+    with pytest.raises(ValueError, match="webhook does not match"):
+        upload_pipeline._declared_ready_jobs("cuda", payload, {"101"})
 
 
 @pytest.mark.parametrize("pytest_exit", [0, 1, 124])

@@ -1039,6 +1039,20 @@ def _comment_job_selector(platform: str, payload: dict[str, Any]) -> str:
     return match[1]
 
 
+def _ready_declaration(body: str, platform: str, head: str) -> str | None:
+    """Accept one declaration per line, ignoring comments that also contain prose."""
+    selector = None
+    for line in body.splitlines():
+        if not line.strip():
+            continue
+        match = re.fullmatch(r"ci-(cuda|npu)[ \t]+([0-9a-fA-F]{40})[ \t]+(.+)", line.strip())
+        if not match:
+            return None
+        if match[1] == platform and match[2].lower() == head:
+            selector = match[3]
+    return selector
+
+
 def _declared_ready_jobs(platform: str, payload: dict[str, Any], allowed_ids: set[str]) -> str | None:
     """Find the latest Ready declaration by an allowed GitHub user for this platform and commit."""
     if not allowed_ids:
@@ -1047,7 +1061,7 @@ def _declared_ready_jobs(platform: str, payload: dict[str, Any], allowed_ids: se
     repository = payload["repository"]["full_name"]
     pull_request = payload.get("pull_request") or payload["issue"]
     number = str(pull_request["number"])
-    head = os.environ.get("BUILDKITE_COMMIT", "").lower()
+    head = (os.environ.get("BUILDKITE_PULL_REQUEST_HEAD_COMMIT") or os.environ.get("BUILDKITE_COMMIT", "")).lower()
     if (
         not re.fullmatch(r"[\w.-]+/[\w.-]+", repository)
         or not re.fullmatch(r"[0-9]+", number)
@@ -1070,9 +1084,8 @@ def _declared_ready_jobs(platform: str, payload: dict[str, Any], allowed_ids: se
         for comment in comments:
             if str((comment.get("user") or {}).get("id")) not in allowed_ids:
                 continue
-            match = re.fullmatch(rf"ci-{platform}[ \t]+([0-9a-fA-F]{{40}})[ \t]+([^\r\n]+)", comment["body"].strip())
-            if match and match[1].lower() == head:
-                selector = match[2].strip()
+            if declared := _ready_declaration(comment["body"], platform, head):
+                selector = declared
         if len(comments) < 100:
             return selector
         page += 1
