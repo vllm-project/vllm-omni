@@ -1058,6 +1058,7 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
                         self.host_weight_plan = plan_result.plan
 
                 host_weight_plan = self.host_weight_plan
+                preplaced_modules: tuple[nn.Module, ...] = ()
 
                 if host_weight_plan is not None:
                     stranded = _meta_components_outside_plan(
@@ -1094,7 +1095,7 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
                             "Loading %d component weight source(s) outside the DLO host-weight plan",
                             len(ordinary_sources),
                         )
-                        self._preplace_resident_components(
+                        preplaced_modules = self._preplace_resident_components(
                             model,
                             device=device,
                             target_device=target_device,
@@ -1113,11 +1114,19 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
                             if getattr(model, name, None) is not None
                         ]
                         if ordinary_roots:
-                            self._process_weights_after_loading(
-                                model,
-                                post_load_device or target_device,
-                                only_modules=frozenset(ordinary_roots),
-                            )
+                            if preplaced_modules:
+                                self._process_weights_after_loading(
+                                    model,
+                                    post_load_device or target_device,
+                                    only_modules=frozenset(ordinary_roots),
+                                    preplaced_modules=preplaced_modules,
+                                )
+                            else:
+                                self._process_weights_after_loading(
+                                    model,
+                                    post_load_device or target_device,
+                                    only_modules=frozenset(ordinary_roots),
+                                )
                     else:
                         skipped_pipeline_load = True
                 else:
@@ -1146,7 +1155,7 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
                     if load_format == "diffusers":
                         cast(DiffusersAdapterPipeline, model).load_weights()
                     else:
-                        self._preplace_resident_components(
+                        preplaced_modules = self._preplace_resident_components(
                             model,
                             device=device,
                             target_device=target_device,
@@ -1158,7 +1167,14 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
                         else:
                             self.load_weights(model)
                     self._maybe_fuse_distilled_lora(model)
-                    self._process_weights_after_loading(model, post_load_device or target_device)
+                    if preplaced_modules:
+                        self._process_weights_after_loading(
+                            model,
+                            post_load_device or target_device,
+                            preplaced_modules=preplaced_modules,
+                        )
+                    else:
+                        self._process_weights_after_loading(model, post_load_device or target_device)
 
                 # A warm final-layout hit has already completed all
                 # byte-changing work through the restorer.  Shared runtime
@@ -1410,7 +1426,7 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
         resolved_offload: ResolvedOffload,
         offload_after_quant: bool,
         planned_source_prefixes: Iterable[str] = (),
-    ) -> list[str]:
+    ) -> tuple[nn.Module, ...]:
         if (
             target_device.type != "cpu"
             or device is None
@@ -1425,15 +1441,15 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
                 OffloadStrategy.SUBMODULE,
             )
         ):
-            return []
+            return ()
 
         try:
             resolved_plan = resolve_offload_plan(model, OffloadConfig.from_od_config(self.od_config))
         except ValueError:
-            return []
+            return ()
 
         if resolved_plan.skip_reason is not None:
-            return []
+            return ()
 
         def _storage_key(tensor: torch.Tensor) -> tuple[torch.device, int] | None:
             if (
@@ -1471,6 +1487,7 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
         ]
 
         placed_paths: list[str] = []
+        placed_modules: list[nn.Module] = []
         seen_module_ids: set[int] = set()
         for component in resident_candidates:
             module = component.module
@@ -1509,6 +1526,7 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
 
             module.to(device)
             placed_paths.append(component.path)
+            placed_modules.append(module)
 
         if placed_paths:
             gc.collect()
@@ -1517,7 +1535,7 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
                 placed_paths,
                 device,
             )
-        return placed_paths
+        return tuple(placed_modules)
 
     def _process_weights_after_loading(
         self,
@@ -1527,6 +1545,7 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
         preprocessed_module_names: frozenset[str] = frozenset(),
         only_modules: frozenset[str] = frozenset(),
         modules_to_process: Sequence[nn.Module] | None = None,
+        preplaced_modules: Sequence[nn.Module] = (),
     ) -> None:
         """Process weights after loading for quantization methods.
 
@@ -1545,6 +1564,11 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
         ``modules_to_process`` scopes the pass to the given module objects
         (identity match); pre-sharded HSDP can use it to limit processing to
         the current load group.
+
+        ``preplaced_modules`` identifies component roots moved onto the
+        accelerator by ``_preplace_resident_components`` so their submodules
+        stay on device during CPU-targeted finalization while untouched
+        modules keep ``target_device`` as their default.
         """
         if preprocessed_module_names:
             from vllm.model_executor.utils import weights_already_processed
@@ -1574,6 +1598,7 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
             finalize_layerwise_processing(model, model_config=None)
 
         selected_module_ids = None if modules_to_process is None else {id(module) for module in modules_to_process}
+        preplaced_module_ids = {id(sub) for root in preplaced_modules for sub in root.modules()}
         for module_name, module in model.named_modules():
             if only_modules and not any(
                 module_name == root or module_name.startswith(f"{root}.") for root in only_modules
@@ -1626,7 +1651,8 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
                 module_device = first_param.device if first_param is not None else None
                 default_postprocess_device = (
                     module_device
-                    if target_device.type == "cpu"
+                    if id(module) in preplaced_module_ids
+                    and target_device.type == "cpu"
                     and module_device is not None
                     and module_device.type not in ("cpu", "meta")
                     else target_device

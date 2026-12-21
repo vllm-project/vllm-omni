@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
+from collections.abc import Callable
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -201,6 +202,8 @@ def _run_load_model_with_pipeline(
     loader: DiffusersPipelineLoader,
     pipeline: _MixedOffloadPipeline,
     device: torch.device,
+    *,
+    on_load_weights: Callable[[_MixedOffloadPipeline], None] | None = None,
 ) -> dict[str, torch.device]:
     seen_devices: dict[str, torch.device] = {}
 
@@ -208,6 +211,8 @@ def _run_load_model_with_pipeline(
         seen_devices["dit"] = module.transformer.head.weight.device
         seen_devices["vae"] = module.vae.weight.device
         seen_devices["te"] = module.text_encoder.head.weight.device
+        if on_load_weights is not None:
+            on_load_weights(module)
 
     def init_pipeline(
         load_format: str,
@@ -235,21 +240,61 @@ def test_preplace_resident_components_for_text_encoder_offload(monkeypatch):
 
     with FakeTensorMode(allow_non_fake_inputs=True):
         pipeline = _MixedOffloadPipeline()
-        method = Mock(spec=QuantizeMethodBase)
-        method.uses_meta_device = False
-        postprocess_devices: list[torch.device] = []
-        method.process_weights_after_loading.side_effect = lambda mod: postprocess_devices.append(mod.weight.device)
-        pipeline.transformer.head.quant_method = method
+        preplaced_method = Mock(spec=QuantizeMethodBase)
+        preplaced_method.uses_meta_device = False
+        preplaced_postprocess_devices: list[torch.device] = []
+        preplaced_method.process_weights_after_loading.side_effect = lambda mod: preplaced_postprocess_devices.append(
+            mod.weight.device
+        )
+        pipeline.transformer.head.quant_method = preplaced_method
 
-        seen_devices = _run_load_model_with_pipeline(monkeypatch, loader, pipeline, device)
+        untouched_method = Mock(spec=QuantizeMethodBase)
+        untouched_method.uses_meta_device = False
+        untouched_postprocess_devices: list[torch.device] = []
+        untouched_method.process_weights_after_loading.side_effect = lambda mod: untouched_postprocess_devices.append(
+            mod.weight.device
+        )
+        pipeline.text_encoder.head.quant_method = untouched_method
+
+        def materialize_untouched_on_device(mod: _MixedOffloadPipeline) -> None:
+            mod.text_encoder.head.weight = torch.nn.Parameter(
+                torch.empty((4, 4), dtype=torch.float32, device=device),
+                requires_grad=False,
+            )
+
+        seen_devices = _run_load_model_with_pipeline(
+            monkeypatch,
+            loader,
+            pipeline,
+            device,
+            on_load_weights=materialize_untouched_on_device,
+        )
 
         assert seen_devices == {
             "dit": device,
             "vae": device,
             "te": torch.device("cpu"),
         }
-        assert postprocess_devices == [device]
+        assert preplaced_postprocess_devices == [device]
         assert pipeline.transformer.head.move_history == [device]
+        assert untouched_postprocess_devices == [torch.device("cpu")]
+        assert pipeline.text_encoder.head.move_history == [torch.device("cpu"), device]
+        assert pipeline.text_encoder.head.weight.device == device
+
+        direct_leaf = _TrackedLeaf(device="cuda:0")
+        direct_method = Mock(spec=QuantizeMethodBase)
+        direct_method.uses_meta_device = False
+        direct_postprocess_devices: list[torch.device] = []
+        direct_method.process_weights_after_loading.side_effect = lambda mod: direct_postprocess_devices.append(
+            mod.weight.device
+        )
+        direct_leaf.quant_method = direct_method
+
+        loader._process_weights_after_loading(direct_leaf, torch.device("cpu"))
+
+        assert direct_postprocess_devices == [torch.device("cpu")]
+        assert direct_leaf.move_history == [torch.device("cpu"), device]
+        assert direct_leaf.weight.device == device
 
 
 def test_preplace_resident_components_for_dit_offload(monkeypatch):
@@ -312,7 +357,7 @@ def test_preplace_skips_meta_shared_and_planned_components():
             resolved_offload=resolved,
             offload_after_quant=False,
         )
-        assert placed == []
+        assert placed == ()
         assert pipeline.transformer.head.weight.device == torch.device("meta")
         assert pipeline.vae.weight.device == torch.device("cpu")
 
@@ -325,7 +370,7 @@ def test_preplace_skips_meta_shared_and_planned_components():
             offload_after_quant=False,
             planned_source_prefixes=("transformer.",),
         )
-        assert placed_planned == ["vae"]
+        assert placed_planned == (pipeline_planned.vae,)
         assert pipeline_planned.transformer.head.weight.device == torch.device("cpu")
         assert pipeline_planned.vae.weight.device == device
 
@@ -338,7 +383,7 @@ def test_preplace_skips_meta_shared_and_planned_components():
             offload_after_quant=False,
             planned_source_prefixes=("",),
         )
-        assert placed_root == []
+        assert placed_root == ()
         assert pipeline_root_planned.transformer.head.weight.device == torch.device("cpu")
         assert pipeline_root_planned.vae.weight.device == torch.device("cpu")
 
@@ -367,6 +412,6 @@ def test_preplace_skips_real_storage_view_aliased_with_offloaded_component():
         resolved_offload=resolved,
         offload_after_quant=False,
     )
-    assert placed == []
+    assert placed == ()
     assert pipeline.vae.weight.device == torch.device("cpu")
     assert pipeline.vae.move_history == []
