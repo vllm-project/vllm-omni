@@ -2,10 +2,12 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 import os
+import sys
 from collections.abc import Callable
 from dataclasses import replace
 from functools import cache, partial
 from importlib.metadata import version
+from importlib.util import find_spec
 from typing import NamedTuple
 
 import torch
@@ -79,6 +81,15 @@ def _get_npu_compressed_causal_mask(device: torch.device) -> torch.Tensor:
         torch.ones((2048, 2048), dtype=torch.bool, device=device),
         diagonal=1,
     ).contiguous()
+
+
+@cache
+def _mindiesd_spec_available() -> bool:
+    return find_spec("mindiesd") is not None
+
+
+def _mindiesd_available() -> bool:
+    return sys.modules["mindiesd"] is not None if "mindiesd" in sys.modules else _mindiesd_spec_available()
 
 
 if not hasattr(torch.ops.vllm_omni, "fa4_dense_attention"):
@@ -765,7 +776,18 @@ class FlashAttentionImpl(AttentionImpl[AttentionMetadata]):
         if self.causal:
             return result
 
-        path = "npu_masked" if attn_metadata is not None and attn_metadata.attn_mask is not None else "npu_dense"
+        attention_mask = attn_metadata.attn_mask if attn_metadata is not None else None
+        if self._uses_native_npu_dense(query, attention_mask, extra):
+            return replace(
+                result,
+                kernel_variant="torch_npu",
+                path="npu_dense",
+                support=CapabilityResult.unmigrated(
+                    "NPU native routing only; kernel and compilation validation require Ascend"
+                ),
+            )
+
+        path = "npu_masked" if attention_mask is not None else "npu_dense"
         if extra.get("npu_attn_varlen", False):
             if self._resolve_packed_seq_npu(query, key, extra, _packed_query_ranges(attn_metadata)) is not None:
                 path = "npu_prefix_kv_slice" if _use_npu_prefix_kv_slice(attn_metadata, key) else "npu_packed_varlen"
@@ -1566,6 +1588,20 @@ class FlashAttentionImpl(AttentionImpl[AttentionMetadata]):
             sparse_mode=sparse_mode,
         )[0]
 
+    def _uses_native_npu_dense(
+        self,
+        query: torch.Tensor,
+        attention_mask: torch.Tensor | None,
+        extra: dict,
+    ) -> bool:
+        return (
+            attention_mask is None
+            and not extra.get("npu_attn_varlen", False)
+            and query.ndim == 4
+            and getattr(self, "qkv_layout", None) in (None, "BSND")
+            and not _mindiesd_available()
+        )
+
     def forward_fa_npu(
         self,
         query: torch.Tensor,
@@ -1621,9 +1657,19 @@ class FlashAttentionImpl(AttentionImpl[AttentionMetadata]):
                 inner_precise=inner_precise,
             )
 
+        extra = attn_metadata.extra if attn_metadata else {}
+        if self._uses_native_npu_dense(query, attention_mask, extra):
+            return self._npu_fusion_attention(
+                query,
+                key,
+                value,
+                atten_mask=None,
+                sparse_mode=0,
+                softmax_scale=self.softmax_scale,
+            )
+
         from mindiesd import attention_forward
 
-        extra = attn_metadata.extra if attn_metadata else {}
         if extra.get("npu_attn_varlen", False):
             query_ranges = _packed_query_ranges(attn_metadata)
             if _use_npu_prefix_kv_slice(attn_metadata, key):

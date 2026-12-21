@@ -26,13 +26,16 @@ def sync_stage_errors(stage: str, cpu_group: dist.ProcessGroup, status_tensor: t
     message = ""
     try:
         yield
-    except torch.OutOfMemoryError as error:
-        status = 1
-        message = str(error)
     except Exception as error:
-        # A non-retryable error takes precedence over OOM on another rank.
-        status = 2
-        message = f"{type(error).__name__}: {error}"
+        if isinstance(error, torch.OutOfMemoryError) or (
+            isinstance(error, RuntimeError) and "out of memory" in str(error).lower()
+        ):
+            status = 1
+            message = str(error)
+        else:
+            # A non-retryable error takes precedence over OOM on another rank.
+            status = 2
+            message = f"{type(error).__name__}: {error}"
 
     status_tensor.fill_(status)
     dist.all_reduce(status_tensor, op=dist.ReduceOp.MAX, group=cpu_group)

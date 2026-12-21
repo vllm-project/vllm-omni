@@ -76,14 +76,21 @@ def test_vidu_a5_groupwise_int8_empty_output(rows: int, columns: int) -> None:
 
 @_shared_devices
 def test_vidu_attention_noncausal(device: torch.device) -> None:
-    from vllm_omni.diffusion.models.vidu_s3.layers import vidu_attention
+    from vllm_omni.diffusion.config import set_current_diffusion_config
+    from vllm_omni.diffusion.data import OmniDiffusionConfig
+    from vllm_omni.diffusion.models.vidu_s3.layers import build_vidu_attention
 
     generator = torch.Generator().manual_seed(9)
-    q = torch.randn((1, 4, 13, 128), generator=generator, dtype=torch.bfloat16)
-    k = torch.randn((1, 4, 23, 128), generator=generator, dtype=torch.bfloat16)
+    q = torch.randn((1, 13, 4, 128), generator=generator, dtype=torch.bfloat16)
+    k = torch.randn((1, 23, 4, 128), generator=generator, dtype=torch.bfloat16)
     v = torch.randn(k.shape, generator=generator, dtype=k.dtype)
-    expected = torch.nn.functional.scaled_dot_product_attention(q, k, v)
-    actual = vidu_attention(q.to(device), k.to(device), v.to(device)).cpu()
+    expected = torch.nn.functional.scaled_dot_product_attention(
+        q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)
+    ).transpose(1, 2)
+    od_config = OmniDiffusionConfig(model_class_name="ViduS3Pipeline")
+    with set_current_diffusion_config(od_config):
+        attention = build_vidu_attention(4, 128, role="vidu_s3.backbone")
+    actual = attention(q.to(device), k.to(device), v.to(device)).cpu()
     torch.testing.assert_close(actual, expected, atol=0.005, rtol=0.02)
 
 

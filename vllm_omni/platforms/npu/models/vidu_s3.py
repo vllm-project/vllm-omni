@@ -137,22 +137,6 @@ def groupwise_int8_linear(
     return result.to(flat.dtype)
 
 
-def fused_attention_bnsd(query: Tensor, key: Tensor, value: Tensor) -> Tensor:
-    """Run unmasked BNSD attention with the Ascend fused operator."""
-    import torch_npu
-
-    return torch_npu.npu_fusion_attention(
-        query.contiguous(),
-        key.contiguous(),
-        value.contiguous(),
-        query.shape[1],
-        "BNSD",
-        scale=query.shape[-1] ** -0.5,
-        pre_tockens=2147483647,
-        next_tockens=2147483647,
-    )[0]
-
-
 def _fused_multiply_add(left: Tensor, right: Tensor, addend: Tensor) -> Tensor:
     """Recover FP32 product and sum rounding errors before rounding the result.
 

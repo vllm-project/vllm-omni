@@ -128,7 +128,8 @@ def _model_default_backend() -> str | None:
     if getattr(config, "step_execution", False) and getattr(config, "max_num_seqs", 1) > 1:
         return None
     if not current_omni_platform.is_cuda():
-        return metadata.default_attention_backend(None)
+        platform_enum = getattr(current_omni_platform, "_omni_enum", None)
+        return metadata.default_attention_backend(platform_enum.value if platform_enum is not None else None)
     capability = current_omni_platform.get_device_capability()
     return metadata.default_attention_backend(capability.major if capability is not None else None)
 

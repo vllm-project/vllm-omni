@@ -51,7 +51,7 @@ import threading
 import time
 from collections import OrderedDict
 from collections.abc import Callable, Iterable, Iterator, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import ClassVar
@@ -68,7 +68,7 @@ from vllm.logger import init_logger
 from vllm_omni.diffusion.config import set_current_diffusion_config
 from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
 from vllm_omni.diffusion.distributed.parallel_state import get_sp_group, get_world_group
-from vllm_omni.diffusion.distributed.utils import get_local_device
+from vllm_omni.diffusion.distributed.utils import get_local_device, sync_stage_errors
 from vllm_omni.diffusion.interaction.mixin import InteractionMixin
 from vllm_omni.diffusion.interaction.modality_handlers.prompt import PromptSession
 from vllm_omni.diffusion.interaction.types import ChunkMediaSpec
@@ -363,16 +363,6 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         validate_parallelism(od_config, self.variant)
 
         self.device = get_local_device()
-        attn_cfg = od_config.diffusion_attention_config
-        if (
-            (self.device.type == "npu" or current_omni_platform.is_npu())
-            and attn_cfg is not None
-            and (attn_cfg.default is not None or attn_cfg.per_role)
-        ):
-            raise ValueError(
-                "ViduS3Pipeline on Ascend NPU uses native Ascend attention and does not support custom "
-                "diffusion_attention_config"
-            )
         self.enable_a5_dac = cfg.get("enable_a5_dac", True)
         if not isinstance(self.enable_a5_dac, bool):
             raise ValueError("model_config.enable_a5_dac must be a boolean")
@@ -496,24 +486,31 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         )
         return Path(folder) / VIDEO_VAE_FILE
 
-    def stage_model(self, name: str) -> nn.Module:
+    def stage_model(self, name: str, group=None) -> nn.Module:
         """Return the ``vae``, ``backbone`` or ``refiner``, loading it when it is not resident.
 
         A resident model serves every later stage and request and is reset to
         the state of a freshly built one, so results do not depend on residency.
         """
         self.stage_reached = True
-        model = self.resident_models.get(name)
-        if model is not None:
-            if name == "vae":
-                model.reset_causal_state()
-            else:
-                model.reset()
+        cpu_group = getattr(group, "cpu_group", None) if getattr(group, "world_size", 1) > 1 else None
+        guard = (
+            sync_stage_errors(f"Vidu S3 {name} load", cpu_group, torch.zeros(1, dtype=torch.int32, device="cpu"))
+            if cpu_group is not None
+            else nullcontext()
+        )
+        with guard:
+            model = self.resident_models.get(name)
+            if model is not None:
+                if name == "vae":
+                    model.reset_causal_state()
+                else:
+                    model.reset()
+                return model
+            model = {"vae": self.load_vae, "backbone": self.load_backbone, "refiner": self.load_refiner}[name]()
+            if self.keep_models_resident:
+                self.resident_models[name] = model
             return model
-        model = {"vae": self.load_vae, "backbone": self.load_backbone, "refiner": self.load_refiner}[name]()
-        if self.keep_models_resident:
-            self.resident_models[name] = model
-        return model
 
     def release(self) -> None:
         """Return a stage's memory to the driver.
@@ -614,12 +611,11 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
 
         The ranks run their collectives together, so one rank that reloads each
         stage sets the pace for all of them: residency is all or none. Only
-        GPU devices are measured; every rank shares the device type, so on
-        any other device all of them answer False without a collective. A rank
-        that cannot measure its room votes False, so every rank still reaches
-        the reduction.
+        accelerator devices are measured; every rank shares the device type, so
+        on CPU all of them answer False without a collective. A rank that cannot
+        measure its room votes False, so every rank still reaches the reduction.
         """
-        if not is_gpu_device(self.device):
+        if not is_accelerator_device(self.device):
             return False
         try:
             extra_working_bytes = (AVATAR_GRAPH_POOL_BYTES if self.avatar_cuda_graph else 0) + (
@@ -985,7 +981,7 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         if task == "editing" and len(segments) != 1:
             raise OmniClientError("Editing accepts one static prompt segment")
         prompt_embeds, prompt_masks = self._encode_text([segment.prompt for segment in segments], group)
-        vae = self.vae if self.od_config.step_execution else self.stage_model("vae")
+        vae = self.vae if self.od_config.step_execution else self.stage_model("vae", group=group)
         if vae is None:
             raise RuntimeError("Vidu S3 realtime VAE is not loaded")
         ref_latents = ()
@@ -1061,19 +1057,19 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
 
     def run(self, payload: dict, group) -> tuple[bytes, int | None]:
         rollout = self._prepare_rollout(payload, group)
-        self.backbone = self.stage_model("backbone")
+        self.backbone = self.stage_model("backbone", group=group)
         try:
             windows = self.run_backbone(rollout=rollout)
         finally:
             self.backbone = None
             self.release()
 
-        mp4_bytes = self.refine_to_mp4(windows=windows, rollout=rollout)
+        mp4_bytes = self.refine_to_mp4(windows=windows, rollout=rollout, group=group)
         if mp4_bytes is None:
             return None, None
         return mp4_bytes, AUDIO_SAMPLE_RATE if self.task == "avatar" else None
 
-    def refine_to_mp4(self, *, windows: list[torch.Tensor], rollout: _ViduS3Rollout) -> bytes | None:
+    def refine_to_mp4(self, *, windows: list[torch.Tensor], rollout: _ViduS3Rollout, group=None) -> bytes | None:
         """Refine every backbone window and return the output rank's MP4, ``None`` elsewhere.
 
         The output rank encodes each window while later ones are refined. An
@@ -1097,7 +1093,7 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
             except Exception as error:
                 setup_error = error
         try:
-            self.refine_and_decode(windows=windows, rollout=rollout, encoder=encoder)
+            self.refine_and_decode(windows=windows, rollout=rollout, encoder=encoder, group=group)
             if setup_error is not None:
                 raise setup_error
             return None if encoder is None else encoder.finish()
@@ -1111,6 +1107,7 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         windows: list[torch.Tensor],
         rollout: _ViduS3Rollout,
         encoder: ChunkedMP4Encoder | None,
+        group=None,
     ) -> None:
         """Refine and causally decode every backbone window.
 
@@ -1123,8 +1120,8 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         """
         encode_error: Exception | None = None
         try:
-            self.refiner = self.stage_model("refiner")
-            self.vae = self.stage_model("vae")
+            self.refiner = self.stage_model("refiner", group=group)
+            self.vae = self.stage_model("vae", group=group)
             for index, lr in enumerate(windows):
                 frames = self._refine_window(rollout, lr, index, last=index + 1 == len(windows))
                 if encoder is not None and encode_error is None and frames.size(2):
@@ -1374,7 +1371,7 @@ def models_fit_resident(
     card is already taken. ``RESIDENT_WORKING_BYTES`` stands for the activations,
     KV windows and allocator slack a request needs beside the weights.
     """
-    if not is_gpu_device(device):
+    if not is_accelerator_device(device):
         return False
     weights = wan_vae.stat().st_size
     for directory in (checkpoint.backbone, checkpoint.refiner):

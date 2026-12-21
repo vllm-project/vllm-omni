@@ -13,6 +13,8 @@ import torch
 from torch import Tensor, nn
 from torch.nn import functional as F
 
+from vllm_omni.diffusion.attention.layer import Attention
+
 from .kernels.fused import swiglu
 from .kernels.gemm import (
     expand_w4a8_weight,
@@ -54,13 +56,18 @@ def precompute_adaln(
     return precompute_device
 
 
-def vidu_attention(query: Tensor, key: Tensor, value: Tensor) -> Tensor:
-    """Unmasked, noncausal attention on [batch, head, token, channel] tensors."""
-    if query.device.type == "npu":
-        from vllm_omni.platforms.npu.models import vidu_s3
-
-        return vidu_s3.fused_attention_bnsd(query, key, value)
-    return F.scaled_dot_product_attention(query, key, value)
+def build_vidu_attention(num_heads: int, head_dim: int, *, role: str) -> Attention:
+    """Construct the shared diffusion Attention layer."""
+    return Attention(
+        num_heads,
+        head_dim,
+        causal=False,
+        softmax_scale=head_dim**-0.5,
+        qkv_layout="BSND",
+        role=role,
+        role_category="self",
+        skip_sequence_parallel=True,
+    )
 
 
 class ViduS3BackboneBlock(nn.Module):
