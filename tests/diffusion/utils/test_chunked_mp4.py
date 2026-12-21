@@ -346,6 +346,19 @@ def test_parallel_audio_skips_worker_without_audio() -> None:
     assert not any(thread.name == "vllm-omni-aac" for thread in threading.enumerate())
 
 
+@pytest.mark.parametrize("parallel_audio", [False, True])
+def test_empty_video_without_audio_leaves_mp4_unwritten(parallel_audio: bool) -> None:
+    result = mux_av_video_audio_bytes(
+        iter(()),
+        width=24,
+        height=16,
+        fps=24,
+        parallel_audio=parallel_audio,
+    )
+
+    assert result == b""
+
+
 def test_chunked_mp4_is_byte_identical_to_whole_mux() -> None:
     # mbtree lookahead is not bit-stable across the pauses between chunks.
     # threads=1 leaves mbtree enabled; AMD CI (Lavf 62) then mismatches.

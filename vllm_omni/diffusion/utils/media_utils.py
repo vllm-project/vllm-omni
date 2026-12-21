@@ -775,8 +775,6 @@ def mux_av_video_audio_bytes(
             a_stream = cast(av.AudioStream, container.add_stream(audio_codec, rate=effective_audio_sample_rate))
             a_stream.layout = layout
 
-        container.start_encoding()
-
         audio_packets: list[av.Packet] = []
         audio_error: list[BaseException] = []
 
@@ -810,6 +808,8 @@ def mux_av_video_audio_bytes(
 
         audio_thread: threading.Thread | None = None
         if parallel_audio and a_stream is not None and audio_waveform is not None:
+            # Open the codecs and write the header before the worker can encode.
+            container.start_encoding()
             audio_thread = threading.Thread(target=encode_audio_worker, name="vllm-omni-aac", daemon=True)
             audio_thread.start()
         elif encode_audio_first:
