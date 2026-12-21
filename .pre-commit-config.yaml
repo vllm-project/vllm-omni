@@ -88,9 +88,9 @@ repos:
     # TODO: Use https://github.com/pre-commit/mirrors-mypy when mypy setup
     # is less awkward. Local wrapper groups files so follow_imports=skip on
     # tests does not leak into library code.
-    - id: mypy-3.10
-      name: Run mypy for Python 3.10
-      entry: python tools/pre_commit/mypy.py "3.10"
+    - id: mypy-3.11
+      name: Run mypy for Python 3.11
+      entry: python tools/pre_commit/mypy.py "3.11"
       <<: &mypy_common
         language: python
         types_or: [python, pyi]
@@ -105,10 +105,6 @@ repos:
           - types-requests
           - types-torch
           - pydantic
-    - id: mypy-3.11
-      name: Run mypy for Python 3.11
-      entry: python tools/pre_commit/mypy.py "3.11"
-      <<: *mypy_common
       stages: [manual]
     - id: mypy-3.12
       name: Run mypy for Python 3.12
