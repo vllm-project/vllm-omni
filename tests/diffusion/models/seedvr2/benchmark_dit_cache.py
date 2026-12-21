@@ -50,6 +50,14 @@ def sha(tensor: torch.Tensor) -> str:
     return hashlib.sha256(data.tobytes()).hexdigest()
 
 
+def host_memtotal() -> str:
+    try:
+        lines = Path("/proc/meminfo").read_text().splitlines()
+    except OSError:
+        return "unknown"
+    return next((line for line in lines if line.startswith("MemTotal:")), "unknown")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", required=True)
@@ -150,9 +158,7 @@ def main() -> None:
             hardware=dict(
                 platform=platform.machine(),
                 device=str(device_api.get_device_properties(0)),
-                host_memtotal=next(
-                    (r for r in Path("/proc/meminfo").read_text().splitlines() if r.startswith("MemTotal:")), "unknown"
-                ),
+                host_memtotal=host_memtotal(),
             ),
             sources={
                 name: dict(

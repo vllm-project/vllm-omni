@@ -7,7 +7,39 @@ from __future__ import annotations
 
 from types import MethodType
 
+import torch
+from vllm.v1.core.kv_cache_manager import KVCacheManager
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheGroup
+
 from vllm_omni.core.sched.omni_ar_scheduler import OmniARScheduler
+
+
+def make_kv_cache_manager(block_size: int) -> KVCacheManager:
+    """Build a small real manager for scheduler-side CPU connector tests."""
+    spec = AttentionSpec(block_size=block_size, num_kv_heads=1, head_size=8, dtype=torch.float16)
+    # Upstream #61452 retired spec-registry manager selection: the group now
+    # carries the manager explicitly via FullAttentionManager.layer_config.
+    layer = FullAttentionManager.layer_config(spec)
+    config = KVCacheConfig(
+        num_blocks=8,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            KVCacheGroup(
+                dict.fromkeys(["layer0"], layer.spec),
+                layer.manager_config,
+                layer.spec.block_size,
+                layer.spec.dcp_sharded,
+            )
+        ],
+    )
+    return KVCacheManager(
+        config,
+        max_model_len=32,
+        scheduler_block_size=block_size,
+        hash_block_size=block_size,
+        enable_caching=False,
+    )
 
 
 def bind_omits_transfer_helpers(sched) -> None:

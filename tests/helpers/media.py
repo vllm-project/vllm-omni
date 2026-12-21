@@ -20,18 +20,24 @@ import sys
 import tempfile
 import threading
 import time
+import uuid
 from concurrent.futures.process import BrokenProcessPool
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Literal, TypedDict, overload
+from typing import TYPE_CHECKING, Any, Literal, TypedDict, overload
 
 import numpy as np
 import soundfile as sf
 from PIL import Image
 
+if TYPE_CHECKING:
+    from transformers import WhisperForConditionalGeneration, WhisperProcessor
+
 logger = logging.getLogger(__name__)
 
 _MIN_FREE_VRAM = 16 * 1024**3
+WHISPER_TEMPERATURE_FALLBACK = (0.0, 0.2, 0.4, 0.6, 0.8, 1.0)
+WHISPER_TEMPERATURE_FALLBACK_SEED = 0
 
 
 _synthetic_media_fallback_dir: Path | None = None
@@ -308,16 +314,12 @@ def _mux_mp4_bytes_with_synthetic_audio(
     duration_sec = num_frames / fps if fps > 0 else 0.0
     duration_int = max(1, int(math.ceil(duration_sec)))
 
-    try:
-        audio_result = generate_synthetic_audio(
-            duration=duration_int,
-            num_channels=1,
-            sample_rate=sample_rate,
-        )
-        audio_pcm = audio_result["np_array"]
-    except Exception as e:
-        logger.warning("Synthetic video: generate_synthetic_audio failed (%s); using video-only MP4.", e)
-        return video_mp4_bytes
+    audio_result = generate_synthetic_audio(
+        duration=duration_int,
+        num_channels=1,
+        sample_rate=sample_rate,
+    )
+    audio_pcm = audio_result["np_array"]
 
     try:
         import imageio_ffmpeg
@@ -326,47 +328,38 @@ def _mux_mp4_bytes_with_synthetic_audio(
     except Exception:
         ffmpeg_exe = "ffmpeg"
 
-    try:
-        with tempfile.TemporaryDirectory(prefix="syn_vid_mux_") as tmp:
-            vid_path = os.path.join(tmp, "video.mp4")
-            wav_path = os.path.join(tmp, "audio.wav")
-            out_path = os.path.join(tmp, "out.mp4")
-            with open(vid_path, "wb") as f:
-                f.write(video_mp4_bytes)
-            sf.write(wav_path, audio_pcm, sample_rate, format="WAV", subtype="PCM_16")
-            cmd = [
-                ffmpeg_exe,
-                "-y",
-                "-nostdin",
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-i",
-                vid_path,
-                "-i",
-                wav_path,
-                "-c:v",
-                "copy",
-                "-c:a",
-                "aac",
-                "-b:a",
-                "128k",
-                "-shortest",
-                "-movflags",
-                "+faststart",
-                out_path,
-            ]
-            subprocess.run(cmd, check=True, stdin=subprocess.DEVNULL, timeout=300)
-            with open(out_path, "rb") as f:
-                return f.read()
-    except (
-        FileNotFoundError,
-        subprocess.CalledProcessError,
-        subprocess.TimeoutExpired,
-        OSError,
-    ) as e:
-        logger.warning("Synthetic video: audio mux failed (%s); using video-only MP4.", e)
-        return video_mp4_bytes
+    with tempfile.TemporaryDirectory(prefix="syn_vid_mux_") as tmp:
+        vid_path = os.path.join(tmp, "video.mp4")
+        wav_path = os.path.join(tmp, "audio.wav")
+        out_path = os.path.join(tmp, "out.mp4")
+        with open(vid_path, "wb") as f:
+            f.write(video_mp4_bytes)
+        sf.write(wav_path, audio_pcm, sample_rate, format="WAV", subtype="PCM_16")
+        cmd = [
+            ffmpeg_exe,
+            "-y",
+            "-nostdin",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-i",
+            vid_path,
+            "-i",
+            wav_path,
+            "-c:v",
+            "copy",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "128k",
+            "-shortest",
+            "-movflags",
+            "+faststart",
+            out_path,
+        ]
+        subprocess.run(cmd, check=True, stdin=subprocess.DEVNULL, timeout=300)
+        with open(out_path, "rb") as f:
+            return f.read()
 
 
 def generate_synthetic_video(
@@ -377,24 +370,58 @@ def generate_synthetic_video(
     embed_audio: bool = False,
     force_regenerate: bool = False,
     cache_dir: Path | str | None = None,
+    seed: int | None = None,
 ) -> dict[str, Any]:
     """
     Generate synthetic MP4 (optional AAC audio). Caches final bytes by
     ``width`` / ``height`` / ``num_frames`` / ``embed_audio`` unless
     ``force_regenerate`` is true. Cache root: ``cache_dir`` if given, else the
-    default temp subdirectory.
+    default temp subdirectory. A seed selects a reproducible scene with its
+    own cache entry, without changing the caller's random state.
+
+    ``embed_audio=True`` requires successful TTS generation and FFmpeg muxing.
+    Cached MP4s with corrupt/incomplete media or without the requested audio
+    stream are regenerated. Cache files are published atomically.
     """
     root = _resolve_synthetic_media_cache_dir(cache_dir)
     root.mkdir(parents=True, exist_ok=True)
-    cache_path = root / f"synth_video_w{width}_h{height}_nf{num_frames}_ea{int(embed_audio)}.mp4"
+    suffix = "" if seed is None else f"_seed{seed}"
+    cache_path = root / f"synth_video_w{width}_h{height}_nf{num_frames}_ea{int(embed_audio)}{suffix}.mp4"
 
     if not force_regenerate and cache_path.is_file():
         video_bytes = cache_path.read_bytes()
-        return {
-            "np_array": _np_array_from_mp4_bytes(video_bytes),
-            "base64": base64.b64encode(video_bytes).decode("utf-8"),
-            "file_path": str(cache_path.resolve()),
-        }
+        has_required_audio = True
+        if embed_audio:
+            import av
+
+            try:
+                with av.open(io.BytesIO(video_bytes)) as container:
+                    has_required_audio = False
+                    if container.streams.audio:
+                        audio_stream = container.streams.audio[0]
+                        samples = sum(frame.samples for frame in container.decode(audio=0))
+                        expected_samples = 0
+                        if audio_stream.duration is not None and audio_stream.time_base is not None:
+                            expected_samples = math.ceil(
+                                audio_stream.duration * audio_stream.time_base * audio_stream.codec_context.sample_rate
+                            )
+                        has_required_audio = samples > 0 and samples >= expected_samples
+            except av.error.FFmpegError:
+                has_required_audio = False
+        if has_required_audio:
+            try:
+                cached_frames = _np_array_from_mp4_bytes(video_bytes)
+            except RuntimeError:
+                cached_frames = None
+            if cached_frames is not None and len(cached_frames) == num_frames:
+                return {
+                    "np_array": cached_frames,
+                    "base64": base64.b64encode(video_bytes).decode("utf-8"),
+                    "file_path": str(cache_path.resolve()),
+                }
+        logger.warning(
+            "Cached synthetic video %s is incomplete or lacks the requested audio; regenerating.", cache_path
+        )
 
     import cv2
     import imageio
@@ -407,19 +434,24 @@ def generate_synthetic_video(
         radius: int
         color_bgr: tuple[int, int, int]
 
-    num_balls = random.randint(3, 8)
+    if seed is None:
+        randint, uniform = random.randint, random.uniform
+    else:
+        rng = random.Random(seed)
+        randint, uniform = rng.randint, rng.uniform
+    num_balls = randint(3, 8)
     balls: list[_BouncingBall] = []
     for _ in range(num_balls):
         radius = min(width, height) // 8
         if radius < 1:
             raise ValueError(f"Video dimensions ({width}x{height}) too small")
-        x = random.randint(radius, width - radius)
-        y = random.randint(radius, height - radius)
-        speed = random.uniform(3.0, 8.0)
-        angle = random.uniform(0, 2 * math.pi)
+        x = randint(radius, width - radius)
+        y = randint(radius, height - radius)
+        speed = uniform(3.0, 8.0)
+        angle = uniform(0, 2 * math.pi)
         vx = speed * math.cos(angle)
         vy = speed * math.sin(angle)
-        color_bgr = (random.randint(50, 255), random.randint(50, 255), random.randint(50, 255))
+        color_bgr = (randint(50, 255), randint(50, 255), randint(50, 255))
         balls.append(
             {
                 "x": float(x),
@@ -475,7 +507,15 @@ def generate_synthetic_video(
         else video_only_bytes
     )
 
-    cache_path.write_bytes(video_bytes)
+    temp_cache_path = root / f".{cache_path.name}.{uuid.uuid4().hex}.tmp"
+    # Exclusive creation preserves the normal 0666 & ~umask cache permissions.
+    temp_cache = temp_cache_path.open("xb")
+    try:
+        with temp_cache:
+            temp_cache.write(video_bytes)
+        os.replace(temp_cache_path, cache_path)
+    finally:
+        temp_cache_path.unlink(missing_ok=True)
 
     return {
         "np_array": np.array(video_frames),
@@ -495,7 +535,8 @@ def generate_synthetic_image(
     """
     Random colored squares on white background. Caches JPEG by ``width`` /
     ``height`` unless ``force_regenerate`` is true. Cache root: ``cache_dir``
-    if given, else the default temp subdirectory.
+    if given, else the default temp subdirectory. Incomplete cached images are
+    regenerated, and complete JPEGs are published atomically for parallel readers.
     """
     if seed is not None:
         random.seed(seed)
@@ -505,16 +546,21 @@ def generate_synthetic_image(
     cache_path = root / f"synth_image_w{width}_h{height}.jpg"
 
     if not force_regenerate and cache_path.is_file():
-        from PIL import Image as PILImage
-
-        image = PILImage.open(cache_path)
-        image.load()
+        # Decode the same snapshot that is returned, even if another worker
+        # replaces the cache between decoding and payload construction.
         image_bytes = cache_path.read_bytes()
-        return {
-            "np_array": np.array(image).copy(),
-            "base64": base64.b64encode(image_bytes).decode("utf-8"),
-            "file_path": str(cache_path.resolve()),
-        }
+        try:
+            with Image.open(io.BytesIO(image_bytes)) as image:
+                image.load()
+                cached_pixels = np.array(image).copy()
+        except OSError:
+            logger.warning("Cached synthetic image %s is incomplete; regenerating.", cache_path)
+        else:
+            return {
+                "np_array": cached_pixels,
+                "base64": base64.b64encode(image_bytes).decode("utf-8"),
+                "file_path": str(cache_path.resolve()),
+            }
 
     from PIL import ImageDraw
 
@@ -529,8 +575,17 @@ def generate_synthetic_image(
         border_width = random.randint(1, 5)
         draw.rectangle([x, y, x + square_size, y + square_size], fill=color, outline=(0, 0, 0), width=border_width)
 
-    image.save(str(cache_path), format="JPEG", quality=85, optimize=True)
-    image_bytes = cache_path.read_bytes()
+    buffer = io.BytesIO()
+    image.save(buffer, format="JPEG", quality=85, optimize=True)
+    image_bytes = buffer.getvalue()
+    temp_cache_path = root / f".{cache_path.name}.{uuid.uuid4().hex}.tmp"
+    temp_cache = temp_cache_path.open("xb")
+    try:
+        with temp_cache:
+            temp_cache.write(image_bytes)
+        os.replace(temp_cache_path, cache_path)
+    finally:
+        temp_cache_path.unlink(missing_ok=True)
 
     return {
         "np_array": np.array(image).copy(),
@@ -758,6 +813,53 @@ def _get_whisper_model(model_size: str) -> Any:
     return model
 
 
+_HF_WHISPER_MODELS: dict[str, tuple["WhisperForConditionalGeneration", "WhisperProcessor"]] = {}
+
+
+def _get_hf_whisper_model(model_id: str) -> tuple["WhisperForConditionalGeneration", "WhisperProcessor"]:
+    global _WHISPER_LOADED_DEVICE
+    cached = _HF_WHISPER_MODELS.get(model_id)
+    if cached is None:
+        import torch
+        from transformers import WhisperForConditionalGeneration, WhisperProcessor
+
+        device = _WHISPER_LOADED_DEVICE
+        if device is None:
+            device = _select_whisper_device()
+            _WHISPER_LOADED_DEVICE = device
+        processor = WhisperProcessor.from_pretrained(model_id)
+        model = WhisperForConditionalGeneration.from_pretrained(model_id, dtype=torch.float32).to(device)
+        model.eval()
+        cached = (model, processor)
+        _HF_WHISPER_MODELS[model_id] = cached
+    return cached
+
+
+def _load_audio_16k_mono(output_path: str) -> np.ndarray:
+    """Decode to 16 kHz mono float32, as Whisper's input features require."""
+    from vllm.multimodal.audio import AudioResampler
+
+    data, sample_rate = sf.read(output_path, dtype="float32", always_2d=True)
+    waveform = data.mean(axis=1) if data.shape[1] > 1 else data[:, 0]
+    waveform = np.ascontiguousarray(waveform, dtype=np.float32)
+    if int(sample_rate) != 16000:
+        waveform = AudioResampler(target_sr=16000).resample(waveform, orig_sr=int(sample_rate))
+    return np.asarray(waveform, dtype=np.float32).reshape(-1)
+
+
+def _hf_whisper_transcribe(output_path: str, model_id: str, language: str | None) -> str:
+    import torch
+
+    model, processor = _get_hf_whisper_model(model_id)
+    audio = _load_audio_16k_mono(output_path)
+    inputs = processor(audio, sampling_rate=16000, return_tensors="pt")
+    input_features = inputs.input_features.to(model.device)
+    generate_kwargs: dict[str, Any] = {"language": language} if language else {}
+    with torch.no_grad():
+        predicted_ids = model.generate(input_features, **generate_kwargs)
+    return (processor.batch_decode(predicted_ids, skip_special_tokens=True)[0] or "").strip()
+
+
 def _whisper_process_reserved_gib() -> float:
     """GiB held by this worker's caching allocator, or 0 on CPU / if unreadable.
 
@@ -781,18 +883,26 @@ def _whisper_process_reserved_gib() -> float:
 
 
 def _whisper_transcribe_in_current_process(
-    output_path: str, model_size: str = "small", language: str | None = None
+    output_path: str,
+    model_size: str = "small",
+    language: str | None = None,
+    temperature_fallback: bool = False,
 ) -> tuple[str, str, float]:
-    model = _get_whisper_model(model_size)
-    text = model.transcribe(
-        output_path,
-        temperature=0.0,
-        word_timestamps=True,
-        condition_on_previous_text=False,
-        # None keeps whisper's auto-detection. Do not default this to a
-        # language: callers include non-English audio tests.
-        language=language,
-    )["text"]
+    if "/" in model_size:
+        text = _hf_whisper_transcribe(output_path, model_size, language)
+    else:
+        model = _get_whisper_model(model_size)
+        if temperature_fallback:
+            import torch
+
+            torch.manual_seed(WHISPER_TEMPERATURE_FALLBACK_SEED)
+        text = model.transcribe(
+            output_path,
+            temperature=WHISPER_TEMPERATURE_FALLBACK if temperature_fallback else 0.0,
+            word_timestamps=True,
+            condition_on_previous_text=False,
+            language=language,
+        )["text"]
     device = _WHISPER_LOADED_DEVICE or "cpu"
     reserved = _whisper_process_reserved_gib() if _accelerator_index_from_device(device) is not None else 0.0
     return text or "", device, reserved
@@ -910,7 +1020,13 @@ def _unpack_transcribe_worker_result(result: object) -> tuple[str, str, float]:
     return str(text), str(device), reserved
 
 
-def convert_audio_file_to_text(output_path: str, model_size: str = "small", language: str | None = None) -> str:
+def convert_audio_file_to_text(
+    output_path: str,
+    model_size: str = "small",
+    language: str | None = None,
+    *,
+    temperature_fallback: bool = False,
+) -> str:
     """Convert an audio file to text in a reused, isolated subprocess.
 
     The worker outlives the call so its Whisper model is loaded once rather than
@@ -933,7 +1049,13 @@ def convert_audio_file_to_text(output_path: str, model_size: str = "small", lang
             executor = _get_transcriber()
             try:
                 text, device, reserved_gib = _unpack_transcribe_worker_result(
-                    executor.submit(_whisper_transcribe_in_current_process, output_path, model_size, language).result()
+                    executor.submit(
+                        _whisper_transcribe_in_current_process,
+                        output_path,
+                        model_size,
+                        language,
+                        temperature_fallback,
+                    ).result()
                 )
                 with _TRANSCRIBER_LOCK:
                     _TRANSCRIBER_DEVICE = device
@@ -969,6 +1091,8 @@ def convert_audio_bytes_to_text(raw_bytes: bytes, model_size: str = "small", lan
 
 
 __all__ = [
+    "WHISPER_TEMPERATURE_FALLBACK",
+    "WHISPER_TEMPERATURE_FALLBACK_SEED",
     "_merge_base64_audio_to_segment",
     "concat_audio",
     "convert_audio_bytes_to_text",

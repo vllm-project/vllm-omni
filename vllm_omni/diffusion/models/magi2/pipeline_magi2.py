@@ -36,6 +36,7 @@ from diffusers.video_processor import VideoProcessor
 from PIL import Image
 
 from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
+from vllm_omni.diffusion.distributed.text_encoder_tp import maybe_shard_text_encoder
 from vllm_omni.diffusion.model_loader.diffusers_loader import DiffusersPipelineLoader
 from vllm_omni.diffusion.models.interface import (
     SupportAudioOutput,
@@ -252,7 +253,6 @@ def _validate_native_topology(od_config: OmniDiffusionConfig) -> None:
         "pipeline_parallel_size",
         "ring_degree",
         "allgather_degree",
-        "text_encoder_tp_size",
     ):
         value = getattr(parallel, name, 1)
         if value not in (None, 1):
@@ -550,9 +550,8 @@ class Magi2Pipeline(
         if not od_config.model:
             raise ValueError("MAGI-2 requires od_config.model")
         _validate_native_topology(od_config)
-        supported_gpu = current_omni_platform.is_cuda() or current_omni_platform.is_musa()
-        if not supported_gpu or not current_omni_platform.is_available():
-            raise RuntimeError("MAGI-2 Preview requires available CUDA or MUSA GPUs")
+        if current_omni_platform.device_type == "cpu" or not current_omni_platform.is_available():
+            raise RuntimeError("MAGI-2 Preview requires an accelerator")
 
         self.od_config = od_config
         self.dtype = od_config.dtype or torch.bfloat16
@@ -578,6 +577,9 @@ class Magi2Pipeline(
             int(getattr(od_config.parallel_config, "data_parallel_size", 1) or 1)
         )
         self._is_output_rank = self._parallel_group.rank == 0
+        # Qwen3.5 encoder TP: every rank of the TP group holds a shard and encodes in lockstep, so
+        # the output rank no longer has to stage its DiT shard out to make room for the encoder.
+        self._text_encoder_tp = int(getattr(od_config.parallel_config, "text_encoder_tp_size", 1) or 1)
         self._offload_aux_after_use = True
         self._transformer_is_layerwise_offloaded = offload_streams_blocks(od_config)
         self._transformer_is_hsdp = bool(getattr(od_config.parallel_config, "use_hsdp", False))
@@ -618,11 +620,16 @@ class Magi2Pipeline(
         # TurboVAE decode is the only case that materializes a codec on every
         # rank; Qwen, image VAE, and Oobleck remain output-rank-only.
         with torch.device("cpu"):
-            if self._is_output_rank:
-                text_encoder: nn.Module = Magi2Qwen35TextEncoder(
+            text_encoder: nn.Module = nn.Identity()
+            if self._is_output_rank or self._text_encoder_tp > 1:
+                text_encoder = Magi2Qwen35TextEncoder(
                     str(root / "text_encoder"),
                     dtype=self.dtype,
                 )
+                if self._text_encoder_tp > 1:
+                    # Qwen3.5 has 4 KV heads, so TP8 keeps one whole KV head per rank.
+                    maybe_shard_text_encoder(text_encoder.text_model, od_config, replicate_kv=True)
+            if self._is_output_rank:
                 from vllm_omni.diffusion.models.lance.wan_vae import LanceWanVAE
 
                 image_vae: nn.Module = LanceWanVAE(
@@ -636,7 +643,6 @@ class Magi2Pipeline(
                     dtype=torch.float32,
                 )
             else:
-                text_encoder = nn.Identity()
                 image_vae = nn.Identity()
                 audio_decoder = nn.Identity()
 
@@ -758,6 +764,7 @@ class Magi2Pipeline(
             self._is_output_rank
             and not self._transformer_is_layerwise_offloaded
             and not getattr(self, "_transformer_is_hsdp", False)
+            and self._text_encoder_tp == 1
         )
         if stage_transformer:
             self.transformer.to("cpu")
@@ -798,6 +805,10 @@ class Magi2Pipeline(
         return output
 
     def _encode_prompts(self, prompts: tuple[str, ...]) -> tuple[torch.Tensor, ...]:
+        if self._text_encoder_tp > 1:
+            # Sharded encoder: all ranks encode the same prompts and each ends up with the full output.
+            with self._component_on_device(self.text_encoder) as text_encoder:
+                return tuple(text_encoder.encode(prompt).to(self.dtype) for prompt in prompts)
         encoded: list[torch.Tensor | None] = [None] * len(prompts)
         if self._is_output_rank:
             with self._component_on_device(self.text_encoder) as text_encoder:
@@ -1085,9 +1096,7 @@ class Magi2Pipeline(
         seed = _resolve_request_seed(sampling)
         _seed_request(seed)
 
-        has_accelerator = (
-            current_omni_platform.is_cuda() or current_omni_platform.is_musa()
-        ) and current_omni_platform.is_available()
+        has_accelerator = current_omni_platform.device_type != "cpu" and current_omni_platform.is_available()
         device_index = torch.accelerator.current_device_index() if has_accelerator else None
         # Sampling reserved memory is qualification instrumentation, not part
         # of ordinary serving. It starts only when the pipeline profiler is
