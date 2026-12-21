@@ -23,7 +23,7 @@ def _expert_inputs(tokens):
     return x, gather_ids, probs, offsets, gate, up, down
 
 
-@hardware_test(res={"cuda": ["B200", "H100", "H200", "L4"]}, num_cards=1)
+@hardware_test(res={"cuda": ["B200", "H100", "H200", "L4"], "rocm": "MI325"}, num_cards=1)
 @pytest.mark.parametrize("tokens", [1, 65, 129])
 @pytest.mark.parametrize("deterministic", [False, True])
 def test_released_expert_shape_matches_torch(monkeypatch, tokens, deterministic):
@@ -43,7 +43,7 @@ def test_released_expert_shape_matches_torch(monkeypatch, tokens, deterministic)
     torch.testing.assert_close(repeated, expected, atol=2e-2, rtol=2e-2)
 
 
-@hardware_test(res={"cuda": ["B200", "H100", "H200", "L4"]}, num_cards=1)
+@hardware_test(res={"cuda": ["B200", "H100", "H200", "L4"], "rocm": "MI325"}, num_cards=1)
 @pytest.mark.parametrize("deterministic", [False, True])
 def test_resource_rejection_retries_real_kernel_and_caches(monkeypatch, deterministic):
     args = _expert_inputs(65)
