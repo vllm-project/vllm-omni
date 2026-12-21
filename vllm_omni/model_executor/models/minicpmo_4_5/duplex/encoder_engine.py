@@ -12,7 +12,6 @@ import signal
 import socket
 import socketserver
 import threading
-from collections.abc import Sequence
 from concurrent.futures import Future
 from contextlib import ExitStack
 from dataclasses import dataclass, field
@@ -150,14 +149,10 @@ class _Work:
 class MiniCPMOIPCConnector(ECExampleConnector):
     """Publish each scheduled output to its CUDA slot or host EC entry."""
 
-    pending: Sequence[_Work] = ()
     pending_by_key: dict[str, _Work] | None = None
 
     def save_caches(self, encoder_cache, mm_hash, **kwargs) -> None:
-        if self.pending_by_key is not None:
-            work = self.pending_by_key.get(mm_hash)
-        else:
-            work = next((item for item in self.pending if item.key == mm_hash), None)
+        work = self.pending_by_key.get(mm_hash) if self.pending_by_key is not None else None
         if work is None:
             return super().save_caches(encoder_cache, mm_hash, **kwargs)
         if work.descriptor is None or work.descriptor[0] is None:
@@ -300,7 +295,14 @@ def _create_engine(args, transfer: ECTransferConfig) -> EngineCore:
 def _step(engine: EngineCore, model: MiniCPMODuplexEncoder, batch: list[_Work]) -> None:
     budget = engine.vllm_config.scheduler_config.max_num_batched_tokens
     pending = model.pending
-    pending_by_key = getattr(model, "pending_by_key", None)
+    pending_by_key = model.pending_by_key
+
+    def fail(work: _Work, reason: str) -> None:
+        if work.operation == "audio":
+            for session, _, _ in work.payload:
+                model.runtime.sessions.pop(session, None)
+        work.reply(False, reason)
+
     try:
         for work in batch:
             if work.operation == "release":
@@ -314,12 +316,11 @@ def _step(engine: EngineCore, model: MiniCPMODuplexEncoder, batch: list[_Work]) 
                     work.operation = "vision"
                 request = work.request(len(pending), model.config.query_num, budget)
             except (ValueError, KeyError, TypeError, AttributeError, RuntimeError) as exc:
-                work.reply(False, str(exc))
+                fail(work, str(exc))
                 continue
             engine.add_request(request)
             pending.append(work)
-            if pending_by_key is not None:
-                pending_by_key[work.key] = work
+            pending_by_key[work.key] = work
         waiting = {work.key: work for work in pending}
         while waiting:
             outputs, executed = engine.step()
@@ -334,18 +335,14 @@ def _step(engine: EngineCore, model: MiniCPMODuplexEncoder, batch: list[_Work]) 
                     ):
                         work.error = "Encoder did not publish the requested embeddings"
                     if work.error is not None:
-                        if work.operation == "audio":
-                            for session, _, _ in work.payload:
-                                model.runtime.sessions.pop(session, None)
-                        work.reply(False, work.error)
+                        fail(work, work.error)
                     else:
                         work.reply(True, work.descriptor)
             if not executed and waiting:
                 raise RuntimeError("Encoder scheduler made no progress")
     finally:
         pending.clear()
-        if pending_by_key is not None:
-            pending_by_key.clear()
+        pending_by_key.clear()
 
 
 def _parse_args():
@@ -403,7 +400,7 @@ class _Connection(socketserver.BaseRequestHandler):
                 elif reply[0] and reply[1][0] is not None:
                     last_key = work.key
                 else:
-                    if operation == "audio":
+                    if not reply[0] and operation == "audio":
                         sessions.difference_update(sid for sid, _, _ in payload if sid is not None)
                     shutil.rmtree(self.server.directory / work.key, ignore_errors=True)
                     last_key = None
@@ -498,7 +495,6 @@ def main() -> None:
         try:
             with _EncoderServer(path, Path(directory), engine, ipc=ipc) as server:
                 connector = cast(MiniCPMOIPCConnector, get_ec_transfer())
-                connector.pending = server.model.pending
                 connector.pending_by_key = server.model.pending_by_key
                 signal.signal(signal.SIGTERM, signal.default_int_handler)
                 try:

@@ -267,7 +267,15 @@ down, restore it at the same socket path and reopen affected audio
 sessions. Remove a stale socket file only after confirming the old E
 process has stopped. The PD worker reconnects on the next request. A
 failed connection loses its audio history, while sessions owned by other
-healthy replicas continue unaffected.
+healthy replicas keep their history.
+
+For either encoder deployment, Stage 0 waits up to 10 seconds per online
+encoder RPC by default. Set `duplex_encoder_rpc_timeout_s` in Stage 0's
+`additional_config` to a positive number of seconds. Increase it for slow
+encoders or large media batches. A stalled replica can delay other rows
+until the timeout. Stateless work can then try another replica. Audio is
+never replayed after a timeout. The managed encoder has a separate
+600-second startup timeout.
 
 This mode uses vLLM's `ECExampleConnector` on a single host. The default
 cache root is `/dev/shm`. To use another shared directory, pass E

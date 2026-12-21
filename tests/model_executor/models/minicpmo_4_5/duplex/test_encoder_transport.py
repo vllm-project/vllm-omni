@@ -145,16 +145,13 @@ def test_closed_channel_never_writes_ipc_slot(monkeypatch):
     ("failure", "error"),
     [("send", TimeoutError), ("partial", TimeoutError), ("disconnect", BrokenPipeError), ("eof", EOFError)],
 )
-def test_transport_failure_disconnects_endpoint(monkeypatch, failure, error):
-    from vllm_omni.model_executor.models.minicpmo_4_5.duplex import encoder_transport
-
-    monkeypatch.setattr(encoder_transport, "_RPC_TIMEOUT_S", 0.1)
+def test_transport_failure_disconnects_endpoint(failure, error):
     peer, sock = socket.socketpair()
     with peer, sock:
         endpoint = _Endpoint.__new__(_Endpoint)
         endpoint.lock = Lock()
         endpoint.closed = False
-        endpoint.channel = _Channel(sock, ".")
+        endpoint.channel = _Channel(sock, ".", timeout_s=0.1)
         endpoint.resources = ExitStack()
         endpoint.resources.enter_context(sock)
         payload = b""
@@ -177,7 +174,7 @@ def test_transport_failure_disconnects_endpoint(monkeypatch, failure, error):
             watchdog.cancel()
 
 
-def test_consume_wraps_ipc_and_ec_load_failures(tmp_path):
+def test_consume_wraps_ipc_and_ec_load_failures(tmp_path, monkeypatch):
     class UncopyableSlot(torch.Tensor):
         def clone(self, *args, **kwargs):
             raise torch.OutOfMemoryError("no memory for window replay")
@@ -188,6 +185,9 @@ def test_consume_wraps_ipc_and_ec_load_failures(tmp_path):
     with pytest.raises(EncoderRequestError, match="Failed to copy"):
         _consume(None, tmp_path, descriptor, slot)
 
+    monkeypatch.setattr(
+        "vllm.platforms.current_platform", SimpleNamespace(device_type="cpu", is_cuda_alike=lambda: False)
+    )
     consumer = _connector(str(tmp_path), "ec_consumer")
     with pytest.raises(EncoderRequestError, match="Invalid MiniCPM-o EC key"):
         _consume(consumer, tmp_path, ("../escape", layout, rows))

@@ -418,6 +418,8 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
             with torch.device("cpu"):
                 helper = self._duplex_data_plane_helper()
             external_encoder = getattr(self.thinker, "uses_encoder_engine", False) is True
+            if external_encoder:
+                self.create_omni_model_state = self._create_encoder_model_state
             if (
                 self._colocated_npu_duplex or self._duplex_early_cpu_preprocessing or external_encoder
             ) and helper._vision_prefetch_workers:
@@ -1031,6 +1033,18 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
             else (),
             "prepend_text_token_ids": prepend_ids,
         }
+
+    def _create_encoder_model_state(self, vllm_config, encoder_cache, device):
+        from .duplex.encoder_model_state import MiniCPMOEncoderModelState
+
+        return MiniCPMOEncoderModelState(vllm_config, self, encoder_cache, device)
+
+    def close(self) -> None:
+        """Release the encoder before the runner tears down its device."""
+        helper = getattr(self, "_minicpmo45_duplex_data_plane_helper", None)
+        close = getattr(helper, "close", None)
+        if callable(close):
+            close()
 
     def _duplex_data_plane_helper(self):
         helper = getattr(self, "_minicpmo45_duplex_data_plane_helper", None)

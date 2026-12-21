@@ -37,9 +37,13 @@ logger = init_logger(__name__)
 _codec_local = threading.local()
 
 _DEFAULT_ENCODER_TOKEN_BUDGET = 16384
-_RPC_TIMEOUT_S = 600
+_RPC_TIMEOUT_S = 10.0
 _RELEASE_TIMEOUT_S = 1
 _IPC_BUFFER_BYTES = 16 * 1024 * 1024
+
+
+class EncoderBatchRejectedError(EncoderRequestError):
+    """The encoder replied with a batch error and the channel is still usable."""
 
 
 def _thread_codec() -> tuple[OmniMsgpackEncoder, OmniMsgpackDecoder]:
@@ -275,7 +279,8 @@ class _IpcSlot:
 class _Channel:
     """An ordered request/reply channel with independent timeout and slot ownership."""
 
-    def __init__(self, sock: socket.socket, directory: str):
+    def __init__(self, sock: socket.socket, directory: str, timeout_s: float = _RPC_TIMEOUT_S):
+        self.timeout_s = timeout_s
         self.sock = sock
         self.lock = threading.RLock()
         self.consumer = _connector(directory, "ec_consumer")
@@ -283,7 +288,7 @@ class _Channel:
         self.slot: _IpcSlot | None = None
 
     def exchange(self, message: object, *, one_way: bool = False):
-        deadline = time.monotonic() + (_RELEASE_TIMEOUT_S if one_way else _RPC_TIMEOUT_S)
+        deadline = time.monotonic() + (min(_RELEASE_TIMEOUT_S, self.timeout_s) if one_way else self.timeout_s)
         _send(self.sock, message, deadline)
         if one_way:
             return None
@@ -292,7 +297,7 @@ class _Channel:
             self.slot.received.wait(self.slot.stream)
         if not ok:
             logger.error("MiniCPM-o encoder request failed:\n%s", result)
-            raise EncoderRequestError("MiniCPM-o encoder request failed")
+            raise EncoderBatchRejectedError("MiniCPM-o encoder request failed")
         return result
 
     def call(self, operation, payload):

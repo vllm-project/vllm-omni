@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import socket
 import subprocess
@@ -29,6 +30,7 @@ from vllm.logger import init_logger
 from .encoder_transport import (
     _DEFAULT_ENCODER_TOKEN_BUDGET,
     _RPC_TIMEOUT_S,
+    EncoderBatchRejectedError,
     _audio_rows,
     _Channel,
     _check_socket_directory,
@@ -45,6 +47,7 @@ from .stage0 import (
 
 logger = init_logger(__name__)
 
+_STARTUP_TIMEOUT_S = 600
 _FAILOVER_COOLDOWN_S = 1.0
 
 
@@ -104,7 +107,7 @@ def _local_encoder(mc, config):
         with subprocess.Popen(command, pass_fds=(fd,), env=env) as process:
             child.close()
             try:
-                owner.settimeout(_RPC_TIMEOUT_S)
+                owner.settimeout(_STARTUP_TIMEOUT_S)
                 try:
                     path, encoder_gpu = _receive(owner)
                 except EOFError as exc:
@@ -121,21 +124,23 @@ def _local_encoder(mc, config):
                     process.kill()
 
 
-def _connect(path: str, mc, resources: ExitStack) -> tuple[_Channel, bool]:
+def _connect(path: str, mc, resources: ExitStack, timeout_s: float = _RPC_TIMEOUT_S) -> tuple[_Channel, bool]:
     _check_socket_directory(Path(path))
     sock = resources.enter_context(socket.socket(socket.AF_UNIX, socket.SOCK_STREAM))
-    sock.settimeout(_RPC_TIMEOUT_S)
+    deadline = time.monotonic() + timeout_s
+    sock.settimeout(timeout_s)
     sock.connect(path)
-    model, revision, dtype, directory, batch_audio = _receive(sock)
+    model, revision, dtype, directory, batch_audio = _receive(sock, deadline)
     if (model, revision, dtype) != (mc.model, mc.revision, str(mc.dtype)):
         raise ValueError(f"Encoder at {path} and Thinker must use the same model, revision and dtype")
-    return _Channel(sock, directory), batch_audio
+    return _Channel(sock, directory, timeout_s), batch_audio
 
 
 class _Endpoint:
     """Reconnect only this socket, without replaying an ambiguous stateful request."""
 
-    def __init__(self, path, mc):
+    def __init__(self, path, mc, timeout_s: float = _RPC_TIMEOUT_S):
+        self.timeout_s = timeout_s
         self.path = path
         self.mc = mc
         self.lock = Lock()
@@ -146,7 +151,7 @@ class _Endpoint:
 
     def _open(self):
         with ExitStack() as resources:
-            channel, batch_audio = _connect(self.path, self.mc, resources)
+            channel, batch_audio = _connect(self.path, self.mc, resources, self.timeout_s)
             self.resources = resources.pop_all()
             self.channel = channel
             self.retry_after = 0.0
@@ -236,6 +241,9 @@ class ExternalEncoderRuntime(MiniCPMO45Stage0DuplexRuntime):
     def __init__(self, stage_model, **kwargs):
         super().__init__(stage_model, **kwargs)
         vc = stage_model.vllm_config
+        timeout_s = (getattr(vc, "additional_config", None) or {}).get("duplex_encoder_rpc_timeout_s", _RPC_TIMEOUT_S)
+        if type(timeout_s) not in (int, float) or not math.isfinite(timeout_s) or timeout_s <= 0:
+            raise ValueError("duplex_encoder_rpc_timeout_s must be a finite positive number")
         self._tp = None
         if vc.parallel_config.tensor_parallel_size > 1:
             from vllm.distributed import get_tp_group
@@ -266,14 +274,14 @@ class ExternalEncoderRuntime(MiniCPMO45Stage0DuplexRuntime):
                             resources.enter_context(_local_encoder(vc.model_config, self.thinker.encoder_config)),
                         )
                     for path in endpoints:
-                        channel = _Endpoint(path, vc.model_config)
+                        channel = _Endpoint(path, vc.model_config, timeout_s)
                         resources.callback(channel.close)
                         if ipc is not None:
                             channel.enable_ipc(ipc, torch.device(self.device))
                         self._main_channels.append(channel)
                         self._batch_audio &= channel.batch_audio
                         if self._tp is None and self._vision_prefetch_workers and self.thinker.vision_packed_encode:
-                            early = _Endpoint(path, vc.model_config)
+                            early = _Endpoint(path, vc.model_config, timeout_s)
                             resources.callback(early.close)
                             if ipc is not None:
                                 early.enable_ipc(ipc, torch.device(self.device))
@@ -304,12 +312,9 @@ class ExternalEncoderRuntime(MiniCPMO45Stage0DuplexRuntime):
                 )
             # Registered last so teardown interrupts blocked RPCs before joining
             # worker threads, stopping the encoder child, and freeing IPC memory.
-            resources.callback(self._interrupt_channels)
+            for endpoint in (*self._main_channels, *self._early_channels):
+                resources.callback(endpoint.interrupt)
             self._finalize = weakref.finalize(self, resources.pop_all().close)
-
-    def _interrupt_channels(self):
-        for endpoint in (*self._main_channels, *self._early_channels):
-            endpoint.interrupt()
 
     def close(self):
         self._finalize()
@@ -433,35 +438,22 @@ class ExternalEncoderRuntime(MiniCPMO45Stage0DuplexRuntime):
         if len(groups) <= 1:
             return self._encode_audio_requests(requests)
         results: list[torch.Tensor | None] = [None] * len(requests)
-        executor = getattr(self, "_replica_executor", None) if self._tp is None else None
-        if executor is not None:
-            futures = [
-                (
-                    indices,
-                    [requests[i] for i in indices],
-                    executor.submit(self._encode_audio_requests, [requests[i] for i in indices]),
+        futures = {}
+        if self._replica_executor is not None:
+            for owner, indices in groups.items():
+                futures[owner] = self._replica_executor.submit(
+                    self._encode_audio_requests, [requests[i] for i in indices]
                 )
-                for indices in groups.values()
-            ]
-            for indices, sub, future in futures:
-                try:
-                    embeds = future.result()
-                except EncoderRequestError as exc:
-                    for req in sub:
-                        if req.state is not None:
-                            req.state.encoder_error = str(exc)
-                    continue
-                for i, embed in zip(indices, embeds, strict=True):
-                    results[i] = embed
-            return results
-        for indices in groups.values():
-            sub = [requests[i] for i in indices]
+        for owner, indices in groups.items():
             try:
-                embeds = self._encode_audio_requests(sub)
+                if owner in futures:
+                    embeds = futures[owner].result()
+                else:
+                    embeds = self._encode_audio_requests([requests[i] for i in indices])
             except EncoderRequestError as exc:
-                for req in sub:
-                    if req.state is not None:
-                        req.state.encoder_error = str(exc)
+                for i in indices:
+                    if (state := requests[i].state) is not None:
+                        state.encoder_error = str(exc)
                 continue
             for i, embed in zip(indices, embeds, strict=True):
                 results[i] = embed
@@ -508,17 +500,7 @@ class ExternalEncoderRuntime(MiniCPMO45Stage0DuplexRuntime):
                     release = self._audio_releases.get(session_id)
                 if release is not None:
                     release.result()
-        if len(self._main_channels) == 1:
-            return self._main_channels[0].call(operation, payload)
-        groups = {}
-        for i, unit in enumerate(payload):
-            groups.setdefault(self._owner(unit[0]), []).append(i)
-        outputs = [None] * len(payload)
-        for channel, indices in groups.items():
-            result = channel.call(operation, [payload[i] for i in indices])
-            for index, value in zip(indices, result, strict=True):
-                outputs[index] = value
-        return outputs
+        return self._owner(payload[0][0]).call(operation, payload)
 
     def _call(self, operation, payload, *, early=False):
         group = self._tp
@@ -532,13 +514,19 @@ class ExternalEncoderRuntime(MiniCPMO45Stage0DuplexRuntime):
                 packet = {"layout": spec, **{str(i): leaf for i, leaf in enumerate(leaves)}}
             except Exception as exc:
                 if group is None:
+                    if isinstance(exc, EncoderRequestError):
+                        raise
                     if isinstance(exc, (OSError, EOFError, ValueError, RuntimeError)):
-                        raise EncoderRequestError(str(exc)) from exc
+                        raise EncoderRequestError(str(exc) or type(exc).__name__) from exc
                     raise
-                packet = {"error": str(exc) or type(exc).__name__}
+                packet = {
+                    "error": str(exc) or type(exc).__name__,
+                    "rejected": isinstance(exc, EncoderBatchRejectedError),
+                }
         packet = group.broadcast_tensor_dict(packet)
         if "error" in packet:
-            raise EncoderRequestError(packet["error"])
+            error = EncoderBatchRejectedError if packet["rejected"] else EncoderRequestError
+            raise error(packet["error"])
         spec = packet.pop("layout")
         return tree_unflatten([packet[str(i)] for i in range(len(packet))], spec)
 

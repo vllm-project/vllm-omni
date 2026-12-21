@@ -81,10 +81,22 @@ uses a proxy for independent prompts. Duplex appends instead carry state
 across requests. Stage 0 routes a session's audio chunks and release to one
 endpoint. Each connection has a private session namespace. Disconnecting
 releases its audio histories. Stateless batches use round robin.
-A broken socket invalidates only its own connection. Stateless work can
-try another replica. An interrupted audio batch fails without replay because
+Online socket operations have a separate deadline from managed encoder
+startup. A timed-out or broken socket invalidates only its own connection.
+Stateless work can try another replica. An interrupted audio batch fails without replay because
 the encoder may already have advanced its cache. New requests reconnect
 to the same configured endpoint. They cannot recover the lost history.
+E drops audio history for rejected batches, including failures before
+scheduler admission. On shutdown the Thinker interrupts pending RPCs
+before joining its workers, stopping the managed E and freeing IPC memory.
+
+Ordinary multimodal chat requests can share a duplex Thinker. When E
+explicitly rejects a stateless batch, the worker retries each request
+separately. Transport failures skip that retry. The worker reports errors
+for the rows that need missing media,
+including requests sharing a cache key. Other rows retain their embeddings.
+A later request can supply fresh inputs for an unpopulated cache entry.
+
 The local socket carries processed inputs and cache descriptors. It lives
 in a private directory shared by the two processes.
 

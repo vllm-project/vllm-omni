@@ -107,7 +107,6 @@ def _run_encoder_server(directory: str, owner_sock: socket.socket) -> None:
     model.runtime = _EchoRuntime(device)
     model.pending = []
     model.pending_by_key = {}
-    connector.pending = model.pending
     connector.pending_by_key = model.pending_by_key
     engine = _FakeEngine(model, connector, mc)
     sock_path = Path(directory) / "encoder.sock"

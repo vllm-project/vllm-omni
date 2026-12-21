@@ -1,0 +1,105 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+"""Request-local errors for ordinary multimodal prompts on a duplex Thinker."""
+
+from dataclasses import replace
+
+import torch
+from vllm.multimodal.utils import get_mm_features_in_window
+from vllm.v1.worker.gpu.input_batch import InputBatch
+
+from vllm_omni.worker_v2.model_states.omni_model_state import OmniModelState
+
+from .encoder_transport import EncoderBatchRejectedError
+from .stage0 import EncoderRequestError
+
+
+class MiniCPMOEncoderModelState(OmniModelState):
+    """Keep a failed external encoder RPC out of the shared embedding cache."""
+
+    _cache_may_have_misses = False
+    _encoder_errors: dict[int, str] | None = None
+
+    def _missing_features(self, batch: InputBatch):
+        cache = self.encoder_cache
+        for row, req_id in enumerate(batch.req_ids):
+            features = cache.mm_features.get(req_id)
+            if not features:
+                continue
+            start = int(batch.num_computed_tokens_np[row])
+            if start >= batch.prefill_len_np[row] or not batch.num_scheduled_tokens[row]:
+                continue
+            end = start + int(batch.num_scheduled_tokens[row])
+            lo, hi = get_mm_features_in_window(features, start, end)
+            for index in range(lo, hi):
+                feature = features[index]
+                if feature.identifier in cache.encoder_outputs:
+                    continue
+                pos = feature.mm_position
+                left, right = pos.get_embeds_indices_in_range(
+                    max(0, start - pos.offset), min(pos.length, end - pos.offset)
+                )
+                if left != right:
+                    yield row, index, feature
+
+    def _without_failed_media(self, batch: InputBatch) -> InputBatch:
+        if not self._encoder_errors:
+            return batch
+        counts = batch.num_scheduled_tokens.copy()
+        counts[list(self._encoder_errors)] = 0
+        return replace(batch, num_scheduled_tokens=counts)
+
+    def _recover_inputs(self, inputs, batch):
+        inputs = {req: list(indices) for req, indices in inputs.items()}
+        features = self.encoder_cache.mm_features
+        scheduled = {
+            features[req][i].identifier for req, ids in inputs.items() for i in ids if features[req][i].data is not None
+        }
+        for row, index, feature in self._missing_features(batch):
+            if feature.data is not None and feature.identifier not in scheduled:
+                inputs.setdefault(batch.req_ids[row], []).append(index)
+                scheduled.add(feature.identifier)
+        return inputs
+
+    def prepare_inputs_embeds(self, scheduled_encoder_inputs, input_batch, req_states):
+        self._encoder_errors = None
+        inputs = scheduled_encoder_inputs
+        if self._cache_may_have_misses and input_batch.has_prefill:
+            inputs = self._recover_inputs(inputs, input_batch)
+        elif not inputs:
+            return super().prepare_inputs_embeds(inputs, input_batch, req_states)
+
+        reason = "Missing MiniCPM-o encoder input after an earlier failure"
+        try:
+            self.execute_mm_encoder(inputs)
+        except EncoderRequestError as exc:
+            self._cache_may_have_misses = True
+            reason = str(exc)
+            if isinstance(exc, EncoderBatchRejectedError) and len(inputs) > 1:
+                for req_id, indices in inputs.items():
+                    try:
+                        self.execute_mm_encoder({req_id: indices})
+                    except EncoderBatchRejectedError:
+                        continue
+                    except EncoderRequestError:
+                        break
+
+        if self._cache_may_have_misses:
+            self._encoder_errors = {row: reason for row, _, _ in self._missing_features(input_batch)}
+        return super().prepare_inputs_embeds({}, self._without_failed_media(input_batch), req_states)
+
+    def gather_mm_embeddings(self, input_batch, draft_lookahead=0):
+        return super().gather_mm_embeddings(self._without_failed_media(input_batch), draft_lookahead)
+
+    def run_preprocess(self, input_batch, model_inputs, *args, **kwargs):
+        super().run_preprocess(input_batch, model_inputs, *args, **kwargs)
+        if self._encoder_errors:
+            if self._preprocess_error is None:
+                self._preprocess_error = (
+                    torch.zeros(input_batch.num_reqs, dtype=torch.bool, device=input_batch.input_ids.device),
+                    {},
+                )
+            mask, reasons = self._preprocess_error
+            for row, reason in self._encoder_errors.items():
+                mask[row] = True
+                reasons[input_batch.req_ids[row]] = reason
