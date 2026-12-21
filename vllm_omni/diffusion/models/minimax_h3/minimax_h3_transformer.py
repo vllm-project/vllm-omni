@@ -1068,10 +1068,10 @@ class MiniMaxH3DiTModel(nn.Module):
         )
         self.od_config = od_config
         self._use_input_exchange = False
-        if current_omni_platform.is_npu() and quant_config is not None:
+        if current_omni_platform.is_npu() and quant_config is not None and not conflicting_offload:
             from .npu.sp_input_exchange import supports_input_exchange
 
-            self._use_input_exchange = supports_input_exchange(od_config, offload, quant_config.get_name())
+            self._use_input_exchange = supports_input_exchange(od_config, quant_config.get_name())
         if reference_isolation_enabled(od_config) or getattr(od_config, "kv_offload_config", None) is not None:
             from vllm_omni.diffusion.models.minimax_h3.reference_kv_cache_dit import MiniMaxH3CachedAdapter
 

@@ -13,12 +13,9 @@ from vllm_omni.diffusion.layers.fused_qk_norm_rope import fused_qkv_split_norm_r
 if TYPE_CHECKING:
     from vllm_omni.diffusion.data import OmniDiffusionConfig
     from vllm_omni.diffusion.models.minimax_h3.minimax_h3_blocks import MiniMaxH3Attention
-    from vllm_omni.diffusion.offloader.config import ResolvedOffload
 
 
-def supports_input_exchange(config: OmniDiffusionConfig, offload: ResolvedOffload, quant_method: str | None) -> bool:
-    from vllm_omni.diffusion.offloader.config import DIT_COMPONENT, OffloadStrategy
-
+def supports_input_exchange(config: OmniDiffusionConfig, quant_method: str | None) -> bool:
     parallel = config.parallel_config
     return (
         quant_method == "int8"
@@ -26,14 +23,11 @@ def supports_input_exchange(config: OmniDiffusionConfig, offload: ResolvedOffloa
         and not config.lora_path
         and config.enforce_eager
         and (config.additional_config or {}).get("minimax_h3_sp_input_exchange", True) is True
-        and not (config.additional_config or {}).get("minimax_h3_file_backed_offload", False)
         and parallel.ulysses_degree in (2, 4)
         and parallel.ring_degree == parallel.allgather_degree == 1
         and parallel.tensor_parallel_size in (1, 2)
         and parallel.tensor_parallel_size * parallel.ulysses_degree <= 4
         and parallel.ulysses_mode == "strict"
-        and not parallel.use_hsdp
-        and (offload.strategy is OffloadStrategy.NONE or not offload.offloads(DIT_COMPONENT))
         and torch.npu.get_device_name(torch.npu.current_device()).lower() == "ascend910_9392"
     )
 

@@ -17,7 +17,6 @@ from vllm_omni.diffusion.models.minimax_h3.npu.sp_input_exchange import (
     rank_head_slice,
     supports_input_exchange,
 )
-from vllm_omni.diffusion.offloader.config import resolve_offload
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu, pytest.mark.diffusion]
 
@@ -43,7 +42,6 @@ def npu(monkeypatch):
         ({"tensor_parallel_size": 4}, False),
         ({"tensor_parallel_size": 2, "ulysses_degree": 4}, False),
         ({"ulysses_mode": "advanced_uaa"}, False),
-        ({"use_hsdp": True}, False),
     ],
 )
 def test_strict_ulysses_policy(change, expected, tmp_path, npu):
@@ -52,11 +50,10 @@ def test_strict_ulysses_policy(change, expected, tmp_path, npu):
         model_class_name="MiniMaxH3Pipeline",
         enforce_eager=True,
         parallel_config=DiffusionParallelConfig(ulysses_degree=2),
-        diffusion_offload_config={"mode": "layer", "components": ["text_encoder"]},
     )
     for name, value in change.items():
         setattr(config.parallel_config, name, value)
-    assert supports_input_exchange(config, resolve_offload(config), "int8") is expected
+    assert supports_input_exchange(config, "int8") is expected
     assert npu.current_device.called is expected
 
 
@@ -70,23 +67,6 @@ def test_strict_ulysses_policy(change, expected, tmp_path, npu):
         ({"enforce_eager": False}, "int8", None),
         ({"lora_path": "adapter"}, "int8", None),
         ({"additional_config": {"minimax_h3_sp_input_exchange": False}}, "int8", None),
-        ({"additional_config": {"minimax_h3_file_backed_offload": True}}, "int8", None),
-        (
-            {"diffusion_offload_config": {"mode": "layer", "components": ["dit", "text_encoder"]}},
-            "int8",
-            None,
-        ),
-        (
-            {
-                "diffusion_offload_config": {
-                    "mode": "layer",
-                    "components": ["dit"],
-                    "layer_options": {"dit": {"weight_transfer": "allgather"}},
-                }
-            },
-            "int8",
-            None,
-        ),
     ],
 )
 def test_model_policy_falls_back(options, quant, soc, tmp_path, npu):
@@ -97,7 +77,7 @@ def test_model_policy_falls_back(options, quant, soc, tmp_path, npu):
     )
     if soc is not None:
         npu.get_device_name.return_value = soc
-    assert not supports_input_exchange(config, resolve_offload(config), quant)
+    assert not supports_input_exchange(config, quant)
     assert npu.current_device.called is (soc is not None)
 
 
