@@ -360,7 +360,7 @@ def test_executor_shutdown_waits_for_all_workers_before_shutdown_complete(monkey
 
         step_fut_box: list[PipelineStepFutures] = []
 
-        def fake_submit(_sched):
+        def fake_submit(_sched, *, timeout=None, stop_event=None):
             pp0_done: concurrent.futures.Future[None] = concurrent.futures.Future()
             step_done: concurrent.futures.Future = concurrent.futures.Future()
             pp0_done.set_result(None)
@@ -516,6 +516,8 @@ def _make_real_ring_buffer_executor(max_chunks: int = 2):
 
 
 def test_submit_step_bounded_enqueue_times_out_on_saturated_ring_buffer():
+    from vllm.v1.engine.exceptions import EngineDeadError
+
     executor, mq = _make_real_ring_buffer_executor(max_chunks=2)
     try:
         executor.submit_step(SimpleNamespace(scheduled_request_ids=["q0"]), timeout=1.0)
@@ -529,8 +531,9 @@ def test_submit_step_bounded_enqueue_times_out_on_saturated_ring_buffer():
 
         assert elapsed < 1.0
         assert executor._is_failed is True
-        assert executor._closed is True
-        assert executor._rpc_futures == {}
+        assert len(executor._rpc_futures) == 4
+        with pytest.raises(EngineDeadError):
+            executor.submit_step(SimpleNamespace(scheduled_request_ids=["q3"]), timeout=0.05)
     finally:
         if executor._finalizer.alive:
             executor._finalizer.detach()
