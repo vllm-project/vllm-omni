@@ -198,14 +198,15 @@ class NativeToolInput:
             if failed.epoch != session.epoch:
                 return
             self.inflight = False
-            if self.previous_mode not in {"call", "reply"}:
+            if self.previous_mode not in {"call", "reply"} and not self.commands and not self.retrying:
                 self.failed = True
                 return
             if not failed.capacity_refused or self.retrying:
                 self._close_stalled("The native tool frame could not be submitted")
                 return
             self.retrying = True
-            self.tool_units -= 1
+            if self.previous_mode in {"call", "reply"}:
+                self.tool_units -= 1
             self.deadline = session._clock() + period_s
         if self.failed:
             return

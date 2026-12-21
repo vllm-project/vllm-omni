@@ -2388,12 +2388,16 @@ does not release it: a speech boundary must cover content produced after that
 result, so an older acknowledgement finishing in the codec cannot release
 later microphone audio. Cancellation and teardown release retained charges;
 input-buffer clear discards queued input without cancelling the tool.
+Clearing releases only the discarded commands' turn reservations; commands
+admitted behind the clear retain their quota until replay or discard.
 The shared buffer limits call generation and reply decoding to 512 generated
 frames each. This safety limit counts frames, so its duration depends on the
 model cadence (40.96 seconds at 80 ms per frame). A capacity refusal retries
 the generated frame once after one frame period without spending its allowance.
-A second refusal closes the session and releases queued input. Accepted
-forced result tokens receive their own exact frame allowance, retained after
+A second refusal closes the session and releases queued input. The same bounded
+retry applies to refused microphone replay when an already admitted command can
+resubmit the rolled-back PCM. Accepted forced result tokens receive their own
+exact frame allowance, retained after
 worker queue retirement. Returning to the tool wait ends that allowance.
 Failure to finish closes with
 `tool_reply_stalled`. Idle draining keeps the model's existing continuation

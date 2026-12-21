@@ -193,6 +193,80 @@ async def test_update_cannot_hold_a_stalled_native_submission(monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("command_type", [commands.CreateResponse, commands.Commit])
+async def test_clear_preserves_turn_admitted_later_in_the_mailbox(monkeypatch, command_type):
+    limits = DuplexSessionRuntimeConfig(max_pending_turns_per_session=1)
+    async with buffered(monkeypatch, runtime_config=limits) as h:
+        await h.run(append_audio(samples=1280))
+        await expose_function_call(h)
+        await h.run(commands.CreateResponse(event_id="before-clear"))
+        h.submit(commands.ClearInput())
+        await h.settle()
+        assert h.session.pending_input_turns == 0
+        h.submit(commands.ClearInput())
+        h.submit(command_type(event_id="first"))
+        await h.settle()
+        assert h.session.pending_input_turns == 1
+        events = await h.run(command_type(event_id="second"))
+        assert any(
+            e.type == "error" and e.code == "input_backpressure" and e.related_event_id == "second" for e in events
+        )
+        await h.run(commands.ClearInput())
+        assert h.session.pending_input_turns == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("capacity_refusals", [1, 2])
+async def test_replayed_mic_refusal_retries_already_admitted_commit(monkeypatch, capacity_refusals):
+    from vllm_omni.engine.duplex.plugin import DuplexInputCapacityError
+
+    clock = FakeClock(10.0)
+    timers = FakeTimerScheduler()
+    limits = DuplexSessionRuntimeConfig(max_pending_turns_per_session=1)
+    async with buffered(monkeypatch, clock=clock, timers=timers, runtime_config=limits) as h:
+        await h.run(append_audio(samples=1280))
+        call_id, _ = await expose_function_call(h)
+        later = append_audio(samples=1280, value=0.35)
+        await h.run(later)
+        await h.run(commands.Commit())
+        submit = h.port.submit
+        refused = 0
+
+        async def refuse_mic(submission):
+            nonlocal refused
+            payload = submission.prompt["model_intermediate_buffer"]["duplex"]["payload"]
+            if decode_pcm_f32le(payload) == later.audio and refused < capacity_refusals:
+                refused += 1
+                raise DuplexInputCapacityError("full")
+            return await submit(submission)
+
+        monkeypatch.setattr(h.port, "submit", refuse_mic)
+        await answer(h, call_id, "31")
+        await deliver(h, nvc_function_token=[22], nvc_function_response_consumed_generation=1)
+        await tick(h)
+        await deliver(h, token_id=99, nvc_function_token=[12])
+        await deliver(h, token_id=1, nvc_function_token=[12])
+        await h.deliver_and_settle(
+            tts_output(h.stage0_request_id(), samples=6 * 1920), stage_id=2, segment_finished=False
+        )
+        if h.runner.tool_input.inflight:
+            await deliver(h, nvc_function_token=[12])
+        await tick(h)
+        assert refused == 1
+        assert h.session.pending_input_turns == 1
+        assert h.session.pending_input_bytes == len(later.audio)
+        assert timers.pending_delays() == pytest.approx([0.08])
+        clock.advance(0.08)
+        timers.fire_all()
+        await h.settle()
+        assert h.session.pending_input_turns == 0
+        assert h.session.pending_input_bytes == 0
+        replayed = [decode_pcm_f32le(payload) for payload in submitted_payloads(h)]
+        assert replayed.count(later.audio) == (1 if capacity_refusals == 1 else 0)
+        assert h.runner.closing is (capacity_refusals == 2)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("wait_tick", [True, False], ids=["wait-tick", "immediate-result"])
 async def test_second_tool_reply_cannot_reuse_first_injection_budget(monkeypatch, wait_tick):
     async with buffered(monkeypatch, clock=FakeClock(10.0)) as h:

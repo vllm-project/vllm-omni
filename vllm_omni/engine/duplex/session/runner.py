@@ -1659,7 +1659,9 @@ class DuplexSessionRunner:
         model_state.speech_since_commit = False
         model_state.clear_committed_audio()
         self.memory.forget_committed_input()
-        session.cancel_pending_input()
+        # Discard released the cleared commands; later mailbox turns still own
+        # their reservations. Buffered bytes were released above.
+        session.turn_state = DuplexTurnState.IDLE
         # A clear starts a new turn: drop the detector's speech (and semantic
         # pause) state too, or a later stop would commit the cleared turn.
         self.control.reset_vad()
