@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from benchmarks.diffusion.bench_mammoth_vae_patch_parallel import (
+from benchmarks.diffusion.bench_mammoth_moda2_vae_patch_parallel import (
     center_stripe_error_profile,
     comparison_modes,
     error_metrics,

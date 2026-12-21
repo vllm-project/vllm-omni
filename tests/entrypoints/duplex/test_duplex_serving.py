@@ -10,10 +10,11 @@ import base64
 import json
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
+from types import MappingProxyType
 from typing import Any
 
 import pytest
-from fastapi import WebSocketDisconnect
+from fastapi import FastAPI, WebSocketDisconnect
 
 from vllm_omni.config.stage_config import DuplexSessionRuntimeConfig
 from vllm_omni.engine.duplex import commands
@@ -39,6 +40,7 @@ _DISCONNECT = object()
 
 class FakeWebSocket:
     def __init__(self, query: dict[str, str] | None = None) -> None:
+        self.app = FastAPI()
         self.query_params = dict(query or {})
         self.sent: list[dict[str, Any]] = []
         self.accepted = False
@@ -266,6 +268,38 @@ async def _open(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("route_name", ["realtime_websocket", "duplex_websocket"])
+async def test_transport_accepts_before_warmup_but_session_open_waits(route_name: str) -> None:
+    from vllm_omni.entrypoints.openai import api_server
+
+    accepted = asyncio.Event()
+
+    class HandshakeSocket(FakeWebSocket):
+        async def accept(self) -> None:
+            await super().accept()
+            accepted.set()
+
+    omni = FakeOmni()
+    ws = HandshakeSocket({"duplex": "1", "autostart": "0"})
+    warmup_done = asyncio.Event()
+    ws.app.state.duplex_warmup_done = warmup_done
+    ws.app.state.openai_serving_duplex = _handler(omni)
+    ws.feed(_session_update())
+    task = asyncio.create_task(getattr(api_server, route_name)(ws))
+    try:
+        await asyncio.wait_for(accepted.wait(), timeout=1.0)
+        assert not omni.handles
+        assert not ws.sent
+        warmup_done.set()
+        await ws.wait_for("session.created")
+        assert len(omni.handles) == 1
+    finally:
+        warmup_done.set()
+        ws.disconnect()
+        await asyncio.wait_for(task, timeout=2.0)
+
+
+@pytest.mark.asyncio
 async def test_session_update_opens_a_session_and_announces_the_server_id() -> None:
     omni = FakeOmni()
     handler = _handler(omni)
@@ -395,6 +429,18 @@ async def test_config_timeout_and_first_message_validation() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("timeout", [0, -1])
+async def test_nonpositive_duplex_config_timeout_accepts_session_update(timeout):
+    omni = FakeOmni()
+    handler = _handler(omni, config_timeout_s=timeout)
+    ws, handle, task = await _open(handler, omni)
+    assert ws.types() == ["session.created"]
+    ws.disconnect()
+    await asyncio.wait_for(task, 2)
+    assert omni.detached == [handle.session_id]
+
+
+@pytest.mark.asyncio
 async def test_idle_timeout_detaches_a_resumable_session_like_a_disconnect() -> None:
     omni = FakeOmni(idle_timeout_s=0.05)
     handler = _handler(omni, idle_timeout_s=0.05)
@@ -447,6 +493,43 @@ async def test_transport_send_failure_detaches_the_session_instead_of_closing_it
     handle.deliver(SessionClosed(session_id=handle.session_id, reason="client_close"))
     await asyncio.sleep(0.05)
     assert handle.session_id not in handler._pumps
+
+
+@pytest.mark.asyncio
+async def test_control_reply_serializes_mapping(mocker) -> None:
+    omni = FakeOmni()
+    ws, handle, task = await _open(_handler(omni), omni)
+    payload = {"type": "error", "code": "invalid_json"}
+    mocker.patch.object(RealtimeEnvelope, "error_payload", return_value=MappingProxyType(payload))
+
+    try:
+        ws.feed("invalid json")
+        assert await ws.wait_for("error") == payload
+        assert handle.close_reasons == []
+    finally:
+        await handle.close()
+        await asyncio.wait_for(task, timeout=2.0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", [RuntimeError("response already completed"), BrokenPipeError()])
+async def test_closed_control_reply_detaches_and_can_resume(mocker, failure: Exception) -> None:
+    omni = FakeOmni()
+    handler = _handler(omni)
+    ws, handle, task = await _open(handler, omni)
+    token = ws.sent[0]["resume_token"]
+    send = mocker.patch.object(ws, "send_json", side_effect=failure)
+    ws.feed("invalid json")
+    await asyncio.wait_for(task, timeout=2.0)
+
+    assert send.await_count == 1
+    assert handle.close_reasons == []
+    assert omni.detached == [handle.session_id]
+    replacement, reader = await _resume(handler, handle.session_id, token)
+    await replacement.wait_for("session.resumed")
+    await handle.close()
+    await replacement.wait_for("session.closed")
+    await asyncio.wait_for(reader, timeout=2.0)
 
 
 @pytest.mark.asyncio

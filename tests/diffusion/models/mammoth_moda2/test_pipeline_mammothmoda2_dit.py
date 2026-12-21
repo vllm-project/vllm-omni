@@ -389,10 +389,8 @@ class _FakeVae(nn.Module):
 
 def test_pipeline_builds_distributed_gen_vae_without_changing_checkpoint_prefix(mocker) -> None:
     vae = _FakeVae()
-    distributed_factory = mocker.patch.object(pipeline_mammothmoda2_dit, "DistributedAutoencoderKL", create=True)
+    distributed_factory = mocker.patch.object(pipeline_mammothmoda2_dit, "DistributedAutoencoderKL")
     distributed_factory.from_config.return_value = vae
-    legacy_factory = mocker.patch.object(pipeline_mammothmoda2_dit, "AutoencoderKL", create=True)
-    legacy_factory.from_config.return_value = vae
     mocker.patch.object(pipeline_mammothmoda2_dit.Transformer2DModel, "from_config", return_value=_FakeTransformer())
     mocker.patch.object(MammothModa2DiTPipeline, "_reinit_caption_embedder")
     mocker.patch.object(pipeline_mammothmoda2_dit.RotaryPosEmbedReal, "get_freqs_real", return_value=torch.zeros(1))
@@ -1194,6 +1192,7 @@ def test_pre_process_normalizes_steps_before_scheduler_admission(
     assert parsed.num_inference_steps == expected_steps
     if step_execution:
         scheduler = StepScheduler()
+        scheduler.od_config = SimpleNamespace(diffusion_attention_schedule=None)
         assert scheduler.add_request(request) == request.request_id
         assert scheduler._request_progress[request.request_id].total_steps == expected_steps
     else:
@@ -1307,6 +1306,7 @@ def test_step_batch_handles_cfg_and_non_cfg_requests(
     config.step_execution = True
     pre_process = get_mammoth_moda2_pre_process_func(config)
     scheduler = StepScheduler()
+    scheduler.od_config = SimpleNamespace(diffusion_attention_schedule=None)
     requests = [
         pre_process(
             _batch(

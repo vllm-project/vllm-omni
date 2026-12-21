@@ -17,9 +17,10 @@ from vllm_omni.model_executor.models.qwen3_tts.prompt_embeds_builder import (
 )
 from vllm_omni.platforms import current_omni_platform
 
-pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
+pytestmark = [pytest.mark.core_model]
 
 
+@pytest.mark.cpu
 def test_batch_preprocess_projects_new_non_streaming_texts_once():
     torch.manual_seed(0)
     text_embedding = torch.nn.Embedding(64, 4)
@@ -106,6 +107,27 @@ def _prompt_builder() -> Qwen3TTSPromptEmbedsBuilder:
     return builder
 
 
+@pytest.mark.cpu
+def test_precomputed_text_ids_skip_tokenizer_load(mocker):
+    builder = _prompt_builder()
+    builder._text_tokenizer = None
+    ids = list(range(12))
+    tokenizer = mocker.Mock(return_value={"input_ids": torch.tensor([ids])})
+    load = mocker.patch("transformers.AutoTokenizer.from_pretrained", return_value=tokenizer)
+    request = {"text": ["hello"], "speaker": ["Vivian"]}
+
+    precomputed = builder.build_prompt_embeds(
+        task_type="CustomVoice", info_dict={**request, PRECOMPUTED_TEXT_IDS_KEY: [ids]}
+    )
+    load.assert_not_called()
+
+    from_text = builder.build_prompt_embeds(task_type="CustomVoice", info_dict=request)
+    load.assert_called_once()
+    tokenizer.assert_called_once()
+    torch.testing.assert_close(precomputed, from_text)
+
+
+@pytest.mark.cpu
 @pytest.mark.parametrize("task_type", ["CustomVoice", "VoiceDesign"])
 @pytest.mark.parametrize("non_streaming", [False, True])
 @pytest.mark.parametrize("instruct", ["Speak calmly", ""])
@@ -143,7 +165,7 @@ def test_batched_prompt_consumption_matches_serial_and_clears_cache(task_type: s
         assert not batched._batched_text_embeds
 
 
-@hardware_test(res={"cuda": ["L4", "H100", "H200"]})
+@hardware_test(res={"cuda": ["L4", "H100", "H200"], "rocm": "MI325"})
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 @pytest.mark.parametrize("allow_table", [False, True])
 @torch.inference_mode()

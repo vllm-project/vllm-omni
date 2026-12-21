@@ -404,7 +404,7 @@ class MammothModa2DiTPipeline(nn.Module, DiffusionPipelineProfilerMixin, Support
         self.gen_vae.use_tiling = bool(od_config.vae_use_tiling)
         if self.gen_vae.use_slicing or self.gen_vae.use_tiling:
             logger.info(
-                "MammothModa2 gen_vae memory modes: slicing=%s, tiling=%s",
+                "MammothModa2 gen_vae memory modes before registry configuration: slicing=%s, tiling=%s",
                 self.gen_vae.use_slicing,
                 self.gen_vae.use_tiling,
             )
