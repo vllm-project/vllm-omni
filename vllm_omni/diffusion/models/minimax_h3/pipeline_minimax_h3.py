@@ -357,6 +357,17 @@ def _resolve_minimax_h3_model_root(
     )
 
 
+def _fasth3_base_root_override(od_config: Any) -> str | None:
+    """Local MiniMax-H3 snapshot named for FastH3's base components, if any."""
+    additional = getattr(od_config, "additional_config", None) or {}
+    value = additional.get("minimax_h3_base_path")
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError("additional_config.minimax_h3_base_path must be a nonempty path")
+    return value
+
+
 _MINIMAX_H3_DENOISE_INPUT_KEYS = (
     "task",
     "text_embeddings",
@@ -1488,12 +1499,13 @@ class MiniMaxH3Pipeline(
                 raise ValueError("H3 control requires dense weights; this FastH3 checkpoint ships an NVFP4 DiT")
             self._fasth3_checkpoint.check_serving_contract(partition=self.partition, od_config=od_config)
             release = self._fasth3_checkpoint.release_metadata()
+            fasth3_base_root = _fasth3_base_root_override(od_config)
             if isinstance(self._fasth3_checkpoint, FastH3OmniCheckpointSpec):
                 vae_model_path = self._fasth3_checkpoint.resolve_base_components(
                     load_text_encoder=self.load_text_encoder and not (model_root / "text_encoder/config.json").is_file()
                 )
             else:
-                vae_model_path = self._fasth3_checkpoint.resolve_native_vaes(model_root)
+                vae_model_path = self._fasth3_checkpoint.resolve_native_vaes(model_root, base_root=fasth3_base_root)
         else:
             model_path = model_root / ("Ref2VA" if self.partition == "ref2va" else "FL2VA")
             model_index = json.loads((model_path / "model_index.json").read_text(encoding="utf-8"))
@@ -2354,6 +2366,13 @@ class MiniMaxH3Pipeline(
         """
         if text_encoder_tp_size == 1:
             return _SingleRankEncoderGroup(rank=self._dit_rank)
+        _, _, dit_world = _dit_rank_world()
+        if text_encoder_tp_size == dit_world:
+            logger.info(
+                "Reusing the DiT world group as the text-encoder TP group (tp_size=%d)",
+                text_encoder_tp_size,
+            )
+            return get_world_group()
         ranks = list(range(text_encoder_tp_size))
         if self._dit_rank >= text_encoder_tp_size:
             torch.distributed.new_group(ranks, backend=current_omni_platform.dist_backend)

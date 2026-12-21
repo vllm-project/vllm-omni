@@ -718,6 +718,13 @@ Warm up each configuration before comparing timings and inspect per-request
 reference row counts, refresh counts, and effective host quantization in worker
 logs. A successful HTTP response alone does not prove the cache was used.
 
+## FastH3 V2
+
+The eight-step [FastH3 V2](../FastVideo/FastH3-V2.md#ascend-npu-mindie-sd)
+checkpoint can use the Ascend `FASTVIDEO_VSA` path through MindIE-SD. It keeps
+its pinned eight-step schedule and tile-64 80% sparsity. V2 uses the native base
+video/audio VAEs.
+
 ## Known limitations
 
 - Task serving is partitioned by `--task-type`: T2VA/FL2VA and Ref2VA load

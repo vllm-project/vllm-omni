@@ -143,15 +143,23 @@ def _build_h3_region_block_map(
     prefix_blocks: int,
     spans: tuple[tuple[int, int], ...],
     keep_rates: tuple[float, ...],
+    *,
+    dtype: torch.dtype = torch.bool,
 ) -> torch.Tensor:
-    """Dense prefix queries/keys, with an independent top-k budget per video."""
-    mask = torch.zeros_like(scores, dtype=torch.bool)
+    """Dense prefix queries/keys, with an independent top-k budget per video.
+
+    ``torch.int8`` keeps the selected-tile scatter on the AI Core (the AICPU
+    bool-scatter path is slower) and is the mask dtype MindIE-SD requires.
+    """
+    mask_dtype = dtype if dtype in (torch.bool, torch.int8, torch.uint8) else torch.bool
+    fill = True if mask_dtype == torch.bool else 1
+    mask = torch.zeros_like(scores, dtype=mask_dtype)
     for (start, end), rate in zip(spans, keep_rates, strict=True):
         count = max(1, min(math.ceil(rate * (end - start)), end - start))
         indices = scores[..., start:end].topk(count, dim=-1).indices + start
-        mask.scatter_(-1, indices, True)
-    mask[..., :prefix_blocks] = True
-    mask[..., :prefix_blocks, :] = True
+        mask.scatter_(-1, indices, fill)
+    mask[..., :prefix_blocks] = fill
+    mask[..., :prefix_blocks, :] = fill
     return mask
 
 
@@ -253,8 +261,9 @@ class MiniMaxH3VSAImpl(FastVideoVSAImpl):
         q_pool = mean_pool_tiles(q_tiled[:, : logical_blocks * block_size], sizes, block_size=block_size)
         k_pool = mean_pool_tiles(k_tiled[:, : logical_blocks * block_size], sizes, block_size=block_size)
         scores = torch.matmul(q_pool, k_pool.transpose(-2, -1)) * self.softmax_scale
+        mask_dtype = torch.int8 if provider == "mindiesd" else torch.bool
         if sparsity is None and block_size == 64:
-            block_map = build_prefix_dense_block_map(scores, prefix_blocks, video_blocks, self.topk)
+            block_map = build_prefix_dense_block_map(scores, prefix_blocks, video_blocks, self.topk, dtype=mask_dtype)
             topk_by_region = (min(self.topk, video_blocks),)
         else:
             target_rate = 1.0 - float(sparsity)
@@ -262,7 +271,7 @@ class MiniMaxH3VSAImpl(FastVideoVSAImpl):
             # Match upstream's 1 - (1 - ref_keep_rate) rounding in ceil(topk).
             ref_rate = target_rate if ref_rate is None else 1.0 - (1.0 - float(ref_rate))
             rates = (ref_rate,) * (len(spans) - 1) + (target_rate,)
-            block_map = _build_h3_region_block_map(scores, prefix_blocks, spans, rates)
+            block_map = _build_h3_region_block_map(scores, prefix_blocks, spans, rates, dtype=mask_dtype)
             topk_by_region = tuple(
                 max(1, min(math.ceil(rate * (end - start)), end - start))
                 for (start, end), rate in zip(spans, rates, strict=True)
@@ -418,3 +427,12 @@ class MiniMaxH3VSAImpl(FastVideoVSAImpl):
         attn_metadata: AttentionMetadata | None = None,
     ) -> torch.Tensor:
         return self._forward_h3_device(query, key, value, attn_metadata, fallback=super().forward_xpu)
+
+    def forward_npu(
+        self,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        attn_metadata: AttentionMetadata | None = None,
+    ) -> torch.Tensor:
+        return self._forward_h3_device(query, key, value, attn_metadata, fallback=super().forward_npu)

@@ -6,12 +6,14 @@ from __future__ import annotations
 
 import json
 import math
+import os
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, ClassVar
 
 import torch
+from vllm.logger import init_logger
 
 from vllm_omni.diffusion.attention.fasth3_ascend import (
     require_mindie_vsa_attention,
@@ -34,6 +36,8 @@ from .variant import FASTH3_OMNI, FASTH3_V2, H3Variant
 if TYPE_CHECKING:
     from vllm_omni.diffusion.data import AttentionSpec, OmniDiffusionConfig
     from vllm_omni.inputs.data import OmniDiffusionSamplingParams
+
+logger = init_logger(__name__)
 
 FASTH3_V2_MODEL_ID = "FastVideo/FastVideo-FastH3-8-Step-V2"
 FASTH3_V2_BASE_SCHEDULE = DMD2SigmaSchedule.from_positions((0.999, 0.874, 0.749, 0.624, 0.5, 0.375, 0.25, 0.125, 0.0))
@@ -107,6 +111,27 @@ def check_scheduled_vsa_providers(od_config: OmniDiffusionConfig, *, name: str, 
             raise ValueError(f"{name} cannot run attention schedule profile {profile!r}: {exc}") from exc
 
 
+def _local_base_root(base_root: Path | str | None) -> Path | None:
+    """A local MiniMax-H3 snapshot standing in for the Hub base components."""
+    value = base_root if base_root is not None else os.environ.get("VLLM_OMNI_MINIMAX_H3_BASE_PATH")
+    if not value:
+        return None
+    path = Path(value)
+    if path.name in {"FL2VA", "Ref2VA"}:
+        path = path.parent
+    if not path.is_dir():
+        raise ValueError(f"local MiniMax-H3 base path does not exist: {path}")
+    return path
+
+
+def _checked_component_dir(base_root: Path, component: str) -> Path:
+    path = base_root / component
+    marker = "model_index.json" if component in {"FL2VA", "Ref2VA"} else "config.json"
+    if not (path / marker).is_file():
+        raise ValueError(f"local MiniMax-H3 base has no {component} component at {path}")
+    return path
+
+
 @dataclass(frozen=True)
 class FastH3CheckpointSpec:
     """The full V2 release has its own schedule and trained attention policy.
@@ -159,13 +184,20 @@ class FastH3CheckpointSpec:
             "base_schedule": list(FASTH3_V2_BASE_SCHEDULE.base_schedule),
         }
 
-    def resolve_native_vaes(self, model_root: Path) -> Path:
+    def resolve_native_vaes(self, model_root: Path, *, base_root: Path | str | None = None) -> Path:
         """Reuse the frozen base VAEs with Omni's native tiled/parallel runtime.
 
         Only VAE components are fetched; the student and text encoder come
         directly from the FastVideo release. Honor an explicit provenance pin;
         public V2 exports without that file use the adapter's compatibility pin.
         """
+        local = _local_base_root(base_root)
+        if local is not None:
+            partition = _checked_component_dir(local, "FL2VA")
+            _checked_component_dir(partition, "video_vae")
+            _checked_component_dir(partition, "audio_vae")
+            logger.info("%s native VAEs: local MiniMax-H3 snapshot %s", self.name, partition)
+            return partition
         revision = FASTH3_V2_NATIVE_VAE_REVISION
         provenance_path = model_root / "provenance.json"
         if provenance_path.exists():
@@ -314,7 +346,14 @@ class FastH3OmniCheckpointSpec(FastH3CheckpointSpec):
             / "Ref2VA"
         )
 
-    def resolve_native_vaes(self, model_root: Path) -> Path:
+    def resolve_native_vaes(self, model_root: Path, *, base_root: Path | str | None = None) -> Path:
+        local = _local_base_root(base_root)
+        if local is not None:
+            partition = _checked_component_dir(local, "Ref2VA")
+            _checked_component_dir(partition, "video_vae")
+            _checked_component_dir(partition, "audio_vae")
+            logger.info("%s native VAEs: local MiniMax-H3 snapshot %s", self.name, partition)
+            return partition
         return self.resolve_base_components(load_text_encoder=False)
 
     def check_request(self, sampling: OmniDiffusionSamplingParams, *, step_execution: bool = False) -> None:

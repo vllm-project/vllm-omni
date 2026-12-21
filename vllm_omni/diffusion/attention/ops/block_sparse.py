@@ -182,6 +182,18 @@ def resolve_block_sparse_provider(
     """
     if block_size not in (64, 128):
         raise ValueError("block_size must be 64 or 128")
+    if device.type == "npu":
+        if provider not in ("auto", "mindiesd"):
+            raise ValueError(f"unsupported VSA provider on NPU: {provider!r}; use 'auto' or 'mindiesd'")
+        if precision != "bf16":
+            raise ValueError("MindIE-SD VSA requires BF16 precision")
+        if dtype not in (torch.bfloat16, torch.float16):
+            raise ValueError(f"MindIE-SD VSA requires BF16/FP16 inputs, got {dtype}")
+        if importlib.util.find_spec("mindiesd") is None:
+            raise ImportError("FASTVIDEO_VSA on Ascend NPU requires MindIE-SD for its block-sparse attention kernel")
+        return "mindiesd"
+    if provider == "mindiesd":
+        raise ValueError("MindIE-SD VSA requires an Ascend NPU device")
     if provider == "xpu":
         from .ark_block_sparse import require_ark_sparse
 
@@ -301,6 +313,82 @@ def block_map_to_indices(block_map: torch.Tensor) -> tuple[torch.Tensor, torch.T
     return indices, counts
 
 
+def _mindiesd_block_sparse_attention_bshd(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    block_map: torch.Tensor,
+    softmax_scale: float,
+    block_size: int,
+) -> torch.Tensor:
+    """Run MindIE-SD block-sparse attention on packed BSHD tensors.
+
+    The Ascend kernel consumes BNSD operands and an INT8 ``[B, H, Qblocks,
+    Kblocks]`` keep-mask. Out-of-range tiles are zero and masked off, so an
+    odd logical block count is padded with one empty block and the extra query
+    rows are sliced away after the kernel returns.
+    """
+    if block_size not in (64, 128):
+        raise ValueError(f"MindIE-SD VSA supports tile 64 or 128, got {block_size}")
+    try:
+        import mindiesd  # noqa: F401
+    except ImportError as exc:  # pragma: no cover - platform-dependent
+        raise ImportError(
+            "FASTVIDEO_VSA on Ascend NPU requires MindIE-SD for its block-sparse attention kernel"
+        ) from exc
+    if query.ndim != 4 or query.shape != key.shape or query.shape != value.shape or min(query.shape) < 1:
+        raise ValueError("MindIE-SD VSA requires matching nonempty BSHD inputs")
+    if query.dtype not in (torch.float16, torch.bfloat16):
+        raise ValueError(f"MindIE-SD VSA requires FP16/BF16 inputs, got {query.dtype}")
+    if key.dtype != query.dtype or value.dtype != query.dtype:
+        raise ValueError("MindIE-SD VSA requires matching Q/K/V dtypes")
+    if query.shape[1] % block_size:
+        raise ValueError("MindIE-SD VSA inputs must be padded to complete tiles")
+    batch, seq_len, heads, _ = query.shape
+    blocks = seq_len // block_size
+    if block_map.shape != (batch, heads, blocks, blocks) or block_map.dtype not in (
+        torch.bool,
+        torch.int8,
+        torch.uint8,
+    ):
+        raise ValueError("MindIE-SD VSA block_map must be bool/int8/uint8 [B,H,blocks,blocks]")
+    if query.device != key.device or query.device != value.device or query.device != block_map.device:
+        raise ValueError("MindIE-SD VSA operands and block_map must share a device")
+    if (
+        isinstance(softmax_scale, bool)
+        or not isinstance(softmax_scale, (int, float))
+        or not math.isfinite(float(softmax_scale))
+        or softmax_scale <= 0
+    ):
+        raise ValueError("MindIE-SD VSA requires a finite positive softmax_scale")
+
+    query = query.transpose(1, 2).contiguous()
+    key = key.transpose(1, 2).contiguous()
+    value = value.transpose(1, 2).contiguous()
+    mask = block_map if block_map.dtype == torch.int8 else block_map.to(torch.int8)
+    logical_seq_len = seq_len
+    if blocks % 2:
+        pad = block_size
+        query = torch.nn.functional.pad(query, (0, 0, 0, pad))
+        key = torch.nn.functional.pad(key, (0, 0, 0, pad))
+        value = torch.nn.functional.pad(value, (0, 0, 0, pad))
+        mask = torch.nn.functional.pad(mask, (0, 1, 0, 1), value=0)
+    out, _ = torch.ops.mindiesd.block_sparse_attention(
+        query=query,
+        key=key,
+        value=value,
+        block_sparse_mask=mask,
+        block_shape=[block_size, block_size],
+        q_input_layout="BNSD",
+        kv_input_layout="BNSD",
+        num_key_value_heads=heads,
+        scale_value=float(softmax_scale),
+        inner_precise=0,
+    )
+    out = out[:, :, :logical_seq_len, :].transpose(1, 2).contiguous()
+    return out
+
+
 def block_sparse_attn_bshd(
     query: torch.Tensor,
     key: torch.Tensor,
@@ -322,6 +410,10 @@ def block_sparse_attn_bshd(
     """
     if block_size not in (64, 128):
         raise ValueError("block_size must be 64 or 128")
+    if provider == "mindiesd":
+        if precision != "bf16":
+            raise ValueError("MindIE-SD VSA requires BF16 precision")
+        return _mindiesd_block_sparse_attention_bshd(query, key, value, block_map, softmax_scale, block_size)
     if provider == "xpu":
         from .ark_block_sparse import ark_block_sparse_attention
 
@@ -400,14 +492,22 @@ def build_prefix_dense_block_map(
     num_prefix_blocks: int,
     num_sparse_blocks: int,
     topk: int,
+    *,
+    dtype: torch.dtype = torch.bool,
 ) -> torch.Tensor:
-    """Keep prefix queries/keys dense and select top-k non-prefix keys per row."""
+    """Keep prefix queries/keys dense and select top-k non-prefix keys per row.
+
+    ``torch.int8`` keeps the selected-tile scatter on the AI Core and is the
+    mask dtype the MindIE-SD kernel requires on Ascend NPU.
+    """
+    mask_dtype = dtype if dtype in (torch.bool, torch.int8, torch.uint8) else torch.bool
+    fill = True if mask_dtype == torch.bool else 1
     keep_sparse = min(topk, num_sparse_blocks)
     if keep_sparse == num_sparse_blocks:
-        return torch.ones_like(scores, dtype=torch.bool)
-    block_map = torch.zeros_like(scores, dtype=torch.bool)
+        return torch.ones_like(scores, dtype=mask_dtype)
+    block_map = torch.zeros_like(scores, dtype=mask_dtype)
     indices = scores[..., num_prefix_blocks:].topk(keep_sparse, dim=-1).indices + num_prefix_blocks
-    block_map.scatter_(-1, indices, True)
-    block_map[..., :num_prefix_blocks] = True
-    block_map[:, :, :num_prefix_blocks, :] = True
+    block_map.scatter_(-1, indices, fill)
+    block_map[..., :num_prefix_blocks] = fill
+    block_map[:, :, :num_prefix_blocks, :] = fill
     return block_map
