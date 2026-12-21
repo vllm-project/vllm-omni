@@ -78,7 +78,9 @@ def test_fixed_tiles_when_per_rank_is_off():
 
 
 @pytest.mark.parametrize("per_rank", [True, False])
-@pytest.mark.parametrize(("height", "width", "ranks"), [(60, 104, 4), (61, 105, 4), (30, 52, 8), (16, 49, 16), (16, 50, 16)])
+@pytest.mark.parametrize(
+    ("height", "width", "ranks"), [(60, 104, 4), (61, 105, 4), (30, 52, 8), (16, 49, 16), (16, 50, 16)]
+)
 def test_tile_split_and_merge_reassemble_the_frame(per_rank, height, width, ranks):
     vae = _vae(ranks, per_rank=per_rank)
     z = _latent(height, width)
