@@ -466,6 +466,58 @@ def test_mixed_float_dtypes_preserve_stacked_rounding_semantics():
     np.testing.assert_array_equal(actual, expected)
 
 
+@pytest.mark.parametrize("torch_dtype", [torch.bfloat16, torch.float8_e4m3fn])
+def test_non_numpy_float_frame_list_converts_to_float32_for_video_preparation(torch_dtype):
+    bounded = [
+        torch.tensor([[[0.0, 0.5, 1.0], [0.25, 0.75, 1.0]]], dtype=torch.float32).to(torch_dtype),
+    ]
+    prepared_bounded, bounded_shape, bounded_dtype = video_api_utils._prepare_video_frames(bounded)
+
+    assert bounded_shape == (1, 2, 3)
+    assert bounded_dtype == np.dtype(np.float32)
+    assert prepared_bounded[0].dtype == np.float32
+    np.testing.assert_allclose(prepared_bounded[0], bounded[0].float().numpy())
+
+    signed_chw = [
+        torch.tensor(
+            [
+                [[-1.0, 0.0], [0.5, 1.0]],
+                [[-0.5, 0.5], [-1.0, 1.0]],
+                [[0.0, 1.0], [-0.5, 0.5]],
+            ],
+            dtype=torch.float32,
+        ).to(torch_dtype),
+    ]
+    uint8_frames = video_api_utils._coerce_video_to_uint8_frames(signed_chw)
+    expected_float = np.clip(signed_chw[0].float().permute(1, 2, 0).numpy(), -1.0, 1.0) * 0.5 + 0.5
+    expected_uint8 = np.rint(expected_float * 255.0).astype(np.uint8)[None, ...]
+
+    assert uint8_frames.shape == (1, 2, 2, 3)
+    np.testing.assert_array_equal(uint8_frames, expected_uint8)
+
+
+@pytest.mark.parametrize(
+    ("torch_dtype", "expected_np_dtype"),
+    [
+        (torch.float16, np.float16),
+        (torch.float32, np.float32),
+        (torch.float64, np.float64),
+    ],
+)
+def test_numpy_compatible_float_tensor_frame_lists_preserve_dtype_and_zero_copy(
+    torch_dtype,
+    expected_np_dtype,
+):
+    frame = torch.tensor([[[0.0, 0.5, 1.0]]], dtype=torch_dtype)
+
+    normalized = video_api_utils._coerce_video_to_frames([frame])
+
+    assert len(normalized) == 1
+    assert normalized[0].dtype == np.dtype(expected_np_dtype)
+    assert np.shares_memory(normalized[0], frame.numpy())
+    np.testing.assert_array_equal(normalized[0], frame.numpy())
+
+
 @pytest.mark.parametrize("frame_count", [3, 4])
 def test_channel_last_video_tensor_preserves_channel_sized_frame_count(frame_count):
     video = torch.arange(frame_count * 2 * 5 * 3, dtype=torch.uint8).reshape(frame_count, 2, 5, 3)
