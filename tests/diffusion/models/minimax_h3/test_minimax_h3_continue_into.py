@@ -302,6 +302,8 @@ def _chain(task="t2va", pin="none", cache=None, **media):
         pipeline._latent_clip_cache = cache
 
     def hop(key, **extra):
+        if cache is not None and cache.directory is not None:
+            (cache.directory / f"{key}.pending").touch()
         if "continue_from" in extra or "continue_into" in extra:
             extra["continuation_pin"] = pin
         return _run(pipeline, _conditioning(task, 124, **media), {"latent_cache_key": key, **extra})
@@ -537,6 +539,7 @@ def test_continue_into_reloads_evicted_and_restarted_clips_from_the_latent_direc
     assert _same_calls(calls[3], base_calls[4])
     restarted, restarted_calls, _ = _pipeline()
     restarted._latent_clip_cache = LatentClipCache(capacity=1, directory=tmp_path)
+    (tmp_path / "h1b.pending").touch()
     extra = {"latent_cache_key": "h1b", "continue_from": "h0", "continue_into": "h2", "continuation_pin": "none"}
     _run(restarted, _conditioning("t2va", 124), extra)
     assert _same_calls(restarted_calls[0], base_calls[3])

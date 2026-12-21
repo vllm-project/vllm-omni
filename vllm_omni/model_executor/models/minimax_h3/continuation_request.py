@@ -31,6 +31,8 @@ GUIDE_CACHE_BACKENDS = ("none", "cache_dit")
 LATENT_CACHE_CLIPS_CONFIG = "latent_cache_clips"
 DEFAULT_LATENT_CACHE_CLIPS = 16
 LATENT_CACHE_DIR_CONFIG = "latent_cache_dir"
+LATENT_SOURCE_PENDING = ".pending"
+LATENT_SOURCE_DONE = ".done"
 # The hidden overlap sits on the 17n+5 grid, so the new frames after it come in
 # whole 17-frame groups of five latents each.
 NEW_FRAME_GROUP = 17

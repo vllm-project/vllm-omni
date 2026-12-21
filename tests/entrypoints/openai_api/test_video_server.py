@@ -21,6 +21,7 @@ import av
 import httpx
 import numpy as np
 import pytest
+import torch
 from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 from PIL import Image
@@ -30,6 +31,8 @@ from vllm import envs
 from vllm_omni.diffusion.data import DIFFUSION_REQUEST_LIFECYCLE_KEY, DIFFUSION_REQUEST_STARTED, OmniDiffusionConfig
 from vllm_omni.diffusion.diffusion_engine import DiffusionEngine
 from vllm_omni.diffusion.executor.multiproc_executor import MultiprocDiffusionExecutor
+from vllm_omni.diffusion.models.minimax_h3 import latent_cache as latent_cache_module
+from vllm_omni.diffusion.models.minimax_h3.latent_cache import CachedClip, LatentClipCache
 from vllm_omni.diffusion.request import OmniDiffusionRequest
 from vllm_omni.diffusion.utils.media_utils import mux_video_audio_bytes
 from vllm_omni.entrypoints.openai import api_server, video_api_utils
@@ -5133,6 +5136,111 @@ def test_failed_and_deleted_jobs_remove_the_latents_they_wrote(test_client, mock
     response = test_client.delete(f"/v1/videos/{video_id}")
     assert response.status_code == 200 and response.json()["deleted"] is True
     assert list(latents.iterdir()) == []
+
+
+@pytest.mark.parametrize(
+    ("state", "failing"),
+    [
+        ("completed", ".pt"),
+        ("completed", ".done"),
+        ("restarted", ".pt"),
+        ("restarted", ".done"),
+        ("in_flight", ".pending"),
+        ("in_flight", ".pt"),
+    ],
+)
+def test_delete_reports_latent_files_it_cannot_remove_and_a_retry_removes_them(
+    test_client, mocker: MockerFixture, monkeypatch, tmp_path, state, failing
+):
+    engine = test_client.app.state.openai_serving_video._engine_client
+    latents = tmp_path / "latents"
+    latents.mkdir()
+    _serve_latent_directory(engine, latents)
+    if state == "in_flight":
+
+        async def generate_video_bytes(self, request, reference_id, **kwargs):
+            (latents / f"{reference_id}.pt").write_bytes(b"latents")
+            await asyncio.Future()
+
+        mocker.patch.object(OmniOpenAIServingVideo, "generate_video_bytes", generate_video_bytes)
+    else:
+        _mock_encode_video_bytes(mocker)
+    video_id = test_client.post("/v1/videos", data={"prompt": "A lighthouse at dusk."}).json()["id"]
+    if state == "in_flight":
+        _wait_until(lambda: (latents / f"{video_id}.pt").exists())
+    else:
+        _wait_for_status(test_client, video_id, VideoGenerationStatus.COMPLETED.value)
+        (latents / f"{video_id}.pt").write_bytes(b"latents")
+    if state == "restarted":
+        asyncio.run(api_server.VIDEO_STORE.pop(video_id))
+    unlink, blocked = Path.unlink, [latents.resolve() / f"{video_id}{failing}"]
+
+    def flaky_unlink(self, missing_ok=False):
+        if self in blocked:
+            raise PermissionError(f"cannot remove {self.name}")
+        unlink(self, missing_ok=missing_ok)
+
+    monkeypatch.setattr(Path, "unlink", flaky_unlink)
+    response = test_client.delete(f"/v1/videos/{video_id}")
+    assert response.status_code == 500 and "Could not remove the persisted latents" in response.text
+    assert (latents / f"{video_id}{failing}").exists()
+    if state != "restarted":
+        assert test_client.get(f"/v1/videos/{video_id}").status_code == 200
+    if state == "completed":
+        assert test_client.get(f"/v1/videos/{video_id}/content").status_code == 200
+    blocked.clear()
+    response = test_client.delete(f"/v1/videos/{video_id}")
+    assert response.status_code == 200 and response.json()["deleted"] is True
+    assert list(latents.iterdir()) == []
+    data = {"prompt": "Continue.", "extra_params": json.dumps({"continue_from": video_id})}
+    response = test_client.post("/v1/videos", data=data)
+    assert response.status_code == 400 and "is unknown or has not completed" in response.text
+    assert test_client.delete(f"/v1/videos/{video_id}").status_code == 404
+    assert asyncio.run(api_server.VIDEO_STORE.list_values()) == []
+
+
+@pytest.mark.parametrize("delete_first", [True, False], ids=["delete_while_writing", "delete_after_writing"])
+def test_a_late_latent_writer_leaves_no_file_after_delete(
+    test_client, mocker: MockerFixture, monkeypatch, tmp_path, delete_first
+):
+    engine = test_client.app.state.openai_serving_video._engine_client
+    latents = tmp_path / "latents"
+    latents.mkdir()
+    _serve_latent_directory(engine, latents)
+    worker = LatentClipCache(capacity=4, directory=latents)
+    replace, held, released = os.replace, threading.Event(), threading.Event()
+    writers: list[threading.Thread] = []
+
+    def held_replace(src, dst):
+        if str(dst).endswith(".pt"):
+            held.set()
+            released.wait(30)
+        replace(src, dst)
+
+    async def generate_video_bytes(self, request, reference_id, **kwargs):
+        clip = CachedClip(torch.zeros(1, 24, 1, 2, 2), torch.zeros(2, 32, 1), start_frame=0, num_frames=1)
+        writers.append(threading.Thread(target=worker.put, args=(reference_id, clip)))
+        writers[0].start()
+        await asyncio.Future()
+
+    monkeypatch.setattr(latent_cache_module.os, "replace", held_replace)
+    mocker.patch.object(OmniOpenAIServingVideo, "generate_video_bytes", generate_video_bytes)
+    if not delete_first:
+        released.set()
+    video_id = test_client.post("/v1/videos", data={"prompt": "A lighthouse at dusk."}).json()["id"]
+    assert held.wait(30)
+    if not delete_first:
+        writers[0].join(30)
+        assert sorted(path.name for path in latents.iterdir()) == [f"{video_id}.pending", f"{video_id}.pt"]
+    response = test_client.delete(f"/v1/videos/{video_id}")
+    released.set()
+    writers[0].join(30)
+    assert response.status_code == 200 and response.json()["deleted"] is True
+    assert not writers[0].is_alive() and list(latents.iterdir()) == []
+    data = {"prompt": "Continue.", "extra_params": json.dumps({"continue_from": video_id})}
+    response = test_client.post("/v1/videos", data=data)
+    assert response.status_code == 400 and "is unknown or has not completed" in response.text
+    assert asyncio.run(api_server.VIDEO_STORE.list_values()) == []
 
 
 @pytest.mark.parametrize("typed_stage", [False, True], ids=["legacy", "typed"])
