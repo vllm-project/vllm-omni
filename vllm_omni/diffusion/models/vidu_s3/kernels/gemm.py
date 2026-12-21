@@ -16,7 +16,7 @@ from vllm.triton_utils import tldevice as libdevice
 
 from vllm_omni.platforms import current_omni_platform
 
-from ..utils import is_gpu_tensor
+from ..utils import cuda_capability, is_accelerator_device, is_gpu_tensor, is_nvidia_cuda_device
 
 
 @triton.jit
@@ -211,14 +211,6 @@ INT8_TILES = [
 # The previous fixed choice below 2**24 output elements won 22 of the 48
 # measured SM120 refiner shapes by more than 3% over the entire INT8_TILES list.
 _SM120_INT8_BASELINE = triton.Config({"BLOCK_M": 64, "BLOCK_N": 128}, num_warps=4, num_stages=2)
-
-
-def cuda_capability(device: torch.device) -> tuple[int, int] | None:
-    """ROCm tensors also have device.type == "cuda". Keep them on the fixed path."""
-    if device.type != "cuda" or not current_omni_platform.is_cuda():
-        return None
-    capability = current_omni_platform.get_device_capability(device.index or 0)
-    return tuple(capability) if capability is not None else None
 
 
 # (BM, BN, warps, stages). The reduction tile follows the scale group.
@@ -513,8 +505,13 @@ def fused_w4a8_gelu_supported(x: Tensor, in_features: int) -> bool:
     return x.is_cuda and in_features <= 8192
 
 
+def supports_w4a8_int8_expansion(device: torch.device) -> bool:
+    """Return True when W4A8 layers benefit from cuBLAS INT8 expansion and tile warmup."""
+    return is_nvidia_cuda_device(device)
+
+
 def _validate_int8_linear_inputs(x: Tensor, k: int, weight: Tensor, weight_scale: Tensor) -> tuple[int, int]:
-    if (x.device.type != "npu" and not is_gpu_tensor(x)) or x.dtype not in (
+    if not is_accelerator_device(x.device) or x.dtype not in (
         torch.float16,
         torch.bfloat16,
         torch.float32,
@@ -669,12 +666,7 @@ def fp8_linear(x: Tensor, weight_t: Tensor, weight_scale_t: Tensor, *, swiglu: b
     """
     from vllm import _custom_ops as ops
 
-    if (
-        x.device.type != "cuda"
-        or torch.version.cuda is None
-        or getattr(torch.version, "hip", None) is not None
-        or x.dtype not in (torch.float16, torch.bfloat16)
-    ):
+    if not is_nvidia_cuda_device(x.device) or x.dtype not in (torch.float16, torch.bfloat16):
         raise ValueError("FP8 linear requires NVIDIA CUDA FP16 or BF16 activations")
     if weight_t.ndim != 2 or weight_t.stride(0) != 1 or weight_scale_t.ndim != 2:
         raise ValueError("FP8 linear requires a 2D column-major weight_t and 2D weight_scale_t")
@@ -1085,7 +1077,7 @@ def w4a8_linear(
             else x.new_empty((0, out_channels))
         )
         return out.reshape(*x.shape[:-1], out_channels)
-    if (x.device.type != "npu" and not is_gpu_tensor(x)) or x.dtype not in (
+    if not is_accelerator_device(x.device) or x.dtype not in (
         torch.float16,
         torch.bfloat16,
         torch.float32,

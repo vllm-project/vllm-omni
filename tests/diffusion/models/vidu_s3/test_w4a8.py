@@ -95,10 +95,11 @@ def test_expand_w4a8_weight_follows_the_packed_kernel_addressing() -> None:
 def test_editing_fc2_row_buckets(monkeypatch, capability):
     from types import SimpleNamespace
 
+    from vllm_omni.diffusion.models.vidu_s3 import utils as vidu_utils
     from vllm_omni.diffusion.models.vidu_s3.kernels import gemm
 
     platform = SimpleNamespace(is_cuda=lambda: True, get_device_capability=lambda index: capability)
-    monkeypatch.setattr(gemm, "current_omni_platform", platform)
+    monkeypatch.setattr(vidu_utils, "current_omni_platform", platform)
     device = torch.device("cuda:1")
     rows = (516, 576, 768, 1024, 1032, 1152, 1536, 2048)
     default = [1024] * 4 + [2048] * 4
@@ -113,10 +114,11 @@ def test_editing_fc2_row_buckets(monkeypatch, capability):
 def test_sm120_candidates_and_fallbacks(monkeypatch):
     from types import SimpleNamespace
 
+    from vllm_omni.diffusion.models.vidu_s3 import utils as vidu_utils
     from vllm_omni.diffusion.models.vidu_s3.kernels import gemm
 
     platform = SimpleNamespace(is_cuda=lambda: True, get_device_capability=lambda index: (12, 0) if index else (8, 6))
-    monkeypatch.setattr(gemm, "current_omni_platform", platform)
+    monkeypatch.setattr(vidu_utils, "current_omni_platform", platform)
     args = dict(QUANTIZED=SimpleNamespace(device=torch.device("cuda:1")), ROW_BUCKET=1024, PADDED_K=4096)
     assert {_tile(c) for c in _prune_w4a8_tiles(W4A8_TILES, args)} == {
         (16, 128, 128, 4, 4),
@@ -142,10 +144,11 @@ def test_sm120_candidates_and_fallbacks(monkeypatch):
 def test_sm80_pro_tiles_and_editing_buckets(monkeypatch):
     from types import SimpleNamespace
 
+    from vllm_omni.diffusion.models.vidu_s3 import utils as vidu_utils
     from vllm_omni.diffusion.models.vidu_s3.kernels import gemm
 
     platform = SimpleNamespace(is_cuda=lambda: True, get_device_capability=lambda index: (8, 0))
-    monkeypatch.setattr(gemm, "current_omni_platform", platform)
+    monkeypatch.setattr(vidu_utils, "current_omni_platform", platform)
     device = torch.device("cuda:0")
     args = dict(QUANTIZED=SimpleNamespace(device=device), ROW_BUCKET=512, PADDED_K=4096)
     assert {_tile(c) for c in _prune_w4a8_tiles(W4A8_TILES, args)} == {
@@ -180,12 +183,12 @@ def test_sm80_pro_tiles_and_editing_buckets(monkeypatch):
 def test_hopper_pro_gemm_tiles(monkeypatch):
     from types import SimpleNamespace
 
+    from vllm_omni.diffusion.models.vidu_s3 import utils as vidu_utils
     from vllm_omni.diffusion.models.vidu_s3.kernels import gemm
 
     device = torch.device("cuda:0")
     platform = SimpleNamespace(is_cuda=lambda: True, get_device_capability=lambda index: (9, 0))
-    monkeypatch.setattr(gemm, "current_omni_platform", platform)
-    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: (9, 0))
+    monkeypatch.setattr(vidu_utils, "current_omni_platform", platform)
     args = dict(QUANTIZED=SimpleNamespace(device=device), ROW_BUCKET=512, N=4096, PADDED_K=24576)
     assert {_tile(c) for c in _prune_w4a8_tiles(W4A8_TILES, args)} == {
         (16, 128, 128, 4, 4),
@@ -216,7 +219,7 @@ def test_warm_up_gemm_tiles_visits_packed_shapes_once(monkeypatch):
     from types import SimpleNamespace
 
     from vllm_omni.diffusion.models.vidu_s3 import moe_backbone
-    from vllm_omni.diffusion.models.vidu_s3.kernels import gemm
+    from vllm_omni.diffusion.models.vidu_s3 import utils as vidu_utils
     from vllm_omni.diffusion.models.vidu_s3.layers import GroupedW4A8Linear, W4A8Linear
 
     model = moe_backbone.ViduS3MoEBackbone.__new__(moe_backbone.ViduS3MoEBackbone)
@@ -230,7 +233,7 @@ def test_warm_up_gemm_tiles_visits_packed_shapes_once(monkeypatch):
     moe = moe_backbone.MoE(hidden=128, experts=4, expert_hidden=256, top_k=2)
     model.add_module("moe", moe)
     platform = SimpleNamespace(is_cuda=lambda: True, get_device_capability=lambda index: (9, 0))
-    monkeypatch.setattr(gemm, "current_omni_platform", platform)
+    monkeypatch.setattr(vidu_utils, "current_omni_platform", platform)
     tensors = SimpleNamespace(
         uint8=torch.uint8,
         int32=torch.int32,

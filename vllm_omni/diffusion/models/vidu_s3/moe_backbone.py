@@ -16,9 +16,8 @@ from torch import Tensor, nn
 from torch.nn import functional as F
 
 from vllm_omni.experimental.ar_diffusion.kv_cache.segmented import ARDiffusionSegmentedKVState
-from vllm_omni.platforms import current_omni_platform
 
-from .kernels.gemm import dense_bucket_splits, prepare_quantized_weights
+from .kernels.gemm import dense_bucket_splits, prepare_quantized_weights, supports_w4a8_int8_expansion
 from .kernels.moe_gemm import ExpertRouting, dispatch, expert_tuning_rows, grouped_bf16_linear
 from .kernels.rope import RotaryPhases, apply_rotary, temporal_rotary, video_rotary
 from .kernels.shuffle_weighted_sum import shuffle_weighted_sum
@@ -177,7 +176,7 @@ class ViduS3MoEBackbone(nn.Module):
         )
         self.timestep_embed = None
         self.to(self.device, non_blocking=precompute_device.type != "cpu").eval().requires_grad_(False)
-        if backend == "w4a8" and current_omni_platform.is_cuda():
+        if backend == "w4a8" and supports_w4a8_int8_expansion(self.device):
             # The video-stream projections are the large dense products; a
             # cuBLAS INT8 product on the expanded weight gives the same bits.
             for block in self.vidu_blocks:
@@ -212,7 +211,7 @@ class ViduS3MoEBackbone(nn.Module):
         bounds the dense products and ``expert_tokens`` the tokens routed to
         the experts; larger shapes still tune on first use.
         """
-        if self.device.type != "cuda":
+        if not supports_w4a8_int8_expansion(self.device):
             return
         dense: dict[tuple[int, int], W4A8Linear] = {}
         grouped: dict[tuple[int, int, int], GroupedW4A8Linear] = {}
