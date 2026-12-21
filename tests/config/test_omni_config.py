@@ -136,6 +136,64 @@ def _from_pipeline_key(
     )
 
 
+def test_aura_v2_dflash_only_overrides_thinker() -> None:
+    from vllm_omni.engine.stage_init_utils import _project_omni_stage_engine_args
+
+    base = _from_pipeline_key("aura_omni", deploy_config_path=get_deploy_config_path("aura_omni_v2_2gpu.yaml"))
+    dflash = _from_pipeline_key("aura_omni", deploy_config_path=get_deploy_config_path("aura_omni_v2_2gpu_dflash.yaml"))
+    for stage_id in range(4):
+        original = base.stage_by_id(stage_id)
+        candidate = dflash.stage_by_id(stage_id)
+        expected = _project_omni_stage_engine_args(original)
+        assert not expected.get("speculative_config")
+        if stage_id == 1:
+            expected["speculative_config"] = {
+                "method": "dflash",
+                "model": "z-lab/Qwen3.5-9B-DFlash",
+                "revision": "5fc3b3d474760f18c516db87d84c37edbfd3ede6",
+                "num_speculative_tokens": 3,
+            }
+        assert _project_omni_stage_engine_args(candidate) == expected
+        assert candidate.model_config.default_sampling_params == original.model_config.default_sampling_params
+
+
+@pytest.mark.parametrize("deploy_name", ["aura_omni_v2.yaml", "aura_omni_v2_2gpu.yaml"])
+def test_aura_v2_thinker_projects_native_prefix_caching(deploy_name):
+    from vllm_omni.engine.stage_init_utils import _project_omni_stage_engine_args
+
+    plan = _from_pipeline_key("aura_omni", deploy_config_path=get_deploy_config_path(deploy_name))
+    thinker = plan.stage_by_id(1)
+    assert thinker.cache_config.enable_prefix_caching is True
+    args = _project_omni_stage_engine_args(thinker)
+    assert args["enable_prefix_caching"] is True
+    assert "mamba_cache_mode" not in args
+
+
+@pytest.mark.parametrize("deploy_name", ["aura_omni_v2.yaml", "aura_omni_v2_2gpu.yaml"])
+def test_aura_v2_thinker_admits_video_history_through_pruning(deploy_name):
+    from vllm.config.multimodal import MultiModalConfig
+
+    from vllm_omni.engine.stage_init_utils import _project_omni_stage_engine_args
+    from vllm_omni.model_executor.models.aura_omni.duplex.history import SessionHistory
+    from vllm_omni.model_executor.models.aura_omni.qwen3_5 import AuraQwen3_5ProcessingInfo
+
+    plan = _from_pipeline_key("aura_omni", deploy_config_path=get_deploy_config_path(deploy_name))
+    args = _project_omni_stage_engine_args(plan.stage_by_id(1))
+    mm_config = MultiModalConfig(limit_per_prompt=args.get("limit_mm_per_prompt") or {})
+    info = AuraQwen3_5ProcessingInfo(SimpleNamespace(get_mm_config=lambda: mm_config))
+    history = SessionHistory(session_id="aura-video")
+    sizes = []
+    for _ in range(history.max_video_rounds + 1):
+        history.begin_user_turn("", video=object())
+        clip_count = len(history.retained_videos()) + 1
+        info.validate_num_items("video", clip_count)
+        sizes.append(clip_count)
+        history.commit_turn("<|silent|>")
+
+    assert info.allowed_mm_limits["video"] == max(sizes) == history.max_video_rounds
+    assert sizes[-1] == history.max_video_rounds + 1 - history.video_rounds_to_remove
+
+
 @pytest.mark.parametrize("platform", ["cuda", "npu", "xpu"])
 @pytest.mark.parametrize(
     "deploy_name,pipeline_key",
@@ -2435,6 +2493,7 @@ def test_sub_config_fields_match_structured_scopes():
         "codec_frame_rate_hz",
         "supports_native_mrv2_data_plane",
         "supports_duplex_mrv2",
+        "supports_resumable_speech",
         "supports_live_sessions",
         "enforce_eager",
         "max_cudagraph_capture_size",

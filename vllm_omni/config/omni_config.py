@@ -230,6 +230,7 @@ class _ModelEngineOverrides(TypedDict, total=False):
     use_v2_model_runner: bool
     supports_native_mrv2_data_plane: bool
     supports_duplex_mrv2: bool
+    supports_resumable_speech: bool
     supports_live_sessions: bool
     enable_sleep_mode: bool
     subtalker_sampling_params: dict[str, Any]
@@ -687,6 +688,7 @@ class OmniStageModelConfig(_TrackExplicitConfigFields):
     use_v2_model_runner: bool = True
     supports_native_mrv2_data_plane: bool = False
     supports_duplex_mrv2: bool = False
+    supports_resumable_speech: bool = False
     supports_live_sessions: bool = False
     enable_sleep_mode: bool = False
     default_sampling_params: dict[str, Any] | None = None

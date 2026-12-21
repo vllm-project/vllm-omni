@@ -537,7 +537,7 @@ def test_shutdown_preserves_weights_and_retries_retirement(mocker, inline):
             executor.collective_rpc("execute_model")
     assert worker.model_runner is model
     allocator.assert_not_called()
-    model.close_weight_stack.assert_not_called()
+    model.close_weight_runtime.assert_not_called()
     destroy.assert_not_called()
     worker._owns_sleep_pool = False
     shutdown()
@@ -546,7 +546,7 @@ def test_shutdown_preserves_weights_and_retries_retirement(mocker, inline):
         assert executor.driver_worker is None
     assert worker.model_runner is None
     destroy.assert_called_once()
-    model.close_weight_stack.assert_called_once()
+    model.close_weight_runtime.assert_called_once()
     lora.close.assert_called_once()
     transfer.shutdown.assert_called_once()
     model.offload_backend.shutdown.assert_called_once()

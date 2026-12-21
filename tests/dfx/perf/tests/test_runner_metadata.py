@@ -780,6 +780,98 @@ def test_omni_duplex_expected_audio_turns_rejects_incomplete_session():
         )
 
 
+def test_qwen_image_warms_batched_shapes_once_before_concurrent_measurement(monkeypatch):
+    from threading import Barrier
+
+    from tests.dfx.perf.scripts import run_benchmark
+    from tests.helpers.client import OnlineOmniClient
+
+    cases = json.loads(Path(__file__).with_name("test_qwen_image_21_vllm_omni.json").read_text())
+    case = next(c for c in cases if c["test_name"] == "test_qwen_image_21_single_device_step_execution")
+    params = next(p for p in case["benchmark_params"] if p["name"] == "512x512_steps20_high_concurrency")
+    original_body = params["extra_body"].copy()
+    events = []
+    barrier = Barrier(3, timeout=10)
+
+    def send(self, request):
+        body = request["json"]
+        assert body["size"] == "512x512" and body["num_inference_steps"] == 20
+        assert body["model"] == ServerEndpoint.model
+        events.append(body["prompt"])
+        barrier.wait()
+
+    def benchmark(**kwargs):
+        assert "--image-warmup-batches" not in kwargs["args"]
+        events.append((kwargs["flow"], kwargs["num_prompt"], kwargs["num_warmups"]))
+        return {"completed": kwargs["num_prompt"]}
+
+    monkeypatch.setattr(OnlineOmniClient, "send_images_generations_http_request", send)
+    monkeypatch.setattr(run_benchmark, "get_runtime_resource_label", lambda: "H100")
+    monkeypatch.setattr(run_benchmark, "run_benchmark", benchmark)
+    run_benchmark.test_performance_benchmark(
+        ServerEndpoint(), {"test_name": case["test_name"], "params": params}, PytestOptions(assert_baseline=False)
+    )
+    assert events[0] == (1, 20, 8)
+    assert len({len(prompt.split()) for prompt in events[1:4]}) == 3
+    assert len(set(events[4:7])) == 1
+    assert events[7:] == [(2, 40, 8), (4, 80, 8), (8, 160, 8)]
+    assert params["extra_body"] == original_body
+
+
+@pytest.mark.parametrize("key", ["extra_body", "extra-body"])
+def test_image_warmup_matches_measured_payload(monkeypatch, key):
+    from tests.dfx.perf.scripts.run_benchmark import _warmup_image_batches
+    from tests.helpers.client import OnlineOmniClient
+
+    body = {"width": 768, "height": 512, "num_inference_steps": 12, "num_outputs_per_prompt": 2}
+    params = {"endpoint": "/v1/images/generations", "image_warmup_batches": [["a cat"]], key: body.copy()}
+    sent = []
+    monkeypatch.setattr(
+        OnlineOmniClient, "send_images_generations_http_request", lambda self, req: sent.append(req["json"])
+    )
+    _warmup_image_batches(ServerEndpoint(), params)
+    assert sent == [
+        {
+            "model": ServerEndpoint.model,
+            "prompt": "a cat",
+            "size": "768x512",
+            "num_inference_steps": 12,
+            "n": 2,
+            "response_format": "b64_json",
+        }
+    ]
+    assert params[key] == body
+
+
+def test_image_warmup_rejects_other_endpoints():
+    from tests.dfx.perf.scripts.run_benchmark import _warmup_image_batches
+
+    with pytest.raises(ValueError, match="requires /v1/images/generations"):
+        _warmup_image_batches(ServerEndpoint(), {"endpoint": "/v1/images/edits", "image_warmup_batches": [["a cat"]]})
+
+
+@pytest.mark.parametrize("batches", ["a cat", [], [[]], ["a cat"], [[""]], [["a cat", 1]]])
+def test_image_warmup_rejects_invalid_batches(batches):
+    from tests.dfx.perf.scripts.run_benchmark import _warmup_image_batches
+
+    with pytest.raises(ValueError, match="non-empty list of non-empty prompt lists"):
+        _warmup_image_batches(ServerEndpoint(), {"endpoint": "/v1/images/generations", "image_warmup_batches": batches})
+
+
+def test_image_warmup_failure_stops_the_sweep(monkeypatch):
+    from tests.dfx.perf.scripts import run_benchmark
+    from tests.helpers.client import OnlineOmniClient
+
+    def fail(self, request):
+        raise AssertionError("invalid warmup image")
+
+    monkeypatch.setattr(OnlineOmniClient, "send_images_generations_http_request", fail)
+    with pytest.raises(AssertionError, match="invalid warmup image"):
+        run_benchmark._warmup_image_batches(
+            ServerEndpoint(), {"endpoint": "/v1/images/generations", "image_warmup_batches": [["test"]]}
+        )
+
+
 def test_num_warmups_preserves_explicit_zero():
     from tests.dfx.perf.scripts.run_benchmark import _resolve_num_warmups
 

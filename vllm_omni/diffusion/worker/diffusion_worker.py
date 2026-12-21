@@ -92,10 +92,10 @@ from vllm_omni.diffusion.vae_tile_admission import VaeTileBudget
 from vllm_omni.diffusion.vae_tile_runtime import GateClosure, VaeTileDrainTimeoutError
 from vllm_omni.diffusion.vllm_config import create_diffusion_vllm_config, resolve_diffusion_moe_lora_token_capacity
 from vllm_omni.diffusion.weight_management.startup import (
-    clear_process_weight_stack,
+    clear_process_weight_backend,
     is_unified,
-    parse_weight_stack,
-    set_process_weight_stack,
+    parse_weight_backend,
+    set_process_weight_backend,
 )
 from vllm_omni.diffusion.worker.diffusion_model_runner import DiffusionModelRunner, WorkerMemoryPools
 from vllm_omni.diffusion.worker.utils import (
@@ -518,10 +518,10 @@ class DiffusionWorker:
         self.stage_id = getattr(od_config, "stage_id", 0)
         self.weight_transfer_engine: WeightTransferEngine | None = None
         self._weight_update_active = False
-        stack = parse_weight_stack(vars(od_config).get("weight_backend"))
+        backend = parse_weight_backend(vars(od_config).get("weight_backend"))
         inherited_group = torch.distributed.is_initialized()
         inherited_parallel = model_parallel_is_initialized()
-        first_owner = set_process_weight_stack(stack, owner=self)
+        first_owner = set_process_weight_backend(backend, owner=self)
         self._owns_world = first_owner and not inherited_group
         self._owns_parallel = first_owner and not inherited_parallel
         self._borrowed_world = BorrowedWorld() if first_owner and inherited_group else None
@@ -563,7 +563,7 @@ class DiffusionWorker:
                 except Exception:
                     logger.exception("Worker %s: cleanup after initialization failure failed", self.rank)
             else:
-                clear_process_weight_stack(owner=self)
+                clear_process_weight_backend(owner=self)
             raise
         logger.info(f"Worker {self.rank}: Initialization complete.")
 
@@ -1657,8 +1657,8 @@ class DiffusionWorker:
             self._sleep_saved_buffers = {name: buffer.cpu().clone() for name, buffer in model.named_buffers()}
 
         if is_unified(self.od_config) and self.model_runner is not None:
-            weight_stack = getattr(self.model_runner, "weight_stack", None)
-            runtime = getattr(weight_stack, "runtime", None)
+            weight_runtime = getattr(self.model_runner, "weight_runtime", None)
+            runtime = getattr(weight_runtime, "runtime", None)
             if runtime is not None:
                 runtime.before_sleep()
 
@@ -1740,8 +1740,8 @@ class DiffusionWorker:
             self._sleep_saved_buffers = {}
             logger.info(f"[Worker {self.rank}] Buffers restored from CPU.")
         if is_unified(self.od_config) and self.model_runner is not None:
-            weight_stack = getattr(self.model_runner, "weight_stack", None)
-            runtime = getattr(weight_stack, "runtime", None)
+            weight_runtime = getattr(self.model_runner, "weight_runtime", None)
+            runtime = getattr(weight_runtime, "runtime", None)
             if runtime is not None:
                 runtime.after_wake()
         logger.info(f"[Worker {self.rank}] Wake-up complete.")
@@ -1927,7 +1927,7 @@ class DiffusionWorker:
 
     def shutdown(self) -> None:
         """Shutdown the worker and release process-global resources."""
-        clear_process_weight_stack(owner=self)
+        clear_process_weight_backend(owner=self)
         if getattr(self, "_shutdown_complete", False):
             return
         owns_parallel = getattr(self, "_owns_parallel", True)
@@ -1937,13 +1937,13 @@ class DiffusionWorker:
             _close_vae_tile_runtime(self)
             if unified_mode:
                 try:
-                    close_weight_stack = getattr(getattr(self, "model_runner", None), "close_weight_stack", None)
-                    if close_weight_stack is not None:
-                        close_weight_stack()
+                    close_weight_runtime = getattr(getattr(self, "model_runner", None), "close_weight_runtime", None)
+                    if close_weight_runtime is not None:
+                        close_weight_runtime()
                 except Exception:
-                    logger.exception("Failed to close diffusion unified weight stack during shutdown")
+                    logger.exception("Failed to close the unified weight runtime during shutdown")
                 finally:
-                    close_weight_stack = None
+                    close_weight_runtime = None
         finally:
             if not getattr(self, "_services_stopped", False):
                 lora_error = self._shutdown_services(owns_parallel)
@@ -2059,7 +2059,7 @@ class CustomPipelineWorkerExtension:
             if worker.lora_manager is not None:
                 worker.lora_manager.close()
                 worker.lora_manager = None
-            model_runner.close_weight_stack()
+            model_runner.close_weight_runtime()
             gc.collect()
             current_omni_platform.empty_cache()
         elif model_runner.pipeline is not None:
