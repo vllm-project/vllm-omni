@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import json
 import math
-import os
 from collections.abc import Sequence
 from contextlib import nullcontext
 from pathlib import Path
@@ -31,6 +30,7 @@ from safetensors.torch import load_file
 from torch import nn
 from vllm.utils.torch_utils import set_default_torch_dtype
 
+from vllm_omni.diffusion import envs as diffusion_envs
 from vllm_omni.diffusion.distributed.utils import sync_stage_errors
 from vllm_omni.platforms import current_omni_platform
 
@@ -44,7 +44,6 @@ _ENCODER_CH_MULT = (1, 2, 2, 4, 4, 8)
 _ENCODER_SPACE_DOWN = (2, 2, 2, 2, 1, 1)
 _ENCODER_TIME_DOWN = (1, 2, 2, 1, 1, 1)
 _ENCODER_RES_BLOCKS = 2
-_NPU_SWIGLU_ENV_VAR = "VLLM_OMNI_NPU_IMAGE_VAE_SWIGLU"
 _UNSET = object()
 _CACHED_NPU_SWIGLU: Any = _UNSET
 
@@ -52,7 +51,7 @@ _CACHED_NPU_SWIGLU: Any = _UNSET
 def _try_npu_swiglu(x: torch.Tensor) -> torch.Tensor | None:
     """Opt-in dispatch to torch_npu.npu_swiglu on NPU BF16/FP16 tensors."""
     global _CACHED_NPU_SWIGLU
-    if os.environ.get(_NPU_SWIGLU_ENV_VAR, "0").lower() not in ("1", "true"):
+    if not diffusion_envs.VLLM_OMNI_NPU_IMAGE_VAE_SWIGLU:
         return None
     if x.device.type != "npu" or x.dtype not in (torch.bfloat16, torch.float16):
         return None
