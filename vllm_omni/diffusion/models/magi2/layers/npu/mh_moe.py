@@ -11,6 +11,8 @@ import torch_npu
 
 from ..native.mh_moe import (
     Magi2MultiHeadMoE as NativeMagi2MultiHeadMoE,
+)
+from ..native.mh_moe import (
     swiglu7_pair,
 )
 

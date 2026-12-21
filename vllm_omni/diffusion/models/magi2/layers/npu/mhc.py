@@ -68,8 +68,9 @@ def try_mhc_post_op(
         return None
 
 
-
-def _post_residual_shapes_ok(post_logits, residual_logits, alpha_post, bias_post, alpha_residual, bias_residual) -> bool:
+def _post_residual_shapes_ok(
+    post_logits, residual_logits, alpha_post, bias_post, alpha_residual, bias_residual
+) -> bool:
     """Shape/stride guards shared by the split post-residual paths."""
     return (
         post_logits.ndim == 2
@@ -168,7 +169,9 @@ def try_mhc_post_residual_split(
         or (torch.is_grad_enabled() and any(t.requires_grad for t in tensors))
         or post_logits.dtype not in (torch.bfloat16, torch.float16, torch.float32)
         or any(t.dtype != post_logits.dtype for t in tensors)
-        or not _post_residual_shapes_ok(post_logits, residual_logits, alpha_post, bias_post, alpha_residual, bias_residual)
+        or not _post_residual_shapes_ok(
+            post_logits, residual_logits, alpha_post, bias_post, alpha_residual, bias_residual
+        )
     ):
         return None
 
@@ -258,11 +261,7 @@ class MHCHandler(NativeMHCHandler):
         internally), gated by ``MAGI2_NPU_ADD_RMS_NORM_CAST`` (default off);
         falls back to the native eager chain otherwise.
         """
-        if (
-            x1.device.type != "npu"
-            or not HAS_ADD_RMS_NORM_CAST
-            or not env_flag("MAGI2_NPU_ADD_RMS_NORM_CAST")
-        ):
+        if x1.device.type != "npu" or not HAS_ADD_RMS_NORM_CAST or not env_flag("MAGI2_NPU_ADD_RMS_NORM_CAST"):
             return super().compute_logits_fused(x1, x2, phi_scaled, eps, ones)
         self._check_fused_operands(x1, x2, phi_scaled)
         flat1 = x1.reshape(x1.shape[0], -1)
@@ -348,7 +347,6 @@ class MHCHandler(NativeMHCHandler):
                 if output is not None:
                     return output
         return super().compute_post_residual(post, residual, out_dtype=out_dtype)
-
 
     def hyper_connect(
         self,

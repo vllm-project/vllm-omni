@@ -25,9 +25,7 @@ class MultiModalityRMSNorm(NativeMultiModalityRMSNorm):
 
         out_dtype = self.out_dtype or tensor.dtype
         fused_bf16 = (
-            env_flag("MAGI2_NPU_RMS_NORM_BF16")
-            and tensor.dtype == torch.bfloat16
-            and out_dtype == torch.bfloat16
+            env_flag("MAGI2_NPU_RMS_NORM_BF16") and tensor.dtype == torch.bfloat16 and out_dtype == torch.bfloat16
         )
         compute = tensor if fused_bf16 else tensor.float()
         weights = (self.weight.view(self.num_modality, self.dim) + 1.0).float()

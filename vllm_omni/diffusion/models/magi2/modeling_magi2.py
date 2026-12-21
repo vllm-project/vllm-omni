@@ -506,9 +506,7 @@ class Magi2TransformerLayer(nn.Module):
         self.register_buffer("mhc_phi_scaled_mlp", None, persistent=False)
         self.register_buffer("mhc_ones", None, persistent=False)
         self._npu_add_rms_norm_cast = (
-            current_omni_platform.is_npu()
-            and _has_npu_add_rms_norm_cast()
-            and env_flag("MAGI2_NPU_ADD_RMS_NORM_CAST")
+            current_omni_platform.is_npu() and _has_npu_add_rms_norm_cast() and env_flag("MAGI2_NPU_ADD_RMS_NORM_CAST")
         )
 
         self._mhc_pre_op_ok = num_modality == 1
@@ -671,7 +669,12 @@ class Magi2TransformerLayer(nn.Module):
         hidden_states: torch.Tensor,
         rope: torch.Tensor,
         modality_dispatcher: ModalityDispatcher,
-    ) -> tuple[torch.Tensor, MHCTensorTuple | MHCFusedPre, torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor]:
+    ) -> tuple[
+        torch.Tensor,
+        MHCTensorTuple | MHCFusedPre,
+        torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+        torch.Tensor,
+    ]:
         streams = hidden_states.reshape(hidden_states.shape[0], self.config.mhc.num_streams, self.config.hidden_size)
         attention_logits = self._branch_logits(streams, "attn", modality_dispatcher)
         attention_input = self._branch_input(streams, "attn", attention_logits)

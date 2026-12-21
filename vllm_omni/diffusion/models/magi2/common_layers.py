@@ -11,9 +11,8 @@ MagiCompiler and external Triton runtime dependencies.
 
 from __future__ import annotations
 
-from typing import NamedTuple
-
 import os
+from typing import NamedTuple
 
 import torch
 import torch.distributed as dist

@@ -257,7 +257,6 @@ def test_real_npu_mhc_post_residual_split_matches_native(monkeypatch, mocker, np
     torch.testing.assert_close(actual[1], reference[1], rtol=2e-3, atol=1e-4)
 
 
-
 @hardware_test(res={"npu": "A5"}, num_cards=1)
 @pytest.mark.skipif(not current_omni_platform.is_npu(), reason="requires NPU")
 @pytest.mark.parametrize("enabled, available", [(False, True), (True, False)])
@@ -303,9 +302,9 @@ def test_sinkhorn_degenerate_sums_attempt_fusion(npu_runtime, monkeypatch, mocke
     logits = torch.zeros(16, 4, 4, dtype=torch.float32, device="npu")
     logits[-1].narrow(dim - 1, 1, 3).fill_(-1e9)
     post = torch.ones(16, 4, device="npu")
-    raw = npu_runtime.npu_mhc_sinkhorn(
-        logits.transpose(-1, -2).contiguous(), eps=0.0, num_iters=20, out_flag=0
-    )[0].transpose(-1, -2)
+    raw = npu_runtime.npu_mhc_sinkhorn(logits.transpose(-1, -2).contiguous(), eps=0.0, num_iters=20, out_flag=0)[
+        0
+    ].transpose(-1, -2)
     op = mocker.spy(npu_runtime, "npu_mhc_sinkhorn")
     _, actual = handler.compute_post_residual_from_gates(post, logits, out_dtype=torch.float32)
     op.assert_called_once()

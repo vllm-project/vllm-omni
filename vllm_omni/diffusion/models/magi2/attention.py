@@ -369,9 +369,7 @@ def ulysses_packed_attention_with_sink(
     layout = _overlap_layout(q, k, v, split_sizes, group, chunks, sink=sink)
 
     def plain() -> torch.Tensor:
-        return _ulysses_packed_attention_plain(
-            q, k, v, varlen, split_sizes, softcap=softcap, sink=sink, group=group
-        )
+        return _ulysses_packed_attention_plain(q, k, v, varlen, split_sizes, softcap=softcap, sink=sink, group=group)
 
     if layout is None or layout in _OVERLAP_BAD_LAYOUTS:
         return plain()
