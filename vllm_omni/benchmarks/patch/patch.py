@@ -109,6 +109,7 @@ from vllm_omni.benchmarks.duplex.omni_duplex_eval_serving import (
     update_delivery_rtf_coverage,
 )
 from vllm_omni.benchmarks.duplex_session_inputs import TURN_DETECTION_NONE
+from vllm_omni.benchmarks.http_utils import build_image_generation_payload
 from vllm_omni.benchmarks.omniinteract import (
     VIDEO_FPS,
     OmniInteractBenchmarkConfig,
@@ -2686,7 +2687,6 @@ async def async_request_openai_image_generations_omni(
     api_url = request_func_input.api_url
     _validate_api_url(api_url, "OpenAI Image Generations API", "images/generations")
 
-    extra_body = dict(request_func_input.extra_body or {})
     model = request_func_input.model_name if request_func_input.model_name else request_func_input.model
     output = MixRequestFuncOutput()
     output.prompt_len = request_func_input.prompt_len
@@ -2698,26 +2698,7 @@ async def async_request_openai_image_generations_omni(
     output.image_pixels = 0
     output.denoise_step_latency_ms = 0.0
 
-    size = extra_body.get("size")
-    if size is None:
-        width, height = extra_body.get("width"), extra_body.get("height")
-        if width is not None and height is not None:
-            size = f"{width}x{height}"
-
-    payload: dict[str, object] = {
-        "model": model,
-        "prompt": request_func_input.prompt,
-        "n": int(extra_body.pop("n", extra_body.pop("num_outputs_per_prompt", 1)) or 1),
-        "response_format": "b64_json",
-    }
-    if size is not None:
-        payload["size"] = str(size)
-
-    for key, value in extra_body.items():
-        if key in {"height", "width"}:
-            continue
-        payload.setdefault(key, value)
-
+    payload = build_image_generation_payload(model, request_func_input.prompt, request_func_input.extra_body)
     headers = {
         "Content-Type": "application/json",
         "Authorization": f"Bearer {os.environ.get('OPENAI_API_KEY')}",

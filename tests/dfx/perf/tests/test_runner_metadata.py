@@ -818,6 +818,46 @@ def test_qwen_image_warms_batched_shapes_once_before_concurrent_measurement(monk
     assert params["extra_body"] == original_body
 
 
+@pytest.mark.parametrize("key", ["extra_body", "extra-body"])
+def test_image_warmup_matches_measured_payload(monkeypatch, key):
+    from tests.dfx.perf.scripts.run_benchmark import _warmup_image_batches
+    from tests.helpers.client import OnlineOmniClient
+
+    body = {"width": 768, "height": 512, "num_inference_steps": 12, "num_outputs_per_prompt": 2}
+    params = {"endpoint": "/v1/images/generations", "image_warmup_batches": [["a cat"]], key: body.copy()}
+    sent = []
+    monkeypatch.setattr(
+        OnlineOmniClient, "send_images_generations_http_request", lambda self, req: sent.append(req["json"])
+    )
+    _warmup_image_batches(ServerEndpoint(), params)
+    assert sent == [
+        {
+            "model": ServerEndpoint.model,
+            "prompt": "a cat",
+            "size": "768x512",
+            "num_inference_steps": 12,
+            "n": 2,
+            "response_format": "b64_json",
+        }
+    ]
+    assert params[key] == body
+
+
+def test_image_warmup_rejects_other_endpoints():
+    from tests.dfx.perf.scripts.run_benchmark import _warmup_image_batches
+
+    with pytest.raises(ValueError, match="requires /v1/images/generations"):
+        _warmup_image_batches(ServerEndpoint(), {"endpoint": "/v1/images/edits", "image_warmup_batches": [["a cat"]]})
+
+
+@pytest.mark.parametrize("batches", ["a cat", [], [[]], ["a cat"], [[""]], [["a cat", 1]]])
+def test_image_warmup_rejects_invalid_batches(batches):
+    from tests.dfx.perf.scripts.run_benchmark import _warmup_image_batches
+
+    with pytest.raises(ValueError, match="non-empty list of non-empty prompt lists"):
+        _warmup_image_batches(ServerEndpoint(), {"endpoint": "/v1/images/generations", "image_warmup_batches": batches})
+
+
 def test_image_warmup_failure_stops_the_sweep(monkeypatch):
     from tests.dfx.perf.scripts import run_benchmark
     from tests.helpers.client import OnlineOmniClient

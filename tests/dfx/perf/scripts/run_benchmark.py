@@ -403,6 +403,7 @@ def benchmark_params(request):
 def _warmup_image_batches(server: OmniServer, params: dict[str, Any]) -> None:
     """Exercise batched image paths once, outside the measured concurrency sweep."""
     from tests.helpers.client import OnlineOmniClient
+    from vllm_omni.benchmarks.http_utils import build_image_generation_payload
 
     batches = params["image_warmup_batches"]
     if params.get("endpoint") != "/v1/images/generations":
@@ -417,14 +418,14 @@ def _warmup_image_batches(server: OmniServer, params: dict[str, Any]) -> None:
     ):
         raise ValueError("image_warmup_batches must be a non-empty list of non-empty prompt lists")
 
-    body = dict(params.get("extra_body") or {})
-    if "width" in body and "height" in body:
-        body.setdefault("size", f"{body.pop('width')}x{body.pop('height')}")
+    extra_body = params.get("extra_body") or params.get("extra-body")
     client = OnlineOmniClient(host=server.host, port=server.port)
     with client.client, ThreadPoolExecutor(max_workers=max(map(len, batches))) as pool:
         for prompts in batches:
             print(f"Warming up image generation with {len(prompts)} concurrent prompts", flush=True)
-            requests = [{"json": {**body, "model": server.model, "prompt": prompt}} for prompt in prompts]
+            requests = [
+                {"json": build_image_generation_payload(server.model, prompt, extra_body)} for prompt in prompts
+            ]
             list(pool.map(client.send_images_generations_http_request, requests))
 
 
