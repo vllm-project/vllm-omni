@@ -43,6 +43,7 @@ _ENCODER_CH_MULT = (1, 2, 2, 4, 4, 8)
 _ENCODER_SPACE_DOWN = (2, 2, 2, 2, 1, 1)
 _ENCODER_TIME_DOWN = (1, 2, 2, 1, 1, 1)
 _ENCODER_RES_BLOCKS = 2
+_MAX_ROPE_CACHE_ENTRIES = 64
 
 
 # ---------------------------------------------------------------------------
@@ -278,6 +279,36 @@ class _ViT2dDecoder(nn.Module):
         self.proj_out = nn.Linear(dim, out_channels * self.patch_size**2)
         # Training-time masking token; part of the checkpoint, unused at inference.
         self.register_buffer("mask_token", torch.zeros(1, 1, dim))
+        self._rope_cache: dict[
+            tuple[int, int, int, torch.device, torch.dtype, torch.dtype],
+            tuple[torch.Tensor, torch.Tensor],
+        ] = {}
+
+    def _get_rope(
+        self,
+        height: int,
+        width: int,
+        extra_tokens: int,
+        device: torch.device,
+        ids_dtype: torch.dtype,
+        rope_dtype: torch.dtype,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        key = (height, width, extra_tokens, device, ids_dtype, rope_dtype)
+        use_cache = not torch.is_grad_enabled()
+        if use_cache:
+            cached = self._rope_cache.get(key)
+            if cached is not None:
+                return cached
+        ids = _token_ids_2d(height, width, device, ids_dtype)
+        if extra_tokens > 0:
+            ids = torch.cat([ids, ids.new_zeros(1, extra_tokens, 2)], dim=1)
+        cos, sin = self.pos_embed(ids)
+        rope = (cos.to(rope_dtype), sin.to(rope_dtype))
+        if use_cache:
+            if len(self._rope_cache) >= _MAX_ROPE_CACHE_ENTRIES:
+                self._rope_cache.pop(next(iter(self._rope_cache)))
+            self._rope_cache[key] = rope
+        return rope
 
     @staticmethod
     def _linear_no_autocast(linear: nn.Linear, x: torch.Tensor, out_dtype: torch.dtype) -> torch.Tensor:
@@ -292,13 +323,10 @@ class _ViT2dDecoder(nn.Module):
         num_patches = hidden.shape[1]
         suffix = [self.register_tokens.expand(batch, -1, -1), torch.zeros_like(hidden[:, :1])]
         hidden = torch.cat([hidden, *suffix], dim=1)
-        ids = _token_ids_2d(height, width, x.device, x.dtype)
-        ids = torch.cat([ids, ids.new_zeros(1, hidden.shape[1] - num_patches, 2)], dim=1)
         rope_dtype = (
             torch.get_autocast_dtype(x.device.type) if torch.is_autocast_enabled(x.device.type) else hidden.dtype
         )
-        cos, sin = self.pos_embed(ids)
-        rope = (cos.to(rope_dtype), sin.to(rope_dtype))
+        rope = self._get_rope(height, width, hidden.shape[1] - num_patches, x.device, x.dtype, rope_dtype)
         for block in self.transformer_blocks:
             hidden = block(hidden, rope)
         hidden = self.norm_out(hidden)
