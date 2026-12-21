@@ -161,10 +161,19 @@ def test_failure_is_latched_and_callbacks_fire_once(executor, monkeypatch):
     died = MagicMock()
     exec_.register_failure_callback(died)
 
-    for _ in range(3):
-        with pytest.raises(RuntimeError):
-            exec_.collective_rpc("some_method", unique_reply_rank=0)
+    with pytest.raises(RuntimeError, match="boom"):
+        exec_.collective_rpc("some_method", unique_reply_rank=0)
 
+    exec_._mark_failed()
+    worker.execute_method.side_effect = None
+    with pytest.raises(EngineDeadError):
+        exec_.collective_rpc("synchronize_device")
+    with pytest.raises(EngineDeadError):
+        exec_.execute_batch(_single_request_wave())
+    with pytest.raises(EngineDeadError):
+        exec_.execute_step(_single_request_wave())
+
+    worker.execute_method.assert_called_once_with("some_method")
     died.assert_called_once_with()
 
 

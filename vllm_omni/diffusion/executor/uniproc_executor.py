@@ -80,6 +80,8 @@ class UniProcDiffusionExecutor(DiffusionExecutor):
         return self._closed or self._is_failed
 
     def _ensure_open(self) -> None:
+        if self._is_failed:
+            raise EngineDeadError()
         if self._closed:
             raise RuntimeError("DiffusionExecutor is closed.")
         if self.driver_worker is None:
@@ -241,8 +243,6 @@ class UniProcDiffusionExecutor(DiffusionExecutor):
         self._failure_callbacks.append(callback)
 
     def check_health(self) -> None:
-        if self._is_failed:
-            raise EngineDeadError()
         self._ensure_open()
 
     def shutdown(self) -> None:
