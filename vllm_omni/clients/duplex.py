@@ -1600,6 +1600,7 @@ class EventCollector:
         self.response_ids: list[str] = []
         self.output_sample_rate_hz = 24_000
         self.client_appends: list[ClientAppendStamp] = []
+        self.commit_sent_at_s: float | None = None
         self._append_sent_at_s: list[float] = []
         self._response_created_at_s: dict[str, float] = {}
 
