@@ -169,7 +169,7 @@ from .denoise_loop import (
 )
 from .encoder import MiniMaxH3Qwen3VLEncoder
 from .fasth3 import FastH3WeightFusion, resolve_fasth3_fusion
-from .fasth3_checkpoint import FastH3CheckpointSpec, FastH3OmniCheckpointSpec
+from .fasth3_checkpoint import FastH3CheckpointSpec, FastH3OmniCheckpointSpec, FastH3TrimCheckpointSpec
 from .latent_cache import (
     LATENT_CACHE_KEY,
     CachedClip,
@@ -1478,10 +1478,12 @@ class MiniMaxH3Pipeline(
             self.partition,
             load_text_encoder=self.load_text_encoder,
         )
+        encoder_root_override: Path | None = None
         if modular:
             model_path = model_root
             self._fasth3_checkpoint = FastH3CheckpointSpec.from_metadata(
-                json.loads((model_root / "fastvideo_inference.json").read_text(encoding="utf-8"))
+                json.loads((model_root / "fastvideo_inference.json").read_text(encoding="utf-8")),
+                model_root=model_root,
             )
             if str(od_config.task_type or "auto").lower() == "auto":
                 self.partition = self._fasth3_checkpoint.partition
@@ -1506,6 +1508,10 @@ class MiniMaxH3Pipeline(
                 )
             else:
                 vae_model_path = self._fasth3_checkpoint.resolve_native_vaes(model_root, base_root=fasth3_base_root)
+                if isinstance(self._fasth3_checkpoint, FastH3TrimCheckpointSpec) and self.load_text_encoder:
+                    encoder_root_override = self._fasth3_checkpoint.resolve_text_encoder_root(
+                        model_root, base_root=fasth3_base_root, device=self.device
+                    )
         else:
             model_path = model_root / ("Ref2VA" if self.partition == "ref2va" else "FL2VA")
             model_index = json.loads((model_path / "model_index.json").read_text(encoding="utf-8"))
@@ -1565,10 +1571,14 @@ class MiniMaxH3Pipeline(
             self._base_schedule_by_partition["ref2va"] = _read_base_schedule(ref2va_release)
 
         encoder_model_path = (
-            vae_model_path
-            if isinstance(self._fasth3_checkpoint, FastH3OmniCheckpointSpec)
-            and not (model_path / "text_encoder/config.json").is_file()
-            else model_path
+            encoder_root_override
+            if encoder_root_override is not None
+            else (
+                vae_model_path
+                if isinstance(self._fasth3_checkpoint, FastH3OmniCheckpointSpec)
+                and not (model_path / "text_encoder/config.json").is_file()
+                else model_path
+            )
         )
         transformer_component = self._fasth3_checkpoint.transformer_component if modular else "transformer"
         transformer_path = (
@@ -2123,7 +2133,26 @@ class MiniMaxH3Pipeline(
                     {name for name in parameter_names if name.startswith(prefix)} or {prefix + "weight"}
                 )
             if missing_gates := required_gates - transformer_loaded:
-                raise ValueError(f"FastH3 V2 checkpoint is missing compression gates: {sorted(missing_gates)}")
+                raise ValueError(
+                    f"{self._fasth3_checkpoint.name} checkpoint is missing compression gates: {sorted(missing_gates)}"
+                )
+            if isinstance(self._fasth3_checkpoint, FastH3TrimCheckpointSpec):
+                required_adaln = {
+                    "adaln_basis.weight",
+                    "final_layer.adaln_proj.linear.weight",
+                    "final_layer.adaln_proj.linear.bias",
+                }
+                for i in range(self.transformer.arch.num_layers):
+                    required_adaln.update(
+                        {
+                            f"blocks.{i}.adaln_proj.linear.weight",
+                            f"blocks.{i}.adaln_proj.linear.bias",
+                        }
+                    )
+                if missing_adaln := required_adaln - transformer_loaded:
+                    raise ValueError(
+                        f"FastH3 Trim checkpoint is missing rank-reduced AdaLN tensors: {sorted(missing_adaln)[:8]}"
+                    )
         return loaded_with_prefix
 
     @property

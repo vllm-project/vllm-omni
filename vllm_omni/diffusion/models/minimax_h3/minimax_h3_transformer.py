@@ -25,6 +25,7 @@ from vllm.logger import init_logger
 from vllm.lora.layers import BaseLayerWithLoRA
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
+    ReplicatedLinear,
     RowParallelLinear,
 )
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
@@ -637,6 +638,7 @@ class MiniMaxH3FinalLayer(nn.Module):
             modality_num=1,
             prefix=f"{prefix}.adaln_proj",
             adaln_cache=adaln_cache,
+            cast_output_to_bf16=False,
         )
         self.pdd_steps = arch.pdd_steps
         if arch.pdd_steps is not None:
@@ -760,8 +762,9 @@ class MiniMaxH3FinalLayer(nn.Module):
         """
         shift, scale = self.adaln_proj(t_emb)
         h = self.norm(x)
+        if shift.dtype == torch.float16:
+            h = h.to(_FP32_DTYPE)
         h = indexed_scale_shift_(h, shift, scale, inverse_indices)
-        # Preserve full precision through both final output projections.
         h = h.to(_FP32_DTYPE)
         if self.pdd_steps is not None:
             return self.video_out(h, pdd_step), self.audio_out(h, pdd_step)
@@ -1133,6 +1136,18 @@ class MiniMaxH3DiTModel(nn.Module):
             arch,
             prefix="time_embedder",
         )
+        self.adaln_basis = (
+            ReplicatedLinear(
+                arch.time_embed_dim,
+                arch.adaln_rank,
+                bias=False,
+                params_dtype=torch.float16,
+                quant_config=None,
+                prefix="adaln_basis",
+            )
+            if arch.adaln_rank is not None
+            else None
+        )
         self.rope = MiniMaxH3Rope(arch.rope_inv_freq_len)
         self.token_refiner = MiniMaxH3TokenRefiner(
             arch,
@@ -1158,6 +1173,11 @@ class MiniMaxH3DiTModel(nn.Module):
         )
         self.controlnet = None
         if getattr(od_config, "controlnet_model_path", None):
+            if arch.adaln_rank is not None:
+                raise ValueError(
+                    "MiniMax H3 control requires full-rank AdaLN projections; "
+                    "FastH3 Trim's rank-reduced checkpoint is not supported"
+                )
             self.controlnet = MiniMaxH3ControlNet(arch)
         self.sp_prepare = MiniMaxH3SPPrepare()
         self.local_sp_prepare = MiniMaxH3SPPrepare()
@@ -1225,6 +1245,8 @@ class MiniMaxH3DiTModel(nn.Module):
         step_embeddings = [self.time_embedder(timesteps) for timesteps in timestep_groups]
         if not step_embeddings:
             return ()
+        if self.adaln_basis is not None:
+            step_embeddings = [self._apply_adaln_basis(embedding) for embedding in step_embeddings]
         host_values = torch.cat([embedding.flatten() for embedding in step_embeddings]).cpu()
         host_embeddings = host_values.split([embedding.numel() for embedding in step_embeddings])
         steps = tuple(
@@ -1595,6 +1617,20 @@ class MiniMaxH3DiTModel(nn.Module):
             return None
         return (host_key, t_emb.dtype, tuple(t_emb.shape), signature)
 
+    def _apply_adaln_basis(self, t_emb: torch.Tensor) -> torch.Tensor:
+        """Project silu(time embedding) through the shared FastH3 Trim basis.
+
+        ``t_emb`` is the FP32 time-embedder output; the released factorized
+        projections run in FP16 (the basis itself is FP16 too). The basis is
+        applied once here, so each block's rank-r modulation projection sees
+        the basis output directly and does not repeat the SiLU.
+        """
+        if self.adaln_basis is None:
+            return t_emb
+        basis_dtype = self.adaln_basis.weight.dtype
+        projected, _ = self.adaln_basis(torch.nn.functional.silu(t_emb).to(basis_dtype))
+        return projected
+
     def _embed(
         self,
         *,
@@ -1716,7 +1752,12 @@ class MiniMaxH3DiTModel(nn.Module):
             audio_embed.to(_BF16_DTYPE)[: audio_local_pos.shape[0]],
         )
 
-        t_emb = self.time_embedder(unique_timesteps) if timestep_embedding is None else timestep_embedding
+        if timestep_embedding is None:
+            t_emb = self.time_embedder(unique_timesteps)
+            if self.adaln_basis is not None:
+                t_emb = self._apply_adaln_basis(t_emb)
+        else:
+            t_emb = timestep_embedding
         if hasattr(self, "hyperflow_endpoint"):
             if endpoint_timesteps is None or endpoint_timesteps.shape != unique_timesteps.shape:
                 raise ValueError("HyperFlow needs one endpoint for each unique timestep")

@@ -49,6 +49,7 @@ FASTH3_OMNI = H3Variant(name="FastH3 Omni", pdd=True, distilled_adapters=False)
 # token layout those gates were trained on, and no guided output of either has
 # been checked, so guides stay off until one is.
 FASTH3_V2 = H3Variant(name="FastH3 V2", guides_unsupported=_GUIDES_NEED_REFERENCE_STUDENT)
+FASTH3_TRIM = H3Variant(name="FastH3 Trim", guides_unsupported=_GUIDES_NEED_REFERENCE_STUDENT)
 FASTH3_PREVIEW = H3Variant(name="FastH3 Preview", guides_unsupported=_GUIDES_NEED_REFERENCE_STUDENT)
 
 

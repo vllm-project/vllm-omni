@@ -6,6 +6,7 @@ Choose a release by task, then follow its recipe for installation and serving:
 | --- | --- | ---: | --- |
 | **FastH3** (Preview V1 adapter) | Text → video and audio | 4 | [FastH3](FastH3.md) |
 | **FastH3 V2** (full checkpoint) | Text → video and audio | 8 | [FastH3 V2](FastH3-V2.md) |
+| **FastH3 Trim** (full checkpoint, 42 blocks) | Text → video and audio | 8 | [FastH3 Trim (Ascend NPU)](FastH3-Trim.md) |
 | **FastH3 Omni** (full checkpoint) | Text and references → video and audio | 8 | [Single card](<FastH3 RefOmni Single Card.md>) · [Multi-GPU](FastH3-Omni.md) |
 
 Omni requires at least one image or video and also accepts audio references.
