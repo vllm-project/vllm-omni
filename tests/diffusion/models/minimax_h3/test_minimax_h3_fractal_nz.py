@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import ast
+import os
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -21,7 +22,7 @@ _TRANSFORMER_FILE = (
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 
 
-def _load_fractal_nz_helper() -> dict[str, Any]:
+def _load_fractal_nz_namespace() -> dict[str, Any]:
     source = _TRANSFORMER_FILE.read_text(encoding="utf-8")
     tree = ast.parse(source, filename=str(_TRANSFORMER_FILE))
     wanted_assigns = {
@@ -30,6 +31,10 @@ def _load_fractal_nz_helper() -> dict[str, Any]:
         "_FRACTAL_NZ_WEIGHT_SUFFIXES",
         "_FRACTAL_NZ_EXCLUDED_SUBSTRINGS",
     }
+    dit_cls = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "MiniMaxH3DiTModel")
+    post_load_fn = next(
+        node for node in dit_cls.body if isinstance(node, ast.FunctionDef) and node.name == "post_load_weights"
+    )
     nodes = [
         node
         for node in tree.body
@@ -39,17 +44,20 @@ def _load_fractal_nz_helper() -> dict[str, Any]:
             and any(isinstance(t, ast.Name) and t.id in wanted_assigns for t in node.targets)
         )
     ]
-    ns: dict[str, Any] = {"nn": nn, "_BF16_DTYPE": torch.bfloat16}
-    exec(compile(ast.Module(body=nodes, type_ignores=[]), str(_TRANSFORMER_FILE), "exec"), ns)
+    wrapper = ast.ClassDef(name="_StubDiT", bases=[], keywords=[], body=[post_load_fn], decorator_list=[])
+    ns: dict[str, Any] = {
+        "os": os,
+        "nn": nn,
+        "_BF16_DTYPE": torch.bfloat16,
+        "_FP32_DTYPE": torch.float32,
+        "MINIMAX_H3_FP32_PARAM_NAMES": frozenset(),
+        "MINIMAX_H3_FP32_BUFFER_NAMES": frozenset(),
+        "current_omni_platform": SimpleNamespace(is_npu=lambda: True),
+        "logger": SimpleNamespace(info=lambda *_args, **_kwargs: None),
+    }
+    mod = ast.fix_missing_locations(ast.Module(body=[*nodes, wrapper], type_ignores=[]))
+    exec(compile(mod, str(_TRANSFORMER_FILE), "exec"), ns)
     return ns
-
-
-class _FakeParam:
-    def __init__(self, ndim: int, dtype: torch.dtype, device_type: str, tag: str) -> None:
-        self.ndim = ndim
-        self.dtype = dtype
-        self.device = SimpleNamespace(type=device_type)
-        self.data = _FakeData(tag)
 
 
 class _FakeData:
@@ -62,52 +70,76 @@ class _FakeData:
         return self
 
 
-class _FakeModel:
-    def __init__(self, params: dict[str, _FakeParam]) -> None:
-        self._params = params
+class _FakeParam:
+    def __init__(self, ndim: int, dtype: torch.dtype, device_type: str, tag: str) -> None:
+        self.ndim = ndim
+        self.dtype = dtype
+        self.device = SimpleNamespace(type=device_type)
+        self.data = _FakeData(tag)
 
-    def named_parameters(self):
-        return list(self._params.items())
+
+def _make_stub_model(ns: dict[str, Any], params: dict[str, _FakeParam]):
+    model = ns["_StubDiT"]()
+    model.named_parameters = lambda: list(params.items())
+    model.named_buffers = lambda: []
+    return model
 
 
-def test_converts_only_eligible_2d_bf16_npu_weights(monkeypatch: pytest.MonkeyPatch) -> None:
-    ns = _load_fractal_nz_helper()
+def test_post_load_weights_default_off_skips_conversion(monkeypatch: pytest.MonkeyPatch) -> None:
+    ns = _load_fractal_nz_namespace()
+    monkeypatch.delenv(ns["_FRACTAL_NZ_ENV_VAR"], raising=False)
     cast_calls: list[tuple[str, int, bool]] = []
+    monkeypatch.setitem(
+        sys.modules,
+        "torch_npu",
+        SimpleNamespace(
+            npu_format_cast=lambda data, fmt: cast_calls.append((data.tag, fmt, data.was_contiguous)) or data
+        ),
+    )
+    model = _make_stub_model(ns, {"blocks.0.attn.qkv_proj.weight": _FakeParam(2, torch.bfloat16, "npu", "qkv")})
+    model.post_load_weights()
+    assert cast_calls == []
 
-    def _fake_format_cast(data: _FakeData, fmt: int) -> _FakeData:
-        cast_calls.append((data.tag, fmt, data.was_contiguous))
-        return data
 
-    monkeypatch.setitem(sys.modules, "torch_npu", SimpleNamespace(npu_format_cast=_fake_format_cast))
-
-    model = _FakeModel(
+def test_post_load_weights_opt_in_converts_eligible_npu_weights(monkeypatch: pytest.MonkeyPatch) -> None:
+    ns = _load_fractal_nz_namespace()
+    monkeypatch.setenv(ns["_FRACTAL_NZ_ENV_VAR"], "1")
+    cast_calls: list[tuple[str, int, bool]] = []
+    monkeypatch.setitem(
+        sys.modules,
+        "torch_npu",
+        SimpleNamespace(
+            npu_format_cast=lambda data, fmt: cast_calls.append((data.tag, fmt, data.was_contiguous)) or data
+        ),
+    )
+    model = _make_stub_model(
+        ns,
         {
             "blocks.0.attn.qkv_proj.weight": _FakeParam(2, torch.bfloat16, "npu", "qkv"),
             "blocks.0.mlp.fc1.weight": _FakeParam(2, torch.bfloat16, "npu", "fc1"),
             "blocks.0.mlp.fc2.weight": _FakeParam(2, torch.bfloat16, "npu", "fc2"),
-            # Excluded cases:
             "blocks.0.attn.out_proj.weight": _FakeParam(2, torch.bfloat16, "npu", "out_proj"),
             "blocks.0.attn.o_proj.weight": _FakeParam(2, torch.bfloat16, "npu", "o_proj"),
             "blocks.1.mlp.fc1.weight": _FakeParam(2, torch.float32, "npu", "fc1_fp32"),
             "blocks.1.mlp.fc2.weight": _FakeParam(1, torch.bfloat16, "npu", "fc2_1d"),
-            "blocks.2.mlp.fc1.weight": _FakeParam(2, torch.bfloat16, "cpu", "fc1_cpu"),
             "blocks.0.attn.qkv_proj.bias": _FakeParam(1, torch.bfloat16, "npu", "qkv_bias"),
-        }
+        },
     )
-
-    converted = ns["convert_minimax_h3_dit_weights_to_npu_fractal_nz"](model)
-    assert converted == 3
+    model.post_load_weights()
     assert cast_calls == [("qkv", 29, True), ("fc1", 29, True), ("fc2", 29, True)]
 
 
+def test_post_load_weights_opt_in_rejects_cpu_offloaded_weights(monkeypatch: pytest.MonkeyPatch) -> None:
+    ns = _load_fractal_nz_namespace()
+    monkeypatch.setenv(ns["_FRACTAL_NZ_ENV_VAR"], "true")
+    monkeypatch.setitem(sys.modules, "torch_npu", SimpleNamespace(npu_format_cast=lambda data, _fmt: data))
+    model = _make_stub_model(ns, {"blocks.0.mlp.fc1.weight": _FakeParam(2, torch.bfloat16, "cpu", "fc1_cpu")})
+    with pytest.raises(ValueError, match="requires resident NPU DiT weights"):
+        model.post_load_weights()
+
+
 def test_returns_zero_when_torch_npu_unavailable(monkeypatch: pytest.MonkeyPatch) -> None:
-    ns = _load_fractal_nz_helper()
+    ns = _load_fractal_nz_namespace()
     monkeypatch.setitem(sys.modules, "torch_npu", None)
-    model = _FakeModel({"blocks.0.mlp.fc1.weight": _FakeParam(2, torch.bfloat16, "npu", "fc1")})
+    model = _make_stub_model(ns, {"blocks.0.mlp.fc1.weight": _FakeParam(2, torch.bfloat16, "npu", "fc1")})
     assert ns["convert_minimax_h3_dit_weights_to_npu_fractal_nz"](model) == 0
-
-
-def test_post_load_weights_is_opt_in_only() -> None:
-    source = _TRANSFORMER_FILE.read_text(encoding="utf-8")
-    assert 'os.environ.get(_FRACTAL_NZ_ENV_VAR) == "1"' in source
-    assert "current_omni_platform.is_npu()" in source

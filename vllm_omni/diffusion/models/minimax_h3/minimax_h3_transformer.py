@@ -110,14 +110,37 @@ _FRACTAL_NZ_WEIGHT_SUFFIXES = (".qkv_proj.weight", ".fc1.weight", ".fc2.weight")
 _FRACTAL_NZ_EXCLUDED_SUBSTRINGS = (".out_proj.", ".o_proj.")
 
 
-def convert_minimax_h3_dit_weights_to_npu_fractal_nz(model: nn.Module) -> int:
+def convert_minimax_h3_dit_weights_to_npu_fractal_nz(model: nn.Module, *, strict: bool = False) -> int:
     """Cast eligible 2D BF16 DiT projection weights to lossless Ascend FRACTAL_NZ.
 
     Converts only contiguous NPU ``torch.bfloat16`` 2D weights for ``qkv_proj``,
     ``fc1``, and ``fc2`` (excluding ``out_proj`` / ``o_proj``). Callers should
-    set ``ATB_MATMUL_SHUFFLE_K_ENABLE=0`` when enabling this layout. Returns the
-    number of converted parameters, or ``0`` if ``torch_npu`` is unavailable.
+    set ``ATB_MATMUL_SHUFFLE_K_ENABLE=0`` when enabling this layout. When
+    ``strict=True``, raises ``ValueError`` if any eligible weight is not yet on
+    an NPU (for example under CPU or layerwise offload). Returns the number of
+    converted parameters, or ``0`` if ``torch_npu`` is unavailable.
     """
+    non_npu_eligible = 0
+    eligible_npu: list[nn.Parameter] = []
+    for name, param in model.named_parameters():
+        if not name.endswith(_FRACTAL_NZ_WEIGHT_SUFFIXES):
+            continue
+        if any(excluded in name for excluded in _FRACTAL_NZ_EXCLUDED_SUBSTRINGS):
+            continue
+        if param.ndim != 2 or param.dtype != _BF16_DTYPE:
+            continue
+        if param.device.type != "npu":
+            non_npu_eligible += 1
+            continue
+        eligible_npu.append(param)
+
+    if strict and non_npu_eligible > 0:
+        raise ValueError(
+            f"{_FRACTAL_NZ_ENV_VAR}=1 requires resident NPU DiT weights during post_load_weights(), "
+            f"but found {non_npu_eligible} eligible BF16 projection weight(s) off-NPU "
+            "(CPU or layerwise offload is unsupported with this flag)."
+        )
+
     try:
         import torch_npu
     except ImportError:
@@ -127,13 +150,7 @@ def convert_minimax_h3_dit_weights_to_npu_fractal_nz(model: nn.Module) -> int:
         return 0
 
     converted = 0
-    for name, param in model.named_parameters():
-        if not name.endswith(_FRACTAL_NZ_WEIGHT_SUFFIXES):
-            continue
-        if any(excluded in name for excluded in _FRACTAL_NZ_EXCLUDED_SUBSTRINGS):
-            continue
-        if param.ndim != 2 or param.dtype != _BF16_DTYPE or param.device.type != "npu":
-            continue
+    for param in eligible_npu:
         param.data = format_cast(param.data.contiguous(), _ACL_FORMAT_FRACTAL_NZ)
         converted += 1
     return converted
@@ -1373,8 +1390,8 @@ class MiniMaxH3DiTModel(nn.Module):
         for name, buffer in self.named_buffers():
             if name in MINIMAX_H3_FP32_BUFFER_NAMES and buffer.dtype != _FP32_DTYPE:
                 raise ValueError(f"{name} must stay fp32 after load, got {buffer.dtype}.")
-        if os.environ.get(_FRACTAL_NZ_ENV_VAR) == "1" and current_omni_platform.is_npu():
-            converted = convert_minimax_h3_dit_weights_to_npu_fractal_nz(self)
+        if os.environ.get(_FRACTAL_NZ_ENV_VAR, "0").lower() in ("1", "true") and current_omni_platform.is_npu():
+            converted = convert_minimax_h3_dit_weights_to_npu_fractal_nz(self, strict=True)
             logger.info(
                 "Converted %d MiniMax-H3 DiT weights to BF16 FRACTAL_NZ (format=%d).",
                 converted,
