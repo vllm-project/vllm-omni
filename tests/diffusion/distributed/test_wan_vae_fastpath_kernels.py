@@ -1660,3 +1660,36 @@ def test_spatial_probe_shared_accept_rechecks_memory(monkeypatch) -> None:
     assert fp._time_assembly_allowed(second, x, None, None, verdicts, key)
     assert verdicts[key] is True
     compare.assert_called_once()
+
+
+@pytest.mark.skipif(DEVICE != "cuda" or not torch.backends.cudnn.is_available(), reason="CUDA cuDNN probe cache")
+@torch.no_grad()
+def test_spatial_probe_shared_key_includes_assembled_stride(monkeypatch) -> None:
+    """The same input can produce two assembly layouts depending on the history."""
+    from unittest.mock import Mock
+
+    monkeypatch.setattr(torch.backends.cudnn, "benchmark", False)
+    compare = Mock(return_value=True)
+    monkeypatch.setattr(fp, "_equal_on_random_operands", compare)
+    monkeypatch.setattr(fp, "_probe_fits", lambda *args: True)
+    cfg = fp.FastPathConfig()
+    x = torch.randn(1, 32, 2, 8, 12, device=DEVICE, dtype=torch.float16)
+    x = x.contiguous(memory_format=torch.channels_last_3d)
+    history = torch.randn_like(x, memory_format=torch.contiguous_format)
+    channels_last = history.contiguous(memory_format=torch.channels_last_3d)
+
+    def check(previous):
+        conv = WanCausalConv3d(32, 32, 3, padding=1).to(x)
+        setattr(conv, fp.CFG_ATTR, cfg)
+        key = fp._conv_verdict_key(conv, x, previous.shape[2])
+        assert fp._time_assembly_allowed(conv, x, previous, None, {}, key)
+        return key
+
+    assert check(history) == check(channels_last)
+    assert compare.call_count == 2
+    first, second = (call.args[0] for call in compare.call_args_list)
+    assert first.shape == second.shape
+    assert first.stride() != second.stride()
+    check(history)
+    check(channels_last)
+    assert compare.call_count == 2
