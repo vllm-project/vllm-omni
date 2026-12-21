@@ -81,6 +81,25 @@ def record_turn_sample(
         state.current_turn_ended = False
 
 
+def accepted_tool_spans(total: int, lengths: tuple[int, ...], start: int, stop: int) -> list[tuple[int, int]]:
+    """Intersect the accepted rows with whole backend frames at the end of a prefill."""
+    cursor = total - sum(lengths)
+    spans = []
+    for size in lengths:
+        if start <= cursor and cursor + size <= stop:
+            spans.append((cursor, cursor + size))
+        cursor += size
+    return spans
+
+
+def retained_tool_lengths(lengths: list[int]) -> list[int]:
+    """Keep whole result frames, bounded independently of the media stream."""
+    retained = lengths[-8:]
+    while sum(retained) > 1024:
+        retained.pop(0)
+    return retained
+
+
 @dataclass(frozen=True, slots=True)
 class MiniCPMO45DuplexWindowConfig:
     """Stage-0 window settings.
@@ -95,6 +114,7 @@ class MiniCPMO45DuplexWindowConfig:
     basic_window_low_tokens: int = 6000
     context_previous_max_tokens: int = 500
     context_max_units: int = 24
+    basic_dual_span: bool = False
 
     @classmethod
     def from_mapping(cls, value: object) -> MiniCPMO45DuplexWindowConfig:
@@ -115,7 +135,11 @@ class MiniCPMO45DuplexWindowConfig:
         mode = source.get("sliding_window_mode", "basic")
         if mode not in {"off", "basic", "context"}:
             raise ValueError("sliding_window_mode must be one of: off, basic, context")
+        dual = source.get("basic_dual_span", False)
+        if not isinstance(dual, bool) or (dual and mode != "basic"):
+            raise ValueError("basic_dual_span requires a boolean and basic mode")
         config = cls(
+            basic_dual_span=dual,
             sliding_window_mode=str(mode),
             basic_window_high_tokens=integer("basic_window_high_tokens", 8000),
             basic_window_low_tokens=integer("basic_window_low_tokens", 6000),
@@ -126,8 +150,9 @@ class MiniCPMO45DuplexWindowConfig:
             raise ValueError("basic_window_low_tokens must be less than basic_window_high_tokens")
         return config
 
-    def as_dict(self) -> dict[str, int | str]:
+    def as_dict(self) -> dict[str, int | str | bool]:
         return {
+            **({"basic_dual_span": True} if self.basic_dual_span else {}),
             "sliding_window_mode": self.sliding_window_mode,
             "basic_window_high_tokens": self.basic_window_high_tokens,
             "basic_window_low_tokens": self.basic_window_low_tokens,
