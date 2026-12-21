@@ -193,9 +193,9 @@ H100 baselines in that file, which are the nightly matrix below.
 - Key flags: `conditioning_device` under stage 0 `additional_config`
   places the reference encoders: on the stages' GPU (`cuda:0`) in every CUDA
   profile, and on the CPU on NPU, XPU and MUSA through each profile's
-  `platforms:` block; the flow
-  decoder runs under BF16 autocast with FP32 weights and FP32 HiFT, which
-  is `ChatterboxConfig`'s default `flow_dtype`, and
+  `platforms:` block; the flow decoder defaults to `flow_dtype: bfloat16` with
+  FP32 weights and FP32 HiFT (on NVIDIA CUDA, the flow runs on a BF16 copy of
+  its weights, while other backends use BF16 autocast), and
   `hf_overrides: {flow_dtype: float32}` on stage 1 restores the FP32 flow.
 - Known limitations: cloned voices add the reference encoding to median
   first audio (Turbo 0.20 s at one client and 0.42 s at 64, Original 0.19 s
