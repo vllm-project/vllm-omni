@@ -31,7 +31,6 @@ from vllm_omni.transformers_utils.configs.chatterbox import ChatterboxConfig
 CONTROLS = frozenset({"exaggeration", "cfg_weight"})
 
 
-@register_tts_adapter
 class ChatterboxAdapter(ARTTSAdapter):
     """Build the same conditioned prompts used by offline inference."""
 
@@ -230,5 +229,12 @@ class ChatterboxAdapter(ARTTSAdapter):
         return self.config.token_rate
 
 
+@register_tts_adapter
 class ChatterboxOriginalAdapter(ChatterboxAdapter):
     """English Original with its released tokenizer and per-request CFG controls."""
+
+    name = "chatterbox_original"
+    stage_keys = frozenset({"chatterbox_original_t3"})
+    variant = "original"
+    sequences_per_request = 2
+    controls = CONTROLS
