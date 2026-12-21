@@ -189,11 +189,42 @@ vllm serve openbmb/MiniCPM-o-4_5 --omni \
   --port 8091
 ```
 
-All encoder modes use `minicpmo_4_5.yaml`. By default, the Thinker runs
-both encoders in process. On a single-rank CUDA Thinker, the setting is
-`duplex_encoder_instance` under Stage 0's `hf_overrides_defaults` in
-`platforms.cuda.stages`. To change only this deployment, append one of the
-following options to the command above.
+All modes use the standard `minicpmo_4_5.yaml`. The default runs both
+encoders inside the Thinker.
+
+### Run MiniCPM-o E and PD on one GPU
+
+To give the audio and vision encoder its own vLLM scheduler on the Thinker's
+GPU, set `duplex_encoder_config` in Stage 0's `additional_config`. This single
+command starts and stops both engines along with Talker and Code2Wav.
+
+```bash
+CUDA_VISIBLE_DEVICES=0 vllm serve openbmb/MiniCPM-o-4_5 --omni --trust-remote-code \
+  --deploy-config vllm_omni/deploy/minicpmo_4_5.yaml --port 8091 \
+  --stage-overrides '{"0":{"additional_config":{"duplex_encoder_config":{"max_num_seqs":8,"max_num_batched_tokens":8192,"gpu_memory_utilization":0.15}}}}'
+```
+
+Use `"duplex_encoder_config": {}` for the encoder defaults. Omit the key
+to return to integrated encoding.
+
+| Encoder option | Default | Effect |
+| --- | --- | --- |
+| `max_num_seqs` | `16` | Maximum number of encoder requests scheduled together. A request may already contain multiple sessions. |
+| `max_num_batched_tokens` | `16384` | Token budget for an encoder step. A single duplex batch must fit this budget. |
+| `gpu_memory_utilization` | `0.2` | Memory fraction passed to the E engine. Leave headroom for the other stages on the same GPU. |
+| `ec_transfer_config` | `ECExampleConnector` producer | Optional vLLM EC configuration object with role `ec_producer`. The default storage root is `/dev/shm`. |
+
+These settings apply only to E. The default deployment still governs session
+admission and PD scheduling. Both engines use TP1 and the same model,
+revision, dtype and CUDA device. The encoder uses the host-backed EC path
+even on one card. Restart the service to change these settings or recover
+from an encoder process failure. Keep `duplex_encoder_endpoints` and
+`duplex_encoder_instance` unset in this mode.
+
+### Other single-GPU options
+
+For the following options, append one override to the original quick start
+command. Both require a single-rank CUDA Thinker.
 
 To run audio and vision in a child process on the Thinker's GPU, use
 

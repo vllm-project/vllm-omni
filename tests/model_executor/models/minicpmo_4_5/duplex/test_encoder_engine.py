@@ -2,16 +2,22 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 import socket
+import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from threading import RLock, Thread
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock
 
 import pytest
 import torch
 
-from vllm_omni.model_executor.models.minicpmo_4_5.duplex.encoder_client import ExternalEncoderRuntime, _connect
+from vllm_omni.model_executor.models.minicpmo_4_5.duplex.encoder_client import (
+    ExternalEncoderRuntime,
+    _connect,
+    _local_encoder,
+    validate_encoder_config,
+)
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.encoder_engine import (
     MiniCPMODuplexEncoder,
     _EncoderServer,
@@ -35,7 +41,7 @@ from vllm_omni.platforms import current_omni_platform
 pytestmark = [pytest.mark.cpu, pytest.mark.core_model]
 
 
-def _thinker(endpoints, mode="duplex", colocated=False):
+def _thinker(endpoints, mode="duplex", colocated=False, config=None, tp=2):
     vc = SimpleNamespace(
         model_config=SimpleNamespace(
             hf_config=MiniCPMOConfig(duplex_encoder_instance=colocated),
@@ -43,8 +49,8 @@ def _thinker(endpoints, mode="duplex", colocated=False):
             session_mode=mode,
             enforce_eager=False,
         ),
-        parallel_config=SimpleNamespace(tensor_parallel_size=2),
-        additional_config={"duplex_encoder_endpoints": endpoints},
+        parallel_config=SimpleNamespace(tensor_parallel_size=tp),
+        additional_config={"duplex_encoder_endpoints": endpoints, "duplex_encoder_config": config},
     )
     return MiniCPMO45OmniLLMForConditionalGeneration(vllm_config=vc)
 
@@ -69,6 +75,103 @@ def test_external_stage_skips_both_towers_and_checks_placement(monkeypatch):
     monkeypatch.setattr(current_omni_platform, "is_cuda", lambda: False)
     with pytest.raises(ValueError, match="CUDA duplex"):
         _thinker(paths)
+
+
+def test_managed_encoder_placement(monkeypatch):
+    monkeypatch.setattr(current_omni_platform, "is_cuda", lambda: True)
+    monkeypatch.setattr(MiniCPMO45OmniLLMForConditionalGeneration, "_init_language_model", lambda *args: None)
+    for config in ({}, {"max_num_seqs": 4}):
+        model = _thinker(None, config=config, tp=1)
+        assert model.uses_encoder_engine and model.uses_encoder_worker
+        assert model.encoder_config == config and not model.encoder_endpoints
+        assert model.vpm is model.apm is None
+    with pytest.raises(ValueError, match="single-rank"):
+        _thinker(None, config={})
+    with pytest.raises(ValueError, match="without duplex_encoder_endpoints"):
+        _thinker(["/run/e"], config={}, tp=1)
+    with pytest.raises(ValueError, match="either"):
+        _thinker(None, config={}, tp=1, colocated="stream")
+    with pytest.raises(ValueError, match="CUDA duplex"):
+        _thinker(None, config={}, tp=1, mode="turn")
+
+
+@pytest.mark.parametrize(
+    "config",
+    [
+        [],
+        {"model": "other"},
+        {"device": 0},
+        {"max_num_seqs": True},
+        {"max_num_seqs": 0},
+        {"max_num_batched_tokens": 1.5},
+        {"gpu_memory_utilization": 1.1},
+        {"gpu_memory_utilization": 0},
+        {"ec_transfer_config": "bad"},
+    ],
+)
+def test_invalid_managed_encoder_options(config):
+    with pytest.raises(ValueError, match="duplex_encoder_config"):
+        validate_encoder_config(config)
+
+
+@pytest.mark.parametrize("status", ["ready", "mismatch", "startup_error", "stalled_exit"])
+def test_managed_encoder_command_and_cleanup(monkeypatch, status):
+    from vllm_omni.model_executor.models.minicpmo_4_5.duplex import encoder_engine
+
+    mc = SimpleNamespace(model="mini", revision="rev", dtype=torch.bfloat16, trust_remote_code=True)
+    config = dict(
+        max_num_seqs=8,
+        max_num_batched_tokens=8192,
+        gpu_memory_utilization=0.15,
+        ec_transfer_config={"ec_connector": "ECExampleConnector", "ec_role": "ec_producer"},
+    )
+    platform = SimpleNamespace(current_device=lambda: 1, device_control_env_var="CUDA_VISIBLE_DEVICES")
+    monkeypatch.setattr("vllm.platforms.current_platform", platform)
+    monkeypatch.setattr("vllm.utils.platform_utils.cuda_get_device_properties", lambda *a, **k: ("owner",))
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "7,3")
+    process = Mock(pid=1234)
+    if status == "stalled_exit":
+        process.wait.side_effect = subprocess.TimeoutExpired("encoder", 10)
+
+    def launch(command, *, pass_fds, env):
+        assert env["CUDA_VISIBLE_DEVICES"] == "3"
+        assert command[1:3] == ["-m", encoder_engine.__name__]
+        monkeypatch.setattr("sys.argv", command[2:])
+        args = encoder_engine._parse_args()
+        assert args.model == "mini" and args.revision == "rev" and args.dtype == "bfloat16"
+        assert args.trust_remote_code and (args.control_fd,) == pass_fds
+        assert {k: getattr(args, k) for k in config} == config
+        with socket.fromfd(args.control_fd, socket.AF_UNIX, socket.SOCK_STREAM) as child:
+            if status != "startup_error":
+                _send(child, ("/run/e", "other" if status == "mismatch" else "owner"))
+        result = MagicMock()
+        result.__enter__.return_value = process
+        return result
+
+    monkeypatch.setattr(subprocess, "Popen", launch)
+    if status in ("mismatch", "startup_error"):
+        with pytest.raises(RuntimeError, match="share a GPU|before startup"), _local_encoder(mc, config):
+            pytest.fail("unexpected startup")
+    else:
+        with _local_encoder(mc, config) as path:
+            assert path == "/run/e"
+            process.wait.assert_not_called()
+    process.wait.assert_called_once()
+    assert process.kill.called == (status == "stalled_exit")
+
+
+def test_owner_eof_stops_encoder_before_another_batch(tmp_path):
+    engine = Mock()
+    engine.vllm_config.scheduler_config.max_num_seqs = 4
+    mc = SimpleNamespace(model="mini", revision=None, dtype=torch.float32)
+    engine.vllm_config.model_config = mc
+    with _EncoderServer(tmp_path / "e", tmp_path, engine) as server:
+        owner, child = socket.socketpair()
+        with child:
+            owner.close()
+            server._watch_owner(child)
+            server.run()
+        engine.step.assert_not_called()
 
 
 def test_scheduler_matches_ec_results_by_id_and_handles_a_failed_batch():

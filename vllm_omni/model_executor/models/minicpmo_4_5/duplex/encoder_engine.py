@@ -9,10 +9,12 @@ import json
 import queue
 import shutil
 import signal
+import socket
 import socketserver
 import tempfile
 import threading
 from concurrent.futures import Future
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 from pathlib import Path
 from uuid import uuid4
@@ -190,7 +192,9 @@ def _step(engine: EngineCore, model: MiniCPMODuplexEncoder, batch: list[_Work]) 
 def _parse_args():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", required=True)
-    parser.add_argument("--socket-path", type=Path, required=True)
+    address = parser.add_mutually_exclusive_group(required=True)
+    address.add_argument("--socket-path", type=Path)
+    address.add_argument("--control-fd", type=int, help=argparse.SUPPRESS)
     parser.add_argument("--revision")
     parser.add_argument("--trust-remote-code", action="store_true")
     parser.add_argument("--dtype", default="auto")
@@ -244,7 +248,7 @@ class _EncoderServer(socketserver.ThreadingUnixStreamServer):
     daemon_threads = True
 
     def __init__(self, path: Path, directory: Path, engine: EngineCore):
-        self.inbox: queue.Queue[_Work] = queue.Queue()
+        self.inbox: queue.Queue[_Work | None] = queue.Queue()
         self.directory = directory
         self.engine = engine
         self.model = engine.model_executor.driver_worker.worker.get_model()
@@ -252,19 +256,35 @@ class _EncoderServer(socketserver.ThreadingUnixStreamServer):
         self.info = (mc.model, mc.revision, str(mc.dtype), str(directory), self.model.runtime.batches_audio_encoder())
         super().__init__(str(path), _Connection)
 
-    def run(self) -> None:
+    def _watch_owner(self, owner: socket.socket) -> None:
+        try:
+            owner.recv(1)
+        finally:
+            self.inbox.put(None)
+
+    def run(self, owner: socket.socket | None = None) -> None:
+        if owner is not None:
+            from vllm.platforms import current_platform
+            from vllm.utils.platform_utils import cuda_get_device_properties
+
+            gpu = cuda_get_device_properties(current_platform.current_device(), ("uuid",), init_cuda=True)[0]
+            _send(owner, (self.server_address, str(gpu)))
+            threading.Thread(target=self._watch_owner, args=(owner,), daemon=True).start()
         thread = threading.Thread(target=self.serve_forever, daemon=True)
         thread.start()
         logger.info("MiniCPM-o encoder engine ready at %s", self.server_address)
         limit = self.engine.vllm_config.scheduler_config.max_num_seqs
         try:
-            while True:
-                batch = [self.inbox.get()]
+            while (first := self.inbox.get()) is not None:
+                batch = [first]
                 while len(batch) < limit:
                     try:
-                        batch.append(self.inbox.get_nowait())
+                        work = self.inbox.get_nowait()
                     except queue.Empty:
                         break
+                    if work is None:
+                        return
+                    batch.append(work)
                 _step(self.engine, self.model, batch)
         finally:
             self.shutdown()
@@ -273,8 +293,6 @@ class _EncoderServer(socketserver.ThreadingUnixStreamServer):
 
 def main() -> None:
     args = _parse_args()
-    path = args.socket_path.absolute()
-    _check_socket_directory(path)
     transfer = ECTransferConfig(
         **(
             args.ec_transfer_config
@@ -285,14 +303,22 @@ def main() -> None:
     if not transfer.is_encode_only or transfer.ec_connector != "ECExampleConnector":
         raise ValueError("MiniCPM-o requires an ECExampleConnector ec_producer")
     root = transfer.ec_connector_extra_config.get("shared_storage_path", "/dev/shm")
-    with tempfile.TemporaryDirectory(prefix="minicpmo-ec-", dir=root) as directory:
+    with ExitStack() as resources:
+        directory = resources.enter_context(tempfile.TemporaryDirectory(prefix="minicpmo-ec-", dir=root))
+        owner = None
+        if args.control_fd is not None:
+            owner = resources.enter_context(socket.socket(fileno=args.control_fd))
+            path = Path(directory).absolute() / "encoder.sock"
+        else:
+            path = args.socket_path.absolute()
+        _check_socket_directory(path)
         transfer.ec_connector_extra_config["shared_storage_path"] = directory
         engine = _create_engine(args, transfer)
         try:
             with _EncoderServer(path, Path(directory), engine) as server:
                 signal.signal(signal.SIGTERM, signal.default_int_handler)
                 try:
-                    server.run()
+                    server.run(owner)
                 except KeyboardInterrupt:
                     pass
                 finally:

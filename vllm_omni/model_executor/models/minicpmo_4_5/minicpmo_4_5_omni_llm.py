@@ -3382,7 +3382,17 @@ class MiniCPMO45OmniLLMForConditionalGeneration(
         config: MiniCPMOConfig = model_config.hf_config
         multimodal_config = model_config.multimodal_config
 
-        endpoints = (vllm_config.additional_config or {}).get("duplex_encoder_endpoints")
+        options = vllm_config.additional_config or {}
+        endpoints = options.get("duplex_encoder_endpoints")
+        self.encoder_config = options.get("duplex_encoder_config")
+        if self.encoder_config is not None:
+            if endpoints is not None or vllm_config.parallel_config.tensor_parallel_size != 1:
+                raise ValueError(
+                    "duplex_encoder_config requires a single-rank Thinker without duplex_encoder_endpoints"
+                )
+            from .duplex.encoder_client import validate_encoder_config
+
+            validate_encoder_config(self.encoder_config)
         if endpoints is not None:
             if (
                 not isinstance(endpoints, list)
@@ -3391,16 +3401,18 @@ class MiniCPMO45OmniLLMForConditionalGeneration(
                 or len(set(endpoints)) != len(endpoints)
             ):
                 raise ValueError("duplex_encoder_endpoints requires distinct absolute Unix socket paths")
+        self.encoder_endpoints = tuple(endpoints or ())
+        self.uses_encoder_engine = self.encoder_config is not None or bool(self.encoder_endpoints)
+        if self.uses_encoder_engine:
             if (
                 encoder_only
                 or getattr(model_config, "session_mode", "turn") != "duplex"
                 or not current_omni_platform.is_cuda()
             ):
-                raise ValueError("duplex_encoder_endpoints requires a CUDA duplex Thinker")
+                raise ValueError("An independent encoder engine requires a CUDA duplex Thinker")
             if getattr(config, "duplex_encoder_instance", False):
-                raise ValueError("Choose either duplex_encoder_endpoints or duplex_encoder_instance")
-        self.encoder_endpoints = tuple(endpoints or ())
-        consumer = bool(self.encoder_endpoints) or (
+                raise ValueError("Choose either an independent encoder engine or duplex_encoder_instance")
+        consumer = self.uses_encoder_engine or (
             getattr(config, "duplex_encoder_instance", False) is True
             and not encoder_only
             and getattr(model_config, "session_mode", "turn") == "duplex"
@@ -3471,7 +3483,6 @@ class MiniCPMO45OmniLLMForConditionalGeneration(
 
         self.llm = None if encoder_only else self._init_language_model(vllm_config, config, prefix)
 
-        options = vllm_config.additional_config or {}
         is_npu = current_omni_platform.is_npu()
         self.rope_row_offsets: torch.Tensor | None
         if is_npu and self._use_request_rope(vllm_config, options):

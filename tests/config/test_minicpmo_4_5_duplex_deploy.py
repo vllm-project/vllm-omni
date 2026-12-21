@@ -56,8 +56,16 @@ def _resolve_stages(monkeypatch, platform: str, deploy_name: str = _DEPLOY):
     return config, merge_pipeline_deploy(MINICPMO_4_5_PIPELINE, config)
 
 
-@pytest.mark.parametrize("placement", [False, True, "stream", ["/tmp/encoder/e.sock"]])
-def test_default_duplex_encoder_stage_override(monkeypatch, placement) -> None:
+@pytest.mark.parametrize(
+    "override",
+    [{"hf_overrides": {"duplex_encoder_instance": placement}} for placement in (False, True, "stream")]
+    + [
+        {"additional_config": {"duplex_encoder_endpoints": ["/tmp/encoder/e.sock"]}},
+        {"additional_config": {"duplex_encoder_config": {}}},
+        {"additional_config": {"duplex_encoder_config": {"max_num_seqs": 8, "gpu_memory_utilization": 0.15}}},
+    ],
+)
+def test_default_duplex_encoder_stage_override(monkeypatch, override) -> None:
     from vllm_omni.config.config_factory import StageConfigFactory
     from vllm_omni.config.resolver import resolve_omni_config
 
@@ -65,11 +73,6 @@ def test_default_duplex_encoder_stage_override(monkeypatch, placement) -> None:
     monkeypatch.setattr(StageConfigFactory, "try_infer_model_type", lambda **_: None)
     monkeypatch.setattr(StageConfigFactory, "get_hf_config", lambda **_: None)
     model = "openbmb/MiniCPM-o-4_5"
-    override = (
-        {"additional_config": {"duplex_encoder_endpoints": placement}}
-        if isinstance(placement, list)
-        else {"hf_overrides": {"duplex_encoder_instance": placement}}
-    )
     config = resolve_omni_config(
         model,
         trust_remote_code=False,
@@ -86,10 +89,10 @@ def test_default_duplex_encoder_stage_override(monkeypatch, placement) -> None:
         "duplex_overlap_encoders": True,
         **override.get("hf_overrides", {}),
     }
-    if isinstance(placement, list):
-        assert thinker["additional_config"]["duplex_encoder_endpoints"] == placement
+    for key, expected in override.get("additional_config", {}).items():
+        assert thinker["additional_config"][key] == expected
         for stage in (talker, vocoder):
-            assert "duplex_encoder_endpoints" not in (stage.get("additional_config") or {})
+            assert key not in (stage.get("additional_config") or {})
     assert "duplex_encoder_instance" not in talker["hf_overrides"]
     assert "duplex_encoder_instance" not in (vocoder.get("hf_overrides") or {})
 

@@ -56,8 +56,18 @@ Talker and Code2Wav remain downstream stages.
 
 #### Independent encoder engines
 
-The Stage 0 `additional_config.duplex_encoder_endpoints` list selects one or
-more separately launched encoder engines on the same CUDA host. Each runs
+Stage 0 supports two ways to place a native encoder engine on a CUDA host.
+
+- [Single-GPU deployment](../serving/full_duplex_api.md#run-minicpm-o-e-and-pd-on-one-gpu)
+  sets `additional_config.duplex_encoder_config` to an object. The single-rank
+  Thinker launches one E process on its own GPU, passes the checkpoint and
+  dtype, then verifies the device UUID. E returns its private socket path
+  over a control socket. Closing the control connection stops E and removes
+  its temporary EC directory. An empty object selects the E defaults.
+- `additional_config.duplex_encoder_endpoints` lists one or more separately
+  launched encoder engines. The operator owns their lifetime.
+
+Each encoder runs
 vLLM V1's encoder-only EngineCore, scheduler, MMEncoderModelRunner and
 `ECExampleConnector` producer. The unsharded audio and vision towers live
 only on E. Each E has its own device, memory budget and scheduler limits.

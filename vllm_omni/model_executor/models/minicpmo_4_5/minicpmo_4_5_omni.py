@@ -1040,7 +1040,7 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
         model_path = getattr(getattr(self.vllm_config, "model_config", None), "model", None)
         device = str(self._module_device(self.thinker if self.thinker is not None else self))
         runtime = MiniCPMO45Stage0DuplexRuntime
-        if getattr(self.thinker, "encoder_endpoints", ()):
+        if getattr(self.thinker, "uses_encoder_engine", False) is True:
             from .duplex.encoder_client import ExternalEncoderRuntime
 
             runtime = ExternalEncoderRuntime

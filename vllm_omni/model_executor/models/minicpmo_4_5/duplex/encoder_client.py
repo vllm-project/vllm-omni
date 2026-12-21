@@ -4,9 +4,13 @@
 
 from __future__ import annotations
 
+import json
+import os
 import socket
+import subprocess
+import sys
 import weakref
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from itertools import cycle
 from pathlib import Path
 from threading import Lock
@@ -18,6 +22,73 @@ from .encoder_instance import _RPC_TIMEOUT_S, _Channel, _check_socket_directory,
 from .stage0 import EncoderRequestError
 
 logger = init_logger(__name__)
+
+
+def validate_encoder_config(config) -> None:
+    if not isinstance(config, dict):
+        raise ValueError("duplex_encoder_config must be an object")
+    allowed = {"max_num_seqs", "max_num_batched_tokens", "gpu_memory_utilization", "ec_transfer_config"}
+    if unknown := config.keys() - allowed:
+        raise ValueError(f"Unsupported duplex_encoder_config options: {sorted(unknown)}")
+    for key in ("max_num_seqs", "max_num_batched_tokens"):
+        if key in config and (type(config[key]) is not int or config[key] <= 0):
+            raise ValueError(f"duplex_encoder_config.{key} must be a positive integer")
+    if "gpu_memory_utilization" in config:
+        fraction = config["gpu_memory_utilization"]
+        if type(fraction) not in (int, float) or not 0 < fraction <= 1:
+            raise ValueError("duplex_encoder_config.gpu_memory_utilization must be in (0, 1]")
+    if "ec_transfer_config" in config and not isinstance(config["ec_transfer_config"], dict):
+        raise ValueError("duplex_encoder_config.ec_transfer_config must be an object")
+
+
+@contextmanager
+def _local_encoder(mc, config):
+    """Start a native encoder on the Thinker's GPU and own it for the PD lifetime."""
+    from vllm.platforms import current_platform
+    from vllm.utils.platform_utils import cuda_get_device_properties
+
+    device = current_platform.current_device()
+    gpu = str(cuda_get_device_properties(device, ("uuid",), init_cuda=True)[0])
+    env = os.environ.copy()
+    key = current_platform.device_control_env_var
+    env[key] = env[key].split(",")[device].strip() if env.get(key) else str(device)
+    command = [
+        sys.executable,
+        "-m",
+        f"{__package__}.encoder_engine",
+        "--model",
+        mc.model,
+        "--dtype",
+        str(mc.dtype).removeprefix("torch."),
+    ]
+    if mc.trust_remote_code:
+        command.append("--trust-remote-code")
+    if mc.revision:
+        command.extend(["--revision", mc.revision])
+    for name, value in config.items():
+        command.append(f"--{name.replace('_', '-')}={json.dumps(value)}")
+    owner, child = socket.socketpair()
+    with owner, child:
+        fd = child.fileno()
+        command.extend(["--control-fd", str(fd)])
+        with subprocess.Popen(command, pass_fds=(fd,), env=env) as process:
+            child.close()
+            try:
+                owner.settimeout(_RPC_TIMEOUT_S)
+                try:
+                    path, encoder_gpu = _receive(owner)
+                except EOFError as exc:
+                    raise RuntimeError("MiniCPM-o encoder exited before startup, check its logs") from exc
+                if encoder_gpu != gpu:
+                    raise RuntimeError(f"Encoder and PD must share a GPU: {encoder_gpu} vs {gpu}")
+                logger.info("MiniCPM-o colocated encoder pid=%d GPU=%s options=%s", process.pid, gpu, sorted(config))
+                yield path
+            finally:
+                owner.close()
+                try:
+                    process.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    process.kill()
 
 
 def _connect(path: str, mc, resources: ExitStack) -> tuple[_Channel, bool]:
@@ -102,7 +173,12 @@ class ExternalEncoderRuntime(_EncoderRPC):
             error = None
             try:
                 if self._tp is None or self._tp.is_first_rank:
-                    for path in self.thinker.encoder_endpoints:
+                    endpoints = self.thinker.encoder_endpoints
+                    if not endpoints:
+                        endpoints = (
+                            resources.enter_context(_local_encoder(vc.model_config, self.thinker.encoder_config)),
+                        )
+                    for path in endpoints:
                         channel = _Endpoint(path, vc.model_config)
                         resources.callback(channel.close)
                         self._main_channels.append(channel)
