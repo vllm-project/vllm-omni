@@ -28,7 +28,7 @@ geometry contract (``head_dim == 128``, ``rotary_dim == 96``). Ascend
 composes its RMSNorm and rotary fused primitives on the MiniMax-H3 geometry;
 unsupported inputs use the eager reference. The packed MiniMax-H3 entry point
 ``fused_qkv_split_norm_rope`` uses MindIE-SD's Eagle operator when available
-on Ascend.
+on Ascend except on A3, which uses the split Q/K path.
 
 ``cuda_rms_norm=True`` (single-stream and joint ops) reproduces the vLLM CUDA
 RMSNorm reduction order and keeps the rotation free of FMA contraction, so for
@@ -39,6 +39,8 @@ per-stream fused path) keep the default.
 """
 
 from __future__ import annotations
+
+from functools import cache
 
 import torch
 import torch.nn.functional as F
@@ -1453,6 +1455,11 @@ def fused_qk_norm_rope(
     )
 
 
+@cache
+def _is_a3(device_index: int) -> bool:
+    return torch.npu.get_device_name(device_index).lower().startswith(("ascend910_93", "ascend910c"))
+
+
 def supports_eagle_head_partitions() -> bool:
     """Probe the optional MindIE-SD keyword once during model setup."""
     from inspect import signature
@@ -1483,10 +1490,7 @@ def fused_qkv_split_norm_rope(
     """Split QKV and apply Q/K norm and RoPE. The fallback also returns its raw Q/K views."""
     packed = qkv.unflatten(-1, (-1, head_dim))
     head_counts = [num_heads, num_kv_heads, num_kv_heads]
-    if current_omni_platform.is_npu() and not (
-        qkv.device.type == "npu"
-        and torch.npu.get_device_name(qkv.device).lower().startswith(("ascend910_93", "ascend910c"))
-    ):
+    if current_omni_platform.is_npu() and not (qkv.device.type == "npu" and _is_a3(qkv.device.index)):
         try:
             from mindiesd.fused_ops import eagle_split_norm_rope_concat
         except ImportError:
