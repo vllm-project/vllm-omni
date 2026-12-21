@@ -151,14 +151,15 @@ def _coerce_async_output_job(item: Any) -> _AsyncOutputJob:
     return _AsyncOutputJob(output=output, async_output_id=async_output_id, gpu_event=gpu_event)
 
 
-def _cleanup_after_execution_error(exc: Exception) -> None:
+def _cleanup_after_execution_error(exc: Exception, *, clear_device_cache: bool = True) -> None:
     """Release device tensors retained by a failed execution traceback."""
     exc.__traceback__ = None
     try:
         gc.collect()
-        empty_cache = current_omni_platform.empty_cache
-        if callable(empty_cache):
-            empty_cache()
+        if clear_device_cache:
+            empty_cache = current_omni_platform.empty_cache
+            if callable(empty_cache):
+                empty_cache()
     except Exception:
         logger.warning("Failed to release device memory after an execution error", exc_info=True)
 
@@ -910,7 +911,7 @@ class DiffusionWorker:
             self.od_config,
             role="consumer",
             rank=self.rank,
-            device_index=current_omni_platform.current_device(),
+            device_index=0 if self.device.type == "cpu" else current_omni_platform.current_device(),
             detach=detach_shared_model,
         )
 
@@ -1938,17 +1939,23 @@ class CustomPipelineWorkerExtension:
 
         # Clean up old pipeline
         model_runner = cast(DiffusionModelRunner, worker.model_runner)
+        is_cpu = (
+            getattr(getattr(worker, "device", None), "type", None) == "cpu"
+            or getattr(worker.od_config, "execution_device", None) == "cpu"
+        )
         if is_unified(worker.od_config):
             if worker.lora_manager is not None:
                 worker.lora_manager.close()
                 worker.lora_manager = None
             model_runner.close_weight_stack()
             gc.collect()
-            current_omni_platform.empty_cache()
+            if not is_cpu:
+                current_omni_platform.empty_cache()
         elif model_runner.pipeline is not None:
             del model_runner.pipeline
             gc.collect()
-            torch.accelerator.empty_cache()
+            if not is_cpu:
+                torch.accelerator.empty_cache()
 
         # Get custom pipeline class name
         custom_pipeline_name = custom_pipeline_args["pipeline_class"]
@@ -2205,7 +2212,9 @@ class WorkerProc:
                 raise RuntimeError("request chunk emit requires the async output queue")
             async_output_id = WorkerProc._generate_async_output_id()
             output.async_output_id = async_output_id
-            gpu_event = current_omni_platform.record_device_event()
+            gpu_event = (
+                None if getattr(self, "execution_device", None) == "cpu" else current_omni_platform.record_device_event()
+            )
             with self._async_output_done:
                 self._async_output_pending += 1
                 self._chunk_output_pending = getattr(self, "_chunk_output_pending", 0) + 1
@@ -2393,7 +2402,7 @@ class WorkerProc:
             )
             if not collect_rank_status:
                 raise
-            _cleanup_after_execution_error(e)
+            _cleanup_after_execution_error(e, clear_device_cache=getattr(self, "execution_device", None) != "cpu")
 
         if isinstance(result, bool):
             status["bool_result"] = result
@@ -2476,7 +2485,9 @@ class WorkerProc:
                 except Exception as e:
                     logger.error(f"Error processing RPC: {e}", exc_info=True)
                     error = str(e)
-                    _cleanup_after_execution_error(e)
+                    _cleanup_after_execution_error(
+                        e, clear_device_cache=getattr(self, "execution_device", None) != "cpu"
+                    )
                     # Apply the same reply gate as the success path so
                     # non-output ranks don't enqueue stale error replies
                     # that compete with the expected responder's message.
@@ -2542,7 +2553,9 @@ class WorkerProc:
                         exc_info=True,
                     )
                     output = DiffusionOutput.from_exception(e)
-                    _cleanup_after_execution_error(e)
+                    _cleanup_after_execution_error(
+                        e, clear_device_cache=getattr(self, "execution_device", None) != "cpu"
+                    )
 
                 try:
                     self._return_result(output)

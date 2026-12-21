@@ -129,6 +129,20 @@ def test_cleanup_after_execution_error_tolerates_missing_device_cache(monkeypatc
     gc_collect.assert_called_once_with()
 
 
+def test_cleanup_after_execution_error_skips_device_cache_when_disabled(monkeypatch):
+    original = RuntimeError("CPU execution failed")
+    gc_collect = Mock()
+    mock_platform = Mock()
+    monkeypatch.setattr(diffusion_worker_module.gc, "collect", gc_collect)
+    monkeypatch.setattr(diffusion_worker_module, "current_omni_platform", mock_platform)
+
+    diffusion_worker_module._cleanup_after_execution_error(original, clear_device_cache=False)
+
+    assert original.__traceback__ is None
+    gc_collect.assert_called_once_with()
+    mock_platform.empty_cache.assert_not_called()
+
+
 def test_busy_loop_preserves_order_when_overflow_payload_is_delayed(monkeypatch):
     """A consumed overflow marker must not be abandoned on a socket timeout."""
     writer = MessageQueue(

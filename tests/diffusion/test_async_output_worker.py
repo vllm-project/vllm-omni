@@ -171,6 +171,22 @@ class TestReturnResultAsyncPath:
         assert queued_output is output
         assert event is None
 
+    def test_cpu_emit_chunk_does_not_record_device_event(self, mocker):
+        proc = _make_worker_proc(step_execution=False)
+        proc.execution_device = "cpu"
+        mock_platform = mocker.patch(
+            "vllm_omni.diffusion.worker.diffusion_worker.current_omni_platform"
+        )
+
+        emit_chunk = proc._make_emit_chunk("req-cpu")
+        output = DiffusionOutput(output=torch.ones(1), finished=False, chunk_index=0)
+        emit_chunk(output)
+
+        mock_platform.record_device_event.assert_not_called()
+        job = proc._async_output_queue.get_nowait()
+        assert job.output is output
+        assert job.gpu_event is None
+
     def test_batch_runner_output_triggers_async_path(self, mocker):
         """BatchRunnerOutput in request-mode should also go through async path."""
         proc = _make_worker_proc(step_execution=False)

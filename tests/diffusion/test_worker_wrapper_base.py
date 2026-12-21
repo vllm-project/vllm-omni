@@ -772,6 +772,33 @@ class TestCustomPipelineWorkerExtension:
         # Verify re_init_pipeline was called with custom_pipeline_args
         mock_worker_instance.re_init_pipeline.assert_called_once_with(custom_args)
 
+    def test_re_init_pipeline_cpu_skips_accelerator_empty_cache(self, mocker: MockerFixture, mock_od_config):
+        mock_gc_collect = mocker.patch("gc.collect")
+        mock_empty_cache = mocker.patch("torch.accelerator.empty_cache")
+        mocker.patch.object(DiffusionWorker, "__init__", return_value=None)
+
+        wrapper = WorkerWrapperBase(
+            gpu_id=0,
+            od_config=mock_od_config,
+            base_worker_class=DiffusionWorker,
+            worker_extension_cls=CustomPipelineWorkerExtension,
+        )
+        wrapper.worker.od_config = mock_od_config
+        wrapper.worker.device = torch.device("cpu")
+        wrapper.worker.model_runner = mocker.Mock(pipeline=mocker.Mock())
+        wrapper.worker._weight_update_active = False
+        wrapper.worker.weight_transfer_engine = None
+        wrapper.worker.vllm_config = None
+        wrapper.worker.init_lora_manager = mocker.Mock()
+        wrapper.worker.load_model = mocker.Mock()
+
+        wrapper.worker.re_init_pipeline(
+            {"pipeline_class": "tests.diffusion.test_worker_wrapper_base.MockCustomPipeline"}
+        )
+
+        mock_gc_collect.assert_called_once()
+        mock_empty_cache.assert_not_called()
+
     @pytest.mark.parametrize("cleanup_fails", [False, True])
     def test_custom_pipeline_initialization_failure_cleans_worker(
         self, mocker: MockerFixture, mock_od_config, cleanup_fails
