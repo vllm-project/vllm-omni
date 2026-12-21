@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use omni_wire_schema::legacy_json::{self, ReplicaList};
-use omni_wire_schema::replay::snapshot_digest;
+use omni_wire_schema::snapshot_digest;
 
 pub const DEFAULT_MAX_AGE: Duration = Duration::from_secs(15);
 

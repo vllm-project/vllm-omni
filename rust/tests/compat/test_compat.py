@@ -485,7 +485,9 @@ class CompareModeTests(unittest.TestCase):
 @unittest.skipUnless(os.environ.get("OMNI_COMPAT_RUST") == "1", "set OMNI_COMPAT_RUST=1 to run cargo checks")
 class RustTests(unittest.TestCase):
     CODEC = os.environ.get("OMNI_COMPAT_CODEC_CMD", "cargo run -q -p omni-wire-schema --example codec")
-    REPLAY = os.environ.get("OMNI_COMPAT_REPLAY_CMD", "cargo run -q -p omni-orchestrator --bin omni-replay --")
+    REPLAY = os.environ.get(
+        "OMNI_COMPAT_REPLAY_CMD", "cargo run -q -p omni-orchestrator --features replay --bin omni-replay --"
+    )
 
     def run_replay(self, path: Path) -> subprocess.CompletedProcess:
         return subprocess.run([*shlex.split(self.REPLAY), str(path)], cwd=ROOT, capture_output=True, timeout=600)

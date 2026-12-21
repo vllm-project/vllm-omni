@@ -9,6 +9,13 @@ if [[ "${1:-}" == --offline ]]; then export CARGO_NET_OFFLINE=true; fi
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target}"
 cargo fmt --all -- --check
 cargo clippy --locked --workspace --all-features --all-targets -- -D warnings
+# The shadow tool enables replay transitively in workspace builds.
+cargo test --locked -p omni-orchestrator --no-default-features --test native_runtime
+core=$(cargo tree --locked --edges normal --prefix none -p omni-orchestrator --no-default-features)
+if grep -E '^(omni-wire-schema|serde|serde_json) ' <<<"$core"; then
+    echo "Replay dependency reached the default orchestrator" >&2
+    exit 1
+fi
 cargo test --locked --workspace --all-features
 cargo check --locked -p omni-coordinator --no-default-features
 tree=$(cargo tree --locked --edges normal --prefix none -p omni-orchestrator -p omni-wire-schema -p omni-shadow)

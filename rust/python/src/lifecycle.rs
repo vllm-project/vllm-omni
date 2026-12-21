@@ -340,10 +340,10 @@ impl DispatchFailurePlan {
     /// Python ``logging`` level number, or ``None`` when nothing is logged.
     #[getter]
     fn log_level(&self) -> Option<i32> {
-        self.plan
-            .log
-            .as_ref()
-            .map(|(level, _)| level.python_level())
+        self.plan.log.as_ref().map(|(level, _)| match level {
+            lifecycle::LogLevel::Warning => 30,
+            lifecycle::LogLevel::Error => 40,
+        })
     }
 
     #[getter]

@@ -116,11 +116,9 @@ pub trait RequestPort {
     fn log(&mut self, record: LogRecord) -> Result<(), Self::Error>;
     /// Native abort cleanup still holds at least one request ID.
     ///
-    /// The deferral methods default to a port without abort cleanup, whose
-    /// messages are never set aside.
-    fn abort_pending(&mut self) -> Result<bool, Self::Error> {
-        Ok(false)
-    }
+    /// Explicitly return false only for synchronous cleanup. Ports that can
+    /// overlap cleanup and admission must implement the deferral hooks below.
+    fn abort_pending(&mut self) -> Result<bool, Self::Error>;
     /// The request IDs the current message admits or addresses.
     fn request_ids(&mut self) -> Result<Vec<String>, Self::Error> {
         Ok(Vec::new())
@@ -1014,6 +1012,9 @@ mod tests {
         struct Strict(MessageClass, bool);
         impl RequestPort for Strict {
             type Error = &'static str;
+            fn abort_pending(&mut self) -> Result<bool, Self::Error> {
+                Err("single dispatch must not poll aborts")
+            }
             fn message_class(&mut self) -> Result<MessageClass, Self::Error> {
                 Ok(self.0)
             }

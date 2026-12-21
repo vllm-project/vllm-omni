@@ -8,8 +8,8 @@ use omni_wire_schema::legacy_json;
 use omni_wire_schema::replay::TraceV1;
 use serde_json::Value;
 
-use crate::core::{Action, Event, Orchestrator, Stage, TerminalStatus};
-use crate::routing::{ClusterView, ReplicaView};
+pub use crate::core::{Action, Event, Orchestrator, Phase, Stage, TerminalStatus, UnknownStage};
+pub use crate::routing::{AttachmentError, ClusterView, ReplicaView};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Report {
@@ -54,7 +54,7 @@ pub enum ReplayError {
     #[error("invalid trace: {0}")]
     Trace(String),
     #[error("invalid trace: cursor for {0}")]
-    Cursor(crate::core::UnknownStage),
+    Cursor(UnknownStage),
     #[error("invalid step {step}: {reason}")]
     Step { step: usize, reason: String },
     #[error("discrepancy at {0}")]
@@ -99,7 +99,9 @@ fn replay_validated(trace: &TraceV1) -> Result<Report, ReplayError> {
             .attached
             .iter()
             .map(|a| (a.stage_id, a.input_addr.clone(), a.replica_id));
-        let view = ClusterView::new(replicas.clone(), attached);
+        let view = ClusterView::new(attached)
+            .map_err(|e| invalid(e.to_string()))?
+            .with_replicas(replicas.clone());
         let event: Event = serde_json::from_value(step.event.clone())
             .map_err(|e| invalid(format!("bad event {}: {e}", step.event)))?;
 

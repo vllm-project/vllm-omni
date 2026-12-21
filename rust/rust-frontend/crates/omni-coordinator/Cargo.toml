@@ -9,7 +9,7 @@ default = []
 client = ["dep:zeromq", "dep:tokio", "dep:futures-util"]
 
 [dependencies]
-omni-wire-schema.workspace = true
+omni-wire-schema = { workspace = true, features = ["snapshot-digest"] }
 zeromq = { version = "0.7", default-features = false, features = ["tokio-runtime", "tcp-transport"], optional = true }
 tokio = { version = "1", features = ["rt", "macros", "time"], optional = true }
 futures-util = { version = "0.3", default-features = false, features = ["std"], optional = true }

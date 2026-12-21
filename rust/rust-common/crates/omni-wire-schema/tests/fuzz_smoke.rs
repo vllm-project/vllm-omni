@@ -1,10 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
-use omni_wire_schema::{
-    legacy_json,
-    replay::{snapshot_digest, TraceV1},
-};
+use omni_wire_schema::{legacy_json, replay::TraceV1, snapshot_digest};
 
 const FRAME: &str = r#"{"replicas": [{"input_addr": "tcp://a:1", "output_addr": "tcp://a:2", "stage_id": 0, "status": "up", "queue_length": 1, "last_heartbeat": 1.5, "registered_at": 1.0}], "timestamp": 2.0}"#;
 

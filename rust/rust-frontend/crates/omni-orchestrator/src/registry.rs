@@ -6,8 +6,10 @@
 //! Entries keep insertion order, as the Python `request_states` dict did. Each
 //! registration gets a generation that is never reused, so a callback holding
 //! `(request_id, generation)` can tell its request from a later one under the
-//! same id. Duplex ownership (session, fence epoch, control plane) is held per
-//! entry and may be rebound while the generation stays fixed.
+//! same id. Duplex ownership (session, fence epoch and turn, control plane) is
+//! held per entry and may be rebound while the generation stays fixed, so an
+//! operation spanning an await captures a [`Submission`] that also binds the
+//! fence it was issued under.
 
 use indexmap::IndexMap;
 
@@ -16,7 +18,46 @@ use indexmap::IndexMap;
 pub struct Owner {
     pub session_id: Option<String>,
     pub epoch: Option<i64>,
+    pub turn_id: Option<i64>,
     pub control_plane: bool,
+}
+
+/// Registration and duplex fence observed when an operation was issued.
+///
+/// Admitted only while the id still has that generation and fence, or is
+/// still unregistered if it was then. Control-plane status is not part of the
+/// fence and may change under rebind.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Submission {
+    request_id: String,
+    generation: Option<u64>,
+    session_id: Option<String>,
+    epoch: Option<i64>,
+    turn_id: Option<i64>,
+}
+
+impl Submission {
+    pub fn request_id(&self) -> &str {
+        &self.request_id
+    }
+
+    pub fn generation(&self) -> Option<u64> {
+        self.generation
+    }
+
+    fn admits<P>(&self, entry: Option<&Entry<P>>) -> bool {
+        match (self.generation, entry) {
+            (None, None) => true,
+            (Some(generation), Some(entry)) => {
+                let owner = &entry.owner;
+                entry.generation == generation
+                    && owner.session_id == self.session_id
+                    && owner.epoch == self.epoch
+                    && owner.turn_id == self.turn_id
+            }
+            _ => false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -113,6 +154,40 @@ impl<P> Registry<P> {
         self.generation(request_id) == Some(generation)
     }
 
+    /// Captures the live registration and fence of `request_id`, or its absence.
+    pub fn submission(&self, request_id: &str) -> Submission {
+        let entry = self.entries.get(request_id);
+        let owner = entry.map(|entry| entry.owner.clone()).unwrap_or_default();
+        Submission {
+            request_id: request_id.to_owned(),
+            generation: entry.map(|entry| entry.generation),
+            session_id: owner.session_id,
+            epoch: owner.epoch,
+            turn_id: owner.turn_id,
+        }
+    }
+
+    /// Whether `submission` still names the live registration and fence.
+    pub fn admits(&self, submission: &Submission) -> bool {
+        submission.admits(self.entries.get(&submission.request_id))
+    }
+
+    /// Borrow a current payload without exposing mutable registration metadata.
+    /// The host supplies whether abort cleanup still owns the submission.
+    pub fn current_mut(
+        &mut self,
+        submission: &Submission,
+        aborting: bool,
+    ) -> Option<(&Owner, &mut P)> {
+        if aborting {
+            return None;
+        }
+        let entry = self.entries.get_mut(&submission.request_id)?;
+        submission
+            .admits(Some(entry))
+            .then_some((&entry.owner, &mut entry.payload))
+    }
+
     /// Removes a request whatever its generation, keeping the others in order.
     pub fn remove(&mut self, request_id: &str) -> Option<Entry<P>> {
         self.entries.shift_remove(request_id)
@@ -152,6 +227,7 @@ mod tests {
         Owner {
             session_id: Some(session.to_owned()),
             epoch: Some(epoch),
+            turn_id: Some(0),
             control_plane,
         }
     }
@@ -254,5 +330,51 @@ mod tests {
         registry.remove("atd");
         assert_eq!(registry.session_sidecars("s"), ["late"]);
         assert!(registry.session_sidecars("absent").is_empty());
+    }
+
+    #[test]
+    fn submission_binds_generation_and_fence() {
+        let mut registry = Registry::new();
+        let absent = registry.submission("r");
+        assert!(registry.admits(&absent));
+        assert!(registry.current_mut(&absent, false).is_none());
+
+        registry.insert("r", 0, duplex("s", 1, false));
+        assert!(!registry.admits(&absent));
+        let issued = registry.submission("r");
+        assert!(registry.current_mut(&issued, true).is_none());
+        *registry.current_mut(&issued, false).unwrap().1 += 1;
+
+        registry.rebind("r", duplex("s", 1, true));
+        assert!(registry.admits(&issued), "control plane is not fenced");
+        let next_turn = Owner {
+            turn_id: Some(1),
+            ..duplex("s", 1, false)
+        };
+        let generation = registry.rebind("r", next_turn.clone());
+        assert!(!registry.admits(&issued) && registry.current_mut(&issued, false).is_none());
+        let current = registry.submission("r");
+        assert_eq!((current.generation, current.turn_id), (generation, Some(1)));
+        assert!(registry.admits(&current));
+
+        for owner in [
+            duplex("s", 2, false),
+            duplex("t", 1, false),
+            Owner::default(),
+        ] {
+            registry.rebind("r", owner);
+            assert!(!registry.admits(&current));
+        }
+        registry.rebind("r", next_turn.clone());
+        assert!(registry.admits(&current));
+
+        registry.insert("r", 0, next_turn.clone());
+        assert!(!registry.admits(&current), "replacement");
+        let replaced = registry.submission("r");
+        registry.remove("r");
+        assert!(!registry.admits(&replaced), "abort");
+        registry.insert("r", 0, next_turn);
+        assert!(!registry.admits(&replaced), "reuse after abort");
+        assert_eq!(registry.get("r").unwrap().payload, 0);
     }
 }

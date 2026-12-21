@@ -2,6 +2,23 @@
 
 The [optional runtime adapter](docs/runtime.md) runs the Rust request and output schedulers, coordinator message schemas, or both inside the current Python engine.
 
+## Choosing an API for a Rust host
+
+Use the default `omni-orchestrator` library for live control. The
+[standalone test host](rust-frontend/crates/omni-orchestrator/tests/native_runtime.rs)
+drives the request and output loops with an in-memory stage transport.
+It covers polling, event delivery, cancellation and duplex turn changes.
+A serving frontend still supplies stage clients, payloads, asynchronous I/O
+and session actors. The library does not start a server.
+
+| Need | Entry point |
+| --- | --- |
+| Live request and output scheduling | `requests::RequestLoop` and `outputs::OutputLoop` |
+| Stage routing and request lifetime | `graph::StageGraph`, `lifecycle`, `duplex`, `registry::Registry` |
+| JSON snapshot and coordinator fields | `omni_wire_schema::legacy_json` |
+| Read-only snapshot cache and optional ZMQ subscriber | `omni_coordinator::client`, enable `client` for transport |
+| Compare a fixed two-stage trace | `omni_orchestrator::replay::Orchestrator`, enable `replay` |
+
 ## Replay and shadow validation
 
 This standalone Cargo workspace explores a [control-plane validation proposal](https://github.com/amy-why-3459/vllm-omni-rust-design/issues/1) related to [the Rust architecture RFC](https://github.com/vllm-project/vllm-omni/issues/12344).
@@ -34,7 +51,7 @@ When updating a shared crate, check both manifests with `--locked`.
 With stable Rust and Cargo installed, run from this directory.
 
 ```bash
-cargo run --locked -p omni-orchestrator --bin omni-replay -- \
+cargo run --locked -p omni-orchestrator --features replay --bin omni-replay -- \
     tests/compat/fixtures/routing_round_robin.trace.json
 ```
 

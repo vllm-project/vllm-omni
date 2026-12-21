@@ -68,6 +68,8 @@ fn owner_of(state: &Bound<'_, PyAny>) -> PyResult<Owner> {
     Ok(Owner {
         session_id,
         epoch,
+        // Python checks the complete, opaque fence in SubmissionIdentity.
+        turn_id: None,
         control_plane,
     })
 }

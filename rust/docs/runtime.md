@@ -58,6 +58,26 @@ coerced fields. The stricter offline snapshot validator is still used for
 replay. Neither switch changes the Coordinator's JSON frames or the
 stage clients' EngineCore protocol.
 
+## Rust host responsibilities
+
+Use `Registry::submission` before issuing work. On success or failure,
+`Registry::current_mut` checks the registration, session, epoch and turn
+before lending the payload. Supply the current abort state at that point.
+A turn change can invalidate a callback even if the generation stays fixed.
+A submission captured without an entry can still match an absent entry via
+`admits`, but cannot borrow a payload. Keep snapshots with their original
+registry. Python retains its object and fence checks for the live adapter.
+
+Use `RequestLoop::handler` to manage an input queue. A port with asynchronous
+abort cleanup must report held IDs, store deferred messages and implement
+release and shutdown handling. The single-message `RequestLoop::message`
+dispatches immediately and cannot provide that ordering guarantee.
+
+The subscriber exposes a fresh replica snapshot. A host must also check local
+stage clients before routing. The strict snapshot decoder and the tolerant
+Python field projections have separate input contracts. See the
+[prototype contract](prototype-contract.md) for replay validation.
+
 ## Who commits a forward?
 
 The engine selects its graph, lifecycle and duplex policies at construction.

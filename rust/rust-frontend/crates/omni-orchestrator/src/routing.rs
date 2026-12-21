@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
-use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
+use std::collections::{BTreeMap, BTreeSet};
 
 use omni_wire_schema::legacy_json::{ReplicaInfo, ReplicaStatus};
 
@@ -30,19 +31,59 @@ pub struct ClusterView {
     attached: BTreeMap<u32, BTreeMap<String, u32>>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum AttachmentError {
+    #[error("attachment for unknown stage {0}")]
+    UnknownStage(u32),
+    #[error("attachment for stage {0} has a blank input address")]
+    BlankAddress(u32),
+    #[error("stage {stage} input `{input_addr}` is attached more than once")]
+    DuplicateAddress { stage: u32, input_addr: String },
+    #[error("stage {stage} slot {replica_id} is attached more than once")]
+    DuplicateSlot { stage: u32, replica_id: u32 },
+}
+
 impl ClusterView {
+    /// Builds a view with no replicas from validated attachments; attach the
+    /// snapshot with [`ClusterView::with_replicas`]. Within one stage every
+    /// input address and every slot must be attached at most once.
     pub fn new(
-        replicas: Vec<ReplicaView>,
         attached: impl IntoIterator<Item = (u32, String, u32)>,
-    ) -> Self {
+    ) -> Result<Self, AttachmentError> {
         let mut by_stage: BTreeMap<u32, BTreeMap<String, u32>> = BTreeMap::new();
+        let mut slots = BTreeSet::new();
         for (stage, addr, id) in attached {
-            by_stage.entry(stage).or_default().insert(addr, id);
+            Stage::try_from(stage).map_err(|e| AttachmentError::UnknownStage(e.0))?;
+            if addr.trim().is_empty() {
+                return Err(AttachmentError::BlankAddress(stage));
+            }
+            match by_stage.entry(stage).or_default().entry(addr) {
+                Entry::Occupied(e) => {
+                    return Err(AttachmentError::DuplicateAddress {
+                        stage,
+                        input_addr: e.key().clone(),
+                    })
+                }
+                Entry::Vacant(e) => {
+                    e.insert(id);
+                }
+            }
+            if !slots.insert((stage, id)) {
+                return Err(AttachmentError::DuplicateSlot {
+                    stage,
+                    replica_id: id,
+                });
+            }
         }
-        Self {
-            replicas,
+        Ok(Self {
+            replicas: Vec::new(),
             attached: by_stage,
-        }
+        })
+    }
+
+    pub fn with_replicas(mut self, replicas: Vec<ReplicaView>) -> Self {
+        self.replicas = replicas;
+        self
     }
 
     fn serviceable(&self, stage: Stage) -> Vec<(&str, u32)> {
@@ -188,31 +229,27 @@ mod tests {
     }
 
     fn view() -> ClusterView {
-        ClusterView::new(
-            vec![
-                rep(0, "a", true),
-                rep(0, "b", false),
-                rep(0, "c", true),
-                rep(0, "d", true),
-                rep(1, "x", true),
-            ],
-            [
-                (0, "a".into(), 10),
-                (0, "b".into(), 11),
-                (0, "c".into(), 12),
-                (1, "x".into(), 20),
-                (1, "d".into(), 21),
-            ],
-        )
+        ClusterView::new([
+            (0, "a".into(), 10),
+            (0, "b".into(), 11),
+            (0, "c".into(), 12),
+            (1, "x".into(), 20),
+            (1, "d".into(), 21),
+        ])
+        .unwrap()
+        .with_replicas(vec![
+            rep(0, "a", true),
+            rep(0, "b", false),
+            rep(0, "c", true),
+            rep(0, "d", true),
+            rep(1, "x", true),
+        ])
     }
 
     #[test]
     fn slot_addresses_survive_detach_and_yield_to_reuse() {
         let attach = |members: &[(&str, u32)]| {
-            ClusterView::new(
-                Vec::new(),
-                members.iter().map(|&(a, id)| (1, a.to_string(), id)),
-            )
+            ClusterView::new(members.iter().map(|&(a, id)| (1, a.to_string(), id))).unwrap()
         };
         let mut slots = SlotAddresses::default();
         slots.observe(&attach(&[("x", 0)]));
@@ -299,10 +336,9 @@ mod tests {
     fn stale_binding_dropped_and_reselected() {
         let mut r = Router::default();
         r.route(&view(), Stage::Zero, "r");
-        let v2 = ClusterView::new(
-            vec![rep(0, "a", false), rep(0, "c", true)],
-            [(0, "a".into(), 10), (0, "c".into(), 12)],
-        );
+        let v2 = ClusterView::new([(0, "a".into(), 10), (0, "c".into(), 12)])
+            .unwrap()
+            .with_replicas(vec![rep(0, "a", false), rep(0, "c", true)]);
         let route = r.route(&v2, Stage::Zero, "r");
         assert_eq!(route.selected, Some(("c".into(), 12)));
         assert_eq!(r.binding(Stage::Zero, "r"), Some("c"));

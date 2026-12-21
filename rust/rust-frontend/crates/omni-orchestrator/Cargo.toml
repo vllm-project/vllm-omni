@@ -4,13 +4,25 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 
+[features]
+replay = ["dep:omni-wire-schema", "omni-wire-schema/replay", "dep:serde", "dep:serde_json"]
+
 [dependencies]
 indexmap = "2"
-omni-wire-schema.workspace = true
-serde.workspace = true
-serde_json.workspace = true
+omni-wire-schema = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
 thiserror.workspace = true
 
 [[bin]]
 name = "omni-replay"
 path = "src/bin/omni-replay.rs"
+required-features = ["replay"]
+
+[[test]]
+name = "replay"
+required-features = ["replay"]
+
+[[test]]
+name = "state_machine"
+required-features = ["replay"]

@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
-use omni_orchestrator::replay::Invariants;
-use omni_orchestrator::{
-    Action, ClusterView, Event, Orchestrator, Phase, ReplicaView, Stage, TerminalStatus,
+use omni_orchestrator::replay::{
+    Action, AttachmentError, ClusterView, Event, Invariants, Orchestrator, Phase, ReplicaView,
+    Stage, TerminalStatus,
 };
 use serde_json::{json, Value};
 
@@ -15,8 +15,17 @@ fn rep(stage: u32, addr: &str, up: bool) -> ReplicaView {
     }
 }
 
+fn view(
+    replicas: Vec<ReplicaView>,
+    attached: impl IntoIterator<Item = (u32, String, u32)>,
+) -> ClusterView {
+    ClusterView::new(attached)
+        .expect("valid attachments")
+        .with_replicas(replicas)
+}
+
 fn cluster() -> ClusterView {
-    ClusterView::new(
+    view(
         vec![rep(0, "a0", true), rep(0, "a1", true), rep(1, "b0", true)],
         [
             (0, "a0".into(), 0),
@@ -276,7 +285,7 @@ fn deferred_routes_are_retryable() {
         vec![route("r", 0, S0, Some("a0")), submit("r", 0, 0)]
     );
 
-    let s1_down = ClusterView::new(
+    let s1_down = view(
         vec![rep(0, "a0", true), rep(1, "b0", false)],
         [(0, "a0".into(), 0), (1, "b0".into(), 5)],
     );
@@ -302,6 +311,47 @@ fn deferred_routes_are_retryable() {
 }
 
 #[test]
+fn cluster_view_rejects_ambiguous_attachments() {
+    let attach = |items: &[(u32, &str, u32)]| {
+        ClusterView::new(items.iter().map(|&(s, a, id)| (s, a.to_string(), id)))
+    };
+    let dup_slot = AttachmentError::DuplicateSlot {
+        stage: 0,
+        replica_id: 0,
+    };
+    let dup_addr = AttachmentError::DuplicateAddress {
+        stage: 0,
+        input_addr: "a0".into(),
+    };
+    for (items, err) in [
+        (&[(0, "a0", 0), (0, "a1", 0)][..], dup_slot),
+        (&[(0, "a0", 0), (0, "a0", 1)][..], dup_addr.clone()),
+        (&[(0, "a0", 0), (0, "a0", 0)][..], dup_addr),
+        (&[(9, "a0", 0)][..], AttachmentError::UnknownStage(9)),
+        (
+            &[(0, "a0", 0), (1, " \t", 1)][..],
+            AttachmentError::BlankAddress(1),
+        ),
+    ] {
+        assert_eq!(attach(items), Err(err), "{items:?}");
+    }
+
+    // The same slot, or the same address, may be attached once in each stage.
+    let shared = attach(&[(0, "a0", 0), (1, "b0", 0), (1, "a0", 1)])
+        .unwrap()
+        .with_replicas(vec![rep(0, "a0", true), rep(1, "b0", true)]);
+    let mut h = Harness::new();
+    assert_eq!(
+        h.step(&shared, start("r")),
+        vec![route("r", 0, &["a0"], Some("a0")), submit("r", 0, 0)]
+    );
+    assert_eq!(
+        h.step(&shared, complete("r", 0)),
+        vec![route("r", 1, &["b0"], Some("b0")), submit("r", 1, 0)]
+    );
+}
+
+#[test]
 fn finished_id_is_not_readmitted() {
     let mut h = Harness::new();
     h.on(start("r"));
@@ -312,7 +362,7 @@ fn finished_id_is_not_readmitted() {
 
 #[test]
 fn unattached_and_down_replicas_never_selected() {
-    let view = ClusterView::new(
+    let view = view(
         vec![
             rep(0, "down", false),
             rep(0, "unattached", true),
@@ -336,7 +386,7 @@ fn unattached_and_down_replicas_never_selected() {
 #[test]
 fn round_robin_across_requests_with_per_stage_cursor() {
     let mut core = Orchestrator::with_cursors([(Stage::Zero, 3), (Stage::One, 7)]);
-    let view = ClusterView::new(
+    let view = view(
         vec![
             rep(0, "a0", true),
             rep(0, "a1", true),

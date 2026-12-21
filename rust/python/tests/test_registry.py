@@ -183,6 +183,16 @@ def test_duplex_ownership_and_fence_updates(registry):
     assert registry.owner("data") == ("s", None, True)
 
 
+def test_turn_identity_stays_with_python_fence(registry):
+    state = DuplexState("data", session_id="s", fence=Fence("s", 1, 2**80))
+    registry["data"] = state
+    generation = registry.generation("data")
+    state.fence = Fence("s", 1, 2**80 + 1)
+    assert registry.refresh("data") == generation
+    assert registry["data"].fence.turn_id == 2**80 + 1
+    assert registry.owner("data") == ("s", 1, False)
+
+
 def test_mock_attributes_are_not_ownership(registry):
     registry["mock"] = MagicMock()
     registry["spec"] = MagicMock(spec=["request_id"])

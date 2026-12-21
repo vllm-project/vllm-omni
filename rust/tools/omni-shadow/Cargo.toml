@@ -6,8 +6,8 @@ publish.workspace = true
 
 [dependencies]
 omni-coordinator = { path = "../../rust-frontend/crates/omni-coordinator" }
-omni-orchestrator = { path = "../../rust-frontend/crates/omni-orchestrator" }
-omni-wire-schema.workspace = true
+omni-orchestrator = { path = "../../rust-frontend/crates/omni-orchestrator", features = ["replay"] }
+omni-wire-schema = { workspace = true, features = ["replay"] }
 serde.workspace = true
 serde_json.workspace = true
 

@@ -3,8 +3,8 @@
 
 use crate::legacy_json::{self, DecodeError};
 use crate::object::object_only;
+use crate::snapshot_digest;
 use serde::{de, Deserialize, Deserializer, Serialize};
-use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 
@@ -84,13 +84,6 @@ pub enum TraceError {
         "step {step}: expected[{index}] must be an object with string `kind` and non-blank `id`"
     )]
     BadExpected { step: usize, index: usize },
-}
-
-pub fn snapshot_digest(bytes: &[u8]) -> String {
-    Sha256::digest(bytes)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
 }
 
 impl TraceV1 {

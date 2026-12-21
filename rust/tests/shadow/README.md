@@ -59,7 +59,7 @@ the loaded pool, orchestrator and example file hashes. It does not verify an
 entire checkout or environment.
 
 ```bash
-cargo build --locked --release -p omni-shadow -p omni-orchestrator --bins
+cargo build --locked --release -p omni-shadow -p omni-orchestrator --features omni-orchestrator/replay --bins
 bin="${CARGO_TARGET_DIR:-target}/release"
 out="$(mktemp -d)/run.json"
 PYTHONPATH="$REF${PYTHONPATH:+:$PYTHONPATH}" python3 tests/inference/live_shadow.py \

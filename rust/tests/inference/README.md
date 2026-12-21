@@ -13,7 +13,7 @@ PYTHONPATH=/path/to/vllm-omni-1729151118 python3 tests/inference/capture.py \
     --deploy-config /path/to/single_gpu_eager_no_async_chunk.yaml \
     --example /path/to/vllm-omni-1729151118/examples/offline_inference/text_to_speech/qwen3_tts/end2end.py \
     --output qwen3_tts_real.trace.json
-cargo run --locked -p omni-orchestrator --bin omni-replay -- qwen3_tts_real.trace.json
+cargo run --locked -p omni-orchestrator --features replay --bin omni-replay -- qwen3_tts_real.trace.json
 ```
 
 For online comparison during the same request, see the

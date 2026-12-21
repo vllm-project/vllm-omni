@@ -6,7 +6,7 @@ use std::fmt;
 use std::time::Instant;
 
 use omni_coordinator::client::SnapshotCache;
-use omni_orchestrator::{Action, ClusterView, Event, Orchestrator, ReplicaView, Stage};
+use omni_orchestrator::replay::{Action, ClusterView, Event, Orchestrator, ReplicaView, Stage};
 use omni_wire_schema::replay::Attachment;
 use serde::Deserialize;
 
@@ -126,7 +126,12 @@ impl Session {
         if self.steps >= self.max_steps {
             return Err(Reject::StepLimit);
         }
-        let attached = validate_attachments(attached)?;
+        let view = ClusterView::new(
+            attached
+                .into_iter()
+                .map(|a| (a.stage_id, a.input_addr, a.replica_id)),
+        )
+        .map_err(|_| Reject::Attachment)?;
         validate_event(&event)?;
         if !self.requests.contains(event.id()) {
             if self.requests.len() >= self.max_requests {
@@ -151,26 +156,8 @@ impl Session {
             .iter()
             .map(ReplicaView::from)
             .collect();
-        Ok(core.handle(&ClusterView::new(members, attached), event))
+        Ok(core.handle(&view.with_replicas(members), event))
     }
-}
-
-fn validate_attachments(attached: Vec<Attachment>) -> Result<Vec<(u32, String, u32)>, Reject> {
-    let mut addrs = HashSet::new();
-    let mut slots = HashSet::new();
-    for a in &attached {
-        Stage::try_from(a.stage_id).map_err(|_| Reject::Attachment)?;
-        if a.input_addr.trim().is_empty()
-            || !addrs.insert((a.stage_id, a.input_addr.as_str()))
-            || !slots.insert((a.stage_id, a.replica_id))
-        {
-            return Err(Reject::Attachment);
-        }
-    }
-    Ok(attached
-        .into_iter()
-        .map(|a| (a.stage_id, a.input_addr, a.replica_id))
-        .collect())
 }
 
 fn validate_event(event: &Event) -> Result<(), Reject> {
@@ -386,6 +373,26 @@ mod tests {
         v["attached"] = json!([{ "stage_id": 0, "input_addr": S0A, "replica_id": 0 },
                                { "stage_id": 1, "input_addr": S1X, "replica_id": 0 }]);
         assert!(send(&mut s, &v).is_ok());
+    }
+
+    #[test]
+    fn attachment_rejects_before_any_state_change() {
+        let mut s = Session::with_limits(1, 1);
+        assert_eq!(
+            send(&mut s, &json!({ "kind": "Reset", "cursors": [0, 0] })),
+            Ok(vec![])
+        );
+        for bad in [
+            json!({ "stage_id": 9, "input_addr": "tcp://unused:7000", "replica_id": 7 }),
+            json!({ "stage_id": 0, "input_addr": "", "replica_id": 7 }),
+        ] {
+            let mut v = step(json!({ "kind": "bind", "id": "x", "stage": 0, "input_addr": "" }));
+            v["frame"] = json!("[]");
+            v["attached"].as_array_mut().unwrap().push(bad.clone());
+            assert_eq!(send(&mut s, &v), Err(Reject::Attachment), "{bad}");
+        }
+        let actions = send(&mut s, &step(json!({ "kind": "start", "id": "r0" }))).unwrap();
+        assert_eq!(actions[1]["kind"], json!("submit"));
     }
 
     #[test]

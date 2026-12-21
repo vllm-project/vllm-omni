@@ -304,16 +304,6 @@ pub enum LogLevel {
     Error,
 }
 
-impl LogLevel {
-    /// The matching Python `logging` level number.
-    pub fn python_level(self) -> i32 {
-        match self {
-            LogLevel::Warning => 30,
-            LogLevel::Error => 40,
-        }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DispatchFailure {
     pub log: Option<(LogLevel, String)>,

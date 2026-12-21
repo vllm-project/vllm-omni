@@ -6,7 +6,8 @@ use std::process::Command;
 
 use omni_orchestrator::replay::{replay_bytes, ReplayError};
 use omni_wire_schema::legacy_json::{encode, ReplicaInfo, ReplicaList, ReplicaStatus};
-use omni_wire_schema::replay::{snapshot_digest, Attachment, Step, TraceV1};
+use omni_wire_schema::replay::{Attachment, Step, TraceV1};
+use omni_wire_schema::snapshot_digest;
 use serde_json::{json, Value};
 
 fn info(stage: u32, addr: &str, status: ReplicaStatus) -> ReplicaInfo {
@@ -262,6 +263,22 @@ fn invalid_inputs_rejected() {
         replay_bytes(&b.bytes()),
         Err(ReplayError::Trace(_))
     ));
+
+    for (stage_id, input_addr) in [(9, "tcp://unused"), (0, ""), (0, " \t")] {
+        let mut b = golden();
+        b.trace.steps[0].attached.push(Attachment {
+            stage_id,
+            input_addr: input_addr.into(),
+            replica_id: 7,
+        });
+        assert!(
+            matches!(
+                replay_bytes(&b.bytes()),
+                Err(ReplayError::Step { step: 0, .. })
+            ),
+            "{stage_id} {input_addr:?}"
+        );
+    }
 
     let mut b = golden();
     b.trace.steps[3].time_ms = 0;

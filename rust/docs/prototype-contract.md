@@ -62,7 +62,11 @@ Re-encode for field equality. Preserve the original bytes for digest checks.
 `TraceV1::from_bytes` validates the envelope, snapshot references, monotonic
 offsets and attachment uniqueness. The replay runner checks stage IDs, decodes
 events and compares generated actions with the recorded expectations.
-The core receives only the event and the current cluster view.
+Replay and shadow both construct a `replay::ClusterView` from the attachment
+table before handling the event. A stage must be 0 or 1. Within each stage,
+addresses must be nonblank and unique, and a slot must identify one address.
+This two-stage limit applies only to the replay model. The live stage graph
+accepts other stage counts.
 
 ## Trace envelope
 

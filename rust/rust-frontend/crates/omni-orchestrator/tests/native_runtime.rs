@@ -5,7 +5,6 @@
 //! loop, the stage graph, duplex routing and the request registry drive a
 //! scripted in-process stage transport through whole request lifecycles.
 
-use std::cell::RefCell;
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::convert::Infallible;
 
@@ -15,7 +14,7 @@ use omni_orchestrator::graph::{
     StageOutputEvent,
 };
 use omni_orchestrator::outputs::{self, OutputLoop, Outputs, ReplicaId, Reply, SourceEvent};
-use omni_orchestrator::registry::{Owner, Registry};
+use omni_orchestrator::registry::{Owner, Registry, Submission};
 use omni_orchestrator::requests::{
     self, LogRecord, MessageClass, MessageType, Mode, Outcome, RequestLoop, RequestPort,
 };
@@ -30,11 +29,25 @@ fn data_plane(epoch: i64) -> String {
 
 #[derive(Debug, Clone, PartialEq)]
 struct Out {
-    id: String,
-    generation: u64,
+    submission: Submission,
     stage: i64,
     text: Option<String>,
     finished: bool,
+    failed: bool,
+}
+
+impl Out {
+    fn id(&self) -> &str {
+        self.submission.request_id()
+    }
+
+    fn registration(&self) -> (String, u64) {
+        let generation = self
+            .submission
+            .generation()
+            .expect("issued to a registration");
+        (self.id().to_owned(), generation)
+    }
 }
 
 type Batch = Vec<Out>;
@@ -43,6 +56,8 @@ type Batch = Vec<Out>;
 enum Session {
     Open,
     Turn(i64),
+    /// Next turn of the epoch's data-plane request under the same registration.
+    Advance(i64),
     Cancel,
     Close,
 }
@@ -66,6 +81,10 @@ struct Front {
 
 impl RequestPort for Front {
     type Error = Infallible;
+
+    fn abort_pending(&mut self) -> Result<bool, Infallible> {
+        Ok(false) // The scripted transport aborts synchronously.
+    }
 
     fn message_class(&mut self) -> Result<MessageClass, Infallible> {
         Ok(match self.current {
@@ -137,6 +156,8 @@ struct Stages {
     turns: Vec<usize>,
     outbox: BTreeMap<(usize, ReplicaId), VecDeque<Out>>,
     silent: HashSet<(String, i64)>,
+    /// Submissions that fail; each entry applies once.
+    failing: HashSet<(String, i64)>,
     submitted: Vec<(String, i64)>,
 }
 
@@ -147,26 +168,29 @@ impl Stages {
             replicas,
             outbox: BTreeMap::new(),
             silent: HashSet::new(),
+            failing: HashSet::new(),
             submitted: Vec::new(),
         }
     }
 
-    fn submit(&mut self, stage: i64, id: &str, generation: u64) {
+    fn submit(&mut self, stage: i64, submission: Submission) {
         let index = stage as usize;
         let pool = &self.replicas[index];
         let replica = pool[self.turns[index] % pool.len()];
         self.turns[index] += 1;
-        self.submitted.push((id.to_owned(), stage));
-        let silent = self.silent.contains(&(id.to_owned(), stage));
+        let key = (submission.request_id().to_owned(), stage);
+        let failed = self.failing.remove(&key);
+        let text = (!failed && !self.silent.contains(&key)).then(|| format!("{}@{stage}", key.0));
+        self.submitted.push(key);
         self.outbox
             .entry((index, replica))
             .or_default()
             .push_back(Out {
-                id: id.to_owned(),
-                generation,
+                submission,
                 stage,
-                text: (!silent).then(|| format!("{id}@{stage}")),
+                text,
                 finished: true,
+                failed,
             });
     }
 
@@ -195,7 +219,7 @@ impl Stages {
 
 struct Runtime {
     graph: StageGraph,
-    registry: Registry<RefCell<RequestProgress>>,
+    registry: Registry<RequestProgress>,
     stages: Stages,
     handler: RequestLoop,
     front: Front,
@@ -206,6 +230,7 @@ struct Runtime {
     client: Vec<(String, i64, Option<String>, bool)>,
     session: Vec<(String, &'static str)>,
     stale: Vec<(String, u64)>,
+    late_failures: Vec<(String, u64)>,
     dropped: Vec<String>,
     recorded: usize,
 }
@@ -314,11 +339,9 @@ impl Runtime {
                     submitted_stage_ids: [0].into(),
                     ..Default::default()
                 };
-                let (generation, replaced) =
-                    self.registry
-                        .insert(id, RefCell::new(progress), Owner::default());
+                let (_, replaced) = self.registry.insert(id, progress, Owner::default());
                 assert!(replaced.is_none(), "{id} is still live");
-                self.stages.submit(0, id, generation);
+                self.stages.submit(0, self.registry.submission(id));
             }
             (requests::Effect::Abort, Some(Msg::Abort(id))) => {
                 self.registry.remove(id).expect("abort of a live request");
@@ -328,30 +351,36 @@ impl Runtime {
     }
 
     fn run_session(&mut self, task: Session) {
-        let owner = |epoch, control_plane| Owner {
+        let owner = |epoch, turn_id, control_plane| Owner {
             session_id: Some(SESSION.to_owned()),
             epoch,
+            turn_id,
             control_plane,
         };
-        let progress = || {
-            RefCell::new(RequestProgress {
-                submitted_stage_ids: [0].into(),
-                session_owned: true,
-                ..Default::default()
-            })
+        let progress = || RequestProgress {
+            submitted_stage_ids: [0].into(),
+            session_owned: true,
+            ..Default::default()
         };
         match task {
             Session::Open => {
                 self.runners.insert(SESSION.to_owned());
-                let (generation, _) = self.registry.insert(SIDECAR, progress(), owner(None, true));
-                self.stages.submit(0, SIDECAR, generation);
+                self.registry
+                    .insert(SIDECAR, progress(), owner(None, None, true));
+                self.stages.submit(0, self.registry.submission(SIDECAR));
             }
             Session::Turn(epoch) => {
                 let id = data_plane(epoch);
-                let (generation, _) =
-                    self.registry
-                        .insert(&id, progress(), owner(Some(epoch), false));
-                self.stages.submit(0, &id, generation);
+                self.registry
+                    .insert(&id, progress(), owner(Some(epoch), Some(0), false));
+                self.stages.submit(0, self.registry.submission(&id));
+            }
+            Session::Advance(epoch) => {
+                let id = data_plane(epoch);
+                let turn = self.registry.get(&id).expect("live turn").owner.turn_id;
+                let next = turn.map(|turn| turn + 1);
+                self.registry.rebind(&id, owner(Some(epoch), next, false));
+                self.stages.submit(0, self.registry.submission(&id));
             }
             Session::Cancel => {
                 let owned: Vec<String> = self
@@ -380,19 +409,17 @@ impl Runtime {
     }
 
     fn route(&mut self, out: &Out) {
-        if !self.registry.is_current(&out.id, out.generation) {
-            self.stale.push((out.id.clone(), out.generation));
-            return;
-        }
-        let entry = self.registry.get(&out.id).expect("current request");
+        let Some((owner, progress)) = self.registry.current_mut(&out.submission, false) else {
+            return self.stale.push(out.registration());
+        };
         if self.handler.mode() == Mode::Duplex {
-            let session = entry.owner.session_id.as_deref();
+            let session = owner.session_id.as_deref();
             let facts = StageOutputFacts {
-                request_id: &out.id,
+                request_id: out.id(),
                 stage_id: out.stage,
                 fenced: session.is_some(),
                 runner_present: session.is_some_and(|s| self.runners.contains(s)),
-                control_plane: entry.owner.control_plane,
+                control_plane: owner.control_plane,
                 streaming_enabled: true,
                 poll_segment_finished: None,
                 segment_finished: false,
@@ -400,32 +427,31 @@ impl Runtime {
             };
             let lane = match duplex::intercept_stage_output(&facts) {
                 InterceptDecision::NotSessionOwned => None,
-                InterceptDecision::Drop => return self.dropped.push(out.id.clone()),
+                InterceptDecision::Drop => return self.dropped.push(out.id().to_owned()),
                 InterceptDecision::TurnController => Some("controller"),
                 InterceptDecision::StageOutput(c) if c.segment_finished => Some("segment"),
                 InterceptDecision::StageOutput(_) => Some("partial"),
             };
             if let Some(lane) = lane {
-                return self.session.push((out.id.clone(), lane));
+                return self.session.push((out.id().to_owned(), lane));
             }
         }
-        let mut progress = entry.payload.borrow_mut();
         let event = StageOutputEvent {
             stage_id: out.stage,
             finished: out.finished,
             stage_final_output: FINAL_OUTPUT[out.stage as usize],
             ..Default::default()
         };
-        let plan = graph::plan_stage_output(&progress, &event);
+        let plan = graph::plan_stage_output(progress, &event);
         mark(
-            &mut progress,
+            progress,
             out.stage,
             plan.mark_stage_finished,
             plan.mark_final_output_finished,
         );
         if plan.delivery == Delivery::Emit {
             self.client.push((
-                out.id.clone(),
+                out.id().to_owned(),
                 out.stage,
                 out.text.clone(),
                 plan.message_finished,
@@ -438,7 +464,7 @@ impl Runtime {
             ..Default::default()
         };
         let forward = graph::forward_decision(
-            &progress,
+            progress,
             &check,
             |_| Ok::<_, Infallible>(false),
             || Ok(false),
@@ -446,36 +472,47 @@ impl Runtime {
         .unwrap();
         if forward == ForwardDecision::Forward {
             progress.submitted_stage_ids.insert(check.next_stage);
-            self.stages
-                .submit(check.next_stage, &out.id, out.generation);
+            self.stages.submit(check.next_stage, out.submission.clone());
         }
-        let cleanup = graph::plan_completion(&progress, false, plan.request_finished).cleanup;
-        drop(progress);
-        if cleanup {
-            self.registry.retire(&out.id, out.generation).unwrap();
+        if graph::plan_completion(progress, false, plan.request_finished).cleanup {
+            self.retire(out);
         }
     }
 
+    /// Late successes are recorded as stale by `route`; late failures here.
     fn finish(&mut self, out: &Out) {
-        if !self.registry.is_current(&out.id, out.generation) {
+        let Some((_, progress)) = self.registry.current_mut(&out.submission, false) else {
+            if out.failed {
+                self.late_failures.push(out.registration());
+            }
             return;
+        };
+        if out.failed {
+            let error = Some("failed".to_owned());
+            self.client
+                .push((out.id().to_owned(), out.stage, error, true));
+            return self.retire(out);
         }
-        let entry = self.registry.get(&out.id).expect("current request");
-        let mut progress = entry.payload.borrow_mut();
-        let raw = graph::plan_raw_terminal_mark(&progress, out.stage, out.finished, false);
+        let raw = graph::plan_raw_terminal_mark(progress, out.stage, out.finished, false);
         mark(
-            &mut progress,
+            progress,
             out.stage,
             raw.mark_stage_finished,
             raw.mark_final_output_finished,
         );
         let action =
-            graph::plan_raw_terminal_finish(&progress, false, FINAL_OUTPUT[out.stage as usize]);
-        drop(progress);
+            graph::plan_raw_terminal_finish(progress, false, FINAL_OUTPUT[out.stage as usize]);
         if action == RawTerminalAction::EmitEmptyTerminal {
-            self.client.push((out.id.clone(), out.stage, None, true));
-            self.registry.retire(&out.id, out.generation).unwrap();
+            self.client
+                .push((out.id().to_owned(), out.stage, None, true));
+            self.retire(out);
         }
+    }
+
+    fn retire(&mut self, out: &Out) {
+        self.registry
+            .retire(out.id(), out.submission.generation().unwrap())
+            .expect("current request");
     }
 
     fn client_of(&self, id: &str) -> Vec<(i64, Option<&str>, bool)> {
@@ -522,6 +559,7 @@ impl Driver {
             client: Vec::new(),
             session: Vec::new(),
             stale: Vec::new(),
+            late_failures: Vec::new(),
             dropped: Vec::new(),
             recorded: 0,
         };
@@ -652,4 +690,46 @@ fn duplex_sessions_dispatch_cancel_and_fence_late_results() {
     assert!(driver.rt.registry.is_empty());
     assert_eq!(driver.rt.stages.stages_of(&second), [0]);
     assert!(driver.rt.stages.idle());
+}
+
+#[test]
+fn duplex_turn_advance_fences_late_success_and_failure() {
+    let mut driver = Driver::new(Mode::Duplex, true);
+    let id = data_plane(3);
+
+    driver.settle([
+        Msg::Session(Session::Open),
+        Msg::Session(Session::Turn(3)),
+        Msg::Session(Session::Advance(3)),
+    ]);
+    let generation = driver.rt.registry.generation(&id).unwrap();
+    assert_eq!(driver.rt.stale, [(id.clone(), generation)]);
+    assert_eq!(driver.rt.session.last(), Some(&(id.clone(), "segment")));
+
+    driver.rt.stages.failing.insert((id.clone(), 0));
+    driver.settle([
+        Msg::Session(Session::Advance(3)),
+        Msg::Session(Session::Advance(3)),
+    ]);
+    let rt = &driver.rt;
+    assert!(rt.stages.failing.is_empty(), "the failure was issued");
+    assert_eq!(rt.stale, [(id.clone(), generation)]);
+    assert_eq!(rt.late_failures, [(id.clone(), generation)]);
+    assert!(rt.client_of(&id).is_empty());
+    assert_eq!(
+        rt.session,
+        [
+            (SIDECAR.to_owned(), "controller"),
+            (id.clone(), "segment"),
+            (id.clone(), "segment")
+        ]
+    );
+    let entry = rt.registry.get(&id).expect("current turn stays live");
+    assert_eq!(
+        (entry.generation, entry.owner.turn_id),
+        (generation, Some(3))
+    );
+    assert_eq!(rt.stages.stages_of(&id), [0, 0, 0, 0]);
+
+    driver.shut_down();
 }
