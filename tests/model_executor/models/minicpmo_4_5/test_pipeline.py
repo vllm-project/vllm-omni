@@ -178,6 +178,7 @@ class TestDeployTopology:
             "minicpmo_4_5_3gpu.yaml",
             "minicpmo_4_5_turn.yaml",
             "minicpmo_4_5_duplex_h200.yaml",
+            "minicpmo_4_5_live.yaml",
         }
         talker_backend = "FLASH_ATTN" if platform == "cuda" and filename in cuda_flash_talker_profiles else None
         if 1 in stages:
@@ -210,7 +211,8 @@ class TestDeployTopology:
                 "ar_prefill_admission_max_wait_ms": 100,
             }
         else:
-            assert ("additional_config" in stages[1].yaml_engine_args) is npu_replicas
+            inherits_npu_talker = platform == "npu" and filename != "minicpmo_4_5_8x4090.yaml"
+            assert ("additional_config" in stages[1].yaml_engine_args) is inherits_npu_talker
         assert "skip_mm_profiling" not in stages[0].yaml_engine_args
         assert stages[1].yaml_engine_args["skip_mm_profiling"] is True
         assert stages[2].yaml_engine_args["skip_mm_profiling"] is True

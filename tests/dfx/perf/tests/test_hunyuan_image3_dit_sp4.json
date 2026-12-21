@@ -8,7 +8,8 @@
             "cuda": [
               "H100",
               "B200"
-            ]
+            ],
+            "rocm": "MI325"
           },
           "num_cards": 4
         }
@@ -117,6 +118,7 @@
             "tensor_parallel_size": 1,
             "sequence_parallel_size": 4,
             "ulysses_degree": 4,
+            "ulysses_a2a_backend": "copy_engine",
             "ring_degree": 1,
             "allgather_degree": 1,
             "vae_patch_parallel_size": 4,

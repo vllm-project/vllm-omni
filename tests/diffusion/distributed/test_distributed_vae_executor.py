@@ -250,6 +250,12 @@ def test_balance_tasks():
     total_work = [sum(t.workload for t in group) for group in assigned]
     assert total_work[0] == total_work[1]
 
+    executor.parallel_size = 2
+    executor.world_size = 3
+    for rank in range(3):
+        executor.rank = rank
+        assert executor.local_tasks(tasks) == (assigned[rank] if rank < 2 else [])
+
 
 def test_compute_global_padding_shape():
     executor = DistributedVaeExecutor()
@@ -348,3 +354,51 @@ def test_execute_releases_copied_buffers(monkeypatch, boundary: str, return_view
         else torch.arange(6, dtype=torch.float32).reshape(2, 3).repeat_interleave(2, 0).repeat_interleave(2, 1)
     )
     torch.testing.assert_close(output, expected, rtol=0, atol=0)
+
+
+def test_execute_dispatches_single_tail_through_exec_many(monkeypatch):
+    from tests.helpers.vae_tile_controlled_backend import ControlledBackend, prepare_tiles
+    from vllm_omni.diffusion.vae_tile_runner import VaeTileContract, VaeTileLimits, VaeTileRunner
+
+    executor = DistributedVaeExecutor()
+    executor.world_size = 1
+    monkeypatch.setattr(executor, "gather_tensors", lambda tensor: [tensor.clone()])
+    calls = []
+
+    def forward(packed):
+        calls.append(("many", tuple(packed.shape)))
+        return packed + 1
+
+    class BatchOperator(E2EOperator):
+        runner = VaeTileRunner(
+            runner_id="dispatch",
+            backend=ControlledBackend(),
+            device=torch.device("cpu"),
+            execute_fn=forward,
+            contract=VaeTileContract("decode", True, False, "none", True, 0),
+            limits=VaeTileLimits(batch_size=5),
+        )
+
+        def split(self, z):
+            tasks, grid = super().split(z[0, 0, 0])
+            grid.split_dims = (3, 4)
+            for task in tasks:
+                task.tensor = task.tensor.reshape(1, 1, 1, 2, 2)
+            return tasks, grid
+
+        def exec(self, task):
+            calls.append(("single", task.tile_id))
+            return task.tensor + 1
+
+        def merge(self, outputs, grid):
+            return (
+                super().merge({key: value.reshape(2, 2) for key, value in outputs.items()}, grid).reshape(1, 1, 1, 4, 6)
+            )
+
+    inputs = torch.arange(24, dtype=torch.float32).reshape(1, 1, 1, 4, 6)
+    op = BatchOperator()
+    prepare_tiles(op.runner, op.split(inputs)[0])
+    calls.clear()
+    result = executor.execute(inputs, op, broadcast_result=False)
+    assert calls == [("many", (5, 1, 1, 2, 2)), ("many", (1, 1, 1, 2, 2))]
+    torch.testing.assert_close(result, inputs + 1)
