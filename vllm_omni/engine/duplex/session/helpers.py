@@ -224,6 +224,7 @@ def audio_committed_payload(
     transcript: object | None = None,
     submitted_payload: Mapping[str, object] | None = None,
     realtime_event_id: object | None = None,
+    input_event_id: object | None = None,
 ) -> dict[str, object]:
     message = committed.message if committed is not None else None
     if not isinstance(message, dict):
@@ -255,4 +256,6 @@ def audio_committed_payload(
             payload["processing_required"] = True
     if isinstance(realtime_event_id, str) and realtime_event_id:
         payload["realtime_event_id"] = realtime_event_id
+    if isinstance(input_event_id, str) and input_event_id:
+        payload["input_event_id"] = input_event_id
     return payload

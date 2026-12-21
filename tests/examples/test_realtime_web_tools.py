@@ -369,6 +369,8 @@ def _proxy_state() -> dict:
         "inflight_gen": None,
         "last_frame": "",
         "speech_turn_frame": "",
+        "speech_input_frames": {},
+        "append_counter": 0,
         "turn_frame": "",
         "pending_frame": "",
         "frames_by_response": {},
@@ -1033,3 +1035,51 @@ async def test_tagged_vision_follow_commit_binds_its_frame_and_drains_the_queue(
     assert state["frames_by_response"]["resp_obs"] == "frame-obs"
     assert state["client_commit_ack_ids"] == []
     assert state["client_commit_acks"] == 0
+
+
+@pytest.mark.asyncio
+async def test_post_commit_mic_append_does_not_replace_the_committed_vad_frame() -> None:
+    seen: list[str] = []
+
+    class _FrameTools(_Tools):
+        uses_latest_frame = True
+
+        async def run(self, name: str, arguments: str, frame_b64: str = "") -> str:
+            seen.append(frame_b64)
+            return await super().run(name, arguments)
+
+    backend = _QueueBackend()
+    state = _proxy_state()
+    pump = asyncio.create_task(server._pump_backend_to_client(_NullClient(), backend, _FrameTools(), state))
+    try:
+        server._note_client_event(
+            state,
+            {
+                "type": "input_audio_buffer.append",
+                "event_id": "append-a",
+                "video_frames": ["frame-a"],
+            },
+        )
+        backend.push(
+            {
+                "type": "input_audio_buffer.committed",
+                "event": {"input_event_id": "append-a"},
+            }
+        )
+        server._note_client_event(
+            state,
+            {
+                "type": "input_audio_buffer.append",
+                "event_id": "append-c",
+                "video_frames": ["frame-c"],
+            },
+        )
+        backend.push({"type": "response.created", "response_id": "resp_a"})
+        backend.push(_call_event("call_a", "resp_a"))
+        await _settle()
+    finally:
+        pump.cancel()
+        await asyncio.gather(pump, return_exceptions=True)
+    assert seen == ["frame-a"]
+    assert state["frames_by_response"]["resp_a"] == "frame-a"
+    assert state["speech_turn_frame"] == "frame-c"

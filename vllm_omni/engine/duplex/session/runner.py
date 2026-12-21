@@ -325,6 +325,9 @@ class DuplexSessionRunner:
         # too, even before it reaches the PCM buffer. Continuations must not
         # insert a synthetic frame ahead of that already-received audio.
         self._pending_input_appends = 0
+        # Last speech append the current uncommitted buffer accepted. A VAD
+        # commit echoes it so a later mic frame cannot steal this turn's JPEG.
+        self._last_speech_input_event_id: str | None = None
         # Set when a continuation bails because of that counter, and replayed
         # only if the append then submits nothing (overlap drop / ack /
         # continue_output). A real submission clears it.
@@ -1635,6 +1638,7 @@ class DuplexSessionRunner:
         session.release_buffered_input_bytes()
         model_state.input_since_commit = False
         model_state.speech_since_commit = False
+        self._last_speech_input_event_id = None
         model_state.clear_committed_audio()
         self.memory.forget_committed_input()
         session.cancel_pending_input()
@@ -1647,6 +1651,11 @@ class DuplexSessionRunner:
         self._emit_events([InputCleared()])
         self._release_dropped_deferred_turn("input_cleared")
         self._maybe_rearm_playback_deferred_silence()
+
+    def _take_speech_input_event_id(self) -> str | None:
+        event_id = self._last_speech_input_event_id
+        self._last_speech_input_event_id = None
+        return event_id
 
     # ------------------------------------------------------------------ #
     # Emission (delegated to SessionEmitter)                             #
@@ -2399,6 +2408,10 @@ class DuplexSessionRunner:
         # Only audio the buffer actually took counts as input for the next commit.
         model_state.input_since_commit = True
         model_state.speech_since_commit = speech_since_commit
+        if event.get("is_speech") is not False and not video_only:
+            input_event_id = event.get("realtime_event_id")
+            if isinstance(input_event_id, str) and input_event_id:
+                self._last_speech_input_event_id = input_event_id
         if pcm_reservation is None or pcm_reservation.payload is None:
             # Buffered appends emit no payload. Transactional buffers also
             # return a reservation so a rejected mutation can be rolled back.
@@ -3795,6 +3808,7 @@ class DuplexSessionRunner:
                 transcript=event.get("transcript"),
                 submitted_payload=flushed if should_create_response else None,
                 realtime_event_id=event.get("realtime_event_id"),
+                input_event_id=self._take_speech_input_event_id(),
             )
         )
         operation_id = commit_reservation.operation_id if commit_reservation is not None else uuid.uuid4().hex
@@ -4026,6 +4040,7 @@ class DuplexSessionRunner:
             realtime_item_id=realtime_item_id,
             transcript=event.get("transcript"),
             realtime_event_id=event.get("realtime_event_id"),
+            input_event_id=self._take_speech_input_event_id(),
         )
         committed_payload["overlap_deferred"] = True
         committed_payload["response_create_deferred"] = should_create_response
@@ -4105,6 +4120,7 @@ class DuplexSessionRunner:
                 transcript=event.get("transcript"),
                 submitted_payload=final_payload,
                 realtime_event_id=event.get("realtime_event_id"),
+                input_event_id=self._take_speech_input_event_id(),
             )
         )
         if final_payload is not None:
@@ -4314,6 +4330,7 @@ class DuplexSessionRunner:
                 realtime_item_id=realtime_item_id,
                 transcript=event.get("transcript"),
                 realtime_event_id=event.get("realtime_event_id"),
+                input_event_id=self._take_speech_input_event_id(),
             )
         )
 

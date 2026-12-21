@@ -4688,6 +4688,21 @@ async def test_server_vad_speech_stopped_still_commits_a_turn_mode_session() -> 
 
 
 @pytest.mark.asyncio
+async def test_server_vad_commit_echoes_the_last_speech_append_event_id() -> None:
+    """A VAD ack names the speech append that filled the committed buffer."""
+    h = await open_harness(auto_response=False)
+    try:
+        h.runner.control._detector = _speech_then_stop()
+        await h.run(append_audio(event_id="append-a"))
+        events = await h.run(append_audio(is_speech=False, value=0.0, event_id="append-silence"))
+        committed = find(events, "input_audio_buffer.committed")
+        assert committed.details.get("input_event_id") == "append-a"
+        assert "realtime_event_id" not in committed.details
+    finally:
+        await close_harness(h)
+
+
+@pytest.mark.asyncio
 async def test_input_clear_resets_the_turn_detector() -> None:
     """A clear starts a new turn, so the detector's speech/pause state goes with the audio."""
     h = await open_harness(auto_response=False)
