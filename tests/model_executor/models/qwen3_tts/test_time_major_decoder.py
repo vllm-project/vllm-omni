@@ -88,14 +88,20 @@ def test_first_frame_single_key_attention_matches_codec_without_graphs():
 
 
 @pytest.mark.parametrize(
-    ("prefix", "rates", "history"),
-    [(7, (8, 5, 4, 3), 7), (72, (8, 5, 4, 3), 12), (72, (4, 4, 4, 4), 72)],
+    ("prefix", "frames", "rates", "history"),
+    [
+        (7, 1, (8, 5, 4, 3), 7),
+        (72, 1, (8, 5, 4, 3), 12),
+        (72, 4, (8, 5, 4, 3), 12),
+        (72, 1, (4, 4, 4, 4), 72),
+    ],
 )
 @torch.inference_mode()
-def test_icl_time_major_suffix_history(prefix, rates, history):
+def test_icl_time_major_suffix_history(prefix, frames, rates, history):
     decoder = _make_decoder(upsample_rates=rates)
     decoder.enable_time_major_conv()
-    codes = torch.randint(0, 32, (2, 2, prefix + 1))
+    total_frames = prefix + frames
+    codes = torch.randint(0, 32, (2, 2, total_frames))
     full_cache: dict = {}
     tail_cache: dict = {}
     rows = []
@@ -105,10 +111,10 @@ def test_icl_time_major_suffix_history(prefix, rates, history):
         block.pwconv2.register_forward_pre_hook(lambda _, args: projection_rows.append(args[0].shape[1]))
     full = decoder._decode_icl_first_chunk(codes, full_cache, prefix)
     tail = decoder._decode_icl_first_chunk(codes, tail_cache, prefix, suffix_only=True)
-    assert rows == [2 * (prefix + 1), 2 * (history + 1)]
-    assert projection_rows == [2 * (prefix + 1), 4 * (prefix + 1)] * 2
-    samples = decoder.total_upsample
-    assert full.shape[-1] == (prefix + 1) * samples
+    assert rows == [2 * total_frames, 2 * (history + frames)]
+    assert projection_rows == [2 * total_frames, 4 * total_frames] * 2
+    assert full.shape[-1] == total_frames * decoder.total_upsample
+    samples = frames * decoder.total_upsample
     expected = full[..., -samples:]
     scale = expected.abs().max()
     torch.testing.assert_close(tail / scale, expected / scale, rtol=1e-4, atol=1e-5)
