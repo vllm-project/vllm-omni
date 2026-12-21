@@ -55,7 +55,7 @@ _CUDA_READY_MERGE = {".buildkite/cuda/test-ready.yml", ".buildkite/cuda/test-mer
 _E2E_MODELS = re.compile(
     r"^(?:qwen3_omni|qwen3_tts_(?:base|custom(?:voice)?)|hunyuan_image(?:3)?|"
     r"minimax_h3(?:_image)?|qwen_image_(?:2_1|21)|wan_?2_?2|lingbot_world|"
-    r"minicpm(?:o|v)?(?:\d+)?)($|_)"
+    r"minicpm(?:o|v)?(?:\d+)?|nemotron_voicechat)($|_)"
 )
 _E2E_RUNNER = re.compile(
     r"^\s*(?:uv\s+run\s+)?(?:(?:python3?\s+-m\s+)?pytest|"
