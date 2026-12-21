@@ -105,7 +105,6 @@ repos:
           - types-requests
           - types-torch
           - pydantic
-      stages: [manual]
     - id: mypy-3.12
       name: Run mypy for Python 3.12
       entry: python tools/pre_commit/mypy.py "3.12"
