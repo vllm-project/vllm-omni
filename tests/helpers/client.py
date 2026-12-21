@@ -58,6 +58,14 @@ def _parse_response_json(r: requests.Response) -> dict[str, Any] | list[Any] | N
     return None
 
 
+def _data_url_upload(data_url: str, stem: str) -> tuple[str, BytesIO, str]:
+    """Decode a base64 ``data:`` URL into a multipart ``(filename, file, content_type)`` tuple."""
+    header, encoded = data_url.split(",", 1)
+    content_type = header.split(";")[0].removeprefix("data:")
+    extension = content_type.split("/")[-1]
+    return f"{stem}.{extension}", BytesIO(base64.b64decode(encoded)), content_type
+
+
 def _split_request_config_by_per_output_sizes(cfg: dict[str, Any]) -> list[dict[str, Any]] | None:
     """If ``extra_body`` has list ``height``/``width``, return one config per index (scalar h/w, ``num_outputs_per_prompt=1``)."""
     eb = cfg.get("extra_body")
@@ -558,6 +566,11 @@ class OnlineOmniClient:
             content=r.content,
         )
 
+    def _checked_http_response(self, r: requests.Response, cfg: dict[str, Any]) -> list[HttpResponse]:
+        resp = self._http_response_from_requests(r)
+        assert_http_error(resp, err_code=cfg.get("err_code"), err_message=cfg.get("err_message"))
+        return [resp]
+
     def send_health_http_request(
         self,
         request_config: dict[str, Any] | None = None,
@@ -749,23 +762,13 @@ class OnlineOmniClient:
         err_message: str | tuple[str, ...] | list[str] | None = None,
     ) -> list[HttpResponse]:
         """GET ``/v1/audio/voices``."""
-        cfg = _merge_http_expectation_kwargs(
-            request_config,
-            err_code=err_code,
-            err_message=err_message,
-        )
+        cfg = _merge_http_expectation_kwargs(request_config, err_code=err_code, err_message=err_message)
         r = requests.get(
             self._build_url("/v1/audio/voices"),
             headers={"Accept": "application/json"},
             timeout=float(cfg.get("timeout", 120.0)),
         )
-        resp = self._http_response_from_requests(r)
-        assert_http_error(
-            resp,
-            err_code=cfg.get("err_code"),
-            err_message=cfg.get("err_message"),
-        )
-        return [resp]
+        return self._checked_http_response(r, cfg)
 
     def send_audio_voices_create_http_request(
         self,
@@ -775,19 +778,9 @@ class OnlineOmniClient:
         err_message: str | tuple[str, ...] | list[str] | None = None,
     ) -> list[HttpResponse]:
         """POST ``/v1/audio/voices`` (multipart): ``data`` / ``files`` / ``timeout``."""
-        cfg = _merge_http_expectation_kwargs(
-            request_config,
-            err_code=err_code,
-            err_message=err_message,
-        )
+        cfg = _merge_http_expectation_kwargs(request_config, err_code=err_code, err_message=err_message)
         r = self._post_form_endpoint("/v1/audio/voices", cfg, default_timeout=120.0)
-        resp = self._http_response_from_requests(r)
-        assert_http_error(
-            resp,
-            err_code=cfg.get("err_code"),
-            err_message=cfg.get("err_message"),
-        )
-        return [resp]
+        return self._checked_http_response(r, cfg)
 
     def send_audio_voices_delete_http_request(
         self,
@@ -797,11 +790,7 @@ class OnlineOmniClient:
         err_message: str | tuple[str, ...] | list[str] | None = None,
     ) -> list[HttpResponse]:
         """DELETE ``/v1/audio/voices/{name}`` — requires ``name``, optional ``timeout``."""
-        cfg = _merge_http_expectation_kwargs(
-            request_config,
-            err_code=err_code,
-            err_message=err_message,
-        )
+        cfg = _merge_http_expectation_kwargs(request_config, err_code=err_code, err_message=err_message)
         name = cfg["name"]
         timeout = float(cfg.get("timeout", 120.0))
         path = f"/v1/audio/voices/{quote(str(name), safe='')}"
@@ -810,13 +799,7 @@ class OnlineOmniClient:
             headers={"Accept": "application/json"},
             timeout=timeout,
         )
-        resp = self._http_response_from_requests(r)
-        assert_http_error(
-            resp,
-            err_code=cfg.get("err_code"),
-            err_message=cfg.get("err_message"),
-        )
-        return [resp]
+        return self._checked_http_response(r, cfg)
 
     def send_audio_speech_http_request(
         self,
@@ -826,19 +809,9 @@ class OnlineOmniClient:
         err_message: str | tuple[str, ...] | list[str] | None = None,
     ) -> list[HttpResponse]:
         """POST ``/v1/audio/speech`` with ``json`` or ``raw_body``."""
-        cfg = _merge_http_expectation_kwargs(
-            request_config,
-            err_code=err_code,
-            err_message=err_message,
-        )
+        cfg = _merge_http_expectation_kwargs(request_config, err_code=err_code, err_message=err_message)
         r = self._post_json_endpoint("/v1/audio/speech", cfg, default_timeout=120.0)
-        resp = self._http_response_from_requests(r)
-        assert_http_error(
-            resp,
-            err_code=cfg.get("err_code"),
-            err_message=cfg.get("err_message"),
-        )
-        return [resp]
+        return self._checked_http_response(r, cfg)
 
     def send_audio_speech_batch_http_request(
         self,
@@ -848,19 +821,9 @@ class OnlineOmniClient:
         err_message: str | tuple[str, ...] | list[str] | None = None,
     ) -> list[HttpResponse]:
         """POST ``/v1/audio/speech/batch``."""
-        cfg = _merge_http_expectation_kwargs(
-            request_config,
-            err_code=err_code,
-            err_message=err_message,
-        )
+        cfg = _merge_http_expectation_kwargs(request_config, err_code=err_code, err_message=err_message)
         r = self._post_json_endpoint("/v1/audio/speech/batch", cfg, default_timeout=120.0)
-        resp = self._http_response_from_requests(r)
-        assert_http_error(
-            resp,
-            err_code=cfg.get("err_code"),
-            err_message=cfg.get("err_message"),
-        )
-        return [resp]
+        return self._checked_http_response(r, cfg)
 
     def send_audio_generate_http_request(
         self,
@@ -870,19 +833,9 @@ class OnlineOmniClient:
         err_message: str | tuple[str, ...] | list[str] | None = None,
     ) -> list[HttpResponse]:
         """POST ``/v1/audio/generate``."""
-        cfg = _merge_http_expectation_kwargs(
-            request_config,
-            err_code=err_code,
-            err_message=err_message,
-        )
+        cfg = _merge_http_expectation_kwargs(request_config, err_code=err_code, err_message=err_message)
         r = self._post_json_endpoint("/v1/audio/generate", cfg, default_timeout=120.0)
-        resp = self._http_response_from_requests(r)
-        assert_http_error(
-            resp,
-            err_code=cfg.get("err_code"),
-            err_message=cfg.get("err_message"),
-        )
-        return [resp]
+        return self._checked_http_response(r, cfg)
 
     def send_images_generations_http_request(
         self,
@@ -1510,13 +1463,18 @@ class OnlineOmniClient:
 
         return result
 
-    def send_audio_speech_request(self, request_config: dict[str, Any], request_num: int = 1) -> list[OmniResponse]:
+    def send_audio_speech_request(
+        self, request_config: dict[str, Any] | list[dict[str, Any]], request_num: int = 1
+    ) -> list[OmniResponse]:
         """
         Call the /v1/audio/speech endpoint using the same configuration-dict
         style as send_omni_request, but via the OpenAI Python client's
         audio.speech APIs.
 
-        Expected keys in request_config:
+        A list sends distinct requests concurrently and validates each response
+        against its own configuration. Results retain input order.
+
+        Expected keys in each request configuration:
           - model: model name/path (required)
           - input: text to synthesize (required)
           - response_format: audio format such as "wav" or "pcm" (optional)
@@ -1532,6 +1490,15 @@ class OnlineOmniClient:
         For negative / contract checks (expected 4xx), use
         :meth:`send_audio_speech_http_request` with ``err_code`` / ``err_message``.
         """
+        if isinstance(request_config, list):
+            if not request_config:
+                raise ValueError("request_config list must not be empty")
+            if request_num != 1:
+                raise ValueError("request_num is not supported when request_config is a list")
+            with concurrent.futures.ThreadPoolExecutor(max_workers=len(request_config)) as executor:
+                config_futures = [executor.submit(self.send_audio_speech_request, config) for config in request_config]
+                return [config_future.result()[0] for config_future in config_futures]
+
         timeout = float(request_config.get("timeout", 120.0))
 
         model = request_config["model"]
@@ -1565,126 +1532,64 @@ class OnlineOmniClient:
             if key in request_config:
                 extra_body[key] = request_config[key]
 
-        responses: list[OmniResponse] = []
-
         speech_fmt: str | None = None if response_format is omit else str(response_format).lower()
 
         print(f"[audio.speech] start model={model}, stream={stream}, request_num={request_num}, timeout={timeout:.1f}s")
 
-        if request_num == 1:
+        speech_kwargs: dict[str, Any] = {
+            "model": model,
+            "input": text_input,
+            "response_format": response_format,
+            "extra_body": extra_body or None,
+            "timeout": timeout,
+            "voice": voice,
+        }
+
+        def _send_once() -> OmniResponse:
+            wall_start = time.perf_counter()
             if stream:
-                # Use streaming response helper.
-                wall_start = time.perf_counter()
-                with self.client.audio.speech.with_streaming_response.create(
-                    model=model,
-                    input=text_input,
-                    response_format=response_format,
-                    extra_body=extra_body or None,
-                    timeout=timeout,
-                    voice=voice,
-                ) as resp:
-                    omni_resp = self._process_stream_audio_speech_response(
+                with self.client.audio.speech.with_streaming_response.create(**speech_kwargs) as resp:
+                    result = self._process_stream_audio_speech_response(
                         resp, response_format=speech_fmt, wall_start=wall_start
                     )
             else:
-                # Non-streaming response.
-                wall_start = time.perf_counter()
-                resp = self.client.audio.speech.create(
-                    model=model,
-                    input=text_input,
-                    response_format=response_format,
-                    extra_body=extra_body or None,
-                    timeout=timeout,
-                    voice=voice,
-                )
-                omni_resp = self._process_non_stream_audio_speech_response(
+                resp = self.client.audio.speech.create(**speech_kwargs)
+                result = self._process_non_stream_audio_speech_response(
                     resp, response_format=speech_fmt, wall_start=wall_start
                 )
+            return result
 
+        def _print_request_stat(request_idx: int, result: OmniResponse) -> None:
+            if result.e2e_latency is not None:
+                self._print_client_stat(f"[audio.speech] request#{request_idx} success in {result.e2e_latency:.3f}s")
+            else:
+                self._print_client_stat(f"[audio.speech] request#{request_idx} completed")
+
+        if request_num == 1:
+            omni_resp = _send_once()
             assert_audio_speech_response(omni_resp, request_config, run_level=self.run_level)
-            if omni_resp.e2e_latency is not None:
-                self._print_client_stat(f"[audio.speech] request#1 success in {omni_resp.e2e_latency:.3f}s")
-            else:
-                self._print_client_stat("[audio.speech] request#1 completed")
-            responses.append(omni_resp)
-            return responses
-        else:
-            # request_num > 1: concurrent requests (use same params as single-request path)
+            _print_request_stat(1, omni_resp)
+            return [omni_resp]
 
-            if stream:
+        def _task(request_idx: int) -> OmniResponse:
+            result = _send_once()
+            _print_request_stat(request_idx, result)
+            return result
 
-                def _stream_task(request_idx: int):
-                    wall_start = time.perf_counter()
-                    with self.client.audio.speech.with_streaming_response.create(
-                        model=model,
-                        input=text_input,
-                        response_format=response_format,
-                        extra_body=extra_body or None,
-                        timeout=timeout,
-                        voice=voice,
-                    ) as resp:
-                        result = self._process_stream_audio_speech_response(
-                            resp, response_format=speech_fmt, wall_start=wall_start
-                        )
-                    if result.e2e_latency is not None:
-                        self._print_client_stat(
-                            f"[audio.speech] request#{request_idx} success in {result.e2e_latency:.3f}s"
-                        )
-                    else:
-                        self._print_client_stat(f"[audio.speech] request#{request_idx} completed")
-                    return result
-
-                with concurrent.futures.ThreadPoolExecutor(max_workers=request_num) as executor:
-                    futures = {executor.submit(_stream_task, i + 1): i + 1 for i in range(request_num)}
-                    for future in concurrent.futures.as_completed(futures):
-                        request_idx = futures[future]
-                        try:
-                            omni_resp = future.result()
-                        except Exception as e:
-                            print(
-                                f"[audio.speech] request#{request_idx} failed "
-                                f"(stream={stream}, timeout={timeout:.1f}s): {e!r}"
-                            )
-                            raise
-                        assert_audio_speech_response(omni_resp, request_config, run_level=self.run_level)
-                        responses.append(omni_resp)
-            else:
-
-                def _non_stream_task(request_idx: int):
-                    wall_start = time.perf_counter()
-                    r = self.client.audio.speech.create(
-                        model=model,
-                        input=text_input,
-                        response_format=response_format,
-                        extra_body=extra_body or None,
-                        timeout=timeout,
-                        voice=voice,
+        responses: list[OmniResponse] = []
+        with concurrent.futures.ThreadPoolExecutor(max_workers=request_num) as executor:
+            futures = {executor.submit(_task, i + 1): i + 1 for i in range(request_num)}
+            for future in concurrent.futures.as_completed(futures):
+                request_idx = futures[future]
+                try:
+                    omni_resp = future.result()
+                except Exception as e:
+                    print(
+                        f"[audio.speech] request#{request_idx} failed (stream={stream}, timeout={timeout:.1f}s): {e!r}"
                     )
-                    result = self._process_non_stream_audio_speech_response(
-                        r, response_format=speech_fmt, wall_start=wall_start
-                    )
-                    if result.e2e_latency is not None:
-                        self._print_client_stat(
-                            f"[audio.speech] request#{request_idx} success in {result.e2e_latency:.3f}s"
-                        )
-                    else:
-                        self._print_client_stat(f"[audio.speech] request#{request_idx} completed")
-                    return result
-
-                with concurrent.futures.ThreadPoolExecutor(max_workers=request_num) as executor:
-                    futures = {executor.submit(_non_stream_task, i + 1): i + 1 for i in range(request_num)}
-                    for future in concurrent.futures.as_completed(futures):
-                        request_idx = futures[future]
-                        try:
-                            omni_resp = future.result()
-                        except Exception as e:
-                            print(
-                                f"[audio.speech] request#{request_idx} failed "
-                                f"(stream={stream}, timeout={timeout:.1f}s): {e!r}"
-                            )
-                            raise
-                        assert_audio_speech_response(omni_resp, request_config, run_level=self.run_level)
-                        responses.append(omni_resp)
+                    raise
+                assert_audio_speech_response(omni_resp, request_config, run_level=self.run_level)
+                responses.append(omni_resp)
 
         return responses
 
@@ -1797,6 +1702,9 @@ class OnlineOmniClient:
         """
         Send native /v1/videos requests: multipart ``form_data`` job create, poll until done, download content.
 
+        ``input_references`` is a list of ``data:`` URLs uploaded as repeated ``input_references``
+        parts, in order, for models whose ``extra_params`` refer to uploads by index.
+
         For raw HTTP to video routes without polling, use ``send_videos_create_http_request``, etc.
         """
         if request_num != 1:
@@ -1806,29 +1714,26 @@ class OnlineOmniClient:
         if not isinstance(form_data, dict):
             raise ValueError("Video request_config must contain 'form_data'")
         normalized_form_data = {key: str(value) for key, value in form_data.items() if value is not None}
-        files: dict[str, tuple[str, BytesIO, str]] = {}
+        files: list[tuple[str, tuple[str, BytesIO, str]]] = []
         image_reference = request_config.get("image_reference")
         video_reference = request_config.get("video_reference")
-        if image_reference and video_reference:
-            raise ValueError("Only one of image_reference or video_reference can be provided")
+        input_references = request_config.get("input_references") or []
+        if sum(bool(reference) for reference in (image_reference, video_reference, input_references)) > 1:
+            raise ValueError("Only one of image_reference, video_reference or input_references can be provided")
         if image_reference:
             if image_reference.startswith("data:image"):
-                header, encoded = image_reference.split(",", 1)
-                content_type = header.split(";")[0].removeprefix("data:")
-                extension = content_type.split("/")[-1]
-                file_data = base64.b64decode(encoded)
-                files["input_reference"] = (f"reference.{extension}", BytesIO(file_data), content_type)
+                files.append(("input_reference", _data_url_upload(image_reference, "reference")))
             else:
                 normalized_form_data["image_reference"] = json.dumps({"image_url": image_reference})
         if video_reference:
             if video_reference.startswith("data:video"):
-                header, encoded = video_reference.split(",", 1)
-                content_type = header.split(";")[0].removeprefix("data:")
-                extension = content_type.split("/")[-1]
-                file_data = base64.b64decode(encoded)
-                files["input_reference"] = (f"reference.{extension}", BytesIO(file_data), content_type)
+                files.append(("input_reference", _data_url_upload(video_reference, "reference")))
             else:
                 normalized_form_data["video_reference"] = json.dumps({"video_url": video_reference})
+        for index, reference in enumerate(input_references):
+            if not reference.startswith("data:"):
+                raise ValueError(f"input_references[{index}] must be a data: URL")
+            files.append(("input_references", _data_url_upload(reference, f"reference_{index}")))
 
         result = DiffusionResponse()
         create_url = self._build_url("/v1/videos")
@@ -2282,6 +2187,8 @@ class OfflineOmniClient:
                 audio = torch.cat(chunks, dim=0)
             wav = torch.as_tensor(audio).float().cpu().reshape(-1)
             assert wav.numel() > 0, f"Request {index}: decoded audio is empty"
+            assert torch.isfinite(wav).all(), f"Request {index}: decoded audio has non-finite samples"
+            assert wav.abs().max().item() > 0, f"Request {index}: decoded audio is silent"
             wavs.append(wav)
 
             sr_raw = multimodal_output.get("sr")
@@ -2317,13 +2224,12 @@ class OfflineOmniClient:
         if request_config.get("assert_distinct_outputs") and len(wavs) > 1:
             # Distinct inputs must decode to distinct audio. Leaked per-request
             # codec state shows up as two requests producing (near-)identical
-            # waveforms; different lengths already prove distinctness.
+            # waveforms; unequal lengths are compared over their common prefix.
             for i in range(len(wavs)):
                 for j in range(i + 1, len(wavs)):
                     a, b = wavs[i], wavs[j]
-                    if a.numel() != b.numel():
-                        continue
-                    max_diff = (a - b).abs().max().item()
+                    common = min(a.numel(), b.numel())
+                    max_diff = (a[:common] - b[:common]).abs().max().item()
                     assert max_diff > 1e-3, (
                         f"Requests {i} and {j} produced near-identical audio "
                         f"(max sample diff {max_diff:.2e}); possible codec-state crosstalk"

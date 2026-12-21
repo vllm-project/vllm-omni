@@ -16,7 +16,7 @@ transformer execution, and postprocessing logic.
 import math
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 import torch.nn as nn
@@ -25,6 +25,9 @@ from vllm.logger import init_logger
 
 from vllm_omni.diffusion.forward_context import get_forward_context, is_forward_context_available
 from vllm_omni.platforms import current_omni_platform
+
+if TYPE_CHECKING:
+    from vllm_omni.diffusion.models.cosmos3.multiview_flex_attention import MultiviewLayout
 
 logger = init_logger(__name__)
 
@@ -1779,13 +1782,6 @@ def extract_cosmos3_context(
     def postprocess(hidden: torch.Tensor) -> Any:
         return module._gen_postprocess(hidden, prep)
 
-    if control_latents is None:
-        controls: list[torch.Tensor] = []
-    elif isinstance(control_latents, torch.Tensor):
-        controls = [control_latents]
-    else:
-        controls = list(control_latents)
-
     return CacheContext(
         # SeaCache uses the separate inputs in extra_states for its decision.
         modulated_input=prep.hidden_gen,
@@ -1795,7 +1791,65 @@ def extract_cosmos3_context(
         run_transformer_blocks=run_transformer_blocks,
         postprocess=postprocess,
         extra_states={
-            "sea_cache_latents": [*controls, hidden_states],
+            # Controls are fully conditioned, separate vision items. They still
+            # enter _gen_preprocess above, but not the SEA change indicator.
+            # The target stays whole, including any clean I2V/V2V prefix frames.
+            "sea_cache_latents": [hidden_states],
+            "sea_cache_noisy_frame_mask": noisy_frame_mask,
+        },
+    )
+
+
+def extract_cosmos3_multiview_context(
+    module: nn.Module,
+    hidden_states: torch.Tensor,
+    timestep: torch.Tensor,
+    text_ids: torch.Tensor,
+    multiview_layout: "MultiviewLayout",
+    packed_shapes: tuple[tuple[int, ...], ...],
+    caption_lengths: tuple[int, ...],
+    control_latents: list[torch.Tensor] | None = None,
+    lidar_control_latents: torch.Tensor | None = None,
+    noisy_frame_mask: torch.Tensor | None = None,
+    rig_view_ids: torch.Tensor | None = None,
+    lidar_condition_frames: int = 0,
+) -> CacheContext:
+    """Build the cache context for Cosmos3 multiview's packed camera/LiDAR pathway."""
+    prep = module._packed_preprocess(
+        hidden_states,
+        timestep,
+        text_ids,
+        multiview_layout,
+        packed_shapes,
+        caption_lengths,
+        control_latents=control_latents,
+        lidar_control_latents=lidar_control_latents,
+        noisy_frame_mask=noisy_frame_mask,
+        rig_view_ids=rig_view_ids,
+        lidar_condition_frames=lidar_condition_frames,
+    )
+    hidden, freqs_gen = module._packed_gen_inputs(prep)
+
+    def run_transformer_blocks() -> tuple[torch.Tensor, ...]:
+        return (module._run_packed_gen_layers(prep, hidden, freqs_gen, gather_output=False),)
+
+    def postprocess(output: torch.Tensor) -> torch.Tensor:
+        return module._packed_postprocess(output, prep, gather=True)
+
+    camera_target = [
+        latent
+        for item, latent in zip(prep.items, prep.streams, strict=True)
+        if not item.is_lidar and not item.is_control
+    ]
+    return CacheContext(
+        modulated_input=hidden,
+        hidden_states=hidden,
+        encoder_hidden_states=None,
+        temb=hidden,
+        run_transformer_blocks=run_transformer_blocks,
+        postprocess=postprocess,
+        extra_states={
+            "sea_cache_latents": camera_target,
             "sea_cache_noisy_frame_mask": noisy_frame_mask,
         },
     )
@@ -1812,6 +1866,7 @@ EXTRACTOR_REGISTRY: dict[str, Callable] = {
     "Bagel": extract_bagel_context,
     "Cosmos3EdgeVFMTransformer": extract_cosmos3_context,
     "Cosmos3VFMTransformer": extract_cosmos3_context,
+    "Cosmos3MultiviewVFMTransformer": extract_cosmos3_multiview_context,
     "ZImageTransformer2DModel": extract_zimage_context,
     "MingImageTransformer2DModel": extract_ming_image_context,
     "Flux2Klein": extract_flux2_klein_context,

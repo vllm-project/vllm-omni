@@ -168,8 +168,9 @@ Inductor cache, about 30 s less warm).
 - FP8 DiT (opt-in): `diffusion_quantization_config: fp8` on the diffusion
   stage runs the token-wise linears of the DiT blocks (QKV, attention output
   and feed-forward projections, 160 in total) as FP8 E4M3 GEMMs; the
-  embeddings, the adaLN modulations and the output projection keep bf16. Ada
-  and Hopper GPUs only: elsewhere the stage logs a warning and stays bf16.
+  embeddings, the adaLN modulations and the output projection keep bf16. Ada,
+  Hopper, and SM120 Blackwell GPUs only: elsewhere the stage logs a warning and
+  stays bf16.
   Against bf16 on the same GPU, base request latency drops 8 to 10% on an
   H200-class GPU (zero-shot 0.19 / 0.25 / 0.34 s to 0.17 / 0.23 / 0.31 s for
   3 / 6 / 12 s of audio) and about 30% on an H20 (0.50 / 0.71 / 1.01 s to

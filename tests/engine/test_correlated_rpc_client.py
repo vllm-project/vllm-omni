@@ -119,6 +119,23 @@ def test_blocking_submission_times_out_when_queue_is_full(bounded_request_queue,
         client.close()
 
 
+def test_zero_timeout_submits_to_available_queue_without_waiting_for_result(bounded_request_queue, mocker) -> None:
+    client = CorrelatedRpcClient(bounded_request_queue, queue.Queue())
+    message = _request("queued-at-zero")
+    key = ("collective", message.rpc_id)
+    submit = mocker.spy(bounded_request_queue, "put")
+    try:
+        with pytest.raises(TimeoutError, match="result not ready") as error:
+            client.execute(key, message, timeout=0.0, timeout_message="result not ready", block_on_submit=True)
+
+        assert isinstance(error.value.__cause__, queue.Empty)
+        submit.assert_called_once_with(message, timeout=0.0)
+        assert bounded_request_queue.get_nowait() is message
+        assert key not in client._router._pending
+    finally:
+        client.close()
+
+
 def test_nonblocking_submission_preserves_queue_full(bounded_request_queue) -> None:
     bounded_request_queue.put_nowait(_request("already-queued"))
     client = CorrelatedRpcClient(bounded_request_queue, queue.Queue())

@@ -17,5 +17,6 @@ AutoConfig.register("fish_omni", FishOmniConfig)
 # The Qwen3.5 backbone keeps its gated-delta-net state in the checkpoint's
 # mamba_ssm_dtype (float32); vLLM applies that per architecture name.
 MODELS_CONFIG_MAP.setdefault("FishOmniForConditionalGeneration", Qwen3_5ForCausalLMConfig)
+MODELS_CONFIG_MAP.setdefault("FishOmniModel", Qwen3_5ForCausalLMConfig)
 
 __all__ = ["FishOmniConfig"]

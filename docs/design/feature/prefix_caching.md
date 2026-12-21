@@ -43,6 +43,13 @@ With this in mind, consider the set of blocks in a 2D layout, where the row repr
 
 Host footprint: each cached key costs `num_blocks × block_size × D × dtype_bytes` of pageable CPU memory, allocated without zero-filling on the first `save_outputs` that sees the key. Device→host copies use separate pinned staging buffers. Measured on a Qwen3-Omni deployment: thinker `__hidden_states__` `[15092, 16, 2048]` bf16 ≈ 0.92 GiB (plus the same again for each `hidden_states.layer_*` key a model exposes), Qwen3-TTS talker `codes.audio` `[16180, 16, 16]` ≈ 33 MiB. Budget host RAM for the stage accordingly.
 
+For Qwen3-Omni MRv2 with the Mooncake KV/HS connector, the same CPU pool also
+accepts validated external capture blocks before their GPU KV becomes reusable.
+Promotion uses the ordinary slot-claim and write lifecycle, so delayed output
+readers retain their previous rows. The combined mode caches the two captures
+consumed by Talker; the local-only policy is unchanged. See
+[Mooncake two-level cooperation](mooncake_kv_hs_cache.md#two-level-cache-cooperation).
+
 ### Example
 
 !!! note "Note 3"
@@ -243,8 +250,27 @@ reads zeros from the pool for those positions rather than raising. Abort still
 writes: once a hash entered this step's batch it must land in the cache.
 
 `enable_prefix_caching` is refused on KV-consumer stages (`kv_role` of
-`kv_consumer` or `kv_both`). KV received from a producer is reported as
-`num_computed_tokens` too, and the manager cannot tell it from a local hit.
+`kv_consumer` or `kv_both`) unless the stage loads `OmniMooncakeStoreConnector`;
+`check_prefix_cache_kv_transfer` matches its class name and module path. That
+connector refuses every other configuration when the scheduler and the worker
+construct it (`_validate_supported`: the CUDA Qwen3-Omni Thinker at TP=1,
+`kv_both` with recompute recovery, one ordinary full-attention KV group), and
+CUDA AR stages always run Model Runner V2. The worker binds row promotion before
+serving: when the local pool is built, or in `extend_kv_cache` when vLLM commits
+an extensible KV cache after warmup. Promotion addresses pool rows by KV block
+id, so `extend_kv_cache` refuses more KV blocks than the pool has. Other
+connectors report producer KV as `num_computed_tokens` without first
+installing the matching local pool rows.
+Mooncake promotes those rows before receive completion, making the combined hit
+safe to reuse.
+External promotion stages bounded CPU chunks through the same pages and writer
+queue. Releasing each import step's page holder after queueing lets staging of
+the next chunk overlap the prior pool write; that writer keeps its own page
+holder until it finishes. Promotion joins every submitted write before it
+reports receive completion or raises, even when a later chunk fails, and it
+retains the ordinary slot claims and delayed-reader preservation. A sticky
+writer failure raises before promotion allocates storage for a new key.
+The regular local save path is unchanged.
 Producer-only stages are unaffected. Pooling stages never save, so they get
 no cache. This gate is one function, `stage_prefix_cache_config`, called by
 both the GPU and the NPU model runner at kv-cache init.
@@ -253,12 +279,13 @@ Which stages may set `enable_prefix_caching: true`:
 
 | Stage | `enable_prefix_caching` | Why |
 | --- | --- | --- |
-| AR stage with one full-attention kv group whose hidden states / per-token mm feed the next stage (Qwen3-Omni thinker and talker) | supported | The case the cache is built for: full-prompt hidden states are merged from the pool on a hit. |
+| AR stage with one full-attention kv group whose hidden states / per-token mm feed the next stage (Qwen3-Omni thinker and talker; on Model Runner V2 the thinker only) | supported | The case the cache is built for: full-prompt hidden states are merged from the pool on a hit. |
+| Model Runner V2 stage whose model does not set `supports_mrv2_prefix_cache_outputs = True` (Qwen3-Omni talker / MTP, MOSS-TTS local, MiniCPM-o 4.5 turn thinker with a `speculative_config`) | native cache only | MTP stages complete their frames after sampling and model-owned output snapshots are not mergeable, so the runner reuses native KV and never builds the stage-output cache. The MiniCPM-o Talker conditions only on reply rows, which a hit forwards or, after a preemption, already holds in the row ledger, so with a draft its Thinker reuses native KV instead of being refused. |
 | AR stage that sets `requires_full_prefix_cached_hidden_states = False`, optionally with `deferred_prefix_cache_mm_keys` (Qwen3-TTS talker, Higgs v3 talker) | supported | Hidden is not cached; deferred codec rows are written once on finish. |
 | AR stage that appends its mm outputs in `sample()` and sets `mm_outputs_written_in_sample = True` together with `requires_full_prefix_cached_hidden_states = False` (YuE2) | supported | The step snapshot is taken before `sample()` and cannot hold those outputs, so the runner discards the step context and builds the payload from the live outputs. KV blocks are still reused on a hit. Setting the flag without the hidden-state opt-out is refused when the policy is built. |
 | Token-only AR stage with `uses_native_kv_cache_only = True` and `requires_full_prefix_cached_hidden_states = False` (Ming3 Thinker) | native cache only | Bypasses the Omni stage-output tensor cache; native vLLM KV and aligned recurrent-state caching retain their own validation. No prefix hidden states or deferred multimodal outputs may be requested by this policy. |
 | Pooling stage | ignored | Never saves; the gate returns no config. |
-| `kv_role: kv_consumer` / `kv_both` | refused at kv-cache init (`OmniPrefixCacheUnmatchError`) | Producer KV shows up as `num_computed_tokens` and is indistinguishable from a local hit. |
+| `kv_role: kv_consumer` / `kv_both` | refused unless the stage loads `OmniMooncakeStoreConnector`, which refuses unsupported configurations at startup | Mooncake promotes matching output rows before receive completion; other consumers do not provide this guarantee. |
 | Speculative decoding on the stage | refused at kv-cache init | Under async scheduling vLLM keeps `num_computed_tokens_cpu` optimistic (all drafts accepted) during the forward and corrects it afterwards; `step_slots_cpu` would mirror rows at the wrong slots. Not verified; refused as a whole. |
 | `prefix_match_unit` smaller than `block_size` | refused at kv-cache init | Sub-block hits make `num_computed_tokens` unaligned; the hit registry only mirrors whole blocks. |
 | Hybrid / sliding-window / multi-group kv cache (e.g. a talker with `attention_type: sliding_recompute`) | refused at kv-cache init | The cache mirrors exactly one full-attention block table. |
@@ -289,8 +316,9 @@ Hit spans come from adapter-classified `STARTED` events for new requests:
   request id re-enters `scheduled_new_reqs` with `num_computed_tokens` equal
   to what it already computed itself. The adapter classifies an observed ID as
   `EXTENDED`, so the manager does not mark a hit: those rows were delivered in
-  earlier steps and re-emitting them would duplicate output. A
-  `delivered_upto` span for this case is Phase 2.
+  earlier steps and re-emitting them would duplicate output. On Model
+  Runner V2 the adapter also tracks a delivery watermark (below); an
+  in-order continuation starts exactly at it and produces no delivery.
 - Preemption + reschedule: for stages with `recompute_preemption="allow"`
   (the default), vLLM resets `num_computed_tokens` to 0 on
   preemption and re-runs prefix matching on resume, so the resumed request
@@ -301,9 +329,10 @@ Hit spans come from adapter-classified `STARTED` events for new requests:
   resumed request gets only the rows it recomputes, and its still-open
   deferred write keeps appending (a slot written twice keeps the later
   chunk). Cache integrity holds either way — the hit blocks already have
-  rows, from this request or the one it hit. Stages that need full prompt
-  hidden states should be sized so preemption does not occur while prefix
-  caching is on. Same as before this refactor; tracked for Phase 2.
+  rows, from this request or the one it hit. On V1, stages that need full
+  prompt hidden states should be sized so preemption does not occur while
+  prefix caching is on. On Model Runner V2 the delivery watermark keeps the
+  resumed output gapless and duplicate-free (below).
 
 Stages whose decode state cannot be reconstructed from token IDs declare
 `recompute_preemption="fail"` in their AR pipeline topology. Capacity
@@ -315,6 +344,78 @@ its reset scope, rather than the shared `drop_stale_output` flag, identifies
 that exception. Fail-mode preemption also notifies the auxiliary-output
 connector before removing the request, so the worker receives its finished
 notification and subsequent metadata assembly cannot reference a freed request.
+
+#### Model Runner V2
+
+MRv2 keeps its block table on the device only (`BlockTables` is a staged
+device tensor), so the runner does not mirror it on the host. Instead the
+adapter is built with `track_requests=True` and keeps, per live request,
+its group-0 block ids from the scheduler output it already translates: a new
+request (or a resume re-entering `scheduled_new_reqs`) sets the list,
+`new_block_ids` of a running request extends it, `resumed_req_ids` replaces
+it, preemption drops it. `MRv2FullAttentionGroupView` derives step slots
+from that ledger and the `InputBatch` bound for the step being saved
+(`num_computed_tokens_np`, `num_scheduled_tokens`), with no device read.
+`check_mrv2_prefix_cache_layout` refuses DCP and a block-size mismatch at
+kv-cache init.
+
+The same adapter tracks a delivery watermark: the number of leading rows
+already emitted for each request. A re-entry whose first position differs
+from it yields a `PrefixCacheDelivery`:
+
+- start above the watermark (a resume that hit more than it had delivered):
+  the manager registers a replay span `[watermark, start)` over the new
+  blocks, so the gap is served from the cache ahead of this step's rows;
+- start below it (a resume that recomputes delivered rows): `trim` leading
+  rows of this step's slice are dropped from the merged output.
+
+With the multiprocessing executor (including Ray V2), only TP rank 0
+retains step ids for output rewrites when no KV/EC output aggregation is
+configured. Other TP ranks discard the read-side step context in
+`sample_tokens`, including on a prefix hit, because their async outputs are
+not consumed. With KV/EC aggregation, UniProc/external launcher, or legacy
+Ray, every worker's async output is consumed locally, so each rank retains
+its rewrite until materialization. Executor classes and qualified names are
+resolved through vLLM's executor selection. Custom multiprocessing subclasses
+must preserve the inherited output-consumption contract. MRv2 currently
+rejects PP>1 and PCP>1; stage-output prefix caching also rejects DCP>1.
+Discarding releases only the step holder; cache writes retain their own
+staging holders until they complete, so the slot cannot be reused too early.
+
+On ranks whose outputs are consumed, only steps with a hit, replay or trim
+keep their step id (`step_rewrite_req_ids`). The rewrite rides the async output's existing
+`finalize_output` hook: once the host payloads are built, and before they are
+published to the next stage, it materializes the step with
+`include_uncached=False` and replaces the cached keys in the rewritten
+requests' payloads (`hidden` plus flattened mm keys, in the full-payload and
+`async_chunk` channels alike). Every other step is discarded in
+`sample_tokens`, so misses keep the plain output path. An output that fails
+before its finalizer is fatal to the engine; its step id is released with the
+manager at shutdown. A rewrite on an output the runner cannot merge (a
+post-sample finalizer, which includes model-owned `RequestOutputSnapshot`s,
+or in-stage streaming audio) raises `OmniPrefixCacheUnmatchError`. Staging
+depth is raised to `2 * max_concurrent_batches + 1` to cover outputs still in
+flight.
+
+All of this lives in `MRv2PrefixCacheMixin`
+(`vllm_omni/worker_v2/prefix_cache.py`), which takes the cache lifecycle
+through the runner's `load_model` / `initialize_kv_cache` / `shutdown`
+chain. The runners only call `_prefix_cache_step_begin` before retiring
+finished requests, `_prefix_cache_save_mrv2` after postprocess, and
+`_prefix_cache_output_finalizer` when building the async output.
+
+MiniCPM-o's turn-mode Thinker opts into this output cache. Its `latent`,
+`latent_input_ids` and `latent_positions` are all token-aligned outputs from
+the same forward and must be restored together before the llm2tts bridge
+selects the reply's hidden rows. CUDA turn profiles enable this on MRv2. With a stage-0 `speculative_config` the MRv2 Thinker does not opt
+in and reuses native KV only, since `llm2tts` takes the reply rows from the
+row ledger. MiniCPM-o duplex keeps prefix caching disabled because its mutable
+KV window cannot share cached blocks; the Talker does not opt into output
+replay.
+
+Duplex models that commit each utterance as a fresh request can use this path
+when their KV and model-state contracts permit reuse. The NPU MRv2 runner does
+not build the cache.
 
 Fish Omni retains the default `allow` policy: its MRv2 model state saves the
 generated codebooks before a slot is reused and restores full frame rows on
@@ -431,7 +532,7 @@ Threads, locks, and what each may block on:
 
 | Thread | Role | May block on | Must not hold while blocked |
 | --- | --- | --- | --- |
-| Engine | `new_step_starts`, `save_outputs` | previous-step `join` (`done`) / finished-write `join_host_ready`; `reserve()` GPU-byte flush; staging-slot claim; `dispatch()` / finish-abort `escalate()` (eager mode: the copy + pool write run inline) | `_state_lock` |
+| Engine | `new_step_starts`, `save_outputs`; `promote_blocks` from the Mooncake connector's `get_transfer_results` | previous-step `join` (`done`) / finished-write `join_host_ready`; `reserve()` GPU-byte flush; staging-slot claim; `dispatch()` / finish-abort `escalate()` (eager mode: the copy + pool write run inline); `join` of the promotion's own writes | `_state_lock` |
 | Async output builder | `materialize` (may overlap the next engine step) | this step's `step_d2h_event`; `join` (`done`); deferred `fetch_host` | `_state_lock` |
 | Committer | `_worker_loop`: wait device→host / deferred copy / pool write | `_wake.wait`; `step_d2h_event` or copy-stream sync | never takes `_state_lock` |
 | Prefetch pool | hit-span gather during forward | `join` (`done`); deferred `fetch_host` | `_state_lock` |
@@ -445,6 +546,7 @@ Threads, locks, and what each may block on:
 ### Related Files
 
 - `vllm_omni/core/prefix_cache/`
-- `vllm_omni/worker/gpu_model_runner.py` (`_ensure_omni_prefix_cache`)
-- `tests/core/test_prefix_cache.py`
+- `vllm_omni/core/prefix_cache/runner_mixin.py` (shared cache lifecycle)
+- `vllm_omni/worker_v2/prefix_cache.py` (`MRv2PrefixCacheMixin`, `PrefixCacheRewrite`)
+- `tests/core/test_prefix_cache.py`, `tests/core/test_prefix_cache_block_ledger.py`
 - [Async Omni Output Materialization](omni_async_output_materialization.md)

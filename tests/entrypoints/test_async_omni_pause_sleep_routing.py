@@ -14,7 +14,7 @@ from vllm.renderers import BaseRenderer
 from vllm.v1.engine.input_processor import InputProcessor
 
 from vllm_omni.diffusion.data import CuMemTag, OmniACK
-from vllm_omni.engine.messages import ErrorMessage
+from vllm_omni.engine.messages import AddCompanionRequestMessage, ErrorMessage
 from vllm_omni.entrypoints.async_omni import CACHE_RESET_TIMEOUT_S, AsyncOmni
 
 pytestmark = [pytest.mark.core_model]
@@ -32,6 +32,8 @@ def _make_omni(*, stage_types: list[str]) -> AsyncOmni:
     omni._level2_sleeping = False
     omni.event_resolver = SimpleNamespace(watch_task=lambda *a, **k: None, resolve=AsyncMock())
     omni._final_output_handler = lambda: None
+    omni._check_frontend_admission = lambda: None
+    omni._frontend_shutting_down = False
     omni._clear_frontend_mm_cache = AsyncMock()
 
     stage_configs = [SimpleNamespace(stage_type=stage_type) for stage_type in stage_types]
@@ -350,6 +352,57 @@ def test_sleep_waits_for_in_flight_generate_admission():
         await asyncio.wait_for(sleep_task, timeout=1)
         assert rpc_started.is_set()
         assert omni._admitting == 0
+
+    asyncio.run(run())
+
+
+@pytest.mark.cpu
+@pytest.mark.parametrize(("level", "stage_ids"), [(1, [0]), (2, None)])
+@pytest.mark.parametrize("legacy", [False, True])
+def test_retained_core_sleep_rejected_before_admission(level, stage_ids, legacy):
+    from vllm_omni.config.config_factory import StageConfigFactory
+
+    async def run() -> None:
+        omni = _make_omni(stage_types=["diffusion", "llm"])
+        options = {
+            "model_class_name": "MiniMaxH3ImagePipeline",
+            "additional_config": {"minimax_h3_retain_resident_cores": True},
+        }
+        if legacy:
+            # Legacy stages can leave the pipeline class for the worker to resolve.
+            omni.engine.stage_configs[0].engine_args = {"additional_config": options["additional_config"]}
+        else:
+            stage = StageConfigFactory.create_typed_default_diffusion("unused", options).stage_by_id(0)
+            omni.engine.stage_configs[0] = stage
+
+        pending = asyncio.get_running_loop().create_future()
+        omni._pending_submits = {"queued": pending}
+        with pytest.raises(ValueError, match="minimax_h3_retain_resident_cores.*sleep"):
+            await omni.sleep(level=level, stage_ids=stage_ids)
+
+        assert omni._generation_admission_ready()
+        assert not pending.cancelled()
+        assert not await omni.is_sleeping()
+        omni.collective_rpc.assert_not_awaited()
+        omni._clear_frontend_mm_cache.assert_not_awaited()
+
+        # The retained stage is outside this request's target set.
+        await omni.sleep(level=1, stage_ids=[1])
+        omni.collective_rpc.assert_awaited_once()
+
+    asyncio.run(run())
+
+
+@pytest.mark.cpu
+@pytest.mark.parametrize(("model_class_name", "retain"), [("FluxPipeline", True), ("MiniMaxH3ImagePipeline", False)])
+def test_sleep_allows_diffusion_stage_without_active_h3_retention(model_class_name, retain):
+    async def run() -> None:
+        omni = _make_omni(stage_types=["diffusion"])
+        omni.engine.stage_configs[0].diffusion_config = SimpleNamespace(
+            model_class_name=model_class_name, additional_config={"minimax_h3_retain_resident_cores": retain}
+        )
+        await omni.sleep(stage_ids=[0], level=1)
+        assert await omni.is_sleeping(stage_ids=[0])
 
     asyncio.run(run())
 
@@ -1780,7 +1833,12 @@ def test_cancelled_submit_with_landed_parent_keeps_mm_cache(mocker):
                 sampling_params_list=[object()],
             )
             mocker.patch.object(engine, "_build_add_request_message", return_value=parent)
-            mocker.patch.object(engine, "_build_cfg_companions", return_value=[object()])
+            companion = mocker.Mock(
+                spec=AddCompanionRequestMessage,
+                role="cfg_text",
+                companion_id="parent-1__cfg_text",
+            )
+            mocker.patch.object(engine, "_build_cfg_companions", return_value=[companion])
 
             await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(queue.async_q.join(), orch_loop))
             queue.sync_q.put_nowait(object())  # leave room for exactly the parent
@@ -2056,5 +2114,54 @@ def test_tracked_streaming_submit_waits_for_full_wake():
         await asyncio.wait_for(task, timeout=2)
         assert started.is_set()
         assert omni._admitting == 0
+
+    asyncio.run(run())
+
+
+@pytest.mark.cpu
+def test_ar_level2_sleep_wakes_with_discard_opt_in(monkeypatch):
+    monkeypatch.setenv("VLLM_OMNI_AR_SLEEP_DISCARD_WEIGHTS", "1")
+
+    async def run() -> None:
+        omni = _make_omni(stage_types=["llm"])
+        await omni.sleep(level=2)
+        assert omni._level2_sleeping is False
+
+        await omni.wake_up()
+
+        methods = [c.kwargs.get("method") for c in omni.collective_rpc.await_args_list]
+        assert methods[-1] == "wake_up"
+        assert not omni._sleeping_tags
+
+    asyncio.run(run())
+
+
+@pytest.mark.cpu
+@pytest.mark.parametrize("value", [None, "0", "true"])
+def test_ar_level2_sleep_still_blocks_wake_without_opt_in(monkeypatch, value):
+    if value is None:
+        monkeypatch.delenv("VLLM_OMNI_AR_SLEEP_DISCARD_WEIGHTS", raising=False)
+    else:
+        monkeypatch.setenv("VLLM_OMNI_AR_SLEEP_DISCARD_WEIGHTS", value)
+
+    async def run() -> None:
+        omni = _make_omni(stage_types=["llm"])
+        await omni.sleep(level=2)
+        with pytest.raises(NotImplementedError, match=r"sleep\(level=2\)"):
+            await omni.wake_up()
+
+    asyncio.run(run())
+
+
+@pytest.mark.cpu
+def test_level2_sleep_with_a_diffusion_stage_blocks_wake_even_with_opt_in(monkeypatch):
+    monkeypatch.setenv("VLLM_OMNI_AR_SLEEP_DISCARD_WEIGHTS", "1")
+
+    async def run() -> None:
+        omni = _make_omni(stage_types=["llm", "diffusion"])
+        omni.collective_rpc = AsyncMock(return_value=[OmniACK(task_id="t", status="SUCCESS", stage_id=1, rank=0)])
+        await omni.sleep(level=2)
+        with pytest.raises(NotImplementedError):
+            await omni.wake_up()
 
     asyncio.run(run())

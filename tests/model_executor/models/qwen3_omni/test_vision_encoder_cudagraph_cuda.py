@@ -61,6 +61,7 @@ def _engine_config():
             encoder_cudagraph_token_budgets=BUDGETS,
             encoder_cudagraph_max_vision_items_per_batch=2,
             encoder_cudagraph_max_frames_per_batch=None,
+            encoder_cudagraph_max_token_budget=5120,
         ),
         parallel_config=SimpleNamespace(tensor_parallel_size=1),
     )
@@ -203,23 +204,17 @@ def test_replay_metadata_does_not_read_the_device(encoder):
 
 
 def test_captured_graphs_match_eager_and_keep_previous_outputs(encoder):
-    from vllm.compilation.monitor import set_cudagraph_capturing_enabled
     from vllm.distributed.parallel_state import graph_capture
     from vllm.model_executor.models.interfaces import supports_encoder_cudagraph
-
-    from vllm_omni.worker.encoder_cudagraph import SingleReplayEncoderCudaGraphManager
+    from vllm.v1.worker.encoder_cudagraph import EncoderCudaGraphManager
 
     assert supports_encoder_cudagraph(encoder)
-    manager = SingleReplayEncoderCudaGraphManager(encoder.vllm_config, torch.device("cuda"), DTYPE, encoder)
+    manager = EncoderCudaGraphManager(encoder.vllm_config, torch.device("cuda"), DTYPE, encoder)
     try:
         # The runner captures inside graph_capture(), which supplies the
         # non-default capture stream.
         with torch.inference_mode(), graph_capture(device=torch.device("cuda")):
-            set_cudagraph_capturing_enabled(True)
-            try:
-                manager.capture(graph_pool=torch.cuda.graph_pool_handle())
-            finally:
-                set_cudagraph_capturing_enabled(False)
+            manager.capture(graph_pool=torch.cuda.graph_pool_handle())
         assert manager.get_cumulative_stats()["num_budgets"] == len(BUDGETS)
         # A small image; two images that exactly fill the smallest budget; one
         # 256-patch sequence, longer than one attention tile, filling a budget
@@ -240,12 +235,5 @@ def test_captured_graphs_match_eager_and_keep_previous_outputs(encoder):
         assert stats["graph_hits"] == 6 and stats["graph_misses"] == 0, stats
         for output, saved in retained:
             torch.testing.assert_close(output, saved, rtol=0, atol=0)
-
-        # Larger than every budget, or more than one replay holds: the group
-        # goes back to the runner's single eager call.
-        with torch.inference_mode():
-            assert manager.execute(_images([[1, 16, 32]], seed=9)) is None
-            assert manager.execute(_images([[1, 16, 16], [1, 4, 4]], seed=10)) is None
-        assert manager.get_cumulative_stats()["graph_misses"] == 3
     finally:
         manager.clear()
