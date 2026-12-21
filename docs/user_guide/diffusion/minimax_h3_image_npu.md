@@ -121,6 +121,68 @@ same parallelism, AdaLN offload and deterministic settings. Measure complete
 HTTP response receipt, with the same warmup and repetition policy, separately
 from profiling. No cross-hardware performance or quality guarantee is implied.
 
+## Experimental cross-step residual reuse
+
+For text-to-image requests on a 4096 × 4096 generation canvas, you can opt
+into an approximation with `minimax_h3_image_residual_reuse` (default
+`false`). Images can change, including fine detail and object outlines.
+Keep this disabled when exact reproduction matters.
+
+The example below uses two devices with TP2 and no sequence parallelism.
+The four-device Ulysses configuration above keeps its original execution.
+
+```bash
+vllm serve "${MODEL_PATH:?Set the model directory}" \
+  --omni --served-model-name MiniMaxAI/MiniMax-H3-Image \
+  --num-gpus 2 --tensor-parallel-size 2 --text-encoder-tp-size 2 \
+  --additional-config '{"minimax_h3_image_residual_reuse":true}'
+```
+
+With just this flag, the six-step, 50-block BF16 image DiT computes all
+blocks on steps 0–4. On step 4 it stores the difference between the gated
+outputs of blocks 46 and 2 (zero-based). On step 5 it runs blocks 0–2,
+adds the difference once and runs blocks 47–49. Each step
+still uses its own PDD head and Euler update. TP ranks agree on the hit
+before skipping any collectives. A miss runs the middle blocks.
+
+To reuse a smaller window of 26 blocks on the last step, replace the last
+argument above with:
+
+```bash
+--additional-config '{"minimax_h3_image_residual_reuse":true,"minimax_h3_image_residual_steps":[5],"minimax_h3_image_residual_edge_blocks":12}'
+```
+
+- `minimax_h3_image_residual_steps` lists the zero-based steps that reuse
+  a residual (default `[5]`). Use a nonempty, increasing list of
+  integers from 1 to 5. Adjacent steps cannot both reuse a residual because
+  each hit needs a full evaluation immediately before it. For example,
+  `[3, 5]` reuses the residuals from steps 2 and 4, respectively.
+- `minimax_h3_image_residual_edge_blocks` keeps this many blocks at **each**
+  end on a hit (default `3`, range 1–24). With `12`, for example, each hit
+  replaces blocks 12–37 and still runs 24 blocks. Changing the window can
+  change image quality even when fewer blocks are skipped.
+
+Invalid schedules raise a configuration error. Neither setting enables reuse
+on its own. Compare outputs for your prompts before choosing a schedule.
+
+The pipeline holds one extra packed BF16 activation between adjacent steps
+and releases it after use, completion or cancellation. Allow headroom for
+the anchor and temporary tensors while computing the difference.
+The option leaves the exact AdaLN projection cache independent.
+
+Use the default attention, legacy weight backend, resident DiT and TP1 or
+TP2 with SP1, DP1 and PP1. Other configurations keep the original path,
+including quantized DiTs, attention schedules, LoRA, generic cache backends,
+KV offload and full-model compilation. Edits, shorter warmups and other
+canvas sizes also keep all blocks. Look for the one-time warning when
+approximate reuse first runs.
+
+For a paired evaluation, repeat the command with the flag set to `false`.
+Keep the checkpoint, prompts, seeds, six steps, concurrency and VAE settings
+fixed. Measure end-to-end latency, images per second and peak device memory
+after warmup. Compare paired images and CLIPScore using the same evaluator
+before deploying. Fewer block calls alone do not predict those results.
+
 ## DiT modulation kernel
 
 The DiT block fuses the gated residual, the following RMSNorm and the AdaLN affine

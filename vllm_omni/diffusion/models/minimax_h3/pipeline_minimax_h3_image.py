@@ -28,7 +28,7 @@ from __future__ import annotations
 
 import json
 import os
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import replace
 from itertools import groupby
 from math import sqrt
@@ -40,7 +40,7 @@ import torch
 import torch.nn as nn
 from PIL import Image, ImageOps
 from transformers import Qwen2TokenizerFast, Qwen3VLProcessor
-from vllm.distributed import get_tensor_model_parallel_world_size
+from vllm.distributed import get_tensor_model_parallel_world_size, get_tp_group
 from vllm.logger import init_logger
 from vllm.utils.torch_utils import set_torch_threads_for_runtime
 
@@ -52,7 +52,7 @@ from vllm_omni.diffusion.model_loader.diffusers_loader import DiffusersPipelineL
 from vllm_omni.diffusion.models.interface import SupportImageInput, SupportsComponentDiscovery
 from vllm_omni.diffusion.models.progress_bar import ProgressBarMixin
 from vllm_omni.diffusion.offloader import OffloadPlan
-from vllm_omni.diffusion.offloader.config import TEXT_ENCODER_COMPONENT
+from vllm_omni.diffusion.offloader.config import DIT_COMPONENT, TEXT_ENCODER_COMPONENT, OffloadStrategy, resolve_offload
 from vllm_omni.diffusion.offloader.offload_plan import BackingKind
 from vllm_omni.diffusion.profiler.diffusion_pipeline_profiler import DiffusionPipelineProfilerMixin
 from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
@@ -75,7 +75,7 @@ from .denoise_loop import (
 from .encoder import MiniMaxH3Qwen3VLEncoder
 from .image_resize import resize_lanczos_uint8
 from .image_vae import MiniMaxH3ImageVAE
-from .minimax_h3_transformer import MiniMaxH3DiTModel, MiniMaxH3RefinedText
+from .minimax_h3_transformer import MiniMaxH3DiTModel, MiniMaxH3ImageResidual, MiniMaxH3RefinedText
 from .packed_sequence import minimax_h3_packed_sequence_ref2va_blocks
 from .packed_tokens import minimax_h3_patchify_video_latent, minimax_h3_unpatchify_video_tokens
 from .pipeline_minimax_h3 import MiniMaxH3Pipeline, _broadcast_tensor, _dit_cpu_rank_world, _dit_rank_world
@@ -367,6 +367,10 @@ class MiniMaxH3ImagePipeline(
             raise ValueError("MiniMax-H3-Image does not support HSDP")
 
         additional = od_config.additional_config or {}
+        reuse = additional.get("minimax_h3_image_residual_reuse", False)
+        if type(reuse) is not bool:
+            raise ValueError("minimax_h3_image_residual_reuse must be a bool")
+        self._residual_steps, self._residual_edge_blocks = self._residual_schedule(additional)
         retain = additional.get("minimax_h3_retain_resident_cores", False)
         if type(retain) is not bool:
             raise ValueError("minimax_h3_retain_resident_cores must be a bool")
@@ -443,12 +447,17 @@ class MiniMaxH3ImagePipeline(
                 raise ValueError(
                     "Text reuse requires native unquantized CUDA Flash TP1, TP2, or TP4 with USP1/DP1",
                 )
+        self._reuse_image_residual = reuse and self._supports_image_residual(
+            quantized=transformer_quant_config is not None
+        )
+        if reuse and not self._reuse_image_residual:
+            logger.warning_once(
+                "MiniMax-H3-Image residual reuse is unsupported for this configuration, using all blocks"
+            )
         self._online_adaln = self.transformer.adaln_cache.online_checkpoint
         independent = self.transformer.independently_managed_offload_paths()
         self._prefill_adaln = bool(independent) and get_tensor_model_parallel_world_size() == 1
         if retain:
-            from vllm_omni.diffusion.offloader.config import resolve_offload
-
             if not independent or resolve_offload(od_config).resident_layers <= 0:
                 raise ValueError("Retained cores need CPU AdaLN and resident DLO")
         pack_bf16 = additional.get("minimax_h3_dlo_pack_bf16", False)
@@ -777,6 +786,95 @@ class MiniMaxH3ImagePipeline(
             rows.append(minimax_h3_patchify_video_latent(latent, patch_size=list(_PATCH)).to(torch.float32))
         return rows
 
+    _reuse_image_residual = False
+    _residual_steps: tuple[int, ...] = (5,)
+    _residual_edge_blocks = 3
+
+    @classmethod
+    def _residual_schedule(cls, additional: Mapping[str, object]) -> tuple[tuple[int, ...], int]:
+        """Validate zero-based reuse steps and the number of blocks retained at each end.
+
+        Each hit needs a fresh full step immediately before it. Reject adjacent,
+        repeated or unsorted steps and windows without any reusable middle blocks.
+        """
+        steps = additional.get("minimax_h3_image_residual_steps", list(cls._residual_steps))
+        edge = additional.get("minimax_h3_image_residual_edge_blocks", cls._residual_edge_blocks)
+        if (
+            not isinstance(steps, list)
+            or not steps
+            or any(type(step) is not int or not 1 <= step <= 5 for step in steps)
+            or any(b - a < 2 for a, b in zip(steps, steps[1:]))
+        ):
+            raise ValueError("minimax_h3_image_residual_steps must be increasing non-adjacent integers from 1 to 5")
+        if type(edge) is not int or not 1 <= edge < 25:
+            raise ValueError("minimax_h3_image_residual_edge_blocks must be an integer from 1 to 24")
+        return tuple(steps), edge
+
+    def _supports_image_residual(self, *, quantized: bool) -> bool:
+        """Allow only a resident native BF16 image DiT with compatible parallelism and attention.
+
+        The caller supplies the resolved quantization flag. A false result
+        leaves every request on the full path regardless of the schedule.
+        """
+        config = self.od_config
+        parallel = config.parallel_config
+        attention = config.diffusion_attention_config
+        offload = resolve_offload(config)
+        return (
+            current_omni_platform.is_npu()
+            and self.num_steps == 6
+            and len(self.transformer.blocks) == 50
+            and config.dtype == torch.bfloat16
+            and config.weight_backend == "legacy"
+            and config.diffusion_compile_granularity != "full"
+            and not quantized
+            and not self.transformer._diffusers_weights
+            and not config.lora_path
+            and config.cache_backend in (None, "none")
+            and config.diffusion_kv_cache_dtype in (None, "auto", "float")
+            and not reference_isolation_enabled(config)
+            and not config.kv_offload_config
+            and attention.default is None
+            and not attention.per_role
+            and attention.strategy is None
+            and not config.diffusion_attention_schedule
+            and parallel.tensor_parallel_size in (1, 2)
+            and parallel.sequence_parallel_size == 1
+            and parallel.data_parallel_size in (None, 1)
+            and parallel.pipeline_parallel_size == 1
+            and (offload.strategy is OffloadStrategy.NONE or not offload.offloads(DIT_COMPONENT))
+            and not (config.additional_config or {}).get("minimax_h3_file_backed_offload")
+        )
+
+    def _new_image_residual(
+        self, *, num_steps: int, has_references: bool, latent_h: int, latent_w: int, has_lora: bool = False
+    ) -> MiniMaxH3ImageResidual | None:
+        """Create per-denoise state or return None to execute all blocks.
+
+        Only six-step, adapter-free text-to-image inference at a 256×256
+        latent grid qualifies. The denoise loop must clear the state on exit.
+        """
+        if not self._reuse_image_residual:
+            return None
+        context = get_forward_context() if is_forward_context_available() else None
+        if (
+            has_references
+            or has_lora
+            or num_steps != 6
+            or (latent_h, latent_w) != (256, 256)
+            or self.training
+            or torch.is_grad_enabled()
+            or self.transformer.vdn_config is not None
+            or (context is not None and (context.attention_schedule or context.attention_sigma_schedule))
+        ):
+            return None
+        logger.warning_once("MiniMax-H3-Image approximate residual reuse is active. Generated images may differ.")
+        tp_group = get_tp_group().cpu_group if self.od_config.parallel_config.tensor_parallel_size > 1 else None
+        edge = self._residual_edge_blocks
+        return MiniMaxH3ImageResidual(
+            tp_cpu_group=tp_group, reuse_steps=self._residual_steps, front_end=edge - 1, middle_end=49 - edge
+        )
+
     def _denoise(
         self,
         *,
@@ -788,6 +886,7 @@ class MiniMaxH3ImagePipeline(
         latent_h: int,
         latent_w: int,
         num_steps: int,
+        has_lora: bool = False,
     ) -> torch.Tensor:
         text_len = int(hidden.shape[0])
         blocks = [{"kind": "image", "latent_h": h, "latent_w": w} for h, w in grids]
@@ -831,6 +930,13 @@ class MiniMaxH3ImagePipeline(
             context = get_forward_context() if is_forward_context_available() else None
             if context is None or not (context.attention_schedule or context.attention_sigma_schedule):
                 refined_text = MiniMaxH3RefinedText()
+        image_residual = self._new_image_residual(
+            num_steps=num_steps,
+            has_references=bool(grids or n_cond),
+            latent_h=latent_h,
+            latent_w=latent_w,
+            has_lora=has_lora,
+        )
         try:
             with self.progress_bar(total=num_steps) as progress_bar:
                 for step in range(num_steps):
@@ -849,6 +955,10 @@ class MiniMaxH3ImagePipeline(
                     # writes only them, so the anchor rows need neither re-copying
                     # nor a zeroed velocity.
                     kwargs["skip_mask_out_condition"] = True
+                    if image_residual is not None and (
+                        step in image_residual.reuse_steps or step + 1 in image_residual.reuse_steps
+                    ):
+                        kwargs["image_residual"] = image_residual
                     velocity, _ = self.transformer(
                         pdd_step=step,
                         refined_text=refined_text,
@@ -858,6 +968,8 @@ class MiniMaxH3ImagePipeline(
                     _euler_target_step(video_rows, velocity, n_cond, deltas[step])
                     progress_bar.update()
         finally:
+            if image_residual is not None:
+                image_residual.clear()
             minimax_h3_publish_denoise_progress(None, None, None)
         return video_rows[n_cond:]
 
@@ -899,6 +1011,7 @@ class MiniMaxH3ImagePipeline(
                 latent_h=latent_h,
                 latent_w=latent_w,
                 num_steps=parsed["steps"],
+                has_lora=request.sampling_params.lora_request is not None,
             )
         latent = minimax_h3_unpatchify_video_tokens(
             target.float(), latent_shape=(1, latent_h // 2, latent_w // 2, _LATENT_CHANNELS), patch_size=_PATCH
