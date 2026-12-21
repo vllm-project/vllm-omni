@@ -50,6 +50,29 @@ CODEC_BUDGET_MIN_FRAMES_KEY = "codec_budget_min_frames"
 _QWEN3_TTS_TASKS = ("Base", "CustomVoice", "VoiceDesign")
 
 
+def _make_warmup_ref_audio() -> str:
+    """Create a short deterministic WAV data URI for Base warmup."""
+    import io
+
+    import pybase64 as base64
+    import soundfile as sf
+
+    sample_rate = 24_000
+    duration_s = 1.05
+    frequency_hz = 440
+    amplitude = 0.1
+
+    t = np.arange(int(sample_rate * duration_s), dtype=np.float32) / sample_rate
+    waveform = amplitude * np.sin(2 * np.pi * frequency_hz * t)
+    waveform = waveform.astype(np.float32, copy=False)
+
+    buffer = io.BytesIO()
+    sf.write(buffer, waveform, sample_rate, format="WAV", subtype="FLOAT")
+
+    encoded = base64.b64encode(buffer.getvalue()).decode("ascii")
+    return f"data:audio/wav;base64,{encoded}"
+
+
 @dataclass(frozen=True)
 class Qwen3TTSCodecBudget:
     """Text-scaled ceiling ``max(min_frames, ceil(frames_per_text_token * n))``.
@@ -320,6 +343,67 @@ class Qwen3TTSAdapter(ARTTSAdapter):
             if match is not None:
                 return variants[re.sub(r"[-_.]", "", match.group(1))]
         return None
+
+    async def warmup(self) -> None:
+        """Run one short request for the loaded checkpoint's serving path."""
+        from vllm_omni.entrypoints.openai.protocol.audio import OpenAICreateSpeechRequest
+
+        server = self.ctx.server
+        variant = self._get_model_variant()
+        if variant is None:
+            logger.info("Skipping Qwen3-TTS warmup because the model variant is unknown")
+            return
+
+        async def generate(
+            request_id: str,
+            *,
+            task_type: str,
+            ref_audio: str | None = None,
+            ref_text: str | None = None,
+            speaker_embedding: list[float] | None = None,
+            instructions: str | None = None,
+        ) -> None:
+            request = OpenAICreateSpeechRequest(
+                input="Warmup.",
+                model=server.model_name,
+                response_format="wav",
+                stream=False,
+                max_new_tokens=2,
+                task_type=task_type,
+                ref_audio=ref_audio,
+                ref_text=ref_text,
+                speaker_embedding=speaker_embedding,
+                instructions=instructions,
+            )
+            await server._generate_audio_bytes(request, request_id=request_id)
+
+        logger.info("Running Qwen3-TTS %s warmup request", variant)
+        if variant == "Base":
+            ref_audio = _make_warmup_ref_audio()
+            await generate(
+                "qwen3-tts-warmup-ref-audio",
+                task_type="Base",
+                ref_audio=ref_audio,
+                ref_text="Warmup reference.",
+            )
+            speaker_embedding = np.random.default_rng(42).normal(size=self._get_expected_speaker_embedding_dim())
+            await generate(
+                "qwen3-tts-warmup-speaker-embedding",
+                task_type="Base",
+                speaker_embedding=speaker_embedding.tolist(),
+            )
+        elif variant == "CustomVoice":
+            if self.capabilities.default_speaker is None:
+                logger.info("Skipping Qwen3-TTS CustomVoice warmup because no default speaker is available")
+                return
+            await generate("qwen3-tts-warmup-custom-voice", task_type="CustomVoice")
+        elif variant == "VoiceDesign":
+            await generate(
+                "qwen3-tts-warmup-voice-design",
+                task_type="VoiceDesign",
+                instructions="Speak clearly in a calm, natural voice.",
+            )
+        logger.info("Qwen3-TTS %s warmup complete", variant)
 
     def validate(self, request: "OpenAICreateSpeechRequest") -> str | None:
         """Validate Qwen TTS request parameters. Returns error message or None."""

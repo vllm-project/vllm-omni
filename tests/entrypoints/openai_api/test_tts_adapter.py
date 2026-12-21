@@ -869,6 +869,108 @@ def test_qwen3_tts_metadata():
     assert issubclass(Qwen3TTSAdapter, ARTTSAdapter)
 
 
+def _qwen3_tts_warmup_adapter(variant, default_speaker=None):
+    server = SimpleNamespace(
+        model_name="test-qwen3-tts",
+        _tts_stage=None,
+        _generate_audio_bytes=AsyncMock(return_value=(b"wav", "audio/wav")),
+    )
+    engine_client = SimpleNamespace(
+        model_config=SimpleNamespace(
+            model=f"/models/qwen3-tts-{variant.lower() if variant else 'unknown'}",
+            hf_config=SimpleNamespace(
+                tts_model_type=variant,
+                talker_config=SimpleNamespace(hidden_size=8),
+            ),
+        )
+    )
+    server.engine_client = engine_client
+    adapter = Qwen3TTSAdapter(SimpleNamespace(server=server, engine_client=engine_client))
+    adapter.capabilities = TTSCapabilities(
+        supported_speakers=frozenset({default_speaker} if default_speaker else set()),
+        default_speaker=default_speaker,
+    )
+    return adapter, server
+
+
+def test_qwen3_tts_warmup_ref_audio_is_an_in_memory_wav():
+    data_uri = qwen3_tts_module._make_warmup_ref_audio()
+    prefix, payload = data_uri.split(",", 1)
+    assert prefix == "data:audio/wav;base64"
+    assert base64.b64decode(payload)[:4] == b"RIFF"
+
+
+def test_qwen3_tts_base_warmup_covers_reference_and_embedding_paths(mocker):
+    mocker.patch.object(
+        qwen3_tts_module,
+        "_make_warmup_ref_audio",
+        return_value="data:audio/wav;base64,warmup",
+    )
+    adapter, server = _qwen3_tts_warmup_adapter("Base")
+
+    asyncio.run(adapter.warmup())
+
+    calls = server._generate_audio_bytes.call_args_list
+    assert [call.kwargs["request_id"] for call in calls] == [
+        "qwen3-tts-warmup-ref-audio",
+        "qwen3-tts-warmup-speaker-embedding",
+    ]
+    requests = [call.args[0] for call in calls]
+    assert requests[0].task_type == "Base"
+    assert requests[0].ref_audio == "data:audio/wav;base64,warmup"
+    assert requests[0].ref_text == "Warmup reference."
+    assert requests[0].max_new_tokens == 2
+    assert requests[1].task_type == "Base"
+    assert len(requests[1].speaker_embedding) == 8
+    assert requests[1].max_new_tokens == 2
+
+
+@pytest.mark.parametrize("default_speaker", [None, "alice"])
+def test_qwen3_tts_custom_voice_warmup_uses_default_speaker(default_speaker):
+    adapter, server = _qwen3_tts_warmup_adapter("CustomVoice", default_speaker=default_speaker)
+
+    asyncio.run(adapter.warmup())
+
+    if default_speaker is None:
+        server._generate_audio_bytes.assert_not_awaited()
+        return
+    server._generate_audio_bytes.assert_awaited_once()
+    call = server._generate_audio_bytes.call_args
+    request = call.args[0]
+    assert call.kwargs["request_id"] == "qwen3-tts-warmup-custom-voice"
+    assert request.task_type == "CustomVoice"
+    assert request.voice is None
+
+
+def test_qwen3_tts_voice_design_warmup_uses_instructions():
+    adapter, server = _qwen3_tts_warmup_adapter("VoiceDesign")
+
+    asyncio.run(adapter.warmup())
+
+    server._generate_audio_bytes.assert_awaited_once()
+    call = server._generate_audio_bytes.call_args
+    request = call.args[0]
+    assert call.kwargs["request_id"] == "qwen3-tts-warmup-voice-design"
+    assert request.task_type == "VoiceDesign"
+    assert request.instructions == "Speak clearly in a calm, natural voice."
+
+
+def test_qwen3_tts_warmup_skips_unknown_variant():
+    adapter, server = _qwen3_tts_warmup_adapter(None)
+
+    asyncio.run(adapter.warmup())
+
+    server._generate_audio_bytes.assert_not_awaited()
+
+
+def test_qwen3_tts_warmup_failure_stops_startup():
+    adapter, server = _qwen3_tts_warmup_adapter("VoiceDesign")
+    server._generate_audio_bytes.side_effect = RuntimeError("warmup failed")
+
+    with pytest.raises(RuntimeError, match="warmup failed"):
+        asyncio.run(adapter.warmup())
+
+
 def test_qwen3_tts_build_constructs_prepared_request():
     server = SimpleNamespace(_tts_executor=None, _tts_tokenizer=None, uploaded_speakers={})
     engine_client = SimpleNamespace(model_config=SimpleNamespace())
