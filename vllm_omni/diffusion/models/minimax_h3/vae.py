@@ -50,7 +50,8 @@ MINIMAX_H3_AUDIO_CHANNELS = 2
 _VAE_ENCODE_LEGACY_PREP_ENV = "VLLM_OMNI_VAE_ENCODE_LEGACY_PREP"
 _VAE_ENCODER_FUSION_ENV = "VLLM_OMNI_H3_VAE_ENCODER_FUSION"
 
-_VAE_ENCODE_FASTPATH_DEVICES = ("xpu",)
+_VAE_ENCODE_FASTPATH_DEVICES = ("cuda", "xpu")
+_VAE_ENCODER_FASTPATH_ENV = "VLLM_OMNI_H3_VAE_ENCODER_FASTPATH"
 _VAE_ENCODE_BF16_ENV = "VLLM_OMNI_H3_VAE_ENCODE_BF16"
 _VAE_ENCODE_STACK_TILES = 39
 # Peak encoder memory added per stacked single-frame tile pixel (FP32 Ref2VA encoder on B70: ~1.55 KB).
@@ -110,6 +111,15 @@ def _encode_bf16_enabled() -> bool:
 def _legacy_encode_prep_enabled() -> bool:
     value = os.environ.get(_VAE_ENCODE_LEGACY_PREP_ENV, "0")
     return value.strip().lower() not in ("", "0", "false", "off")
+
+
+def _encoder_fastpath_enabled() -> bool:
+    value = os.environ.get(_VAE_ENCODER_FASTPATH_ENV, "0").strip().lower()
+    if value in ("1", "true", "on"):
+        return True
+    if value in ("", "0", "false", "off"):
+        return False
+    raise ValueError(f"{_VAE_ENCODER_FASTPATH_ENV} must be 0/1/false/true/off/on, got {value!r}")
 
 
 def _encoder_fusion_enabled() -> bool:
@@ -481,18 +491,30 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
         encoder = getattr(self.remote.model, "encoder", None)
         self._encode_bf16 = _encode_bf16_enabled()
         self._encoder_fastpath = False
-        fused = False
-        if encoder is not None:
-            if not _encoder_fusion_enabled():
-                logger.info("MiniMax-H3 VAE encoder fusion disabled by %s", _VAE_ENCODER_FUSION_ENV)
-            elif fused := install_h3_vae_encoder_fusion(encoder, device=device):
-                logger.info("MiniMax-H3 VAE encoder fusion installed on %s", device)
-            else:
-                logger.debug("MiniMax-H3 VAE encoder fusion not installed on %s", device)
-        if device.type in _VAE_ENCODE_FASTPATH_DEVICES and encoder is not None and not fused:
+        if (
+            encoder is not None
+            and _encoder_fastpath_enabled()
+            and device.type in _VAE_ENCODE_FASTPATH_DEVICES
+            and torch.version.hip is None
+        ):
             from .vae_encoder_fastpath import install_h3_vae_encoder_fastpath
 
             self._encoder_fastpath = install_h3_vae_encoder_fastpath(encoder)
+            logger.info("MiniMax-H3 VAE encoder fast path installed on %s: %s", device, self._encoder_fastpath)
+        if self._encode_bf16 and not self._encoder_fastpath:
+            logger.warning(
+                "%s=1 is ignored: it needs the encoder fast path (%s=1 on CUDA or XPU)",
+                _VAE_ENCODE_BF16_ENV,
+                _VAE_ENCODER_FASTPATH_ENV,
+            )
+            self._encode_bf16 = False
+        if encoder is not None and not self._encoder_fastpath:
+            if not _encoder_fusion_enabled():
+                logger.info("MiniMax-H3 VAE encoder fusion disabled by %s", _VAE_ENCODER_FUSION_ENV)
+            elif install_h3_vae_encoder_fusion(encoder, device=device):
+                logger.info("MiniMax-H3 VAE encoder fusion installed on %s", device)
+            else:
+                logger.debug("MiniMax-H3 VAE encoder fusion not installed on %s", device)
         # The three decoder fast paths below are XPU-only: they were written
         # against the XPU kernels/compile stack and validated there. CUDA and
         # Ascend A5 use the installer above. Like

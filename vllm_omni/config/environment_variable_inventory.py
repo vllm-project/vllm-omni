@@ -270,6 +270,7 @@ _MODEL_PROMOTE = (
     "H3_VAE_FP16_WEIGHTS",
     "H3_VAE_XEFMHA",
     "VLLM_OMNI_H3_VAE_ENCODE_BF16",
+    "VLLM_OMNI_H3_VAE_ENCODER_FASTPATH",
     # Wan2.2 S2V: =1 quantizes the audio injector with the DiT's quant config (default off).
     "VLLM_OMNI_S2V_QUANT_AUDIO_INJECTOR",
 )

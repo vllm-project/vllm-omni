@@ -13,6 +13,7 @@ channels-last conv summation order and the single-frame tap skip.
 
 import copy
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -330,3 +331,66 @@ def test_fast_encode_options_releases_cached_weights(fail):
     except RuntimeError:
         assert fail
     assert not _cached_convs(fast)
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    {None: False, "": False, "0": False, " off ": False, "1": True, "true": True, " ON ": True}.items(),
+)
+def test_encoder_fastpath_env_switch(monkeypatch, value, expected):
+    monkeypatch.delenv(vae_module._VAE_ENCODER_FASTPATH_ENV, raising=False)
+    if value is not None:
+        monkeypatch.setenv(vae_module._VAE_ENCODER_FASTPATH_ENV, value)
+    assert vae_module._encoder_fastpath_enabled() is expected
+
+
+def test_encoder_fastpath_env_switch_rejects_unknown_values(monkeypatch):
+    monkeypatch.setenv(vae_module._VAE_ENCODER_FASTPATH_ENV, "2")
+    with pytest.raises(ValueError, match=vae_module._VAE_ENCODER_FASTPATH_ENV):
+        vae_module._encoder_fastpath_enabled()
+
+
+def _build_video_vae(monkeypatch, device, *, fastpath_env, bf16_env, fastpath_installs):
+    remote = nn.Module()
+    remote.model = nn.ModuleDict({name: nn.Module() for name in ("encoder", "quant_conv")})
+    remote.model._all_gather_tiled_results = Mock()
+    config = {"latent_channels": 1, "latents_mean": [0.0], "latents_std": [1.0]}
+    monkeypatch.setattr(vae_module, "_load_component_config", lambda _path: config)
+    monkeypatch.setattr(vae_module, "_check_trust_remote_code", lambda *_args: None)
+    monkeypatch.setattr(vae_module, "_load_video_vae_encoder", lambda _path, _config: remote)
+    monkeypatch.setattr(vae_module, "install_h3_vae_optimizations", lambda *_args, **_kwargs: True)
+    monkeypatch.setattr(vae_module, "install_temporal_stream_patches", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(vae_module.torch.version, "hip", None)
+    fusion = Mock(return_value=True)
+    fast = Mock(return_value=fastpath_installs)
+    monkeypatch.setattr(vae_module, "install_h3_vae_encoder_fusion", fusion)
+    monkeypatch.setattr(fastpath, "install_h3_vae_encoder_fastpath", fast)
+    monkeypatch.setenv(vae_module._VAE_ENCODER_FASTPATH_ENV, fastpath_env)
+    monkeypatch.setenv(vae_module._VAE_ENCODE_BF16_ENV, bf16_env)
+    monkeypatch.setenv(vae_module._VAE_ENCODER_FUSION_ENV, "1")
+    vae = vae_module.MiniMaxH3VideoVAE("unused", device=device, encode_only=True)
+    return vae, fusion, fast
+
+
+@pytest.mark.parametrize("device", ["cuda", "xpu"])
+@pytest.mark.parametrize(
+    ("fastpath_env", "fastpath_installs", "uses_fastpath"),
+    [("0", True, False), ("1", True, True), ("1", False, False)],
+)
+def test_video_vae_prefers_the_opt_in_fastpath_over_the_exact_fusion(
+    monkeypatch, device, fastpath_env, fastpath_installs, uses_fastpath
+):
+    vae, fusion, fast = _build_video_vae(
+        monkeypatch, torch.device(device), fastpath_env=fastpath_env, bf16_env="1", fastpath_installs=fastpath_installs
+    )
+    assert fast.called is (fastpath_env == "1")
+    assert vae._encoder_fastpath is uses_fastpath
+    assert fusion.called is not uses_fastpath
+    assert vae._encode_bf16 is uses_fastpath
+
+
+def test_video_vae_keeps_the_exact_fusion_on_other_devices(monkeypatch):
+    vae, fusion, fast = _build_video_vae(
+        monkeypatch, torch.device("cpu"), fastpath_env="1", bf16_env="0", fastpath_installs=True
+    )
+    assert not fast.called and not vae._encoder_fastpath and fusion.called

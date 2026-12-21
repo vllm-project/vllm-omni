@@ -7,64 +7,91 @@ full copies of the activation (permutes, reflect pad, causal pad). Image
 references are encoded as single-frame tiles, one tile per call, and two of the
 three temporal taps of every causal conv only multiply zero frames.
 
-On Intel XPU, vLLM-Omni replaces the encoder forward with a fast path:
+vLLM-Omni has two encoder optimizations for this. They do not stack: one of
+them owns the encoder.
 
-- channels-last conv inputs and weights, one padded buffer per conv (reflect and
-  causal padding built once), in-place SiLU and residual adds;
+**Exact encoder fusion** (default on, `VLLM_OMNI_H3_VAE_ENCODER_FUSION=0` turns
+it off). One Triton kernel builds each padded conv input (reflect pad, causal
+zero frames and, on CUDA, SiLU) straight from the GroupNorm output. GroupNorm,
+the convolutions and the residual adds stay the checkpoint's own calls, so the
+encoder output is **bitwise equal** to the checkpoint encoder. On XPU the SiLU
+stays `F.silu`, because the kernel's SiLU is not bitwise equal to the eager one
+there.
+
+**Encoder fast path** (opt-in, `VLLM_OMNI_H3_VAE_ENCODER_FASTPATH=1`). This
+replaces the whole encoder forward and does everything the fusion does, plus:
+
 - a fused Triton GroupNorm + SiLU kernel that writes straight into the padded
   conv buffer;
-- single-frame tiles run only the live temporal tap (exact in real arithmetic);
-- same-shape single-frame tiles are stacked into one encoder call, up to 39
-  tiles and as many as fit in half of the free device memory.
+- channels-last conv inputs and weights (no layout reorders), in-place SiLU and
+  residual adds;
+- for single-frame tiles (image references), only the live temporal tap of each
+  causal conv (exact in real arithmetic, a third of the conv work);
+- same-shape single-frame tiles stacked into one encoder call, up to 39 tiles
+  and as many as fit in half of the free device memory;
+- optionally, a bf16 encode (`VLLM_OMNI_H3_VAE_ENCODE_BF16=1`).
+
+Its output is not bitwise equal to the checkpoint encoder (see
+[Output quality](#output-quality)), which is why it is opt-in.
 
 The decoder, the audio VAE and the DiT are not changed.
 
 ## Devices
 
-| Device | Encoder |
-| --- | --- |
-| Intel XPU | this fast path |
-| CUDA SM90 | the bit-exact encoder fusion (`VLLM_OMNI_H3_VAE_ENCODER_FUSION`, default on) |
-| other CUDA, ROCm, NPU, CPU | checkpoint encoder |
+| Device | Default | With `VLLM_OMNI_H3_VAE_ENCODER_FASTPATH=1` |
+| --- | --- | --- |
+| Intel XPU | exact fusion | fast path |
+| CUDA SM90 | exact fusion | fast path |
+| other CUDA | checkpoint encoder | fast path |
+| ROCm, NPU, CPU | checkpoint encoder | checkpoint encoder |
 
-The fast path is not installed on CUDA: with TF32 enabled (the PyTorch default
-outside SM90) its channels-last convolutions pick different TF32 algorithms
-than the checkpoint encoder, and with TF32 disabled the multi-frame encode is
-not faster.
+On CUDA the fast path follows PyTorch's TF32 settings. With TF32 enabled (the
+PyTorch default for cuDNN convolutions) its channels-last convolutions pick
+different TF32 algorithms than the checkpoint encoder, so its FP32 output moves
+further from the checkpoint than on XPU (B200 latent max abs up to 0.14). With
+TF32 disabled the multi-frame (video) encode is not faster than the checkpoint
+(B200 0.81x, SM90 1.07x); the image encode still is.
 
-## Precision modes
+## Precision modes of the fast path
 
 | Mode | How to select | Output vs. checkpoint encoder |
 | --- | --- | --- |
-| FP32 fast path | default on XPU | FP32 rounding only (latent cosine 1.0, max abs ~2-3e-3) |
-| bf16 fast path | `VLLM_OMNI_H3_VAE_ENCODE_BF16=1` | lossy (latent cosine 0.9996-0.9999, ~50 dB PSNR after decode) |
+| FP32 | `VLLM_OMNI_H3_VAE_ENCODER_FASTPATH=1` | FP32 rounding only on XPU (latent cosine 1.0, max abs ~2-3e-3) |
+| bf16 | `VLLM_OMNI_H3_VAE_ENCODER_FASTPATH=1 VLLM_OMNI_H3_VAE_ENCODE_BF16=1` | lossy (latent cosine 0.9996-0.9999, ~50 dB PSNR after decode) |
 
-The FP32 fast path is not bitwise equal to the checkpoint encoder: the
+The FP32 fast path differs from the checkpoint encoder because the
 channels-last convolutions sum in a different order, and the fused GroupNorm
 accumulates its statistics in another order (in FP32, around each group's
 first value). It is bitwise repeatable run to run.
 
 The bf16 mode runs the encode under bf16 autocast, with the conv weights cast
-once per encode call. It is opt-in because it changes the latents; validate it
-on your own references before enabling it in production.
+once per encode call. It changes the latents; validate it on your own references
+before enabling it in production. Without the fast path it is ignored, with a
+warning.
 
 ```bash
-# Default: FP32 fast path
+# Default: exact encoder fusion
 vllm serve <MiniMax-H3 checkpoint> --omni --trust-remote-code ...
 
-# Opt-in bf16 encode (lossy, much faster)
-VLLM_OMNI_H3_VAE_ENCODE_BF16=1 vllm serve <MiniMax-H3 checkpoint> --omni --trust-remote-code ...
+# Fast path, FP32
+VLLM_OMNI_H3_VAE_ENCODER_FASTPATH=1 vllm serve <MiniMax-H3 checkpoint> --omni --trust-remote-code ...
+
+# Fast path, bf16 (lossy, fastest)
+VLLM_OMNI_H3_VAE_ENCODER_FASTPATH=1 VLLM_OMNI_H3_VAE_ENCODE_BF16=1 \
+    vllm serve <MiniMax-H3 checkpoint> --omni --trust-remote-code ...
 ```
 
 See the [MiniMax-H3 recipe](gh-file:recipes/MiniMaxAI/MiniMax-H3.md) for the
-full serving command. `VLLM_OMNI_H3_VAE_ENCODE_BF16=1` enables bf16; unset,
-`0`, `false` or `off` keep FP32. It is read when the VAE is built, so restart
-the server to change it.
+full serving command. Both fast-path variables take `1`/`true`/`on` to enable;
+unset, `0`, `false` or `off` disable. `VLLM_OMNI_H3_VAE_ENCODER_FASTPATH` raises
+on any other value. They are read when the VAE is built, so restart the server
+to change them.
 
 ## Supported scope
 
-The installer checks the encoder's module structure once at load. On any
-mismatch it installs nothing and the checkpoint encoder is used. Per call,
+Both installers check the encoder's module structure once at load. On any
+mismatch the fast path falls back to the exact fusion, and the fusion to the
+checkpoint encoder. Per call,
 anything outside the supported envelope runs the original forward: spatial
 parallel convs, conditioned norms (`zq`), `MINIMAX_H3_USE_FUSED_NORM=1` and
 gradient checkpointing.
@@ -76,18 +103,20 @@ when it returns, so they do not stay on the device after the encoder is offloade
 ## Measured performance
 
 Encode-only probe on one Intel Arc Pro B70 (vLLM 0.35.0 XPU image, vLLM-Omni
-main `0fd1bbc2c` with this fast path): `MiniMaxH3VideoVAE(encode_only=True)` with the Ref2VA `video_vae`
+main `0fd1bbc2c` with these changes): `MiniMaxH3VideoVAE(encode_only=True)` with the Ref2VA `video_vae`
 weights, calling `encode_image` / `encode_video`. Median of 3 runs after 1
 warm-up. Peak allocated memory in brackets. The input is
 `tests/assets/hunyuan/hunyuan_image_ref.png` resized to 2112x2624 (154
 single-frame 256x256 tiles); the videos are a 124-frame slow pan over it.
 
-| Workload | Checkpoint encoder | FP32 fast path (default) | bf16 fast path |
-| --- | --- | --- | --- |
-| image 2112x2624 | 7.09 s (1.04 GiB) | 2.47 s, **2.9x** (4.68 GiB) | 0.60 s, **11.9x** (2.73 GiB) |
-| video 124f 864x480 | 77.46 s (4.15 GiB) | 66.28 s, **1.17x** (3.02 GiB) | 14.54 s, **5.3x** (2.51 GiB) |
-| video 124f 1248x768 | 144.62 s (5.02 GiB) | 123.82 s, **1.17x** (3.89 GiB) | 27.26 s, **5.3x** (3.38 GiB) |
+| Workload | Checkpoint encoder | Exact fusion (default) | Fast path, FP32 | Fast path, bf16 |
+| --- | --- | --- | --- | --- |
+| image 2112x2624 | 7.09 s (1.04 GiB) | 6.52 s, **1.09x** (1.04 GiB) | 2.45 s, **2.9x** (4.68 GiB) | 0.61 s, **11.7x** (2.73 GiB) |
+| video 124f 864x480 | 77.46 s (4.15 GiB) | 70.15 s, **1.10x** (4.15 GiB) | 66.28 s, **1.17x** (3.02 GiB) | 14.54 s, **5.3x** (2.51 GiB) |
+| video 124f 1248x768 | 144.62 s (5.02 GiB) | 130.93 s, **1.10x** (5.02 GiB) | 123.82 s, **1.17x** (3.89 GiB) | 27.26 s, **5.3x** (3.38 GiB) |
 
+The exact fusion's latents are bitwise equal to the checkpoint encoder's for all
+three workloads.
 Run-to-run spread is under 0.5%.
 
 - Image encode peak memory rises because up to 39 single-frame tiles share one
