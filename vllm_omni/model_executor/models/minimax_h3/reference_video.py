@@ -29,7 +29,7 @@ logger = init_logger(__name__)
 
 MINIMAX_H3_PREPARED_REFERENCE_VIDEOS_KEY = "minimax_h3_prepared_reference_videos"
 MINIMAX_H3_REFERENCE_DECODE_WORKERS_ENV = "VLLM_OMNI_H3_REFERENCE_DECODE_WORKERS"
-_DIRECT_DECODE_FFMPEG_RELEASES = frozenset({(4, 2), (4, 3), (4, 4), (5, 1), (6, 0), (6, 1), (7, 0)})
+_DIRECT_DECODE_FFMPEG_RELEASES = frozenset({(4, 2), (4, 3), (4, 4), (5, 1), (6, 0), (6, 1), (7, 0), (7, 1)})
 _FFMPEG_LOG_LEVEL_TAG = re.compile(rb"\[(trace|debug|verbose|info|warning|error|fatal|panic)\] ")
 _FFMPEG_GRAPH_INPUT = re.compile(rb"w:\d+ h:\d+ pixfmt:")
 
@@ -426,7 +426,7 @@ def reference_frame_workers() -> int:
 
 
 @functools.cache
-def direct_reference_decode_supported() -> bool:
+def _ffmpeg_release() -> tuple[int, int] | None:
     try:
         banner = subprocess.run(
             ["ffmpeg", "-version"], check=True, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=30
@@ -434,10 +434,14 @@ def direct_reference_decode_supported() -> bool:
     except (OSError, subprocess.SubprocessError):
         banner = ""
     match = re.match(r"ffmpeg version n?(\d+)\.(\d+)", banner)
-    if match and (int(match[1]), int(match[2])) in _DIRECT_DECODE_FFMPEG_RELEASES:
-        return True
-    logger.warning("MiniMax H3 keeps prepared.mp4 reference videos for %s", match[0] if match else "this ffmpeg")
-    return False
+    release = (int(match[1]), int(match[2])) if match else None
+    if release not in _DIRECT_DECODE_FFMPEG_RELEASES:
+        logger.warning("MiniMax H3 keeps prepared.mp4 reference videos for %s", match[0] if match else "this ffmpeg")
+    return release
+
+
+def direct_reference_decode_supported() -> bool:
+    return _ffmpeg_release() in _DIRECT_DECODE_FFMPEG_RELEASES
 
 
 class _FrameProtocolError(RuntimeError): ...
@@ -466,7 +470,10 @@ class ReferenceVideoFrames:
             "duration_seconds": duration_seconds,
             "stream_count": stream_count,
         }
-        self._repeat_late_start = stream_count != 1
+        # In 7.1 the prepared MP4 preserves a late video start. Rawvideo
+        # would otherwise duplicate the first frame to fill the gap.
+        self._passthrough = _ffmpeg_release() == (7, 1)
+        self._repeat_late_start = stream_count != 1 and not self._passthrough
         frame_limit = frame_count
         if self._repeat_late_start:
             micros = round(float(f"{duration_seconds:.6f}") * 1_000_000)
@@ -523,7 +530,7 @@ class ReferenceVideoFrames:
         if not (split and self._repeat_late_start):
             command += ["-t", duration]
         command += ["-frames:v", str(len(range(worker, self._frame_limit, self.workers)))]
-        if split:
+        if split or self._passthrough:
             command += ["-vsync", "0"]
         return [*command, "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"]
 
