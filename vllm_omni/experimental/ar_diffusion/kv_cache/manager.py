@@ -141,6 +141,7 @@ class ARDiffusionRequestAdapter:
     ) -> None:
         self.request_id = request_id
         self._chunk_size = chunk_size
+        self.c8_tails: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
         self._prefill = prefill_prefix_tokens
         self._completed_chunks = 0
         self.compacted_tokens = 0
@@ -410,6 +411,16 @@ class ARDiffusionKVCache(KVCacheLifecycle[ARDiffusionRequestAdapter]):
         # past that budget. All resident sessions need a complete sink + window;
         # only one request can be in flight, so frames_per_block is counted once.
         page_size_bytes = self.spec.page_size_bytes * num_layers
+        if config.npu_c8:
+            from .c8 import HEAD_DIM, PAGE_SIZE, page_bytes
+
+            if self.device.type != "npu" or head_size != HEAD_DIM or block_size != PAGE_SIZE or dtype != torch.bfloat16:
+                raise ValueError("C8 needs Ascend BF16, head_dim 128, page 64")
+            page_size_bytes = num_layers * page_bytes(num_kv_heads)
+            self.superpage_reserved_bytes += page_size_bytes
+            model_owned_state_bytes_per_session += (
+                2 * num_layers * num_kv_heads * block_size * head_size * dtype.itemsize * self.num_local_kv_branches
+            )
         self.available_memory_bytes = available_bytes
         self.configured_memory_budget_bytes = int(available_bytes * config.gpu_memory_fraction)
         # Reuse the public helper's validation for the memory fraction/page size.
@@ -529,6 +540,8 @@ class ARDiffusionKVCache(KVCacheLifecycle[ARDiffusionRequestAdapter]):
         )
         num_blocks = self_attn_budget_bytes // page_size_bytes
         assert num_blocks >= effective_managed_blocks
+        if config.npu_c8 and config.window_chunks is not None:
+            num_blocks = effective_managed_blocks
         if effective_capacity < session_capacity:
             _log.warning(
                 "AR-Diffusion resident session capacity reduced from %d to %d by the KV memory budget",
@@ -595,6 +608,16 @@ class ARDiffusionKVCache(KVCacheLifecycle[ARDiffusionRequestAdapter]):
 
     def _allocate_storage(self) -> None:
         if not self._allocate_tensors:
+            return
+        if self.config.npu_c8:
+            from .c8 import C8Pages
+
+            self.c8_pages = [
+                C8Pages(self.num_blocks_total, self.num_kv_heads, self.device) for _ in range(self.num_layers)
+            ]
+            self._kv_pools = [p.buffers[:2] for p in self.c8_pages]
+            self._k_pools = [p.buffers[0] for p in self.c8_pages]
+            self._v_pools = [p.buffers[1] for p in self.c8_pages]
             return
         self._kv_pools, self._k_pools, self._v_pools = allocate_kv_pool_with_views(
             self.num_blocks_total,
@@ -898,6 +921,7 @@ class ARDiffusionKVCache(KVCacheLifecycle[ARDiffusionRequestAdapter]):
             self.manager.block_pool.get_num_free_blocks(),
         )
         self.manager.free(adapter)
+        adapter.c8_tails.clear()
         self._adapters.pop(adapter.request_id, None)
 
     def end_request(self, adapter: ARDiffusionRequestAdapter) -> None:

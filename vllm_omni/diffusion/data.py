@@ -2625,6 +2625,7 @@ class AttnQuantSpec:
     flashinfer_backend: str | None = None
     precision: str | None = None
     fp8_fa_mode: str | None = None
+    fp8_kv_prepare: str | None = None
     mxfp4_scale_alg: int | None = None
     mxfp4_dst_type_max: float | None = None
 
@@ -2632,6 +2633,7 @@ class AttnQuantSpec:
     _VALID_BLOCK_SIZES = frozenset({1, 4, 16})
     _VALID_PRECISIONS = frozenset({"fp8", "mxfp8", "mxfp4"})
     _VALID_FP8_FA_MODES = frozenset({"HIGH_PRECISION", "C8V16_TILING512"})
+    _VALID_FP8_KV_PREPARE = frozenset({"head_major", "fused_quant"})
 
     def __post_init__(self) -> None:
         for name, v in (("dtype_qk", self.dtype_qk), ("dtype_vo", self.dtype_vo)):
@@ -2651,6 +2653,11 @@ class AttnQuantSpec:
             raise ValueError(
                 f"quant.fp8_fa_mode={self.fp8_fa_mode!r} unsupported; use one of {sorted(self._VALID_FP8_FA_MODES)}."
             )
+        if self.fp8_kv_prepare is not None and self.fp8_kv_prepare not in self._VALID_FP8_KV_PREPARE:
+            raise ValueError(
+                f"quant.fp8_kv_prepare={self.fp8_kv_prepare!r} unsupported; "
+                f"use one of {sorted(self._VALID_FP8_KV_PREPARE)}."
+            )
 
     @property
     def enabled(self) -> bool:
@@ -2662,6 +2669,7 @@ class AttnQuantSpec:
                 self.flashinfer_backend,
                 self.precision,
                 self.fp8_fa_mode,
+                self.fp8_kv_prepare,
                 self.mxfp4_scale_alg,
                 self.mxfp4_dst_type_max,
             )
@@ -2849,6 +2857,7 @@ class AttentionSpec:
             elif (
                 q.precision is not None
                 or q.fp8_fa_mode is not None
+                or q.fp8_kv_prepare is not None
                 or q.mxfp4_scale_alg is not None
                 or q.mxfp4_dst_type_max is not None
             ):
@@ -2924,7 +2933,7 @@ class AttentionSpec:
                     quant_kw["dtype_vo"] = q.dtype_vo
             if q.flashinfer_backend is not None:
                 quant_kw["flashinfer_backend"] = q.flashinfer_backend
-            for name in ("precision", "fp8_fa_mode", "mxfp4_scale_alg", "mxfp4_dst_type_max"):
+            for name in ("precision", "fp8_fa_mode", "fp8_kv_prepare", "mxfp4_scale_alg", "mxfp4_dst_type_max"):
                 value = getattr(q, name)
                 if value is not None:
                     quant_kw[name] = value
@@ -3392,6 +3401,7 @@ def validate_kv_cache_dtype_vs_attention_specs(
         precision = quant.precision or global_dtype
         for option, required_precision in (
             ("fp8_fa_mode", "fp8"),
+            ("fp8_kv_prepare", "fp8"),
             ("mxfp4_scale_alg", "mxfp4"),
             ("mxfp4_dst_type_max", "mxfp4"),
         ):

@@ -198,6 +198,7 @@ def test_unified_knob_allows_backend_pin_without_dtypes(config_cls) -> None:
     "dtype, quant",
     [
         ("fp8", {"fp8_fa_mode": "C8V16_TILING512"}),
+        ("fp8", {"fp8_kv_prepare": "head_major"}),
         ("mxfp4", {"mxfp4_scale_alg": 0, "mxfp4_dst_type_max": 6.0}),
     ],
 )
@@ -237,6 +238,7 @@ def test_mindie_execution_options_match_resolved_precision(
     "precision, option, value, required_precision",
     [
         ("mxfp8", "fp8_fa_mode", "C8V16_TILING512", "fp8"),
+        ("mxfp8", "fp8_kv_prepare", "head_major", "fp8"),
         ("mxfp4", "fp8_fa_mode", "HIGH_PRECISION", "fp8"),
         ("fp8", "mxfp4_scale_alg", 0, "mxfp4"),
         ("mxfp8", "mxfp4_dst_type_max", 0.0, "mxfp4"),
@@ -270,7 +272,12 @@ def test_mindie_execution_options_reject_mismatched_precision(
 @pytest.mark.parametrize("dtype", [None, "auto", "float"])
 @pytest.mark.parametrize(
     "option, value",
-    [("fp8_fa_mode", "C8V16_TILING512"), ("mxfp4_scale_alg", 0), ("mxfp4_dst_type_max", 0.0)],
+    [
+        ("fp8_fa_mode", "C8V16_TILING512"),
+        ("fp8_kv_prepare", "head_major"),
+        ("mxfp4_scale_alg", 0),
+        ("mxfp4_dst_type_max", 0.0),
+    ],
 )
 def test_mindie_execution_options_require_selected_precision(config_cls, dtype, option, value) -> None:
     """An execution option cannot silently leave attention in native precision."""

@@ -322,6 +322,23 @@ class LingBotSelfAttention(nn.Module):
             skip_sequence_parallel=True,
         )
 
+    def paged_attention_quant(self) -> tuple[str | None, str | None]:
+        """Resolve this layer's explicit paged-attention quantization config."""
+        method, options = self.paged_attention_quant_options()
+        if method is None:
+            return None, None
+        return method, options.get("fp8_fa_mode")
+
+    def paged_attention_quant_options(self) -> tuple[str | None, dict[str, Any]]:
+        """Resolve the explicit paged-attention precision and its backend options."""
+        resolver = getattr(self.attn, "effective_attention_quant", None)
+        if not callable(resolver):
+            return None, {}
+        method, options = resolver()
+        if method in (None, "float", "auto"):
+            return None, {}
+        return method, dict(options)
+
     def _update_cache(
         self,
         cache: LingBotAttentionCache,
@@ -560,6 +577,12 @@ class LingBotSelfAttention(nn.Module):
         else:
             if cache is None:
                 raise ValueError("LingBot self-attention requires a cache unless WorldKV owns the history.")
+            quant_method, _ = self.paged_attention_quant()
+            if quant_method not in (None, "float", "auto"):
+                raise ValueError(
+                    "LingBot online quantized self-attention requires the realtime AR-Diffusion paged KV path. "
+                    "Disable attention quantization for request-local direct replay."
+                )
             # The direct path sees history + current K/V even when the caller
             # asks not to mutate persistent cache state.
             visible_key, visible_value = self._update_cache(
@@ -1685,12 +1708,25 @@ class CausalLingBotWorldTransformer3DModel(nn.Module):
                 action_len=0,
                 query_len=hidden_states.shape[1],
             )
-            if hasattr(self.blocks[0].self_attn, "_sp2_weight"):
-                cache.self_attention = [
-                    layer_context.to_layer_inputs(sp2_fast_path=True) for layer_context in cache.self_attention
-                ]
-            else:
-                cache.self_attention = [layer_context.to_layer_inputs() for layer_context in cache.self_attention]
+            sp2_fast_path = hasattr(self.blocks[0].self_attn, "_sp2_weight")
+            if len(cache.self_attention) != len(self.blocks):
+                raise RuntimeError(
+                    "LingBot AR-Diffusion paged context layers do not match the transformer blocks: "
+                    f"{len(cache.self_attention)} != {len(self.blocks)}."
+                )
+            layer_inputs = []
+            for block, layer_context in zip(self.blocks, cache.self_attention, strict=True):
+                quant_method, quant_options = block.self_attn.paged_attention_quant_options()
+                kwargs = {}
+                if sp2_fast_path:
+                    kwargs["sp2_fast_path"] = True
+                if quant_method is not None:
+                    kwargs["quant_method"] = quant_method
+                    kwargs["fp8_fa_mode"] = quant_options.get("fp8_fa_mode")
+                    if quant_options.get("fp8_kv_prepare") is not None:
+                        kwargs["fp8_kv_prepare"] = quant_options["fp8_kv_prepare"]
+                layer_inputs.append(layer_context.to_layer_inputs(**kwargs))
+            cache.self_attention = layer_inputs
             if hidden_states.device.type == "npu":
                 # prepare() already owns these exact valid lengths on the CPU.
                 # Keep them forward-local: max_seq_len includes padded capacity.

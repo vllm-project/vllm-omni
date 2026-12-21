@@ -1046,6 +1046,19 @@ class Attention(nn.Module):
             return "float"
         return dtype
 
+    def effective_attention_quant(self) -> tuple[str | None, dict[str, Any]]:
+        """Return the active attention quantization precision and backend options.
+
+        Model-owned paged attention paths that bypass ``forward()`` use this to
+        apply the same configured policy and skip selectors as dense attention.
+        """
+        method = self._effective_kv_cache_dtype()
+        if method in (None, "float", "auto"):
+            return None, {}
+        impl, _, _ = self.effective_attention()
+        options = getattr(impl, "quant_options", None) or {}
+        return method, dict(options)
+
     def _with_kv_cache_dtype(self, attn_metadata: AttentionMetadata | None) -> AttentionMetadata | None:
         dtype = self._effective_kv_cache_dtype()
         if dtype is None and (attn_metadata is None or "kv_cache_dtype" not in attn_metadata.extra):

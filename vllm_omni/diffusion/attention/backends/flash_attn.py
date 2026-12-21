@@ -549,6 +549,102 @@ class FlashAttentionBackend(AttentionBackend):
         return _flash_attention_execution_path(replace(context, kernel_variant=None))
 
 
+def load_npu_quant_runtime(method: str) -> Callable[..., torch.Tensor]:
+    """Load the callable MindIE-SD dense quantized attention entry point."""
+    if method not in ("fp8", "mxfp8", "mxfp4"):
+        raise ValueError(f"Unsupported NPU attention quantization method {method!r}.")
+    from mindiesd import quant_attention
+
+    if not callable(quant_attention):
+        raise ImportError("MindIE-SD requires a callable mindiesd.quant_attention")
+    return quant_attention
+
+
+def validate_npu_quant_request(
+    method: str,
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    *,
+    causal: bool,
+    qkv_layout: str | None,
+    quant_options: dict | None,
+    packed=None,
+    has_varlen_metadata: bool = False,
+    full_attn_spans: bool = False,
+    attn_mask: bool = False,
+) -> None:
+    """Validate a dense MindIE-SD quantized attention call before execution."""
+    supports_packed_padding = packed is not None and method in ("fp8", "mxfp8", "mxfp4")
+
+    reason = None
+    if causal:
+        reason = "causal quantized FA is not supported"
+    elif has_varlen_metadata and not supports_packed_padding:
+        reason = "packed/varlen metadata requires the float attention path"
+    elif full_attn_spans:
+        reason = "piecewise attention requires the float attention path"
+    elif attn_mask:
+        reason = "caller masks require the float attention path"
+    elif method == "fp8" and (quant_options or {}).get("fp8_kv_prepare") is not None:
+        reason = "quant.fp8_kv_prepare is supported only by the AR-Diffusion paged attention path"
+    elif method in ("fp8", "mxfp8", "mxfp4") and (
+        query.ndim != 4 or query.shape[-1] <= 0 or query.shape[-1] & (query.shape[-1] - 1)
+    ):
+        reason = "generated Hadamard rotations require a four-dimensional input and power-of-two head size"
+    elif (
+        method == "fp8"
+        and (quant_options or {}).get("fp8_fa_mode") == "C8V16_TILING512"
+        and any(tensor.shape[0] != 1 or tensor.shape[-1] != 128 for tensor in (query, key, value))
+    ):
+        reason = "C8V16_TILING512 requires Q/K/V batch size 1 and head dimensions of 128"
+    elif packed is not None and (qkv_layout not in (None, "BSND") or query.shape[0] != 1):
+        reason = "packed padding requires a single BSND sequence"
+    if reason is not None:
+        raise ValueError(
+            f"NPU attention precision {method!r} is unavailable: {reason}. "
+            "Select a supported quant.precision or diffusion_kv_cache_dtype, or disable "
+            "attention quantization. Automatic precision fallback is not performed."
+        )
+
+
+def run_npu_quant_attention(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    *,
+    method: str,
+    layout: str,
+    scale: float,
+    quant_options: dict | None = None,
+) -> torch.Tensor:
+    """Run MindIE-SD quantized attention with the shared NPU options and rotation."""
+    try:
+        runtime = load_npu_quant_runtime(method)
+    except ImportError as exc:
+        raise ImportError(
+            f"NPU attention precision {method!r} requires a compatible MindIE-SD "
+            "quant Runtime. Install a compatible MindIE-SD build, select another "
+            "quant.precision or diffusion_kv_cache_dtype, or disable quantization. Automatic precision "
+            "fallback is not performed."
+        ) from exc
+    options = quant_options or {}
+    kwargs = dict(precision=method, layout=layout, scale=scale)
+    if method == "fp8" and options.get("fp8_fa_mode") is not None:
+        kwargs["fp8_fa_mode"] = options["fp8_fa_mode"]
+    elif method == "mxfp4":
+        for name in ("mxfp4_scale_alg", "mxfp4_dst_type_max"):
+            if options.get(name) is not None:
+                kwargs[name] = options[name]
+    if method in ("fp8", "mxfp8", "mxfp4"):
+        from vllm_omni.platforms.npu.quant.kv_quant_npu import get_quant_attention_rotation
+
+        rotation = get_quant_attention_rotation(query.device, query.dtype, query.shape[-1])
+        kwargs.update(q_rot=rotation, k_rot=rotation)
+    logger.info_once("NPU attention uses MindIE-SD %s Runtime, layout=%s.", method, layout)
+    return runtime(query, key, value, **kwargs)
+
+
 class FlashAttentionImpl(AttentionImpl[AttentionMetadata]):
     # Per-platform attention quantization support.
     # To enable a method on a new platform, add its OmniPlatformEnum value here
@@ -593,7 +689,7 @@ class FlashAttentionImpl(AttentionImpl[AttentionMetadata]):
         self.quant_options = dict(backend_kwargs.pop("quant", None) or {})
         mindiesd_options = [
             name
-            for name in ("fp8_fa_mode", "mxfp4_scale_alg", "mxfp4_dst_type_max")
+            for name in ("fp8_fa_mode", "fp8_kv_prepare", "mxfp4_scale_alg", "mxfp4_dst_type_max")
             if self.quant_options.get(name) is not None
         ]
         if mindiesd_options and not current_omni_platform.is_npu():
@@ -1347,13 +1443,7 @@ class FlashAttentionImpl(AttentionImpl[AttentionMetadata]):
     @staticmethod
     def load_quant_runtime(method: str) -> Callable[..., torch.Tensor]:
         """Load the callable MindIE-SD dense quantized attention entry point."""
-        if method not in ("fp8", "mxfp8", "mxfp4"):
-            raise ValueError(f"Unsupported NPU attention quantization method {method!r}.")
-        from mindiesd import quant_attention
-
-        if not callable(quant_attention):
-            raise ImportError("MindIE-SD requires a callable mindiesd.quant_attention")
-        return quant_attention
+        return load_npu_quant_runtime(method)
 
     def _validate_quant_request(
         self,
@@ -1365,40 +1455,24 @@ class FlashAttentionImpl(AttentionImpl[AttentionMetadata]):
     ) -> None:
         extra = attn_metadata.extra if attn_metadata else {}
         packed = attn_metadata.packed_padding if attn_metadata else None
-        has_varlen_metadata = (
+        has_varlen_metadata = bool(
             packed is not None
             or any(name in extra for name in ("cu_seqlens_q", "cu_seqlens_k"))
             or extra.get("npu_attn_varlen")
         )
-        supports_packed_padding = packed is not None and method in ("fp8", "mxfp8", "mxfp4")
-
-        reason = None
-        if self.causal:
-            reason = "causal quantized FA is not supported"
-        elif has_varlen_metadata and not supports_packed_padding:
-            reason = "packed/varlen metadata requires the float attention path"
-        elif attn_metadata is not None and attn_metadata.full_attn_spans is not None:
-            reason = "piecewise attention requires the float attention path"
-        elif attn_metadata is not None and attn_metadata.attn_mask is not None:
-            reason = "caller masks require the float attention path"
-        elif method in ("fp8", "mxfp8", "mxfp4") and (
-            query.ndim != 4 or query.shape[-1] <= 0 or query.shape[-1] & (query.shape[-1] - 1)
-        ):
-            reason = "generated Hadamard rotations require a four-dimensional input and power-of-two head size"
-        elif (
-            method == "fp8"
-            and self.quant_options.get("fp8_fa_mode") == "C8V16_TILING512"
-            and any(tensor.shape[0] != 1 or tensor.shape[-1] != 128 for tensor in (query, key, value))
-        ):
-            reason = "C8V16_TILING512 requires Q/K/V batch size 1 and head dimensions of 128"
-        elif packed is not None and (self.qkv_layout not in (None, "BSND") or query.shape[0] != 1):
-            reason = "packed padding requires a single BSND sequence"
-        if reason is not None:
-            raise ValueError(
-                f"NPU attention precision {method!r} is unavailable: {reason}. "
-                "Select a supported quant.precision or diffusion_kv_cache_dtype, or disable "
-                "attention quantization. Automatic precision fallback is not performed."
-            )
+        validate_npu_quant_request(
+            method,
+            query,
+            key,
+            value,
+            causal=self.causal,
+            qkv_layout=self.qkv_layout,
+            quant_options=self.quant_options,
+            packed=packed,
+            has_varlen_metadata=has_varlen_metadata,
+            full_attn_spans=attn_metadata is not None and attn_metadata.full_attn_spans is not None,
+            attn_mask=attn_metadata is not None and attn_metadata.attn_mask is not None,
+        )
 
     def forward_fa_quant_npu(
         self,
@@ -1420,31 +1494,15 @@ class FlashAttentionImpl(AttentionImpl[AttentionMetadata]):
             if q_length < query.shape[1]:
                 query_padding = query[:, q_length:]
             query, key, value = query[:, :q_length], key[:, :kv_length], value[:, :kv_length]
-        try:
-            runtime = self.load_quant_runtime(method)
-        except ImportError as exc:
-            raise ImportError(
-                f"NPU attention precision {method!r} requires a compatible MindIE-SD "
-                "quant Runtime. Install a compatible MindIE-SD build, select another "
-                "quant.precision or diffusion_kv_cache_dtype, or disable quantization. Automatic precision "
-                "fallback is not performed."
-            ) from exc
-        kwargs = dict(precision=method, layout=layout, scale=self.softmax_scale)
-        if method == "fp8" and self.quant_options.get("fp8_fa_mode") is not None:
-            kwargs["fp8_fa_mode"] = self.quant_options["fp8_fa_mode"]
-        elif method == "mxfp4":
-            for name in ("mxfp4_scale_alg", "mxfp4_dst_type_max"):
-                if self.quant_options.get(name) is not None:
-                    kwargs[name] = self.quant_options[name]
-        # Apply Omni's deterministic Q/K rotation before every Dense quantized path.
-        if method in ("fp8", "mxfp8", "mxfp4"):
-            from vllm_omni.platforms.npu.quant.kv_quant_npu import get_quant_attention_rotation
-
-            rotation = get_quant_attention_rotation(query.device, query.dtype, query.shape[-1])
-            kwargs.update(q_rot=rotation, k_rot=rotation)
-        logger.info_once("NPU attention uses MindIE-SD %s Runtime, layout=%s.", method, layout)
-        # Execution errors propagate. Never retry with another precision.
-        out = runtime(query, key, value, **kwargs)
+        out = run_npu_quant_attention(
+            query,
+            key,
+            value,
+            method=method,
+            layout=layout,
+            scale=self.softmax_scale,
+            quant_options=self.quant_options,
+        )
         if packed is not None and (out.shape[1] != query.shape[1] or out.dtype != query.dtype):
             raise ValueError(
                 "MindIE-SD quant_attention must preserve the original query sequence length and dtype, "

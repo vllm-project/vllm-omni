@@ -21,6 +21,8 @@ from vllm_omni.experimental.ar_diffusion.kv_cache.paged import (
 if TYPE_CHECKING:
     from vllm.v1.attention.backend import MultipleOf
 
+    from .c8 import C8Pages, Tail
+
 _LAYER_IDX_TENSORS: dict[int, torch.Tensor] = {}
 logger = init_logger(__name__)
 _SAGE_SEEN: set[int] = set()
@@ -89,6 +91,11 @@ class ARDiffusionPagedLayerInputs(NamedTuple):
     # retain None so growing sequence lengths do not introduce Python guards.
     npu_lengths: tuple[int, int] | None = None
     sp2_length: int | None = None
+    commit_current: bool = True
+    c8_state: tuple[C8Pages, dict[int, Tail], int] | None = None
+    quant_method: str | None = None
+    fp8_fa_mode: str | None = None
+    fp8_kv_prepare: str | None = None
 
 
 @dataclass
@@ -574,7 +581,15 @@ class ARDiffusionPagedForwardContext:
             return None, None
         return self.kv_cache.history_staging[layer_idx]
 
-    def layer_inputs(self, layer_idx: int, *, sp2_fast_path: bool = False) -> ARDiffusionPagedLayerInputs:
+    def layer_inputs(
+        self,
+        layer_idx: int,
+        *,
+        sp2_fast_path: bool = False,
+        quant_method: str | None = None,
+        fp8_fa_mode: str | None = None,
+        fp8_kv_prepare: str | None = None,
+    ) -> ARDiffusionPagedLayerInputs:
         if not getattr(self, "_prepared", False):
             raise RuntimeError("ARDiffusionPagedForwardContext.layer_inputs() before prepare()")
         key_pool = self.kv_cache._k_pools[layer_idx]
@@ -617,6 +632,13 @@ class ARDiffusionPagedForwardContext:
             stage_first_block=int(self.stage_first_block),
             private_slots=self.private_slots,
             sp2_length=sp2_length,
+            commit_current=bool(self.commit_current),
+            c8_state=(self.kv_cache.c8_pages[layer_idx], self.adapter.c8_tails, layer_idx)
+            if hasattr(self.kv_cache, "c8_pages")
+            else None,
+            quant_method=quant_method,
+            fp8_fa_mode=fp8_fa_mode,
+            fp8_kv_prepare=fp8_kv_prepare,
         )
 
     def mark_committed(self) -> None:
@@ -679,9 +701,22 @@ class ARDiffusionPagedLayerContext:
     def commit_current(self) -> bool:
         return self.forward_ctx.commit_current
 
-    def to_layer_inputs(self, *, sp2_fast_path: bool = False) -> ARDiffusionPagedLayerInputs:
+    def to_layer_inputs(
+        self,
+        *,
+        sp2_fast_path: bool = False,
+        quant_method: str | None = None,
+        fp8_fa_mode: str | None = None,
+        fp8_kv_prepare: str | None = None,
+    ) -> ARDiffusionPagedLayerInputs:
         """Compiled-region payload; requires ``forward_ctx.prepare()`` first."""
-        return self.forward_ctx.layer_inputs(self.layer_idx, sp2_fast_path=sp2_fast_path)
+        return self.forward_ctx.layer_inputs(
+            self.layer_idx,
+            sp2_fast_path=sp2_fast_path,
+            quant_method=quant_method,
+            fp8_fa_mode=fp8_fa_mode,
+            fp8_kv_prepare=fp8_kv_prepare,
+        )
 
 
 def is_ar_diffusion_paged_context(value: object) -> bool:
@@ -818,6 +853,9 @@ def ar_diffusion_paged_attention(
     current_tokens: int = 0,
     stage_first_block: int = 0,
     npu_lengths: tuple[int, int] | None = None,
+    online_fp8: bool = False,
+    fp8_fa_mode: str | None = None,
+    fp8_kv_prepare: str | None = None,
 ) -> torch.Tensor:
     """Run non-causal paged attention over a vLLM block table.
 
@@ -830,6 +868,12 @@ def ar_diffusion_paged_attention(
         query_flat = query.reshape(batch * q_len, *query.shape[2:])
     else:
         query_flat = query
+
+    if online_fp8 and (query_flat.device.type != "npu" or npu_lengths is None):
+        raise ValueError(
+            "AR-Diffusion paged online FP8 attention requires Ascend NPU with explicit host query/KV lengths. "
+            "Disable attention quantization for unsupported paths."
+        )
 
     if query_flat.device.type == "npu":
         # NPU: gather the visible blocks on device, then run the fused
@@ -850,21 +894,128 @@ def ar_diffusion_paged_attention(
                 raise ValueError("NPU host lengths require a matching singleton query and valid KV length")
             actual_seq_q, actual_seq_kv = [q_len], [kv_len]
 
-        # Gather whole blocks in one index_select instead of per-token
-        # advanced indexing: the block-major flatten + truncate is byte-identical
-        # (same block_table row mapping) and measurably faster on NPU
-        # (-4.1% full 40-chunk request at SP4, -7.3% steady chunk interval at
-        # SP8 on 910C; 477-frame precodec output bit-identical).
         block_size = key_cache.shape[1]
         num_blocks = (int(max_seq_len) + block_size - 1) // block_size
         block_ids = block_table[0, :num_blocks].long()
-        gathered_k = key_cache.index_select(0, block_ids).flatten(0, 1)[: int(max_seq_len)]
-        gathered_v = value_cache.index_select(0, block_ids).flatten(0, 1)[: int(max_seq_len)]
         if npu_lengths is None:
             kv_len = int(seq_lens[0].item())
             q_lens_per_seq = query_start_loc[1:] - query_start_loc[:-1]
             actual_seq_q = q_lens_per_seq.to(torch.int32).cpu().tolist()
             actual_seq_kv = seq_lens.to(torch.int32).cpu().tolist()
+        if online_fp8:
+            reason = None
+            if causal:
+                reason = "causal attention is not supported"
+            elif fp8_fa_mode not in (None, "HIGH_PRECISION", "C8V16_TILING512"):
+                reason = f"unsupported fp8_fa_mode {fp8_fa_mode!r}"
+            elif fp8_kv_prepare not in (None, "head_major", "fused_quant"):
+                reason = f"unsupported fp8_kv_prepare {fp8_kv_prepare!r}"
+            elif fp8_kv_prepare == "fused_quant" and fp8_fa_mode != "C8V16_TILING512":
+                reason = "fused_quant requires fp8_fa_mode='C8V16_TILING512'"
+            elif query_flat.shape[-1] != 128:
+                reason = f"head dimension 128 is required, got {query_flat.shape[-1]}"
+            elif query_flat.dtype != torch.bfloat16:
+                reason = f"BF16 query is required, got {query_flat.dtype}"
+            elif key_cache.dtype != value_cache.dtype or key_cache.dtype != query_flat.dtype:
+                reason = (
+                    "matching BF16 Q/K/V dtypes are required, got "
+                    f"{query_flat.dtype}, {key_cache.dtype}, {value_cache.dtype}"
+                )
+            elif (
+                key_cache.shape != value_cache.shape
+                or key_cache.ndim != 4
+                or key_cache.shape[-1] != query_flat.shape[-1]
+            ):
+                reason = (
+                    "K/V caches must have matching shapes with the query head dimension, got "
+                    f"{tuple(key_cache.shape)}, {tuple(value_cache.shape)}"
+                )
+            elif query_flat.shape[1:] != key_cache.shape[2:] or query_flat.shape[1:] != value_cache.shape[2:]:
+                reason = (
+                    "Q/K/V head shapes must match, got "
+                    f"{tuple(query_flat.shape[1:])}, {tuple(key_cache.shape[2:])}, {tuple(value_cache.shape[2:])}"
+                )
+            elif fp8_kv_prepare is not None and (not key_cache.is_contiguous() or not value_cache.is_contiguous()):
+                reason = f"{fp8_kv_prepare} KV preparation requires contiguous K/V caches"
+            if reason is not None:
+                raise ValueError(
+                    f"AR-Diffusion paged online FP8 attention is unavailable: {reason}. "
+                    "Fix the model/config or disable attention quantization; automatic BF16 fallback is not performed."
+                )
+            from vllm_omni.diffusion.attention.backends.flash_attn import (
+                run_npu_quant_attention,
+                validate_npu_quant_request,
+            )
+
+            quant_options = {"fp8_fa_mode": fp8_fa_mode} if fp8_fa_mode is not None else None
+            if fp8_kv_prepare == "head_major":
+                from vllm_omni.platforms.npu.attention.head_major_kv_gather import gather_kv_bnsd
+
+                key_bnsd, value_bnsd = gather_kv_bnsd(key_cache, value_cache, block_ids, kv_len)
+                query_bnsd = query_flat.permute(1, 0, 2).unsqueeze(0).contiguous()
+                validate_npu_quant_request(
+                    "fp8",
+                    query_bnsd,
+                    key_bnsd,
+                    value_bnsd,
+                    causal=False,
+                    qkv_layout="BNSD",
+                    quant_options=quant_options,
+                )
+                out = run_npu_quant_attention(
+                    query_bnsd,
+                    key_bnsd,
+                    value_bnsd,
+                    method="fp8",
+                    layout="BNSD",
+                    scale=float(softmax_scale),
+                    quant_options=quant_options,
+                )
+                out = out[0].permute(1, 0, 2).contiguous()
+                return out.reshape(query.shape) if batched else out
+            if fp8_kv_prepare == "fused_quant":
+                from vllm_omni.platforms.npu.attention.fused_kv_quant import run_fused_fp8_kv_attention
+
+                out = run_fused_fp8_kv_attention(
+                    query_flat,
+                    key_cache,
+                    value_cache,
+                    block_ids,
+                    kv_len,
+                    scale=float(softmax_scale),
+                    fa_mode=fp8_fa_mode,
+                )
+                return out.reshape(query.shape) if batched else out
+            gathered_k = key_cache.index_select(0, block_ids).flatten(0, 1)[: int(max_seq_len)]
+            gathered_v = value_cache.index_select(0, block_ids).flatten(0, 1)[: int(max_seq_len)]
+            packed_k = gathered_k[:kv_len]
+            packed_v = gathered_v[:kv_len]
+            query_4d = query_flat.contiguous().unsqueeze(0)
+            key_4d = packed_k.contiguous().unsqueeze(0)
+            value_4d = packed_v.contiguous().unsqueeze(0)
+            validate_npu_quant_request(
+                "fp8",
+                query_4d,
+                key_4d,
+                value_4d,
+                causal=False,
+                qkv_layout="BSND",
+                quant_options=quant_options,
+            )
+            out = run_npu_quant_attention(
+                query_4d,
+                key_4d,
+                value_4d,
+                method="fp8",
+                layout="BSND",
+                scale=float(softmax_scale),
+                quant_options=quant_options,
+            )
+            if batched:
+                return out.reshape(query.shape)
+            return out.reshape(query_flat.shape)
+        gathered_k = key_cache.index_select(0, block_ids).flatten(0, 1)[: int(max_seq_len)]
+        gathered_v = value_cache.index_select(0, block_ids).flatten(0, 1)[: int(max_seq_len)]
         packed_k = gathered_k[:kv_len]
         packed_v = gathered_v[:kv_len]
         out = torch_npu.npu_fusion_attention(
@@ -1076,7 +1227,15 @@ def _paged_write_attn_impl(
     private_slots: torch.Tensor | None = None,
     npu_lengths: tuple[int, int] | None = None,
     sp2_length: int | None = None,
+    online_fp8: bool = False,
+    fp8_fa_mode: str | None = None,
+    fp8_kv_prepare: str | None = None,
 ) -> torch.Tensor:
+    if online_fp8 and ((k_act is not None and k_act.shape[0] > 0) or (v_act is not None and v_act.shape[0] > 0)):
+        raise ValueError(
+            "AR-Diffusion paged online FP8 attention does not support action K/V tokens. "
+            "Keep action branches in BF16 or disable attention quantization."
+        )
     if (
         sp2_length is not None
         and block_size == 160
@@ -1174,6 +1333,9 @@ def _paged_write_attn_impl(
         current_tokens=int(k_curr.shape[0]),
         stage_first_block=stage_first_block,
         npu_lengths=npu_lengths,
+        online_fp8=online_fp8,
+        fp8_fa_mode=fp8_fa_mode,
+        fp8_kv_prepare=fp8_kv_prepare,
     )
 
 
@@ -1291,6 +1453,9 @@ if not hasattr(torch.ops.vllm_omni, "ar_diffusion_npu_paged_write_attn"):
         query_len: int,
         kv_len: int,
         private_slots: torch.Tensor | None,
+        online_fp8: bool = False,
+        fp8_fa_mode: str | None = None,
+        fp8_kv_prepare: str | None = None,
     ) -> torch.Tensor:
         return _paged_write_attn_impl(
             query,
@@ -1311,6 +1476,9 @@ if not hasattr(torch.ops.vllm_omni, "ar_diffusion_npu_paged_write_attn"):
             softmax_scale,
             private_slots=private_slots,
             npu_lengths=(query_len, kv_len),
+            online_fp8=online_fp8,
+            fp8_fa_mode=fp8_fa_mode,
+            fp8_kv_prepare=fp8_kv_prepare,
         )
 
     @_npu_paged_write_attn_op.register_fake
@@ -1334,14 +1502,78 @@ if not hasattr(torch.ops.vllm_omni, "ar_diffusion_npu_paged_write_attn"):
         query_len,
         kv_len,
         private_slots,
+        online_fp8=False,
+        fp8_fa_mode=None,
+        fp8_kv_prepare=None,
     ):
         return torch.empty_like(query)
+
+
+def _resolve_paged_attention_quant(
+    inputs: ARDiffusionPagedLayerInputs,
+    query: torch.Tensor,
+    k_act: torch.Tensor | None,
+    v_act: torch.Tensor | None,
+) -> tuple[bool, str | None, str | None]:
+    """Validate the explicit layer quantization config for one paged forward."""
+    method = inputs.quant_method
+    if method in (None, "auto", "float"):
+        return False, None, None
+    if method != "fp8":
+        raise ValueError(
+            f"AR-Diffusion paged online attention supports only precision='fp8', got {method!r}. "
+            "Use FLASH_ATTN with quant.precision='fp8' or disable attention quantization."
+        )
+    mode = inputs.fp8_fa_mode
+    if mode not in (None, "HIGH_PRECISION", "C8V16_TILING512"):
+        raise ValueError(f"AR-Diffusion paged online FP8 attention does not support fp8_fa_mode={mode!r}.")
+    prepare = inputs.fp8_kv_prepare
+    if prepare not in (None, "head_major", "fused_quant"):
+        raise ValueError(f"AR-Diffusion paged online FP8 attention does not support fp8_kv_prepare={prepare!r}.")
+    if prepare == "fused_quant" and mode != "C8V16_TILING512":
+        raise ValueError("AR-Diffusion paged online FP8 attention fused_quant requires fp8_fa_mode='C8V16_TILING512'.")
+    if query.device.type != "npu" or inputs.npu_lengths is None:
+        raise ValueError(
+            "AR-Diffusion paged online FP8 attention requires Ascend NPU with explicit host query/KV lengths. "
+            "Disable attention quantization on unsupported devices."
+        )
+    if inputs.commit_current:
+        return False, None, None
+    if (k_act is not None and k_act.shape[0] > 0) or (v_act is not None and v_act.shape[0] > 0):
+        raise ValueError(
+            "AR-Diffusion paged online FP8 attention does not support action K/V tokens. "
+            "Keep action branches in BF16 or disable attention quantization."
+        )
+    return True, mode, prepare
 
 
 def paged_write_attn(
     inputs: ARDiffusionPagedLayerInputs, query, k_curr, v_curr, k_act, v_act, softmax_scale: float
 ) -> torch.Tensor:
     """Model-facing entry: routes through the custom op (traceable in fullgraph)."""
+    if inputs.c8_state is not None:
+        if (
+            inputs.quant_method != "fp8"
+            or inputs.fp8_kv_prepare
+            or inputs.fp8_fa_mode
+            or k_act is not None
+            or v_act is not None
+            or not inputs.npu_lengths
+        ):
+            raise ValueError("C8 requires self quant.precision=fp8 without online FA options or action tokens")
+        pages, tails, layer = inputs.c8_state
+        return pages.run(
+            query,
+            k_curr,
+            v_curr,
+            inputs.block_table,
+            inputs.npu_lengths[1],
+            softmax_scale,
+            inputs.commit_current,
+            tails,
+            layer,
+        )
+    online_fp8, fp8_fa_mode, fp8_kv_prepare = _resolve_paged_attention_quant(inputs, query, k_act, v_act)
     if inputs.npu_lengths is not None and query.device.type == "npu":
         return torch.ops.vllm_omni.ar_diffusion_npu_paged_write_attn(
             query,
@@ -1362,6 +1594,9 @@ def paged_write_attn(
             softmax_scale,
             *inputs.npu_lengths,
             inputs.private_slots,
+            online_fp8,
+            fp8_fa_mode,
+            fp8_kv_prepare,
         )
     sp2_length = None
     if inputs.sp2_length is not None:

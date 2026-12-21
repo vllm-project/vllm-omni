@@ -133,6 +133,8 @@ class TestAttentionSpec:
             {"fp8_fa_mode": "HIGH_PRECISION"},
             {"fp8_fa_mode": "C8V16_TILING512"},
             {"precision": "fp8", "fp8_fa_mode": "C8V16_TILING512"},
+            {"precision": "fp8", "fp8_kv_prepare": "head_major"},
+            {"precision": "fp8", "fp8_fa_mode": "C8V16_TILING512", "fp8_kv_prepare": "fused_quant"},
             {"mxfp4_scale_alg": 0},
             {"mxfp4_dst_type_max": 0.0},
             {"fp8_fa_mode": "C8V16_TILING512", "mxfp4_scale_alg": 1, "mxfp4_dst_type_max": 6.0},
@@ -168,7 +170,13 @@ class TestAttentionSpec:
     @pytest.mark.parametrize("backend", ["TRTLLM_ATTN", "FLASHINFER_ATTN"])
     @pytest.mark.parametrize(
         "quant",
-        [{"precision": "fp8"}, {"fp8_fa_mode": "C8V16_TILING512"}, {"mxfp4_scale_alg": 0}, {"mxfp4_dst_type_max": 6.0}],
+        [
+            {"precision": "fp8"},
+            {"fp8_fa_mode": "C8V16_TILING512"},
+            {"fp8_kv_prepare": "head_major"},
+            {"mxfp4_scale_alg": 0},
+            {"mxfp4_dst_type_max": 6.0},
+        ],
     )
     def test_mindie_quant_rejected_for_other_quant_backends(self, backend, quant):
         with pytest.raises(ValueError, match="MindIE quant options require the FLASH_ATTN"):
@@ -187,8 +195,10 @@ class TestAttentionSpec:
             ({"backend": "TRTLLM_ATTN", "quant": {"dtype_qk": "int4"}}, "quant.dtype_qk"),
             ({"backend": "TRTLLM_ATTN", "quant": {"dtype_qk": "int8", "k_block_size": 8}}, "quant.k_block_size"),
             ({"backend": "FLASH_ATTN", "quant": {"fp8_fa_mode": "C8V16"}}, "quant.fp8_fa_mode"),
+            ({"backend": "FLASH_ATTN", "quant": {"fp8_kv_prepare": "bad"}}, "quant.fp8_kv_prepare"),
             ({"backend": "FLASH_ATTN", "quant": {"precision": "fp8_e4m3"}}, "quant.precision"),
             ({"backend": "TORCH_SDPA", "quant": {"fp8_fa_mode": "C8V16_TILING512"}}, "only supported by"),
+            ({"backend": "TORCH_SDPA", "quant": {"fp8_kv_prepare": "head_major"}}, "only supported by"),
             ({"backend": "TORCH_SDPA", "quant": {"precision": "fp8"}}, "only supported by"),
         ],
     )
