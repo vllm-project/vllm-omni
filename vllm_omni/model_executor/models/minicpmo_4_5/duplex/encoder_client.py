@@ -162,7 +162,7 @@ class _Endpoint:
         assert self.channel is not None
         try:
             self.channel.slot = _IpcSlot.open(resources, device, self.channel.exchange)
-        except (OSError, RuntimeError) as exc:
+        except (OSError, EOFError, RuntimeError) as exc:
             self._disconnect()
             self.batch_audio = self._open()
             logger.warning("MiniCPM-o IPC handshake failed, reconnected with host EC: %s", exc)
@@ -280,7 +280,7 @@ class ExternalEncoderRuntime(MiniCPMO45Stage0DuplexRuntime):
                             channel.enable_ipc(ipc, torch.device(self.device))
                         self._main_channels.append(channel)
                         self._batch_audio &= channel.batch_audio
-                        if self._tp is None and self._vision_prefetch_workers and self.thinker.vision_packed_encode:
+                        if self._tp is None and self._vision_prefetch_workers:
                             early = _Endpoint(path, vc.model_config, timeout_s)
                             resources.callback(early.close)
                             if ipc is not None:
@@ -299,9 +299,21 @@ class ExternalEncoderRuntime(MiniCPMO45Stage0DuplexRuntime):
             self._prefetch = cycle(self._early_channels)
             self._init_vision(vc.model_config.dtype, background=bool(self._early_channels), resources=resources)
             if self._tp is None and len(self._main_channels) > 1:
-                self._replica_executor = resources.enter_context(
-                    ThreadPoolExecutor(max_workers=len(self._main_channels), thread_name_prefix="minicpmo-replica")
-                )
+                dev = torch.device(self.device)
+                if dev.type == "cuda":
+                    device_index = dev.index if dev.index is not None else torch.accelerator.current_device_index()
+                    replica_executor = ThreadPoolExecutor(
+                        max_workers=len(self._main_channels),
+                        thread_name_prefix="minicpmo-replica",
+                        initializer=torch.accelerator.set_device_index,
+                        initargs=(device_index,),
+                    )
+                else:
+                    replica_executor = ThreadPoolExecutor(
+                        max_workers=len(self._main_channels),
+                        thread_name_prefix="minicpmo-replica",
+                    )
+                self._replica_executor = resources.enter_context(replica_executor)
             if self.pipelines_audio:
                 self._audio_budget = self.thinker.encoder_config.get(
                     "max_num_batched_tokens", _DEFAULT_ENCODER_TOKEN_BUDGET
@@ -336,7 +348,7 @@ class ExternalEncoderRuntime(MiniCPMO45Stage0DuplexRuntime):
             from .vision_bf16 import BF16VisionFrameProcessor
 
             self._bf16_vision_processor = BF16VisionFrameProcessor.try_create(self.processor)
-        if background and self._vision_prefetch_workers and getattr(self.thinker, "vision_packed_encode", False):
+        if background and self._vision_prefetch_workers:
             self._vision_stream = torch.Stream(device=self.device)
             self._vision_executor = resources.enter_context(
                 ThreadPoolExecutor(max_workers=1, thread_name_prefix="minicpmo-vision")
@@ -500,6 +512,8 @@ class ExternalEncoderRuntime(MiniCPMO45Stage0DuplexRuntime):
                     release = self._audio_releases.get(session_id)
                 if release is not None:
                     release.result()
+        if not payload:
+            return []
         return self._owner(payload[0][0]).call(operation, payload)
 
     def _call(self, operation, payload, *, early=False):

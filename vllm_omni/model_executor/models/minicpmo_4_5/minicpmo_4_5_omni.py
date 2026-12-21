@@ -2586,9 +2586,13 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
         # MiniCPM-o checkpoint prefixes → stage mapping:
         #   thinker: vpm, resampler, llm, apm, audio_projection_layer
         #   talker:  tts (native MiniCPMTTS AR codec producer)
+        skip_thinker_encoders = getattr(self.thinker, "uses_encoder_engine", False) is True
         for k, v in weights:
-            if k.startswith(("vpm.", "resampler.", "llm.", "apm.", "audio_projection_layer.")):
+            if k.startswith("llm."):
                 thinker_weights.append((k, v))
+            elif k.startswith(("vpm.", "resampler.", "apm.", "audio_projection_layer.")):
+                if not skip_thinker_encoders:
+                    thinker_weights.append((k, v))
             elif k.startswith("tts."):
                 talker_weights.append((k, v))
             else:

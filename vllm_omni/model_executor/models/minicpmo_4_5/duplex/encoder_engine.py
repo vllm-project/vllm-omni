@@ -21,7 +21,6 @@ from typing import cast
 from uuid import uuid4
 
 import torch
-from safetensors import SafetensorError
 from torch.utils._pytree import tree_map_only
 from transformers import BatchFeature
 from vllm import SamplingParams
@@ -42,6 +41,7 @@ from vllm.v1.executor.uniproc_executor import UniProcExecutor
 from vllm.v1.request import Request
 
 from vllm_omni.engine.arg_utils import OmniEngineArgs
+from vllm_omni.engine.stage_init_utils import set_death_signal
 
 from ..config import patch_minicpmo_remote_config
 from ..minicpmo_4_5_omni_llm import MiniCPMO45OmniLLMForConditionalGeneration
@@ -159,15 +159,14 @@ class MiniCPMOIPCConnector(ECExampleConnector):
             return
         packed = encoder_cache[mm_hash]
         buffer = work.slot.buffer if work.slot is not None else None
-        if buffer is None or packed.nbytes > buffer.numel() or packed.device != buffer.device:
-            # vLLM saves caches after model execution. An exception here would
-            # abort the entire engine step, including unrelated publications.
-            try:
+        try:
+            if buffer is None or packed.nbytes > buffer.numel() or packed.device != buffer.device:
                 super().save_caches(encoder_cache, mm_hash, **kwargs)
-            except (OSError, SafetensorError, RuntimeError) as exc:
-                work.error = f"Failed to publish MiniCPM-o encoder embeddings: {exc}"
+                return
+            buffer[: packed.nbytes].view(packed.dtype).view_as(packed).copy_(packed)
+        except Exception as exc:  # noqa: BLE001
+            work.error = f"Failed to publish MiniCPM-o encoder embeddings: {exc or type(exc).__name__}"
             return
-        buffer[: packed.nbytes].view(packed.dtype).view_as(packed).copy_(packed)
         location = {"dtype": str(packed.dtype).removeprefix("torch."), "shape": tuple(packed.shape)}
         work.descriptor = (location, *work.descriptor[1:])
 
@@ -178,9 +177,10 @@ class MiniCPMODuplexEncoder(MiniCPMO45OmniLLMForConditionalGeneration):
     def __init__(self, *, vllm_config, prefix: str = ""):
         patch_minicpmo_remote_config(vllm_config.model_config.hf_config)
         super().__init__(vllm_config=vllm_config, prefix=prefix, encoder_only=True)
-        self.runtime = _ProducerRuntime(
-            self, model_path=vllm_config.model_config.model, device=str(vllm_config.device_config.device)
-        )
+        with torch.device("cpu"):
+            self.runtime = _ProducerRuntime(
+                self, model_path=vllm_config.model_config.model, device=str(vllm_config.device_config.device)
+            )
         self.pending: list[_Work] = []
         self.pending_by_key: dict[str, _Work] = {}
 
@@ -234,7 +234,7 @@ class MiniCPMODuplexEncoder(MiniCPMO45OmniLLMForConditionalGeneration):
             output = self.runtime.dispatch(operation, payload)
             if output is None or len(output) != len(payload):
                 raise ValueError("MiniCPM-o encoder returned an incomplete batch")
-        except (ValueError, KeyError, OSError, RuntimeError) as exc:
+        except Exception as exc:  # noqa: BLE001
             if operation == "vision":
                 return [self._encode(work) for work in group]
             return [self._failed_work(work, exc) for work in group]
@@ -254,12 +254,12 @@ class MiniCPMODuplexEncoder(MiniCPMO45OmniLLMForConditionalGeneration):
             work.descriptor = (work.key if packed is not None else None, layout, rows)
             if packed is not None:
                 return packed
-        except (ValueError, KeyError, OSError, RuntimeError) as exc:
+        except Exception as exc:  # noqa: BLE001
             return self._failed_work(work, exc)
         return next(self.parameters()).new_empty((0, self.config.hidden_size))
 
     def _failed_work(self, work, exc):
-        work.error = str(exc)
+        work.error = str(exc) or type(exc).__name__
         return next(self.parameters()).new_empty((0, self.config.hidden_size))
 
 
@@ -315,8 +315,8 @@ def _step(engine: EngineCore, model: MiniCPMODuplexEncoder, batch: list[_Work]) 
                     work.payload = _mapped_vision_inputs(work.payload, work.slot.buffer)
                     work.operation = "vision"
                 request = work.request(len(pending), model.config.query_num, budget)
-            except (ValueError, KeyError, TypeError, AttributeError, RuntimeError) as exc:
-                fail(work, str(exc))
+            except Exception as exc:  # noqa: BLE001
+                fail(work, str(exc) or type(exc).__name__)
                 continue
             engine.add_request(request)
             pending.append(work)
@@ -341,6 +341,9 @@ def _step(engine: EngineCore, model: MiniCPMODuplexEncoder, batch: list[_Work]) 
             if not executed and waiting:
                 raise RuntimeError("Encoder scheduler made no progress")
     finally:
+        for work in batch:
+            if work.operation != "release" and not work.result.done():
+                fail(work, "MiniCPM-o encoder step failed")
         pending.clear()
         pending_by_key.clear()
 
@@ -485,18 +488,22 @@ def main() -> None:
         directory = resources.enter_context(_ec_temp_dir(root))
         owner = None
         if args.control_fd is not None:
+            set_death_signal(signal.SIGTERM)
             owner = resources.enter_context(socket.socket(fileno=args.control_fd))
             path = Path(directory).absolute() / "encoder.sock"
         else:
             path = args.socket_path.absolute()
         _check_socket_directory(path)
+        signal.signal(signal.SIGTERM, signal.default_int_handler)
         transfer.ec_connector_extra_config["shared_storage_path"] = directory
-        engine = _create_engine(args, transfer)
+        try:
+            engine = _create_engine(args, transfer)
+        except KeyboardInterrupt:
+            return
         try:
             with _EncoderServer(path, Path(directory), engine, ipc=ipc) as server:
                 connector = cast(MiniCPMOIPCConnector, get_ec_transfer())
                 connector.pending_by_key = server.model.pending_by_key
-                signal.signal(signal.SIGTERM, signal.default_int_handler)
                 try:
                     server.run(owner)
                 except KeyboardInterrupt:

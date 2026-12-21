@@ -590,7 +590,7 @@ def test_managed_slots_outlive_encoder_and_respect_explicit_ec(monkeypatch, expl
     assert events == (["stop"] if explicit_ec else ["stop", "free", "free"])
 
 
-@pytest.mark.parametrize("failure", ["event", "stream"])
+@pytest.mark.parametrize("failure", ["event", "stream", "eof"])
 def test_late_ipc_failure_reconnects_before_first_request(monkeypatch, failure):
     from contextlib import contextmanager
 
@@ -598,7 +598,10 @@ def test_late_ipc_failure_reconnects_before_first_request(monkeypatch, failure):
 
     events: list[object] = []
     first, second = Mock(slot=None), Mock(slot=None)
-    first.exchange.return_value = b"peer-event"
+    if failure == "eof":
+        first.exchange.side_effect = EOFError("closed")
+    else:
+        first.exchange.return_value = b"peer-event"
     channels = iter((first, second))
 
     def connect(path, mc, resources, timeout_s):
@@ -617,7 +620,7 @@ def test_late_ipc_failure_reconnects_before_first_request(monkeypatch, failure):
     event.return_value.ipc_handle.return_value = b"owner-event"
     if failure == "event":
         event.from_ipc_handle.side_effect = RuntimeError("event import failed")
-    else:
+    elif failure == "stream":
         monkeypatch.setattr(torch, "Stream", Mock(side_effect=RuntimeError("stream failed")))
     monkeypatch.setattr(torch, "get_device_module", Mock(return_value=Mock(Event=event)))
     monkeypatch.setattr(encoder_transport, "_cuda_ipc_buffer", buffer)
@@ -1196,6 +1199,8 @@ def test_step_clears_pending_and_pending_by_key_on_error():
     with pytest.raises(RuntimeError, match="scheduler crash"):
         _step(engine, model, [work])
     assert not model.pending and not model.pending_by_key
+    assert work.result.done()
+    assert work.result.result() == (False, "MiniCPM-o encoder step failed")
 
 
 @pytest.mark.parametrize(("visible", "device", "expected"), [("   ", 1, "1"), ("0", 2, None)])
@@ -1303,3 +1308,222 @@ def test_stalled_audio_replica_times_out_without_replaying_or_losing_healthy_res
         assert peer.recv(1) == b""
         healthy.call.assert_called_once()
         assert [item[0] for item in healthy.call.call_args.args[1]] == [1]
+
+
+def test_unexpected_encoder_exceptions_isolated_across_encode_group_and_publish():
+    inputs = {"audio_features": torch.zeros(1, 80, 100)}
+    model = _slot_model([])
+    model.runtime.sessions = {"a": object(), "b": object(), "healthy": object()}
+    engine = Mock()
+    engine.vllm_config.scheduler_config.max_num_batched_tokens = 128
+
+    single_bad = _Work("audio", [("a", 1, inputs)])
+    single_ok = _Work("vision", [{"pixel_values": [[1]]}])
+    model.runtime.dispatch.side_effect = [AssertionError(), [[torch.ones(1, 2)]]]
+
+    def step():
+        outputs = model.embed_multimodal(duplex_slot=torch.arange(len(model.pending)))
+        assert len(outputs) == len(model.pending)
+        return _finished_step(model)
+
+    engine.step.side_effect = step
+    _step(engine, model, [single_bad, single_ok])
+    assert single_bad.result.result() == (False, "AssertionError")
+    assert single_ok.result.result() == (True, single_ok.descriptor)
+    assert set(model.runtime.sessions) == {"b", "healthy"}
+
+    vision_bad = _Work("vision", [{"pixel_values": [[1]]}])
+    vision_ok = _Work("vision", [{"pixel_values": [[1]]}])
+    model.runtime.dispatch.side_effect = [TypeError("bad fused"), IndexError("bad frame"), [[torch.ones(1, 2)]]]
+    _step(engine, model, [vision_bad, vision_ok])
+    assert vision_bad.result.result() == (False, "bad frame")
+    assert vision_ok.result.result() == (True, vision_ok.descriptor)
+
+    audio_b = _Work("audio", [("b", 1, inputs)])
+    audio_h = _Work("audio", [("healthy", 1, inputs)])
+    model.runtime.dispatch.side_effect = [AssertionError()]
+    _step(engine, model, [audio_b, audio_h])
+    assert audio_b.result.result() == (False, "AssertionError")
+    assert audio_h.result.result() == (False, "AssertionError")
+    assert not model.runtime.sessions
+
+    connector = MiniCPMOIPCConnector.__new__(MiniCPMOIPCConnector)
+    work = _Work("vision", [])
+    packed, layout, rows = _pack_embeddings([torch.ones(1, 2)])
+    work.descriptor = (work.key, layout, rows)
+    work.slot = Mock(buffer=Mock(numel=Mock(return_value=packed.nbytes), device=packed.device))
+    work.slot.buffer.__getitem__ = Mock(side_effect=TypeError("slot copy failed"))
+    connector.pending_by_key = {work.key: work}
+    connector.save_caches({work.key: packed}, work.key)
+    assert work.error is not None and "slot copy failed" in work.error
+
+    model.runtime.sessions = {"c": object()}
+    bad_req = _Work("audio", [("c", 1, inputs)])
+    bad_req.request = Mock(side_effect=AssertionError())
+    _step(engine, model, [bad_req])
+    assert bad_req.result.result() == (False, "AssertionError")
+    assert not model.runtime.sessions
+
+
+def test_multi_replica_executor_sets_cuda_device_affinity(monkeypatch):
+    from vllm_omni.model_executor.models.minicpmo_4_5.duplex import encoder_client
+
+    seen_kwargs: list[dict] = []
+    real_executor = ThreadPoolExecutor
+
+    def spy_executor(*args, **kwargs):
+        seen_kwargs.append(kwargs)
+        return real_executor(*args, **kwargs)
+
+    channels = [Mock(lock=RLock()), Mock(lock=RLock())]
+    monkeypatch.setattr(encoder_client, "_connect", Mock(side_effect=[(c, True) for c in channels]))
+    monkeypatch.setattr(encoder_client, "ThreadPoolExecutor", spy_executor)
+    stage = SimpleNamespace(
+        vllm_config=SimpleNamespace(
+            additional_config={},
+            parallel_config=SimpleNamespace(tensor_parallel_size=1),
+            model_config=SimpleNamespace(dtype=torch.float32),
+        ),
+        thinker=SimpleNamespace(encoder_endpoints=("a", "b")),
+        processor=SimpleNamespace(),
+    )
+    runtime = ExternalEncoderRuntime(stage, device="cuda:1")
+    try:
+        replica_call = next(k for k in seen_kwargs if k.get("thread_name_prefix") == "minicpmo-replica")
+        assert replica_call["initializer"] is torch.accelerator.set_device_index
+        assert replica_call["initargs"] == (1,)
+        assert runtime._route("audio", [], False) == []
+    finally:
+        runtime.close()
+
+
+def test_early_vision_enabled_without_pd_vision_packed_encode(monkeypatch):
+    from contextlib import contextmanager
+
+    from vllm_omni.model_executor.models.minicpmo_4_5.duplex import encoder_client
+
+    @contextmanager
+    def local(mc, config):
+        yield "/local"
+
+    monkeypatch.setattr(encoder_client, "_local_encoder", local)
+    monkeypatch.setattr(encoder_client, "_connect", lambda *args: (Mock(slot=None), True))
+    monkeypatch.setattr(encoder_client._IpcSlot, "open", lambda *args: None)
+    monkeypatch.setattr(torch, "Stream", lambda **_: MagicMock())
+    monkeypatch.setattr("vllm_omni.model_executor.models.minicpmo_4_5.duplex.stage0._vision_cpu_budget", lambda: 4)
+    stage = SimpleNamespace(
+        vllm_config=SimpleNamespace(
+            parallel_config=SimpleNamespace(tensor_parallel_size=1),
+            model_config=SimpleNamespace(dtype=torch.float32),
+        ),
+        thinker=SimpleNamespace(
+            encoder_endpoints=(), encoder_config={}, uses_encoder_engine=True, vision_packed_encode=False
+        ),
+        processor=SimpleNamespace(),
+    )
+    runtime = ExternalEncoderRuntime(stage, device="cuda:0")
+    try:
+        assert len(runtime._early_channels) == 1
+        assert runtime._vision_executor is not None
+    finally:
+        runtime.close()
+
+
+def test_omni_load_weights_skips_encoder_weights_when_using_encoder_engine():
+    from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni import (
+        MiniCPMO45OmniForConditionalGeneration,
+    )
+
+    model = MiniCPMO45OmniForConditionalGeneration.__new__(MiniCPMO45OmniForConditionalGeneration)
+    torch.nn.Module.__init__(model)
+    model.thinker = Mock(uses_encoder_engine=True)
+    model.thinker.load_weights.return_value = {"llm.model.weight"}
+    model.talker = None
+    model._capture_duplex_audio_graphs = Mock()
+    weights = [
+        ("llm.model.weight", torch.ones(2)),
+        ("vpm.encoder.weight", torch.ones(2)),
+        ("resampler.proj", torch.ones(2)),
+        ("apm.conv.weight", torch.ones(2)),
+        ("audio_projection_layer.weight", torch.ones(2)),
+    ]
+    loaded = model.load_weights(weights)
+    assert loaded == {"thinker.llm.model.weight"}
+    passed = [k for k, _ in model.thinker.load_weights.call_args.args[0]]
+    assert passed == ["llm.model.weight"]
+
+
+def test_duplex_encoder_init_builds_runtime_on_cpu_default_device(monkeypatch):
+    from vllm_omni.model_executor.models.minicpmo_4_5.duplex import encoder_engine
+
+    seen_device_type = []
+
+    def fake_parent_init(self, *, vllm_config, prefix="", encoder_only=False):
+        torch.nn.Module.__init__(self)
+
+    def fake_runtime(thinker, *, model_path, device):
+        seen_device_type.append(torch.get_default_device().type)
+        return Mock()
+
+    monkeypatch.setattr(encoder_engine, "patch_minicpmo_remote_config", lambda cfg: None)
+    monkeypatch.setattr(MiniCPMO45OmniLLMForConditionalGeneration, "__init__", fake_parent_init)
+    monkeypatch.setattr(encoder_engine, "_ProducerRuntime", fake_runtime)
+    vc = SimpleNamespace(
+        model_config=SimpleNamespace(hf_config=MiniCPMOConfig(), model="mini"),
+        device_config=SimpleNamespace(device="cuda:0"),
+    )
+    with torch.device("meta"):
+        MiniCPMODuplexEncoder(vllm_config=vc)
+    assert seen_device_type == ["cpu"]
+
+
+def test_encoder_engine_main_installs_death_signal_and_handles_startup_sigterm(tmp_path, monkeypatch):
+    import signal
+
+    from vllm_omni.model_executor.models.minicpmo_4_5.duplex import encoder_engine
+
+    owner, child = socket.socketpair()
+    created_dir: list[str] = []
+    events: list[tuple[object, ...]] = []
+
+    def fake_death_signal(sig):
+        events.append(("death_signal", sig))
+
+    def fake_signal(sig, handler):
+        events.append(("signal", sig, handler))
+
+    def fake_create_engine(_args, transfer):
+        events.append(("create_engine",))
+        created_dir.append(transfer.ec_connector_extra_config["shared_storage_path"])
+        raise KeyboardInterrupt
+
+    args = SimpleNamespace(
+        model="mini",
+        revision=None,
+        trust_remote_code=False,
+        dtype="auto",
+        gpu_memory_utilization=0.2,
+        max_num_seqs=1,
+        max_num_batched_tokens=16384,
+        ec_transfer_config={
+            "ec_connector": "ECExampleConnector",
+            "ec_role": "ec_producer",
+            "ec_connector_extra_config": {"shared_storage_path": str(tmp_path)},
+        },
+        control_fd=child.detach(),
+        socket_path=None,
+    )
+    monkeypatch.setattr(encoder_engine, "_parse_args", lambda: args)
+    monkeypatch.setattr(encoder_engine, "set_death_signal", fake_death_signal)
+    monkeypatch.setattr(encoder_engine.signal, "signal", fake_signal)
+    monkeypatch.setattr(encoder_engine, "_create_engine", fake_create_engine)
+    try:
+        encoder_engine.main()
+    finally:
+        owner.close()
+    assert events == [
+        ("death_signal", signal.SIGTERM),
+        ("signal", signal.SIGTERM, signal.default_int_handler),
+        ("create_engine",),
+    ]
+    assert len(created_dir) == 1 and not (tmp_path / created_dir[0]).exists()
