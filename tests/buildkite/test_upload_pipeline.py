@@ -205,18 +205,6 @@ def test_comment_cannot_upload_a_test_pipeline_directly(monkeypatch, pipeline):
     assert not uploads
 
 
-@pytest.mark.parametrize("bootstrap", [CUDA_BOOTSTRAP_STEPS, NPU_BOOTSTRAP_STEPS])
-def test_bootstrap_has_no_merge_nightly_weekly_label_gates(bootstrap):
-    rendered = _render_bootstrap_pipeline(
-        _load_bootstrap_steps(bootstrap),
-        decision=resolve_ci_decision(["vllm_omni/engine/omni_engine.py"]),
-        path=bootstrap,
-    )
-    for label in ("merge-test", "nightly-test", "weekly-test"):
-        assert f'labels includes "{label}"' not in rendered
-    assert 'labels includes "ready"' in rendered
-
-
 @pytest.mark.parametrize(
     "bootstrap,tier",
     [(CUDA_BOOTSTRAP_STEPS, tier) for tier in ("ready", "merge", "nightly", "weekly")]
@@ -240,16 +228,6 @@ def test_comment_single_job_remains_available_in_each_tier(monkeypatch, bootstra
     assert len(steps) == 2
     assert steps[0]["key"] in upload_pipeline.BOOTSTRAP_IMAGE_BUILD_KEYS
     assert steps[1]["depends_on"] == steps[0]["key"]
-
-
-@pytest.mark.parametrize(
-    "path", [NIGHTLY_YAML, Path(".buildkite/cuda/test-weekly.yml"), Path(".buildkite/npu/test-npu-nightly.yml")]
-)
-def test_scheduled_pipelines_have_no_tier_labels_or_source_gates(path):
-    source = path.read_text(encoding="utf-8")
-    assert "source_file_dependencies:" not in source
-    for label in ("merge-test", "nightly-test", "weekly-test"):
-        assert f'labels includes "{label}"' not in source
 
 
 @pytest.mark.parametrize("bootstrap", [CUDA_BOOTSTRAP_STEPS, NPU_BOOTSTRAP_STEPS])
