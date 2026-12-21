@@ -175,7 +175,7 @@ platforms:
         tensor_parallel_size: 2
         max_num_batched_tokens: 8192
         additional_config_defaults:
-          dflash_capture_sizes: [1, 2, 4, 5, 8, 10, 16, 20, 32, 40, 60, 80, 120, 160]
+          dflash_capture_sizes: []
         env:
           HCCL_OP_EXPANSION_MODE: AIV
         compilation_config:

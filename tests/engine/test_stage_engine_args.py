@@ -249,7 +249,7 @@ def test_invalid_dflash_capture_sizes(dflash_capture_args, invalid):
 
 @pytest.mark.parametrize(
     ("batch", "setting", "expected"),
-    [(32, None, "profile"), (32, [], None), (32, [5, 80, 160], [5, 80, 160]), (64, None, None)],
+    [(32, None, None), (32, [], None), (32, [5, 80, 160], [5, 80, 160]), (64, [5, 80, 160], None)],
 )
 def test_qwen3_dflash_capture_yaml(tmp_path, monkeypatch, batch, setting, expected):
     monkeypatch.setattr(stage_init_utils.current_omni_platform, "device_name", "npu")
@@ -270,10 +270,7 @@ def test_qwen3_dflash_capture_yaml(tmp_path, monkeypatch, batch, setting, expect
         build_engine_args_dict_from_omni_stage_config(typed.stage_by_id(0), str(tmp_path)),
     ):
         sizes = stage_init_utils._get_attr_or_item(args["compilation_config"], "cudagraph_capture_sizes")
-        if expected == "profile":
-            assert sizes and {5, 40, 80, 160} <= set(sizes)
-        else:
-            assert sizes == expected
+        assert sizes == expected
 
 
 @pytest.mark.parametrize("scheduler_owned", [False, True])

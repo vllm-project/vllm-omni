@@ -472,22 +472,21 @@ request-local error containing the prompt length and configured limit.
 
 ### Ascend graph sizing for DFlash
 
-The NPU stage 0 profile in `qwen3_omni_moe.yaml` supplies
-`additional_config_defaults.dflash_capture_sizes` for the TP2 Thinker.
+Graph sizing is opt-in even when DFlash is enabled. The NPU stage 0
+profile in `qwen3_omni_moe.yaml` defaults to an empty list.
 Only PIECEWISE execution with fixed-length DFlash uses this list.
 Other speculative methods, non-speculative requests and eager execution
 keep their existing settings. Explicit compilation sizes and limits win.
 
 The list contains token counts, including ordinary decode sizes. It must
 cover one verification request and a full batch. With four draft tokens,
-these sizes are 5 and `5 * max_num_seqs`. The bundled list covers 32
+these sizes are 5 and `5 * max_num_seqs`. The example below covers 32
 sequences (160 tokens), but not 64 (320 tokens). If either size is absent
 or the largest entry exceeds the stage token budget, framework sizing
 applies. The list does not enable DFlash.
 
-To restore framework sizing, override the list with `[]` on the NPU Thinker
-and remove any explicit compilation sizes or limits. To tune it, replace
-`[]` with positive integer token counts.
+To opt in, set positive integer token counts on the NPU Thinker.
+Omit the override or set it to `[]` to keep framework sizing.
 
 ```yaml
 platforms:
@@ -495,7 +494,7 @@ platforms:
     stages:
       - stage_id: 0
         additional_config:
-          dflash_capture_sizes: []
+          dflash_capture_sizes: [1, 2, 4, 5, 8, 10, 16, 20, 32, 40, 60, 80, 120, 160]
 ```
 
 Check batched output repeatability and first-audio latency on your
