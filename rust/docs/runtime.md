@@ -55,10 +55,8 @@ or a unique internal ID to distinguish it from the new registration.
 
 The live schema follows the Python peers' existing tolerance for omitted or
 coerced fields. The stricter offline snapshot validator is still used for
-replay. The [experimental binary envelope and SHM descriptors](wire.md) have
-their own byte-level checks. Neither switch changes the bytes on a live
-transport to the proposed binary format. Any such migration requires agreement
-between peers.
+replay. Neither switch changes the Coordinator's JSON frames or the
+stage clients' EngineCore protocol.
 
 ## Who commits a forward?
 

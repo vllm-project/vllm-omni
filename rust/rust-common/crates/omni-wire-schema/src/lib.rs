@@ -4,4 +4,3 @@
 pub mod legacy_json;
 mod object;
 pub mod replay;
-pub mod wire;

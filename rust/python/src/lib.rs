@@ -12,7 +12,6 @@ mod progress;
 mod pump;
 mod registry;
 mod requests;
-mod wire;
 
 #[pymodule]
 fn _omni_control(m: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -20,7 +19,6 @@ fn _omni_control(m: &Bound<'_, PyModule>) -> PyResult<()> {
     codec::register(m)?;
     graph::register(m)?;
     duplex::register(m)?;
-    wire::register(m)?;
     lifecycle::register(m)?;
     requests::register(m)?;
     outputs::register(m)?;
