@@ -51,3 +51,67 @@ def test_synchronize_device_without_transfer_manager_only_syncs(mocker):
     worker.synchronize_device(timeout=None)
 
     platform.synchronize.assert_called_once_with()
+
+
+def test_cpu_worker_pause_resume_drains_without_touching_accelerator(mocker):
+    import torch
+
+    from vllm_omni.diffusion.diffusion_engine import DiffusionEngine, DiffusionExecutionMode
+    from vllm_omni.diffusion.worker.diffusion_worker import WorkerProc
+
+    class _StrictAcceleratorPlatform:
+        def synchronize(self):
+            raise AssertionError("CPU worker must not call platform.synchronize()")
+
+        def empty_cache(self):
+            raise AssertionError("CPU worker must not call platform.empty_cache()")
+
+        def record_device_event(self):
+            raise AssertionError("CPU worker must not call platform.record_device_event()")
+
+    mocker.patch(
+        "vllm_omni.diffusion.worker.diffusion_worker.current_omni_platform",
+        _StrictAcceleratorPlatform(),
+    )
+
+    events: list[str] = []
+    manager = MagicMock()
+    manager.wait_prefetch.side_effect = lambda timeout: events.append(f"prefetch:{timeout}") or True
+
+    worker = _make_worker(SimpleNamespace(kv_transfer_manager=manager))
+    worker.device = torch.device("cpu")
+    worker.od_config = SimpleNamespace(execution_device="cpu")
+
+    proc = WorkerProc.__new__(WorkerProc)
+    proc.gpu_id = 0
+    proc.execution_device = "cpu"
+    proc.od_config = SimpleNamespace(step_execution=False)
+    proc.result_mq = object()
+    proc.drain_async_outputs = MagicMock(side_effect=lambda timeout=None: events.append(f"drain:{timeout}") or True)
+    proc.worker = SimpleNamespace(
+        execute_method=lambda method, *args, **kwargs: getattr(worker, method)(*args, **kwargs)
+    )
+
+    engine = object.__new__(DiffusionEngine)
+    engine.execution_mode = DiffusionExecutionMode.REQUEST_BATCH
+    engine._cv = __import__("threading").Condition()
+    engine._scheduling_paused = False
+    engine.executor = SimpleNamespace(
+        collective_rpc=lambda method, timeout=None, kwargs=None: proc._execute_rpc(
+            {
+                "method": method,
+                "args": (),
+                "kwargs": kwargs or {},
+                "output_rank": 0,
+                "exec_all_ranks": True,
+                "collect_rank_status": False,
+            }
+        )
+    )
+
+    engine._run_engine_control("pause_scheduler", timeout=3.0, kwargs={"mode": "keep"})
+    assert engine._scheduling_paused is True
+    assert events == ["drain:3.0", "prefetch:3.0"]
+
+    engine._run_engine_control("resume_scheduler", timeout=None, kwargs=None)
+    assert engine._scheduling_paused is False

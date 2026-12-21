@@ -2230,6 +2230,18 @@ def build_diffusion_config(
                 f"Stage {metadata.stage_id} uses CPU execution, which does not support "
                 f"distributed_executor_backend='ray'"
             )
+        if getattr(od_config, "enable_sleep_mode", False):
+            raise ValueError(
+                f"Stage {metadata.stage_id} uses CPU execution, which does not support enable_sleep_mode=True"
+            )
+        from vllm_omni.diffusion.diffusion_kv.config import DiffusionKVCacheMode, is_scheduler_paged_kv_mode
+
+        diffusion_kv_mode = getattr(od_config, "diffusion_kv_mode", DiffusionKVCacheMode.DENSE_LEGACY)
+        if is_scheduler_paged_kv_mode(diffusion_kv_mode):
+            raise ValueError(
+                f"Stage {metadata.stage_id} uses CPU execution, which does not support paged diffusion KV cache "
+                f"(diffusion_kv_mode={diffusion_kv_mode!r})"
+            )
         od_config.execution_device = "cpu"
 
     for dimension in ("height", "width"):

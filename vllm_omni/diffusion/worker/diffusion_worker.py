@@ -1648,7 +1648,12 @@ class DiffusionWorker:
         manager = getattr(self.model_runner, "kv_transfer_manager", None)
         if manager is not None and not manager.wait_prefetch(timeout=timeout):
             raise TimeoutError("Diffusion KV prefetch did not finish before pause")
-        current_omni_platform.synchronize()
+        is_cpu = (
+            getattr(getattr(self, "device", None), "type", None) == "cpu"
+            or getattr(getattr(self, "od_config", None), "execution_device", None) == "cpu"
+        )
+        if not is_cpu:
+            current_omni_platform.synchronize()
 
     def handle_sleep_task(self, task: OmniSleepTask | dict) -> OmniACK | None:
         from vllm_omni.platforms import current_omni_platform

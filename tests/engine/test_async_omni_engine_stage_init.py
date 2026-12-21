@@ -166,19 +166,26 @@ def test_build_diffusion_config_preserves_cpu_stage_execution(monkeypatch, stage
 
 
 @pytest.mark.parametrize(
-    ("stage_role", "model_stage", "world_size", "backend", "error"),
+    ("stage_role", "model_stage", "world_size", "backend", "extra_attrs", "error"),
     [
-        ("denoise", None, 1, "mp", "supported only for diffusion encode stages"),
-        (None, "dit", 1, "mp", "supported only for diffusion encode stages"),
-        ("encode", None, 2, "mp", "requires world_size=1"),
-        ("encode", None, 1, "ray", "does not support distributed_executor_backend='ray'"),
+        ("denoise", None, 1, "mp", {}, "supported only for diffusion encode stages"),
+        (None, "dit", 1, "mp", {}, "supported only for diffusion encode stages"),
+        ("encode", None, 2, "mp", {}, "requires world_size=1"),
+        ("encode", None, 1, "ray", {}, "does not support distributed_executor_backend='ray'"),
+        ("encode", None, 1, "mp", {"enable_sleep_mode": True}, "does not support enable_sleep_mode=True"),
+        ("encode", None, 1, "mp", {"diffusion_kv_mode": "paged_scheduler"}, "does not support paged diffusion KV cache"),
     ],
 )
 def test_build_diffusion_config_rejects_unsupported_cpu_stage(
-    monkeypatch, stage_role, model_stage, world_size, backend, error
+    monkeypatch, stage_role, model_stage, world_size, backend, extra_attrs, error
 ):
+    from vllm_omni.diffusion.diffusion_kv.config import DiffusionKVCacheMode
     from vllm_omni.engine import stage_init_utils as init_mod
 
+    resolved_extras = {
+        key: DiffusionKVCacheMode(value) if key == "diffusion_kv_mode" else value
+        for key, value in extra_attrs.items()
+    }
     metadata = types.SimpleNamespace(
         runtime_cfg=OmniStageRuntimeConfig(devices="cpu"),
         stage_id=0,
@@ -191,6 +198,7 @@ def test_build_diffusion_config_rejects_unsupported_cpu_stage(
         model_stage=model_stage,
         distributed_executor_backend=backend,
         parallel_config=types.SimpleNamespace(world_size=world_size),
+        **resolved_extras,
     )
     monkeypatch.setattr(init_mod, "build_engine_args_dict", lambda *args: {})
     monkeypatch.setattr(init_mod, "OmniDiffusionConfig", lambda **kwargs: config)
