@@ -12,6 +12,13 @@ steps:
     if: build.env("WEEKLY") == "1" || build.pull_request.labels includes "weekly-test"
     steps:
 
+      - label: "Weekly · Qwen3-Omni DFlash streaming speech"
+        source_file_dependencies: omni_qwen3_omni_accuracy
+        timeout_in_minutes: 90
+        commands:
+          - pytest -s -v tests/e2e/accuracy/qwen3_omni/test_dflash_speech.py -m "slow and cards_2"
+        mirror_hardwares: h100_2
+
       - label: "Reliability Test · qwen3-omni"
         source_file_dependencies: omni_qwen3_omni_reliability
         timeout_in_minutes: 240

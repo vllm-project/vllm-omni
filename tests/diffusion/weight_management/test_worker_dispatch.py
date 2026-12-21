@@ -13,11 +13,11 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from tests.diffusion.weight_management.fakes import FakeMemoryPools, FakeStackFactory, install_stack
+from tests.diffusion.weight_management.fakes import FakeMemoryPools, FakeRuntimeFactory, install_runtime
 from vllm_omni.diffusion.data import CuMemTag, OmniDiffusionConfig
 from vllm_omni.diffusion.weight_management.errors import LifecycleError
 from vllm_omni.diffusion.weight_management.interfaces import LoadState
-from vllm_omni.diffusion.weight_management.startup import WeightStack, process_weight_stack
+from vllm_omni.diffusion.weight_management.startup import WeightBackend, process_weight_backend
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 
@@ -30,7 +30,7 @@ def _make_runner(od_config: OmniDiffusionConfig):
     runner.od_config = od_config
     runner.device = torch.device("cpu")
     runner.pipeline = None
-    runner.weight_stack = None
+    runner.weight_runtime = None
     runner.cache_backend = None
     runner.offload_backend = None
     runner.prompt_embed_cache = None
@@ -51,14 +51,14 @@ def test_runner_unified_load_installs_services_and_rejects_reload_without_close(
     monkeypatch.setattr(runner_mod, "install_prompt_embed_cache", lambda *a, **kw: pytest.fail("cache disabled"))
     od_config = OmniDiffusionConfig(weight_backend="unified", enable_prompt_embed_cache="false")
     runner = _make_runner(od_config)
-    factory = FakeStackFactory()
+    factory = FakeRuntimeFactory()
     pools = FakeMemoryPools()
-    install_stack(monkeypatch, factory)
+    install_runtime(monkeypatch, factory)
 
     runner.load_model(memory_pools=pools)
-    assert runner.weight_stack is not None
-    assert runner.weight_stack.state is LoadState.IN_SERVICE
-    assert runner.pipeline is runner.weight_stack.model
+    assert runner.weight_runtime is not None
+    assert runner.weight_runtime.state is LoadState.IN_SERVICE
+    assert runner.pipeline is runner.weight_runtime.model
     assert runner.offload_backend is None
     assert runner._interaction_coordinator is not None
 
@@ -66,14 +66,14 @@ def test_runner_unified_load_installs_services_and_rejects_reload_without_close(
         runner.load_model(memory_pools=pools)
 
     pipeline = weakref.ref(runner.pipeline)
-    runner.close_weight_stack()
-    assert runner.weight_stack is None
+    runner.close_weight_runtime()
+    assert runner.weight_runtime is None
     assert runner.pipeline is None
     assert runner._interaction_coordinator is None
     gc.collect()
     assert pipeline() is None
     assert factory.offloader is not None and factory.offloader.slot_closed == 1
-    runner.close_weight_stack()
+    runner.close_weight_runtime()
     assert factory.offloader.slot_closed == 1
 
 
@@ -110,7 +110,7 @@ def test_runner_legacy_load_keeps_existing_call_sequence(monkeypatch):
     assert calls == ["legacy.load_model", "enable_offload_backend", "setup_compile"]
     assert runner.pipeline is fake_pipeline
     assert runner.offload_backend == "legacy-backend"
-    assert runner.weight_stack is None
+    assert runner.weight_runtime is None
 
 
 def test_worker_unified_shutdown_order_and_reinit(monkeypatch):
@@ -129,7 +129,7 @@ def test_worker_unified_shutdown_order_and_reinit(monkeypatch):
         offload_backend=None,
         kv_transfer_manager=None,
         pipeline="initial",
-        close_weight_stack=lambda: events.append("close_weight_stack"),
+        close_weight_runtime=lambda: events.append("close_weight_runtime"),
     )
     monkeypatch.setattr(
         "vllm_omni.diffusion.diffusion_engine.resolve_obj_by_qualname", lambda name: lambda **kw: runner_stub
@@ -141,18 +141,18 @@ def test_worker_unified_shutdown_order_and_reinit(monkeypatch):
         diffusion_model_runner_cls="test.Runner",
     )
     worker = worker_mod.DiffusionWorker(0, 0, od_config, skip_load_model=True)
-    assert process_weight_stack() is WeightStack.UNIFIED
+    assert process_weight_backend() is WeightBackend.UNIFIED
 
     worker.lora_manager = SimpleNamespace(close=lambda: events.append("close_lora"))
     monkeypatch.setattr(worker, "load_model", lambda **kw: events.append(f"load:{kw['load_format']}"))
     monkeypatch.setattr(worker, "_init_weight_transfer_engine", lambda: None)
     worker_mod.CustomPipelineWorkerExtension.re_init_pipeline(worker, {"pipeline_class": "my.CustomPipeline"})
-    assert events[:4] == ["close_lora", "close_weight_stack", "load:custom_pipeline", "init_lora"]
+    assert events[:4] == ["close_lora", "close_weight_runtime", "load:custom_pipeline", "init_lora"]
 
     events.clear()
     worker.shutdown()
-    assert events == ["close_weight_stack", "destroy_allgather_groups", "destroy_distributed_env"]
-    assert process_weight_stack() is WeightStack.LEGACY
+    assert events == ["close_weight_runtime", "destroy_allgather_groups", "destroy_distributed_env"]
+    assert process_weight_backend() is WeightBackend.LEGACY
 
 
 def test_worker_unified_sleep_wake_hooks_and_weight_slots_tag(monkeypatch):
@@ -194,7 +194,7 @@ def test_worker_unified_sleep_wake_hooks_and_weight_slots_tag(monkeypatch):
         after_wake=lambda: events.append("after_wake"),
     )
     worker.model_runner = SimpleNamespace(
-        weight_stack=SimpleNamespace(runtime=runtime),
+        weight_runtime=SimpleNamespace(runtime=runtime),
         pipeline=None,
         _kv_receive_progress=None,
         refresh_diffusion_kv_block_table_layout=lambda: None,
@@ -254,7 +254,7 @@ def test_ar_reload_releases_old_session_and_pipeline():
         runner.noisy_kv_cache = None
         runner._session_capacity = 1
         states.append(runner._get_or_create_session("default"))
-        runner.close_weight_stack()
+        runner.close_weight_runtime()
         assert runner.kv_cache is runner._ar_diffusion_capability is runner._ar_diffusion_noisy_kv_capability is None
         assert not runner._sessions
     assert states[0] is not states[1]
