@@ -13,7 +13,6 @@ import pytest
 import torch
 
 from tests.distributed.weight_sharing.helpers import FakeCodec, load_class_methods, make_weights
-from vllm_omni.diffusion.worker.device_ops import DeviceOps
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -67,7 +66,6 @@ def memory_worker(weight_sharing, monkeypatch, mocker):
         format_gib=str,
         DiffusionKVCacheMode=kv_modes,
     )
-    namespace["device_ops_for"] = lambda *args, **kwargs: DeviceOps(namespace["current_omni_platform"])
     cls = load_class_methods(
         "vllm_omni/diffusion/worker/diffusion_worker.py", "DiffusionWorker", ["init_device"], namespace
     )
@@ -249,7 +247,6 @@ def test_loader_handles_are_reused_and_detached_before_release(weight_sharing, m
             LoRABackend=SimpleNamespace(PEFT="peft"),
         ),
     )
-    cls.device_ops = DeviceOps(mocker.Mock(current_device=lambda: 0))
     owner = cls()
     owner.model_runner = dit
     owner.lora_manager = None

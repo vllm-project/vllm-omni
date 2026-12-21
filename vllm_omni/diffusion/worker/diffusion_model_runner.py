@@ -644,7 +644,6 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
         model_loader = DiffusersPipelineLoader(load_config, od_config=self.od_config)
         time_before_load = time.perf_counter()
 
-        # CPU execution has no device allocator to profile.
         memory_profiler = DeviceMemoryProfiler() if self.device.type != "cpu" else nullcontext()
         with get_memory_context():
             with memory_profiler as profiler:

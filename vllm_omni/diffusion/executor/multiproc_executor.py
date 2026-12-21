@@ -12,7 +12,8 @@ import threading
 import time
 import weakref
 from collections import OrderedDict
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from multiprocessing.synchronize import Event
 from typing import TYPE_CHECKING, Any, cast
@@ -42,13 +43,35 @@ from vllm_omni.diffusion.sched.request_scheduler import (
 )
 from vllm_omni.diffusion.utils.future_utils import try_set_exception, try_set_result
 from vllm_omni.diffusion.worker import WorkerProc
-from vllm_omni.platforms import current_omni_platform
+from vllm_omni.platforms import OMNI_PLATFORM_ENV, current_omni_platform
 
 if TYPE_CHECKING:
     from vllm_omni.diffusion.sched.interface import DiffusionSchedulerOutput
     from vllm_omni.diffusion.worker.utils import BaseRunnerOutput
 
 logger = init_logger(__name__)
+
+
+@contextmanager
+def _worker_platform_env(od_config: Any) -> Iterator[None]:
+    """Make spawned workers of a CPU stage resolve the host-CPU OmniPlatform.
+
+    The environment is only changed around ``Process.start()`` so other
+    stages launched from this process keep their accelerator platform.
+    """
+    if getattr(od_config, "execution_device", None) != "cpu":
+        yield
+        return
+    previous = os.environ.get(OMNI_PLATFORM_ENV)
+    os.environ[OMNI_PLATFORM_ENV] = "cpu"
+    try:
+        yield
+    finally:
+        if previous is None:
+            os.environ.pop(OMNI_PLATFORM_ENV, None)
+        else:
+            os.environ[OMNI_PLATFORM_ENV] = previous
+
 
 _DEQUEUE_TIMEOUT_S = 5.0
 _DLO_DP_WAVE_TIMEOUT_S = float(os.environ.get("VLLM_OMNI_DLO_DP_WAVE_TIMEOUT", 600.0))
@@ -388,7 +411,8 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
                 daemon=True,
             )
             scheduler_pipe_readers.append(reader)
-            process.start()
+            with _worker_platform_env(od_config):
+                process.start()
             processes.append(process)
 
         # Wait for all workers to be ready

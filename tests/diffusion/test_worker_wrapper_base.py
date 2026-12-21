@@ -689,8 +689,7 @@ class TestCustomPipelineWorkerExtension:
 
     @pytest.fixture
     def pipeline_cleanup(self, mocker: MockerFixture):
-        platform = mocker.patch("vllm_omni.diffusion.worker.diffusion_worker.current_omni_platform")
-        return mocker.patch("gc.collect"), platform.empty_cache
+        return mocker.patch("gc.collect"), mocker.patch("torch.accelerator.empty_cache")
 
     @pytest.fixture
     def pipeline_worker(self, mocker: MockerFixture, mock_od_config, pipeline_cleanup):
@@ -773,33 +772,6 @@ class TestCustomPipelineWorkerExtension:
         # Verify re_init_pipeline was called with custom_pipeline_args
         mock_worker_instance.re_init_pipeline.assert_called_once_with(custom_args)
 
-    def test_re_init_pipeline_cpu_skips_accelerator_empty_cache(self, mocker: MockerFixture, mock_od_config):
-        mock_gc_collect = mocker.patch("gc.collect")
-        mock_empty_cache = mocker.patch("torch.accelerator.empty_cache")
-        mocker.patch.object(DiffusionWorker, "__init__", return_value=None)
-
-        wrapper = WorkerWrapperBase(
-            gpu_id=0,
-            od_config=mock_od_config,
-            base_worker_class=DiffusionWorker,
-            worker_extension_cls=CustomPipelineWorkerExtension,
-        )
-        wrapper.worker.od_config = mock_od_config
-        wrapper.worker.device = torch.device("cpu")
-        wrapper.worker.model_runner = mocker.Mock(pipeline=mocker.Mock())
-        wrapper.worker._weight_update_active = False
-        wrapper.worker.weight_transfer_engine = None
-        wrapper.worker.vllm_config = None
-        wrapper.worker.init_lora_manager = mocker.Mock()
-        wrapper.worker.load_model = mocker.Mock()
-
-        wrapper.worker.re_init_pipeline(
-            {"pipeline_class": "tests.diffusion.test_worker_wrapper_base.MockCustomPipeline"}
-        )
-
-        mock_gc_collect.assert_called_once()
-        mock_empty_cache.assert_not_called()
-
     @pytest.mark.parametrize("cleanup_fails", [False, True])
     def test_custom_pipeline_initialization_failure_cleans_worker(
         self, mocker: MockerFixture, mock_od_config, cleanup_fails
@@ -880,30 +852,6 @@ def test_init_lora_manager_respects_pipeline_opt_out(mocker: MockerFixture, supp
         assert worker.lora_manager is manager.return_value
 
 
-def test_get_local_device_only_overrides_for_cpu_device_config(mocker: MockerFixture):
-    from vllm_omni.diffusion.distributed.utils import get_local_device
-
-    platform_device = torch.device("xpu:2")
-    mock_platform = mocker.patch("vllm_omni.diffusion.distributed.utils.current_omni_platform")
-    mock_platform.is_initialized.return_value = True
-    mock_platform.current_device.return_value = 2
-    mock_platform.get_torch_device.return_value = platform_device
-
-    mocker.patch(
-        "vllm_omni.diffusion.distributed.utils.get_current_vllm_config_or_none",
-        return_value=SimpleNamespace(device_config=SimpleNamespace(device=torch.device("cpu"))),
-    )
-    assert get_local_device() == torch.device("cpu")
-    mock_platform.get_torch_device.assert_not_called()
-
-    mocker.patch(
-        "vllm_omni.diffusion.distributed.utils.get_current_vllm_config_or_none",
-        return_value=SimpleNamespace(device_config=SimpleNamespace(device=torch.device("cuda:0"))),
-    )
-    assert get_local_device() == platform_device
-    mock_platform.get_torch_device.assert_called_once_with(2)
-
-
 @pytest.mark.parametrize(
     ("init_method", "rank", "local_rank", "expected_addr", "expected_port"),
     [
@@ -931,7 +879,7 @@ def test_worker_rendezvous_preserves_local_device_rank(
     worker.od_config = SimpleNamespace(num_gpus=8, master_port=12345, moe_backend="auto")
     config = SimpleNamespace(kernel_config=SimpleNamespace(ir_op_priority=None))
     platform = Mock()
-    platform.get_torch_device.return_value = torch.device("cuda:0")
+    platform.get_torch_device.return_value = "cuda:0"
     rendezvous = Mock(side_effect=ReachedRendezvousError)
     monkeypatch.setenv("MASTER_ADDR", "unrelated-host")
     monkeypatch.setenv("MASTER_PORT", "9999")
@@ -953,58 +901,9 @@ def test_worker_rendezvous_preserves_local_device_rank(
         rank=rank,
         distributed_init_method=init_method or "env://",
         local_rank=local_rank,
-        backend=None,
-        device=torch.device("cuda:0"),
     )
     platform.get_torch_device.assert_called_once_with(local_rank)
     assert os.environ["MASTER_ADDR"] == expected_addr
     assert os.environ["MASTER_PORT"] == expected_port
     assert os.environ["LOCAL_RANK"] == str(local_rank)
     assert os.environ["RANK"] == str(rank)
-
-
-def test_worker_cpu_execution_uses_gloo_without_platform_device(monkeypatch):
-    import os
-    from contextlib import nullcontext
-    from unittest.mock import Mock
-
-    from vllm_omni.diffusion.worker import diffusion_worker as worker_module
-
-    class ReachedRendezvousError(Exception):
-        pass
-
-    worker = object.__new__(DiffusionWorker)
-    worker.rank = 0
-    worker.local_rank = 0
-    worker.distributed_init_method = "tcp://127.0.0.1:23456"
-    worker.od_config = SimpleNamespace(
-        num_gpus=1,
-        execution_device="cpu",
-        master_port=12345,
-        moe_backend="auto",
-    )
-    config = SimpleNamespace(kernel_config=SimpleNamespace(ir_op_priority=None))
-    platform = Mock()
-    rendezvous = Mock(side_effect=ReachedRendezvousError)
-    monkeypatch.setattr(worker_module, "current_omni_platform", platform)
-    monkeypatch.setattr(worker_module, "create_diffusion_vllm_config", Mock(return_value=config))
-    monkeypatch.setattr(worker_module, "_resolve_ir_op_priority", Mock(return_value=[]))
-    monkeypatch.setattr(worker_module, "set_forward_context", lambda **kwargs: nullcontext())
-    monkeypatch.setattr(worker_module, "set_current_vllm_config", lambda config: nullcontext())
-    monkeypatch.setattr(worker_module, "init_distributed_environment", rendezvous)
-
-    with pytest.raises(ReachedRendezvousError):
-        worker.init_device()
-
-    assert worker.device == torch.device("cpu")
-    platform.get_torch_device.assert_not_called()
-    platform.set_device.assert_not_called()
-    rendezvous.assert_called_once_with(
-        world_size=1,
-        rank=0,
-        distributed_init_method="tcp://127.0.0.1:23456",
-        local_rank=0,
-        backend="gloo",
-        device=torch.device("cpu"),
-    )
-    assert os.environ["LOCAL_RANK"] == "0"

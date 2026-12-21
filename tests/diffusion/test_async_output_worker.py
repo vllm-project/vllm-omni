@@ -45,7 +45,6 @@ def _make_worker_proc(step_execution=False):
     proc.od_config.video_output_transport = SimpleNamespace(enable_registered_shm=False)
     proc.gpu_id = 0
     proc.worker = _WorkerWithDevice(torch.device("cpu", 0))
-    proc.od_config.execution_device = None
     proc.result_mq = MagicMock()
     proc._running = True
     proc._async_output_queue = queue.Queue() if not step_execution else None
@@ -155,33 +154,6 @@ class TestReturnResultAsyncPath:
         item = proc._async_output_queue.get_nowait()
         assert item[0] is output
         assert item[1] == enqueued_msg.async_output_id
-
-    def test_cpu_output_does_not_record_device_event(self, mocker):
-        proc = _make_worker_proc(step_execution=False)
-        proc.od_config.execution_device = "cpu"
-        mock_platform = mocker.patch("vllm_omni.diffusion.worker.diffusion_worker.current_omni_platform")
-
-        output = DiffusionOutput(output=torch.ones(1))
-        proc._return_result(output, rpc_id="cpu")
-
-        mock_platform.record_device_event.assert_not_called()
-        queued_output, _, event = proc._async_output_queue.get_nowait()
-        assert queued_output is output
-        assert event is None
-
-    def test_cpu_emit_chunk_does_not_record_device_event(self, mocker):
-        proc = _make_worker_proc(step_execution=False)
-        proc.od_config.execution_device = "cpu"
-        mock_platform = mocker.patch("vllm_omni.diffusion.worker.diffusion_worker.current_omni_platform")
-
-        emit_chunk = proc._make_emit_chunk("req-cpu")
-        output = DiffusionOutput(output=torch.ones(1), finished=False, chunk_index=0)
-        emit_chunk(output)
-
-        mock_platform.record_device_event.assert_not_called()
-        job = proc._async_output_queue.get_nowait()
-        assert job.output is output
-        assert job.gpu_event is None
 
     def test_batch_runner_output_triggers_async_path(self, mocker):
         """BatchRunnerOutput in request-mode should also go through async path."""
@@ -328,7 +300,6 @@ class TestAsyncOutputLoopLogic:
             "vllm_omni.diffusion.worker.diffusion_worker.torch",
             mock_torch,
         )
-        mocker.patch("vllm_omni.diffusion.worker.device_ops.torch", mock_torch)
 
         output = DiffusionOutput(output="data")
         gpu_event = mocker.MagicMock()
@@ -399,7 +370,6 @@ class TestAsyncOutputLoopLogic:
         mock_torch = mocker.MagicMock()
         mock_torch.accelerator.current_accelerator.return_value.type = "cpu"
         mocker.patch("vllm_omni.diffusion.worker.diffusion_worker.torch", mock_torch)
-        mocker.patch("vllm_omni.diffusion.worker.device_ops.torch", mock_torch)
 
         proc._async_output_queue.put((output, "late-failure", None))
         proc._async_output_queue.put(None)
@@ -433,7 +403,6 @@ class TestAsyncOutputLoopStreamDevice:
         if mock_torch is None:
             mock_torch = cls._make_mock_torch(mocker)
         mocker.patch("vllm_omni.diffusion.worker.diffusion_worker.torch", mock_torch)
-        mocker.patch("vllm_omni.diffusion.worker.device_ops.torch", mock_torch)
 
         proc._async_output_queue.put(None)
         proc._async_output_loop()
@@ -504,7 +473,6 @@ class TestDrainAsyncOutputs:
         mock_torch = mocker.MagicMock()
         mock_torch.accelerator.current_accelerator.return_value.type = "cpu"
         mocker.patch("vllm_omni.diffusion.worker.diffusion_worker.torch", mock_torch)
-        mocker.patch("vllm_omni.diffusion.worker.device_ops.torch", mock_torch)
 
         proc._return_result(DiffusionOutput(output="data"), rpc_id="1")
 
@@ -661,7 +629,6 @@ class TestSynchronizeDeviceBarrier:
         mock_torch = mocker.MagicMock()
         mock_torch.accelerator.current_accelerator.return_value.type = "cpu"
         mocker.patch("vllm_omni.diffusion.worker.diffusion_worker.torch", mock_torch)
-        mocker.patch("vllm_omni.diffusion.worker.device_ops.torch", mock_torch)
         release = threading.Event()
         mocker.patch(
             "vllm_omni.diffusion.worker.diffusion_worker.pack_diffusion_output_shm",
@@ -711,7 +678,6 @@ def test_worker_emit_chunk_does_not_send_compute_done(mocker) -> None:
     mock_torch = mocker.MagicMock()
     mock_torch.accelerator.current_accelerator.return_value.type = "cpu"
     mocker.patch("vllm_omni.diffusion.worker.diffusion_worker.torch", mock_torch)
-    mocker.patch("vllm_omni.diffusion.worker.device_ops.torch", mock_torch)
 
     emit = proc._make_emit_chunk("req")
     chunk = DiffusionOutput(finished=False, chunk_index=1, total_chunks=4, output=torch.zeros(2))
@@ -753,7 +719,6 @@ def test_chunk_reaches_result_mq_while_request_chunk_transport_open(mocker) -> N
     mock_torch = mocker.MagicMock()
     mock_torch.accelerator.current_accelerator.return_value.type = "cpu"
     mocker.patch("vllm_omni.diffusion.worker.diffusion_worker.torch", mock_torch)
-    mocker.patch("vllm_omni.diffusion.worker.device_ops.torch", mock_torch)
 
     release = threading.Event()
     enqueued = threading.Event()
