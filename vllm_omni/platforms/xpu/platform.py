@@ -8,11 +8,11 @@ from vllm.config import VllmConfig
 from vllm.config.kernel import IrOpPriorityConfig
 from vllm.logger import init_logger
 from vllm.platforms.xpu import XPUPlatform
-from vllm.utils.torch_utils import supports_xpu_graph
 
 from vllm_omni.diffusion.attention.backends.registry import DiffusionAttentionBackendEnum
-from vllm_omni.platforms.interface import OmniPlatform, OmniPlatformEnum
+from vllm_omni.platforms.interface import OmniPlatform, OmniPlatformEnum, pause_gc_during_capture
 from vllm_omni.platforms.xpu.patch import apply_patches
+from vllm_omni.platforms.xpu.utils import supports_xpu_graph
 
 logger = init_logger(__name__)
 
@@ -29,6 +29,12 @@ class XPUOmniPlatform(OmniPlatform, XPUPlatform):
     def __init__(self):
         super().__init__()
         apply_patches()
+
+    @classmethod
+    def get_vae_tile_backend_cls(cls) -> type:
+        from vllm_omni.platforms.xpu.vae_tile_backend import XpuVaeTileBackend
+
+        return XpuVaeTileBackend
 
     @classmethod
     def get_omni_ar_worker_cls(cls) -> str:
@@ -110,7 +116,7 @@ class XPUOmniPlatform(OmniPlatform, XPUPlatform):
         graph = torch.xpu.XPUGraph()
         for generator in generators:
             graph.register_generator_state(generator)
-        with torch.xpu.graph(graph):
+        with pause_gc_during_capture(), torch.xpu.graph(graph):
             capture()
         return graph
 
@@ -123,28 +129,6 @@ class XPUOmniPlatform(OmniPlatform, XPUPlatform):
         from vllm_omni.diffusion.xpu_graph import XPUGraphedForward
 
         return XPUGraphedForward
-
-    @classmethod
-    def record_device_event(cls) -> torch.Event | None:
-        """Record an XPU event on the current stream to mark tensor readiness.
-
-        Deliberately a device-agnostic ``torch.Event`` rather than a
-        ``torch.xpu.Event``. The consumer (the async diffusion output thread)
-        waits with ``torch.Stream.wait_event`` on a generic ``torch.Stream``,
-        and that C-level binding silently no-ops for a ``torch.xpu.Event``
-        instead of enqueuing the dependency — the side stream then starts its
-        D2H copy while the compute stream is still writing the tensor, so the
-        host reads a partially-written image (garbage rows at the bottom of the
-        output). ``torch.Event`` dispatches through the accelerator hooks and
-        the wait is honored, which is the actual fix.
-        """
-        try:
-            event = torch.Event()
-            event.record()
-            return event
-        except Exception:
-            logger.warning("Failed to record XPU device event for cross-stream sync")
-            return None
 
     @classmethod
     def get_free_memory(cls, device: torch.device | None = None) -> int:
