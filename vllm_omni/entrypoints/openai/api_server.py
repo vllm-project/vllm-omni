@@ -135,6 +135,7 @@ from vllm_omni.entrypoints.openai.errors import (
 )
 from vllm_omni.entrypoints.openai.image_api_utils import (
     SUPPORTED_LAYERED_RESOLUTIONS,
+    b64encode_into,
     encode_image_base64_with_compression,
     encode_image_with_compression,
     parse_size,
@@ -151,6 +152,7 @@ from vllm_omni.entrypoints.openai.images.helpers import (
     _load_input_images,
     _load_uploaded_image,
     _parse_json_list_form,
+    _run_image_response_encode,
     _supports_segmentation,
     _update_if_not_none,
 )
@@ -2382,6 +2384,9 @@ def _build_image_response_metrics(
     return metrics
 
 
+_DEFAULT_ENCODE_IMAGE_BASE64_WITH_COMPRESSION = encode_image_base64_with_compression
+
+
 def _image_json_response(response: Any) -> Any:
     """Serialize an image response with orjson.
 
@@ -2398,6 +2403,108 @@ def _image_json_response(response: Any) -> Any:
     return Response(content=orjson.dumps(response.model_dump(mode="json")), media_type="application/json")
 
 
+def _serialize_image_generation_json(
+    *,
+    images: list[Image.Image],
+    output_format: str,
+    output_compression: int,
+    created: int,
+    size: str | None,
+    metrics: Any,
+    cot_output: Any = None,
+) -> Response | ImageGenerationResponse:
+    """Encode images and assemble the JSON response without huge intermediate strings.
+
+    When ``orjson`` is available and the default base64 encoder has not been
+    monkeypatched, the JSON envelope is serialized with unique placeholder
+    tokens and each base64 payload is written directly into a single
+    pre-allocated ``bytearray``. This avoids allocating multi-megabyte Python
+    strings, Pydantic validation of base64 text, and JSON escape scanning.
+    """
+    use_binary_splice = encode_image_base64_with_compression is _DEFAULT_ENCODE_IMAGE_BASE64_WITH_COMPRESSION
+    orjson_mod = None
+    if use_binary_splice:
+        try:
+            import orjson as orjson_mod
+        except ImportError:
+            use_binary_splice = False
+
+    if use_binary_splice and orjson_mod is not None:
+        import secrets
+
+        nonce = secrets.token_hex(8)
+        placeholders = [f"__VLLM_OMNI_B64_{nonce}_{idx}__" for idx in range(len(images))]
+        skeleton_kwargs: dict[str, Any] = {
+            "created": created,
+            "data": [ImageData(b64_json=token, revised_prompt=None) for token in placeholders],
+            "output_format": output_format,
+            "metrics": metrics,
+        }
+        if size is not None:
+            skeleton_kwargs["size"] = size
+        if cot_output is not None:
+            skeleton_kwargs["cot_output"] = cot_output
+
+        skeleton_bytes: bytes = orjson_mod.dumps(ImageGenerationResponse(**skeleton_kwargs).model_dump(mode="json"))
+        if not images:
+            return Response(content=skeleton_bytes, media_type="application/json")
+
+        parts: list[bytes] = []
+        remainder = skeleton_bytes
+        splice_ok = True
+        for token in placeholders:
+            needle = b'"' + token.encode("ascii") + b'"'
+            if remainder.count(needle) != 1:
+                splice_ok = False
+                break
+            head, remainder = remainder.split(needle, 1)
+            parts.append(head)
+        if splice_ok:
+            parts.append(remainder)
+            encoded_blobs = [
+                encode_image_with_compression(image, format=output_format, output_compression=output_compression)
+                for image in images
+            ]
+            b64_lengths = [((len(blob) + 2) // 3) * 4 for blob in encoded_blobs]
+            total_len = sum(len(part) for part in parts) + sum(b64_lengths) + 2 * len(encoded_blobs)
+            buf = bytearray(total_len)
+            mv = memoryview(buf)
+            pos = 0
+            for idx, (blob, b64_len) in enumerate(zip(encoded_blobs, b64_lengths)):
+                head = parts[idx]
+                mv[pos : pos + len(head)] = head
+                pos += len(head)
+                mv[pos] = 0x22  # '"'
+                pos += 1
+                pos += b64encode_into(blob, mv[pos : pos + b64_len])
+                mv[pos] = 0x22  # '"'
+                pos += 1
+            tail = parts[-1]
+            mv[pos : pos + len(tail)] = tail
+            return Response(content=bytes(buf), media_type="application/json")
+
+    image_data = [
+        ImageData(
+            b64_json=encode_image_base64_with_compression(
+                image, format=output_format, output_compression=output_compression
+            ),
+            revised_prompt=None,
+        )
+        for image in images
+    ]
+    response_kwargs: dict[str, Any] = {
+        "created": created,
+        "data": image_data,
+        "output_format": output_format,
+        "metrics": metrics,
+    }
+    if size is not None:
+        response_kwargs["size"] = size
+    if cot_output is not None:
+        response_kwargs["cot_output"] = cot_output
+    return _image_json_response(ImageGenerationResponse(**response_kwargs))
+
+
 def _build_image_generation_response(
     *,
     images: list[Image.Image],
@@ -2405,7 +2512,7 @@ def _build_image_generation_response(
     stage_durations: Any,
     peak_memory_mb: Any,
     response_metrics: Any = None,
-) -> ImageGenerationResponse | StreamingResponse:
+) -> Response | ImageGenerationResponse | StreamingResponse:
     """Encode generated images and apply the requested response format."""
     output_format = _choose_output_format(request.output_format or "png", None)
     if request.response_format == ResponseFormat.FILE:
@@ -2419,29 +2526,18 @@ def _build_image_generation_response(
             output_format,
         )
 
-    image_data = [
-        ImageData(
-            b64_json=encode_image_base64_with_compression(
-                image, format=output_format, output_compression=request.output_compression
-            ),
-            revised_prompt=None,
-        )
-        for image in images
-    ]
-    response_kwargs: dict[str, Any] = {
-        "created": int(time.time()),
-        "data": image_data,
-        "output_format": output_format,
-        "metrics": _build_image_response_metrics(
+    return _serialize_image_generation_json(
+        images=images,
+        output_format=output_format,
+        output_compression=request.output_compression,
+        created=int(time.time()),
+        size=_generated_size_str(images, request.size),
+        metrics=_build_image_response_metrics(
             response_metrics=response_metrics,
             stage_durations=stage_durations,
             peak_memory_mb=peak_memory_mb,
         ),
-    }
-    size = _generated_size_str(images, request.size)
-    if size is not None:
-        response_kwargs["size"] = size
-    return ImageGenerationResponse(**response_kwargs)
+    )
 
 
 @router.post(
@@ -2562,7 +2658,8 @@ async def generate_images(
                     content=generation_result.model_dump(),
                 )
             flat_images, stage_durations, peak_memory_mb, _, response_metrics = generation_result
-            return _build_image_generation_response(
+            return await _run_image_response_encode(
+                _build_image_generation_response,
                 images=flat_images,
                 request=request,
                 stage_durations=stage_durations,
@@ -2666,14 +2763,13 @@ async def generate_images(
         stage_durations = getattr(result, "stage_durations", None)
         peak_memory_mb = getattr(result, "peak_memory_mb", None)
         response_metrics = getattr(result, "metrics", None) if request.return_stage_metrics else None
-        return _image_json_response(
-            _build_image_generation_response(
-                images=images,
-                request=request,
-                stage_durations=stage_durations,
-                peak_memory_mb=peak_memory_mb,
-                response_metrics=response_metrics,
-            )
+        return await _run_image_response_encode(
+            _build_image_generation_response,
+            images=images,
+            request=request,
+            stage_durations=stage_durations,
+            peak_memory_mb=peak_memory_mb,
+            response_metrics=response_metrics,
         )
 
     except (EngineGenerateError, EngineDeadError) as exc:
@@ -3016,30 +3112,19 @@ async def edit_images(
             images = []
         logger.debug(f"Successfully generated {len(images)} image(s)")
 
-        # Encode images to base64
-        image_data = [
-            ImageData(
-                b64_json=encode_image_base64_with_compression(
-                    img, format=output_format, output_compression=output_compression
-                ),
-                revised_prompt=None,
-            )
-            for img in images
-        ]
-
-        return _image_json_response(
-            ImageGenerationResponse(
-                created=int(time.time()),
-                data=image_data,
-                output_format=output_format,
-                size=_generated_size_str(images, size_str),
-                cot_output=cot_output,
-                metrics=_build_image_response_metrics(
-                    response_metrics=response_metrics,
-                    stage_durations=stage_durations,
-                    peak_memory_mb=peak_memory_mb,
-                ),
-            )
+        return await _run_image_response_encode(
+            _serialize_image_generation_json,
+            images=images,
+            output_format=output_format,
+            output_compression=output_compression,
+            created=int(time.time()),
+            size=_generated_size_str(images, size_str),
+            cot_output=cot_output,
+            metrics=_build_image_response_metrics(
+                response_metrics=response_metrics,
+                stage_durations=stage_durations,
+                peak_memory_mb=peak_memory_mb,
+            ),
         )
 
     except (EngineGenerateError, EngineDeadError) as exc:

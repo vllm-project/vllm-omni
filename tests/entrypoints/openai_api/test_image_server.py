@@ -3182,3 +3182,116 @@ def test_image_routes_inherit_engine_defaults(test_client: TestClient, route: st
         assert params.extra_args["flow_shift"] == 5.0
         params.extra_args["flow_shift"] = 9.0
     assert defaults.extra_args == {"flow_shift": 5.0}
+
+
+@pytest.mark.parametrize("output_format", ["png", "jpeg", "webp"])
+@pytest.mark.parametrize("n_images", [1, 2])
+def test_binary_json_splice_matches_standard_response(output_format: str, n_images: int) -> None:
+    import numpy as np
+
+    from vllm_omni.entrypoints.openai import api_server
+    from vllm_omni.entrypoints.openai.image_api_utils import encode_image_base64_with_compression
+    from vllm_omni.entrypoints.openai.protocol.images import ImageData, ImageGenerationResponse
+
+    images = [
+        Image.fromarray(np.random.default_rng(100 + i).integers(0, 256, (64, 64, 3), dtype=np.uint8), mode="RGB")
+        for i in range(n_images)
+    ]
+    created = 1700000000
+    metrics = {"total_ms": 12.5}
+    spliced_resp = api_server._serialize_image_generation_json(
+        images=images,
+        output_format=output_format,
+        output_compression=100,
+        created=created,
+        size="64x64",
+        metrics=metrics,
+        cot_output="draft",
+    )
+    expected_obj = ImageGenerationResponse(
+        created=created,
+        data=[
+            ImageData(
+                b64_json=encode_image_base64_with_compression(img, format=output_format, output_compression=100),
+                revised_prompt=None,
+            )
+            for img in images
+        ],
+        output_format=output_format,
+        size="64x64",
+        metrics=metrics,
+        cot_output="draft",
+    )
+    if isinstance(spliced_resp, ImageGenerationResponse):
+        actual = spliced_resp.model_dump(mode="json")
+    else:
+        assert spliced_resp.media_type == "application/json"
+        actual = json.loads(spliced_resp.body)
+    assert actual == expected_obj.model_dump(mode="json")
+
+
+@pytest.mark.asyncio
+async def test_image_response_encoding_does_not_block_event_loop(monkeypatch) -> None:
+    import asyncio
+    import threading
+
+    from vllm_omni.entrypoints.openai.images import helpers as image_helpers
+
+    started = threading.Event()
+    release = threading.Event()
+
+    def slow_encode():
+        started.set()
+        assert release.wait(timeout=5)
+        return "encoded"
+
+    task = asyncio.create_task(image_helpers._run_image_response_encode(slow_encode))
+    # Wait until worker thread is blocked in slow_encode.
+    for _ in range(200):
+        if started.is_set():
+            break
+        await asyncio.sleep(0.005)
+    assert started.is_set()
+
+    # The event loop must continue scheduling coroutines while encoding blocks.
+    ticks = 0
+    for _ in range(3):
+        await asyncio.sleep(0.01)
+        ticks += 1
+    assert ticks == 3
+
+    release.set()
+    assert await task == "encoded"
+
+
+def test_edit_and_multistage_generate_return_json_with_valid_images(
+    test_client: TestClient,
+    async_omni_test_client: TestClient,
+) -> None:
+    # Single-stage edit
+    buf = io.BytesIO()
+    Image.new("RGB", (64, 64), color="red").save(buf, format="PNG")
+    edit_resp = test_client.post(
+        "/v1/images/edits",
+        data={"prompt": "make it blue", "output_format": "png", "output_compression": "100"},
+        files={"image": ("in.png", buf.getvalue(), "image/png")},
+    )
+    assert edit_resp.status_code == 200, edit_resp.text
+    assert edit_resp.headers["content-type"].startswith("application/json")
+    edit_data = edit_resp.json()["data"]
+    assert len(edit_data) == 1
+    decoded = Image.open(io.BytesIO(base64.b64decode(edit_data[0]["b64_json"])))
+    assert decoded.size == (64, 64)
+
+    # Multi-stage generate
+    async_omni_test_client.app.state.engine_client._images = [Image.new("RGB", (64, 64), color="purple")]
+    gen_resp = async_omni_test_client.post(
+        "/v1/images/generations",
+        json={"prompt": "purple square", "output_format": "png", "output_compression": 100},
+    )
+    assert gen_resp.status_code == 200, gen_resp.text
+    assert gen_resp.headers["content-type"].startswith("application/json")
+    gen_data = gen_resp.json()["data"]
+    assert len(gen_data) == 1
+    decoded_gen = Image.open(io.BytesIO(base64.b64decode(gen_data[0]["b64_json"])))
+    assert decoded_gen.size == (64, 64)
