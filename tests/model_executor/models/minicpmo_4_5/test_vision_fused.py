@@ -8,8 +8,10 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from vllm.config import ModelConfig, VllmConfig
+from vllm.config.multimodal import MultiModalConfig
 
-from vllm_omni.model_executor.models.minicpmo_4_5 import vision_fused
+from vllm_omni.model_executor.models.minicpmo_4_5 import encoder_graph_adapter, vision_fused
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.stage0 import MiniCPMO45Stage0DuplexRuntime
 from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni_llm import (
     MiniCPMO45OmniLLMForConditionalGeneration,
@@ -187,3 +189,32 @@ def test_vision_graph_capture_pauses_gc(monkeypatch, mocker, fail: bool) -> None
     assert gc_states == [False]
     assert gc_after
     assert (manager is None) is fail
+
+
+def test_vision_graph_capture_isolates_caller_config(monkeypatch, mocker) -> None:
+    config = VllmConfig()
+    config.model_config = ModelConfig.__new__(ModelConfig)
+    config.model_config.multimodal_config = None
+    config.parallel_config.tensor_parallel_size = 2
+    config.compilation_config.encoder_cudagraph_token_budgets = [32, 64]
+    config.compilation_config.encoder_cudagraph_max_vision_items_per_batch = 2
+
+    monkeypatch.setattr(torch.cuda, "Stream", mocker.Mock())
+    monkeypatch.setattr(torch.cuda, "current_stream", mocker.Mock())
+    monkeypatch.setattr(torch.cuda, "stream", lambda _s: contextlib.nullcontext())
+    monkeypatch.setattr(vision_fused.current_platform, "get_global_graph_pool", lambda: "pool")
+    manager_class = mocker.patch.object(encoder_graph_adapter, "EncoderCudaGraphManager")
+    encoder = vision_fused.VisionGraphEncoder(mocker.Mock(), mocker.Mock(), vllm_config=config)
+    monkeypatch.setattr(encoder, "_run", lambda pixels, runs: torch.zeros(1, 4, 8))
+
+    assert encoder._capture((2, 2, 1), torch.zeros(1, 3, 2, 8)) is manager_class.return_value
+    manager_class.assert_called_once()
+    manager_config, _, _, adapter = manager_class.call_args.args
+    assert isinstance(manager_config.model_config.multimodal_config, MultiModalConfig)
+    assert manager_config.parallel_config.tensor_parallel_size == 1
+    assert manager_config.compilation_config.encoder_cudagraph_token_budgets == [adapter.tokens]
+    assert manager_config.compilation_config.encoder_cudagraph_max_vision_items_per_batch == 1
+    assert config.model_config.multimodal_config is None
+    assert config.parallel_config.tensor_parallel_size == 2
+    assert config.compilation_config.encoder_cudagraph_token_budgets == [32, 64]
+    assert config.compilation_config.encoder_cudagraph_max_vision_items_per_batch == 2
