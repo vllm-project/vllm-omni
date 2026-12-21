@@ -84,8 +84,8 @@ the Python source or running the live Python Coordinator test. Rust socket tests
 still require TCP loopback. The full suite also regenerates the
 reference in memory, checks the fixtures, and runs the opt-in ZMQ test explicitly. It separately regenerates the same seven scenarios using the parent checkout at HEAD. The comparison fails if the traced decisions change or the Python source files differ from their committed blobs.
 
-Pull requests touching the Rust workspace or its workflow run pinned replay
-and the native checks. Changes confined to the monitored Python engine paths
+Pull requests touching the Rust workspace, [Python tests for Rust](../tests/rust/)
+or the CPU workflow run pinned replay and the native binding checks. Changes confined to the monitored Python engine paths
 run `scripts/check.sh --head-only` and the native checks. They compare current
 Python decisions against the fixtures and Rust without fetching a historical
 checkout. Matching pushes to `main` and manual runs execute the full suite.
@@ -101,7 +101,7 @@ observes a running Python orchestrator and compares its actions with Rust.
 The two-stage TraceV1 adapter uses the same stage graph, forwarding,
 completion and replica-loss policies as live routing. The trace supplies
 its own snapshot order, replica placements and abort replies. It cannot
-exercise the engine queues. The [live differential tests](python/tests/test_live_trace.py)
+exercise the engine queues. The [live differential tests](../tests/rust/bindings/test_live_trace.py)
 drive the Python and native request and output loops against the same
 in-memory stage operations and compare the ordered results. They cover
 a three-stage stream, ID reuse after abort and a new duplex turn during

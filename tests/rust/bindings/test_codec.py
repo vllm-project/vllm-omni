@@ -11,8 +11,11 @@ import types
 from dataclasses import asdict, fields
 from pathlib import Path
 
-import _omni_control as oc
 import pytest
+
+from tests.rust._extension import native as oc
+
+pytestmark = [pytest.mark.local_model, pytest.mark.cpu]
 
 ROOT = Path(__file__).resolve().parents[3]
 PKG = "vllm_omni.distributed.omni_coordinator"
@@ -75,7 +78,12 @@ def decode_both(co, monkeypatch, payload):
     results = []
     for wire in (None, oc):
         calls = []
-        monkeypatch.setattr(hub_mod, "time", lambda: calls.append(1) or 42.0)
+
+        def clock():
+            calls.append(1)
+            return 42.0
+
+        monkeypatch.setattr(hub_mod, "time", clock)
         hub = bare(hub_mod.OmniCoordClientForHub, wire)
         results.append((outcome(hub._decode_replica_list, payload), len(calls)))
     return results

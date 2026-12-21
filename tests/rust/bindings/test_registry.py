@@ -13,7 +13,9 @@ from unittest.mock import MagicMock
 
 import pytest
 
-_omni_control = pytest.importorskip("_omni_control")
+from tests.rust._extension import native as _omni_control
+
+pytestmark = [pytest.mark.local_model, pytest.mark.cpu]
 
 
 @dataclass(frozen=True, slots=True)
@@ -237,7 +239,7 @@ def test_reregistration_and_removal_release_references(registry):
 def test_registry_cycles_are_collected():
     registry = _omni_control.RequestRegistry()
     state = State("r")
-    state.registry = registry
+    state.registry = registry  # type: ignore[attr-defined]  # Deliberate reference cycle.
     registry["r"] = state
     state_ref = weakref.ref(state)
     del registry, state

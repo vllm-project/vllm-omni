@@ -6,11 +6,11 @@ import asyncio
 from dataclasses import replace
 from unittest.mock import Mock
 
-import _omni_control as native
 import pytest
 
 from tests.engine import test_duplex_orchestrator as duplex
 from tests.engine import test_orchestrator as turn
+from tests.rust._extension import native
 from vllm_omni.engine.duplex.contracts import DuplexFence, DuplexStageRequestContext
 from vllm_omni.engine.duplex_orchestrator import DuplexOrchestrator
 from vllm_omni.engine.messages import AbortRequestMessage, AbortResultMessage, ShutdownRequestMessage
@@ -147,7 +147,7 @@ async def test_duplex_guard_invalid_on_reuse_or_new_fence(native_only):
 
 async def test_shutdown_releases_unfinished_state(native_only, tmp_path):
     counter = turn.FakeRunningCounter()
-    requests = asyncio.Queue()
+    requests: asyncio.Queue[ShutdownRequestMessage] = asyncio.Queue()
     orch = Orchestrator(
         request_async_queue=requests,
         output_async_queue=asyncio.Queue(),

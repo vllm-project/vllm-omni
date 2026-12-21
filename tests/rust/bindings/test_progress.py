@@ -13,7 +13,10 @@ from unittest.mock import MagicMock
 
 import pytest
 
-_omni_control = pytest.importorskip("_omni_control")
+from tests.rust._extension import native as _omni_control
+
+pytestmark = [pytest.mark.local_model, pytest.mark.cpu]
+
 
 SET_FIELDS = ("final_output_stage_ids", "finished_final_output_stage_ids", "finished_stage_ids")
 FIELDS = (*SET_FIELDS, "stage_submit_ts")
@@ -94,18 +97,19 @@ def test_registration_moves_progress_into_rust():
 def test_unmarked_objects_are_untouched():
     registry = _omni_control.RequestRegistry()
     namespace = SimpleNamespace(finished_stage_ids={1}, stage_submit_ts={}, _native_progress_enabled=True)
-    objects = [LegacyState("l"), MagicMock(), MagicMock(spec=RequestState), namespace, object()]
+    legacy = LegacyState("l")
+    objects = [legacy, MagicMock(), MagicMock(spec=RequestState), namespace, object()]
     before = [dict(vars(obj)) if hasattr(obj, "__dict__") else None for obj in objects]
     for request_id, obj in zip("abcde", objects):
         registry[request_id] = obj
         assert registry.progress(request_id) is None
     assert [dict(vars(obj)) if hasattr(obj, "__dict__") else None for obj in objects] == before
-    assert type(objects[0].finished_stage_ids) is set
+    assert type(legacy.finished_stage_ids) is set
 
 
 def test_invalid_progress_rejects_registration_unchanged():
     registry = _omni_control.RequestRegistry()
-    state = RequestState("r", finished_stage_ids={0}, stage_submit_ts={0: "late"})
+    state = RequestState("r", finished_stage_ids={0}, stage_submit_ts={0: "late"})  # type: ignore[dict-item]
     with pytest.raises(TypeError):
         registry["r"] = state
     assert "r" not in registry
@@ -205,9 +209,10 @@ def test_submit_view_matches_dict():
         assert dict(view) == reference and view.copy() == reference
         assert set(view) == set(reference) and len(view) == len(reference)
         assert any(s > 1 for s in view) == any(s > 1 for s in reference)
-    assert "x" not in view and view.get("x", 7) == 7 and view.pop("x", 7) == 7
+    # Exercise invalid keys against the native mapping.
+    assert "x" not in view and view.get("x", 7) == 7 and view.pop("x", 7) == 7  # type: ignore[call-overload]
     with pytest.raises(TypeError):
-        view["x"] = 1.0
+        view["x"] = 1.0  # type: ignore[index]
     with pytest.raises(TypeError):
         hash(view)
 

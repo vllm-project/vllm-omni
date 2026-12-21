@@ -14,7 +14,10 @@ import weakref
 
 import pytest
 
-_omni_control = pytest.importorskip("_omni_control")
+from tests.rust._extension import native as _omni_control
+
+pytestmark = [pytest.mark.local_model, pytest.mark.cpu]
+
 drive = _omni_control.drive
 
 
@@ -33,7 +36,7 @@ class Script:
 
 
 class Host:
-    pass
+    drive: collections.abc.Generator[object, None, None]
 
 
 async def ready(value):
@@ -64,6 +67,7 @@ def test_awaitable_protocol_shape():
     assert inspect.isawaitable(d)
     assert isinstance(d, collections.abc.Coroutine)
     assert d.__await__() is d
+    assert isinstance(d, collections.abc.Iterator)
     assert iter(d) is d
     assert finish(d) is None
 
@@ -125,7 +129,7 @@ def test_sleep_zero_yields_to_other_tasks():
 def test_queue_get_and_future_results_pass_through():
     async def main():
         loop = asyncio.get_running_loop()
-        queue = asyncio.Queue()
+        queue: asyncio.Queue[str] = asyncio.Queue()
         fut = loop.create_future()
         script = Script(
             lambda r: queue.get(),
@@ -418,7 +422,7 @@ def recovering(log):
 
 
 def test_throw_is_forwarded_and_child_may_continue():
-    log = []
+    log: list[str] = []
     script = Script(lambda r: recovering(log))
     d = drive(script, None)
     assert d.send(None) == "a"
@@ -500,7 +504,7 @@ def tracked(log):
 
 @pytest.mark.parametrize("how", ["close", "generator_exit"])
 def test_close_closes_pending_child(how):
-    log = []
+    log: list[str] = []
     script = Script(lambda r: tracked(log))
     d = drive(script, None)
     assert d.send(None) == "pending"
@@ -517,7 +521,7 @@ def test_close_closes_pending_child(how):
 
 
 def test_owning_coroutine_close_closes_child():
-    log = []
+    log: list[str] = []
     script = Script(lambda r: tracked(log))
 
     async def owner():
@@ -531,7 +535,7 @@ def test_owning_coroutine_close_closes_child():
 
 
 def test_finished_and_failed_drives_release_references():
-    boxes = weakref.WeakSet()
+    boxes: weakref.WeakSet[Box] = weakref.WeakSet()
 
     def boxed(result):
         box = Box(asyncio.sleep(0))
@@ -540,7 +544,7 @@ def test_finished_and_failed_drives_release_references():
 
     host = Host()
     driver = Script(boxed, lambda r: ready(r))
-    refs = [weakref.ref(host), weakref.ref(driver)]
+    refs = (weakref.ref(host), weakref.ref(driver))
     d = drive(driver, host)
     while True:
         try:
@@ -555,7 +559,7 @@ def test_finished_and_failed_drives_release_references():
         raise KeyError
 
     host, driver = Host(), Script(boom)
-    refs = [weakref.ref(host), weakref.ref(driver)]
+    refs = (weakref.ref(host), weakref.ref(driver))
     d = drive(driver, host)
     with pytest.raises(KeyError):
         next(d)
@@ -565,7 +569,7 @@ def test_finished_and_failed_drives_release_references():
 
 
 def test_suspended_cycle_is_collected():
-    log = []
+    log: list[str] = []
     host = Host()
     host.drive = drive(Script(lambda r: tracked(log)), host)
     assert host.drive.send(None) == "pending"

@@ -18,8 +18,9 @@ from types import SimpleNamespace
 import pytest
 from vllm.v1.engine import FinishReason
 
-from rust.python.integration._stage_outputs import terminal_batch
 from tests.engine import test_orchestrator as turn
+from tests.rust import require_native
+from tests.rust.integration._stage_outputs import terminal_batch
 from vllm_omni.engine.messages import ErrorMessage, OutputMessage
 
 pytestmark = [
@@ -101,6 +102,7 @@ def _errors_for(messages, request_id) -> list:
 
 @pytest.mark.asyncio
 async def test_old_error_in_batch_skips_replacement_request(monkeypatch, event_driven):
+    require_native()
     monkeypatch.setenv("OMNI_CONTROL_BACKEND", "rust")
     monkeypatch.setenv("VLLM_OMNI_EVENT_DRIVEN_ORCH", event_driven)
     client = AbortGatedStageClient(stage_type="llm", final_output=True)

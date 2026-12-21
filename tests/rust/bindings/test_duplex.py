@@ -13,7 +13,9 @@ from unittest import mock
 
 import pytest
 
-_omni_control = pytest.importorskip("_omni_control")
+from tests.rust._extension import native as _omni_control
+
+pytestmark = [pytest.mark.local_model, pytest.mark.cpu]
 
 
 @pytest.fixture(scope="module")

@@ -21,9 +21,9 @@ from unittest.mock import AsyncMock
 import pytest
 import torch
 
-from rust.python.integration import test_parallel_reuse as parallel
-from rust.python.integration.test_submit_fence import EntryProcessor
 from tests.engine import test_orchestrator as turn
+from tests.helpers import stage_pool as parallel
+from tests.helpers.stage_pool import EntryProcessor, Gate
 from vllm_omni.engine import OmniEngineCoreOutput, OmniEngineCoreOutputs
 from vllm_omni.engine.orchestrator import OrchestratorRequestState
 from vllm_omni.engine.stage_pool import StagePool, StageUnavailableError
@@ -32,27 +32,6 @@ from vllm_omni.errors import OmniClientError
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 REQUEST_ID = "req"
-
-
-class Gate:
-    """Hold the next call of one client method until ``release``, then raise ``error`` or delegate."""
-
-    def __init__(self, client, method, *, error=None):
-        self.entered = asyncio.Event()
-        self.release = asyncio.Event()
-        self.error = error
-        self._client = client
-        self._method = method
-        self._inner = getattr(client, method)
-        setattr(client, method, self)
-
-    async def __call__(self, *args, **kwargs):
-        setattr(self._client, self._method, self._inner)
-        self.entered.set()
-        await self.release.wait()
-        if self.error is not None:
-            raise self.error
-        return await self._inner(*args, **kwargs)
 
 
 class RecordingProcessor(EntryProcessor):
@@ -406,7 +385,7 @@ async def test_retired_parallel_sample_skips_reused_parent_during_watermark():
     pool = StagePool(0, turn._audio_stage_client("llm"), output_processor=processor, watermarkers={"audio": marker})
 
     async def submit(rid, n):
-        request = parallel._engine_request(rid, n)
+        request = parallel.engine_request(rid, n)
         request.sampling_params.watermarking = n == 1
         state = OrchestratorRequestState(
             request_id=rid, sampling_params_list=[request.sampling_params], final_stage_id=0
@@ -418,7 +397,7 @@ async def test_retired_parallel_sample_skips_reused_parent_during_watermark():
     live = OmniEngineCoreOutput(
         request_id="live", new_token_ids=[1], multimodal_output={"model_outputs": torch.zeros(8), "sr": 24_000}
     )
-    batch = OmniEngineCoreOutputs(outputs=[parallel._stale_sample("tokens"), live], timestamp=1.0)
+    batch = OmniEngineCoreOutputs(outputs=[parallel.stale_sample("tokens"), live], timestamp=1.0)
     marker.release.clear()
     processing = asyncio.create_task(pool.process_llm_raw_outputs(0, batch))
     try:
@@ -435,3 +414,31 @@ async def test_retired_parallel_sample_skips_reused_parent_during_watermark():
     sibling = OmniEngineCoreOutput(request_id="live", new_token_ids=[2])
     await pool.process_llm_raw_outputs(0, OmniEngineCoreOutputs(outputs=[fresh, sibling], timestamp=2.0))
     assert processor.seen[1:] == [(parallel.SAMPLE_IDS[0], [5], None), ("live", [2], None)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("swap_after", [1, 2])
+async def test_parallel_samples_stay_on_the_original_client(monkeypatch, swap_after):
+    original = turn.FakeStageClient(final_output=True)
+    replacement = turn.FakeStageClient(final_output=True)
+    processor = parallel.RecordingOutputProcessor()
+    pool = StagePool(0, original, output_processor=processor)
+    send = original.add_request_async
+
+    async def swap_after_accept(*args, **kwargs):
+        await send(*args, **kwargs)
+        if len(original.add_request_calls) == swap_after:
+            pool.clients[0] = replacement
+
+    monkeypatch.setattr(original, "add_request_async", swap_after_accept)
+    request = parallel.engine_request(parallel.PARENT_ID, 2)
+    state = OrchestratorRequestState(
+        request_id=parallel.PARENT_ID, sampling_params_list=[request.sampling_params], final_stage_id=0
+    )
+    with pytest.raises(StageUnavailableError):
+        await pool.submit_initial(parallel.PARENT_ID, state, request)
+
+    assert parallel.sent_ids(original) == list(parallel.SAMPLE_IDS[:swap_after])
+    assert not replacement.add_request_calls and not replacement.abort_calls
+    assert pool.get_bound_replica_id(parallel.PARENT_ID) is None
+    assert not processor.request_states and not pool._pending_sends

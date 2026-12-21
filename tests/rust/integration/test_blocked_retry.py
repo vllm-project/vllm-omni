@@ -19,14 +19,13 @@ import time
 import pytest
 from vllm.v1.engine import FinishReason
 
-from rust.python.integration._stage_outputs import terminal_batch
 from tests.engine import test_orchestrator as turn
+from tests.rust.integration._stage_outputs import terminal_batch
 from vllm_omni.engine.messages import ShutdownRequestMessage, StageSubmissionMessage
 
 pytestmark = [
     pytest.mark.core_model,
     pytest.mark.cpu,
-    pytest.mark.parametrize("backend", ["python", "rust"]),
     pytest.mark.parametrize("event_driven", ["0", "1"]),
 ]
 

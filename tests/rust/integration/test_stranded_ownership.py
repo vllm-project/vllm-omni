@@ -17,17 +17,16 @@ import pytest
 from vllm.v1.engine import FinishReason
 from vllm.v1.engine.exceptions import EngineDeadError
 
-from rust.python.integration._stage_outputs import terminal_batch
-from rust.python.integration.test_blocked_retry import _add
-from rust.python.integration.test_generation import GatedStageClient
 from tests.engine import test_orchestrator as turn
 from tests.engine.test_orchestrator_error_handling import _build_bare_orchestrator, _register_request
+from tests.rust.integration._stage_outputs import terminal_batch
+from tests.rust.integration.test_blocked_retry import _add
+from tests.rust.integration.test_generation import GatedStageClient
 from vllm_omni.engine.messages import ErrorMessage
 
 pytestmark = [
     pytest.mark.core_model,
     pytest.mark.cpu,
-    pytest.mark.parametrize("backend", ["python", "rust"]),
 ]
 
 HELD = "A"

@@ -35,7 +35,7 @@ import pytest
 from vllm.v1.engine.exceptions import EngineDeadError
 
 from tests.engine import test_duplex_orchestrator as duplex
-from tests.engine.test_orchestrator import FakeOutputProcessor
+from tests.helpers.stage_pool import EntryProcessor
 from vllm_omni.engine import orchestrator as orchestrator_module
 from vllm_omni.engine.duplex.contracts import DuplexStageRequestContext
 from vllm_omni.engine.duplex.plugin import PartialStageForward
@@ -46,7 +46,6 @@ from vllm_omni.errors import OmniClientError
 pytestmark = [
     pytest.mark.core_model,
     pytest.mark.cpu,
-    pytest.mark.parametrize("backend", ["python", "rust"]),
 ]
 
 
@@ -68,30 +67,6 @@ class HeldSubmit:
         if self.error is not None:
             raise self.error
         return await self._inner(*args, **kwargs)
-
-
-class EntryProcessor(FakeOutputProcessor):
-    """Fake processor that keeps the latest registered entry per request and records rollbacks."""
-
-    def __init__(self, **kwargs):
-        super().__init__(**kwargs)
-        self.removed: list[str] = []
-        self.committed: list[str] = []
-
-    def add_request(self, *args, **kwargs) -> None:
-        super().add_request(*args, **kwargs)
-        request = kwargs["request"] if "request" in kwargs else args[0]
-        self.request_states[request.request_id] = request
-
-    def remove_request(self, request_id: str) -> None:
-        self.removed.append(request_id)
-        self.request_states.pop(request_id, None)
-
-    def commit_aborted_request_state(self, request_ids, *, internal: bool) -> None:
-        del internal
-        for request_id in request_ids:
-            self.committed.append(request_id)
-            self.request_states.pop(request_id, None)
 
 
 def _ownership(state, session, rid):
@@ -338,6 +313,7 @@ async def test_success_from_a_displaced_client_fails_the_current_submit(monkeypa
     )
     try:
         assert len(scene.dead_client.add_request_calls) == (2 if presubmit else 1)
+        assert scene.replacement is not None
         assert not scene.replacement.add_request_calls
         assert errors == [(rid, 1)]
         assert orch.request_states.get(rid) is not state

@@ -26,10 +26,13 @@ import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple
 
-import _omni_control
 import pytest
+
+from tests.rust._extension import native as _omni_control
+
+pytestmark = [pytest.mark.local_model, pytest.mark.cpu]
 
 GraphPolicy = _omni_control.GraphPolicy
 SEEDS = range(3000)
@@ -327,6 +330,31 @@ class Orchestrator:
         self._pd_pair = self.world.pd_pair
         self._pd_kv_params: dict[str, Any] = {}
         self.output_async_queue = Queue(self.log)
+
+    if TYPE_CHECKING:
+        # Installed from ``OrchestratorBase`` by ``load_drivers`` below.
+        async def _route_output(
+            self, stage_id: int, replica_id: int, output: Any, req_state: ReqState, stage_metrics: Any
+        ) -> None: ...
+
+        async def _apply_raw_terminal_stage_finish(self, stage_id: int, eco: Any, req_state: ReqState) -> bool: ...
+
+        async def _finish_raw_terminal_requests(
+            self, stage_id: int, replica_id: int, request_ids: set[str]
+        ) -> None: ...
+
+        async def _cleanup_request_ids(
+            self,
+            request_ids: list[str],
+            *,
+            abort: bool = False,
+            release_owners: bool = False,
+            trace_error: str | None = None,
+        ) -> list[OutputMessage]: ...
+
+        def _stage_graph(self) -> Any: ...
+
+        def _resolve_next_stage_id(self, src_stage_id: int, target_stage_id: int | None = None) -> int: ...
 
     def _is_auxiliary_stage(self, stage_id: int) -> bool:
         return 0 <= stage_id < len(self.auxiliary) and self.auxiliary[stage_id]

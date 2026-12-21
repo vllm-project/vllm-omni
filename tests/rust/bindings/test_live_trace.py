@@ -23,11 +23,12 @@ import logging
 from collections import deque
 from dataclasses import dataclass
 from types import SimpleNamespace
-from typing import Any, NamedTuple, cast
+from typing import TYPE_CHECKING, Any, NamedTuple, cast
 
-import _omni_control
 import pytest
-from test_graph import (
+
+from tests.rust._extension import native as _omni_control
+from tests.rust.bindings.test_graph import (
     CfgTracker,
     ErrorMessage,
     Output,
@@ -38,8 +39,8 @@ from test_graph import (
     _abort_output,
     _terminal_empty_output,
 )
-from test_outputs import ROOT, EngineDeadError, _started, load_output_port
-from test_requests import (
+from tests.rust.bindings.test_outputs import ROOT, EngineDeadError, _started, load_output_port
+from tests.rust.bindings.test_requests import (
     AddCompanionRequestMessage,
     EngineQueueMessage,
     NextStageInputMessage,
@@ -47,7 +48,12 @@ from test_requests import (
     ShutdownRequestMessage,
     UnregisterRemoteReplicaMessage,
 )
-from test_requests import port as request_port
+from tests.rust.bindings.test_requests import port as request_port
+
+if TYPE_CHECKING:
+    from vllm_omni.engine.orchestrator import SubmissionIdentity
+
+pytestmark = [pytest.mark.local_model, pytest.mark.cpu]
 
 CHUNKS = (2, 2, 3)
 LAST = len(CHUNKS) - 1
@@ -88,21 +94,30 @@ SOURCES = (
 with pytest.MonkeyPatch.context() as _patch:
     output_port = load_output_port(_patch)
 
+if TYPE_CHECKING:
+    from vllm_omni.engine._native_outputs import NativeOutputPort
+    from vllm_omni.engine._native_requests import NativeRequestPort
+else:
+    # The ports are loaded from source with stub dependencies; mypy sees the engine classes.
+    NativeRequestPort = request_port.NativeRequestPort
+    NativeOutputPort = output_port.NativeOutputPort
+
 
 def _lift():
     """Compile ``SubmissionIdentity`` and the engine methods into ``Base``, ``Turn(Base)`` and ``Duplex(Turn)``."""
     module = ast.parse("class Base:\n    pass\nclass Turn(Base):\n    pass\nclass Duplex(Turn):\n    pass\n")
     orchestrator = ast.parse((ROOT / SOURCES[0][0]).read_text())
     identity = [node for node in orchestrator.body if getattr(node, "name", None) == "SubmissionIdentity"]
-    for target, (relative, owner, names) in zip(module.body, SOURCES, strict=True):
+    for target, (relative, owner, names) in zip(cast(list[ast.ClassDef], module.body), SOURCES, strict=True):
         tree = ast.parse((ROOT / relative).read_text())
         source = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == owner)
-        target.body = [
+        methods = [
             node
             for node in source.body
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in names
         ]
-        assert {node.name for node in target.body} == names
+        target.body = [*methods]
+        assert {node.name for node in methods} == names
     module.body[:0] = identity
     namespace = {
         "asyncio": asyncio,
@@ -174,7 +189,7 @@ class Stage:
         self.final_output = stage_id == LAST
         self.stage_client = SimpleNamespace(final_output_type="text")
         self.clients = []
-        self.batches = deque()
+        self.batches: deque[list[Output]] = deque()
 
     def available_replica_ids(self):
         return [0]
@@ -287,6 +302,14 @@ class Host:
         self.session_manager = Sessions(self)
         self._native_abort_latches = None
 
+    if TYPE_CHECKING:
+        # Lifted from ``OrchestratorBase`` into ``Turn``, which every concrete host mixes in.
+        def _resolve_next_stage_id(self, src_stage_id: int, target_stage_id: int | None = None) -> int: ...
+
+        def _capture_registration(self, state: ReqState, request_id: str | None = None) -> SubmissionIdentity: ...
+
+        def _registration_current(self, state: ReqState | None, guard: SubmissionIdentity) -> bool: ...
+
     def note(self, *entry):
         self.log.append(entry)
         self.changed.set()
@@ -329,7 +352,7 @@ class Host:
             self.note("stale", req_id, next_stage)
 
 
-class NativeHost(request_port.NativeRequestPort, output_port.NativeOutputPort, Host):
+class NativeHost(NativeRequestPort, NativeOutputPort, Host):
     _native_control = _omni_control
     _route_policy = _omni_control.GraphPolicy
 

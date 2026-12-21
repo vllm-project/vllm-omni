@@ -10,12 +10,16 @@ import logging
 import sys
 import time
 from collections import deque
+from collections.abc import Callable
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
-from typing import Any
+from typing import TYPE_CHECKING, Any, cast
 
-import _omni_control
 import pytest
+
+from tests.rust._extension import native as _omni_control
+
+pytestmark = [pytest.mark.local_model, pytest.mark.cpu]
 
 ROOT = Path(__file__).resolve().parents[3]
 SOURCE_METHODS = {
@@ -44,6 +48,7 @@ def _started(output):
 
 def _load(name, relative):
     spec = importlib.util.spec_from_file_location(name, ROOT / relative)
+    assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
@@ -64,11 +69,11 @@ def _shared_source():
         node
         for node in base.body
         if (isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in SOURCE_METHODS)
-        or (isinstance(node, ast.AnnAssign) and node.target.id == "_events_queue")
+        or (isinstance(node, ast.AnnAssign) and cast(ast.Name, node.target).id == "_events_queue")
     ]
     assert {node.name for node in body if not isinstance(node, ast.AnnAssign)} == SOURCE_METHODS
     module = ast.parse("class SharedSource:\n    pass\n")
-    module.body[0].body = body
+    cast(ast.ClassDef, module.body[0]).body = [*body]
     namespace = {
         "asyncio": asyncio,
         "_time": time,
@@ -84,7 +89,10 @@ def _shared_source():
     return namespace["SharedSource"]
 
 
-SharedSource = _shared_source()
+if TYPE_CHECKING:
+    from vllm_omni.engine.orchestrator import OrchestratorBase as SharedSource
+else:
+    SharedSource = _shared_source()
 
 
 @pytest.fixture
@@ -118,10 +126,10 @@ class Pool:
         self.log = log
         self.stage_type = stage_type
         self.live = list(replicas)
-        self.items = {replica: deque() for replica in replicas}
+        self.items: dict[int, deque[Any]] = {replica: deque() for replica in replicas}
         self.clients = [Client() for _ in range(max(replicas, default=-1) + 1)]
         self.timestamps = []
-        self.membership_listener = None
+        self.membership_listener: Callable[[], None] | None = None
 
     def available_replica_ids(self):
         return list(self.live)
@@ -132,6 +140,7 @@ class Pool:
     def attach(self, client):
         self.clients.append(client)
         self.live.append(len(self.clients) - 1)
+        assert self.membership_listener is not None
         self.membership_listener()
 
     def _take(self, replica_id):
@@ -179,9 +188,15 @@ class Monitor:
 
 
 def make_host(port, stages, *, event_driven=False, stop_after=2, python=False, on_route=None):
-    class Host(port.NativeOutputPort, SharedSource):
+    if TYPE_CHECKING:
+        from vllm_omni.engine._native_outputs import NativeOutputPort
+    else:
+        # Each fixture loads a fresh port module, so the base is resolved per call.
+        NativeOutputPort = port.NativeOutputPort
+
+    class Host(NativeOutputPort, SharedSource):
         def __init__(self):
-            self.log = []
+            self.log: list[tuple[Any, ...]] = []
             self.sleeps = []
             self.advances = []
             self.readers_seen = []

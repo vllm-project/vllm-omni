@@ -7,6 +7,10 @@ from types import SimpleNamespace
 
 import pytest
 
+from tests.rust import require_native
+
+pytestmark = [pytest.mark.local_model, pytest.mark.cpu]
+
 
 @pytest.fixture
 def loader(monkeypatch):
@@ -14,6 +18,7 @@ def loader(monkeypatch):
         monkeypatch.delenv(name, raising=False)
     path = Path(__file__).resolve().parents[3] / "vllm_omni" / "_rust_control.py"
     spec = importlib.util.spec_from_file_location("_rust_control", path)
+    assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
@@ -28,7 +33,7 @@ def test_default_never_imports_extension(loader, monkeypatch):
 @pytest.mark.parametrize("control", ["python", "rust"])
 @pytest.mark.parametrize("wire", ["python", "rust"])
 def test_independent_backends(loader, monkeypatch, control, wire):
-    import _omni_control
+    _omni_control = require_native()
 
     monkeypatch.setenv("OMNI_CONTROL_BACKEND", control)
     monkeypatch.setenv("OMNI_WIRE_BACKEND", wire)

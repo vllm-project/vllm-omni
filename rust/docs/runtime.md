@@ -105,7 +105,7 @@ ordinary completion during this window. The abort path still collects
 eligible final-stage partial output and returns it through the existing
 acknowledgement or output queue.
 
-[Same-ID abort tests](../python/integration/test_generation.py) record a
+[Same-ID abort tests](../../tests/rust/integration/test_generation.py) record a
 deliberate compatibility limit. Python checks object identity before
 committing a submission, but its legacy abort cleanup uses the external ID.
 If a retry is admitted while an abort RPC is pending, that cleanup can remove
@@ -157,9 +157,12 @@ rust/scripts/check-native.sh --integration
 ```
 
 The first command runs both schedulers with in-memory ports and no Python.
-The second checks the adapter and runs extension tests with pytest and
-pyzmq. The third also needs vLLM and the project test dependencies. It runs
-the upstream orchestrator and coordinator tests for all four settings,
+The second checks the adapter and runs [binding tests](../../tests/rust/bindings/)
+with pytest and pyzmq, without loading the engine test fixtures. The third
+also needs vLLM and the project test dependencies. It runs the
+[integration](../../tests/rust/integration/) and
+[equivalence](../../tests/rust/equivalence/) suites alongside the orchestrator,
+StagePool rollback and coordinator tests for all four settings,
 including the legacy polling and event-driven loops. Integration cases compare
 three-stage inputs and terminal outputs, cancellation followed by late duplex
 output, same-ID retries and live mixed Python and native schema peers.
@@ -167,3 +170,7 @@ The native queue tests disable the Python schedulers and exercise both
 turn-based and duplex traffic. Run
 `rust/scripts/check.sh` separately for pure Rust and pinned replay checks as
 described in the [workspace instructions](../README.md).
+
+When running pytest directly without the extension, Python cases still run.
+Only cases that require the missing module skip. Explicit Rust selection
+or a broken extension fails the check.

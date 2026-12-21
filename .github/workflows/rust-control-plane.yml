@@ -4,6 +4,7 @@ on:
     branches: [main]
     paths:
       - 'rust/**'
+      - 'tests/rust/**'
       - 'vllm_omni/_rust_control.py'
       - 'vllm_omni/engine/*orchestrator*.py'
       - 'vllm_omni/engine/_native_*.py'
@@ -17,6 +18,7 @@ on:
   pull_request:
     paths:
       - 'rust/**'
+      - 'tests/rust/**'
       - 'vllm_omni/_rust_control.py'
       - 'vllm_omni/engine/*orchestrator*.py'
       - 'vllm_omni/engine/_native_*.py'
@@ -50,7 +52,7 @@ jobs:
           python3 -m pip install -r tests/requirements.txt
       - name: Check current decisions and replay Rust changes against the pinned reference
         run: |
-          if [[ "$GITHUB_EVENT_NAME" == pull_request ]] && git diff --quiet HEAD^1 HEAD -- . ../.github/workflows/rust-control-plane.yml; then
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]] && git diff --quiet HEAD^1 HEAD -- . ../tests/rust ../.github/workflows/rust-control-plane.yml; then
             scripts/check.sh --head-only
           else
             scripts/fetch-reference.sh "$RUNNER_TEMP/omni"

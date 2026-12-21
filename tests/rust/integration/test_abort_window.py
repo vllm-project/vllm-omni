@@ -23,10 +23,10 @@ import janus
 import pytest
 from vllm.v1.engine import EngineCoreOutput, EngineCoreOutputs, FinishReason
 
-from rust.python.integration._stage_outputs import terminal_batch
-from rust.python.integration.test_generation import REQUEST_ID, GatedStageClient, _add, _orchestrator
 from tests.engine import test_orchestrator as turn
 from tests.engine.test_orchestrator_error_handling import _register_request
+from tests.rust.integration._stage_outputs import terminal_batch
+from tests.rust.integration.test_generation import REQUEST_ID, GatedStageClient, _add, _orchestrator
 from vllm_omni.engine.async_engine_utils import OutputQueueSink
 from vllm_omni.engine.async_omni_engine import AsyncOmniEngine
 from vllm_omni.engine.messages import AbortRequestMessage, AbortResultMessage, ErrorMessage, OutputMessage
@@ -34,7 +34,6 @@ from vllm_omni.engine.messages import AbortRequestMessage, AbortResultMessage, E
 pytestmark = [
     pytest.mark.core_model,
     pytest.mark.cpu,
-    pytest.mark.parametrize("backend", ["python", "rust"]),
 ]
 
 CHILD_ID = f"0_{REQUEST_ID}"

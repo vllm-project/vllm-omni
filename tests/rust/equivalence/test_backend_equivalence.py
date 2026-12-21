@@ -6,16 +6,16 @@ import time
 from contextlib import ExitStack
 from types import SimpleNamespace
 
-import _omni_control as native
 import pytest
 
 from tests.engine import test_duplex_orchestrator as duplex
 from tests.engine import test_orchestrator as turn
+from tests.rust._extension import native
 from vllm_omni.distributed.omni_coordinator.omni_coord_client_for_hub import OmniCoordClientForHub
 from vllm_omni.distributed.omni_coordinator.omni_coord_client_for_stage import OmniCoordClientForStage
 from vllm_omni.distributed.omni_coordinator.omni_coordinator import OmniCoordinator
 
-pytestmark = pytest.mark.cpu
+pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 
 @pytest.mark.parametrize("server,clients", [("python", "rust"), ("rust", "python")])
@@ -119,45 +119,3 @@ async def test_cancel_then_late_output(monkeypatch):
     expected = await run_duplex(monkeypatch, "python")
     assert expected == (1, [[[duplex._stage0_request_id()]]] * 2, [], True, True)
     assert await run_duplex(monkeypatch, "rust") == expected
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("backend", ["python", "rust"])
-async def test_large_sample_count_rejects_without_leaking_reservation(backend, monkeypatch, tmp_path):
-    monkeypatch.setenv("OMNI_CONTROL_BACKEND", backend)
-    pool, clients, _ = turn._distributed_routing_pool()
-    downstream = turn.FakeStageClient(final_output=True)
-    pools = turn._build_stage_pools([clients, [downstream]])
-    fixture = turn._build_harness([], stage_pools=[pool, pools[1]])
-    artifact_dir = tmp_path / "request-artifacts"
-    artifact_dir.mkdir()
-    try:
-        later = turn._sampling_params()
-        later.n = 2**63
-        fixture.request_sync_q.put_nowait(
-            turn.StageSubmissionMessage(
-                type="add_request",
-                request_id="overflow",
-                prompt=turn.FakePromptRequest(request_id="overflow", prompt_token_ids=[1]),
-                original_prompt={},
-                output_prompt_text=None,
-                sampling_params_list=[turn._sampling_params(), later],
-                final_stage_id=1,
-                preprocess_ms=0,
-                request_timestamp=0,
-                enqueue_ts=0,
-                request_artifact_dirs=[str(artifact_dir)],
-                requested_replica_id=1,
-            )
-        )
-        error = await turn._get_error_message(fixture)
-        assert (error.status_code, error.fatal) == (400, False)
-        assert error.error == f"n > 1 is supported only on the entry stage 0; stage 1 has n={later.n}"
-        assert not artifact_dir.exists()
-        assert fixture.thread.is_alive()
-        assert all(not client.add_request_calls for client in clients)
-        await turn._wait_for(lambda: not pool._requested_replica_ids)
-    finally:
-        await turn._shutdown_orchestrator(fixture)
-        for queue in fixture.queues:
-            queue.close()

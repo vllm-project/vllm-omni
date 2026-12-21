@@ -7,9 +7,9 @@ import time
 
 import pytest
 
-from rust.python.integration.test_send_rollback import Gate
 from tests.engine import test_orchestrator as turn
 from tests.engine.test_orchestrator_error_handling import _build_bare_orchestrator
+from tests.helpers.stage_pool import Gate
 from vllm_omni.distributed.omni_coordinator import RoundRobinBalancer
 from vllm_omni.engine.messages import (
     AbortRequestMessage,
@@ -22,7 +22,6 @@ from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 pytestmark = [
     pytest.mark.core_model,
     pytest.mark.cpu,
-    pytest.mark.parametrize("backend", ["python", "rust"]),
 ]
 
 REQUEST_ID = "video"

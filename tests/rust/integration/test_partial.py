@@ -17,7 +17,6 @@ from vllm_omni.engine.messages import ErrorMessage
 pytestmark = [
     pytest.mark.core_model,
     pytest.mark.cpu,
-    pytest.mark.parametrize("backend", ["python", "rust"]),
 ]
 
 STAGES = 4

@@ -22,11 +22,15 @@ import sys
 from contextlib import asynccontextmanager
 from pathlib import Path
 from types import ModuleType
+from typing import TYPE_CHECKING
 from unittest.mock import patch
 
 import pytest
 
-_omni_control = pytest.importorskip("_omni_control")
+from tests.rust._extension import native as _omni_control
+
+pytestmark = [pytest.mark.local_model, pytest.mark.cpu]
+
 
 ROOT = Path(__file__).resolve().parents[3]
 LOGGER = logging.getLogger("vllm_omni.engine.orchestrator")
@@ -88,6 +92,7 @@ def _load_port() -> ModuleType:
     engine.__path__ = []
     path = ROOT / "vllm_omni" / "engine" / "_native_requests.py"
     spec = importlib.util.spec_from_file_location("native_requests_under_test", path)
+    assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     stubs = {
         "vllm_omni": package,
@@ -100,6 +105,11 @@ def _load_port() -> ModuleType:
 
 
 port = _load_port()
+if TYPE_CHECKING:
+    from vllm_omni.engine._native_requests import NativeRequestPort
+else:
+    # Loaded from source with stand-in messages; mypy sees the engine class.
+    NativeRequestPort = port.NativeRequestPort
 
 
 class Sink(logging.Handler):
@@ -135,6 +145,9 @@ class Event:
 
 
 class Client:
+    log: list[tuple]
+    name: str
+
     def __init__(self, log, name):
         object.__setattr__(self, "log", log)
         object.__setattr__(self, "name", name)
@@ -229,7 +242,7 @@ class Host:
     def __init__(self, messages, *, duplex, sharing, shared, membership):
         self.log = SINK
         SINK.clear()
-        self.request_async_queue = asyncio.Queue()
+        self.request_async_queue: asyncio.Queue[EngineQueueMessage] = asyncio.Queue()
         for msg in messages:
             self.request_async_queue.put_nowait(msg)
         self.weight_sharing = None if sharing is None else Sharing(sharing)
@@ -337,7 +350,7 @@ class ReferenceHost(Host):
         return True
 
 
-class NativeHost(port.NativeRequestPort, Host):
+class NativeHost(NativeRequestPort, Host):
     _native_control = _omni_control
 
 

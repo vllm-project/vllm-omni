@@ -16,6 +16,7 @@ import threading
 import pytest
 
 from tests.engine import test_orchestrator as turn
+from tests.rust import require_native
 from vllm_omni.engine.messages import OutputMessage
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
@@ -60,6 +61,7 @@ async def _wait_event(event: threading.Event) -> None:
 
 @pytest.mark.asyncio
 async def test_stale_diffusion_output_is_dropped_after_same_id_reuse(monkeypatch):
+    require_native()
     monkeypatch.setenv("OMNI_CONTROL_BACKEND", "rust")
     monkeypatch.setenv("VLLM_OMNI_EVENT_DRIVEN_ORCH", "1")
     dit = ReadSignallingStageClient(stage_type="diffusion", final_output=True, final_output_type="image")

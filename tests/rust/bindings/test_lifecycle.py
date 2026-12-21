@@ -24,8 +24,11 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
-import _omni_control
 import pytest
+
+from tests.rust._extension import native as _omni_control
+
+pytestmark = [pytest.mark.local_model, pytest.mark.cpu]
 
 ORCHESTRATOR = Path(__file__).resolve().parents[3] / "vllm_omni" / "engine" / "orchestrator.py"
 LifecyclePolicy = _omni_control.LifecyclePolicy
@@ -62,7 +65,7 @@ class OmniClientError(ValueError):
     def __init__(self, message: str, *, status_code: int = 400, error_type: str = DEFAULT_TYPE) -> None:
         super().__init__(message)
         self.status_code = status_code
-        self.error_type = error_type
+        self.error_type: str | None = error_type
 
 
 def uses_native_mrv2_data_plane(model_config: Any) -> bool:
@@ -204,7 +207,7 @@ def client(
     stage: int,
     message: str,
     status: int = DEFAULT_STATUS,
-    error_type: str = DEFAULT_TYPE,
+    error_type: str | None = DEFAULT_TYPE,
     release_owners: bool = False,
 ) -> tuple[Any, ...]:
     return ("client", stage, message, status, error_type, release_owners)
