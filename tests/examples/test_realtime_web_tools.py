@@ -518,3 +518,41 @@ async def test_response_done_drops_the_bound_frame() -> None:
         pump.cancel()
         await asyncio.gather(pump, return_exceptions=True)
     assert "resp_A" not in state["frames_by_response"]
+
+
+def test_backend_ping_interval_is_disabled_only_for_aura() -> None:
+    assert server._backend_ping_interval("aura-ptt") is None
+    assert server._backend_ping_interval("qwen3-turn") == 20.0
+    assert server._backend_ping_interval("minicpm-native") == 20.0
+
+
+@pytest.mark.asyncio
+async def test_server_commit_binds_speech_frame_not_the_observation() -> None:
+    seen: list[str] = []
+
+    class _FrameTools(_Tools):
+        uses_latest_frame = True
+
+        async def run(self, name: str, arguments: str, frame_b64: str = "") -> str:
+            seen.append(frame_b64)
+            return await super().run(name, arguments)
+
+    backend = _QueueBackend()
+    state = _proxy_state()
+    pump = asyncio.create_task(server._pump_backend_to_client(_NullClient(), backend, _FrameTools(), state))
+    try:
+        server._note_client_event(state, {"type": "input_audio_buffer.append", "video_frames": ["frame-a"]})
+        server._note_client_event(state, {"type": "input_audio_buffer.commit"})
+        backend.push({"type": "response.created", "response_id": "resp_obs"})
+        await _settle()
+        server._note_client_event(state, {"type": "input_audio_buffer.append", "video_frames": ["frame-b"]})
+        backend.push({"type": "input_audio_buffer.committed"})
+        backend.push({"type": "response.created", "response_id": "resp_speech"})
+        backend.push(_call_event("call_b", "resp_speech"))
+        await _settle()
+    finally:
+        pump.cancel()
+        await asyncio.gather(pump, return_exceptions=True)
+    assert seen == ["frame-b"]
+    assert state["frames_by_response"]["resp_obs"] == "frame-a"
+    assert state["frames_by_response"]["resp_speech"] == "frame-b"

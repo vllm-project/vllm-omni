@@ -504,14 +504,18 @@ def test_session_history_caps_text_rounds_without_video_overflow() -> None:
 def test_thirty_third_clip_is_trimmed_before_it_enters_the_prompt() -> None:
     drop_session_history("hist-cap")
     history = get_or_create_session_history("hist-cap")
+    assert history.max_video_rounds == 32
+    assert history.video_rounds_to_remove == 16
     for index in range(32):
         history.begin_user_turn("", video=(f"clip-{index}",))
         history.commit_turn(SILENT_TEXT)
     assert len(history.retained_videos()) == 32
     history.begin_user_turn("", video=("clip-32",))
     # Oldest 16 are gone before render. The prompt is those 16 plus this clip.
+    assert history.pending_video == ("clip-32",)
     assert len(history.retained_videos()) == 16
     assert history.retained_videos()[0] == ("clip-16",)
+    assert len(history.retained_videos()) + 1 == 17
     history.commit_turn(SILENT_TEXT)
     kept = history.retained_videos()
     assert len(kept) == 17

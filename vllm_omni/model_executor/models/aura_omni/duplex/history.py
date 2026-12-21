@@ -112,7 +112,7 @@ class SessionHistory:
         self.pending_user = transcript.strip()
         self.pending_video = video
         # The pending clip is the newest video. Trim before render_prefix so
-        # this turn's prompt never contains the 46th clip.
+        # this turn's prompt never contains the 33rd stored clip plus pending.
         self.prune()
 
     def append_tool_response(self, output: str) -> None:

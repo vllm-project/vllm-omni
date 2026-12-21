@@ -44,6 +44,7 @@ from vllm_omni.engine.duplex.events import (
 from vllm_omni.engine.duplex.realtime_events import (
     RealtimeProjectionState,
     discard_pending_commit_item,
+    note_input_append,
     project_internal_event,
     realtime_session_payload,
     resolve_cancel_response,
@@ -981,3 +982,20 @@ def test_non_speech_commit_does_not_stop_or_reset_vad() -> None:
     assert state.input_speech_started is True
     assert state.active_input_item_id == "item_speech"
     assert state.input_audio_buffer_has_audio is True
+
+
+def test_frames_only_commit_then_empty_commit_is_buffer_empty() -> None:
+    state = RealtimeProjectionState(session_id="aura", model="aura")
+    note_input_append(
+        state,
+        {"audio": "", "video_frames": ["jpeg"], "is_speech": False},
+        allows_video_without_audio=True,
+    )
+    assert state.input_audio_buffer_has_audio is True
+    observed = resolve_commit(state, Commit(is_speech=False, create_response=True))
+    assert observed.reset_vad is False
+    assert observed.payload is not None
+    assert state.input_audio_buffer_has_audio is False
+    empty = resolve_commit(state, Commit(create_response=True))
+    assert empty.payload is None
+    assert empty.events[0].code == "input_audio_buffer_empty"

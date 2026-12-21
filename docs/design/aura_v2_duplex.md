@@ -142,8 +142,9 @@ call is the whole turn, so the follow-up `response.create` is not rejected as
 process. Each finished turn commits the assistant text (silent turns commit
 `<|silent|>`); a user turn that carried frames keeps them and renders one video
 placeholder. Tool results are appended as `<tool_response>` user turns before
-the follow-up. When the history passes 45 video turns, the oldest 30 are
-dropped, matching the reference gateway's trim.
+the follow-up. When stored clips plus the pending clip pass 32 videos, the
+oldest 16 lose pixels, matching the Qwen3-VL prompt cap (17 clips remain,
+including the pending one).
 
 ## Startup warmup
 

@@ -25,6 +25,12 @@ from fastapi.staticfiles import StaticFiles
 logger = logging.getLogger(__name__)
 APP_DIR = Path(__file__).parent / "app"
 STATIC_DIR = APP_DIR / "static"
+_DEFAULT_BACKEND_PING_INTERVAL_S = 20.0
+
+
+def _backend_ping_interval(profile: str) -> float | None:
+    """Disable websocket pings only for AURA; other profiles keep a heartbeat."""
+    return None if profile == "aura-ptt" else _DEFAULT_BACKEND_PING_INTERVAL_S
 
 
 def _join_ws_url(base: str, path: str, query: str) -> str:
@@ -36,8 +42,9 @@ class ToolExecutor(Protocol):
 
     An executor that sets ``uses_latest_frame`` also receives the camera frame
     bound to the response that made the call (frames from
-    ``input_audio_buffer.append`` since the previous commit, copied when that
-    response is created). It gets an empty string when that response had none.
+    ``input_audio_buffer.append`` since the previous client or server-admitted
+    commit, copied when that response is created). It gets an empty string when
+    that response had none.
     Executors that do not set it keep the
     two-argument ``run`` and never see the frame.
     """
@@ -75,6 +82,18 @@ def _with_session_tools(text: str, tools: ToolExecutor) -> str:
     return text if updated is None else updated
 
 
+def _rotate_committed_frame(state: dict[str, Any], *, frame: str) -> None:
+    """Bind ``frame`` to the next admitted response and start a new tool turn."""
+    state["pending_frame"] = frame
+    state["turn_frame"] = frame
+    state["last_frame"] = ""
+    state["gen"] += 1
+    state["count"] = 0
+    state["awaiting_done"] = False
+    state["ready"] = False
+    state["final_answer"] = False
+
+
 def _note_client_event(state: dict[str, Any], event: dict[str, Any]) -> None:
     """Reset a follow-up on a user commit, and keep the newest camera frame.
 
@@ -86,14 +105,7 @@ def _note_client_event(state: dict[str, Any], event: dict[str, Any]) -> None:
     response only when that response is created.
     """
     if event.get("type") == "input_audio_buffer.commit":
-        state["pending_frame"] = str(state.get("last_frame") or "")
-        state["turn_frame"] = state["pending_frame"]
-        state["last_frame"] = ""
-        state["gen"] += 1
-        state["count"] = 0
-        state["awaiting_done"] = False
-        state["ready"] = False
-        state["final_answer"] = False
+        _rotate_committed_frame(state, frame=str(state.get("last_frame") or ""))
         return
     if event.get("type") != "input_audio_buffer.append":
         return
@@ -104,6 +116,18 @@ def _note_client_event(state: dict[str, Any], event: dict[str, Any]) -> None:
         if isinstance(frame, str) and frame:
             state["last_frame"] = frame
             return
+
+
+def _admit_server_commit(state: dict[str, Any]) -> None:
+    """Rotate a speech frame the client never committed.
+
+    VAD speech turns send no client commit, so ``last_frame`` still holds the
+    sticky JPEG from appends. A client vision-follow already moved that frame
+    to ``pending_frame`` and cleared ``last_frame``.
+    """
+    last = str(state.get("last_frame") or "")
+    if last:
+        _rotate_committed_frame(state, frame=last)
 
 
 def _begin_tool_call(state: dict[str, Any]) -> None:
@@ -307,6 +331,8 @@ async def _pump_backend_to_client(
             if event is None:
                 continue
             kind = event.get("type")
+            if tool_followups is not None and kind == "input_audio_buffer.committed":
+                _admit_server_commit(tool_followups)
             if tool_followups is not None and kind == "response.created":
                 _bind_admitted_frame(tool_followups, _event_response_id(event))
             if tool_followups is not None and kind == "response.done":
@@ -462,7 +488,7 @@ def build_app(
             async with websockets.connect(
                 backend_url,
                 max_size=64 * 1024 * 1024,
-                ping_interval=None,
+                ping_interval=_backend_ping_interval(profile),
                 proxy=None,
             ) as backend:
                 tool_followups = {

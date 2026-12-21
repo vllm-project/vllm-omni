@@ -1455,6 +1455,9 @@ def resolve_commit(state: RealtimeProjectionState, command: Commit) -> ResolvedC
         }
         if command.event_id is not None:
             payload["realtime_event_id"] = command.event_id
+        if not state.input_speech_started and state.active_input_item_id is None:
+            state.input_audio_buffer_has_audio = False
+            state.input_audio_buffer_had_non_speech = False
         return ResolvedCommit(payload=payload, events=[], reset_vad=False)
     item_id = command.realtime_item_id or state.active_input_item_id or f"item_{uuid4().hex}"
     state.pending_commit_item_ids.append(item_id)

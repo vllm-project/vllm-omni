@@ -584,12 +584,13 @@
     }
 
     if (pendingCapture.length === 0) return;
-    if (!microphoneUploadEnabled() && !(running && muted && profile.silenceWhenMuted)) {
+    const mutedTurn = running && muted && (profile.silenceWhenMuted || userVadActive);
+    if (!microphoneUploadEnabled() && !mutedTurn) {
       pendingCapture = [];
       return;
     }
     if (profile.requireVideoFrames && !(cameraPendingFrame || cameraLastFrame)) {
-      if (pendingCapture.length > 20) pendingCapture = pendingCapture.slice(-20);
+      pendingCapture = [];
       return;
     }
     sendCapturedAudio();
@@ -1005,8 +1006,11 @@
     captureNode.port.onmessage = (message) => {
       const pcm = new Int16Array(message.data);
       updateMeter(pcm);
+      if (profile.requireVideoFrames && !(cameraPendingFrame || cameraLastFrame)) return;
       if (microphoneUploadEnabled()) pendingCapture.push(pcm);
-      else if (running && muted && profile.silenceWhenMuted) pendingCapture.push(new Int16Array(pcm.length));
+      else if (running && muted && (profile.silenceWhenMuted || userVadActive)) {
+        pendingCapture.push(new Int16Array(pcm.length));
+      }
     };
     const silentSink = captureContext.createGain();
     silentSink.gain.value = 0;
@@ -1190,10 +1194,17 @@
     };
     // Do not make the first spoken turn race a one-second timer.
     captureCameraFrame();
-    for (let i = 0; i < 30 && !cameraLastFrame && !cameraPendingFrame; i++) {
-      await new Promise((resolve) => setTimeout(resolve, 100));
-      captureCameraFrame();
+    const stream = cameraStream;
+    if (!stream) return;
+    if (profile.requireVideoFrames) {
+      for (let i = 0; i < 30 && !cameraLastFrame && !cameraPendingFrame; i++) {
+        if (cameraStream !== stream) return;
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        if (cameraStream !== stream) return;
+        captureCameraFrame();
+      }
     }
+    if (!cameraStream || cameraStream !== stream) return;
     cameraTimer = window.setInterval(captureCameraFrame, cameraIntervalMs);
     cameraButton.textContent = 'Camera off';
     cameraButton.classList.add('is-active');
@@ -1209,6 +1220,7 @@
     cameraStream = null;
     cameraPendingFrame = null;
     cameraLastFrame = null;
+    pendingCapture = [];
     cameraPreview.srcObject = null;
     cameraPreview.style.display = 'none';
     cameraButton.textContent = 'Camera';

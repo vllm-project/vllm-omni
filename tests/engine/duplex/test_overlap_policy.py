@@ -322,6 +322,23 @@ def test_barge_in_on_speech_buffers_only_an_active_vad_utterance() -> None:
     assert flicker["buffer_audio"] is False
 
 
+def test_barge_in_on_speech_keeps_the_final_vad_segment() -> None:
+    session = _session(overlap_policy="barge_in_on_speech")
+    payload = {"format": "pcm16", "audio": _pcm16(0.5)}
+    decision = overlap_policy.decide(
+        session,
+        {
+            "is_speech": True,
+            "vad": {"speech_started": False, "speech_active": False, "speech_stopped": True},
+        },
+        payload,
+        auto_responds=False,
+    )
+    assert decision["action"] == "listen"
+    assert decision["buffer_audio"] is True
+    assert decision["preserve_realtime_input"] is True
+
+
 def test_barge_in_on_speech_without_vad_still_barges_in_on_speech() -> None:
     """No VAD verdict: the policy falls back to its own speech classification."""
     session = _session(overlap_policy="barge_in_on_speech")

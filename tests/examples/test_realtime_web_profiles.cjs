@@ -168,13 +168,20 @@ test('Qwen semantic VAD is explicit and reports its extra dependency and latency
 function shell(profileName, turnMode = 'manual', options = {}) {
   const elements = new Map();
   class Element {
-    constructor() { this.style = {}; this.listeners = {}; this.children = []; this.value = ''; this.textContent = ''; this.classList = { add() {}, remove() {}, toggle() {} }; }
+    constructor() {
+      this.style = {}; this.listeners = {}; this.children = []; this.value = ''; this.textContent = '';
+      this.classList = { add() {}, remove() {}, toggle() {} };
+      this.videoWidth = 0; this.videoHeight = 0;
+    }
+    getContext() { return { drawImage() {} }; }
+    toDataURL() { return 'data:image/jpeg;base64,FRAME'; }
     addEventListener(name, callback) { this.listeners[name] = callback; }
     closest() { return null; }
     append(...children) { this.children.push(...children); }
     appendChild(child) { this.children.push(child); }
     replaceChildren() { this.children = []; }
     remove() {}
+    play() { return Promise.resolve(); }
   }
   const document = {
     getElementById(id) { if (!elements.has(id)) elements.set(id, new Element()); return elements.get(id); },
@@ -234,9 +241,10 @@ function shell(profileName, turnMode = 'manual', options = {}) {
     location: { href: 'https://localhost/' },
     OMNI_REALTIME_CONFIG: { ...config, profile: profileName, turnMode, speechInput: options.speechInput },
     addEventListener() {},
-    setTimeout(fn, ms) { const id = ++timerId; timers.set(id, { fn, ms }); return id; },
+    setTimeout(fn, ms) { const id = ++timerId; timers.set(id, { fn, ms, interval: false }); return id; },
     clearTimeout(id) { timers.delete(id); },
-    setInterval() { return ++timerId; }, clearInterval() {},
+    setInterval(fn, ms) { const id = ++timerId; timers.set(id, { fn, ms, interval: true }); return id; },
+    clearInterval(id) { timers.delete(id); },
     btoa: (value) => Buffer.from(value, 'binary').toString('base64'),
     atob: (value) => Buffer.from(value, 'base64').toString('binary'),
   });
@@ -247,10 +255,15 @@ function shell(profileName, turnMode = 'manual', options = {}) {
   // Expose closure controls only in the test VM; production has no test API.
   const source = fs.readFileSync(path.join(root, 'app.js'), 'utf8').replace(/\}\)\(\);\s*$/, `
     globalThis.testUI = { startSession, stopSession, handleEvent, playbackDrained,
-      microphoneUploadEnabled, flushCapture, setPttHeld, toggleMute, awaitQueue: () => audioChain,
+      microphoneUploadEnabled, flushCapture, setPttHeld, toggleMute, startCamera, stopCamera,
+      awaitQueue: () => audioChain,
       capture(samples = [100, 200]) { pendingCapture.push(new Int16Array(samples)); },
+      pendingCaptureLength() { return pendingCapture.length; },
       setPendingFrame(frame) { cameraPendingFrame = frame; if (profile.stickyCamera) cameraLastFrame = frame; },
-      state() { return { running, connectionReady, assistantActive, pttHeld, turnSubmitted, visionTurnLocked }; }
+      state() {
+        return { running, connectionReady, assistantActive, pttHeld, turnSubmitted, visionTurnLocked,
+          userVadActive, cameraTimer, cameraStream: Boolean(cameraStream) };
+      }
     };
   })();`);
   vm.runInContext(source, ctx);
@@ -261,6 +274,31 @@ function shell(profileName, turnMode = 'manual', options = {}) {
     },
     async turnWatchdog() {
       for (const [id, timer] of timers) if (timer.ms === 120000) { timers.delete(id); await timer.fn(); }
+    },
+    intervals() { return [...timers.values()].filter((timer) => timer.interval); },
+    async until(promise) {
+      let settled = false;
+      const tracked = Promise.resolve(promise).finally(() => { settled = true; });
+      for (let step = 0; step < 200 && !settled; step++) {
+        await Promise.resolve();
+        const waits = [...timers.entries()].filter(([, timer]) => timer.ms === 100 && !timer.interval);
+        for (const [id, timer] of waits) {
+          timers.delete(id);
+          await timer.fn();
+        }
+      }
+      await tracked;
+    },
+    async drainCameraWaits() {
+      for (let step = 0; step < 80; step++) {
+        await Promise.resolve();
+        const waits = [...timers.entries()].filter(([, timer]) => timer.ms === 100 && !timer.interval);
+        if (!waits.length && step > 5) return;
+        for (const [id, timer] of waits) {
+          timers.delete(id);
+          await timer.fn();
+        }
+      }
     },
   };
 }
@@ -1539,4 +1577,79 @@ test('muted Qwen manual profile does not send MiniCPM frame-only input', async (
   app.ui.setPendingFrame('FRAME');
   app.ui.flushCapture();
   assert.equal(app.sockets[0].sent.some(e => e.type === 'input_audio_buffer.append'), false);
+});
+
+test('Qwen3 camera startup does not poll for a buffered frame', async () => {
+  const app = shell('qwen3-turn', 'vad');
+  await app.ui.startSession();
+  const opening = app.ui.startCamera();
+  await Promise.race([
+    opening,
+    new Promise((_, reject) => {
+      setTimeout(() => reject(new Error('Qwen3 startCamera waited for buffered frames')), 50);
+    }),
+  ]);
+  assert.notEqual(app.ui.state().cameraTimer, null);
+  app.ui.stopCamera();
+  assert.equal(app.ui.state().cameraTimer, null);
+  await app.ui.stopSession({ terminal: false });
+});
+
+test('AURA VAD camera close during startup installs no camera timer', async () => {
+  const app = shell('aura-ptt', 'vad');
+  const opening = app.ui.startCamera();
+  for (let i = 0; i < 50 && !app.ui.state().cameraStream; i++) await Promise.resolve();
+  assert.equal(app.ui.state().cameraStream, true);
+  app.ui.stopCamera();
+  await app.drainCameraWaits();
+  await opening;
+  assert.equal(app.ui.state().cameraTimer, null);
+});
+
+test('AURA VAD mute sends silence until speech_stopped', async () => {
+  const app = shell('aura-ptt', 'vad');
+  app.elements.get('cameraPreview').videoWidth = 64;
+  app.elements.get('cameraPreview').videoHeight = 64;
+  await app.until(app.ui.startSession());
+  app.ui.setPendingFrame('LIVE');
+  await app.ui.handleEvent({ type: 'input_audio_buffer.speech_started' });
+  assert.equal(app.ui.state().userVadActive, true);
+  app.ui.toggleMute();
+  const capture = app.nodes.find((node) => node.name === 'fullduplex-pcm-capture');
+  capture.port.onmessage({ data: new Int16Array(160).fill(16384).buffer });
+  app.ui.flushCapture();
+  const last = app.sockets[0].sent.filter((event) => event.type === 'input_audio_buffer.append').at(-1);
+  assert.ok(last);
+  assert.ok(Buffer.from(last.audio, 'base64').every((byte) => byte === 0));
+  await app.ui.handleEvent({ type: 'input_audio_buffer.speech_stopped' });
+  assert.equal(app.ui.state().userVadActive, false);
+  app.ui.toggleMute();
+  await app.ui.stopSession({ terminal: false });
+});
+
+test('AURA VAD camera-off drops queued microphone audio', async () => {
+  const app = shell('aura-ptt', 'vad');
+  app.elements.get('cameraPreview').videoWidth = 64;
+  app.elements.get('cameraPreview').videoHeight = 64;
+  await app.until(app.ui.startSession());
+  app.ui.setPendingFrame('BEFORE');
+  app.ui.capture([11, 22]);
+  app.ui.stopCamera();
+  assert.equal(app.ui.pendingCaptureLength(), 0);
+  app.ui.capture([33, 44]);
+  app.ui.flushCapture();
+  const beforeOff = app.sockets[0].sent.filter((event) => event.type === 'input_audio_buffer.append').length;
+  app.ui.capture([33, 44]);
+  app.ui.flushCapture();
+  assert.equal(
+    app.sockets[0].sent.filter((event) => event.type === 'input_audio_buffer.append').length,
+    beforeOff,
+  );
+  app.ui.setPendingFrame('AFTER');
+  app.ui.capture([55, 66]);
+  app.ui.flushCapture();
+  const after = app.sockets[0].sent.filter((event) => event.type === 'input_audio_buffer.append');
+  assert.ok(after.length > beforeOff);
+  assert.equal(after.at(-1).video_frames[0], 'AFTER');
+  await app.ui.stopSession({ terminal: false });
 });
