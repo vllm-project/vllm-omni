@@ -108,7 +108,7 @@ def _infer_primary_payload_key(payload: DiffusionPayload) -> str | None:
     return next(iter(payload), None)
 
 
-def _infer_output_type(model_class_name: str, payload: DiffusionPayload) -> str:
+def _infer_output_type(model_class_name: str | None, payload: DiffusionPayload) -> str:
     # Analyse both the defined and inferred final output type for the request
     # Favour the defined output type from the diffusion metadata registry
     # If `get_diffusion_output_type` returns the fallback "image" response,
@@ -120,7 +120,11 @@ def _infer_output_type(model_class_name: str, payload: DiffusionPayload) -> str:
         None,
     )
 
-    if defined_output_type == "image" and inferred_final_output_type not in ["image", "output"]:
+    if (
+        defined_output_type == "image"
+        and inferred_final_output_type is not None
+        and inferred_final_output_type not in ["image", "output"]
+    ):
         return inferred_final_output_type
     else:
         return defined_output_type
