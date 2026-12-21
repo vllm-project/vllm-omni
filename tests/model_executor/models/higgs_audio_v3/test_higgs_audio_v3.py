@@ -64,6 +64,49 @@ class TestHiggsAudioV3Config:
         assert config.num_real_codes == 1024
         assert config.tie_modality_embeddings is True
 
+    def test_mrv2_flags_default_to_enabled(self):
+        from vllm_omni.transformers_utils.configs.higgs_audio_v3 import (
+            HiggsAudioV3Config,
+        )
+
+        config = HiggsAudioV3Config()
+        v2 = config.resolve_audio_options()
+        assert all(
+            getattr(v2, name) is True
+            for name in (
+                "audio_async_prompt_mode",
+                "audio_async_payload",
+                "audio_static_inputs",
+                "audio_slot_parameters",
+                "audio_direct_payload",
+                "audio_sample_graph_buckets",
+                "audio_async_state_indices",
+                "audio_fused_state",
+            )
+        )
+
+    def test_mrv2_structural_flags_cannot_be_disabled_under_v2(self):
+        from vllm_omni.transformers_utils.configs.higgs_audio_v3 import (
+            HiggsAudioV3Config,
+        )
+
+        for name in ("audio_async_payload", "audio_async_prompt_mode"):
+            config = HiggsAudioV3Config(**{name: False})
+            with pytest.raises(ValueError, match=name):
+                config.resolve_audio_options()
+
+    def test_mrv2_non_structural_flags_overridable(self):
+        from vllm_omni.transformers_utils.configs.higgs_audio_v3 import (
+            HiggsAudioV3Config,
+        )
+
+        config = HiggsAudioV3Config(audio_mrv2_static_inputs=False)
+        v2 = config.resolve_audio_options()
+        assert v2.audio_static_inputs is False
+        assert v2.audio_async_payload is True
+        canonical = HiggsAudioV3Config(audio_static_inputs=False).resolve_audio_options()
+        assert canonical.audio_static_inputs is False
+
     def test_custom_audio_encoder_config(self):
         from vllm_omni.transformers_utils.configs.higgs_audio_v3 import (
             HiggsAudioV3Config,
@@ -762,7 +805,7 @@ class TestSamplerMethods:
         t._fast_audio_sampler_gpu_fallback_reason = C._fast_audio_sampler_gpu_fallback_reason.__get__(t)
         t._apply_audio_mode_bias_batched = C._apply_audio_mode_bias_batched.__get__(t)
         t._audio_codebook_logits_from_rows = lambda hidden, rows, all_rows=False: torch.zeros(2, 8, 1026)
-        t._sample_audio_codes = lambda logits, *args: torch.zeros(logits.shape[0], dtype=torch.long)
+        t._sample_audio_codes = lambda logits, *args, noise=None: torch.zeros(logits.shape[0], dtype=torch.long)
         logits = torch.zeros(2, 7)
         logits[:, 2] = 2
         seen = []
@@ -1605,8 +1648,9 @@ class TestRegistry:
     def test_deploy_yaml_uses_native_flashinfer(self):
         from vllm_omni.config.stage_config import load_deploy_config
 
+        # The explicit V2 profiles keep the FLASHINFER shape; the default yaml
+        # flipped to MRV2 (FLASH_ATTN) and is anchored separately below.
         for name in (
-            "higgs_multimodal_qwen3.yaml",
             "higgs_multimodal_qwen3_high_throughput.yaml",
             "higgs_multimodal_qwen3_low_latency.yaml",
         ):
@@ -1616,6 +1660,31 @@ class TestRegistry:
             stage_0 = next(stage for stage in deploy_config.stages if stage.stage_id == 0)
             assert stage_0.attention_backend == "FLASHINFER"
             assert stage_0.engine_extras["attention_config"] == {"use_trtllm_attention": False}
+
+    def test_deploy_yaml_flipped_default_shape(self):
+        """The flipped default yaml anchors the validated MRV2 shape."""
+        from vllm_omni.config.stage_config import _apply_platform_overrides, load_deploy_config
+
+        yaml_path = get_deploy_config_path("higgs_multimodal_qwen3.yaml")
+        deploy = _apply_platform_overrides(load_deploy_config(yaml_path), platform="cuda")
+        assert deploy.async_chunk is True
+        stage0, stage1 = deploy.stages
+        assert stage0.attention_backend == "FLASH_ATTN"
+        assert stage0.enforce_eager is False
+        assert stage0.async_scheduling is True
+        assert stage0.engine_extras["enable_prefix_caching"] is False
+        # Connector geometry matches the codec graph windows (25 + 8 = 33);
+        # first chunk is one 8-frame graph window.
+        extra = deploy.connectors["connector_of_shared_memory"]["extra"]
+        assert extra["codec_chunk_frames"] == 25
+        assert extra["codec_left_context_frames"] == 8
+        assert extra["codec_right_holdback_frames"] == 0
+        assert extra["initial_codec_chunk_frames"] == 8
+        # Stage-1 codec CUDA graph windows follow the connector geometry.
+        hf_overrides = stage1.engine_extras["hf_overrides"]
+        assert hf_overrides["codec_graph_single_max_frames"] == 33
+        assert hf_overrides["codec_graph_frame_sizes"] == [8, 33]
+        assert hf_overrides["codec_graph_batch_sizes"] == list(range(1, 17))
 
 
 # ---- AC-3: Prompt Builder ----

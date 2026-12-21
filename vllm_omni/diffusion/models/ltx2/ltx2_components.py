@@ -35,6 +35,7 @@ from vllm_omni.diffusion.offloader.config import (
 )
 from vllm_omni.diffusion.offloader.module_collector import ModuleDiscovery
 from vllm_omni.diffusion.offloader.offload_plan import OffloadPlan
+from vllm_omni.platforms import current_omni_platform
 from vllm_omni.transformers_utils.repo_utils import hf_api
 
 if TYPE_CHECKING:
@@ -53,6 +54,7 @@ from .vae.decoder import (
     LTX25_NATIVE_DIFFUSION_DECODER_FILENAME,
     LTX25_NATIVE_DIFFUSION_DECODER_REPO_ID,
     LTX2VideoVaeNeighborhoodNattenProcessor,
+    LTX2VideoVaeNeighborhoodTritonProcessor,
 )
 from .vae.distributed import DistributedLTX2VideoDiffusionDecoderModel
 
@@ -322,8 +324,18 @@ def resolve_ltx_artifact(
         ) from exc
 
 
-def _create_ltx25_natten_processor() -> LTX2VideoVaeNeighborhoodNattenProcessor:
-    """Create the required production attention backend with an actionable error."""
+def _create_ltx25_neighborhood_processor() -> (
+    LTX2VideoVaeNeighborhoodNattenProcessor | LTX2VideoVaeNeighborhoodTritonProcessor
+):
+    """Select NATTEN on CUDA and the bundled Triton ``na3d`` on ROCm."""
+    if current_omni_platform.is_rocm():
+        try:
+            return LTX2VideoVaeNeighborhoodTritonProcessor()
+        except (ImportError, OSError, RuntimeError, ValueError) as exc:
+            raise RuntimeError(
+                "LTX-2.5 DiffVAE on ROCm requires the bundled Triton neighborhood-attention backend. "
+                "Install a working ROCm PyTorch and Triton stack."
+            ) from exc
     try:
         return LTX2VideoVaeNeighborhoodNattenProcessor()
     except (ImportError, OSError, RuntimeError, ValueError) as exc:
@@ -661,6 +673,17 @@ def _load_ltx_vocoder(
         return _load_component(fallback_cls, model, "vocoder", **component_kwargs)
 
 
+_LTX25_KEYFRAME_TYPE_EMBEDDING_KEY = "decoder.type_emb"
+
+
+def _has_keyframe_type_embedding(decoder: torch.nn.Module, loading_info: dict[str, list[str]]) -> bool:
+    """Whether the loaded checkpoint has the key that the rc4 export lacked."""
+    key = _LTX25_KEYFRAME_TYPE_EMBEDDING_KEY
+    if key in loading_info["unexpected_keys"]:
+        return True
+    return key in decoder.state_dict() and key not in loading_info["missing_keys"]
+
+
 def _load_ltx25_native_diffusion_decoder(
     model: str,
     *,
@@ -668,20 +691,54 @@ def _load_ltx25_native_diffusion_decoder(
     dtype: torch.dtype,
     revision: str | None,
 ) -> DistributedLTX2VideoDiffusionDecoderModel:
-    """Load canonical Native weights into the local Diffusers-compatible class."""
+    """Load canonical Native weights into the local Diffusers-compatible class.
+
+    If the Native checkpoint cannot be resolved (e.g. offline with only the
+    Diffusers repo), fall back to the ``diffusion_decoder/`` weights shipped in
+    the model repo. Copies from 2026-10-08 on are bit-identical to the Native
+    weights after conversion; an older rc4 copy logs a second warning.
+    """
     config = DistributedLTX2VideoDiffusionDecoderModel.load_config(
         model,
         subfolder=_LTX2_DIFFUSION_DECODER_SUBFOLDER,
         local_files_only=local_files_only,
         revision=revision,
     )
-    checkpoint_path = resolve_ltx_artifact(
-        model,
-        LTX25_NATIVE_DIFFUSION_DECODER_REPO_ID,
-        LTX25_NATIVE_DIFFUSION_DECODER_FILENAME,
-        model_revision=revision,
-        artifact_revision=LTX25_NATIVE_ARTIFACT_REVISION,
-    )
+    try:
+        checkpoint_path = resolve_ltx_artifact(
+            model,
+            LTX25_NATIVE_DIFFUSION_DECODER_REPO_ID,
+            LTX25_NATIVE_DIFFUSION_DECODER_FILENAME,
+            model_revision=revision,
+            artifact_revision=LTX25_NATIVE_ARTIFACT_REVISION,
+        )
+    except FileNotFoundError as exc:
+        logger.warning(
+            "%s Loading the Diffusers-format weights from %s/ in %s instead.",
+            exc,
+            _LTX2_DIFFUSION_DECODER_SUBFOLDER,
+            model,
+        )
+        decoder, loading_info = from_pretrained_with_prefetch(
+            DistributedLTX2VideoDiffusionDecoderModel.from_pretrained,
+            model,
+            subfolder=_LTX2_DIFFUSION_DECODER_SUBFOLDER,
+            prefetch_list=(_LTX2_DIFFUSION_DECODER_SUBFOLDER,),
+            local_files_only=local_files_only,
+            revision=revision,
+            torch_dtype=dtype,
+            output_loading_info=True,
+        )
+        if not _has_keyframe_type_embedding(decoder, loading_info):
+            logger.warning(
+                "%s/ in %s has no %s, so it is probably the pre-2026-10-08 rc4 export, whose weights differ "
+                "from the Native checkpoint. Update the LTX-2.5-Diffusers copy or make %s available.",
+                _LTX2_DIFFUSION_DECODER_SUBFOLDER,
+                model,
+                _LTX25_KEYFRAME_TYPE_EMBEDDING_KEY,
+                LTX25_NATIVE_DIFFUSION_DECODER_REPO_ID,
+            )
+        return decoder
     decoder = DistributedLTX2VideoDiffusionDecoderModel.from_ltx25_native_checkpoint(
         checkpoint_path,
         config,
@@ -779,11 +836,11 @@ def initialize_pipeline_components(pipeline: Any, od_config: Any) -> None:
             dtype=dtype,
             revision=revision,
         )
-        # The canonical decoder is trained and validated with NATTEN. Its
-        # portable FlexAttention fallback materializes an impractically large
-        # block mask at production video sizes, so fail early if the matching
-        # Hub kernel cannot be loaded instead of failing later during decode.
-        pipeline.diffusion_decoder.set_attn_processor(_create_ltx25_natten_processor())
+        # The canonical decoder uses inward-shifted 3D neighborhood attention.
+        # FlexAttention materializes an impractically large block mask at
+        # production video sizes, so select NATTEN on CUDA and bounded Triton
+        # na3d on ROCm before decode begins.
+        pipeline.diffusion_decoder.set_attn_processor(_create_ltx25_neighborhood_processor())
         vae_patch_parallel_size = int(
             getattr(getattr(od_config, "parallel_config", None), "vae_patch_parallel_size", 1)
         )

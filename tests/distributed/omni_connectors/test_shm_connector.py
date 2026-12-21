@@ -2,10 +2,13 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Unit tests for SharedMemoryConnector focusing on TP / CFG / metadata fallback."""
 
+import errno
 import fcntl
 import os
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
 
 import pytest
 import torch
@@ -664,3 +667,409 @@ def test_reaping_keeps_consumed_records_bounded_behind_unread_keys(connector):
         assert not connector._pending_keys
     finally:
         receiver.close()
+
+
+def test_put_refuses_when_peer_shared_memory_is_not_visible():
+    """A sender that cannot see the receiver's IPC namespace must not report success."""
+    base = 50000 + (os.getpid() % 10000)
+    sender = SharedMemoryConnector({"stage_id": base})
+    key = f"peer_{uuid.uuid4().hex}"
+    try:
+        ok, size, meta = sender.put(str(base), str(base + 1), key, {"a": 1})
+        assert ok is False
+        assert size == 0
+        assert meta is None
+        receiver = SharedMemoryConnector({"stage_id": base + 1})
+        try:
+            assert sender.put(str(base), str(base + 1), key, {"a": 1})[0] is True
+            assert receiver.get(str(base), str(base + 1), key)[0] == {"a": 1}
+        finally:
+            receiver.close()
+        assert sender.put(str(base), str(base + 1), f"{key}-gone", {"a": 1})[0] is False
+    finally:
+        sender.close()
+
+
+def test_visibility_is_scoped_to_deployment():
+    """A same-numbered stage from another deployment in this namespace is not our peer."""
+    base = 50000 + (os.getpid() % 10000)
+    sender = SharedMemoryConnector({"stage_id": base, "wakeup_scope": f"b-{uuid.uuid4().hex}"})
+    other_deployment = SharedMemoryConnector({"stage_id": base + 1, "wakeup_scope": f"a-{uuid.uuid4().hex}"})
+    key = f"scoped_{uuid.uuid4().hex}"
+    try:
+        assert sender.put(str(base), str(base + 1), key, {"a": 1})[0] is False
+        receiver = SharedMemoryConnector({"stage_id": base + 1, "wakeup_scope": sender.config["wakeup_scope"]})
+        try:
+            assert sender.put(str(base), str(base + 1), key, {"a": 1})[0] is True
+            assert receiver.get(str(base), str(base + 1), key)[0] == {"a": 1}
+        finally:
+            receiver.close()
+    finally:
+        other_deployment.close()
+        sender.close()
+
+
+def test_separate_config_loads_share_one_deployment_scope():
+    """Head and --headless each load the config. The same master endpoint must match."""
+    from vllm_omni.distributed.omni_connectors.factory import OmniConnectorFactory
+    from vllm_omni.distributed.omni_connectors.utils.initialization import (
+        load_omni_transfer_config,
+        resolve_connector_spec,
+    )
+
+    config = {"stage_args": [{"stage_id": 0}, {"stage_id": 1, "engine_input_source": [0]}]}
+    scope = f"10.0.0.8:{18000 + (os.getpid() % 1000)}"
+    head = load_omni_transfer_config(config_dict=config, deployment_scope=scope)
+    headless = load_omni_transfer_config(config_dict=config, deployment_scope=scope)
+    other = load_omni_transfer_config(config_dict=config, deployment_scope=scope + "-other")
+    sender = OmniConnectorFactory.create_connector(
+        resolve_connector_spec(head.connectors[("0", "1")], stage_id=0, role="sender")
+    )
+    stranger = OmniConnectorFactory.create_connector(
+        resolve_connector_spec(other.connectors[("0", "1")], stage_id=1, role="receiver")
+    )
+    key = f"deploy_{uuid.uuid4().hex}"
+    receiver = None
+    try:
+        assert sender.put("0", "1", key, {"a": 1})[0] is False
+        receiver = OmniConnectorFactory.create_connector(
+            resolve_connector_spec(headless.connectors[("0", "1")], stage_id=1, role="receiver")
+        )
+        assert sender.put("0", "1", key, {"a": 1})[0] is True
+        assert receiver.get("0", "1", key)[0] == {"a": 1}
+    finally:
+        if receiver is not None:
+            receiver.close()
+        stranger.close()
+        sender.close()
+
+
+def test_closing_one_receiver_keeps_the_other_visible():
+    base = 60000 + (os.getpid() % 1000)
+    scope = f"live-{uuid.uuid4().hex}"
+    sender = SharedMemoryConnector({"stage_id": base, "wakeup_scope": scope})
+    first = SharedMemoryConnector({"stage_id": base + 1, "wakeup_scope": scope})
+    second = SharedMemoryConnector({"stage_id": base + 1, "wakeup_scope": scope})
+    key = f"both_{uuid.uuid4().hex}"
+    try:
+        first.close()
+        assert sender.put(str(base), str(base + 1), key, {"a": 1})[0] is True
+        assert second.get(str(base), str(base + 1), key)[0] == {"a": 1}
+    finally:
+        second.close()
+        sender.close()
+
+
+def test_head_deployment_id_matches_across_master_address_spellings():
+    """127.0.0.1 and localhost are one master. Connectors must share its id."""
+    import msgspec
+    import zmq
+    from vllm.utils.network_utils import get_open_port
+
+    from vllm_omni.distributed.omni_connectors.factory import OmniConnectorFactory
+    from vllm_omni.distributed.omni_connectors.utils.initialization import (
+        load_omni_transfer_config,
+        resolve_connector_spec,
+    )
+    from vllm_omni.engine.stage_engine_startup import OmniMasterServer, fetch_deployment_id
+
+    port = get_open_port()
+    server = OmniMasterServer(master_address="127.0.0.1", master_port=port, stage_ids=[0, 1])
+    server.start()
+    config = {"stage_args": [{"stage_id": 0}, {"stage_id": 1, "engine_input_source": [0]}]}
+    sender = receiver = literal_sender = literal_receiver = None
+    ctx = zmq.Context()
+    try:
+        from vllm_omni.engine.stage_engine_startup import ensure_matching_deployment_id
+
+        via_ip = fetch_deployment_id(omni_master_address="127.0.0.1", omni_master_port=port)
+        via_name = fetch_deployment_id(omni_master_address="localhost", omni_master_port=port)
+        assert via_ip == via_name == server.deployment_id
+        sock = ctx.socket(zmq.DEALER)
+        sock.connect(f"tcp://localhost:{port}")
+        sock.send(msgspec.msgpack.encode({"stage_id": 0}))
+        assert sock.poll(timeout=5_000)
+        registered = msgspec.msgpack.decode(sock.recv())["deployment_id"]
+        assert registered == server.deployment_id
+        ensure_matching_deployment_id(expected=via_ip, actual=registered)
+        sock.close(linger=0)
+
+        head = load_omni_transfer_config(config_dict=config, deployment_scope=via_ip)
+        headless = load_omni_transfer_config(config_dict=config, deployment_scope=via_name)
+        sender = OmniConnectorFactory.create_connector(
+            resolve_connector_spec(head.connectors[("0", "1")], stage_id=0, role="sender")
+        )
+        receiver = OmniConnectorFactory.create_connector(
+            resolve_connector_spec(headless.connectors[("0", "1")], stage_id=1, role="receiver")
+        )
+        key = f"spell_{uuid.uuid4().hex}"
+        assert sender.put("0", "1", key, {"a": 1})[0] is True
+        assert receiver.get("0", "1", key)[0] == {"a": 1}
+
+        literal_sender = OmniConnectorFactory.create_connector(
+            resolve_connector_spec(
+                load_omni_transfer_config(config_dict=config, deployment_scope=f"127.0.0.1:{port}").connectors[
+                    ("0", "1")
+                ],
+                stage_id=0,
+                role="sender",
+            )
+        )
+        literal_receiver = OmniConnectorFactory.create_connector(
+            resolve_connector_spec(
+                load_omni_transfer_config(config_dict=config, deployment_scope=f"localhost:{port}").connectors[
+                    ("0", "1")
+                ],
+                stage_id=1,
+                role="receiver",
+            )
+        )
+        assert literal_sender.put("0", "1", key + "-x", {"a": 1})[0] is False
+    finally:
+        for connector in (literal_receiver, literal_sender, receiver, sender):
+            if connector is not None:
+                connector.close()
+        ctx.term()
+        server.stop()
+
+
+def test_registration_rejects_stale_prefetched_deployment_id():
+    """Headless must not spawn after the master id drifts from the prefetch."""
+    from vllm_omni.engine.stage_engine_startup import ensure_matching_deployment_id
+
+    ensure_matching_deployment_id(expected="same-id", actual="same-id")
+    with pytest.raises(RuntimeError, match="deployment id changed"):
+        ensure_matching_deployment_id(expected="prefetch-old", actual="register-new")
+
+
+def _consume_chunk(config, key, expected_size):
+    reader = SharedMemoryConnector({**config, "stage_id": 1})
+    try:
+        assert reader.get("0", "1", key) == ({"tokens": [4, 25]}, expected_size)
+    finally:
+        reader.close()
+
+
+@pytest.fixture
+def atomic_directory(monkeypatch):
+    from pathlib import Path
+    from tempfile import TemporaryDirectory
+
+    with TemporaryDirectory(dir="/dev/shm") as root:
+        monkeypatch.setattr(SharedMemoryConnector, "shm_directory", root)
+        yield
+        assert not list(Path(root).glob("*_chunks"))
+
+
+def test_shm_leak_check_detects_unread_chunks_only_in_its_scope(atomic_directory):
+    from contextlib import closing
+    from pathlib import Path
+
+    from tests.helpers.shm import atomic_chunk_entries
+
+    root = Path(SharedMemoryConnector.shm_directory)
+    config = {"atomic_chunk_shm": True, "wakeup_scope": "test"}
+    with (
+        closing(SharedMemoryConnector(config)) as sender,
+        closing(SharedMemoryConnector({**config, "wakeup_scope": "other"})) as other,
+    ):
+        key = "chatcmpl-request-suffix_0_0"
+        assert other.put("0", "1", key, {"value": 1})[0]
+        assert atomic_chunk_entries(root, "test") == []
+        assert sender.put("0", "1", key, {"value": 2})[0]
+        assert atomic_chunk_entries(root, "test") == [sender._shm_name(key)]
+        assert sender.cleanup(key)
+        assert atomic_chunk_entries(root, "test") == []
+        assert other.cleanup(key)
+
+
+def test_atomic_chunks_are_scoped_and_single_use(atomic_directory):
+    import multiprocessing
+
+    config = {"atomic_chunk_shm": True, "wakeup_scope": "first"}
+    producer = SharedMemoryConnector({**config, "stage_id": 0})
+    reader = SharedMemoryConnector({**config, "stage_id": 1})
+    other = SharedMemoryConnector({**config, "stage_id": 1, "wakeup_scope": "second"})
+    key = "request/0"
+    try:
+        ok, size, metadata = producer.put("0", "1", key, {"tokens": [4, 25]})
+        assert ok and size > 0
+        assert not producer.put("0", "1", key, {"tokens": [99]})[0]
+        assert other.get("0", "1", key) is None
+        worker = multiprocessing.get_context("fork").Process(target=_consume_chunk, args=(config, key, size))
+        worker.start()
+        worker.join(5)
+        if worker.is_alive():
+            worker.kill()
+            worker.join()
+        assert worker.exitcode == 0
+        assert reader.get("0", "1", key, metadata) is None
+        assert not producer.cleanup(key)
+        assert producer.put("0", "1", "r_0", False)[0]
+        assert producer.cleanup_prefix("r_") == 1
+        assert reader.get("0", "1", "r_0") is None
+    finally:
+        reader.close()
+        producer.close()
+        other.close()
+
+
+@pytest.fixture
+def atomic_connector(atomic_directory):
+    c = SharedMemoryConnector({"atomic_chunk_shm": True})
+    try:
+        yield c
+    finally:
+        c.close()
+
+
+def test_atomic_new_scope_reclaims_unread_chunk_only_after_last_peer_dies(atomic_directory, monkeypatch):
+    import multiprocessing
+    import signal
+    from contextlib import closing
+    from pathlib import Path
+
+    ctx = multiprocessing.get_context("fork")
+    published = ctx.Event()
+    link = os.link
+    old = {"atomic_chunk_shm": True, "wakeup_scope": "old"}
+
+    def write():
+        def pause_after_link(*args, **kwargs):
+            link(*args, **kwargs)
+            published.set()
+            signal.pause()
+
+        writer = SharedMemoryConnector(old)
+        monkeypatch.setattr(os, "link", pause_after_link)
+        writer.put("0", "1", "unread", [42])
+
+    root = Path(SharedMemoryConnector.shm_directory)
+    with closing(SharedMemoryConnector({**old, "wakeup_scope": "live"})) as peer:
+        assert peer.put("0", "1", "live", [1])[0]
+        writer = ctx.Process(target=write)
+        writer.start()
+        try:
+            assert published.wait(5)
+            (orphan,) = (p for p in root.glob("*_chunks") if p != Path(peer._atomic_dir))
+            with closing(SharedMemoryConnector({**old, "wakeup_scope": "second"})):
+                assert len(list(orphan.iterdir())) == 1
+        finally:
+            writer.kill()
+            writer.join(5)
+        assert writer.exitcode == -signal.SIGKILL
+        assert len(list(orphan.iterdir())) == 1
+        with closing(SharedMemoryConnector({**old, "wakeup_scope": "third"})):
+            assert not orphan.exists()
+            assert peer.get("0", "1", "live")[0] == [1]
+
+
+def test_atomic_peer_closes_before_publication(atomic_connector, monkeypatch):
+    peer = SharedMemoryConnector(atomic_connector.config)
+    link = os.link
+
+    def close_peer(*args, **kwargs):
+        monkeypatch.setattr(os, "link", link)
+        peer.close()
+        return link(*args, **kwargs)
+
+    monkeypatch.setattr(os, "link", close_peer)
+    assert atomic_connector.put("0", "1", "live", [42])[0]
+    assert atomic_connector.get("0", "1", "live")[0] == [42]
+
+
+@pytest.mark.parametrize("published", [False, True])
+def test_atomic_writer_killed_at_publication(atomic_connector, monkeypatch, published):
+    import multiprocessing
+    import signal
+
+    ctx = multiprocessing.get_context("fork")
+    reached = ctx.Event()
+    link = os.link
+
+    def write():
+        def pause_at_link(*args, **kwargs):
+            if published:
+                link(*args, **kwargs)
+            reached.set()
+            signal.pause()
+
+        monkeypatch.setattr(os, "link", pause_at_link)
+        atomic_connector.put("0", "1", "interrupted", [42])
+
+    assert atomic_connector.put("0", "1", "live", [1])[0]
+    writer = ctx.Process(target=write)
+    writer.start()
+    try:
+        assert reached.wait(5)
+    finally:
+        writer.kill()
+        writer.join(5)
+    assert writer.exitcode == -signal.SIGKILL
+    restarted = SharedMemoryConnector(atomic_connector.config)
+    try:
+        result = restarted.get("0", "1", "interrupted")
+        if published:
+            assert result[0] == [42]
+        else:
+            assert result is None
+        assert restarted.get("0", "1", "live")[0] == [1]
+        assert not os.listdir(restarted._atomic_dir)
+    finally:
+        restarted.close()
+
+
+@pytest.mark.parametrize("failure", ["write", "link"])
+def test_atomic_publish_failure_leaves_no_files(atomic_connector, monkeypatch, failure):
+    c = atomic_connector
+    write = os.write
+    partial = True
+
+    def fail(*args, **kwargs):
+        nonlocal partial
+        if failure == "write" and partial:
+            partial = False
+            return write(args[0], args[1][:1])
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    with monkeypatch.context() as m:
+        m.setattr(os, failure, fail)
+        assert c.put("0", "1", "r_0", [1, 2]) == (False, 0, None)
+    assert not os.listdir(c._atomic_dir)
+    assert not c._pending_keys
+    assert c.put("0", "1", "r_0", [1, 2])[0]
+
+
+def test_atomic_invalid_payload_does_not_count_as_a_get(atomic_connector):
+    c = atomic_connector
+    assert c.put("0", "1", "bad", [1])[0]
+    with open(os.path.join(c.shm_directory, c._shm_name("bad")), "wb") as stream:
+        stream.write(b"")
+    assert c.get("0", "1", "bad") is None
+    assert c.health()["gets"] == 0
+    assert not c._pending_keys
+    assert c.put("0", "1", "good", [2])[0]
+    assert c.get("0", "1", "good")[0] == [2]
+    assert c.health()["gets"] == 1
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+def test_atomic_only_one_claim_after_open(atomic_connector, monkeypatch, cancel):
+    c = atomic_connector
+    ok, size, _ = c.put("0", "1", "r_0", [1])
+    assert ok
+    barrier = Barrier(2, timeout=5)
+    unlink = os.unlink
+
+    def race(path):
+        barrier.wait()
+        unlink(path)
+
+    with monkeypatch.context() as m, ThreadPoolExecutor(max_workers=2) as pool:
+        m.setattr(os, "unlink", race)
+        first = pool.submit(c.get, "0", "1", "r_0")
+        second = pool.submit(c.cleanup, "r_0") if cancel else pool.submit(c.get, "0", "1", "r_0")
+        a, b = first.result(), second.result()
+    assert (a, b) in [(([1], size), False if cancel else None), (None, True if cancel else ([1], size))]
+    assert not c._pending_keys
+    assert not os.listdir(c._atomic_dir)

@@ -94,7 +94,7 @@ from vllm_omni.engine.duplex.plugin import (
     DuplexUnitDecision,
     DuplexUnitOutputs,
 )
-from vllm_omni.protocol.duplex.events import DuplexEvent, InputProcessed
+from vllm_omni.protocol.duplex.events import DuplexEvent, InputProcessed, InputUnitDone
 
 logger = init_logger(__name__)
 
@@ -146,6 +146,10 @@ def unit_max_age_s(extra_body: object) -> float:
     return _positive_seconds(extra_body, UNIT_MAX_AGE_KEY, DEFAULT_UNIT_MAX_AGE_S)
 
 
+def unit_receipts_enabled(extra_body: object) -> bool:
+    return isinstance(extra_body, Mapping) and extra_body.get("unit_receipts") is True
+
+
 def check_input_clock_supported(plugin: DuplexModelPlugin, extra_body: object) -> None:
     """Refuse ``clock: "input"`` on a model whose plugin has not opted in, or with an invalid timeout.
 
@@ -154,6 +158,13 @@ def check_input_clock_supported(plugin: DuplexModelPlugin, extra_body: object) -
     value that is not a positive number of seconds is refused
     (``invalid_duplex_runtime_config``) rather than replaced by the default.
     """
+    if isinstance(extra_body, Mapping) and not isinstance(extra_body.get("unit_receipts", False), bool):
+        raise DuplexRuntimeConfigError("unit_receipts must be a boolean", code="invalid_duplex_runtime_config")
+    if unit_receipts_enabled(extra_body) and (input_clocked(extra_body) or not plugin.supports_input_clock):
+        raise DuplexRuntimeConfigError(
+            "unit_receipts requires the default clock and a model supporting unit completion",
+            code="invalid_duplex_runtime_config",
+        )
     if not input_clocked(extra_body):
         return
     if not plugin.supports_input_clock:
@@ -177,7 +188,10 @@ def check_input_clock_unchanged(current: Mapping[str, object], candidate: Mappin
     The timeouts are only compared for an input-clocked session; a session
     without the clock is unaffected by them.
     """
-    settings: list[tuple[str, Callable[[object], object]]] = [(INPUT_CLOCK_KEY, input_clocked)]
+    settings: list[tuple[str, Callable[[object], object]]] = [
+        (INPUT_CLOCK_KEY, input_clocked),
+        ("unit_receipts", unit_receipts_enabled),
+    ]
     if input_clocked(current):
         settings += [(UNIT_TIMEOUT_KEY, unit_timeout_s), (UNIT_MAX_AGE_KEY, unit_max_age_s)]
     for key, effective in settings:
@@ -282,9 +296,11 @@ class InputClock:
         runtime_config: Callable[[], Mapping[str, object]],
         unit_timeout_s: float = DEFAULT_UNIT_TIMEOUT_S,
         unit_max_age_s: float = DEFAULT_UNIT_MAX_AGE_S,
+        receipts_only: bool = False,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._emit = emit
+        self._receipts_only = receipts_only
         self._plugin = plugin
         self._runtime_config = runtime_config
         self._clock = clock
@@ -503,24 +519,25 @@ class InputClock:
                 return
 
     def placeholder_turns(self) -> list[str | None]:
-        """Turns of the reserved slots (deferred committed turns not yet submitted), oldest first."""
-        return [unit.turn for unit in self._units if unit.placeholder]
+        """Turns of deferred committed turns not yet submitted (reserved or timed out), oldest first."""
+        return [*self._settled_turns, *(unit.turn for unit in self._units if unit.placeholder)]
 
     def release_placeholder(self, turn: str | None, reason: str) -> None:
         """The deferred turn was not submitted: its audio was dropped, or the response it waited for was cancelled.
 
-        Its commit is acknowledged as ``cancelled``, so the end of a response
-        must not submit the turn after all (``turn_submittable``): the client
-        was told the turn is gone and drives the kept audio with its next
-        commit or ``response.create``. Only a slot settled by a timeout keeps
-        a late submission its own.
+        Its commit is acknowledged as ``cancelled`` (unless a timeout already
+        settled its slot), so the end of a response must not submit the turn
+        after all (``turn_submittable``): the client was told the turn is gone
+        and drives the kept audio with its next commit or ``response.create``.
+        Only an unreleased slot settled by a timeout keeps a late submission
+        its own.
         """
         for unit in list(self._units):
             if unit.placeholder and unit.turn == turn:
                 self.settle_unit(unit, DECISION_CANCELLED, reason=reason)
-                if turn is not None:
-                    self._settled_turns.pop(turn, None)
                 return
+        if turn is not None:
+            self._settled_turns.pop(turn, None)
 
     def turn_submittable(self, turn: str | None) -> bool:
         """Whether the end of a response may still submit the deferred turn ``turn``.
@@ -576,13 +593,14 @@ class InputClock:
     def _settle(self, unit: InputClockUnit, decision: str, reason: str | None) -> None:
         """Complete ``unit`` without output, with the given decision; idempotent.
 
-        A reserved slot settled before its turn was submitted is remembered in
-        ``_settled_turns``: the submission of that turn at the end of the
-        response takes the settled unit instead of creating a new one.
+        A reserved slot settled by a timeout before its turn was submitted is
+        remembered in ``_settled_turns``: the submission of that turn at the
+        end of the response takes the settled unit instead of creating a new
+        one.
         """
         if unit.complete:
             return
-        if unit.placeholder and unit.turn is not None and not self._closed:
+        if unit.placeholder and unit.turn is not None and decision == DECISION_TIMED_OUT and not self._closed:
             # Its turn may still be submitted when the response ends: that submission stays this unit's.
             self._settled_turns[unit.turn] = unit
         unit.placeholder = False
@@ -954,6 +972,10 @@ class InputClock:
             head = self._units.popleft()
             self._units_completed += 1
             self._unit_end += head.input_us
+            if self._receipts_only:
+                if head.input_us and head.decision in ("listen", "speak"):
+                    self._emit([InputUnitDone(audio_end_us=self.unit_end_us, decision=head.decision)])
+                continue
             entry: dict[str, object] = {"end_ms": self.unit_end_us // 1000, "decision": head.decision}
             if head.reason is not None:
                 entry["reason"] = head.reason

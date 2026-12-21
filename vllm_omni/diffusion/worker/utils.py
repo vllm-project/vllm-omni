@@ -12,7 +12,8 @@ from typing import TYPE_CHECKING, Any
 import torch
 
 if TYPE_CHECKING:
-    from vllm_omni.diffusion.attention.schedule import AttentionSchedule, AttentionSigmaSchedule
+    from vllm_omni.diffusion.attention.schedule import AttentionSchedule, AttentionScheduleTrace, AttentionSigmaSchedule
+    from vllm_omni.diffusion.cache.prompt_embed_cache import PromptEmbedCacheStats
     from vllm_omni.diffusion.data import DiffusionOutput
     from vllm_omni.diffusion.interaction.types import (
         InteractionBoundaryContext,
@@ -95,6 +96,8 @@ class StepRequestState:
     # default when the request reaches the runner; later steps reuse them.
     attention_schedule: AttentionSchedule = ()
     attention_sigma_schedule: AttentionSigmaSchedule = ()
+    attention_schedule_trace: AttentionScheduleTrace | None = None
+    prompt_embed_cache_stats: PromptEmbedCacheStats | None = None
 
     # ── Encoded prompts (set once by prepare_encode) ──
     prompt_embeds: torch.Tensor | None = None
@@ -108,11 +111,12 @@ class StepRequestState:
     # ── Timestep schedule (set once by prepare_encode) ──
     timesteps: torch.Tensor | list[torch.Tensor] | None = None
     step_index: int = 0
+    num_completed_steps: int = 0
 
     # ── Optional chunked streaming progress ──
     chunk_index: int = 0
     step_in_chunk: int = 0
-    total_chunks: int = 1
+    total_chunks: int | None = 1
     chunk_num_steps: int | None = None
 
     # ── Optional interaction information in streaming output mode ──
@@ -183,6 +187,8 @@ class StepRequestState:
 
     @property
     def request_denoise_completed(self) -> bool:
+        if self.total_chunks is None:
+            return False
         if self.chunk_num_steps is None:
             return self.denoise_completed
         return self.chunk_index >= self.total_chunks

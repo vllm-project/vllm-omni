@@ -14,6 +14,7 @@ from vllm.utils.torch_utils import set_default_torch_dtype
 from vllm_omni.config.model import OmniModelConfig
 from vllm_omni.distributed.omni_connectors.utils.config import ConnectorSpec
 from vllm_omni.model_executor.models.common.snake_activation import SnakeBeta
+from vllm_omni.model_executor.models.qwen3_omni import qwen3_omni_code2wav
 from vllm_omni.model_executor.models.qwen3_omni.qwen3_omni_code2wav import Qwen3OmniMoeCode2Wav
 from vllm_omni.platforms import current_omni_platform
 
@@ -119,17 +120,29 @@ def test_invalid_fallback_option_fails_before_model_construction(mocker, value):
         _codec(mocker, torch.float32, device="cpu", connector={"extra": {"codec_cudnn_fp32_fallback": value}})
 
 
-@pytest.mark.parametrize("profile", ["qwen3_omni_moe.yaml", "qwen3_omni_moe_mrv2.yaml"])
+@pytest.mark.parametrize("batch_invariant", [False, True])
+def test_batch_invariant_mode_disables_cudnn_autotuning(mocker, monkeypatch, batch_invariant):
+    monkeypatch.setattr(qwen3_omni_code2wav.envs, "VLLM_BATCH_INVARIANT", batch_invariant)
+    model = _codec(mocker, torch.float32, device="cpu", connector={"extra": {"codec_cudnn_benchmark": True}})
+    assert model._cudnn_benchmark is not batch_invariant
+
+
+@pytest.mark.parametrize("first_frame_enabled", [False, True])
 @pytest.mark.parametrize("fallback", [False, True])
-def test_deploy_option_reaches_both_decoder_placements(mocker, blackwell_cudnn, tmp_path, profile, fallback):
+def test_deploy_option_reaches_both_decoder_placements(
+    mocker, blackwell_cudnn, tmp_path, first_frame_enabled, fallback
+):
     from tests.helpers.stage_config import get_deploy_config_path
+    from vllm_omni.config.omni_config import VllmOmniConfig
+    from vllm_omni.config.pipeline_registry import resolve_pipeline_config
     from vllm_omni.config.stage_config import resolve_deploy_yaml
     from vllm_omni.distributed.omni_connectors.utils.initialization import load_omni_transfer_config
     from vllm_omni.engine.arg_utils import OmniEngineArgs
     from vllm_omni.engine.stage_init_utils import get_stage_connector_spec
     from vllm_omni.model_executor.models.qwen3_omni.qwen3_omni import Qwen3OmniMoeForConditionalGeneration
 
-    mocker.patch.dict("os.environ", {"VLLM_OMNI_TALKER_FIRST_AUDIO": "1"})
+    profile = "qwen3_omni_duplex.yaml" if first_frame_enabled else "qwen3_omni_moe.yaml"
+    mocker.patch.object(current_omni_platform, "device_name", "cuda")
     overlay = tmp_path / "deploy.yaml"
     overlay.write_text(
         f"base_config: {get_deploy_config_path(profile)}\n"
@@ -142,9 +155,20 @@ def test_deploy_option_reaches_both_decoder_placements(mocker, blackwell_cudnn, 
     )
     checkpoint_dir = tmp_path / "model"
     config.save_pretrained(checkpoint_dir)
+    stages = VllmOmniConfig.from_pipeline_config(
+        resolve_pipeline_config("qwen3_omni_moe", config),
+        deploy_config_path=str(overlay),
+        cli_overrides={"model": str(checkpoint_dir)},
+    ).stage_configs
     decoders = []
     for stage_id in (1, 2):
-        spec = get_stage_connector_spec(transfer, stage_id, async_chunk=True)
+        spec = get_stage_connector_spec(
+            transfer,
+            stage_id,
+            async_chunk=True,
+            stage_config=next(stage for stage in stages if stage.stage_id == stage_id),
+            local_stages=stages,
+        )
         model_config = OmniEngineArgs(
             model=str(checkpoint_dir),
             skip_tokenizer_init=True,
@@ -174,7 +198,7 @@ def test_deploy_option_reaches_both_decoder_placements(mocker, blackwell_cudnn, 
                 first = Qwen3OmniMoeForConditionalGeneration._build_first_frame_decoder(
                     vllm_config, config.code2wav_config, ""
                 )
-                assert (first is not None) == profile.endswith("mrv2.yaml")
+                assert (first is not None) == first_frame_enabled
                 if first is not None:
                     decoders.append(first.code2wav)
             else:

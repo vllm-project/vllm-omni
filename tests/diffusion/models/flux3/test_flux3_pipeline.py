@@ -27,8 +27,12 @@ from unittest import mock
 
 import pytest
 import torch
+from vllm.model_executor import parameter
+from vllm.model_executor.layers import linear
+from vllm.model_executor.models.utils import AutoWeightsLoader
 
-from vllm_omni.diffusion.data import OmniDiffusionConfig
+from vllm_omni.diffusion.data import DiffusionParallelConfig, OmniDiffusionConfig
+from vllm_omni.diffusion.models.flux3 import flux3_transformer
 from vllm_omni.diffusion.models.flux3.flux3_image_vae import Flux3ImageVAE
 
 
@@ -95,6 +99,23 @@ def test_postprocess_labels_flux3_image_output(tmp_path: Path, monkeypatch: pyte
     assert output == {"image": "processed-image"}
 
 
+@pytest.mark.parametrize("block_type", [flux3_transformer._ModeBlock, flux3_transformer._SingleStreamBlock])
+def test_ffn_tp_preserves_gate_up_pairs(block_type, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(flux3_transformer, "Attention", lambda **_: torch.nn.Identity())
+    hidden_size, mlp_hidden = 8, 16
+    checkpoint_weight = torch.arange(2 * mlp_hidden * hidden_size, dtype=torch.bfloat16).reshape(-1, hidden_size)
+    gate, up = checkpoint_weight.chunk(2)
+    for rank in range(2):
+        with monkeypatch.context() as tp:
+            for module in (linear, parameter):
+                tp.setattr(module, "get_tensor_model_parallel_world_size", lambda: 2)
+                tp.setattr(module, "get_tensor_model_parallel_rank", lambda rank=rank: rank)
+            block = block_type(DiffusionParallelConfig(), hidden_size, num_heads=2, mlp_ratio=2.0)
+            AutoWeightsLoader(block).load_weights([("mlp_in.weight", checkpoint_weight)])
+        expected = torch.cat((gate.chunk(2)[rank], up.chunk(2)[rank]))
+        torch.testing.assert_close(block.mlp_in.weight, expected.to(block.mlp_in.weight.dtype), rtol=0, atol=0)
+
+
 # ---------------------------------------------------------------------------
 # Fixtures
 # ---------------------------------------------------------------------------
@@ -158,6 +179,7 @@ def _make_pipeline_stub_with_vaes(device: torch.device) -> Any:
     pipe.batch_cfg = False
     pipe.od_config = OmniDiffusionConfig(flow_shift=6.93)
     pipe._scheduler_key = None
+    pipe._flow_map = False
     pipe._default_num_inference_steps = 50
     pipe._default_guidance_scale = 3.5
     pipe._default_flow_shift = 6.93
@@ -873,6 +895,152 @@ class TestTextConditioning:
         assert fake_transformer.precompute_ctx_shapes == [(1, 8, self.CTX_DIM), (1, 16, self.CTX_DIM)]
         assert fake_transformer.forward_ctx_shapes == [(1, 16, self.CTX_DIM), (1, 8, self.CTX_DIM)]
 
+    @pytest.mark.parametrize(
+        ("negative_length", "positive_length", "cached", "guidance", "expected_shapes", "separate"),
+        [
+            (8, 8, True, 3.5, [(4, 8, 32)], False),
+            (8, 16, True, 3.5, [(2, 16, 32), (2, 8, 32)], True),
+            (8, 8, True, 1.0, [(2, 8, 32)], False),
+            (8, 16, False, 3.5, [(2, 16, 32), (2, 8, 32)], True),
+        ],
+    )
+    def test_batched_cfg_forward_and_cache_mode(
+        self, negative_length, positive_length, cached, guidance, expected_shapes, separate
+    ):
+        import torch.nn as nn
+
+        from vllm_omni.diffusion.models.flux3.pipeline_flux3 import Flux3Pipeline
+
+        class FakeTransformer(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self._is_cached = cached
+                self.shapes = []
+
+            def precompute_static_conditioning(self, *args, **kwargs):
+                return {}
+
+            def forward(self, **kwargs):
+                self.shapes.append(tuple(kwargs["ctx"].shape))
+                return {"x_image": torch.zeros_like(kwargs["x_image"])}
+
+        class NoopProgress:
+            def update(self):
+                pass
+
+        @contextmanager
+        def progress_bar(*, total):
+            yield NoopProgress()
+
+        def branch(length):
+            return (
+                torch.zeros(2, length, 32, dtype=torch.bfloat16),
+                torch.zeros(2, length, 4),
+                torch.zeros(2, self.VEC_DIM, dtype=torch.bfloat16),
+                torch.zeros(2, length, dtype=torch.bfloat16),
+            )
+
+        pipe = object.__new__(Flux3Pipeline)
+        nn.Module.__init__(pipe)
+        pipe.od_config = SimpleNamespace(dtype=torch.bfloat16)
+        pipe.batch_cfg = True
+        pipe.transformer = FakeTransformer()
+        pipe.progress_bar = progress_bar
+        latents = torch.ones(2, 2, 128, dtype=torch.bfloat16)
+        with mock.patch("vllm_omni.diffusion.models.flux3.pipeline_flux3.set_separate_cfg") as set_cfg:
+            out = pipe.diffuse(
+                latents,
+                torch.zeros(2, 2, 4),
+                timesteps=torch.tensor([1.0, 0.0], dtype=torch.bfloat16),
+                text_conditioning=(branch(negative_length), branch(positive_length)),
+                guidance_scale=guidance,
+            )
+        assert torch.equal(out, latents)
+        assert pipe.transformer.shapes == expected_shapes
+        set_cfg.assert_called_once_with(pipe.transformer, separate)
+
+    def test_batched_cfg_updates_real_cache_dit_step_accounting(self, request):
+        from cache_dit import ForwardPattern
+        from torch import nn
+
+        from vllm_omni.diffusion.cache.cachedit import CacheDiTAdapterConfig, CacheDiTBackend
+        from vllm_omni.diffusion.data import DiffusionCacheConfig
+        from vllm_omni.diffusion.models.flux3.pipeline_flux3 import Flux3Pipeline
+
+        class Block(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.linear = nn.Linear(128, 128, dtype=torch.bfloat16)
+
+            def forward(self, hidden_states, **kwargs):
+                return hidden_states + 0.01 * self.linear(hidden_states)
+
+        class Transformer(nn.Module):
+            _cache_dit_adapter_config = CacheDiTAdapterConfig(
+                block_forward_patterns={"transformer_blocks": ForwardPattern.Pattern_3},
+                check_forward_pattern=False,
+            )
+
+            def __init__(self):
+                super().__init__()
+                self.transformer_blocks = nn.ModuleList([Block() for _ in range(4)])
+                self.shapes = []
+
+            def precompute_static_conditioning(self, *args, **kwargs):
+                return {}
+
+            def forward(self, **kwargs):
+                self.shapes.append(tuple(kwargs["ctx"].shape))
+                hidden_states = kwargs["x_image"]
+                for block in self.transformer_blocks:
+                    hidden_states = block(hidden_states)
+                return {"x_image": hidden_states}
+
+        class NoopProgress:
+            def update(self):
+                pass
+
+        @contextmanager
+        def progress_bar(*, total):
+            yield NoopProgress()
+
+        def branch(length):
+            return (
+                torch.zeros(2, length, 32, dtype=torch.bfloat16),
+                torch.zeros(2, length, 4),
+                torch.zeros(2, self.VEC_DIM, dtype=torch.bfloat16),
+                torch.zeros(2, length, dtype=torch.bfloat16),
+            )
+
+        pipe = object.__new__(Flux3Pipeline)
+        nn.Module.__init__(pipe)
+        pipe.od_config = SimpleNamespace(dtype=torch.bfloat16)
+        pipe.batch_cfg = True
+        pipe.transformer = Transformer().eval()
+        pipe.progress_bar = progress_bar
+        backend = CacheDiTBackend(DiffusionCacheConfig())
+        backend.enable(pipe)
+        request.addfinalizer(lambda: backend.disable(pipe))
+        for negative_length, positive_length, separate, expected in (
+            (8, 8, False, [(4, 8, 32)] * 2),
+            (8, 16, True, [(2, 16, 32), (2, 8, 32)] * 2),
+        ):
+            backend.refresh(pipe, 2, verbose=False)
+            pipe.transformer.shapes.clear()
+            with torch.no_grad():
+                pipe.diffuse(
+                    torch.ones(2, 2, 128, dtype=torch.bfloat16),
+                    torch.zeros(2, 2, 4),
+                    timesteps=torch.tensor([1.0, 0.5, 0.0], dtype=torch.bfloat16),
+                    text_conditioning=(branch(negative_length), branch(positive_length)),
+                    guidance_scale=3.5,
+                )
+            context = pipe.transformer._context_manager.get_context(pipe.transformer._context_names[0])
+            assert context.cache_config.enable_separate_cfg is separate
+            assert context.executed_steps == 2
+            assert context.transformer_executed_steps == (4 if separate else 2)
+            assert pipe.transformer.shapes == expected
+
     def test_flow_map_diffuse_passes_next_timestep_without_cfg(self):
         import torch.nn as nn
 
@@ -954,12 +1122,14 @@ class TestForwardContract:
                 )
             )
 
-    def test_rejects_multiple_outputs_per_prompt(self):
+    def test_passes_multiple_outputs_per_prompt(self):
         pipe = self._pipe()
+        pipe.generate = mock.Mock(return_value={"image": torch.zeros(2, 3, 64, 64)})
         req = self._request({})
         req.sampling_params.num_outputs_per_prompt = 2
-        with pytest.raises(ValueError, match="num_outputs_per_prompt"):
-            pipe.forward(req)
+        result = pipe.forward(req)
+        assert pipe.generate.call_args.kwargs["num_outputs"] == 2
+        assert result.output["image"].shape[0] == 2
 
     def test_rejects_misaligned_image_size(self):
         pipe = self._pipe()
@@ -1155,9 +1325,66 @@ class TestForwardE2E:
             assert isinstance(v, torch.Tensor) and v.ndim == 4, f"{mode}/{k}: bad tensor {type(v)}"
             assert torch.isfinite(v.float()).all(), f"{mode}/{k}: non-finite output"
 
+    @pytest.mark.parametrize("mode", ["t2i", "i2i"])
+    @pytest.mark.parametrize("initial_seed", [7, (1 << 64) - 1])
+    def test_multiple_outputs_match_single_seeded_requests(self, full_pipe, mode, initial_seed):
+        request = self._request(mode, seed=initial_seed)
+        request.sampling_params.num_outputs_per_prompt = 2
+        with torch.no_grad():
+            batched = full_pipe.forward(request).output["image"]
+            request.sampling_params.num_outputs_per_prompt = 1
+            singles = []
+            for seed in (initial_seed, (initial_seed + 1) % (1 << 64)):
+                request.sampling_params.seed = seed
+                singles.append(full_pipe.forward(request).output["image"])
+        expected = torch.cat(singles, dim=0)
+        assert batched.shape == expected.shape
+        assert batched.shape[0] == 2
+        torch.testing.assert_close(batched.float(), expected.float(), rtol=0.05, atol=0.05)
+
     def test_forward_deterministic(self, full_pipe):
         # Same seed -> identical output (RNG seeded up front; text stub is seed-driven).
         with torch.no_grad():
             a = full_pipe.forward(self._request("t2i", seed=0)).output["image"]
             b = full_pipe.forward(self._request("t2i", seed=0)).output["image"]
         assert torch.equal(a, b), "forward() not deterministic under a fixed seed"
+
+
+def test_flow_map_graph_runner_receives_each_timestep_and_falls_back_for_images():
+    import torch.nn as nn
+
+    from vllm_omni.diffusion.models.flux3.pipeline_flux3 import Flux3Pipeline
+
+    @contextmanager
+    def progress_bar(*, total):
+        yield SimpleNamespace(update=lambda: None)
+
+    class Runner:
+        num_graphs = 0
+
+        def __init__(self):
+            self.references = []
+
+        def __call__(self, **kwargs):
+            self.references.append(kwargs["timesteps_ref"].clone())
+            return torch.ones_like(kwargs["x_image"])
+
+    class Transformer(nn.Module):
+        def forward(self, **kwargs):
+            return {"x_image": torch.ones_like(kwargs["x_image"])}
+
+    pipe = object.__new__(Flux3Pipeline)
+    nn.Module.__init__(pipe)
+    pipe.od_config = SimpleNamespace(dtype=torch.bfloat16)
+    pipe.transformer = Transformer()
+    pipe.progress_bar = progress_bar
+    pipe._raw_lora_adapter_ids = set()
+    pipe._denoise_graph_runner = Runner()
+    ctx = torch.zeros(1, 2, 4, dtype=torch.bfloat16)
+    branch = (ctx, torch.zeros(1, 2, 4), torch.zeros(1, 3), torch.zeros(1, 2, dtype=torch.bfloat16))
+    args = (torch.zeros(1, 2, 128), torch.zeros(1, 2, 4))
+    kwargs = {"text": branch, "timesteps": torch.tensor([1.0, 0.5, 0.0])}
+    pipe._diffuse_flow_map(*args, **kwargs)
+    assert [v.tolist() for v in pipe._denoise_graph_runner.references] == [[0.5], [0.0]]
+    pipe._diffuse_flow_map(*args, **kwargs, cond_kwargs={"x_image_cond": torch.zeros(1)})
+    assert len(pipe._denoise_graph_runner.references) == 2

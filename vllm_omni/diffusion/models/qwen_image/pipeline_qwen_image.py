@@ -8,6 +8,7 @@ import logging
 import math
 import os
 from collections.abc import Iterable
+from contextlib import nullcontext
 from typing import TYPE_CHECKING, Any, ClassVar
 
 import numpy as np
@@ -39,6 +40,7 @@ from vllm_omni.diffusion.models.qwen_image.qwen_image_transformer import (
     QwenImageTransformer2DModel,
 )
 from vllm_omni.diffusion.models.qwen_image.rope_utils import txt_seq_lens_from_embeds
+from vllm_omni.diffusion.models.utils import calculate_shift
 from vllm_omni.diffusion.offloader.config import OffloadStrategy, resolve_offload_strategy
 from vllm_omni.diffusion.profiler.diffusion_pipeline_profiler import DiffusionPipelineProfilerMixin
 from vllm_omni.diffusion.utils.prompt_utils import (
@@ -93,19 +95,6 @@ def get_qwen_image_post_process_func(
         return image_processor.postprocess(images)
 
     return post_process_func
-
-
-def calculate_shift(
-    image_seq_len,
-    base_seq_len: int = 256,
-    max_seq_len: int = 4096,
-    base_shift: float = 0.5,
-    max_shift: float = 1.15,
-):
-    m = (max_shift - base_shift) / (max_seq_len - base_seq_len)
-    b = base_shift - m * base_seq_len
-    mu = image_seq_len * m + b
-    return mu
 
 
 def retrieve_timesteps(
@@ -286,6 +275,42 @@ class QwenImagePipeline(
     supports_mixfusion: ClassVar[bool] = True
 
     supports_weight_reload: ClassVar[bool] = True
+
+    def _get_diffusion_lora_name_aliases(self, full_module_name: str) -> list[str]:
+        """Map Qwen-Image engine module names to Diffusers PEFT adapter keys.
+
+        Diffusers exports attention output projections as ``*.to_out.0`` (and
+        may omit the leading ``transformer.`` component prefix), whereas the
+        engine registers ``QwenImageAttention.to_out`` directly.
+        """
+        aliases: list[str] = []
+        if full_module_name.endswith(".to_out") or full_module_name == "to_out":
+            aliases.append(f"{full_module_name}.0")
+        if full_module_name.startswith("transformer."):
+            stripped = full_module_name.removeprefix("transformer.")
+            aliases.append(stripped)
+            if stripped.endswith(".to_out") or stripped == "to_out":
+                aliases.append(f"{stripped}.0")
+        return list(dict.fromkeys(aliases))
+
+    def merged_lora_spec(self):
+        """Return the validated merged-LoRA capability contract for Qwen-Image."""
+        from vllm_omni.lora.capability import (
+            MergedLoRASpec,
+            derive_packed_modules_mapping_from_stacked,
+        )
+
+        stacked = getattr(
+            getattr(self, "transformer", None),
+            "stacked_params_mapping",
+            QwenImageTransformer2DModel.stacked_params_mapping,
+        )
+        return MergedLoRASpec(
+            components=tuple(self._dit_modules),
+            packed_modules_mapping=derive_packed_modules_mapping_from_stacked(stacked),
+            name_aliases=self._get_diffusion_lora_name_aliases,
+            unquantized_linear_only=True,
+        )
 
     def __init__(
         self,
@@ -873,6 +898,7 @@ class QwenImagePipeline(
             device=rows[0].device,
             dtype=rows[0].dtype,
         )
+        model_timestep = t_for_model / 1000
 
         # Concatenate image latents if available (editing pipelines)
         latent_model_input = latents
@@ -881,7 +907,7 @@ class QwenImagePipeline(
 
         positive_kwargs = {
             "hidden_states": latent_model_input,
-            "timestep": t_for_model / 1000,
+            "timestep": model_timestep,
             "guidance": guidance,
             "encoder_hidden_states_mask": prompt_embeds_mask,
             "encoder_hidden_states": prompt_embeds,
@@ -892,7 +918,7 @@ class QwenImagePipeline(
         if do_true_cfg:
             negative_kwargs = {
                 "hidden_states": latent_model_input,
-                "timestep": t_for_model / 1000,
+                "timestep": model_timestep,
                 "guidance": guidance,
                 "encoder_hidden_states_mask": negative_prompt_embeds_mask,
                 "encoder_hidden_states": negative_prompt_embeds,
@@ -920,17 +946,19 @@ class QwenImagePipeline(
                 stage_durations=self.stage_durations if hasattr(self, "stage_durations") else None,
             )
 
-        latents = self._unpack_latents(latents, height, width, self.vae_scale_factor)
-        latents = latents.to(self.vae.dtype)
-        latents_mean = (
-            torch.tensor(self.vae.config.latents_mean)
-            .view(1, self.vae.config.z_dim, 1, 1, 1)
-            .to(latents.device, latents.dtype)
-        )
-        latents_std = 1.0 / torch.tensor(self.vae.config.latents_std).view(1, self.vae.config.z_dim, 1, 1, 1).to(
-            latents.device, latents.dtype
-        )
-        latents = latents / latents_std + latents_mean
+        prep_guard = getattr(self.vae, "spatial_decode_preparation_guard", None)
+        with prep_guard("Qwen-Image latent preparation") if prep_guard is not None else nullcontext():
+            latents = self._unpack_latents(latents, height, width, self.vae_scale_factor)
+            latents = latents.to(self.vae.dtype)
+            latents_mean = (
+                torch.tensor(self.vae.config.latents_mean)
+                .view(1, self.vae.config.z_dim, 1, 1, 1)
+                .to(latents.device, latents.dtype)
+            )
+            latents_std = 1.0 / torch.tensor(self.vae.config.latents_std).view(1, self.vae.config.z_dim, 1, 1, 1).to(
+                latents.device, latents.dtype
+            )
+            latents = latents / latents_std + latents_mean
         image = self.vae.decode(latents, return_dict=False)[0][:, :, 0]
         return DiffusionOutput(
             output=image,

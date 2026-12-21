@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 import json
 import math
@@ -364,9 +364,19 @@ class LongCatImageEditPipeline(
         pixel_values = pixel_values.to(self.device)
         image_grid_thw = image_grid_thw.to(self.device)
 
+        image_token_id = self.tokenizer.convert_tokens_to_ids(self.image_token)
+        position_ids, _ = self.text_encoder.model.get_rope_index(
+            input_ids,
+            mm_token_type_ids=(input_ids == image_token_id).int(),
+            image_grid_thw=image_grid_thw,
+            attention_mask=attention_mask,
+        )
+        position_ids = position_ids.masked_fill(attention_mask == 0, 1)
+
         text_output = self.text_encoder(
             input_ids=input_ids,
             attention_mask=attention_mask,
+            position_ids=position_ids,
             pixel_values=pixel_values,
             image_grid_thw=image_grid_thw,
             output_hidden_states=True,

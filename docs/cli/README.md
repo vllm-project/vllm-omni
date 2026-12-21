@@ -47,6 +47,14 @@ vllm bench serve --omni \
 See [vllm bench serve](./bench/serve.md) for serving benchmark arguments and
 dataset-specific examples, including OmniInteract native-duplex sessions.
 
+Measure cold and warm pipeline startup time:
+
+```bash
+vllm bench startup --omni --model Qwen/Qwen2.5-Omni-7B
+```
+
+See [vllm bench startup](./bench/startup.md) for details.
+
 ## doctor
 
 Reports the devices on this machine and how each documented deployment variant
@@ -65,7 +73,10 @@ Devices:
   no variant is documented for this device at or below 24 GiB
   19 more variants fit on capacity alone, compatibility unknown (recipe
   declares no backend): `MiniMaxAI/MiniMax-H3-Image`,
-  `OpenMOSS-Team/MOSS-TTS-Nano`, and 17 more
+  `OpenMOSS-Team/MOSS-TTS-Nano`, `OpenMOSS-Team/MOSS-TTS-Realtime`,
+  `OpenMOSS-Team/MOSS-VoiceGenerator`, `Qwen/Qwen-Image`,
+  `Qwen/Qwen3-TTS-12Hz-0.6B-Base`, `Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice`,
+  `Qwen/Qwen3-TTS-12Hz-1.7B-Base`, and 10 more
   3 variants fit on capacity but need specific hardware:
   `black-forest-labs/flux-3-image-klein` (nvfp4: b200, gb200, b300, gb300),
   `black-forest-labs/flux-3-image-klein` (fp8r: h100, h200, b200, gb200,

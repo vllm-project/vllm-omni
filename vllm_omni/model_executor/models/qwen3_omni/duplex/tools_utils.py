@@ -27,6 +27,21 @@ _parser = Hermes2ProToolParser(cast(object, object()))
 _PARSE_REQUEST = cast(ChatCompletionRequest, object())
 
 
+def splice_tool_turns(messages, waiting):
+    pending = sorted(waiting, key=lambda turn: turn["history_len"])
+    spliced = []
+    for message in messages:
+        src = message.get("_src")
+        src_index = src if isinstance(src, int) else 10**9
+        while pending and pending[0]["history_len"] <= src_index:
+            spliced.extend(pending.pop(0)["messages"])
+        cleaned = {key: value for key, value in message.items() if key != "_src"}
+        spliced.append(cleaned)
+    for turn in pending:
+        spliced.extend(turn["messages"])
+    return spliced
+
+
 def chat_template_tools(tools: object) -> list[dict[str, object]]:
     """Map Realtime ``tools`` objects onto the chat-template shape.
 
@@ -149,15 +164,22 @@ class ThinkerToolCursor:
         piece = "".join(speech)
         return piece, call
 
-    def finish(self) -> str:
-        """Flush held text that is not an open tool call. Drop an unclosed tag."""
+    def finish(self) -> tuple[str, dict[str, str] | None]:
+        """Flush held text and return ``(speakable, call)`` at the end of the turn.
+
+        The Thinker can stop right after the call's JSON without emitting
+        ``</tool_call>``; that body is still a call when it parses. An unclosed
+        tag that does not parse is dropped.
+        """
         if self.holding_open_call():
+            rest = self.text[self.spoken :]
+            inner = rest.split(TOOL_CALL_START, 1)[1]
             self.spoken = len(self.text)
             self.tool_turn = True
-            return ""
+            return "", parse_completed_tool_call(inner)
         rest = self.text[self.spoken :]
         self.spoken = len(self.text)
-        return rest
+        return rest, None
 
 
 def _merge_text(previous: str, incoming: str) -> str:
