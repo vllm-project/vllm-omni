@@ -26,10 +26,9 @@ from vllm_omni.diffusion.distributed.cfg_parallel import CFGParallelMixin
 from vllm_omni.diffusion.distributed.parallel_state import get_classifier_free_guidance_world_size
 from vllm_omni.diffusion.models.schedulers import FlowUniPCMultistepScheduler
 
-from .common_layers import env_flag
 from .parallel import Magi2ParallelGroup, get_magi2_replica_group
 from .preview_data_proxy import Magi2DataProxy, ModelInput
-from .sinkhorn_check import check_sinkhorn_step, retire_sinkhorn_worker
+from .sinkhorn_check import check_sinkhorn_step, retire_magi2_worker
 
 
 def _pad_or_trim(
@@ -134,7 +133,9 @@ class Magi2PreviewSampler(CFGParallelMixin):
         device: torch.device | str | None = None,
         dtype: torch.dtype | None = None,
         sinkhorn_group: Magi2ParallelGroup | None = None,
+        sinkhorn_enabled: bool = False,
     ) -> None:
+        self.sinkhorn_enabled = sinkhorn_enabled
         self.sinkhorn_group = sinkhorn_group
         self.model = model
         self.data_proxy = data_proxy or Magi2DataProxy()
@@ -145,7 +146,7 @@ class Magi2PreviewSampler(CFGParallelMixin):
 
     @torch.inference_mode()
     def forward(self, model_input: ModelInput) -> tuple[torch.Tensor, torch.Tensor]:
-        if self.device is not None and self.device.type == "npu" and env_flag("MAGI2_NPU_MHC_SINKHORN"):
+        if self.device is not None and self.device.type == "npu" and self.sinkhorn_enabled:
             group = self.sinkhorn_group or get_magi2_replica_group(1)
             guard = check_sinkhorn_step(self.device, group)
         else:
@@ -162,7 +163,7 @@ class Magi2PreviewSampler(CFGParallelMixin):
         except Exception as exc:
             if group is None or group.world_size == 1:
                 raise
-            retire_sinkhorn_worker(group, exc)
+            retire_magi2_worker(group, exc)
 
     def predict_noise(self, model_input: ModelInput) -> tuple[torch.Tensor, torch.Tensor]:
         """Run one conditional or unconditional branch for shared CFG dispatch."""

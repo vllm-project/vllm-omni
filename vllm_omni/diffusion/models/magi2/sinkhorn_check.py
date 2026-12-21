@@ -30,7 +30,7 @@ def sinkhorn_result_usable(result: torch.Tensor) -> bool:
     return True
 
 
-def retire_sinkhorn_worker(group: Magi2ParallelGroup, exc: Exception) -> NoReturn:
+def retire_magi2_worker(group: Magi2ParallelGroup, exc: Exception) -> NoReturn:
     """Exit a failed replica member without issuing another collective."""
     watchdog = threading.Timer(_EXIT_TIMEOUT_S, os._exit, args=(124,))
     watchdog.daemon = True
@@ -58,7 +58,7 @@ def check_sinkhorn_step(device: torch.device, group: Magi2ParallelGroup) -> Iter
     except Exception as exc:
         if not distributed:
             raise
-        retire_sinkhorn_worker(group, exc)
+        retire_magi2_worker(group, exc)
 
     if invalid:
         raise FloatingPointError("MAGI-2 Sinkhorn produced non-finite values; discarding the denoising step")

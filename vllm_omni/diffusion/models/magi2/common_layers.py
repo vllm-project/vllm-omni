@@ -11,7 +11,6 @@ MagiCompiler and external Triton runtime dependencies.
 
 from __future__ import annotations
 
-import os
 from typing import NamedTuple
 
 import torch
@@ -22,12 +21,6 @@ import torch.nn.functional as F
 from vllm_omni.diffusion.layers.swiglu7 import SwiGLU7
 
 from .parallel import Magi2ParallelGroup, get_magi2_tp_group
-
-
-def env_flag(name: str, default: str = "0") -> bool:
-    """Parse a MAGI2 opt-in environment switch (``1``/``true``/``yes``/``on``)."""
-    return os.environ.get(name, default).strip().lower() in ("1", "true", "yes", "on")
-
 
 SINKHORN_OP_MAX_EPSILON = 1e-9
 

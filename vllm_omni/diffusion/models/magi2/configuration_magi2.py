@@ -48,6 +48,18 @@ class Magi2MoEConfig:
 
 
 @dataclass(frozen=True)
+class Magi2NpuOptions:
+    mhc_pre: bool = False
+    mhc_post: bool = False
+    sinkhorn: bool = False
+    add_rms_norm_cast: bool = False
+    rms_norm_bf16: bool = False
+    overlap_check: bool = False
+    ccu: bool = False
+    chunks: int = 0
+
+
+@dataclass(frozen=True)
 class Magi2PreviewConfig:
     num_layers: int = 40
     hidden_size: int = 3072
@@ -64,6 +76,7 @@ class Magi2PreviewConfig:
     attention_gating: bool = True
     mhc: Magi2MHCConfig = field(default_factory=Magi2MHCConfig)
     moe: Magi2MoEConfig = field(default_factory=Magi2MoEConfig)
+    npu: Magi2NpuOptions = field(default_factory=Magi2NpuOptions)
 
     @property
     def num_attention_heads(self) -> int:

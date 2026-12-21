@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 import time
+from contextlib import nullcontext
+from datetime import timedelta
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -12,9 +14,10 @@ import torch.multiprocessing as mp
 
 from vllm_omni.diffusion.models.magi2 import attention, sampler_magi2, sinkhorn_check
 from vllm_omni.diffusion.models.magi2.common_layers import SINKHORN_OP_MAX_EPSILON, sinkhorn_epsilon_supported
-from vllm_omni.diffusion.models.magi2.configuration_magi2 import Magi2PreviewConfig
+from vllm_omni.diffusion.models.magi2.configuration_magi2 import Magi2NpuOptions, Magi2PreviewConfig
 from vllm_omni.diffusion.models.magi2.modeling_magi2 import Magi2TransformerLayer
 from vllm_omni.diffusion.models.magi2.parallel import Magi2ParallelGroup
+from vllm_omni.diffusion.models.magi2.pipeline_magi2 import _npu_options
 from vllm_omni.diffusion.models.magi2.sinkhorn_check import check_sinkhorn_step, sinkhorn_result_usable
 
 pytestmark = [pytest.mark.diffusion, pytest.mark.cpu, pytest.mark.core_model]
@@ -60,7 +63,6 @@ def _check_ccu_failure(rank, rendezvous):
         device = torch.device("cpu")
         with (
             patch.object(torch, "npu", SimpleNamespace(is_current_stream_capturing=lambda: False), create=True),
-            patch.object(attention, "env_flag", return_value=True),
             patch.object(attention, "_ccu_options") as options,
             patch.object(dist, "new_group") as create,
             patch.object(attention, "_CCU_GROUPS", {}),
@@ -97,7 +99,6 @@ def test_overlap_reference_failure_retries(monkeypatch, mismatch):
     q = torch.ones(1, 1, 1)
     reference = torch.zeros_like(q) if mismatch else q
     plain = Mock(side_effect=[torch.OutOfMemoryError(), reference, reference])
-    monkeypatch.setenv("MAGI2_ULYSSES_OVERLAP_CHECK", "1")
     monkeypatch.setattr(attention, "_OVERLAP_VALIDATED", set())
     monkeypatch.setattr(attention, "_OVERLAP_BAD_LAYOUTS", set())
     monkeypatch.setattr(attention, "_overlap_layout", lambda *args, **kwargs: "layout")
@@ -105,7 +106,9 @@ def test_overlap_reference_failure_retries(monkeypatch, mismatch):
     monkeypatch.setattr(attention, "_ulysses_packed_attention_overlap", Mock(return_value=q))
 
     def run():
-        return attention.ulysses_packed_attention_with_sink(q, q, q, None, [1], group=group)
+        return attention.ulysses_packed_attention_with_sink(
+            q, q, q, None, [1], group=group, options=Magi2NpuOptions(overlap_check=True, chunks=2)
+        )
 
     with pytest.raises(torch.OutOfMemoryError):
         run()
@@ -123,7 +126,6 @@ def _overlap_failure_worker(rank, rendezvous, failure):
     group = Magi2ParallelGroup(dist.group.WORLD, world_size=2, rank=rank)
     output = torch.ones(1, 1, 1)
     attention._OVERLAP_CHECK_TIMEOUT_S = 3.0
-    attention._exactness_check_from_env = lambda: True
     attention._overlap_layout = lambda *args, **kwargs: "layout"
     vote = attention._overlap_mismatch_agreed
 
@@ -148,7 +150,9 @@ def _overlap_failure_worker(rank, rendezvous, failure):
     attention._ulysses_packed_attention_plain = reference
     attention._overlap_mismatch_agreed = agree
     dist.barrier()
-    result = attention.ulysses_packed_attention_with_sink(output, output, output, None, [1, 1], group=group)
+    result = attention.ulysses_packed_attention_with_sink(
+        output, output, output, None, [1, 1], group=group, options=Magi2NpuOptions(overlap_check=True, chunks=2)
+    )
     assert failure == "mismatch"
     assert torch.equal(result, output + rank)
     assert "layout" in attention._OVERLAP_BAD_LAYOUTS
@@ -207,8 +211,6 @@ def test_sinkhorn_pending_flag_has_one_host_read_and_resets_on_exception(monkeyp
 
 
 def _sinkhorn_failure_worker(rank, rendezvous):
-    from datetime import timedelta
-
     dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2, timeout=timedelta(seconds=30))
     try:
         group = Magi2ParallelGroup(dist.group.WORLD, 2, rank)
@@ -229,8 +231,6 @@ def test_one_invalid_sinkhorn_rank_rejects_step_on_both_ranks(tmp_path):
 
 
 def _sinkhorn_early_exit_worker(rank, rendezvous, voting, calls, failure):
-    from datetime import timedelta
-
     dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2, timeout=timedelta(seconds=60))
     group = Magi2ParallelGroup(dist.group.WORLD, 2, rank)
     reduce = dist.all_reduce
@@ -258,7 +258,7 @@ def _sinkhorn_early_exit_worker(rank, rendezvous, voting, calls, failure):
     sampler.device = SimpleNamespace(type="npu")
     with (
         patch.object(dist, "all_reduce", record_vote),
-        patch.object(sampler_magi2, "env_flag", return_value=True),
+        patch.object(sampler, "sinkhorn_enabled", True),
         patch.object(sampler_magi2, "check_sinkhorn_step", lambda _, g: check_sinkhorn_step(torch.device("cpu"), g)),
     ):
         sampler.forward(None)
@@ -336,7 +336,7 @@ def test_sampler_packing_failure_preserves_request_error(enabled, world_size):
     sampler = sampler_magi2.Magi2PreviewSampler(model, proxy, sinkhorn_group=group)
     sampler.device = SimpleNamespace(type="npu")
     with (
-        patch.object(sampler_magi2, "env_flag", return_value=enabled),
+        patch.object(sampler, "sinkhorn_enabled", enabled),
         patch.object(
             sampler_magi2, "check_sinkhorn_step", side_effect=lambda _, g: check_sinkhorn_step(torch.device("cpu"), g)
         ) as guard,
@@ -360,7 +360,7 @@ def test_sampler_output_failure_retires_distributed_worker(failure):
     sampler = sampler_magi2.Magi2PreviewSampler(model, proxy, sinkhorn_group=group)
     sampler.device = SimpleNamespace(type="npu")
     with (
-        patch.object(sampler_magi2, "env_flag", return_value=True),
+        patch.object(sampler, "sinkhorn_enabled", True),
         patch.object(sampler_magi2, "check_sinkhorn_step", lambda _, g: check_sinkhorn_step(torch.device("cpu"), g)),
         patch.object(dist, "all_reduce") as vote,
         patch.object(sinkhorn_check.threading, "Timer"),
@@ -369,3 +369,104 @@ def test_sampler_output_failure_retires_distributed_worker(failure):
         sampler.forward(None)
     assert exc.value.code == 70
     assert vote.call_count == proxy.process_output.call_count == int(failure == "unpacking")
+
+
+def _settings(chunks=2, **flags):
+    return SimpleNamespace(
+        custom_pipeline_args=flags,
+        additional_config={},
+        parallel_config=SimpleNamespace(ulysses_overlap_chunks=chunks, ulysses_degree=2),
+    )
+
+
+def test_npu_settings_are_fixed_at_startup(monkeypatch):
+    group = Magi2ParallelGroup(None, 1, 0)
+    monkeypatch.setenv("MAGI2_NPU_MHC_PRE", "1")
+    monkeypatch.setenv("MAGI2_NPU_MHC_SINKHORN", "0")
+    opts = _npu_options(_settings(ccu=True, overlap_check=True, mhc_post=True), group, "cpu")
+    monkeypatch.setenv("MAGI2_NPU_MHC_PRE", "0")
+    assert opts.mhc_pre and opts.mhc_post and opts.ccu and opts.overlap_check and opts.chunks == 2
+    assert not opts.sinkhorn
+    with pytest.raises(ValueError, match="sinkhorn"):
+        _npu_options(_settings(sinkhorn="bad"), group, "cpu")
+    for flag in ("ccu", "overlap_check"):
+        with pytest.raises(ValueError, match="ulysses_overlap_chunks"):
+            _npu_options(_settings(0, **{flag: True}), group, "cpu")
+
+
+def _partial_worker(rank, rendezvous, checked, submitted, second_sent):
+    dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2, timeout=timedelta(seconds=10))
+    group = Magi2ParallelGroup(dist.group.WORLD, 2, rank)
+    with pytest.raises(ValueError, match="agree"):
+        _npu_options(_settings(sinkhorn=bool(rank)), group, "cpu")
+    opts = _npu_options(_settings(overlap_check=checked, sinkhorn=False), group, "cpu")
+    q = torch.ones(1, 4, 2)
+    cat = torch.cat
+    exchange = dist.all_to_all_single
+
+    def build(*args, **kwargs):
+        if rank == 1 and submitted[rank] == 1:
+            assert second_sent.wait(8)
+            raise torch.OutOfMemoryError("chunk two")
+        return cat(*args, **kwargs)
+
+    def send(*args, **kwargs):
+        result = exchange(*args, **kwargs)
+        submitted[rank] += 1
+        if rank == 0 and submitted[rank] == 2:
+            second_sent.set()
+        return result
+
+    with (
+        patch.object(attention, "_overlap_layout", return_value="layout"),
+        patch.object(attention, "_OVERLAP_VALIDATED", {"layout"} if checked else set()),
+        patch.object(attention, "_get_side_stream", return_value=Mock()),
+        patch.object(torch, "npu", SimpleNamespace(current_stream=Mock(), stream=lambda _: nullcontext()), create=True),
+        patch.object(torch.Tensor, "record_stream", lambda *_: None),
+        patch.object(torch, "cat", side_effect=build),
+        patch.object(dist, "all_to_all_single", side_effect=send),
+        patch.object(attention, "packed_attention_with_sink", return_value=torch.ones(2, 1, 2)),
+    ):
+        try:
+            attention.ulysses_packed_attention_with_sink(q, q, q, None, [1, 1], group=group, options=opts)
+        finally:
+            dist.destroy_process_group()
+    raise AssertionError("partial exchange must retire the worker")
+
+
+@pytest.mark.skipif(not dist.is_available() or not dist.is_gloo_available(), reason="requires Gloo")
+@pytest.mark.parametrize("checked", [False, True])
+def test_partial_exchange_terminates_without_sinkhorn(tmp_path, checked):
+    ctx = mp.get_context("spawn")
+    submitted = ctx.Array("i", 2)
+    second_sent = ctx.Event()
+    workers = [
+        ctx.Process(target=_partial_worker, args=(r, (tmp_path / "partial").as_uri(), checked, submitted, second_sent))
+        for r in range(2)
+    ]
+    for w in workers:
+        w.start()
+    try:
+        deadline = time.monotonic() + 90
+        for w in workers:
+            w.join(timeout=max(0, deadline - time.monotonic()))
+        assert [w.exitcode for w in workers] == [70, 70]
+        assert submitted[:] == [2, 1]
+    finally:
+        for w in workers:
+            if w.is_alive():
+                w.kill()
+                w.join()
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_add_norm_selects_competing_mlp_path(enabled):
+    layer = Mock()
+    layer._npu_add_rms_norm_cast = enabled
+    layer.mhc_norm.num_modality = 1
+    streams = SimpleNamespace(device=SimpleNamespace(type="npu"), dtype=torch.bfloat16)
+    layer._connect_pair.return_value = (Mock(), Mock())
+    layer._branch_logits_fused.return_value = (Mock(), Mock())
+    Magi2TransformerLayer._mlp_input(layer, streams, Mock(), Mock(), Mock(), Mock())
+    assert layer._connect_pair.call_count == layer._branch_logits_fused.call_count == int(enabled)
+    assert layer._connect.call_count == layer._branch_logits.call_count == int(not enabled)

@@ -8,12 +8,14 @@ from __future__ import annotations
 import torch
 import torch_npu
 
-from ...common_layers import ModalityDispatcher, env_flag
+from ...common_layers import ModalityDispatcher
 from ..native.normalization import MultiModalityRMSNorm as NativeMultiModalityRMSNorm
 
 
 class MultiModalityRMSNorm(NativeMultiModalityRMSNorm):
     """Adapt zero-delta modality weights without adding checkpoint state."""
+
+    use_bf16_input = False
 
     def forward(
         self,
@@ -24,9 +26,7 @@ class MultiModalityRMSNorm(NativeMultiModalityRMSNorm):
             return super().forward(tensor, modality_dispatcher)
 
         out_dtype = self.out_dtype or tensor.dtype
-        fused_bf16 = (
-            env_flag("MAGI2_NPU_RMS_NORM_BF16") and tensor.dtype == torch.bfloat16 and out_dtype == torch.bfloat16
-        )
+        fused_bf16 = self.use_bf16_input and tensor.dtype == torch.bfloat16 and out_dtype == torch.bfloat16
         compute = tensor if fused_bf16 else tensor.float()
         weights = (self.weight.view(self.num_modality, self.dim) + 1.0).float()
         if self.num_modality == 1:

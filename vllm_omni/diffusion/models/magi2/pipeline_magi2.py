@@ -24,6 +24,7 @@ import threading
 import time
 from collections.abc import Iterable, Mapping
 from contextlib import contextmanager
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, ClassVar
 
@@ -63,8 +64,9 @@ from .conditioning import Magi2Qwen35TextEncoder
 from .configuration_magi2 import (
     MAGI2_GENERATION_CONFIG,
     MAGI2_PREVIEW_CONFIG,
+    Magi2NpuOptions,
 )
-from .parallel import get_magi2_replica_group
+from .parallel import Magi2ParallelGroup, get_magi2_replica_group
 from .preview_data_proxy import Magi2DataProxy
 from .sampler_magi2 import (
     CFGConfig,
@@ -162,6 +164,47 @@ def _config_value(
     if key in additional:
         return additional[key]
     return os.environ.get(env_key, default)
+
+
+def _npu_options(config: OmniDiffusionConfig, group: Magi2ParallelGroup, device: str) -> Magi2NpuOptions:
+    """Resolve the same configuration on every participating rank before model construction."""
+
+    def flag(key: str, env: str) -> int:
+        value = str(_config_value(config, key, env, False)).strip().lower()
+        if value in ("0", "false", "off", "no"):
+            return 0
+        if value in ("1", "true", "on", "yes"):
+            return 1
+        return -1
+
+    chunks = config.parallel_config.ulysses_overlap_chunks
+    flags = {
+        "mhc_pre": flag("mhc_pre", "MAGI2_NPU_MHC_PRE"),
+        "mhc_post": flag("mhc_post", "MAGI2_NPU_MHC_POST"),
+        "sinkhorn": flag("sinkhorn", "MAGI2_NPU_MHC_SINKHORN"),
+        "add_rms_norm_cast": flag("add_rms_norm_cast", "MAGI2_NPU_ADD_RMS_NORM_CAST"),
+        "rms_norm_bf16": flag("rms_norm_bf16", "MAGI2_NPU_RMS_NORM_BF16"),
+        "overlap_check": flag("overlap_check", "MAGI2_ULYSSES_OVERLAP_CHECK"),
+        "ccu": flag("ccu", "MAGI2_EP_CCU_SCHED"),
+    }
+    if type(chunks) is not int or not 0 <= chunks <= 2**31 - 1:
+        chunks = -1
+    if group.world_size > 1:
+        local = torch.tensor([chunks, *flags.values()], dtype=torch.int32, device=device)
+        gathered = [torch.empty_like(local) for _ in range(group.world_size)]
+        dist.all_gather(gathered, local, group=group.group)
+        if not torch.stack(gathered).eq(local).all().item():
+            raise ValueError("MAGI-2 NPU settings must agree across ranks")
+    for key, value in flags.items():
+        if value < 0:
+            raise ValueError(f"Invalid MAGI-2 boolean setting: {key}")
+    if chunks < 0:
+        raise ValueError("ulysses_overlap_chunks must be a nonnegative integer")
+    if chunks > 1 and config.parallel_config.ulysses_degree < 2:
+        raise ValueError("MAGI-2 overlap requires ulysses_degree > 1")
+    if chunks < 2 and (flags["overlap_check"] or flags["ccu"]):
+        raise ValueError("MAGI-2 overlap_check and ccu require ulysses_overlap_chunks > 1")
+    return Magi2NpuOptions(chunks=chunks, **{key: bool(value) for key, value in flags.items()})
 
 
 def _env_flag(value: object, *, default: bool = False) -> bool:
@@ -595,25 +638,31 @@ class Magi2Pipeline(
             resolved_offload.strategy is OffloadStrategy.DISTRIBUTED_LAYER_WISE
             and resolved_offload.uses_allgather(DIT_COMPONENT)
         )
+        replica = get_magi2_replica_group(1) if mmap_dlo else self._parallel_group
+        options = (
+            _npu_options(od_config, replica, self.device_str) if current_omni_platform.is_npu() else Magi2NpuOptions()
+        )
+        model_config = replace(MAGI2_PREVIEW_CONFIG, npu=options)
         if mmap_dlo:
             # AllGather DLO binds checkpoint tensors as mmap views and copies
             # only this rank's orthogonal DP shard.  Constructing the 212-GiB
             # Preview transformer on CPU first would defeat that memory model.
             with torch.device("meta"):
-                self.transformer = Magi2PreviewTransformer(MAGI2_PREVIEW_CONFIG)
+                self.transformer = Magi2PreviewTransformer(model_config)
             # The mmap path is inference-only. Removing autograd ownership here
             # lets the shared DLO backend shard views without a MAGI-specific
             # detach branch.
             self.transformer.requires_grad_(False)
         else:
-            self.transformer = Magi2PreviewTransformer(MAGI2_PREVIEW_CONFIG)
+            self.transformer = Magi2PreviewTransformer(model_config)
         self.data_proxy = Magi2DataProxy()
         self.sampler = Magi2PreviewSampler(
             self.transformer,
             self.data_proxy,
             device=self.device_str,
             dtype=self.dtype,
-            sinkhorn_group=get_magi2_replica_group(1) if mmap_dlo else self._parallel_group,
+            sinkhorn_group=replica,
+            sinkhorn_enabled=options.sinkhorn,
         )
 
         root = Path(self.checkpoint_root)

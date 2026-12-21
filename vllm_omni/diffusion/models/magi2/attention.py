@@ -19,7 +19,7 @@ import torch.nn as nn
 
 from vllm_omni.diffusion.attention.backends.abstract import AttentionMetadata
 
-from .common_layers import env_flag
+from .configuration_magi2 import Magi2NpuOptions
 from .layers import varlen_attention_with_sink
 from .parallel import (
     Magi2ParallelGroup,
@@ -27,11 +27,9 @@ from .parallel import (
     scatter_heads_gather_seqlen,
     scatter_seqlen_gather_heads,
 )
+from .sinkhorn_check import retire_magi2_worker
 
 logger = logging.getLogger(__name__)
-
-_MAGI2_OVERLAP_CHUNKS_ENV = "MAGI2_ULYSSES_OVERLAP_CHUNKS"
-_MAGI2_OVERLAP_CHECK_ENV = "MAGI2_ULYSSES_OVERLAP_CHECK"
 
 _SIDE_STREAMS: dict = {}
 _OVERLAP_CHECK_TIMEOUT_S = 60.0
@@ -63,7 +61,7 @@ def _ccu_alltoall_group(group: Magi2ParallelGroup, device: torch.device) -> dist
     world = dist.get_world_size()
     ranks = tuple(dist.get_process_group_ranks(group.group))
     if set(ranks) != set(range(world)):
-        if env_flag(_CCU_SCHED_ENV) and not _CCU_SUBGROUP_WARNED:
+        if not _CCU_SUBGROUP_WARNED:
             logger.warning(
                 "%s ignored: group ranks %s are not the full world of %d (needs TP=1, DP=1, CFG=1).",
                 _CCU_SCHED_ENV,
@@ -72,12 +70,11 @@ def _ccu_alltoall_group(group: Magi2ParallelGroup, device: torch.device) -> dist
             )
             _CCU_SUBGROUP_WARNED = True
         return group.group
-    options = None
-    if env_flag(_CCU_SCHED_ENV):
-        try:
-            options = _ccu_options()
-        except Exception as exc:
-            logger.warning("CCU options unavailable: %s", exc)
+    try:
+        options = _ccu_options()
+    except Exception as exc:
+        logger.warning("CCU options unavailable: %s", exc)
+        options = None
     if _overlap_mismatch_agreed(options is None, device, group):
         _CCU_GROUPS[original] = original
         return original
@@ -144,20 +141,6 @@ def packed_attention_with_sink(
         softcap=softcap,
         sink=sink,
     )
-
-
-def _overlap_chunks_from_env() -> int:
-    raw = os.environ.get(_MAGI2_OVERLAP_CHUNKS_ENV, "").strip()
-    if not raw:
-        return 0
-    try:
-        return max(0, int(raw))
-    except ValueError:
-        return 0
-
-
-def _exactness_check_from_env() -> bool:
-    return env_flag(_MAGI2_OVERLAP_CHECK_ENV)
 
 
 def _overlap_mismatch_agreed(mismatch: bool, device: torch.device, group: Magi2ParallelGroup | None) -> bool:
@@ -278,6 +261,7 @@ def _ulysses_packed_attention_overlap(
     sink: torch.Tensor | None,
     group: Magi2ParallelGroup,
     chunks: int,
+    ccu: bool = False,
 ) -> torch.Tensor:
     """Chunked QKV pre exchange overlapped with attention; single post at the end.
 
@@ -299,7 +283,7 @@ def _ulysses_packed_attention_overlap(
     compute = torch.npu.current_stream(device)
     side = _get_side_stream(device)
     side.wait_stream(compute)
-    comm_group = _ccu_alltoall_group(group, device)
+    comm_group = _ccu_alltoall_group(group, device) if ccu else group.group
 
     outs = [torch.empty((s_total, fused_hc, head_dim), dtype=q.dtype, device=device) for _ in range(chunks)]
     works: list = []
@@ -353,19 +337,15 @@ def ulysses_packed_attention_with_sink(
     softcap: float = -1.0,
     sink: torch.Tensor | None = None,
     group: Magi2ParallelGroup | None = None,
+    options: Magi2NpuOptions = Magi2NpuOptions(),
 ) -> torch.Tensor:
-    """MAGI-2 attention with Ulysses CP/head exchange.
-
-    ``MAGI2_ULYSSES_OVERLAP_CHUNKS=N`` (N>1, NPU) overlaps the QKV pre
-    all-to-all with attention (default off); ``MAGI2_ULYSSES_OVERLAP_CHECK=1``
-    adds a per-shape bit-exact guard with fallback.
-    """
+    """MAGI-2 attention with optional chunked Ulysses exchange."""
 
     group = group or get_magi2_ulysses_group()
     if isinstance(split_sizes, torch.Tensor):
         split_sizes = [int(v) for v in split_sizes.detach().cpu().tolist()]
 
-    chunks = _overlap_chunks_from_env()
+    chunks = options.chunks
     layout = _overlap_layout(q, k, v, split_sizes, group, chunks, sink=sink)
 
     def plain() -> torch.Tensor:
@@ -376,11 +356,16 @@ def ulysses_packed_attention_with_sink(
 
     def overlap() -> torch.Tensor:
         return _ulysses_packed_attention_overlap(
-            q, k, v, varlen, split_sizes, softcap=softcap, sink=sink, group=group, chunks=chunks
+            q, k, v, varlen, split_sizes, softcap=softcap, sink=sink, group=group, chunks=chunks, ccu=options.ccu
         )
 
-    if not _exactness_check_from_env() or layout in _OVERLAP_VALIDATED:
-        return overlap()
+    if not options.overlap_check or layout in _OVERLAP_VALIDATED:
+        try:
+            return overlap()
+        except Exception as exc:
+            if group.world_size <= 1:
+                raise
+            retire_magi2_worker(group, exc)
 
     with _overlap_check_deadline(group):
         output = overlap()
@@ -390,9 +375,8 @@ def ulysses_packed_attention_with_sink(
             _OVERLAP_BAD_LAYOUTS.add(layout)
             logger.warning(
                 "MAGI-2 Ulysses overlap output differs from plain Ulysses for layout %r; "
-                "disabling overlap for this shape (set %s=0 to silence).",
+                "disabling overlap for this shape.",
                 layout,
-                _MAGI2_OVERLAP_CHUNKS_ENV,
             )
             return reference
         _OVERLAP_VALIDATED.add(layout)
@@ -402,8 +386,9 @@ def ulysses_packed_attention_with_sink(
 class Magi2PackedAttentionKernel(nn.Module):
     """Model kernel plugged into the shared diffusion Attention contract."""
 
-    def __init__(self, softcap: float) -> None:
+    def __init__(self, softcap: float, options: Magi2NpuOptions = Magi2NpuOptions()) -> None:
         super().__init__()
+        self.options = options
         self.softcap = softcap
 
     def forward(
@@ -431,6 +416,7 @@ class Magi2PackedAttentionKernel(nn.Module):
             varlen,
             split_sizes,
             softcap=self.softcap,
+            options=self.options,
             sink=sink,
         )
 

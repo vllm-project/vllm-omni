@@ -17,7 +17,8 @@ from vllm_omni.diffusion.layers.mhc import (
 )
 from vllm_omni.platforms import current_omni_platform
 
-from ...common_layers import MHCFusedPre, MHCTensorTuple, env_flag, sinkhorn_epsilon_supported
+from ...common_layers import MHCFusedPre, MHCTensorTuple, sinkhorn_epsilon_supported
+from ...configuration_magi2 import Magi2NpuOptions
 from ...sinkhorn_check import sinkhorn_result_usable
 from ..native.mhc import MHCHandler as NativeMHCHandler
 
@@ -254,6 +255,25 @@ def try_mhc_pre_op(
 class MHCHandler(NativeMHCHandler):
     """Dispatch MAGI-2 PostResidual to opt-in Ascend kernels or torch_npu mHC ops."""
 
+    options = Magi2NpuOptions()
+
+    def can_use_pre(self, streams: torch.Tensor) -> bool:
+        return (
+            self.options.mhc_pre
+            and not self.fp32_stream_contractions
+            and streams.device.type == "npu"
+            and not torch.compiler.is_compiling()
+            and not torch.is_autocast_enabled(streams.device.type)
+            and not (torch.is_grad_enabled() and streams.requires_grad)
+            and streams.dtype == torch.bfloat16
+            and streams.ndim == 3
+            and streams.shape[0] > 0
+            and streams.shape[1:] == (4, self.hidden_size)
+            and _mhc_kernel_key(streams, "magi2_npu_op_mhc_pre") not in _FAILED_MHC_KERNELS
+            and hasattr(torch_npu, "npu_mhc_pre")
+            and is_contiguous_nd(streams)
+        )
+
     def compute_logits_fused(
         self,
         x1: torch.Tensor,
@@ -266,7 +286,7 @@ class MHCHandler(NativeMHCHandler):
         internally), gated by ``MAGI2_NPU_ADD_RMS_NORM_CAST`` (default off);
         falls back to the native eager chain otherwise.
         """
-        if x1.device.type != "npu" or not HAS_ADD_RMS_NORM_CAST or not env_flag("MAGI2_NPU_ADD_RMS_NORM_CAST"):
+        if x1.device.type != "npu" or not HAS_ADD_RMS_NORM_CAST or not self.options.add_rms_norm_cast:
             return super().compute_logits_fused(x1, x2, phi_scaled, eps, ones)
         self._check_fused_operands(x1, x2, phi_scaled)
         flat1 = x1.reshape(x1.shape[0], -1)
@@ -289,7 +309,7 @@ class MHCHandler(NativeMHCHandler):
 
         ``alphas`` are the raw parameters; the ``matmul_scale`` fold happens here.
         """
-        if not env_flag("MAGI2_NPU_MHC_PRE"):
+        if not self.options.mhc_pre:
             return None
         if self.fp32_stream_contractions:
             return None
@@ -322,7 +342,7 @@ class MHCHandler(NativeMHCHandler):
         (gating already applied); honors ``MAGI2_NPU_MHC_SINKHORN`` like the
         split path.
         """
-        if not torch.compiler.is_compiling() and env_flag("MAGI2_NPU_MHC_SINKHORN"):
+        if not torch.compiler.is_compiling() and self.options.sinkhorn:
             residual = try_mhc_sinkhorn(
                 gated_residual, iterations=self.sinkhorn_iterations, epsilon=self.sinkhorn_epsilon
             )
@@ -340,7 +360,7 @@ class MHCHandler(NativeMHCHandler):
         out_dtype: torch.dtype,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         if not torch.compiler.is_compiling():
-            if env_flag("MAGI2_NPU_MHC_SINKHORN"):
+            if self.options.sinkhorn:
                 output = try_mhc_post_residual_split(
                     post,
                     residual,
@@ -360,7 +380,7 @@ class MHCHandler(NativeMHCHandler):
         post_coefficients: torch.Tensor,
         residual_matrix: torch.Tensor,
     ) -> torch.Tensor:
-        if not torch.compiler.is_compiling() and env_flag("MAGI2_NPU_MHC_POST"):
+        if not torch.compiler.is_compiling() and self.options.mhc_post:
             self._check_multi(residual_streams)
             output = try_mhc_post_op(residual_streams, branch_output, post_coefficients, residual_matrix)
             if output is not None:
