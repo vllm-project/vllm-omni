@@ -487,7 +487,7 @@ steps:
         commands:
           - export BENCHMARK_DIR=tests/dfx/perf/results
           - pytest -s -v tests/dfx/perf/scripts/run_benchmark.py --assert-baseline --test-config-file tests/dfx/perf/tests/test_lingbot_world_realtime.json -k "not clean_kv" -m "full_model and diffusion and cuda and H100 and cards_2" --run-level full_model
-      - label: "LingBot #10782 one batch and three recovery probes on 2x H100"
+      - label: "LingBot #10782 10 batches and 30 recovery probes on 2x H100"
         key: lingbot-10782-recovery
         source_file_dependencies: lingbot_world_perf
         timeout_in_minutes: 60
@@ -498,8 +498,11 @@ steps:
         commands:
           - nvidia-smi --query-gpu=name,driver_version --format=csv
           - bash .buildkite/cuda/scripts/install_lingbot_sage.sh
+          - >-
+            sed -i '/^def run_stability_benchmark_loop(/,/^    total_duration =/s/^    while True:/    while batch_index < 10:/' tests/dfx/stability/helpers.py
           - pytest -sv tests/dfx/stability/scripts/run_stability_benchmark.py --test-config-file tests/dfx/stability/tests/test_lingbot_world.json -m "cuda and H100 and cards_2" --run-level full_model
-          - cat tests/dfx/stability/lingbot-world-batch-0-*/lifecycle.json
+          - >-
+            python3 -c 'import json,glob; paths=sorted(glob.glob("tests/dfx/stability/lingbot-world-batch-*/lifecycle.json")); reports=[json.load(open(p)) for p in paths]; [print("RECOVERY_REPORT",p,json.dumps(r)) for p,r in zip(paths,reports)]; assert len(paths)==10 and all(r["passed"] and len(r["cases"])==3 for r in reports)'
       - label: ":full_moon: Diffusion X2V · LingBot World Perf Test · 4-GPU Fast Clean KV"
         key: lingbot-cuda-nightly-performance-4gpu-fast
         source_file_dependencies: lingbot_world_perf

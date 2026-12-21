@@ -76,7 +76,7 @@
         "benchmark_params": [
             {
                 "dataset": "lingbot_world_realtime",
-                "duration_sec": 1,
+                "duration_sec": 86400,
                 "max_concurrency": 1,
                 "num_prompts_per_batch": 50,
                 "num_chunks": 40,
