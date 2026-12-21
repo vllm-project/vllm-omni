@@ -186,49 +186,8 @@ def test_qwen3_omni_preserves_explicit_auto_moe_backend():
     assert engine_args["moe_backend"] == "auto"
 
 
-@pytest.mark.parametrize("typed", [False, True])
-def test_qwen3_dflash_npu_capture_defaults(monkeypatch, typed):
-    config = {"cudagraph_mode": "PIECEWISE"}
-    args = dict(
-        model_arch="Qwen3OmniMoeForConditionalGeneration",
-        model_stage="thinker",
-        speculative_config={"method": "dflash", "num_speculative_tokens": 4},
-        tensor_parallel_size=2,
-        max_num_seqs=32,
-        compilation_config=VllmCompilationConfig(**config) if typed else config,
-    )
-    monkeypatch.setattr(stage_init_utils.current_omni_platform, "is_npu", lambda: False)
-    stage_init_utils._maybe_set_qwen3_dflash_capture_sizes(args)
-    assert stage_init_utils._get_attr_or_item(args["compilation_config"], "cudagraph_capture_sizes") is None
-    monkeypatch.setattr(stage_init_utils.current_omni_platform, "is_npu", lambda: True)
-    for override in (
-        {"model_arch": "Other"},
-        {"model_stage": "talker"},
-        {"speculative_config": None},
-        {"speculative_config": {"method": "dflash", "num_speculative_tokens": 0}},
-        {"speculative_config": {**args["speculative_config"], "num_speculative_tokens_per_batch_size": [(1, 32, 4)]}},
-        {"max_num_batched_tokens": 128},
-        {"tensor_parallel_size": 1},
-        {"max_num_seqs": 64},
-        {"enforce_eager": True},
-        {"max_cudagraph_capture_size": 64},
-        {"compilation_config": {"cudagraph_mode": "FULL"}},
-        {"compilation_config": {**config, "cudagraph_capture_sizes": [8]}},
-        {"compilation_config": {**config, "decode_cudagraph_capture_request_sizes": [1]}},
-    ):
-        candidate = {**args, **override}
-        before = copy.deepcopy(candidate["compilation_config"])
-        stage_init_utils._maybe_set_qwen3_dflash_capture_sizes(candidate)
-        assert candidate["compilation_config"] == before
-
-    stage_init_utils._maybe_set_qwen3_dflash_capture_sizes(args)
-    sizes = stage_init_utils._get_attr_or_item(args["compilation_config"], "cudagraph_capture_sizes")
-    assert sizes == [1, 2, 4, 5, 8, 10, 16, 20, 32, 40, 60, 80, 120, 160]
-
-
-@pytest.mark.parametrize(("batch", "draft"), [(1, 1), (13, 2), (16, 7), (64, 1)])
-def test_qwen3_dflash_npu_capture_grid(monkeypatch, batch, draft):
-    monkeypatch.setattr(stage_init_utils.current_omni_platform, "is_npu", lambda: True)
+def _dflash_capture_config(monkeypatch, batch=32, draft=4, *, npu=True, **overrides):
+    monkeypatch.setattr(stage_init_utils.current_omni_platform, "is_npu", lambda: npu)
     args = dict(
         model_arch="Qwen3OmniMoeForConditionalGeneration",
         model_stage="thinker",
@@ -237,11 +196,53 @@ def test_qwen3_dflash_npu_capture_grid(monkeypatch, batch, draft):
         max_num_seqs=batch,
         compilation_config={"cudagraph_mode": "PIECEWISE"},
     )
+    args.update(copy.deepcopy(overrides))
     stage_init_utils._maybe_set_qwen3_dflash_capture_sizes(args)
-    sizes = args["compilation_config"]["cudagraph_capture_sizes"]
+    return args["compilation_config"]
+
+
+@pytest.mark.parametrize(("batch", "draft"), [(1, 1), (13, 2), (16, 7), (64, 1)])
+def test_qwen3_dflash_npu_capture_grid(monkeypatch, batch, draft):
+    sizes = _dflash_capture_config(monkeypatch, batch, draft)["cudagraph_capture_sizes"]
     assert sizes == sorted(set(sizes))
     assert sizes[0] == 1 and batch in sizes and sizes[-1] == batch * (draft + 1)
     assert len(sizes) <= 16
+
+
+def test_qwen3_dflash_npu_typed_capture_grid(monkeypatch):
+    config = VllmCompilationConfig(cudagraph_mode="PIECEWISE")
+    sizes = _dflash_capture_config(monkeypatch, compilation_config=config).cudagraph_capture_sizes
+    assert sizes == [1, 2, 4, 5, 8, 10, 16, 20, 32, 40, 60, 80, 120, 160]
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        {"npu": False},
+        {"model_arch": "Other"},
+        {"model_stage": "talker"},
+        {"speculative_config": None},
+        {"draft": 0},
+        {
+            "speculative_config": {
+                "method": "dflash",
+                "num_speculative_tokens": 4,
+                "num_speculative_tokens_per_batch_size": [(1, 32, 4)],
+            }
+        },
+        {"max_num_batched_tokens": 128},
+        {"tensor_parallel_size": 1},
+        {"batch": 64},
+        {"enforce_eager": True},
+        {"max_cudagraph_capture_size": 64},
+        {"compilation_config": {"cudagraph_mode": "FULL"}},
+        {"compilation_config": {"cudagraph_mode": "PIECEWISE", "cudagraph_capture_sizes": [8]}},
+        {"compilation_config": {"cudagraph_mode": "PIECEWISE", "decode_cudagraph_capture_request_sizes": [1]}},
+    ],
+)
+def test_qwen3_dflash_preserves_capture_config(monkeypatch, override):
+    expected = override.get("compilation_config", {"cudagraph_mode": "PIECEWISE"})
+    assert _dflash_capture_config(monkeypatch, **override) == expected
 
 
 def test_qwen3_omni_nvfp4_ci_config_preserves_auto_moe_backend(tmp_path):
