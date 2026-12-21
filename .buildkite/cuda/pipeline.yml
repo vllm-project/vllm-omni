@@ -1,9 +1,10 @@
-# Hook uploads this entry YAML; upload_pipeline.py --upload reads bootstrap-upload-steps.yml
-# and injects ``if`` by step ``key`` from skip-ci, or selects one job for a PR comment.
 steps:
-  - label: ":github: Resolve skip-ci & upload pipeline"
+  - label: "Upload LingBot #10782 recovery smoke on two H100s"
     key: upload-ci-pipeline
     commands:
-      - "python3 .buildkite/common/scripts/upload_pipeline.py --upload .buildkite/cuda/bootstrap-upload-steps.yml"
+      - >-
+        PYTHONPATH=.buildkite/common/scripts python3 -c 'from pathlib import Path;
+        from upload_pipeline import _render_comment_job, _upload_to_buildkite;
+        _upload_to_buildkite(_render_comment_job("nightly/lingbot-10782-recovery", Path(".buildkite/cuda/bootstrap-upload-steps.yml").resolve()))'
     agents:
       queue: "medium_cpu_queue_premerge"
