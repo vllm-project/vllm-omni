@@ -244,20 +244,24 @@ for model-specific validation and architecture details.
 ## MiniCPM-o CPU frame preprocessing
 
 For native MiniCPM-o duplex, Stage 0 can prepare incoming video frames on CPU
-threads before their scheduled model step. Set this independent option in the
-CUDA Stage 0 deployment settings:
+threads before their scheduled model step. Set this independent option on
+Stage 0 in your deployment overlay (merged onto the platform defaults under
+`platforms.cuda.stages`):
 
 ```yaml
-additional_config_defaults:
-  minicpmo_duplex_early_cpu_preprocessing: true
+stages:
+  - stage_id: 0
+    additional_config:
+      minicpmo_duplex_early_cpu_preprocessing: true
 ```
 
 The option defaults to `false` and accepts a boolean. It also works with the
 encoders inside the Thinker process. It changes CPU preparation timing, not
 encoder placement, model precision or the API protocol; turn mode is unchanged.
 Early preparation requires the in-process executor (`uni`, or a subclass of
-`UniProcExecutor`) and a CPU budget of at least four cores. Other executors
-such as `mp` log a warning once and keep the normal scheduled worker pool.
+`UniProcExecutor`) and a CPU budget of at least four cores. Unsupported
+executors such as `mp` and CPU budgets below four cores log a warning once and
+leave the hook unbound, keeping scheduled preparation.
 Unfinished, failed or mismatched work falls back to scheduled preparation.
 Existing deployment-specific prefetch behavior remains enabled.
 Measure first-audio latency, throughput, busyRTF and output quality for the
@@ -265,12 +269,14 @@ target workload before enabling it in production.
 
 ## MiniCPM-o local P/D rotation
 
-In native duplex, the Stage 0 CUDA deployment can additionally set:
+In native duplex, the Stage 0 deployment overlay can additionally set:
 
 ```yaml
-additional_config_defaults:
-  minicpmo_duplex_early_cpu_preprocessing: true
-  minicpmo_duplex_split_prefill_decode: true
+stages:
+  - stage_id: 0
+    additional_config:
+      minicpmo_duplex_early_cpu_preprocessing: true
+      minicpmo_duplex_split_prefill_decode: true
 ```
 
 The second option rotates prefill and decode batches inside the existing
@@ -284,5 +290,10 @@ If an ordinary `/v1/chat/completions` request is running or queued, the
 Thinker uses its normal scheduling policy for both chat and WebSocket
 requests. Rotation resumes when only native duplex requests remain.
 
-Validate correction quality as well as busyRTF, first-audio latency and
-throughput before recommending this experimental combination.
+Note that the default CUDA Stage 0 profile enables AR generation coalescing
+(`ar_default_generation_min_batch_size: 4`, `generation_max_wait_ms: 8`),
+which counts combined prefill and decode readiness before rotation splits the
+step into a single phase; under moderate concurrency this can increase stall
+time if the remaining phase drops below the target batch size. Validate
+correction quality as well as busyRTF, first-audio latency and throughput
+before recommending this experimental combination.

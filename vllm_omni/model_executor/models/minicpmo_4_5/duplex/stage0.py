@@ -372,6 +372,12 @@ class MiniCPMO45Stage0DuplexRuntime:
             total_workers = _vision_cpu_budget()
             self._vision_prefetch_workers = total_workers // 2 if total_workers >= 4 else 0
             self._vision_cpu_workers = total_workers - self._vision_prefetch_workers
+            if early_cpu_preprocessing and self._vision_prefetch_workers == 0:
+                logger.warning_once(
+                    "minicpmo_duplex_early_cpu_preprocessing requires a CPU budget of at least 4 cores "
+                    "(detected %d). Using scheduled CPU frame preparation instead.",
+                    total_workers,
+                )
         self._early_vision_slots = BoundedSemaphore(_MAX_EARLY_FRAME_BATCHES)
         self._early_vision_frames_lock = Lock()
         self._early_vision_frames: dict[

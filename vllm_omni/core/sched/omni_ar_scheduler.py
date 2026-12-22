@@ -1208,68 +1208,106 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         if self.pp_microbatch_cap is not None:
             budget = self.pp_microbatch_cap.apply(budget)
         budget = min(budget, config.max_num_batched_tokens - draft_slots)
-        remaining = request.num_tokens - request.num_computed_tokens
-        if not config.enable_chunked_prefill and remaining > budget:
+        if budget <= 0:
             return 0
+        computed = request.num_computed_tokens
+        remaining = request.num_tokens - computed
+        if remaining <= 0:
+            return 0
+        num_new_tokens = remaining
+        if (
+            self.num_spec_tokens > 0
+            and self.dynamic_sd_lookup is None
+            and self.num_sampled_tokens_per_step > 0
+            and num_new_tokens == 1
+            and computed > 0
+        ):
+            padded = 1 + self.num_spec_tokens
+            if computed + padded + self.num_sampled_tokens_per_step <= self.max_model_len:
+                if padded > budget:
+                    return 0
+                num_new_tokens = padded
         threshold = config.long_prefill_token_threshold
         if config.enable_chunked_prefill and threshold > 0:
             if self.adaptive_long_prefill_threshold:
                 threshold = max(threshold, config.max_num_batched_tokens // sum(self.get_request_counts()))
-            budget = min(budget, threshold)
-        return self._reserve_prefill_lookahead(request, request.num_computed_tokens, min(remaining, budget))
+            num_new_tokens = min(num_new_tokens, threshold)
+        if not config.enable_chunked_prefill and num_new_tokens > budget:
+            return 0
+        return self._reserve_prefill_lookahead(request, computed, min(num_new_tokens, budget))
 
     def _waiting_prefill_fits(self, request: Request) -> bool:
         """Probe local KV admission without allocating blocks or starting transfers."""
         if self.connector is not None:
             return True
 
+        chunk = self._first_prefill_chunk_size(request)
+        if chunk <= 0:
+            return False
+
         cache = self.kv_cache_manager
         computed = request.num_computed_tokens
-        if self.scheduler_reserve_full_isl:
-            main_tokens = slot_tokens = min(request.num_tokens, self.max_model_len)
-        else:
-            chunk = self._first_prefill_chunk_size(request)
-            if chunk <= 0:
-                return False
-            main_tokens = computed + chunk
-            slot_tokens = min(main_tokens + self.num_lookahead_tokens, self.max_model_len)
-
+        total_computed = min(computed, self.max_model_len)
+        prefill_end = max(request.num_prompt_tokens, request.num_tokens - 1)
+        main_tokens = computed + chunk
+        slot_tokens = min(main_tokens + self.num_lookahead_tokens, self.max_model_len)
         required = cache.coordinator.get_num_blocks_to_allocate(
             request_id=request.request_id,
             num_tokens=slot_tokens,
             new_computed_blocks=cache.empty_kv_cache_blocks.blocks,
             num_encoder_tokens=0,
-            total_computed_tokens=min(computed, self.max_model_len),
+            total_computed_tokens=total_computed,
             num_local_computed_tokens=computed,
             num_tokens_main_model=main_tokens,
-            apply_admission_cap=self.scheduler_reserve_full_isl,
-            prefill_end=max(request.num_prompt_tokens, request.num_tokens - 1),
+            apply_admission_cap=False,
+            prefill_end=prefill_end,
         )
-        return required + cache.watermark_blocks <= cache.block_pool.get_num_free_blocks()
+        if self.scheduler_reserve_full_isl:
+            full_tokens = min(request.num_tokens, self.max_model_len)
+            full_required = cache.coordinator.get_num_blocks_to_allocate(
+                request_id=request.request_id,
+                num_tokens=full_tokens,
+                new_computed_blocks=cache.empty_kv_cache_blocks.blocks,
+                num_encoder_tokens=0,
+                total_computed_tokens=total_computed,
+                num_local_computed_tokens=computed,
+                num_tokens_main_model=full_tokens,
+                apply_admission_cap=True,
+                prefill_end=prefill_end,
+            )
+            required = max(required, full_required)
+        watermark = cache.watermark_blocks if self.running else 0
+        return required + watermark <= cache.block_pool.get_num_free_blocks()
 
-    def _waiting_prefill_for_rotation(self) -> bool | None:
-        """Check admission, returning None when upstream must handle a grammar error."""
-        if self._pause_state == PauseState.PAUSED_ALL:
-            return False
+    def _waiting_prefill_for_rotation(self) -> tuple[bool | None, bool]:
+        """Check admission, flagging failed grammars and pending-grammar races.
+
+        Returns ``(ready, has_pending_grammar)`` where ``ready is None`` means
+        upstream must handle a failed grammar compilation while decode runs.
+        """
         queues = [self.kv_holding_waiting]
         if self._pause_state == PauseState.UNPAUSED:
             queues.extend((self.waiting, self.async_kv_waiting))
+        has_pending_grammar = False
         for queue in queues:
             for request in queue:
                 if request.status == RequestStatus.WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR:
                     structured = request.structured_output_request
                     grammar = structured.grammar if structured is not None else None
                     if grammar is None:
+                        has_pending_grammar = True
                         continue
                     if isinstance(grammar, Exception):
-                        return None
+                        return None, has_pending_grammar
                 elif request.status == RequestStatus.WAITING_FOR_REMOTE_KVS:
                     if request.request_id not in self.finished_recving_kv_req_ids:
                         continue
                 elif request.status not in (RequestStatus.WAITING, RequestStatus.PREEMPTED):
                     continue
-                return self._waiting_prefill_fits(request)
-        return False
+                if request.num_stale_output_tokens and not request.drop_stale_output:
+                    continue
+                return self._waiting_prefill_fits(request), has_pending_grammar
+        return False, has_pending_grammar
 
     def _select_prefill_decode_phase(self, throttle_prefills: bool) -> tuple[list[Request], bool]:
         """Return running requests to defer and whether upstream may admit prefills.
@@ -1278,10 +1316,12 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         persistent running request, an append extends the prompt boundary,
         even if only one prompt token remains. A pending output placeholder
         can make an async decode runnable before its sampled ID returns. A
-        decode step closes admission so a grammar finishing during booking
-        cannot introduce a prefill into that step. Admission is shared, so
+        decode step closes admission when holding back a ready prefill or when
+        a pending grammar could finish during booking. Admission is shared, so
         any running or queued chat request bypasses rotation for this step.
         """
+        if self._pause_state == PauseState.PAUSED_ALL:
+            return [], True
         prefill = []
         decode = []
         for request in self.running:
@@ -1299,18 +1339,28 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
                 prefill.append(request)
             else:
                 decode.append(request)
-        if not decode:
-            return [], True
         queues = (self.waiting, self.kv_holding_waiting, self.async_kv_waiting)
         if any(not self._uses_native_duplex_sampler(request) for queue in queues for request in queue):
             return [], True
+        if not decode:
+            if prefill or (
+                len(self.running) + self.num_waiting_for_streaming_input < self.max_num_active_reqs
+                and self._waiting_prefill_for_rotation()[0] is True
+            ):
+                self._decode_next = True
+            return [], True
         if not prefill:
             free_slot = len(self.running) + self.num_waiting_for_streaming_input < self.max_num_active_reqs
-            ready = free_slot and self._waiting_prefill_for_rotation()
+            if not free_slot:
+                self._decode_next = False
+                return [], True
+            ready, has_pending_grammar = self._waiting_prefill_for_rotation()
             if ready is None:
+                self._decode_next = False
                 return [], True
             if not ready:
-                return [], False
+                self._decode_next = False
+                return [], not has_pending_grammar
         prefill_throttled = throttle_prefills and not self.prefill_capacity_bound
         serve_decode = self._decode_next or prefill_throttled
         self._decode_next = not serve_decode

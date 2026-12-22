@@ -2730,9 +2730,10 @@ MiniCPM-o Stage 0 accepts the boolean additional-config option
 `minicpmo_duplex_early_cpu_preprocessing` (default `false`). In native duplex,
 the option enables the existing append-admission CPU frame prefetch hook and
 its CPU-budgeted worker pools even when the encoders remain in the Thinker.
-The engine binds the hook only for `UniProcExecutor` (including subclasses).
-On other executors, the option logs a warning once and leaves the scheduled
-CPU pool unchanged.
+The engine binds the hook only for `UniProcExecutor` (including subclasses)
+when the visible CPU budget is at least four cores. On unsupported executors
+or smaller CPU budgets, the option logs a warning once and falls back to
+scheduled CPU preparation.
 This does not move GPU encoder work to the CPU or change the unit payload,
 session ownership or language KV placement. Prepared frames remain keyed by
 session, epoch and append sequence. Pending or mismatched futures use the

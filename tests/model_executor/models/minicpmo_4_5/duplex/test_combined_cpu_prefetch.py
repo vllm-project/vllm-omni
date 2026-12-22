@@ -77,31 +77,50 @@ def test_combined_default_does_not_start_early_frame_work(mocker):
     runtime._prepare_vision_payload.assert_not_called()
 
 
-@pytest.mark.parametrize("backend", ["uni", "mp"])
-def test_combined_prefetch_requires_in_process_executor(monkeypatch, mocker, backend):
-    monkeypatch.setattr(stage0, "_vision_cpu_budget", lambda: 4)
+def _build_stage0_model(monkeypatch, mocker, *, backend="uni", budget=4, session_mode="duplex", enabled=True):
+    monkeypatch.setattr(stage0, "_vision_cpu_budget", lambda: budget)
     monkeypatch.setattr(minicpmo_4_5_omni, "init_vllm_registered_model", lambda **kwargs: _StageModel())
     monkeypatch.setattr(model_config, "patch_minicpmo_remote_config", lambda config: None)
     config = VllmConfig()
     config.parallel_config.distributed_executor_backend = backend
-    config.additional_config = {"minicpmo_duplex_early_cpu_preprocessing": True}
+    config.additional_config = {} if enabled is None else {"minicpmo_duplex_early_cpu_preprocessing": enabled}
     config.cache_config.enable_prefix_caching = False
     config.model_config = mocker.Mock(
         spec=ModelConfig,
         model=None,
         model_stage="llm",
-        session_mode="duplex",
+        session_mode=session_mode,
         max_model_len=8192,
         hf_config=None,
         multimodal_config=None,
     )
-    model = MiniCPMO45OmniForConditionalGeneration(vllm_config=config)
+    return MiniCPMO45OmniForConditionalGeneration(vllm_config=config)
+
+
+@pytest.mark.parametrize(
+    "backend,budget,expected_bound,expected_workers",
+    [
+        pytest.param("uni", 4, True, (2, 2), id="uni-budget-4"),
+        pytest.param("uni", 3, False, (0, 3), id="uni-budget-3"),
+        pytest.param("mp", 4, False, (0, None), id="mp-budget-4"),
+    ],
+)
+def test_combined_prefetch_requires_in_process_executor(
+    monkeypatch, mocker, backend, budget, expected_bound, expected_workers
+):
+    model = _build_stage0_model(monkeypatch, mocker, backend=backend, budget=budget)
     helper = model._duplex_data_plane_helper()
     assert model._duplex_data_plane_helper() is helper
     assert not getattr(model.thinker, "uses_encoder_worker", False)
-    if backend == "uni":
+    if expected_bound:
         assert model.early_input_prefetch == helper.prefetch_vision_cpu
-        assert (helper._vision_prefetch_workers, helper._vision_cpu_workers) == (2, 2)
     else:
         assert not hasattr(model, "early_input_prefetch")
-        assert (helper._vision_prefetch_workers, helper._vision_cpu_workers) == (0, None)
+    assert (helper._vision_prefetch_workers, helper._vision_cpu_workers) == expected_workers
+
+
+def test_combined_prefetch_rejects_non_boolean_and_skips_turn_mode(monkeypatch, mocker):
+    with pytest.raises(ValueError, match="minicpmo_duplex_early_cpu_preprocessing must be a boolean"):
+        _build_stage0_model(monkeypatch, mocker, enabled="false")
+    turn_model = _build_stage0_model(monkeypatch, mocker, session_mode="turn", enabled=True)
+    assert not hasattr(turn_model, "early_input_prefetch")

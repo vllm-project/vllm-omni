@@ -150,16 +150,22 @@ Because admission is shared, an ordinary chat request in the running list
 or any of the three waiting queues bypasses rotation for the entire step.
 The next native-only step retains the previous phase preference.
 Admission and preemption replay count as prefill, including a one-token
-append. A decode-only step closes new admission so a grammar becoming ready
-during booking cannot introduce a prefill. A pending grammar cannot claim
-a prefill turn. If compilation fails, upstream can record the error while
-decode continues. Pause state, upstream prefill
-throttling, context space for the sampled token and the output limit across
-all in-flight steps still constrain scheduling. Before holding a ready decode,
-the scheduler checks local KV capacity including the watermark for the full
-input or, when full-input reservation is off, the first prefill chunk.
-Deferred requests retain queue and KV ownership. The scheduler restores
-their eligibility and admission limits in `finally`.
+append. A preempted request with undrained deliverable stale output cannot
+claim a prefill turn until its in-flight output drains. A decode step closes
+new admission when holding back a ready prefill or when a pending grammar
+future could resolve during booking, while leaving admission open on empty or
+non-grammar decode-only steps so upstream refreshes `prefill_capacity_bound`.
+A pending grammar cannot claim a prefill turn. If compilation fails, upstream
+can record the error while decode continues. Single-phase steps update the
+next-phase preference so newly arriving work is not delayed by a redundant
+same-phase turn. Pause state, upstream prefill throttling, context space for
+the sampled token and the output limit across all in-flight steps still
+constrain scheduling. Before holding a ready decode, the scheduler checks
+local KV capacity including the watermark for the first prefill chunk (plus
+speculative padding/lookahead) and, when full-input reservation is enabled,
+the full input. AR generation coalescing runs ahead of rotation on combined
+prefill/decode readiness. Deferred requests retain queue and KV ownership.
+The scheduler restores their eligibility and admission limits in `finally`.
 See [the duplex design](../fullduplex.md#local-pd-phase-rotation) and the
 regressions in `tests/core/sched/test_ar_generation_coalescing.py`.
 

@@ -816,9 +816,9 @@ def test_split_prefill_decode_separates_newly_ready_grammar_from_decode(monkeypa
     assert s.schedule().num_scheduled_tokens == {decode.request_id: 1}
     assert prompt.status == RequestStatus.WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR
     grammar.set_result(mocker.Mock(spec=StructuredOutputGrammar))
-    assert s.schedule().num_scheduled_tokens == {decode.request_id: 1}
     assert s.schedule().num_scheduled_tokens == {prompt.request_id: 1}
     assert prompt.status == RequestStatus.WAITING
+    assert s.schedule().num_scheduled_tokens == {decode.request_id: 1}
 
 
 def test_split_prefill_decode_leaves_failed_grammar_to_upstream():
@@ -905,7 +905,7 @@ def test_split_prefill_decode_skips_exhausted_async_decode(prompt_len, max_token
     for _ in range(in_flight):
         assert "decode" in s.schedule().num_scheduled_tokens
     assert decode.num_output_placeholder_steps == in_flight
-    assert s._decode_next
+    s._decode_next = True
     prompt = _request("prompt", 8, 2)
     prompt.resumable = True
     s.add_request(prompt)
@@ -944,3 +944,155 @@ def test_split_prefill_decode_waits_for_kv_capacity(reserve_full, watermark, req
     pool.free_blocks(held)
     assert pool.get_num_free_blocks() == required + watermark
     assert s.schedule().num_scheduled_tokens == {"prompt": 8}
+
+
+def test_split_prefill_decode_skips_preempted_stale_output():
+    s = _real_scheduler(mode="allow", num_blocks=8, max_model_len=64, async_scheduling=True)
+    s._split_prefill_decode = True
+    decode = _request("decode", 8, 8)
+    stale = _request("stale", 8, 8)
+    decode.resumable = stale.resumable = True
+    s.add_request(decode)
+    s.update_from_output(s.schedule(), _output(decode))
+    stale.status = RequestStatus.PREEMPTED
+    stale.drop_stale_output = False
+    stale.num_stale_output_tokens = 1
+    s.requests[stale.request_id] = stale
+    s.waiting.add_request(stale)
+    s._decode_next = False
+
+    # Stale-output preempted request cannot resume yet; decode must run instead of an empty step.
+    step = s.schedule()
+    assert step.num_scheduled_tokens == {"decode": 1}
+    s.update_from_output(step, _output(decode))
+
+    # A ready waiting request behind the stale-output head still claims the prefill turn.
+    ready = _request("ready", 8, 2)
+    ready.resumable = True
+    s.add_request(ready)
+    assert s.schedule().num_scheduled_tokens == {"ready": 8}
+
+
+def test_split_prefill_decode_clears_stale_prefill_capacity_bound():
+    s = _rotation_scheduler()
+    decode = _request("decode", 8, 4)
+    decode.resumable = True
+    s.add_request(decode)
+    s.update_from_output(s.schedule(), _output(decode))
+    s.prefill_capacity_bound = True
+    s._decode_next = True
+
+    step = s.schedule()
+    assert step.num_scheduled_tokens == {"decode": 1}
+    assert s.prefill_capacity_bound is False
+    assert s._decode_next is False
+    s.update_from_output(step, _output(decode))
+
+    prompt = _request("prompt", 8, 2)
+    prompt.resumable = True
+    s.add_request(prompt)
+    # With prefill_capacity_bound cleared, throttle_prefills is honored again.
+    deferred, admit_prefills = s._select_prefill_decode_phase(throttle_prefills=True)
+    assert deferred == []
+    assert admit_prefills is False
+
+
+def test_split_prefill_decode_updates_phase_after_single_phase_steps():
+    s = _rotation_scheduler()
+    first = _request("first", 8, 6)
+    first.resumable = True
+    s._decode_next = False
+    s.add_request(first)
+    # Prefill-only step sets _decode_next=True so decode runs next when work arrives.
+    s.update_from_output(s.schedule(), _output(first))
+    assert s._decode_next is True
+
+    # Decode-only step sets _decode_next=False so a newly arriving prefill runs immediately next.
+    s.update_from_output(s.schedule(), _output(first))
+    assert s._decode_next is False
+
+    second = _request("second", 8, 2)
+    second.resumable = True
+    s.add_request(second)
+    assert s.schedule().num_scheduled_tokens == {"second": 8}
+
+
+def test_split_prefill_decode_full_isl_respects_non_chunked_budget_and_lookahead():
+    # Non-chunked prompt exceeding max_num_batched_tokens must not hold decode even with reserve_full_isl=True.
+    s = _real_scheduler(mode="allow", num_blocks=8, max_num_batched_tokens=8)
+    s._split_prefill_decode = True
+    s.scheduler_reserve_full_isl = True
+    s.scheduler_config.enable_chunked_prefill = False
+    decode = _request("decode", 4, 4)
+    decode.resumable = True
+    s.add_request(decode)
+    s.update_from_output(s.schedule(), _output(decode))
+    too_long = _request("too_long", 12, 2)
+    too_long.resumable = True
+    s.add_request(too_long)
+    s._decode_next = False
+    assert s.schedule().num_scheduled_tokens == {"decode": 1}
+
+    # With reserve_full_isl=True and num_lookahead_tokens crossing a block boundary, check both bounds.
+    s2 = _real_scheduler(mode="allow", num_blocks=5, max_num_batched_tokens=32)
+    s2._split_prefill_decode = True
+    s2.scheduler_reserve_full_isl = True
+    s2.num_lookahead_tokens = 4
+    s2.kv_cache_manager.watermark_blocks = 1
+    d2 = _request("d2", 8, 4)
+    d2.resumable = True
+    s2.add_request(d2)
+    s2.update_from_output(s2.schedule(), _output(d2))
+    # 16-token prompt needs 1 block for full ISL, but 16 + 4 lookahead needs 2 blocks (+1 watermark = 3).
+    p2 = _request("p2", 16, 2)
+    p2.resumable = True
+    s2.add_request(p2)
+    s2._decode_next = False
+    pool = s2.kv_cache_manager.block_pool
+    held = pool.get_new_blocks(1)
+    assert pool.get_num_free_blocks() == 2
+    step = s2.schedule()
+    assert step.num_scheduled_tokens == {"d2": 1}
+    s2.update_from_output(step, _output(d2))
+
+    pool.free_blocks(held)
+    assert pool.get_num_free_blocks() == 3
+    assert s2.schedule().num_scheduled_tokens == {"p2": 16}
+
+
+def test_split_prefill_decode_accounts_for_pad_spec_decode_on_one_token_resume():
+    s = _real_scheduler(mode="allow", num_blocks=5, max_num_batched_tokens=32)
+    s._split_prefill_decode = True
+    s.num_spec_tokens = 7
+    s.dynamic_sd_lookup = None
+    s.kv_cache_manager.watermark_blocks = 1
+    decode = _request("decode", 8, 4)
+    resumed = _request("resumed", 15, 4)
+    decode.resumable = resumed.resumable = True
+    s.add_request(decode)
+    s.update_from_output(s.schedule(), _output(decode))
+    s.add_request(resumed)
+    s._decode_next = False
+    s.update_from_output(s.schedule(), _output(resumed))
+    # Simulate resumed sitting in waiting with 15 computed tokens and a 1-token append (total 16).
+    s.running.remove(resumed)
+    resumed.status = RequestStatus.WAITING
+    resumed.num_computed_tokens = 15
+    resumed._all_token_ids = list(resumed.prompt_token_ids) + [1]
+    resumed.prompt_token_ids = list(resumed._all_token_ids)
+    resumed.num_prompt_tokens = 16
+    s.waiting.add_request(resumed)
+    s._decode_next = False
+
+    # Pool has 5 blocks total: 1 null, 1 decode, 1 resumed, 1 held => 1 free block (== watermark).
+    # Unpadded 1-token chunk fits in block 0 (0 new blocks), but pad_spec_decode expands to 1+7=8 tokens (1 new block).
+    pool = s.kv_cache_manager.block_pool
+    held = pool.get_new_blocks(1)
+    assert pool.get_num_free_blocks() == 1
+    step = s.schedule()
+    assert step.num_scheduled_tokens == {"decode": 1}
+    s.update_from_output(step, _output(decode))
+
+    pool.free_blocks(held)
+    assert pool.get_num_free_blocks() == 2
+    assert s.schedule().num_scheduled_tokens == {"resumed": 8}
