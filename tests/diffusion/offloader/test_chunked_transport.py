@@ -16,9 +16,10 @@ from vllm_omni.diffusion.offloader.tensor_utils import (
     restore_tensor_storage,
 )
 
-pytestmark = [pytest.mark.diffusion, pytest.mark.cpu, pytest.mark.core_model]
+pytestmark = [pytest.mark.diffusion, pytest.mark.core_model]
 
 
+@pytest.mark.cpu
 @pytest.mark.parametrize("world_size", [2, 4])
 @pytest.mark.parametrize("chunk_bytes", [32, 64])
 @pytest.mark.parametrize("layout", list(WeightLayout))
@@ -93,6 +94,7 @@ def test_chunk_roundtrip_preserves_scalars_strides_and_padding(mocker, world_siz
         torch.testing.assert_close(actual.float(), expected.float(), rtol=0, atol=0)
 
 
+@pytest.mark.cpu
 def test_chunk_manifest_uses_physical_storage_helpers():
     backing = torch.arange(12, dtype=torch.float32)
     sliced = backing[1:10:2]
@@ -123,6 +125,7 @@ def test_chunk_manifest_uses_physical_storage_helpers():
     )
 
 
+@pytest.mark.cpu
 def test_physical_storage_helpers_handle_broadcast_stride_zero():
     base = torch.arange(8, dtype=torch.bfloat16)
     expanded = base.unsqueeze(0).expand(4, 8)
@@ -140,7 +143,6 @@ def test_physical_storage_helpers_handle_broadcast_stride_zero():
     assert target.data_ptr() != expanded.data_ptr()
     assert torch.equal(target, expanded)
 
-    # Scalar expanded across all dimensions: stride == (0, 0)
     scalar_expanded = torch.tensor(3.5, dtype=torch.float32).expand(3, 4)
     flat_scalar = flatten_physical_storage(scalar_expanded)
     assert flat_scalar.numel() == 1
@@ -150,7 +152,6 @@ def test_physical_storage_helpers_handle_broadcast_stride_zero():
     assert target_scalar.stride() == (0, 0)
     assert torch.equal(target_scalar, scalar_expanded)
 
-    # Middle-dimension broadcast: shape == (2, 3, 4), stride == (4, 0, 1)
     mid_expanded = torch.arange(8, dtype=torch.float32).reshape(2, 1, 4).expand(2, 3, 4)
     assert mid_expanded.stride() == (4, 0, 1)
     flat_mid = flatten_physical_storage(mid_expanded)
@@ -162,7 +163,6 @@ def test_physical_storage_helpers_handle_broadcast_stride_zero():
     assert target_mid.data_ptr() != mid_expanded.data_ptr()
     assert torch.equal(target_mid, mid_expanded)
 
-    # Empty expanded tensor and non-broadcast strided slice keep working
     empty_expanded = torch.empty((1, 0), dtype=torch.float32).expand(4, 0)
     assert flatten_physical_storage(empty_expanded).numel() == 0
     target_empty = torch.empty(0, dtype=torch.float32)
@@ -179,6 +179,7 @@ def test_physical_storage_helpers_handle_broadcast_stride_zero():
     assert torch.equal(target_slice, strided_slice)
 
 
+@pytest.mark.cpu
 def test_mmap_pack_and_copy_handle_broadcast_stride_zero():
     expanded = torch.arange(8, dtype=torch.bfloat16).unsqueeze(0).expand(4, 8)
     scalar_expanded = torch.tensor(3.5, dtype=torch.float32).expand(3, 4)
@@ -242,12 +243,12 @@ def test_mmap_copy_pinned_stride_zero_sources_non_blocking():
         None,
         None,
     )
-    device_buffers = {
-        dtype: torch.zeros(sum(meta["numel"] for meta in metas), dtype=dtype, device=device)
-        for dtype, metas in metadata.items()
-    }
     copy_stream = device_mod.Stream(device=device)
     with device_mod.stream(copy_stream):
+        device_buffers = {
+            dtype: torch.zeros(sum(meta["numel"] for meta in metas), dtype=dtype, device=device)
+            for dtype, metas in metadata.items()
+        }
         dist_backend.DistributedLayerwiseOffloadHook._copy_mmap_sources_to_device(
             cpu_sources, metadata, device_buffers, non_blocking=True
         )
@@ -265,6 +266,7 @@ def test_mmap_copy_pinned_stride_zero_sources_non_blocking():
         assert torch.equal(reconstructed.cpu(), expected)
 
 
+@pytest.mark.cpu
 @pytest.mark.parametrize("kind", ["parameter", "buffer"])
 @pytest.mark.parametrize("change", ["dtype", "shape", "stride"])
 def test_chunked_hook_validates_transformed_metadata(monkeypatch, kind, change):
