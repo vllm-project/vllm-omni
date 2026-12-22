@@ -993,8 +993,8 @@ class FlashAttentionImpl(AttentionImpl[AttentionMetadata]):
             raise ValueError(f"ROCm FLASH_ATTN supports only 'fp8' attention precision, got {method!r}")
         if self._kernel_variant != "aiter":
             raise RuntimeError("ROCm FP8 attention requires AITER FlashAttention")
-        if self.causal:
-            raise NotImplementedError("ROCm FP8 attention does not support causal attention")
+        if self.causal and query.ndim == key.ndim == 4 and query.shape[1] > key.shape[1]:
+            raise NotImplementedError("ROCm causal FP8 attention requires query length <= key length")
         if self.fa_deterministic:
             raise NotImplementedError("ROCm FP8 attention does not support fa_deterministic")
         if self.qkv_layout is not None and self.qkv_layout.upper() not in ("BSHD", "BSND"):

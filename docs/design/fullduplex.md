@@ -2857,3 +2857,42 @@ change. These tests verify model input only. The online tests separately check
 what the model says. Use isolated servers and capture window replay or summary
 commit logs alongside transcripts. Elapsed streaming time alone cannot prove
 that compression ran.
+
+## Independent early CPU frame preparation
+
+MiniCPM-o Stage 0 accepts the boolean additional-config option
+`minicpmo_duplex_early_cpu_preprocessing` (default `false`). In native duplex,
+the option enables the existing append-admission CPU frame prefetch hook and
+its CPU-budgeted worker pools even when the encoders remain in the Thinker.
+The engine binds the hook only for `UniProcExecutor` (including subclasses)
+when the visible CPU budget is at least four cores. On unsupported executors
+or smaller CPU budgets, the option logs a warning once and falls back to
+scheduled CPU preparation.
+This does not move GPU encoder work to the CPU or change the unit payload,
+session ownership or language KV placement. Prepared frames remain keyed by
+session, epoch and append sequence. Pending or mismatched futures use the
+existing scheduled fallback, and the pending-work bound remains unchanged.
+Existing platform-specific prefetch activation remains available without the
+option. Enabling the option in turn mode or on non-Thinker stages logs a
+warning once and leaves the duplex hook unbound.
+
+## Local P/D phase rotation
+
+The boolean Stage 0 additional-config option
+`minicpmo_duplex_split_prefill_decode` defaults to `false`. It applies only
+to the MiniCPM-o 4.5 native-duplex Thinker (enabling it on turn mode, Talker
+or other models logs a warning once and keeps normal scheduling). When
+enabled, ready prefill and decode requests run in separate local scheduler
+steps while all running and queued requests use native duplex. An ordinary
+chat request in either group, or an active seeded-isolation step, suspends
+rotation for the step. Model weights, language KV and the audio/vision
+encoders remain in the same Thinker worker.
+CPU frame preprocessing and local P/D rotation are independent options.
+
+The scheduler alternates runnable prefill and decode work when both exist;
+otherwise it serves the available phase. It respects upstream prefill
+throttling, pause state, KV admission capacity and asynchronous output
+placeholders. Temporary holds are restored after scheduling, including on
+failure. This introduces no separate encoder worker, KV transfer or encoder
+staging policy. Validate BusyRTF, client latency, throughput and correction
+quality together; a lower recorded BusyRTF alone is not a serving speedup.

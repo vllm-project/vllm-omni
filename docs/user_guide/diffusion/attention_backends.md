@@ -206,7 +206,7 @@ Backend support for `fp8`:
 | Backend | Platform | Notes |
 | --- | --- | --- |
 | `FLASH_ATTN` | CUDA (SM90 Hopper) | FA3 FP8 |
-| `FLASH_ATTN` | ROCm (gfx942 and gfx950) | AITER per-tensor FP8 for noncausal dense attention at head dimension 128 |
+| `FLASH_ATTN` | ROCm (gfx942 and gfx950) | AITER per-tensor FP8 for dense attention at head dimension 128 |
 | `FLASH_ATTN` | Ascend NPU | MindIE-SD `quant_attention` with Hadamard Q/K rotation; also `mxfp8`, `mxfp4` |
 | `RAINFUSION_ATTN` | Ascend NPU | Block-sparse fp8/mxfp4 |
 
@@ -225,7 +225,7 @@ On ROCm, set `VLLM_ROCM_USE_AITER=1` and explicitly select `FLASH_ATTN` and
 `flash_attn_fp8_pertensor_func`, `rotate_activation_hd128`, and `quantize_fp8`.
 Q/K/V must have matching BF16 or FP16 dtypes, with one, two, or four query heads
 per KV head. Q and K are rotated before quantization. The output keeps the
-input dtype. Causal attention is not supported.
+input dtype. Causal attention is bottom-right aligned and requires at least as many keys as queries.
 Masks, packed sequences, piecewise spans, paged KV and deterministic mode
 are not supported. Leave the precision unset to keep native attention.
 

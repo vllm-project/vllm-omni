@@ -89,11 +89,11 @@ def test_hip_fp8_requires_aiter(monkeypatch):
         impl.forward_hip(q, q, q, _fp8())
 
 
-def test_hip_fp8_rejects_causal(impl):
+def test_hip_fp8_rejects_empty_causal_prefix(impl):
     impl.causal = True
-    q = torch.ones(1, 1, 4, 128, dtype=torch.bfloat16)
-    with pytest.raises(NotImplementedError, match="causal"):
-        impl.forward_hip(q, q, q, _fp8())
+    q = torch.ones(1, 2, 4, 128, dtype=torch.bfloat16)
+    with pytest.raises(NotImplementedError, match="query length"):
+        impl.forward_hip(q, q[:, :1], q[:, :1], _fp8())
 
 
 @pytest.mark.parametrize(
