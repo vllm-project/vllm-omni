@@ -865,3 +865,42 @@ async def test_unrelated_error_does_not_clear_pending_response_create():
         assert creates[1]["event_id"] != first_id
         assert runner.pending_continuations == set()
         sock.feed(SESSION_CLOSED)
+
+
+@pytest.mark.asyncio
+async def test_correlated_error_retries_when_previous_task_done_before_forget():
+    sock = FakeSocket()
+    sock.feed(session_with("client_response_create"))
+    client, _ = make_client(sock)
+
+    async def lookup(args):
+        return str(args["city"])
+
+    async with client:
+        runner = DuplexToolRunner(client, {"get_weather": lookup})
+        runner.handle_event(wrap_event(call_event("a", arguments='{"city":"Paris"}')))
+        done_task = runner._tasks["a"]
+        await asyncio.wait_for(done_task, timeout=1.0)
+        # Simulate the event-loop tick where the task is done() before its
+        # done_callback (_forget) has removed it from _tasks.
+        runner._tasks["a"] = done_task
+        first_id = sent(sock, "response.create")[0]["event_id"]
+
+        runner.handle_event(
+            wrap_event(
+                {
+                    "type": "error",
+                    "error": {
+                        "event_id": first_id,
+                        "code": "response_already_active",
+                        "message": "Active response in progress",
+                    },
+                }
+            )
+        )
+        await settle()
+        creates = sent(sock, "response.create")
+        assert len(creates) == 2
+        assert creates[1]["event_id"] != first_id
+        assert runner.pending_continuations == set()
+        sock.feed(SESSION_CLOSED)

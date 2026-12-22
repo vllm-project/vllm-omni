@@ -151,10 +151,12 @@ class DuplexToolRunner:
                 # then removes it.
                 self._settled.add(call_id)
                 task.cancel()
-        if retry_call_id is not None and retry_call_id not in self._tasks:
-            task = asyncio.create_task(self._continue(retry_call_id))
-            self._tasks[retry_call_id] = task
-            task.add_done_callback(lambda done, cid=retry_call_id: self._forget(cid, done))
+        if retry_call_id is not None:
+            existing = self._tasks.get(retry_call_id)
+            if existing is None or existing.done():
+                task = asyncio.create_task(self._continue(retry_call_id))
+                self._tasks[retry_call_id] = task
+                task.add_done_callback(lambda done, cid=retry_call_id: self._forget(cid, done))
 
     def _start(self, item: Mapping[str, object]) -> None:
         call_id = item.get("call_id")
