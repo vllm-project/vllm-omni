@@ -109,15 +109,16 @@ def encode_image_with_compression(
     image: PIL.Image.Image, format: str = "png", output_compression: int = 100
 ) -> bytes | memoryview:
     """Encode a PIL image in the requested format with compression from 0 to 100."""
-    image = prepare_image_for_output_format(image, format)
-    pil_format = "jpeg" if format == "jpg" else format
+    fmt = format.lower()
+    image = prepare_image_for_output_format(image, fmt)
+    pil_format = "jpeg" if fmt == "jpg" else fmt
     save_kwargs = {}
-    if format in ("jpg", "jpeg", "webp"):
+    if fmt in ("jpg", "jpeg", "webp"):
         save_kwargs["quality"] = output_compression
-    elif format == "png":
+    elif fmt == "png":
         save_kwargs["compress_level"] = _png_compress_level(output_compression)
 
-    if save_kwargs.get("compress_level") == 0 and image.mode in _UNCOMPRESSED_PNG_MODES:
+    if save_kwargs.get("compress_level") == 0 and image.mode in _UNCOMPRESSED_PNG_MODES and not image.info:
         # Level 0 stores the image uncompressed; PIL still runs per-row
         # adaptive filtering, which cannot shrink stored data.
         return encode_png_uncompressed(image)
