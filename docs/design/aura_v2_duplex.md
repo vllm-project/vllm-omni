@@ -46,8 +46,8 @@ It does not claim:
 - server-side VAD (the client commits).
 
 Stage1 prefix caching is on. The thinker sets `uses_native_kv_cache_only`,
-and the deploy profiles set `mamba_cache_mode: align`, so a hit restores both
-the attention KV and the GDN state through vLLM's own cache. The omni
+so a prefix hit restores both the attention KV and the GDN state through
+vLLM's own cache. The omni
 single-group output cache stays off: hybrid attention has more than one KV
 group, and Stage1 only needs the text.
 
@@ -70,6 +70,15 @@ false`; whether V2 still needs that setting is not measured. Stage1 keeps the
 temperature from the deploy profile (the shipped profile uses 0.2). The plugin
 forces ``min_tokens`` to 0 and the penalty fields to their no-penalty values so
 a penalty cannot push the control token; it does not override temperature.
+
+### Optional DFlash verification
+
+The experimental `aura_omni_v2_2gpu_dflash.yaml` profile inherits the
+two-GPU deployment and enables DFlash only on Stage1. The draft model
+proposes up to three tokens per step. The AURA thinker verifies them using
+the existing control-token processor. Stage0, Talker and Code2Wav retain
+their baseline configuration. See the [two-GPU recipe](https://github.com/vllm-project/vllm-omni/blob/main/recipes/AURA/AURA_v2-H200.md)
+for the checkpoint and launch options.
 
 ## Control-token families
 
@@ -143,7 +152,9 @@ process. Each finished turn commits the assistant text (silent turns commit
 `<|silent|>`); a user turn that carried frames keeps them and renders one video
 placeholder. Tool results are appended as `<tool_response>` user turns before
 the follow-up. When the history passes 45 video turns, the oldest 30 are
-dropped, matching the reference gateway's trim.
+dropped, matching the reference gateway's trim. Each deploy profile sets
+Stage1 `limit_mm_per_prompt.video` to 45 to admit the entire retained
+history, including the current clip.
 
 ## Startup warmup
 

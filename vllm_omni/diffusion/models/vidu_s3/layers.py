@@ -13,7 +13,8 @@ import torch
 from torch import Tensor, nn
 from torch.nn import functional as F
 
-from .utils import ascend_fast_mode
+from .kernels.gemm import expand_w4a8_weight, int8_weight_linear, w4a8_linear
+from .utils import ascend_fast_mode, is_gpu_tensor
 
 if TYPE_CHECKING:
     from .kernels.moe_gemm import ExpertRouting
@@ -147,7 +148,30 @@ class GatedMLP(nn.Module):
             from vllm_omni.platforms.npu.models.vidu_s3 import fused_swiglu
 
             hidden = fused_swiglu(projected).to(x.dtype)
-        elif projected.is_cuda:
+        elif (
+            isinstance(self.linear_fc2, Int8Linear)
+            and self.linear_fc2.bias is None
+            and self.linear_fc2._native_weight_scale is None
+            and self.linear_fc2._fp8_weight_t is None
+            and is_gpu_tensor(projected)
+        ):
+            from .kernels.gemm import swiglu_int8_linear
+
+            result = swiglu_int8_linear(
+                projected,
+                self.linear_fc2.weight,
+                self.linear_fc2.weight_scale,
+                output_dtype=x.dtype,
+                cast_intermediate=True,
+                use_sm90=self.linear_fc2._use_sm90_int8,
+                autotune=self.linear_fc2.autotune_int8,
+            )
+            if self.tp_group is not None:
+                import torch.distributed as dist
+
+                dist.all_reduce(result, group=self.tp_group)
+            return result
+        elif is_gpu_tensor(projected):
             from .kernels.fused import swiglu
 
             hidden = swiglu(projected)
@@ -219,6 +243,7 @@ class Int8Linear(nn.Module):
         self.register_buffer("_fp8_weight_t", None, persistent=False)
         self.register_buffer("_fp8_weight_scale_t", None, persistent=False)
         self._use_sm90_int8 = False
+        self.autotune_int8 = False
 
     def enable_sm90_int8(self) -> None:
         """Enable the preloaded SM90 TMA+WGMMA INT8 GEMM path for this layer."""
@@ -268,7 +293,7 @@ class Int8Linear(nn.Module):
             out = native_int8_linear(x, self.weight.T, self._native_weight_scale, self.group_size)
         else:
             weight = self.weight if self._native_weight_scale is None else self.weight.contiguous()
-            out = int8_linear(x, weight, self.weight_scale, use_sm90=self._use_sm90_int8)
+            out = int8_linear(x, weight, self.weight_scale, use_sm90=self._use_sm90_int8, autotune=self.autotune_int8)
         return out if self.bias is None else out + self.bias
 
 
@@ -298,12 +323,17 @@ class W4A8Linear(nn.Module):
         self.register_buffer("inv_smooth", torch.empty(padded, dtype=torch.float32))
         self.bias = nn.Parameter(torch.empty(out_features, dtype=dtype)) if bias else None
 
-    def forward(self, x: Tensor) -> Tensor:
-        from .kernels.gemm import w4a8_linear
+    def use_int8_weight(self) -> None:
+        """Hold the weight expanded to INT8 for a cuBLAS product: same bits, twice the bytes."""
+        self.weight = expand_w4a8_weight(self.weight, self.group_scale)
+        self.group_scale = None
 
+    def forward(self, x: Tensor) -> Tensor:
         if x.shape[-1] != self.in_features:
             raise ValueError(f"Expected {self.in_features} input channels, got {x.shape[-1]}")
-        if self.weight.dtype == torch.int32:
+        if self.weight.dtype == torch.int8:
+            out = int8_weight_linear(x, self.weight, self.channel_scale, self.inv_smooth)
+        elif self.weight.dtype == torch.int32:
             from vllm_omni.platforms.npu.models.vidu_s3 import native_g16_linear
 
             out_channels = self.group_scale.shape[-2]
@@ -315,6 +345,16 @@ class W4A8Linear(nn.Module):
             ).reshape(*x.shape[:-1], out_channels)
         else:
             out = w4a8_linear(x, self.weight, self.group_scale, self.channel_scale, self.inv_smooth)
+        return out if self.bias is None else out + self.bias
+
+    def forward_gelu(self, x: Tensor) -> Tensor:
+        """Apply GELU then W4A8 linear, fusing activation+quantization on GPU."""
+        if x.shape[-1] != self.in_features:
+            raise ValueError(f"Expected {self.in_features} input channels, got {x.shape[-1]}")
+        # A 16K-wide reduction with GELU was slower than separate kernels on A100.
+        if self.weight.dtype != torch.uint8 or not x.is_cuda or self.in_features > 8192:
+            return self.forward(F.gelu(x))
+        out = w4a8_linear(x, self.weight, self.group_scale, self.channel_scale, self.inv_smooth, apply_gelu=True)
         return out if self.bias is None else out + self.bias
 
 
@@ -335,11 +375,36 @@ class GroupedW4A8Linear(nn.Module):
         self.register_buffer("channel_scale", torch.empty(num_experts, out_features, dtype=torch.float32))
         self.register_buffer("inv_smooth", torch.empty(num_experts, padded, dtype=torch.float32))
 
+    def use_int8_weight(self, experts_per_slice: int = 16) -> None:
+        """Hold the expert weights expanded to INT8: same bits, about twice the bytes, no decoding per product.
+
+        The expansion goes through INT32 temporaries, so it runs a few experts
+        at a time to keep the transient memory small.
+        """
+        experts, out_features, half = self.weight.shape
+        expanded = torch.empty((experts, out_features, 2 * half), device=self.weight.device, dtype=torch.int8)
+        for start in range(0, experts, experts_per_slice):
+            stop = min(start + experts_per_slice, experts)
+            weight = self.weight[start:stop].reshape(-1, half)
+            group_scale = self.group_scale[start:stop].reshape(weight.shape[0], -1)
+            expanded[start:stop] = expand_w4a8_weight(weight, group_scale).view(stop - start, out_features, -1)
+        self.weight = expanded
+        self.group_scale = None
+
     def forward(self, x: Tensor, routing: ExpertRouting, *, gather: bool = False) -> Tensor:
-        from .kernels.moe_gemm import grouped_w4a8_linear
+        from .kernels.moe_gemm import grouped_int8_weight_linear, grouped_w4a8_linear
 
         if x.shape[-1] != self.in_features:
             raise ValueError(f"Expected {self.in_features} input channels, got {x.shape[-1]}")
+        if self.weight.dtype == torch.int8:
+            return grouped_int8_weight_linear(
+                x,
+                self.weight,
+                self.channel_scale,
+                self.inv_smooth,
+                routing,
+                gather=gather,
+            )
         if self.weight.dtype == torch.int32:
             from vllm_omni.platforms.npu.models.vidu_s3 import native_g16_moe
 

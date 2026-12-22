@@ -29,6 +29,7 @@ class CPUAttention(nn.Module):
     def __init__(self, **kwargs):
         super().__init__()
         self.attn_backend = SimpleNamespace(
+            get_name=lambda: "FLASH_ATTN",
             supports_packed_mask_free=lambda: False,
             supports_prefix_kv_slicing=False,
         )
@@ -51,7 +52,7 @@ class CPUAttention(nn.Module):
 @pytest.fixture
 def cpu_layers(monkeypatch):
     monkeypatch.setattr(h3.current_omni_platform, "is_cuda", lambda: False)
-    monkeypatch.setattr(blocks, "Attention", CPUAttention)
+    monkeypatch.setattr(blocks, "build_attention", CPUAttention)
     with ExitStack() as stack:
         for module in (
             "vllm.distributed",

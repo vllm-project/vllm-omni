@@ -393,13 +393,16 @@ class StageEngineCoreProc(EngineCoreProc):
             vllm_config = kwargs.get("vllm_config")
             model_config = getattr(vllm_config, "model_config", None)
             connector = getattr(model_config, "stage_connector_config", None) or {}
+            connector_extra = connector.get("extra", {})
             if (
                 int(omni_replica_id) == 0
                 and getattr(model_config, "model_stage", None) == "code2wav"
-                and connector.get("extra", {}).get("minicpmo_code2wav_sync_primary", False)
+                and connector_extra.get(
+                    "code2wav_primary_sync_scheduling", connector_extra.get("minicpmo_code2wav_sync_primary", False)
+                )
             ):
                 vllm_config.scheduler_config.async_scheduling = False
-                logger.info("MiniCPM-o primary Code2Wav uses synchronous EngineCore scheduling")
+                logger.info("Primary Code2Wav uses synchronous EngineCore scheduling")
 
             # Patch the decoder type so process_input_sockets (started
             # during __init__) decodes OmniEngineCoreRequest (which
