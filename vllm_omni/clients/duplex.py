@@ -684,6 +684,8 @@ class DuplexClientBase(ABC):
         #: Allocated by the server; ``None`` until ``session.created`` arrives.
         self.session_id: str | None = None
         self.session_info: dict[str, object] = {}
+        self.attachment_generation: int | None = None
+        self.confirmed_closed = False
         self._handshake_timeout_s = handshake_timeout_s
         self._subscribers: list[asyncio.Queue[DuplexEvent | _ClosedMarker]] = []
         self._response_queue: asyncio.Queue[ResponseHandle | _ClosedMarker | _ErrorMarker] = asyncio.Queue(
@@ -725,20 +727,22 @@ class DuplexClientBase(ABC):
     # -- lifecycle ----------------------------------------------------------
 
     async def __aenter__(self) -> DuplexClientBase:
+        await self._handshake(
+            {"type": "session.update", "session": self.config.to_session_payload(model=self.model)},
+            "session.created",
+        )
+        return self
+
+    async def _handshake(self, request: dict[str, object], expected: str) -> None:
         handshake_queue = self._add_subscriber()
         try:
             await self._open()
-            await self.send(
-                {
-                    "type": "session.update",
-                    "session": self.config.to_session_payload(model=self.model),
-                }
-            )
+            await self.send(request)
             created = await self._wait_on_queue(
-                handshake_queue,
-                ("session.created",),
-                timeout_s=self._handshake_timeout_s,
+                handshake_queue, ("session.created", "session.resumed"), timeout_s=self._handshake_timeout_s
             )
+            if created.type != expected:
+                raise DuplexConnectionError(f"expected {expected}, got {created.type}")
         except BaseException as exc:
             if isinstance(exc, (asyncio.CancelledError, TimeoutError)):
                 self._abort_transport()
@@ -746,9 +750,6 @@ class DuplexClientBase(ABC):
             raise
         finally:
             self._remove_subscriber(handshake_queue)
-        assert isinstance(created, SessionCreated)
-        self._adopt_session(created)
-        return self
 
     async def __aexit__(self, exc_type, exc, traceback) -> None:
         expired = isinstance(exc, (asyncio.CancelledError, TimeoutError))
@@ -815,6 +816,7 @@ class DuplexClientBase(ABC):
         *,
         is_speech: bool | None = None,
         video_frames: Sequence[str] | None = None,
+        extra_fields: Mapping[str, object] | None = None,
     ) -> None:
         """Append one chunk of input audio in the session's input format.
 
@@ -823,7 +825,20 @@ class DuplexClientBase(ABC):
         ``video_frames`` takes base64 JPEG/PNG strings (one per ~1 s unit for
         omni models). Data URLs (:func:`image_data_url`) are accepted too;
         their prefix is stripped, since the wire contract carries bare base64.
+        Use extra_fields for correlation IDs and negotiated extensions.
+        The client owns media encoding and clock fields.
         """
+        if extra_fields and extra_fields.keys() & {
+            "type",
+            "audio",
+            "format",
+            "sample_rate_hz",
+            "duration_ms",
+            "audio_end_ms",
+            "is_speech",
+            "video_frames",
+        }:
+            raise ValueError("extra_fields cannot override audio append fields")
         input_format = self.config.input_audio
         duration_ms = input_format.duration_ms(len(pcm))
         self._input_audio_end_ms += duration_ms
@@ -839,6 +854,8 @@ class DuplexClientBase(ABC):
             event["is_speech"] = is_speech
         if video_frames:
             event["video_frames"] = [_bare_base64(frame) for frame in video_frames]
+        if extra_fields:
+            event.update(extra_fields)
         await self.send(event)
 
     async def stream_pcm(
@@ -1094,6 +1111,8 @@ class DuplexClientBase(ABC):
     def _adopt_session(self, event: SessionCreated) -> None:
         # session.created and session.resumed both carry the engine's current
         # session object; keep the last one seen.
+        generation = event.raw.get("attachment_generation")
+        self.attachment_generation = generation if type(generation) is int else None
         if event.session:
             self.session_info = event.session
         session_id = event.session.get("session_id") or event.session.get("id") or event.session_id
@@ -1225,6 +1244,7 @@ class DuplexClientBase(ABC):
             _put_drop_oldest(queue, event)
 
         if isinstance(event, SessionClosed):
+            self.confirmed_closed = True
             self._finalize(self._last_error_reason or "closed", expected=True)
         elif isinstance(event, SessionExpired):
             reason = data.get("reason")
@@ -1288,9 +1308,39 @@ class DuplexClient(DuplexClientBase):
 
     async def __aenter__(self) -> DuplexClient:
         await super().__aenter__()
+        self._start_heartbeat()
+        return self
+
+    async def resume_context(self, session_id: str, resume_token: str) -> None:
+        """Attach a fresh client to a context-only endpoint without replaying actions.
+
+        Only use with servers advertising context_resume. Ordinary sessions
+        use ReconnectPolicy, which retains event sequence and response state.
+        """
+        if self._ws is not None or self._closed.is_set() or not session_id or not resume_token:
+            raise ValueError("context resume requires a fresh client and valid credentials")
+        await self._handshake(
+            {
+                "type": "session.resume",
+                "session_id": session_id,
+                "resume_token": resume_token,
+                "last_received_server_event_seq": 0,
+            },
+            "session.resumed",
+        )
+        caps = self.session_info.get("capabilities")
+        if not isinstance(caps, dict) or caps.get("context_resume") is not True or self.session_id != session_id:
+            await self.detach()
+            raise DuplexConnectionError("invalid context resume")
+        self._start_heartbeat()
+
+    async def detach(self) -> None:
+        """Release this transport without sending session.close."""
+        await self._teardown_quietly()
+
+    def _start_heartbeat(self) -> None:
         if self._heartbeat_interval_s is not None:
             self._heartbeat_task = asyncio.create_task(self._heartbeat_loop(), name="duplex-client-heartbeat")
-        return self
 
     async def _send_command(self, payload: dict[str, object]) -> None:
         if self._ws is None:

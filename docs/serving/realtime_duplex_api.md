@@ -623,6 +623,29 @@ standard library, `pybase64`, and the `websockets` package, and it is never
 imported by server code. Full signatures are on the
 [API reference page](../api/README.md#clients).
 
+### Application-owned execution and context recovery
+
+Use `append_audio(..., extra_fields=...)` for correlation IDs or extensions
+understood by the endpoint. The client reserves the event type, media,
+format, timing and speech fields. Rejected overrides do not advance the PCM
+clock.
+
+An application that executes a completed batch itself can feed response
+boundaries and settlement events to `DuplexToolRunner.handle_event`.
+Keep output items out of the runner in this mode to avoid double execution.
+Await `queue_result(call_id, output)` once per call, then
+`flush_continuations()` after the batch and when the response stream
+becomes idle. A settlement during delivery suppresses continuation.
+
+Use `detach()` to release a WebSocket without requesting session close.
+Only an endpoint advertising `context_resume` can accept
+`resume_context(session_id, resume_token)` on a fresh client. This sends
+a zero event cursor. Check for a rotated token and a higher
+`attachment_generation` before resuming input. Discard pending actions
+and local authority. For ordinary sequenced replay, use `ReconnectPolicy`.
+After an explicit close, `confirmed_closed` distinguishes a server
+acknowledgement from local teardown.
+
 ### Open a session
 
 `DuplexClient` is an async context manager. Entering it connects, sends

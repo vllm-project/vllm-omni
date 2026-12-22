@@ -12,15 +12,14 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 from collections.abc import Awaitable, Callable, Mapping
-
-from vllm.logger import init_logger
 
 from vllm_omni.clients.duplex import DuplexClientBase, DuplexClientError, DuplexEvent
 
 __all__ = ["DuplexToolRunner", "ToolHandler", "function_call_session_defaults"]
 
-logger = init_logger(__name__)
+logger = logging.getLogger(__name__)
 
 #: Takes the decoded call arguments and returns the output the model will see.
 ToolHandler = Callable[[dict[str, object]], Awaitable[str]]
@@ -225,7 +224,26 @@ class DuplexToolRunner:
         await task
         return succeeded
 
-    async def _deliver_result(self, call_id: str, output: str) -> bool:
+    async def queue_result(self, call_id: str, output: str) -> None:
+        """Deliver an externally verified result, deferring continuation until batch end.
+
+        Feed response and settlement events to handle_event, but do not
+        submit output items when the application owns execution.
+        """
+        if call_id in self._tasks or call_id in self.pending_continuations or call_id in self.undelivered_results:
+            raise RuntimeError("tool result already in progress")
+        if not await self._deliver_result(call_id, output, defer=True) and call_id in self.delivery_errors:
+            raise self.delivery_errors[call_id]
+
+    async def flush_continuations(self) -> None:
+        """Coalesce completed tools. Never block the event reader waiting for another event."""
+        if not self.pending_continuations or not self._ready.is_set() or self._continuation_lock.locked():
+            return
+        call_id = next(iter(self.pending_continuations))
+        if not await self._continue(call_id) and call_id in self.continuation_errors:
+            raise self.continuation_errors[call_id]
+
+    async def _deliver_result(self, call_id: str, output: str, *, defer: bool = False) -> bool:
         self.undelivered_results[call_id] = output
         try:
             await self._client.send_function_call_output(call_id, output)
@@ -233,7 +251,8 @@ class DuplexToolRunner:
             self.delivery_errors[call_id] = exc
             logger.warning("Tool result %s was not delivered: %s", call_id, exc)
             return False
-        self.undelivered_results.pop(call_id, None)
+        if self.undelivered_results.pop(call_id, None) is None:
+            return False
         self.delivery_errors.pop(call_id, None)
         if call_id in self._settled:
             return False
@@ -243,7 +262,7 @@ class DuplexToolRunner:
             and capabilities.get("function_call_output_continuation") == "client_response_create"
         ):
             self.pending_continuations.add(call_id)
-            return await self._continue(call_id)
+            return defer or await self._continue(call_id)
         return True
 
     def _update_readiness(self) -> None:

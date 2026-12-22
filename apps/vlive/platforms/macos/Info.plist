@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleIdentifier</key>
+    <string>org.vllm.vlive.prototype</string>
+    <key>CFBundleExecutable</key>
+    <string>vLive</string>
+    <key>CFBundleName</key>
+    <string>vLive</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleShortVersionString</key>
+    <string>0.3.0</string>
+    <key>CFBundleVersion</key>
+    <string>27</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>14.4</string>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>Stream microphone audio to your vLLM-Omni endpoint until you stop the session.</string>
+    <key>NSScreenCaptureUsageDescription</key>
+    <string>Stream the entire main display to your vLLM-Omni endpoint.</string>
+</dict>
+</plist>

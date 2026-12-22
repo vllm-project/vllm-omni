@@ -1,0 +1,17 @@
+{
+  "session": {
+    "output_modalities": [
+      "text"
+    ],
+    "input_audio_format": "pcm16",
+    "turn_detection": null,
+    "overlap_policy": "listen_only",
+    "temperature": 0.0,
+    "extra_body": {
+      "auto_response": true,
+      "force_listen_count": 0,
+      "silence_continuation": false,
+      "listen_prob_scale": 1.0
+    }
+  }
+}

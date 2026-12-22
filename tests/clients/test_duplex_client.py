@@ -2152,3 +2152,41 @@ def test_collected_playback_ack_follows_session_capability(supports_playback_ack
     asyncio.run(acknowledge_collected_playback(_Client(), collector))
 
     assert sent == ([0] if supports_playback_ack else [])
+
+
+@pytest.mark.asyncio
+async def test_extension_override_preserves_audio_clock():
+    sock = FakeSocket()
+    sock.feed(SESSION_CREATED)
+    client, _ = make_client(sock)
+    async with client:
+        for field in ("audio", "audio_end_ms", "type", "video_frames", "duration_ms"):
+            with pytest.raises(ValueError):
+                await client.append_audio(bytes(640), extra_fields={field: 0})
+        await client.append_audio(bytes(640), extra_fields={"event_id": "a1"})
+        assert sock.sent[-1]["event_id"] == "a1"
+        assert sock.sent[-1]["audio_end_ms"] == 20
+        sock.feed(SESSION_CLOSED)
+    assert client.confirmed_closed
+
+
+@pytest.mark.asyncio
+async def test_context_only_attachment_has_no_event_replay():
+    sock = FakeSocket()
+    sock.feed(
+        dict(
+            SESSION_CREATED,
+            type="session.resumed",
+            attachment_generation=2,
+            resume_token="tok-2",
+            session={"id": SESSION_ID, "capabilities": {"context_resume": True}},
+        )
+    )
+    client, _ = make_client(sock)
+    await client.resume_context(SESSION_ID, "tok-1")
+    assert sock.sent_types() == ["session.resume"]
+    assert sock.sent[0]["last_received_server_event_seq"] == 0
+    assert client.attachment_generation == 2 and client.resume_token == "tok-2"
+    await client.detach()
+    assert sock.closed and not client.confirmed_closed
+    assert "session.close" not in sock.sent_types()

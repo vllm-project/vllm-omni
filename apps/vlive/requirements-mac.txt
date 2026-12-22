@@ -1,0 +1,12 @@
+pyinstaller>=6.14,<7
+pyobjc-framework-Cocoa>=11,<14
+pyobjc-framework-Quartz>=11,<14
+pyobjc-framework-ApplicationServices>=11,<14
+pyobjc-framework-ScreenCaptureKit>=11,<14
+pyobjc-framework-AVFoundation>=11,<14
+pyobjc-framework-libdispatch>=11,<14
+pyobjc-framework-CoreMedia>=11,<14
+sounddevice>=0.5,<1
+pybase64>=1.4,<2
+websockets>=15,<17
+pillow>=11,<14

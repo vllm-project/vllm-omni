@@ -367,6 +367,7 @@ async def test_failed_result_is_recoverable_without_rerunning_handler(monkeypatc
 async def test_immediate_tool_waits_for_generation_and_playback(ack_only):
     sock = FakeSocket()
     created = session_with("client_response_create")
+    assert isinstance(created["session"], dict)
     created["session"]["playback_commit_policy"] = "ack_only" if ack_only else "commit_all_on_done"
     sock.feed(created)
     client, _ = make_client(sock)
@@ -594,6 +595,7 @@ async def test_settlement_discards_a_failed_continuation(monkeypatch):
 async def test_hard_truncate_releases_playback_without_another_ack(truncate_before_done):
     sock = FakeSocket()
     created = session_with("client_response_create")
+    assert isinstance(created["session"], dict)
     created["session"]["playback_commit_policy"] = "ack_only"
     sock.feed(created)
     client, _ = make_client(sock)
@@ -647,4 +649,22 @@ async def test_hard_truncate_releases_playback_without_another_ack(truncate_befo
         runner.handle_event(wrap_event(call_event("call_b")))
         await settle()
         assert len(sent(sock, "response.create")) == 2
+        sock.feed(SESSION_CLOSED)
+
+
+@pytest.mark.asyncio
+async def test_externally_executed_batch_coalesces_continuation():
+    sock = FakeSocket()
+    sock.feed(session_with("client_response_create"))
+    client, _ = make_client(sock)
+    async with client:
+        runner = DuplexToolRunner(client, {})
+        await runner.queue_result("first", "posted")
+        await runner.queue_result("second", "observed")
+        assert len(sent(sock, "conversation.item.create")) == 2
+        assert not sent(sock, "response.create")
+        runner.handle_event(wrap_event(settled_event("first")))
+        await runner.flush_continuations()
+        assert len(sent(sock, "response.create")) == 1
+        assert not runner.pending_continuations
         sock.feed(SESSION_CLOSED)
