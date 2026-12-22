@@ -38,7 +38,7 @@ def main():
     """Execute one backend/variant and retain every timed waveform and result."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("backend", choices=("upstream", "omni", "quality"))
-    parser.add_argument("variant", choices=("turbo", "original"))
+    parser.add_argument("variant", choices=("original",))
     parser.add_argument("model", type=Path)
     parser.add_argument("reference", type=Path)
     parser.add_argument("output", type=Path)
@@ -127,9 +127,8 @@ def make_backend(args):
     """
     if args.backend == "upstream":
         from chatterbox.tts import ChatterboxTTS
-        from chatterbox.tts_turbo import ChatterboxTurboTTS
 
-        cls = ChatterboxTurboTTS if args.variant == "turbo" else ChatterboxTTS
+        cls = ChatterboxTTS
         model = cls.from_local(str(args.model), "cuda")
         builtin = model.conds
         for component in (model.t3, model.s3gen, model.ve):
@@ -159,19 +158,11 @@ def make_backend(args):
     tokenizer = load_text_tokenizer(str(args.model), args.variant)
     builtin = VoiceConditioning.from_builtin(str(args.model))
     conditioner = VoiceConditioner(str(args.model), config, torch.device("cuda"))
-    deploy = (
-        Path(__file__).resolve().parents[2]
-        / "vllm_omni"
-        / "deploy"
-        / ("chatterbox_turbo.yaml" if args.variant == "turbo" else "chatterbox.yaml")
-    )
+    deploy = Path(__file__).resolve().parents[2] / "vllm_omni" / "deploy" / "chatterbox.yaml"
     settings = yaml.safe_load(deploy.read_text())
     # Original's controls come from stage 0's additional_config, as the serving adapter reads them.
-    controls = (
-        {} if args.variant == "turbo" else {name: settings["stages"][0]["additional_config"][name] for name in CONTROLS}
-    )
+    controls = {name: settings["stages"][0]["additional_config"][name] for name in CONTROLS}
     settings["async_chunk"] = False
-    settings["model_runner"] = "v2"
     for stage in settings["stages"]:
         stage["dtype"] = "float32"
         stage["enforce_eager"] = not (args.cuda_graphs and stage["stage_id"] == 0)

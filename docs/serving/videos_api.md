@@ -78,7 +78,8 @@ curl -L "http://localhost:8091/v1/videos/${video_id}/content" -o output.mp4
 | `image_reference` | string | null | JSON-encoded reference image payload; do not combine with `input_reference` or `video_reference` |
 | `video_reference` | string | null | JSON-encoded reference video payload; do not combine with `input_reference` or `image_reference` |
 | `audio_reference` | string | null | JSON-encoded audio reference for speech-to-video: `{"audio_url": "..."}` — supports HTTP(s) URLs or base64 data URLs |
-| `source_video` | file | null | MiniMax H3 latent-edit source video (`.mp4` or `.mov`, up to 512 MiB) |
+| `source_video` | file | null | MiniMax H3 latent-edit or IC refinement source video (`.mp4` or `.mov`, up to 512 MiB) |
+| `output_size` | string | 2560x1440 | [Regenerate IC](gh-file:recipes/Efficient-Large-Model/Open-H3-Regenerate-2K-IC-B300.md) delivery dimensions. Use `size` for the input canvas. |
 | `source_audio` | file | null | Optional MiniMax H3 latent-edit source audio (`.wav` or `.mp3`, up to 512 MiB) |
 | `video_noise_mask` | file | null | UTF-8 JSON MiniMax H3 video mask; `0` preserves and `1` regenerates a token |
 | `audio_noise_mask` | file | null | UTF-8 JSON MiniMax H3 audio mask; `0` preserves and `1` regenerates a token |
@@ -220,6 +221,16 @@ prompt and shows how to pass it. Set `emphasize_control_in_prompt`,
 corresponding addition. `negative_metadata_mode` accepts `same`, `inverse`, or
 `none` and defaults to `same` for transfer. See the Cosmos3 recipe for complete
 examples.
+
+Set `extra_params.video_encoder_backend` to `"ffmpeg"` to encode non-streaming
+VAE output with the `ffmpeg` executable instead of PyAV. The default is
+`"pyav"`; streaming responses continue to use PyAV fragmented MP4. The ffmpeg
+backend uses MPEG-4 Part 2 (`mpeg4`) by default rather than PyAV's H.264, so
+clients must support that codec. The server rejects combining this backend
+with `preencode_mp4=true`, including when that flag comes from deployment
+sampling defaults, with HTTP 400 before generation. Set
+`extra_params.preencode_mp4` to `false` to override that default when selecting
+ffmpeg.
 
 A client that cannot place the control on the server filesystem can upload one
 control with `control_reference` and identify it with `control_type`. The API
@@ -534,6 +545,32 @@ curl -s http://localhost:8091/v1/videos \
   loosely, so a Ref2VA continuation can start with a visible cut. Prefer T2VA
   or FL2VA continuations, which need the FL2VA partition (or a combined
   service).
+- `continuation_pin` (default `none`) also holds the hidden overlap rows of the
+  sampled window to the cached tail: at every denoising step their x0
+  prediction is replaced by the cached latents. `video` holds the video rows and
+  leaves the overlap audio to the guide; `all` holds the audio rows too, except
+  a last overlap audio latent that runs past the overlap's final frame, which
+  the window regenerates. It requires `continue_from` or
+  `long_video_mode=continuation`, cannot be combined with latent-mask editing
+  or `--kv-isolate`, and `all` cannot be combined with `audio_mode=lock_source`.
+- `continue_return_overlap: true` returns the hidden overlap instead of
+  trimming it: the clip starts with the `continue_overlap_frames` frames that
+  repeat the end of the previous clip, with their audio (`124` requests return
+  141 frames), so a client can cut from one clip to the next inside the
+  overlap. Those frames are decoded from the cached tail latents as part of
+  this clip, not copied from the previous clip. The cached latents do not
+  change, and frame-addressed inputs still count from the first new frame. It
+  requires `continue_from`; with long-video windows it returns the overlap in
+  front of the first window. The second request above, with the video overlap
+  held and returned (141 frames):
+
+  ```bash
+  curl -s http://localhost:8091/v1/videos \
+    -F 'prompt=At the top, the keeper lights the lamp and the beam sweeps the sea.' \
+    -F 'num_frames=124' \
+    -F "extra_params={\"continue_from\":\"$first\",\"continuation_pin\":\"video\",\"continue_return_overlap\":true}"
+  ```
+
 - The returned length is the requested length rounded to whole 17-frame groups
   (`124` requests return 119 frames), because the hidden overlap occupies the
   first `17n+5` frames of the sampled window.
@@ -571,8 +608,8 @@ curl -s http://localhost:8091/v1/videos/sync \
   -F "fps=24" \
   -F "num_inference_steps=20" \
   -F 'extra_params={"task":"ref2va","duration":5.17,"keep_steps":5}' \
-  -F "input_references=@structure.mp4;type=video/mp4" \
   -F "input_references=@appearance.png;type=image/png" \
+  -F "input_references=@structure.mp4;type=video/mp4" \
   -o keep_steps.mp4
 ```
 
@@ -587,18 +624,20 @@ curl -s http://localhost:8091/v1/videos/sync \
   full-presentation encoder pass (an interface choice for serving;
   CodeVideoModel's reference implementation permits 0). Checkpoints with a
   pinned distilled sigma schedule (including FastH3) are rejected as well.
-- Interleaving images and videos in the upload list does not change the
-  internal type-grouped order: the server splits `input_references` by media
-  kind and the encoder packs all image references before the video reference.
-  References of the same kind keep their upload order, which is what
-  `Picture 1`/`Video 1` in the prompt refer to.
-- Measured on Atlas 800I A2 (910B3, TP4), a 20-step Ref2VA request with one
-  image and one proxy video finished in 981.9 s instead of 1176.4 s (-16.5%)
+- References are packed in their upload order: the encoder keeps the order of
+  the `input_references` list across images and videos, and within one kind
+  that order is what `Picture 1`/`Video 1` in the prompt refer to. The switch
+  locates the image rows by kind, so the layout after the switch is the same
+  image-only layout for either order.
+- Measured on Atlas 800I A2 (910B3, TP4) with the image packed ahead of the
+  video, a 20-step Ref2VA request with one image and one proxy video finished
+  in 981.9 s instead of 1176.4 s (-16.5%)
   with an identical per-card memory profile; per-step time drops ≈24% after
   the switch.
-- `keep_steps=5` is the validated value for 20-step Ref2VA. Smaller values
-  still follow the macro timeline but can lose fine contact details: at
-  `keep_steps=3` the same benchmark kept the walk → stop → sit → groom
+- `keep_steps=5` is the value validated for 20-step Ref2VA with the image
+  packed ahead of the video; a video-first order has not been re-validated.
+  Smaller values still follow the macro timeline but can lose fine contact
+  details: at `keep_steps=3` the same benchmark kept the walk → stop → sit → groom
   structure yet misplaced the tongue during the paw-lick close-up. The two
   measured points (keep_steps=3 and keep_steps=5) differ by only 4.3% in
   engine time, so there is little reason to go below 5.

@@ -36,6 +36,12 @@ implementations and their exclusive helpers are removed. Shared utilities under
 `worker/` remain in use by `worker_v2/`. The upstream `vllm.v1` package name
 does not select Model Runner V1.
 
+Cross-stage KV export consumes one bound cache per logical attention layer.
+Ascend MRv2's flat page-copy buffer list contains K and V as separate entries;
+the NPU runner retains the attention bindings for export instead, including
+the logical positions of layers that share KV. Reinitializing KV allocation
+refreshes this view before it is used by the transfer manager.
+
 The experimental Mooncake KV/HS backend uses the existing MRv2 external-load
 state transitions for Qwen3-Omni turn requests and duplex utterances, which
 are also ordinary requests. Its connector must withhold
@@ -47,12 +53,14 @@ waiting for that lookup, and a lookup past its deadline is a miss.
 A failed receive uses the explicitly configured `recompute` policy;
 the upstream `fail` default still terminates requests for other configurations.
 Restored captures are merged before output publication and consumed once per
-request attempt. External loads do not populate the worker's local prefix-cache
-slots, so local prefix caching remains disabled with this backend. See
+request attempt. With local prefix caching enabled, successful external loads
+populate the matching local CPU capture slots before receive completion. The
+local prefix-cache rewrite then assembles local, externally promoted, and fresh
+rows once; the Mooncake rewrite stages only newly computed prompt rows. See
 [KV offload configuration](../../configuration/kv_offload.md#mooncake-kv-and-hidden-state-caching-experimental)
 for configuration, scope, and validation limits, and the
 [Mooncake KV/HS cache design](../feature/mooncake_kv_hs_cache.md) for its
-lifecycle and the deferred two-level mode.
+lifecycle and the two-level mode.
 
 MRv2 preserves the auxiliary output tree when capturing PIECEWISE CUDA graphs,
 because their replay returns that tree directly to model postprocessing.
@@ -60,6 +68,13 @@ FULL captures and their NONE-mode warmup flatten auxiliary tensors into the
 native graph buffers; FULL replay restores the tree before postprocessing.
 Both paths therefore publish the same named hidden-state fields to prefix
 caching and downstream stages.
+
+OmniModelState adds forward metadata only when the model's signature accepts
+it. Real inputs and capture dummy inputs share this contract, resolved before
+capture temporarily wraps the model's forward method. Models accepting
+`**kwargs`, or whose signature cannot be inspected, retain all three metadata
+fields. This does not filter upstream inputs or remove the intermediate buffers
+used by preprocess and postprocess hooks.
 
 Models such as Qwen3-TTS whose `forward()` returns a tensor and whose
 `make_omni_output()` builds the multimodal payload afterward declare
@@ -72,6 +87,13 @@ state or full-batch row spans can expose `compute_prompt_logits(hidden_states)`
 for stateless prompt chunks and the startup sampler profiling pass. The runner
 otherwise falls back to `compute_logits`; real sampling keeps the model's normal
 request-state validation and updates.
+
+An async stage may declare `omni_client_multimodal_output_keys` for small
+client-visible side channels, such as Nemotron's function tokens, tool-result
+ownership acknowledgements and fast-path state. MRv2 preserves request alignment
+when publishing these fields alongside the normal client outputs, while keeping
+the complete inter-stage payload available to the connector. Undeclared latent
+fields remain off the client channel.
 
 Request-batched MTP uses its own FULL graph wrapper. Capture and replay select
 the same FULL descriptor from the MTP capture sizes, bounded by
@@ -126,6 +148,40 @@ native kernels explicitly. AR workers also warm the existing fused-MoE prefill
 batch sizes on the V2 runner before CUDA graph capture and JIT
 monitoring. These startup passes leave EPLB load recording disabled.
 
+## MiniCPM-o native duplex phase rotation
+
+The opt-in boolean `minicpmo_duplex_split_prefill_decode` (implemented in
+`vllm_omni/core/sched/pd_rotation.py` via `LocalPDRotator`) schedules ready
+MiniCPM-o 4.5 duplex Thinker prefill and decode requests in separate local
+steps. It defaults to false; enabling it on turn mode, Talker, or other
+models logs a warning once and leaves normal scheduling active.
+Because admission is shared, an ordinary chat request in the running list
+or any of the three waiting queues bypasses rotation for the entire step.
+Seeded isolation (`solo`, `drain`, or deferred admission steps) also bypasses
+rotation. The next native-only step retains the previous phase preference.
+Admission and preemption replay count as prefill, including a one-token
+append. A preempted request with undrained deliverable stale output cannot
+claim a prefill turn until its in-flight output drains. A decode step closes
+new admission when holding back a ready prefill or when a pending grammar
+future could resolve during booking, while leaving admission open on empty or
+non-grammar decode-only steps so upstream refreshes `prefill_capacity_bound`.
+A pending or failed grammar cannot claim a prefill turn. A failed grammar is
+skipped during probing so any ready prefill behind it still stays separated
+from decode; when no ready prefill follows, upstream records the error while
+decode continues. Single-phase steps update the
+next-phase preference so newly arriving work is not delayed by a redundant
+same-phase turn. Pause state, upstream prefill throttling, context space for
+the sampled token and the output limit across all in-flight steps still
+constrain scheduling. Before holding a ready decode, the rotator checks
+local KV capacity including the watermark for the first prefill chunk (plus
+speculative padding/lookahead) and, when full-input reservation is enabled,
+the full input. AR generation coalescing runs ahead of rotation on combined
+prefill/decode readiness. Deferred requests retain queue and KV ownership.
+The rotator restores their eligibility and admission limits in `finally` and
+commits the next phase preference only when scheduling succeeds.
+See [the duplex design](../fullduplex.md#local-pd-phase-rotation) and the
+regressions in `tests/core/sched/test_pd_phase_rotation.py`.
+
 ## Full-payload input scheduling
 
 For a downstream, non-async stage with `requires_full_payload_input`,
@@ -142,6 +198,45 @@ The receive flow is
 receive also uses this coordinator and typed updates, with the built-in
 metadata adapter. Other async-chunk paths retain `OmniChunkTransferAdapter`
 ownership of chunk transfer and request updates.
+
+## Admission on stages that cannot replay preemption
+
+On a stage with `recompute_preemption: fail`, a preempted request ends with
+`FINISHED_ERROR`. For a single full-attention KV cache group, `OmniARScheduler`
+uses `reserved_blocks` in `allocate_slots` to leave room for unfinished prompts,
+expected growth and any speculative decode slots. A new request waits if the
+free blocks cannot cover both its own needs and those of admitted requests.
+
+For example, with five usable blocks of 16 tokens each, three requests with
+16 prompt tokens and up to 32 output tokens each can all fit their prompts.
+Each may need three blocks to finish. With no completion history, the scheduler
+admits one and queues the other two because two requests would need six blocks.
+
+Before the first normal completion, the stage admits requests using their
+`max_tokens`. Later admissions use the largest growth observed on normal
+completions, capped by each request's `max_tokens`. A running request keeps
+its admission estimate as a floor. A short completion cannot reduce that
+estimate, but a longer completion can raise it up to the request's cap.
+Draft and lookahead slots are added before rounding to blocks, subject to
+the model context limit.
+A longer request can still be preempted, and a large past request can delay
+shorter ones.
+
+The first tracked request can always try to allocate blocks so the queue can
+make progress. The reserve never delays an already admitted request. Resumable
+sessions remain untracked even after input ends, so their future growth can
+still put pressure on the pool. Stages with `allow` keep vLLM's admission policy.
+
+Resetting the prefix cache with `reset_running_requests=True` puts running
+requests back in the queue. They give up their reservations and go through
+admission again. Replaying an existing output does not increase its output cap.
+
+For an in-flight prefill or parked async KV load, the scheduler counts the
+larger of two overlapping reservations once. An incoming load also gets credit
+for the speculative step vLLM already reserves. In both preemption modes,
+aborting a load releases its future reservation immediately. A transfer still
+in progress keeps its blocks and counts once toward the in-flight load limit
+until the connector reports completion.
 
 ## Candidate invariants
 

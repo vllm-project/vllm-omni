@@ -175,24 +175,54 @@ The probe requires a completed response, non-silent 22.05 kHz output, and the
 advertised native 80 ms append capabilities. Add `--expect-function-call` and
 use `tool_call.wav` to validate the function-call channel. To validate the
 Realtime tool round trip, also provide the expected arguments and return a
-tool result:
+tool result. Limit this single-tool check to the first 15 seconds, which
+contain the random-number question:
 
 ```bash
 python tests/e2e/online_serving/nemotron_voicechat_realtime_duplex.py \
   --model nemotron-voicechat \
   --input-wav /path/to/NVIDIA-NemotronLabs-VoiceChat-11B/tool_call.wav \
+  --input-channel 0 \
+  --max-frames 188 \
   --output-dir results/nemotron_voicechat_tool_call \
   --expect-function-call \
   --expected-function-name generate_random_number \
   --expected-function-arguments '{"min":1,"max":50}' \
   --function-output 20 \
-  --expected-post-tool-text "random number"
+  --expected-post-tool-text "random number is twenty"
 ```
 
-Probe caveats observed on the bundled `turn_taking.wav`: stream the FULL
-fixture (a `--max-frames` truncation cuts the conversation mid-turn, the model
-then never closes its last response, and the probe times out waiting for a
-`response.done`), and note that the pass/fail condition "a response completes
+The full fixture later asks to use that number as a travel budget, convert it
+to euros, check Paris weather, and choose clothing. Using the random number
+as money is therefore expected. A full-conversation semantic test needs the
+corresponding tools and must check each answer against its own accepted tool
+result; this single-tool command does not validate those later tasks.
+
+Tool sessions keep streaming microphone audio by default (`realtime`).
+When later speech overlaps a delayed tool result, the model may omit the
+result or use it in the wrong context. To preserve overlapping speech, pass
+`extra_body={"tool_input_policy": "buffer"}` to `create_duplex_session_config`
+when opening the session, as the tool example above does. The native
+timeline pauses while the tool is pending. The accepted result is injected and
+its reply finishes before queued microphone packets are replayed in order.
+Packets remain subject to the server's pending-input limit. This preserves
+later questions but adds queueing latency during slow tools. Explicit input
+cancellation clears the queue; a spoken interruption is queued like other audio.
+Buffering requires the server-owned clock. Combining it with
+`silence_continuation: false` is rejected. The tool input policy cannot
+change inside a session.
+
+Native EOS is the preferred speech boundary. If the model leaves a finished
+sentence on PAD without EOS, the native runtime can also complete it after
+1.6 seconds of near-silent rendered audio, provided audible output has covered
+the text. PAD alone does not complete a response. Nemotron permits 128 native
+silence units (10.24 seconds of synthetic acoustic input) for codec draining;
+exhaustion without a speech end still reports an incomplete response. A long
+near-silent sentence pause can split a longer answer into separate responses.
+
+For the bundled `turn_taking.wav`, stream the full fixture: `--max-frames`
+can cut the conversation mid-turn, and unfinished speech can still time out
+or end incomplete. The pass/fail condition "a response completes
 after the final commit" is timing-sensitive — a faster pipeline can legitimately
 complete every turn before the commit lands (use
 `--allow-incomplete-response` when measuring latency rather than protocol
@@ -267,4 +297,7 @@ sessions fall back to eager stepping.
   active session and does not support barge-in. Tool execution remains
   client-owned: the server emits function-call events, accepts a validated
   `function_call_output`, and resumes the live model with the returned result;
-  it does not execute arbitrary tools itself.
+  it does not execute arbitrary tools itself. On the server-owned clock the
+  optional `buffer` policy queues admitted microphone audio until the spoken
+  reply finishes, adding latency. With the default `realtime` policy, audio arriving during
+  call and result decoding can be dropped.

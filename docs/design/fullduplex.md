@@ -21,10 +21,8 @@ this page describes how it is produced.
 
 Client-side camera-frame tiling lives in `vllm_omni.clients.video_stacking`.
 The benchmark wire probe in `vllm_omni.clients.realtime` reuses the public
-`EventCollector`; application sessions use `DuplexClient`. JoyAI's shared action
-parser and prompts live under its model's `duplex` package. Standalone JoyVL and
-Mage-VL services are owned by `entrypoints/joyvl` and `entrypoints/mage_vl`; see
-the [standalone serving guide](../serving/standalone_servers.md).
+`EventCollector`; application sessions use `DuplexClient`. JoyAI's action parser
+and prompts live under its model's `duplex` package.
 
 ## Purpose
 
@@ -39,6 +37,11 @@ The framework gives that session exactly one owner, keeps the generic
 turn-based stack free of duplex code, and exposes the same session to three
 consumers: the OpenAI Realtime WebSocket route, the in-process Python API and
 the model plugins.
+
+Frame-locked plugins may declare `input_audio_channels` when their engine-side
+PCM is interleaved multi-channel audio. The input clock counts scalar samples
+per channel, while the model's append buffer validates complete channel frames;
+the default remains mono for existing speech plugins.
 
 ## Runtime process placement
 
@@ -242,13 +245,30 @@ playback calibration still determine the effective Session records.
 | --- | --- | --- |
 | `full_history` (default) | All effective original messages and media. | Reject the request if the complete input plus reserved output exceeds resolved token or per-request media limits. |
 | `recent` | The legacy 16-message window and bounded input-audio cache. | Preserve the previous clipping behavior. |
-| `bounded_recent` | Recent complete turns under the configured context/media budget. | Remove older turns until the request fits. |
 | `incremental` | Published memory plus selected uncompressed turns. | Compress older sources and fit the foreground request to budget. |
 
-Only `recent` applies the legacy four-audio/eight-image window. The budgeted
-policies use the deployment's media counts, with audio additionally bounded by
-`history_limits.max_audio_items`. Their retained-media byte budgets and
-compression triggers remain separate from these per-request counts.
+To enable background compression, add this to a Qwen duplex deployment.
+
+```yaml
+duplex_session:
+  model_custom_options:
+    history_policy: incremental
+```
+
+By default `incremental` keeps the latest eight messages and summarizes older complete
+turns in batches of up to eight messages. Media pressure can trigger earlier
+work. Standalone camera frames can be summarized before the first question.
+Clients can continue sending ordinary image items without timestamps.
+
+For existing deployments, check the [migration table](#migrating-qwen-history-settings).
+For longer video sessions see the [continuous video overlay](#continuous-video-overlay).
+The server keeps the original Session items so that edits and deletions can
+invalidate summaries. Size Session storage for the full recording.
+
+Only `recent` applies the legacy four-audio/eight-image window. The
+`incremental` policy uses the deployment's media counts, with audio additionally
+bounded by `history_limits.max_audio_items`. Its retained-media byte budgets
+and compression triggers remain separate from these per-request counts.
 
 The default now changes from `recent` to `full_history`. Deployments that need the
 previous bounded window must explicitly set `history_policy: recent`. Full-history
@@ -257,12 +277,11 @@ keep pending tool-call anchors beyond the legacy 16-message window. Full history
 uses original sources even when `context_keep_media_turns` is configured; select
 `recent` to use that policy's media-dropped view.
 
-The plugin checks the deployment's per-request audio/image counts and passes its
-context limit and reserved output to the stage submission. The engine renders
+The plugin checks the deployment's per-request audio/image counts and passes
+the Thinker's resolved `max_model_len` and reserved output to stage 0. The engine renders
 the input once, checks those actual expanded tokens before backend admission,
 then passes the same rendered input and media features to `InputProcessor`.
-Full-history validation does not run a separate HF processor pass. The context
-limit includes `max_context_tokens` when configured. Overflow
+Full-history validation does not run a separate HF processor pass. Overflow
 raises a recoverable `input_capacity_exceeded` error without submitting a partial
 request or deleting history. Clients can delete source items and retry. Session
 input-admission limits still reject additional material before it is accepted.
@@ -331,6 +350,16 @@ publishes/retires visual summaries. Models supply decoded batches and prompt
 formatting. `SessionMemoryRuntime` executes private requests with the Thinker
 as both entry and final stage.
 
+The Qwen implementation separates the following responsibilities.
+
+| Module | Responsibility |
+| --- | --- |
+| `history_policy.py` | Select eligible turns, apply trigger and retention rules, and specify compression instructions and parsing. |
+| `history_state.py` | Track source revisions, camera times, audio bindings, incomplete work and summary publication for one Session. |
+| `input.py` | Buffer committed speech and normalize image data URLs for original and compressed history. |
+| `history_prompt.py` | Format originals, ordered media and visual source ranges for both foreground requests and compression. |
+| `history_runtime.py` | Share a proposal between scheduling and preparation, measure model inputs, fit requests and validate completions. |
+
 Each Session holds `QwenDuplexSessionState.history_policy_state`. This state keeps
 summary node IDs, selection progress, retained media and unfinished text excerpts.
 Summary text is read from the Session ledger. Qwen's visual store keeps batch
@@ -345,7 +374,7 @@ while source IDs, revisions, image parts and URLs are unchanged. Pending
 compression work still validates its original message labels and is retried
 when those positions move.
 
-Unanswered user items and intervening system messages form one protected turn.
+Unanswered questions and intervening system messages form one protected turn.
 Merged audio submissions retain their committed source IDs. Only the source
 items whose PCM is present share that payload in the prompt, including on the
 explicit `recent` path. Deleting an assistant reply can join older turns without
@@ -354,8 +383,25 @@ when their payload objects or PCM values are identical.
 Foreground fitting preserves that complete turn, including original media, or
 returns a recoverable capacity error. After removing oversized source items,
 clients can retry the remaining input without submitting a new user item.
-Background dialogue and visual compression wait until the turn has an assistant
-reply. `chunk_messages` is a batch target:
+Background dialogue and visual compression preserve a question until its
+assistant reply. Standalone camera observations are independently complete
+groups while no question is pending. When a question follows a camera frame,
+background compression protects the latest frame along with the question.
+For a response, Qwen keeps the latest standalone frame, any intervening
+system instructions and the pending question together. This also covers a
+bare response request after the frame and instructions have been summarized.
+An assistant reply ends this protection. Older summaries can be omitted from
+the request to make room for the original frame and reserved output.
+The foreground builder tries the complete selected suffix once, then bisects
+its length if it exceeds token or media limits. Each check uses the exact Qwen
+template and expanded media tokens. For image-only counts, the runtime avoids
+preprocessing images for each intermediate prefix. It uses the image
+processor's native patch-geometry method, expands the same image markers and
+tokenizes the resulting text. It does not compute pixel features that would
+be discarded after counting. Mixed audio,
+unsupported image processors and unusual media markers retain the complete
+processor path. The engine still extracts the image features used for inference.
+`chunk_messages` is a batch target:
 an indivisible audio turn can exceed it when its actual audio count, retained
 bytes and processor-expanded input plus reserved output fit the hard limits.
 
@@ -364,7 +410,11 @@ The summary lifecycle is:
 1. The Session owner supplies a current snapshot and refreshed ledger through
    `bind_history_context`. Qwen selects sources by position in that snapshot and
    captures their public `(source_id, revision)` references.
-2. Qwen's compression policy prepares one private Thinker request. The existing
+2. Scheduling and preparation share a plan for the same history and media
+   revisions. Known original token counts can rule out a compression request.
+   Unmeasured inputs and live audio still go through worker-side counting.
+   While fitting a visual batch, the worker decodes each retained frame once
+   and reuses those pixels for shorter prefixes. The existing
    `SessionMemoryRuntime` handles submission, cancellation, cleanup and retry.
 3. Before applying its result, the runtime supplies the current snapshot again.
    Qwen checks source references and its selection progress, validates the model
@@ -379,7 +429,17 @@ The summary lifecycle is:
 
 Replacing summaries flattens their source dependencies, so obsolete summary
 nodes do not accumulate into a parent chain. Qwen rewinds its dialogue selection
-progress after invalidation; an invalidated visual batch resets its visual plan.
+progress after invalidation. A visual edit cancels the pending batch and
+keeps the notes whose source revisions and image parts still match. For example,
+deleting one frame in the middle of three summarized batches restores the
+remaining images of that batch to the foreground. The first and third notes
+stay visible. Later compression skips the images those notes already cover.
+If the deleted frame contributed to a consolidated note, that note's remaining
+frames become eligible for compression again. Merging an earlier repair
+preserves the full range of its sources, even when that repair sits inside
+an existing note. The long-term cap keeps the newest notes in source order.
+An unchanged image that failed decoding keeps its unavailable marker.
+
 Evicting a long-term visual summary also removes its ledger node. Visual writeback
 first stages batch/cursor changes using copies of the small metadata lists, sharing
 immutable encoded payloads. Only successful ledger publication adopts that state;
@@ -405,12 +465,14 @@ PCM binding, Qwen processing, actual token limits and committing valid results;
 extension does not implement a second model-execution loop.
 
 Compression builders run in the joined CPU preparation worker on frozen
-`CompressionMessage` values. Text, batch-local `CompressionAudioRef` and
-`CompressionImageRef` indices replace borrowed Session objects and media. Every
+`CompressionMessage` values. Each step carries its role, text, batch-local
+`CompressionAudioRef` and `CompressionImageRef` indices, and any function calls
+or tool result ID. The default builder quotes the call ID, function name,
+arguments and matching result as source data for the summarizer. Every media
 reference must appear once in source order within its modality in the returned
 `CompressionPrompt`. The same compression hooks construct and parse visual
 summaries. `compress_visual_history=False` disables visual summarization;
-`bounded_recent` uses this setting. If a batch must shrink
+If a batch must shrink
 to fit context, the builder runs again on that actual smaller batch. Parsers
 run on the Session loop and must be small and nonblocking. Both hooks are
 stateless, perform no I/O and must not retain input material. Selection hooks
@@ -426,7 +488,8 @@ input. The interface uses the same Qwen Thinker; it does not support external
 summarization services, arbitrary retrieval stores or mid-session switching.
 
 The built-in incremental parser also rejects output containing only source
-delimiter markers, role labels, numbered visual-source labels and the closing
+delimiter markers, role labels, tool result headers, numbered visual-source
+labels and the closing
 instruction `Return the complete updated memory.` Rejection preserves published
 memory, pending images and text, and compression progress for retry. Labels
 accompanied by actual facts remain valid memory. These checks detect structural
@@ -437,73 +500,280 @@ The default compression prompt separates role labels from source text. For
 images, it requests observable content even without a stated user preference
 and combines repeated observations across frames into one memory.
 
-Configure the policy in a deployment overlay:
+### Migrating Qwen history settings
+
+Update existing `duplex_session.model_custom_options` overlays before starting
+the server. Qwen rejects removed names during server configuration, even
+for an `incremental` overlay that only sets `summary_tokens`.
+
+| Previous setting | Migration |
+| --- | --- |
+| `history_policy: bounded_recent` | No direct replacement. Choose a [supported policy](#experimental-qwen-history-policy) based on its retention and overflow behavior. |
+| `history_limits.max_context_tokens` | Remove this key. There is no separate history cap. Stage 0 `max_model_len` applies to the entire Thinker stage. |
+| `history_limits.recent_tokens` | Use `compression_trigger_tokens` for the unsummarized input threshold. |
+| `history_limits.chunk_tokens` | Use `dialogue_input_tokens_per_summary` for the dialogue batch size. |
+| `history_limits.summary_tokens` | Set both `max_dialogue_summary_tokens` and `max_visual_summary_tokens` to preserve the old output caps. |
+| `history_limits.visual_chunk_images` | Use `max_images_per_summary`. The default changed from 8 to 100. |
+| `history_limits.visual_mid_group` | Use `visual_summaries_per_merge`. |
+| `history_limits.visual_max_long` | Use `max_long_term_visual_summaries`. |
+
+The [migrated token example](#dialogue-and-visual-summary-limits) keeps both
+512-token output caps and the old eight-frame batch size. The optional
+`summary_target_tokens` only guides the dialogue prompt and must be below the
+dialogue cap.
+
+If the old history cap was 16384 with a 65536-token Thinker, removing it
+raises the effective limit to 65536. Set stage 0 `max_model_len` to 16384
+only if the lower limit should apply to the whole stage.
+
+### Continuous video overlay
+
+For ten minutes at one frame per second, allow at least 600 stored images.
+This example allows 640 images and 128 MiB of encoded image URLs per Session.
+The byte limit must also fit the actual frames. The model context must have
+room for the trigger, memories, the current question and output. The example
+sets the Thinker's context to 65536 tokens. Check these limits when changing the
+input resolution, frame rate or model deployment.
 
 ```yaml
-base_config: /path/to/vllm-omni/vllm_omni/deploy/qwen3_omni_duplex_mrv2.yaml
+base_config: /path/to/vllm-omni/vllm_omni/deploy/qwen3_omni_duplex.yaml
 duplex_session:
   model_custom_options:
     history_policy: incremental
+    history_camera_timestamps: true
     history_limits:
-      recent_messages: 8
-      chunk_messages: 8
-      summary_tokens: 512
+      compression_trigger_tokens: 15360
+      keep_recent_dialogue_tokens: 8192
+      keep_recent_image_tokens: 2048
+      max_dialogue_summary_tokens: 4096
+      summary_target_tokens: 768
+      max_visual_summary_tokens: 4096
+      visual_summary_repetition_penalty: 1.05
+      max_images_per_summary: 100
+      visual_summaries_per_merge: 3
+      max_long_term_visual_summaries: 15
+      max_session_images: 640
+      max_session_image_bytes: 134217728
+      max_visual_items: 640
+      max_visual_bytes: 134217728
+      max_visual_pixel_bytes: 536870912
+stages:
+  - stage_id: 0
+    max_model_len: 65536
 ```
 
 Pass the overlay with `vllm serve ... --omni --deploy-config /path/to/history.yaml`.
-Set `history_policy` to `bounded_recent` for clipping, or to
-`your_package.policy:YourPolicy` for a server-importable class with a no-argument
-constructor. Subclass `IncrementalHistoryPolicy` to reuse its selection and
-batching while overriding compression. Omitting the policy selects `full_history`.
-The optional `history_limits.max_context_tokens` caps context below the resolved
-model limit, including reserved output; omitting it uses the model limit.
+The keys under `history_limits` are the keyword arguments of `HistoryLimits`.
+Omitting the policy selects `full_history`. Set `history_policy` to
+`your_package.policy:YourPolicy` for
+a server-importable class with a no-argument constructor. Subclass
+`IncrementalHistoryPolicy` to reuse its selection and batching while
+overriding compression.
 
-Message count alone cannot distinguish a short text turn from a large image or
-audio turn. Optional token targets let deployments trigger compression according
-to the cost of the originals that remain in context, while keeping the same
-selection/compression interface. They independently replace message-count
-triggering and batching:
+For each foreground answer or background summary, the input and reserved
+output must fit within stage 0's `max_model_len`. For example, with `max_model_len`
+set to 65536 and `max_visual_summary_tokens` set to 4096, a frame summary
+request can use up to 61440 input tokens, including instructions and frame labels.
+
+When the combined cost of remaining originals crosses 15360 tokens, Qwen
+tries old images first. If the dialogue still needs compression, Qwen selects
+the older completed turns outside the recent dialogue target, subject to
+model capacity. Recent dialogue includes audio. The two retention targets
+are soft and their sum must be below the trigger. Output limits apply per
+generation. Summary tokens and new input still need room in the model context.
+
+By default, Qwen leaves image-only uploads unchanged. This overlay enables
+`duplex_session.model_custom_options.history_camera_timestamps` to label
+each image-only user message in the model input with elapsed seconds since
+Session creation. For example, an image registered after 2.5 seconds gets
+`<2.500000 seconds>`. Network and queueing delays affect this time. Mixed
+messages, client timestamps and stored Session records stay unchanged.
+
+To use ordinary uploads as the baseline, set `history_policy: full_history`
+and leave `history_camera_timestamps` disabled. The `incremental` overlay
+above enables timestamps for continuous video. The browser demo's
+`--server-camera-history` option separately controls whether the browser
+deletes old frames.
+
+`keep_recent_image_tokens` only sets the desired size of the recent image
+window. When omitted, token-based compression uses the shared trigger as
+the image retention target. Visual priority and removal of fully summarized
+observations also apply with the default message window.
+A trigger at or above the Thinker's `max_model_len` produces a startup warning
+because a foreground request can lose older turns before compression starts.
+
+### Dialogue and visual summary limits
+
+For a fixed input target, set `dialogue_input_tokens_per_summary` and omit
+`keep_recent_dialogue_tokens`. The target counts original dialogue, including
+audio, selected for one summary. It excludes the previous summary, the
+compression instructions and the generated output. A single audio turn can
+exceed the target if it fits the model context and media limits.
+
+For example, these settings trigger compression above 6000 original tokens.
+With 7000 tokens of dialogue, Qwen selects roughly 2000 tokens from the
+oldest turns and generates at most 512 summary tokens. About 5000 original
+tokens remain alongside the summary.
 
 ```yaml
-base_config: /path/to/vllm-omni/vllm_omni/deploy/qwen3_omni_duplex_mrv2.yaml
+base_config: /path/to/vllm-omni/vllm_omni/deploy/qwen3_omni_duplex.yaml
 duplex_session:
   model_custom_options:
     history_policy: incremental
     history_limits:
-      recent_tokens: 6000
-      chunk_tokens: 2000
-      summary_tokens: 512
+      compression_trigger_tokens: 6000
+      dialogue_input_tokens_per_summary: 2000
+      max_dialogue_summary_tokens: 512
+      max_visual_summary_tokens: 512
+      max_images_per_summary: 8
 ```
 
-`recent_tokens` starts dialogue compression when unsummarized originals exceed
-the target. Once triggered, the policy fills a batch up to `chunk_tokens` from
-the oldest completed turns. For example, roughly 7000 original tokens can
-produce a batch of roughly 2000 tokens, leaving roughly 5000 original tokens
-alongside the new summary. The output size is controlled by `summary_tokens`.
-Reaching the trigger does not require a full batch to be available.
+`max_dialogue_summary_tokens` limits dialogue and audio summary output
+(default 512). The built-in compressor asks for 75% of that limit by
+default to leave room for generation to finish. Set `summary_target_tokens`
+below `max_dialogue_summary_tokens` to request a specific length. The
+generation and storage limit stays the same. A length-truncated result
+cannot advance source coverage.
 
-Both token targets default to unset. Setting `recent_tokens` replaces
-`recent_messages`; setting `chunk_tokens` replaces `chunk_messages` for batch
-size. Either can be used alone with the other message-count setting. Targets
-must be positive integers. Audio count/byte pressure and visual count pressure
-remain independent triggers, including below `recent_tokens`.
+Qwen formats the original messages retained by the history policy in the same
+way as `full_history`. Consecutive user items form one message, with media
+before text in the final user turn. For example, two camera frames followed
+by a question share one user message. An assistant answer, even an empty one,
+separates turns. Function calls and results keep the question open until the
+answer arrives. Dialogue and visual summaries remain separate reference
+messages before the original items, so the template cannot concatenate a
+summary directly with the current question. This formatting only affects
+model input. Session records and the order of images and audio stay intact.
+
+All Qwen duplex policies decode original image data URLs locally, preserve the
+aspect ratio, limit the longest side to 448 pixels and convert to RGB. The
+visual compressor reads timestamps only for the selected frames or the two
+endpoints of each note. Foreground recall and note consolidation use the
+same source ranges. If either endpoint has no timestamp, the label keeps
+the source message positions and omits the time range.
+
+Built-in visual compression records a short chronological account of observed
+events, interactions and state changes. Both original-frame batches and
+consolidation of earlier visual notes use this contract, retaining source
+ranges and distinguishing details. Conversation compression continues to
+prioritize persistent user facts and decisions. Neither path accepts a
+length-truncated result. Visual prompts do not specify a token-length target.
+`max_visual_summary_tokens` independently bounds generation, raw and parsed output,
+and storage for both frame summaries and visual-note consolidation. Changing
+`max_dialogue_summary_tokens` or `summary_target_tokens` does not change those visual limits.
+When image input and visual compression are enabled, `max_visual_summary_tokens` must be
+below the Thinker's `max_model_len`. Initialization rejects an unusable reservation.
+For a context of 4096 tokens or less, lower the default visual output limit.
+Noncompressing policies do not reserve visual summary output.
+Both visual paths apply `visual_summary_repetition_penalty` (default 1.05) to
+reduce repeated-token generation. The value must be finite and positive;
+1.0 disables the penalty on the first attempt for comparison. This visual
+setting does not change initial dialogue/audio summary sampling or foreground
+answer sampling. Length-failure recovery adjusts summary decoding separately,
+as described below. This decoding setting does not guarantee natural termination
+or factual accuracy; incomplete output
+remains rejected without advancing source coverage.
+
+Qwen retries truncated dialogue and visual summaries. For both raw frames
+and visual note merges, empty or otherwise invalid outputs, including bare
+timestamps, count toward the same eight attempts even with the full output
+budget. Visual retries shrink the batch down to one frame or note. Each
+retry increases the repetition penalty by 0.05 from a base of at least 1.0
+and gets a fresh scheduling identity.
+
+On the eighth rejected merge, Qwen promotes the oldest validated note
+unchanged to long-term memory so later frames can progress. After eight
+rejected frame summaries, the frames remain pending. Qwen can still
+summarize complete dialogue turns before the first pending frame. Exhausted
+frame and dialogue batches stay stalled until their sources change. Their
+original evidence and previous valid memory remain available.
+
+Dialogue failure feedback records the full public source references of the
+failed batch. Editing or deleting any captured source clears that feedback at
+history reconciliation; an unrelated append after the captured prefix does not
+reset the failed batch or its attempt limit. Dialogue and visual work have
+independent retry budgets. If a frame batch stalls, complete dialogue turns
+before the first unresolved image can still be summarized. This also applies
+when the first frame exceeds the encoded or decoded byte limit, or when the
+frame plus the reserved visual output exceeds the model context. The frame
+stays pending without spending a generation attempt. A question
+that needs the image waits. If a dialogue batch stalls, older images remain
+eligible under image pressure, outside the recent-message window, or when
+original tokens exceed the shared trigger. The current input stays protected.
+
+For experimental deployments, the server option
+`duplex_session.model_custom_options.history_summary_during_audio: true` lets
+private Thinker summaries begin after that request's Thinker stage finishes,
+while Talker and Code2Wav continue producing its audio. It defaults to `false`.
+The runner checks the bound request, epoch, model turn and configuration before
+releasing the stage. A pending question or an append still blocks new private
+work; a successfully prepared question preempts running private work as before.
+This scheduling option does not complete the response or truncate its audio.
+It provides additional compute overlap, whose latency and throughput effects
+must be measured for the actual stage placement.
+
+With no token targets, Qwen uses `recent_messages` and `chunk_messages`
+(both default to 8). `compression_trigger_tokens` overrides `recent_messages`.
+Either `dialogue_input_tokens_per_summary` or `keep_recent_dialogue_tokens`
+overrides `chunk_messages`. Token targets must be positive integers. Audio count,
+audio bytes and image count can independently trigger compression.
+
+The image retention target controls how many original frames Qwen tries
+to keep after compression. In the video example, crossing 2048 image
+tokens alone does not trigger a summary. A smaller target trades recent
+visual detail for fewer compression requests. Audio pressure and
+unfinished dialogue folds retain priority. The newest camera observation
+can exceed the soft target, and a frame blocking a required dialogue fold
+can be summarized earlier. The hard request limits still apply.
+
+Fully summarized standalone camera observations add no per-frame placeholders
+to the foreground prompt or the source count. Mixed questions, decoding
+failures and partially covered observations retain their text and markers.
+A current frame is always rendered from its original image, including when
+deleting a newer message makes an earlier frame current again.
 
 Counting runs in joined CPU workers. Dialogue targets sum the rendered token
 costs of complete original turns, including their chat templates and expanded
 audio/image tokens. Existing summaries, compression instructions and reserved
-output are excluded from these source targets; the final rendered request
-must still fit all of them within the effective model-context limit. The shared `SourceTokenCache` stores only scalar costs, public source references
+output are excluded from these source targets. The final rendered request
+must still fit all of them within `max_model_len`. The shared `SourceTokenCache`
+stores only scalar costs, public source references
 and model-supplied media-view keys. Unchanged turns reuse their costs after an
 append; edits, regrouping, audio rebinding and visual summary/omission changes
 require a fresh count. Processed and removed groups are pruned. Token counting
 adds CPU preparation work and does not bound total Session storage.
-Visual batches also shrink to `chunk_tokens`, within their existing image-count
-and summary-group targets. Indivisible audio turns and visual entries may exceed
-the soft batch target when they fit the hard model/media limits. An oversized
-text turn uses the existing private excerpt-folding path, even when the whole
-turn would fit the model context. No partial excerpt publishes summary coverage.
-An unusably small `chunk_tokens` value can leave no room for excerpt labels;
-preparation logs the capacity issue and keeps the original source pending.
+An append during counting preserves the captured original prefix; edits or
+removals of captured sources discard the plan. This lets continuous camera
+observations arrive without repeatedly invalidating older eligible material.
+
+Visual frame batches and visual-note merges ignore
+`dialogue_input_tokens_per_summary`. Qwen selects eligible visual sources
+before fitting the dialogue batch. The image count or summary group size
+limits the candidate batch. Qwen shrinks each batch until its rendered prompt
+and `max_visual_summary_tokens` fit within `max_model_len`. Remaining sources
+stay pending. If even the oldest visual note alone cannot fit with that output
+reservation, Qwen limits its consolidation output to the remaining tokens.
+If the prompt leaves no space for output, Qwen moves that complete note into
+long-term memory unchanged. The same retention limit and foreground fitting
+rules apply to these notes. Later frames can still be summarized with the full
+output reservation.
+
+`compression_trigger_tokens` still counts visual inputs when deciding
+whether retained history needs compression. Visual planning also counts original
+images independently to retain a recent suffix within that token target rather
+than summarizing the entire eligible range. Image-count pressure can trigger
+below the token target; it compresses older images while preserving the recent
+suffix as far as the per-request image capacity permits. Camera observations
+already covered by visual memory are excluded from dialogue compression, so
+their timestamps and image-omission markers do not produce redundant dialogue
+summaries. A camera-only dialogue prefix advances using its published visual
+evidence without creating an empty dialogue summary.
+
+Qwen splits an oversized text turn into labeled excerpts even when the
+entire turn fits the model context. It publishes the updated summary only
+after processing all excerpts.
+If `dialogue_input_tokens_per_summary` leaves no room for excerpt labels,
+Qwen logs the capacity issue and keeps the original source pending.
 
 Incomplete implementations fail at server initialization. Selection is
 stateless and may be cached while
@@ -538,39 +808,64 @@ client-extracted video frames. No video-file decoder or audio-append frame path
 is added. Completed visual sources become eligible when selected dialogue needs
 compression, when they leave the recent-message target, or when unsummarized
 images reach the per-request image limit. The runtime processes up to
-`visual_chunk_images` (default 8) at a time, shrinking to the actual processor
-capacity. Five intermediate summaries (`visual_mid_group`) trigger a long-term
-merge; at most 15 long-term summaries (`visual_max_long`) are retained. Each
-visual output is limited by `summary_tokens`, default 512. Oldest long-term
+`max_images_per_summary` (default 100) at a time, shrinking to the actual processor
+capacity. Five intermediate summaries (`visual_summaries_per_merge`) trigger a long-term
+merge; at most 15 long-term summaries (`max_long_term_visual_summaries`) are retained. Each
+visual output is limited by `max_visual_summary_tokens`, default 4096. Oldest long-term
 summaries are retired beyond this bound. Source message positions label visual
-evidence; they are not video timestamps. Qwen installs visual limits when the
+evidence. Frame labels retain only a standalone video timestamp from a text
+part. Mixed-message questions stay in dialogue. A visual result containing
+only labels and timestamps cannot retire frames. Visual-note consolidation and foreground memory include
+source video time ranges when the source boundaries have valid timestamps.
+Visual instructions distinguish source identifiers from elapsed video seconds;
+dialogue instructions preserve prior answers needed by follow-up references.
+Qwen installs visual limits when the
 Session model state is constructed; planning does not rewrite live limits.
 Both the history state and its deployment limits are required constructor
 arguments, so callers cannot silently fall back to default visual limits.
 
 An admitted JPEG/PNG can have a valid header but an undecodable body. For completed
-history, the preparation worker identifies that source as unavailable. After
-rechecking its identity on the owner loop, Qwen records a visual omission, advances
-past it and continues with valid images or dialogue. The failed image is not
-included in a visual summary's source dependencies. Resource errors, including
+history, the preparation worker identifies that source as unavailable.
+`SessionVisualHistory` rechecks the source and capacity before committing the
+valid frames, omissions and cursor together. A stale or over-budget batch leaves
+the queue and cursor unchanged. A failed image contributes no summary dependency.
+If foreground fitting encounters an undecodable optional image before that
+commit, it trims older turns until the remaining input fits. Resource errors, including
 Pillow decompression-bomb protection, and programming errors still fail
-preparation without advancing visual progress. Original Session records remain intact, and an undecodable
-current input still fails foreground preparation rather than being silently omitted.
+preparation without advancing visual progress. Original Session records remain
+intact. An undecodable current image still fails foreground preparation.
 
 Visual summaries are separate from dialogue memory. Source images remain
 available until a valid visual result commits; dialogue compression waits for
 its visual sources to be summarized or explicitly marked unavailable. Foreground requests include visual memories
-and uncompressed images. Consumed originals use a neutral “original image omitted”
-marker, which remains accurate if visual memory is retired or excluded from this
+and uncompressed images. A camera-only response can still use the last original
+frame after the entire history has been summarized. Consumed images in
+mixed messages use a neutral “original image omitted” marker, which remains accurate if visual memory is retired or excluded from this
 request. If current input plus memories exceeds capacity, the
 runtime removes dialogue memory and then oldest visual memories before failing
 the current request. It subsequently adds older whole turns while they fit.
-Image edits or deletions revoke derived visual memory and stale results. Worker
-cancellation joins decoding/rendering before another preparation can own its
-materials.
+Each visual summary records its exact image parts by Session source ID,
+revision and part index. Message positions supply display labels. For example,
+deleting one frame from a two-frame note revokes the note and makes the other
+frame available again. If the deleted frame was a standalone observation
+excluded from a dialogue summary, Qwen keeps the dialogue summary and locates
+its last covered message in the updated history. Until the new visual note
+commits, the foreground can show the remaining image as a separate visual
+memory in source order, with its message position and any camera timestamp.
+Reopened camera observations stay separate from the current question even
+if no dialogue summary covers their position. The latest camera frame still
+accompanies a question about the current scene. When space is tight, Qwen drops these
+recovered images before trimming recent turns. Retiring a long-term note at
+the retention limit keeps its unchanged images covered across later edits.
+Editing a retired frame makes the replacement eligible for compression again.
+Until then, it appears as historical evidence, so a one-image request can
+keep the current frame and earlier dialogue together. Changes to dialogue
+evidence still revoke its summary.
+Cancellation joins decoding and rendering before another preparation can own
+the materials.
 
-The plugin separately provides Session image admission limits. `full_history`,
-`bounded_recent` and `incremental` default to 200 stored images / 32 MiB of encoded
+The plugin separately provides Session image admission limits. `full_history`
+and `incremental` default to 200 stored images / 32 MiB of encoded
 image URLs. Explicit `recent` retains the original Session defaults of 8 images /
 4 MiB, named
 `DEFAULT_IMAGE_HISTORY_MAX_ITEMS` and `DEFAULT_IMAGE_HISTORY_MAX_BYTES` in
@@ -580,7 +875,8 @@ memory derived from them. The visual preparation store has its own configurable
 image count, encoded PNG byte and decoded pixel byte bounds. These are not
 process RSS limits.
 
-`bounded_recent` and `incremental` accept text/audio/images and reject tools.
+`incremental` accepts text/audio/images and declared tools.
+See [tool result retention](#tool-result-retention) for the lifetime of settled calls.
 `full_history` and `recent` retain the original image/tool rendering path.
 
 ## Architecture
@@ -591,7 +887,7 @@ process RSS limits.
         │  InlineDuplexClient  │                    │      DuplexClient      │
         │  (DuplexClientBase)  │                    │   (DuplexClientBase)   │
         └──────────┬───────────┘                    └───────────┬────────────┘
-                   │   DuplexSessionHandle                      │ /v1/realtime?duplex=1 (alias /v1/duplex)
+                   │   DuplexSessionHandle                      │ /v1/realtime?duplex=1
                    │                                            ▼
                    │                          ┌──────────────────────────────────────┐
                    │                          │ OmniDuplexSessionHandler (thin)      │
@@ -668,11 +964,13 @@ plugin and the session runtime config to `DuplexOrchestrator` directly.
    `vllm-omni serve` constructs `DuplexOmni` when the pipeline declares
    `duplex_plugin` and the deploy configuration sets `session_mode: duplex`.
    An explicit `session_mode: turn` selects `AsyncOmni` instead, without
-   changing the pipeline's duplex capability. In duplex mode the server exposes `/v1/realtime?duplex=1` (alias
-   `/v1/duplex`), `POST /v1/chat/completions`, `/v1/models` and `/health`, and
-   every other turn-based route reports "not available". The chat route uses
-   the ordinary chat service on the duplex engine, without a session, when
-   the plugin declares `DuplexCapabilities.supports_chat_completions`.
+   changing the pipeline's duplex capability. In duplex mode, `/v1/realtime`
+   serves duplex sessions by default. Clients can explicitly request duplex
+   with `/v1/realtime?duplex=1`. The server also exposes `POST /v1/chat/completions`,
+   `/v1/models` and `/health`. Other turn-based routes report "not available".
+   When the plugin declares `DuplexCapabilities.supports_chat_completions`,
+   the chat route uses the ordinary chat service on the duplex engine
+   without opening a session.
    Turn-based deployments use the ordinary API initialization and retain
    model capability checks and endpoint restrictions.
 5. **Serving is transport only.** The websocket handler does socket I/O,
@@ -821,10 +1119,15 @@ vllm_omni/
   `duplex-s.<b64 session id>.e.<epoch>.r.<role>`, model-side per-session state
   is keyed by `session_id` alone, and a command, close, touch or resume for an
   id the manager no longer holds is answered with `unknown_session`.
-- **Staleness inside a live session is epoch-based.** `DuplexFence
+- **Request staleness inside a live session is epoch-based.** `DuplexFence
   (session_id, epoch, turn_id)` is an engine-internal identity: every stage
-  request is bound to the fence it was submitted under, cancels advance the
-  epoch, and tracked tasks re-check the epoch after each `await`.
+  request is bound to the fence it was submitted under, destructive cancels
+  advance the epoch, and tracked tasks re-check the epoch after each `await`.
+  Native MiniCPM interruption retains the request and epoch; an ordered
+  control unit and model-turn filtering isolate cancelled output instead.
+- A closed WebSocket detected while sending a control reply follows the same
+  disconnect path as a failed read. Once the client has its resume token,
+  a resumable session can reconnect during the engine lease grace period.
 - **Resume identity** is `(session_id, resume_token, expected_lease_generation)`:
   the token belongs to the attachment registry, the lease generation is the
   engine-side compare-and-swap.
@@ -991,10 +1294,12 @@ for queue updates and the final validity check before delivery.
   (`on_stage_output` enqueues an internal item; it does not mutate the session
   inline), timers (silence continuation, bounded auto-response, the input
   clock's timeout check) and internal items (deferred overlap promotion,
-  VAD-synthesized commits; in an input-clocked session also the
-  `StageProgress` record queued behind each stage output, the marker of an
-  input refused at admission, and the settling of an append task). The
-  mailbox worker processes items one at a time.
+  VAD-synthesized commits and markers of refused input in input-clocked
+  sessions). Both input-clocked sessions and sessions requesting unit receipts
+  queue stage progress behind output and settle append tasks on the mailbox.
+  The default clock observer accounts for synthetic silence in stage order
+  without advancing client audio time or awaiting response continuation.
+  The mailbox worker processes items one at a time.
 - **Slow work is not awaited inline.** An `AppendAudio` handler reserves
   bytes, then schedules a tracked append task on the per-session append tail:
   the task awaits `_offload(decode/resample/VAD)` on a dedicated
@@ -1016,18 +1321,165 @@ for queue updates and the final validity check before delivery.
   resumable responses also defer video-only commits. If response creation is
   disabled on the commit, a later explicit `response.create` must drain the
   held prefixes before submitting the terminal payload.
+- **Input acceptance and consumption are distinct.** A native commit with
+  `processing_required: true` acknowledges queue acceptance. The model carries
+  the committed input item identity through Stage0; after that unit finishes,
+  the session publishes `input.processed` with the same item and epoch and its
+  listen decision. The Thinker-only pipeline classifies the acknowledgement
+  on the session mailbox using the text projector's current token position.
+  Multi-stage routing also bounds each decision to tokens produced since the
+  previous Stage0 segment ended, including length stops. The terminal scheduler
+  output supplies the generation token count before the request is reset.
+  An earlier unit's listen cannot acknowledge the new input. Unattributed errors
+  after commit can settle a failed sample at the full drain deadline.
+  In a mixed prefill/decode batch, each row publishes its input identity only
+  when that row finishes prefill. The orchestrator retains the first nonempty identity through the
+  segment's terminal decode and clears it at the boundary. Intermediate
+  snapshots carry only the identity. For a speaking unit the benchmark waits
+  for the response belonging to its model turn to finish. If that response is
+  already bound when Stage0 acknowledges the input, the acknowledgement carries
+  its stable response ID. A response reserved during a resident interruption
+  acquires its model turn when Stage0 confirms the interruption. A standalone tool
+  call carries the same epoch and model turn ID on its response. Sage classifies
+  a delegate with an empty query as a listen. A turn that ends
+  without output, including at the continuation limit, emits a terminal listen
+  with the same epoch and turn ID. A later padding
+  unit's listen can arrive while that response is still in the Talker.
+  Models opt in through `supports_input_processing_ack`; commits without a
+  distinct submitted item do not advertise the barrier. This includes deferred
+  commits that can still be coalesced behind an active response. Cancellation fences
+  consumption events by epoch like other session outputs.
 - **Coalesced camera commits.** Single-terminal models such as JoyAI combine
   frames from retained camera commits in capture order. The newest commit
   owns the response while earlier committed frames remain available to model
   memory. Retained frames continue to consume the pending-input byte budget
   until submission or cleanup. Before commit, the model's frame buffer applies
   its sampling policy, such as retaining only the latest camera frame.
-- **Cancel is atomic at the session.** `CancelResponse` / `BargeIn` advance
+- **Destructive cancel is atomic at the session.** By default, `CancelResponse` / `BargeIn` advance
   the epoch, cancel tracked append tasks, abort the owned stage bindings
   through the stage port and emit the cancelled terminal events before
   yielding. An append task already past its last check is harmless: its stage
   request is bound to the old epoch's request id, which the abort covers, and
   the base never emits session-owned outputs to a client.
+- **Native MiniCPM interruption retains the Thinker.** For automatic resumable
+  sessions, `response.cancel`, `output_audio_buffer.clear`, explicit barge-in
+  and overlap-policy barge-in stop the response and invalidate its queued
+  audio immediately. While a response is running, `silence_continuation_max_lead_units`
+  (adaptive default `2` once `playback.ack` is observed; `0` or `false` disables)
+  bounds how many unacknowledged audio units synthetic silence continuation may
+  run ahead of client playback. Once a session sends `playback.ack`, the
+  adaptive cap remains active for the rest of the session, so clients that opt
+  into ACKs must keep advancing `playback.ack` during active playback (or set
+  `0` / `false` if they only acknowledge at `response.done`). Each unit with
+  outstanding PCM consumes one
+  slot, even when it produces less audio than one input chunk period. Once
+  playback catches up, clearing a partial
+  real input also lets a deferred silence continuation resume.
+  On interruption, `ModelChannel` resolves `rollback_after_seq` from the
+  per-unit audio span ledger against `playback.ack`. The rollback boundary
+  stays after the last unit with any acknowledged audio, or any emitted audio
+  before the first acknowledgement. A hard truncate retains its cutoff for the
+  latest response even after generation ends and its playback cursor is released.
+  The native truncate signal uses the same validation and playback update as
+  the Realtime item command. Beyond the most recent 128 submissions, settled
+  audio-producing units retain their input sequence and playback span, alongside the first
+  synthetic boundary in a silent stretch. Real LISTENs in that stretch add no
+  rollback points. The session compacts its ledger as stage results settle, even
+  when the client stops sending inputs. The next submission carries all newly
+  settled idle ranges. The scheduler and worker release their checkpoints
+  whether eviction precedes or follows that submission.
+  Each unit enters the ledger before stage
+  submission so early outputs can identify it. A failed submission removes
+  its entry. When PCM arrives before the Stage-0 decisions, the session matches
+  segments to SPEAK decisions in order. An interruption during that interval
+  preserves the latest input that could have
+  produced heard PCM, using segment order and the inputs submitted when each
+  segment started. Each accepted interruption retires the
+  preceding playback ledger. Units carried from an earlier epoch remain
+  eligible for window eviction but cannot be rolled back by the new epoch.
+  When trailing Stage-0 units exist after `rollback_after_seq`, the MiniCPM scheduler window policy
+  rolls back the unplayed tail in place via
+  `MiniCPMO45DuplexWindowManager.truncate_tail_blocks` (or falls back to
+  `replace_streaming_prompt` when the duplex window manager is absent): unplayed
+  `silence_continuation` units and their generated assistant speech leave KV and
+  repetition-penalty history outright, including synthetic units that decided LISTEN.
+  Both window modes retain the sampling boundary for evicted units that playback
+  can still roll back. In-place compaction ends at a unit the worker has already
+  closed. A header sharing a KV page with the first unit, eviction of the
+  unit currently being finalized, and placement of a carried window all use
+  prompt replacement. A barge-in after the audio has drained can still remove
+  silent synthetic units belonging to the completed response.
+  If a context window already folded an
+  unheard unit into its previous-text prefix, the scheduler replaces the
+  prompt and the worker restores the sampling history before that unit.
+  Unplayed real media units still in the window replay
+  from their cached Stage-0 pure input embeddings closed with `<|listen|></unit>`
+  (`input_length + 2`) without re-running audio or vision encoders. If the worker
+  lacks the planned inputs or their sampling-history boundary, it fails the
+  affected request. Through the
+  existing append tail, the plugin inserts
+  `<|turn_eos|><|listen|></unit>` to close the preceding kept unit, replacing its
+  uncomputed speech terminator, then opens an empty `<unit>` with forced LISTEN.
+  Stage 0 uses its own EOS token ID, so audio-only sessions can interrupt
+  without an orchestrator tokenizer. EOS must close the interrupted speech
+  unit. Placing it in the new control unit can make the model continue the
+  cancelled answer after a follow-up. Window accounting includes EOS in the
+  closed unit. A successful interruption keeps the request and epoch. In-place
+  truncation reuses the cached system and reference prefix and retained history.
+  Prompt replacement rebuilds that prefix and the retained units from cached
+  embeddings. A new epoch that inherits a window also inherits its accepted
+  sampling history as the rollback point for the first input. Buffered and
+  already submitted input remains owned by the stream.
+  Stage 0 confirms the marked control when its segment stops on LISTEN, even
+  if the previous segment reached its length limit immediately after turn EOS.
+  This routing decision advances the bridge and releases output suppression
+  for the next model turn. Late output from cancelled turns stays suppressed,
+  including a Thinker length error from a cancelled unit. Audio waiting for
+  its transcript can be delivered with terminal text on the same turn. The
+  projector releases any remaining buffered audio when that turn closes.
+  Late cumulative PCM advances the cursor only while it still belongs to the
+  same waveform. When a restarted waveform grows past its first real prefix,
+  delivery resumes at the end of that prefix even if the new snapshot has
+  reached the old waveform's length. Older turns can no longer advance its
+  cursor. The next Talker handoff starts its normal new-turn state. The
+  session advances its output turn without invalidating input reservations
+  already inside `submit`.
+  Repeated interruptions retain their order relative to intervening inputs;
+  output stays suppressed until all queued controls finish. An unforced text
+  append or explicit audio commit can reserve a cancellable response during
+  suppression. It keeps its ID and response options; the last control
+  completion binds it to the confirmed next model turn before output resumes.
+  It must not complete empty merely because admission captured the cancelled
+  turn. Input-clocked
+  sessions keep accounting for submitted units; the control carries zero input
+  duration. Pending audio awaiting transcript belongs to its model turn;
+  control completion discards cancelled turns' pending audio so it cannot
+  consume the next turn's text. The Talker-to-Code2Wav bridge also discards
+  buffered codec frames, transcript and left context when the model turn
+  advances without a normal turn end. It starts a fresh vocoder cache epoch
+  if the previous turn sent payloads, and rejects late older-turn callbacks.
+  If no payload was sent, the next turn still owns the initial reference-audio
+  payload. Normal turn ends advance the cache epoch only once.
+  The first unforced text append that opens a response
+  after interruption uses the seeded user/assistant role delimiters. Its
+  user text follows the closed control unit and precedes the new assistant
+  `<unit>`. This boundary distinguishes the question from speech already in KV
+  if the cancelled reply spanned multiple units.
+  The first unforced text reply after interruption starts with `<|tts_bos|>`:
+  the text API requests an answer, rather than a continuation of the old speech
+  or an empty turn. Forced-listen inputs retain this restart until a reply;
+  generated speech consumes it, so later text does not restart an active turn.
+  Audio input retains the native listen/speak decision.
+  If control submission fails, including behind
+  a rejected append, the runner uses destructive input cancellation with
+  reason `interruption_control_failed`. This retires the epoch and queued
+  input before allowing new replies; it does not wait indefinitely for LISTEN.
+  `input.cancel`, manual response sessions, context invalidation and
+  teardown retain destructive cancellation. Plugins opt into ordered interruption
+  via `interruption_payload`. Only the `duplex_interruption` control enables the
+  per-unit playback ledger. Fish Audio uses `resident_interruption` to stop
+  downstream audio without tracking units for KV rollback. MiniCPM-derived tool
+  plugins retain their epoch cancellation contract.
 - **Tool calls settle once, and the epoch settles them.** A function call the
   runtime exposes to the client (`response.function_call_arguments.done`) is
   recorded in a session-owned ledger before it is emitted, and its
@@ -1119,10 +1571,23 @@ stage queue during an ordinary observation. Explicit user interaction takes
 priority through cancellation after its append plan passes validation, and
 suppresses restart until its turn completes. Rejected input leaves an in-flight
 summary running so it can release memory capacity for the next input.
+Qwen image-only `conversation.item.create` messages are observations and do not
+park background scheduling. An optional exact `<12.500 seconds>` text part is
+also treated as observation metadata. Text questions, mixed image/question
+messages, audio commits and `response.create` retain interaction priority;
+observations arriving afterward do not clear an already pending question.
+Within Qwen's summary-aware history, standalone images with or without
+timestamps form separate completed groups while no question is pending.
+This lets compression progress before the first answer. Pending text, audio,
+mixed image questions and the latest frame preceding a question stay
+protected until an assistant reply. The default `full_history` renderer
+continues to submit all originals and uses its original grouping rules.
 Requests may specify short retry delays and a cooldown for subsequent attempts;
 failures remain keyed to the same source as newer observations arrive. Background
-failures are logged on the server. Successful application allows the next
-bounded chunk to catch up without waiting for new input.
+failures are logged on the server. If a history edit invalidates a prepared
+request or its completion, the runner discards it and checks for eligible work
+again, even when the source key is unchanged. This does not consume a failure
+retry. Success lets the next bounded chunk proceed without waiting for input.
 Plugins with `uses_history_context=True` also receive
 `bind_history_context(state=..., snapshot=..., ledger=...)` before foreground
 preparation, auxiliary planning and auxiliary source validation. The owner first
@@ -1132,6 +1597,13 @@ leaving existing model-specific auxiliary request and compression interfaces
 unchanged. Plugins that do not opt in retain their existing path.
 
 The committed-history revision lets auxiliary events reuse an unchanged snapshot.
+Plugins default to refreshing auxiliary policy while a private task runs. Qwen
+sets `refresh_auxiliary_policy_while_running=False`: newly admitted camera items
+remain in Session history, while its derived history view is refreshed at the
+next preparation or source-validation boundary. This avoids copying and scanning
+the growing conversation for each frame while that task already owns the slot.
+Foreground preparation still binds current history, and submission and writeback
+still validate current source revisions. An epoch change still cancels the task.
 The ledger is still refreshed before use, and Qwen compares public source IDs and
 revisions before submission and writeback. These checks can grow with retained
 history and summary dependencies; they do not provide constant CPU or memory cost.
@@ -1406,9 +1878,45 @@ policy that used to be two separately configured objects:
 | Half | Members |
 | --- | --- |
 | engine policy | `configure_sampling_params(runtime_config, defaults)`, `plan_append(...) -> DuplexAppendPlan` (the resumable Stage0 prompt for one unit), `decide_output(...) -> DuplexOutputDecision \| None` (e.g. the listen decision on a finished Stage0 segment) |
-| session policy | `capabilities(max_sessions)`, `validate_client_extra_body`, `prepare_runtime_config(config, model_config)` (server-owned runtime keys, reference audio resolution), `runtime_config_for_update`, `parse_function_call` (recognize one call), `runtime_config_for_function_output` (feed an accepted result back into that model), `note_published_function_call` (plugin stores history length at publish), `has_pending_tool_followup` (plugin still has a tool result to answer), `extra_prompt_config`, `runtime_patch_for_submitted_prompt`, `runtime_config_after_response` (keep or drop a result after the response ends), `runtime_config_after_model_output` (consumption acknowledgement), `create_session_state() -> DuplexModelSessionState`, `data_plane: DuplexDataPlane` (projects raw stage outputs into internal events), `data_plane_context(...)` |
+| session policy | `capabilities(max_sessions)`, `validate_client_extra_body`, `prepare_runtime_config(config, model_config)` (server-owned runtime keys, reference audio resolution), `runtime_config_for_update`, `parse_function_call` (recognize one call), `runtime_config_for_function_output` (feed an accepted result back into that model), `note_published_function_call` (plugin records the originating input), `has_pending_tool_followup` (plugin still has a tool result to answer), `extra_prompt_config`, `runtime_patch_for_submitted_prompt`, `runtime_config_after_response` (keep or drop a result after the response ends), `runtime_config_after_model_output` (consumption acknowledgement), `create_session_state() -> DuplexModelSessionState`, `data_plane: DuplexDataPlane` (projects raw stage outputs into internal events), `data_plane_context(...)` |
 
-A duplex tool call uses one client sequence. The client supplies tools, receives one function call, runs the function, and sends `function_call_output`. The server does not execute the function. Each model plugin implements both hooks. A recognized call is published through `model_channel._expose_function_call`. Before the plugin sees a `function_call_output`, the session copies `name` and `arguments` from the call origin recorded at publish. Conversation history is not admission authority. The client item stays `call_id` and `output`. Qwen3-Omni `parse_function_call` reads a Hermes `<tool_call>` and returns `{call_id, name, arguments}` without retaining them. One Thinker chunk can carry more than one completed call; each is emitted. `note_published_function_call` stores that call's history length in the Qwen runtime. `runtime_config_for_function_output` reads `name` and `arguments` from the preparation item, refuses when either is absent, and appends one `{history_len, messages}` entry there. The stored length wins over the length at result time. Tool pairs stay out of `session.history`. `has_pending_tool_followup` is how the runner learns that a bare `response.create` may open `{"type":"conversation"}`. `plan_append` splices each turn after the history it was accepted against, and `runtime_patch_for_submitted_prompt` holds those turns aside after the append is accepted. The pair stays owned by that response until playback stores its text. The next prompt puts a still-inflight pair back on the waiting list before the usual splice, and the pair keeps that response id so the playback ACK can drop it once the assistant text is stored. A cancel, a playback clear before any audio is committed, or `realtime_response_conversation: none` stores no text and puts the pair back with that response id. A failure before playback can store the answer puts the pair back without the id, so the retry can own it. `tool_choice: none` is rejected. A result whose published anchor has left the prompt window is refused instead of being attached to the latest question. `runtime_config_after_response` is that step. Nemotron VoiceChat `parse_function_call` reads the data-plane function-channel event, and `runtime_config_for_function_output` places the result on a later frame of the request that is still open. The session call book is #8758.
+Action capture is the one plugin hook aimed at trainers rather than
+serving: a model that declares `supports_action_capture` also overrides
+`action_capture_stage_ids()` with the stages whose per-step deliveries carry
+capture payloads. The contract, the ledger and the retrieval surface are
+specified in [Duplex Action Capture](feature/duplex_action_capture.md).
+
+The client supplies tools, receives calls, runs each function and sends
+`function_call_output` with `call_id` and `output`. The server publishes
+recognized calls through `model_channel._expose_function_call`. The Session
+call book (#8758) validates each output and supplies the original `name` and
+`arguments` to the plugin.
+
+Qwen3-Omni `parse_function_call` reads Hermes `<tool_call>` tags. A Thinker
+chunk can publish multiple calls. `note_published_function_call` records the
+history position for each call. With `incremental`, it also records the
+source ID from the submitted request. On a result,
+`runtime_config_for_function_output` requires the original name and arguments
+and queues the pair at its originating position. Before a bare
+`response.create`, Qwen drops waiting results whose source ID has been
+deleted. Compression preserves that ID. A surviving result can open a
+conversation request through `has_pending_tool_followup`. `plan_append`
+splices the pairs into the prompt, and `runtime_patch_for_submitted_prompt`
+assigns them to the accepted response. Qwen rejects `tool_choice: none`.
+Policies with a fixed tool anchor window reject expired calls.
+
+`runtime_config_after_response` settles the pairs when the answer commits.
+A response waiting for playback can still own a pair when another response
+starts. Cancellation, clearing playback before committing audio and
+`realtime_response_conversation: none` return the pair to the waiting list
+with its response ID. A late playback acknowledgement can settle that pair.
+If a failure prevents playback from ever committing the answer, the retry can
+take ownership. See [Tool result retention](#tool-result-retention) for how
+completed calls participate in Qwen dialogue.
+
+Nemotron VoiceChat `parse_function_call` reads the data-plane function-channel
+event. Its `runtime_config_for_function_output` places the result on a later
+frame of the request that is still open.
 
 The application-side `DuplexToolRunner` must consume events before generation
 starts. It delivers tool output independently of generation, but only requests
@@ -1519,7 +2027,13 @@ replays separately, `prepare_commit_prefix`) names the modalities its
 clocked sessions do accept in `input_clock_input_modalities`; the session
 is then created without the others (`apply_input_clock_capabilities`), so
 the modality check refuses them (`invalid_input_modality`). MiniCPM-o 4.5
-opts in, for audio: its Code2Wav stage streams across unit boundaries, so
+accepts optional frames alongside audio for automatic streaming only.
+Manual and deferred commits can combine several audio units, so clocked
+sessions reject video on those paths. The runner rejects
+frame-only appends with a processed `rejected` acknowledgement, keeping
+independent vision units out of the input clock. Clients align at most one
+frame group with each model unit; queued groups are consumed in append order.
+Its Code2Wav stage streams across unit boundaries, so
 its `unit_output_complete` waits for the Talker segment end and the Code2Wav
 output of the chunk that flushes the unit's remaining codes
 (`tts_is_last_chunk`). The orchestrator reads each stage's stream
@@ -1645,12 +2159,32 @@ Opening a forced response permits the model to speak or listen. Its initial
 listen decision is preserved and closes the response without audio; only an
 already-speaking turn uses the normal listen-to-TTS continuation rewrite.
 
+By default an open turn keeps that continuation rewrite. A MiniCPM-o session may
+opt in to model-driven yielding with
+`extra_body={"allow_speech_interruption": true}` (default `false`): a sampled
+`<|listen|>` on a unit that carries the user's speech (`is_speech`) is then kept,
+ends the turn and, in automatic-response sessions, closes the active response
+instead of scheduling another continuation, after any speech the unit still
+carries has drained, whether or not the unit also holds an earlier
+`<|turn_eos|>`; an engine-forced listen never
+does. Silent units, including the engine's silence continuations, keep the
+rewrite. This is the yield path for
+`overlap_policy: "listen_only"` sessions and RL rollouts where user speech streams
+into Stage 0 mid-turn. It is distinct from Sage-Interaction's
+`duplex_allow_speech_interruption`, which keeps the listen unconditionally. The
+opt-in is fixed when the session opens; a `session.update` that changes it is
+rejected with `allow_speech_interruption_update_unsupported`.
+
 `<|turn_eos|>` does not terminate the input unit. The Thinker continues until
 a chunk terminator, and the Talker receives all forwarded tokens and their
 hidden states before that boundary, including any text after an intermediate
 EOS. Such text or a later speak decision reopens the turn. The bridge and
 Talker therefore report `turn_end` only when the final condition token is
-`<|turn_eos|>`, not merely when EOS occurs somewhere in the unit. For example,
+`<|turn_eos|>`, or when the unit ends in a kept `<|listen|>` flagged
+`duplex_speech_yield` by an opted-in session, not merely when EOS occurs
+somewhere in the unit. A yielding unit that still carries speech is always
+handed to the Talker, with or without an earlier `<|turn_eos|>`, and the
+response closes after it drains. For example,
 `<|speak|><|turn_eos|><|speak|>green<|chunk_eos|>` delivers `green` and keeps the
 response open. Async lookahead after the actual chunk terminator is excluded.
 
@@ -1684,6 +2218,32 @@ This also applies to the `minicpmo_4_5_duplex_h200.yaml` profile. Packed encodin
 vision CUDA graphs and the fused scaled softmax remain enabled in that profile.
 Selecting SDPA explicitly allows fused encoder layers, but can change BF16 vision
 outputs and requires rechecking long-video recognition for the workload.
+
+On Ascend, the default MiniCPM-o 4.5 duplex deployment prepares compatible
+camera frames in an affinity-aware CPU pool when the three native MRv2 stages
+share one 910B1 device and each stage has one replica. The two CPU pools share a
+budget of up to eight workers, bounded by process CPU affinity and the
+visible Linux cgroup CPU quota.
+The MiniCPM-o plugin authorizes the path after checking the resolved placement.
+The Thinker checks the device after receiving that decision. Operators can set
+`_minicpmo_colocated_npu_duplex: false` in the Thinker stage's `additional_config`
+to disable this preparation path. A Thinker-only or headless launch has no
+placement decision for the full local pipeline.
+It matches ready results by session, epoch, append sequence, and frame payload.
+An unfinished prefetch falls back to ordinary frame preparation.
+The frame path qualifies BF16 preprocessing per layout against the checkpoint processor.
+The same deployment encodes compatible, ready audio units in pairs through Whisper SDPA.
+It keeps each session's native KV cache so a unit can go back to the single-session path at any time.
+
+The stock Thinker profile on this 910B1 placement uses FULL graphs and prefill
+buckets of 80, 96, 160, 240, 320 and 400 tokens. Explicit CLI compilation
+overrides, eager execution, custom prefill buckets, and turn deployments keep
+their resolved graph settings.
+
+Entirely zero PCM windows use the guarded log-mel shortcut, with
+nonzero windows still processed by the checkpoint. The Thinker can pass prompt
+IDs as a little-endian byte snapshot. The Talker accepts both packed snapshots
+and legacy lists.
 
 MiniCPM-o deployments select `TRITON_ATTN` for CUDA stage 0, including the
 standalone 2-GPU, 3-GPU and 8x4090 layouts and inherited replica and turn-mode
@@ -1765,19 +2325,145 @@ can expose function tokens. Model-local postprocess feedback alone does not
 expose a client tool call. Forced feedback remains queued until an eligible
 frame's postprocess consumes it once.
 
-Inside a call, Nemotron decodes back to back. The thinker publishes
-`nvc_function_fast_path` on frames decoded while its function head is inside a
-tool call, using the current frame's function decision before MRv2 sampling
-commits the call state. The session's plugin reports `fast_path_active` only
+Nemotron's Realtime E2E follow-up check waits for the matching tool-result
+acceptance item, then requires non-silent PCM (RMS at least the configured
+minimum), the configured expected text and a
+successful completion on the same response. An unrelated response or an
+`incomplete` continuation-limit ending cannot satisfy the check. Checking the
+returned value is stronger than checking a generic phrase such as "random
+number"; event correlation alone still does not establish semantic correctness
+when later user questions overlap the pending result.
+
+`tests/e2e/online_serving/test_nvidia_nemotronlabs_voicechat.py::test_delayed_tool_result_preserves_overlapping_user_input`
+boots the native MRv2 deployment and streams the checkpoint's `tool_call.wav`
+at its 80 ms cadence. Its two cases delay the random-number result by 10 seconds
+or the weather result by 25 seconds while later speech continues. The test
+requires actual speech overlapping the pending tool, completed audible replies
+grounded in the returned values (31 and 8 degrees), and a distinct later clothing
+answer grounded in the weather. Wrong tool arguments and random-number leakage
+into the temperature fail the test. Set `NEMOTRON_VOICECHAT_MODEL_PATH` to a local
+checkpoint containing that recording and `NEMOTRON_VOICECHAT_LLM_PATH` to the local
+LLM, then run `pytest tests/e2e/online_serving/test_nvidia_nemotronlabs_voicechat.py`.
+Each case retains wire events, output audio, workload settings and response timing
+under pytest's temporary directory. Client E2E timing is explicitly measured
+from `response.created` to `response.done`; it is not user end-of-speech latency.
+
+Nemotron can leave its text channel on PAD after a spoken answer without
+emitting EOS. Its data plane therefore also ends an automatic response when a
+sentence has finished, rendered speech has been observed, audio has covered
+the text, and both text PAD and near-silent codec output persist for 20 native
+80 ms frames (1.6 seconds). Near-silence means frame RMS at most `1e-4`;
+the observed idle codec RMS was about `2.5e-5`. PAD alone never ends speech. Pending native EOS and active function calls
+exclude this fallback. Native EOS keeps its existing audio-coverage ordering.
+A late EOS cannot end the same response twice. After a silence-derived end,
+idle codec frames are suppressed until native
+BOS or new text resumes speech. Suppression preserves frame accounting and
+does not release the resident model request. Audio-only clients use the same
+boundary policy without receiving text deltas. This policy can divide a
+  multi-sentence answer at a sustained near-silent sentence pause. Speech-end
+  detection does not guarantee that the model uses a delayed tool result in
+  its answer.
+Nemotron permits up to 128 automatic silence units (10.24 seconds) so codec
+backlog after burst input can drain before this boundary is tested. A plugin
+may size this budget with `auto_response_max_continuation_units`; `None` keeps
+the shared 64-unit default. Explicit response budgets are unchanged. Exhausting
+the model-sized budget without an end signal still reports `incomplete` with
+reason `continuation_limit`.
+
+Nemotron sessions declaring tools keep streaming input by default
+(`tool_input_policy: realtime`). To queue overlapping speech on the
+server-owned clock, set `extra_body.tool_input_policy` to `buffer`.
+`NativeToolInput` retains audio, commits and `response.create` in wire order.
+User audio in `conversation.item.create` reserves the wire bytes and one implicit
+commit together. The mailbox applies earlier format updates, then charges the
+decoded speech bytes before acknowledging the item. Clearing queued items or
+deleting one releases the corresponding audio and turn reservations.
+After replay begins, deletion returns `item_in_progress` until the implicit
+commit seals the item. This keeps partial PCM out of the next message.
+These parts replay in order alongside ordinary microphone frames.
+Audio keeps its byte reservation. Each buffered commit or `response.create`
+holds one pending turn until replay or discard. A model-owned mode selects ordinary input,
+back-to-back silent call generation, a frozen timeline awaiting a result, or
+80 ms silent reply draining. Only one eligible Stage-0 frame is in flight.
+The scheduler allows two frame periods of microphone jitter before inserting
+idle silence. It checks the result boundary on each Stage-0 completion so that
+two consecutive tool calls cannot share a generated-frame budget.
+If that frame produces no eligible completion metadata within 60 seconds, the
+session closes with `tool_reply_stalled` and releases retained admission charges.
+This frame deadline does not run while the native timeline is frozen awaiting
+an external tool result. Nemotron does not advertise text input: text appends,
+including the Realtime text-append aliases, are rejected at admission with
+`native_text_append_unsupported` before reaching this queue.
+Tool results and control commands bypass the retained audio queue. EOTR alone
+does not release it: a speech boundary must cover content produced after that
+result, so an older acknowledgement finishing in the codec cannot release
+later microphone audio. Cancellation and teardown release retained charges;
+input-buffer clear discards queued input without cancelling the tool.
+Clearing or cancelling releases only the discarded commands' turn reservations.
+Later mailbox entries retain their quota until replay or discard.
+It also retires a refused microphone frame's pending retry, while preserving
+the retry allowance already spent by a live tool or still-inflight frame.
+The shared buffer limits call generation and reply decoding to 512 generated
+frames each. This safety limit counts frames, so its duration depends on the
+model cadence (40.96 seconds at 80 ms per frame). A capacity refusal retries
+the generated frame once after one frame period without spending its allowance.
+A second refusal closes the session and releases queued input. The same bounded
+retry applies to refused microphone replay when an already admitted command can
+resubmit the rolled-back PCM. A complete rolled-back frame goes first when
+another microphone packet is queued.
+
+A weight-sync refusal discards a raw microphone frame for the client to resend.
+Once the server acknowledges a user audio item, it owns the replay. It keeps
+each refused frame and its byte reservation ahead of later input, including
+a partial final frame flushed by the implicit commit. An ordinary capacity
+refusal gets one retry after a frame period. A second refusal closes the
+session with `tool_reply_stalled` and releases the queued input. Weight sync
+pauses submission until the gate reopens and neither spends nor resets that
+retry. Resuming a frame does not repeat the commit or require a client resend.
+Generated frames also wait for the gate to reopen without spending the capacity
+retry.
+Accepted forced result tokens receive their own
+exact frame allowance, retained after
+worker queue retirement. Returning to the tool wait ends that allowance.
+Failure to finish closes with
+`tool_reply_stalled`. Idle draining keeps the model's existing continuation
+allowance and incomplete status. Paced silence pauses at the playback lead
+limit until an acknowledgement or a configuration update permits more audio.
+Fast call generation bypasses that limit. A non-retryable continuation failure
+closes the session without waiting for more client input.
+The model clock pauses during external tool
+execution, matching the reference's two-phase call policy; queued speech adds
+latency. No packet is dropped or compressed in this mode.
+
+Rejected call registration and abandonment without a replacement result release
+the input barrier once all ledger settlements have been applied in mailbox order.
+An unapplied abandonment remains pending until its recovery hook runs, so queued
+audio cannot overtake a replacement result.
+
+The explicit input clock (`silence_continuation: false`) requires realtime
+input. Requesting buffered input with it is refused. Tool input policy is fixed
+when a tool-enabled session opens. Models that do not opt in keep their
+existing scheduling and input handling.
+
+Inside a call in realtime mode, and while a tool response is injected, Nemotron decodes back to
+back. The thinker publishes `nvc_function_fast_path` on frames decoded while its
+function head is inside a tool call, using the current frame's function decision
+before MRv2 sampling commits the call state (value 1), and on frames that
+inject a forced tool-response token (value 2). The session's plugin reports
+`fast_path_active` only
 for continuation scheduling. When synthetic silence continuation is permitted,
 the session then
 answers each such frame with its own silence unit at once instead of waiting for
 the client's next 80 ms unit. One token per append still holds; only the frame
-that feeds it changes. Client appends that arrive meanwhile are dropped and
-are never buffered, appended or replayed. Disabling
+that feeds it changes. Client appends that arrive meanwhile, including during
+a response injection, are dropped and are never buffered, appended or replayed.
+Disabling
 `silence_continuation`, using the input clock, or failing to schedule the next
 synthetic unit preserves client-paced decoding instead. Session updates invalidate
 queued fast appends, including an off/on update before that append runs.
+The model's acknowledgement of a consumed tool-response batch also replaces
+the runtime config, so it is applied before the frame's fast-path state is
+recorded and does not invalidate the next fast append.
 Stage-2 suppression follows each originating Stage-0 acoustic frame, not the
 current scheduling flag: delayed call audio remains silent after `EOTC`, while
 earlier speech still plays during a call. Suppressed frames still count toward
@@ -1786,6 +2472,10 @@ call's frames. Fast steps do not
 count against the response continuation limit: the plugin caps them
 (`_FAST_PATH_MAX_STEPS`, like NVIDIA's `MAX_TOOL_TOKENS`) and the frame that
 decodes `EOTC` clears the flag, after which client-paced continuation resumes.
+Injection frames do not count toward that cap, since the queued response bounds
+them; the first frame after the response clears their flag. Client audio is
+therefore dropped for the whole injection of a long tool response, bounded by
+the `_MAX_PENDING_FUNCTION_RESPONSE_BATCHES` (8) pending batches.
 A finished or failed call request ends the fast path even when its last frame
 still carried the flag, so the session returns to appending client frames.
 
@@ -2088,3 +2778,107 @@ placeholder out of vocoder input; it does not close the resumable request.
 This filtering does not execute delegated work or supply the external Venus
 memory runtime. The [Realtime-Venus recipe](gh-file:recipes/inclusionAI/Realtime-Venus.md)
 defines the currently exposed serving scope and validation limitations.
+
+## Tool result retention
+
+Keep admission and recall separate. The call ledger validates an output once.
+Replaying accepted evidence must never create a pending call, run the tool,
+or emit another result event. History stays local to one session.
+
+| Path | When evidence becomes historical | How the next input is constructed |
+| --- | --- | --- |
+| Qwen incremental | The answer that used the result enters history | Replay the call and result as dialogue steps in that turn. Count their tokens when fitting or compressing the turn. |
+| JoyAI delegation | The existing ledger has recorded an answer | On a query with dialogue memory, include the last eight answered records as reference data. Keep pending delivery and chunk reuse independent. |
+| Venus native window | The source unit leaves the window | Rebuild after the preserved prefix with at most eight whole result frames and 1024 tokens total. The scheduler accounts for the change in archive length. Stage 0 reconstructs embeddings from session-local token IDs. |
+
+For Qwen incremental, each request retains the last Session source ID in
+its input snapshot. If the request asks about Paris and a camera frame
+arrives before the model calls a weather tool, the question still owns the
+call. Deleting that frame keeps the result. Deleting the question removes it.
+A summarized or clipped frame can still be a valid source. Qwen inserts the call and result
+before any later original messages, even when the frame itself is absent.
+A pending result can supply the entire current input, even after compression
+covers every original message. In that case every earlier turn is optional
+when fitting the prompt. A capacity rejection leaves the result available for
+retry. A response that only calls another function passes the results on to
+the next response.
+
+When the answer commits, including on playback acknowledgement, the Session
+attaches the calls and results to that answer's source. The snapshot keeps
+the original message indices and client-visible `session.history` unchanged.
+Qwen orders pairs by their prompt positions, keeping delivery order for
+ties. It replays them as `assistant.tool_calls` and `role=tool` after their
+originating messages within the turn. A result from an earlier turn stays
+with the answer that consumed it. When results trigger separate answers,
+each new batch follows the previously committed results, even if it came
+from an earlier question. Playback and compression preserve that order.
+Deleting the answer or originating item removes the corresponding steps
+and invalidates affected summaries.
+
+A late tool response can extend the last dialogue turn while the summarizer
+is folding it in parts. A private excerpt, pending request or retry remains
+valid only while its sources match and its end is still a turn boundary.
+When the turn grows, Qwen restarts that work from the last published
+dialogue progress. Appending a separate question preserves the earlier fold.
+
+For example, an answer based on nine lookups retains all nine pairs while its
+turn fits. Clipping the turn removes all nine from the prompt. With
+`incremental`, the summarizer sees those pairs together with the question and
+answer. Once the summary commits, later prompts use the summary, which can
+omit exact values. There is no separate count limit for completed Qwen tool
+results. The Session retains source records, so their memory use can grow
+with the conversation. `full_history` and `recent` keep their existing
+original-message selection.
+
+Venus uses explicit replacement instead of page reanchoring to retain noncontiguous
+evidence. This trades additional prefill for exact replay. The low watermark
+is evaluated before adding newly archived frames. No cross-session storage or
+retrieval of evicted results is provided. MiniCPM-o shares window code but
+does not advertise native tools.
+
+Run `tests/engine/duplex/test_tool_result_after_history_compression.py` to
+check that Qwen consumes both results during compression and uses the committed
+summary afterwards. The JoyAI and Venus cases check replay after a history
+change. These tests verify model input only. The online tests separately check
+what the model says. Use isolated servers and capture window replay or summary
+commit logs alongside transcripts. Elapsed streaming time alone cannot prove
+that compression ran.
+
+## Independent early CPU frame preparation
+
+MiniCPM-o Stage 0 accepts the boolean additional-config option
+`minicpmo_duplex_early_cpu_preprocessing` (default `false`). In native duplex,
+the option enables the existing append-admission CPU frame prefetch hook and
+its CPU-budgeted worker pools even when the encoders remain in the Thinker.
+The engine binds the hook only for `UniProcExecutor` (including subclasses)
+when the visible CPU budget is at least four cores. On unsupported executors
+or smaller CPU budgets, the option logs a warning once and falls back to
+scheduled CPU preparation.
+This does not move GPU encoder work to the CPU or change the unit payload,
+session ownership or language KV placement. Prepared frames remain keyed by
+session, epoch and append sequence. Pending or mismatched futures use the
+existing scheduled fallback, and the pending-work bound remains unchanged.
+Existing platform-specific prefetch activation remains available without the
+option. Enabling the option in turn mode or on non-Thinker stages logs a
+warning once and leaves the duplex hook unbound.
+
+## Local P/D phase rotation
+
+The boolean Stage 0 additional-config option
+`minicpmo_duplex_split_prefill_decode` defaults to `false`. It applies only
+to the MiniCPM-o 4.5 native-duplex Thinker (enabling it on turn mode, Talker
+or other models logs a warning once and keeps normal scheduling). When
+enabled, ready prefill and decode requests run in separate local scheduler
+steps while all running and queued requests use native duplex. An ordinary
+chat request in either group, or an active seeded-isolation step, suspends
+rotation for the step. Model weights, language KV and the audio/vision
+encoders remain in the same Thinker worker.
+CPU frame preprocessing and local P/D rotation are independent options.
+
+The scheduler alternates runnable prefill and decode work when both exist;
+otherwise it serves the available phase. It respects upstream prefill
+throttling, pause state, KV admission capacity and asynchronous output
+placeholders. Temporary holds are restored after scheduling, including on
+failure. This introduces no separate encoder worker, KV transfer or encoder
+staging policy. Validate BusyRTF, client latency, throughput and correction
+quality together; a lower recorded BusyRTF alone is not a serving speedup.
