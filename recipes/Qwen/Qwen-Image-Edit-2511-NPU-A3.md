@@ -21,6 +21,15 @@ For production memory headroom, prefer **TP2**: on 3-image workloads TP1, SP2, a
 
 ## Quick start
 
+### Download weights (optional)
+
+Pre-download the checkpoint to the host Hugging Face cache before starting the container, or skip this step to let `vllm serve` download it automatically online:
+
+```bash
+pip install -U huggingface_hub
+hf download Qwen/Qwen-Image-Edit-2511
+```
+
 ### Start the container
 
 Mount four free dies (check with `npu-smi`) so TP1, TP2, SP2, and SP4 can all run in the same container via `ASCEND_RT_VISIBLE_DEVICES`; for TP1 only, a single `--device /dev/davinci0` is enough.
