@@ -721,6 +721,7 @@ class FlashAttentionImpl(AttentionImpl[AttentionMetadata]):
                 path = (
                     "npu_prefix_kv_slice"
                     if os.environ.get("MINDIE_SD_FA_TYPE") == "ascend_laser_attention"
+                    and not extra.get("npu_disable_laser", False)
                     else "npu_packed_varlen"
                 )
             else:
@@ -1554,7 +1555,9 @@ class FlashAttentionImpl(AttentionImpl[AttentionMetadata]):
         extra = attn_metadata.extra if attn_metadata else {}
         if extra.get("npu_attn_varlen", False):
             query_ranges = _packed_query_ranges(attn_metadata)
-            if os.environ.get("MINDIE_SD_FA_TYPE") == "ascend_laser_attention":
+            if os.environ.get("MINDIE_SD_FA_TYPE") == "ascend_laser_attention" and not extra.get(
+                "npu_disable_laser", False
+            ):
                 out = self._forward_prefix_kv_slice_npu(query, key, value, extra, query_ranges=query_ranges)
             else:
                 out = self._forward_varlen_packed_npu(query, key, value, extra, query_ranges=query_ranges)
@@ -1759,9 +1762,9 @@ class FlashAttentionImpl(AttentionImpl[AttentionMetadata]):
 
         from mindiesd import attention_forward_varlen
 
-        q = query.squeeze(0)  # [T, N, D] == TND
-        k = key.squeeze(0)
-        v = value.squeeze(0)
+        q = query.squeeze(0).contiguous()  # [T, N, D] == TND
+        k = key.squeeze(0).contiguous()
+        v = value.squeeze(0).contiguous()
         # attention_forward_varlen wants cu_seqlens as host lists of cumulative
         # offsets and forwards cu[1:] as actual_seq_qlen/actual_seq_kvlen.
         out = attention_forward_varlen(
