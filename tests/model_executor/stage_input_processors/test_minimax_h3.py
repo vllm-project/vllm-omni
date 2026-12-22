@@ -436,9 +436,7 @@ def test_encoder2diffusion_keeps_latent_edit_media_for_dit_vae_encoder() -> None
 
 
 @pytest.mark.parametrize("connector", [False, True], ids=["inline", "connector"])
-def test_encoder2diffusion_regenerate_handoff_passes_prepare_encoder_inputs(
-    monkeypatch, tmp_path, connector
-) -> None:
+def test_encoder2diffusion_regenerate_handoff_passes_prepare_encoder_inputs(monkeypatch, tmp_path, connector) -> None:
     # The original #12048 failure: a legal regenerate request (t2va, one
     # source_video draft, no source_audio, no noise masks) lost its draft in
     # the encoder handoff, so the DiT stage's prepare_encoder_inputs() call
