@@ -1,11 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
+import contextlib
+import gc
+import weakref
+
 import pytest
 import torch
 
 from tests.model_executor.models.qwen3_tts.test_qwen3_tts_code2wav import _make_model
 from tests.model_executor.models.qwen3_tts.test_qwen3_tts_incremental_decode import _make_small_decoder
+from vllm_omni.model_executor.models.qwen3_tts import segmented_graph_wrapper
 from vllm_omni.model_executor.models.qwen3_tts.segmented_graph_wrapper import CUDAGraphDecoderWrapper
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
@@ -113,3 +118,50 @@ def test_eager_decoder_omits_snapshot(decoder_graph_capture, mocker):
     assert model.get_stage_post_warmup_memory_stats() is None
     allocated.assert_not_called()
     reserved.assert_not_called()
+
+
+@pytest.mark.parametrize("async_chunk", [False, True])
+def test_dropped_decoder_frees_its_graphs_without_gc(monkeypatch, async_chunk):
+    class Graph:
+        pass
+
+    def capture_on_cpu(wrapper, device, dtype):
+        cpu = torch.device("cpu")
+        if not wrapper.async_chunk:
+            wrapper._capture_stateless(1, 8, cpu, dtype)
+            return
+        wrapper._capture_icl_prefix(1, cpu, dtype)
+        wrapper._capture_xvec_prefix(1, cpu, dtype)
+        for mode, make_cache in (("icl", wrapper._make_dummy_icl_cache), ("xvec", wrapper._make_dummy_xvec_cache)):
+            target = min(wrapper._transitions_for_mode(mode))
+            caches = make_cache(1, cpu, torch.float32)
+            wrapper._capture_combined_suffix(mode, 1, target, caches, cpu, dtype)
+
+    monkeypatch.setattr(segmented_graph_wrapper, "CUDAGraph", Graph)
+    monkeypatch.setattr(segmented_graph_wrapper.current_platform, "get_global_graph_pool", lambda: None, raising=False)
+    monkeypatch.setattr(torch.cuda, "graph", lambda *_, **__: contextlib.nullcontext())
+    monkeypatch.setattr(torch.accelerator, "synchronize", lambda *_: None)
+    monkeypatch.setattr(CUDAGraphDecoderWrapper, "warmup", capture_on_cpu)
+    decoder = _make_small_decoder()
+    decoder.enable_cudagraph(device=torch.device("cuda"), async_chunk=async_chunk)
+    wrapper = decoder._cudagraph_wrapper
+    states = [
+        *wrapper.stateless_states.values(),
+        *wrapper.icl_prefix_states.values(),
+        *wrapper.xvec_prefix_states.values(),
+        *wrapper.combined_states.values(),
+    ]
+    graphs = [weakref.ref(state["graph"]) for state in states]
+    assert len(graphs) == (4 if async_chunk else 1)
+    dropped = weakref.ref(decoder)
+    del wrapper, states
+
+    was_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        del decoder
+        assert dropped() is None
+        assert [graph() for graph in graphs] == [None] * len(graphs)
+    finally:
+        if was_enabled:
+            gc.enable()
