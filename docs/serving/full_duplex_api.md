@@ -173,9 +173,10 @@ and automatic responses. Append 1,280-sample (80 ms) input frames; when using
 `stream_pcm`, set `chunk_ms=80`. Pass `instructions` and optional `tools` to
 the preset before opening the session.
 
-JoyAI's native pipeline uses these WebSocket endpoints. Its standalone JoyVL
-HTTP interaction orchestrator remains a separate service; see
-[Standalone Servers](standalone_servers.md).
+For **JoyAI-VL-Interaction**, select `joyai_vl_interaction_duplex.yaml` for
+camera observations or `joyai_vl_interaction_asr_duplex.yaml` to add speech input.
+See the [JoyAI recipe](https://github.com/vllm-project/vllm-omni/blob/main/recipes/JD/JoyAI-VL-Interaction.md#unified-realtime-session-textvideo)
+for the deployment commands and client events.
 
 ## MiniCPM-o Quick Start
 

@@ -106,6 +106,17 @@ without a matching selected precision are rejected for default, per-role and
 scheduled specs. Skip-step, skip-layer and model opt-outs do not change this
 configuration contract; they may still select native attention at execution.
 
+For ROCm `FLASH_ATTN`, explicit `fp8` selects the AITER per-tensor path for
+noncausal dense BSHD inputs. It uses separate scalar descales for Q, K and V
+and restores the caller's dtype before projection. Causal attention is not supported.
+D128 uses separate rotation and quantization so that the per-tensor scale
+comes from the stored BF16 or FP16 values supplied to the quantizer. AITER's
+`quantize_fp8_rotated` computes partial maxima during rotation. Before switching
+to that helper, compare its FP8 values and scales with the two-step path on
+both supported architectures and input dtypes.
+Unsupported metadata must not silently switch a quantized call to SDPA.
+See the [attention precision limits](../../user_guide/diffusion/attention_backends.md).
+
 ## Model integration contract
 
 Each diffusion attention call declares a stable role and, when appropriate, a
