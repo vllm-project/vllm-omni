@@ -72,7 +72,7 @@ Stream 1-second 16 kHz `pcm_f32le` audio chunks via `input_audio_buffer.append`.
 
 - **Direct spoken reply (`<|speak|>`)**: Streams `response.output_audio.delta` (24 kHz PCM16) and `response.output_audio_transcript.delta`.
 - **Delegation (`<|delegate|>`)**: Emits `response.output_item.added` (`item.name == "delegate"`) and `response.function_call_arguments.done` (`call_id`, `arguments='{"query": "..."}'`).
-- **Returning a tool result**: Send `conversation.item.create` with `type: "function_call_output"`, matching `call_id`, and `output` (plain text or JSON `delegate_result` envelope). The plugin formats `<|im_start|>tool\n{"type":"delegate_result",...}<|im_end|>` and prepends it ahead of the next audio `<unit>` once the foreground turn is idle; the model then speaks the result automatically.
+- **Returning a tool result**: Send `conversation.item.create` with `type: "function_call_output"`, matching `call_id`, and `output`: plain text, any JSON (passed to the model unchanged), `{"content": ...}`, or an envelope with `"type": "delegate_result"`, from which `status`, `content`, `event` and `event_id` are used. The original `call_id` and query are always attached. The plugin formats `<|im_start|>tool\n{"type":"delegate_result",...}<|im_end|>` and prepends it ahead of the next audio `<unit>` once the foreground turn is idle; the model then speaks the result automatically.
 
 ## Validation Summary
 
