@@ -109,7 +109,9 @@ async def _parse_wire_event(raw: str, send_json: SendJson, *, first: bool = Fals
         await send_json(RealtimeEnvelope.error_payload("invalid_json", message))
         return None
     if not isinstance(payload, dict) or not isinstance(payload.get("type"), str):
-        await send_json(RealtimeEnvelope.error_payload("bad_event", "Duplex event must be a JSON object with a type"))
+        event_id = payload.get("event_id") if isinstance(payload, dict) else None
+        message = "Duplex event must be a JSON object with a type"
+        await send_json(RealtimeEnvelope.error_payload("bad_event", message, event_id=event_id))
         return None
     return payload
 

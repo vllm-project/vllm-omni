@@ -449,6 +449,20 @@ async def test_invalid_first_event_does_not_open_a_session(raw: str) -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("autostart", [False, True])
+async def test_bad_event_type_echoes_client_event_id(autostart: bool) -> None:
+    omni = FakeOmni()
+    ws = FakeWebSocket({"model": "demo", "autostart": str(int(autostart))})
+    ws.feed({"type": 42, "event_id": "evt-invalid"})
+    ws.disconnect()
+    await asyncio.wait_for(_handler(omni).handle_realtime_session(ws), timeout=2)
+    (error,) = [event["error"] for event in ws.sent if event["type"] == "error"]
+    assert error["code"] == "bad_event"
+    assert error["event_id"] == "evt-invalid"
+    assert len(omni.opened) == int(autostart)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("timeout", [0, -1])
 async def test_nonpositive_duplex_config_timeout_accepts_session_update(timeout):
     omni = FakeOmni()
