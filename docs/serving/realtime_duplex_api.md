@@ -68,8 +68,8 @@ also limits prompts to eight images. Evicted audio can cause its whole group to
 leave model input when no text view is available. These transformations affect
 only the model-input view and do not delete client-addressable source items.
 
-For budget-based clipping or incremental compression, explicitly select
-`bounded_recent` or `incremental`. Configuration, policy hooks and resource
+Select `incremental` to compress older turns and fit recent turns into the
+remaining context. Configuration, policy hooks and resource
 behavior are described in [Qwen history policies](../design/fullduplex.md#experimental-qwen-history-policy).
 
 ### Qwen3-Omni voice selection
@@ -474,9 +474,8 @@ vllm-omni serve openbmb/MiniCPM-o-4_5 \
 `vllm_omni/deploy/minicpmo_4_5.yaml` declares `session_mode: duplex` and
 `duplex_session.max_sessions: 16`. Because the MiniCPM-o 4.5 pipeline declares a
 `duplex_plugin`, `vllm-omni serve` runs it through `DuplexOmni`: the server
-mounts `ws://<host>:8099/v1/realtime?duplex=1` (this page; `ws://<host>:8099/v1/duplex`
-is an alias of the same route), `POST /v1/chat/completions`, `/v1/models` and
-`/health`, and nothing else. The remaining turn-based HTTP routes (speech,
+mounts `ws://<host>:8099/v1/realtime?duplex=1`, `POST /v1/chat/completions`,
+`/v1/models` and `/health`. The remaining turn-based HTTP routes (speech,
 batch, embeddings, video, ...) are not served in duplex mode.
 
 `/v1/chat/completions` uses the ordinary chat service on the same engine
@@ -1329,14 +1328,20 @@ its protocol tests.
 The endpoint is `ws(s)://<host>/v1/realtime`. On a deployment whose pipeline
 declares a `duplex_plugin` and whose deploy configuration declares
 `session_mode: duplex`, a bare connection is already a duplex session, so a
-stock Realtime client needs no vendor query parameter. `?duplex=1` (`1`,
-`true` or `on`) is the spelling this page uses and stays valid;
-`?duplex=0` (`0`, `false`, `off`) explicitly opts out and selects the
-turn-based Realtime handler, which a duplex server does not mount --
-that connection is answered with `Realtime API is not available`.
-`ws(s)://<host>/v1/duplex` is an alias that always selects the duplex
-handler. Optional query parameters are `model`, `autostart` (`0` means
-resume-only) and `resume`. Every message is one JSON object per WebSocket
+stock Realtime client needs no vendor query parameter. Use `?duplex=1`
+(`1`, `true` or `on`) to require native duplex.
+
+Use `?duplex=0` (`0`, `false` or `off`) to select the
+[turn-based Realtime handler](realtime_openai_duplex_api.md) on a duplex
+deployment that serves chat. Deployments without a chat handler, including
+session-only deployments, return `Realtime API is not available`.
+
+For native duplex, supplying `model` in the URL starts a default session
+before the first client event. Set `autostart=0` or `resume=1` to defer
+that step. Send `session.update` to open a new session with your settings
+or `session.resume` to resume an existing session.
+
+Every message is one JSON object per WebSocket
 text frame, discriminated by `type`. Inbound events are applied in arrival
 order through one per-session mailbox; outbound events preserve that order
 and carry a monotonically increasing `server_event_seq`, which is the replay
@@ -1443,8 +1448,19 @@ requires a model that supports it (see below).
 | `silence_continuation` | `true` | `false` stops the server from feeding the model silence units of its own while a response is running. Use it when the client streams its microphone continuously (silence included), so the model only ever hears audio the client sent. |
 | `silence_continuation_max_lead_units` | `2` (once `playback.ack` is received) | Bounds how many unacknowledged audio units synthetic silence continuation may run ahead of client `playback.ack` before pausing until `playback.ack` advances. Sessions that never send `playback.ack` remain uncapped when omitted. Once a session sends `playback.ack`, the adaptive cap stays active for the rest of the session and the client must continue sending incremental `playback.ack` updates while audio plays; clients that only acknowledge at `response.done` or want uncapped lookahead alongside ACKs must set `0` / `false` (or set a positive integer to enforce an explicit cap immediately). |
 | `clock` | unset | `"input"` makes the session *input-clocked*: model time advances only with client input, and every client input is acknowledged once its outputs are out (see below). Set it when the session is created. |
+| `unit_receipts` | `false` | Experimental. Set at session creation to observe model units on the default clock. Requires a plugin supporting unit completion. Mutually exclusive with `clock=input`. |
 | `input_clock_unit_timeout_s` | `15` | Input-clocked sessions only: liveness valve, see [Timeouts](#timeouts). Set it when the session is created. |
 | `input_clock_unit_max_s` | `60` | Input-clocked sessions only: maximum unit age, see [Timeouts](#timeouts). Set it when the session is created. |
+
+#### Unit receipts on the default clock
+
+With `extra_body.unit_receipts=true`, the server sends
+`input_audio_buffer.unit_done` after a client audio unit completes. Its
+`decision` is `listen` or `speak`. The cumulative `audio_end_us` excludes
+server-generated silence and padding added when flushing a partial unit.
+Continue sending audio at the usual pace. The session keeps its existing
+commit, silence continuation and cancellation behavior. A receipt covers
+output available for that unit, including any audio emitted by the vocoder.
 
 #### Input-clocked sessions
 

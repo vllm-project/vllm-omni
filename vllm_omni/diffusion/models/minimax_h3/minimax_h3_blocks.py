@@ -7,7 +7,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, ClassVar
 
 import torch
 import torch.nn as nn
@@ -22,6 +22,7 @@ from vllm.model_executor.layers.linear import (
 
 from vllm_omni.diffusion.attention.backends.abstract import (
     AttentionBackend,
+    AttentionImpl,
     AttentionMetadata,
     PackedPaddingMetadata,
     VideoTokenLayout,
@@ -51,6 +52,7 @@ from .vdnh3 import VDNConfig, VDNH3HybridAttention
 if TYPE_CHECKING:
     from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
 
+    from .npu.sp_input_exchange import InputExchange
     from .reference_isolation import MiniMaxH3ReferenceIsolation
     from .reference_kv_cache import MiniMaxH3ReferenceKVTier2State
 
@@ -202,6 +204,8 @@ def _norm(size: int, *, eps: float, dtype: torch.dtype = _BF16_DTYPE) -> RMSNorm
 
 
 class MiniMaxH3Attention(nn.Module):
+    enrc_partitions: int = 1
+    attention_impl_overrides: ClassVar[Mapping[str, type[AttentionImpl]]] = {}
     # Full sparse checkpoints pin a ratio; legacy adapters use backend top-k.
     vsa_sparsity: float | None = None
     vsa_tile_size: int = 64
@@ -280,7 +284,7 @@ class MiniMaxH3Attention(nn.Module):
             role_category=role_category,
             skip_sequence_parallel=skip_sequence_parallel,
             prefix=prefix,
-            impl_overrides={"FASTVIDEO_VSA": MiniMaxH3VSAImpl},
+            impl_overrides={"FASTVIDEO_VSA": MiniMaxH3VSAImpl, **self.attention_impl_overrides},
         )
         self.sla_module: nn.Module | None = None
         if isinstance(self.attention, StrategyAttention):
@@ -297,6 +301,20 @@ class MiniMaxH3Attention(nn.Module):
                 parameter.is_checkpoint_optional = impl.config.zero_init
                 parameter.is_checkpoint_required = not impl.config.zero_init
         self.attention.add_schedule_candidate_check(self._sla_candidate_check)
+
+    def configure_enrc_partitions(self) -> None:
+        """Resolve the send layout once, outside the per-step SP context."""
+        attention = self.attention
+        if isinstance(attention, StrategyAttention) or attention.attn_backend.get_name() != "FLASH_ATTN":
+            return
+        partitions = getattr(attention.parallel_strategy, "qkv_head_partitions", 1)
+        if (
+            partitions > 1
+            and self.num_heads % partitions == 0
+            and self.num_kv_heads % partitions == 0
+            and attention._effective_kv_cache_dtype() is None
+        ):
+            self.enrc_partitions = partitions
 
     def _sla_candidate_check(self, record: ScheduleCandidate) -> str | None:
         if self.sla_module is not None or record.backend_cls.get_name() == "SLA_ATTN":
@@ -394,6 +412,7 @@ class MiniMaxH3Attention(nn.Module):
         reference_isolation: MiniMaxH3ReferenceIsolation | None = None,
         vdn_window: VDNLayout | None = None,
         attention_layout: int | None = None,
+        local_heads: bool = False,
     ) -> torch.Tensor:
         """Build packed metadata and run the selected attention executor.
 
@@ -485,6 +504,10 @@ class MiniMaxH3Attention(nn.Module):
             "vsa_h3_ref_policy": self.vsa_ref_policy,
             "vsa_h3_ref_keep_rate": self.vsa_ref_keep_rate,
         }
+        if q.ndim == 4:
+            extra["qkv_head_partitions"] = q.shape[0]
+        else:
+            q, k, v = q.unsqueeze(0), k.unsqueeze(0), v.unsqueeze(0)
         if gate_compress is not None:
             extra["gate_compress"] = gate_compress.unsqueeze(0)
         ascend_vsa = current_omni_platform.is_npu() and backend.get_name() == "FASTVIDEO_VSA"
@@ -522,12 +545,8 @@ class MiniMaxH3Attention(nn.Module):
             extra=extra,
             video_layout=video_layout,
         )
-        return attention(
-            q.unsqueeze(0),
-            k.unsqueeze(0),
-            v.unsqueeze(0),
-            metadata,
-        ).squeeze(0)
+        run = attention._run_local_attention if local_heads else attention
+        return run(q, k, v, metadata).squeeze(0)
 
     def _needs_vsa_gate(self) -> bool:
         if not current_omni_platform.is_npu():
@@ -563,6 +582,7 @@ class MiniMaxH3Attention(nn.Module):
             num_heads=self.num_heads,
             num_kv_heads=self.num_kv_heads,
             head_dim=self.head_dim,
+            num_head_partitions=self.enrc_partitions,
         )
         if self.vdn is not None and q_raw is None:
             packed = qkv.unflatten(-1, (-1, self.head_dim))
@@ -587,6 +607,7 @@ class MiniMaxH3Attention(nn.Module):
         reference_isolation: MiniMaxH3ReferenceIsolation | None = None,
         vdn_window: VDNLayout | None = None,
         attention_layout: int | None = None,
+        input_exchange: InputExchange | None = None,
     ) -> torch.Tensor:
         """x: [T, hidden] packed thd rows -> [T, hidden].
 
@@ -608,7 +629,12 @@ class MiniMaxH3Attention(nn.Module):
                 reference_kv_state.local_sequence_rows,
                 projected_rows=total,
             )
-        q, k, v, q_raw, k_raw = self._project_qkv(x, rope_table, vdn_window)
+        projected = input_exchange.project(self, x) if input_exchange is not None else None
+        if projected is None:
+            q, k, v, q_raw, k_raw = self._project_qkv(x, rope_table, vdn_window)
+        else:
+            q, k, v, group = projected
+            q_raw = k_raw = None
 
         # The gate is projected from the same local rows as Q. Pure Ulysses
         # reshards it alongside Q/K/V in UlyssesParallelAttention so each VSA
@@ -636,7 +662,7 @@ class MiniMaxH3Attention(nn.Module):
             # Before Ulysses, q contains only this rank's row shard. The
             # backend receives the global sequence after all-to-all, so carry
             # its Python length explicitly instead of inferring it from q.
-            packed_total=packed_total if packed_total is not None else q.shape[0],
+            packed_total=packed_total if packed_total is not None else total,
             num_requests=num_requests,
             video_layout=video_layout,
             vsa_prefix_segments=vsa_prefix_segments,
@@ -647,7 +673,10 @@ class MiniMaxH3Attention(nn.Module):
             reference_isolation=reference_isolation,
             vdn_window=vdn_window,
             **({"attention_layout": attention_layout} if attention_layout is not None else {}),
+            local_heads=projected is not None,
         )
+        if projected is not None:
+            out = input_exchange.restore(out, group)
         if self.vdn is not None:
             out = self.vdn.gate_softmax(out, x)
         out = out.reshape(total, self.num_heads * self.head_dim)
@@ -930,6 +959,7 @@ class MiniMaxH3DiTBlock(nn.Module):
         attention_layout: int | None = None,
         pending_gate: tuple[torch.Tensor, torch.Tensor] | None = None,
         defer_gate: bool = False,
+        input_exchange: InputExchange | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
         """x: [T, H]; t_emb: [M, t_dim]; combined_indices: [T]
         (= inverse_indices * modality_num + token_tags.clamp(min=0)).
@@ -984,6 +1014,7 @@ class MiniMaxH3DiTBlock(nn.Module):
             reference_isolation=reference_isolation,
             vdn_window=vdn_window,
             **({"attention_layout": attention_layout} if attention_layout is not None else {}),
+            **({"input_exchange": input_exchange} if input_exchange is not None else {}),
         )
         x, h = indexed_gate_rms_norm_scale_shift(
             residual,

@@ -765,29 +765,34 @@ async def test_generate_preserves_av_inputs(tmp_path, monkeypatch, turn_detectio
 
 
 @pytest.mark.asyncio
-async def test_generate_finishes_a_silent_session_on_the_post_commit_listen(tmp_path: Path, monkeypatch):
+@pytest.mark.parametrize("pace,receipts", [("as-fast-as-possible", False), ("realtime", False), ("realtime", True)])
+async def test_generate_finishes_a_silent_session_on_the_post_commit_listen(
+    tmp_path: Path, monkeypatch, pace, receipts
+):
     import websockets
 
-    appended = []
+    sent: list[tuple[bytes, list[str] | None] | str] = []
 
     async def handler(websocket):
-        committed = False
         async for raw in websocket:
             event = json.loads(raw)
             if event["type"] == "session.update":
+                options = event["session"]["extra_body"]
+                assert "clock" not in options
+                assert options.get("unit_receipts", False) is receipts
                 await websocket.send(json.dumps({"type": "session.created"}))
             elif event["type"] == "input_audio_buffer.append":
-                # The clip is the wire before the commit; the zeroed drain
-                # padding that follows it is not part of the clip.
-                if not committed:
-                    appended.append(base64.b64decode(event["audio"]))
+                sent.append((base64.b64decode(event["audio"]), event.get("video_frames")))
                 # A decision for an earlier unit does not end the session.
                 listen = {"type": "response.listen", "response": {"metadata": {"model_listen": True}}}
                 await websocket.send(json.dumps(listen))
             elif event["type"] == "input_audio_buffer.commit":
-                committed = True
+                sent.append("commit")
                 await websocket.send(json.dumps({"type": "input_audio_buffer.committed"}))
                 await websocket.send(json.dumps(listen))
+                if receipts:
+                    unit = {"type": "input_audio_buffer.unit_done", "audio_end_us": 75_000, "decision": "listen"}
+                    await websocket.send(json.dumps(unit))
             elif event["type"] == "session.close":
                 await websocket.send(json.dumps({"type": "session.closed"}))
                 return
@@ -803,6 +808,9 @@ async def test_generate_finishes_a_silent_session_on_the_post_commit_listen(tmp_
         path.write_bytes(b"data")
     sample = DuplexSample("sample", "PR_post_event_reminder", "pr", "post_event_reminder", video, audio)
 
+    prepared = None
+    if pace == "realtime":
+        prepared = runner.PreparedSample(b"\1\0" * 1200, ((0.0, b"jpeg"),), 0.075, None, None)
     async with websockets.serve(handler, "127.0.0.1", 0) as server:
         port = server.sockets[0].getsockname()[1]
         result = await runner.generate_sample(
@@ -811,11 +819,18 @@ async def test_generate_finishes_a_silent_session_on_the_post_commit_listen(tmp_
             model="mock",
             ref_audio=None,
             output_root=tmp_path / "responses",
-            pace="as-fast-as-possible",
+            pace=pace,
+            prepared=prepared,
+            extra_body={"unit_receipts": True} if receipts else {},
         )
 
     assert result.error == ""
-    assert sum(len(chunk) for chunk in appended) == 2 * 16_000 - 2
+    pcm = prepared.pcm if prepared else b"\1\0" * 15_999
+    assert sent == [(pcm, [base64.b64encode(b"jpeg").decode()]), "commit", (bytes(32000), None)]
+    if receipts:
+        assert result.session_metrics["units_completed"] == result.session_metrics["units_expected"] == 1
+    else:
+        assert "units_expected" not in result.session_metrics
     assert json.loads(result.output.read_text(encoding="utf-8")) == {"sentences": [], "chunks": []}
     meta = json.loads(result.output.with_name("sample.meta.json").read_text(encoding="utf-8"))
     assert meta["response_done"] is True and meta["drain_timeout"] is None
