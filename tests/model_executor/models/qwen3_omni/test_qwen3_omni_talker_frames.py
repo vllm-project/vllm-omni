@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
+import gc
+import weakref
 from contextlib import nullcontext
 from types import SimpleNamespace
 
@@ -582,3 +584,35 @@ def test_v1_resumable_speculative_span_uses_pending_queue():
         "meta": {"resumable": True, "decode_span": True, "num_processed_tokens": 20},
     }
     assert [_step(model, payload)[0].item() for _ in range(6)] == [1, 2, 3, 4, -1, -2]
+
+
+def test_dropped_default_cuda_talker_is_freed_without_gc(monkeypatch):
+    deploy = _apply_platform_overrides(load_deploy_config(get_deploy_config_path("qwen3_omni_moe.yaml")), "cuda")
+    monkeypatch.setattr(model_module, "init_vllm_registered_model", lambda **_: _Talker())
+    monkeypatch.setattr(model_module.current_omni_platform, "is_cuda", lambda: True)
+    monkeypatch.setattr(Qwen3OmniMoeForConditionalGeneration, "_init_special_tokens_embeddings", lambda _self: None)
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(
+            model_stage="talker",
+            hf_config=Qwen3OmniMoeConfig(),
+            multimodal_config=SimpleNamespace(),
+            async_chunk=True,
+            enforce_eager=False,
+            stage_connector_config=deploy.connectors["connector_of_shared_memory"],
+        ),
+        lora_config=None,
+        with_hf_config=lambda *args, **kwargs: None,
+    )
+    model = Qwen3OmniMoeForConditionalGeneration(vllm_config=config)
+    assert model.eager_decode_settled is not None
+    assert model.eager_settled_text_step is not None
+    assert model.make_frame_finalizer is not None
+
+    ref = weakref.ref(model)
+    gc.collect()
+    gc.disable()
+    try:
+        del model
+        assert ref() is None
+    finally:
+        gc.enable()

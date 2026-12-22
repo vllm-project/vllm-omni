@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Ming TTS on Model Runner V2: default profiles, request-id contract, state release."""
 
+import gc
+import weakref
 from collections import OrderedDict
 from pathlib import Path
 from types import SimpleNamespace
@@ -254,3 +256,23 @@ def test_batched_vae_orders_chunks_flushes_held_back_frame_and_cleans_up(patch_s
     assert set(batched._streams) == {"b"} and isinstance(batched._streams["b"], _StreamState)
     vae.on_requests_finished({"b"})
     assert not batched._streams and sorted(batched._free) == [0, 1]
+
+
+def test_dropped_dense_llm_stage_is_freed_without_gc(monkeypatch):
+    dense = SimpleNamespace(validate=lambda: None, model_variant="dense")
+    monkeypatch.setattr(MingTTSConfig, "from_hf_config", lambda _config: dense)
+    monkeypatch.setattr(current_omni_platform, "is_cuda", lambda: True)
+    monkeypatch.setattr(ming_tts_module, "init_vllm_registered_model", lambda **_: nn.Identity())
+    model = MingTTSForConditionalGeneration(
+        vllm_config=SimpleNamespace(model_config=SimpleNamespace(model_stage="llm", hf_config=None))
+    )
+    assert callable(model.preprocess_decode_batch_mrv2)
+
+    ref = weakref.ref(model)
+    gc.collect()
+    gc.disable()
+    try:
+        del model
+        assert ref() is None
+    finally:
+        gc.enable()

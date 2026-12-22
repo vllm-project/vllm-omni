@@ -12,7 +12,7 @@ from vllm.config import VllmConfig
 from vllm.model_executor.models import SupportsPP
 from vllm.model_executor.models.utils import init_vllm_registered_model
 
-from vllm_omni.model_executor.custom_process_mixin import CustomProcessMixin
+from vllm_omni.model_executor.custom_process_mixin import CustomProcessMixin, without_owner
 from vllm_omni.platforms import current_omni_platform
 
 from .audio_prep import (
@@ -77,7 +77,7 @@ class MingTTSForConditionalGeneration(nn.Module, SupportsPP, CustomProcessMixin)
             if getattr(self.ming_config, "model_variant", None) == "dense" and current_omni_platform.is_cuda():
                 self._resident_feedback = True
                 self.gpu_resident_buffer_keys: set[str] = {KEY_LATENT_HISTORY, KEY_NEXT_EMBEDS}
-                self.preprocess_decode_batch_mrv2 = self._decode_feedback_batch
+                self.preprocess_decode_batch_mrv2 = without_owner(self._decode_feedback_batch, self)
             self._speaker_cache = get_speaker_cache()
             self.model = init_vllm_registered_model(vllm_config=vllm_config, architectures=["MingLLMModel"])
             self.has_preprocess = True
