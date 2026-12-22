@@ -1495,6 +1495,7 @@ class OpenAIFullDuplexConnection:
                 previous_item_id,
                 response_id,
             )
+            previous_item_id = s.items[-1].id if s.items else None
             s.insert_item(item_obj)
         s.item_in_progress[item_id] = True
 
@@ -1877,8 +1878,9 @@ class OpenAIFullDuplexConnection:
             and bool(pending_tool_calls)
         )
 
-        chain_after = previous_item_id
-        if s.find_item_index(item_id) is not None:
+        item_idx = s.find_item_index(item_id)
+        if item_idx is not None:
+            chain_after = s.items[item_idx - 1].id if item_idx > 0 else None
             # Captured before remove_item below, whose own cleanup pops
             # pending_truncations_ms as part of deleting the item -- reading
             # it only after (as the item_in_progress.pop block used to)
@@ -1906,7 +1908,7 @@ class OpenAIFullDuplexConnection:
                     # than splice raw tool markup into it.
                     if not pending_tool_calls:
                         s.item_token_ids[item_obj.id] = full_token_ids
-                await self._send_conversation_item_added_and_done(history_item, previous_item_id)
+                await self._send_conversation_item_added_and_done(history_item, chain_after)
                 chain_after = history_item.id
 
             # Only now -- after item_duration_ms/item_token_ids are finally
@@ -1919,6 +1921,8 @@ class OpenAIFullDuplexConnection:
             s.item_in_progress.pop(item_id, None)
             if not drop_message_item and pending_event is not None:
                 await self._do_item_truncate(pending_event)
+        else:
+            chain_after = s.items[-1].id if s.items else None
 
         # Function calls aren't subject to the truncate-race protection the
         # message item needed above -- per spec only assistant message items
@@ -1955,7 +1959,16 @@ class OpenAIFullDuplexConnection:
                     item=fc_item,  # type: ignore[arg-type]
                 )
             )
-            s.insert_item(fc_item, previous_item_id=chain_after or "root")
+            try:
+                s.insert_item(fc_item, previous_item_id=chain_after or "root")
+            except ValueError:
+                logger.warning(
+                    "[realtime] previous item '%s' vanished while committing function call %s; appending instead",
+                    chain_after,
+                    fc_item.id,
+                )
+                chain_after = s.items[-1].id if s.items else None
+                s.insert_item(fc_item)
             await self._send_conversation_item_added_and_done(fc_item, chain_after)
             chain_after = fc_item.id
             function_call_items.append(fc_item)

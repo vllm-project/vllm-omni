@@ -1651,6 +1651,35 @@ async def test_run_response_streams_tool_calls_from_audio(monkeypatch) -> None:
     assert not [event for event in events if event["type"] == "response.output_audio.delta"]
 
 
+@pytest.mark.asyncio
+async def test_run_response_tool_call_survives_deleted_previous_item(monkeypatch) -> None:
+    websocket = _FakeWebSocket()
+    connection = _make_run_connection(websocket)
+    await connection._handle_item_create(
+        types.ConversationItemCreateEvent(
+            type="conversation.item.create",
+            event_id="evt_create_msg_1",
+            item=_message_item("msg_1"),
+        )
+    )
+
+    class _DeletingDuringToolCallParser(_ToolCallResponseParser):
+        def extract_tool_calls_streaming(self, *args: Any, **kwargs: Any) -> Any:
+            if connection.session.find_item("msg_1") is not None:
+                connection.session.remove_item("msg_1")
+            return super().extract_tool_calls_streaming(*args, **kwargs)
+
+    monkeypatch.setattr(connection, "_build_response_parser", _stub_parser(_DeletingDuringToolCallParser()))
+
+    await _run_text_response(connection, [_text_output("", [1], finish_reason="stop")], prompt_token_ids=[7])
+
+    events = _websocket_events(websocket)
+    done_event = next(event for event in events if event["type"] == "response.done")
+    assert done_event["response"]["status"] == "completed"
+    fc_items = [item for item in connection.session.items if item.type == "function_call"]
+    assert [item.call_id for item in fc_items] == ["call_1"]
+
+
 def test_build_response_parser_matches_chat_path() -> None:
     calls: dict[str, Any] = {}
 
