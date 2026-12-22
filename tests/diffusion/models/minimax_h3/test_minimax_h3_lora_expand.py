@@ -65,7 +65,9 @@ def test_h3_pipeline_installs_expand_hook(tmp_path, monkeypatch, mocker, enabled
     (model / "transformer").mkdir(parents=True)
     (model / "transformer" / "config.json").write_text("{}")
     (model / "model_index.json").write_text(
-        json.dumps({"_class_name": "MiniMaxH3Pipeline", "_minimax_h3": {"partition": "fl2va", "tasks": ["t2va", "fl2va"]}})
+        json.dumps(
+            {"_class_name": "MiniMaxH3Pipeline", "_minimax_h3": {"partition": "fl2va", "tasks": ["t2va", "fl2va"]}}
+        )
     )
     parser = TrackingArgumentParser()
     OmniServeCommand().subparser_init(parser.add_subparsers(dest="command"))
