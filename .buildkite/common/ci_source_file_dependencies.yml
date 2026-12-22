@@ -2361,8 +2361,11 @@ source_file_dependencies:
     - tests/dfx/perf/tests/test_minimax_h3_vllm_omni.json
     - tests/assets/minimax_h3/perf_t2va.jsonl
 
-  diffusion_minimax_h3_rainfusion:
+  diffusion_minimax_h3_npu: &minimax_h3_npu
     - vllm_omni/platforms/npu/models/minimax_h3.py
+
+  diffusion_minimax_h3_rainfusion:
+    - *minimax_h3_npu
     - vllm_omni/diffusion/attention/
     - vllm_omni/diffusion/worker/diffusion_worker.py
     - tests/e2e/online_serving/minimax_h3/_common.py
