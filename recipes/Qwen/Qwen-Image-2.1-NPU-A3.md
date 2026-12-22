@@ -26,7 +26,6 @@ For profile selection, start with TP1 on a single 64 GB die for the simplest dep
 Pre-download the checkpoint to the host Hugging Face cache before starting the container, or skip this step to let `vllm serve` download it automatically online (for Turbo, use `Qwen/Qwen-Image-2.1-Turbo`):
 
 ```bash
-pip install -U huggingface_hub
 hf download Qwen/Qwen-Image-2.1
 ```
 
@@ -287,7 +286,6 @@ The quick commands use `--num-prompts 1`; the measured tables used N=20 (T2I lad
 - **Pinned revisions / offline**: with `HF_HUB_OFFLINE=1` or for exact reproduction, pin `Qwen/Qwen-Image-2.1@b3179ad355be050328e483a9dfdd9e60cd62adfa` and `Qwen/Qwen-Image-2.1-Turbo@fc13ba1986fcb905854dc8de2f52eee395f49b5b`. Pre-cache on the host before starting the container (visible through the HF-cache mount), then add `--revision <sha>` to `vllm serve`:
 
   ```bash
-  pip install -U huggingface_hub
   hf download Qwen/Qwen-Image-2.1 --revision b3179ad355be050328e483a9dfdd9e60cd62adfa
   hf download Qwen/Qwen-Image-2.1-Turbo --revision fc13ba1986fcb905854dc8de2f52eee395f49b5b
   ```
