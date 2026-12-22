@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 import gc
+import threading
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager, nullcontext
 from enum import Enum
@@ -18,6 +19,10 @@ from vllm.utils.torch_utils import is_torch_equal_or_newer
 
 logger = init_logger(__name__)
 
+_gc_pause_lock = threading.Lock()
+_gc_pause_depth = 0
+_gc_was_enabled = False
+
 
 @contextmanager
 def pause_gc_during_capture() -> Iterator[None]:
@@ -27,14 +32,26 @@ def pause_gc_during_capture() -> Iterator[None]:
     cycle can still own captured graphs. If an automatic collection frees one
     mid-capture, destroying it invalidates the capture. The garbage is
     collected after capture instead.
+
+    A process-wide counter under a lock keeps automatic GC disabled across
+    nested or concurrent captures until the last capture finishes.
     """
-    was_enabled = gc.isenabled()
-    gc.disable()
+    global _gc_pause_depth, _gc_was_enabled
+    with _gc_pause_lock:
+        if _gc_pause_depth == 0:
+            _gc_was_enabled = gc.isenabled()
+        gc.disable()
+        _gc_pause_depth += 1
     try:
         yield
     finally:
-        if was_enabled:
-            gc.enable()
+        with _gc_pause_lock:
+            _gc_pause_depth -= 1
+            if _gc_pause_depth == 0:
+                should_enable = _gc_was_enabled
+                _gc_was_enabled = False
+                if should_enable:
+                    gc.enable()
 
 
 if TYPE_CHECKING:
