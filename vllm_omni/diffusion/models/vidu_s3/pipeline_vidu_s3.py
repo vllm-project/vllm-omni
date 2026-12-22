@@ -117,6 +117,7 @@ from .utils import (
     ViduS3EditingRefinerRequest,
     ascend_avatar_acceleration,
     is_gpu_device,
+    out_of_memory,
     parse_prompt_timeline,
     run_on_rank_zero,
     same_device,
@@ -209,6 +210,9 @@ class ViduS3Pipeline(
             tensor_parallel_size=1; defaults to rank 0's device. "cpu", or a GPU
             that no rank uses, keeps it off the video GPUs. With TP every rank
             keeps its shard on its own device, so the option is rejected.
+        enable_a5_dac (bool):
+            Run Avatar DAC on the A5 text encoder device by default. Set to
+            False to keep DAC on CPU without moving T5 or Wav2Vec2.
         keep_models_resident (bool):
             Keep the VAE, backbone and refiner loaded between stages and
             requests. Mini defaults to whether every rank's device has room for
@@ -306,6 +310,9 @@ class ViduS3Pipeline(
                 "ViduS3Pipeline on Ascend NPU uses native Ascend attention and does not support custom "
                 "diffusion_attention_config"
             )
+        self.enable_a5_dac = cfg.get("enable_a5_dac", True)
+        if not isinstance(self.enable_a5_dac, bool):
+            raise ValueError("model_config.enable_a5_dac must be a boolean")
         self.realtime = bool(od_config.step_execution)
         self.ascend_avatar_fast = False
         if self.task == "avatar" and self.device.type == "npu" and not self.realtime:
@@ -454,6 +461,37 @@ class ViduS3Pipeline(
             torch.accelerator.synchronize()
             torch.accelerator.empty_cache()
 
+    def _load_avatar_audio(self) -> None:
+        device = torch.device("cpu")
+        speech_first = False
+        if self.device.type == "npu":
+            from vllm_omni.platforms.npu import is_a5
+
+            if self.ascend_avatar_fast or (self.enable_a5_dac and is_a5(self.device)):
+                device = self.text_encoder_device
+                speech_first = same_device(device, self.device)
+        elif is_gpu_device(self.text_encoder_device) and not same_device(self.text_encoder_device, self.device):
+            device = self.text_encoder_device
+
+        def load_dac() -> None:
+            path = self.model_root / "audio_vae"
+            try:
+                self.audio_vae = DacAudioVAE(path, device=device)
+                return
+            except RuntimeError as exc:
+                if device.type != "npu" or not out_of_memory(exc):
+                    raise
+                logger.warning("Vidu S3 ran out of memory loading DAC on %s, loading on CPU", device)
+            self.audio_vae = DacAudioVAE(path, device=torch.device("cpu"))
+
+        def load_speech() -> None:
+            local_w2v = self.model_root / "local" / "wav2vec"
+            w2v_path = str(local_w2v) if local_w2v.is_dir() else HF_WAV2VEC
+            self.speech_encoder = Wav2Vec2Encoder(w2v_path, device=self.device)
+
+        for load in (load_speech, load_dac) if speech_first else (load_dac, load_speech):
+            load()
+
     def ensure_loaded(self) -> None:
         """Build the conditioning encoders (idempotent).
 
@@ -487,16 +525,7 @@ class ViduS3Pipeline(
 
         # ── audio components (Avatar only) ────────────────────────────────────
         if self.task == "avatar" and conditioning_rank:
-            if self.ascend_avatar_fast or (
-                is_gpu_device(self.text_encoder_device) and not same_device(self.text_encoder_device, self.device)
-            ):
-                audio_device = self.text_encoder_device
-            else:
-                audio_device = torch.device("cpu")
-            self.audio_vae = DacAudioVAE(self.model_root / "audio_vae", device=audio_device)
-            local_w2v = self.model_root / "local" / "wav2vec"
-            w2v_path = str(local_w2v) if local_w2v.is_dir() else HF_WAV2VEC
-            self.speech_encoder = Wav2Vec2Encoder(w2v_path, device=self.device)
+            self._load_avatar_audio()
 
         self.loaded = True
 
@@ -1339,11 +1368,6 @@ RESIDENT_WORKING_BYTES = 16 << 30
 AVATAR_GRAPH_POOL_BYTES = 12 << 30
 REFINER_GRAPH_POOL_BYTES = 4 << 30
 DAC_WORKING_BYTES = 1 << 30
-
-
-def out_of_memory(error: BaseException) -> bool:
-    """Whether *error* reports an exhausted device, as its own type or in a backend's message."""
-    return isinstance(error, torch.OutOfMemoryError) or "out of memory" in str(error).lower()
 
 
 def models_fit_resident(

@@ -364,6 +364,15 @@ class PlaybackAcknowledged(RealtimeEvent):
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
+class InputUnitDone(RealtimeEvent):
+    """Completion of a client audio unit on the default realtime clock."""
+
+    wire_type = "input_audio_buffer.unit_done"
+    audio_end_us: int
+    decision: str
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
 class InputProcessed(RealtimeEvent):
     """Input-clocked sessions: the acknowledgement of a client input, in input order.
 
@@ -439,10 +448,6 @@ def error_event(
     )
 
 
-#: The complete event vocabulary a duplex client may receive: 20 Tier 1
-#: classes re-exported unchanged, the 10 Tier 2 ones defined above, and 14
-#: Tier 3 ones. A duplex consumer imports from here and never reaches past
-#: this module into ``vllm_omni.protocol.realtime``.
 __all__ = [
     # Tier 1 --- re-exported from ``vllm_omni.protocol.realtime.events``.
     "AudioDone",
@@ -479,6 +484,7 @@ __all__ = [
     # Tier 3 --- vLLM-Omni only.
     "DuplexRawEvent",
     "InputProcessed",
+    "InputUnitDone",
     "Listen",
     "OverlapDecision",
     "PlaybackAcknowledged",

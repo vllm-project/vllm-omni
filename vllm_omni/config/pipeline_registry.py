@@ -141,7 +141,11 @@ from vllm_omni.model_executor.models.minicpmo_4_5.pipeline import (
     MINICPMO_4_5_PIPELINE,
     MINICPMO_4_5_THINKER_ONLY_PIPELINE,
 )
-from vllm_omni.model_executor.models.minimax_h3.pipeline import MINIMAX_H3_DECODE_PIPELINE, MINIMAX_H3_PIPELINE
+from vllm_omni.model_executor.models.minimax_h3.pipeline import (
+    MINIMAX_H3_DECODE_PIPELINE,
+    MINIMAX_H3_PIPELINE,
+    MINIMAX_H3_S0_ONLY_PIPELINE,
+)
 from vllm_omni.model_executor.models.minimax_music3.pipeline import MINIMAX_MUSIC3_PIPELINE
 from vllm_omni.model_executor.models.miso_tts.pipeline import MISO_TTS_PIPELINE
 from vllm_omni.model_executor.models.moss_tts.pipeline import (
@@ -174,6 +178,7 @@ from vllm_omni.model_executor.models.step_audio2.pipeline import (
     STEP_AUDIO2_THINK_PIPELINE,
 )
 from vllm_omni.model_executor.models.taomate_h3.pipeline import TAOMATE_H3_PIPELINE
+from vllm_omni.model_executor.models.taomate_r1.pipeline import TAOMATE_R1_PIPELINE
 from vllm_omni.model_executor.models.vibevoice.pipeline import VIBEVOICE_PIPELINE
 from vllm_omni.model_executor.models.vidu_s3.pipeline import (
     VIDU_S3_AVATAR_DUPLEX_PIPELINE,
@@ -282,6 +287,7 @@ OMNI_PIPELINES: dict[str, PipelineConfig | PipelineResolverFunc] = {
     "minicpmo_4_5_thinker_only": MINICPMO_4_5_THINKER_ONLY_PIPELINE,
     "minimax_h3_disaggregated": MINIMAX_H3_PIPELINE,
     "minimax_h3_disaggregated_decode": MINIMAX_H3_DECODE_PIPELINE,
+    "minimax_h3_s0_only": MINIMAX_H3_S0_ONLY_PIPELINE,
     "minimax_music3": MINIMAX_MUSIC3_PIPELINE,
     "miso_tts": MISO_TTS_PIPELINE,
     "moss_image": MOSS_IMAGE_PIPELINE,
@@ -324,6 +330,7 @@ OMNI_PIPELINES: dict[str, PipelineConfig | PipelineResolverFunc] = {
     "step_audio_2_asr": STEP_AUDIO2_ASR_PIPELINE,
     "step_audio_2_think": STEP_AUDIO2_THINK_PIPELINE,
     "taomate_h3": TAOMATE_H3_PIPELINE,
+    "taomate_r1": TAOMATE_R1_PIPELINE,
     "vibevoice": VIBEVOICE_PIPELINE,
     "vidu_s3_avatar_duplex": VIDU_S3_AVATAR_DUPLEX_PIPELINE,
     "vidu_s3_editing_duplex": VIDU_S3_EDITING_DUPLEX_PIPELINE,

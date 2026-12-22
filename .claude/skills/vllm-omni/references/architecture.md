@@ -62,8 +62,8 @@ given. Deploy YAML must not redefine topology.
 
 `session_mode: duplex` plus a pipeline `duplex_plugin` switches to
 `entrypoints/duplex_omni.py`, `engine/duplex_omni_engine.py`,
-`engine/duplex_orchestrator.py`. Clients connect over WebSocket (`/v1/realtime`,
-`/v1/realtime?duplex=1`, `/v1/duplex`). Design: `docs/design/fullduplex.md`.
+`engine/duplex_orchestrator.py`. Clients connect over WebSocket at `/v1/realtime`
+or `/v1/realtime?duplex=1`. Design: `docs/design/fullduplex.md`.
 
 ## Module design docs
 
