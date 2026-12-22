@@ -17,8 +17,8 @@
     const semantic = config.turnMode === 'semantic_vad';
     const vad = config.turnMode === 'vad' || semantic;
     const hint = 'Check the AURA duplex serve (run_duplex_smoke_serve.sh) and --ws-backend port.';
-    const vadHint = hint + ' --vad needs duplex_session.server_vad_model_path (Silero ONNX) on the backend.';
-    const semanticHint = hint + ' --semantic-vad needs duplex_session.semantic_vad_model_path (Smart Turn ONNX) on the backend.';
+    const vadHint = hint + ' --vad needs Silero ONNX in the backend cache or at duplex_session.server_vad_model_path.';
+    const semanticHint = hint + ' --semantic-vad also needs Smart Turn ONNX in the backend cache or at duplex_session.semantic_vad_model_path.';
     return {
     title: 'AURA Realtime',
     eyebrow: semantic ? 'Semantic VAD duplex' : vad ? 'Server VAD duplex' : 'Push-to-talk duplex',
@@ -176,6 +176,7 @@
       }
       if (vad && event.type === 'input_audio_buffer.committed') {
         if (event.event?.no_response === true) return { kind: 'commit-settled', eventId: event.event.realtime_event_id };
+        if (event.event?.overlap_deferred === true) return { kind: 'ignore' };
         return { kind: 'begin' };
       }
       if (event.type === 'response.listen') return { kind: 'listen' };

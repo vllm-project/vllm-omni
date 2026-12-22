@@ -1716,6 +1716,28 @@ test('AURA VAD mute sends silence until speech_stopped', async () => {
   await app.ui.stopSession({ terminal: false });
 });
 
+test('overlap log keeps real decisions and filters silent drops', async () => {
+  const app = shell('qwen3-turn', 'vad');
+  const log = app.elements.get('eventLog');
+  const before = log.children.length;
+  await app.ui.handleEvent({ type: 'overlap.decision', action: 'drop', reason: 'silence_or_noise' });
+  assert.equal(log.children.length, before);
+  await app.ui.handleEvent({ type: 'overlap.decision', action: 'barge_in', reason: 'server_vad_speech_started' });
+  assert.equal(log.children.length, before + 1);
+});
+
+test('silence before response.created leaves the turn interruptible', async () => {
+  const app = shell('aura-ptt', 'vad');
+  app.elements.get('cameraPreview').videoWidth = 64;
+  app.elements.get('cameraPreview').videoHeight = 64;
+  await app.until(app.ui.startSession());
+  await app.ui.handleEvent({ type: 'input_audio_buffer.committed' });
+  await app.ui.handleEvent({ type: 'response.listen', reason: 'silence_or_noise' });
+  await app.ui.handleEvent({ type: 'input_audio_buffer.speech_started' });
+  assert.equal(app.ui.state().visionTurnLocked, false);
+  await app.ui.stopSession({ terminal: false });
+});
+
 test('AURA VAD idle watch waits for playback drain after a later audio delta', async () => {
   const app = shell('aura-ptt', 'vad');
   app.elements.get('cameraPreview').videoWidth = 64;
@@ -1729,6 +1751,8 @@ test('AURA VAD idle watch waits for playback drain after a later audio delta', a
   await app.ui.awaitQueue();
   const playback = app.nodes.find((node) => node.name === 'fullduplex-pcm-playback');
   playback.port.onmessage({ data: { type: 'playback-started', responseId: 'r1' } });
+  await app.ui.handleEvent({ type: 'input_audio_buffer.committed', event: { overlap_deferred: true } });
+  assert.equal(app.ui.state().playbackComplete, false);
   await app.ui.handleEvent({
     type: 'response.output_audio.delta', delta: 'AAAAAA==', response_id: 'r1',
   });
@@ -1854,6 +1878,8 @@ test('AURA VAD camera-off before speech_started still clears and ignores the lat
   assert.ok(app.sockets[0].sent.some((event) => event.type === 'input_audio_buffer.append'));
   app.ui.stopCamera();
   assert.equal(app.sockets[0].sent.at(-1).type, 'input_audio_buffer.clear');
+  await app.ui.handleEvent({ type: 'input_audio_buffer.speech_stopped' });
+  assert.equal(app.ui.state().ignoreVadStartUntilCleared, true);
   await app.ui.handleEvent({ type: 'input_audio_buffer.speech_started' });
   assert.equal(app.ui.state().userVadActive, false);
   await app.ui.handleEvent({ type: 'input_audio_buffer.cleared' });

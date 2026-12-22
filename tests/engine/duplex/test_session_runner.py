@@ -3865,6 +3865,20 @@ async def test_turn_mode_drops_sticky_mic_silence_while_response_in_progress() -
 
 
 @pytest.mark.asyncio
+async def test_overlap_drop_preserves_uncommitted_video() -> None:
+    h = await open_harness(auto_response=False)
+    try:
+        _video_without_audio_caps(h.session)
+        h.session._response.active_response_id = "resp-tts"
+        await h.run(commands.AppendAudio(video_frames=("frame",), is_speech=False))
+        await h.run(_vad_silent_mic_with_jpeg())
+        events = await h.run(commands.Commit(is_speech=False, create_response=True))
+        assert "input_audio_buffer.committed" in types(events)
+    finally:
+        await close_harness(h)
+
+
+@pytest.mark.asyncio
 async def test_overlap_drop_reports_discarded_append_id_without_listen() -> None:
     h = await open_harness(auto_response=False)
     try:
@@ -4755,19 +4769,20 @@ async def test_server_vad_speech_stopped_still_commits_a_turn_mode_session() -> 
         await close_harness(h)
 
 
+def _aura_frame(color: str) -> str:
+    from PIL import Image
+
+    image = io.BytesIO()
+    Image.new("RGB", (8, 8), color).save(image, format="PNG")
+    return b64(image.getvalue())
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("tail_ms", "frames_before_speech"), [(0, False), (200, False), (1000, False), (0, True)])
 async def test_aura_vad_observation_during_speech_yields_to_the_spoken_turn(
     tail_ms: int, frames_before_speech: bool
 ) -> None:
-    from PIL import Image
-
     from vllm_omni.model_executor.models.aura_omni.duplex.plugin import AuraDuplexPlugin
-
-    def frame(color: str) -> str:
-        image = io.BytesIO()
-        Image.new("RGB", (8, 8), color).save(image, format="PNG")
-        return b64(image.getvalue())
 
     h = await open_harness(
         auto_response=False, plugin=AuraDuplexPlugin(_fake_encode_audio), model="aura", stage_count=4
@@ -4776,8 +4791,8 @@ async def test_aura_vad_observation_during_speech_yields_to_the_spoken_turn(
         h.session.config.overlap_policy = "barge_in_on_speech"
         detector = _speech_then_stop(continuation=bool(tail_ms))
         h.runner.control._detector = detector
-        mic = replace(append_audio(samples=3200, event_id="first"), video_frames=(frame("red"),))
-        observation = commands.AppendAudio(video_frames=(frame("blue"),) * 2, is_speech=False)
+        mic = replace(append_audio(samples=3200, event_id="first"), video_frames=(_aura_frame("red"),))
+        observation = commands.AppendAudio(video_frames=(_aura_frame("blue"),) * 2, is_speech=False)
         if frames_before_speech:
             await h.run(observation)
         started = find(await h.run(mic), "input_audio_buffer.speech_started")
@@ -4794,8 +4809,8 @@ async def test_aura_vad_observation_during_speech_yields_to_the_spoken_turn(
 
         tail = pcm_f32(tail_ms * 16)
         if tail_ms:
-            await h.run(replace(mic, audio=tail, video_frames=(frame("lime"),), event_id="last"))
-        pause = replace(mic, audio=pcm_f32(8000, value=0.0), video_frames=(frame("blue"),), event_id="pause")
+            await h.run(replace(mic, audio=tail, video_frames=(_aura_frame("lime"),), event_id="last"))
+        pause = replace(mic, audio=pcm_f32(8000, value=0.0), video_frames=(_aura_frame("blue"),), event_id="pause")
         events = await h.run(pause)
         spoken = find(events, "input_audio_buffer.committed")
         assert spoken.item_id == started.item_id
@@ -4809,6 +4824,54 @@ async def test_aura_vad_observation_during_speech_yields_to_the_spoken_turn(
         expected = (0, 255, 0) if tail_ms else (255, 0, 0)
         assert [tuple(image[0, 0]) for image in video] == [expected, expected]
         assert not h.runner.model_state.audio_buffer.has_pending()
+    finally:
+        await close_harness(h)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("create_response", [False, True])
+async def test_observation_commit_preserves_the_buffered_speech_id(create_response: bool) -> None:
+    from vllm_omni.model_executor.models.aura_omni.duplex.plugin import AuraDuplexPlugin
+
+    h = await open_harness(
+        auto_response=False, plugin=AuraDuplexPlugin(_fake_encode_audio), model="aura", stage_count=4
+    )
+    try:
+        await h.run(replace(append_audio(event_id="mic"), video_frames=(_aura_frame("red"),)))
+        await h.run(commands.AppendAudio(video_frames=(_aura_frame("blue"),), is_speech=False))
+        observation = await h.run(commands.Commit(is_speech=False, create_response=create_response))
+        assert not find(observation, "input_audio_buffer.committed").details.get("input_event_id")
+        spoken = await h.run(commands.Commit(is_speech=True, create_response=False))
+        assert find(spoken, "input_audio_buffer.committed").details["input_event_id"] == "mic"
+    finally:
+        await close_harness(h)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel", [commands.CancelInput(), commands.BargeIn()])
+async def test_discarding_turn_clears_its_input_id(cancel) -> None:
+    h = await open_harness(auto_response=False)
+    try:
+        await h.run(append_audio(event_id="discarded"))
+        await h.run(cancel)
+        await h.run(append_audio())
+        ack = find(await h.run(commands.Commit(create_response=True)), "input_audio_buffer.committed")
+        assert not ack.details.get("input_event_id")
+    finally:
+        await close_harness(h)
+
+
+@pytest.mark.asyncio
+async def test_short_overlap_ack_retires_only_its_own_speech_id() -> None:
+    h = await open_harness(auto_response=False)
+    try:
+        await h.run(append_audio(event_id="first"))
+        await h.run(commands.Commit(create_response=True))
+        h.session.config.overlap_policy = "turn_controller"
+        await h.run(append_audio(samples=160, event_id="short"))
+        events = await h.run(commands.Commit(create_response=True))
+        ack = find(events, "input_audio_buffer.committed")
+        assert ack.details["overlap_ack"] and ack.details["input_event_id"] == "short"
     finally:
         await close_harness(h)
 

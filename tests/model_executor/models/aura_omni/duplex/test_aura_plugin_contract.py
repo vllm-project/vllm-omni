@@ -151,7 +151,8 @@ def test_commit_reservation_includes_video_bytes() -> None:
     assert not buf.has_reserved()
 
 
-def test_vision_only_commit_keeps_in_progress_speech_pcm() -> None:
+@pytest.mark.parametrize("observation_first", [False, True])
+def test_vision_only_commit_keeps_in_progress_speech_pcm(observation_first: bool) -> None:
     buf = AuraPcmAppendBuffer()
     pcm = np.zeros(1600, dtype="<f4").tobytes()
     speech = {
@@ -162,15 +163,6 @@ def test_vision_only_commit_keeps_in_progress_speech_pcm() -> None:
         "is_speech": True,
         "video_frames": ["c3BlZWNo"],
     }
-    assert (
-        buf.prepare_append(
-            speech,
-            operation_id="s1",
-            chunk_period_ms=1000,
-            allow_emit=True,
-        )
-        is None
-    )
     vision = {
         "type": "audio",
         "format": "pcm16",
@@ -178,16 +170,12 @@ def test_vision_only_commit_keeps_in_progress_speech_pcm() -> None:
         "is_speech": False,
         "video_frames": ["dmlzaW9u"],
     }
-    assert (
-        buf.prepare_append(
-            vision,
-            operation_id="v1",
-            chunk_period_ms=1000,
-            allow_emit=False,
-        )
-        is None
-    )
-    follow = buf.prepare_commit(operation_id="c1", chunk_period_ms=1000)
+    for index, payload in enumerate((vision, speech) if observation_first else (speech, vision)):
+        assert buf.prepare_append(payload, operation_id=str(index), chunk_period_ms=1000, allow_emit=False) is None
+    pending = buf.pending_byte_count
+    follow = buf.prepare_observation(operation_id="c1", chunk_period_ms=1000)
+    assert follow.byte_count == len("dmlzaW9u")
+    assert pending == buf.pending_byte_count + follow.byte_count
     assert follow.payload is not None
     assert follow.payload.get("is_speech") is False
     assert follow.payload.get("video_frames") == ["dmlzaW9u"]
@@ -197,8 +185,35 @@ def test_vision_only_commit_keeps_in_progress_speech_pcm() -> None:
     spoken = buf.prepare_commit(operation_id="c2", chunk_period_ms=1000)
     assert spoken.payload is not None
     assert spoken.payload.get("is_speech") is True
+    assert spoken.payload["video_frames"] == speech["video_frames"]
     assert base64.b64decode(str(spoken.payload["audio"])) == pcm
     spoken.commit()
+    assert not buf.has_pending()
+
+
+def test_unmarked_video_can_precede_its_pcm() -> None:
+    buf = AuraPcmAppendBuffer()
+    buf.prepare_append({"video_frames": ["A"]}, operation_id="frame", chunk_period_ms=200, allow_emit=False)
+    pcm = {"audio": "AAAAAA==", "sample_rate_hz": 16000, "format": "pcm_f32le"}
+    buf.prepare_append(pcm, operation_id="mic", chunk_period_ms=200, allow_emit=False)
+    speech = buf.flush(chunk_period_ms=200)
+    assert speech and speech["video_frames"] == ["A"] and speech["audio"] == pcm["audio"]
+
+
+@pytest.mark.parametrize("active", [False, True])
+def test_speech_commit_never_takes_an_observation_frame(active: bool) -> None:
+    buf = AuraPcmAppendBuffer()
+    pcm = {"audio": "AAAAAA==", "sample_rate_hz": 16000, "format": "pcm_f32le", "is_speech": True}
+    buf.prepare_append(pcm, operation_id="mic", chunk_period_ms=200, allow_emit=False)
+    buf.prepare_append(
+        {"video_frames": ["B"], "is_speech": False, "speech_active": active},
+        operation_id="camera",
+        chunk_period_ms=200,
+        allow_emit=False,
+    )
+    speech = buf.flush(chunk_period_ms=200)
+    assert speech and speech["audio"] == pcm["audio"]
+    assert not speech.get("video_frames")
     assert not buf.has_pending()
 
 

@@ -299,7 +299,7 @@
   }
 
   function appendEventLog(event) {
-    if (event.type === 'overlap.decision') return;
+    if (event.type === 'overlap.decision' && event.action === 'drop' && event.reason === 'silence_or_noise') return;
     const detail = compactEvent(event);
     appendLog(`${event.type || 'unknown'}${detail ? `  ${detail}` : ''}`, event.type === 'error');
   }
@@ -904,13 +904,13 @@
       case 'vadIdle':
         userVadActive = false;
         pendingVadInput = false;
-        ignoreVadStartUntilCleared = false;
+        if (event.type === 'input_audio_buffer.cleared') ignoreVadStartUntilCleared = false;
         break;
       case 'listen':
-        assistantActive = false;
         // Mic-silence listen is not the end of the tool wait. Unlocking here
         // lets idle camera frames commit and cancel the follow-up.
         if (isSilenceOrNoiseListen(event) && visionTurnLocked) break;
+        assistantActive = false;
         releaseVisionTurn(responseId);
         setModel(profile.waiting);
         break;

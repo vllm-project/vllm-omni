@@ -164,11 +164,11 @@ def _retire_speech_cut(state: dict[str, Any], input_id: str) -> str:
     utterance that arrived before this acknowledgement and must stay.
     """
     stored = _speech_input_frames(state)
-    frame = str(stored.get(input_id) or "")
     if not input_id or input_id not in stored:
-        return frame
+        return ""
+    frame = ""
     for key in list(stored):
-        stored.pop(key, None)
+        frame = stored.pop(key) or frame
         if key == input_id:
             break
     _sync_speech_turn_frame(state)
@@ -213,7 +213,11 @@ def _note_client_event(state: dict[str, Any], event: dict[str, Any]) -> bool:
     Returns True when ``event`` gained an ``event_id`` the caller must forward.
     """
     if event.get("type") == "input_audio_buffer.commit":
-        _, frame = state.pop("last_append", (None, ""))
+        observation = state.pop("observation_frame", "")
+        if event.get("is_speech") is False or (observation and event.get("is_speech") is None):
+            frame = observation
+        else:
+            _, frame = state.pop("last_append", (None, ""))
         _reset_tool_turn(state, frame=frame)
         # Queue only after the backend admits this commit. An empty or aborted
         # commit is rejected with no ``committed`` event; pushing here would
@@ -225,27 +229,29 @@ def _note_client_event(state: dict[str, Any], event: dict[str, Any]) -> bool:
         pending.append((event_id if isinstance(event_id, str) and event_id else "", frame, cut))
         return False
     if event.get("type") == "input_audio_buffer.clear":
+        state.pop("last_append", None)
+        state.pop("observation_frame", None)
         state.setdefault("speech_clear_cuts", []).append(_last_speech_input_id(state))
         return False
     if event.get("type") != "input_audio_buffer.append":
         return False
     frames = event.get("video_frames")
-    if not isinstance(frames, list):
+    frame = next((f for f in reversed(frames) if isinstance(f, str) and f), "") if isinstance(frames, list) else ""
+    if event.get("is_speech") is False:
+        if frame:
+            state["observation_frame"] = frame
         return False
-    mutated = False
-    for frame in reversed(frames):
-        if isinstance(frame, str) and frame:
-            speech_id = None
-            # Vision-follow appends must not replace the JPEG of an in-flight
-            # server-VAD turn that has no client commit of its own.
-            if event.get("is_speech") is not False:
-                mutated = _assign_speech_append_event_id(state, event)
-                speech_id = event["event_id"]
-                _speech_input_frames(state)[speech_id] = frame
-                state["speech_turn_frame"] = frame
-            state["last_append"] = (speech_id, frame)
-            return mutated
-    return False
+    if not frame:
+        event_id = event.get("event_id")
+        if event.get("audio") and isinstance(event_id, str) and event_id and _speech_input_frames(state):
+            _speech_input_frames(state)[event_id] = ""
+        return False
+    mutated = _assign_speech_append_event_id(state, event)
+    speech_id = event["event_id"]
+    _speech_input_frames(state)[speech_id] = frame
+    state["speech_turn_frame"] = frame
+    state["last_append"] = (speech_id, frame)
+    return mutated
 
 
 def _commit_details(event: dict[str, Any]) -> dict[str, Any]:
@@ -333,11 +339,8 @@ def _admit_server_commit(state: dict[str, Any], event: dict[str, Any] | None = N
     if input_id is not None:
         frame = _retire_speech_cut(state, input_id)
     else:
-        last_id, last_frame = state.get("last_append", (None, ""))
-        speech_frame = state.get("speech_turn_frame")
-        frame = speech_frame or last_frame
-        if last_id or not speech_frame:
-            state.pop("last_append", None)
+        _, last_frame = state.pop("last_append", (None, ""))
+        frame = state.get("speech_turn_frame") or last_frame or state.pop("observation_frame", "")
     _reset_tool_turn(state, frame=frame)
     _admitted_frame_queue(state).append(frame)
 
@@ -656,12 +659,12 @@ async def _pump_backend_to_client(
             discarded = _discarded_speech_append_id(event) if tool_followups is not None else None
             if discarded is not None:
                 _drop_discarded_speech_append(tool_followups, discarded)
-            if tool_followups is not None:
+            if tool_followups is not None and kind == "error":
                 related = _realtime_error_related_event_id(event)
                 code = _realtime_error_code(event)
                 if code in _REJECTED_COMMIT_CODES:
                     _reject_unadmitted_client_commit(tool_followups, related)
-                elif code == "input_backpressure":
+                elif related and code in {"input_backpressure", "bad_audio", "bad_event", "invalid_input_modality"}:
                     _refuse_admitted_input(tool_followups, related)
             if tool_followups is not None and kind == "response.created":
                 _bind_admitted_frame(tool_followups, _event_response_id(event))

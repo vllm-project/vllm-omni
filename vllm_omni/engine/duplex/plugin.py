@@ -195,6 +195,10 @@ class PcmAppendBuffer(ABC):
         allow_emit: bool,
     ) -> PcmAppendReservation | None: ...
 
+    def prepare_observation(self, *, operation_id: str, chunk_period_ms: int) -> PcmAppendReservation:
+        """Reserve an independent camera turn. Most buffers have a single pending turn."""
+        return self.prepare_commit(operation_id=operation_id, chunk_period_ms=chunk_period_ms)
+
     def prepare_commit_prefix(self, *, operation_id: str, chunk_period_ms: int) -> PcmAppendReservation | None:
         """Reserve one non-terminal unit that must precede a turn commit.
 

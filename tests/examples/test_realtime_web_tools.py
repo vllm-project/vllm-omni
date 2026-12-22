@@ -702,16 +702,15 @@ async def test_unrelated_commit_aborted_does_not_retire_a_pending_client_commit(
 
 
 @pytest.mark.asyncio
-async def test_refused_append_leaves_an_earlier_vad_frame_for_its_ack() -> None:
+@pytest.mark.parametrize("code", ["input_backpressure", "bad_audio", "bad_event", "invalid_input_modality"])
+async def test_refused_append_leaves_an_earlier_vad_frame_for_its_ack(code: str) -> None:
     async with _frame_proxy() as (backend, state, seen):
         _note_speech_appends(state, [("append-a", "frame-a"), ("append-b", "frame-b")])
         backend.push(
             {
                 "type": "error",
                 "error": {
-                    "type": "rate_limit_error",
-                    "code": "input_backpressure",
-                    "message": "Duplex session has too many pending input bytes",
+                    "code": code,
                     "event_id": "append-b",
                 },
             }
@@ -880,9 +879,13 @@ async def test_vad_ack_keeps_the_speech_frame_when_an_observation_queues_first()
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("no_response", [False, True])
-async def test_tagged_vision_follow_commit_binds_only_the_admitted_frame(no_response: bool) -> None:
+@pytest.mark.parametrize("observation_first", [False, True])
+async def test_tagged_vision_follow_commit_binds_only_the_admitted_frame(
+    no_response: bool, observation_first: bool
+) -> None:
     async with _frame_proxy() as (backend, state, seen):
-        _note_speech_appends(state, [("speech", "speech-frame")])
+        if not observation_first:
+            _note_speech_appends(state, [("speech", "speech-frame")])
         server._note_client_event(
             state,
             {
@@ -891,6 +894,8 @@ async def test_tagged_vision_follow_commit_binds_only_the_admitted_frame(no_resp
                 "is_speech": False,
             },
         )
+        if observation_first:
+            _note_speech_appends(state, [("speech", "speech-frame")])
         server._note_client_event(
             state,
             {
@@ -1023,13 +1028,30 @@ async def test_no_response_vad_commit_drains_completed_speech_jpegs() -> None:
     assert state["speech_turn_frame"] == "frame-e3"
 
 
-def test_tagged_ptt_commit_ending_with_audio_only_keeps_the_last_jpeg() -> None:
+@pytest.mark.parametrize("after", ["", "B"])
+def test_clear_drops_only_the_pre_clear_observation(after: str) -> None:
+    state = _proxy_state()
+    observation = {"type": "input_audio_buffer.append", "is_speech": False}
+    server._note_client_event(state, {**observation, "video_frames": ["A"]})
+    server._note_client_event(state, {"type": "input_audio_buffer.clear"})
+    if after:
+        server._note_client_event(state, {**observation, "video_frames": [after]})
+    server._clear_speech_input_frames(state)
+    server._note_client_event(state, {"type": "input_audio_buffer.commit", "event_id": "next"})
+    assert state["turn_frame"] == after
+
+
+@pytest.mark.parametrize("client_commit", [True, False])
+def test_audio_only_tail_keeps_the_last_jpeg(client_commit: bool) -> None:
     state = _proxy_state()
     _note_speech_appends(state, [("a1", "frame-a1")])
     server._note_client_event(state, {"type": "input_audio_buffer.append", "event_id": "a2", "audio": "pcm"})
-    server._note_client_event(state, {"type": "input_audio_buffer.commit", "event_id": "commit-a"})
+    details = {"input_event_id": "a2"}
+    if client_commit:
+        server._note_client_event(state, {"type": "input_audio_buffer.commit", "event_id": "commit-a"})
+        details["realtime_event_id"] = "commit-a"
     _note_speech_appends(state, [("b1", "frame-b1")])
-    server._admit_server_commit(state, {"event": {"realtime_event_id": "commit-a", "input_event_id": "a2"}})
+    server._admit_server_commit(state, {"event": details})
     assert state["admitted_frames"] == ["frame-a1"]
     assert state["speech_input_frames"] == {"b1": "frame-b1"}
 

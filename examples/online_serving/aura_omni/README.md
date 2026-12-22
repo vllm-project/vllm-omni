@@ -90,8 +90,10 @@ Control is **push-to-talk** by default on the shared shell from
 silent+frames for vision-follow). Add `--vad` to stream PCM continuously and
 let Silero `server_vad` commit after ~500 ms of silence (camera should stay
 on so sticky frames travel with each chunk). `--semantic-vad` uses the same
-mic path with Smart Turn (`eagerness: auto`); the backend needs
-`duplex_session.semantic_vad_model_path`. Thin wrapper:
+mic path with Smart Turn (`eagerness: auto`). The backend reads the pinned
+Silero and Smart Turn ONNX files from the Hugging Face cache. To use local
+files instead, set `duplex_session.server_vad_model_path` and, for semantic
+VAD, `duplex_session.semantic_vad_model_path`. Thin wrapper:
 
 ```bash
 python -m examples.online_serving.aura_omni.realtime_web \

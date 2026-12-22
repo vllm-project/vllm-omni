@@ -133,6 +133,7 @@ async def test_auto_response_commit_consumes_retained_pcm(
         _last_speech_input_event_id=None,
     )
     for name in (
+        "_reserve_commit",
         "_reserve_commit_prefixes",
         "_rollback_commit_reservations",
         "_hold_commit_prefixes",

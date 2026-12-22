@@ -1033,11 +1033,7 @@ class DuplexSessionRunner:
             return
         self._begin_close(reason)
         self._close_input_clock(reason)
-        self.model_state.audio_buffer.clear()
-        session.release_buffered_input_bytes()
-        self.model_state.input_since_commit = False
-        self.model_state.speech_since_commit = False
-        self.model_state.clear_committed_audio()
+        self._discard_buffered_input()
         await self.tasks.cancel_append_tasks()
         self.model.cancel_data_plane_stream()
         await self._cancel_active_response(self.tasks.active_response_task, reason=reason, notify=False)
@@ -1631,15 +1627,18 @@ class DuplexSessionRunner:
             return
         self._emit_events([SessionHeartbeatAck()])
 
-    def _on_clear_input(self) -> None:
-        session = self.session
+    def _discard_buffered_input(self) -> None:
         model_state = self.model_state
         model_state.audio_buffer.clear()
-        session.release_buffered_input_bytes()
+        self.session.release_buffered_input_bytes()
         model_state.input_since_commit = False
         model_state.speech_since_commit = False
         self._last_speech_input_event_id = None
         model_state.clear_committed_audio()
+
+    def _on_clear_input(self) -> None:
+        session = self.session
+        self._discard_buffered_input()
         self.memory.forget_committed_input()
         session.cancel_pending_input()
         # A clear starts a new turn: drop the detector's speech (and semantic
@@ -1652,7 +1651,9 @@ class DuplexSessionRunner:
         self._release_dropped_deferred_turn("input_cleared")
         self._maybe_rearm_playback_deferred_silence()
 
-    def _take_speech_input_event_id(self) -> str | None:
+    def _take_speech_input_event_id(self, event: dict[str, object]) -> str | None:
+        if event.get("is_speech") is False and self.model_state.audio_buffer.has_pending():
+            return None
         event_id = self._last_speech_input_event_id
         self._last_speech_input_event_id = None
         return event_id
@@ -2125,6 +2126,7 @@ class DuplexSessionRunner:
             event.pop("data", None)
             event["format"] = fmt
             event["sample_rate_hz"] = sample_rate_hz
+            event["independent_video"] = event.get("is_speech") is False
             event["is_speech"] = False
             event["video_frames"] = video_frames
             detected = [(event, None)]
@@ -2273,8 +2275,7 @@ class DuplexSessionRunner:
         if video_only:
             payload["format"] = fmt
             payload["sample_rate_hz"] = sample_rate_hz
-            if self.control.vad_turn_in_progress():
-                payload["speech_active"] = True
+            payload["independent_video"] = event.get("independent_video", True)
         else:
             payload["audio"] = audio
             payload["format"] = fmt
@@ -2282,6 +2283,8 @@ class DuplexSessionRunner:
             payload["channels"] = self.plugin.input_audio_channels
         if video_frames:
             payload["video_frames"] = video_frames
+        if (video_only or vad_result is not None) and self.control.vad_turn_in_progress():
+            payload["speech_active"] = True
         payload["is_speech"] = (
             False if video_only else overlap_policy.input_looks_like_speech(self.session, event, payload)
         )
@@ -2341,8 +2344,14 @@ class DuplexSessionRunner:
             self._emit_events([helpers.overlap_decision_event(self.session, decision)])
             action = decision.get("action")
             if action == "drop":
-                duration_ms = overlap_policy.input_audio_duration_ms(event, payload)
-                self._emit_events(discard_pending_input_audio(projector, duration_ms))
+                if any(buffer_flags):
+                    (
+                        projector.input_audio_buffer_has_audio,
+                        projector.input_audio_buffer_has_independent_video,
+                    ) = buffer_flags
+                else:
+                    duration_ms = overlap_policy.input_audio_duration_ms(event, payload)
+                    self._emit_events(discard_pending_input_audio(projector, duration_ms))
                 await self._maybe_commit_vad_turn(vad_result)
                 return
             if action == "continue_output":
@@ -3208,11 +3217,7 @@ class DuplexSessionRunner:
         self.memory.cancel_interaction()
         playback_was_active = helpers.assistant_playback_active(self.session)
         if event_type in {"input.cancel", "barge_in"}:
-            model_state.audio_buffer.clear()
-            session.release_buffered_input_bytes()
-            model_state.input_since_commit = False
-            model_state.speech_since_commit = False
-            model_state.clear_committed_audio()
+            self._discard_buffered_input()
             self.control.reset_vad()
             if self.out.projector is not None:
                 clear_input_buffer(self.out.projector)
@@ -3660,6 +3665,11 @@ class DuplexSessionRunner:
             return DuplexConfigError(str(exc), code="response_already_active")
         return None
 
+    def _reserve_commit(self, event: dict[str, object]) -> PcmAppendReservation:
+        buffer = self.model_state.audio_buffer
+        prepare = buffer.prepare_observation if event.get("is_speech") is False else buffer.prepare_commit
+        return prepare(operation_id=uuid.uuid4().hex, chunk_period_ms=self.session.capabilities.chunk_period_ms or 1000)
+
     def _reserve_commit_prefixes(self) -> list[PcmAppendReservation]:
         """Reserve every non-terminal unit a commit must keep separate."""
         reserved: list[PcmAppendReservation] = []
@@ -3765,14 +3775,7 @@ class DuplexSessionRunner:
         model_state = self.model_state
         is_commit = event_type in {"input.commit", "input_audio_buffer.commit"}
         prefix_reservations = self._reserve_commit_prefixes() if is_commit else []
-        commit_reservation = (
-            model_state.audio_buffer.prepare_commit(
-                operation_id=uuid.uuid4().hex,
-                chunk_period_ms=session.capabilities.chunk_period_ms or 1000,
-            )
-            if is_commit
-            else None
-        )
+        commit_reservation = self._reserve_commit(event) if is_commit else None
         if commit_reservation is not None:
             if not self._hold_commit_prefixes(prefix_reservations, commit_reservation.payload):
                 self._rollback_commit_reservations(prefix_reservations, commit_reservation)
@@ -3807,6 +3810,7 @@ class DuplexSessionRunner:
             if event_type in {"input.commit", "input_audio_buffer.commit"} and not model_state.speech_since_commit:
                 pending_bytes = model_state.audio_buffer.pending_byte_count
                 model_state.audio_buffer.clear()
+                self._last_speech_input_event_id = None
                 if pending_bytes:
                     session.release_input_bytes(pending_bytes)
                 model_state.input_since_commit = False
@@ -3829,7 +3833,7 @@ class DuplexSessionRunner:
                 transcript=event.get("transcript"),
                 submitted_payload=flushed if should_create_response else None,
                 realtime_event_id=event.get("realtime_event_id"),
-                input_event_id=self._take_speech_input_event_id(),
+                input_event_id=self._take_speech_input_event_id(event),
             )
         )
         operation_id = commit_reservation.operation_id if commit_reservation is not None else uuid.uuid4().hex
@@ -3967,12 +3971,8 @@ class DuplexSessionRunner:
         the model.
         """
         session = self.session
-        model_state = self.model_state
-        model_state.audio_buffer.clear()
-        session.release_buffered_input_bytes()
-        model_state.input_since_commit = False
-        model_state.speech_since_commit = False
-        model_state.clear_committed_audio()
+        input_event_id = self._last_speech_input_event_id
+        self._discard_buffered_input()
         self._emit_events(discard_pending_input_audio(self._require_projector(), session.overlap_speech_ms))
         self.emit(
             {
@@ -3983,6 +3983,7 @@ class DuplexSessionRunner:
                 "empty": True,
                 "is_speech": False,
                 "overlap_ack": True,
+                **({"input_event_id": input_event_id} if input_event_id else {}),
                 "no_response": True,
                 "realtime_item_id": realtime_item_id,
                 "realtime_event_id": event_id,
@@ -4012,10 +4013,7 @@ class DuplexSessionRunner:
         session = self.session
         model_state = self.model_state
         prefix_reservations = self._reserve_commit_prefixes()
-        commit_reservation = model_state.audio_buffer.prepare_commit(
-            operation_id=uuid.uuid4().hex,
-            chunk_period_ms=session.capabilities.chunk_period_ms or 1000,
-        )
+        commit_reservation = self._reserve_commit(event)
         deferred_payload = commit_reservation.payload
         if deferred_payload is None:
             if prefix_reservations:
@@ -4061,7 +4059,7 @@ class DuplexSessionRunner:
             realtime_item_id=realtime_item_id,
             transcript=event.get("transcript"),
             realtime_event_id=event.get("realtime_event_id"),
-            input_event_id=self._take_speech_input_event_id(),
+            input_event_id=self._take_speech_input_event_id(event),
         )
         committed_payload["overlap_deferred"] = True
         committed_payload["response_create_deferred"] = should_create_response
@@ -4094,10 +4092,7 @@ class DuplexSessionRunner:
         session = self.session
         model_state = self.model_state
         prefix_reservations = self._reserve_commit_prefixes()
-        commit_reservation = model_state.audio_buffer.prepare_commit(
-            operation_id=uuid.uuid4().hex,
-            chunk_period_ms=session.capabilities.chunk_period_ms or 1000,
-        )
+        commit_reservation = self._reserve_commit(event)
         if not self._hold_commit_prefixes(prefix_reservations, commit_reservation.payload):
             self._rollback_commit_reservations(prefix_reservations, commit_reservation)
             return
@@ -4141,7 +4136,7 @@ class DuplexSessionRunner:
                 transcript=event.get("transcript"),
                 submitted_payload=final_payload,
                 realtime_event_id=event.get("realtime_event_id"),
-                input_event_id=self._take_speech_input_event_id(),
+                input_event_id=self._take_speech_input_event_id(event),
             )
         )
         if final_payload is not None:
@@ -4159,13 +4154,7 @@ class DuplexSessionRunner:
 
     def _commit_silent_input(self, *, event_id: str | None = None) -> None:
         """Commit a turn the client itself marked as silence: drop it and keep listening."""
-        session = self.session
-        model_state = self.model_state
-        model_state.input_since_commit = False
-        model_state.speech_since_commit = False
-        model_state.audio_buffer.clear()
-        session.release_buffered_input_bytes()
-        model_state.clear_committed_audio()
+        self._discard_buffered_input()
         self._acknowledge_empty_commit(event_id=event_id)
         self._emit_silence_or_noise_listen()
 
@@ -4352,7 +4341,7 @@ class DuplexSessionRunner:
                 realtime_item_id=realtime_item_id,
                 transcript=event.get("transcript"),
                 realtime_event_id=event.get("realtime_event_id"),
-                input_event_id=self._take_speech_input_event_id(),
+                input_event_id=self._take_speech_input_event_id(event),
             )
         )
 
