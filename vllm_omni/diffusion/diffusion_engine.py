@@ -72,6 +72,7 @@ from vllm_omni.diffusion.sched.interface import (
     DiffusionSchedulerOutput,
     SchedulerRequestState,
 )
+from vllm_omni.diffusion.utils.future_utils import try_set_exception, try_set_result
 from vllm_omni.diffusion.utils.pipeline_utils import (
     pipeline_supports,
     resolve_custom_pipeline_cls,
@@ -1217,8 +1218,7 @@ class DiffusionEngine:
         if task.deadline is not None:
             remaining = task.deadline - time.monotonic()
             if remaining <= 0:
-                if not fut.done():
-                    fut.set_exception(TimeoutError(f"RPC call to {task.method} timed out before execution."))
+                try_set_exception(fut, TimeoutError(f"RPC call to {task.method} timed out before execution."))
                 return
 
         result: object = None
@@ -1229,8 +1229,7 @@ class DiffusionEngine:
             ):
                 # Accepted controls expire with their request, even if the ID
                 # has since been reused. No worker state remains to update.
-                if not fut.done():
-                    fut.set_result(None)
+                try_set_result(fut, None)
                 return
             if task.method == "pause_scheduler":
                 self._run_pause_barrier(remaining)
@@ -1245,20 +1244,14 @@ class DiffusionEngine:
                     unique_reply_rank=task.unique_reply_rank,
                 )
         except BaseException as exc:  # noqa: BLE001 - propagate to caller
-            # The future may have been cancelled (e.g. by a sync timeout
-            # or asyncio cancellation) while the executor call was
-            # running. Setting state on a cancelled/done future raises
-            # InvalidStateError, which would kill the busy loop.
-            if not fut.done():
-                fut.set_exception(exc)
+            try_set_exception(fut, exc)
         else:
             if task.method == "submit_interaction":
                 request_id = task.args[0] if task.args else (task.kwargs or {})["request_id"]
                 with self._cv:
                     self.scheduler.notify_interaction(request_id)
                     self._cv.notify_all()
-            if not fut.done():
-                fut.set_result(result)
+            try_set_result(fut, result)
 
     def _fail_pending_rpcs(self, exc: BaseException) -> None:
         while True:
