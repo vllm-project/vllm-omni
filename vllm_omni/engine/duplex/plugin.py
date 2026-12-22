@@ -195,6 +195,10 @@ class PcmAppendBuffer(ABC):
         allow_emit: bool,
     ) -> PcmAppendReservation | None: ...
 
+    def prepare_retry(self, *, operation_id: str, chunk_period_ms: int) -> PcmAppendReservation | None:
+        """Reserve one complete rolled-back native frame before replaying another packet."""
+        return None
+
     def prepare_commit_prefix(self, *, operation_id: str, chunk_period_ms: int) -> PcmAppendReservation | None:
         """Reserve one non-terminal unit that must precede a turn commit.
 
@@ -606,8 +610,6 @@ class DuplexModelPlugin(ABC):
     #: Sample rate of that unit: the runner submits it through ``plan_append``
     #: exactly like client audio, so it must be a unit the model accepts.
     silence_continuation_sample_rate_hz: int = 16000
-    #: Optional model-sized automatic-response budget, in native silence units.
-    #: None retains the runtime default; explicit response.create is unaffected.
     auto_response_max_continuation_units: int | None = None
     data_plane: DuplexDataPlane
     _pipeline_config: PipelineConfig | None = None

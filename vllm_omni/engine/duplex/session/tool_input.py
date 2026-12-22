@@ -6,13 +6,18 @@
 from __future__ import annotations
 
 import asyncio
+import uuid
 from collections import deque
+from contextlib import ExitStack
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
 from vllm.logger import init_logger
 
-from vllm_omni.engine.duplex.commands import AppendAudio, Commit, CreateResponse, DuplexCommand
+from vllm_omni.engine.duplex.commands import AppendAudio, Commit, CreateItem, CreateResponse, DuplexCommand
 from vllm_omni.engine.duplex.config import DuplexSessionState
+from vllm_omni.engine.duplex.realtime_events import register_user_item, resolve_create_item
+from vllm_omni.engine.duplex.session.helpers import audio_payload_size_bytes
 
 if TYPE_CHECKING:
     from vllm_omni.engine.duplex.session.append_task import AppendAttempt
@@ -22,6 +27,19 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 _NATIVE_FRAME_TIMEOUT_S = 60.0
 _MAX_GENERATED_FRAMES = 512
+
+
+@dataclass(frozen=True, kw_only=True)
+class BufferedAudioItem(DuplexCommand):
+    """One admitted user item. Only the mailbox consumes its parts, ending in a commit."""
+
+    source: CreateItem
+    parts: deque[dict[str, object]]
+    replaying: bool = False
+
+    @property
+    def pending_bytes(self) -> int:
+        return sum(audio_payload_size_bytes(part) for part in self.parts)
 
 
 class NativeToolInput:
@@ -38,6 +56,8 @@ class NativeToolInput:
         self.inflight = False
         self.inflight_started_at = 0.0
         self.started = False
+        self.playback_paused = False
+        self.weight_blocked = False
         self.generation = 0
         self.wake_pending = False
         self.timer: asyncio.TimerHandle | None = None
@@ -56,17 +76,85 @@ class NativeToolInput:
         hook = getattr(self.runner.plugin, "buffers_native_tool_input", None)
         return self.runner._input_clock is None and callable(hook) and hook(self.runner.session.config)
 
+    def prepare_item(self, command: CreateItem) -> DuplexCommand:
+        """Reserve wire bytes before the mailbox, without guessing the session audio format."""
+        item = command.item
+        content = item.get("content")
+        if (
+            not self.enabled
+            or item.get("type") != "message"
+            or item.get("role") != "user"
+            or not isinstance(content, list)
+        ):
+            return command
+        parts = deque(
+            part
+            for part in content
+            if isinstance(part, dict)
+            and part.get("type") in {"audio", "input_audio"}
+            and (part.get("audio") or part.get("data"))
+        )
+        return BufferedAudioItem(source=command, event_id=command.event_id, parts=parts) if parts else command
+
+    def resolve_item(self, command: BufferedAudioItem) -> DuplexCommand | None:
+        """Apply preceding session updates before swapping wire bytes for decoded PCM."""
+        runner = self.runner
+        session = runner.session
+        control = resolve_create_item(runner._require_projector(), command.source, project=False)
+        if not control.payloads or control.payloads[-1]["type"] != "input_audio_buffer.commit":
+            runner._release_admission(command)
+            return command.source
+        session.release_input_bytes(command.pending_bytes, queued=True)
+        command.parts.clear()
+        command.parts.extend(control.payloads)
+        limit = int(runner.manager.runtime_config.max_pending_input_bytes_per_session)
+        if not session.reserve_input_bytes(command.pending_bytes, limit=limit, queued=True):
+            session.release_pending_turn()
+            runner._emit_error(
+                "input_backpressure", "Duplex session has too many pending input bytes", event_id=command.event_id
+            )
+            return None
+        return command
+
     def enqueue(self, command: DuplexCommand) -> bool:
-        if not self.enabled or not isinstance(command, (AppendAudio, Commit, CreateResponse)):
+        if not self.enabled or not isinstance(command, (AppendAudio, BufferedAudioItem, Commit, CreateResponse)):
             return False
         self.commands.append(command)
-        self.failed = False  # fresh client input can retry a refused append
-        if isinstance(command, AppendAudio):
+        self.failed = False
+        if isinstance(command, BufferedAudioItem):
+            source = command.source
+            self.runner._emit_events(
+                register_user_item(
+                    self.runner._require_projector(), source.item, previous_item_id=source.previous_item_id
+                )
+            )
+        if isinstance(command, AppendAudio | BufferedAudioItem):
             self.runner.session.mark_user_input_activity()
             self.last_input_at = self.runner.session._clock()
         self.started = True
         self.wake()
         return True
+
+    async def replay_item_part(self, command: BufferedAudioItem) -> None:
+        runner = self.runner
+        session = runner.session
+        payload = command.parts.popleft()
+        if command.parts:
+            self.commands.appendleft(command if command.replaying else replace(command, replaying=True))
+        if payload["type"] == "input_audio_buffer.append":
+            projector = runner._require_projector()
+            projector.input_speech_started = projector.input_audio_buffer_has_audio = True
+            with ExitStack() as reservation:
+                reservation.callback(session.release_input_bytes, audio_payload_size_bytes(payload), queued=True)
+                await runner._on_append_audio(payload, release_queued_input=reservation.close)
+            return
+        if payload["type"] == "input_audio_buffer.commit":
+            session.release_pending_turn()
+        before = session.unanswered_user_items()
+        await runner._run_internal_payload(payload)
+        if session.unanswered_user_items() > before:
+            source = command.source
+            runner.memory.note_user_item(source.payload(), str(source.item["id"]))
 
     def wake(self) -> None:
         if not self.wake_pending:
@@ -84,6 +172,8 @@ class NativeToolInput:
     def clear(self) -> None:
         self.generation += 1
         self.started = False
+        self.playback_paused = False
+        self.weight_blocked = False
         self.inflight = False
         self.wake_pending = False
         self.deadline = 0.0
@@ -97,9 +187,25 @@ class NativeToolInput:
         self.cancel_timer()
         self.discard()
 
+    def allow_delete_item(self, item_id: str) -> bool:
+        """Once playback starts, the implicit commit must seal any partial PCM."""
+        for command in self.commands:
+            if isinstance(command, BufferedAudioItem) and command.source.item["id"] == item_id:
+                if command.replaying:
+                    return False
+                self.commands.remove(command)
+                self.runner._release_admission(command)
+                break
+        return True
+
     def discard(self) -> None:
         while self.commands:
-            self.runner._release_admission(self.commands.popleft())
+            command = self.commands.popleft()
+            self.runner._release_admission(command)
+            if isinstance(command, BufferedAudioItem) and not self.runner.closing:
+                self.runner.emit(
+                    {"type": "conversation.item.deleted", "item_id": command.source.item["id"], "deleted": True}
+                )
         if self.previous_mode == "input" and not self.inflight:
             self.retrying = False
 
@@ -115,8 +221,6 @@ class NativeToolInput:
         if item.stage_id == 0 and self.runner.plugin.native_tool_input_step_finished(metadata):
             self.inflight = False
             self.retrying = False
-            # Observe a drained result before the mailbox can accept the next
-            # one. Two consecutive ticks can both see reply and miss the wait.
             if self.started and self.previous_mode == "reply":
                 self._refresh_mode()
         if self.started:
@@ -186,6 +290,20 @@ class NativeToolInput:
             self.previous_mode = mode
         return mode, injection_units
 
+    async def _replay_next(self) -> None:
+        runner = self.runner
+        buffer = runner.model_state.audio_buffer
+        if isinstance(self.commands[0], AppendAudio | BufferedAudioItem) and buffer.has_pending():
+            retry = buffer.prepare_retry(
+                operation_id=uuid.uuid4().hex, chunk_period_ms=runner.session.capabilities.chunk_period_ms or 1000
+            )
+            if retry is not None:
+                if retry.payload is not None:
+                    await runner._start_append(retry.payload, final=False, pcm_reservation=retry)
+                    return
+                retry.rollback()
+        await runner._on_command(self.commands.popleft(), tool_input_replay=True)
+
     async def tick(self, generation: int, *, failed: AppendAttempt | None = None) -> None:
         if generation != self.generation:
             return
@@ -200,15 +318,26 @@ class NativeToolInput:
             if failed.epoch != session.epoch:
                 return
             self.inflight = False
-            if self.previous_mode not in {"call", "reply"} and not self.commands and not self.retrying:
+            if (
+                failed.capacity_refused
+                and failed.pcm_reservation is not None
+                and (failed.weight_sync_refused or runner.model_state.audio_buffer.has_pending())
+                and self.previous_mode == "input"
+                and not self.commands
+                and not self.retrying
+            ):
                 self.failed = True
                 return
-            if not failed.capacity_refused or self.retrying:
+            if not failed.capacity_refused or (self.retrying and not failed.weight_sync_refused):
                 self._close_stalled("The native tool frame could not be submitted")
                 return
-            self.retrying = True
+            self.weight_blocked = failed.weight_sync_refused
+            if not self.weight_blocked:
+                self.retrying = True
             if self.previous_mode in {"call", "reply"}:
                 self.tool_units -= 1
+            elif self.idle_units and failed.pcm_reservation is None:
+                self.idle_units -= 1
             self.deadline = session._clock() + period_s
         if self.failed:
             return
@@ -223,38 +352,38 @@ class NativeToolInput:
         if delay > 0:
             self.timer = self._timer(delay)
             return
+        if self.weight_blocked:
+            if runner.manager.weight_sync_fence.refusal() is not None:
+                self.timer = self._timer(period_s)
+                return
+            self.weight_blocked = False
+        self.playback_paused = False
         mode, injection_units = self._refresh_mode()
-        # Freeze the native timeline at EOTC, like the reference's two-phase
-        # tool path. Later microphone frames stay admitted but unheard.
         if mode == "wait":
             return
         if mode == "input" and self.commands:
             before = self.units_started
             try:
-                await runner._on_command(self.commands.popleft(), tool_input_replay=True)
+                await self._replay_next()
             except BaseException:
                 self.inflight = False
                 raise
             if self.units_started == before:
-                self.inflight = False  # partial PCM or an empty commit
+                self.inflight = False
                 self.wake()
                 return
             self.idle_units = 0
         else:
             jitter_delay = self.last_input_at + 2 * period_s - session._clock()
             if mode == "input" and jitter_delay > 0:
-                # A continuously captured microphone is its own clock. Allow
-                # transport jitter instead of inserting silence into speech.
                 self.timer = self._timer(jitter_delay)
                 return
             if session.active_request_id is None or (mode == "input" and runner.model_state.audio_buffer.has_pending()):
                 return
+            if mode != "call" and runner.model.silence_continuation_playback_backpressured():
+                self.playback_paused = True
+                return
             if mode in {"call", "reply"}:
-                # A malformed call or a model that never finishes its reply
-                # must not hold admitted input indefinitely while decoding.
-                # Forced result tokens consume frames too. Reserve their exact
-                # accepted count separately from the generated reply allowance;
-                # retiring a worker-owned batch must not remove this credit.
                 injection_budget = max(0, injection_units - self.injection_baseline) if mode == "reply" else 0
                 if self.tool_units >= _MAX_GENERATED_FRAMES + injection_budget:
                     self._close_stalled("The native tool reply did not finish within its frame budget")
@@ -278,8 +407,6 @@ class NativeToolInput:
         now = session._clock()
         if self.inflight:
             self.timer = self._timer(max(0.0, self._frame_time_left()))
-        # Call JSON may decode back-to-back. Speech and microphone replay keep
-        # the native clock; the buffered audio is never compressed or dropped.
         if mode == "call":
             self.deadline = now
         elif self.deadline == 0 or now - self.deadline > 2 * period_s:

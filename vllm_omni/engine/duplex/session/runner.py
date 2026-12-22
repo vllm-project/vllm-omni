@@ -146,7 +146,7 @@ from vllm_omni.engine.duplex.session.tool_calls import (
     ToolCallSettlement,
     ToolCallState,
 )
-from vllm_omni.engine.duplex.session.tool_input import NativeToolInput
+from vllm_omni.engine.duplex.session.tool_input import BufferedAudioItem, NativeToolInput
 from vllm_omni.engine.duplex.turn_detection import (
     TurnDetectionResult,
 )
@@ -1225,7 +1225,10 @@ class DuplexSessionRunner:
 
     def _release_admission(self, command: DuplexCommand) -> None:
         """A command dropped unhandled (the session is closing) gives back what admission reserved for it."""
-        if isinstance(command, Commit) or (isinstance(command, CreateResponse) and self.tool_input.enabled):
+        if isinstance(command, BufferedAudioItem):
+            self.session.release_input_bytes(command.pending_bytes, queued=True)
+            self.session.release_pending_turn()
+        elif isinstance(command, Commit) or (isinstance(command, CreateResponse) and self.tool_input.enabled):
             self.session.release_pending_turn()
         elif isinstance(command, AppendAudio):
             self.session.release_input_bytes(
@@ -1425,8 +1428,14 @@ class DuplexSessionRunner:
         self._mailbox.put_nowait(_Internal("native_tool_input_tick", {"generation": generation, "failed": failed}))
 
     async def _on_command(self, command: DuplexCommand, *, tool_input_replay: bool = False) -> None:
-        if not tool_input_replay and self.tool_input.enqueue(command):
-            return
+        if not tool_input_replay:
+            if isinstance(command, BufferedAudioItem):
+                resolved_item = self.tool_input.resolve_item(command)
+                if resolved_item is None:
+                    return
+                command = resolved_item
+            if self.tool_input.enqueue(command):
+                return
         session = self.session
         projector = self._require_projector()
         playback_signal = isinstance(command, SignalTurn) and command.event == "playback_ack"
@@ -1439,7 +1448,9 @@ class DuplexSessionRunner:
             except DuplexCommandError as exc:
                 self._emit_error(exc.code, str(exc), event_id=exc.event_id)
                 return
-        if isinstance(command, AppendAudio):
+        if isinstance(command, BufferedAudioItem):
+            await self.tool_input.replay_item_part(command)
+        elif isinstance(command, AppendAudio):
             # The manager charged the wire size (audio + video) at admission.
             # Keep it charged across decoding/VAD and release it once: at the
             # PCM handoff, or on an earlier return, error or cancellation.
@@ -1574,6 +1585,11 @@ class DuplexSessionRunner:
                 self.memory.note_user_item(command.payload(), str(command.item["id"]))
         elif isinstance(command, DeleteItem):
             deleted_user_source = bool(session.user_source_ids_for_items((command.item_id,)))
+            if not self.tool_input.allow_delete_item(command.item_id):
+                self._emit_error(
+                    "item_in_progress", "Cannot delete a partially replayed audio item", event_id=command.event_id
+                )
+                return
             control = resolve_delete_item(projector, command)
             self._emit_events(control.events)
             for payload in control.payloads:
@@ -1659,8 +1675,6 @@ class DuplexSessionRunner:
         model_state.speech_since_commit = False
         model_state.clear_committed_audio()
         self.memory.forget_committed_input()
-        # Discard released the cleared commands; later mailbox turns still own
-        # their reservations. Buffered bytes were released above.
         session.turn_state = DuplexTurnState.IDLE
         # A clear starts a new turn: drop the detector's speech (and semantic
         # pause) state too, or a later stop would commit the cleared turn.
@@ -2890,6 +2904,8 @@ class DuplexSessionRunner:
         )
 
     def _maybe_rearm_playback_deferred_silence(self) -> None:
+        if self.tool_input.playback_paused and not self.model.silence_continuation_playback_backpressured():
+            self.tool_input.wake()
         deferred = self._active_deferred_silence()
         if deferred is None or not deferred.playback_backpressured:
             return

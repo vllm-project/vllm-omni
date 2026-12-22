@@ -106,3 +106,17 @@ def test_silent_tool_answer_cannot_borrow_speech_from_other_responses_or_before_
     assert _check([audio, _ack(), text, silent, done]) is None
     assert _check([_ack(), *_answer("other", text="Hi."), text, silent, done]) is None
     assert _check([_ack(), text, silent, done, audio]) is None
+
+
+@pytest.mark.parametrize("value", ["twenty-one", "twenty one"])
+def test_twenty_does_not_match_compound_number(value):
+    assert _check([_ack(), *_answer(text=f"Your random number is {value}.")]) is None
+
+
+@pytest.mark.parametrize("value", ["8", "eight", "-8", "2.8", "twenty-eight"])
+def test_clothing_requires_whole_temperature(value):
+    from tests.e2e.online_serving.nemotron_voicechat_realtime_duplex import _whole_value_pattern
+
+    assert bool(_whole_value_pattern(("eight", "8")).search(f"At {value} degrees, wear a coat.")) == (
+        value in {"8", "eight"}
+    )

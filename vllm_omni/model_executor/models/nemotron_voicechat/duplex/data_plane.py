@@ -26,8 +26,6 @@ from vllm_omni.outputs.duplex import (
 
 logger = init_logger(__name__)
 
-# The codec's idle noise is about 2.5e-5 RMS. Require both a finished sentence
-# and 1.6 s of near-silent rendered audio; PAD alone can occur during speech.
 _SPEECH_END_SILENCE_FRAMES = 20
 _SPEECH_END_RMS = 1e-4
 
@@ -247,16 +245,12 @@ class NemotronVoiceChatDataPlaneSession(DuplexDataPlane):
             if pending_calls:
                 return "wait"
             if state.tool_response_frame is None:
-                # Registration can refuse a projected call, or abandonment
-                # can settle without injecting a replacement result.
                 state.tool_pending = False
                 return "input"
         return "reply"
 
     @staticmethod
     def _finish_tool_reply(state: _RequestState, completed_frame: int) -> None:
-        # An earlier acknowledgement can finish draining after EOTR. Only a
-        # boundary covering content produced after this result releases input.
         content = state.tool_reply_content_frame
         if not state.tool_calls_pending and content is not None and completed_frame >= content:
             state.tool_pending = False
@@ -344,8 +338,6 @@ class NemotronVoiceChatDataPlaneSession(DuplexDataPlane):
                     state.suppressed_audio_frames.add(state.text_frames)
                 if token_id == ids["eos"]:
                     if state.silence_completed:
-                        # A late native EOS must not finish the same speech
-                        # twice or reopen it with the codec's idle frame.
                         state.suppressed_audio_frames.add(state.text_frames)
                     elif state.audio_frames >= state.text_frames:
                         state.completed_through_frame = state.text_frames
@@ -454,9 +446,6 @@ class NemotronVoiceChatDataPlaneSession(DuplexDataPlane):
             end_of_turn = True
             state.completed_through_frame = state.text_frames
             state.silence_completed = True
-            # Stage 0 can already be ahead of this codec frame. Retire that
-            # known PAD tail as well as future idle frames, without losing the
-            # frame accounting used by the next utterance or native EOS.
             state.suppressed_audio_frames.update(range(state.audio_frames + 1, state.text_frames + 1))
         if end_of_turn:
             self._finish_tool_reply(state, state.completed_through_frame)

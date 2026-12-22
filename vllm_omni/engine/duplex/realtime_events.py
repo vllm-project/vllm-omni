@@ -1551,8 +1551,13 @@ def resolve_truncate_item(state: RealtimeProjectionState, command: TruncateItem,
     return ResolvedControl(payloads=[command.payload(), ack_payload], events=[])
 
 
-def resolve_create_item(state: RealtimeProjectionState, command: CreateItem) -> ResolvedControl:
+def resolve_create_item(
+    state: RealtimeProjectionState, command: CreateItem, *, project: bool = True
+) -> ResolvedControl:
     """Expand ``conversation.item.create`` the way the old translator did.
+
+    With project=False, prepare the payloads for admission without acknowledging
+    the item or changing the projection. Keep decoded audio as bytes for replay.
 
     Assistant/system/function items and text-only user items become one
     ``turn.signal conversation.item.create`` payload. User items carrying audio
@@ -1601,7 +1606,7 @@ def resolve_create_item(state: RealtimeProjectionState, command: CreateItem) -> 
                     )
                 ],
             )
-    ack_events = register_user_item(state, item) if item_type == "message" and role == "user" else []
+    ack_events = register_user_item(state, item) if project and item_type == "message" and role == "user" else []
     signal_payload: dict[str, object] = {
         "type": "turn.signal",
         "event": "conversation.item.create",
@@ -1652,13 +1657,15 @@ def resolve_create_item(state: RealtimeProjectionState, command: CreateItem) -> 
                 speech_hints, audio=append.audio, fmt=append.format, overlap_silence_rms=state.overlap_silence_rms
             ):
                 continue
-            state.input_speech_started = True
-            payload = append.payload()
+            if project:
+                state.input_speech_started = True
+            payload = append.payload(encode_audio=project)
             copy_realtime_input_hints(part, payload)
             copy_realtime_input_hints(item, payload)
             audio_payloads.append(payload)
     if audio_payloads:
-        state.input_audio_buffer_has_audio = True
+        if project:
+            state.input_audio_buffer_has_audio = True
         transcript = input_transcript_from_item(item)
         commit_payload: dict[str, object] = {
             "type": "input_audio_buffer.commit",

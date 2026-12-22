@@ -138,7 +138,7 @@ async def run_delayed_tool_result(
             audio_rms = np.sqrt(np.mean((np.frombuffer(audio, dtype="<i2").astype(np.float32) / 32768.0) ** 2))
             if (
                 audio_rms >= 1e-4
-                and regex.search(r"\beight\b|\b8\b", text, regex.I)
+                and driver._whole_value_pattern(("eight", "8")).search(text)
                 and regex.search(r"\b(?:wear|jacket|sweater|layers|coat)\b", text, regex.I)
             ):
                 return {"random": random_rid, "weather": weather_rid, "clothing": rid}

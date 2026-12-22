@@ -269,9 +269,6 @@ class NemotronVoiceChatDuplexPlugin(DuplexModelPlugin):
     private_runtime_config_keys = PRIVATE_RUNTIME_CONFIG_KEYS
     #: One silence continuation unit is one 80 ms acoustic frame at 16 kHz.
     silence_continuation_samples = NEMOTRON_VOICECHAT_FRAME_SAMPLES
-    # 128 native frames are 10.24 s. Allow the codec to drain and observe the
-    # rendered-silence boundary after burst input, while still bounding a model
-    # that neither finishes speaking nor produces a valid speech-end signal.
     auto_response_max_continuation_units = 128
 
     def __init__(self, encode_audio: EncodeAudio) -> None:

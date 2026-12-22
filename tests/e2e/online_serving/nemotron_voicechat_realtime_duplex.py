@@ -115,6 +115,20 @@ async def _return_function_output_when_ready(
     return call_id, event_count_before_output
 
 
+def _whole_value_pattern(aliases: tuple[str, ...]) -> regex.Pattern:
+    """Match a tool value without accepting a fragment of a larger number."""
+    alternatives = "|".join(regex.escape(alias) for alias in aliases)
+    return regex.compile(
+        r"(?<![\w.,−-])"
+        r"(?<!\b(?:minus|negative|point|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|"
+        r"(?:hundred|thousand)(?:\s+and)?)[\s-]+)"
+        rf"(?:{alternatives})(?!\w|[.,]\d|[\s-]+(?:point|hundred|thousand)\b)"
+        r"(?!(?<=\b(?:twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety))"
+        r"[\s-]+(?:one|two|three|four|five|six|seven|eight|nine)\b)",
+        regex.I,
+    )
+
+
 def _completed_tool_followup(
     collector: EventCollector,
     *,
@@ -157,16 +171,7 @@ def _completed_tool_followup(
             response = event.get("response")
             completed[response_id] = isinstance(response, dict) and response.get("status") == "completed"
     aliases = (expected_text,) if isinstance(expected_text, str) else expected_text
-    pattern = None
-    if aliases:
-        alternatives = "|".join(regex.escape(alias) for alias in aliases)
-        pattern = regex.compile(
-            r"(?<![\w.,−-])"
-            r"(?<!\b(?:minus|negative|point|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|"
-            r"(?:hundred|thousand)(?:\s+and)?)[\s-]+)"
-            rf"(?:{alternatives})(?!\w|[.,]\d|[\s-]+point\b)",
-            regex.I,
-        )
+    pattern = _whole_value_pattern(aliases) if aliases else None
     for response_id, audio in audio_by_response.items():
         if not audio or len(audio) % 2:
             continue

@@ -214,11 +214,9 @@ def test_finished_sentence_completes_after_rendered_silence_without_text_eos():
     assert sum(e.get("end_of_turn") is True for e in events) == 1
     assert list(projector.project_output(_stage0_output(text_token=1))) == []
     assert list(projector.project_output(_audio_output([0.000025]))) == []
-    # The resident request stays alive; its silent PAD tail must not reopen a reply.
     for _ in range(30):
         list(projector.project_output(_stage0_output()))
         assert list(projector.project_output(_audio_output([0.000025]))) == []
-    # New native content resumes speech on that same request.
     list(projector.project_output(_stage0_output(text_token=43)))
     assert list(projector.project_output(_audio_output([0.06])))[0]["audio_data"] == "audio"
 
@@ -259,7 +257,6 @@ def test_silence_completion_waits_for_text_audio_coverage_and_is_request_local()
     list(projector.project_output(_stage0_output(text_token=42)))
     for _ in range(20):
         list(projector.project_output(_stage0_output()))
-    # Quiet codec frames cannot end a sentence whose acoustic timeline is still ahead.
     events = list(projector.project_output(_audio_output([0.0] * 21)))
     assert not any(e.get("end_of_turn") for e in events)
     assert not any(e.get("end_of_turn") for e in projector.project_output(_audio_output([0.0] * 40, "other")))
@@ -284,7 +281,6 @@ def test_coalesced_tensor_audio_can_finish_once_and_new_text_still_needs_speech(
     projector._decode = lambda _: "Finished."
     list(projector.project_output(_stage0_output(text_token=42)))
     list(projector.project_output(_audio_output([0.05])))
-    # Further content must be rendered, rather than borrowing the first word's audio.
     list(projector.project_output(_stage0_output(text_token=43)))
     for _ in range(20):
         list(projector.project_output(_stage0_output()))

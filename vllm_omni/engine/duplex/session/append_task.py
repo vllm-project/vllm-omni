@@ -80,6 +80,7 @@ class AppendAttempt:
     #: Input eligibility consumed before this append; restored only on capacity rejection.
     unanswered_source_ids: tuple[int, ...] = ()
     capacity_refused: bool = False
+    weight_sync_refused: bool = False
 
     # ------------------------------------------------------------------ #
     # Compensation                                                       #
@@ -268,7 +269,8 @@ class AppendAttempt:
         except asyncio.CancelledError:
             raise
         except DuplexInputCapacityError as exc:
-            self.abandon(reason=exc.code, discard_pcm=isinstance(exc, DuplexWeightSyncInProgressError))
+            self.weight_sync_refused = isinstance(exc, DuplexWeightSyncInProgressError)
+            self.abandon(reason=exc.code, discard_pcm=self.weight_sync_refused)
             if not self.ctx.run.closing and session.state == DuplexSessionState.OPEN and session.epoch == self.epoch:
                 session.restore_unanswered_user_sources(self.unanswered_source_ids)
             self.capacity_refused = True

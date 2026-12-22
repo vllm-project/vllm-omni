@@ -2353,9 +2353,10 @@ emitting EOS. Its data plane therefore also ends an automatic response when a
 sentence has finished, rendered speech has been observed, audio has covered
 the text, and both text PAD and near-silent codec output persist for 20 native
 80 ms frames (1.6 seconds). Near-silence means frame RMS at most `1e-4`;
-PAD alone never ends speech. Pending native EOS and active function calls
+the observed idle codec RMS was about `2.5e-5`. PAD alone never ends speech. Pending native EOS and active function calls
 exclude this fallback. Native EOS keeps its existing audio-coverage ordering.
-After a silence-derived end, idle codec frames are suppressed until native
+A late EOS cannot end the same response twice. After a silence-derived end,
+idle codec frames are suppressed until native
 BOS or new text resumes speech. Suppression preserves frame accounting and
 does not release the resident model request. Audio-only clients use the same
 boundary policy without receiving text deltas. This policy can divide a
@@ -2373,10 +2374,20 @@ Nemotron sessions declaring tools keep streaming input by default
 (`tool_input_policy: realtime`). To queue overlapping speech on the
 server-owned clock, set `extra_body.tool_input_policy` to `buffer`.
 `NativeToolInput` retains audio, commits and `response.create` in wire order.
+User audio in `conversation.item.create` reserves the wire bytes and one implicit
+commit together. The mailbox applies earlier format updates, then charges the
+decoded speech bytes before acknowledging the item. Clearing queued items or
+deleting one releases the corresponding audio and turn reservations.
+After replay begins, deletion returns `item_in_progress` until the implicit
+commit seals the item. This keeps partial PCM out of the next message.
+These parts replay in order alongside ordinary microphone frames.
 Audio keeps its byte reservation. Each buffered commit or `response.create`
 holds one pending turn until replay or discard. A model-owned mode selects ordinary input,
 back-to-back silent call generation, a frozen timeline awaiting a result, or
 80 ms silent reply draining. Only one eligible Stage-0 frame is in flight.
+The scheduler allows two frame periods of microphone jitter before inserting
+idle silence. It checks the result boundary on each Stage-0 completion so that
+two consecutive tool calls cannot share a generated-frame budget.
 If that frame produces no eligible completion metadata within 60 seconds, the
 session closes with `tool_reply_stalled` and releases retained admission charges.
 This frame deadline does not run while the native timeline is frozen awaiting
@@ -2388,8 +2399,8 @@ does not release it: a speech boundary must cover content produced after that
 result, so an older acknowledgement finishing in the codec cannot release
 later microphone audio. Cancellation and teardown release retained charges;
 input-buffer clear discards queued input without cancelling the tool.
-Clearing releases only the discarded commands' turn reservations; commands
-admitted behind the clear retain their quota until replay or discard.
+Clearing or cancelling releases only the discarded commands' turn reservations.
+Later mailbox entries retain their quota until replay or discard.
 It also retires a refused microphone frame's pending retry, while preserving
 the retry allowance already spent by a live tool or still-inflight frame.
 The shared buffer limits call generation and reply decoding to 512 generated
@@ -2398,12 +2409,20 @@ model cadence (40.96 seconds at 80 ms per frame). A capacity refusal retries
 the generated frame once after one frame period without spending its allowance.
 A second refusal closes the session and releases queued input. The same bounded
 retry applies to refused microphone replay when an already admitted command can
-resubmit the rolled-back PCM. Accepted forced result tokens receive their own
+resubmit the rolled-back PCM. A complete rolled-back frame goes first when
+another microphone packet is queued. A weight-sync refusal discards the refused
+microphone frame for the client to resend. Generated frames wait for the gate
+to reopen without spending the capacity retry.
+Accepted forced result tokens receive their own
 exact frame allowance, retained after
 worker queue retirement. Returning to the tool wait ends that allowance.
 Failure to finish closes with
 `tool_reply_stalled`. Idle draining keeps the model's existing continuation
-allowance and incomplete status. The model clock pauses during external tool
+allowance and incomplete status. Paced silence pauses at the playback lead
+limit until an acknowledgement or a configuration update permits more audio.
+Fast call generation bypasses that limit. A non-retryable continuation failure
+closes the session without waiting for more client input.
+The model clock pauses during external tool
 execution, matching the reference's two-phase call policy; queued speech adds
 latency. No packet is dropped or compressed in this mode.
 
