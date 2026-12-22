@@ -419,6 +419,59 @@ def test_native_talker_continues_carried_timeline_on_live_request() -> None:
     assert tm.request_payload[live_request.external_req_id]["nvc_timeline_len"] == 3
 
 
+def test_mrv2_terminal_snapshot_does_not_duplicate_the_timeline_tail() -> None:
+    from vllm_omni.distributed.omni_connectors.model_runner.omni_connector_payload_transport import (
+        _OmniConnectorPayloadTransportMixin as Transport,
+    )
+    from vllm_omni.model_executor.stage_input_processors.nemotron_voicechat import (
+        thinker2talker_async_chunk,
+    )
+
+    transport = Transport.__new__(Transport)
+    transport._custom_process_func = thinker2talker_async_chunk
+    transport._custom_process_payload_kwarg = None
+    transport._custom_process_supports_is_finished = None
+    transport.request_payload = {}
+    transport._omni_connector = SimpleNamespace(config={"extra": {"native_talker": True}})
+    request_id = _duplex_request_id("session-a", "stage0-turn0", epoch=0)
+
+    def snapshot(history: list[int], sampled: list[int] | None, *, finished: bool = False):
+        request = _streaming_request(1, history, info={"duplex": {"data_plane": True}})
+        request.external_req_id = request_id
+        request.sampled_token_ids = sampled
+        request.is_finished = lambda: finished
+        request.is_segment_finished = finished
+        return request
+
+    histories = ([7], [7, 8], [7, 8, 9])
+    for history, delta in zip(histories, (7, 8, 9), strict=True):
+        payload = transport._build_custom_process_payload(
+            request_id, snapshot(history, [delta]), {}, propagate_errors=True
+        )
+        assert payload is not None
+
+    terminal = transport._build_custom_process_payload(
+        request_id,
+        snapshot([7, 8, 9], None, finished=True),
+        {},
+        propagate_errors=True,
+    )
+    assert terminal is not None
+    assert terminal.ids.all == [_PAD, 7, 8, 9]
+    assert transport.request_payload[request_id]["nvc_duplex_text_tokens"] == [7, 8, 9]
+
+    # A resumable replacement reuses the external Stage-0 ID but starts with a
+    # fresh request-local payload. The session/epoch carry must seed the old
+    # timeline before the new sampled token is appended.
+    transport.request_payload[request_id] = {}
+    payload = transport._build_custom_process_payload(
+        request_id, snapshot([7, 8, 9, 10], [10]), {}, propagate_errors=True
+    )
+    assert payload is not None
+    assert payload.ids.all == [_PAD, 7, 8, 9, 10]
+    assert transport.request_payload[request_id]["nvc_duplex_text_tokens"] == [7, 8, 9, 10]
+
+
 def test_thinker2talker_async_chunk_cumulative_timeline() -> None:
     from vllm_omni.model_executor.stage_input_processors.nemotron_voicechat import (
         thinker2talker_async_chunk,

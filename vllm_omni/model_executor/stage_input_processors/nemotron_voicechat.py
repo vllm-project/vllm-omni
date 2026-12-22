@@ -189,6 +189,7 @@ def thinker2talker_async_chunk(
     multimodal_output: Any = None,
     request: Any = None,
     is_finished: bool = False,
+    new_token_ids: Any = _STEP_TOKEN_SNAPSHOT_MISSING,
     **kwargs: Any,
 ) -> OmniPayloadStruct | None:
     """Streaming producer: ship the CUMULATIVE text timeline each thinker step.
@@ -201,7 +202,7 @@ def thinker2talker_async_chunk(
     the payload self-contained. ``meta.num_processed_tokens`` carries the
     logical prompt length for the code2wav producer's prompt-region trim.
     """
-    step_snapshot = kwargs.pop("new_token_ids", _STEP_TOKEN_SNAPSHOT_MISSING)
+    step_snapshot = new_token_ids
     has_step_snapshot = step_snapshot is not _STEP_TOKEN_SNAPSHOT_MISSING
     generated_delta = [int(token_id) for token_id in ((step_snapshot or ()) if has_step_snapshot else ())]
     request_id = request.external_req_id

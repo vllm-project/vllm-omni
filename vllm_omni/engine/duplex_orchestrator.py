@@ -74,6 +74,11 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
+#: Bounded, non-blocking retries for model-owned state cleanup. Admission and
+#: logical session teardown must never wait for these; the retries only prevent
+#: a transient RPC failure or timeout from leaking process-global model state.
+_STATE_RELEASE_RETRY_DELAYS_S = (0.1, 0.5)
+
 
 @dataclass
 class DuplexOrchestratorRequestState(OrchestratorRequestState):
@@ -115,6 +120,7 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
         self.replica_placement: DuplexReplicaPlacement | None = None
         self._window_replicas: dict[str, tuple[int, Any]] = {}
         self._window_releases: dict[str, asyncio.Task] = {}
+        self._state_release_retries: dict[tuple[str, int], asyncio.Task] = {}
         admission_limit = None
         if duplex_session_config.replica_policy == "least_sessions":
             stage_replica_counts = [pool.num_replicas for pool in self.stage_pools]
@@ -171,6 +177,15 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
         return [self.session_manager.reaper_loop(self._shutdown_event)]
 
     async def _shutdown_extensions(self) -> None:
+        retry_tasks = list(self._state_release_retries.values())
+        if retry_tasks:
+            await asyncio.wait(retry_tasks, timeout=self.stage_pools[0].RELEASE_RPC_TIMEOUT_S)
+        for task in retry_tasks:
+            if not task.done():
+                task.cancel()
+        if retry_tasks:
+            await asyncio.gather(*retry_tasks, return_exceptions=True)
+        self._state_release_retries.clear()
         await self.session_manager.shutdown()
 
     def _session_route(self, stage_id: int, req_state: OrchestratorRequestState) -> int | None:
@@ -615,6 +630,45 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
             self.replica_placement.release(session_id)
             raise
 
+    def _schedule_state_release_retry(self, session_id: str, replica_id: int) -> None:
+        """Queue a bounded retry without holding session teardown."""
+        key = (session_id, replica_id)
+        if key in self._state_release_retries:
+            return
+        task = asyncio.create_task(
+            self._retry_release_session_state(session_id=session_id, replica_id=replica_id),
+            name=f"duplex-state-release-{session_id}-{replica_id}",
+        )
+        self._state_release_retries[key] = task
+
+    async def _retry_release_session_state(self, *, session_id: str, replica_id: int) -> None:
+        key = (session_id, replica_id)
+        pool = self.stage_pools[0]
+        last_exc: BaseException | None = None
+        try:
+            for delay_s in _STATE_RELEASE_RETRY_DELAYS_S:
+                await asyncio.sleep(delay_s)
+                client = pool.clients[replica_id] if 0 <= replica_id < len(pool.clients) else None
+                call_utility = getattr(client, "call_utility_async", None)
+                if call_utility is None:
+                    return
+                try:
+                    await call_utility("omni_release_session_state", session_id)
+                    return
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    last_exc = exc
+            logger.warning(
+                "Failed releasing model-owned state for session %s on Stage-0 replica %s after retries: %r",
+                session_id,
+                replica_id,
+                last_exc,
+            )
+        finally:
+            if self._state_release_retries.get(key) is asyncio.current_task():
+                self._state_release_retries.pop(key, None)
+
     async def release_session_state(self, session_id: str) -> None:
         """Release model-owned session state on every live Stage-0 replica.
 
@@ -624,21 +678,21 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
         model to opt into a scheduler-window policy.
         """
         pool = self.stage_pools[0]
-        replica_ids = pool.live_replica_ids()
-        releases = []
-        for replica_id in replica_ids:
+        releases: list[tuple[int, Any]] = []
+        for replica_id in pool.live_replica_ids():
             client = pool.clients[replica_id]
             if client is None:
                 continue
             call_utility = getattr(client, "call_utility_async", None)
             if call_utility is None:
                 continue
-            releases.append(call_utility("omni_release_session_state", session_id))
+            releases.append((replica_id, call_utility("omni_release_session_state", session_id)))
         if not releases:
             return
         try:
             results = await asyncio.wait_for(
-                asyncio.gather(*releases, return_exceptions=True), timeout=pool.RELEASE_RPC_TIMEOUT_S
+                asyncio.gather(*(release for _, release in releases), return_exceptions=True),
+                timeout=pool.RELEASE_RPC_TIMEOUT_S,
             )
         except Exception as exc:
             logger.warning(
@@ -646,8 +700,10 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
                 session_id,
                 exc,
             )
+            for replica_id, _release in releases:
+                self._schedule_state_release_retry(session_id, replica_id)
             return
-        for replica_id, result in zip(replica_ids, results, strict=False):
+        for (replica_id, _release), result in zip(releases, results, strict=True):
             if isinstance(result, BaseException):
                 logger.warning(
                     "Failed releasing model-owned state for session %s on Stage-0 replica %s: %r",
@@ -655,6 +711,7 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
                     replica_id,
                     result,
                 )
+                self._schedule_state_release_retry(session_id, replica_id)
 
     async def release_session_window(self, session_id: str) -> None:
         owners = getattr(self, "_window_replicas", {})

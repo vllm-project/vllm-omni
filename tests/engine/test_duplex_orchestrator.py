@@ -1987,6 +1987,56 @@ async def test_state_release_failure_does_not_strand_session_cleanup():
 
 
 @pytest.mark.asyncio
+async def test_transient_state_release_timeout_retries_and_clears_model_state(monkeypatch):
+    from vllm_omni.engine import duplex_orchestrator as duplex_orchestrator_module
+    from vllm_omni.model_executor.models.nemotron_voicechat.nemotron_voicechat_thinker import (
+        NemotronVoiceChatThinkerForConditionalGeneration,
+    )
+    from vllm_omni.model_executor.stage_input_processors.nemotron_voicechat import (
+        _NVC_TIMELINE_CARRY,
+        _save_timeline_state,
+    )
+
+    monkeypatch.setattr(duplex_orchestrator_module, "_STATE_RELEASE_RETRY_DELAYS_S", (0.0,))
+    orchestrator, _, rpc_q, _ = _build(replicas=1)
+    pool = orchestrator.stage_pools[0]
+    pool.RELEASE_RPC_TIMEOUT_S = 0.01
+    calls: list[tuple[str, tuple[Any, ...]]] = []
+
+    model = NemotronVoiceChatThinkerForConditionalGeneration.__new__(NemotronVoiceChatThinkerForConditionalGeneration)
+    worker = SimpleNamespace(model_runner=SimpleNamespace(get_model=lambda: model))
+    core = StageEngineCoreProc.__new__(StageEngineCoreProc)
+    core.scheduler = SimpleNamespace(_window_policy=None)
+    core.model_executor = SimpleNamespace(collective_rpc=lambda fn, args: [fn(worker, *args)])
+
+    async def call_utility_async(method: str, *args: Any) -> Any:
+        calls.append((method, args))
+        if method == "omni_release_session_state" and len(calls) == 1:
+            await asyncio.sleep(0.1)
+        return getattr(core, method)(*args)
+
+    pool.clients[0].call_utility_async = call_utility_async
+    _NVC_TIMELINE_CARRY.clear()
+    _save_timeline_state(_stage0_request_id(), {"nvc_timeline_len": 7, "nvc_duplex_text_tokens": [7, 8, 9]})
+    try:
+        assert (await _open(orchestrator, rpc_q)).ok
+        assert (await _close(orchestrator, rpc_q)).ok
+        assert SESSION_ID not in orchestrator.session_manager.runners
+        assert SESSION_ID not in orchestrator.session_manager._closing
+
+        for _ in range(20):
+            release_calls = [call for call in calls if call[0] == "omni_release_session_state"]
+            if len(release_calls) >= 2 and (SESSION_ID, 0) not in _NVC_TIMELINE_CARRY:
+                break
+            await asyncio.sleep(0)
+        assert len([call for call in calls if call[0] == "omni_release_session_state"]) == 2
+        assert (SESSION_ID, 0) not in _NVC_TIMELINE_CARRY
+    finally:
+        _NVC_TIMELINE_CARRY.clear()
+        await orchestrator.session_manager.shutdown()
+
+
+@pytest.mark.asyncio
 async def test_managed_window_follows_cancelled_epoch_and_releases_both_copies(mocker):
     orchestrator, _, rpc_q, _ = _build(stages=2, replicas=2)
     pool = _enable_managed_windows(orchestrator, mocker)
