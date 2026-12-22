@@ -485,6 +485,46 @@ def test_channel_first_video_tensor_is_converted_to_channel_last():
     np.testing.assert_array_equal(frames, video.permute(1, 2, 3, 0).numpy())
 
 
+def test_bfloat16_frame_list_coerces_and_matches_float32():
+    bf16_frames = [
+        torch.zeros((8, 8, 3), dtype=torch.bfloat16),
+        torch.ones((8, 8, 3), dtype=torch.bfloat16),
+    ]
+
+    coerced = video_api_utils._coerce_video_to_frames(bf16_frames)
+    assert len(coerced) == 2
+    assert all(frame.dtype == np.float32 and frame.shape == (8, 8, 3) for frame in coerced)
+    np.testing.assert_array_equal(coerced[0], np.zeros((8, 8, 3), dtype=np.float32))
+    np.testing.assert_array_equal(coerced[1], np.ones((8, 8, 3), dtype=np.float32))
+
+    uint8_frames = video_api_utils._coerce_video_to_uint8_frames(bf16_frames)
+    assert uint8_frames.dtype == np.uint8
+    assert uint8_frames.shape == (2, 8, 8, 3)
+    np.testing.assert_array_equal(uint8_frames[0], np.zeros((8, 8, 3), dtype=np.uint8))
+    np.testing.assert_array_equal(uint8_frames[1], np.full((8, 8, 3), 255, dtype=np.uint8))
+
+
+def test_bfloat16_signed_channel_first_frame_list_matches_float32():
+    signed_frame = torch.tensor(
+        [[[-1.0, 0.0], [0.5, 1.0]]] * 3,
+        dtype=torch.bfloat16,
+    )
+    bf16_frames = [signed_frame]
+    fp32_frames = [signed_frame.float()]
+
+    coerced_bf16 = video_api_utils._coerce_video_to_frames(bf16_frames)
+    coerced_fp32 = video_api_utils._coerce_video_to_frames(fp32_frames)
+
+    assert coerced_bf16[0].dtype == np.float32
+    assert coerced_bf16[0].shape == (2, 2, 3)
+    np.testing.assert_allclose(coerced_bf16[0], coerced_fp32[0])
+
+    uint8_frame = torch.full((4, 4, 3), 128, dtype=torch.uint8)
+    coerced_uint8 = video_api_utils._coerce_video_to_frames([uint8_frame])
+    assert coerced_uint8[0].dtype == np.uint8
+    np.testing.assert_array_equal(coerced_uint8[0], uint8_frame.numpy())
+
+
 def test_contiguous_uint8_video_reaches_mux_without_conversion(monkeypatch):
     video = np.arange(2 * 4 * 5 * 3, dtype=np.uint8).reshape(2, 4, 5, 3)
 

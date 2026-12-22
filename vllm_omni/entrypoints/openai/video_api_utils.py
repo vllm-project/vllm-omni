@@ -538,7 +538,12 @@ def _normalize_frames(frames: list[Any]) -> list[np.ndarray]:
     normalized: list[np.ndarray] = []
     for frame in frames:
         if isinstance(frame, torch.Tensor):
-            frame_array = frame.detach().cpu().numpy()
+            frame = frame.detach().cpu()
+            if frame.is_floating_point():
+                # Cast to float32 before .numpy(): bf16 has no numpy dtype
+                # and raises TypeError on .numpy().
+                frame = frame.float()
+            frame_array = frame.numpy()
         elif isinstance(frame, Image.Image):
             frame_array = np.array(frame)
         elif isinstance(frame, np.ndarray):
