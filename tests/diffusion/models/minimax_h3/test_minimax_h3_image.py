@@ -539,14 +539,22 @@ class _CompletedReq:
         return None
 
 
-@pytest.mark.parametrize(("world", "count", "batch_size"), [(2, 9, 1), (2, 11, 3), (4, 15, 2), (4, 5, 1)])
+@pytest.mark.parametrize(
+    ("world", "count", "batch_size"),
+    [(2, 9, 1), (2, 11, 3), (4, 15, 2), (4, 5, 1), (2, 1, 1), (2, 1, 4), (4, 2, 1), (4, 2, 4)],
+)
 def test_rank0_only_tiles_p2p_gather_matches_single_rank(monkeypatch, world, count, batch_size):
     tiles = [torch.full((1, 2), float(index)) for index in range(count)]
+    fn_calls: dict[int, int] = {rank: 0 for rank in range(world)}
 
-    def fn(x):
-        return x * 10 + 1
+    def make_fn(rank: int):
+        def fn(x):
+            fn_calls[rank] += 1
+            return x * 10 + 1
 
-    expected = [fn(tile) for tile in tiles]
+        return fn
+
+    expected = [tile * 10 + 1 for tile in tiles]
     # Simulate non-zero ranks sending chunks into per-peer queues, then rank 0 receiving them.
     in_flight: dict[int, list[torch.Tensor]] = {peer: [] for peer in range(1, world)}
 
@@ -566,21 +574,97 @@ def test_rank0_only_tiles_p2p_gather_matches_single_rank(monkeypatch, world, cou
             return _CompletedReq()
 
         monkeypatch.setattr(image_vae.dist, "isend", isend)
-        out = image_vae._run_tiles(tiles, fn, group=object(), tile_batch_size=batch_size, rank0_only=True)
+        out = image_vae._run_tiles(tiles, make_fn(rank), group=object(), tile_batch_size=batch_size, rank0_only=True)
         assert out is None
+        if rank >= count:
+            assert fn_calls[rank] == 0
+            assert not in_flight[rank]
+        else:
+            assert fn_calls[rank] > 0
+            assert in_flight[rank]
 
     monkeypatch.setattr(image_vae, "_group_world", lambda group: (world, 0))
 
     def irecv(tensor, src, group=None):
+        assert src < count, f"Rank 0 must not post irecv for empty peer {src}"
         sent = in_flight[src].pop(0)
         assert tensor.shape == sent.shape
         tensor.copy_(sent)
         return _CompletedReq()
 
     monkeypatch.setattr(image_vae.dist, "irecv", irecv)
-    got = image_vae._run_tiles(tiles, fn, group=object(), tile_batch_size=batch_size, rank0_only=True)
+    got = image_vae._run_tiles(tiles, make_fn(0), group=object(), tile_batch_size=batch_size, rank0_only=True)
     assert got is not None and len(got) == count
     assert all(torch.equal(a, b) for a, b in zip(got, expected))
+    assert all(not chunks for chunks in in_flight.values())
+
+
+@pytest.mark.parametrize("inject_oom", [False, True])
+def test_rank0_only_fewer_tiles_than_world_with_error_group(monkeypatch, inject_oom):
+    world, count = 4, 2
+    tiles = [torch.full((1, 2), float(index)) for index in range(count)]
+    error_group = object()
+    expected = [tile * 5 + 2 for tile in tiles]
+    in_flight: dict[int, list[torch.Tensor]] = {peer: [] for peer in range(1, world)}
+    barrier_ranks: list[int] = []
+
+    monkeypatch.setattr(image_vae.dist, "get_global_rank", lambda group, r: r)
+    monkeypatch.setattr(
+        image_vae.dist,
+        "all_gather_into_tensor",
+        lambda *args, **kwargs: pytest.fail("rank0_only must not call all_gather_into_tensor"),
+    )
+
+    for rank in range(world - 1, -1, -1):
+        monkeypatch.setattr(image_vae, "_group_world", lambda group, rank=rank: (world, rank))
+
+        def decode(batch, rank=rank):
+            assert rank < count, f"Empty peer rank {rank} must not decode"
+            if inject_oom and rank == 0:
+                raise torch.OutOfMemoryError("CUDA memory exhausted")
+            return batch * 5 + 2
+
+        def all_reduce(status, op, group, rank=rank):
+            assert group is error_group
+            barrier_ranks.append(rank)
+            if inject_oom:
+                assert status.item() == (1 if rank == 0 else 0)
+                status.fill_(1)
+            else:
+                assert status.item() == 0
+
+        def isend(tensor, dst, group=None, rank=rank):
+            assert not inject_oom
+            assert rank < count and dst == 0
+            in_flight[rank].append(tensor.clone())
+            return _CompletedReq()
+
+        def irecv(tensor, src, group=None):
+            assert not inject_oom
+            assert src < count
+            sent = in_flight[src].pop(0)
+            tensor.copy_(sent)
+            return _CompletedReq()
+
+        monkeypatch.setattr(image_vae.dist, "all_reduce", all_reduce)
+        monkeypatch.setattr(image_vae.dist, "isend", isend)
+        monkeypatch.setattr(image_vae.dist, "irecv", irecv)
+        if inject_oom:
+            with pytest.raises(torch.OutOfMemoryError, match="MiniMax H3 image VAE tiles failed"):
+                image_vae._run_tiles(
+                    tiles, decode, group=object(), tile_batch_size=4, error_group=error_group, rank0_only=True
+                )
+        else:
+            out = image_vae._run_tiles(
+                tiles, decode, group=object(), tile_batch_size=4, error_group=error_group, rank0_only=True
+            )
+            if rank == 0:
+                assert out is not None and len(out) == count
+                assert all(torch.equal(a, b) for a, b in zip(out, expected))
+            else:
+                assert out is None
+
+    assert sorted(barrier_ranks) == list(range(world))
     assert all(not chunks for chunks in in_flight.values())
 
 
@@ -684,6 +768,65 @@ def test_decode_latent_rank0_only_returns_none_on_non_rank0(monkeypatch):
     assert out_r0 is not None
     assert torch.equal(out_r0, ref_pixels)
     assert not in_flight
+
+
+@pytest.mark.parametrize("decoder_tiling", [True, False])
+def test_decode_latent_rank0_only_returns_none_when_fewer_tiles_than_world_or_untiled(monkeypatch, decoder_tiling):
+    torch.manual_seed(0)
+    with torch.device("cpu"):
+        vae = image_vae.MiniMaxH3ImageVAE(_tiny_vae_config()).eval()
+    vae.decoder_tiling = decoder_tiling
+    # 4x4 latent produces fewer than 8 tiles under _tiny_vae_config() when tiled.
+    latent = torch.randn((1, 24, 1, 4, 4), dtype=torch.float32)
+
+    ref_pixels = vae.decode_latent(latent, group=None, rank0_only=False)
+    assert ref_pixels is not None
+
+    world = 8 if decoder_tiling else 2
+    in_flight: dict[int, list[torch.Tensor]] = {peer: [] for peer in range(1, world)}
+    monkeypatch.setattr(image_vae.dist, "get_global_rank", lambda group, r: r)
+    monkeypatch.setattr(image_vae.dist, "broadcast", lambda tensor, src, group=None: None)
+    orig_assemble = image_vae._assemble_tiles
+    monkeypatch.setattr(
+        image_vae,
+        "_assemble_tiles",
+        lambda *args, **kwargs: pytest.fail("Non-rank0 must skip tile assembly under rank0_only=True"),
+    )
+    if not decoder_tiling:
+        orig_decode_tile = vae._decode_tile
+        monkeypatch.setattr(
+            vae,
+            "_decode_tile",
+            lambda *args, **kwargs: pytest.fail("Non-rank0 must skip untiled decode under rank0_only=True"),
+        )
+
+    for rank in range(1, world):
+        monkeypatch.setattr(image_vae, "_group_world", lambda group, rank=rank: (world, rank))
+
+        def isend(tensor, dst, group=None, rank=rank):
+            assert dst == 0
+            in_flight[rank].append(tensor.clone())
+            return _CompletedReq()
+
+        monkeypatch.setattr(image_vae.dist, "isend", isend)
+        assert vae.decode_latent(latent, group=object(), rank0_only=True) is None
+
+    monkeypatch.setattr(image_vae, "_assemble_tiles", orig_assemble)
+    if not decoder_tiling:
+        monkeypatch.setattr(vae, "_decode_tile", orig_decode_tile)
+    monkeypatch.setattr(image_vae, "_group_world", lambda group: (world, 0))
+
+    def irecv(tensor, src, group=None):
+        sent = in_flight[src].pop(0)
+        assert tensor.shape == sent.shape
+        tensor.copy_(sent)
+        return _CompletedReq()
+
+    monkeypatch.setattr(image_vae.dist, "irecv", irecv)
+    out_r0 = vae.decode_latent(latent, group=object(), rank0_only=True)
+    assert out_r0 is not None
+    assert torch.equal(out_r0, ref_pixels)
+    assert all(not chunks for chunks in in_flight.values())
 
 
 @pytest.mark.parametrize(
