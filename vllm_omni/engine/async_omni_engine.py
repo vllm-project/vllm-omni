@@ -14,6 +14,7 @@ import time
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any, Literal, cast
 
+import msgspec
 from vllm.inputs import PromptType
 from vllm.logger import init_logger
 from vllm.multimodal.cache import ShmObjectStoreSenderCache
@@ -998,8 +999,8 @@ class AsyncOmniEngine(OmniEngineBase):
             )
 
     async def add_next_stage_input_async(self, msg: NextStageInputMessage) -> None:
-        """Send a next stage input returned by an earlier request to the Orchestrator."""
-        await self._put_request_queue(msg)
+        """Send a next stage input returned by an earlier request to the Orchestrator, under the caller's trace."""
+        await self._put_request_queue(msgspec.structs.replace(msg, trace_headers=capture_trace_headers()))
 
     def add_streaming_update(
         self,

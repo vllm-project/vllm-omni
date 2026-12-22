@@ -4482,6 +4482,7 @@ class Orchestrator(OrchestratorBase):
             yield_stage_id=yield_stage_id,
             yield_stage_output=msg.stage_output,
             request_timestamp=_time.time(),
+            trace=RequestTrace(self.tracer, req_id, msg.trace_headers) if self.tracer is not None else None,
         )
         self.request_states[req_id] = req_state
         self._register_running_request(req_state)

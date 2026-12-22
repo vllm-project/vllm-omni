@@ -150,6 +150,9 @@ apply. Tracing is disabled when the flag is absent.
 
 HTTP requests accept W3C `traceparent`, `tracestate` and `baggage`. Python callers
 can use an active OTel span or pass `trace_headers` to `AsyncOmni.generate`.
+With stage-by-stage `/v1/run`, each call has its own server span and
+`omni.pipeline`; send the same trace ID in `traceparent` on every call to keep
+the stages in one trace.
 A server span covers the HTTP response, including streaming; `omni.pipeline`
 covers the admitted request in the orchestrator, with one `omni.stage` span per
 submitted stage. These are orchestration lifetimes, including waits and transfers,
