@@ -7,15 +7,18 @@ from __future__ import annotations
 import importlib
 
 import torch.nn as nn
+from vllm.logger import init_logger
 
 from vllm_omni.diffusion.vae_fast_path import VaeFastPathContext
 
 from .families import find_family
 from .install import SPATIAL_LEVEL_ATTR
 
+logger = init_logger(__name__)
+
 
 class WanFamilyVaeFastPath:
-    """Every VAE with a registered :class:`~.families.WanVaeFamily`, on CUDA, XPU and MUSA."""
+    """Every VAE with a registered WanVaeFamily, on CUDA, ROCm gfx1151, XPU and MUSA."""
 
     name = "wan_family"
 
@@ -24,11 +27,32 @@ class WanFamilyVaeFastPath:
 
     def supported(self, ctx: VaeFastPathContext) -> bool:
         platform = ctx.platform
-        return platform is not None and bool(platform.is_cuda() or platform.is_xpu() or platform.is_musa())
+        if platform is None:
+            return False
+        if platform.is_cuda() or platform.is_xpu() or platform.is_musa():
+            return True
+        if platform.is_rocm():
+            from vllm.platforms.rocm import on_gfx1151
+
+            return on_gfx1151()
+        return False
 
     def install(self, vae: nn.Module, component: str, level: str, ctx: VaeFastPathContext):
         # Resolved through the package at call time, so the installers stay patchable there.
         package = importlib.import_module(__package__)
+        if (
+            level == "channels_last"
+            and ctx.platform is not None
+            and not (ctx.platform.is_cuda() or ctx.platform.is_xpu() or ctx.platform.is_musa())
+            and ctx.platform.is_rocm()
+        ):
+            reason = "ROCm MIOpen convolutions do not preserve channels-last activation layout"
+            logger.warning("Skipping Wan VAE %s channels_last fast path: %s", component, reason)
+            return package.WanVaeFastPathReport(
+                level=level,
+                installed=False,
+                reason=reason,
+            )
         if component == "decoder":
             # LingBot-World installs its own spatial decoder before registry discovery.
             if (

@@ -5,6 +5,8 @@
 from __future__ import annotations
 
 import importlib
+import sys
+import types
 from collections.abc import Callable
 from functools import wraps
 from types import SimpleNamespace
@@ -732,12 +734,38 @@ def test_registry_hook_installs_on_supported_platform(mocker, device_type: str, 
     platform.is_cuda.return_value = device_type == "cuda"
     platform.is_xpu.return_value = device_type == "xpu"
     platform.is_musa.return_value = device_type == "musa"
+    platform.is_rocm.return_value = False
     mocker.patch.object(registry_module, "current_omni_platform", platform)
 
     registry_module._apply_vae_fast_paths_if_enabled(_StubPipeline(vae), SimpleNamespace(vae_fast_path=level))
     assert is_installed(vae) is expected
     if expected:
         assert getattr(vae, REPORT_ATTR).level == level
+
+
+@pytest.mark.parametrize(
+    ("on_gfx1151_flag", "level", "expected"),
+    [(True, "lossless", True), (True, "channels_last", False), (True, "off", False), (False, "lossless", False)],
+)
+def test_registry_hook_rocm_gfx1151_gate(
+    monkeypatch, mocker, on_gfx1151_flag: bool, level: str, expected: bool
+) -> None:
+    rocm_stub = types.ModuleType("vllm.platforms.rocm")
+    rocm_stub.on_gfx1151 = lambda: on_gfx1151_flag
+    monkeypatch.setitem(sys.modules, "vllm.platforms.rocm", rocm_stub)
+    _, vae = _build_pair(TINY_RESIDUAL, torch.float32)
+    platform = mocker.Mock(
+        is_cuda=mocker.Mock(return_value=False),
+        is_xpu=mocker.Mock(return_value=False),
+        is_musa=mocker.Mock(return_value=False),
+        is_rocm=mocker.Mock(return_value=True),
+    )
+    mocker.patch.object(registry_module, "current_omni_platform", platform)
+
+    registry_module._apply_vae_fast_paths_if_enabled(
+        _StubPipeline(vae), mocker.Mock(vae_fast_path=level, vae_encode_fast_path=level)
+    )
+    assert is_installed(vae) is expected
 
 
 @pytest.mark.parametrize(
@@ -783,6 +811,7 @@ def test_registry_hook_skips_unsupported_platform_and_non_wan_vaes(mocker) -> No
     platform.is_cuda.return_value = False
     platform.is_xpu.return_value = False
     platform.is_musa.return_value = False
+    platform.is_rocm.return_value = False
     mocker.patch.object(registry_module, "current_omni_platform", platform)
     registry_module._apply_vae_fast_paths_if_enabled(_StubPipeline(vae), SimpleNamespace(vae_fast_path="lossless"))
     assert not is_installed(vae)

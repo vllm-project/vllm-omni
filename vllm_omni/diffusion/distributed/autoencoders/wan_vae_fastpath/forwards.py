@@ -291,6 +291,7 @@ _SPATIAL_PAD_VERDICTS: WeakKeyDictionary[nn.Module, dict[tuple, bool]] = WeakKey
 # Per conv module: {(x.shape, cache_frames, dtype): the convolution of the channels-last
 # assembled input is bitwise identical to the channels-first one}.
 _CONV_OUT_LAYOUT_VERDICTS: WeakKeyDictionary[nn.Module, dict[tuple, bool]] = WeakKeyDictionary()
+_FIRST_FRAME_CONV2D_VERDICTS: WeakKeyDictionary[nn.Module, dict[tuple, bool]] = WeakKeyDictionary()
 
 
 def _record_verdict(verdicts: dict[tuple, bool], key: tuple, verdict: bool) -> None:
@@ -493,9 +494,12 @@ def _equal_on_random_operands(
         _PROBE_STATS["declined_memory"] += 1
         return None
     fan_in_std = weight[0].numel() ** -0.5
+    trials = (
+        32 if weight.device.type == "cuda" and torch.version.hip is not None and x.numel() < 16384 else _PROBE_TRIALS
+    )
     try:
         equal = True
-        for seed in range(_PROBE_SEED, _PROBE_SEED + _PROBE_TRIALS):
+        for seed in range(_PROBE_SEED, _PROBE_SEED + trials):
             # ``x`` may be a ``meta`` template: the probe operands live on the weight's device.
             generator = torch.Generator(device=weight.device).manual_seed(seed)
             probe_weight = _random_like(weight, generator, std=fan_in_std)
@@ -583,38 +587,85 @@ def _conv_verdict_key(conv: nn.Module, x: torch.Tensor, cache_frames: int) -> tu
     )
 
 
+def _first_frame_conv2d_shape_eligible(conv: nn.Module, x: torch.Tensor) -> bool:
+    return (
+        x.shape[2] == 1
+        and x.dtype in _NORM_DTYPES
+        and conv.kernel_size in ((3, 3, 3), (3, 1, 1))
+        and conv.stride == (1, 1, 1)
+        and conv.dilation == (1, 1, 1)
+        and conv.groups == 1
+        and conv.padding == (0, 0, 0)
+        and conv.padding_mode == "zeros"
+        and tuple(conv._padding) == ((1, 1, 1, 1, 2, 0) if conv.kernel_size == (3, 3, 3) else (0, 0, 0, 0, 2, 0))
+    )
+
+
+def _rocm_lossless_first_frame_conv2d_allowed(
+    conv: WanCausalConv3d,
+    x: torch.Tensor,
+    bias: torch.Tensor | None,
+) -> bool:
+    if (
+        x.device.type != "cuda"
+        or torch.version.hip is None
+        or suggests_channels_last(x)
+        or not _first_frame_conv2d_shape_eligible(conv, x)
+    ):
+        return False
+    pad_h, pad_w = conv._padding[2], conv._padding[0]
+    verdicts = _FIRST_FRAME_CONV2D_VERDICTS.setdefault(conv, {})
+    key = (*_conv_verdict_key(conv, x, 0), bias is not None)
+    verdict = verdicts.get(key)
+    if verdict is None:
+        padded_template = _assembly_template(x, None, conv._padding[4] + x.shape[2], channels_last=False)
+        if not _probe_fits(padded_template, conv.weight):
+            _PROBE_STATS["declined_memory"] += 1
+            _log_probe_skipped(conv, x)
+            return False
+        template = torch.empty(x.shape, dtype=x.dtype, device="meta")
+
+        def candidate(t: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+            return F.conv2d(t[:, :, 0].contiguous(), w[:, :, 2].contiguous(), bias, padding=(pad_h, pad_w)).unsqueeze(2)
+
+        def ref_input(t: torch.Tensor) -> torch.Tensor:
+            return F.pad(t, conv._padding)
+
+        def reference(t_padded: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+            return F.conv3d(t_padded, w, bias, conv.stride, 0, conv.dilation, conv.groups)
+
+        verdict = _equal_on_random_operands(template, conv.weight, candidate, reference, ref_input)
+        if verdict is None:
+            _log_probe_skipped(conv, x)
+            return False
+        _record_verdict(verdicts, key, verdict)
+    return verdict
+
+
 def _first_frame_conv2d(
     conv: WanCausalConv3d,
     x: torch.Tensor,
     bias: torch.Tensor | None,
     next_cache: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor] | None:
-    """Convolve ``[0, 0, x]`` with the last temporal weight slice, retaining the cache.
+    """Convolve [0, 0, x] with the last temporal weight slice, retaining the cache.
 
-    Called only for CUDA/XPU inference without history. The identity holds for
-    finite operands, but Conv2d may round differently, so only the tolerance-
-    based channels_last level uses it.
-
-    ``next_cache`` is the already-assembled history when the caller fused the
-    temporal assembly into an earlier kernel (``x`` is then the last frame of
-    that assembly); the fused and unfused encoders must pick the same kernel,
-    or fp16 posteriors differ by an ulp.
+    Used at the tolerance-based channels_last level, and on ROCm lossless when
+    probed bitwise identical to the pre-padded Conv3d reference (eliminates 2/3
+    zero-frame work and avoids MIOpen 3D conv transpose overhead).
     """
     cfg = getattr(conv, CFG_ATTR, None)
-    if (
-        cfg is None
-        or not cfg.channels_last
-        or x.shape[2] != 1
-        or x.dtype not in _NORM_DTYPES
-        or conv.kernel_size not in ((3, 3, 3), (3, 1, 1))
-        or conv.stride != (1, 1, 1)
-        or conv.dilation != (1, 1, 1)
-        or conv.groups != 1
-        or conv.padding != (0, 0, 0)
-        or conv.padding_mode != "zeros"
-        or tuple(conv._padding) != ((1, 1, 1, 1, 2, 0) if conv.kernel_size == (3, 3, 3) else (0, 0, 0, 0, 2, 0))
-    ):
+    if cfg is None or not _first_frame_conv2d_shape_eligible(conv, x):
         return None
+    if not cfg.channels_last:
+        if not _rocm_lossless_first_frame_conv2d_allowed(conv, x, bias):
+            return None
+        if next_cache is None:
+            next_cache = x.clone()
+        weight = conv.weight[:, :, 2].contiguous()
+        image = x[:, :, 0].contiguous()
+        out = F.conv2d(image, weight, bias, padding=(conv._padding[2], conv._padding[0]))
+        return out.unsqueeze(2), next_cache
     if next_cache is None:
         pair = dm.cat_time_5d(x, None, conv._padding[4], keep_cache_frames=CACHE_T)
         if pair is None:
@@ -774,8 +825,15 @@ def _run_norm_act_cached_conv(
             key = _conv_verdict_key(conv, x, 0 if payload is None else payload.shape[2])
             fold_bias = return_bias and _may_defer_conv_bias(norm, x)
             conv_bias = None if fold_bias else conv.bias
+            skip_cat_for_conv2d = (
+                payload is None
+                and not cfg.channels_last
+                and _rocm_lossless_first_frame_conv2d_allowed(conv, x, conv_bias)
+            )
             # The fused kernel's output layout follows cfg.channels_last.
-            if _time_assembly_allowed(conv, x, payload, conv_bias, verdicts, key, channels_last=cfg.channels_last):
+            if not skip_cat_for_conv2d and _time_assembly_allowed(
+                conv, x, payload, conv_bias, verdicts, key, channels_last=cfg.channels_last
+            ):
                 pair = nc.norm_act_cat_time(
                     x,
                     norm.gamma,
@@ -794,7 +852,12 @@ def _run_norm_act_cached_conv(
                     first_frame = None
                     # The unfused path declines this shortcut when ``cat_time_5d`` would not
                     # allocate a channels-last assembly, so mirror that layout test on the norm input.
-                    if no_history and assembled.shape[2] == conv._padding[4] + 1 and suggests_channels_last(x):
+                    if (
+                        no_history
+                        and assembled.shape[2] == conv._padding[4] + 1
+                        and cfg.channels_last
+                        and suggests_channels_last(x)
+                    ):
                         first_frame = _first_frame_conv2d(conv, assembled[:, :, -1:], conv_bias, cache_list[index])
                     if first_frame is not None:
                         out = first_frame[0]
@@ -835,7 +898,8 @@ def _run_conv_out_channels_last(
     cache = cache_list[index]
     payload = cache if isinstance(cache, torch.Tensor) else None
     if (
-        not fam.is_role(conv, "causal_conv3d")
+        (x.device.type == "cuda" and torch.version.hip is not None)
+        or not fam.is_role(conv, "causal_conv3d")
         or _has_forward_hooks(conv)
         or not _kernels_allowed(x)
         or x.dim() != 5

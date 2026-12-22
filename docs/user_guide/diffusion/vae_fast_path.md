@@ -46,7 +46,7 @@ stages:
 
 ## Behavior and limitations
 
-- Only CUDA, XPU and MUSA are supported. On other platforms the reference decoder runs.
+- Only CUDA, ROCm, XPU and MUSA are supported. On other platforms the reference decoder runs.
 - The fast path is installed once per VAE instance when the pipeline is
   initialized (or when a lazy-loading pipeline such as `ViduS3Pipeline` loads
   its VAE codec). In `ViduS3Pipeline`, it is enabled by default for single-GPU
@@ -126,6 +126,15 @@ stages:
     memory (about 20% below `lossless` before this change) no longer get that
     advantage for Qwen-Image-2.1. Both XPU changes are off under multi-GPU
     spatial-shard decode.
+- On ROCm, the Wan-family fast path is currently enabled on `gfx1151` at the
+  `lossless` level only. `channels_last` is skipped because MIOpen convolutions
+  do not preserve channels-last output layouts; single-frame causal
+  convolutions without history still use NCHW `Conv2d` under `lossless` once a
+  runtime probe verifies bitwise equality with pre-padded `Conv3d`. In the
+  measured `gfx1151` ROCm 10.1 setup (Qwen-Image-2.1-Turbo at 1024x1024), the
+  first decode in a fresh process paid a one-time Triton JIT and bitwise-probe
+  startup cost (~12.17 s vs ~1.59 s with the fast path off), which can outweigh
+  warm-decode savings for one-shot runs or frequently restarted workers.
 - The single-pass channels-last RMSNorm handles up to 2048 channels on every
   device, so the 1152-channel stages of Qwen-Image-2.1 also use it on CUDA.
 
@@ -365,7 +374,7 @@ gives Qwen-Image-2.1 no decode gain and a slower encode.
 load, `vllm_omni.diffusion.vae_fast_path.apply_vae_fast_paths` gives each
 pipeline VAE the most recently registered `VaeFastPath` that matches it, and
 installs its decoder and its encoder at the configured levels. The Wan-family
-fast path above is the built-in entry (`wan_family`, CUDA, XPU and MUSA). A VAE with
+fast path above is the built-in entry (`wan_family`, CUDA, ROCm, XPU and MUSA). A VAE with
 a different architecture gets its own entry instead of its own switches:
 
 ```python
