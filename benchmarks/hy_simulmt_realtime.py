@@ -120,10 +120,19 @@ async def run_session(
 
 
 async def run(
-    url: str, model: str, language: str, pcm: bytes, rounds: int, *, headers: dict[str, str] | None = None
+    url: str,
+    model: str,
+    language: str,
+    pcm: bytes,
+    rounds: int,
+    *,
+    headers: dict[str, str] | None = None,
+    queue_samples: list[float] | None = None,
 ) -> list[dict]:
     rows = []
     for concurrency in (1, 4, 8):
+        if queue_samples is not None:
+            queue_samples.clear()
         outcomes: Counter[str] = Counter()
         first_partials = []
         finals = []
@@ -156,6 +165,8 @@ async def run(
                 "commit_to_final": distribution(finals),
             }
         )
+        if queue_samples is not None:
+            rows[-1]["controller_queue"] = distribution(queue_samples)
     return rows
 
 
@@ -164,9 +175,16 @@ async def run_fake(args: argparse.Namespace, pcm: bytes) -> list[dict]:
     from fastapi import FastAPI, WebSocket
 
     from vllm_omni.entrypoints.hy_simulmt import InferenceRequest
+    from vllm_omni.entrypoints.hy_simulmt_controller import ControllerEvent
     from vllm_omni.entrypoints.openai.hy_simulmt_realtime import HySimulMTRealtimeConnection
 
     workers = asyncio.Semaphore(args.fake_workers)
+    queue_samples: list[float] = []
+
+    class BenchConnection(HySimulMTRealtimeConnection):
+        async def _emit(self, event: ControllerEvent) -> None:
+            queue_samples.append(event.queue_delay)
+            await super()._emit(event)
 
     class Backend:
         async def infer(self, request: InferenceRequest) -> str:
@@ -181,7 +199,7 @@ async def run_fake(args: argparse.Namespace, pcm: bytes) -> list[dict]:
 
     @app.websocket("/v1/realtime")
     async def realtime(ws: WebSocket) -> None:
-        await HySimulMTRealtimeConnection(ws, Backend(), lambda name: name == args.model).handle_connection()
+        await BenchConnection(ws, Backend(), lambda name: name == args.model).handle_connection()
 
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
@@ -195,7 +213,14 @@ async def run_fake(args: argparse.Namespace, pcm: bytes) -> list[dict]:
                         await task
                         raise RuntimeError("Fake server failed to start")
                     await asyncio.sleep(0.01)
-            return await run(f"ws://127.0.0.1:{port}/v1/realtime", args.model, args.language, pcm, args.rounds)
+            return await run(
+                f"ws://127.0.0.1:{port}/v1/realtime",
+                args.model,
+                args.language,
+                pcm,
+                args.rounds,
+                queue_samples=queue_samples,
+            )
         finally:
             server.should_exit = True
             await task

@@ -21,11 +21,11 @@ pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 def test_reports_delivered_revision_and_closed_session_metrics(transport):
     client, backend, _ = transport
     names = [
-        ("vllm:hy_simulmt_queue_seconds_count", {"status": "final"}),
-        ("vllm:hy_simulmt_inference_seconds_count", {"status": "final"}),
-        ("vllm:hy_simulmt_delivery_seconds_count", {"status": "final"}),
-        ("vllm:hy_simulmt_session_pending_high_water_count", {}),
-        ("vllm:hy_simulmt_work_total", {"outcome": "completed"}),
+        ("vllm_omni:hy_simulmt_queue_s_count", {"status": "final"}),
+        ("vllm_omni:hy_simulmt_inference_s_count", {"status": "final"}),
+        ("vllm_omni:hy_simulmt_delivery_s_count", {"status": "final"}),
+        ("vllm_omni:hy_simulmt_session_pending_high_water_count", {}),
+        ("vllm_omni:hy_simulmt_work_total", {"outcome": "completed"}),
     ]
     before = [REGISTRY.get_sample_value(name, labels) or 0 for name, labels in names]
     with client.websocket_connect("/v1/realtime") as ws:

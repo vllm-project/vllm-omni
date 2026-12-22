@@ -6,14 +6,15 @@
 from prometheus_client import Counter, Histogram
 
 from vllm_omni.entrypoints.hy_simulmt_controller import ControllerCounters, ControllerEvent
+from vllm_omni.metrics import definitions as defs
 
-_QUEUE = Histogram("vllm:hy_simulmt_queue_seconds", "Controller admission to dispatch.", ["status"])
-_INFERENCE = Histogram("vllm:hy_simulmt_inference_seconds", "Backend wall time after dispatch.", ["status"])
-_DELIVERY = Histogram("vllm:hy_simulmt_delivery_seconds", "Admission to WebSocket send completion.", ["status"])
+_QUEUE = Histogram(defs.HY_SIMULMT_QUEUE_S, "Controller admission to dispatch.", ["status"])
+_INFERENCE = Histogram(defs.HY_SIMULMT_INFERENCE_S, "Backend wall time after dispatch.", ["status"])
+_DELIVERY = Histogram(defs.HY_SIMULMT_DELIVERY_S, "Admission to WebSocket send completion.", ["status"])
 _PENDING = Histogram(
-    "vllm:hy_simulmt_session_pending_high_water", "Peak pending work per session.", buckets=tuple(range(9))
+    defs.HY_SIMULMT_SESSION_PENDING_HIGH_WATER, "Peak pending work per session.", buckets=tuple(range(9))
 )
-_WORK = Counter("vllm:hy_simulmt_work", "Controller outcomes from closed Realtime sessions.", ["outcome"])
+_WORK = Counter(defs.HY_SIMULMT_WORK, "Controller outcomes from closed Realtime sessions.", ["outcome"])
 
 
 def observe_result(event: ControllerEvent) -> None:

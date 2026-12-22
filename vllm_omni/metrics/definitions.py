@@ -228,6 +228,12 @@ REALTIME_VAD_INFERENCE_LATENCY_S = METRIC_PREFIX + "realtime_vad_inference_laten
 REALTIME_VAD_ENDPOINT_DELAY_S = METRIC_PREFIX + "realtime_vad_endpoint_delay_s"
 REALTIME_VAD_ERRORS = METRIC_PREFIX + "realtime_vad_errors"
 
+HY_SIMULMT_QUEUE_S = METRIC_PREFIX + "hy_simulmt_queue_s"
+HY_SIMULMT_INFERENCE_S = METRIC_PREFIX + "hy_simulmt_inference_s"
+HY_SIMULMT_DELIVERY_S = METRIC_PREFIX + "hy_simulmt_delivery_s"
+HY_SIMULMT_SESSION_PENDING_HIGH_WATER = METRIC_PREFIX + "hy_simulmt_session_pending_high_water"
+HY_SIMULMT_WORK = METRIC_PREFIX + "hy_simulmt_work"
+
 # OpenAI Live (/v1/live/sessions) serving metrics.
 LIVE_ACTIVE_SESSIONS = METRIC_PREFIX + "live_active_sessions"
 LIVE_REJECTED_SESSIONS = METRIC_PREFIX + "live_rejected_sessions"

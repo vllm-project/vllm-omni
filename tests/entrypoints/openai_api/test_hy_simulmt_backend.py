@@ -28,6 +28,7 @@ class HFConfig:
 @dataclass
 class ModelConfig:
     is_encoder_decoder: bool = False
+    max_model_len: int = 258
     hf_config: HFConfig = field(default_factory=HFConfig)
 
 
@@ -121,6 +122,7 @@ def request(language="en"):
 @pytest.mark.parametrize("language", ["en", "zh"])
 async def test_adapter_uses_model_prompt_renderer_and_engine(language):
     serving = Serving()
+    serving.default_sampling_params["max_tokens"] = 192
     backend = HySimulMTBackend(serving)
     assert await backend.infer(request(language)) == "result"
     params = serving.model_cls.params
@@ -134,9 +136,28 @@ async def test_adapter_uses_model_prompt_renderer_and_engine(language):
     _, sampling, request_id = serving.engine_client.calls[0]
     assert request_id == request().request_id
     assert sampling.temperature == 0
-    assert sampling.max_tokens == 64
+    assert sampling.max_tokens == 192
     assert sampling.output_kind == RequestOutputKind.FINAL_ONLY
     assert sampling.stop_token_ids == [99]
+    assert serving.engine_client.closed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("configured_budget", [None, 512])
+async def test_adapter_caps_output_at_remaining_context(configured_budget):
+    serving = Serving()
+    if configured_budget is not None:
+        serving.default_sampling_params["max_tokens"] = configured_budget
+    assert await HySimulMTBackend(serving).infer(request()) == "result"
+    assert serving.engine_client.calls[0][1].max_tokens == 256
+
+
+@pytest.mark.asyncio
+async def test_adapter_rejects_truncated_translation():
+    serving = Serving()
+    serving.engine_client.finish_reason = "length"
+    with pytest.raises(RuntimeError, match="output token limit"):
+        await HySimulMTBackend(serving).infer(request())
     assert serving.engine_client.closed
 
 

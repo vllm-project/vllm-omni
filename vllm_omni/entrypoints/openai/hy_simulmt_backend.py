@@ -7,7 +7,8 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 from vllm.config.speech_to_text import SpeechToTextParams
-from vllm.renderers.inputs.preprocess import parse_model_prompt
+from vllm.entrypoints.serve.utils.api_utils import get_max_tokens
+from vllm.renderers.inputs.preprocess import extract_prompt_len, parse_model_prompt
 from vllm.sampling_params import RequestOutputKind, SamplingParams
 
 from vllm_omni.entrypoints.hy_simulmt import InferenceRequest
@@ -45,7 +46,15 @@ class HySimulMTBackend:
         if len(inputs) != 1:
             raise ValueError("Hy-SimulMT requires exactly one rendered segment")
         defaults = dict(serving.default_sampling_params)
-        defaults.update(temperature=0.0, max_tokens=64, n=1, output_kind=RequestOutputKind.FINAL_ONLY)
+        output_budget = get_max_tokens(
+            serving.model_config.max_model_len,
+            None,
+            extract_prompt_len(serving.model_config, inputs[0]),
+            defaults,
+        )
+        if output_budget <= 0:
+            raise ValueError("Hy-SimulMT prompt leaves no room for translation tokens")
+        defaults.update(temperature=0.0, max_tokens=output_budget, n=1, output_kind=RequestOutputKind.FINAL_ONLY)
         generator = serving.engine_client.generate(inputs[0], SamplingParams(**defaults), request.request_id)
         final = None
         try:
@@ -55,7 +64,9 @@ class HySimulMTBackend:
             await generator.aclose()
         if final is None or not final.finished or len(final.outputs) != 1:
             raise RuntimeError("Hy-SimulMT inference ended without one completed hypothesis")
-        if final.outputs[0].finish_reason not in ("stop", "length"):
+        if final.outputs[0].finish_reason == "length":
+            raise RuntimeError("Hy-SimulMT translation reached its output token limit")
+        if final.outputs[0].finish_reason != "stop":
             raise RuntimeError("Hy-SimulMT inference did not complete successfully")
         return serving.model_cls.post_process_output(final.outputs[0].text, serving.model_config)
 

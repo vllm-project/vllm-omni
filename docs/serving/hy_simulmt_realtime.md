@@ -164,8 +164,10 @@ The adapter converts PCM to float32 samples and passes explicit source/target
 languages and the controller's bounded context through `SpeechToTextParams`.
 The model owns prompt construction and output processing. The existing renderer
 prepares one engine input; generation uses a unique controller request ID,
-greedy decoding, a 64-token budget and final-only output. Cancellation calls
-the engine's abort API and closes the result iterator.
+greedy decoding and final-only output. The output budget uses the model's
+sampling defaults and remaining context after rendering. An output that
+hits the token limit is rejected so truncated text never becomes context.
+Cancellation calls the engine's abort API and closes the result iterator.
 
 App initialization creates the speech serving adapter for
 `HYV3SpeechForCausalLM` even when the engine reports only the `generate` task.
@@ -183,8 +185,9 @@ checkpoint requires the registered model and processor.
 ## Serving metrics and concurrency harness
 
 At the server's `/metrics` endpoint, the queue, inference and delivery
-histograms use the `vllm:hy_simulmt_` prefix and label samples by revision
-status. Queue time runs from controller admission to dispatch. Inference time
+histograms use the `vllm_omni:hy_simulmt_` prefix and `_s` duration suffix.
+They label samples by revision status. Queue time runs from controller
+admission to dispatch. Inference time
 includes the backend call, including rendering and any engine queueing.
 These two histograms cover results reported by the controller. Delivery time
 runs from admission until the WebSocket send completes for a published
@@ -203,6 +206,8 @@ python -m benchmarks.hy_simulmt_realtime --url ws://localhost:8000/v1/realtime -
 The harness paces 200 ms PCM chunks and runs separate batches of 1, 4 and 8
 concurrent sessions. It reports completion/failure counts, partial counts,
 backpressure retries, start-to-first-partial and commit-to-final p50/p95.
+Fake mode also reports controller queue delay p50/p95 for results emitted by
+the controller. Time waiting for a simulated worker counts as inference time.
 With `--url`, it uses `VLLM_API_KEY` from the environment if set.
 Start-to-first-partial includes paced audio time. Commit-to-final includes
 any admission retries. Use a nonempty 16 kHz mono PCM16 WAV up to 30 seconds
