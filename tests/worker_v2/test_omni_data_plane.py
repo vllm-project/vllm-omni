@@ -204,6 +204,37 @@ def test_aborted_full_payload_keeps_only_what_token_history_rebuilds(raw_plane, 
     assert "embed" not in payload and "hidden_states" not in payload
 
 
+@pytest.mark.parametrize("finished_first", [False, True], ids=["abort-first", "finish-first"])
+def test_full_payload_sent_before_an_abort_covers_text_after_the_stop_string(raw_plane, monkeypatch, finished_first):
+    """An abort that comes too late leaves a payload with every token the engine generated."""
+    raw_plane._async_chunk = False
+    raw_plane._full_payload_replace_keys_cached = frozenset()
+    raw_plane._omni_connector = object()
+    raw_plane._request_ids_mapping = {}
+    raw_plane._custom_process_func = qwen2_5_omni.thinker2talker_full_payload
+    sent = []
+    monkeypatch.setattr(raw_plane, "is_data_transfer_rank", lambda: True)
+    monkeypatch.setattr(
+        raw_plane, "_enqueue_chunk_payload", lambda _request, payload, **_kwargs: sent.append(payload) or (True, None)
+    )
+    request = _new_request()
+    request.resumable = False
+    raw_plane.register_request(request)
+    hello, stop_string, after, eos = 21, 22, 23, 2150
+    steps = [([10, 11], hello), ([hello], stop_string), ([stop_string], after), ([after], eos)]
+    for inputs, sampled in steps if finished_first else steps[:-1]:
+        rows = torch.tensor(inputs, dtype=torch.float32).reshape(-1, 1)
+        _complete(raw_plane, [{"hidden": rows}], token=sampled)
+    if finished_first:
+        assert raw_plane.request_terminal({"internal"}) == 1
+    assert raw_plane.abort_requests({"internal"}) == (0 if finished_first else 1)
+    [payload] = sent
+    if finished_first:
+        assert payload["hidden_states"]["output"].flatten().tolist() == [hello, stop_string, after]
+    else:
+        assert "hidden_states" not in payload
+
+
 @pytest.mark.parametrize("async_chunk", [False, True])
 @pytest.mark.parametrize("stop", ["token", "length"])
 def test_non_resumable_output_stops_before_scheduler_terminal(plane, async_chunk, stop):

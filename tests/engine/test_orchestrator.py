@@ -292,7 +292,6 @@ class FakeOutputProcessor:
         self.request_states: dict[str, object] = {}
         self.add_request_calls: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
         self.abort_calls: list[list[str]] = []
-        self.reqs_to_abort: list[str] = []
 
     def add_request(self, *args, **kwargs) -> None:
         self.add_request_calls.append((args, kwargs))
@@ -301,7 +300,7 @@ class FakeOutputProcessor:
     def process_outputs(self, *_args, **_kwargs):
         return SimpleNamespace(
             request_outputs=list(self.request_outputs),
-            reqs_to_abort=list(self.reqs_to_abort),
+            reqs_to_abort=[],
         )
 
     def abort_requests(self, request_ids, internal: bool = False):
@@ -833,13 +832,18 @@ class _CountingOutputProcessor(MultimodalOutputProcessor):
 
 
 def _speech_batch(token_ids: tuple[int, ...], finish_reason: FinishReason | None = None) -> OmniEngineCoreOutputs:
-    output = OmniEngineCoreOutput(
-        request_id=_CALL1_REQUEST_ID,
-        new_token_ids=list(token_ids),
-        finish_reason=finish_reason,
-        stop_reason="engine failure" if finish_reason == FinishReason.ERROR else None,
-    )
-    return OmniEngineCoreOutputs(outputs=[output], timestamp=1.0)
+    """One engine step. As from the scheduler, an error is an output of its own without tokens."""
+    failed = finish_reason == FinishReason.ERROR
+    outputs = [
+        OmniEngineCoreOutput(
+            request_id=_CALL1_REQUEST_ID,
+            new_token_ids=list(token_ids),
+            finish_reason=None if failed else finish_reason,
+        )
+    ]
+    if failed:
+        outputs.extend(_error_engine_core_outputs(_CALL1_REQUEST_ID, "engine failure").outputs)
+    return OmniEngineCoreOutputs(outputs=outputs, timestamp=1.0)
 
 
 async def _finish_at_stop_string(
@@ -951,6 +955,18 @@ async def test_stop_string_skips_qwen_talker(orchestrator_factory, model, run, l
     batches = 1 if late_finish is None else 2
     assert await _drain_after_terminal(orchestrator_fixture, clients, batches=batches) == []
     assert clients[0].abort_calls == [[_CALL1_REQUEST_ID]]
+    assert clients[1].add_request_calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model", [qwen2_5_omni, qwen3_omni], ids=["qwen2.5", "qwen3"])
+async def test_error_in_the_stop_string_batch_fails_the_request(orchestrator_factory, model) -> None:
+    orchestrator_fixture, clients = await _finish_at_stop_string(
+        orchestrator_factory, model.thinker2talker_token_only, finish_reason=FinishReason.ERROR
+    )
+    [error] = await _drain_after_terminal(orchestrator_fixture, clients, batches=1)
+    assert isinstance(error, ErrorMessage)
+    assert (error.stage_id, error.error) == (0, "engine failure")
     assert clients[1].add_request_calls == []
 
 
