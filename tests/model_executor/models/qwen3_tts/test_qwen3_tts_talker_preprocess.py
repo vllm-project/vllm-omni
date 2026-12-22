@@ -66,7 +66,6 @@ def _patch_talker_init(mocker, capture_sizes=None):
 
 @pytest.mark.parametrize("capture_sizes,expected", [(None, [1, 8]), ([2, 4, 16], [1, 2, 4, 8])])
 def test_talker_initializes_predictor_buckets_without_cuda_graphs(mocker, capture_sizes, expected):
-    # Stop at the predictor boundary, before the constructor loads tokenizers.
     class BucketsConfiguredError(Exception):
         pass
 
