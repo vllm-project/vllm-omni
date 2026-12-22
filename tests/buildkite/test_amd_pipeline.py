@@ -1185,6 +1185,25 @@ def test_longcat_image_edit_tiny_diffusion_has_cold_start_headroom() -> None:
     assert "offline_init_timeout_s=900" in longcat_edit_settings
 
 
+def test_rocm_fp8_v4_rotation_selection() -> None:
+    step = _find_step("ROCm FP8 - AITER QK rotation", AMD_READY_PIPELINE)
+    assert (step["agent_pool"], step["grade"]) == ("mi300_1", "NonBlocking")
+    assert step["env"]["VLLM_ROCM_USE_AITER"] == "1"
+    assert step["env"]["ROCM_DIFFUSION_RUN_LEVEL"] == "core_model"
+    assert split(step["commands"][-1]) == [
+        "bash",
+        ".buildkite/amd/scripts/run-rocm-diffusion-nightly.sh",
+        "1",
+        "3",
+        "30m",
+        "rocm-fp8-v4-rotation",
+        "tests/diffusion/rocm_fp8/test_aiter_mha_v4_fp8_rotation.py",
+        "-m",
+        "core_model and diffusion and rocm and MI325 and cards_1",
+    ]
+    assert step["artifact_paths"] == ["artifacts/rocm-fp8-v4-rotation/**/*"]
+
+
 def test_wan_sdpa_alignment_cpu_case_stays_shared_and_cuda_kernel_stays_nvidia() -> None:
     cpu_case = Path("tests/diffusion/distributed/test_wan_attention_sdpa_alignment.py").read_text(encoding="utf-8")
     cuda_case = Path("tests/diffusion/distributed/test_wan_attention_sdpa_alignment_cuda.py").read_text(
