@@ -268,6 +268,94 @@ def test_diffusion_output_numpy_array_round_trips_through_shm() -> None:
     np.testing.assert_array_equal(output.output, frames)
 
 
+def test_streaming_video_shm_views_survive_later_chunks_and_shutdown(monkeypatch):
+    monkeypatch.setattr(diffusion_ipc.shutil, "disk_usage", lambda _: SimpleNamespace(free=2**30))
+    video_shm = diffusion_ipc.StreamingVideoSHM()
+    held = []
+    try:
+        for index, frames in enumerate((4, 3, 5)):
+            pixels = np.full((frames, 384, 384, 3), index, dtype=np.uint8)
+            pixels[..., 0] = np.arange(384, dtype=np.uint8)
+            video = pixels[:, :, ::-1, :]
+            video.flags.writeable = False
+            output = DiffusionOutput(
+                output={"payload": [{"video": video}]}, chunk_index=index, total_chunks=3, finished=index == 2
+            )
+            pack_diffusion_output_shm(output, video_shm=video_shm)
+            handle = output.output["payload"][0]["video"]
+            assert handle["borrow_on_unpack"]
+            unpack_diffusion_output_shm(output)
+            result = output.output["payload"][0]["video"]
+            with pytest.raises(FileNotFoundError):
+                shared_memory.SharedMemory(name=handle["name"])
+            np.testing.assert_array_equal(result, video)
+            held.append((np.asarray(result)[1:, :, :, 1], torch.from_numpy(result)[0, :, :, 2]))
+            del output, result
+        assert video_shm._pending is None
+    finally:
+        video_shm.close()
+    gc.collect()
+    for index, (view, tensor) in enumerate(held):
+        assert np.all(view == index)
+        assert np.all(tensor.numpy() == index)
+
+
+@pytest.mark.parametrize("low_space", [False, True])
+def test_streaming_video_shm_prefetch_and_fallback(monkeypatch, low_space):
+    monkeypatch.setattr(diffusion_ipc.shutil, "disk_usage", lambda _: SimpleNamespace(free=0 if low_space else 2**30))
+    monkeypatch.setattr(diffusion_ipc.os, "posix_fallocate", lambda *_: None, raising=False)
+    rgb = np.zeros((3, 384, 384, 3), dtype=np.uint8)
+    audio = np.ones(300_000, dtype=np.float32)
+    video_shm = diffusion_ipc.StreamingVideoSHM()
+    try:
+        output = DiffusionOutput(output=(rgb, audio), finished=False)
+        pack_diffusion_output_shm(output, video_shm=video_shm)
+        video_handle, audio_handle = output.output
+        unpack_diffusion_output_shm(output)
+        assert "borrow_on_unpack" not in audio_handle
+        if low_space:
+            assert "borrow_on_unpack" not in video_handle
+            assert output.output[0].flags.owndata
+            assert video_shm._pending is None
+            return
+        prepared = video_shm._pending.result(timeout=5)
+        output = DiffusionOutput(output=rgb, chunk_index=1, finished=False)
+        pack_diffusion_output_shm(output, video_shm=video_shm)
+        handle = output.output
+        unpack_diffusion_output_shm(output)
+        assert handle["name"] == prepared.name
+        assert prepared.buf is None
+        unused = video_shm._pending.result(timeout=5)
+    finally:
+        video_shm.close()
+    assert unused.buf is None
+    with pytest.raises(FileNotFoundError):
+        shared_memory.SharedMemory(name=unused.name)
+
+
+def test_streaming_video_shm_reservation_failure_and_nonstreaming(monkeypatch):
+    def no_space(*args):
+        raise OSError("reservation failed")
+
+    monkeypatch.setattr(diffusion_ipc.shutil, "disk_usage", lambda _: SimpleNamespace(free=2**30))
+    monkeypatch.setattr(diffusion_ipc.os, "posix_fallocate", no_space, raising=False)
+    rgb = np.ones((3, 384, 384, 3), dtype=np.uint8)
+    video_shm = diffusion_ipc.StreamingVideoSHM()
+    try:
+        for index in range(2):
+            output = DiffusionOutput(output=rgb, finished=index == 1, chunk_index=index)
+            pack_diffusion_output_shm(output, video_shm=video_shm)
+            unpack_diffusion_output_shm(output)
+            np.testing.assert_array_equal(output.output, rgb)
+        output = DiffusionOutput(output=rgb)
+        pack_diffusion_output_shm(output, video_shm=video_shm)
+        handle = output.output
+        unpack_diffusion_output_shm(output)
+        assert "borrow_on_unpack" not in handle and output.output.flags.owndata
+    finally:
+        video_shm.close()
+
+
 def test_numpy_object_array_stays_inline() -> None:
     values = np.empty(200_000, dtype=object)
     values[:] = "safe-to-pickle"
@@ -314,8 +402,8 @@ def test_numpy_packing_failure_unlinks_all_allocations(
     segments = []
     real_new_shm_array = diffusion_ipc._new_shm_array
 
-    def track_allocation(shape, dtype):
-        shm, array, handle = real_new_shm_array(shape, dtype)
+    def track_allocation(shape, dtype, shm=None):
+        shm, array, handle = real_new_shm_array(shape, dtype, shm)
         segments.append(shm)
         return shm, array, handle
 

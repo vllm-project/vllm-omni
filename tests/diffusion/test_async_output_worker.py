@@ -8,6 +8,7 @@ import time
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+import numpy as np
 import pytest
 import torch
 
@@ -200,6 +201,24 @@ class TestReturnResultSyncPath:
 
         mock_pack.assert_called_once_with(output)
         proc.result_mq.enqueue.assert_called_once_with(output)
+
+    def test_step_video_chunk_survives_worker_shutdown(self, monkeypatch):
+        proc = _make_worker_proc(step_execution=True)
+        proc._video_shm = diffusion_ipc.StreamingVideoSHM()
+        proc.worker = MagicMock()
+        proc.mq = None
+        monkeypatch.setattr(diffusion_ipc.shutil, "disk_usage", lambda _: SimpleNamespace(free=2**30))
+        rgb = np.full((3, 384, 384, 3), 42, dtype=np.uint8)
+        try:
+            proc._return_result(DiffusionOutput(output={"video": rgb}, finished=False))
+            packed = proc.result_mq.enqueue.call_args.args[0]
+            handle = packed.output["video"]
+            diffusion_ipc.unpack_diffusion_output_shm(packed)
+            assert handle["borrow_on_unpack"]
+        finally:
+            proc.shutdown()
+        assert proc._video_shm._pending is None
+        np.testing.assert_array_equal(packed.output["video"], rgb)
 
     def test_media_contract_error_is_not_sent_as_an_unpacked_result(self, mocker):
         proc = _make_worker_proc(step_execution=True)
@@ -493,11 +512,12 @@ class TestDrainAsyncOutputs:
         proc.worker = MagicMock()
 
         call_order: list[str] = []
-        mocker.patch.object(
-            proc,
-            "drain_async_outputs",
-            side_effect=lambda *a, **kw: call_order.append("drain") or True,
-        )
+
+        def record_drain(*a, **kw):
+            call_order.append("drain")
+            return True
+
+        mocker.patch.object(proc, "drain_async_outputs", side_effect=record_drain)
         proc.worker.execute_method.side_effect = lambda *a, **kw: call_order.append("sleep")
 
         proc._execute_rpc(
@@ -601,11 +621,12 @@ class TestSynchronizeDeviceBarrier:
         proc = _make_worker_proc(step_execution=False)
         proc.worker = MagicMock()
         call_order: list = []
-        mocker.patch.object(
-            proc,
-            "drain_async_outputs",
-            side_effect=lambda **kw: call_order.append(("drain", kw)) or True,
-        )
+
+        def record_drain(**kw):
+            call_order.append(("drain", kw))
+            return True
+
+        mocker.patch.object(proc, "drain_async_outputs", side_effect=record_drain)
         proc.worker.execute_method.side_effect = lambda *a, **kw: call_order.append(("sync", a, kw))
 
         _, should_reply = proc._execute_rpc(self._rpc(timeout))
@@ -666,6 +687,30 @@ class TestSynchronizeDeviceBarrier:
             proc._async_output_queue.put(None)
             loop_thread.join(timeout=2.0)
             barrier_thread.join(timeout=2.0)
+
+
+def test_async_video_chunks_keep_order_and_own_their_mappings(monkeypatch):
+    proc = _make_worker_proc()
+    monkeypatch.setattr(diffusion_ipc.shutil, "disk_usage", lambda _: SimpleNamespace(free=2**30))
+    monkeypatch.setattr(
+        "vllm_omni.diffusion.worker.diffusion_worker.current_omni_platform.record_device_event", lambda: None
+    )
+    emit = proc._make_emit_chunk("video")
+    for index in range(3):
+        rgb = np.full((3, 384, 384, 3), index, dtype=np.uint8)
+        emit(DiffusionOutput(output={"video": rgb}, finished=False, chunk_index=index))
+    proc._async_output_queue.put(None)
+    proc._async_output_loop()
+    assert proc.drain_async_outputs(timeout=1)
+    messages = [call.args[0] for call in proc.result_mq.enqueue.call_args_list]
+    assert [msg.chunk_index for msg in messages] == [0, 1, 2]
+    for index, message in enumerate(messages):
+        assert message.kind == AsyncOutputKind.CHUNK_READY and message.request_id == "video"
+        assert message.error is None
+        handle = message.output.output["video"]
+        diffusion_ipc.unpack_diffusion_output_shm(message.output)
+        assert handle["borrow_on_unpack"]
+        assert np.all(message.output.output["video"] == index)
 
 
 def test_worker_emit_chunk_does_not_send_compute_done(mocker) -> None:

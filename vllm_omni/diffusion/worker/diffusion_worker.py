@@ -20,7 +20,7 @@ import threading
 import traceback
 import uuid
 from collections.abc import Callable, Iterator
-from contextlib import AbstractContextManager, contextmanager, nullcontext
+from contextlib import AbstractContextManager, closing, contextmanager, nullcontext
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, cast
 
@@ -75,6 +75,7 @@ from vllm_omni.diffusion.distributed.parallel_state import (
 from vllm_omni.diffusion.forward_context import set_forward_context
 from vllm_omni.diffusion.ipc import (
     DIFFUSION_RPC_RESULT_ENVELOPE,
+    StreamingVideoSHM,
     pack_diffusion_output_shm,
     payload_carries_typed_media,
 )
@@ -1992,6 +1993,7 @@ class WorkerProc:
         self._async_output_queue: queue.Queue | None = None
         self._async_output_thread: threading.Thread | None = None
         self._async_output_done = threading.Condition()
+        self._video_shm = StreamingVideoSHM() if self.od_config.step_execution else None
         self._async_output_pending = 0
         # CHUNK_READY packs share ``_async_output_pending`` so drain waits for
         # them, and use this counter so COMPUTE_DONE is enqueued only after
@@ -2068,7 +2070,11 @@ class WorkerProc:
 
         # Sync path (original, or async fallback).
         try:
-            pack_diffusion_output_shm(output)
+            video_shm = getattr(self, "_video_shm", None)
+            if video_shm is None:
+                pack_diffusion_output_shm(output)
+            else:
+                pack_diffusion_output_shm(output, video_shm=video_shm)
         except (TypeError, ValueError):
             raise
         except Exception as e:
@@ -2088,6 +2094,10 @@ class WorkerProc:
         Uses a side stream so the D2H transfer does not block the default
         stream where the next forward runs.
         """
+        with closing(StreamingVideoSHM()) as video_shm:
+            self._process_async_outputs(video_shm)
+
+    def _process_async_outputs(self, video_shm: StreamingVideoSHM) -> None:
         # init_device() already selected the worker's device. gpu_id is the
         # worker rank, which need not be the device index on every platform.
         # Platforms whose get_torch_device() omits the index (e.g. TPU) use
@@ -2096,7 +2106,7 @@ class WorkerProc:
         if device.index is None and device.type != "cpu":
             device = torch.device(device.type, torch.accelerator.current_device_index())
         d2h_stream = torch.Stream(device=device)
-        transport_options = {}
+        transport_options: dict[str, Any] = {}
         if self.od_config.video_output_transport.enable_registered_shm is True:
             transport_options["enable_registered_shm"] = True
         output_queue = self._async_output_queue
@@ -2111,7 +2121,12 @@ class WorkerProc:
                 # writing the output tensors before the side stream reads.
                 if job.gpu_event is not None:
                     d2h_stream.wait_event(job.gpu_event)
-                pack_diffusion_output_shm(job.output, d2h_stream=d2h_stream, **transport_options)
+                if job.kind == AsyncOutputKind.CHUNK_READY:
+                    pack_diffusion_output_shm(
+                        job.output, d2h_stream=d2h_stream, video_shm=video_shm, **transport_options
+                    )
+                else:
+                    pack_diffusion_output_shm(job.output, d2h_stream=d2h_stream, **transport_options)
                 d2h_stream.synchronize()
                 if (
                     job.output is not None
@@ -2262,6 +2277,9 @@ class WorkerProc:
         """Stop background work and release worker-owned IPC resources."""
         self._running = False
 
+        video_shm = getattr(self, "_video_shm", None)
+        if video_shm is not None:
+            video_shm.close()
         if self._async_output_queue is not None:
             self._async_output_queue.put(None)
         if self._async_output_thread is not None:

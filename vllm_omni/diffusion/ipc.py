@@ -11,7 +11,12 @@ serialised through the queue.
 
 from __future__ import annotations
 
+import mmap
+import os
+import shutil
 from collections.abc import Iterator
+from concurrent.futures import Future, ThreadPoolExecutor
+from multiprocessing import shared_memory
 from typing import Any, TypeGuard
 
 import numpy as np
@@ -66,11 +71,81 @@ class _SharedMemoryLease:
             pass
 
 
-def _new_shm_array(shape: tuple[int, ...], dtype: np.dtype) -> tuple[Any, np.ndarray, dict[str, Any]]:
-    from multiprocessing import shared_memory
+class StreamingVideoSHM:
+    """Prepare one fresh segment ahead of the worker's next streaming RGB chunk.
 
+    Only the worker thread calls pack/close. The helper never reads model data
+    or publishes a handle. Each mapping is used once, so slow consumers and
+    cancelled requests cannot race a subsequent write.
+    """
+
+    def __init__(self) -> None:
+        self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="VideoSHM")
+        self._pending: Future[shared_memory.SharedMemory] | None = None
+
+    @staticmethod
+    def _prepare(size: int) -> shared_memory.SharedMemory:
+        shm = shared_memory.SharedMemory(create=True, size=size)
+        try:
+            fd = getattr(shm, "_fd", None)
+            if fd is None:
+                raise OSError("SharedMemory does not expose a POSIX file descriptor")
+            reserve = getattr(os, "posix_fallocate", None)
+            if reserve is None:
+                raise OSError("POSIX space reservation unavailable")
+            reserve(fd, 0, size)
+            np.ndarray(size, dtype=np.uint8, buffer=shm.buf)[:: mmap.PAGESIZE] = 0
+        except BaseException:
+            shm.close()
+            shm.unlink()
+            raise
+        return shm
+
+    def _take(self, size: int) -> shared_memory.SharedMemory | None:
+        future, self._pending = self._pending, None
+        if future is None:
+            return None
+        try:
+            shm = future.result()
+        except (MemoryError, OSError):
+            logger.debug("Could not reserve streaming SHM", exc_info=True)
+            return None
+        if shm.size < size:
+            shm.close()
+            shm.unlink()
+            return None
+        return shm
+
+    def pack(self, array: np.ndarray, *, finished: bool) -> dict[str, Any]:
+        size = array.nbytes
+        handle = _array_to_shm(np.ascontiguousarray(array), shm=self._take(size))
+        try:
+            free = shutil.disk_usage("/dev/shm").free
+        except OSError:
+            return handle
+        if free >= 4 * size:
+            handle["borrow_on_unpack"] = True
+            if not finished and size <= 64 * 1024**2 and hasattr(os, "posix_fallocate"):
+                try:
+                    self._pending = self._executor.submit(self._prepare, size)
+                except RuntimeError:
+                    logger.debug("Video SHM executor unavailable", exc_info=True)
+        return handle
+
+    def close(self) -> None:
+        self._executor.shutdown(wait=True)
+        shm = self._take(0)
+        if shm is not None:
+            shm.close()
+            shm.unlink()
+
+
+def _new_shm_array(
+    shape: tuple[int, ...], dtype: np.dtype, shm: shared_memory.SharedMemory | None = None
+) -> tuple[shared_memory.SharedMemory, np.ndarray, dict[str, Any]]:
     nbytes = int(np.prod(shape, dtype=np.int64)) * dtype.itemsize
-    shm = shared_memory.SharedMemory(create=True, size=nbytes)
+    if shm is None:
+        shm = shared_memory.SharedMemory(create=True, size=nbytes)
     array = np.ndarray(shape, dtype=dtype, buffer=shm.buf[:nbytes])
     handle = {
         "name": shm.name,
@@ -81,13 +156,14 @@ def _new_shm_array(shape: tuple[int, ...], dtype: np.dtype) -> tuple[Any, np.nda
     return shm, array, handle
 
 
-def _array_to_shm(array: np.ndarray) -> dict[str, Any]:
+def _array_to_shm(array: np.ndarray, *, shm: shared_memory.SharedMemory | None = None) -> dict[str, Any]:
     """Copy a contiguous NumPy-compatible array into shared memory."""
     if array.dtype.hasobject:
         raise TypeError("NumPy object arrays cannot be transferred through raw shared memory")
 
-    array = np.ascontiguousarray(array)
-    shm, shm_array, handle = _new_shm_array(array.shape, array.dtype)
+    if shm is None:
+        array = np.ascontiguousarray(array)
+    shm, shm_array, handle = _new_shm_array(array.shape, array.dtype, shm)
     try:
         try:
             # Single-threaded on purpose: this runs on the async output thread
@@ -106,8 +182,6 @@ def _array_to_shm(array: np.ndarray) -> dict[str, Any]:
 
 def _array_from_shm(handle: dict[str, Any]) -> np.ndarray:
     """Materialize or borrow an array from shared memory and unlink its name."""
-    from multiprocessing import shared_memory
-
     shm = shared_memory.SharedMemory(name=handle["name"])
     array = np.ndarray(
         handle["shape"],
@@ -195,8 +269,6 @@ def _cuda_registered_shm_copy(tensor: torch.Tensor, d2h_stream: torch.Stream) ->
 
 def _unlink_shm_handle(handle: dict[str, Any]) -> None:
     """Best-effort removal of a shared-memory segment created during packing."""
-    from multiprocessing import shared_memory
-
     name = handle.get("name")
     if not name:
         return
@@ -342,9 +414,18 @@ def _pack_tensor_if_large(
     return val
 
 
-def _ndarray_to_shm(array: np.ndarray, created: list[dict[str, Any]] | None = None) -> dict[str, Any]:
-    """Copy a contiguous NumPy array into POSIX shared memory."""
-    handle = _array_to_shm(array)
+def _ndarray_to_shm(
+    array: np.ndarray,
+    created: list[dict[str, Any]] | None = None,
+    *,
+    video_shm: StreamingVideoSHM | None = None,
+    finished: bool = True,
+) -> dict[str, Any]:
+    """Copy a NumPy array into POSIX shared memory."""
+    if video_shm is not None and array.dtype == np.uint8 and array.ndim == 4 and array.shape[-1] == 3:
+        handle = video_shm.pack(array, finished=finished)
+    else:
+        handle = _array_to_shm(array)
     handle["__ndarray_shm__"] = True
     if created is not None:
         created.append(handle)
@@ -360,6 +441,8 @@ def _pack_value_if_large(
     val: object,
     d2h_stream: torch.Stream | None = None,
     created: list[dict[str, Any]] | None = None,
+    video_shm: StreamingVideoSHM | None = None,
+    finished: bool = True,
 ) -> object:
     """Recursively replace large tensors with SHM handles.
 
@@ -385,16 +468,22 @@ def _pack_value_if_large(
         return np.asarray(val)
     if isinstance(val, np.ndarray):
         return (
-            _ndarray_to_shm(val, created=created)
+            _ndarray_to_shm(val, created=created, video_shm=video_shm, finished=finished)
             if not val.dtype.hasobject and val.nbytes > _SHM_TENSOR_THRESHOLD
             else val
         )
+
+    def pack(item: object) -> object:
+        return _pack_value_if_large(
+            item, d2h_stream=d2h_stream, created=created, video_shm=video_shm, finished=finished
+        )
+
     if isinstance(val, dict):
-        return {key: _pack_value_if_large(value, d2h_stream=d2h_stream, created=created) for key, value in val.items()}
+        return {key: pack(value) for key, value in val.items()}
     if isinstance(val, list):
-        return [_pack_value_if_large(item, d2h_stream=d2h_stream, created=created) for item in val]
+        return [pack(item) for item in val]
     if isinstance(val, tuple):
-        return tuple(_pack_value_if_large(item, d2h_stream=d2h_stream, created=created) for item in val)
+        return tuple(pack(item) for item in val)
     return val
 
 
@@ -491,6 +580,7 @@ def _pack_diffusion_fields(
     pending_updates: list[tuple[DiffusionOutput, str, object]] | None = None,
     *,
     enable_registered_shm: bool = False,
+    video_shm: StreamingVideoSHM | None = None,
 ) -> DiffusionOutput:
     if output.media is not None and output.output is not None:
         raise ValueError("DiffusionOutput cannot contain both media and legacy output")
@@ -515,7 +605,13 @@ def _pack_diffusion_fields(
             for position, value in enumerate(values)
         )
     elif output.output is not None:
-        packed_output = _pack_value_if_large(output.output, d2h_stream=d2h_stream, created=created)
+        packed_output = _pack_value_if_large(
+            output.output,
+            d2h_stream=d2h_stream,
+            created=created,
+            video_shm=video_shm if not output.finished or output.chunk_index > 0 else None,
+            finished=output.finished,
+        )
     packed_media = _UNSET
     if output.media is not None:
         packed_media = _pack_diffusion_media(
@@ -559,6 +655,7 @@ def pack_diffusion_output_shm(
     d2h_stream: torch.Stream | None = None,
     *,
     enable_registered_shm: bool = False,
+    video_shm: StreamingVideoSHM | None = None,
 ) -> object:
     """Replace large tensors in diffusion worker outputs with SHM handles.
 
@@ -578,6 +675,9 @@ def pack_diffusion_output_shm(
     and unlinked on unpack, so /dev/shm holds them only in flight.
     Registration is per transfer, without pooling.
 
+    With *video_shm*, streaming THWC uint8 arrays may borrow their mapping
+    through the last consumer view. All other arrays retain copy-on-unpack.
+
     Packing is failure-atomic: every SHM segment created during the call is
     tracked and unlinked if any part of the payload fails to pack, and field
     mutations are committed only after the complete payload succeeds.
@@ -590,6 +690,7 @@ def pack_diffusion_output_shm(
             d2h_stream=d2h_stream,
             created=created,
             pending_updates=pending_updates,
+            video_shm=video_shm,
             enable_registered_shm=enable_registered_shm,
         )
     except BaseException:
@@ -642,6 +743,7 @@ def _pack_output_shm(
     created: list[dict[str, Any]],
     pending_updates: list[tuple[DiffusionOutput, str, object]],
     enable_registered_shm: bool = False,
+    video_shm: StreamingVideoSHM | None = None,
 ) -> object:
     transport_options = {"enable_registered_shm": True} if enable_registered_shm else {}
     for item in _iter_diffusion_outputs(output):
@@ -650,6 +752,7 @@ def _pack_output_shm(
             d2h_stream=d2h_stream,
             created=created,
             pending_updates=pending_updates,
+            video_shm=video_shm,
             **transport_options,
         )
     return output
