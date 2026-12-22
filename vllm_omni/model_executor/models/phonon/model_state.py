@@ -60,10 +60,11 @@ class PhononModelState(OmniModelState):
             count, model.phonon_config["flow_lm"]["d_model"], dtype=self.dtype, device=device
         )
         self.decoder = MimiDecodeRunner(model.mimi.float(), capture=not vllm_config.model_config.enforce_eager)
+        # Pass ``postprocess`` at call time so ``self.flow`` does not retain a
+        # bound method back to ``self`` and pin captured CUDA graphs until GC.
         self.flow = FlowSampleRunner(
             model.flow_lm,
             capture=not vllm_config.model_config.enforce_eager,
-            postprocess=self._flow_postprocess,
             state_buffers=(self.remaining_tail, self.active, self.next_embeddings),
         )
         self.audio_output = PhononAudioOutput(None, None, [], 0)
@@ -201,7 +202,7 @@ class PhononModelState(OmniModelState):
             )
             * self.model.phonon_config.get("temp", 0.8) ** 0.5
         )
-        valid, feedback, denormalized, keep = self.flow.sample(hidden, noise, slots)
+        valid, feedback, denormalized, keep = self.flow.sample(hidden, noise, slots, self._flow_postprocess)
         if len(self._rows) == count:
             self.model._continue = keep
         else:

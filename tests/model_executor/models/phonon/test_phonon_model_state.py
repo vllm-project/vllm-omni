@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
+import contextlib
+import gc
+import weakref
 from types import SimpleNamespace
 
 import numpy as np
@@ -188,3 +191,102 @@ def test_mimi_runner_dispatch_with_lightweight_decoder():
         reused, _ = runner.decode(torch.full((1, 4, 1), 3.0), torch.tensor([1]), torch.tensor([0]))
         torch.testing.assert_close(reused, torch.full((1, 1, 4), 3.0))
         assert decoder.history[0].count_nonzero() == 0
+
+
+def test_dropped_model_state_frees_flow_and_decoder_graphs_without_gc(monkeypatch):
+    class FakeGraph:
+        def replay(self):
+            pass
+
+    class FakeStream:
+        def __init__(self, device=None):
+            self.device = device
+
+        def wait_stream(self, other):
+            pass
+
+    class FakeFlow(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.bos_emb = torch.nn.Parameter(torch.zeros(4))
+            self.input_linear = torch.nn.Linear(4, 8, bias=False)
+            self.register_buffer("emb_mean", torch.zeros(4))
+            self.register_buffer("emb_std", torch.ones(4))
+
+        def conditioning(self):
+            return self.bos_emb.new_zeros(8)
+
+        def sample(self, hidden, noise):
+            return noise, hidden[:, :1]
+
+    mimi_cfg = {
+        "dimension": 8,
+        "quantizer_dimension": 4,
+        "quantizer_output_dimension": 8,
+        "transformer_d_model": 8,
+        "transformer_num_heads": 2,
+        "transformer_num_layers": 1,
+        "transformer_context": 3,
+        "transformer_max_period": 10000.0,
+        "transformer_dim_feedforward": 16,
+        "transformer_layer_scale": 0.01,
+        "ratios": [2],
+        "sample_rate": 8,
+        "frame_rate": 2,
+        "n_filters": 4,
+        "kernel_size": 3,
+        "last_kernel_size": 3,
+        "channels": 1,
+        "n_residual_layers": 1,
+        "residual_kernel_size": 3,
+        "dilation_base": 2,
+        "compress": 2,
+    }
+    config = {"flow_lm": {"d_model": 8}, "mimi": mimi_cfg, "eos_threshold": -1000.0}
+    model = SimpleNamespace(phonon_config=config, flow_lm=FakeFlow(), mimi=MimiStreamingDecoder(mimi_cfg, 1))
+
+    def base_init(owner, *args):
+        owner.model = model
+        owner.scheduler_config = SimpleNamespace(max_num_seqs=1, async_scheduling=False)
+        owner.dtype = torch.float32
+
+    monkeypatch.setattr(OmniModelState, "__init__", base_init)
+    monkeypatch.setattr(
+        "vllm_omni.model_executor.models.phonon.prompt.load_default_voice", lambda *args: torch.zeros(1, 8)
+    )
+    monkeypatch.setattr(torch.cuda, "CUDAGraph", FakeGraph)
+    monkeypatch.setattr(torch.cuda, "Stream", FakeStream)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda *args, **kwargs: FakeStream())
+    monkeypatch.setattr(torch.cuda, "stream", lambda *args, **kwargs: contextlib.nullcontext())
+    monkeypatch.setattr(torch.cuda, "graph", lambda *args, **kwargs: contextlib.nullcontext())
+
+    cfg = SimpleNamespace(model_config=SimpleNamespace(enforce_eager=False))
+    state = PhononModelState(cfg, model, None, torch.device("cpu"))
+    state.flow.capture = True
+    state.decoder.capture = True
+
+    with torch.inference_mode():
+        state.flow.sample(
+            torch.ones(1, 8),
+            torch.zeros(1, 4),
+            torch.tensor([0]),
+            state._flow_postprocess,
+        )
+        state.decoder._bucket(1)
+
+    flow_graph = weakref.ref(state.flow.buckets[1][3])
+    decoder_graph = weakref.ref(state.decoder.buckets[1][3])
+    dropped = weakref.ref(state)
+    assert flow_graph() is not None
+    assert decoder_graph() is not None
+
+    was_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        del state
+        assert dropped() is None
+        assert flow_graph() is None
+        assert decoder_graph() is None
+    finally:
+        if was_enabled:
+            gc.enable()
