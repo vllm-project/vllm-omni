@@ -15,6 +15,13 @@ The refiner defaults to the released INT8 checkpoint. Set
 `model_config.refiner_precision` to `bf16` only with a complete BF16 export
 in `refiner/<task>/bf16/`.
 
+Avatar Mini and Pro run the DAC audio encoder on the A5 text encoder device
+by default. DAC uses the process's convolution precision settings, so video
+output can differ from CPU encoding. Set `stages[0].model_config.enable_a5_dac`
+to `false` to keep DAC on CPU without moving T5 or Wav2Vec2. Offline callers
+can set `enable_a5_dac=False` in the model configuration. If DAC runs out of
+NPU memory during loading or encoding, it retries on CPU and stays there.
+
 ## Prepare the environment
 
 Follow the [NPU installation guide](../../docs/getting_started/installation/npu.md)

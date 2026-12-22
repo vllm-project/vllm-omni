@@ -729,10 +729,17 @@ class NemotronVoiceChatThinkerForConditionalGeneration(nn.Module, HasInnerState,
         device: torch.device,
     ) -> None:
         """Prepare new duplex acoustic frames before the runner's scalar fusion."""
+        rows = ((req_id, model_intermediate_buffer.get(req_id)) for req_id in req_ids)
+        self._prepare_duplex_frames(rows, device)
+
+    def preprocess_batch_mrv2(self, *, req_infos: list[dict[str, Any]], device: torch.device) -> None:
+        rows = ((require_request_id(merge_runtime_info(info), "thinker"), info) for info in req_infos)
+        self._prepare_duplex_frames(rows, device)
+
+    def _prepare_duplex_frames(self, rows: Iterable[tuple[str, dict[str, Any] | None]], device: torch.device) -> None:
         entries = []
         sessions = {}
-        for request_id in req_ids:
-            info = model_intermediate_buffer.get(request_id)
+        for request_id, info in rows:
             if not isinstance(info, dict):
                 continue
             duplex = self._duplex_info(merge_runtime_info(info))
@@ -754,6 +761,25 @@ class NemotronVoiceChatThinkerForConditionalGeneration(nn.Module, HasInnerState,
             entries.append((session, duplex))
         self._duplex_stable_frames(entries, device)
         self._sessions.update(sessions)
+
+    def preprocess_decode_batch_mrv2(
+        self,
+        *,
+        input_ids: torch.Tensor,
+        input_embeds: torch.Tensor,
+        req_infos: list[dict[str, Any]],
+    ) -> tuple[torch.Tensor, torch.Tensor, list[dict[str, Any]]]:
+        if not req_infos:
+            return input_ids, input_embeds, []
+
+        self.preprocess_batch_mrv2(req_infos=req_infos, device=input_ids.device)
+        fused_rows: list[torch.Tensor] = []
+        updates: list[dict[str, Any]] = []
+        for row, info in enumerate(req_infos):
+            _, fused, update = self.preprocess(input_ids[row : row + 1], None, **info)
+            fused_rows.append(fused)
+            updates.append(update)
+        return input_ids, torch.cat(fused_rows, dim=0), updates
 
     def _duplex_stable_frame(
         self,
