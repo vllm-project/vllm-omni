@@ -15,29 +15,21 @@
 
 ## When to use this recipe
 
-Use it to evaluate Qwen-Image-2512 text-to-image serving latency and scaling on one A3 node across
-TP1/TP2/SP2/SP4: the seven official aspect ratios plus the 2048x2048 extreme tier.
+Use it to evaluate Qwen-Image-2512 text-to-image serving latency and scaling on one A3 node across TP1/TP2/SP2/SP4: the seven official aspect ratios plus the 2048x2048 extreme tier.
 
-**Choosing a profile**: at `1328x1328`, **TP2** uses about **19 GB less HBM per die** than **SP2**
-(`37.7 GB` vs `57.1 GB`) while adding only about **1 second** to median latency (`45.90 s` vs
-`44.93 s`). For 2-die deployments, prefer **TP2** for generous memory headroom; choose **SP2** only
-when per-die memory headroom is sufficient and minimizing latency is the priority. On 4 dies, choose
-**SP4** when minimizing latency is the priority (Ulysses SP shards tokens rather than weights, so
-per-die HBM stays close to TP1).
+**Choosing a profile**: at `1328x1328`, **TP2** uses about **19 GB less HBM per die** than **SP2** (`37.7 GB` vs `57.1 GB`) while adding only about **1 second** to median latency (`45.90 s` vs `44.93 s`). For 2-die deployments, prefer **TP2** for generous memory headroom; choose **SP2** only when per-die memory headroom is sufficient and minimizing latency is the priority. On 4 dies, choose **SP4** when minimizing latency is the priority (Ulysses SP shards tokens, not weights, so per-die HBM stays close to TP1).
 
 ## Quick start
 
 ### Start the container
 
-If you plan to try **SP4** or evaluate the full scaling matrix (`TP1`/`TP2`/`SP2`/`SP4`) without
-recreating the container, mount four NPU dies up front instead of a single die:
+If you plan to try SP4 or benchmark all profiles (TP1/TP2/SP2/SP4), mount four dies up front so you do not recreate the container later:
 
 ```bash
 --device /dev/davinci0 --device /dev/davinci1 --device /dev/davinci2 --device /dev/davinci3
 ```
 
-For the default single-die TP1 quick start, launch the container on the host with one die
-(`davinci0`):
+The default single-die TP1 command on the host uses one die (`davinci0`):
 
 ```bash
 export IMAGE=quay.io/ascend/vllm-omni:v0.34.0-a3
@@ -53,8 +45,7 @@ docker run --rm --name vllm-omni-npu --shm-size=64g \
   -v /data:/data -p 8091:8091 -it "$IMAGE" bash
 ```
 
-The HF-cache mount lets `vllm serve` share downloads with the host cache; `/data` is an optional
-workspace.
+The HF-cache mount shares host downloads with `vllm serve`; `/data` is an optional workspace.
 
 ### Start the server (TP1)
 
@@ -74,16 +65,11 @@ vllm serve Qwen/Qwen-Image-2512 \
   --num-gpus 1 --enforce-eager --trust-remote-code --vae-use-tiling
 ```
 
-`--vae-use-tiling` is set for every profile: it keeps the VAE decode peak within 64 GB per die
-across TP1/TP2/SP2/SP4 and the 2048x2048 tier. All measured requests use 50 steps and
-`true_cfg_scale=4.0`; the single-space `negative_prompt=" "` enables full two-branch true CFG
-(`do_true_cfg=True`) in `QwenImagePipeline`, matching the official recommendation. For pinned
-revision downloads or offline serving (`HF_HUB_OFFLINE=1`), see [Reproducibility](#reproducibility).
+`--vae-use-tiling` keeps the VAE decode peak within 64 GB per die for every profile and the 2048x2048 tier. Measured requests use 50 steps and `true_cfg_scale=4.0`; the single-space `negative_prompt=" "` enables full two-branch true CFG (`do_true_cfg=True`) in `QwenImagePipeline`, per the official recommendation. For pinned revisions or offline serving (`HF_HUB_OFFLINE=1`), see [Reproducibility](#reproducibility).
 
 ### Verification
 
-Keep the TP1 server running and open a second terminal on the host. Run the smoke test below to
-decode `b64_json` and write `verify.png` into that terminal's current working directory:
+Keep the TP1 server running and open a second terminal on the host. The command below decodes `b64_json` and writes `verify.png` into that terminal's current working directory:
 
 ```bash
 curl -fsS http://127.0.0.1:8091/v1/images/generations \
@@ -97,7 +83,7 @@ curl -fsS http://127.0.0.1:8091/v1/images/generations \
     "true_cfg_scale": 4.0,
     "seed": 42,
     "response_format": "b64_json"
-  }' | python -c 'import base64, json, sys; open("verify.png", "wb").write(base64.b64decode(json.load(sys.stdin)["data"][0]["b64_json"]))'
+  }' | python3 -c 'import base64, json, sys; open("verify.png", "wb").write(base64.b64decode(json.load(sys.stdin)["data"][0]["b64_json"]))'
 ```
 
 ### Scale out
@@ -109,11 +95,9 @@ curl -fsS http://127.0.0.1:8091/v1/images/generations \
 | SP2 | `0,1` | 2 | `--ulysses-degree 2 --ulysses-mode strict` |
 | SP4 | `0,1,2,3` | 4 | `--ulysses-degree 4 --ulysses-mode strict` |
 
-All profiles include `--vae-use-tiling`. Use `npu-smi` to pick free dies; set
-`ASCEND_RT_VISIBLE_DEVICES` and ensure the container mounts the matching `--device /dev/davinciN`
-flags.
+All profiles include `--vae-use-tiling`. Use `npu-smi` to pick free dies, set `ASCEND_RT_VISIBLE_DEVICES`, and ensure the container mounts the matching `--device /dev/davinciN` flags.
 
-Complete SP4 example (4 dies) — start a 4-die container on the host:
+Complete SP4 example. On the host, start a container with four dies mounted:
 
 ```bash
 export IMAGE=quay.io/ascend/vllm-omni:v0.34.0-a3
@@ -183,28 +167,7 @@ vllm serve Qwen/Qwen-Image-2512 \
 
 ## Benchmarks (measured)
 
-This section reports measured online-serving performance on one A3 node with 16 physical cards;
-each profile uses 1, 2, or 4 visible dies. It covers Qwen-Image-2512 (50 steps) across the seven
-official aspect ratios and the 2048x2048 (extreme) tier.
-
-**Purpose**: quantify text-to-image latency and SP4-versus-TP1 speedups across TP1/TP2/SP2/SP4, and show how resolution affects latency.
-
-**Method**: prompts are fixed; warmup, N, and concurrency are specified under
-[Fixed inputs and sample counts](#fixed-inputs-and-sample-counts). The client records end-to-end
-latency and reports the median. A fresh server is started for each profile (TP1, TP2, SP2, SP4).
-
-**Steps**:
-
-1. Start the server per profile with the command in [Quick start](#quick-start), adding the profile
-   flags from [Scale out](#scale-out);
-2. Send each workload via `/v1/images/generations` at the eight resolutions in
-   [Supported model contract](#supported-model-contract);
-3. Record the latency and memory summaries.
-
-**How values are computed**: latency is the client-side end-to-end median over the N measured
-requests after one discarded warmup, in seconds (s). `SP4 vs TP1` is the TP1 median divided by the
-SP4 median. Peak HBM/die is the mean per-die `npu-smi` maximum during a memory run, in GB
-(1 GB = 1024 MB).
+Measured on one A3 node with 16 physical cards (1, 2, or 4 visible dies per profile) for Qwen-Image-2512 (50 steps) across the seven official aspect ratios and the 2048x2048 extreme tier. All latency values are client-side end-to-end medians (s) over N measured requests after one discarded warmup, at concurrency 1, with a fresh server per profile; `SP4 vs TP1` is TP1 median divided by SP4 median. Peak HBM/die is the mean per-die `npu-smi` maximum (GB, 1 GB = 1024 MB) from a separate memory run per table row.
 
 ### Fixed inputs and sample counts
 
@@ -213,17 +176,11 @@ SP4 median. Peak HBM/die is the mean per-die `npu-smi` maximum during a memory r
 | Official aspect ratios (7 resolutions) | `t2i.jsonl` (first 5) | 42–46 | 5 |
 | 2048x2048 (extreme) | `t2i.jsonl` (first 5) | 42–46 | 5 |
 
-Concurrency is 1. Each workload runs one discarded warmup request with 2 inference steps
-(`--warmup-num-inference-steps 2`), then N measured requests at the full 50 steps. Peak HBM/die is
-measured separately: for each memory-table row, a fresh server runs one 2-step warmup request and
-one 50-step measured request. With `--vae-use-tiling`, all profiles and the 2048x2048 tier complete
-within 64 GB per die.
+Each workload sends one discarded 2-step warmup (`--warmup-num-inference-steps 2`). Peak HBM/die runs separately per memory-table row with a fresh server, one 2-step warmup, and one 50-step measured request; `--vae-use-tiling` keeps all profiles and the 2048x2048 tier within 64 GB per die.
 
 ### Reproducing a workload
 
-Run from the repository root on the host while the server is running. Manifests are JSONL files
-with one JSON object per line. For this recipe each row supplies `prompt` (required) and optionally
-`seed`:
+Run from the repository root on the host; the client needs only `pip install aiohttp numpy pillow requests tqdm` (no torch/vLLM). Create a one-line sample manifest and try the client with `--num-prompts 1`:
 
 ```bash
 cat <<'EOF' > t2i.jsonl
@@ -231,15 +188,10 @@ cat <<'EOF' > t2i.jsonl
 EOF
 ```
 
-Let the manifest have L rows. Request i (zero-based) uses row i mod L, taking that row's `prompt`
-and `seed`; when N is at most L this is the first N rows, and when N exceeds L the rows cycle in
-order. Row `width`, `height`, and `num_inference_steps` override CLI values, and row `seed`
-overrides `--seed`; the measured manifests contain no width/height/steps, so the CLI controls them.
-Other keys are passed through unchanged via `extra_body`; `--seed 42` below is used only when the
-manifest has no `seed` field.
+Rows hold `prompt` and optional `seed`; if `--num-prompts` is larger than the file, requests cycle rows in order, and row fields override CLI values.
 
 ```bash
-python benchmarks/diffusion/diffusion_benchmark_serving.py \
+python3 benchmarks/diffusion/diffusion_benchmark_serving.py \
   --endpoint /v1/images/generations --dataset custom \
   --dataset-path t2i.jsonl --task t2i \
   --model Qwen/Qwen-Image-2512 --host 127.0.0.1 --port 8091 \
@@ -249,13 +201,7 @@ python benchmarks/diffusion/diffusion_benchmark_serving.py \
   --extra-body '{"true_cfg_scale": 4.0, "negative_prompt": " "}'
 ```
 
-The command above runs `--num-prompts 1` against the sample `t2i.jsonl` at `1328x1328` for a quick
-client check. The measured tables below used five prompts with seeds `42–46` (`--num-prompts 5`) as
-listed in [Fixed inputs and sample counts](#fixed-inputs-and-sample-counts); substitute the width
-and height of another resolution from [Supported model contract](#supported-model-contract) as
-needed. The measured manifests are internal test assets and are not distributed with this
-repository, so the table values are reproducible only with those same inputs; the command above
-reproduces the method with any manifest in this format.
+This runs `--num-prompts 1` at `1328x1328` for a quick client check. The measured tables used N=5 (`--num-prompts 5`, seeds `42–46`) as listed in [Fixed inputs and sample counts](#fixed-inputs-and-sample-counts); use `--width 2048 --height 2048` for the 2048x2048 tier. The measured prompts are internal test assets not distributed with this repository, so the table values reproduce only with those same inputs.
 
 ### Text-to-image latency (s, median)
 
@@ -285,37 +231,27 @@ reproduces the method with any manifest in this format.
 
 ## Reproducibility
 
-- **Image and versions**: tag `quay.io/ascend/vllm-omni:v0.34.0-a3`, digest in the Software environment
-  table; vLLM-Omni is upstream `v0.34.0` tag (`06a28821a`), vLLM 0.34.0. Collect the manifest digest with:
+- **Image**: tag `quay.io/ascend/vllm-omni:v0.34.0-a3`, digest in the Software environment table; vLLM-Omni is upstream `v0.34.0` tag (`06a28821a`), vLLM 0.34.0. For the pullable digest run:
 
   ```bash
-  docker image inspect quay.io/ascend/vllm-omni:v0.34.0-a3 \
-    --format '{{index .RepoDigests 0}}'
+  docker image inspect quay.io/ascend/vllm-omni:v0.34.0-a3 --format '{{index .RepoDigests 0}}'
   ```
 
-  `RepoDigests` is the immutable registry digest; Docker's `.Id` is a local config hash, not comparable across machines.
-- **Pinned model revision / offline serving**: for exact reproduction or offline environments
-  (`HF_HUB_OFFLINE=1`), pre-cache the pinned revision
-  `Qwen/Qwen-Image-2512@25468b98e3276ca6700de15c6628e51b7de54a26` on the host before starting the
-  container (the HF-cache mount exposes it to `vllm serve`), then append
-  `--revision 25468b98e3276ca6700de15c6628e51b7de54a26` to `vllm serve`:
+  `RepoDigests` is the immutable registry digest, not Docker's local `.Id`.
+- **Pinned revision / offline**: with `HF_HUB_OFFLINE=1` or for exact reproduction, pin `Qwen/Qwen-Image-2512@25468b98e3276ca6700de15c6628e51b7de54a26`. Pre-cache on the host before starting the container (visible through the HF-cache mount), then add `--revision 25468b98e3276ca6700de15c6628e51b7de54a26` to `vllm serve`:
 
   ```bash
   pip install -U huggingface_hub
-
-  hf download Qwen/Qwen-Image-2512 \
-    --revision 25468b98e3276ca6700de15c6628e51b7de54a26
+  hf download Qwen/Qwen-Image-2512 --revision 25468b98e3276ca6700de15c6628e51b7de54a26
   ```
 
 - **Scope**: only A3 on `quay.io/ascend/vllm-omni:v0.34.0-a3` is in scope; other hardware and images are out of scope.
 
 ## Notes
 
-- **Memory table**: `Peak HBM/die` is the mean per-die `npu-smi` maximum across the selected dies used exclusively by one test; `NPU dies` is the die count. On shared hosts, `npu-smi` includes card and baseline overhead.
-- **Memory vs parallelism**: Ulysses (SP) shards the sequence/tokens, not the weights; every rank still holds the full text encoder/DiT/VAE. At batch 1 the activation share is small, so read per-die memory alongside the parallelism mode.
+- **Memory**: selected dies are exclusive to the test, but on shared hosts `npu-smi` includes card/baseline overhead. Ulysses SP shards sequence/tokens, not weights, so per-die HBM stays close to TP1 while TP2 shards weights and lowers per-die HBM.
 - **Resolution scope**: the seven aspect ratios are the official model-card recommendations; 2048x2048 is an extreme tier beyond that list.
-- **Quality scope**: this recipe covers latency, speedup, and memory only; no PSNR/LPIPS or paired input/output quality check is claimed.
-- **Limits**: single machine, single measurement session, shared host; run-to-run variation is not isolated.
+- **Limits**: single shared A3 host, single measurement session, latency and memory only; small differences are run-to-run noise and are not isolated.
 
 ## Supported features
 
@@ -327,16 +263,10 @@ reproduces the method with any manifest in this format.
 | FP8 | Not supported | Ascend 910B family has no FP8 datatype |
 | Diffusion CUDA / NPU graph | Not supported | Runs eager via `--enforce-eager` |
 
-See [`diffusion_features.md`](../../docs/user_guide/diffusion_features.md) for the shared feature guide.
-
 ## References
 
-- GPU recipe: [`Qwen-Image-2512.md`](./Qwen-Image-2512.md)
-- Benchmark client: [`diffusion_benchmark_serving.py`](../../benchmarks/diffusion/diffusion_benchmark_serving.py)
-- Supported models: [`supported_models.md`](../../docs/models/supported_models.md)
-- Diffusion feature matrix: [`diffusion_features.md`](../../docs/user_guide/diffusion_features.md)
-
-## Additional resources
-
-- [Qwen-Image-2512.md](./Qwen-Image-2512.md) — GPU guide
+- [`Qwen-Image-2512.md`](./Qwen-Image-2512.md) — GPU recipe
 - [NPU installation](../../docs/getting_started/installation/npu.md)
+- [`diffusion_benchmark_serving.py`](../../benchmarks/diffusion/diffusion_benchmark_serving.py) — benchmark client
+- [`supported_models.md`](../../docs/models/supported_models.md)
+- [`diffusion_features.md`](../../docs/user_guide/diffusion_features.md) — diffusion feature matrix
