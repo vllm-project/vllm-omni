@@ -463,7 +463,7 @@ class TestFlux2KleinExtractor(BaseExtractorTest):
     def get_sample_inputs(self, sample_inputs):
         return sample_inputs
 
-    @hardware_test(res={"cuda": "L4", "xpu": "B60"}, num_cards=1)
+    @hardware_test(res={"cuda": "L4", "xpu": "B60", "rocm": "MI325"}, num_cards=1)
     def test_modulated_input_shape(self, flux2_klein_module, sample_inputs):
         """Test that modulated_input has correct shape matching the model's inner_dim.
 
@@ -477,19 +477,19 @@ class TestFlux2KleinExtractor(BaseExtractorTest):
         inner_dim = flux2_klein_module.inner_dim
         assert context.modulated_input.shape == (batch_size, img_seq_len, inner_dim)
 
-    @hardware_test(res={"cuda": "L4", "xpu": "B60"}, num_cards=1)
+    @hardware_test(res={"cuda": "L4", "xpu": "B60", "rocm": "MI325"}, num_cards=1)
     def test_run_transformer_blocks_callable(self, flux2_klein_module, sample_inputs):
         """Test that run_transformer_blocks is callable."""
         context = extract_flux2_klein_context(flux2_klein_module, **sample_inputs)
         assert callable(context.run_transformer_blocks)
 
-    @hardware_test(res={"cuda": "L4", "xpu": "B60"}, num_cards=1)
+    @hardware_test(res={"cuda": "L4", "xpu": "B60", "rocm": "MI325"}, num_cards=1)
     def test_postprocess_callable(self, flux2_klein_module, sample_inputs):
         """Test that postprocess is callable."""
         context = extract_flux2_klein_context(flux2_klein_module, **sample_inputs)
         assert callable(context.postprocess)
 
-    @hardware_test(res={"cuda": "L4", "xpu": "B60"}, num_cards=1)
+    @hardware_test(res={"cuda": "L4", "xpu": "B60", "rocm": "MI325"}, num_cards=1)
     def test_extra_states_contains_full_transformer(self, flux2_klein_module, sample_inputs):
         """Test that extra_states contains run_flux2_full_transformer_with_single."""
         context = extract_flux2_klein_context(flux2_klein_module, **sample_inputs)
@@ -575,7 +575,7 @@ class TestFlux2Extractor(BaseExtractorTest):
     def get_sample_inputs(self, sample_inputs):
         return sample_inputs
 
-    @hardware_test(res={"cuda": "L4", "xpu": "B60"}, num_cards=1)
+    @hardware_test(res={"cuda": "L4", "xpu": "B60", "rocm": "MI325"}, num_cards=1)
     def test_modulated_input_shape(self, flux2_module, sample_inputs):
         """Test that modulated_input has correct shape matching the model's inner_dim.
 
@@ -589,13 +589,13 @@ class TestFlux2Extractor(BaseExtractorTest):
         inner_dim = flux2_module.inner_dim
         assert context.modulated_input.shape == (batch_size, img_seq_len, inner_dim)
 
-    @hardware_test(res={"cuda": "L4", "xpu": "B60"}, num_cards=1)
+    @hardware_test(res={"cuda": "L4", "xpu": "B60", "rocm": "MI325"}, num_cards=1)
     def test_run_transformer_blocks_callable(self, flux2_module, sample_inputs):
         """Test that run_transformer_blocks is callable."""
         context = extract_flux2_context(flux2_module, **sample_inputs)
         assert callable(context.run_transformer_blocks)
 
-    @hardware_test(res={"cuda": "L4", "xpu": "B60"}, num_cards=1)
+    @hardware_test(res={"cuda": "L4", "xpu": "B60", "rocm": "MI325"}, num_cards=1)
     def test_postprocess_callable(self, flux2_module, sample_inputs):
         """Test that postprocess is callable."""
         context = extract_flux2_context(flux2_module, **sample_inputs)
@@ -826,6 +826,10 @@ class _MiniMaxH3FakeAttention(nn.Module):
     class FakeBackend:
         supports_prefix_kv_slicing = False
 
+        @staticmethod
+        def get_name() -> str:
+            return "FLASH_ATTN"
+
         # Mirror AttentionBackend.supports_packed_mask_free: H3's packed
         # attention path calls attn_backend.supports_packed_mask_free() to decide
         # whether to build the padding mask. Return False so the fake exercises
@@ -872,7 +876,7 @@ def _minimax_h3_small_od_config():
     }
     return SimpleNamespace(
         tf_model_config=arch,
-        parallel_config=SimpleNamespace(ulysses_degree=1),
+        parallel_config=SimpleNamespace(ulysses_degree=1, use_hsdp=False, hsdp_shard_layers=-1),
     )
 
 
@@ -937,7 +941,7 @@ class TestMiniMaxH3Extractor(BaseExtractorTest):
         monkeypatch.setattr(blocks, "MergedColumnParallelLinear", _MiniMaxH3FakeMergedLinear)
         monkeypatch.setattr(blocks, "QKVParallelLinear", _MiniMaxH3FakeQKVLinear)
         monkeypatch.setattr(blocks, "RowParallelLinear", _MiniMaxH3FakeLinear)
-        monkeypatch.setattr(blocks, "Attention", _MiniMaxH3FakeAttention)
+        monkeypatch.setattr(blocks, "build_attention", _MiniMaxH3FakeAttention)
         monkeypatch.setattr(h3, "get_tensor_model_parallel_world_size", lambda: 1)
 
         model = h3.MiniMaxH3DiTModel(_minimax_h3_small_od_config(), quant_config=None)

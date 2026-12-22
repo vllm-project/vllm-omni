@@ -69,6 +69,7 @@ async function fixture(t) {
   t.after(() => assert.deepEqual(errors, []));
   await page.addInitScript(() => {
     window.seenVideoStarts = [];
+    window.playerErrors = [];
     for (const name of ['WebSocket', 'MediaSource']) {
       const seen = window['seen' + name] = [];
       window[name] = new Proxy(window[name], {
@@ -102,7 +103,9 @@ function configuration(camera = true) {
 }
 
 async function connect(page, config = configuration()) {
-  await page.evaluate(c => window.vllmStreamingVideoStart(JSON.stringify(c)), config);
+  await page.evaluate(c => window.vllmStreamingVideoStart(JSON.stringify(c), {
+    error: message => window.playerErrors.push(message),
+  }), config);
   await received(() => peers.has(config.payload.prompt), 'session.start on the loopback WebSocket');
   const peer = peers.get(config.payload.prompt);
   peer.id = config.payload.prompt;
@@ -255,6 +258,7 @@ test('disconnect, restart and stale callbacks cannot control the replacement ses
   });
   current.ws.send(Buffer.from([1]));
   await received(() => current.messages.some(m => m.type === 'session.stop'), 'session.stop after MSE failure');
+  assert.deepEqual(await page.evaluate(() => window.playerErrors.slice(-1)), ['Test quota']);
   assert.equal(await page.locator(panel).isVisible(), false);
 
   const other = await connect(page, configuration(false));

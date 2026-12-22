@@ -110,6 +110,24 @@ outputs were byte-identical and full decode passed. This is evidence for host
 CPU response encoding. Actual gains depend on the CPU and runtime, and should
 not be interpreted as GPU, DiT, or stage 0 speedups.
 
+## FP32 VAE construction
+
+The loader constructs the pipeline under the engine's BF16 default dtype, so the
+video and audio VAEs, whose checkpoint contract is FP32, are first built in BF16
+and only then cast to FP32: their FP32 weights and construction-time constants,
+such as the audio VAE's BigVGAN anti-aliasing filters, are rounded on the way.
+`--additional-config '{"minimax_h3_vae_build_fp32": true}'` builds both VAEs
+under an FP32 default dtype instead, for reference encoding and for video and
+audio decoding. It is off by default, which keeps existing outputs unchanged.
+A separate encoder stage and file-backed VAE offload already encode references
+with encode-only VAEs built in FP32, so there the option only changes decoding.
+In the disaggregated pipelines it acts in the stage that builds the VAE
+decoders: stage 1 of `minimax_h3_disaggregated`, stage 2 of
+`minimax_h3_disaggregated_decode`. Video decoding does not use the native
+decoder weights when an NVFP4 decoder (`video_vae_decoder`, or
+`vae_decoder_nvfp4/decoder-nvfp4.safetensors` in the model directory) or
+`lightvae_decoder_path` replaces them.
+
 ## Start a server
 
 Pass the repository ID directly. The pipeline uses `FL2VA` for model discovery
@@ -788,8 +806,17 @@ curl -sS -X POST "${API_URL}" \
 ### 3. Ref2VA: image-only, image/audio, or mixed references
 
 Run these requests against the combined service or a Ref2VA-only service.
-Reference images keep their original resolution, with dimensions aligned to
-32 pixels. No additional request or server setting is needed.
+By default, reference images keep their input resolution. To resize them
+per request, set `reference_resize_mode` in `extra_params` (offline: `extra_args`):
+
+- `"max"` caps each image's short edge at 2048 pixels without upscaling smaller images.
+- `"diffusers"` scales each image's short edge to 2048 pixels, including smaller images.
+
+For example, use `-F 'extra_params={"task":"ref2va","reference_resize_mode":"max"}'`.
+Both modes preserve aspect ratio before rounding each dimension to the nearest
+multiple of 32. The same rounding applies when the field is omitted. Timeline
+guides still limit the reference area to the output canvas. This option does
+not change the output video size or FL2VA keyframes.
 
 Image-only Ref2VA omits `audio_reference`; adding one or more audio references
 is optional. The typed fields accept one object or an ordered JSON list.
@@ -874,7 +901,24 @@ The server stores uploaded references only for the lifetime of the request and
 deletes temporary files after generation. A video may use its embedded
 soundtrack, a separate `audio_reference`, or both. To send a mixed multipart
 request, repeat `input_references` for each image, video, or audio file; the
-server classifies them by MIME type and preserves the per-type order.
+server classifies them by MIME type and keeps their upload order.
+
+Ref2VA packs its references in request order: multipart `input_references`
+are packed in their upload order across images, videos and audio, followed by
+any `audio_reference` sent with them. Offline requests give that order as
+`multi_modal_data["reference_order"]`, one `"image"`, `"video"` or `"audio"`
+per reference. Without it, and for the typed
+`image_reference`/`video_reference`/`audio_reference` fields, which carry no
+order across kinds, all reference images come first, then the videos, then
+standalone audio. Within one kind the request's order is kept, which is what
+`Picture 1`, `Video 1`, ... in the prompt refer to. A video's embedded
+soundtrack is numbered as an audio at the video's place in the order, so an
+audio upload ahead of a video with sound is `Audio 1` and that soundtrack
+`Audio 2`. The order sets both the prompt presentation and the packed DiT
+sequence. A `lock_source` driving audio is not a reference and does not take
+part in the order. The `keep_steps` timings and the validated `keep_steps=5`
+in [the video API docs](../../docs/serving/videos_api.md) were measured with
+the image packed ahead of the video.
 
 Reference videos must be MP4/MOV with H.264/H.265 video, optional AAC/MP3
 audio, 2–15 seconds each, and at most 15 seconds combined. They may still be
@@ -1171,6 +1215,12 @@ in every window. Both window and overlap use the `17n+5` frame grid; the window
 must be 107..345 frames and larger than the overlap. A final window may be shorter.
 Audio boundaries are rounded on the cumulative 24 FPS / 40 Hz timeline to avoid
 drift; a locked driving track is sliced separately for each stereo channel.
+With `continuation_pin` set to `video` or `all`, each window's hidden overlap is
+also held to the preceding tail at every step, as for
+[`continue_from`](../../docs/serving/videos_api.md#minimax-h3-continuation-across-requests).
+A window's overlap is returned once, as the end of the window before it, so
+`continue_return_overlap` only adds the hidden overlap of a `continue_from`
+request in front of its first window.
 
 Before RoPE evaluation, every window adds `start_frame * 40 / 24` to the temporal
 position IDs of its target audio/video, reference audio/video, and latent-tail
@@ -1446,6 +1496,24 @@ Non-CUDA platforms, quantized models, DiT-wide offload and HSDP retain their
 existing weight placement. Disabling the result cache also disables automatic
 AdaLN offload. Explicitly enabling it in an incompatible configuration raises
 an error.
+
+`minimax_h3_adaln_cache_mb` bounds the resident projection cache in MiB
+(default 256). The cache holds one entry per block and timestep, so a long
+schedule keeps more of it when the budget is larger:
+
+```bash
+--cache-config '{"minimax_h3_adaln_offload": true, "minimax_h3_adaln_cache_mb": 1024}'
+```
+
+A 50-step schedule alone fills about 970 MiB. With the default 256 MiB budget, a
+server that serves both the 8-step and 50-step schedules cannot keep both: once
+the budget is full, later entries are not stored, so every request recomputes
+the steps outside the retained subset, adding roughly 2.8-3.3 s per request.
+Size the budget for both schedules:
+
+```bash
+--cache-config '{"minimax_h3_adaln_cache_mb": 2048}'
+```
 
 ### Optional offline sidecar
 
