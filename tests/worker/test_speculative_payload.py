@@ -32,6 +32,7 @@ pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 def _prepare(
     *,
     consumed=False,
+    early_sample=False,
     samples=((11, 12, -1),),
     inputs=(10, 11, 12),
     positions=(3, 4, 5),
@@ -67,6 +68,7 @@ def _prepare(
         prompt_lens=prompt_lens,
         vocab_size=100,
         consumed_input_span=consumed,
+        early_sample=early_sample,
         embed_input_ids=embed,
     )
 
@@ -755,3 +757,15 @@ def test_ngram_gpu_ragged_turn_delivers_every_committed_token():
     # The final sampled token never enters the Talker prompt.
     assert spoken == [token * 10 for token in history[:-1]]
     assert manager.put_req_chunk["r1"] == 4
+
+
+@pytest.mark.parametrize("sample", [11, -1])
+def test_duplex_prefill_keeps_prompt_and_only_publishes_valid_sample(sample):
+    staged = _prepare(early_sample=True, positions=(0, 1, 2), samples=((sample, -1, -1),))
+    prompt = torch.randn(3, 4)
+    result = apply_speculative_payload({"hidden_states.layer_0": prompt}, finalize_speculative_payload(staged), 0)
+    assert result["hidden_states.layer_0"] is prompt
+    if sample >= 0:
+        assert result["embed.sampled"].tolist() == [[11]]
+    else:
+        assert "embed.sampled" not in result

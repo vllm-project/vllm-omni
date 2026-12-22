@@ -1985,3 +1985,36 @@ def test_native_resumable_requires_declared_speech_support():
         hf_config=SimpleNamespace(model_type="qwen3_omni_moe"),
     )
     assert not uses_native_resumable_speech(config)
+
+
+@pytest.mark.cpu
+@pytest.mark.parametrize("fail", [False, True])
+def test_deferred_prefill_draft_is_consumed_once_before_readback(monkeypatch, fail):
+    runner = object.__new__(OmniARModelRunner)
+    args = tuple(object() for _ in range(5))
+    runner._pending_duplex_draft = args
+    events = []
+
+    def propose(*actual):
+        assert actual == args
+        assert runner._pending_duplex_draft is None
+        assert torch.is_inference_mode_enabled()
+        events.append("draft")
+        if fail:
+            raise RuntimeError("failed proposal")
+
+    def readback(self):
+        events.append("read")
+        return "tokens"
+
+    runner._propose_draft_tokens = propose
+    monkeypatch.setattr(omni_ar_model_runner.OmniGPUModelRunner, "take_draft_token_ids", readback)
+    if fail:
+        with pytest.raises(RuntimeError, match="failed proposal"):
+            runner.take_draft_token_ids()
+        assert events == ["draft"]
+    else:
+        assert runner.take_draft_token_ids() == "tokens"
+        assert events == ["draft", "read"]
+    assert runner.take_draft_token_ids() == "tokens"
+    assert events.count("draft") == 1

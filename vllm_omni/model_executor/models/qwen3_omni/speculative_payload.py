@@ -23,6 +23,7 @@ def prepare_speculative_payload(
     vocab_size: int,
     consumed_input_span: bool,
     embed_input_ids: Callable[[torch.Tensor], torch.Tensor],
+    early_sample: bool = False,
 ) -> dict:
     """Prepare GPU tensors before drafting can overwrite target inputs.
 
@@ -68,6 +69,11 @@ def prepare_speculative_payload(
             valid = valid & is_decode
             seed = (input_positions[start] == prompt_lens[idx]) & valid.any()
             first = torch.where(seed, input_token_ids[start], -1).reshape(1)
+            if early_sample:
+                # The first slot otherwise carries the previous decode tail.
+                # A finishing prefill has one committed sample. Partial
+                # prefills already have all their samples masked out.
+                first = torch.where(is_decode, first, samples[:1])
             ids = torch.cat((first, torch.where(valid, samples, -1)))
         indices.append(idx)
         token_parts.append(ids)
@@ -94,6 +100,7 @@ def prepare_speculative_payload(
             "vocab_size": vocab_size,
             "consumed_input_span": consumed_input_span,
             "decode_mask": torch.stack(decode_parts) if decode_parts else None,
+            "early_sample": early_sample,
         },
     }
 
@@ -111,6 +118,8 @@ def finalize_speculative_payload(multimodal_outputs: dict | None) -> dict | None
     payloads: list[dict | None] = [None] * (max(stage["indices"]) + 1)
     for idx, start, end, is_decode in zip(stage["indices"], stage["offsets"], stage["offsets"][1:], decode_rows):
         if not is_decode:
+            if stage.get("early_sample") and 0 <= ids[start].item() < stage["vocab_size"]:
+                payloads[idx] = {"embed.sampled": embeddings[start : start + 1]}
             continue
         tokens = ids[start:end]
         valid = (tokens >= 0) & (tokens < stage["vocab_size"])
@@ -133,6 +142,8 @@ def apply_speculative_payload(payload: dict, multimodal_outputs: dict | None, id
     prepared = spans[idx] if idx < len(spans) else None
     if prepared is None:
         return payload
+    if "embed.sampled" in prepared:
+        return {**payload, **prepared}
     payload = {key: value for key, value in payload.items() if key != "hidden" and not key.startswith("hidden_states.")}
     payload.update(prepared)
     return payload

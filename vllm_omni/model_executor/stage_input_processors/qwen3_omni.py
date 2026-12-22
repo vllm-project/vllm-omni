@@ -693,6 +693,13 @@ def thinker2talker_async_chunk(
             committed_ids = expected
             thinker_emb = thinker_emb[: len(expected)]
         else:
+            # A fresh duplex prompt may already contain the seed at the
+            # head of the first verifier span. Consume it exactly once,
+            # before truncating the span to the scheduler's accepted delta.
+            stream = transfer_manager.request_payload.get(request_id)
+            if chunk_id == 1 and isinstance(stream, dict) and stream.pop(_SAMPLED_TEXT_STREAM, False):
+                committed_ids = committed_ids[1:]
+                thinker_emb = thinker_emb[1:]
             # The scheduler or native worker ledger can end a verifier span
             # early. Native snapshots omit the full history after the first put.
             if new_token_ids is None:

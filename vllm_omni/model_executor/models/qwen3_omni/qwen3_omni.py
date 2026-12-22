@@ -330,6 +330,7 @@ class Qwen3OmniMoeForConditionalGeneration(
                             "use session_mode=turn or disable speculation"
                         )
                 if spec_config.method == "dflash":
+                    self.early_duplex_sample = getattr(vllm_config.model_config, "session_mode", "turn") == "duplex"
                     if getattr(vllm_config.model_config, "session_mode", "turn") == "duplex" and not (
                         self.is_staged_run
                         and getattr(vllm_config.model_config, "use_v2_model_runner", False)
@@ -768,6 +769,7 @@ class Qwen3OmniMoeForConditionalGeneration(
             prompt_lens=prompt_lens,
             vocab_size=vocab_size,
             consumed_input_span=consumed_input_span,
+            early_sample=getattr(self, "early_duplex_sample", False),
             embed_input_ids=lambda input_ids: self.thinker.embed_input_ids(input_ids=input_ids),
         )
 

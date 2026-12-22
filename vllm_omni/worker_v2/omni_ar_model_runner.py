@@ -726,13 +726,32 @@ class OmniARModelRunner(OmniGPUModelRunner):
             input_batch.query_start_loc,
         )
         if draft_inputs is not None:
-            self._propose_draft_tokens(input_batch, draft_inputs, num_sampled, num_rejected, mm_inputs)
+            if (
+                getattr(self.model, "early_duplex_sample", False) is True
+                and self.vllm_config.kv_transfer_config is None
+                and self.vllm_config.parallel_config.data_parallel_size == 1
+                and input_batch.is_prefilling_np.any()
+            ):
+                # Synchronous MRv2 asks for drafts in post_step after the
+                # target result is dispatched, before scheduling another
+                # forward. Let the native sender build the prompt meanwhile.
+                self._pending_duplex_draft = (input_batch, draft_inputs, num_sampled, num_rejected, mm_inputs)
+            else:
+                self._propose_draft_tokens(input_batch, draft_inputs, num_sampled, num_rejected, mm_inputs)
         model_runner_output.kv_connector_output = self.kv_connector.post_forward(finished_req_ids)
         model_runner_output.ec_connector_output = ec_connector_output
 
         self._reserve_native_data_plane_outputs(model_runner_output)
         output = self._materialize_native_output(async_output) if materialize_native else async_output
         return self._finalize_runner_output(output, idle=False)
+
+    @torch.inference_mode()
+    def take_draft_token_ids(self):
+        pending = getattr(self, "_pending_duplex_draft", None)
+        if pending is not None:
+            self._pending_duplex_draft = None
+            self._propose_draft_tokens(*pending)
+        return super().take_draft_token_ids()
 
     def _uses_scheduler_speculative_payload(self) -> bool:
         if not getattr(self.model_config, "async_chunk", False):
