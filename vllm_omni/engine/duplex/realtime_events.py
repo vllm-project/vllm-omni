@@ -1358,19 +1358,20 @@ def note_input_append(
     has_audio = isinstance(audio, str) and bool(audio)
     video_frames = payload.get("video_frames")
     has_video = isinstance(video_frames, list) and any(isinstance(frame, str) and frame for frame in video_frames)
-    # Vision-carrying silent appends are real turn content only when the model
-    # allows video without required audio. Without this gate, turn-mode
-    # camera sessions would treat silent+frames as buffer content and open a response.
+    independent_video = has_video and _independent_video_observation(
+        payload, vad_result=vad_result, has_audio=has_audio
+    )
+    # Vision-carrying silent appends are real turn content only for an
+    # independent observation. A VAD-classified silent mic chunk with a sticky
+    # JPEG is discarded later and must not make an empty buffer committable.
     state.input_audio_buffer_has_audio = (
-        state.input_audio_buffer_has_audio
-        or (looks_like_speech and has_audio)
-        or (has_video and allows_video_without_audio)
+        state.input_audio_buffer_has_audio or (looks_like_speech and has_audio) or independent_video
     )
     state.input_audio_buffer_had_non_speech = state.input_audio_buffer_had_non_speech or (
         not looks_like_speech and has_audio and not (has_video and allows_video_without_audio)
     )
     state.input_audio_buffer_has_video = state.input_audio_buffer_has_video or has_video
-    if has_video and _independent_video_observation(payload, vad_result=vad_result, has_audio=has_audio):
+    if independent_video:
         state.input_audio_buffer_has_independent_video = True
     events: list[DuplexEvent] = []
     stop_ms: object = payload.get("audio_end_ms", payload.get("audio_ms", 0))

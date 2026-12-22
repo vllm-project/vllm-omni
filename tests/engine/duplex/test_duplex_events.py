@@ -1050,6 +1050,37 @@ def test_video_observation_during_speech_does_not_stop_or_reset_vad() -> None:
     assert state.input_audio_buffer_has_independent_video is False
 
 
+def test_detector_tagged_silence_with_jpeg_does_not_make_empty_buffer_committable() -> None:
+    state = RealtimeProjectionState(session_id="aura", model="aura")
+    payload = {"audio": "pcm-silence", "video_frames": ["jpeg-sticky"], "is_speech": True}
+    vad_result = TurnDetectionResult(is_speech=False, speech_active=False)
+    apply_turn_detection_result(payload, vad_result)
+    note_input_append(state, payload, vad_result=vad_result, allows_video_without_audio=True)
+    assert state.input_audio_buffer_has_audio is False
+    assert state.input_audio_buffer_has_independent_video is False
+    empty = resolve_commit(state, Commit(create_response=True))
+    assert empty.payload is None
+    assert empty.events[0].code == "input_audio_buffer_empty"
+
+
+def test_detector_tagged_silence_does_not_clear_buffered_speech() -> None:
+    state = RealtimeProjectionState(session_id="aura", model="aura")
+    note_input_append(
+        state,
+        {"audio": "pcm-speech", "video_frames": ["jpeg-speech"]},
+        allows_video_without_audio=True,
+    )
+    payload = {"audio": "pcm-silence", "video_frames": ["jpeg-sticky"], "is_speech": True}
+    vad_result = TurnDetectionResult(is_speech=False, speech_active=False)
+    apply_turn_detection_result(payload, vad_result)
+    note_input_append(state, payload, vad_result=vad_result, allows_video_without_audio=True)
+    speech_item_id = state.active_input_item_id
+    assert state.input_audio_buffer_has_audio is True
+    resolved = resolve_commit(state, Commit(create_response=True))
+    assert resolved.payload is not None
+    assert resolved.payload["realtime_item_id"] == speech_item_id
+
+
 def test_frames_only_commit_then_empty_commit_is_buffer_empty() -> None:
     state = RealtimeProjectionState(session_id="aura", model="aura")
     note_input_append(

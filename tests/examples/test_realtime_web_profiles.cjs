@@ -260,9 +260,12 @@ function shell(profileName, turnMode = 'manual', options = {}) {
       capture(samples = [100, 200]) { pendingCapture.push(new Int16Array(samples)); },
       pendingCaptureLength() { return pendingCapture.length; },
       setPendingFrame(frame) { cameraPendingFrame = frame; if (profile.stickyCamera) cameraLastFrame = frame; },
+      queueVisionFrame(frame) { queueVisionFrame(frame); },
+      visionFollowQueue() { return visionFollowQueue.slice(); },
       state() {
         return { running, connectionReady, assistantActive, pttHeld, turnSubmitted, visionTurnLocked,
-          userVadActive, cameraTimer, cameraStream: Boolean(cameraStream), playbackComplete };
+          userVadActive, pendingVadInput, ignoreVadStartUntilCleared, cameraTimer,
+          cameraStream: Boolean(cameraStream), playbackComplete };
       }
     };
   })();`);
@@ -940,6 +943,7 @@ test('AURA PTT profile sets duplex, is_speech append, commit on release, and she
   assert.equal(aura.visionFollowWhileSpeaking, true);
   assert.equal(aura.halfDuplex, false);
   assert.equal(aura.playbackAck, true);
+  assert.equal(aura.holdPlaybackUntilSecondChunk, true);
   assert.equal(aura.append('PCM', 'JPEG', { isSpeech: true }).is_speech, true);
   assert.equal(aura.append('PCM', 'JPEG', { isSpeech: false }).is_speech, false);
   assert.equal(aura.append('PCM', 'JPEG', { isSpeech: false }).video_frames[0], 'JPEG');
@@ -956,6 +960,8 @@ test('AURA VAD vision-follow commit is non-speech and speech committed still beg
   const aura = profiles['aura-ptt']({ turnMode: 'vad' });
   assert.equal(aura.requireVideoFrames, true);
   assert.equal(aura.autoCamera, true);
+  assert.equal(aura.holdPlaybackUntilSecondChunk, false);
+  assert.equal(profiles['aura-ptt']({ turnMode: 'semantic_vad' }).holdPlaybackUntilSecondChunk, false);
   assert.equal(profiles['aura-ptt']({ turnMode: 'semantic_vad' }).requireVideoFrames, true);
   assert.deepEqual(plain(aura.commitMessages()), []);
   assert.deepEqual(plain(aura.commitMessages({ visionFollow: true })), [
@@ -1763,6 +1769,54 @@ test('AURA VAD camera-off mid-utterance clears the turn so reopen starts fresh',
   app.ui.flushCapture();
   const last = app.sockets[0].sent.filter((event) => event.type === 'input_audio_buffer.append').at(-1);
   assert.equal(last.video_frames[0], 'AFTER');
+  await app.ui.stopSession({ terminal: false });
+});
+
+test('AURA VAD camera-off before speech_started still clears and ignores the late start', async () => {
+  const app = shell('aura-ptt', 'vad');
+  app.elements.get('cameraPreview').videoWidth = 64;
+  app.elements.get('cameraPreview').videoHeight = 64;
+  await app.until(app.ui.startSession());
+  app.ui.setPendingFrame('LIVE');
+  app.ui.capture([11, 22]);
+  app.ui.flushCapture();
+  assert.ok(app.sockets[0].sent.some((event) => event.type === 'input_audio_buffer.append'));
+  app.ui.stopCamera();
+  assert.equal(app.sockets[0].sent.at(-1).type, 'input_audio_buffer.clear');
+  await app.ui.handleEvent({ type: 'input_audio_buffer.speech_started' });
+  assert.equal(app.ui.state().userVadActive, false);
+  await app.ui.handleEvent({ type: 'input_audio_buffer.cleared' });
+  await app.ui.startCamera();
+  app.ui.setPendingFrame('AFTER');
+  app.ui.capture([55, 66]);
+  app.ui.flushCapture();
+  const last = app.sockets[0].sent.filter((event) => event.type === 'input_audio_buffer.append').at(-1);
+  assert.equal(last.video_frames[0], 'AFTER');
+  await app.ui.stopSession({ terminal: false });
+});
+
+test('AURA VAD camera-off drops a queued idle frame so reopen does not mix sessions', async () => {
+  const app = shell('aura-ptt', 'vad');
+  app.elements.get('cameraPreview').videoWidth = 64;
+  app.elements.get('cameraPreview').videoHeight = 64;
+  await app.until(app.ui.startSession());
+  app.ui.queueVisionFrame('A');
+  assert.deepEqual(plain(app.ui.visionFollowQueue()), ['A']);
+  app.ui.stopCamera();
+  assert.deepEqual(plain(app.ui.visionFollowQueue()), []);
+  const sentBefore = app.sockets[0].sent.length;
+  await app.ui.startCamera();
+  app.ui.setPendingFrame('B');
+  app.ui.flushCapture();
+  assert.deepEqual(plain(app.ui.visionFollowQueue()), ['B']);
+  assert.equal(
+    app.sockets[0].sent.slice(sentBefore).filter((event) => event.is_speech === false && event.video_frames).length,
+    0,
+  );
+  app.ui.setPendingFrame('C');
+  app.ui.flushCapture();
+  const follow = app.sockets[0].sent.slice(sentBefore).filter((event) => event.is_speech === false && event.video_frames);
+  assert.deepEqual(plain(follow.at(-1).video_frames), ['B', 'C']);
   await app.ui.stopSession({ terminal: false });
 });
 

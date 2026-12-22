@@ -42,8 +42,8 @@
     autoCamera: vad,
     // OmniInteract / Native AURA clock: 2 fps. Other profiles omit this and stay at 1 s.
     cameraIntervalMs: 500,
-    // Idle camera observations. PTT uses silent PCM + commit; VAD uses
-    // video-only + an explicit commit so Silero does not treat the pad as a turn.
+    // Idle camera observations: frame-only append (is_speech false, no PCM)
+    // then an explicit commit. VAD must not see a silent PCM pad as a turn.
     visionFollowWhileSpeaking: true,
     // Pitch-preserving time-stretch. 1 keeps the shared worklet's 1:1 copy.
     playbackSpeed: 1,

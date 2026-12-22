@@ -107,6 +107,8 @@
   let visionFollowQueue = [];
   let visionTurnLocked = false;
   let userVadActive = false;
+  let pendingVadInput = false;
+  let ignoreVadStartUntilCleared = false;
   let suppressedPlaybackId = null;
   let pttHeld = false;
   let pttUploadedInput = false;
@@ -622,6 +624,7 @@
       : profile.append(int16ToBase64(pcm), frame);
     socket.send(JSON.stringify(appendEvent));
     if (profile.pushToTalk) pttUploadedInput = true;
+    else if (appendEvent.is_speech !== false && appendEvent.audio) pendingVadInput = true;
   }
 
   function submitObservation(frame) {
@@ -855,6 +858,7 @@
         break;
       case 'interrupt': {
         if (action.userSpeech) {
+          if (ignoreVadStartUntilCleared || (profile.requireVideoFrames && !cameraStream)) break;
           userVadActive = true;
           visionFollowQueue = [];
         }
@@ -889,6 +893,8 @@
       }
       case 'vadIdle':
         userVadActive = false;
+        pendingVadInput = false;
+        ignoreVadStartUntilCleared = false;
         break;
       case 'listen':
         assistantActive = false;
@@ -1158,6 +1164,8 @@
       visionFollowQueue = [];
       visionTurnLocked = false;
       userVadActive = false;
+      pendingVadInput = false;
+      ignoreVadStartUntilCleared = false;
       suppressedPlaybackId = null;
       sendTimer = window.setInterval(flushCapture, profile.sendIntervalMs || SEND_INTERVAL_MS);
       startClock();
@@ -1233,14 +1241,18 @@
       for (const track of cameraStream.getTracks()) track.stop();
     }
     cameraStream = null;
+    visionFollowQueue = [];
     if (profile.requireVideoFrames) {
       // AURA rejects audio-only silence. Drop the open VAD utterance instead
-      // of padding zeros after the last JPEG is gone.
-      if (userVadActive && socket && socket.readyState === WebSocket.OPEN) {
+      // of padding zeros after the last JPEG is gone. Appends can leave before
+      // speech_started, so userVadActive alone misses that race.
+      if ((userVadActive || pendingVadInput) && socket && socket.readyState === WebSocket.OPEN) {
+        ignoreVadStartUntilCleared = true;
         socket.send(JSON.stringify({ type: 'input_audio_buffer.clear' }));
       }
       pendingCapture = [];
       userVadActive = false;
+      pendingVadInput = false;
     }
     cameraPendingFrame = null;
     cameraLastFrame = null;

@@ -3770,6 +3770,35 @@ async def test_turn_mode_drops_vad_mic_silence_with_sticky_jpeg() -> None:
 
 
 @pytest.mark.asyncio
+async def test_turn_mode_dropped_vad_silence_with_jpeg_is_not_committable() -> None:
+    h = await open_harness(auto_response=False)
+    try:
+        _video_without_audio_caps(h.session)
+        events = await h.run(
+            commands.AppendAudio(
+                audio=pcm_f32(160, value=0.0),
+                format="pcm_f32le",
+                sample_rate_hz=16000,
+                is_speech=False,
+                video_frames=("frame",),
+                hints={"vad": {"is_speech": False, "backend": "silero"}},
+                event_id="append-silent",
+            )
+        )
+        listen = find(events, "response.listen")
+        assert listen.details["reason"] == "silence_or_noise"
+        assert listen.details["input_event_id"] == "append-silent"
+        projector = h.runner._require_projector()
+        assert projector.input_audio_buffer_has_audio is False
+        commit_events = await h.run(commands.Commit(event_id="evt-commit"))
+        assert types(commit_events) == ["error"]
+        assert commit_events[0].code == "input_audio_buffer_empty"
+        assert commit_events[0].related_event_id == "evt-commit"
+    finally:
+        await close_harness(h)
+
+
+@pytest.mark.asyncio
 async def test_turn_mode_keeps_silent_vision_while_response_in_progress() -> None:
     """TTS still playing: explicit is_speech=false + silent PCM + JPEG must buffer."""
     h = await open_harness(auto_response=False)

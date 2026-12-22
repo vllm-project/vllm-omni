@@ -101,14 +101,15 @@ session, and enable **Camera**. Frames are captured at 2 fps.
 **Release** sends `input_audio_buffer.commit`. Holding the button stops playback
 in the browser only; the in-flight response is not cancelled on the server.
 
-While the button is up, idle frames are committed once per two frames
-(`is_speech=false` + silent PCM). Both frames of that commit are packed as one
-video (`<|video_pad|>`). Turns still open from this client commit, not from a
-server-side auto trigger, and only after the prior spoken turn unlocks
-(text-final or `response.listen`). Release itself locks vision immediately so a
-follow-up frame cannot abort the just-committed speech turn on Stage0/1
-(`max_num_seqs=1`). Audio still playing does not hold the next vision turn once
-text is done.
+While the button is up, idle frames are committed once per two frames: a
+frame-only `input_audio_buffer.append` (`video_frames`, `is_speech: false`, no
+PCM) followed by an explicit `input_audio_buffer.commit`. Both frames of that
+commit are packed as one video (`<|video_pad|>`). Turns still open from this
+client commit, not from a server-side auto trigger, and only after the prior
+spoken turn unlocks (text-final or `response.listen`). Release itself locks
+vision immediately so a follow-up frame cannot abort the just-committed speech
+turn on Stage0/1 (`max_num_seqs=1`). Audio still playing does not hold the next
+vision turn once text is done.
 
 ### Server VAD (`--vad` and `--semantic-vad`)
 

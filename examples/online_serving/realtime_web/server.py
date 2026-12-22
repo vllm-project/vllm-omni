@@ -119,7 +119,6 @@ def _pending_client_commits(state: dict[str, Any]) -> list[tuple[str, str, str]]
 
 def _set_client_commit_acks(state: dict[str, Any], pending: list[tuple[str, str, str]]) -> None:
     state["client_commit_ack_ids"] = pending
-    state["client_commit_acks"] = len(pending)
 
 
 def _consume_client_commit_ack(state: dict[str, Any], event_id: str | None = None) -> str | None:
@@ -172,6 +171,19 @@ def _retire_speech_cut(state: dict[str, Any], cut: str) -> None:
     if not cut:
         return
     _retire_speech_input_through(state, cut)
+    _sync_speech_turn_frame(state)
+
+
+def _drop_discarded_speech_append(state: dict[str, Any], input_id: str) -> None:
+    """Remove one runner-dropped silence append. Not a turn prefix.
+
+    Trailing-silence ``response.listen`` is emitted before the VAD commit, and
+    that id sits after the utterance's speech keys. Prefix retirement would
+    delete the JPEG the following ``committed`` still owns.
+    """
+    if not input_id:
+        return
+    _speech_input_frames(state).pop(input_id, None)
     _sync_speech_turn_frame(state)
 
 
@@ -309,6 +321,28 @@ def _commit_input_event_id(event: dict[str, Any]) -> str | None:
     return related if isinstance(related, str) and related else None
 
 
+def _listen_discarded_input_id(event: dict[str, Any]) -> str | None:
+    """Append id the runner dropped as ``silence_or_noise``, if any."""
+    if event.get("type") != "response.listen":
+        return None
+    response = event.get("response")
+    metadata = response.get("metadata") if isinstance(response, dict) else None
+    sources = (event, metadata if isinstance(metadata, dict) else None)
+    reason = None
+    related: str | None = None
+    for source in sources:
+        if not isinstance(source, dict):
+            continue
+        if source.get("reason") == "silence_or_noise":
+            reason = "silence_or_noise"
+        candidate = source.get("input_event_id")
+        if isinstance(candidate, str) and candidate:
+            related = candidate
+    if reason != "silence_or_noise":
+        return None
+    return related
+
+
 def _admit_server_commit(state: dict[str, Any], event: dict[str, Any] | None = None) -> None:
     """Queue a snapshot for a backend-admitted commit.
 
@@ -439,7 +473,6 @@ def _tool_followup_state(tools: ToolExecutor | None) -> dict[str, Any] | None:
         "pending_frame": "",
         "frames_by_response": {},
         "admitted_frames": [],
-        "client_commit_acks": 0,
         "client_commit_ack_ids": [],
         "pending_response_id": None,
     }
@@ -633,6 +666,9 @@ async def _pump_backend_to_client(
                     _retire_commit_without_response(tool_followups, event)
             if tool_followups is not None and kind == "input_audio_buffer.cleared":
                 _clear_speech_input_frames(tool_followups)
+            discarded = _listen_discarded_input_id(event) if tool_followups is not None else None
+            if discarded is not None:
+                _drop_discarded_speech_append(tool_followups, discarded)
             if tool_followups is not None and _realtime_error_code(event) in _REJECTED_COMMIT_CODES:
                 _reject_unadmitted_client_commit(tool_followups, _realtime_error_related_event_id(event))
             if tool_followups is not None and kind == "response.created":

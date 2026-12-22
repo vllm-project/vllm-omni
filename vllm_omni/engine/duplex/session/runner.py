@@ -1657,6 +1657,18 @@ class DuplexSessionRunner:
         self._last_speech_input_event_id = None
         return event_id
 
+    def _emit_silence_or_noise_listen(self, event: dict[str, object] | None = None) -> None:
+        payload: dict[str, object] = {
+            "type": "response.listen",
+            "session_id": self.session.session_id,
+            "epoch": self.session.epoch,
+            "reason": "silence_or_noise",
+        }
+        related = event.get("realtime_event_id") if event is not None else None
+        if isinstance(related, str) and related:
+            payload["input_event_id"] = related
+        self.emit(payload)
+
     # ------------------------------------------------------------------ #
     # Emission (delegated to SessionEmitter)                             #
     # ------------------------------------------------------------------ #
@@ -2238,6 +2250,12 @@ class DuplexSessionRunner:
         video_frames = event.get("video_frames")
         video_only = bool(video_frames) and not audio
         projector = self._require_projector()
+        buffer_flags = (
+            projector.input_audio_buffer_has_audio,
+            projector.input_audio_buffer_had_non_speech,
+            projector.input_audio_buffer_has_video,
+            projector.input_audio_buffer_has_independent_video,
+        )
         self._emit_events(
             note_input_append(
                 projector,
@@ -2350,14 +2368,13 @@ class DuplexSessionRunner:
             # happens to carry a sticky JPEG is silence — otherwise TTS echo
             # accumulates until the next VAD commit.
             if not overlap_policy.is_vision_follow_observation(session, event, payload, video_only=video_only):
-                self.emit(
-                    {
-                        "type": "response.listen",
-                        "session_id": session.session_id,
-                        "epoch": session.epoch,
-                        "reason": "silence_or_noise",
-                    }
-                )
+                (
+                    projector.input_audio_buffer_has_audio,
+                    projector.input_audio_buffer_had_non_speech,
+                    projector.input_audio_buffer_has_video,
+                    projector.input_audio_buffer_has_independent_video,
+                ) = buffer_flags
+                self._emit_silence_or_noise_listen(event)
                 await self._maybe_commit_vad_turn(vad_result)
                 return
         if overlap_policy.should_force_listen_for_auto_response_overlap(event, payload, auto_responds=auto_responds):
@@ -4157,14 +4174,7 @@ class DuplexSessionRunner:
                 **({"realtime_event_id": event_id} if event_id is not None else {}),
             }
         )
-        self.emit(
-            {
-                "type": "response.listen",
-                "session_id": session.session_id,
-                "epoch": session.epoch,
-                "reason": "silence_or_noise",
-            }
-        )
+        self._emit_silence_or_noise_listen()
 
     async def _on_commit(self, event: dict[str, object]) -> None:
         session = self.session
