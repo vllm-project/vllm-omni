@@ -749,7 +749,6 @@ steps:
         mirror_hardwares: l4_1
 
       - label: "TTS · Chatterbox Original Test"
-        source_file_dependencies: tts_chatterbox_function
         timeout_in_minutes: 60
         commands:
           - export VLLM_ALLOW_LONG_MAX_MODEL_LEN="1"
