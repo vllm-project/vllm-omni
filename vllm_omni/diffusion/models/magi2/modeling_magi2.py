@@ -726,7 +726,7 @@ class Magi2PreviewTransformer(nn.Module):
         varlen_handler: VarlenHandler,
         time_token_sequence: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """Run the DiT on native-width T2V features or a dense sequence and gather predictions.
+        """Run the DiT on native-width features or a dense sequence and gather predictions.
 
         Coordinates, modality IDs and optional time channels share the feature
         sequence's global row order. Mismatched lengths raise ValueError.

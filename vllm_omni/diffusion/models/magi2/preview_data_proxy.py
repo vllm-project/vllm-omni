@@ -6,8 +6,8 @@
 
 The released model consumes one varlen sequence per sample.  Tokens are laid
 out in VIDEO -> AUDIO -> TEXT order, followed by zero or more reference-image
-special-token/image-token pairs.  This module keeps that layout and its 9-D
-coordinate metadata independent of any particular distributed topology.
+special-token/image-token pairs and an optional time token. This layout and
+its 9-D coordinate metadata are independent of the distributed topology.
 
 The packing math is adapted from SandAI's Apache-2.0 MAGI-2 Preview inference
 implementation.  It intentionally has no dependency on that implementation at
@@ -38,7 +38,6 @@ class Modality(IntEnum):
     VIDEO = 0
     AUDIO = 1
     TEXT = 2
-    # TIME is remapped to TEXT by the transformer after selecting time tokens.
     TIME = 3
 
 
@@ -444,8 +443,9 @@ class SimplePackedData:
         return _pad_cat(tensors, self.device, self.default_dtype)
 
     def local_tokens(self, start: int, length: int) -> dict[int, torch.Tensor]:
-        """Group the global T2V interval [start, start + length) by modality.
+        """Group the global interval [start, start + length) by input projection.
 
+        Only a scalar time token needs padding to use the text projection.
         Omit absent modalities. Rows retain sequence order, matching the
         nonzero indices of the local modality map even across CFG branches.
         Raise ValueError if feature rows disagree with the packed length.
@@ -459,6 +459,9 @@ class SimplePackedData:
                 right = min(start + length - offset, segment.shape[0])
                 if left < right:
                     rows = segment[left:right].to(device=self.device, dtype=self.default_dtype)
+                    if modality == Modality.TIME:
+                        modality = Modality.TEXT
+                        rows = F.pad(rows, (0, item.txt_feat.shape[-1] - 1))
                     groups.setdefault(modality, []).append(rows)
                 offset += segment.shape[0]
         if offset != self.total_token_num:
@@ -558,11 +561,10 @@ class PackedModelInput:
     @property
     def model_args(
         self,
-    ) -> tuple[SimplePackedData | torch.Tensor, torch.Tensor, torch.Tensor, VarlenHandler, torch.Tensor]:
-        """Pass the T2V layout to the DiT, or dense tokens for reference images or extra time tokens."""
-        special = any(item.num_ref_images or item.add_time_token for item in self.output_layout.items)
+    ) -> tuple[SimplePackedData, torch.Tensor, torch.Tensor, VarlenHandler, torch.Tensor]:
+        """Keep features segmented until the DiT knows its local sequence interval."""
         return (
-            self.token_sequence if special else self.output_layout,
+            self.output_layout,
             self.coords_mapping,
             self.modality_mapping,
             self.varlen_handler,

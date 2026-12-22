@@ -19,6 +19,7 @@ from vllm_omni.diffusion.models.magi2.modeling_magi2 import Magi2PreviewTransfor
 from vllm_omni.diffusion.models.magi2.preview_data_proxy import (
     Magi2DataProxy,
     Magi2PreviewDataProxyConfig,
+    Modality,
     ModelInput,
 )
 from vllm_omni.diffusion.models.magi2.sampler_magi2 import CFGConfig, Magi2PreviewSampler
@@ -122,9 +123,13 @@ def test_pre_adapter_embeds_directly_in_checkpoint_dtype() -> None:
 
 
 @pytest.mark.parametrize("world_size", [1, 4, 8])
+@pytest.mark.parametrize("num_images", [0, 1, 2])
+@pytest.mark.parametrize("add_time_token", [False, True])
 @torch.no_grad()
-def test_local_features_match_padded_projection(world_size: int, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Compare actual dispatch with dense slices, including uneven shards and a CFG crossing."""
+def test_local_features_match_padded_projection(
+    world_size: int, num_images: int, add_time_token: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Compare the dispatched rows and first block input across uneven shards and CFG boundaries."""
     generator = torch.Generator().manual_seed(42)
     data = ModelInput(
         x_t=torch.randn(2, 2, 1, 1, 6, dtype=torch.bfloat16, generator=generator),
@@ -132,13 +137,19 @@ def test_local_features_match_padded_projection(world_size: int, monkeypatch: py
         audio_feat_len=[1, 2],
         txt_feat=torch.randn(2, 3, 4, generator=generator),
         txt_feat_len=[1, 2],
-        t=torch.tensor([0.5, 0.5]),
+        t=torch.tensor([0.5, 0.75]),
+        per_token_video_t=torch.rand(2, 1, 1, 1, 6, generator=generator),
+        per_token_audio_t=torch.rand(2, 2, 1, generator=generator),
     )
-    proxy = Magi2DataProxy(Magi2PreviewDataProxyConfig(time_channel_dim=0))
+    if num_images:
+        data.ref_image_feat = torch.randn(2, num_images, 2, 1, 1, 2, generator=generator)
+        data.ref_image_feat_len = torch.tensor([[[1, 2], [1, 1]], [[1, 1], [1, 2]]])[:, :num_images]
+        data.ref_image_special_token_embedding = torch.randn(2, num_images, 4, generator=generator)
+    proxy = Magi2DataProxy(Magi2PreviewDataProxyConfig(time_channel_dim=2, add_time_token=add_time_token))
     reference = proxy.process_input(data).token_sequence
     monkeypatch.setattr(preview_data_proxy, "_pad_cat", lambda *_: pytest.fail("unexpected padding"))
     packed = proxy.process_input(data)
-    layout, _, modalities, _, _ = packed.model_args
+    layout, coords, modalities, varlen, times = packed.model_args
     assert layout is packed.output_layout
     config = replace(_tiny_config(torch.bfloat16), video_in_channels=2, audio_in_channels=3)
     model = Magi2PreviewTransformer(config)
@@ -152,30 +163,13 @@ def test_local_features_match_padded_projection(world_size: int, monkeypatch: py
         local = layout.local_tokens(start, size)
         padded = reference[start : start + size]
         mapping = modalities[start : start + size]
+        mapping = torch.where(mapping == Modality.TIME, int(Modality.TEXT), mapping)
         indices = [(mapping == i).nonzero().flatten() for i in range(3)]
         for i, rows in enumerate(indices):
             if rows.numel():
                 torch.testing.assert_close(local[i], padded[rows, : 2 + i], rtol=0, atol=0)
             else:
                 assert i not in local
-        actual = model(*packed.model_args)
-        torch.testing.assert_close(actual, model.pre_adapter(padded, *indices), rtol=0, atol=0)
+        expected = model(reference, coords, modalities, varlen, times)
+        torch.testing.assert_close(model(*packed.model_args), expected, rtol=0, atol=0)
         start += size
-
-
-@pytest.mark.parametrize("image", [True, False])
-def test_special_tokens_keep_dense_input(image: bool) -> None:
-    proxy = Magi2DataProxy(Magi2PreviewDataProxyConfig(time_channel_dim=0, add_time_token=not image))
-    data = ModelInput(
-        x_t=torch.randn(1, 2, 1, 1, 2),
-        audio_x_t=torch.randn(1, 1, 3),
-        audio_feat_len=[1],
-        txt_feat=torch.randn(1, 1, 4),
-        txt_feat_len=[1],
-        t=torch.tensor([0.5]),
-        ref_image_feat=torch.randn(1, 1, 2, 1, 1, 1) if image else None,
-        ref_image_feat_len=torch.tensor([[[1, 1]]]) if image else None,
-        ref_image_special_token_embedding=torch.randn(1, 1, 4) if image else None,
-    )
-    packed = proxy.process_input(data)
-    torch.testing.assert_close(packed.model_args[0], packed.token_sequence, rtol=0, atol=0)
