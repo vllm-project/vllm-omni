@@ -14,14 +14,19 @@
 # Also adapted from NextStep-1 (https://github.com/stepfun-ai/NextStep-1)
 
 import torch
+from diffusers.models.downsampling import Downsample2D
+from diffusers.models.upsampling import Upsample2D
 from einops import rearrange
 from torch import Tensor, nn
 
 
+# Not F.silu: it rounds differently, so decoded images would no longer be bit-identical, most visibly in bfloat16.
 def swish(x: Tensor) -> Tensor:
     return x * torch.sigmoid(x)
 
 
+# AttnBlock and ResnetBlock stay local: the Diffusers equivalents rename checkpoint keys (and reshape the attention
+# weights) and do not reproduce these outputs bit for bit.
 class AttnBlock(nn.Module):
     def __init__(self, in_channels: int):
         super().__init__()
@@ -82,29 +87,6 @@ class ResnetBlock(nn.Module):
         return x + h
 
 
-class Downsample(nn.Module):
-    def __init__(self, in_channels: int):
-        super().__init__()
-        self.conv = nn.Conv2d(in_channels, in_channels, kernel_size=3, stride=2, padding=0)
-
-    def forward(self, x: Tensor):
-        pad = (0, 1, 0, 1)
-        x = nn.functional.pad(x, pad, mode="constant", value=0)
-        x = self.conv(x)
-        return x
-
-
-class Upsample(nn.Module):
-    def __init__(self, in_channels: int):
-        super().__init__()
-        self.conv = nn.Conv2d(in_channels, in_channels, kernel_size=3, stride=1, padding=1)
-
-    def forward(self, x: Tensor):
-        x = nn.functional.interpolate(x, scale_factor=2.0, mode="nearest")
-        x = self.conv(x)
-        return x
-
-
 class Encoder(nn.Module):
     def __init__(
         self,
@@ -140,7 +122,7 @@ class Encoder(nn.Module):
             down.block = block
             down.attn = attn
             if i_level != self.num_resolutions - 1:
-                down.downsample = Downsample(block_in)
+                down.downsample = Downsample2D(block_in, use_conv=True, padding=0, name="op")
                 curr_res = curr_res // 2
             self.down.append(down)
 
@@ -217,7 +199,7 @@ class Decoder(nn.Module):
             up.block = block
             up.attn = attn
             if i_level != 0:
-                up.upsample = Upsample(block_in)
+                up.upsample = Upsample2D(block_in, use_conv=True)
                 curr_res = curr_res * 2
             self.up.insert(0, up)
 

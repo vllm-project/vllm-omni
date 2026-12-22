@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+#
 # Adapted from NextStep-1 (https://github.com/stepfun-ai/NextStep-1)
 
 import json
