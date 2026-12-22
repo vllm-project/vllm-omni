@@ -167,3 +167,17 @@ def test_xpu_selector_reads_deepsymm_ring_precision(monkeypatch):
     kwargs = ring_attn_utils.select_xpu_ring_attn_kwargs(key, None, _FakeSpGroup())
 
     assert kwargs["sycl_tla_precision"] == "fp8_pertensor"
+
+
+def test_klox_prequant_ring_returns_only_the_output(monkeypatch):
+    out, lse = torch.zeros(1, 4, 2, 8), torch.zeros(1, 2, 4)
+    monkeypatch.setattr(ring_attn, "_sage_v3_ring_prequant_enabled", lambda pure=False: True)
+    monkeypatch.setattr(ring_attn, "get_ring_pull_comm", lambda group: object())
+    monkeypatch.setattr(ring_attn, "_ring_sage_v3_prequant", lambda *args, **kwargs: (out, lse))
+    q, k, v = _local_qkv()
+
+    result = ring_attn.xpu_ring_attn_func(
+        q, k, v, softmax_scale=0.25, group=object(), attn_type=AttnType.KLOX_SAGE_V3_HYBRID
+    )
+
+    assert result is out

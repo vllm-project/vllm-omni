@@ -282,7 +282,7 @@ def xpu_ring_attn_func(
             window_size=window_size,
             softcap=softcap,
             alibi_slopes=alibi_slopes,
-        )
+        )[0]
 
     return ring_flash_attn_func(
         q,
