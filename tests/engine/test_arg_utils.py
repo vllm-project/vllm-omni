@@ -160,11 +160,13 @@ def test_topology_owned_model_fields_reach_omni_model_config(monkeypatch):
     OmniEngineArgs(
         stage_id=1,
         requires_full_payload_input=True,
+        supports_resumable_speech=True,
         scheduling_metadata_adapter="pipeline.Adapter",
         worker_cls="test_connector_worker.ConnectorWorker",
     ).create_model_config()
 
     assert captured["requires_full_payload_input"] is True
+    assert captured["supports_resumable_speech"] is True
     assert captured["scheduling_metadata_adapter"] == "pipeline.Adapter"
 
 
@@ -845,6 +847,8 @@ DIFFUSION_NON_PARALLEL_ENGINE_ARGS = [
     ("vae_use_slicing", True),
     ("vae_use_tiling", True),
     ("vae_stack_tiles", False),
+    ("vae_tile_auto_batch", True),
+    ("vae_tile_graph", True),
     ("vae_fast_path", "channels_last"),
     ("vae_encode_fast_path", "off"),
     ("enable_multithread_weight_load", False),
