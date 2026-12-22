@@ -11,23 +11,17 @@ sets defaults for the upstream CLI. Skip it for an existing compatible model.
 
 Launch the gateway with `python -m apps.vlive.backends.single_model.gateway` from the checkout
 root. Include both `apps/vlive/backends/single_model/` and [core/](../../core/) when deploying
-the gateway. The client and gateway use the same [PCM contract](../../core/audio.py),
+the gateway. The client and gateway use the same [PCM contract](../../core/audio/pcm.py),
 [text history](../../core/context.py) and [tool protocol](../../core/tool_protocol.py).
 
-| Component | Responsibility |
+| Directory | Responsibility |
 | --- | --- |
-| `gateway.py` | Gateway configuration, Realtime validation, upstream HTTP client and session composition |
-| `runtime.py`, `audio_input.py` | Connection, audio turn boundaries, cancellation and frame delivery |
-| `task_context.py`, `task_state.py` | Model contract, observations, task facts and review results |
-| `interruption.py` | Revocable execution state, turn ownership, task revisions and pending transcripts |
-| `agent_loop.py` | Decision scheduling, wait limits and conditions for acting on a proposal |
-| `dispatch.py`, `review.py` | Argument validation, receipt processing and post-action observation |
-| `omni_memory.py`, `resume.py` | Visual history and reconnects using the upstream context ledger and session attachment registry |
-| `adapters/base.py` | Adapter selection, isolated input snapshots, optional capabilities and result normalization |
-| `adapters/qwen.py`, `adapters/qwen_speech.py` | Qwen prompts, message formatting, transcription, tool parsing and read-only review |
-| `journal.py` | Private event traces and correlation of model requests with turns |
-| `desktop_tools.py` | Bridge to `DuplexToolRunner` and the upstream `ToolCallLedger` |
-| `verification.py` | Frame comparison and action evidence |
+| [gateway.py](gateway.py) | Realtime socket, model HTTP client and session creation |
+| [session/](session/) | Runtime, audio turns, interruptions, memory, resume and tracing |
+| [agent/](agent/) | Decision loop, dispatch, upstream tool runner and review |
+| [tasks/](tasks/) | Task state, plan revisions and evidence for each requirement |
+| [adapters/](adapters/) | Model protocol, adapter loading and Qwen requests |
+| [deploy/](deploy/) | Backend launch script |
 
 ## Task lifetime and authority
 
@@ -39,7 +33,8 @@ Transport acceptance says a receipt was consumed. Its device status and
 the later task verdict are separate facts.
 
 Only final speech can commit a new goal. An amendment retains the original
-words, earlier amendments and observed progress. Predictions from the prior
+words, earlier amendments and up to eight historical observations. Changes
+and resumes invalidate prior completion claims and proposed next steps. Predictions from the prior
 goal are dropped. An explicit correction may wait for an unfinished earlier
 transcription. A stop or manual takeover discards the task. No task state
 restores an old tool call or carries authority across reconnection.
@@ -49,6 +44,66 @@ question, request a newer frame (two waits per attempt) or propose completion.
 An initial completion proposal goes to a separate read-only call with the
 same model. A post-action review can supply completed and remaining
 milestones and a next step. These fields enter the next decision as data.
+For a posted text insertion, a changed screenshot goes directly to read-only
+review even when accessibility metadata is absent. The gateway blocks an
+repeat of the same insertion on the same target across intervening actions.
+When the target is unavailable, only the normalized call can be compared.
+
+With a stable Mac Accessibility observation, the model declares an edit mode
+(`insert`, `replace_selection`, or `replace_field`). The gateway checks it
+against the focused range and strips the mode before calling the original
+device tool. The Mac checks the selection again before dispatch. The next
+observation must agree on target, length and caret before content review.
+These range checks cannot establish textual equality. Window shortcuts Cmd+W and Cmd+Q can use a stable identified foreground window
+when there is no focused child. Show Desktop uses the system Fn+F11 shortcut,
+independent of directional Space navigation. Posting a shortcut does not confirm its effect.
+A missing editor focus can
+trigger one new decision in the original window before any keyboard dispatch.
+Partial input has unknown effects and cannot authorize a retry.
+
+The Mac tags captured frames with `vlive_after_action` from its local post
+barrier. Once present, a successful review requires a matching action ID.
+Legacy clients without this extension retain the frame-index check.
+A frame link does not acknowledge delivery of a final verdict to the client.
+
+With task memory enabled, continuous speech is split at 30-second boundaries.
+The gateway transcribes up to four windows in order and classifies the joined
+words once. A silence-only tail is excluded. Missing segments, unsupported
+whole-turn classification or excess duration prevent task authorization.
+
+## Multi-step tasks
+
+The speech classifier can mark an action as `multi_step`. A decision can also
+ask for a plan before dispatch. After the turn commits, the same model gets
+a read-only planning request containing only the goal, ordered amendments
+and previous plan. It has ten seconds to return ordered results (up to 16)
+and constraints (up to 8). A result must cite user wording. The gateway
+checks the quote against the input, but cannot prove the interpretation.
+Only explicit replacement indices change earlier results. Constraints are
+retained. A conflicting change needs clarification or a new task.
+New speech invalidates outstanding planning work.
+
+The model chooses one action at a time from the latest observation. If the
+review proposes success, a separate call checks every planned result and
+constraint against the final view. It receives no action history, review
+claims or tools. Missing, duplicate or ambiguous evidence prevents success.
+An available control alone is insufficient. Positive evidence of outstanding
+work can return to the decision loop within the same action budget.
+Final-state checks cannot establish every prior event or prove a prohibition
+was respected throughout the session. Classification and interpretation
+remain model decisions. A simple request can still be misclassified.
+
+## Review and execution limits
+
+The Qwen backend must support Chat Completions JSON Schema output for
+post-action review and the final text audit. Schema constraints specify
+the response shape. The bundled Qwen adapter accepts `met` only with specific evidence, a nonempty
+`completed` list and an explicit empty `remaining` list. For an unplanned task, after a `type_text`
+step, a proposed success triggers one more read-only call to the same model
+using the goal, amendments, audio and latest observation. It omits the actor's
+claim, prior reviews and tool history. Both calls share the six-second review
+timeout. Missing evidence or disagreement pauses the task. This can add latency
+and reject valid off-screen edits. Both calls can still make the same mistake.
 Only a new, validated function call can authorize another dispatch.
 A device timeout with unknown side effects never authorizes automatic retry.
 
@@ -88,17 +143,11 @@ Backend host, terminal one. Skip if serving an existing model.
 MODEL=/path/to/checkpoint VLIVE_MODEL_PORT=18601 bash apps/vlive/backends/single_model/deploy/backend.sh
 ```
 
-Backend host, terminal two. The gateway defaults to Silero. Use the served
-name from the backend. For a fresh installation, put the pinned ONNX file
-in the local Hugging Face cache once on the gateway host.
+Backend host, terminal two. The current Mac client supplies Silero boundaries.
+Use the same served model name as the backend.
 
 ```bash
-python - <<'PYTHON'
-from huggingface_hub import hf_hub_download
-from vllm_omni.engine.duplex.vad import SILERO_VAD_FILENAME, SILERO_VAD_REPO_ID, SILERO_VAD_REVISION
-hf_hub_download(SILERO_VAD_REPO_ID, SILERO_VAD_FILENAME, revision=SILERO_VAD_REVISION)
-PYTHON
-python -m apps.vlive.backends.single_model.gateway --upstream http://127.0.0.1:18601 --model vlive-solo --port 18602
+python -m apps.vlive.backends.single_model.gateway --vad client --upstream http://127.0.0.1:18601 --model vlive-solo --port 18602
 ```
 
 Mac, after building the app and privately forwarding the gateway port.
@@ -123,29 +172,32 @@ alone cannot prove model compatibility.
 
 ### Streaming voice detection
 
-The [audio scheduler](audio_input.py) uses vLLM-Omni's
-[SileroStreamingVAD](../../../../vllm_omni/engine/duplex/vad.py). The
-[session](runtime.py) accepts continuous 20 ms PCM packets and sends
-speculative audio prefixes to the model while one CPU worker scores the
-same stream in order. The detector retains incomplete 32 ms frames. A
-preview cannot dispatch a tool or consume a receipt. Silero confirms
-onsets, guides interruption and ends a turn after at least 320 ms of
-silence. The gateway can start a cancellable prediction after 100 ms of
-quiet. Clearing input or skipping packets discards partial frames. The
-gateway rejects a detector backlog above two seconds to avoid stale work.
+The Mac runs [SileroStreamingVAD](../../../../vllm_omni/engine/duplex/vad.py)
+on CPU. The model scores 32 ms windows of continuous 16 kHz mono PCM.
+Confirmed onset (96 ms minimum) invalidates an older grant locally, even
+while a WebSocket write is pending. A manual takeover suppresses the
+remainder of the interrupted utterance. The level meter has no authority.
 
-The Mac retains its independent energy-based veto. Replies carry the
-corresponding local packet number so a stale decision cannot acquire a
-new grant. This gateway still uses repeated Chat Completions prefixes.
-The native Duplex service has its own turn policy.
+The client requests `vlive_vad: "client_silero_v1"` in session.update
+and requires the same capability in the reply, including on reconnect.
+Each append carries a `vlive_vad` string with one character per 20 ms packet.
+Outside a turn, `.` is silence and `s` starts speech. Inside a turn,
+`v` is voiced, `q` is a pause and `e` ends the turn. The final packet
+number in event_id anchors the batch. The last voiced packet binds a
+response to the local grant. Missing or inconsistent markers reject
+the batch. A clear, gap or new attachment resets boundary tracking.
 
-The shared ONNX backend verifies the upstream checksum. For offline
-deployment set `--vad-model-path` or `VLIVE_VAD_MODEL_PATH` to that file.
-With no explicit path the upstream provider can also use the optional
-`silero-vad` package. Startup fails if Silero is unavailable. Explicitly
-select `--vad energy` or `VLIVE_VAD=energy` for the legacy energy detector.
-Check `session.capabilities.vlive_vad` in the handshake. The gateway owner
-selects the detector. The socket's `turn_detection` setting stays null.
+The gateway retains up to 240 ms of pre-roll and can speculate after
+100 ms of quiet. For desktop control a new client onset invalidates the previous frame even
+after a completed response. The Mac requests a still and fresh AX snapshot
+when the display stream is idle and a fresh observation is required.
+Only a confirmed endpoint (at least 320 ms of silence)
+commits the turn.
+
+Use `--vad client` to require client boundaries and avoid loading server
+weights. For older clients the default `--vad silero` uses the server
+model (optionally set `VLIVE_VAD_MODEL_PATH`) and `--vad energy` uses the
+legacy detector. A negotiated client stream always bypasses both.
 
 ### Memory and reconnects
 
@@ -176,7 +228,7 @@ tool runtime on each connection. It does not restore Chat Completions KV.
 
 ### Add a model or device capability
 
-Implement [ModelAdapter](task_context.py) in an installed Python package.
+Implement [ModelAdapter](adapters/protocol.py) in an installed Python package.
 Select it with `--adapter package.module:Adapter` or `VLIVE_ADAPTER` at startup.
 The gateway loads only the selected implementation. [QwenAdapter](adapters/qwen.py)
 is the default. Its explicit path is
@@ -222,7 +274,7 @@ Two async extensions are optional. With an eligible adjacent utterance,
 fragment. Otherwise the session calls `transcribe(pcm, classify)`.
 `check_visible(request)` can examine a zero-action completion proposal.
 Without this check the proposal stays unverified. Both review methods
-receive an empty tool list and return a [Review](task_state.py).
+receive an empty tool list and return a [Review](tasks/state.py).
 
 ### Speech, target identity and completion
 
@@ -234,7 +286,7 @@ characters of an unexecuted adjacent utterance. Speech must restart within
 speech. A manual takeover or a packet gap clears this context. An old
 transcription never delays a stop.
 
-[DesktopState](../../core/desktop_state.py) assigns each observed target a
+[DesktopState](../../core/desktop/state.py) assigns each observed target a
 frame-local ID such as `v12:3`. The device may supply its accessibility
 tree path. Identical targets are collapsed. Same-name controls at different
 positions retain distinct IDs. The gateway resolves `click_control` and
@@ -263,17 +315,25 @@ the runner and WebSocket tests in
 ### Private model and device traces
 
 Set `VLIVE_TRACE_DIR` on the gateway to a private directory before startup
-to enable full recording. Unset it to disable recording. Use a dedicated
+to record timing metrics only. Unset it to disable recording. Metrics keep
+event names, session and span identifiers, packet counters, stages, status codes
+and timing, numeric video frame IDs, audio/image part counts, known tool names and response IDs, excluding model bodies, transcripts, UI content and tool arguments.
+Join model_request.span to tool_proposed.decision_span for timing analysis.
+Set `VLIVE_TRACE_MODE=full` **in addition** to the directory only for a
+consented diagnostic run. This is a change from directory-only full tracing.
+Neither mode automatically deletes files. Use a dedicated
 owner-only directory (0700) outside the checkout. Each connection creates
 a separate 0600 JSONL file named with its timestamp, session ID and random
 suffix. A reconnect keeps the session ID and changes the attachment generation.
 The client event `open.session` identifies the corresponding gateway files.
 
-The files contain actual model inputs, including speech, screenshots,
+Full traces contain actual model inputs, including speech, screenshots,
 history, control labels, tools and prompts. They also contain model replies
 and device arguments, which may include sensitive text. Keep them private
 and remove them when diagnosis is complete. There is no automatic expiry.
 HTTP headers and session resume credentials are excluded.
+
+For full traces only:
 
 1. Match `model_request` and `model_response` on `request_id`. Their `body`
    strings preserve the complete HTTP payloads. Parse JSON bodies once more

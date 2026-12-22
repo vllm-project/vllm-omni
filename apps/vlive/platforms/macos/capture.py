@@ -17,7 +17,7 @@ import ScreenCaptureKit
 import sounddevice
 
 from apps.vlive.client.failures import CaptureError
-from apps.vlive.core.audio import PACKET_BYTES, SAMPLE_RATE, SAMPLES
+from apps.vlive.core.audio.pcm import PACKET_BYTES, SAMPLE_RATE, SAMPLES
 
 
 async def completion(start):
@@ -203,6 +203,18 @@ class Screen:
             self.stream.removeStreamOutput_type_error_(self.output, ScreenCaptureKit.SCStreamOutputTypeScreen, None)
             self.output.latest = None
 
+    async def capture_still(self):
+        # Timestamp the request, never the callback. A grant revoked during
+        # capture must invalidate this sample even if the callback arrives later.
+        stamp = time.monotonic_ns()
+        image = await completion(
+            lambda done: ScreenCaptureKit.SCScreenshotManager.captureImageWithFilter_configuration_completionHandler_(
+                self.filter, self.config, done
+            )
+        )
+        self.check_display()
+        return stamp, await asyncio.to_thread(encode, image, 96000)
+
     async def sample(self, gateway):
         out = self.output
         while True:
@@ -215,10 +227,13 @@ class Screen:
                 pair, out.latest = out.latest, None
             if pair is not None:
                 break
-        if self.display != Quartz.CGMainDisplayID() or self.bounds != Quartz.CGDisplayBounds(self.display):
-            raise CaptureError("Display changed")
+        self.check_display()
         stamp, pixels = pair
         return stamp, await asyncio.to_thread(encode_pixels, self.context, pixels, 96000 if gateway else 750000)
+
+    def check_display(self):
+        if self.display != Quartz.CGMainDisplayID() or self.bounds != Quartz.CGDisplayBounds(self.display):
+            raise CaptureError("Display changed")
 
 
 @asynccontextmanager

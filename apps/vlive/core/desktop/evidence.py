@@ -7,7 +7,28 @@ import io
 from dataclasses import dataclass
 from enum import Enum
 
-from PIL import Image, ImageChops, ImageFilter
+from PIL import Image, ImageChops, ImageFilter, ImageStat
+
+
+def _region(image, point, radius):
+    x, y = point
+    u, v = image.width * x // 1000, image.height * y // 1000
+    return max(0, u - radius), max(0, v - radius), min(image.width, u + radius + 1), min(image.height, v + radius + 1)
+
+
+def stable(before, after, points):
+    """Before dispatch, reject movement near any normalized target."""
+    if not points or before == after:
+        return True
+    with Image.open(io.BytesIO(before)) as a, Image.open(io.BytesIO(after)) as b:
+        if a.size != b.size:
+            return False
+        for point in points:
+            box = _region(a, point, 22)
+            diff = ImageChops.difference(a.crop(box).convert("L"), b.crop(box).convert("L"))
+            if ImageStat.Stat(diff).mean[0] > 8:
+                return False
+    return True
 
 
 class Effect(str, Enum):
@@ -21,7 +42,7 @@ class Effect(str, Enum):
 
 
 @dataclass(frozen=True)
-class Action:
+class ActionEvidence:
     response: str
     frame: str
     jpeg: str
@@ -43,9 +64,7 @@ class Action:
         if count < 24:
             return Effect.UNCHANGED
         if self.point is not None:
-            x, y = self.point
-            x, y = x * mask.width // 1000, y * mask.height // 1000
-            local = mask.crop((x - 24, y - 24, x + 25, y + 25))
+            local = mask.crop(_region(mask, self.point, 24))
             if local.histogram()[255] < 12:
                 return Effect.UNRELATED
         return Effect.CHANGED

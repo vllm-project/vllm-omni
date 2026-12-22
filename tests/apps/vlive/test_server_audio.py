@@ -4,8 +4,8 @@
 
 import pytest
 
-from apps.vlive.backends.single_model.audio_input import PREFIX_QUIET, Utterance
-from apps.vlive.core.audio import END_QUIET, MIN_VOICE, PACKET_BYTES, SAMPLES
+from apps.vlive.backends.single_model.session.audio_input import PREFIX_QUIET, Utterance
+from apps.vlive.core.audio.pcm import END_QUIET, MIN_VOICE, PACKET_BYTES, SAMPLES
 
 pytestmark = [pytest.mark.cpu, pytest.mark.core_model]
 
@@ -27,7 +27,7 @@ def test_turn_timing():
 
 
 def test_silero_endpoint_is_not_a_second_silence_window():
-    from apps.vlive.backends.single_model.audio_input import Activity
+    from apps.vlive.core.audio.speech import Activity
 
     turn = Utterance()
     packet = bytes(PACKET_BYTES)
@@ -41,7 +41,7 @@ def test_silero_endpoint_is_not_a_second_silence_window():
 
 
 def test_omni_silero_packet_grid_and_reset():
-    from apps.vlive.backends.single_model.audio_input import SileroInput
+    from apps.vlive.backends.single_model.session.audio_input import SileroInput
 
     vad = pytest.importorskip("vllm_omni.engine.duplex.vad")
 
@@ -65,3 +65,16 @@ def test_omni_silero_packet_grid_and_reset():
     single.reset()
     assert single.detector.scratch_bytes == 0 and not single.detector.speech_active
     assert not single.score(silence, 33)[0].grant_packet
+
+
+@pytest.mark.parametrize("bad", [None, "s", "svx", "svs", "vqe", "s..", "see", ["s", "q", "e"]])
+def test_vad_batch_rejected_atomically(bad):
+    from apps.vlive.core.audio.speech import ClientTurns
+
+    stream = ClientTurns()
+    with pytest.raises(ValueError):
+        stream.decode(bad, 0, 3)
+    assert not stream.speaking
+    assert stream.decode("..s", 0, 3)[-1].started
+    events = stream.decode("vvqes", 3, 5)
+    assert events[3].stopped and events[4].started

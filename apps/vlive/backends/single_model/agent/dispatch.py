@@ -2,19 +2,22 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Validate, bind, submit and settle exactly one desktop action."""
 
+import asyncio
 import logging
 import uuid
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
-from apps.vlive.core.tool_protocol import AwaitFrame, AwaitReceipt, Dispatch, check_call, decode_receipt
+from apps.vlive.core.desktop.actions import window_shortcut
+from apps.vlive.core.desktop.contract import ActionContract
+from apps.vlive.core.desktop.effects import Step, effect_key
+from apps.vlive.core.desktop.evidence import ActionEvidence
+from apps.vlive.core.tool_protocol import AwaitFrame, AwaitReceipt, Dispatch, check_call, decode_receipt, parse_object
 
 from .review import observe
-from .task_context import Step
-from .verification import Action
 
 if TYPE_CHECKING:
-    from .runtime import AgentSession
+    from ..session.runtime import AgentSession
 
 
 logger = logging.getLogger(__name__)
@@ -22,6 +25,8 @@ logger = logging.getLogger(__name__)
 
 def validation_reason(exc: Exception) -> str:
     return {
+        "redundant selection": "empty_or_already_selected",
+        "edit mode mismatch": "edit_mode_mismatch",
         "invalid call": "invalid_or_undeclared_tool",
         "unknown or ambiguous control": "unknown_or_ambiguous_control",
         "stale control": "stale_control",
@@ -33,14 +38,49 @@ def validation_reason(exc: Exception) -> str:
     }.get(str(exc), "invalid_payload")
 
 
+async def wait_for_focus(s: "AgentSession", frame: str, window: str) -> None:
+    """No call was sent. Regenerate once, never replay a stale keyboard action."""
+    attempt = s.execution
+    try:
+        async with asyncio.timeout(s.FRAME_TIMEOUT):
+            while s.execution is attempt and s.job is asyncio.current_task():
+                if s.ui and s.ui.window_token != window:
+                    break
+                if s.ui and s.ui.focus_known and s.image and s.image[0] != frame:
+                    s.start()
+                    return
+                s.frame_ready.clear()
+                await s.frame_ready.wait()
+    except TimeoutError:
+        pass
+    if s.execution is attempt and s.job is asyncio.current_task():
+        await s.blocked(frame, " Could not confirm keyboard focus in the original window.", "unknown_focus")
+
+
 async def submit(s: "AgentSession", call: dict, frame: str) -> None:
     rid = uuid.uuid4().hex
     s.job = None
     try:
         if s.source_ui:
             call = s.source_ui.bind(call, s.declarations, s.ui)
+        if s.source_ui and call["function"]["name"] in ("key", "type_text") and s.source_ui.focus_known is False:
+            fn = call["function"]
+            window_bound = (
+                fn["name"] == "key"
+                and s.source_ui.window_token
+                and window_shortcut(parse_object(fn["arguments"]).get("key"))
+            )
+            if not window_bound:
+                if not s.execution.focus_waited and s.source_ui.window_token:
+                    s.execution.focus_waited = True
+                    s.job = s.schedule(wait_for_focus(s, frame, s.source_ui.window_token))
+                else:
+                    await s.blocked(frame, " Keyboard focus is still unknown.", "unknown_focus")
+                return
+        call, contract = ActionContract.bind(call, s.source_ui)
         pending = check_call(call, s.declarations)
         fn = call["function"]
+        identity = effect_key(fn, s.source_ui)
     except (KeyError, TypeError, ValueError, RecursionError) as exc:
         reason = validation_reason(exc)
         if s.journal:
@@ -67,7 +107,8 @@ async def submit(s: "AgentSession", call: dict, frame: str) -> None:
             }
         )
         return
-    if s.tasks.effects.blocks(s.tasks.active(s.last_voice), fn):
+    task = s.tasks.active(s.last_voice)
+    if task and s.tasks.effects.blocks(task.origin, identity):
         await s.blocked(
             frame, "The last action may have taken effect. Check before starting another task.", "uncertain_replay"
         )
@@ -75,8 +116,14 @@ async def submit(s: "AgentSession", call: dict, frame: str) -> None:
     if s.execution.action and s.execution.action.frame == frame:
         await s.finish("repeated", "Blocked a stale request based on the previous frame. Waiting for a new frame.")
         return
+    if pending.name == "type_text" and any(
+        step.matches(fn, identity) and step.receipt.phase in (Dispatch.POSTED, Dispatch.UNKNOWN)
+        for step in s.execution.history
+    ):
+        await s.finish("repeated", "Text was already sent to this target. Check the field before repeating.")
+        return
     if s.execution.history:
-        same = s.execution.history[-1].matches(fn)
+        same = s.execution.history[-1].matches(fn, identity)
         if same and s.replanning:
             await s.finish("rejected", "Paused because the rejected request was not corrected.")
             return
@@ -86,14 +133,16 @@ async def submit(s: "AgentSession", call: dict, frame: str) -> None:
             same
             and not moved
             and (
-                s.execution.history[-1].observed
-                or (len(s.execution.history) >= 2 and s.execution.history[-2].matches(fn))
+                pending.name == "type_text"
+                or s.execution.history[-1].observed
+                or (len(s.execution.history) >= 2 and s.execution.history[-2].matches(fn, identity))
             )
         ):
             await s.finish("repeated", "Paused repeated actions on the same target. Check the result.")
             return
     source = s.source or s.image
-    s.execution.action = Action(
+    s.execution.contract = contract
+    s.execution.action = ActionEvidence(
         rid, frame, source[1] if source and source[0] == frame else "", pending.name, pending.point
     )
     if s.memory:
@@ -113,6 +162,7 @@ async def submit(s: "AgentSession", call: dict, frame: str) -> None:
         s.direct_ids.add(pending.call_id)
     s.execution.exchange = pending
     s.execution.call = call
+    s.execution.identity = identity
     item = dict(
         type="function_call",
         status="completed",
@@ -189,11 +239,23 @@ async def receive_result(s: "AgentSession", event: dict) -> None:
             s.execution.steps += 1
             if s.memory:
                 s.memory.record(s.last_voice, state=receipt.evidence or receipt.phase.value)
-            s.execution.history.append(Step(s.execution.call, receipt, output))
+            s.execution.history.append(Step(s.execution.call, receipt, output, s.execution.identity))
             uncertain_launch = pending.name == "open_app" and receipt.phase is Dispatch.UNKNOWN
             if not receipt.accepted and not uncertain_launch:
                 if not receipt.can_replan or s.execution.replan_after is not None:
-                    await s.finish("rejected", "Paused because the device did not confirm the action.")
+                    message = (
+                        {
+                            "selection_changed": "The selection changed before input. No edit was sent.",
+                            "unknown_focus": "Keyboard focus could not be established. No input was sent.",
+                            "secure_input": "Secure input is active. Complete this step manually.",
+                            "permission_denied": "The device denied permission. No action was sent.",
+                        }.get(receipt.detail)
+                        if receipt.phase is Dispatch.NOT_STARTED
+                        else None
+                    )
+                    if receipt.detail == "partial_input":
+                        message = "Typing stopped mid-edit. Check the field before proceeding. No retry attempted."
+                    await s.finish("rejected", message or "Paused because the device did not confirm the action.")
                     return
                 s.execution.replan_after = s.execution.action.response
 

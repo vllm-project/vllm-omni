@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import binascii
 import hashlib
+import logging
 import threading
 from collections.abc import Callable, Generator, Sequence
 from dataclasses import dataclass
@@ -34,9 +35,8 @@ from typing import Protocol, TypeVar, cast
 
 import numpy as np
 import pybase64 as base64
-from vllm.logger import init_logger
 
-logger = init_logger(__name__)
+logger = logging.getLogger(__name__)
 
 SILERO_VAD_REPO_ID = "istupakov/silero-vad-onnx"
 SILERO_VAD_REVISION = "8b14476858ef240c50b3884bb38cc67290c1cc70"

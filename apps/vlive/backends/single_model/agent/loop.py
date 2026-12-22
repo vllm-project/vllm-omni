@@ -8,15 +8,15 @@ import uuid
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
+from ..adapters.base import ModelError
+from ..adapters.protocol import Decision, ModelInput
+from ..session.audio_input import PREFIX_QUIET
+from ..session.journal import model_scope
+from ..tasks.state import task_for_turn
 from . import dispatch
-from .adapters.base import ModelError
-from .audio_input import PREFIX_QUIET
-from .journal import model_scope
-from .task_context import Decision, ModelInput
-from .task_state import task_for_turn
 
 if TYPE_CHECKING:
-    from .runtime import AgentSession
+    from ..session.runtime import AgentSession
 
 
 @dataclass(frozen=True)
@@ -81,7 +81,7 @@ async def generate(s: "AgentSession", request: ModelInput, frame: str, recogniti
             if s.job is not asyncio.current_task():
                 return
             s.execution.intent = intent
-            task = task_for_turn(s.tasks.current, s.last_voice, text, intent)
+            task = task_for_turn(s.tasks.current, s.last_voice, text, intent, event.get("needs_plan", False))
             request = replace(request, current_text=text, intent=intent, task=task)
         if non_request:
             decision = Decision()
@@ -91,6 +91,8 @@ async def generate(s: "AgentSession", request: ModelInput, frame: str, recogniti
             decision = Decision(
                 blocked="clarify", text="Too many revisions. Please restate the full goal and constraints."
             )
+        elif request.task and request.task.needs_revision:
+            decision = Decision(control="plan")
         elif request.intent in ("stop", "pause", "context", "recall") or (
             request.intent == "backchannel" and not recovering
         ):
@@ -250,6 +252,13 @@ async def publish(s: "AgentSession") -> None:
             await s.blocked(frame, "Please specify the action you want.", "clarify")
             return
 
+    if decision.control == "plan":
+        task = s.tasks.active(s.last_voice)
+        if not operation or not task or attempt.steps or (task.plan and not task.needs_revision) or s.exhausted:
+            await s.blocked(frame, " Please clarify the required outcomes.", "clarify")
+            return
+        s.job = s.schedule(plan_task(s, task, frame))
+        return
     if decision.call is not None:
         if s.action_limit:
             if attempt.action:
@@ -319,6 +328,27 @@ async def publish(s: "AgentSession") -> None:
     )
     s.reset()
     await s.emit_text(uuid.uuid4().hex, frame, text or "What action should I take?")
+
+
+async def plan_task(s: "AgentSession", task, frame: str) -> None:
+    """Plan only after the final utterance commits. A newer turn revokes the result."""
+    job, epoch = asyncio.current_task(), s.tasks.epoch
+    try:
+        with model_scope("plan", s.last_voice, epoch=epoch):
+            async with asyncio.timeout(10):
+                plan = await s.model.plan(task)
+    except (TimeoutError, ModelError):
+        if s.job is job:
+            await s.blocked(frame, " Could not identify the required results. Please clarify.", "clarify")
+        return
+    if s.job is not job or s.tasks.epoch != epoch:
+        return
+    if task != s.tasks.active(s.last_voice):
+        await s.blocked(frame, " Task feedback changed during planning. Please confirm.", "clarify")
+        return
+    s.tasks.current = replace(task, plan=plan)
+    s.trace_task("planned")
+    s.start()
 
 
 async def wait_for_change(s: "AgentSession", after: str) -> None:

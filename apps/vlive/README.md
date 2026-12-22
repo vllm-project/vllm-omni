@@ -26,9 +26,18 @@ From the repository root on an Apple Silicon Mac, build a separate candidate.
 ```bash
 uv venv --python 3.12 .local_private/vlive/venv
 uv pip install --python .local_private/vlive/venv/bin/python --only-binary :all: -r apps/vlive/requirements-mac.txt
+# Point to the checksum-pinned Silero ONNX artifact (see below).
+export VLIVE_VAD_MODEL_PATH=/path/to/silero_vad.onnx
 bash apps/vlive/run.sh --pin-signing
 bash apps/vlive/run.sh --candidate
 ```
+
+The build checks the [pinned Silero artifact](../../vllm_omni/engine/duplex/vad.py)
+and packages it with CPU ONNX Runtime. The default local path is
+`.local_private/vlive/models/silero_vad.onnx`. To fetch the pinned revision
+with Hugging Face Hub installed, use
+`hf download istupakov/silero-vad-onnx silero_vad.onnx --revision 8b14476858ef240c50b3884bb38cc67290c1cc70 --local-dir .local_private/vlive/models`.
+Run the built executable with `--check-vad` to verify offline initialization.
 
 This creates a signed bundle in a new private directory. It never replaces
 the installed application. The default launcher opens the installed bundle,
@@ -86,13 +95,13 @@ While draining queued PCM, the client can batch up to one 400 ms unit of
 already captured audio and skips video. A two-second backlog triggers
 recovery with a fresh connection and an empty input queue.
 
-The [gateway](backends/single_model/gateway.py) composes a [session](backends/single_model/runtime.py) with a
+The [gateway](backends/single_model/gateway.py) composes a [session](backends/single_model/session/runtime.py) with a
 [model adapter](backends/single_model/adapters/base.py) selected at startup.
 The [default Qwen implementation](backends/single_model/adapters/qwen.py) owns its
 prompts and response parsing. The session owns prefix inference,
 cancellation and action lifetimes. [Tool protocol](core/tool_protocol.py)
 checks the original argument string against the Mac's declarations before
-JSON normalization. [DesktopTools](backends/single_model/desktop_tools.py) adapts completed
+JSON normalization. [DesktopTools](backends/single_model/agent/tools.py) adapts completed
 calls to the upstream runner and returns the matching device receipt. The
 adapter has no access to session state. Run the gateway as a module from
 the repository root so both `apps.vlive.backends.single_model` and `apps.vlive.core` resolve.
@@ -102,15 +111,16 @@ On receipt, the session records the largest frame index already received.
 Only a newer image resumes inference. Stale images do not drop PCM in the
 same append. The Mac discards queued pre-action images at dispatch.
 
-[Verification](backends/single_model/verification.py) compares the actual inference frame
+[Edit contracts](core/desktop/contract.py) bind text edits to the observed selection.
+[Verification](core/desktop/evidence.py) compares the actual inference frame
 with subsequent frames in memory. For pointer clicks it also checks the
 target neighborhood. After a receipt the session allows 2.5 seconds for
 a fresh image, then up to 1.1 seconds for delayed change. With Accessibility
 permission, the Mac can attach a bounded sample of foreground controls,
 geometry, focus role, character count and selection length. Sampling runs
 off the audio path. The client discards stale samples on takeover or focus
-changes. The model can select a control or a scaled position, which resolves
-to a declared click on the original frame. Missing metadata falls back to
+changes. Legacy control and slider selectors resolve to coordinate clicks.
+The [shared element tools](#element-tools) use device-local handles. Missing metadata falls back to
 visual input. Some applications expose little useful information.
 
 Structured observations permit a read-only review before another action.
@@ -137,21 +147,20 @@ bash apps/vlive/backends/single_model/deploy/backend.sh /path/to/Qwen3-Omni-30B-
 Terminal 2. Run the vLive gateway from the repository root.
 
 ```bash
-python -m apps.vlive.backends.single_model.gateway
+python -m apps.vlive.backends.single_model.gateway --vad client
 ```
 
 Forward the private gateway at 127.0.0.1:18602 to the Mac. Set
 `VLIVE_SOLO_PORT` to that local port when launching the new application.
 
-The single-model gateway uses [streaming Silero](backends/single_model/README.md#streaming-voice-detection)
-by default. Prepare the pinned weights on the gateway host before startup.
-The [gateway scheduler](backends/single_model/audio_input.py) receives continuous
+The Mac runs [streaming Silero](backends/single_model/README.md#streaming-voice-detection)
+locally. Use a gateway that accepts client speech markers.
+The [gateway scheduler](backends/single_model/session/audio_input.py) receives continuous
 16 kHz PCM and display previews at most every 400 ms. During speech it can
 run cancellable prefix inference alongside voice detection. After 100 ms of
 quiet it can start an early decision. Only a confirmed endpoint after at
 least 320 ms of silence permits release for client validation. The Mac
-keeps a separate [energy check](core/audio.py) to revoke local authority
-immediately. Continuous speech uses a rolling
+revokes old actions locally on a confirmed speech onset. Continuous speech uses a rolling
 30-second audio window. Earlier audio leaves the inference context.
 Crossing that boundary does not dispatch actions or disconnect. Optional
 transcription splits long input into separate records. A task can use
@@ -207,10 +216,13 @@ Relaunch with `apps/vlive/run.sh --agent` to reconnect the pipe. No microphone o
 | --- | --- |
 | GPU deployment, native audio/video, KV and scheduling | Upstream [Duplex](../../docs/design/fullduplex.md) |
 | Model launch scripts | [Gateway backend](backends/single_model/deploy/) |
-| Audio packets, bounded text history and tool receipts | [Audio](core/audio.py), [context](core/context.py) and [protocol](core/tool_protocol.py) |
-| Shared live tool vocabulary and model settings | [Tool declarations](core/actions.py) |
+| Audio packets, bounded text history and tool receipts | [Audio](core/audio/pcm.py), [context](core/context.py) and [protocol](core/tool_protocol.py) |
+| Audio turn markers and Silero | [Speech](core/audio/speech.py) |
+| Desktop observation, edit checks and effect identity | [State](core/desktop/state.py), [contract](core/desktop/contract.py), [effects](core/desktop/effects.py) |
+| Local dispatch authority and frame lifetime | [Client control](client/control.py) |
+| Shared live tool vocabulary and model settings | [Tool declarations](core/desktop/actions.py) |
 | Capture, user takeover, application focus and OS events | [macOS adapter](platforms/macos/) |
-| Bounded video pacing and action freshness | [Shared host logic](core/) |
+| Bounded video pacing and action freshness | [Frame gate and pacer](client/control.py) |
 
 A foreground change retires the old input target. The client discards its
 unsent image and invalidates earlier proposals. The same display stream and
@@ -232,6 +244,40 @@ the main display, starting at the top left.
 | `scroll` | Signed line count, positive down |
 | `swipe` | Content direction, left, right, up or down |
 
+### Element tools
+
+In control mode the Mac samples the focused window on both routes.
+It walks up to 512 nodes with an 80 ms soft budget, visiting at most
+128 children per node. The sample can omit controls. It includes up to
+three pages of 32 labeled elements, with tree paths, group roles, positions
+and available operations. Labels are untrusted application data and may
+contain private information. AX handles stay local. The sampler skips
+secure text controls and does not request editor values. This does not
+redact screen pixels.
+
+The gateway receives the bounded sample and shows page zero by default.
+If more pages exist, the adapter can answer one `inspect_ui(page)` request
+per decision from the same observation.
+Inspection never posts input.
+A control ID such as `v12:3` belongs to one frame and expires on takeover,
+a target change, eviction or dispatch.
+
+| Tool | Capability required on the element |
+| --- | --- |
+| `activate_element` | AXPress |
+| `focus_element` | Writable AXFocused on an editor |
+| `select_element` | Writable AXSelected |
+| `expand_element` | Writable AXExpanded |
+| `scroll_to_element` | AXScrollToVisible |
+
+Each operation takes a single `control_id`. The client compares the source
+and latest observations, then checks the live path, handle, window and
+capability again. An AX error never triggers an automatic coordinate click.
+A posted action still needs a subsequent observation to verify its effect.
+Use the existing pointer and keyboard tools for custom surfaces.
+
+### Application and input checks
+
 Application lookup uses running applications, installed bundle IDs and
 case-insensitive names under Applications and System Utilities. A desktop change
 requires an adjacent Space and enabled system shortcuts. macOS permissions
@@ -241,8 +287,8 @@ A live click or drag checks the target region against the latest frame.
 An unrelated clock or panel animation can change during generation.
 Keys require verified focus. Untargeted scrolling uses the window center
 or the display center when the gateway has no focused window. Manual input requires
-a new non-silent audio unit before the model can act again. This energy
-check cannot determine who spoke. Click Stop for a persistent stop.
+a new confirmed speech onset before the model can act again. Silero
+cannot determine who spoke. Click Stop for a persistent stop.
 
 ## Extending the client
 
@@ -256,7 +302,7 @@ check cannot determine who spoke. Click Stop for a persistent stop.
   The Mac uses DuplexToolRunner for result delivery, settlement and batched
   continuation only. Never pass output items to its automatic handlers.
   Desktop execution requires a completed response and a valid observation.
-- Extend [actions](core/actions.py) and the device implementation together.
+- Extend [actions](core/desktop/actions.py) and the device implementation together.
   Use [tool_protocol](core/tool_protocol.py) to validate the same arguments
   at each boundary. Keep model choices out of device code.
 - [Records](client/records.py) delegates bounded history to the same [TaskContext](core/context.py)
@@ -284,6 +330,25 @@ check cannot determine who spoke. Click Stop for a persistent stop.
   shared display and one reversible control action with observed feedback
   have all been checked. Record failures and report each blocker immediately.
 
+## Local controls
+
+In control mode, ordinary mouse movement also revokes the current grant.
+This is temporary. New speech can grant authority again. Use Stop to end
+the session. With global monitoring available, two separate Escape presses
+within one second in another app also stop the session. These events are
+observed, not swallowed. The foreground app can receive both keys.
+
+Keyboard input requires the same focused Accessibility element as the
+captured frame. An unavailable focus can block input. Selected Command
+shortcuts and recognized Send, Pay and Delete controls stop automation
+for manual completion. This limited label and shortcut check cannot infer
+the meaning of arbitrary coordinates, custom controls, or plain Return.
+It is not a general approval system. Use read-only mode for sensitive work.
+
+Gateway traces now default to metrics when a directory is configured.
+See [trace settings](backends/single_model/README.md#private-model-and-device-traces).
+This does not disable Mac transcript logging or the upstream service's own logs.
+
 ## Input and actions
 
 - A persistent ScreenCaptureKit SCStream requests up to 15 Hz with the long
@@ -296,7 +361,7 @@ check cannot determine who spoke. Click Stop for a persistent stop.
   streams send frames at 150–1200 ms intervals.
   The actual capture, send and inference rates can all differ.
 - PortAudio via sounddevice supplies mono 16 kHz PCM16 every 20 ms.
-  AVFoundation handles microphone permission. The gateway normally sends
+  AVFoundation handles microphone permission. The client normally sends
   one packet per append and batches backlog up to a unit boundary. At 100 ms of queued
   audio the sender drains PCM first and retains only the latest pending image.
   A full 2 s queue retires the connection. Stopping cancels unsent work.
@@ -310,7 +375,7 @@ check cannot determine who spoke. Click Stop for a persistent stop.
 
 ## Tool transports
 
-Use [direct tools](core/actions.py) for the gateway and existing Native Duplex endpoints.
+Use [direct tools](core/desktop/actions.py) for the gateway.
 The initial session update selects a transport. The client checks the
 server capabilities before capturing media.
 

@@ -14,9 +14,15 @@ MIN_VOICE = 5
 END_QUIET = 16
 
 
-def signal(chunk: bytes) -> tuple[float, bool]:
-    """Energy hint for interruption and prefix timing, never semantic intent."""
+def level(chunk: bytes) -> float:
+    """Display meter only. No client turn decisions depend on amplitude."""
     if len(chunk) != PACKET_BYTES:
         raise ValueError("expected one PCM packet")
     energy = sum(n * n for n in array("h", chunk))
-    return (energy / SAMPLES) ** 0.5, energy > SAMPLES * 240**2
+    return (energy / SAMPLES) ** 0.5
+
+
+def signal(chunk: bytes) -> tuple[float, bool]:
+    """Legacy gateway energy mode."""
+    rms = level(chunk)
+    return rms, rms > 240

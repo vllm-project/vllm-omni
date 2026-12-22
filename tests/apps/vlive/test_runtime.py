@@ -13,10 +13,11 @@ import pytest
 
 pytest.importorskip("aiohttp")
 pytest.importorskip("PIL")
+from apps.vlive.backends.single_model.adapters.protocol import Decision, ModelInput, Transcript
 from apps.vlive.backends.single_model.adapters.qwen import QwenAdapter, decision
-from apps.vlive.backends.single_model.runtime import AgentSession
-from apps.vlive.backends.single_model.task_context import Decision, DesktopState, ModelInput, Transcript
+from apps.vlive.backends.single_model.session.runtime import AgentSession
 from apps.vlive.core.context import TaskContext
+from apps.vlive.core.desktop.state import DesktopState
 
 pytestmark = [pytest.mark.cpu, pytest.mark.core_model]
 
@@ -322,9 +323,9 @@ def test_gateway_uses_only_the_configured_adapter(monkeypatch):
 
 def test_adapter_cannot_modify_live_controls_tools_or_history():
     from apps.vlive.backends.single_model.adapters.base import SessionModel
-    from apps.vlive.backends.single_model.task_context import Step
-    from apps.vlive.backends.single_model.task_state import Review
-    from apps.vlive.backends.single_model.verification import Action, Effect
+    from apps.vlive.backends.single_model.tasks.state import Review
+    from apps.vlive.core.desktop.effects import Step
+    from apps.vlive.core.desktop.evidence import ActionEvidence, Effect
     from apps.vlive.core.tool_protocol import Dispatch, Receipt
 
     class Alternate:
@@ -346,7 +347,7 @@ def test_adapter_cannot_modify_live_controls_tools_or_history():
     asyncio.run(model.decide(request))
     assert request.tools == [dict(function=dict(name="click"))]
     assert ui.controls[0]["x"] == 1 and step.call["id"] == "id"
-    action = Action("response", "v1", "", "click")
+    action = ActionEvidence("response", "v1", "", "click")
     assert asyncio.run(model.review(request, action, Effect.CHANGED)) == Review("continue", "evidence")
     assert asyncio.run(model.check_visible(request)).state == "unconfirmed"
 
@@ -582,3 +583,46 @@ def test_frame_control_resolution_preserves_legacy_calls_and_disambiguates():
     duplicate = ui("v64", button, dict(button, path=[3, 4]), button)
     assert len(duplicate.controls) == 1
     assert bind(duplicate, duplicate, label="New") == dict(x=219, y=53)
+
+
+def test_accessibility_paging_preserves_source_and_is_not_an_action():
+    from apps.vlive.backends.single_model.adapters.base import SessionModel
+    from apps.vlive.core.desktop.actions import declarations
+
+    rows = [dict(label=f"Row {i}", role="row", x=100, y=i, path=[i], operations=["select_element"]) for i in range(34)]
+    ui = DesktopState.read(dict(app="Files", controls=rows[:32], additional_controls=rows[32:]), frame="v7")
+    tools = [dict(type="function", function=f) for f in declarations(semantic=True) if f["name"] != "inspect_ui"]
+    request = ModelInput(b"pcm", "jpeg", ui, [], (), tools)
+
+    class Adapter:
+        async def decide(self, snapshot):
+            page = snapshot.environment.describe()
+            if page["page"] == 0:
+                assert len(page["controls"]) == 32 and page["pages"] == 2
+                fn = dict(name="inspect_ui", arguments='{"page":1}')
+            else:
+                assert page["controls"][0]["control_id"] == "v7:32"
+                fn = dict(name="select_element", arguments='{"control_id":"v7:32"}')
+            return Decision(call=dict(id="call", function=fn))
+
+    call = asyncio.run(SessionModel(Adapter()).decide(request)).call
+    assert ui.page == 0
+    declared: dict[str, dict] = {"select_element": {}}
+    assert ui.bind(call, declared, ui) == call
+    with pytest.raises(ValueError):
+        ui.bind(call, declared, DesktopState.read(dict(app="Files", controls=rows[:32]), frame="v8"))
+
+
+def test_element_replay_key_survives_frame_and_ordinal_changes():
+    from apps.vlive.core.desktop.effects import effect_key
+
+    row = dict(label="Open", role="menu_item", path=[1, 2], x=200, y=200)
+
+    def key(frame, items, i):
+        ui = DesktopState.read(dict(app="Files", controls=items), frame=frame)
+        fn = dict(name="activate_element", arguments=json.dumps(dict(control_id=ui.identifier(i))))
+        return effect_key(fn, ui)
+
+    other = dict(row, path=[1, 3], y=300)
+    assert key("v1", [row], 0) == key("v2", [other, row], 1)
+    assert key("v1", [row], 0) != key("v2", [other, row], 0)

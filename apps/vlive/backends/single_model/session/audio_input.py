@@ -8,13 +8,13 @@ from collections import deque
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
-from apps.vlive.core.audio import BYTES_PER_SECOND, END_QUIET, MIN_VOICE, PACKET_BYTES, PACKET_MS, SAMPLE_RATE, signal
+from apps.vlive.core.audio.pcm import BYTES_PER_SECOND, END_QUIET, MIN_VOICE, PACKET_BYTES, PACKET_MS, signal
+from apps.vlive.core.audio.speech import LOOKBACK, Activity, Detector
 
 if TYPE_CHECKING:
     from vllm_omni.engine.duplex.vad import SileroStreamingVAD
 
 PREFIX_QUIET = 5
-LOOKBACK = 12
 
 
 def silero_factory(model_path: str | None = None):
@@ -31,56 +31,29 @@ def silero_factory(model_path: str | None = None):
     return create
 
 
-@dataclass(frozen=True)
-class Activity:
-    active: bool
-    started: bool
-    stopped: bool
-    # The Mac checks the latest local energy packet before executing a proposal.
-    # Keep this separate from Silero's 32 ms clock and the ASR turn identifier.
-    grant_packet: int
-
-
-class SileroInput:
-    """One continuous Omni stream, including quiet packets and partial frames."""
+class SileroInput(Detector):
+    """Legacy gateway detector for clients that still authorize on local energy."""
 
     def __init__(self, detector: "SileroStreamingVAD"):
-        self.detector = detector
-        self.voicing = False
+        super().__init__(detector)
         self.energy_packet = 0
 
     def reset(self):
-        self.detector.reset()
-        self.voicing = False
+        super().reset()
         self.energy_packet = 0
 
     def score(self, pcm: bytes, first: int) -> list[Activity]:
-        # Run an entire append on one worker. Do not wait for a full VAD frame
-        # before accepting PCM, and do not merge speech edges inside a batch.
-        detector = self.detector
         scores = []
         for offset in range(0, len(pcm), PACKET_BYTES):
             packet = first + offset // PACKET_BYTES + 1
             chunk = pcm[offset : offset + PACKET_BYTES]
             if signal(chunk)[1]:
                 self.energy_packet = packet
-            before = detector.processed_ms
-            result = detector.process(detector.decode_audio(chunk, fmt="pcm16", sample_rate_hz=SAMPLE_RATE))
-            # On a partial frame speech_probability is zero. Hold the most recent
-            # score for speculative prefixes. Only the upstream endpoint may commit.
-            if detector.processed_ms != before:
-                self.voicing = result.speech_probability >= detector.config.threshold
-            if result.speech_started and packet - self.energy_packet > LOOKBACK:
+            mark = self.mark(chunk)
+            if mark == "s" and packet - self.energy_packet > LOOKBACK:
                 self.energy_packet = 0
-            scores.append(
-                Activity(
-                    result.speech_active and self.voicing,
-                    result.speech_started,
-                    result.speech_stopped,
-                    self.energy_packet,
-                )
-            )
-            if result.speech_stopped:
+            scores.append(Activity(mark in "sv", mark == "s", mark == "e", self.energy_packet))
+            if mark == "e":
                 self.energy_packet = 0
         return scores
 
@@ -132,6 +105,28 @@ class Utterance:
     prefix_voice: int = 0
     transcript_offset: int = 0
     asr_prefix: asyncio.Task | None = None
+
+    # A rolling model window must never silently replace the beginning of a command.
+    segments: list[bytes] = field(default_factory=list)
+    tail_voice: int = 0
+    overflow: bool = False
+
+    def segment(self, active: bool, limit: int) -> None:
+        if active:
+            self.tail_voice = len(self.audio) - self.transcript_offset
+        if len(self.audio) - self.transcript_offset == limit:
+            if len(self.segments) >= 4:
+                self.overflow = True
+            elif self.tail_voice:
+                self.segments.append(bytes(self.audio[self.transcript_offset :]))
+            self.transcript_offset = len(self.audio)
+            self.tail_voice = 0
+
+    def clips(self) -> tuple[bytes, ...]:
+        if self.overflow or (len(self.segments) == 4 and self.tail_voice):
+            return ()
+        tail = (bytes(self.audio[self.transcript_offset :]),) if self.tail_voice else ()
+        return (*self.segments, *tail)
 
     def append(self, chunk: bytes, limit: int) -> None:
         self.audio.extend(chunk)

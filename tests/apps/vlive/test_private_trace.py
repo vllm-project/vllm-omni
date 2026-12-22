@@ -16,7 +16,7 @@ from PIL import Image
 
 from apps.vlive.backends.single_model.adapters.qwen import QwenAdapter
 from apps.vlive.backends.single_model.gateway import chat_completion, realtime
-from apps.vlive.backends.single_model.journal import Journal, model_scope
+from apps.vlive.backends.single_model.session.journal import Journal, model_scope
 
 pytestmark = [pytest.mark.cpu, pytest.mark.core_model]
 
@@ -30,6 +30,7 @@ def test_trace_permissions_and_model_failure(tmp_path, monkeypatch):
         root = tmp_path / "private"
         root.mkdir()
         root.chmod(0o755)
+        monkeypatch.setenv("VLIVE_TRACE_MODE", "full")
         monkeypatch.setenv("VLIVE_TRACE_DIR", str(root))
         with pytest.raises(PermissionError):
             Journal(sid, 1)
@@ -70,10 +71,11 @@ def test_trace_permissions_and_model_failure(tmp_path, monkeypatch):
 )
 def test_ws_trace_matches_http_and_device(tmp_path, monkeypatch, mode, silero):
     pytest.importorskip("vllm")
-    from apps.vlive.backends.single_model.resume import STORE, ResumeStore
+    from apps.vlive.backends.single_model.session.resume import STORE, ResumeStore
 
     async def run():
         root = tmp_path / "trace"
+        monkeypatch.setenv("VLIVE_TRACE_MODE", "full")
         monkeypatch.setenv("VLIVE_TRACE_DIR", str(root))
         requests, responses = [], []
         args = '{"name":"Example"}'
@@ -135,7 +137,7 @@ def test_ws_trace_matches_http_and_device(tmp_path, monkeypatch, mode, silero):
             app = web.Application()
             app["adapter"], app["model"], app["url"] = QwenAdapter, "test", str(upstream.make_url("/")).rstrip("/")
             if silero:
-                from apps.vlive.backends.single_model.audio_input import SileroInput
+                from apps.vlive.backends.single_model.session.audio_input import SileroInput
                 from vllm_omni.engine.duplex.vad import SileroStreamingVAD, SileroVADConfig
 
                 # Keep the upstream frame clock and endpoint rules, without requiring model weights in CI.
@@ -283,3 +285,33 @@ def test_ws_trace_matches_http_and_device(tmp_path, monkeypatch, mode, silero):
         assert any(r.get("payload", {}).get("response") == review for r in rows)
 
     asyncio.run(asyncio.wait_for(run(), 15))
+
+
+def test_metrics_omit_payloads_before_queueing(tmp_path, monkeypatch):
+    async def run():
+        monkeypatch.setenv("VLIVE_TRACE_DIR", str(tmp_path))
+        monkeypatch.delenv("VLIVE_TRACE_MODE", raising=False)
+        journal = Journal(uuid.uuid4().hex, 1)
+        with model_scope("decide", 8, "sensitive", feedback=["sensitive"]) as scope:
+            journal.record("model_request", body="sensitive", item={"text": "sensitive"}, audio_parts=1, image_parts=1)
+        journal.record(
+            "tool_proposed",
+            decision_span=scope,
+            call_id="sensitive",
+            frame_id="v13",
+            item=dict(name="key", arguments="sensitive"),
+        )
+        await journal.close()
+        raw = journal.path.read_text()
+        assert "sensitive" not in raw
+        _, request, proposal, end = map(json.loads, raw.splitlines())
+        assert request["image_parts"] == request["audio_parts"] == 1
+        assert proposal["tool"] == "key" and proposal["frame_id"] == "v13"
+        assert request["span"] == proposal["decision_span"]
+        assert request["voice_packet"] == 8 and request["stage"] == "decide"
+        assert end["lost"] == 0
+        monkeypatch.setenv("VLIVE_TRACE_MODE", "typo")
+        with pytest.raises(ValueError):
+            Journal(uuid.uuid4().hex, 1)
+
+    asyncio.run(run())

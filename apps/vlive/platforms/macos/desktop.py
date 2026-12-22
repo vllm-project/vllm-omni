@@ -12,11 +12,12 @@ import ApplicationServices
 import objc
 import Quartz
 
-from apps.vlive.core.actions import require
-from apps.vlive.core.device import ActivationError, UnavailableError
+from apps.vlive.core.desktop.accessibility import OPERATIONS
+from apps.vlive.core.desktop.actions import require, window_shortcut
+from apps.vlive.core.device import ActivationError, PartialInputError, UnavailableError
 
 from .capture import authorized
-from .observation import attr, focus
+from .observation import ACTIONS, ATTRIBUTES, attr, focus, resolve_element
 
 MARKER = 0x764C697665
 _secure = ctypes.CDLL(str(Path("/System/Library/Frameworks/Carbon.framework") / "Carbon")).IsSecureEventInputEnabled
@@ -112,13 +113,61 @@ MODS = {
 }
 
 
-def monitor(takeover):
-    def on_event(event):
-        raw = event.CGEvent()
-        if not raw or Quartz.CGEventGetIntegerValueField(raw, Quartz.kCGEventSourceUserData) != MARKER:
-            takeover()
+class ManualActionError(Exception):
+    """Stop automation and leave the operation to the user."""
 
-    mask = sum(1 << i for i in (1, 3, 6, 10, 22, 25, 27))
+
+def sensitive_label(label):
+    if not isinstance(label, str):
+        return False
+    return label.strip().casefold() in {
+        "send",
+        "send message",
+        "send email",
+        "pay",
+        "pay now",
+        "place order",
+        "delete",
+        "delete permanently",
+        "empty trash",
+        "\u53d1\u9001",
+        "\u53d1\u9001\u6d88\u606f",
+        "\u53d1\u9001\u90ae\u4ef6",
+        "\u652f\u4ed8",
+        "\u7acb\u5373\u652f\u4ed8",
+        "\u63d0\u4ea4\u8ba2\u5355",
+        "\u5220\u9664",
+        "\u6c38\u4e45\u5220\u9664",
+        "\u6e05\u5012\u5e9f\u7eb8\u7bd3",
+    }
+
+
+def check_control(node):
+    if node and attr(node, "Role") in ("AXButton", "AXMenuItem", "AXLink"):
+        if any(sensitive_label(attr(node, key)) for key in ("Title", "Description", "Help")):
+            raise ManualActionError
+
+
+def monitor(takeover, stop):
+    escape = None
+
+    def on_event(event):
+        nonlocal escape
+        raw = event.CGEvent()
+        if raw and Quartz.CGEventGetIntegerValueField(raw, Quartz.kCGEventSourceUserData) == MARKER:
+            return
+        if event.type() == AppKit.NSEventTypeKeyDown and not event.isARepeat() and event.keyCode() == KEYS["ESC"]:
+            now = event.timestamp()
+            if escape is not None and 0 < now - escape <= 1:
+                escape = None
+                stop()
+                return
+            escape = now
+        elif event.type() != AppKit.NSEventTypeMouseMoved:
+            escape = None
+        takeover()
+
+    mask = sum(1 << i for i in (1, 3, 5, 6, 7, 10, 22, 25, 27))
     token = AppKit.NSEvent.addGlobalMonitorForEventsMatchingMask_handler_(mask, on_event)
     require(token)
     return lambda: AppKit.NSEvent.removeMonitor_(token)
@@ -222,8 +271,12 @@ async def activate(name, check):
 
 
 async def execute(action, target, gateway, valid):
-    pid, box, _, width, height, _ = target
+    pid, box, _, width, height, _ = target[:6]
     name, v = action.name, action.value
+
+    window_bound = (
+        gateway and name == "key" and window_shortcut(v) and box and getattr(target, "window_hash", None) is not None
+    )
 
     def check(point=None):
         reason = None
@@ -237,6 +290,8 @@ async def execute(action, target, gateway, valid):
             reason = "focus_changed"
         elif pid == os.getpid() and name != "open_app":
             reason = "self_target"
+        elif name in ("key", "type_text") and getattr(target, "focused", None) is None and not window_bound:
+            reason = "unknown_focus"
         if reason:
             if initial:
                 raise UnavailableError(reason, failure="blocked")
@@ -245,11 +300,14 @@ async def execute(action, target, gateway, valid):
             return
         x, y = point
         require(0 <= x < width and 0 <= y < height)
-        if not gateway:
-            require(box and box[0] <= x < box[0] + box[2] and box[1] <= y < box[1] + box[3])
+        if not gateway or name.endswith("click"):
             system = ApplicationServices.AXUIElementCreateSystemWide()
             ApplicationServices.AXUIElementSetMessagingTimeout(system, 0.05)
             err, node = ApplicationServices.AXUIElementCopyElementAtPosition(system, x, y, None)
+            if name.endswith("click") and not err:
+                check_control(node)
+        if not gateway:
+            require(box and box[0] <= x < box[0] + box[2] and box[1] <= y < box[1] + box[3])
             require(not err and node and ApplicationServices.AXUIElementGetPid(node, None) == (0, pid))
             window = attr(node, "Window")
             require(window and window == attr(ApplicationServices.AXUIElementCreateApplication(pid), "FocusedWindow"))
@@ -268,12 +326,12 @@ async def execute(action, target, gateway, valid):
 
     def key(code, flags=0, text=""):
         check()
-        require(box or name == "switch_desktop")
+        require(box or name in ("switch_desktop", "show_desktop"))
         down, up = [Quartz.CGEventCreateKeyboardEvent(None, code, b) for b in (True, False)]
         if text:
             for event in (down, up):
                 Quartz.CGEventKeyboardSetUnicodeString(event, len(text.encode("utf-16-le")) // 2, text)
-        local = not flags & (Quartz.kCGEventFlagMaskControl | Quartz.kCGEventFlagMaskCommand)
+        local = name != "show_desktop" and not flags & (Quartz.kCGEventFlagMaskControl | Quartz.kCGEventFlagMaskCommand)
         try:
             post(down, flags, local)
         finally:
@@ -286,9 +344,24 @@ async def execute(action, target, gateway, valid):
 
     initial = True
     check()
+    if name in OPERATIONS:
+        node = await asyncio.to_thread(resolve_element, target, v, name)
+        check(point((v.control["x"], v.control["y"])))
+        check()
+        if name == "activate_element":
+            check_control(node)
+        if name in ACTIONS:
+            err = ApplicationServices.AXUIElementPerformAction(node, ACTIONS[name])
+        else:
+            err = ApplicationServices.AXUIElementSetAttributeValue(node, ATTRIBUTES[name], True)
+        require(not err)
+        return "posted"
     initial = False
     if name == "open_app":
         return await activate(v, check)
+    if name == "show_desktop":
+        key(KEYS["F11"], Quartz.kCGEventFlagMaskSecondaryFn)
+        return "posted"
     if name == "switch_desktop":
         changed = asyncio.Event()
         center = AppKit.NSWorkspace.sharedWorkspace().notificationCenter()
@@ -312,11 +385,22 @@ async def execute(action, target, gateway, valid):
         flags = 0
         for mod in mods:
             flags |= MODS[mod]
+        if flags & Quartz.kCGEventFlagMaskCommand and base in ("DELETE", "BACKSPACE", "RETURN", "ENTER"):
+            raise ManualActionError
+        if base in ("RETURN", "ENTER", "SPACE"):
+            check_control(target.focused)
         key(KEYS[base], flags)
     elif name == "type_text":
-        for char in v:
-            key(0, text=char)
-            await asyncio.sleep(0.001)
+        posted = 0
+        try:
+            for char in v:
+                key(0, text=char)
+                posted += 1
+                await asyncio.sleep(0.001)
+        except Exception as exc:
+            if posted:
+                raise PartialInputError(str(exc)) from exc
+            raise
     elif name in ("scroll", "scroll_pixels", "hscroll_pixels", "swipe"):
         center = (box[0] + box[2] / 2, box[1] + box[3] / 2) if box else (width / 2, height / 2)
         check(center)

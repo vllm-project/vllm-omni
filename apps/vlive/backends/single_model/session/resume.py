@@ -12,7 +12,7 @@ from vllm_omni.entrypoints.duplex.session_attachment import DuplexSessionAttachm
 from vllm_omni.protocol.duplex import RealtimeProtocolError
 from vllm_omni.protocol.duplex.events import SessionResumed
 
-from .omni_memory import OmniTaskContext
+from .memory import OmniTaskContext
 
 
 @dataclass

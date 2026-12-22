@@ -58,6 +58,17 @@ def check_call(call: dict, tools: dict[str, dict]) -> AwaitReceipt:
             expected = {"integer": int, "string": str}[spec["type"]]
             if type(args[key]) is not expected:
                 raise ValueError("argument type differs from declaration")
+            value = args[key]
+            if key == "direction" and isinstance(value, str):
+                value = value.lower()
+            if "enum" in spec and value not in spec["enum"]:
+                raise ValueError("invalid choice")
+            if expected is int and not spec.get("minimum", value) <= value <= spec.get("maximum", value):
+                raise ValueError("integer outside declared range")
+            if expected is str and len(value) < spec.get("minLength", 0):
+                raise ValueError("string shorter than declared minimum")
+    if name == "scroll" and args.get("lines") == 0:
+        raise ValueError("scroll requires a nonzero distance")
     point = None
     if name in ("click", "double_click", "right_click", "middle_click", "triple_click"):
         point = args["x"], args["y"]

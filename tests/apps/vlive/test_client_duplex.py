@@ -18,7 +18,7 @@ pytest.importorskip("websockets.asyncio.client")
 pytest.importorskip("vllm_omni.clients.duplex")
 
 from apps.vlive.client import transport
-from apps.vlive.core.control import Frame
+from apps.vlive.client.control import Frame
 
 pytestmark = [pytest.mark.cpu, pytest.mark.core_model]
 
@@ -36,6 +36,7 @@ class Socket:
             caps = dict(
                 context_resume=True,
                 implementation_level="vlive_prefix",
+                vlive_vad="client_silero_v1",
                 optional_input_modalities=["audio", "video"],
                 supported_output_modalities=["text"],
                 supports_independent_io_streams=True,
@@ -77,11 +78,15 @@ def test_upstream_media_and_resume(monkeypatch):
         first = transport.LiveClient(endpoint, False, records, None)
         await first.__aenter__()
         assert "tools" not in socket.commands[0]["session"]
+        assert socket.commands[0]["session"]["vlive_vad"] == "client_silero_v1"
+        with pytest.raises(ValueError):
+            endpoint.validate({**first.session_info["capabilities"], "vlive_vad": "silero"})
         assert endpoint.validate(first.session_info["capabilities"]) == 20
         with pytest.raises(ValueError):
             await first.append_audio(bytes(640), extra_fields={"audio_end_ms": 999})
-        await first.audio_packet(20, bytes(640), Frame("v7", 0, b"image", (), dict(controls=[])))
+        await first.audio_packet(20, bytes(640), Frame("v7", 0, b"image", (), dict(controls=[])), "s")
         sent = socket.commands[-1]
+        assert sent["vlive_vad"] == "s"
         assert sent["event_id"] == "a20" and sent["frame_id"] == "v7"
         assert base64.b64decode(sent["audio"]) == bytes(640) and sent["duration_ms"] == 20
         assert sent["desktop_state"] == {"controls": []}
@@ -104,8 +109,6 @@ def test_upstream_media_and_resume(monkeypatch):
 
 def test_gateway_cannot_masquerade_as_native():
     endpoint = transport.Endpoint("native", 18391, False)
-    options = transport.Options(endpoint, True, None).to_session_payload(model="")
-    assert "click" in {f["name"] for f in options["tools"]}
     with pytest.raises(ValueError):
         endpoint.validate({"implementation_level": "vlive_prefix"})
 
@@ -163,7 +166,7 @@ def test_noise_is_logged_but_not_restored(tmp_path, monkeypatch):
 
 def test_native_speak_counted_once(monkeypatch):
     from apps.vlive.client import session
-    from apps.vlive.core.control import Pacer
+    from apps.vlive.client.control import Pacer
 
     async def run():
         monkeypatch.setattr(session, "trace", lambda *a, **k: None)
@@ -252,29 +255,6 @@ def test_resume_requires_new_token_and_generation(monkeypatch, token, generation
     asyncio.run(asyncio.wait_for(run(), 5))
 
 
-@pytest.mark.parametrize("gateway", [True, False])
-def test_endpoint_tool_isolation(monkeypatch, gateway):
-    import sys
-
-    monkeypatch.setitem(sys.modules, "apps.vlive.backends.single_model", None)
-    endpoint = transport.Endpoint("test", 18602, gateway)
-    records = SimpleNamespace(log=False, path=None)
-    payload = transport.Options(endpoint, True, records).to_session_payload(model="")
-    if gateway:
-        assert payload["task_memory"] == []
-        assert payload["input_audio_transcription"] == {"model": "vlive-solo"}
-    else:
-        assert "task_memory" not in payload
-    names = {tool["name"] for tool in payload["tools"]}
-    direct = ("click", '{"x":2,"y":3}')
-    delegated = ("delegate", '{"query":"read the screen"}')
-    allowed, forbidden = direct, delegated
-    assert allowed[0] in names and forbidden[0] not in names
-    assert endpoint.tools.decode(*allowed).name == allowed[0]
-    with pytest.raises(ValueError):
-        endpoint.tools.decode(*forbidden)
-
-
 def test_native_observer_requires_live_kv_and_never_offers_control():
     caps = dict(
         implementation_level="model_native_duplex",
@@ -301,8 +281,8 @@ def test_native_observer_requires_live_kv_and_never_offers_control():
 
 
 def test_capture_cancellation_releases_stream():
+    from apps.vlive.client.control import Gate
     from apps.vlive.client.media import Media
-    from apps.vlive.core.control import Gate
 
     async def run():
         entered = asyncio.Event()
@@ -507,7 +487,7 @@ def test_inflight_frame_cannot_restore_authority(gateway, monkeypatch):
     from contextlib import asynccontextmanager
 
     from apps.vlive.client import media
-    from apps.vlive.core.control import Gate
+    from apps.vlive.client.control import Gate
 
     async def run():
         gate = Gate(True)
@@ -530,13 +510,15 @@ def test_inflight_frame_cannot_restore_authority(gateway, monkeypatch):
             stream.target()
             gate.active = False
 
-        async def audio(index, data, frame):
+        async def audio(index, data, frame, marks):
+            assert marks == ("." if gateway else None)
             if gateway:
                 await send(frame)
 
         monkeypatch.setattr(media, "trace", lambda *a, **kw: None)
         wire = SimpleNamespace(ticket=ticket, audio_packet=audio, video_packet=send)
         device = SimpleNamespace(microphone=microphone, focus=lambda: target)
+        monkeypatch.setattr(media, "new_detector", lambda: SimpleNamespace(mark=lambda data: "."))
         stream = media.Media(device, wire, gate, gateway, 1, None)
         source = Frame("v1", time.monotonic_ns(), b"frame", stream.target())
         stream.pending = gate.latest = source
@@ -616,3 +598,227 @@ def test_direct_batch_requires_continuous_focus(monkeypatch, change_focus):
             assert json.loads(socket.commands[-1]["item"]["output"])["status"] == ("error" if change_focus else "ok")
 
     asyncio.run(asyncio.wait_for(run(), 5))
+
+
+@pytest.mark.parametrize("gateway", [True, False])
+def test_frame_bound_element_dispatch(gateway):
+    import time
+
+    from apps.vlive.client.session import Session
+    from apps.vlive.core.desktop.accessibility import Snapshot
+    from apps.vlive.core.desktop.actions import decode
+
+    async def run():
+        handle = object()
+        posted = []
+
+        async def execute(action, target, route, valid):
+            assert valid() and route == gateway and action.value.handle is handle
+            posted.append(action.name)
+            return "posted"
+
+        endpoint = transport.Endpoint("test", 18391, gateway)
+        client = Session(endpoint, True, SimpleNamespace(log=False, path=None), SimpleNamespace(execute=execute), None)
+        client.media = SimpleNamespace(force=False)
+        gate = client.gate
+        gate.ready = True
+        ui = Snapshot(
+            app="Editor",
+            controls=[dict(label="Article", role="row", x=200, y=300, path=[2], operations=["activate_element"])],
+        )
+        ui.handles = {(2,): handle}
+        frame = Frame("v1", time.monotonic_ns(), b"frame", (1,), ui)
+        gate.latest = frame
+        gate.submitted(frame)
+        if not gateway:
+            read = decode("inspect_ui", '{"page":0}')
+            result = json.loads(await client.dispatch("query", read, frame))
+            assert result["content"]["controls"][0]["control_id"] == "v1:0"
+            assert not gate.post_count and not gate.barrier
+        raw = '{"control_id":"v1:0"}'
+        action = endpoint.tools.decode("activate_element", raw)
+        changed = Snapshot(**ui)
+        changed.handles = {(2,): object()}
+        gate.latest = Frame("v2", time.monotonic_ns(), b"frame", (1,), changed)
+        with pytest.raises(ValueError):
+            await client.dispatch("stale", action, gate.latest)
+        gate.latest = Frame("v3", time.monotonic_ns(), b"frame", (1,), ui)
+        gate.submitted(gate.latest)
+        with pytest.raises(ValueError):
+            await client.dispatch("unsupported", decode("select_element", raw), gate.latest)
+        if gateway:
+            with pytest.raises(ValueError):
+                await client.dispatch("wrong_frame", action, gate.latest)
+            action = decode("activate_element", '{"control_id":"v3:0"}')
+        await client.dispatch("press", action, gate.latest)
+        with pytest.raises(ValueError):
+            await client.dispatch("again", action, gate.latest)
+        assert posted == ["activate_element"]
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("interrupt", [True, False])
+def test_native_pending_worker_owns_batch_until_delivery(monkeypatch, interrupt):
+    import time
+
+    from apps.vlive.client import session
+
+    async def run():
+        socket = Socket()
+
+        async def connect(url):
+            return socket
+
+        async def execute(action, target, gateway, valid):
+            assert valid()
+            return "app_frontmost"
+
+        monkeypatch.setattr(transport, "local_socket", connect)
+        monkeypatch.setattr(session, "trace", lambda *a, **kw: None)
+        client = session.Session(
+            transport.Endpoint("native", 18391, False),
+            True,
+            SimpleNamespace(update=lambda *a, **kw: None),
+            SimpleNamespace(execute=execute),
+            lambda text: None,
+        )
+        client.group = asyncio.get_running_loop()
+        client.media = SimpleNamespace(force=False)
+        async with client.wire:
+            client.wire.session_info["capabilities"]["function_call_output_continuation"] = "client_response_create"
+            frame = Frame("v1", time.monotonic_ns(), b"frame", (1,))
+            client.gate.ready = True
+            client.gate.latest = frame
+            client.gate.submitted(frame)
+            await client.receive(dict(type="response.created", response_id="r", frame_id="v1"))
+            await client.results.queue_result("previous", "ok")
+            call = dict(
+                type="function_call", name="open_app", call_id="a", arguments='{"name":"Example"}', status="completed"
+            )
+            calls = [call, dict(call, call_id="b")] if interrupt else [call]
+            await client.receive(dict(type="response.done", response=dict(id="r", status="completed", output=calls)))
+            assert len(socket.commands) == 2
+            if interrupt:
+                client.interrupt()
+                with pytest.raises(asyncio.CancelledError):
+                    await client.worker
+                assert not client.gate.post_count
+                assert [(e["type"], e["call_id"]) for e in socket.commands[2:]] == [
+                    ("function_call.cancel", "a"),
+                    ("function_call.cancel", "b"),
+                ]
+            else:
+                await client.worker
+                assert client.gate.post_count == 1
+                assert [e["type"] for e in socket.commands[2:]] == ["conversation.item.create", "response.create"]
+
+    asyncio.run(asyncio.wait_for(run(), 5))
+
+
+def test_local_speech_revokes_while_transport_is_blocked(monkeypatch):
+    import time
+    from contextlib import asynccontextmanager
+
+    from apps.vlive.client import media
+    from apps.vlive.client.control import Gate
+
+    async def run():
+        gate = Gate(True)
+        gate.voice = 9
+        gate.ready = True
+        blocked, revoked = asyncio.Event(), asyncio.Event()
+        marks = iter([".", "s"])
+
+        @asynccontextmanager
+        async def microphone():
+            async def get():
+                if not blocked.is_set() and stream.detected:
+                    await blocked.wait()
+                if stream.detected >= 2:
+                    await asyncio.Future()
+                return time.monotonic_ns(), bytes(640)
+
+            yield get, asyncio.Queue()
+
+        async def audio(index, pcm, frame, markers):
+            if index == 1:
+                blocked.set()
+                await revoked.wait()
+                assert not gate.ready
+            else:
+                assert index == 2 and markers == "s"
+                gate.active = False
+
+        def interrupt(manual):
+            assert blocked.is_set() and not manual
+            gate.interrupt()
+            revoked.set()
+
+        monkeypatch.setattr(media, "new_detector", lambda: SimpleNamespace(mark=lambda _: next(marks)))
+        wire = SimpleNamespace(ticket=None, audio_packet=audio)
+        stream = media.Media(SimpleNamespace(microphone=microphone), wire, gate, True, 20, interrupt)
+        await stream.stream()
+        assert revoked.is_set() and gate.epoch == 1
+
+    asyncio.run(asyncio.wait_for(run(), 3))
+
+
+def test_idle_gateway_refresh_rechecks_barrier_and_reads_ax():
+    import time
+
+    from apps.vlive.client.control import Gate
+    from apps.vlive.client.media import Media
+
+    async def run():
+        gate = Gate(True)
+        target = ("app",)
+        device = SimpleNamespace(focus=lambda: target, snapshot=lambda target: {"app": "fresh"})
+        media = Media(device, SimpleNamespace(ticket=None), gate, True, 20, None)
+
+        class Screen:
+            attempts = 0
+
+            async def sample(self, gateway):
+                assert gateway
+                if self.attempts == 2:
+                    raise EOFError
+                raise TimeoutError
+
+            async def capture_still(self):
+                self.attempts += 1
+                stamp = time.monotonic_ns()
+                if self.attempts == 1:
+                    gate.interrupt()
+                    return stamp, b"stale"
+                return stamp, b"fresh"
+
+        with pytest.raises(EOFError):
+            await media.consume(Screen())
+        assert media.video == 1
+        assert media.pending.jpeg == b"fresh"
+        assert media.pending.ui == {"app": "fresh"}
+
+    asyncio.run(run())
+
+
+def test_late_turn_error_preserves_new_client_vad_grant():
+    from apps.vlive.client.session import Session
+
+    async def run():
+        session = Session(
+            transport.Endpoint("gateway", 18681, True),
+            True,
+            SimpleNamespace(history=[], path=None),
+            None,
+            lambda _: None,
+        )
+        session.gate.voice = 477
+        session.gate.ready = True
+        error = dict(type="error", error=dict(code="invalid_tool_call", message="invalid tool call"))
+        await session.receive(dict(error, voice_packet=425))
+        assert session.gate.voice == 477 and session.gate.ready
+        await session.receive(dict(error, voice_packet=477))
+        assert not session.gate.ready
+
+    asyncio.run(run())

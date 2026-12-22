@@ -10,9 +10,10 @@ from pathlib import Path
 
 from websockets.asyncio.client import connect
 
-from apps.vlive.core import actions
-from apps.vlive.core.actions import INSTRUCTIONS, require
-from apps.vlive.core.audio import PACKET_MS, UNIT_MS
+from apps.vlive.core.audio.pcm import PACKET_MS, UNIT_MS
+from apps.vlive.core.audio.speech import CLIENT_VAD
+from apps.vlive.core.desktop import actions
+from apps.vlive.core.desktop.actions import INSTRUCTIONS, require
 from vllm_omni.clients.duplex import DuplexClient, SessionConfig
 
 
@@ -48,6 +49,7 @@ class Endpoint:
         period = caps["chunk_period_ms"]
         require(type(period) is int and period > 0 and period % PACKET_MS == 0)
         if self.gateway:
+            require(caps.get("vlive_vad") == CLIENT_VAD)
             require(period == UNIT_MS and caps["function_call_output_continuation"] == "automatic")
         return period // PACKET_MS
 
@@ -58,15 +60,19 @@ class Options(SessionConfig):
         super().__init__(modalities=("text",))
         self.options = json.loads((Path(__file__).parents[1] / "contract.json").read_text())["session"]
         if endpoint.gateway:
+            self.options["vlive_vad"] = CLIENT_VAD
             self.options["context_resume"] = True
             if control or records.log:
                 self.options["input_audio_transcription"] = dict(model="vlive-solo")
             if control:
                 self.options["task_memory"] = records.history if records.path else []
         if control:
+            tools = actions.declarations(semantic=True)
             self.options.update(
                 instructions=INSTRUCTIONS,
-                tools=[dict(type="function", **f) for f in endpoint.tools.declarations()],
+                tools=[
+                    dict(type="function", **f) for f in tools if not (endpoint.gateway and f["name"] == "inspect_ui")
+                ],
             )
 
     def to_session_payload(self, *, model):
@@ -102,12 +108,16 @@ class LiveClient(DuplexClient):
         self.previous = previous
         self.ticket = None
 
-    async def audio_packet(self, index, pcm, frame):
+    async def audio_packet(self, index, pcm, frame, marks=None):
         fields = {"event_id": f"a{index}"}
+        if marks is not None:
+            fields["vlive_vad"] = marks
         images = None
         if frame:
             fields.update(frame_id=frame.id, max_slice_nums=1)
             images = [base64.b64encode(frame.jpeg).decode()]
+            if frame.after_action is not None:
+                fields["vlive_after_action"] = frame.after_action
             if frame.ui:
                 fields["desktop_state"] = frame.ui
         await self.append_audio(pcm, video_frames=images, extra_fields=fields)

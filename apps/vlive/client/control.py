@@ -3,12 +3,12 @@
 """Ephemeral authority. A reconnect creates a new Gate, never a restored grant."""
 
 from dataclasses import dataclass
-from io import BytesIO
 from time import monotonic_ns
 
-from PIL import Image, ImageChops, ImageStat
-
-from .actions import Action, require
+from apps.vlive.core.desktop.accessibility import Element, Snapshot
+from apps.vlive.core.desktop.actions import Action, require
+from apps.vlive.core.desktop.evidence import stable
+from apps.vlive.core.desktop.state import DesktopState
 
 
 @dataclass(frozen=True)
@@ -18,21 +18,7 @@ class Frame:
     jpeg: bytes
     target: tuple
     ui: dict | None = None
-
-
-def stable(before, after, points):
-    if not points or before == after:
-        return True
-    with Image.open(BytesIO(before)) as a, Image.open(BytesIO(after)) as b:
-        if a.size != b.size:
-            return False
-        for x, y in points:
-            u, v = int(a.width * x / 1000), int(a.height * y / 1000)
-            box = (max(0, u - 22), max(0, v - 22), min(a.width, u + 22), min(a.height, v + 22))
-            diff = ImageChops.difference(a.crop(box).convert("L"), b.crop(box).convert("L"))
-            if ImageStat.Stat(diff).mean[0] > 8:
-                return False
-    return True
+    after_action: str | None = None
 
 
 class Gate:
@@ -46,8 +32,6 @@ class Gate:
         self.issued = set()
         self.post_count = 0
         self.anchor = None
-        self.voiced = 0
-        self.quiet = 100
         self.voice = 0
         self.ready = False
 
@@ -56,9 +40,8 @@ class Gate:
         self.barrier = monotonic_ns()
         self.sent.clear()
         self.latest = self.anchor = None
-        self.voiced = self.voice = 0
+        self.voice = 0
         self.ready = False
-        self.quiet = 100
         if stop:
             self.active = False
 
@@ -76,6 +59,25 @@ class Gate:
             self.barrier < frame.captured <= self.latest.captured
             and 0 <= monotonic_ns() - frame.captured <= 15_000_000_000
         )
+
+    def element_action(self, action, frame):
+        source = self.sent.get(action.value.partition(":")[0])
+        self.require_source(self.epoch, source)
+        require(source.target == frame.target and source.captured <= frame.captured)
+        state = DesktopState.read(source.ui, frame=source.id)
+        require(state)
+        control = state.target({"control_id": action.value})
+        require(action.name in control.get("operations", ()))
+        require(isinstance(source.ui, Snapshot) and "path" in control)
+        handle = source.ui.handles[control["path"]]
+        for current in (frame, self.latest):
+            fresh = DesktopState.read(current.ui, frame=current.id)
+            require(fresh and fresh.controls.count(control) == 1)
+            require(isinstance(current.ui, Snapshot))
+            require(current.ui.handles.get(control["path"]) == handle)
+        bound = Action(action.name, Element(control, handle))
+        require(stable(source.jpeg, frame.jpeg, bound.points))
+        return bound
 
     def reserve(self, key: str, epoch: int, frame: Frame, action: Action) -> None:
         self.require_source(epoch, frame)

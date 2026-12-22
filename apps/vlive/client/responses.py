@@ -4,8 +4,8 @@
 
 from dataclasses import dataclass
 
-from apps.vlive.core.actions import require
-from apps.vlive.core.control import Frame
+from apps.vlive.client.control import Frame
+from apps.vlive.core.desktop.actions import require
 
 
 @dataclass

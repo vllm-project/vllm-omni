@@ -388,8 +388,8 @@ def test_continuous_audio_does_not_end_session_or_commit_at_window_boundary():
 
 
 def test_silero_stream_keeps_prefixes_and_interrupts_only_after_confirmed_speech():
-    from apps.vlive.backends.single_model.audio_input import SileroInput
-    from apps.vlive.core.audio import PACKET_BYTES, SAMPLES
+    from apps.vlive.backends.single_model.session.audio_input import SileroInput
+    from apps.vlive.core.audio.pcm import PACKET_BYTES, SAMPLES
 
     vad = pytest.importorskip("vllm_omni.engine.duplex.vad")
 
@@ -459,8 +459,8 @@ def test_silero_stream_keeps_prefixes_and_interrupts_only_after_confirmed_speech
 def test_prefix_does_not_wait_for_vad_or_authorize_actions():
     import threading
 
-    from apps.vlive.backends.single_model.audio_input import Activity
-    from apps.vlive.core.audio import PACKET_BYTES
+    from apps.vlive.core.audio.pcm import PACKET_BYTES
+    from apps.vlive.core.audio.speech import Activity
 
     async def run():
         entered = threading.Event()
@@ -506,5 +506,104 @@ def test_prefix_does_not_wait_for_vad_or_authorize_actions():
             await session.vad_job
             await session.close()
         assert len(events) == 1
+
+    asyncio.run(run())
+
+
+def test_client_markers_override_energy_and_preserve_prefix_and_grant():
+    from apps.vlive.core.audio.pcm import PACKET_BYTES
+
+    async def run():
+        events = []
+
+        async def send(event):
+            events.append(event)
+
+        async def infer(body):
+            call = dict(id="op", type="function", function=dict(name="key", arguments='{"key":"TAB"}'))
+            return dict(finish_reason="tool_calls", message=dict(tool_calls=[call]))
+
+        s = create_session(send, infer, [dict(function=dict(name="key"))], client_vad=True)
+
+        async def feed(marks, loud=False):
+            end = s.packet + len(marks)
+            pcm = (b"\x00\x10" if loud else bytes(2)) * (PACKET_BYTES // 2) * len(marks)
+            await s.receive(
+                dict(
+                    type="input_audio_buffer.append",
+                    event_id=f"a{end}",
+                    audio=base64.b64encode(pcm),
+                    vlive_vad=marks,
+                    frame_id=f"v{end}",
+                    video_frames=["jpeg"],
+                )
+            )
+            if s.job:
+                await s.job
+
+        await feed("." * 20, loud=True)
+        assert not s.utterance.confirmed
+        await feed("svvvvqqqqq")
+        assert s.result and not s.waiting and not events
+        await feed("q" * 12)
+        assert not s.utterance.ended
+        await feed("e")
+        assert s.waiting == "op" and s.vad_job is None
+        assert events[0]["voice_packet"] == 25
+        await feed("s")
+        assert not s.waiting and s.last_voice == 44
+        await s.receive(dict(type="input.clear"))
+        with pytest.raises(ValueError):
+            await feed("v")
+        await s.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("arrives", [True, False])
+def test_client_speech_requires_current_frame_after_completed_turn(arrives):
+    from apps.vlive.core.audio.pcm import PACKET_BYTES
+
+    async def run():
+        events, requests = [], []
+
+        async def send(event):
+            events.append(event)
+
+        async def infer(body):
+            requests.append(body)
+            call = dict(id="op", type="function", function=dict(name="key", arguments='{"key":"TAB"}'))
+            return dict(finish_reason="tool_calls", message=dict(tool_calls=[call]))
+
+        s = create_session(send, infer, [dict(function=dict(name="key"))], client_vad=True)
+        s.FRAME_TIMEOUT = 0.1
+
+        async def feed(marks, **frame):
+            await s.receive(
+                dict(
+                    type="input_audio_buffer.append",
+                    event_id=f"a{s.packet + len(marks)}",
+                    audio=base64.b64encode(bytes(PACKET_BYTES * len(marks))),
+                    vlive_vad=marks,
+                    **frame,
+                )
+            )
+
+        await feed(".", frame_id="v1", video_frames=["old"])
+        s.reset()
+        await feed("svvvvvqqqqqe")
+        waiter = s.job
+        await asyncio.sleep(0)
+        assert not requests and not s.image
+        if arrives:
+            await feed(".", frame_id="v2", video_frames=["new"])
+        await waiter
+        if arrives:
+            if s.job:
+                await s.job
+            assert len(requests) == 1 and events[0]["frame_id"] == "v2"
+        else:
+            assert not requests and events[-1]["response"]["metadata"]["effect"] == "missing_frame"
+        await s.close()
 
     asyncio.run(run())

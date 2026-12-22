@@ -6,10 +6,14 @@ import asyncio
 import json
 import time
 from builtins import ExceptionGroup
+from dataclasses import replace
 
-from apps.vlive.core.actions import receipt, require
-from apps.vlive.core.control import Gate, stable
-from apps.vlive.core.device import ActivationError, Device, UnavailableError
+from apps.vlive.client.control import Gate
+from apps.vlive.core.desktop.accessibility import OPERATIONS
+from apps.vlive.core.desktop.actions import receipt, require, window_shortcut
+from apps.vlive.core.desktop.evidence import stable
+from apps.vlive.core.desktop.state import DesktopState
+from apps.vlive.core.device import ActivationError, Device, PartialInputError, UnavailableError
 from vllm_omni.clients.duplex import ErrorEvent, wrap_event
 from vllm_omni.clients.tool_calls import DuplexToolRunner
 
@@ -31,7 +35,7 @@ TURN_ERRORS = frozenset(
 
 
 class Session:
-    def __init__(self, endpoint, control, records, device: type[Device], display, previous=None):
+    def __init__(self, endpoint, control, records, device: Device, display, previous=None):
         self.endpoint = endpoint
         self.records = records
         self.device = device
@@ -47,19 +51,27 @@ class Session:
         self.results = DuplexToolRunner(self.wire, {})
         self.media = None
         self.stopping = False
+        self.manual_pause = False
         self.launch_failure = None
 
     def interrupt(self, manual=True):
         if not self.gate.active:
             return
+        if manual and self.manual_pause and not self.gate.voice and not self.gate.ready:
+            return
+        self.manual_pause = manual
         self.gate.interrupt()
         self.launch_failure = None
         if self.media:
             self.media.force = True
         self.results.pending_continuations.clear()
-        if self.worker and not self.worker.cancelling():
+        # A native task cancelled before its first instruction never enters
+        # batch's cancellation handler. Let it notice the revoked epoch.
+        if self.worker and (self.endpoint.gateway or self.current is not None) and not self.worker.cancelling():
             self.worker.cancel()
         if manual:
+            if self.media and hasattr(self.media, "detected"):
+                self.media.cleared_through = self.media.detected
             trace("takeover")
             self.display("You have control. Please repeat the command.")
             if self.endpoint.gateway:
@@ -186,6 +198,9 @@ class Session:
         if isinstance(message, ErrorEvent):
             code = message.code
             if self.endpoint.gateway and code in TURN_ERRORS:
+                if type(packet) is int and self.gate.voice > packet:
+                    trace("superseded_error", code=code, voice_packet=packet)
+                    return
                 self.interrupt(manual=False)
                 self.drafts.clear()
                 self.results = DuplexToolRunner(self.wire, {})
@@ -222,6 +237,18 @@ class Session:
             source = event.get("frame_id")
             frame = g.sent.get(source) if isinstance(source, str) else None
             require(len(self.drafts) < 32)
+            if self.endpoint.gateway:
+                trace(
+                    "frame_binding",
+                    response=rid,
+                    epoch=g.epoch,
+                    ready=g.ready,
+                    source=source
+                    if isinstance(source, str) and source.startswith("v") and source[1:].isdigit() and len(source) <= 20
+                    else None,
+                    available=frame is not None,
+                    latest=g.latest.id if g.latest else None,
+                )
             self.drafts[rid] = Draft(g.epoch, frame if g.ready else None, packet)
             if meta.get("model_speak") is True:
                 self.drafts[rid].spoke = True
@@ -315,7 +342,7 @@ class Session:
         self.worker = self.group.create_task(self.batch(rid, draft, calls))
 
     async def continue_if_idle(self):
-        if self.current is None and self.gate.active:
+        if self.gate.active and (not self.worker or self.worker.done() or self.worker is asyncio.current_task()):
             await self.results.flush_continuations()
 
     async def batch(self, rid, draft, calls):
@@ -323,6 +350,8 @@ class Session:
         delivered = set()
         fresh = None
         try:
+            if draft.epoch != self.gate.epoch or not self.gate.active:
+                raise asyncio.CancelledError
             for i, (cid, action) in enumerate(calls):
                 if cid in self.settled:
                     failed = True
@@ -347,6 +376,10 @@ class Session:
                     frame = draft.frame if not i else await fresh()
                     require(frame.target == draft.frame.target and stable(draft.frame.jpeg, frame.jpeg, action.points))
                     output = await self.dispatch(key, action, frame)
+                except PartialInputError:
+                    failed = True
+                    trace("reject", response=key, reason="partial_input", phase="unknown")
+                    output = receipt("failed", "partial_input")
                 except ActivationError as exc:
                     failed = True
                     trace("reject", response=key, reason=str(exc), phase="unknown")
@@ -390,6 +423,28 @@ class Session:
     async def dispatch(self, key, action, frame):
         gate = self.gate
         epoch = gate.epoch
+        if action.name == "inspect_ui":
+            require(not self.endpoint.gateway)
+            gate.require_source(epoch, frame)
+            state = DesktopState.read(frame.ui, frame=frame.id)
+            page = replace(state, page=action.value).describe() if state else None
+            return json.dumps(dict(type="tool_result", status="ok", evidence="ui_snapshot", content=page))
+        if action.name in OPERATIONS:
+            if self.endpoint.gateway:
+                require(action.value.partition(":")[0] == frame.id)
+            action = gate.element_action(action, frame)
+        window_bound = (
+            action.name == "key"
+            and window_shortcut(action.value)
+            and getattr(frame.target, "focused", None) is None
+            and getattr(frame.target, "window_hash", None) is not None
+            and (frame.ui or {}).get("window_token")
+        )
+        if self.endpoint.gateway and action.name in ("type_text", "key") and not window_bound:
+            validate = getattr(self.device, "validate_edit", None)
+            if validate:
+                gate.require_source(epoch, frame)
+                validate(frame)
         gate.reserve(key, epoch, frame, action)
         self.launch_failure = None
         fields = dict(
@@ -407,6 +462,8 @@ class Session:
         )
 
         def valid():
+            if action.name in OPERATIONS and gate.sent.get(frame.id) is not frame:
+                return False
             return gate.active and gate.epoch == epoch and self.current not in self.settled
 
         try:

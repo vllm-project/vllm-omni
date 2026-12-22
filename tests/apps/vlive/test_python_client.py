@@ -12,10 +12,11 @@ pytest.importorskip("PIL")
 from PIL import Image
 
 from apps.vlive.client import records
+from apps.vlive.client.control import Frame, Gate, Pacer
 from apps.vlive.client.media import Media
 from apps.vlive.client.responses import Draft
-from apps.vlive.core.actions import Action, decode, receipt
-from apps.vlive.core.control import Frame, Gate, Pacer, stable
+from apps.vlive.core.desktop.actions import Action, decode, receipt
+from apps.vlive.core.desktop.evidence import stable
 from apps.vlive.core.tool_protocol import AwaitReceipt, decode_receipt
 
 pytestmark = [pytest.mark.cpu, pytest.mark.core_model]
@@ -55,21 +56,11 @@ def test_reject(name, raw):
         decode(name, raw)
 
 
-def test_handoff_and_device_vocabulary_are_disjoint():
-    raw = '{"query":"click 123 456"}'
-    with pytest.raises(ValueError):
-        decode("delegate", raw)
-
-
 def test_received_is_not_dispatched():
     pending = AwaitReceipt("call", "click", "posted", None)
     assert decode_receipt(receipt("posted"), pending).accepted
     assert decode_receipt(receipt("failed", "missing", "unavailable"), pending).can_replan
     assert not decode_receipt(receipt("failed", "unknown"), pending).can_replan
-    with pytest.raises(ValueError):
-        decode_receipt(
-            json.dumps(dict(type="tool_result", status="ok", evidence="planner_report", content="done")), pending
-        )
 
 
 def test_only_completed_unique_calls_are_executable():
@@ -154,15 +145,26 @@ def test_pacer_and_new_speech():
     assert p.allow(150_000_001)
     gate = Gate(True)
     media = Media(None, type("Wire", (), {"ticket": None})(), gate, True, 20, lambda manual: gate.interrupt())
-    for i in range(5):
-        media.voice(bytes([0, 4]) * 320, i + 1)
+    for i, mark in enumerate("....s", 1):
+        media.voice(mark, i)
     assert not gate.ready
     media.audio_submitted(5)
     assert gate.ready
-    for i in range(16):
-        media.voice(bytes(640), 6 + i)
-    media.voice(bytes([0, 4]) * 320, 22)
+    media.voice("e", 21)
+    media.voice("s", 22)
     assert gate.epoch == 1 and not gate.ready
+    media.audio_submitted(21)
+    assert not gate.ready
+    media.audio_submitted(22)
+    assert gate.ready
+    gate.interrupt()
+    for i, mark in enumerate("vvqqe", 23):
+        assert media.voice(mark, i) == "."
+        media.audio_submitted(i)
+        assert not gate.ready
+    assert media.voice("s", 28) == "s"
+    media.audio_submitted(28)
+    assert gate.ready
 
 
 def test_private_memory(tmp_path, monkeypatch):
@@ -179,7 +181,7 @@ def test_private_memory(tmp_path, monkeypatch):
 
 
 def test_pcm_boundary():
-    from apps.vlive.core.audio import SAMPLES, signal
+    from apps.vlive.core.audio.pcm import SAMPLES, signal
 
     quiet = (240).to_bytes(2, "little") * SAMPLES
     voice = (241).to_bytes(2, "little") * SAMPLES
@@ -187,3 +189,13 @@ def test_pcm_boundary():
     assert signal(voice) == (241, True)
     with pytest.raises(ValueError):
         signal(voice[:-1])
+
+
+def test_staged_client_preserves_omni_effect_identity():
+    import hashlib
+
+    from apps.vlive.core.desktop.effects import effect_key
+
+    fn = dict(name="type_text", arguments=json.dumps({"text": "\u4e2d\u6587"}))
+    canonical = 'type_text\0{"text":"\u4e2d\u6587"}'
+    assert effect_key(fn) == hashlib.sha256(canonical.encode()).digest()

@@ -11,12 +11,13 @@ from urllib.parse import urlsplit
 
 from aiohttp import ClientError, ClientSession, ClientTimeout, web
 
-from apps.vlive.core.audio import SAMPLE_RATE, UNIT_MS
+from apps.vlive.core.audio.pcm import SAMPLE_RATE, UNIT_MS
+from apps.vlive.core.audio.speech import CLIENT_VAD
 
 from .adapters.base import load_adapter
-from .audio_input import silero_factory
-from .journal import Journal, private_root
-from .runtime import AgentSession
+from .session.audio_input import silero_factory
+from .session.journal import Journal, private_root, trace_mode
+from .session.runtime import AgentSession
 
 
 async def chat_completion(http: ClientSession, url: str, model: str, body: dict, journal: Journal) -> dict:
@@ -24,7 +25,20 @@ async def chat_completion(http: ClientSession, url: str, model: str, body: dict,
     request_id = uuid.uuid4().hex
 
     raw = json.dumps(dict(body, model=model))
-    journal.record("model_request", request_id=request_id, body=raw)
+    parts = [
+        part.get("type")
+        for message in body.get("messages", [])
+        if isinstance(message, dict) and isinstance(message.get("content"), list)
+        for part in message["content"]
+        if isinstance(part, dict)
+    ]
+    journal.record(
+        "model_request",
+        request_id=request_id,
+        body=raw,
+        audio_parts=parts.count("input_audio"),
+        image_parts=parts.count("image_url"),
+    )
     try:
         async with http.post(
             url + "/v1/chat/completions", data=raw.encode(), headers={"Content-Type": "application/json"}
@@ -134,7 +148,10 @@ def wire_event(event: dict) -> dict:
         return wire
     if kind == ErrorEvent.wire_type:
         code = event["error"]["code"]
-        return ErrorEvent(code=code, message=code.replace("_", " ")).to_realtime()
+        wire = ErrorEvent(code=code, message=code.replace("_", " ")).to_realtime()
+        if type(event.get("voice_packet")) is int:
+            wire["voice_packet"] = event["voice_packet"]
+        return wire
     return event
 
 
@@ -146,9 +163,9 @@ async def realtime(request: web.Request) -> web.WebSocketResponse:
     )
     from vllm_omni.protocol.duplex.events import ErrorEvent, SessionClosed, SessionCreated
 
-    from .desktop_tools import DesktopTools
-    from .omni_memory import OmniTaskContext
-    from .resume import STORE, Checkpoint
+    from .agent.tools import DesktopTools
+    from .session.memory import OmniTaskContext
+    from .session.resume import STORE, Checkpoint
 
     ws = web.WebSocketResponse(max_msg_size=1 << 20)
     await ws.prepare(request)
@@ -181,13 +198,16 @@ async def realtime(request: web.Request) -> web.WebSocketResponse:
                 state, generation = await store.resume(update, ws)
             else:
                 options = session_options(update)
+                requested = options.get("vlive_vad")
+                if requested not in (None, CLIENT_VAD) or (request.app.get("client_only") and not requested):
+                    raise RealtimeProtocolError("Unsupported VAD source")
                 tools = [
                     {"type": "function", "function": {k: v for k, v in spec.items() if k != "type"}}
                     for spec in options.get("tools", [])
                 ]
                 caps = dict(
                     implementation_level="vlive_prefix",
-                    vlive_vad="silero" if make_vad else "energy",
+                    vlive_vad=requested or ("silero" if make_vad else "energy"),
                     optional_input_modalities=["audio", "video"],
                     supports_independent_io_streams=True,
                     supported_output_modalities=["text"],
@@ -227,6 +247,7 @@ async def realtime(request: web.Request) -> web.WebSocketResponse:
                 await ws.send_json(
                     SessionCreated(session_id=state.info["id"], session=state.info, **credentials).to_realtime()
                 )
+            client_vad = state.info["capabilities"]["vlive_vad"] == CLIENT_VAD
             async with DesktopTools(state.tools, send) as desktop:
                 session = create_session(
                     send,
@@ -235,7 +256,8 @@ async def realtime(request: web.Request) -> web.WebSocketResponse:
                     desktop=desktop,
                     journal=journal,
                     adapter=request.app["adapter"],
-                    vad=make_vad() if make_vad else None,
+                    client_vad=client_vad,
+                    vad=make_vad() if make_vad and not client_vad else None,
                     transcribe=state.transcribe,
                     task_memory=state.memory,
                 )
@@ -297,13 +319,13 @@ if __name__ == "__main__":
     parser.add_argument("--adapter", default=os.environ.get("VLIVE_ADAPTER", ""), help="trusted package.module:Adapter")
     parser.add_argument("--upstream", default=os.environ.get("VLIVE_UPSTREAM", "http://127.0.0.1:18601"))
     parser.add_argument("--model", default=os.environ.get("VLIVE_MODEL_NAME", "vlive-solo"))
-    parser.add_argument("--vad", choices=("silero", "energy"), default=os.environ.get("VLIVE_VAD", "silero"))
+    parser.add_argument("--vad", choices=("client", "silero", "energy"), default=os.environ.get("VLIVE_VAD", "silero"))
     parser.add_argument(
         "--vad-model-path", default=os.environ.get("VLIVE_VAD_MODEL_PATH"), help="pinned Silero ONNX file"
     )
     args = parser.parse_args()
-    if args.vad not in ("silero", "energy"):
-        parser.error("VLIVE_VAD must be silero or energy")
+    if args.vad not in ("client", "silero", "energy"):
+        parser.error("VLIVE_VAD must be client, silero or energy")
     try:
         adapter = load_adapter(args.adapter)
         url = urlsplit(args.upstream)
@@ -323,16 +345,18 @@ if __name__ == "__main__":
 
     import vllm_omni.clients.tool_calls  # noqa: F401
 
-    from .resume import STORE, ResumeStore
+    from .session.resume import STORE, ResumeStore
 
     if os.getenv("VLIVE_TRACE_DIR"):
         private_root(os.environ["VLIVE_TRACE_DIR"])
+        trace_mode()
     app = web.Application()
     app[STORE] = ResumeStore()
     app.on_cleanup.append(app[STORE].shutdown)
     app["url"] = args.upstream.rstrip("/")
     app["model"] = args.model
     app["adapter"] = adapter
+    app["client_only"] = args.vad == "client"
     if args.vad == "silero":
         from vllm_omni.engine.duplex.vad import ServerVADUnavailableError
 

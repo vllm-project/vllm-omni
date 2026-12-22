@@ -15,7 +15,7 @@ from PIL import Image, ImageDraw
 
 from apps.vlive.backends.single_model.adapters.qwen import decision, verdict
 from apps.vlive.backends.single_model.gateway import create_session
-from apps.vlive.backends.single_model.verification import Action, Effect
+from apps.vlive.core.desktop.evidence import ActionEvidence, Effect
 
 pytestmark = [pytest.mark.cpu, pytest.mark.core_model]
 
@@ -38,11 +38,11 @@ def image(x=200, color="blue", quality=90):
     ],
 )
 def test_pixel_evidence(post, effect):
-    assert Action("a", "v1", image(), "click", (500, 500)).compare(post) == effect
+    assert ActionEvidence("a", "v1", image(), "click", (500, 500)).compare(post) == effect
 
 
 def test_missed_target():
-    action = Action("a", "v1", image(), "click", (80, 500))
+    action = ActionEvidence("a", "v1", image(), "click", (80, 500))
     assert action.compare(image(color="green")) == Effect.UNRELATED
 
 
@@ -146,7 +146,11 @@ def test_review_is_read_only_and_bound_to_last_action(monkeypatch, mode):
             reviewing.set()
             await release.wait()
             state = "blocked" if mode == "blocked" else "met"
-            text = "bad" if mode == "malformed" else json.dumps(dict(state=state, evidence="visible label"))
+            text = (
+                "bad"
+                if mode == "malformed"
+                else json.dumps(dict(state=state, evidence="visible label", completed=["label visible"], remaining=[]))
+            )
             return dict(finish_reason="stop", message=dict(content=text))
 
         s, events, action = await arm(infer)
@@ -291,6 +295,9 @@ def test_recovery_requires_explicit_preflight_failure(failure):
 @pytest.mark.parametrize(
     "extra",
     [
+        {},
+        {"completed": ["heading"]},
+        {"completed": [], "remaining": []},
         {"remaining": ["still missing"]},
         {"next_action_plan": "another operation"},
         {"completed": "not a list"},
@@ -312,7 +319,7 @@ def test_legacy_continue_preserves_evidence_without_executable_authority():
 
 
 def test_unrelated_ax_change_cannot_prove_pointer_success(monkeypatch):
-    from apps.vlive.core.desktop_state import DesktopState
+    from apps.vlive.core.desktop.state import DesktopState
 
     def review(action, after, audio, effect):
         assert effect == Effect.UNRELATED
@@ -343,3 +350,85 @@ def test_unrelated_ax_change_cannot_prove_pointer_success(monkeypatch):
         await s.close()
 
     asyncio.run(run())
+
+
+def test_posted_text_is_not_replayed_on_a_fresh_frame():
+    async def run():
+        events: asyncio.Queue[dict] = asyncio.Queue()
+        s = create_session(events.put, None, [dict(function=dict(name="type_text"))])
+        fn = dict(name="type_text", arguments='{"text":"example"}')
+
+        def proposal(cid):
+            return decision(dict(finish_reason="tool_calls", message=dict(tool_calls=[dict(id=cid, function=fn)])))
+
+        s.image = ("v1", image())
+        s.result = proposal("first"), "v1"
+        await s.publish()
+        events.get_nowait()
+        events.get_nowait()
+        item = dict(type="function_call_output", call_id="first", output='{"status":"ok","evidence":"posted"}')
+        await s.accept(dict(type="conversation.item.create", item=item))
+        s.execution.effect = Effect.CHANGED
+        s.image = ("v2", image(color="green"))
+        s.result = proposal("second"), "v2"
+        await s.publish()
+        result = await terminal(events)
+        assert result["metadata"]["task_state"] == "repeated"
+        assert result["metadata"]["steps"] == 1
+        await s.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("missing_evidence", [False, True])
+def test_screenshot_only_insertion_requires_review_before_another_action(monkeypatch, missing_evidence):
+    async def run():
+        requests = []
+
+        async def infer(body):
+            requests.append(body)
+            assert "tools" not in body
+            assert "evidence" in body["response_format"]["json_schema"]["schema"]["required"]
+            result = dict(state="met", completed=["title"], remaining=[])
+            if not missing_evidence:
+                result["evidence"] = "The field shows the requested title."
+            return dict(finish_reason="stop", message=dict(content=json.dumps(result)))
+
+        from apps.vlive.backends.single_model.adapters.qwen import review_format
+
+        monkeypatch.setattr(
+            "apps.vlive.backends.single_model.adapters.qwen.review_request",
+            lambda *args: dict(messages=[dict(content=[])], response_format=review_format()),
+        )
+        events: asyncio.Queue[dict] = asyncio.Queue()
+        s = create_session(events.put, infer, [dict(function=dict(name="type_text"))])
+        s.image = ("v1", image())
+        s.frame_index = 1
+        s.SETTLE = 0
+        call = dict(id="op", function=dict(name="type_text", arguments='{"text":"example"}'))
+        s.result = decision(dict(finish_reason="tool_calls", message=dict(tool_calls=[call]))), "v1"
+        await s.publish()
+        events.get_nowait()
+        events.get_nowait()
+        await acknowledge(s, "op")
+        await show(s, 2, "green")
+        result = await terminal(events)
+        assert result["metadata"]["task_state"] == ("unconfirmed" if missing_evidence else "matched")
+        assert len(requests) == (1 if missing_evidence else 2)
+        await s.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "name, raw", [("move", '{"x":1001,"y":1}'), ("scroll", '{"lines":0}'), ("swipe", '{"direction":"bad"}')]
+)
+def test_gateway_and_device_reject_invalid_arguments(name, raw):
+    from apps.vlive.core.desktop.actions import declarations, decode
+    from apps.vlive.core.tool_protocol import check_call
+
+    tools = {tool["name"]: tool for tool in declarations()}
+    with pytest.raises(ValueError):
+        check_call(dict(id="call", function=dict(name=name, arguments=raw)), tools)
+    with pytest.raises(ValueError):
+        decode(name, raw)

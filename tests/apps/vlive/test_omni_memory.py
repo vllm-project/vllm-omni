@@ -14,8 +14,8 @@ from PIL import Image
 
 from apps.vlive.backends.single_model.adapters.qwen import QwenAdapter
 from apps.vlive.backends.single_model.gateway import realtime
-from apps.vlive.backends.single_model.omni_memory import OmniTaskContext
-from apps.vlive.backends.single_model.resume import STORE, ResumeStore
+from apps.vlive.backends.single_model.session.memory import OmniTaskContext
+from apps.vlive.backends.single_model.session.resume import STORE, ResumeStore
 
 pytestmark = [pytest.mark.cpu, pytest.mark.core_model]
 
@@ -45,7 +45,7 @@ def test_visual_history_retires_only_current_sources():
 
 
 def test_context_resume_rotates_credentials_without_replaying_actions():
-    from apps.vlive.backends.single_model.task_context import Decision, Transcript
+    from apps.vlive.backends.single_model.adapters.protocol import Decision, Transcript
 
     class Adapter(QwenAdapter):
         async def transcribe(self, pcm, classify):
@@ -143,9 +143,10 @@ def test_context_resume_rotates_credentials_without_replaying_actions():
 
 
 def test_review_is_bound_to_the_observed_frame_and_reaches_following_model_request():
-    from apps.vlive.backends.single_model.runtime import AgentSession
-    from apps.vlive.backends.single_model.task_context import Decision, DesktopState
-    from apps.vlive.backends.single_model.verification import Effect
+    from apps.vlive.backends.single_model.adapters.protocol import Decision
+    from apps.vlive.backends.single_model.session.runtime import AgentSession
+    from apps.vlive.core.desktop.evidence import Effect
+    from apps.vlive.core.desktop.state import DesktopState
 
     async def run():
         buf = io.BytesIO()

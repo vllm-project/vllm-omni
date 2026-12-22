@@ -7,6 +7,7 @@ from collections import Counter
 from dataclasses import dataclass, field
 from typing import Any
 
+from apps.vlive.core.desktop.accessibility import MAX_PAGES, OPERATIONS, PAGE_SIZE, ROLES
 from apps.vlive.core.tool_protocol import check_call, parse_object
 
 
@@ -20,22 +21,27 @@ class DesktopState:
 
     frame: str = field(default="", compare=False)
 
+    page: int = 0
+    truncated: bool = False
+    window_token: str = ""
+    focus_token: str = ""
+    focus_known: bool | None = None
+    selection_start: int | None = None
+
     @classmethod
     def read(cls, raw: Any, *, frame: str = "") -> "DesktopState | None":
         if not isinstance(raw, dict) or not isinstance(raw.get("app"), str) or not raw["app"]:
             return None
         items = raw.get("controls", [])
-        if not isinstance(items, list) or len(items) > 32:
+        if not isinstance(items, list) or len(items) > PAGE_SIZE:
+            return None
+        extra = raw.get("additional_controls", [])
+        if not isinstance(extra, list) or len(extra) > (MAX_PAGES - 1) * PAGE_SIZE:
             return None
         controls = []
         targets = set()
-        for item in items:
-            if not isinstance(item, dict) or item.get("role") not in (
-                "button",
-                "radio",
-                "checkbox",
-                "slider",
-            ):
+        for item in items + extra:
+            if not isinstance(item, dict) or not isinstance(item.get("role"), str) or item["role"] not in ROLES:
                 continue
             if not isinstance(item.get("label"), str) or not item["label"].strip() or len(item["label"]) > 48:
                 continue
@@ -59,6 +65,14 @@ class DesktopState:
             path = item.get("path")
             if isinstance(path, list) and 0 < len(path) <= 16 and all(type(i) is int and 0 <= i < 160 for i in path):
                 control["path"] = tuple(path)
+            for key in ("selected", "expanded", "focused"):
+                if type(item.get(key)) is bool:
+                    control[key] = item[key]
+            if isinstance(item.get("group"), str):
+                control["group"] = item["group"][:48]
+            ops = item.get("operations")
+            if isinstance(ops, list) and len(ops) <= len(OPERATIONS):
+                control["operations"] = tuple(op for op in OPERATIONS if op in ops)
             controls.append(control)
         role = raw.get("role")
         if not isinstance(role, str):
@@ -68,17 +82,45 @@ class DesktopState:
             type(length) is int and type(selected) is int and 0 <= selected <= length <= 10**8
         ):
             length = selected = None
-        return cls(raw["app"][:48], role[:32], tuple(controls), length, selected, frame)
+        token = raw.get("window_token")
+        focus = raw.get("focus_token")
+        known = raw.get("focus_known")
+        start = raw.get("selection_start")
+        if length is None or type(start) is not int or not 0 <= start <= length - selected:
+            start = None
+        return cls(
+            raw["app"][:48],
+            role[:32],
+            tuple(controls),
+            length,
+            selected,
+            frame,
+            truncated=raw.get("truncated") is True,
+            window_token=token if isinstance(token, str) and len(token) == 24 else "",
+            focus_token=focus if isinstance(focus, str) and len(focus) == 24 and known is True else "",
+            focus_known=known if type(known) is bool else None,
+            selection_start=start,
+        )
+
+    def page_items(self):
+        start = self.page * PAGE_SIZE
+        return enumerate(self.controls[start : start + PAGE_SIZE], start)
 
     def describe(self) -> dict:
         return dict(
             app=self.app,
+            **({"truncated": True} if self.truncated else {}),
             focus=self.role,
             length=self.length,
             selection=self.selection,
-            controls=[
-                dict(c, control_id=self.identifier(i)) if self.frame else dict(c) for i, c in enumerate(self.controls)
-            ],
+            **({"focus_known": self.focus_known} if self.focus_known is not None else {}),
+            **({"selection_start": self.selection_start} if self.selection_start is not None else {}),
+            controls=[dict(c, control_id=self.identifier(i)) if self.frame else dict(c) for i, c in self.page_items()],
+            **(
+                {"page": self.page, "pages": (len(self.controls) + PAGE_SIZE - 1) // PAGE_SIZE}
+                if len(self.controls) > PAGE_SIZE
+                else {}
+            ),
             **({"frame": self.frame} if self.frame else {}),
         )
 
@@ -116,6 +158,16 @@ class DesktopState:
     def bind(self, call: dict, declarations: dict, latest: "DesktopState | None") -> dict:
         fn = call["function"]
         name = fn["name"]
+        if name in OPERATIONS and name in declarations:
+            target = self.target(parse_object(fn["arguments"]))
+            if (
+                not latest
+                or latest.app != self.app
+                or latest.controls.count(target) != 1
+                or name not in target.get("operations", ())
+            ):
+                raise ValueError("stale control")
+            return call
         if "click" not in declarations or name not in ("click", "click_control", "set_position"):
             return call
         params = parse_object(fn["arguments"])
@@ -143,7 +195,7 @@ class DesktopState:
         for name, scale in (("click_control", False), ("set_position", True)):
             targets = [
                 self.identifier(i) if self.frame else c["label"]
-                for i, c in enumerate(self.controls)
+                for i, c in self.page_items()
                 if (c["role"] == "slider") == scale and (self.frame or counts[c["label"]] == 1)
             ]
             if not targets:

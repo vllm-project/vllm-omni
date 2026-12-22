@@ -12,7 +12,7 @@ import pytest
 pytest.importorskip("aiohttp")
 pytest.importorskip("PIL")
 from apps.vlive.backends.single_model.adapters.qwen import QwenAdapter
-from apps.vlive.backends.single_model.runtime import AgentSession
+from apps.vlive.backends.single_model.session.runtime import AgentSession
 
 pytestmark = [pytest.mark.cpu, pytest.mark.core_model]
 
@@ -64,7 +64,7 @@ class Dialogue:
         if event["type"] == "response.done":
             self.events.put_nowait(event["response"])
 
-    async def frame(self, voice=False):
+    async def frame(self, voice=False, *, link=None, **state):
         index = self.s.frame_index + 1
         ui = dict(app=self.app, controls=[dict(role="button", label="Next", x=123, y=321)])
         packet = self.s.packet + (22 if voice else 0)
@@ -75,6 +75,9 @@ class Dialogue:
             desktop_state=ui,
             video_frames=[f"jpeg{index}"],
         )
+        ui.update(state)
+        if link is not None:
+            event["vlive_after_action"] = link
         if voice:
             event["audio"] = base64.b64encode(bytes([0, 3]) * 320 * 6 + bytes(640 * 16))
         await self.s.receive(event)
@@ -165,7 +168,9 @@ def test_revision_preserves_original_requirements_and_revokes_old_call(composito
         assert json.loads(item["arguments"]) == {"text": "vLLM"}
         task = task_in(d.requests[-1])
         assert task["goal"] == goal and task["amendments"] == ["Wait, search for vLLM instead"]
-        assert task["completed"] == ["Opened the encyclopedia"] and not task["next_action_plan"]
+        assert not task["completed"] and not task["next_action_plan"]
+        assert task["observations"][-1]["completed"] == ["Opened the encyclopedia"]
+        assert task["observations"][-1]["revision"] == 1
         assert task["revision"] == 2 and not task["remaining"]
         assert "unknown" in task["last_device_result"]
         assert not any(m["role"] in ("tool", "assistant") for m in d.requests[-1]["messages"])
@@ -259,7 +264,11 @@ def test_control_decisions(mode):
             d = Dialogue(say("How do I open the editor?", "question"), call())
         else:
             state = {"visible": "met", "unclear": "unclear", "retry": "continue"}[mode]
-            d = Dialogue(say("Open the editor"), dict(decision="finish"), dict(state=state, evidence="visible window"))
+            d = Dialogue(
+                say("Open the editor"),
+                dict(decision="finish"),
+                dict(state=state, evidence="visible window", completed=["editor visible"], remaining=[]),
+            )
             if mode == "retry":
                 d.script.append(call())
         await d.frame(True)
@@ -326,7 +335,11 @@ def test_new_speech_before_first_transcript_finishes(mode):
 @pytest.mark.parametrize("verdict,expected", [("met", "matched"), ("continue", "step_limit")])
 def test_last_allowed_action_gets_read_only_review(compositor, verdict, expected):
     async def run():
-        d = Dialogue(say("Open the app"), call(), dict(state=verdict, evidence="Observed the foreground app"))
+        d = Dialogue(
+            say("Open the app"),
+            call(),
+            dict(state=verdict, evidence="Observed the foreground app", completed=["Example visible"], remaining=[]),
+        )
         d.s.MAX_STEPS = 1
         await d.frame(True)
         await d.done()
@@ -433,7 +446,7 @@ def test_resume_never_replays_an_uncertain_effect(late):
 
 
 def test_action_identity_validates_before_normalizing():
-    from apps.vlive.backends.single_model.task_context import Step, effect_key
+    from apps.vlive.core.desktop.effects import Step, effect_key
     from apps.vlive.core.tool_protocol import Dispatch, Receipt
 
     original = call("click", x=100, y=200)["tool_calls"][0]
@@ -450,8 +463,9 @@ def test_action_identity_validates_before_normalizing():
 
 
 def test_long_history_keeps_paired_suffix_and_failure_facts():
+    from apps.vlive.backends.single_model.adapters.protocol import ModelInput
     from apps.vlive.backends.single_model.adapters.qwen import user_parts
-    from apps.vlive.backends.single_model.task_context import ModelInput, Step
+    from apps.vlive.core.desktop.effects import Step
     from apps.vlive.core.tool_protocol import Dispatch, Receipt
 
     failure = Receipt(Dispatch.NOT_STARTED, "failed", "missing", "unavailable")
@@ -577,7 +591,7 @@ def test_zero_step_review_cannot_report_execution():
         d = Dialogue(
             say("Create a document"),
             dict(decision="finish"),
-            dict(state="met", evidence="Home page visible, goal achieved"),
+            dict(state="met", evidence="Home page visible, goal achieved", completed=["Home visible"], remaining=[]),
         )
         await d.frame(True)
         result = await d.done()
@@ -625,6 +639,453 @@ def test_recall_uses_only_prior_instruction_without_reauthorizing():
         output = (await d.done())["output"][0]
         assert output["type"] == "message" and "Open the editor" in output["content"][0]["text"]
         assert len(d.requests) == 1 and not d.s.waiting
+        await d.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "audit, expected", [("unclear", "unconfirmed"), ("continue", "unconfirmed"), ("met", "matched")]
+)
+def test_text_completion_needs_fresh_goal_evidence(compositor, audit, expected):
+    from apps.vlive.backends.single_model.adapters.protocol import ModelInput
+    from apps.vlive.backends.single_model.tasks.state import TaskState
+    from apps.vlive.core.desktop.evidence import ActionEvidence, Effect
+
+    async def run():
+        goal = "Write a Python function for vector addition"
+        result = dict(state="met", evidence="actor_claim", completed=["heading"], remaining=[])
+        complete = audit == "met"
+        d = Dialogue(
+            result,
+            dict(
+                state=audit,
+                evidence="addition visible" if complete else "only a heading",
+                completed=["pairwise addition"] if complete else ["heading"],
+                remaining=[] if complete else ["function body"],
+            ),
+        )
+        request = ModelInput(
+            bytes(640),
+            "latest",
+            None,
+            [{"note": "old_claim"}],
+            (),
+            [],
+            task=TaskState(1, 1, goal, amendments=("Use zip",), evidence="old_progress"),
+        )
+        review = await QwenAdapter(d.infer).review(
+            request, ActionEvidence("r", "v1", "before", "type_text"), Effect.CHANGED
+        )
+        assert review.state == expected
+        body = d.requests[-1]
+        assert len(d.requests) == 2 and "tools" not in body
+        assert all(item in str(body) for item in (goal, "Use zip", "latest"))
+        assert all(item not in str(body) for item in ("old_claim", "old_progress", "actor_claim", "heading_claim"))
+        await d.close()
+
+    asyncio.run(run())
+
+
+def test_heading_only_cannot_complete_when_audit_disagrees(monkeypatch, compositor):
+    from apps.vlive.core.desktop.evidence import ActionEvidence, Effect
+
+    monkeypatch.setattr(ActionEvidence, "compare", lambda self, after: Effect.CHANGED)
+
+    async def run():
+        d = Dialogue(
+            say("Write a Python vector addition function"),
+            call("type_text", text="# Vector addition"),
+            dict(state="met", evidence="Claimed success", completed=["Title present"], remaining=[]),
+            dict(state="unclear", evidence="Only heading", completed=["Title present"], remaining=["Function body"]),
+        )
+        await d.frame(True)
+        assert (await d.done())["output"][0]["name"] == "type_text"
+        item = dict(type="function_call_output", call_id="same", output='{"status":"ok","evidence":"posted"}')
+        await d.s.receive(dict(type="conversation.item.create", item=item))
+        await d.frame()
+        result = await d.done()
+        assert result["metadata"]["task_state"] == "unconfirmed"
+        assert result["metadata"]["feedback_consumed"] == 1
+        assert len(d.requests) == 4 and "Claimed success" not in str(result)
+        await d.close()
+
+    asyncio.run(run())
+
+
+def test_screenshot_decision_omits_unbound_element_operations():
+    from apps.vlive.backends.single_model.adapters.protocol import ModelInput
+
+    async def run():
+        tools = [dict(type="function", function=dict(name=n)) for n in ("focus_element", "key", "type_text")]
+        d = Dialogue(call("key", key="CMD+A"))
+        request = ModelInput(bytes(640), "screen", None, [], (), tools, intent="revise")
+        await QwenAdapter(d.infer).decide(request)
+        assert [t["function"]["name"] for t in d.requests[0]["tools"]] == ["key", "type_text"]
+        assert len(request.tools) == 3
+        await d.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("length", [0, 5, None])
+def test_revision_checks_current_field_without_giving_the_reader_tools(length):
+    from apps.vlive.backends.single_model.adapters.protocol import ModelInput
+    from apps.vlive.backends.single_model.tasks.state import TaskState
+    from apps.vlive.core.desktop.state import DesktopState
+
+    async def run():
+        tools = [dict(type="function", function=dict(name=n)) for n in ("key", "type_text")]
+        task = TaskState(1, 2, "Original instruction", amendments=("Corrected input",))
+        ui = DesktopState("Example", "field", (), length=length) if length is not None else None
+        request = ModelInput(bytes(640), "latest", ui, [], (), tools, intent="revise", task=task)
+        d = Dialogue(*([dict(empty=True)] if ui is None else []), call("type_text", text="new"))
+        await QwenAdapter(d.infer).decide(request)
+        if ui is None:
+            check, _ = d.requests
+            assert "tools" not in check and "latest" in str(check)
+            assert task.goal not in str(check) and "input_audio" not in str(check)
+        assert ("focused input is empty" in str(d.requests[-1])) == (length in (0, None))
+        await d.close()
+
+    asyncio.run(run())
+
+
+def test_initial_speech_distinguishes_self_correction_from_amending_a_task():
+    from apps.vlive.backends.single_model.adapters.base import SessionModel
+
+    async def run():
+        d = Dialogue(say("Type red, actually blue"), say("Actually blue", "revise"))
+        model = SessionModel(QwenAdapter(d.infer))
+        await model.transcribe(bytes(640), True, "", has_task=False)
+        await model.transcribe(bytes(640), True, "", has_task=True)
+        first, amendment = (body["messages"][0]["content"] for body in d.requests)
+        assert "SAME recording" in first and "SAME recording" not in amendment
+        await d.close()
+
+    asyncio.run(run())
+
+
+def field(**updates):
+    return dict(
+        dict(
+            window_token="w" * 24,
+            focus_token="f" * 24,
+            focus_known=True,
+            role="field",
+            length=5,
+            selection_start=1,
+            selection=2,
+        ),
+        **updates,
+    )
+
+
+@pytest.mark.parametrize("start,count,mode", [(1, 0, "insert"), (1, 2, "replace_selection"), (0, 5, "replace_field")])
+def test_edit_contract_tracks_target_and_utf16(start, count, mode):
+    from dataclasses import replace
+
+    from apps.vlive.core.desktop.contract import ActionContract
+    from apps.vlive.core.desktop.state import DesktopState
+
+    ui = DesktopState.read(dict(app="A", **field(selection_start=start, selection=count)))
+    item = call("type_text", text="\u4e2d😀", mode=mode)["tool_calls"][0]
+    bound, contract = ActionContract.bind(item, ui)
+    assert json.loads(bound["function"]["arguments"]) == {"text": "\u4e2d😀"}
+    after = replace(ui, selection_start=start + 3, selection=0, length=5 - count + 3)
+    assert contract.satisfied(after)
+    assert not contract.satisfied(replace(after, focus_token="x" * 24))
+    assert not contract.satisfied(replace(after, selection_start=start + 2))
+    with pytest.raises(ValueError, match="mode"):
+        ActionContract.bind(call("type_text", text="x", mode="wrong")["tool_calls"][0], ui)
+
+
+@pytest.mark.parametrize("lost", ["timeout", "window", "interrupt", "recover"])
+def test_unknown_focus_never_replays_old_text(lost):
+    async def run():
+        d = Dialogue(say("write x"), call("type_text", text="old"))
+        d.s.FRAME_TIMEOUT = 0.08
+        await d.frame(True, **field(focus_known=False))
+
+        async def waiting():
+            while not d.s.execution.focus_waited:
+                await asyncio.sleep(0)
+
+        await asyncio.wait_for(waiting(), 1)
+        assert not d.s.waiting
+        if lost == "interrupt":
+            await d.s.clear_input()
+        elif lost == "recover":
+            d.script.append(call("type_text", text="x", mode="replace_selection"))
+            await d.frame(**field())
+            action = (await d.done())["output"][0]
+            assert json.loads(action["arguments"]) == {"text": "x"}
+            assert d.sent[-2]["frame_id"] == "v2"
+        else:
+            if lost == "window":
+                await d.frame(**field(window_token="z" * 24))
+            assert (await d.done())["metadata"]["task_state"] == "blocked"
+        await d.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("linked", [True, False])
+def test_post_action_link_must_match_before_commit(compositor, linked):
+    async def run():
+        d = Dialogue(say("open Example"), call())
+        d.s.FRAME_TIMEOUT = 0.06
+        await d.frame(True, link="")
+        first = await d.done()
+        await d.receipt(first["output"][0]["call_id"])
+        await d.frame(link="stale")
+        await d.frame()
+        if linked:
+            d.script.append(dict(state="met", evidence="Example frontmost", completed=["opened"], remaining=[]))
+            await d.frame(link=first["id"])
+        result = (await d.done())["metadata"]
+        assert result["task_state"] == ("matched" if linked else "missing_frame")
+        assert (d.s.tasks.current is None) == linked
+        await d.close()
+
+    asyncio.run(run())
+
+
+def test_long_command_has_one_goal_and_no_silence_only_asr():
+    async def run():
+        for size in (1500, 1506):
+            d = Dialogue()
+            d.script.extend(
+                [say("open Example")]
+                if size == 1500
+                else [dict(text="open"), dict(text="Example"), dict(intent="action")]
+            )
+            d.script.append(call())
+            await d.frame()
+            pcm = bytes([0, 3]) * 320 * size + bytes(640 * 16)
+            await d.s.receive(
+                dict(type="input_audio_buffer.append", event_id=f"a{size + 16}", audio=base64.b64encode(pcm))
+            )
+            await d.done()
+            assert d.s.tasks.current.goal == "open Example"
+            assert d.s.tasks.current.packet == size
+            assert len([e for e in d.sent if e["type"].endswith("transcription.completed")]) == 1
+            await d.close()
+
+    asyncio.run(run())
+
+
+def test_interruption_remembers_earlier_edits_but_allows_a_different_target():
+    from dataclasses import replace
+
+    from apps.vlive.backends.single_model.session.interruption import Execution, TaskOwner
+    from apps.vlive.backends.single_model.tasks.state import TaskState
+    from apps.vlive.core.desktop.effects import Step, effect_key
+    from apps.vlive.core.desktop.state import DesktopState
+    from apps.vlive.core.tool_protocol import Dispatch, Receipt
+
+    ui = DesktopState.read(dict(app="A", **field()))
+    edit = call("type_text", text="one")["tool_calls"][0]
+    click = call("click", x=1, y=1)["tool_calls"][0]
+    key = effect_key(edit["function"], ui)
+    task = TaskState(1, 1, "edit both")
+    owner = TaskOwner(current=task)
+    posted = Receipt(Dispatch.POSTED, "posted", "")
+    owner.remember_effects(Execution(history=[Step(edit, posted, "", key), Step(click, posted, "")], call=click))
+    assert owner.effects.blocks(task.origin, key)
+    assert not owner.effects.blocks(task.origin, effect_key(edit["function"], replace(ui, focus_token="b" * 24)))
+
+
+@pytest.mark.parametrize("outcome", ["wrong_length", "wrong_field", "partial", "settled"])
+def test_range_must_settle_before_content_review(monkeypatch, compositor, outcome):
+    from apps.vlive.core.desktop.actions import receipt
+    from apps.vlive.core.desktop.evidence import ActionEvidence, Effect
+
+    monkeypatch.setattr(ActionEvidence, "compare", lambda *_: Effect.CHANGED)
+
+    async def run():
+        d = Dialogue(say("replace selection with x"), call("type_text", text="x", mode="replace_selection"))
+        d.s.CHANGE_TIMEOUT = 0.08
+        await d.frame(True, link="", **field())
+        first = await d.done()
+        action = first["output"][0]
+        assert json.loads(action["arguments"]) == {"text": "x"}
+        output = receipt("failed", "partial_input") if outcome == "partial" else receipt("posted")
+        item = dict(type="function_call_output", call_id=action["call_id"], output=output)
+        await d.s.receive(dict(type="conversation.item.create", item=item))
+        if outcome != "partial":
+            after = field(length=4, selection_start=2, selection=0)
+            if outcome == "wrong_field":
+                after["focus_token"] = "z" * 24
+            else:
+                after["length"] = 3
+            await d.frame(link=first["id"], **after)
+            if outcome == "settled":
+                result = dict(state="met", evidence="x in selection", completed=["replaced"], remaining=[])
+                d.script.extend([result, result])
+                await d.frame(link=first["id"], **field(length=4, selection_start=2, selection=0))
+        meta = (await d.done())["metadata"]
+        assert meta["task_state"] == {"partial": "rejected", "settled": "matched"}.get(outcome, "unconfirmed")
+        assert len(d.requests) == (4 if outcome == "settled" else 2)
+        await d.close()
+
+    asyncio.run(run())
+
+
+def draft_plan():
+    return dict(
+        changes=[
+            dict(quote="set title", outcome="Title updated", replaces=0),
+            dict(quote="save draft", outcome="Draft saved", replaces=0),
+        ],
+        constraints=["never publish"],
+    )
+
+
+def test_multistep_plan_before_dispatch_and_revise():
+    async def run():
+        goal = "set title red, save draft, never publish"
+        d = Dialogue(
+            say(goal, "multi_step"),
+            draft_plan(),
+            call("click", x=4, y=5),
+            say("make it blue", "revise"),
+            dict(changes=[dict(quote="blue", outcome="Blue title", replaces=1)], constraints=[]),
+            call("click", cid="new", x=1, y=2),
+        )
+        await d.frame(True)
+        await d.done()
+        assert "tools" not in d.requests[1]
+        assert d.requests[1]["response_format"]["json_schema"]["name"] == "task_plan"
+        assert len(task_in(d.requests[2])["plan"]["requirements"]) == 2
+        await d.frame(True)
+        assert (await d.done())["output"][0]["call_id"] == "new"
+        plan = task_in(d.requests[-1])["plan"]
+        assert [r["outcome"] for r in plan["requirements"]] == ["Blue title", "Draft saved"]
+        assert plan["constraints"] == ["never publish"]
+        assert not any("needs_plan" in e for e in d.sent)
+        await d.close()
+
+    asyncio.run(run())
+
+
+def test_planner_cannot_execute_or_outlive_interruption():
+    async def run():
+        started = asyncio.Event()
+
+        async def slow():
+            started.set()
+            await asyncio.Event().wait()
+
+        d = Dialogue(say("set title and save", "multi_step"), slow, say("stop", "stop"))
+        await d.frame(True)
+        await asyncio.wait_for(started.wait(), 1)
+        await d.frame(True)
+        assert (await d.done())["output"][0]["type"] == "message"
+        assert not d.s.waiting and d.s.tasks.current is None
+        await d.close()
+        d = Dialogue(say("save draft", "multi_step"), call())
+        await d.frame(True)
+        assert (await d.done())["metadata"]["task_state"] == "blocked"
+        assert not d.s.waiting
+        await d.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "basis,expected", [("affordance", "unconfirmed"), ("observed", "matched"), ("unmet", "continue")]
+)
+def test_multistep_final_audit_is_blind_and_can_resume(compositor, basis, expected):
+    async def run():
+        goal = "set title red, save draft, never publish"
+        d = Dialogue(
+            say(goal, "multi_step"),
+            draft_plan(),
+            call(),
+            dict(state="met", evidence="actor_claim", completed=["everything"], remaining=[]),
+            dict(
+                coverage=True,
+                result_1=dict(basis="observed", evidence="red title"),
+                result_2=dict(
+                    basis=basis,
+                    evidence={
+                        "affordance": "Save button visible",
+                        "observed": "Draft saved",
+                        "unmet": "Unsaved changes",
+                    }[basis],
+                ),
+                limit_1=dict(basis="observed", evidence="Private draft"),
+            ),
+        )
+        if expected == "continue":
+            d.script.append(call("click", cid="save", x=42, y=2))
+        await d.frame(True, link="")
+        first = await d.done()
+        await d.receipt(first["output"][0]["call_id"])
+        await d.frame(link=first["id"])
+        result = await d.done()
+        audit = d.requests[4]
+        assert audit["response_format"]["json_schema"]["name"] == "task_evidence"
+        assert "tools" not in audit and "actor_claim" not in json.dumps(audit) and "open_app" not in json.dumps(audit)
+        if expected == "continue":
+            assert result["output"][0]["call_id"] == "save"
+            assert task_in(d.requests[-1])["remaining"] == ["Draft saved"]
+        else:
+            assert result["metadata"]["task_state"] == expected
+            assert (d.s.tasks.current is None) == (expected == "matched")
+        await d.close()
+
+    asyncio.run(run())
+
+
+def test_late_receipt_cannot_release_another_pending_effect():
+    from apps.vlive.core.desktop.effects import InterruptedEffects, effect_key
+    from apps.vlive.core.tool_protocol import AwaitReceipt
+
+    key = effect_key(call("type_text", text="\u5b57")["tool_calls"][0]["function"])
+    guard = InterruptedEffects()
+    for cid in ("first", "second"):
+        guard.remember(1, [], AwaitReceipt(cid, "type_text", "posted", None), key)
+    output = json.dumps(dict(status="error", phase="not_started", evidence="failed", side_effects="none"))
+    first = dict(call_id="first", output=output)
+    assert guard.settle(2, first) is None and guard.blocks(1, key)
+    assert guard.settle(1, first) and guard.blocks(1, key)
+    assert guard.settle(1, first) is None
+    assert guard.settle(1, dict(call_id="second", output=output)) and not guard.blocks(1, key)
+
+
+@pytest.mark.parametrize("key", ["CMD+W", "COMMAND+Q", "CMD+SHIFT+W", "CMD+A"])
+def test_window_shortcuts_require_window_not_editor(key):
+    async def run():
+        d = Dialogue(say("close"), call("key", key=key))
+        d.s.declarations["key"] = dict(name="key")
+        d.s.tools.append(dict(type="function", function=d.s.declarations["key"]))
+        d.s.FRAME_TIMEOUT = 0.03
+        await d.frame(True, **field(focus_known=False))
+        result = await d.done()
+        if key in ("CMD+W", "COMMAND+Q"):
+            assert result["output"][0]["name"] == "key"
+        else:
+            assert result["metadata"]["effect"] == "unknown_focus"
+        await d.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "initial,intent,expected", [(False, "revise", "revise"), (True, "revise", "action"), (True, "multi_step", "action")]
+)
+def test_compound_speech_rechecks_routing_without_changing_words(initial, intent, expected):
+    async def run():
+        text = "Edit the title, save the draft, keep it private."
+        d = Dialogue(say(text), dict(intent=intent))
+        adapter = QwenAdapter(d.infer)
+        result = await adapter.transcribe_context(bytes(640), True, "", initial=initial)
+        assert result.text == text and result.intent == expected
+        assert result.needs_plan == (intent == "multi_step")
+        assert d.requests[1]["messages"][-1]["content"] == text
+        assert "tools" not in d.requests[1]
         await d.close()
 
     asyncio.run(run())

@@ -25,8 +25,20 @@ class Mac:
     microphone = staticmethod(capture.microphone)
     focus = staticmethod(observation.focus)
     snapshot = staticmethod(observation.snapshot)
-    monitor = staticmethod(desktop.monitor)
-    execute = staticmethod(desktop.execute)
+    validate_edit = staticmethod(observation.validate_edit)
+
+    def __init__(self, stop):
+        self.stop = stop
+
+    def monitor(self, takeover):
+        return desktop.monitor(takeover, lambda: self.stop("Stopped by double Escape."))
+
+    async def execute(self, action, target, gateway, valid):
+        try:
+            return await desktop.execute(action, target, gateway, valid)
+        except desktop.ManualActionError:
+            self.stop("Stopped before a sensitive action. Review and finish it yourself.")
+            raise asyncio.CancelledError from None
 
 
 def endpoints():
@@ -160,7 +172,9 @@ class VLivePanel(AppKit.NSObject):
                 if not capture.authorized(control):
                     raise PermissionError
                 records = Records(endpoint.port, log, memory)
-                self.session = Session(endpoint, control, records, Mac, self.reply.setStringValue_, previous)
+                self.session = Session(
+                    endpoint, control, records, Mac(self.safety_stop), self.reply.setStringValue_, previous
+                )
                 await self.session.run()
             except Exception as exc:
                 failure = report_failure(exc)
@@ -177,6 +191,11 @@ class VLivePanel(AppKit.NSObject):
                 )
                 await asyncio.sleep(delay)
                 delay = min(delay * 2, 15)
+
+    @objc.python_method
+    def safety_stop(self, message):
+        self.stop_(None)
+        self.reply.setStringValue_(message)
 
     def stop_(self, sender):
         if self.session:
@@ -207,7 +226,7 @@ class VLivePanel(AppKit.NSObject):
         if self.closing and not self.job:
             self.timer.invalidate()
             AppKit.NSApplication.sharedApplication().replyToApplicationShouldTerminate_(True)
-        if self.session and self.session.media and time.monotonic() - self.updated > 0.5:
+        if self.session and not self.session.stopping and self.session.media and time.monotonic() - self.updated > 0.5:
             self.updated = time.monotonic()
             m = self.session.media
             self.status.setStringValue_(

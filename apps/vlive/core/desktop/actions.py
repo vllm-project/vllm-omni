@@ -5,12 +5,14 @@
 import json
 from dataclasses import dataclass
 
+from apps.vlive.core.desktop import accessibility
 from apps.vlive.core.tool_protocol import check_call, parse_object
 
 POINT_ACTIONS = ("click", "move", "double_click", "right_click", "middle_click", "triple_click")
 TOOLS = {
     "open_app": ("Launch or activate an app by unique name or bundle ID, independent of Dock visibility", "name"),
-    "switch_desktop": ("Switch one macOS Space left or right", "direction"),
+    "show_desktop": ("Reveal the macOS desktop on this Space by moving windows aside.", ""),
+    "switch_desktop": ("Move one Space left or right only when a direction is requested", "direction"),
     "key": ("Press a key or chord such as CMD+SHIFT+S", "key"),
     "type_text": ("Type into the focused control", "text"),
     "scroll": ("Scroll lines, positive down, negative up", "lines"),
@@ -51,11 +53,11 @@ def _parameter(tool, field):
     return dict(type="integer", minimum=0, maximum=1000)
 
 
-def declarations():
+def declarations(*, semantic=False):
     return [
         function(name, desc, {field: _parameter(name, field) for field in fields.split()})
         for name, (desc, fields) in TOOLS.items()
-    ]
+    ] + (accessibility.declarations() if semantic else [])
 
 
 @dataclass(frozen=True)
@@ -65,9 +67,19 @@ class Action:
 
     @property
     def points(self):
+        if isinstance(self.value, accessibility.Element):
+            return [(self.value.control["x"], self.value.control["y"])]
         if self.name == "drag":
             return [self.value[:2], self.value[2:]]
         return [self.value] if self.name in POINT_ACTIONS or self.name == "drag_to" else []
+
+
+def window_shortcut(value: object) -> bool:
+    """Only exact foreground window/app chords can run without a focused child."""
+    if not isinstance(value, str):
+        return False
+    parts = [part.strip().upper() for part in value.split("+")]
+    return len(parts) == 2 and parts[0] in ("CMD", "COMMAND", "⌘") and parts[1] in ("W", "Q")
 
 
 def require(ok):
@@ -83,8 +95,16 @@ def string(value):
 
 def decode(name, raw):
     obj = parse_object(raw)
+    if name == "inspect_ui":
+        require(obj.keys() == {"page"} and type(obj["page"]) is int and 0 <= obj["page"] < accessibility.MAX_PAGES)
+        return Action(name, obj["page"])
+    if name in accessibility.OPERATIONS:
+        require(obj.keys() == {"control_id"})
+        return Action(name, string(obj["control_id"]))
     require(name in TOOLS)
     check_call(dict(id="local", function=dict(name=name, arguments=raw)), {f["name"]: f for f in declarations()})
+    if name == "show_desktop":
+        return Action(name, None)
     vals = tuple(obj[k] for k in TOOLS[name][1].split())
     if len(vals) > 1:
         require(all(0 <= v <= 1000 for v in vals))

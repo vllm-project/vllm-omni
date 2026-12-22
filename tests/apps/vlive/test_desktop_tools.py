@@ -10,7 +10,7 @@ import pytest
 pytest.importorskip("aiohttp")
 pytest.importorskip("vllm")
 from apps.vlive.backends.single_model.adapters.qwen import decision
-from apps.vlive.backends.single_model.desktop_tools import DesktopTools
+from apps.vlive.backends.single_model.agent.tools import DesktopTools
 from apps.vlive.backends.single_model.gateway import create_session
 from vllm_omni.engine.duplex.session.tool_calls import ToolCallState
 
@@ -103,16 +103,18 @@ def test_review_uses_stacked_image_without_tools():
     from PIL import Image
 
     from apps.vlive.backends.single_model.adapters.qwen import review_request
-    from apps.vlive.backends.single_model.verification import Action, Effect
+    from apps.vlive.core.desktop.evidence import ActionEvidence, Effect
 
     def picture(color):
         out = io.BytesIO()
         Image.new("RGB", (128, 80), color).save(out, format="JPEG")
         return base64.b64encode(out.getvalue()).decode()
 
-    action = Action("a", "v1", picture("black"), "click", (500, 500))
+    action = ActionEvidence("a", "v1", picture("black"), "click", (500, 500))
     body = review_request(action, picture("white"), {"type": "input_audio"}, Effect.CHANGED)
-    assert "tools" not in body and body["response_format"] == {"type": "json_object"}
+    assert "tools" not in body and body["response_format"]["type"] == "json_schema"
+    schema = body["response_format"]["json_schema"]["schema"]
+    assert "evidence" in schema["required"] and not schema["additionalProperties"]
     url = body["messages"][-1]["content"][1]["image_url"]["url"]
     with Image.open(io.BytesIO(base64.b64decode(url.split(",")[1]))) as pair:
         assert pair.getpixel((10, 10))[0] < 10
@@ -202,3 +204,10 @@ def test_gateway_realtime_envelopes_and_recovery():
             await ws.close()
 
     asyncio.run(asyncio.wait_for(run(), timeout=10))
+
+
+def test_tool_error_preserves_source_packet():
+    from apps.vlive.backends.single_model.gateway import wire_event
+
+    event = wire_event(dict(type="error", error=dict(code="invalid_tool_call"), voice_packet=425))
+    assert event["voice_packet"] == 425
