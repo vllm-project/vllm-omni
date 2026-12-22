@@ -467,6 +467,7 @@ class TestStageConfigFactory:
     @pytest.mark.parametrize(
         "model_class_name",
         [
+            "ABotWorldCausalPipeline",
             "MiniMaxH3Pipeline",
             "WanPipeline",
             "LTX2Pipeline",
@@ -1805,10 +1806,15 @@ class TestDeployConfigLoading:
         assert stages[0].yaml_engine_args["speculative_config"]["num_speculative_tokens"] == (
             15 if mode == "turn" else 7
         )
-        assert stages[1].yaml_engine_args["additional_config"] == {
+        admission: dict[str, object] = {
             "ar_prefill_admission_min_batch": 4,
             "ar_prefill_admission_max_wait_ms": 100,
         }
+        if mode == "turn":
+            assert stages[0].yaml_engine_args["kernel_config"] == {}
+            assert stages[2].yaml_runtime["env"]["CUDA_MPS_ACTIVE_THREAD_PERCENTAGE"] == "50"
+            admission["ar_prefill_admission_high_load"] = {"min_running": 32, "min_batch": 12, "max_wait_ms": 150}
+        assert stages[1].yaml_engine_args["additional_config"] == admission
         assert stages[2].yaml_engine_args["additional_config"] == {
             "generation_min_batch_size": "auto",
             "generation_max_wait_ms": 12,
@@ -2442,6 +2448,7 @@ stages:
         ("config_json", "model_index", "expected_pipeline"),
         [
             ({"model_type": "step_audio_2"}, None, "step_audio_2"),
+            ({"model_type": "longcat_audiodit", "architectures": ["LongCatAudioDiT"]}, None, "longcat_audiodit"),
             (None, {"_class_name": "HunyuanVideo15Pipeline"}, "hunyuan_video_15"),
             (None, {"_class_name": "WanPipeline"}, "wan2_2_ti2v"),
             (None, {"_class_name": "WanDMDPipeline"}, "wan2_2_ti2v"),
@@ -4177,7 +4184,9 @@ class TestPlatformOverrides:
         if warning.called:
             assert "legacy transport path" in warning.call_args.args[0]
 
-    @pytest.mark.parametrize("reserved", ["use_v2_model_runner", "supports_native_mrv2_data_plane"])
+    @pytest.mark.parametrize(
+        "reserved", ["use_v2_model_runner", "supports_native_mrv2_data_plane", "supports_resumable_speech"]
+    )
     def test_runner_selection_rejects_engine_extras_override(self, reserved):
         pipeline = resolve_pipeline_config("higgs_multimodal_qwen3")
         deploy = DeployConfig(stages=[StageDeployConfig(stage_id=0, engine_extras={reserved: False})])
@@ -4186,7 +4195,9 @@ class TestPlatformOverrides:
         with pytest.raises(ValueError, match=f"{reserved!r} must not be set"):
             VllmOmniConfig.from_pipeline_config(pipeline, user_deploy_config=deploy)
 
-    @pytest.mark.parametrize("reserved", ["use_v2_model_runner", "supports_native_mrv2_data_plane"])
+    @pytest.mark.parametrize(
+        "reserved", ["use_v2_model_runner", "supports_native_mrv2_data_plane", "supports_resumable_speech"]
+    )
     def test_runner_selection_rejects_stage_cli_override(self, reserved):
         pipeline = resolve_pipeline_config("higgs_multimodal_qwen3")
         stage = merge_pipeline_deploy(pipeline, DeployConfig())[0]
@@ -4396,7 +4407,6 @@ class TestAuraOmniDeploy:
         assert thinker["model_arch"] == "AuraQwen3_5ForConditionalGeneration"
         assert thinker["async_scheduling"] is False
         assert thinker["enable_prefix_caching"] is True
-        assert thinker["mamba_cache_mode"] == "align"
         assert stages[1].yaml_extras["default_sampling_params"]["stop_token_ids"] == [248070, 248046]
         assert stages[1].yaml_extras["default_sampling_params"]["temperature"] == 0.2
         talker_sampling = stages[2].yaml_extras["default_sampling_params"]

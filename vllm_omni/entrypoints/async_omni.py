@@ -193,6 +193,8 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
         self._sleeping_tags: set[str] = set()
         self._stage_sleeping_tags: dict[int, set[str]] = {}
         self._level2_sleeping: bool = False
+        self._pending_level2_sleeps: set[asyncio.Task[list[OmniACK]]] = set()
+        self._admission_epoch: int = 0
         # Paced interaction ingress is stamped before ordered worker delivery.
         self._interaction_reservations: dict[tuple[str, str], float | None] = {}
 
@@ -308,7 +310,7 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
     async def _idle_switch(self, *, wake: bool, timer: asyncio.TimerHandle | None = None) -> None:
         started = time.monotonic()
         try:
-            async with asyncio.timeout(_idle_control_timeout_s()):
+            async with asyncio.timeout(_idle_control_timeout_s()):  # type: ignore[attr-defined]
                 self._check_idle_available()
                 if wake:
                     await self.wake_up()
@@ -321,7 +323,7 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
                         self._idle_timer = None
                         if self.request_states or self._admitting or self._pending_submits:
                             return
-                        self._paused = True
+                        self._begin_admission_pause()
                     await self.sleep(level=1, mode="wait")
             logger.info("Automatic idle %s completed in %.3fs", "wake" if wake else "sleep", time.monotonic() - started)
         except (Exception, asyncio.CancelledError) as exc:
@@ -635,10 +637,19 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
             self._log_summary_and_cleanup(request_id)
             self._arm_idle_sleep()
 
+    def _begin_admission_pause(self) -> None:
+        """Close generate() admission and take ownership of the pause."""
+        self._paused = True
+        self._admission_epoch = getattr(self, "_admission_epoch", 0) + 1
+
     def _generation_admission_ready(self) -> bool:
         self._check_frontend_admission()
         self._check_weight_readiness()
-        return not self._paused and not getattr(self, "_sleeping_tags", None)
+        return (
+            not self._paused
+            and not getattr(self, "_sleeping_tags", None)
+            and not getattr(self, "_pending_level2_sleeps", None)
+        )
 
     def _on_frontend_shutdown(self) -> None:
         loop = self._output_loop
@@ -1344,7 +1355,16 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
             per_stage.setdefault(sid, set()).update(tag_set)
         self._refresh_union_sleeping_tags()
 
-    def _clear_stage_sleep(self, stage_ids: list[int], tags: Iterable[str]) -> None:
+    def _wake_is_current(self, admission_epoch: int) -> bool:
+        return (
+            getattr(self, "_admission_epoch", 0) == admission_epoch
+            and not self._pending_level2_sleeps
+            and not self._level2_sleeping
+        )
+
+    def _clear_stage_sleep(self, stage_ids: list[int], tags: Iterable[str], admission_epoch: int) -> None:
+        if not self._wake_is_current(admission_epoch):
+            raise RuntimeError("wake_up() was superseded by a newer sleep or pause")
         per_stage = getattr(self, "_stage_sleeping_tags", None)
         if per_stage is None:
             self._sleeping_tags = set()
@@ -1391,7 +1411,7 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
         async with self._pause_cond:
             # Keep running EngineCore pause + cache clear even when frontend
             # admission is already paused (sleep or a prior pause_generation).
-            self._paused = True
+            self._begin_admission_pause()
             self._hold_admission_until_resume = True
             # Cancel under the lock, matching sleep(): with the gate closed,
             # a generate that has not passed it cannot register a submit the
@@ -1656,7 +1676,7 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
         # coroutines that already passed the pause check have submitted (or
         # failed) so EngineCore does not see ADD frames while sleeping.
         async with self._pause_cond:
-            self._paused = True
+            self._begin_admission_pause()
             # Cancel inside the lock, after the gate closed (matching
             # pause_generation's ordering): a generate that has not passed
             # the gate cannot register a submit this snapshot would miss.
@@ -1702,19 +1722,30 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
                 self._level2_sleeping = True
 
         if diffusion_stage_ids:
-            acks: list[OmniACK] = []
             try:
-                acks = await self._sleep_diffusion(diffusion_stage_ids, level)
+                sleep = self._sleep_diffusion(diffusion_stage_ids, level)
+                if level == 2:
+                    task = asyncio.create_task(sleep)
+                    self._pending_level2_sleeps.add(task)
+                    task.add_done_callback(self._finish_level2_sleep)
+                    acks = await asyncio.shield(task)
+                else:
+                    acks = await sleep
             finally:
-                # A failed sleep may have released part of a stage, so wake_up must still reach it.
                 self._record_stage_sleep(diffusion_stage_ids, sleep_tags)
-                # Level 2 has discarded weights only where a replica finished its sleep.
-                if level == 2 and any(self._diffusion_ack_error(ack) is None for ack in acks):
-                    self._level2_sleeping = True
             self._raise_on_diffusion_errors("handle_sleep_task", acks)
             final_acks.extend(acks)
 
         return final_acks
+
+    def _finish_level2_sleep(self, task: asyncio.Task[list[OmniACK]]) -> None:
+        """Keep wake blocked unless every stage confirms it retained its weights."""
+        self._pending_level2_sleeps.discard(task)
+        if task.cancelled() or task.exception() is not None:
+            self._level2_sleeping = True
+            return
+        if any(self._diffusion_discarded_weights(ack) for ack in task.result()):
+            self._level2_sleeping = True
 
     async def _sleep_diffusion(self, stage_ids: list[int], level: int) -> list[OmniACK]:
         """Worker-level sleep RPC for diffusion stages only."""
@@ -1725,7 +1756,10 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
         logger.info("[%s] Sleep (diffusion) initiated (Task: %s).", self._name, task_id)
         task = OmniSleepTask(level=level, task_id=task_id)
         rpc_results = await self.collective_rpc(method="handle_sleep_task", args=(task,), stage_ids=stage_ids)
-        return await self._resolve_diffusion_acks(rpc_results)
+        acks = await self._resolve_diffusion_acks(rpc_results)
+        if level == 2 and len(acks) < total_workers:
+            raise RuntimeError(f"Expected {total_workers} diffusion sleep acknowledgements, got {len(acks)}")
+        return acks
 
     async def _resolve_diffusion_acks(self, rpc_results: list[Any]) -> list[OmniACK]:
         """Resolve the ACKs of a diffusion worker RPC."""
@@ -1746,6 +1780,14 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
         errors = [error for ack in acks if (error := cls._diffusion_ack_error(ack))]
         if errors:
             raise RuntimeError(f"{method} failed: {'; '.join(errors)}")
+
+    @classmethod
+    def _diffusion_discarded_weights(cls, ack: OmniACK | dict[str, Any]) -> bool:
+        """A failed level-two sleep can still leave some ranks without weights."""
+        if cls._diffusion_ack_error(ack) is None:
+            return True
+        metadata = ack.get("metadata") if isinstance(ack, dict) else getattr(ack, "metadata", None)
+        return not metadata or metadata.get("weights_discarded") is not False
 
     @staticmethod
     def _diffusion_ack_error(ack: OmniACK | dict[str, Any]) -> str | None:
@@ -1778,10 +1820,13 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
         """
         self._check_idle_lifecycle()
         self._final_output_handler()
+        admission_epoch = getattr(self, "_admission_epoch", 0)
 
+        if self._pending_level2_sleeps:
+            raise RuntimeError("wake_up() is blocked while sleep(level=2) is pending")
         if getattr(self, "_level2_sleeping", False):
             raise NotImplementedError(
-                "wake_up() after sleep(level=2) is not yet implemented: weights were "
+                "wake_up() after sleep(level=2) is not yet implemented: weights may have been "
                 "discarded from GPU and reloading from disk is not yet supported. "
                 "Use sleep(level=1) instead, which offloads weights to CPU RAM "
                 "and supports fast DMA restore. AR-only callers that rewrite every "
@@ -1821,34 +1866,23 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
                 )
                 for sid in ar_stage_ids
             )
-            self._clear_stage_sleep(ar_stage_ids, requested_tags)
+            self._clear_stage_sleep(ar_stage_ids, requested_tags, admission_epoch)
 
         for sid in diffusion_stage_ids:
             final_acks.extend(await self._wake_diffusion([sid], requested_tags))
-            self._clear_stage_sleep([sid], requested_tags)
+            self._clear_stage_sleep([sid], requested_tags, admission_epoch)
         if diffusion_stage_ids:
             await asyncio.sleep(0.1)
 
-        # Only clear the level-2 flag once all tags are warm, in case partial
-        # wake support (e.g. tags=["kv_cache"] only) is added in the future.
-        if not getattr(self, "_sleeping_tags", None):
-            self._level2_sleeping = False
         logger.info(
             "[%s] Wake-up complete for stage(s) %s.",
             self._name,
             ar_stage_ids + diffusion_stage_ids,
         )
-        # generate() coroutines parked on the full wake (sleeping tags in the
-        # admission-gate predicate) may now pass the gate (#8678).
         async with self._pause_cond:
-            self._pause_cond.notify_all()
-        # Diffusion-only sleep uses `_paused` as a race guard. Restore
-        # generate() admission after memory is back. AR/mixed sleep and
-        # pause_generation keep the trainer hold until resume_generation.
-        if not getattr(self, "_hold_admission_until_resume", False):
-            async with self._pause_cond:
+            if self._wake_is_current(admission_epoch) and not getattr(self, "_hold_admission_until_resume", False):
                 self._paused = False
-                self._pause_cond.notify_all()
+            self._pause_cond.notify_all()
         return final_acks
 
     async def _wake_diffusion(self, stage_ids: list[int], requested_tags: list[str]) -> list[OmniACK]:

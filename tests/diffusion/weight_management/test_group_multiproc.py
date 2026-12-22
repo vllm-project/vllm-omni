@@ -6,12 +6,12 @@ from __future__ import annotations
 
 import time
 from datetime import timedelta
-from types import SimpleNamespace
 
 import pytest
 import torch
 import torch.distributed as dist
 
+from tests.diffusion.weight_management.fakes import make_startup_context
 from tests.helpers.distributed import collective_context, configure_cpu_collective_worker
 from vllm_omni.diffusion.weight_management import group
 from vllm_omni.diffusion.weight_management.errors import (
@@ -19,14 +19,13 @@ from vllm_omni.diffusion.weight_management.errors import (
     GroupConfirmationError,
     PeerFailureError,
     PlanningError,
-    WeightStackError,
+    WeightManagementError,
     wrap_step_error,
 )
 from vllm_omni.diffusion.weight_management.interfaces import (
     ParallelCoordinate,
     RankCoordinates,
     RankFingerprints,
-    StartupContext,
 )
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.parallel, pytest.mark.cpu]
@@ -44,23 +43,6 @@ def _coords(rank: int, world_size: int) -> RankCoordinates:
         pp=one,
         ep=None,
         fs=None,
-    )
-
-
-def _ctx(rank: int, world_size: int) -> StartupContext:
-    return StartupContext(
-        od_config=SimpleNamespace(stage_id=0),  # type: ignore[arg-type]
-        vllm_config=object(),  # type: ignore[arg-type]
-        device=torch.device("cpu"),
-        rank=rank,
-        local_rank=rank,
-        world_size=world_size,
-        load_format="default",
-        custom_pipeline_name=None,
-        memory_pools=object(),  # type: ignore[arg-type]
-        policy=None,
-        compile_enabled=False,
-        faults=None,
     )
 
 
@@ -175,16 +157,16 @@ def _worker(rank: int, world_size: int, ports, scenario: str, timeout: float, re
                 pending.rank = rank
             try:
                 _round(ch, point, pending=pending)
-            except WeightStackError as exc:
+            except WeightManagementError as exc:
                 results.put((rank, {"error": type(exc).__name__, "own": exc is pending, "message": str(exc)}))
                 return
-            raise AssertionError("expected WeightStackError")
+            raise AssertionError("expected WeightManagementError")
 
         dep = ("a" * 32 if rank == 0 else "b" * 32, False)
         if scenario == "deployment-mismatch" and rank == world_size - 1:
             dep = ("d" * 32, True)
         p0_gathered = _round(ch, "point0_topology", group.Point0Payload(f"host-{rank}", _coords(rank, world_size), dep))
-        topo = group.assemble_topology(p0_gathered, _ctx(rank, world_size))
+        topo = group.assemble_topology(p0_gathered, make_startup_context(rank=rank, world_size=world_size))
 
         tp_id = f"tp{rank % 2}" if world_size == 4 else "shared"
         identities = {"dit": tp_id}
@@ -332,3 +314,49 @@ def test_disconnect_before_deadline_is_a_transport_failure():
     res = _run(2, "disconnect", timeout=10)
     assert res[1]["exited"]
     assert res[0]["error"] in {"RuntimeError", "DistNetworkError", "DistBackendError"}
+
+
+def _driver_worker(rank: int, world_size: int, ports, failed_rank: int | None, timeout: float, results) -> None:
+    from tests.diffusion.weight_management.fakes import FakeRuntimeFactory, run_startup
+
+    init_gloo(rank, world_size, ports)
+    cpu_group = dist.new_group(list(range(world_size)), backend="gloo")
+    ch = group.GroupConfirmation(world_size=world_size, rank=rank, cpu_group=cpu_group, timeout_seconds=timeout)
+    factory = FakeRuntimeFactory()
+    ctx = make_startup_context(rank=rank, world_size=world_size)
+    try:
+        handle = run_startup(ctx, factory, ch, fail_at="prepare" if rank == failed_rank else None)
+        handle.mark_in_service()
+        state = handle.state.value
+        handle.close()
+        results.put((rank, {"state": state, "closed": handle.state.value}))
+    except Exception as exc:
+        results.put(
+            (
+                rank,
+                {
+                    "error": type(exc).__name__,
+                    "message": str(exc),
+                    "slot_closed": factory.offloader.slot_closed if factory.offloader is not None else 0,
+                },
+            )
+        )
+    finally:
+        group.destroy_allgather_groups()
+        if dist.is_initialized():
+            dist.destroy_process_group()
+
+
+def _run_driver(world_size: int, failed_rank: int | None, timeout: float = 10.0) -> dict[int, dict]:
+    return launch_workers(_driver_worker, world_size, failed_rank, timeout)
+
+
+def test_driver_two_rank_startup_and_single_rank_fault():
+    ok = _run_driver(2, None)
+    for rank in range(2):
+        assert ok[rank] == {"state": "in_service", "closed": "closed"}
+
+    failed = _run_driver(2, 1)
+    assert failed[1]["error"] == "PrepareError"
+    assert failed[0]["error"] == PeerFailureError.__name__
+    assert failed[0]["slot_closed"] == 1

@@ -1318,7 +1318,7 @@ def test_loader_prepares_default_and_custom_pipelines(monkeypatch, load_format):
     monkeypatch.setattr(
         diffusers_loader,
         "initialize_model",
-        lambda config, model_init_kwargs=None: Pipeline(**(model_init_kwargs or {})),
+        lambda config, model_init_kwargs=None, loader=None: Pipeline(**(model_init_kwargs or {})),
     )
     monkeypatch.setattr(diffusers_loader, "_resolve_custom_pipeline_cls", lambda name: Pipeline)
     loader = object.__new__(diffusers_loader.DiffusersPipelineLoader)
