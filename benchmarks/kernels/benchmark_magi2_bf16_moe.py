@@ -35,8 +35,10 @@ def parse_args(argv=None):
     args = parser.parse_args(argv)
     if min(*args.tokens, args.heads, args.experts, args.top_k, args.iters) < 1 or args.warmup < 0:
         parser.error("Shapes/iters must be positive; warmup must be nonnegative")
-    if args.top_k > args.experts:
-        parser.error("top-k must not exceed experts per head")
+    if args.experts > 256:
+        parser.error("FlashInfer supports up to 256 experts per head")
+    if args.top_k > min(args.experts, 32):
+        parser.error("top-k must not exceed 32 or the number of experts per head")
     return args
 
 

@@ -15,7 +15,16 @@ pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 def test_shape_sweep_and_cli_validation():
     assert bench.parse_args(["--tokens", "2", "10000"]).tokens == [2, 10000]
-    for args in (["--iters", "0"], ["--warmup", "-1"], ["--top-k", "257"], ["--tokens", "0"], ["--mode", "routed"]):
+    assert bench.parse_args(["--top-k", "32"]).top_k == 32
+    for args in (
+        ["--iters", "0"],
+        ["--warmup", "-1"],
+        ["--top-k", "33"],
+        ["--experts", "257"],
+        ["--experts", "8", "--top-k", "9"],
+        ["--tokens", "0"],
+        ["--mode", "routed"],
+    ):
         with pytest.raises(SystemExit):
             bench.parse_args(args)
 
