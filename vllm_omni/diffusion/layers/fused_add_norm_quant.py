@@ -119,6 +119,11 @@ def _as_row_vector(t: torch.Tensor | None, hidden: int, like: torch.Tensor, fill
     return t.contiguous()
 
 
+def has_fused_add_layernorm_consumer(next_linear: torch.nn.Module) -> bool:
+    """Whether the fused add + LayerNorm + MXFP8 kernel is installed and ``next_linear`` takes MXFP8 input."""
+    return _FUSED_ADD_LN_MXFP8 and get_input_quant_key is not None and get_input_quant_key(next_linear) == kMxfp8Dynamic
+
+
 def can_fuse_add_layernorm_quant(
     next_linear: torch.nn.Module,
     x: torch.Tensor,
@@ -130,9 +135,7 @@ def can_fuse_add_layernorm_quant(
     first so the unfused path pays no copy.
     """
     if (
-        not _FUSED_ADD_LN_MXFP8
-        or get_input_quant_key is None
-        or get_input_quant_key(next_linear) != kMxfp8Dynamic
+        not has_fused_add_layernorm_consumer(next_linear)
         or x.dtype not in (torch.bfloat16, torch.float16)
         or x.dim() < 2
         or x.shape[-1] % _K_ALIGN != 0
