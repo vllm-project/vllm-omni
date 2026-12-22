@@ -62,15 +62,24 @@ def _lanczos_coefficients(in_size: int, out_size: int) -> tuple[torch.Tensor, to
     return torch.tensor(first, dtype=torch.long), torch.tensor(weights, dtype=torch.int32)
 
 
+@functools.lru_cache(maxsize=32)
+def _device_lanczos_taps(
+    in_size: int, out_size: int, device: torch.device
+) -> tuple[tuple[torch.Tensor, ...], tuple[torch.Tensor, ...]]:
+    """Pre-clamped per-tap gather indices and weights (zero on clamped taps) cached on ``device``."""
+    first, weights = _lanczos_coefficients(in_size, out_size)
+    ksize = weights.shape[1]
+    indices = (first.unsqueeze(0) + torch.arange(ksize, dtype=torch.long).unsqueeze(1)).clamp_(max=in_size - 1)
+    return indices.to(device).unbind(0), weights.T.contiguous().to(device).unbind(0)
+
+
 def _resample_axis(image: torch.Tensor, in_size: int, out_size: int) -> torch.Tensor:
     """One pass over the last axis of an int32 tensor."""
-    first, weights = _lanczos_coefficients(in_size, out_size)
-    first, weights = first.to(image.device), weights.to(image.device)
+    indices, tap_weights = _device_lanczos_taps(in_size, out_size, image.device)
     acc = torch.full((*image.shape[:-1], out_size), 1 << (_PRECISION_BITS - 1), dtype=torch.int32, device=image.device)
-    for tap in range(weights.shape[1]):
-        index = (first + tap).clamp_(max=in_size - 1)  # clamped taps carry weight 0
-        acc.add_(image.index_select(-1, index) * weights[:, tap])
-    return torch.clamp(acc >> _PRECISION_BITS, 0, 255)
+    for index, weight in zip(indices, tap_weights):
+        acc.addcmul_(image.index_select(-1, index), weight)
+    return acc.bitwise_right_shift_(_PRECISION_BITS).clamp_(0, 255)
 
 
 def resize_lanczos_uint8(images: torch.Tensor, width: int, height: int) -> torch.Tensor:

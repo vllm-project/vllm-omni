@@ -2299,6 +2299,7 @@ source_file_dependencies:
     - *minimax_h3_image
     - *minimax_h3_image_functional_runtime
     - tests/diffusion/models/minimax_h3/test_minimax_h3_image.py
+    - tests/diffusion/models/minimax_h3/test_minimax_h3_image_resize_device.py
     - tests/diffusion/models/minimax_h3/test_minimax_h3_image_vae_cuda.py
     - tests/e2e/online_serving/test_minimax_h3_image.py
     - tests/assets/qwen_image_edit/
@@ -2308,6 +2309,7 @@ source_file_dependencies:
     - *diffusion_runtime
     - *minimax_h3_image
     - *minimax_h3_image_functional_runtime
+    - tests/diffusion/models/minimax_h3/test_minimax_h3_image_resize_device.py
     - tests/e2e/online_serving/test_minimax_h3_image.py
     - tests/assets/qwen_image_edit/
     - vllm_omni/platforms/npu/

@@ -604,6 +604,57 @@ def test_device_lanczos_matches_pillow(size, target):
     assert np.array_equal(got[0].permute(1, 2, 0).numpy(), expected)
 
 
+def test_device_lanczos_matches_pillow_on_negative_ringing_checkerboard():
+    from vllm_omni.diffusion.models.minimax_h3.image_resize import _device_lanczos_taps, resize_lanczos_uint8
+
+    yy, xx = np.mgrid[0:192, 0:340]
+    checker = (((yy // 2) + (xx // 2)) % 2 * 255).astype(np.uint8)
+    array = np.stack([checker, 255 - checker, checker], axis=-1)
+    expected = np.asarray(Image.fromarray(array).resize((160, 90), Image.Resampling.LANCZOS))
+
+    _device_lanczos_taps.cache_clear()
+    try:
+        inp = torch.from_numpy(array.copy()).permute(2, 0, 1)[None]
+        got = resize_lanczos_uint8(inp, 160, 90)
+        assert np.array_equal(got[0].permute(1, 2, 0).numpy(), expected)
+        assert _device_lanczos_taps.cache_info().currsize == 2
+
+        got_again = resize_lanczos_uint8(inp, 160, 90)
+        assert torch.equal(got_again, got)
+        assert _device_lanczos_taps.cache_info().hits == 2
+    finally:
+        _device_lanczos_taps.cache_clear()
+
+
+def test_device_lanczos_taps_cache_eviction_device_keys_and_memory_bound():
+    from vllm_omni.diffusion.models.minimax_h3.image_resize import _device_lanczos_taps
+
+    _device_lanczos_taps.cache_clear()
+    try:
+        cpu = torch.device("cpu")
+        meta = torch.device("meta")
+        taps_cpu = _device_lanczos_taps(4096, 2048, cpu)
+        taps_meta = _device_lanczos_taps(4096, 2048, meta)
+        assert taps_cpu[0][0].device.type == "cpu"
+        assert taps_meta[0][0].device.type == "meta"
+        assert _device_lanczos_taps.cache_info().currsize == 2
+
+        entry_bytes = sum(t.numel() * t.element_size() for group in taps_cpu for t in group)
+        assert entry_bytes < 512 * 1024
+        assert entry_bytes * _device_lanczos_taps.cache_info().maxsize < 16 * 1024 * 1024
+
+        for out_w in range(64, 64 + 40):
+            _device_lanczos_taps(256, out_w, cpu)
+        info = _device_lanczos_taps.cache_info()
+        assert info.currsize == info.maxsize == 32
+        assert info.misses == 42
+
+        _device_lanczos_taps(256, 64 + 39, cpu)
+        assert _device_lanczos_taps.cache_info().hits == 1
+    finally:
+        _device_lanczos_taps.cache_clear()
+
+
 def test_post_process_accepts_hwc_uint8():
     post = h3i.get_minimax_h3_image_post_process_func(None)
     chw = h3i.minimax_h3_quantize_image(torch.rand(1, 3, 20, 30))
