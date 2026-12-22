@@ -788,6 +788,28 @@ def _cache_context(model: torch.nn.Module):
     return model._context_manager.get_context(model._context_names[0])
 
 
+def test_cfg_parallel_keeps_cache_decisions_within_each_branch(request: pytest.FixtureRequest):
+    """CFG ranks own different branches, so residual similarity must stay local."""
+    model = _TinyPattern3Transformer().eval()
+    pipeline = type("TinyCfgParallelPipeline", (), {})()
+    pipeline.transformer = model
+    backend = CacheDiTBackend(DiffusionCacheConfig())
+    with _cfg_parallel(2):
+        backend.enable(pipeline)
+    request.addfinalizer(lambda: backend.disable(pipeline))
+
+    assert getattr(model._context_manager, "_cfg_parallel_only", False) is True
+
+    all_reduce = Mock()
+    with (
+        patch("torch.distributed.is_initialized", return_value=True),
+        patch("torch.distributed.get_world_size", return_value=2),
+        patch("torch.distributed.all_reduce", all_reduce),
+    ):
+        _run_forwards(model, 6)
+    all_reduce.assert_not_called()
+
+
 def test_set_separate_cfg_matches_step_accounting_to_forwards_per_step(request: pytest.FixtureRequest):
     """Regression test for https://github.com/vllm-project/vllm-omni/issues/8734.
 
@@ -829,6 +851,7 @@ def test_set_separate_cfg_counts_one_forward_per_step_under_cfg_parallel(request
     backend.refresh(pipeline, num_inference_steps, verbose=False)
     with _cfg_parallel(2):
         set_separate_cfg(model, True)
+        assert getattr(model._context_manager, "_cfg_parallel_only", False) is True
     _run_forwards(model, num_inference_steps)
 
     context = _cache_context(model)

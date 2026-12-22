@@ -89,6 +89,7 @@ def _cache_enabled(
     scm_policy: str | None = None,
     scm_steps_policy: str = "dynamic",
     max_warmup_steps: int = 1,
+    residual_diff_threshold: float = 10.0,
 ):
     pipeline = _make_pipeline(transformer)
     backend = CacheDiTBackend(
@@ -96,7 +97,7 @@ def _cache_enabled(
             Fn_compute_blocks=1,
             Bn_compute_blocks=1,
             max_warmup_steps=max_warmup_steps,
-            residual_diff_threshold=10.0,
+            residual_diff_threshold=residual_diff_threshold,
             scm_steps_mask_policy=scm_policy,
             scm_steps_policy=scm_steps_policy,
         )
@@ -346,6 +347,49 @@ def test_qwen_cache_dit_refreshes_from_effective_schedule_with_scm():
         for step in range(49):
             _decode(transformer, cache, inputs, step=step)
         assert _cache_context(transformer).executed_steps == 50
+
+
+def test_qwen_cache_dit_clears_scm_mask_for_smaller_schedule():
+    """A 5-step follow-up has no predefined SCM mask; a 20-step one must not leak."""
+
+    transformer = _tiny_transformer(cache_backend="cache_dit")
+    inputs = _inputs()
+
+    with _cache_enabled(
+        transformer,
+        scm_policy="ultra",
+        scm_steps_policy="static",
+        residual_diff_threshold=0.0,
+    ) as (pipeline, backend):
+        backend.refresh(pipeline, 20, verbose=False)
+        set_separate_cfg(transformer, False)
+        context = _cache_context(transformer)
+        assert context.cache_config.num_inference_steps == 20
+        assert len(context.cache_config.steps_computation_mask) == 20
+        # The 20-step ultra plan caches step 4, which is the final step of a
+        # follow-up 5-step request if the old mask is retained.
+        assert context.cache_config.steps_computation_mask[4] == 0
+
+        cache = _prefill_cache(transformer, inputs)
+        for step in range(19):
+            _decode(transformer, cache, inputs, step=step)
+        assert _cache_context(transformer).executed_steps == 20
+
+        timesteps = torch.linspace(1.0, 0.0, 5)
+        pipeline._cache_dit_refresh_for_schedule(pipeline, timesteps, None)
+        set_separate_cfg(transformer, False)
+        context = _cache_context(transformer)
+        assert context.cache_config.num_inference_steps == 5
+        assert context.cache_config.steps_computation_mask is None
+
+        cache = _prefill_cache(transformer, inputs)
+        for step in range(4):
+            _decode(transformer, cache, inputs, step=step)
+        context = _cache_context(transformer)
+        assert context.executed_steps == 5
+        # With the mask gone and the threshold disabled, every step computes;
+        # the old static mask would have cached the final step.
+        assert not context.cached_steps
 
 
 def test_pipeline_refreshes_cache_from_resolved_timesteps_before_cfg(monkeypatch):

@@ -69,6 +69,23 @@ def resolve_has_separate_cfg(has_separate_cfg: bool) -> bool:
     return False
 
 
+def _set_cfg_parallel_cache_isolation(transformer: nn.Module, cfg_world_size: int) -> None:
+    """Keep Cache-DiT cache decisions local to each CFG-parallel branch.
+
+    Cache-DiT's v1 block wrappers all-reduce residual statistics over the default
+    world group once distributed is initialized. Under CFG parallelism those ranks
+    hold different conditioning branches, so the reduction can let a branch reuse
+    cache even when its own residual exceeds the threshold. Cache-DiT's own
+    CFG-parallel integration marks the cache context manager with
+    ``_cfg_parallel_only`` to take the local decision path; mirror that marker on
+    the manager installed by vLLM-Omni's CFG groups.
+    """
+    context_manager = getattr(transformer, "_context_manager", None)
+    if context_manager is None:
+        return
+    context_manager._cfg_parallel_only = cfg_world_size > 1
+
+
 @dataclass(frozen=True)
 class CacheDiTEnableResult:
     """Custom-enabler result with the exact targets needed for teardown."""
@@ -154,8 +171,10 @@ def set_separate_cfg(transformer: nn.Module, do_true_cfg: bool) -> None:
     """
     if not BlockAdapter.is_cached(transformer):
         return
+    cfg_world_size = _cfg_parallel_world_size()
+    _set_cfg_parallel_cache_isolation(transformer, cfg_world_size)
     # Same rule as resolve_has_separate_cfg, without its log line: this runs once per request.
-    enable_separate_cfg = do_true_cfg and _cfg_parallel_world_size() == 1
+    enable_separate_cfg = do_true_cfg and cfg_world_size == 1
     cache_dit.refresh_context(
         transformer,
         cache_config=DBCacheConfig().reset(enable_separate_cfg=enable_separate_cfg),
@@ -177,6 +196,27 @@ def _make_pipeline_transformer_getter(
         return cast(nn.Module, attrgetter(name)(pipeline))
 
     return get_pipeline_transformer
+
+
+def _clear_steps_computation_mask(transformer: nn.Module) -> None:
+    """Drop a retained SCM mask after a refresh with no predefined mask.
+
+    Cache-DiT's ``BasicCacheConfig.update`` ignores ``None`` values, so
+    ``cache_dit.refresh_context`` cannot remove an already installed
+    ``steps_computation_mask`` by passing ``None``. Rebuild the contexts first,
+    then clear the mask on each installed context. Leaving a 20-step static mask
+    in place for a 5-step follow-up request would let the old plan skip that
+    request's final step.
+    """
+    context_manager = getattr(transformer, "_context_manager", None)
+    context_names = getattr(transformer, "_context_names", None)
+    if context_manager is None or not isinstance(context_names, (list, tuple)):
+        return
+    for context_name in context_names:
+        context = context_manager.get_context(context_name)
+        cache_config = getattr(context, "cache_config", None)
+        if cache_config is not None:
+            cache_config.steps_computation_mask = None
 
 
 def _build_cache_context_refresh(
@@ -208,8 +248,9 @@ def _build_cache_context_refresh(
                     ),
                     verbose=verbose,
                 )
-                return
-            cache_dit.refresh_context(transformer, num_inference_steps=num_inference_steps, verbose=verbose)
+            else:
+                cache_dit.refresh_context(transformer, num_inference_steps=num_inference_steps, verbose=verbose)
+            _clear_steps_computation_mask(transformer)
             return
 
         refresh_config = DBCacheConfig().reset(
@@ -288,6 +329,7 @@ def enable_cache_for_dit(
             calibrator_config=calibrator_config,
         )
 
+    _set_cfg_parallel_cache_isolation(transformer, _cfg_parallel_world_size())
     return _build_cache_context_refresh(cache_config, get_pipeline_transformer)
 
 
