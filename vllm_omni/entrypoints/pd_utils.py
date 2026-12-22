@@ -391,33 +391,50 @@ class PDDisaggregationMixin:
         p_id, _ = pair
         p_stage = self.stage_configs[p_id]
 
-        ea = p_stage.engine_args
-        kv_cfg = getattr(ea, "kv_transfer_config", None)
-        if kv_cfg is None and hasattr(ea, "get"):
-            kv_cfg = ea.get("kv_transfer_config")
-        if kv_cfg is None:
-            return None
+        bootstrap_addr = self.get_mooncake_bootstrap_addr(p_stage)
+        if bootstrap_addr is None:
+            return {}
+        return {"prefill_bootstrap_addr": bootstrap_addr}
 
-        kv_cfg_dict = self._kv_cfg_to_dict(kv_cfg)
-        if not kv_cfg_dict:
-            return None
+    @staticmethod
+    def _resolve_pd_sampling_params(sampling_params_list: list, pair: tuple[int, int] | None) -> list:
+        """D owns logical AR defaults and request overrides; P derives a copy.
 
-        kv_connector = str(kv_cfg_dict.get("kv_connector", "") or "")
-        extra_cfg = kv_cfg_dict.get("kv_connector_extra_config", {}) or {}
-        if not isinstance(extra_cfg, dict):
-            extra_cfg = self._kv_cfg_to_dict(extra_cfg)
+        Apply both to exposed defaults and at submission, so independently
+        configured P sampling defaults cannot silently win over D's settings.
+        Transport-only changes are applied later by prefill preparation.
+        """
+        from vllm_omni.engine.pd_continuation import PD_RESUME_KEY
 
-        info: dict[str, Any] = {}
+        result = list(sampling_params_list)
+        if pair is not None:
+            p_id, d_id = pair
+            decode_params = result[d_id]
+            if (decode_params.extra_args or {}).get(PD_RESUME_KEY):
+                result[p_id] = decode_params.clone()
+        return result
 
-        if "mooncake" in kv_connector.lower():
-            bootstrap_port = extra_cfg.get("mooncake_bootstrap_port", _DEFAULT_MOONCAKE_BOOTSTRAP_PORT)
-            kv_ip = kv_cfg_dict.get("kv_ip") or "127.0.0.1"
-            info["prefill_bootstrap_addr"] = f"{kv_ip}:{bootstrap_port}"
-
-        return info
-
-    def _prepare_prefill_sampling_params(self, req_id: str, sp: "SamplingParams") -> "SamplingParams":
+    @staticmethod
+    def _prepare_prefill_sampling_params(req_id: str, sp: "SamplingParams") -> "SamplingParams":
         sp = sp.clone()
+        from vllm_omni.engine.pd_continuation import PD_PREFILL_KEY, PD_RESUME_KEY, validate_pd_sampling
+
+        if (sp.extra_args or {}).get(PD_RESUME_KEY):
+            validate_pd_sampling(sp)
+            sp.extra_args = dict(sp.extra_args or {})
+            sp.extra_args[PD_PREFILL_KEY] = True
+            sp.extra_args["kv_transfer_params"] = {
+                **(PDDisaggregationMixin._to_dict(sp.extra_args.get("kv_transfer_params")) or {}),
+                "do_remote_decode": True,
+                "do_remote_prefill": False,
+                "transfer_id": f"xfer-{req_id}",
+            }
+            # The scheduler ends the producer after ONE sample. Preserve the
+            # logical min/max/EOS masks; the transport's finish reason is length.
+            # Stop strings are evaluated by D against the original parameters.
+            sp.stop = []
+            sp.detokenize = False
+            return sp
         sp.max_tokens = 1
         if hasattr(sp, "min_tokens"):
             try:
@@ -427,10 +444,13 @@ class PDDisaggregationMixin:
         # MooncakeConnector cancels KV transfer unless finish_reason='length'
         sp.stop = []
         sp.stop_token_ids = []
+        # vLLM 0.35 caches this set on SamplingParams at construction time.
+        if hasattr(sp, "_stop_token_ids_set"):
+            sp._stop_token_ids_set = frozenset()
         sp.include_stop_str_in_output = False
         if sp.extra_args is None:
             sp.extra_args = {}
-        kv_params = self._normalize_kv_transfer_params(sp.extra_args.get("kv_transfer_params"))
+        kv_params = PDDisaggregationMixin._to_dict(sp.extra_args.get("kv_transfer_params"))
         merged: dict[str, Any] = {}
         if kv_params:
             merged.update(kv_params)

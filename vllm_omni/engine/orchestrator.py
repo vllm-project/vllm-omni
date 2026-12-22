@@ -478,6 +478,22 @@ def _without_per_sample_kv_count(params: Any) -> Any:
     return params
 
 
+def _apply_pd_sampling_intent(sp, extra_args):
+    """Apply client sampling intent carried in extra_args.
+
+    The images protocol has no top-level ``temperature`` field; the client
+    signals random sampling via ``extra_params['temperature']``. Propagate it
+    onto the P (prefill) and rebuilt D (decode) sampling params so the
+    first-token draw and the continuation stream use the intended temperature.
+    """
+    raw_temperature = (extra_args or {}).get("temperature")
+    if raw_temperature is not None and getattr(sp, "temperature", None) == 0:
+        try:
+            sp.temperature = float(raw_temperature)
+        except Exception:
+            pass
+
+
 class OrchestratorBase:
     """Stage-management loop shared by the turn-based and duplex orchestrators.
 

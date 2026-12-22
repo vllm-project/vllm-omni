@@ -3663,6 +3663,14 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
 
         comprehension_idx = self._find_comprehension_stage_index(stage_configs)
 
+        ar_seed_indices: set[int] = set()
+        if comprehension_idx is not None:
+            ar_seed_indices.add(comprehension_idx)
+        get_pd_pair = getattr(engine, "_get_pd_separation_pair", None)
+        pd_pair = get_pd_pair() if callable(get_pd_pair) else getattr(engine, "_pd_separation_pair", None)
+        if pd_pair is not None and pd_pair[0] == comprehension_idx:
+            ar_seed_indices.add(pd_pair[1])
+
         sampling_params_list = build_stage_sampling_params_list(
             stage_configs,
             default_params_list,
@@ -3680,6 +3688,29 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
             # A prompt-grid budget (below) is request-specific; the builder
             # cap later in this iteration only applies when it did not fire.
             ar_budget_applied = False
+            # [PR7217] Honor an explicit request max_tokens on every AR stage
+            # participating in the continuation (P and D in PD), independent of
+            # prompt-grid envelopes (e.g. HunyuanImage3 requests that carry
+            # use_system_prompt/bot_task and therefore have no ar_prompt_info).
+            _req_max_tokens = None
+            try:
+                if isinstance(extra_body, dict):
+                    _req_max_tokens = extra_body.get("max_tokens")
+                    if _req_max_tokens is None:
+                        _req_max_ep = extra_body.get("extra_params")
+                        if isinstance(_req_max_ep, dict):
+                            _req_max_tokens = _req_max_ep.get("max_tokens")
+            except Exception:
+                _req_max_tokens = None
+            if (
+                _req_max_tokens is not None
+                and str(_req_max_tokens).strip() != ""
+                and stage_type == "llm"
+                and idx in ar_seed_indices
+                and hasattr(default_stage_params, "max_tokens")
+            ):
+                default_stage_params.max_tokens = int(_req_max_tokens)
+                ar_budget_applied = True
             if stage_type == "llm" and idx == 0 and ar_prompt_info is not None:
                 if should_init_extra_args_for_non_diffusion_stages(model_class_name):
                     extra_args = getattr(default_stage_params, "extra_args", None)
@@ -3697,7 +3728,21 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                 ar_width = int((ar_prompt_info.get("ar_width") or [0])[0])
                 ar_height = int((ar_prompt_info.get("ar_height") or [0])[0])
                 ar_grid_budget = ar_grid_max_tokens(ar_width, ar_height)
-                if ar_grid_budget is not None and hasattr(default_stage_params, "max_tokens"):
+                # [AR-BUDGET] an explicit request max_tokens wins over the AR grid
+                # budget derived from the prompt resolution.
+                _req_max = None
+                try:
+                    if isinstance(extra_body, dict):
+                        _req_max = extra_body.get("max_tokens")
+                    if _req_max is None and isinstance(extra_body, dict):
+                        _ep = extra_body.get("extra_params")
+                        if isinstance(_ep, dict):
+                            _req_max = _ep.get("max_tokens")
+                except Exception:
+                    _req_max = None
+                if _req_max is not None and hasattr(default_stage_params, "max_tokens") and str(_req_max).strip() != "":
+                    default_stage_params.max_tokens = int(_req_max)
+                elif ar_grid_budget is not None and hasattr(default_stage_params, "max_tokens"):
                     default_stage_params.max_tokens = ar_grid_budget
                     ar_budget_applied = True
 
@@ -3715,13 +3760,20 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                     is_i2i=bool(reference_images),
                 )
 
-            if (
-                comprehension_idx is not None
-                and idx == comprehension_idx
-                and seed is not None
-                and hasattr(default_stage_params, "seed")
-            ):
+            if idx in ar_seed_indices and seed is not None and hasattr(default_stage_params, "seed"):
                 default_stage_params.seed = seed
+            # Mirror the client sampling intent onto the PD AR
+            # stages (P prefill and D decode both live in ar_seed_indices).
+            # Random AR streams stay reproducible across the P->D split: v0.34
+            # MRv2 samples with a (seed, pos) Philox stream, and both sides
+            # share the seed and a position-continuous sampling history.
+            _ar_temp = extra_body.get("temperature")
+            if _ar_temp is None:
+                _ar_ep = extra_body.get("extra_params")
+                if isinstance(_ar_ep, dict):
+                    _ar_temp = _ar_ep.get("temperature")
+            if _ar_temp is not None and idx in ar_seed_indices and hasattr(default_stage_params, "temperature"):
+                default_stage_params.temperature = _ar_temp
 
             # Inject target_h/w into AR stage for M-RoPE position pre-computation
             # (e.g. GLM-Image). max_tokens comes from deploy YAML.
