@@ -73,7 +73,6 @@ Concurrency is 1. Each workload sends one discarded warmup request. Base workloa
 | Runtime | CANN 9.3.0; torch_npu 2.10.0.post7; PyTorch 2.10.0+cpu; triton_ascend 3.6.0.post2 |
 | Driver | Ascend HDK 25.5.0 |
 | Environment | PYTORCH_NPU_ALLOC_CONF=expandable_segments:True; VLLM_WORKER_MULTIPROC_METHOD=spawn |
-| Measured at | 2026-12-07 (Turbo 8-step); 2026-12-17 (base 50-step refresh) |
 
 ## Command
 
