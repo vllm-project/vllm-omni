@@ -180,9 +180,52 @@ def test_real_npu_attention_matches_sink_oracle_across_tiles(mocker, npu_runtime
     torch.testing.assert_close(actual.cpu(), expected, rtol=1e-2, atol=3e-3)
 
 
+@pytest.mark.cpu
+def test_full_mask_excludes_padded_blocks():
+    from vllm_omni.diffusion.models.magi2.layers.npu.bsa import _full_mask
+
+    mask = _full_mask(torch.device("cpu"), 3, (128, 129), (257, 128))
+    expected = torch.tensor([[[1, 1, 1], [0, 0, 0]], [[1, 0, 0], [1, 0, 0]]], dtype=torch.int8)
+    torch.testing.assert_close(mask, expected[:, None].expand(-1, 3, -1, -1))
+
+
 @hardware_test(res={"npu": "A5"}, num_cards=1)
 @pytest.mark.skipif(not current_omni_platform.is_npu(), reason="requires NPU")
-def test_npu_attention_positive_softcap_uses_native(mocker, npu_runtime):
+@pytest.mark.parametrize("heads,kv_heads,width,sinks", [(6, 6, 128, 2), (3, 3, 64, 1), (4, 2, 128, 2), (4, 4, 128, 0)])
+def test_full_bsa_packed_attention(monkeypatch, mocker, npu_runtime, heads, kv_heads, width, sinks):
+    pytest.importorskip("mindiesd.layers._custom_ops")
+    monkeypatch.setenv("MAGI2_NPU_BSA", "1")
+    # Distinct Q and KV tails on either side of a block boundary.
+    cu_q, cu_k = torch.tensor([0, 37, 300]), torch.tensor([0, 41, 330])
+    generator = torch.Generator().manual_seed(19)
+    q = torch.randn(300, heads, width, generator=generator).bfloat16()
+    k, v = (torch.randn(330, kv_heads, width, generator=generator).bfloat16() for _ in range(2))
+    # A strong sink makes omitting or double-counting it observable after BF16 rounding.
+    sink = torch.linspace(0.0, 8.0, sinks * heads).reshape(sinks, heads) if sinks else None
+    expected = torch_varlen_attention_with_sink(q, k, v, cu_seqlens_q=cu_q, cu_seqlens_k=cu_k, sink=sink)
+    provider = mocker.spy(torch.ops.mindiesd, "block_sparse_attention")
+    with torch.inference_mode():
+        actual = npu_attention.varlen_attention_with_sink(
+            q.to("npu"),
+            k.to("npu"),
+            v.to("npu"),
+            cu_seqlens_q=cu_q,
+            cu_seqlens_k=cu_k,
+            sink=sink.to("npu") if sink is not None else None,
+        )
+    provider.assert_called_once()
+    kwargs = provider.call_args.kwargs
+    assert kwargs["softmax_lse_flag"] == int(sink is not None)
+    assert kwargs["actual_seq_lengths"] == (37, 263)
+    assert kwargs["actual_seq_lengths_kv"] == (41, 289)
+    assert actual.shape == q.shape and actual.dtype == q.dtype and actual.device.type == "npu"
+    torch.testing.assert_close(actual.cpu(), expected, rtol=1e-2, atol=3e-3)
+
+
+@hardware_test(res={"npu": "A5"}, num_cards=1)
+@pytest.mark.skipif(not current_omni_platform.is_npu(), reason="requires NPU")
+def test_npu_attention_positive_softcap_uses_native(mocker, npu_runtime, monkeypatch):
+    monkeypatch.setenv("MAGI2_NPU_BSA", "1")
     q, k, v, sink, varlen = _inputs()
     expected = torch_varlen_attention_with_sink(
         q,

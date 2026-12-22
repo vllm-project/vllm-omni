@@ -2,9 +2,11 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 # Copyright (c) 2026 SandAI. All Rights Reserved.
 
-"""Ascend fused packed attention for MAGI-2."""
+"""Ascend packed attention for MAGI-2."""
 
 from __future__ import annotations
+
+import os
 
 import torch
 import torch_npu
@@ -24,7 +26,7 @@ def varlen_attention_with_sink(
     softcap: float = -1.0,
     sink: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Run Ascend fused-infer-attention-v2 with MAGI-2 sink semantics."""
+    """Use FIA by default, with optional full-block BSA on Ascend 950."""
 
     # The fused NPU operator has no positive-softcap contract.
     if q.device.type != "npu" or softcap > 0:
@@ -56,6 +58,13 @@ def varlen_attention_with_sink(
         # The Ascend op accepts one zero-value sink logit per query head.
         # logsumexp exactly folds multiple MAGI sink logits into that one logit.
         learnable_sink = torch.logsumexp(sink.float(), dim=0)
+
+    if os.environ.get("MAGI2_NPU_BSA") == "1":
+        from .bsa import full_block_attention
+
+        return full_block_attention(q, k, v, actual_q, actual_kv, learnable_sink)
+
+    if learnable_sink is not None:
         learnable_sink = learnable_sink.to(device=q.device, dtype=torch.bfloat16).contiguous()
 
     output, _ = torch_npu.npu_fused_infer_attention_score_v2(
