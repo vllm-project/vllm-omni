@@ -45,10 +45,25 @@ hf download sand-ai/MAGI-2-preview \
 Follow the guide for your hardware in the same shell. The four-GPU
 configuration keeps prepared expert weights across denoising steps.
 The output rank releases them to make room for prompt encoding and
-rebuilds them when the transformer returns to the GPU. Layerwise offload
-prepares each incoming weight bank on demand.
+rebuilds them when the transformer returns to the GPU. HSDP excludes
+rank-local experts from sharding, so those weights can also be reused.
+Layerwise offload prepares each incoming weight bank on demand because
+the same device buffer may hold different layers across calls.
 
 FlashInfer uses a fixed reduction order for routed experts in both
 `MAGI2_DETERMINISTIC` modes. This guarantees repeatability of the local
 operation with identical inputs. Changing the implementation can still
 change the generated video at the same seed.
+
+## Check the local expert operator
+
+The adapter test compares its output bit for bit with a direct FlashInfer
+call. It also checks relative L2 error below 1% against PyTorch. The
+PyTorch reference rounds the BF16 projections before SwiGLU7, while
+FlashInfer fuses the activation and combines expert outputs in FP32.
+Run the test in a vLLM-Omni checkout with test dependencies installed
+and one supported GPU visible.
+
+```bash
+python -m pytest -sv tests/diffusion/models/magi2/test_flashinfer_moe.py
+```

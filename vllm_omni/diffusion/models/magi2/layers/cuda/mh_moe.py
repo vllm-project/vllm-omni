@@ -117,7 +117,6 @@ class Magi2MultiHeadMoE(NativeMagi2MultiHeadMoE):
         _, run = _flashinfer_ops()
         main_bias = (os.environ.get("MAGI2_ROUTER_BIAS_SOURCE") or "ema").strip().lower() == "main"
         bias = self.router.expert_bias if main_bias else self.router.expert_bias_ema
-        # FlashInfer combines in fixed FP32 order in both MAGI2_DETERMINISTIC modes.
         return run(
             x_heads,
             weights,

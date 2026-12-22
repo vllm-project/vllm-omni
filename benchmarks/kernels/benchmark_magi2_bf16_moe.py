@@ -125,8 +125,6 @@ def benchmark_cuda_dispatch(torch, moe, tokens, args):
     actual = calls["flashinfer_dispatch"]().float()
     expected = calls["torch_reference_dispatch"]().float()
     relative_l2 = ((actual - expected).norm() / expected.norm().clamp_min(1e-6)).item()
-    # The reference rounds the BF16 projections before SwiGLU7. FlashInfer
-    # fuses that activation and combines expert slots in FP32.
     if not math.isfinite(relative_l2) or relative_l2 >= 0.01:
         raise AssertionError(f"MoE relative L2 {relative_l2} >= 0.01")
     timings = measure(torch, calls, args)

@@ -778,7 +778,7 @@ source_file_dependencies:
     - tests/diffusion/models/cosmos3/
     - tests/diffusion/models/minimax_h3/
 
-  # Diffusion · Attention & Model Test with H100: sparse Hopper jobs, Hy-Nomas FP8, MAGI-2 MoE and SANA-WM.
+  # Diffusion · Attention & Model Test with H100: sparse Hopper jobs plus Hy-Nomas FP8 and SANA-WM.
   diffusion_model_test_h100:
     - *diffusion_sparse_models
     - recipes/attention/

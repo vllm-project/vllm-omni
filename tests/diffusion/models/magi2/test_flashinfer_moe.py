@@ -111,8 +111,6 @@ def test_flashinfer_forward_reload_and_bias(dim, resident, device, monkeypatch):
         reference = NativeMoE(layer.config, ep_group=layer.ep_group)
         reference.load_state_dict(state)
         oracle = reference(x.cpu().flatten(1)).reshape_as(x).float()
-        # Native rounds BF16 before SwiGLU7. The adapter must match FlashInfer
-        # exactly above, and stay within 1% relative L2 of the unfused path.
         assert (actual.cpu().float() - oracle).norm() < 0.01 * oracle.norm()
         if resident:
             assert layer.W_gate.device.type == "cpu"
@@ -121,7 +119,6 @@ def test_flashinfer_forward_reload_and_bias(dim, resident, device, monkeypatch):
             assert layer._prepared is None
         assert layer._local_forward(x[:0]).shape == x[:0].shape
     if resident:
-        # The output rank must release the entire device bank for prompt encoding.
         layer.cpu()
         assert layer._prepared is None
         layer.to(device)
@@ -134,10 +131,9 @@ def test_flashinfer_forward_reload_and_bias(dim, resident, device, monkeypatch):
 @pytest.mark.nvidia_only
 @pytest.mark.parametrize("device", [CUDA_DEVICE])
 @torch.inference_mode()
-def test_rank_local_reuse_and_streamed_overwrite(device):
+def test_hsdp_ignored_experts_reuse_and_streamed_overwrite(device):
     _require_supported_gpu()
 
-    # HSDP places ignored MoE modules on the worker after CPU loading.
     layer = make_layer(256, "cpu")
     layer.prepare_bf16_weights()
     layer.to(device)
@@ -151,7 +147,6 @@ def test_rank_local_reuse_and_streamed_overwrite(device):
     streamed.enable_weight_streaming()
     streamed.load_state_dict(layer.state_dict())
     assert torch.equal(streamed(x), expected)
-    # Simulate a new layer using the exact same versionless staging buffer.
     streamed.W_down.zero_()
     assert not streamed(x).count_nonzero()
     assert streamed._prepared is None
