@@ -1301,11 +1301,14 @@ def test_multistage_diffusion_preserves_each_stage_defaults(
         assert stage_params is not default
 
 
-@pytest.mark.parametrize(("count", "invalid"), [(2, False), (4, False), (5, False), (3, True)])
+@pytest.mark.parametrize(
+    ("count", "invalid"),
+    [(2, None), (4, None), (5, None), (3, "data:image/png;base64,YmFk"), (3, "data:image/png;base64")],
+)
 @pytest.mark.parametrize("getter", [True, False])
 def test_bagel_chat_ordered_references(mock_engine_client, count, invalid, getter):
     config = get_diffusion_model_metadata("BagelPipeline")
-    source = {"get_diffusion_od_config": lambda: config} if getter else {"od_config": config}
+    source: dict[str, object] = {"get_diffusion_od_config": lambda: config} if getter else {"od_config": config}
     server = build_serving_chat(engine_client=mock_engine_client)
     server._diffusion_model_name = "test"
     received = []
@@ -1327,7 +1330,7 @@ def test_bagel_chat_ordered_references(mock_engine_client, count, invalid, gette
         Image.new("RGB", (8, 8), (i, 0, 0)).save(buf, format="PNG")
         url = "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode()
         if invalid and i == 1:
-            url = "data:image/png;base64,YmFk"
+            url = invalid
         content.append({"type": "image_url", "image_url": {"url": url}})
     content.append({"type": "text", "text": "edit"})
     request = ChatCompletionRequest(model="test", messages=[{"role": "user", "content": content}])
@@ -1349,7 +1352,7 @@ def test_bagel_chat_ordered_references(mock_engine_client, count, invalid, gette
 @pytest.mark.parametrize("getter", [True, False])
 def test_edit_references_validate_order_and_configured_limit(mock_engine_client, getter):
     config = SimpleNamespace(supports_multimodal_inputs=True, max_multimodal_image_inputs=2)
-    source = {"get_diffusion_od_config": lambda: config} if getter else {"od_config": config}
+    source: dict[str, object] = {"get_diffusion_od_config": lambda: config} if getter else {"od_config": config}
     server = build_serving_chat(engine_client=mock_engine_client)
     server._diffusion_engine = SimpleNamespace(
         **source,

@@ -4653,11 +4653,7 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                         elif item.get("type") == "image_url":
                             url = item.get("image_url", {}).get("url", "")
                             if url.startswith("data:image"):
-                                try:
-                                    _, b64_data = url.split(",", 1)
-                                    images.append(b64_data)
-                                except ValueError:
-                                    logger.warning("Invalid data URL format")
+                                images.append(url.partition(",")[2])
                         elif item.get("type") == "video_url":
                             url = item.get("video_url", {}).get("url", "")
                             if isinstance(url, str) and url:
