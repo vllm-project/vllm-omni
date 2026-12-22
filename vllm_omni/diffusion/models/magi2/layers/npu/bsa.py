@@ -36,7 +36,6 @@ def _apply_sink(out, lse, sink, result, rows, tiles, heads: tl.constexpr, dim: t
         log_z = tl.load(lse + row, mask=valid, other=0.0)
         log_sink = tl.load(sink + row % heads, mask=valid, other=0.0)
         x = tl.load(out + offset, mask=valid[:, None], other=0.0)
-        # Sink values are zero, so the numerator is unchanged. Z / (Z + S) = sigmoid(log Z - log S).
         weight = tl.sigmoid(log_z - log_sink)
         tl.store(result + offset, x.to(tl.float32) * weight[:, None], mask=valid[:, None])
 
@@ -52,14 +51,13 @@ def full_block_attention(
     """Run dense TND attention via BSA, requesting LSE only for sink correction."""
     if not is_a5(q.device) or not HAS_TRITON or "ascend" not in triton.backends.backends:
         raise RuntimeError("MAGI2_NPU_BSA requires Ascend 950 and Triton Ascend")
-    from mindiesd.layers import _custom_ops  # noqa: F401 -- registers torch.ops.mindiesd
+    from mindiesd.layers import _custom_ops  # noqa: F401
 
     tokens, heads, dim = q.shape
     if any(t.dtype != torch.bfloat16 for t in (q, k, v)) or dim not in (64, 128):
         raise ValueError("MAGI2_NPU_BSA requires BF16 Q/K/V and head dimension 64 or 128")
     if k.shape != v.shape or k.shape[-1] != dim or not k.shape[1] or not heads or heads % k.shape[1]:
         raise ValueError("MAGI2_NPU_BSA requires matching K/V and query heads divisible by KV heads")
-    # FIA takes cumulative ends, whereas BSA takes individual sequence lengths.
     lengths_q = tuple(b - a for a, b in pairwise([0, *ends_q]))
     lengths_kv = tuple(b - a for a, b in pairwise([0, *ends_kv]))
     if not lengths_q or min(lengths_q + lengths_kv) <= 0 or ends_q[-1] != tokens or ends_kv[-1] != len(k):

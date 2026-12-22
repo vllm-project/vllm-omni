@@ -195,12 +195,10 @@ def test_full_mask_excludes_padded_blocks():
 def test_full_bsa_packed_attention(monkeypatch, mocker, npu_runtime, heads, kv_heads, width, sinks):
     pytest.importorskip("mindiesd.layers._custom_ops")
     monkeypatch.setenv("MAGI2_NPU_BSA", "1")
-    # Distinct Q and KV tails on either side of a block boundary.
     cu_q, cu_k = torch.tensor([0, 37, 300]), torch.tensor([0, 41, 330])
     generator = torch.Generator().manual_seed(19)
     q = torch.randn(300, heads, width, generator=generator).bfloat16()
     k, v = (torch.randn(330, kv_heads, width, generator=generator).bfloat16() for _ in range(2))
-    # A strong sink makes omitting or double-counting it observable after BF16 rounding.
     sink = torch.linspace(0.0, 8.0, sinks * heads).reshape(sinks, heads) if sinks else None
     expected = torch_varlen_attention_with_sink(q, k, v, cu_seqlens_q=cu_q, cu_seqlens_k=cu_k, sink=sink)
     provider = mocker.spy(torch.ops.mindiesd, "block_sparse_attention")
