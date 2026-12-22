@@ -398,6 +398,25 @@ steps:
       # vllm-gguf-plugin replaces DiffusersPipelineLoader.load_weights with a
       # narrower signature, breaking online-quant CPU streaming; CUDA likewise
       # installs it only in its L4 job.
+      - label: "ROCm FP8 - D256 long context"
+        agent_pool: mi300_1
+        depends_on: amd-build
+        mirror_hardwares: [amdproduction]
+        grade: NonBlocking
+        timeout_in_minutes: 45
+        source_file_dependencies: [ci_rocm, rocm_diffusion_nightly_runner, rocm_fp8_d256_long]
+        env:
+          ROCM_DIFFUSION_RUN_LEVEL: full_model
+          VLLM_ROCM_USE_AITER: "1"
+        artifact_paths:
+          - artifacts/rocm-fp8-d256-long/**/*
+        commands:
+          - >-
+            bash .buildkite/amd/scripts/run-rocm-diffusion-nightly.sh
+            1 2 30m rocm-fp8-d256-long
+            tests/diffusion/rocm_fp8/test_flash_attn_fp8_hip_long.py
+            -m 'full_model and diffusion and rocm and MI325 and cards_1'
+
       - label: "Diffusion · Quantization · GGUF · 1-GPU"
         agent_pool: mi300_1
         depends_on: amd-build
