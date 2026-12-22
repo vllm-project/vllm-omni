@@ -175,10 +175,6 @@ class FA4SparseAdapter(BlockSparseAdapter):
 
     @staticmethod
     def validate_selection(implementation: str, head_size: int) -> None:
-        if not current_omni_platform.is_cuda():
-            raise ValueError(
-                f"The FA4 shared-block adapter requires CUDA; current platform is {current_omni_platform.device_name}"
-            )
         if implementation != "auto":
             raise ValueError("FA4 has no kernel-ID selection interface; use implementation='auto'")
 
@@ -192,6 +188,8 @@ class FA4SparseAdapter(BlockSparseAdapter):
         block_size: tuple[int, int],
     ) -> None:
         self.validate_selection(implementation, head_size)
+        if device.type != "cuda":
+            raise ValueError(f"The FA4 shared-block adapter requires CUDA tensors; got device type {device.type!r}")
         # FA4 tile compatibility is intentionally deferred to execute() with
         # actual Q/K/V; see docs/design/feature/fa4_subblock_poc.md.
         _, _, self.dependency_version = self._load_api()

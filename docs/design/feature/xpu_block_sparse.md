@@ -22,9 +22,9 @@ Pin the XPU provider explicitly. The kernel is `block_sparse_sdpa` from
 }
 ```
 
-`FLASH_ATTN` exposes the FA4 adapter, which rejects non-CUDA platforms
-explicitly. Pinning a provider without a usable adapter fails during resolution;
-there is no fallback.
+`FLASH_ATTN` exposes the FA4 adapter; the platform gate rejects it on non-CUDA
+platforms, and `prepare()` requires CUDA tensors. Pinning a provider without a
+usable adapter fails during resolution; there is no fallback.
 The configuration snippet above is the matching recipe; a follow-up docs
 change adds it under `recipes/attention/`. The 256Q geometry changes selection
 granularity and still needs a quality gate; use `(64, 64)` for the native
@@ -53,6 +53,12 @@ map, so no host synchronization or sort is needed. The conversion and kernel
 launch are wrapped in a `torch.library.custom_op` named
 `vllm_omni::xpu_block_sparse_selected_attention` so `torch.compile` sees an
 opaque call; the fake implementation only returns the output shape.
+
+As of `auto-round-lib` 0.17.0, ARK validates the LUT at its dense
+`[B, Hq, Qblocks, Kblocks]` shape, so the adapter cannot pass a capacity-sized
+LUT. At the 70k-token MiniMax-H3 shape with 56 Q heads, the transient int32 LUT
+is about 268 MB for 64Q and 67 MB for 256Q per attention call; account for that
+in memory headroom on 24 GB cards.
 
 ## Geometry
 
