@@ -68,6 +68,10 @@ class LoadBalancer(ABC):
         """Release any accounting for a completed or aborted request."""
         return None
 
+    def track(self, request_id: str, input_addr: str, task: Task) -> None:  # noqa: ARG002
+        """Record work for a request already bound to ``input_addr``."""
+        return None
+
 
 class RandomBalancer(LoadBalancer):
     """Load balancer that selects a replica uniformly at random."""
@@ -166,8 +170,10 @@ def estimate_task_cost(task: Task) -> float:
 
     max_tokens = getattr(params, "max_tokens", None)
     if max_tokens is not None:
-        return max(float(max_tokens) / 1024.0, 1e-6)
-    return 1.0
+        base_cost = float(max_tokens) / 1024.0
+    else:
+        base_cost = 1.0
+    return max(base_cost * float(outputs), 1e-6)
 
 
 class LeastWorkBalancer(LoadBalancer):
@@ -193,6 +199,21 @@ class LeastWorkBalancer(LoadBalancer):
             self._pending_count[address] = pending_count
             self._pending_cost[address] = max(0.0, pending_cost)
 
+    def _record_locked(self, request_id: str, input_addr: str, cost: float) -> None:
+        entry = self._requests.get(request_id)
+        if entry is not None:
+            previous_addr, previous_cost = entry
+            if previous_addr == input_addr:
+                if not math.isclose(previous_cost, cost):
+                    pending_cost = self._pending_cost.get(input_addr, 0.0) + cost - previous_cost
+                    self._pending_cost[input_addr] = max(0.0, pending_cost)
+                    self._requests[request_id] = (input_addr, cost)
+                return
+            self._release_locked(request_id)
+        self._requests[request_id] = (input_addr, cost)
+        self._pending_cost[input_addr] = self._pending_cost.get(input_addr, 0.0) + cost
+        self._pending_count[input_addr] = self._pending_count.get(input_addr, 0) + 1
+
     def select(self, task: Task, replicas: list[ReplicaInfo]) -> int:
         if not replicas:
             raise ValueError("replicas must not be empty")
@@ -203,13 +224,10 @@ class LeastWorkBalancer(LoadBalancer):
         cost = estimate_task_cost(task)
         with self._lock:
             if request_id is not None and request_id in self._requests:
-                address, previous_cost = self._requests[request_id]
+                address, _ = self._requests[request_id]
                 for index, replica in enumerate(replicas):
                     if replica.input_addr == address:
-                        if not math.isclose(previous_cost, cost):
-                            pending_cost = self._pending_cost.get(address, 0.0) + cost - previous_cost
-                            self._pending_cost[address] = max(0.0, pending_cost)
-                            self._requests[request_id] = (address, cost)
+                        self._record_locked(request_id, address, cost)
                         return index
                 self._release_locked(request_id)
 
@@ -223,14 +241,17 @@ class LeastWorkBalancer(LoadBalancer):
             selected = random.choice(candidates)
             replica = replicas[selected]
             if request_id is not None:
-                self._requests[request_id] = (replica.input_addr, cost)
-                self._pending_cost[replica.input_addr] = self._pending_cost.get(replica.input_addr, 0.0) + cost
-                self._pending_count[replica.input_addr] = self._pending_count.get(replica.input_addr, 0) + 1
+                self._record_locked(request_id, replica.input_addr, cost)
             return selected
 
     def release(self, request_id: str) -> None:
         with self._lock:
             self._release_locked(request_id)
+
+    def track(self, request_id: str, input_addr: str, task: Task) -> None:
+        cost = estimate_task_cost(task)
+        with self._lock:
+            self._record_locked(request_id, input_addr, cost)
 
 
 __all__ = [

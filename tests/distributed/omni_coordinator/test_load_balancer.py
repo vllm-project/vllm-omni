@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
+from dataclasses import dataclass
 from time import time
 
 import pytest
@@ -18,6 +19,11 @@ from vllm_omni.distributed.omni_coordinator.load_balancer import estimate_task_c
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
+
+
+@dataclass(frozen=True)
+class _TextOutputParams:
+    n: int
 
 
 def test_load_balancer_select_returns_valid_index():
@@ -286,16 +292,31 @@ def test_estimate_task_cost_from_diffusion_and_text_params():
 
     text = SamplingParams(max_tokens=2048)
     assert estimate_task_cost({"sampling_params": text}) == pytest.approx(2.0)
+    multi = SamplingParams(max_tokens=2048, n=3)
+    assert estimate_task_cost({"sampling_params": multi}) == pytest.approx(6.0)
+    assert estimate_task_cost({"sampling_params": _TextOutputParams(n=3)}) == pytest.approx(3.0)
     assert estimate_task_cost({}) == 1.0
+
+
+def test_estimate_task_cost_after_diffusion_param_normalization():
+    raw = SamplingParams(
+        max_tokens=8,
+        extra_args={"num_inference_steps": 30, "height": 1024, "width": 1024},
+    )
+    normalized = OmniDiffusionSamplingParams.from_params(raw)
+
+    assert estimate_task_cost({"sampling_params": normalized}) == pytest.approx(12.0)
 
 
 def test_estimate_task_cost_keeps_default_step_dimensions():
     image = OmniDiffusionSamplingParams(height=1024, width=1024)
     video = OmniDiffusionSamplingParams(height=512, width=512, num_frames=4)
+    explicit = OmniDiffusionSamplingParams(num_inference_steps=20, height=512, width=512)
 
     assert image.num_inference_steps is None
     assert estimate_task_cost({"sampling_params": image}) == pytest.approx(4.0)
     assert estimate_task_cost({"sampling_params": video}) == pytest.approx(4.0)
+    assert estimate_task_cost({"sampling_params": explicit}) == pytest.approx(2.0)
 
 
 def test_least_work_reconciles_existing_cost_and_clears_released_state(monkeypatch):
@@ -326,6 +347,25 @@ def test_least_work_reconciles_existing_cost_and_clears_released_state(monkeypat
 
     balancer.release("req")
     balancer.release("next")
+    assert balancer._requests == {}
+    assert balancer._pending_cost == {}
+    assert balancer._pending_count == {}
+
+
+def test_least_work_tracks_already_bound_request_and_reconciles_cost():
+    address = "tcp://host:10001-in"
+    light = OmniDiffusionSamplingParams(num_inference_steps=10, height=512, width=512)
+    heavy = OmniDiffusionSamplingParams(num_inference_steps=30, height=1024, width=1024)
+
+    balancer = LeastWorkBalancer()
+    balancer.track("pinned", address, {"request_id": "pinned", "sampling_params": light})
+    assert balancer._pending_cost[address] == pytest.approx(1.0)
+
+    balancer.track("pinned", address, {"request_id": "pinned", "sampling_params": heavy})
+    assert balancer._pending_cost[address] == pytest.approx(12.0)
+    assert balancer._pending_count[address] == 1
+
+    balancer.release("pinned")
     assert balancer._requests == {}
     assert balancer._pending_cost == {}
     assert balancer._pending_count == {}

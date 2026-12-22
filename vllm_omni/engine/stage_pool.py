@@ -1341,6 +1341,15 @@ class StagePool:
             )
         return infos
 
+    def _track_balancer_request(self, request_id: str, replica_id: int, task: Task) -> None:
+        """Record work for a request whose replica may have been chosen without the balancer."""
+        if self._lb is None:
+            return
+        address = self._affinity.get(request_id) or self._replica_id_to_addr.get(replica_id)
+        if address is None:
+            address = f"local:{self.stage_id}:{replica_id}"
+        self._lb.track(request_id, address, task)
+
     def _llm_client(self, replica_id: int) -> StagePoolLLMClient:
         client = self.clients[replica_id]
         if client is None:
@@ -1846,9 +1855,10 @@ class StagePool:
                 # One ledger: whatever replica this request runs on becomes the
                 # session's holder (an explicit pin included).
                 self._bind_session(session_id, replica_id)
+            client = self._diffusion_client(replica_id)
+            self._track_balancer_request(request_id, replica_id, selection_task)
             if req_state.trace is not None:
                 req_state.trace.start_stage(self.stage_id, replica_id, self.stage_type)
-            client = self._diffusion_client(replica_id)
             self.maybe_update_watermarking_state(request_id, params)
             await client.add_request_async(request_id, request, params, **submit_kwargs)
             return replica_id
@@ -1873,6 +1883,7 @@ class StagePool:
             )
         if self.clients[replica_id] is None:
             raise StageUnavailableError(f"stage {self.stage_id} replica {replica_id} is not attached")
+        self._track_balancer_request(request_id, replica_id, selection_task)
         if req_state.trace is not None:
             req_state.trace.start_stage(self.stage_id, replica_id, "llm")
         self.maybe_update_watermarking_state(request_id, params)
@@ -1976,6 +1987,7 @@ class StagePool:
         client = self.clients[replica_id]
         if client is None:
             raise StageUnavailableError(f"stage {self.stage_id} replica {replica_id} is not attached")
+        self._track_balancer_request(request_id, replica_id, selection_task)
 
         self.maybe_update_watermarking_state(request_id, params)
         if self.stage_type == "diffusion":

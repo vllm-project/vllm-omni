@@ -59,6 +59,20 @@ def test_without_balancer_legacy_round_robin_is_unchanged(mocker) -> None:
     assert pool.select_replica_id("b") == 1
 
 
+def test_stage_pool_tracks_already_bound_request_and_releases(mocker) -> None:
+    pool = _pool(mocker, replicas=2)
+    balancer = LeastWorkBalancer()
+    pool.attach_load_balancer(balancer)
+    heavy = OmniDiffusionSamplingParams(num_inference_steps=30, height=1024, width=1024)
+
+    pool.bind_requested_replica("pinned", 1)
+    pool._track_balancer_request("pinned", 1, Task(request_id="pinned", sampling_params=heavy))
+
+    assert balancer._pending_cost["local:0:1"] == pytest.approx(12.0)
+    pool.release_binding("pinned")
+    assert balancer._requests == {}
+
+
 @pytest.mark.parametrize(
     "policy,attached",
     [

@@ -586,6 +586,9 @@ class _RoundRobinLB:
     def release(self, request_id: str) -> None:  # noqa: ARG002
         return None
 
+    def track(self, request_id: str, input_addr: str, task):  # noqa: ARG002
+        return None
+
 
 def _replica(input_addr: str) -> ReplicaInfo:
     return ReplicaInfo(
