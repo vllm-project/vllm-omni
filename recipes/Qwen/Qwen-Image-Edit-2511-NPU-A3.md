@@ -26,7 +26,6 @@ For production memory headroom, prefer **TP2**: on 3-image workloads TP1, SP2, a
 Pre-download the checkpoint to the host Hugging Face cache before starting the container, or skip this step to let `vllm serve` download it automatically online:
 
 ```bash
-pip install -U huggingface_hub
 hf download Qwen/Qwen-Image-Edit-2511
 ```
 
@@ -256,7 +255,6 @@ PYTHONPATH=/tmp/aiohttp_timeout python3 benchmarks/diffusion/diffusion_benchmark
 - **Pinned revision / offline**: with `HF_HUB_OFFLINE=1` or for exact reproduction, pin `Qwen/Qwen-Image-Edit-2511@6f3ccc0b56e431dc6a0c2b2039706d7d26f22cb9`. Pre-cache on the host before starting the container (visible through the HF-cache mount), then add `--revision 6f3ccc0b56e431dc6a0c2b2039706d7d26f22cb9` to `vllm serve`:
 
   ```bash
-  pip install -U huggingface_hub
   hf download Qwen/Qwen-Image-Edit-2511 --revision 6f3ccc0b56e431dc6a0c2b2039706d7d26f22cb9
   ```
 
