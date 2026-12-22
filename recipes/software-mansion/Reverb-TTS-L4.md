@@ -101,7 +101,7 @@ the codec in float32.
 - Device interconnect: none used
 - Host: two L4 hosts. Speed and the comparison with `reverb-tts` ran on one
   with driver 615.71.09 and a 72 W power limit; quality and the end-to-end and
-  unit tests on a Google Colab L4 with driver 580.82.07 and the CUDA 13.2
+  unit tests on the other, with driver 580.82.07 and the CUDA 13.2
   compatibility package
 - Memory: the server holds 1,808 MiB after start and peaked at 3,308 MiB with
   8 concurrent requests
@@ -113,7 +113,7 @@ the codec in float32.
 
 | Field | Value |
 | --- | --- |
-| OS | Ubuntu 22.04 on the speed host; the Colab image on the other |
+| OS | Linux on both hosts; Ubuntu 22.04 on the speed host |
 | Python | 3.12 |
 | Driver / runtime | 580.82.07 (CUDA 13.2 compatibility) or 615.71.09; PyTorch 2.14.0+cu132, torchaudio 2.11.1+cu132, Triton 3.8.0 |
 | vLLM | 0.35.0 |
