@@ -438,7 +438,8 @@ def test_diffusion_startup_gc_scope_preserves_concurrent_freeze_and_interrupted_
     monkeypatch.setattr(diffusion_worker_module, "_is_gc_object_frozen", interrupt_on_exit_probe)
     with pytest.raises(KeyboardInterrupt, match="interrupted during exit probe"):
         with _freeze_gc_during_startup():
-            assert calls == 2
+            entry_checks = calls
+    assert entry_checks == 1
     assert gc.get_freeze_count() == 0
     assert not real_is_frozen(gc.__dict__)
 

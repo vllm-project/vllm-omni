@@ -211,16 +211,14 @@ def _freeze_gc_during_startup() -> Iterator[None]:
             if was_outermost:
                 _gc_freeze_probe = None
                 if not _is_gc_object_frozen(gc.__dict__):
-                    gc.collect()
-                    if not _is_gc_object_frozen(gc.__dict__):
-                        pre_probe: list[object] = []
-                        try:
-                            freeze_gc_heap()
-                        except BaseException:
-                            if _is_gc_object_frozen(pre_probe):
-                                gc.unfreeze()
-                            raise
-                        _gc_freeze_probe = []
+                    pre_probe: list[object] = []
+                    try:
+                        freeze_gc_heap()
+                    except BaseException:
+                        if _is_gc_object_frozen(pre_probe):
+                            gc.unfreeze()
+                        raise
+                    _gc_freeze_probe = []
         yield
     finally:
         if entered:
