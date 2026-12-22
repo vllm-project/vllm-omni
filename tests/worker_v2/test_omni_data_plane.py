@@ -308,6 +308,36 @@ def test_native_resumable_publishes_only_scheduler_commits(plane, reserve_output
     assert terminal_payload is None
 
 
+def test_native_resumable_stage_final_skips_send_and_still_cleans_up(plane):
+    from vllm_omni.core.sched.output import OmniChunkCommit
+
+    plane._native_resumable = True
+    plane._code_prompt_token_ids = {"asr-ext": [torch.tensor([[10]])]}
+    plane._ramp_chunk_count["asr-ext"] = 1
+    request = _final_stage_request("asr", "asr-ext", final_stage_id=0)
+    request.resumable = True
+    plane.register_request(request)
+
+    plane.reserve_outputs(["asr"])
+    output = OmniModelRunnerOutput(
+        req_ids=["asr"],
+        sampled_token_ids=[[21]],
+        prompt_logprobs_dict={},
+        inter_stage_outputs=[{"codes.audio": torch.tensor([[21]])}],
+    )
+    plane.publish_output(output)
+    assert output.inter_stage_outputs is None
+    assert plane.record.batches == []
+
+    plane.commit_resumable_outputs([OmniChunkCommit("asr", [21], segment_finished=True, request_finished=True)])
+    assert plane.record.batches == []
+    assert "asr-ext" not in plane._code_prompt_token_ids
+    assert "asr-ext" not in plane._ramp_chunk_count
+    assert "asr" not in plane._native_outputs_in_flight
+    assert plane.record.cleaned == ["asr"]
+    assert "asr" not in plane._native_requests
+
+
 def test_tp_follower_does_not_hold_resumable_outputs(raw_plane):
     from vllm_omni.core.sched.output import OmniChunkCommit
 
@@ -510,13 +540,30 @@ def test_stage_final_mixed_batch_sends_only_non_final(plane):
 
 
 @pytest.mark.parametrize(
-    "additional_information",
-    [None, {}, {"omni_final_stage_id": "nope"}, {"omni_final_stage_id": True}],
-    ids=["missing", "empty", "malformed", "bool"],
+    "additional_information,stage_id",
+    [
+        (None, 0),
+        ({}, 0),
+        ({"omni_final_stage_id": "nope"}, 0),
+        ({"omni_final_stage_id": True}, 0),
+        ({"omni_final_stage_id": False}, 0),
+        (serialize_additional_information({"omni_final_stage_id": False}), 0),
+        (object(), 0),
+        ({"omni_final_stage_id": True}, 1),
+    ],
+    ids=[
+        "missing",
+        "empty",
+        "malformed",
+        "bool_true",
+        "bool_false",
+        "serialized_bool_false",
+        "non_mapping",
+        "bool_true_stage1",
+    ],
 )
-def test_missing_or_malformed_final_stage_metadata_keeps_sending(
-    plane, additional_information: dict[str, object] | None
-):
+def test_missing_or_malformed_final_stage_metadata_keeps_sending(plane, additional_information: object, stage_id: int):
+    plane._stage_id = stage_id
     request = _new_request()
     request.resumable = False
     request.additional_information = additional_information
@@ -533,6 +580,20 @@ def test_missing_or_malformed_final_stage_metadata_keeps_sending(
     assert len(plane.record.batches) == 1
 
 
+def test_stage_final_skip_matches_nonzero_stage_id(plane):
+    plane._stage_id = 1
+    request = _final_stage_request("tts", "tts-ext", final_stage_id=1)
+    plane.register_request(request)
+    emitted = plane.emit_chunks(
+        req_ids=["tts"],
+        inter_stage_outputs=[{"codes.audio": "should-not-send"}],
+        sampled_token_ids=[[21]],
+        terminal_req_ids={"tts"},
+    )
+    assert emitted == 0 and plane.record.batches == []
+    assert plane.record.cleaned == ["tts"]
+
+
 def test_return_stage_payload_still_sends_at_final_stage(plane):
     request = _final_stage_request("dbg", "dbg-ext", final_stage_id=0, return_stage_payload=True)
     plane.register_request(request)
@@ -546,6 +607,24 @@ def test_return_stage_payload_still_sends_at_final_stage(plane):
         == 1
     )
     assert plane.record.batches[0][0][0].external_req_id == "dbg-ext"
+
+
+def test_full_payload_stage_final_skip_and_return_stage_payload(plane):
+    plane._async_chunk = False
+    plane.register_request(_final_stage_request("asr", "asr-ext", final_stage_id=0))
+    plane.register_request(_final_stage_request("dbg", "dbg-ext", final_stage_id=0, return_stage_payload=True))
+    audio = torch.tensor([[1, 2]])
+    emitted = plane.emit_chunks(
+        req_ids=["asr", "dbg"],
+        inter_stage_outputs=[{"codes.audio": audio}, {"codes.audio": audio}],
+        sampled_token_ids=[[21], [22]],
+        terminal_req_ids={"asr", "dbg"},
+    )
+    assert emitted == 1
+    [(snapshot, payload)] = plane.record.batches[0]
+    assert snapshot.external_req_id == "dbg-ext"
+    torch.testing.assert_close(payload["codes.audio"], audio)
+    assert plane.record.cleaned == ["asr", "dbg"]
 
 
 def test_audex_zero_codec_terminal_does_not_kill_native_send(plane):
@@ -576,6 +655,7 @@ def test_audex_zero_codec_terminal_does_not_kill_native_send(plane):
         terminal_req_ids=set(),
     )
     plane.request_terminal({"internal"})
+    assert len(payloads) == 2 and payloads[0] is None
     assert payloads[-1] is not None
     assert payloads[-1].codes.audio.shape == (0, 1)
     assert bool(payloads[-1].meta.finished)

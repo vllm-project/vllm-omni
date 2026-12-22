@@ -53,13 +53,16 @@ def _request(token_ids: list[int], *, finished: bool = False, request_id: str = 
 
 
 def test_async_chunk_zero_codec_terminal_returns_empty_2d_payload() -> None:
-    payload = thinker2code2wav_async_chunk(_manager(), None, _request([1, 2, 3], finished=True), is_finished=True)
+    manager = _manager()
+    request = _request([1, 2, 3], finished=True)
+    payload = thinker2code2wav_async_chunk(manager, None, request, is_finished=True)
     assert payload is not None
     assert payload.codes.audio.shape == (0, 1)
     assert payload.codes.audio.dtype == torch.long
     assert bool(payload.meta.finished)
     assert bool(payload.meta.stream_finished)
     assert payload.meta.req_id == ["req"]
+    assert thinker2code2wav_async_chunk(manager, None, request, is_finished=True) is None
 
 
 def test_async_chunk_zero_codec_non_terminal_holds() -> None:

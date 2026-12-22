@@ -475,11 +475,12 @@ class OmniRunnerDataPlane(OmniConnectorModelRunnerMixin):
                 self._release_output_reservation(commit.request_id)
                 if commit.discard:
                     continue
-                state.accept_tokens(commit.token_ids)
-                state.finished = commit.request_finished
-                snapshot = state.snapshot(include_token_history=True, sampled_token_ids=commit.token_ids)
-                snapshot.is_segment_finished = commit.segment_finished
-                self._send_chunk_entries([(snapshot, unflatten_payload(payload) if payload is not None else None)])
+                if not self._request_omits_chunk_send_to_next_stage(state):
+                    state.accept_tokens(commit.token_ids)
+                    state.finished = commit.request_finished
+                    snapshot = state.snapshot(include_token_history=True, sampled_token_ids=commit.token_ids)
+                    snapshot.is_segment_finished = commit.segment_finished
+                    self._send_chunk_entries([(snapshot, unflatten_payload(payload) if payload is not None else None)])
                 if commit.segment_finished:
                     ext_id = state.external_req_id
                     self._code_prompt_token_ids.pop(ext_id, None)
