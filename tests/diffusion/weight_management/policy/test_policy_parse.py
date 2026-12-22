@@ -19,6 +19,7 @@ from vllm_omni.diffusion.weight_management.policy import (
     HostPolicy,
     Mode,
     Preset,
+    merge_offload_pair,
     parse_policy_choice,
 )
 
@@ -248,3 +249,40 @@ def test_invalid_top_level_mode_reports_its_own_field_even_if_unused(components)
     with pytest.raises(ConfigError) as caught:
         parse_policy_choice(None, {"mode": "bad", "components": components}, host=HOST)
     assert caught.value.what == "diffusion_offload_policy.mode must be one of: layer, module; got 'bad'"
+
+
+PRESET = {"diffusion_offload": "module"}
+CUSTOM = {"diffusion_offload_policy": {"components": {"dit": {"mode": "layer"}}}}
+
+
+@pytest.mark.parametrize("base", [PRESET, CUSTOM])
+@pytest.mark.parametrize(
+    "overlay",
+    [
+        {},
+        {"diffusion_offload": None},
+        {"diffusion_offload_policy": None},
+        {"diffusion_offload": None, "diffusion_offload_policy": None},
+    ],
+)
+def test_null_policy_choices_preserve_lower_source(base, overlay):
+    merged = merge_offload_pair(base, {**overlay, "pin_cpu_memory": False})
+    assert merged == {**base, "pin_cpu_memory": False}
+    assert parse_policy_choice(merged.get("diffusion_offload"), merged.get("diffusion_offload_policy"), host=HOST)
+
+
+@pytest.mark.parametrize("base,overlay", [(CUSTOM, PRESET), (PRESET, CUSTOM), (CUSTOM, {"diffusion_offload": "none"})])
+def test_higher_choice_replaces_the_entire_pair(base, overlay):
+    original = base.copy()
+    merged = merge_offload_pair(base, overlay)
+    assert base == original
+    assert merged == overlay
+    policy = parse_policy_choice(merged.get("diffusion_offload"), merged.get("diffusion_offload_policy"), host=HOST)
+    assert (policy is None) == (overlay.get("diffusion_offload") == "none")
+
+
+@pytest.mark.parametrize("conflicting_base", [True, False])
+def test_reject_conflicting_choices_in_either_source(conflicting_base):
+    conflict = {**PRESET, **CUSTOM}
+    with pytest.raises(ConfigError, match="mutually exclusive"):
+        merge_offload_pair(conflict, PRESET) if conflicting_base else merge_offload_pair(CUSTOM, conflict)

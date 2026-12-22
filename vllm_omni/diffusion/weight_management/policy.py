@@ -308,7 +308,8 @@ def parse_policy_document(value: object) -> PolicyDocument:
 def merge_offload_pair(base: Mapping[str, object], overlay: Mapping[str, object]) -> dict[str, object]:
     """Merge sources atomically for the preset/custom pair, returning a new mapping.
 
-    Either non-None overlay choice clears both lower choices. Both inputs are
+    Null choices are unspecified. A non-null choice (including "none")
+    replaces both lower choices. Both inputs are
     checked separately and raise ConfigError for a same-source pair; unrelated
     fields keep ordinary shallow-overlay semantics. Inputs are never mutated.
     """
@@ -323,7 +324,7 @@ def merge_offload_pair(base: Mapping[str, object], overlay: Mapping[str, object]
     if any(overlay.get(key) is not None for key in keys):
         for key in keys:
             merged.pop(key, None)
-    merged.update(overlay)
+    merged.update((key, value) for key, value in overlay.items() if key not in keys or value is not None)
     return merged
 
 
@@ -438,6 +439,8 @@ def resolve_selection(
 LEGACY_RESIDENT_DIT_MODELS: frozenset[str] = frozenset(
     {
         "MiniMaxH3Pipeline",
+        "TaoMateH3Pipeline",
+        "TaoMateR1Pipeline",
         "MiniMaxH3ModularPipeline",
         "MiniMaxH3ImagePipeline",
         "Kandinsky6TI2VAPipeline",

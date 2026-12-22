@@ -59,7 +59,7 @@ INVALID = [
 
 
 @pytest.mark.parametrize("value", INVALID)
-def test_independent_old_schema_has_identical_diagnostic(value):
+def test_legacy_translation_preserves_parser_diagnostic(value):
     with pytest.raises((TypeError, ValueError)) as old:
         parse_diffusion_offload_config(value)
     with pytest.raises(ConfigError) as new:
@@ -132,6 +132,8 @@ def test_old_boolean_priority_and_role_controls(cpu, layer, dlo, no_allgather):
     "model,count",
     [
         ("MiniMaxH3Pipeline", 2),
+        ("TaoMateH3Pipeline", 2),
+        ("TaoMateR1Pipeline", 2),
         ("MiniMaxH3ModularPipeline", 2),
         ("MiniMaxH3ImagePipeline", 2),
         ("Kandinsky6TI2VAPipeline", 2),
@@ -178,7 +180,9 @@ def test_pending_model_registry_matches_current_declared_resident_paths():
         and any(isinstance(target, ast.Name) and target.id == "_DIFFUSION_MODELS" for target in node.targets)
     )
     models = ast.literal_eval(declaration.value)
-    expected = set()
+    parents = {}
+    resident = set()
+    registered = {}
     for name, (folder, module, cls_name) in models.items():
         tree = ast.parse(
             (root / "vllm_omni/diffusion/models" / Path(*folder.split(".")) / (module + ".py")).read_text()
@@ -192,6 +196,8 @@ def test_pending_model_registry_matches_current_declared_resident_paths():
         }
         cls_name = aliases.get(cls_name, cls_name)
         cls = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == cls_name)
+        registered[name] = cls_name
+        parents[cls_name] = {base.id for base in cls.bases if isinstance(base, ast.Name)}
         if any(
             isinstance(node, ast.Call)
             and isinstance(node.func, ast.Name)
@@ -199,8 +205,15 @@ def test_pending_model_registry_matches_current_declared_resident_paths():
             and any(keyword.arg == "resident_dit_paths" for keyword in node.keywords)
             for node in ast.walk(cls)
         ):
-            expected.add(name)
-    assert LEGACY_RESIDENT_DIT_MODELS == expected
+            resident.add(cls_name)
+        elif any(
+            isinstance(node, ast.Name) and node.id == "_offload_plan" and isinstance(node.ctx, ast.Store)
+            for node in ast.walk(cls)
+        ):
+            parents[cls_name].clear()
+    while inherited := {cls for cls, bases in parents.items() if bases & resident} - resident:
+        resident.update(inherited)
+    assert LEGACY_RESIDENT_DIT_MODELS == {name for name, cls in registered.items() if cls in resident}
 
 
 def test_structured_resident_counts_and_absent_config():
@@ -215,3 +228,25 @@ def test_structured_resident_counts_and_absent_config():
     assert new.pending_resident_layers == 0
     assert not new.any_allgather()
     assert translate_legacy_flags(host=HOST, enable_distributed_layerwise_offload=True).any_allgather()
+
+
+@pytest.mark.parametrize(
+    "extra,error,message",
+    [
+        ({"pin_memory": 1}, TypeError, "diffusion_offload_config.pin_memory must be a bool"),
+        (
+            {"extra": True},
+            ValueError,
+            "Unknown diffusion_offload_config field(s): extra; "
+            "choose from: mode, components, layer_options, pin_memory",
+        ),
+    ],
+)
+def test_historical_config_diagnostics(extra, error, message):
+    value = {"mode": "layer", "components": ["dit"], **extra}
+    with pytest.raises(error) as old:
+        parse_diffusion_offload_config(value)
+    assert str(old.value) == message
+    with pytest.raises(ConfigError) as new:
+        parse_legacy_offload_config(value, host=HOST)
+    assert new.value.what == message

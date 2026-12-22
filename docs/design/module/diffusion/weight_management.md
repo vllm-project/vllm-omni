@@ -66,6 +66,10 @@ allowlists.
 immutable selectors. This API operates on explicit inputs. It does not
 activate a backend, allocate weights or change the CLI defaults.
 
+Across sources, a non-null preset or document replaces the lower choice.
+A null policy key leaves that choice in place. Use the preset `none` to
+disable offload explicitly. This differs from a null component in a document.
+
 For example, the following document selects module offload for DiT components
 and excludes the component named `auxiliary`.
 
@@ -82,7 +86,7 @@ including HSDP-managed components, raise `PlanningError`.
 The legacy offloader and policy translator share the structured config parser
 in `diffusion/offload_config.py`. Legacy imports remain available from
 `offloader.config`. Legacy distributed resident counts are resolved once the
-pipeline class is known. See `tests/diffusion/weight_management/policy/` for
+pipeline class is known, including inherited resident paths. See `tests/diffusion/weight_management/policy/` for
 precedence, translation and schema checks.
 
 The [JSON schema](../../../user_guide/diffusion/diffusion-offload-policy.schema.json)
