@@ -2226,18 +2226,13 @@ def build_diffusion_config(
                 f"Stage {metadata.stage_id} uses CPU execution, which currently requires world_size=1; "
                 f"got {od_config.parallel_config.world_size}"
             )
-        if od_config.distributed_executor_backend == "ray":
-            raise ValueError(
-                f"Stage {metadata.stage_id} uses CPU execution, which does not support "
-                f"distributed_executor_backend='ray'"
-            )
-        if od_config.distributed_executor_backend == "uni":
-            raise ValueError(
-                f"Stage {metadata.stage_id} uses CPU execution, which requires "
-                f"distributed_executor_backend='mp' for worker platform isolation"
-            )
         if od_config.distributed_executor_backend is None:
             od_config.distributed_executor_backend = "mp"
+        elif od_config.distributed_executor_backend != "mp":
+            raise ValueError(
+                f"Stage {metadata.stage_id} uses CPU execution, which only supports "
+                f"distributed_executor_backend='mp'; got {od_config.distributed_executor_backend!r}"
+            )
         if getattr(od_config, "enable_sleep_mode", False):
             raise ValueError(
                 f"Stage {metadata.stage_id} uses CPU execution, which does not support enable_sleep_mode=True"
