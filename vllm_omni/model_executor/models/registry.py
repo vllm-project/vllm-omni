@@ -228,6 +228,7 @@ _OMNI_MODELS = {
         "nemotron_voicechat_code2wav",
         "NemotronVoiceChatCode2Wav",
     ),
+    "HYV3SpeechForCausalLM": ("hy_simulmt", "hy_simulmt", "HYV3SpeechForCausalLM"),
     ## higgs-audio v2
     "HiggsAudioV2ForConditionalGeneration": (
         "higgs_audio_v2",
