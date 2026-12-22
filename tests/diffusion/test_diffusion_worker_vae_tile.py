@@ -534,6 +534,25 @@ def test_worker_retires_registered_runner(mocker, replace):
         runner.run(_tiles())
 
 
+@pytest.mark.parametrize("update_id", [None, "A"])
+def test_shutdown_aborts_active_weight_update_before_retiring_tiles(mocker: MockerFixture, update_id: str | None):
+    worker = _worker(mocker)
+    worker.weight_transfer_engine = engine = mocker.Mock()
+    mocker.patch.object(worker_module, "destroy_distributed_env")
+    mocker.patch.object(worker_module, "shutdown_kv_connector")
+    worker.register_vae_tile_runner(_runner(), lambda: [_tiles()])
+    runtime = _vae_tile_runtime_of(worker)
+    worker.start_weight_update(update_id)
+    assert runtime.mutation_open
+
+    worker.shutdown()
+
+    engine.abort_weight_update.assert_called_once_with()
+    assert not runtime.mutation_open
+    assert not runtime.has_runners
+    assert not worker._weight_update_active
+
+
 @pytest.mark.parametrize("inline", [False, True])
 def test_shutdown_preserves_weights_and_retries_retirement(mocker, inline):
     worker = _worker(mocker)
