@@ -60,6 +60,51 @@ def _router_inputs(
     return logits, torch.randn(heads, experts, device=device, generator=generator) * 0.01
 
 
+def _check_native_routes(logits, expert_bias, top_k, *, route_norm=True):
+    probs, indices = compute_topk_probs_and_indices(logits, top_k, expert_bias=expert_bias, route_norm=route_norm)
+    scores = logits.sigmoid()
+    selection = scores if expert_bias is None else scores + expert_bias.reshape(logits.shape[0], 1, -1)
+    expected_scores = selection.sort(dim=-1, descending=True).values[..., :top_k]
+    torch.testing.assert_close(selection.gather(-1, indices), expected_scores, rtol=0, atol=0)
+    assert (indices.sort(dim=-1).values.diff(dim=-1) > 0).all()
+    expected = scores.gather(-1, indices)
+    if route_norm:
+        expected = expected / expected.sum(dim=-1, keepdim=True)
+    torch.testing.assert_close(probs, expected, rtol=1e-6, atol=1e-6)
+
+
+@hardware_test(res={"cuda": ["B200", "L4"], "rocm": "MI325"}, num_cards=1)
+@pytest.mark.parametrize(("heads", "tokens", "experts", "top_k"), ROUTING_SHAPES)
+@pytest.mark.parametrize("route_norm", [True, False])
+def test_native_routing_matches_sorted_scores(
+    heads: int, tokens: int, experts: int, top_k: int, route_norm: bool
+) -> None:
+    logits, expert_bias = _router_inputs(heads, tokens, experts, device=DEVICE_TYPE)
+    _check_native_routes(logits, expert_bias, top_k, route_norm=route_norm)
+
+
+@hardware_test(res={"cuda": ["B200", "L4"], "rocm": "MI325"}, num_cards=1)
+def test_native_routing_without_bias() -> None:
+    logits, _ = _router_inputs(12, 512, 256, device=DEVICE_TYPE, with_bias=False)
+    _check_native_routes(logits, None, 6)
+
+
+@hardware_test(res={"cuda": ["B200", "L4"], "rocm": "MI325"}, num_cards=1)
+@pytest.mark.parametrize("bias_shape", [(4, 1), (4,), (4, 1, 1)])
+def test_broadcast_expert_bias_matches_reference(bias_shape: tuple[int, ...]) -> None:
+    logits, _ = _router_inputs(4, 128, 64, device=DEVICE_TYPE, with_bias=False)
+    bias = torch.arange(4, device=DEVICE_TYPE, dtype=logits.dtype).reshape(bias_shape)
+    _check_native_routes(logits, bias, 5)
+
+
+@hardware_test(res={"cuda": ["B200", "L4"], "rocm": "MI325"}, num_cards=1)
+@pytest.mark.parametrize("bias_dtype", [torch.bfloat16, torch.float16])
+def test_narrow_dtype_expert_bias_matches_reference(bias_dtype: torch.dtype) -> None:
+    logits, expert_bias = _router_inputs(4, 128, 64, device=DEVICE_TYPE)
+    assert expert_bias is not None
+    _check_native_routes(logits, expert_bias.to(bias_dtype), 5)
+
+
 @hardware_test(res={"cuda": ["B200", "L4"], "rocm": "MI325", "xpu": "B60"}, num_cards=1)
 def test_selection_bias_does_not_reach_the_route_weight() -> None:
     """A bias large enough to reorder selection must not change the weights."""
