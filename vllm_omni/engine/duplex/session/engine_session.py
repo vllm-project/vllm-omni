@@ -316,12 +316,13 @@ class DuplexEngineSession:
         self.accept_fence(fence)
         return fence
 
-    def _validate_fence(self, fence: DuplexFence) -> None:
+    def accepts_fence(self, fence: DuplexFence) -> bool:
         current = self.accepted_fence
-        if fence.session_id != self.session_id:
-            raise DuplexFenceMismatchError(current, fence)
-        if fence.epoch < current.epoch or (fence.epoch == current.epoch and fence.turn_id < current.turn_id):
-            raise DuplexFenceMismatchError(current, fence)
+        return fence.session_id == self.session_id and (fence.epoch, fence.turn_id) >= (current.epoch, current.turn_id)
+
+    def _validate_fence(self, fence: DuplexFence) -> None:
+        if not self.accepts_fence(fence):
+            raise DuplexFenceMismatchError(self.accepted_fence, fence)
 
     def accept_fence(self, fence: DuplexFence) -> None:
         self._validate_fence(fence)
@@ -361,6 +362,9 @@ class DuplexEngineSession:
 
     def reserve_stage_request(self, stage_id: int, request_id: str, *, fence: DuplexFence) -> None:
         self._validate_fence(fence)
+        self._reserve_stage_resource(stage_id, request_id, fence)
+
+    def _reserve_stage_resource(self, stage_id: int, request_id: str, fence: DuplexFence) -> None:
         resource_key = (stage_id, request_id)
         existing = self.request_resources.get(resource_key)
         if existing is not None:
@@ -376,6 +380,29 @@ class DuplexEngineSession:
     def bind_stage_request(self, stage_id: int, request_id: str, *, fence: DuplexFence) -> None:
         self.reserve_stage_request(stage_id, request_id, fence=fence)
         self.accept_fence(fence)
+        resource = self.request_resources[(stage_id, request_id)]
+        resource.fence = fence
+        resource.submitted = True
+
+    def can_record_stage_forward(self, stage_id: int, request_id: str, *, fence: DuplexFence) -> bool:
+        current = self.accepted_fence
+        if fence.session_id != current.session_id or fence.epoch != current.epoch:
+            return False
+        existing = self.request_resources.get((stage_id, request_id))
+        return existing is None or (
+            existing.fence.session_id == fence.session_id
+            and existing.fence.epoch == fence.epoch
+            and existing.fence.turn_id <= fence.turn_id
+        )
+
+    def record_stage_forward(self, stage_id: int, request_id: str, *, fence: DuplexFence) -> None:
+        """Record an already-issued resumable send without rolling the session back to the originating turn."""
+        if not self.can_record_stage_forward(stage_id, request_id, fence=fence):
+            raise DuplexFenceMismatchError(self.accepted_fence, fence)
+        if fence.turn_id >= self.accepted_fence.turn_id:
+            self.bind_stage_request(stage_id, request_id, fence=fence)
+            return
+        self._reserve_stage_resource(stage_id, request_id, fence)
         resource = self.request_resources[(stage_id, request_id)]
         resource.fence = fence
         resource.submitted = True

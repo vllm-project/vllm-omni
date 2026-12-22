@@ -91,13 +91,22 @@ Both backends ask the model configuration adapter whether it accepts a
 streaming request and use its rejection reason. Adding a model capability
 does not require encoding model names in the Rust scheduler.
 
-A resumable duplex request can keep its ID across turns. Before a forward
-or prewarm, the host records the registration and the immutable session
-fence (session, epoch and turn). The same identity must still own the
-request when the stage operation returns. Only then can the host record
-a successful submission, bind the stage, forward a final update or clean
-up the request. A failure from a superseded operation cannot fail its
-replacement. An already-issued stage call may still finish.
+A resumable duplex request can keep its ID across turns. The host captures
+the registration and session fence before preparing a downstream request.
+If only the turn advances, an in-flight streaming LLM forward may finish.
+The host records the send under the original turn so a later abort can
+find the worker and subsequent chunks use an update. The session keeps
+its newer fence. A replacement registration, epoch or stage owner invalidates
+the old forward. A downstream reset discards a pending build or waits for
+an in-flight send before aborting its worker. The lock covers one request
+and destination stage.
+
+Follow-ups, prewarming and error attribution still require the original
+turn, even if the session advances before the request state is refreshed.
+If a turn ends during a final send or before a queued close can run, the
+next partial forward resets the old stream before submitting new text.
+A slow worker send can delay a reset for that stage. The [submission tests](../../tests/rust/integration/test_submit_fence.py)
+hold the request builder and worker send independently on both backends.
 
 While stage pools are aborting a request, both backends suppress normal
 routing for that ID. A late stage output cannot trigger another forward or
@@ -159,7 +168,8 @@ rust/scripts/check-native.sh --integration
 The first command runs both schedulers with in-memory ports and no Python.
 The second checks the adapter and runs [binding tests](../../tests/rust/bindings/)
 with pytest and pyzmq, without loading the engine test fixtures. The third
-also needs vLLM and the project test dependencies. It runs the
+also needs vLLM and the project test dependencies. The CPU compatibility
+workflow runs this command with CPU PyTorch. It runs the
 [integration](../../tests/rust/integration/) and
 [equivalence](../../tests/rust/equivalence/) suites alongside the orchestrator,
 StagePool rollback and coordinator tests for all four settings,

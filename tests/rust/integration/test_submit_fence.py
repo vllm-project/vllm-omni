@@ -4,10 +4,13 @@
 
 The upstream duplex orchestrator opens a real session and appends audio. A
 partial forward then submits to stage 1 through the real stage pool. The
-stage client holds that submit while the session ensures the same resumable
-request for the next turn, which changes only ``turn_id``. After the client
-returns or raises, the old submit must not bind the stage, stamp progress,
-schedule the close follow-up or fail the new turn.
+request build or the stage client holds that forward while the session
+completes the model turn and ensures the same resumable request for the next
+turn, which changes only ``turn_id``. A resumable forward that completes is
+recorded on stage 1 under its original fence without rolling back the
+session's accepted fence, so the next update or a downstream abort reaches
+the stage client. It never schedules the close follow-up or fails the newer
+turn, and a submit that raises does not fail the newer turn either.
 
 A dead stage client is a replica health fact, not a request failure. Even
 when the turn that sent to it was superseded, the client it reached is
@@ -52,7 +55,8 @@ pytestmark = [
 class HeldSubmit:
     """Hold the stage client's next ``add_request_async`` until released."""
 
-    def __init__(self, client, *, error=None, entered=None, release=None):
+    def __init__(self, client, *, error=None, entered=None, release=None, close_only=False):
+        self.close_only = close_only
         self.entered = asyncio.Event() if entered is None else entered
         self.release = asyncio.Event() if release is None else release
         self.error = error
@@ -61,6 +65,8 @@ class HeldSubmit:
         client.add_request_async = self
 
     async def __call__(self, *args, **kwargs):
+        if self.close_only and args[0].resumable:
+            return await self._inner(*args, **kwargs)
         self.called = True
         self.entered.set()
         await self.release.wait()
@@ -83,8 +89,33 @@ def _errors(output_q):
     return [(m.request_id, m.stage_id) for m in messages if isinstance(m, ErrorMessage)]
 
 
+def _recording(calls, name, submit):
+    async def record(*args, **kwargs):
+        calls.append(name)
+        return await submit(*args, **kwargs)
+
+    return record
+
+
+def _partial_plan(rid, text):
+    return PartialStageForward(output=duplex._StageView(request_id=rid, text=text), is_final_update=False)
+
+
 async def _held_partial_forward(
-    monkeypatch, backend, *, advance, error=None, replicas=1, during_hold=None, cancel=False, presubmit=False
+    monkeypatch,
+    backend,
+    *,
+    advance,
+    error=None,
+    replicas=1,
+    during_hold=None,
+    cancel=False,
+    presubmit=False,
+    hold="send",
+    submits=None,
+    reset=False,
+    supersede=None,
+    ending=None,
 ):
     monkeypatch.setenv("OMNI_CONTROL_BACKEND", backend)
     orch, clients, rpc, output_q = duplex._build(stages=2, replicas=replicas)
@@ -100,9 +131,14 @@ async def _held_partial_forward(
         old_fence = state.fence
         before = _ownership(state, session, rid)
         _errors(output_q)
+        entered, release = asyncio.Event(), asyncio.Event()
 
         async def build(req_id, next_stage_id, next_input, params, **kwargs):
             del next_stage_id, next_input, params
+            ready = not presubmit or 1 in state.stage_submit_ts
+            if hold == "build" and ready and (ending != "close" or not kwargs["resumable"]):
+                entered.set()
+                await release.wait()
             return SimpleNamespace(request_id=req_id, prompt_token_ids=[1, 2], resumable=kwargs.get("resumable", False))
 
         monkeypatch.setattr(
@@ -115,12 +151,17 @@ async def _held_partial_forward(
         followups = []
 
         def followup(plan, req_state):
-            del plan
             followups.append(req_state)
+            if ending == "close" and plan.queue_close_after:
+                return replace(_partial_plan(rid, ""), is_final_update=True, close_only=True)
 
         monkeypatch.setattr(orch.plugin, "partial_stage_followup", followup)
         assert orch.stage_pools[1].clients[0] is clients[1]
-        plan = PartialStageForward(output=duplex._StageView(request_id=rid, text="SENTENCE"), is_final_update=False)
+        if submits is not None:
+            pool = orch.stage_pools[1]
+            for name in ("submit_initial", "submit_update"):
+                monkeypatch.setattr(pool, name, _recording(submits, name, getattr(pool, name)))
+        plan = _partial_plan(rid, "SENTENCE")
         if presubmit:
             await orch._submit_partial_stage_forward(
                 plan, source_stage_id=0, is_final_update=False, replica_id=0, req_state=state
@@ -129,23 +170,30 @@ async def _held_partial_forward(
             followups.clear()
             before = _ownership(state, session, rid)
             assert _errors(output_q) == []
-        entered, release = asyncio.Event(), asyncio.Event()
+        plan = replace(plan, is_final_update=ending == "final", queue_close_after=ending in ("queued", "close"))
+        events = {"entered": entered, "release": release} if hold == "send" else {}
         holds = [
-            HeldSubmit(client, error=error, entered=entered, release=release) for client in orch.stage_pools[1].clients
+            HeldSubmit(client, error=error, close_only=ending == "close", **events)
+            for client in orch.stage_pools[1].clients
         ]
-        held = holds[0]
+        if hold == "build":
+            for held_submit in holds:
+                held_submit.release.set()
         task = asyncio.create_task(
             orch._submit_partial_stage_forward(
-                plan, source_stage_id=0, is_final_update=False, replica_id=0, req_state=state
+                plan, source_stage_id=0, is_final_update=plan.is_final_update, replica_id=0, req_state=state
             )
         )
-        await asyncio.wait_for(held.entered.wait(), 3)
+        await asyncio.wait_for(entered.wait(), 3)
         if during_hold is not None:
-            (held_replica,) = [index for index, hold in enumerate(holds) if hold.called]
+            (held_replica,) = [index for index, held_submit in enumerate(holds) if held_submit.called]
             during_hold(orch, held_replica)
         new_fence = old_fence
         if advance:
             new_fence = replace(old_fence, turn_id=old_fence.turn_id + 1)
+            session.complete_model_turn(old_fence.turn_id)
+            assert session.accepted_fence == new_fence
+        if advance and supersede != "session":
             orch.ensure_request(
                 DuplexStageRequestContext(
                     request_id=rid,
@@ -158,15 +206,31 @@ async def _held_partial_forward(
                 )
             )
             assert orch.request_states[rid] is state and state.fence == new_fence
+        if supersede == "epoch":
+            session.epoch += 1
+            session.sync_fence()
+        elif supersede == "stage":
+            session.bind_stage_request(1, rid, fence=new_fence)
+            state.stage_fences[1] = new_fence
+        reset_task = None
+        if reset:
+            reset_task = asyncio.create_task(orch.abort_downstream_stages(rid, from_stage_id=1))
+            if hold == "build":
+                await asyncio.wait_for(reset_task, 3)
+            else:
+                await asyncio.sleep(0)
+                assert not reset_task.done()
         if cancel:
             task.cancel()
-        held.release.set()
+        release.set()
         if cancel:
             with pytest.raises(asyncio.CancelledError):
                 await asyncio.wait_for(task, 3)
             assert task.cancelled()
         else:
             await asyncio.wait_for(task, 3)
+        if reset_task is not None:
+            await asyncio.wait_for(reset_task, 3)
         return orch, state, session, rid, token, before, followups, new_fence, _errors(output_q)
     except BaseException:
         await orch.session_manager.shutdown()
@@ -179,9 +243,10 @@ def _still_owns(orch, state, rid, token, backend):
         assert orch.request_states.is_current(rid, token)
 
 
-async def test_completed_submit_binds_its_own_turn(monkeypatch, backend):
+@pytest.mark.parametrize("hold", ["build", "send"])
+async def test_completed_submit_binds_its_own_turn(monkeypatch, backend, hold):
     orch, state, session, rid, token, before, followups, fence, errors = await _held_partial_forward(
-        monkeypatch, backend, advance=False
+        monkeypatch, backend, advance=False, hold=hold
     )
     try:
         _still_owns(orch, state, rid, token, backend)
@@ -196,16 +261,132 @@ async def test_completed_submit_binds_its_own_turn(monkeypatch, backend):
         await orch.session_manager.shutdown()
 
 
-async def test_completed_submit_cannot_bind_a_later_turn(monkeypatch, backend):
+@pytest.mark.parametrize("hold", ["build", "send"])
+@pytest.mark.parametrize("then", ["update", "abort"])
+async def test_resumable_submit_records_its_own_turn_across_a_turn_change(monkeypatch, backend, hold, then):
+    submits: list[str] = []
     orch, state, session, rid, token, before, followups, fence, errors = await _held_partial_forward(
-        monkeypatch, backend, advance=True
+        monkeypatch, backend, advance=True, hold=hold, submits=submits
+    )
+    try:
+        old_fence = replace(fence, turn_id=fence.turn_id - 1)
+        client = orch.stage_pools[1].clients[0]
+        _still_owns(orch, state, rid, token, backend)
+        assert state.fence == fence
+        assert session.accepted_fence == fence
+        assert before != _ownership(state, session, rid)
+        assert state.stage_fences[1] == old_fence
+        assert 1 in state.stage_submit_ts
+        assert session.stage_request_submitted(1, rid)
+        assert session.request_resources[(1, rid)].fence == old_fence
+        assert submits == ["submit_initial"]
+        assert [call[0].request_id for call in client.add_request_calls] == [rid]
+        assert followups == []
+        assert errors == []
+
+        if then == "update":
+            await orch._submit_partial_stage_forward(
+                _partial_plan(rid, "NEXT"), source_stage_id=0, is_final_update=False, replica_id=0, req_state=state
+            )
+            assert submits == ["submit_initial", "submit_update"]
+            assert [call[0].request_id for call in client.add_request_calls] == [rid, rid]
+            assert state.stage_fences[1] == fence
+            assert session.request_resources[(1, rid)].fence == fence
+            assert followups == [state]
+            assert not client.abort_calls
+        else:
+            await orch.abort_downstream_stages(rid, from_stage_id=1)
+            assert client.abort_calls == [[rid]]
+            assert submits == ["submit_initial"]
+            assert [call[0].request_id for call in client.add_request_calls] == [rid]
+            assert followups == []
+
+        _still_owns(orch, state, rid, token, backend)
+        assert state.fence == fence
+        assert session.accepted_fence == fence
+        assert _errors(orch.output_async_queue) == []
+    finally:
+        await orch.session_manager.shutdown()
+
+
+@pytest.mark.parametrize("hold", ["build", "send"])
+async def test_downstream_reset_retires_held_forward(monkeypatch, backend, hold):
+    orch, state, session, rid, token, _, followups, fence, errors = await _held_partial_forward(
+        monkeypatch, backend, advance=True, hold=hold, reset=True
     )
     try:
         _still_owns(orch, state, rid, token, backend)
-        assert state.fence == fence
-        assert _ownership(state, session, rid) == before
-        assert followups == []
-        assert errors == []
+        client = orch.stage_pools[1].clients[0]
+        assert len(client.add_request_calls) == int(hold == "send")
+        assert client.abort_calls == ([[rid]] if hold == "send" else [])
+        assert 1 not in state.stage_submit_ts and 1 not in state.stage_fences
+        assert session.accepted_fence == state.fence == fence
+        assert not followups and not errors
+    finally:
+        await orch.session_manager.shutdown()
+
+
+@pytest.mark.parametrize("hold", ["build", "send"])
+@pytest.mark.parametrize("supersede", ["epoch", "stage"])
+async def test_old_forward_cannot_claim_new_downstream_owner(monkeypatch, backend, hold, supersede):
+    orch, state, session, rid, _, _, followups, fence, errors = await _held_partial_forward(
+        monkeypatch, backend, advance=True, hold=hold, supersede=supersede
+    )
+    try:
+        assert len(orch.stage_pools[1].clients[0].add_request_calls) == int(hold == "send")
+        assert 1 not in state.stage_submit_ts
+        if supersede == "stage":
+            assert session.request_resources[(1, rid)].fence == state.stage_fences[1] == fence
+        else:
+            assert (1, rid) not in session.request_resources
+            assert 1 not in state.stage_fences
+        assert not followups and not errors
+    finally:
+        await orch.session_manager.shutdown()
+
+
+@pytest.mark.parametrize("hold", ["build", "send"])
+@pytest.mark.parametrize("ending", ["queued", "final", "close"])
+async def test_turn_end_restarts_downstream_before_next_sentence(monkeypatch, backend, hold, ending):
+    submits: list[str] = []
+    orch, state, session, rid, token, _, followups, fence, errors = await _held_partial_forward(
+        monkeypatch, backend, advance=True, hold=hold, ending=ending, submits=submits, presubmit=ending == "queued"
+    )
+    try:
+        client = orch.stage_pools[1].clients[0]
+        _still_owns(orch, state, rid, token, backend)
+        assert state.stage_fences[1].turn_id == fence.turn_id - 1
+        assert session.request_resources[(1, rid)].fence == state.stage_fences[1]
+        assert submits == (["submit_initial", "submit_update"] if ending != "final" else ["submit_initial"])
+        assert client.add_request_calls[-1][0].resumable == (ending == "queued")
+        assert followups == ([state] if ending == "close" else [])
+        assert not errors
+        await orch._submit_partial_stage_forward(
+            _partial_plan(rid, "NEXT"), source_stage_id=0, is_final_update=False, replica_id=0, req_state=state
+        )
+        assert client.abort_calls == [[rid]]
+        assert submits[-1] == "submit_initial"
+        assert state.stage_fences[1] == session.accepted_fence == fence
+        assert not _errors(orch.output_async_queue)
+    finally:
+        await orch.session_manager.shutdown()
+
+
+@pytest.mark.parametrize("rejected", [False, True])
+async def test_session_turn_advances_before_request_refresh(monkeypatch, backend, rejected):
+    error = OmniClientError("rejected") if rejected else None
+    orch, state, session, rid, token, before, followups, fence, errors = await _held_partial_forward(
+        monkeypatch, backend, advance=True, supersede="session", error=error
+    )
+    try:
+        _still_owns(orch, state, rid, token, backend)
+        assert state.fence.turn_id < session.accepted_fence.turn_id == fence.turn_id
+        assert not followups and not errors
+        if rejected:
+            assert _ownership(state, session, rid) == before
+        else:
+            assert state.stage_fences[1] == session.request_resources[(1, rid)].fence == state.fence
+            assert 1 in state.stage_submit_ts
     finally:
         await orch.session_manager.shutdown()
 
@@ -347,7 +528,7 @@ async def test_late_send_preserves_a_rebound_request_in_the_reused_slot(monkeypa
         scene.pool.output_processor.add_request(request=entry)
 
     error = {"dead": EngineDeadError("old client died"), "rejected": OmniClientError("rejected")}.get(outcome)
-    orch, state, _, rid, token, _, followups, fence, errors = await _held_partial_forward(
+    orch, state, session, rid, token, before, followups, fence, errors = await _held_partial_forward(
         monkeypatch,
         backend,
         advance=True,
@@ -359,6 +540,7 @@ async def test_late_send_preserves_a_rebound_request_in_the_reused_slot(monkeypa
     try:
         _still_owns(orch, state, rid, token, backend)
         assert state.fence == fence
+        assert _ownership(state, session, rid) == before
         processor = scene.pool.output_processor
         assert scene.pool.get_bound_client(rid) is scene.replacement
         assert processor.request_states[rid] is entry

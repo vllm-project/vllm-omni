@@ -381,8 +381,9 @@ class SubmissionIdentity(NamedTuple):
 
     def is_current(self, owner: OrchestratorBase, state: OrchestratorRequestState | None) -> bool:
         """An unregistered submit is valid only while the ID is still unregistered."""
-        if self.fence != getattr(state, "fence", None):
-            return False
+        return self.fence == getattr(state, "fence", None) and self.owns_registration(owner, state)
+
+    def owns_registration(self, owner: OrchestratorBase, state: OrchestratorRequestState | None) -> bool:
         aborting = getattr(owner, "_aborting_outputs", None)
         if aborting and state is not None and any(batch.get(self.request_id) is state for batch in aborting.values()):
             return False
@@ -959,12 +960,22 @@ class OrchestratorBase:
         """Return a required replica, if any, without changing request bindings."""
         return None
 
+    def _streaming_forward_lock(self, state: OrchestratorRequestState, stage_id: int) -> asyncio.Lock | None:
+        return None
+
+    def _forward_current(
+        self, state: OrchestratorRequestState, identity: SubmissionIdentity, stage_id: int, lock: asyncio.Lock | None
+    ) -> bool:
+        return self._registration_current(state, identity)
+
     def _on_stage_submitted(
         self,
         stage_id: int,
         request_id: str,
         replica_id: int,
         req_state: OrchestratorRequestState,
+        *,
+        submission: SubmissionIdentity | None = None,
     ) -> None:
         """Called after every successful ``submit_initial`` / ``submit_update``."""
         del stage_id, request_id, replica_id, req_state
@@ -3853,9 +3864,12 @@ class OrchestratorBase:
         pool: Any,
         *,
         already_submitted: bool,
+        forward_lock: asyncio.Lock | None = None,
     ) -> bool:
         """Record a completed submit as stage progress and ownership while ``identity`` owns it."""
-        if not self._registration_current(req_state, identity):
+        if forward_lock is not None and not pool.has_request_worker(identity.request_id):
+            return False
+        if not self._forward_current(req_state, identity, stage_id, forward_lock):
             logger.debug(
                 "[Orchestrator] req=%s: stage-%s submit completed after its owner changed",
                 identity.request_id,
@@ -3869,7 +3883,10 @@ class OrchestratorBase:
             already_submitted=already_submitted,
             after_submit=True,
         )
-        self._on_stage_submitted(stage_id, identity.request_id, replica_id, req_state)
+        if forward_lock is None:
+            self._on_stage_submitted(stage_id, identity.request_id, replica_id, req_state)
+        else:
+            self._on_stage_submitted(stage_id, identity.request_id, replica_id, req_state, submission=identity)
         return True
 
     async def _forward_to_next_stage(
@@ -4225,6 +4242,9 @@ class OrchestratorBase:
         # Build and submit requests for each input
         yielding = req_state.yield_stage_id == src_stage_id
         yielded_requests: list[EngineCoreRequest] = []
+        forward_lock = (
+            self._streaming_forward_lock(req_state, next_logical) if is_streaming_session and not yielding else None
+        )
         for next_input in next_inputs:
             # Only AR thinker stages consume encoder mm_features; downstream
             # (talker/code2wav/…) must not see them (avoids encoder-cache misses).
@@ -4270,45 +4290,49 @@ class OrchestratorBase:
                         req_id, next_logical, str(exc), release_owners=req_state.session_owned
                     )
                     return
-                request_is_current = self._registration_current(req_state, identity)
-                if yielding or not request_is_current:
-                    # Not sent from here, so the sender cache must not count its media as delivered.
-                    if not self._next_stage_input_is_tokens(next_input):
-                        await asyncio.to_thread(self._clear_stage_input_cache, next_logical)
-                    if not request_is_current or not self._registration_current(req_state, identity):
-                        return
-                    yielded_requests.append(request)
-                    continue
+                stage_guard: asyncio.Lock | nullcontext[None] = forward_lock or nullcontext()
+                async with stage_guard:
+                    if yielding or not self._forward_current(req_state, identity, next_logical, forward_lock):
+                        # Not sent from here, so the sender cache must not count its media as delivered.
+                        if not self._next_stage_input_is_tokens(next_input):
+                            await asyncio.to_thread(self._clear_stage_input_cache, next_logical)
+                        if not yielding or not self._registration_current(req_state, identity):
+                            return
+                        yielded_requests.append(request)
+                        continue
 
-                if mark_submitting is not None:
-                    mark_submitting()
-                stamp_downstream_stage_submit(
-                    req_state,
-                    next_logical,
-                    next_pool,
-                    already_submitted=already_submitted,
-                    after_submit=False,
-                )
-                if already_submitted:
-                    replica_id = await next_pool.submit_update(req_id, req_state, request, **route_kwargs)
-                else:
-                    replica_id = await next_pool.submit_initial(
-                        req_id,
+                    if forward_lock is not None:
+                        already_submitted = next_logical in req_state.stage_submit_ts
+                    if mark_submitting is not None:
+                        mark_submitting()
+                    stamp_downstream_stage_submit(
                         req_state,
-                        request,
-                        prompt_text=None,
-                        expected_replica_id=scoped_replica_id,
-                        **route_kwargs,
+                        next_logical,
+                        next_pool,
+                        already_submitted=already_submitted,
+                        after_submit=False,
                     )
-            if not self._commit_stage_submission(
-                identity,
-                next_logical,
-                replica_id,
-                req_state,
-                next_pool,
-                already_submitted=already_submitted,
-            ):
-                return
+                    if already_submitted:
+                        replica_id = await next_pool.submit_update(req_id, req_state, request, **route_kwargs)
+                    else:
+                        replica_id = await next_pool.submit_initial(
+                            req_id,
+                            req_state,
+                            request,
+                            prompt_text=None,
+                            expected_replica_id=scoped_replica_id,
+                            **route_kwargs,
+                        )
+                    if not self._commit_stage_submission(
+                        identity,
+                        next_logical,
+                        replica_id,
+                        req_state,
+                        next_pool,
+                        already_submitted=already_submitted,
+                        forward_lock=forward_lock,
+                    ):
+                        return
 
         if yielding:
             await self._return_next_stage_input_to_caller(

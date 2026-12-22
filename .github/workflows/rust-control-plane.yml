@@ -5,6 +5,13 @@ on:
     paths:
       - 'rust/**'
       - 'tests/rust/**'
+      - 'tests/engine/test_orchestrator*.py'
+      - 'tests/engine/test_duplex_orchestrator.py'
+      - 'tests/engine/test_stage_pool_send_rollback.py'
+      - 'tests/distributed/omni_coordinator/**'
+      - 'tests/helpers/stage_pool.py'
+      - 'requirements/common.txt'
+      - 'pyproject.toml'
       - 'vllm_omni/_rust_control.py'
       - 'vllm_omni/engine/*orchestrator*.py'
       - 'vllm_omni/engine/_native_*.py'
@@ -19,6 +26,13 @@ on:
     paths:
       - 'rust/**'
       - 'tests/rust/**'
+      - 'tests/engine/test_orchestrator*.py'
+      - 'tests/engine/test_duplex_orchestrator.py'
+      - 'tests/engine/test_stage_pool_send_rollback.py'
+      - 'tests/distributed/omni_coordinator/**'
+      - 'tests/helpers/stage_pool.py'
+      - 'requirements/common.txt'
+      - 'pyproject.toml'
       - 'vllm_omni/_rust_control.py'
       - 'vllm_omni/engine/*orchestrator*.py'
       - 'vllm_omni/engine/_native_*.py'
@@ -60,3 +74,26 @@ jobs:
           fi
       - name: Check live scheduling decisions and wire bindings
         run: scripts/check-native.sh
+
+  integration:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      VLLM_TARGET_DEVICE: cpu
+      CUDA_VISIBLE_DEVICES: ""
+      OMP_NUM_THREADS: "2"
+      HF_HUB_OFFLINE: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install engine and test dependencies with CPU PyTorch
+        run: |
+          rustup component add clippy rustfmt
+          python3 -m pip install uv==0.14.0
+          uv pip install --python "$(command -v python3)" --torch-backend cpu \
+            vllm==0.35.0 -r requirements/common.txt \
+            pytest==9.1.0 pytest-asyncio==1.4.0 pytest-mock==3.14.0 pytest-xdist==3.8.0
+      - name: Exercise the Python and Rust control and wire combinations
+        run: rust/scripts/check-native.sh --integration

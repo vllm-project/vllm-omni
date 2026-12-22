@@ -104,9 +104,13 @@ the precise boundaries and the differential tests.
 The graph policy plans routing, stage marks, prewarming and cleanup.
 The lifecycle policy classifies admission and dispatch failures. The duplex
 policy handles turn and segment decisions. The host applies each plan once.
-Stage submission can yield to cancellation
-or a new duplex turn. Both backends verify the original registration and
-session fence before binding a completed submit or scheduling a follow-up.
+Both backends check the registration and session fence across stage awaits.
+A streaming downstream LLM forward can finish across a turn change within
+the same registration and epoch. The original turn owns the send, so later
+updates and aborts reach the worker. A downstream reset invalidates a pending
+build and waits for a send already in progress. Follow-ups and failures still
+belong only to the originating turn. When a final send or queued close
+overlaps a turn change, the next sentence starts on a fresh stream.
 While a stage abort is pending, both backends suppress ordinary output
 routing for that ID. The abort handler still delivers eligible partial tokens.
 The native request queue preserves the order of same-ID streaming updates

@@ -17,18 +17,6 @@ ARG VLLM_BASE_TAG=v0.34.0@sha256:20fdb089454afbb324efa4110a2c025ff7b27cc1a086e07
 
 FROM nvidia/cuda:13.2.1-base-ubuntu24.04@sha256:7be56e69d8ae7c3648b8fca009fa35980ecd9c6eefaafbff3ee8c224e0043eb5 AS cuda-compat
 
-FROM rust:1.90.0-slim-bookworm@sha256:64232e656c058f4468e8d024e990acff04f0fd5a5c0a88a574dc37773d7325c9 AS omni-control-native
-WORKDIR /src
-COPY rust/Cargo.toml rust/Cargo.toml
-COPY rust/crates/omni-wire-schema/Cargo.toml rust/crates/omni-wire-schema/Cargo.toml
-COPY rust/crates/omni-wire-schema/src/ rust/crates/omni-wire-schema/src/
-COPY rust/crates/omni-orchestrator/Cargo.toml rust/crates/omni-orchestrator/Cargo.toml
-COPY rust/crates/omni-orchestrator/src/ rust/crates/omni-orchestrator/src/
-COPY rust/bindings/python/Cargo.toml rust/bindings/python/Cargo.lock rust/bindings/python/
-COPY rust/bindings/python/src/ rust/bindings/python/src/
-COPY rust/scripts/build-native.sh rust/scripts/build-native.sh
-RUN PYO3_NO_PYTHON=1 rust/scripts/build-native.sh /opt/vllm-omni-native
-
 # We use registry-based layer caching for the dependencies,
 # where the tag is determined based on the hash of the contents
 # of files like pyproject.toml, etc. The deps stage should have
@@ -173,9 +161,6 @@ print(json.dumps({
 }))
 PY
 
-RUN PYTHON_SITE=$(python3 -c 'import sysconfig; print(sysconfig.get_path("purelib"))') && \
-    echo /opt/vllm-omni-native > "${PYTHON_SITE}/omni_control_native.pth"
-
 # The final stage just copies the working dir on top of the
 # dependencies image. This uses --link so that we can skip
 # the image pull in Buildkite when we have a cache hit.
@@ -188,7 +173,6 @@ FROM deps
 ARG APP_DIR=/opt/vllm-omni
 WORKDIR ${APP_DIR}
 
-COPY --link --from=omni-control-native /opt/vllm-omni-native/_omni_control.abi3.so /opt/vllm-omni-native/
 COPY --link . .
 
 ENTRYPOINT []

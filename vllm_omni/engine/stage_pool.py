@@ -470,6 +470,10 @@ class StagePool:
         """Remember the worker that owns the request between stage calls."""
         self._request_workers[request_id] = (replica_id, _client_ref(client))
 
+    def has_request_worker(self, request_id: str) -> bool:
+        """Whether the submitted request still has a live worker binding."""
+        return request_id in self._request_workers and not self._worker_lost(request_id)
+
     def _worker_lost(self, request_id: str) -> bool:
         """Whether a started generation's binding no longer resolves to the client that started it."""
         worker = self._request_workers.get(request_id)

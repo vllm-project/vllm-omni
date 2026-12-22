@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import time as _time
+from collections import defaultdict
 from collections.abc import Callable, Coroutine, Iterable
 from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
@@ -57,6 +58,7 @@ from vllm_omni.engine.messages import EngineQueueMessage, OutputMessage
 from vllm_omni.engine.orchestrator import (
     Orchestrator,
     OrchestratorRequestState,
+    SubmissionIdentity,
     _build_terminal_empty_output,
     build_engine_core_request_from_tokens,
     stamp_downstream_stage_submit,
@@ -103,6 +105,8 @@ class DuplexOrchestratorRequestState(OrchestratorRequestState):
     # Decoupled control-plane sidecar (e.g. Fish ATD): survives data-plane barge-in epoch resets.
     is_control_plane: bool = False
     downstream_worker_ids: dict[int, str] = field(default_factory=dict)
+    restart_stages: set[int] = field(default_factory=set)
+    forward_locks: dict[int, asyncio.Lock] = field(default_factory=lambda: defaultdict(asyncio.Lock), repr=False)
 
 
 class DuplexOrchestrator(Orchestrator, DuplexStagePort):
@@ -276,27 +280,64 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
         reason = "left the pool" if error is None else f"is unavailable: {error}"
         await self._retire_replica(stage_id, replica_id, f"Stage-{stage_id} replica-{replica_id} {reason}")
 
+    def _registration_current(self, state: OrchestratorRequestState | None, guard: SubmissionIdentity) -> bool:
+        if not super()._registration_current(state, guard):
+            return False
+        if not isinstance(guard.fence, DuplexFence):
+            return True
+        _, runner = self._session_target(state)
+        return runner is None or runner.session.accepts_fence(guard.fence)
+
+    def _streaming_forward_lock(self, state: OrchestratorRequestState, stage_id: int) -> asyncio.Lock | None:
+        if not isinstance(state, DuplexOrchestratorRequestState) or state.is_control_plane:
+            return None
+        if not state.streaming.enabled or state.fence is None:
+            return None
+        return state.forward_locks[stage_id]
+
+    def _forward_current(
+        self, state: OrchestratorRequestState, identity: SubmissionIdentity, stage_id: int, lock: asyncio.Lock | None
+    ) -> bool:
+        if lock is None:
+            return self._registration_current(state, identity)
+        if not isinstance(state, DuplexOrchestratorRequestState) or state.forward_locks.get(stage_id) is not lock:
+            return False
+        issued, current = identity.fence, state.fence
+        if not isinstance(issued, DuplexFence) or current is None or not identity.owns_registration(self, state):
+            return False
+        if issued.session_id != current.session_id or issued.epoch != current.epoch or issued.turn_id > current.turn_id:
+            return False
+        _, runner = self._session_target(state)
+        if runner is None:
+            return False
+        return runner.session.can_record_stage_forward(stage_id, identity.request_id, fence=issued)
+
     def _on_stage_submitted(
         self,
         stage_id: int,
         request_id: str,
         replica_id: int,
         req_state: OrchestratorRequestState,
+        *,
+        submission: SubmissionIdentity | None = None,
     ) -> None:
         del replica_id
         session_state, runner = self._session_target(req_state, request_id)
         if session_state is None or runner is None:
             return
-        fence = session_state.fence
-        assert fence is not None
-        session_state.stage_fences[stage_id] = fence
+        fence = session_state.fence if submission is None else submission.fence
+        assert isinstance(fence, DuplexFence)
         try:
-            runner.session.bind_stage_request(stage_id, request_id, fence=fence)
+            if submission is not None:
+                runner.session.record_stage_forward(stage_id, request_id, fence=fence)
+            else:
+                runner.session.bind_stage_request(stage_id, request_id, fence=fence)
         except DuplexFenceMismatchError:
             # The session already advanced past this request's epoch (cancel
             # raced the submit); the cancel path aborts the stale request id.
             logger.debug("[DuplexOrchestrator] stale stage binding ignored for %s stage-%s", request_id, stage_id)
             return
+        session_state.stage_fences[stage_id] = fence
         stamp_stage_submit(session_state, stage_id, refresh=False)
         if session_state.request_timestamp <= 0.0:
             session_state.request_timestamp = session_state.stage_submit_ts[stage_id]
@@ -1126,6 +1167,8 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
 
     def _partial_forward_restarts(self, target_stage: int, req_state: OrchestratorRequestState) -> bool:
         """Whether turn-scoped downstream stages restart before a partial forward to ``target_stage``."""
+        if isinstance(req_state, DuplexOrchestratorRequestState) and target_stage in req_state.restart_stages:
+            return True
         return self._duplex_policy.partial_forward_restart(
             req_state,
             target_stage_id=target_stage,
@@ -1212,36 +1255,41 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
                     return
         if not self._registration_current(req_state, guard):
             return
-        await self._forward_to_next_stage(
-            req_state.request_id,
-            source_stage_id,
-            plan.output,
-            req_state,
-            src_replica_id=self._partial_forward_source_replica(source_stage_id, req_state, replica_id),
-            is_streaming_session=True,
-            is_final_update=is_final_update,
-            target_stage_id=plan.target_stage_id,
-            submission=guard,
-        )
-        if not self._registration_current(req_state, guard):
+
+        async def submit(chunk: PartialStageForward, source: int, final: bool) -> bool:
+            target = self._resolve_next_stage_id(source, chunk.target_stage_id)
+            lock = self._streaming_forward_lock(req_state, target)
+            await self._forward_to_next_stage(
+                req_state.request_id,
+                source,
+                chunk.output,
+                req_state,
+                src_replica_id=self._partial_forward_source_replica(source, req_state, replica_id),
+                is_streaming_session=True,
+                is_final_update=final,
+                target_stage_id=chunk.target_stage_id,
+                submission=guard,
+            )
+            if lock is not None and not self._forward_current(req_state, guard, target, lock):
+                return False
+            if self._registration_current(req_state, guard):
+                return True
+            if (
+                (chunk.queue_close_after or final)
+                and isinstance(req_state, DuplexOrchestratorRequestState)
+                and req_state.stage_fences.get(target) == guard.fence
+            ):
+                req_state.restart_stages.add(target)
+            return False
+
+        if not await submit(plan, source_stage_id, is_final_update):
             return
         followup = self.plugin.partial_stage_followup(plan, req_state)
-        if followup is None:
-            return
-        followup_source, _, followup_final = self._plan_partial_forward(
-            source_stage_id, followup, queue_close_after=False
-        )
-        await self._forward_to_next_stage(
-            req_state.request_id,
-            followup_source,
-            followup.output,
-            req_state,
-            src_replica_id=self._partial_forward_source_replica(followup_source, req_state, replica_id),
-            is_streaming_session=True,
-            is_final_update=followup_final,
-            target_stage_id=followup.target_stage_id,
-            submission=guard,
-        )
+        if followup is not None:
+            followup_source, _, followup_final = self._plan_partial_forward(
+                source_stage_id, followup, queue_close_after=False
+            )
+            await submit(followup, followup_source, followup_final)
 
     async def _route_capture_step(self, stage_id: int, eco: Any, req_state: Any, segment_finished: bool) -> None:
         _, runner = self._session_target(req_state)
@@ -1400,37 +1448,50 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
             return
         failure: Exception | None = None
         for stage_idx in self._turn_scoped_stages(max(0, int(from_stage_id)), req_state.final_stage_id):
-            was_submitted = stage_idx in req_state.stage_submit_ts
-            if stage_idx < len(self.stage_pools):
-                pool = self.stage_pools[stage_idx]
-                try:
-                    if was_submitted:
-                        # A finished segment may still own a parked worker.
-                        await pool.abort_requests([request_id])
-                    out_proc = getattr(pool, "output_processor", None)
-                    if out_proc is not None and (
-                        request_id in getattr(out_proc, "external_req_ids", ())
-                        or request_id in getattr(out_proc, "request_states", ())
-                    ):
-                        out_proc.abort_requests([request_id], internal=False)
-                except Exception as exc:
-                    # Keep the failed binding for a retry. Still stop every
-                    # peer, then fail the turn before admitting a replacement.
-                    logger.exception("Downstream abort failed for %s stage-%d", request_id, stage_idx)
-                    failure = failure or exc
-                    continue
-            req_state.stage_submit_ts.pop(stage_idx, None)
-            req_state.finished_stage_ids.discard(stage_idx)
-            req_state.streaming.segments.pop(stage_idx, None)
-            if isinstance(req_state, DuplexOrchestratorRequestState):
-                if req_state.downstream_worker_ids.pop(stage_idx, None) is not None:
-                    self.stage_pools[stage_idx].retire_worker_request_id(request_id)
-                req_state.stage_submit_perf.pop(stage_idx, None)
-                req_state.finished_final_output_stage_ids.discard(stage_idx)
-                req_state.routed_final_finished = False
-                req_state.pending_perf_chunks.pop(stage_idx, None)
-                req_state.stage_output_chunks.pop(stage_idx, None)
-                req_state.stage_fences.pop(stage_idx, None)
+            lock = self._streaming_forward_lock(req_state, stage_idx)
+            stage_guard: asyncio.Lock | nullcontext[None] = lock or nullcontext()
+            async with stage_guard:
+                if self.request_states.get(request_id) is not req_state:
+                    break
+                if lock is not None and isinstance(req_state, DuplexOrchestratorRequestState):
+                    if req_state.forward_locks.get(stage_idx) is not lock:
+                        continue
+                was_submitted = stage_idx in req_state.stage_submit_ts
+                if stage_idx < len(self.stage_pools):
+                    pool = self.stage_pools[stage_idx]
+                    try:
+                        if was_submitted:
+                            # A finished segment may still own a parked worker.
+                            await pool.abort_requests([request_id])
+                        out_proc = getattr(pool, "output_processor", None)
+                        if out_proc is not None and (
+                            request_id in getattr(out_proc, "external_req_ids", ())
+                            or request_id in getattr(out_proc, "request_states", ())
+                        ):
+                            out_proc.abort_requests([request_id], internal=False)
+                    except Exception as exc:
+                        # Keep the failed binding for a retry. Still stop every
+                        # peer, then fail the turn before admitting a replacement.
+                        logger.exception("Downstream abort failed for %s stage-%d", request_id, stage_idx)
+                        if isinstance(req_state, DuplexOrchestratorRequestState):
+                            req_state.forward_locks.pop(stage_idx, None)
+                            req_state.restart_stages.add(stage_idx)
+                        failure = failure or exc
+                        continue
+                req_state.stage_submit_ts.pop(stage_idx, None)
+                req_state.finished_stage_ids.discard(stage_idx)
+                req_state.streaming.segments.pop(stage_idx, None)
+                if isinstance(req_state, DuplexOrchestratorRequestState):
+                    if req_state.downstream_worker_ids.pop(stage_idx, None) is not None:
+                        self.stage_pools[stage_idx].retire_worker_request_id(request_id)
+                    req_state.stage_submit_perf.pop(stage_idx, None)
+                    req_state.finished_final_output_stage_ids.discard(stage_idx)
+                    req_state.routed_final_finished = False
+                    req_state.pending_perf_chunks.pop(stage_idx, None)
+                    req_state.stage_output_chunks.pop(stage_idx, None)
+                    req_state.stage_fences.pop(stage_idx, None)
+                    req_state.restart_stages.discard(stage_idx)
+                    req_state.forward_locks.pop(stage_idx, None)
         if failure is not None:
             raise failure
 
