@@ -122,6 +122,20 @@ def test_pre_adapter_embeds_directly_in_checkpoint_dtype() -> None:
     assert hidden.shape == (6, model.config.virtual_width)
 
 
+def test_packed_input_rejects_inconsistent_lengths() -> None:
+    model = _tiny_model()
+    sampler = _tiny_sampler(model)
+    data = sampler.prepare_model_input(**_sampler_tensors(0), t=torch.tensor([500.0]), cfg_config=CFGConfig())
+    layout, coords, modalities, varlen, times = sampler.data_proxy.process_input(data).model_args
+
+    with pytest.raises(ValueError, match="features and metadata must share a sequence length"):
+        model(layout, coords[:-1], modalities[:-1], varlen, times[:-1])
+
+    layout[0].audio_x_t = layout[0].audio_x_t[:-1]
+    with pytest.raises(ValueError, match="token lengths do not match the feature rows"):
+        model(layout, coords, modalities, varlen, times)
+
+
 @pytest.mark.parametrize("world_size", [1, 4, 8])
 @pytest.mark.parametrize("num_images", [0, 1, 2])
 @pytest.mark.parametrize("add_time_token", [False, True])
