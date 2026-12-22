@@ -394,10 +394,9 @@ class AttentionMetadata:
     #   "attention_mask_mode": "none" | "padding" | "arbitrary" — producer
     #     assertion used by capability planning. "none" means a present mask
     #     is semantically a no-op; absent means its contents are runtime-dependent.
-    #   "npu_attn_varlen": bool — model opt-in for the NPU packed varlen path
-    #     (TND npu_fusion_attention driven by cu_seqlens, mask never read).
-    #     Requires the [real, pad] two-document packing contract; see
-    #     FlashAttentionImpl._forward_varlen_packed_npu.
+    #   "npu_attn_varlen": bool — opt into NPU packed attention. A validated
+    #     padding suffix can use dense attention over the valid K/V prefix.
+    #     See FlashAttentionImpl._resolve_packed_seq_npu for the packing contract.
     #   "laser_input_scale": float — model opt-in input pre-scale for the NPU
     #     ascend_laser_attention path. The kernel stores unscaled QK^T in an
     #     fp16 workspace, so outlier activations overflow 65504 into NaN rows;
