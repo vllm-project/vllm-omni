@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 import gc
+import inspect
 import weakref
 
 import pytest
@@ -29,6 +30,7 @@ def test_own_methods_stay_callable():
     stage = _Stage()
     assert stage.preprocess(1, input_embeds=2, request_id="a") == (stage, 1, 2, {"request_id": "a"})
     assert stage.postprocess(3, request_id="a") == (stage, 3, {"request_id": "a"})
+    assert inspect.signature(stage.preprocess) == inspect.signature(stage.stage_preprocess)
 
 
 def test_own_methods_do_not_keep_a_dropped_stage_alive():

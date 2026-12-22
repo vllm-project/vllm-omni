@@ -3,6 +3,7 @@
 
 """``CustomProcessMixin``, the per-stage hook registration, and ``without_owner`` for hooks a model stores on itself."""
 
+import inspect
 import weakref
 from collections.abc import Callable
 from typing import Any
@@ -21,7 +22,7 @@ def without_owner(fn: Callable, owner: object) -> Callable:
         owner: The object it will be stored on.
 
     Returns:
-        ``fn`` itself, or a wrapper that raises ``ReferenceError`` once ``owner`` is freed.
+        ``fn`` itself, or a wrapper with the same signature that raises ``ReferenceError`` once ``owner`` is freed.
     """
     if getattr(fn, "__self__", None) is not owner:
         return fn
@@ -33,6 +34,7 @@ def without_owner(fn: Callable, owner: object) -> Callable:
             raise ReferenceError("The model that owns this hook was freed.")
         return bound(*args, **kwargs)
 
+    call.__signature__ = inspect.signature(fn)
     return call
 
 

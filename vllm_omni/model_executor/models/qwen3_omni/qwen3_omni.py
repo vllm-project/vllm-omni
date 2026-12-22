@@ -453,9 +453,9 @@ class Qwen3OmniMoeForConditionalGeneration(
                 and vllm_config.model_config.async_chunk
                 and not extra.get("talker_first_audio")
             ):
-                self.eager_decode_settled = without_owner(self._text_exhausted, self)
+                self.eager_decode_settled = self._text_exhausted
                 self.eager_settled_text_step = without_owner(self._pad_step, self)
-                self.make_frame_finalizer = without_owner(self._frame_finalizer, self)
+                self.make_frame_finalizer = self._frame_finalizer
                 logger.info("Compact Talker frame snapshots enabled")
             if (
                 extra.get("talker_text_projection_cache") is True
