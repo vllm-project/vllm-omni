@@ -43,7 +43,21 @@ fallbacks. All ranks in a replica must agree.
 
 All paths below default to off. Start with the resident BF16 eager profile
 above (TP1, DP1, CFG1, Ulysses SP4). Enable one path at a time and compare
-latency and generated video quality against the same revision with flags off.
+latency, video and audio against the same revision with all five options off.
+
+**Quality warning.** Treat mHC PRE, mHC POST and Sinkhorn as experimental
+approximations. Each can change both the generated video and the soundtrack.
+Keep all three off for quality-sensitive deployments until you have evaluated
+representative prompts and seeds. Neither lossless output nor perceptual
+equivalence has been established. Closer agreement with FP64 for individual
+PRE and POST operations does not establish end-to-end quality.
+
+Across three test prompts, none of the 12 comparisons against all-off
+(PRE alone, POST alone, Sinkhorn alone or all five together) met all three
+exploratory signal thresholds. These thresholds measure similarity and cannot
+determine which output people prefer. BF16 RMSNorm alone and Ulysses overlap
+alone each reproduced the all-off MP4 byte for byte on these three prompts.
+That observation is limited to the tested inputs and software stack.
 
 | Startup setting | Effect and prerequisites |
 | --- | --- |
