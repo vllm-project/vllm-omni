@@ -106,6 +106,9 @@ EXCLUDED_MODELS = [
     # Requires full MiniMax-H3 FL2VA weights, the TaoMate LoRA, and AR sessions;
     # covered by tests/diffusion/models/taomate_h3 and manual real-checkpoint E2E.
     "TaoMateH3Pipeline",
+    # Ref2VA needs two LoRA banks and AR sessions. The dedicated CPU suite in
+    # tests/diffusion/models/taomate_r1 covers bank switching and chunk history.
+    "TaoMateR1Pipeline",
     "InvokerRenderPipeline",
     # The 270+ GiB multimodal checkpoint needs 4/8-way native sequence/head
     # parallel execution; covered by focused native contract and GPU tests.

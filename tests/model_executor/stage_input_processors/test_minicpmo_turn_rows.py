@@ -66,7 +66,7 @@ def _step_payload(mocker, step: int, inputs: list[tuple[int, int]], num_rejected
 
 
 def _handoff(mocker, monkeypatch, steps, output_ids, *, repeat=1):
-    monkeypatch.setattr(torch.cuda, "set_stream", lambda _stream: None)
+    monkeypatch.setattr(torch.accelerator, "set_stream", lambda _stream: None)
     accumulated = MultimodalPayload()
     for index, (inputs, num_rejected) in enumerate(steps):
         payload = _step_payload(mocker, index, inputs, num_rejected)

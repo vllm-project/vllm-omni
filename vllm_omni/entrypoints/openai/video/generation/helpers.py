@@ -1326,6 +1326,14 @@ async def _parse_video_form(
             )
 
     metadata = handler._resolve_diffusion_metadata()[1] if isinstance(handler, OmniOpenAIServingVideo) else ()
+    image_only = next((m for m in metadata if m.image_only_references), None)
+    if image_only is not None:
+        if request.video_reference is not None or request.audio_reference is not None or input_references:
+            raise HTTPException(400, detail="This model supports only image references.")
+        count = len(_reference_list(request.image_reference)) + int(input_reference is not None)
+        limit = image_only.max_multimodal_image_inputs or 1
+        if not 1 <= count <= limit:
+            raise HTTPException(400, detail=f"This model requires between 1 and {limit} image references.")
     sizes = next((m.refinement_output_sizes for m in metadata if m.refinement_output_sizes), ())
     if sizes:
         extra = request.extra_params or {}
@@ -1454,6 +1462,8 @@ async def _parse_video_form(
                     resources,
                     proxy_video=proxy_video,
                 )
+                if h3_control:
+                    request._minimax_h3_reference_order = [_uploaded_media_kind(upload) for upload in input_references]
             if images:
                 reference_image = ReferenceImage(data=images if len(images) > 1 else images[0])
             if video_paths:
@@ -1493,7 +1503,9 @@ async def _parse_video_form(
                             )
                         video_frames = list(media_data)
 
-                if input_reference_bytes is not None:
+                if input_reference_bytes is not None and image_only is not None:
+                    image_data.append(_decode_image_bytes(input_reference_bytes, source="input_reference"))
+                elif input_reference_bytes is not None:
                     media_data = await decode_input_reference(
                         None,
                         None,
@@ -1526,6 +1538,8 @@ async def _parse_video_form(
                     audio_path = await decode_audio_url(audio_item.audio_url)
                     resources.add(audio_path)
                     audio_paths.append(audio_path)
+                    if request._minimax_h3_reference_order:
+                        request._minimax_h3_reference_order.append("audio")
             except InvalidInputReferenceError as exc:
                 raise HTTPException(400, detail=str(exc)) from exc
         if audio_paths:

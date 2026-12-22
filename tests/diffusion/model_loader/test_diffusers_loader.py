@@ -5,6 +5,7 @@
 Tests for the DiffusersPipelineLoader.
 """
 
+import importlib
 import json
 import os
 import tempfile
@@ -147,6 +148,58 @@ def _loader_config(**overrides) -> SimpleNamespace:
     )
     fields.update(overrides)
     return SimpleNamespace(**fields)
+
+
+def _hsdp_loader(
+    mocker,
+    *,
+    shard_size: int = 2,
+    shard_layers: int = -1,
+    quantization_config: object = None,
+    dit_names: tuple[str, ...] = ("transformer",),
+    **config,
+) -> tuple[DiffusersPipelineLoader, nn.Module, list[str]]:
+    od_config = _loader_config(
+        dtype=torch.float32,
+        parallel_config=SimpleNamespace(
+            use_hsdp=True,
+            hsdp_replicate_size=1,
+            hsdp_shard_size=shard_size,
+            hsdp_shard_layers=shard_layers,
+        ),
+        quantization_config=quantization_config,
+        **config,
+    )
+    loader = DiffusersPipelineLoader(LoadConfig(), od_config)
+    model = nn.Module()
+    for name in dit_names:
+        setattr(model, name, nn.Linear(2, 2, bias=False))
+    events: list[str] = []
+
+    loader._init_from_load_format = mocker.Mock(return_value=model)  # type: ignore[method-assign]
+    loader.load_weights = mocker.Mock(side_effect=lambda _model: events.append("load"))  # type: ignore[method-assign]
+    loader._process_weights_after_loading = mocker.Mock(  # type: ignore[method-assign]
+        side_effect=lambda _model, _device: events.append("process")
+    )
+    mocker.patch.object(
+        loader_module.ModuleDiscovery,
+        "discover",
+        return_value=PipelineModules(
+            dits=[getattr(model, name) for name in dit_names],
+            dit_names=list(dit_names),
+            vaes=[],
+            encoders=[],
+            encoder_names=[],
+            resident_modules=[],
+            resident_names=[],
+        ),
+    )
+    mocker.patch.object(
+        loader_module,
+        "apply_hsdp_to_model",
+        side_effect=lambda *_args, **_kwargs: events.append("shard"),
+    )
+    return loader, model, events
 
 
 def _hwr_config(model: str | Path, root: Path, *, mode: str = "preferred") -> SimpleNamespace:
@@ -969,6 +1022,46 @@ def test_process_weights_skips_completed_online_quant_layer(monkeypatch):
     assert model.layer.to_calls == []
 
 
+def test_process_weights_scopes_to_the_requested_components(monkeypatch):
+    """``only_modules`` must not drag mmap-planned components into the sweep.
+
+    The plan-active load path finalizes a component it kept on the ordinary
+    loader; a model-wide pass would move the mmap-planned components onto the
+    target device, which defeats streaming (and raises on file-backed meta
+    reservations).
+    """
+    from unittest.mock import Mock
+
+    from vllm.model_executor.layers.quantization.base_config import QuantizeMethodBase
+    from vllm.model_executor.model_loader.reload import layerwise
+
+    model = nn.Module()
+    model.text_encoder = nn.Module()
+    model.text_encoder.q = nn.Linear(2, 2, bias=False)
+    model.transformer = nn.Module()
+    model.transformer.proj = nn.Linear(2, 2, bias=False)
+
+    encoder_quant = Mock(spec=QuantizeMethodBase)
+    encoder_quant.uses_meta_device = True
+    model.text_encoder.quant_method = encoder_quant
+    encoder_layer_quant = Mock(spec=QuantizeMethodBase)
+    encoder_layer_quant.uses_meta_device = True
+    model.text_encoder.q.quant_method = encoder_layer_quant
+    dit_quant = Mock(spec=QuantizeMethodBase)
+    dit_quant.uses_meta_device = True
+    model.transformer.proj.quant_method = dit_quant
+    finalize = Mock()
+    monkeypatch.setattr(layerwise, "finalize_layerwise_processing", finalize)
+
+    loader = _make_loader_with_weights([])
+    loader._process_weights_after_loading(model, torch.device("cpu"), only_modules={"text_encoder"})
+
+    encoder_quant.process_weights_after_loading.assert_called_once()
+    encoder_layer_quant.process_weights_after_loading.assert_called_once()
+    dit_quant.process_weights_after_loading.assert_not_called()
+    finalize.assert_called_once_with(model, model_config=None)
+
+
 class _ConfigAwareModel(nn.Module):
     def __init__(self, *, od_config):
         super().__init__()
@@ -1543,60 +1636,38 @@ def test_dlo_mmap_plan_with_distilled_lora_falls_back_to_ordinary_loader(monkeyp
     assert loader.take_host_weight_plan() is None
 
 
-def test_dlo_allgather_online_fp8_uses_ordinary_loader(monkeypatch):
-    from vllm.model_executor.layers.quantization.online.fp8 import (
-        Fp8PerTensorOnlineLinearMethod,
-    )
-
-    import vllm_omni.diffusion.model_loader.diffusers_loader as loader_mod
-
-    od_config = _make_dlo_online_quant_config()
-    loader = DiffusersPipelineLoader(LoadConfig(), od_config)
-    model = nn.Module()
-    model.transformer = nn.Linear(2, 2, bias=False)
-    model.transformer.quant_method = object.__new__(Fp8PerTensorOnlineLinearMethod)
-    model.transformer.quant_method.uses_meta_device = True
-    calls: list[object] = []
-    allowlist_models: list[nn.Module] = []
-
-    original_allowlist_check = loader._unsupported_dlo_allgather_online_quant_methods
-
-    def check_allowlist(candidate: nn.Module) -> tuple[str, ...]:
-        allowlist_models.append(candidate)
-        return original_allowlist_check(candidate)
-
-    loader._init_from_load_format = lambda *_args, **_kwargs: model  # type: ignore[method-assign]
-    monkeypatch.setattr(loader, "_unsupported_dlo_allgather_online_quant_methods", check_allowlist)
-    loader._request_offload_after_quant = lambda _model: 1  # type: ignore[method-assign]
-    loader.load_weights = (  # type: ignore[method-assign]
-        lambda _model, *, stream_online_quant_to_cpu=False: calls.append(("load", stream_online_quant_to_cpu))
-    )
-    loader._process_weights_after_loading = lambda *_args: calls.append("process")  # type: ignore[method-assign]
-    loader._apply_skip_softmax_calibration = lambda _model: None  # type: ignore[method-assign]
-    monkeypatch.setattr(
-        loader_mod,
-        "build_checkpoint_mmap_plan",
-        lambda *_args, **_kwargs: HostWeightPlanResult(
-            None,
-            "online quantization requires the ordinary loader",
+@pytest.mark.parametrize(
+    ("import_module", "module_name", "method_name"),
+    [
+        pytest.param(
+            importlib.import_module,
+            "vllm.model_executor.layers.quantization.online.fp8",
+            "Fp8PerTensorOnlineLinearMethod",
+            id="fp8",
         ),
-    )
-
-    assert loader.load_model(load_device="cpu", device=torch.device("cpu")) is model
-    assert allowlist_models == [model.transformer]
-    assert calls == [("load", True), "process"]
-    assert loader.take_host_weight_plan() is None
-
-
-def test_dlo_allgather_online_int8_uses_ordinary_loader(monkeypatch):
+        pytest.param(
+            importlib.import_module,
+            "vllm_omni.quantization.int8_config",
+            "NPUInt8OnlineLinearMethod",
+            id="int8",
+        ),
+        pytest.param(
+            pytest.importorskip,
+            "vllm_omni.quantization.mxfp8_config",
+            "NPUMxfp8OnlineLinearMethod",
+            id="mxfp8",
+        ),
+    ],
+)
+def test_dlo_allgather_online_quant_uses_ordinary_loader(monkeypatch, import_module, module_name, method_name):
     import vllm_omni.diffusion.model_loader.diffusers_loader as loader_mod
-    from vllm_omni.quantization.int8_config import NPUInt8OnlineLinearMethod
 
+    method_cls = getattr(import_module(module_name), method_name)
     od_config = _make_dlo_online_quant_config()
     loader = DiffusersPipelineLoader(LoadConfig(), od_config)
     model = nn.Module()
     model.transformer = nn.Linear(2, 2, bias=False)
-    model.transformer.quant_method = object.__new__(NPUInt8OnlineLinearMethod)
+    model.transformer.quant_method = object.__new__(method_cls)
     model.transformer.quant_method.uses_meta_device = True
     calls: list[object] = []
     allowlist_models: list[nn.Module] = []
@@ -1832,25 +1903,10 @@ def test_hsdp_enters_host_fallback_context_only_when_offloading_after_quant(mock
     path: with a quant config it initializes on the accelerator, so the
     load_unquantizable_fallback_on_cpu() context is what keeps over-wide
     fallback weights off the device before sharding."""
-    import vllm_omni.diffusion.model_loader.diffusers_loader as loader_mod
-    from vllm_omni.diffusion.offloader.module_collector import PipelineModules
     from vllm_omni.quantization import int8_config
 
-    od_config = _loader_config(
-        dtype=torch.float32,
-        parallel_config=SimpleNamespace(
-            use_hsdp=True,
-            hsdp_replicate_size=1,
-            hsdp_shard_size=2,
-            hsdp_shard_layers=-1,
-        ),
-        quantization_config=None,
-    )
-    loader = DiffusersPipelineLoader(LoadConfig(), od_config)
+    loader, model, _events = _hsdp_loader(mocker)
     loader.quant_config = object()
-
-    model = nn.Module()
-    model.transformer = nn.Linear(2, 2, bias=False)
     ctx_seen: list[bool] = []
 
     def build_model(*_args, **_kwargs):
@@ -1858,29 +1914,9 @@ def test_hsdp_enters_host_fallback_context_only_when_offloading_after_quant(mock
         return model
 
     loader._init_from_load_format = build_model  # type: ignore[method-assign]
-    loader.load_weights = lambda _model: None  # type: ignore[method-assign]
-    loader._process_weights_after_loading = lambda *_args: None  # type: ignore[method-assign]
-    mocker.patch.object(
-        loader_mod.ModuleDiscovery,
-        "discover",
-        return_value=PipelineModules(
-            dits=[model.transformer],
-            dit_names=["transformer"],
-            vaes=[],
-            encoders=[],
-            encoder_names=[],
-            resident_modules=[],
-            resident_names=[],
-        ),
-    )
     mocker.patch(
         "vllm_omni.diffusion.quantization.hsdp_fp8.prepare_fp8_layers_for_fsdp",
         side_effect=lambda _model: None,
-    )
-    mocker.patch.object(
-        loader_mod,
-        "apply_hsdp_to_model",
-        side_effect=lambda *_args, **_kwargs: None,
     )
 
     loader._load_model_with_hsdp(torch.device("cpu"), offload_after_quant=offload_after_quant)
@@ -1888,97 +1924,12 @@ def test_hsdp_enters_host_fallback_context_only_when_offloading_after_quant(mock
     assert ctx_seen == [ctx_expected]
 
 
-def test_dlo_allgather_online_mxfp8_uses_ordinary_loader(monkeypatch):
-    mxfp8_config = pytest.importorskip("vllm_omni.quantization.mxfp8_config")
-    NPUMxfp8OnlineLinearMethod = mxfp8_config.NPUMxfp8OnlineLinearMethod
-
-    import vllm_omni.diffusion.model_loader.diffusers_loader as loader_mod
-
-    od_config = _make_dlo_online_quant_config()
-    loader = DiffusersPipelineLoader(LoadConfig(), od_config)
-    model = nn.Module()
-    model.transformer = nn.Linear(2, 2, bias=False)
-    model.transformer.quant_method = object.__new__(NPUMxfp8OnlineLinearMethod)
-    model.transformer.quant_method.uses_meta_device = True
-    calls: list[object] = []
-    allowlist_models: list[nn.Module] = []
-
-    original_allowlist_check = loader._unsupported_dlo_allgather_online_quant_methods
-
-    def check_allowlist(candidate: nn.Module) -> tuple[str, ...]:
-        allowlist_models.append(candidate)
-        return original_allowlist_check(candidate)
-
-    loader._init_from_load_format = lambda *_args, **_kwargs: model  # type: ignore[method-assign]
-    monkeypatch.setattr(loader, "_unsupported_dlo_allgather_online_quant_methods", check_allowlist)
-    loader._request_offload_after_quant = lambda _model: 1  # type: ignore[method-assign]
-    loader.load_weights = (  # type: ignore[method-assign]
-        lambda _model, *, stream_online_quant_to_cpu=False: calls.append(("load", stream_online_quant_to_cpu))
-    )
-    loader._process_weights_after_loading = lambda *_args: calls.append("process")  # type: ignore[method-assign]
-    loader._apply_skip_softmax_calibration = lambda _model: None  # type: ignore[method-assign]
-    monkeypatch.setattr(
-        loader_mod,
-        "build_checkpoint_mmap_plan",
-        lambda *_args, **_kwargs: HostWeightPlanResult(
-            None,
-            "online quantization requires the ordinary loader",
-        ),
-    )
-
-    assert loader.load_model(load_device="cpu", device=torch.device("cpu")) is model
-    assert allowlist_models == [model.transformer]
-    assert calls == [("load", True), "process"]
-    assert loader.take_host_weight_plan() is None
-
-
 def test_hsdp_processes_quantized_weights_before_sharding(mocker):
-    import vllm_omni.diffusion.model_loader.diffusers_loader as loader_mod
-    from vllm_omni.diffusion.offloader.module_collector import PipelineModules
-
-    od_config = _loader_config(
-        dtype=torch.float32,
-        parallel_config=SimpleNamespace(
-            use_hsdp=True,
-            hsdp_replicate_size=1,
-            hsdp_shard_size=2,
-            hsdp_shard_layers=-1,
-        ),
-        quantization_config=None,
-    )
-    loader = DiffusersPipelineLoader(LoadConfig(), od_config)
+    loader, _model, events = _hsdp_loader(mocker)
     loader.quant_config = object()
-
-    model = nn.Module()
-    model.transformer = nn.Linear(2, 2, bias=False)
-    events: list[str] = []
-
-    loader._init_from_load_format = mocker.Mock(return_value=model)  # type: ignore[method-assign]
-    loader.load_weights = mocker.Mock(side_effect=lambda _model: events.append("load"))  # type: ignore[method-assign]
-    loader._process_weights_after_loading = mocker.Mock(  # type: ignore[method-assign]
-        side_effect=lambda _model, _device: events.append("process")
-    )
-    mocker.patch.object(
-        loader_mod.ModuleDiscovery,
-        "discover",
-        return_value=PipelineModules(
-            dits=[model.transformer],
-            dit_names=["transformer"],
-            vaes=[],
-            encoders=[],
-            encoder_names=[],
-            resident_modules=[],
-            resident_names=[],
-        ),
-    )
     mocker.patch(
         "vllm_omni.diffusion.quantization.hsdp_fp8.prepare_fp8_layers_for_fsdp",
         side_effect=lambda _model: events.append("prepare"),
-    )
-    mocker.patch.object(
-        loader_mod,
-        "apply_hsdp_to_model",
-        side_effect=lambda *_args, **_kwargs: events.append("shard"),
     )
 
     loader._load_model_with_hsdp(torch.device("cpu"))
@@ -1987,52 +1938,14 @@ def test_hsdp_processes_quantized_weights_before_sharding(mocker):
 
 
 def test_hsdp_fuses_distilled_lora_before_sharding(mocker):
-    import vllm_omni.diffusion.model_loader.diffusers_loader as loader_mod
-    from vllm_omni.diffusion.offloader.module_collector import PipelineModules
-
-    od_config = _loader_config(
-        dtype=torch.float32,
-        parallel_config=SimpleNamespace(
-            use_hsdp=True,
-            hsdp_replicate_size=1,
-            hsdp_shard_size=2,
-            hsdp_shard_layers=-1,
-        ),
-        quantization_config=None,
+    loader, model, events = _hsdp_loader(
+        mocker,
         lora_backend="distill",
         lora_path="/path/to/lora.safetensors",
         lora_scale=1.0,
     )
-    loader = DiffusersPipelineLoader(LoadConfig(), od_config)
     loader.quant_config = None
-
-    model = nn.Module()
-    model.transformer = nn.Linear(2, 2, bias=False)
-    events: list[str] = []
-
     model.load_lora_weights = mocker.Mock(side_effect=lambda path: events.append(f"fuse_lora:{path}"))
-
-    loader._init_from_load_format = mocker.Mock(return_value=model)
-    loader.load_weights = mocker.Mock(side_effect=lambda _model: events.append("load"))
-    loader._process_weights_after_loading = mocker.Mock(side_effect=lambda _model, _device: events.append("process"))
-    mocker.patch.object(
-        loader_mod.ModuleDiscovery,
-        "discover",
-        return_value=PipelineModules(
-            dits=[model.transformer],
-            dit_names=["transformer"],
-            vaes=[],
-            encoders=[],
-            encoder_names=[],
-            resident_modules=[],
-            resident_names=[],
-        ),
-    )
-    mocker.patch.object(
-        loader_mod,
-        "apply_hsdp_to_model",
-        side_effect=lambda *_args, **_kwargs: events.append("shard"),
-    )
 
     loader._load_model_with_hsdp(torch.device("cpu"))
 
@@ -2041,53 +1954,15 @@ def test_hsdp_fuses_distilled_lora_before_sharding(mocker):
 
 
 def test_hsdp_fuses_multi_file_distilled_lora_wan22(mocker):
-    import vllm_omni.diffusion.model_loader.diffusers_loader as loader_mod
-    from vllm_omni.diffusion.offloader.module_collector import PipelineModules
-
-    od_config = _loader_config(
-        dtype=torch.float32,
-        parallel_config=SimpleNamespace(
-            use_hsdp=True,
-            hsdp_replicate_size=1,
-            hsdp_shard_size=2,
-            hsdp_shard_layers=-1,
-        ),
-        quantization_config=None,
+    loader, model, events = _hsdp_loader(
+        mocker,
+        dit_names=("transformer", "transformer_2"),
         lora_backend="distill",
         lora_path=["/path/to/high.safetensors", "/path/to/low.safetensors"],
         lora_scale=1.0,
     )
-    loader = DiffusersPipelineLoader(LoadConfig(), od_config)
     loader.quant_config = None
-
-    model = nn.Module()
-    model.transformer = nn.Linear(2, 2, bias=False)
-    model.transformer_2 = nn.Linear(2, 2, bias=False)
-    events: list[str] = []
-
     model.load_lora_weights = mocker.Mock(side_effect=lambda paths: events.append(f"fuse_lora:{paths}"))
-
-    loader._init_from_load_format = mocker.Mock(return_value=model)
-    loader.load_weights = mocker.Mock(side_effect=lambda _model: events.append("load"))
-    loader._process_weights_after_loading = mocker.Mock(side_effect=lambda _model, _device: events.append("process"))
-    mocker.patch.object(
-        loader_mod.ModuleDiscovery,
-        "discover",
-        return_value=PipelineModules(
-            dits=[model.transformer, model.transformer_2],
-            dit_names=["transformer", "transformer_2"],
-            vaes=[],
-            encoders=[],
-            encoder_names=[],
-            resident_modules=[],
-            resident_names=[],
-        ),
-    )
-    mocker.patch.object(
-        loader_mod,
-        "apply_hsdp_to_model",
-        side_effect=lambda *_args, **_kwargs: events.append("shard"),
-    )
 
     loader._load_model_with_hsdp(torch.device("cpu"))
 
@@ -2171,60 +2046,22 @@ def test_load_model(prefetch_helios_model, mock_tp_group):
 
 def test_hsdp_broadcast_weight_load_rank0(mocker):
     """Ensure that on rank 0 with enable_broadcast_weight_load=True, weights are loaded, fused, and broadcast."""
-    import vllm_omni.diffusion.model_loader.diffusers_loader as loader_mod
-    from vllm_omni.diffusion.offloader.module_collector import PipelineModules
-
     mocker.patch("torch.distributed.is_initialized", return_value=True)
     mocker.patch("torch.distributed.get_world_size", return_value=4)
     mocker.patch("torch.distributed.get_rank", return_value=0)
 
-    od_config = _loader_config(
-        dtype=torch.float32,
-        parallel_config=SimpleNamespace(
-            use_hsdp=True,
-            hsdp_replicate_size=1,
-            hsdp_shard_size=4,
-            hsdp_shard_layers=-1,
-        ),
+    loader, _model, events = _hsdp_loader(
+        mocker,
+        shard_size=4,
         enable_broadcast_weight_load=True,
         lora_backend=LoRABackend.DISTILL,
         lora_path="/fake/lora.safetensors",
-        quantization_config=None,
     )
-    loader = DiffusersPipelineLoader(LoadConfig(), od_config)
-
-    model = nn.Module()
-    model.transformer = nn.Linear(2, 2, bias=False)
-    events: list[str] = []
-
-    loader._init_from_load_format = mocker.Mock(return_value=model)  # type: ignore[method-assign]
-    loader.load_weights = mocker.Mock(side_effect=lambda _model: events.append("load"))  # type: ignore[method-assign]
     loader._maybe_fuse_distilled_lora = mocker.Mock(  # type: ignore[method-assign]
         side_effect=lambda _model: events.append("fuse")
     )
     loader._broadcast_model_weights = mocker.Mock(  # type: ignore[method-assign]
         side_effect=lambda _model, **_kwargs: events.append("broadcast")
-    )
-    loader._process_weights_after_loading = mocker.Mock(  # type: ignore[method-assign]
-        side_effect=lambda _model, _device: events.append("process")
-    )
-    mocker.patch.object(
-        loader_mod.ModuleDiscovery,
-        "discover",
-        return_value=PipelineModules(
-            dits=[model.transformer],
-            dit_names=["transformer"],
-            vaes=[],
-            encoders=[],
-            encoder_names=[],
-            resident_modules=[],
-            resident_names=[],
-        ),
-    )
-    mocker.patch.object(
-        loader_mod,
-        "apply_hsdp_to_model",
-        side_effect=lambda *_args, **_kwargs: events.append("shard"),
     )
 
     loader._load_model_with_hsdp(torch.device("cpu"))
@@ -2235,47 +2072,21 @@ def test_hsdp_broadcast_weight_load_rank0(mocker):
 def test_hsdp_config_carries_the_stage_shard_layer_count(mocker):
     """Dropping the kwarg reverts every deployment to full sharding with a green suite."""
     import vllm_omni.diffusion.model_loader.diffusers_loader as loader_mod
-    from vllm_omni.diffusion.offloader.module_collector import PipelineModules
 
     mocker.patch("torch.distributed.is_initialized", return_value=True)
     mocker.patch("torch.distributed.get_world_size", return_value=4)
     mocker.patch("torch.distributed.get_rank", return_value=0)
 
-    od_config = _loader_config(
-        dtype=torch.float32,
-        parallel_config=SimpleNamespace(
-            use_hsdp=True,
-            hsdp_replicate_size=1,
-            hsdp_shard_size=4,
-            hsdp_shard_layers=18,
-        ),
+    loader, _model, _events = _hsdp_loader(
+        mocker,
+        shard_size=4,
+        shard_layers=18,
         enable_broadcast_weight_load=True,
         lora_backend=LoRABackend.DISTILL,
         lora_path="/fake/lora.safetensors",
-        quantization_config=None,
     )
-    loader = DiffusersPipelineLoader(LoadConfig(), od_config)
-
-    model = nn.Module()
-    model.transformer = nn.Linear(2, 2, bias=False)
-    loader._init_from_load_format = mocker.Mock(return_value=model)  # type: ignore[method-assign]
-    loader.load_weights = mocker.Mock()  # type: ignore[method-assign]
     loader._maybe_fuse_distilled_lora = mocker.Mock()  # type: ignore[method-assign]
     loader._broadcast_model_weights = mocker.Mock()  # type: ignore[method-assign]
-    loader._process_weights_after_loading = mocker.Mock()  # type: ignore[method-assign]
-    mocker.patch.object(
-        loader_mod.ModuleDiscovery,
-        "discover",
-        return_value=PipelineModules(
-            dits=[model.transformer],
-            dit_names=["transformer"],
-            vaes=[],
-            encoders=[],
-            encoder_names=[],
-            resident_modules=[],
-            resident_names=[],
-        ),
-    )
     seen: list[object] = []
     mocker.patch.object(
         loader_mod,
@@ -2291,61 +2102,23 @@ def test_hsdp_config_carries_the_stage_shard_layer_count(mocker):
 
 def test_hsdp_broadcast_weight_load_rank_nonzero(mocker):
     """Ensure that on rank > 0 with enable_broadcast_weight_load=True, loading is skipped and broadcast is received."""
-    import vllm_omni.diffusion.model_loader.diffusers_loader as loader_mod
-    from vllm_omni.diffusion.offloader.module_collector import PipelineModules
-
     mocker.patch("torch.distributed.is_initialized", return_value=True)
     mocker.patch("torch.distributed.get_world_size", return_value=4)
     mocker.patch("torch.distributed.get_rank", return_value=1)
 
-    od_config = _loader_config(
-        dtype=torch.float32,
-        parallel_config=SimpleNamespace(
-            use_hsdp=True,
-            hsdp_replicate_size=1,
-            hsdp_shard_size=4,
-            hsdp_shard_layers=-1,
-        ),
+    loader, model, events = _hsdp_loader(
+        mocker,
+        shard_size=4,
         enable_broadcast_weight_load=True,
         lora_backend=LoRABackend.DISTILL,
         lora_path="/fake/lora.safetensors",
-        quantization_config=None,
     )
-    loader = DiffusersPipelineLoader(LoadConfig(), od_config)
-
-    model = nn.Module()
-    model.transformer = nn.Linear(2, 2, bias=False)
     model.load_lora_weights = mocker.Mock()  # type: ignore[assignment]
-    events: list[str] = []
-
-    loader._init_from_load_format = mocker.Mock(return_value=model)  # type: ignore[method-assign]
-    loader.load_weights = mocker.Mock(side_effect=lambda _model: events.append("load"))  # type: ignore[method-assign]
     loader._maybe_fuse_distilled_lora = mocker.Mock(  # type: ignore[method-assign]
         side_effect=lambda _model: events.append("fuse")
     )
     loader._broadcast_model_weights = mocker.Mock(  # type: ignore[method-assign]
         side_effect=lambda _model, **_kwargs: events.append("broadcast")
-    )
-    loader._process_weights_after_loading = mocker.Mock(  # type: ignore[method-assign]
-        side_effect=lambda _model, _device: events.append("process")
-    )
-    mocker.patch.object(
-        loader_mod.ModuleDiscovery,
-        "discover",
-        return_value=PipelineModules(
-            dits=[model.transformer],
-            dit_names=["transformer"],
-            vaes=[],
-            encoders=[],
-            encoder_names=[],
-            resident_modules=[],
-            resident_names=[],
-        ),
-    )
-    mocker.patch.object(
-        loader_mod,
-        "apply_hsdp_to_model",
-        side_effect=lambda *_args, **_kwargs: events.append("shard"),
     )
 
     loader._load_model_with_hsdp(torch.device("cpu"))
@@ -2489,9 +2262,6 @@ def test_hsdp_broadcast_weight_load_falls_back_when_online_quantization_enabled(
     """Ensure that when online quantization is enabled, HSDP weight loading falls back to
     ordinary per-rank loading on all ranks rather than rank-0 broadcast.
     """
-    import vllm_omni.diffusion.model_loader.diffusers_loader as loader_mod
-    from vllm_omni.diffusion.offloader.module_collector import PipelineModules
-
     mocker.patch("torch.distributed.is_initialized", return_value=True)
     mocker.patch("torch.distributed.get_world_size", return_value=4)
     mocker.patch("torch.distributed.get_rank", return_value=rank)
@@ -2499,50 +2269,16 @@ def test_hsdp_broadcast_weight_load_falls_back_when_online_quantization_enabled(
     mock_quant_config = SimpleNamespace(
         is_checkpoint_quantized=False,
     )
-    od_config = _loader_config(
-        dtype=torch.float32,
-        parallel_config=SimpleNamespace(
-            use_hsdp=True,
-            hsdp_replicate_size=1,
-            hsdp_shard_size=4,
-            hsdp_shard_layers=-1,
-        ),
+    loader, _model, events = _hsdp_loader(
+        mocker,
+        shard_size=4,
         enable_broadcast_weight_load=True,
         lora_backend=None,
         lora_path=None,
         quantization_config=mock_quant_config,
     )
-    loader = DiffusersPipelineLoader(LoadConfig(), od_config)
-
-    model = nn.Module()
-    model.transformer = nn.Linear(2, 2, bias=False)
-    events: list[str] = []
-
-    loader._init_from_load_format = mocker.Mock(return_value=model)  # type: ignore[method-assign]
-    loader.load_weights = mocker.Mock(side_effect=lambda _model: events.append("load"))  # type: ignore[method-assign]
     loader._broadcast_model_weights = mocker.Mock(  # type: ignore[method-assign]
         side_effect=lambda _model, **_kwargs: events.append("broadcast")
-    )
-    loader._process_weights_after_loading = mocker.Mock(  # type: ignore[method-assign]
-        side_effect=lambda _model, _device: events.append("process")
-    )
-    mocker.patch.object(
-        loader_mod.ModuleDiscovery,
-        "discover",
-        return_value=PipelineModules(
-            dits=[model.transformer],
-            dit_names=["transformer"],
-            vaes=[],
-            encoders=[],
-            encoder_names=[],
-            resident_modules=[],
-            resident_names=[],
-        ),
-    )
-    mocker.patch.object(
-        loader_mod,
-        "apply_hsdp_to_model",
-        side_effect=lambda *_args, **_kwargs: events.append("shard"),
     )
 
     loader._load_model_with_hsdp(torch.device("cpu"))
@@ -3451,6 +3187,25 @@ def test_pinned_dit_keeps_the_ordinary_loader():
     assert len(_dit_modules_for_mmap_plan(modules, None)) == 2
 
 
+def test_unselected_dit_keeps_the_ordinary_loader():
+    """A DiT the run did not select must not enter the checkpoint-mmap plan.
+
+    The backend only realizes selected components, so planning an unselected
+    DiT would skip its ordinary weight source and leave random weights on the
+    device it is subsequently placed on.
+    """
+    from types import SimpleNamespace
+
+    from vllm_omni.diffusion.model_loader.diffusers_loader import _dit_modules_for_mmap_plan
+
+    modules = SimpleNamespace(
+        dit_names=["transformer"],
+        dits=[nn.Linear(2, 2, bias=False)],
+    )
+    assert _dit_modules_for_mmap_plan(modules, None) == (("transformer", modules.dits[0]),)
+    assert _dit_modules_for_mmap_plan(modules, None, selected=False) == ()
+
+
 def _encoder_mmap_plan(backing: BackingKind) -> OffloadPlan:
     return OffloadPlan(
         encoder_component_types={"text_encoder": "text_encoder"},
@@ -3695,6 +3450,9 @@ def test_encoder_incompatible_with_the_plan_keeps_the_dit_mmap_plan(tmp_path: Pa
     assert result.plan is not None
     assert result.plan.planned_source_prefixes == frozenset({"transformer."})
     assert set(result.plan.bindings) == {"transformer.weight"}
+    assert result.fallback_reason is not None
+    assert "text encoder" in result.fallback_reason
+    assert "text_encoder" in result.fallback_reason
 
     # The DiT alone must still be validated; a broken DiT keeps the fallback.
     save_file({"other": full}, str(tmp_path / "transformer" / "model.safetensors"))
@@ -3765,3 +3523,250 @@ def test_fused_source_shapes_must_match_each_projection(tmp_path, keys, source_s
         expected_shapes=expected_shapes,
     )
     _validate_source_metadata({"encoder.proj.weight": target}, {"encoder.proj.weight": aligned})
+
+
+@pytest.mark.parametrize(
+    ("data_parallel_size", "sequence_parallel_size", "uses_allgather", "expected"),
+    [
+        (1, 1, True, 1),
+        (1, 4, True, 4),
+        (4, 2, True, 4),
+        (1, 4, False, 1),
+    ],
+)
+def test_encoder_transport_group_size_matches_the_backend(
+    data_parallel_size, sequence_parallel_size, uses_allgather, expected
+):
+    from vllm_omni.diffusion.model_loader.diffusers_loader import _encoder_transport_group_size
+
+    assert (
+        _encoder_transport_group_size(
+            data_parallel_size=data_parallel_size,
+            sequence_parallel_size=sequence_parallel_size,
+            uses_allgather=uses_allgather,
+        )
+        == expected
+    )
+
+
+@pytest.mark.parametrize(
+    ("uses_allgather", "group_size", "expected"),
+    [
+        (True, 2, "AllGather"),
+        (True, 4, "AllGather"),
+        (True, 1, "rank-local"),
+        (False, 4, "rank-local"),
+    ],
+)
+def test_host_weight_plan_transfer_matches_the_source_group(uses_allgather, group_size, expected):
+    """The plan log must use the same group as the source handling under SP."""
+    from vllm_omni.diffusion.model_loader.diffusers_loader import _host_weight_plan_transfer
+
+    assert _host_weight_plan_transfer(uses_allgather, group_size) == expected
+
+
+def test_dlo_plan_failure_on_a_meta_model_fails_loudly(monkeypatch):
+    """Do not hand a meta-built component to the ordinary loader.
+
+    A pipeline that built its components for mmap streaming (for example the
+    file-backed switch) leaves them on ``meta``. If the plan preflight rejects
+    the checkpoint, ordinary weight loaders copy into those meta tensors and
+    fail deep in loading; surface the planning reason instead.
+    """
+    import vllm_omni.diffusion.model_loader.diffusers_loader as loader_mod
+
+    od_config = OmniDiffusionConfig(
+        model="",
+        dtype=torch.float32,
+        parallel_config=DiffusionParallelConfig(data_parallel_size=2, sequence_parallel_size=1),
+        enable_distributed_layerwise_offload=True,
+        dlo_use_allgather=True,
+    )
+    loader = DiffusersPipelineLoader(LoadConfig(), od_config)
+    model = nn.Module()
+    model.transformer = nn.Linear(2, 2, bias=False)
+    model.transformer.weight = nn.Parameter(torch.empty(2, 2, device="meta"), requires_grad=False)
+    loader._init_from_load_format = lambda *_args, **_kwargs: model  # type: ignore[method-assign]
+    monkeypatch.setattr(
+        loader_mod,
+        "build_checkpoint_mmap_plan",
+        lambda *_args, **_kwargs: HostWeightPlanResult(None, "checkpoint shape mismatch"),
+    )
+    loader.load_weights = lambda *_args, **_kwargs: pytest.fail(  # type: ignore[method-assign]
+        "ordinary loading must not run for a model built on meta"
+    )
+
+    with pytest.raises(RuntimeError, match="checkpoint shape mismatch"):
+        loader.load_model(load_device="cpu", device=torch.device("cpu"))
+
+
+def test_meta_component_outside_a_partial_plan_is_rejected():
+    """An encoder preflight can drop one component while the DiT plan survives."""
+    from types import SimpleNamespace
+
+    from vllm_omni.diffusion.model_loader.diffusers_loader import _meta_components_outside_plan
+
+    transformer = nn.Linear(2, 2, bias=False)
+    transformer.weight = nn.Parameter(torch.empty(2, 2, device="meta"), requires_grad=False)
+    encoder = nn.Linear(2, 2, bias=False)
+    encoder.weight = nn.Parameter(torch.empty(2, 2, device="meta"), requires_grad=False)
+    plan = SimpleNamespace(planned_source_prefixes=frozenset({"transformer."}))
+    assert _meta_components_outside_plan(plan, (("transformer", transformer), ("encoder", encoder))) == ["encoder"]
+    encoder.weight = nn.Parameter(torch.zeros(2, 2), requires_grad=False)
+    assert _meta_components_outside_plan(plan, (("transformer", transformer), ("encoder", encoder))) == []
+
+
+def test_online_quantized_encoder_keeps_the_dit_mmap_plan(monkeypatch, tmp_path: Path):
+    """An online FP8 encoder must not take the plan, or the DiT, down with it."""
+    import vllm_omni.diffusion.model_loader.diffusers_loader as loader_mod
+
+    class Pipeline(nn.Module):
+        _dit_modules: ClassVar[list[str]] = ["transformer"]
+        _encoder_modules: ClassVar[list[str]] = ["text_encoder"]
+        _vae_modules: ClassVar[list[str]] = []
+        _resident_modules: ClassVar[list[str]] = []
+        _offload_plan = _encoder_mmap_plan(BackingKind.CHECKPOINT_MMAP)
+
+        def __init__(self):
+            super().__init__()
+            self.transformer = nn.Linear(2, 2, bias=False)
+            self.text_encoder = _SplitQKVEncoder()
+            self.text_encoder.q.quant_method = SimpleNamespace(uses_meta_device=True)
+            self.weights_sources = (
+                DiffusersPipelineLoader.ComponentSource(
+                    str(tmp_path / "transformer"), None, None, prefix="transformer."
+                ),
+                DiffusersPipelineLoader.ComponentSource(
+                    str(tmp_path / "text_encoder"), None, None, prefix="text_encoder."
+                ),
+            )
+
+    od_config = _loader_config(
+        dtype=torch.float32,
+        parallel_config=SimpleNamespace(
+            data_parallel_size=1, sequence_parallel_size=1, use_hsdp=False, tensor_parallel_size=1
+        ),
+        quantization_config="fp8",
+        diffusion_attention_schedule=None,
+        diffusion_offload_config={
+            "mode": "layer",
+            "components": ["dit", "text_encoder"],
+            "layer_options": {"dit": {"weight_transfer": "allgather"}},
+        },
+        model="unused",
+    )
+    loader = DiffusersPipelineLoader(LoadConfig(), od_config)
+    model = Pipeline()
+    planned_encoders: list[tuple[str, nn.Module]] = []
+    loaded_sources: list[str] = []
+
+    def fake_plan(_model, *, encoder_modules, **_kwargs):
+        planned_encoders.extend(encoder_modules)
+        return HostWeightPlanResult(
+            HostWeightPlan(
+                backing_kind="checkpoint_mmap",
+                bindings={},
+                planned_source_prefixes=frozenset({"transformer."}),
+            )
+        )
+
+    loader._init_from_load_format = lambda *_args, **_kwargs: model  # type: ignore[method-assign]
+    loader.load_weights = lambda _model, sources=(), **_: loaded_sources.extend(  # type: ignore[method-assign]
+        source.prefix for source in sources
+    )
+    finalized_scopes: list[frozenset[str]] = []
+    loader._process_weights_after_loading = lambda _model, _device, **kwargs: finalized_scopes.append(  # type: ignore[method-assign]
+        kwargs.get("only_modules", frozenset())
+    )
+    loader._apply_skip_softmax_calibration = lambda _model: None  # type: ignore[method-assign]
+    monkeypatch.setattr(loader_mod, "build_checkpoint_mmap_plan", fake_plan)
+
+    assert loader.load_model(load_device="cpu") is model
+    assert planned_encoders == []
+    assert loaded_sources == ["text_encoder."]
+    assert finalized_scopes == [frozenset({"text_encoder"})]
+    plan = loader.take_host_weight_plan()
+    assert plan is not None and plan.planned_source_prefixes == frozenset({"transformer."})
+
+
+@pytest.mark.parametrize("uses_meta_device", [True, False])
+@pytest.mark.parametrize("post_load_device", [False, True])
+def test_quantized_dit_outside_the_plan_finalizes(
+    monkeypatch, tmp_path: Path, uses_meta_device: bool, post_load_device: bool
+):
+    """The reverse mix: only the encoder streams, the quantized DiT must finalize."""
+    import vllm_omni.diffusion.model_loader.diffusers_loader as loader_mod
+
+    od_config = _loader_config(
+        dtype=torch.float32,
+        parallel_config=SimpleNamespace(
+            data_parallel_size=1, sequence_parallel_size=1, use_hsdp=False, tensor_parallel_size=1
+        ),
+        quantization_config=(
+            SimpleNamespace(is_checkpoint_quantized=True, is_checkpoint_fp8_serialized=True)
+            if post_load_device
+            else None
+        ),
+        diffusion_attention_schedule=None,
+        diffusion_offload_config={
+            "mode": "layer",
+            "components": ["dit", "text_encoder"],
+            "layer_options": {"dit": {"weight_transfer": "allgather"}},
+        },
+        model="unused",
+    )
+    loader = DiffusersPipelineLoader(LoadConfig(), od_config)
+
+    class QuantizedDitModel(nn.Module):
+        _dit_modules: ClassVar[list[str]] = ["transformer"]
+        _encoder_modules: ClassVar[list[str]] = ["text_encoder"]
+        _vae_modules: ClassVar[list[str]] = []
+        _resident_modules: ClassVar[list[str]] = []
+        _offload_plan = _encoder_mmap_plan(BackingKind.CHECKPOINT_MMAP)
+
+        def __init__(self):
+            super().__init__()
+            self.transformer = nn.Linear(2, 2, bias=False)
+            self.transformer.quant_method = SimpleNamespace(uses_meta_device=uses_meta_device)
+            self.text_encoder = nn.Linear(2, 2, bias=False)
+            self.weights_sources = (
+                DiffusersPipelineLoader.ComponentSource(
+                    str(tmp_path / "transformer"), None, None, prefix="transformer."
+                ),
+                DiffusersPipelineLoader.ComponentSource(
+                    str(tmp_path / "text_encoder"), None, None, prefix="text_encoder."
+                ),
+            )
+
+    model = QuantizedDitModel()
+    loaded_sources: list[str] = []
+    planned_encoders: list[tuple[str, nn.Module]] = []
+
+    def fake_plan(_model, *, encoder_modules, **_kwargs):
+        planned_encoders.extend(encoder_modules)
+        return HostWeightPlanResult(
+            HostWeightPlan(
+                backing_kind="checkpoint_mmap",
+                bindings={},
+                planned_source_prefixes=frozenset({"text_encoder."}),
+            )
+        )
+
+    loader._init_from_load_format = lambda *_args, **_kwargs: model  # type: ignore[method-assign]
+    loader.load_weights = lambda _model, sources=(), **_: loaded_sources.extend(  # type: ignore[method-assign]
+        source.prefix for source in sources
+    )
+    finalized: list[tuple[frozenset[str], torch.device]] = []
+    loader._process_weights_after_loading = lambda _model, device, **kwargs: finalized.append(  # type: ignore[method-assign]
+        (kwargs.get("only_modules", frozenset()), device)
+    )
+    loader._apply_skip_softmax_calibration = lambda _model: None  # type: ignore[method-assign]
+    monkeypatch.setattr(loader_mod, "build_checkpoint_mmap_plan", fake_plan)
+
+    device = torch.device("cuda") if post_load_device else None
+    assert loader.load_model(load_device="cpu", device=device) is model
+    assert [name for name, _ in planned_encoders] == ["text_encoder"]
+    assert loaded_sources == ["transformer."]
+    assert finalized == [(frozenset({"transformer"}), device if post_load_device else torch.device("cpu"))]
+    plan = loader.take_host_weight_plan()
+    assert plan is not None and plan.planned_source_prefixes == frozenset({"text_encoder."})
