@@ -21,6 +21,15 @@ Use it to evaluate Qwen-Image-2512 text-to-image serving latency and scaling on 
 
 ## Quick start
 
+### Download weights (optional)
+
+Pre-download the checkpoint to the host Hugging Face cache before starting the container, or skip this step to let `vllm serve` download it automatically online:
+
+```bash
+pip install -U huggingface_hub
+hf download Qwen/Qwen-Image-2512
+```
+
 ### Start the container
 
 Mount four free dies (check with `npu-smi`) so TP1, TP2, SP2, and SP4 can all run in the same container via `ASCEND_RT_VISIBLE_DEVICES`; for TP1 only, a single `--device /dev/davinci0` is enough.
