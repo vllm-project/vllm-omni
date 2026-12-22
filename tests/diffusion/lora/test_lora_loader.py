@@ -9,6 +9,7 @@ import torch
 
 from tests.diffusion.lora.helpers import FakeLinearBase
 from vllm_omni.diffusion.lora.manager import DiffusionLoRAManager
+from vllm_omni.lora.capability import MergedLoRACapabilityError
 from vllm_omni.lora.loader import FilesystemLoRALoader
 from vllm_omni.lora.request import LoRARequest
 
@@ -22,8 +23,8 @@ def _pipeline() -> torch.nn.Module:
     return pipeline
 
 
-def _request(name: str = "adapter") -> LoRARequest:
-    return LoRARequest(lora_name=name, lora_int_id=1, lora_path=f"/unused/{name}")
+def _request(name: str = "adapter", adapter_id: int = 1) -> LoRARequest:
+    return LoRARequest(lora_name=name, lora_int_id=adapter_id, lora_path=f"/unused/{name}")
 
 
 @dataclass
@@ -109,8 +110,8 @@ def test_custom_loaders_are_instance_scoped_and_can_supply_memory_adapters():
     second_loader.load.return_value = second_adapter
     first_manager = DiffusionLoRAManager(_pipeline(), torch.device("cpu"), torch.bfloat16, lora_loader=first_loader)
     second_manager = DiffusionLoRAManager(_pipeline(), torch.device("cpu"), torch.bfloat16, lora_loader=second_loader)
-    first_request = _request("first-memory-adapter")
-    second_request = _request("second-memory-adapter")
+    first_request = _request("first-memory-adapter", adapter_id=1)
+    second_request = _request("second-memory-adapter", adapter_id=2)
 
     assert first_manager._load_adapter(first_request) == first_adapter
     assert second_manager._load_adapter(second_request) == second_adapter
@@ -141,3 +142,63 @@ def test_manager_close_does_not_close_caller_owned_loader():
     manager.close()
 
     loader.close.assert_not_called()
+
+
+class _LoRAWeights:
+    def __init__(self, lora_b: torch.Tensor, scaling: float):
+        self.lora_b = lora_b
+        self.scaling = scaling
+
+    def optimize(self):
+        if self.scaling == 1:
+            return self
+        self.lora_b *= self.scaling
+        self.scaling = 1
+        return self
+
+
+def test_loader_returned_id_must_match_request_id():
+    loader = Mock()
+    loader.load.return_value = _loaded_adapter(2)
+    manager = DiffusionLoRAManager(_pipeline(), torch.device("cpu"), torch.bfloat16, lora_loader=loader)
+
+    with pytest.raises(ValueError, match="adapter id"):
+        manager._load_adapter(_request(adapter_id=1))
+
+
+def test_reload_does_not_rescale_shared_source_tensors():
+    source = torch.ones(2, 2)
+
+    class _Loader:
+        def load(self, request):
+            return _Adapter(request.lora_int_id, {"foo": _LoRAWeights(source, 2.0)}), _Config()
+
+    manager = DiffusionLoRAManager(_pipeline(), torch.device("cpu"), torch.bfloat16, lora_loader=_Loader())
+
+    first, _ = manager._load_adapter(_request())
+    second, _ = manager._load_adapter(_request())
+
+    assert torch.equal(first.loras["foo"].lora_b, torch.full((2, 2), 2.0))
+    assert torch.equal(second.loras["foo"].lora_b, torch.full((2, 2), 2.0))
+    assert torch.equal(source, torch.ones(2, 2))
+
+
+def test_merged_mode_rejects_injected_custom_loader():
+    manager = DiffusionLoRAManager(
+        _pipeline(),
+        torch.device("cpu"),
+        torch.bfloat16,
+        lora_application="merged",
+        lora_loader=Mock(),
+    )
+
+    with pytest.raises(MergedLoRACapabilityError, match="allow_custom_loader"):
+        manager._load_adapter(_request())
+
+
+def test_merged_mode_rejects_pipeline_custom_loader_attribute():
+    pipeline = _pipeline()
+    pipeline.diffusion_lora_loader = Mock()
+
+    with pytest.raises(MergedLoRACapabilityError, match="diffusion_lora_loader"):
+        DiffusionLoRAManager(pipeline, torch.device("cpu"), torch.bfloat16, lora_application="merged")

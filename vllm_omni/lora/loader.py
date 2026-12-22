@@ -26,7 +26,15 @@ class LoRALoader(Protocol):
     """
 
     def load(self, lora_request: LoRARequest) -> tuple[LoRAModel, PEFTHelper]:
-        """Return the adapter model and its validated PEFT configuration."""
+        """Return the adapter model and its validated PEFT configuration.
+
+        The returned ``LoRAModel.id`` must equal ``lora_request.lora_int_id``.
+
+        Return a fresh ``LoRAModel`` and ``PEFTHelper`` for each call. A loader
+        may retain the source tensors it builds factors from: for runtime
+        adapters the manager copies the LoRA B factors before scaling them in
+        place, so reloading the same source does not scale it again.
+        """
         ...
 
 

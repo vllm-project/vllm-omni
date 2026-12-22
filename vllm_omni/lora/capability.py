@@ -105,8 +105,9 @@ class MergedLoRASpec:
       ingest (e.g. AR stage prefix rewrites).
     - ``unquantized_linear_only``: confirms merged targets are unquantized vLLM
       linear projections.
-    - ``allow_custom_loader``: whether custom pipeline loader hooks are
-      permitted under merged mode (default ``False``).
+    - ``allow_custom_loader``: whether custom LoRA loaders (pipeline loader
+      hooks or an injected ``LoRALoader``) are permitted under merged mode
+      (default ``False``).
     """
 
     components: tuple[str, ...]
@@ -249,11 +250,20 @@ def validate_merged_lora_model(model: nn.Module, spec: MergedLoRASpec) -> None:
             f"{model_name} uses diffusion_lora_scale_in_epilogue (runtime-only specialization) "
             "and does not support generic merged LoRA"
         )
-    if not spec.allow_custom_loader and callable(getattr(model, "_load_diffusion_lora_adapter", None)):
-        raise MergedLoRACapabilityError(
-            f"{model_name} uses a custom _load_diffusion_lora_adapter hook (runtime-only unless "
-            "explicitly declared in MergedLoRASpec)"
+    if not spec.allow_custom_loader:
+        custom_loader = next(
+            (
+                name
+                for name in ("_load_diffusion_lora_adapter", "diffusion_lora_loader")
+                if callable(getattr(model, name, None))
+            ),
+            None,
         )
+        if custom_loader is not None:
+            raise MergedLoRACapabilityError(
+                f"{model_name} exposes a custom LoRA loader ({custom_loader}; runtime-only unless "
+                "explicitly declared in MergedLoRASpec)"
+            )
 
     components = _iter_spec_components(model, spec)
     vllm_linear_count = 0

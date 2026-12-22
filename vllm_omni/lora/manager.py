@@ -30,13 +30,27 @@ from vllm_omni.lora.binding import (
     moe_lora_kernel_requires_context,
     normalize_target_modules,
 )
-from vllm_omni.lora.capability import MergedLoRASpec, resolve_merged_lora_spec
+from vllm_omni.lora.capability import MergedLoRACapabilityError, MergedLoRASpec, resolve_merged_lora_spec
 from vllm_omni.lora.loader import FilesystemLoRALoader, LoRALoader
 from vllm_omni.lora.merged_weights import MergedLinearWeights
 from vllm_omni.lora.request import TensorLoRARequest
 from vllm_omni.lora.utils import round_lora_scale, stable_lora_int_id
 
 logger = init_logger(__name__)
+
+
+def _detach_lora_scaling_tensors(lora: LoRALayerWeights | PackedLoRALayerWeights) -> None:
+    """Copy the factors ``optimize()`` scales in place away from their source.
+
+    A loader may build a fresh adapter over tensors it retains (for example an
+    in-memory adapter cache). Scaling such shared tensors in place would apply
+    the alpha/rank factor again when the same source is loaded after eviction.
+    """
+    if isinstance(lora, PackedLoRALayerWeights):
+        if any(scaling != 1 for scaling in lora.scaling):
+            lora.lora_b = [b.clone() if b is not None else None for b in lora.lora_b]
+    elif lora.scaling != 1:
+        lora.lora_b = lora.lora_b.clone()
 
 
 def repack_lora_weights(
@@ -135,6 +149,7 @@ class LoRAManager:
     _merged_bank: MergedLinearWeights | None = None
     _merged_spec: MergedLoRASpec | None = None
     _defer_moe_wrap: bool = False
+    _custom_lora_loader: bool = False
 
     def __init__(
         self,
@@ -201,8 +216,10 @@ class LoRAManager:
         # A custom pipeline can supply its loader during worker initialization;
         # direct manager users can override it explicitly at construction time.
         selected_loader = lora_loader
+        custom_loader = selected_loader is not None
         if selected_loader is None:
             selected_loader = getattr(pipeline, "diffusion_lora_loader", None)
+            custom_loader = selected_loader is not None
         if selected_loader is None:
             selected_loader = FilesystemLoRALoader(
                 pipeline=self.pipeline,
@@ -212,6 +229,7 @@ class LoRAManager:
         if not callable(getattr(selected_loader, "load", None)):
             raise TypeError("lora_loader must provide a callable load(request) method")
         self._lora_loader = cast(LoRALoader, selected_loader)
+        self._custom_lora_loader = custom_loader
 
         # LRU-style cache management
         self.max_cached_adapters = max_cached_adapters  # max_cpu_loras
@@ -895,6 +913,15 @@ class LoRAManager:
                     raise ValueError(f"LoRA factor rank does not match PEFT config: {weights.module_name}")
             return lora_model, peft_helper
 
+        if (
+            self.lora_application == "merged"
+            and getattr(self, "_custom_lora_loader", False)
+            and not (self._merged_spec is not None and self._merged_spec.allow_custom_loader)
+        ):
+            raise MergedLoRACapabilityError(
+                "a custom LoRA loader requires MergedLoRASpec.allow_custom_loader=True in merged mode"
+            )
+
         loader = getattr(self, "_lora_loader", None)
         if loader is None:
             # Some legacy integrations construct the manager with object.__new__.
@@ -905,6 +932,10 @@ class LoRAManager:
                 dtype=self.dtype,
             )
         lora_model, peft_helper = loader.load(lora_request)
+        if lora_model.id != lora_request.lora_int_id:
+            raise ValueError(
+                f"LoRA loader returned adapter id {lora_model.id} for request id {lora_request.lora_int_id}"
+            )
 
         logger.info(
             "Loaded PEFT config: r=%d, lora_alpha=%d, target_modules=%s",
@@ -922,6 +953,7 @@ class LoRAManager:
 
         if self.lora_application == "runtime" and not getattr(self, "_scale_in_epilogue", False):
             for lora in lora_model.loras.values():
+                _detach_lora_scaling_tensors(lora)
                 lora.optimize()  # ref: _create_merged_loras_inplace, internal scaling
 
         return lora_model, peft_helper
