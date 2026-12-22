@@ -1,3 +1,7 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+
+import functools
 from contextlib import contextmanager
 from functools import partial
 
@@ -28,3 +32,36 @@ def torch_cuda_wrapper():
         torch.cuda.graph_pool_handle = partial(torch.xpu.graph_pool_handle)
         torch.cuda.is_current_stream_capturing = torch.xpu.is_current_stream_capturing
     yield
+
+
+# First IP-version major of Intel Xe3P; Xe2 (BMG) reports 20.
+_XE3P_MIN_IP_MAJOR = 35
+
+
+@functools.cache
+def _is_xe3p_device(device_index: int) -> bool:
+    # vLLM's own probe (vllm-xpu-kernels), the same one XPUPlatform uses for its Xe3P-only FP8 query.
+    try:
+        return bool(torch.ops._xpu_C.is_xe3p_arch())
+    except (AttributeError, RuntimeError):
+        pass
+    try:
+        version = torch.xpu.get_device_capability(device_index).get("version")
+    except Exception:  # noqa: BLE001 - no device / old torch: not Xe3P
+        return False
+    major = str(version or "").split(".", 1)[0]
+    return major.isdigit() and int(major) >= _XE3P_MIN_IP_MAJOR
+
+
+def is_xe3p() -> bool:
+    """Whether the current device is an Intel Xe3P GPU (DeepKLOX / DeepSymm attention kernels).
+
+    The XPU counterpart of the CUDA ``capability.major >= 10`` checks: False off XPU and on
+    Xe2 (BMG) and older, which keep the existing FLASH_ATTN / SDPA, auto-round-lib SAGE_ATTN
+    and SDPA-ring paths. Cached per device; call it lazily, never at import.
+    """
+    from vllm_omni.platforms import current_omni_platform
+
+    if not current_omni_platform.is_xpu():
+        return False
+    return _is_xe3p_device(torch.xpu.current_device())

@@ -8,7 +8,7 @@ XPU, and hands the result straight to `ring_flash_attn_func`. Nothing else in
 that method changes: the CUDA/ROCm selection (FA4/FA3/AITER) and the SDPA
 fallback stay where they were.
 
-Only on Intel Xe3P (``current_omni_platform.is_xe3p()``). Xe2 and older XPUs keep
+Only on Intel Xe3P (``vllm_omni.platforms.xpu.utils.is_xe3p()``). Xe2 and older XPUs keep
 the existing generic ring unchanged and reject the Xe3P-only types below.
 
 Selectable with ``VLLM_OMNI_RING_ATTN_TYPE``:
@@ -53,7 +53,7 @@ from vllm_omni.diffusion.attention.backends.ring_flash_attn import (
     _sage_v3_ring_prequant_enabled,
 )
 from vllm_omni.diffusion.distributed.ring_pull_comm import RING_COMM_TRANSPORT_ENV, TRANSPORT_AUTO
-from vllm_omni.platforms import current_omni_platform
+from vllm_omni.platforms.xpu import utils as xpu_utils
 
 if TYPE_CHECKING:
     from vllm_omni.diffusion.attention.backends.abstract import AttentionMetadata
@@ -157,7 +157,7 @@ def select_xpu_ring_attn_kwargs(
     tensors, plus the arguments only the chosen kernel accepts.
     """
     attn_type = resolve_ring_attn_type()
-    if not current_omni_platform.is_xe3p():
+    if not xpu_utils.is_xe3p():
         # Xe2 and older keep the existing generic ring (SDPA block kernel, RingComm) untouched:
         # no DeepSymm default, no transport probe. The DeepSymm / deepklox block kernels are
         # Xe3P-only, so naming one here is a configuration error, not a silent fallback.

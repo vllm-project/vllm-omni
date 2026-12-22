@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
-import functools
 from collections.abc import Callable, Sequence
 
 import torch
@@ -17,19 +16,6 @@ from vllm_omni.platforms.xpu.utils import supports_xpu_graph
 
 logger = init_logger(__name__)
 
-# First IP-version major of Intel Xe3P; Xe2 (BMG) reports 20.
-_XE3P_MIN_IP_MAJOR = 35
-
-
-@functools.cache
-def _is_xe3p_device(device_index: int) -> bool:
-    try:
-        version = torch.xpu.get_device_capability(device_index).get("version")
-    except Exception:  # noqa: BLE001 - no device / old torch: not Xe3P
-        return False
-    major = str(version or "").split(".", 1)[0]
-    return major.isdigit() and int(major) >= _XE3P_MIN_IP_MAJOR
-
 
 class XPUOmniPlatform(OmniPlatform, XPUPlatform):
     """XPU/Intel GPU implementation of OmniPlatform.
@@ -43,15 +29,6 @@ class XPUOmniPlatform(OmniPlatform, XPUPlatform):
     def __init__(self):
         super().__init__()
         apply_patches()
-
-    def is_xe3p(self) -> bool:
-        """Whether the current XPU device is Intel Xe3P (e.g. Crescent Island).
-
-        Read from the device's IP version (``torch.xpu.get_device_capability()["version"]``):
-        Xe3P reports major >= 35, Xe2 (BMG, e.g. Arc Pro B60/B70) reports 20.x. Cached per
-        device index; called lazily (never at import), so no XPU context is created early.
-        """
-        return _is_xe3p_device(torch.xpu.current_device())
 
     @classmethod
     def get_vae_tile_backend_cls(cls) -> type:

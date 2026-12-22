@@ -27,7 +27,7 @@ from vllm_omni.diffusion.attention.parallel.base import (
     # ParallelAttentionStrategy, # Not used in type hint below currently
 )
 from vllm_omni.diffusion.distributed.group_coordinator import SequenceParallelGroupCoordinator
-from vllm_omni.platforms import current_omni_platform
+from vllm_omni.platforms.xpu import utils as xpu_utils
 
 if TYPE_CHECKING:
     from vllm_omni.diffusion.attention.backends.abstract import AttentionMetadata
@@ -218,7 +218,7 @@ class RingParallelAttention:
         if backend_pref in _sdpa_prefs:
             return _run_sdpa()
         # SAGE_ATTN / SAGE_ATTN_3 have ring kernels only on Intel Xe3P (DeepSymm / deepklox).
-        xe3p_sage_ring = backend_pref in {"sage_attn", "sage_attn_3"} and current_omni_platform.is_xe3p()
+        xe3p_sage_ring = backend_pref in {"sage_attn", "sage_attn_3"} and xpu_utils.is_xe3p()
         if backend_pref in _non_ring_prefs and not xe3p_sage_ring:
             if self.attn_backend_explicit:
                 raise ValueError(

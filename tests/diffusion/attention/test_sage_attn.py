@@ -90,7 +90,7 @@ def test_xpu_deepklox_sage_is_opaque_to_compile(sage_backend, monkeypatch):
     monkeypatch.setitem(sys.modules, interface.__name__, interface)
     monkeypatch.setattr(backend, "_xpu_deepklox_sageattn", kernel)
     monkeypatch.setattr(backend, "_SAGE_ATTN_PRECISION", "mxfp8")
-    monkeypatch.setattr(backend.current_omni_platform, "is_xe3p", lambda: True)
+    monkeypatch.setattr("vllm_omni.platforms.xpu.utils.is_xe3p", lambda: True)
 
     scale = 0.17
     impl = backend.SageAttentionImpl(4, 64, scale, causal=True)
@@ -108,7 +108,7 @@ def test_xpu_xe2_keeps_auto_round_lib_when_deepklox_is_installed(sage_backend, m
     deepklox_calls, ark_calls = [], []
     monkeypatch.setattr(backend, "_xpu_deepklox_sageattn", lambda *a, **k: deepklox_calls.append(1))
     monkeypatch.setattr(backend, "_deepklox_sageattn_op", lambda *a, **k: deepklox_calls.append(1))
-    monkeypatch.setattr(backend.current_omni_platform, "is_xe3p", lambda: False)
+    monkeypatch.setattr("vllm_omni.platforms.xpu.utils.is_xe3p", lambda: False)
 
     def ark(q, k, v, **kwargs):
         ark_calls.append(kwargs)

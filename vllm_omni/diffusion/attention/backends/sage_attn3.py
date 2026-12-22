@@ -27,6 +27,7 @@ from vllm_omni.diffusion.attention.capabilities import (
     ParallelStrategy,
 )
 from vllm_omni.platforms import current_omni_platform
+from vllm_omni.platforms.xpu import utils as xpu_utils
 
 logger = init_logger(__name__)
 
@@ -414,7 +415,7 @@ class SageAttention3Impl(AttentionImpl):
         prefix: str = "",
         **extra_impl_args,
     ) -> None:
-        if current_omni_platform.is_xpu() and not current_omni_platform.is_xe3p():
+        if current_omni_platform.is_xpu() and not xpu_utils.is_xe3p():
             # The XPU SageAttention V3 kernels (deepklox) are Xe3P-only. On Xe2 and older this
             # backend would only ever run its flash fallback, so refuse it up front instead.
             raise ValueError(

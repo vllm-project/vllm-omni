@@ -53,7 +53,7 @@ def test_xpu_import_selects_deepklox_without_importing_cuda_sageattn3(monkeypatc
         return original_import(name, *args, **kwargs)
 
     monkeypatch.setattr(platforms.current_omni_platform, "is_xpu", lambda: True)
-    monkeypatch.setattr(platforms.current_omni_platform, "is_xe3p", lambda: True)
+    monkeypatch.setattr("vllm_omni.platforms.xpu.utils.is_xe3p", lambda: True)
     monkeypatch.setitem(sys.modules, "deepklox", deepklox_module)
     monkeypatch.setitem(sys.modules, "deepklox.sageattn_interface", interface_module)
     monkeypatch.setattr(builtins, "__import__", guarded_import)
@@ -82,7 +82,7 @@ def test_xpu_import_warns_when_deepklox_is_unavailable(monkeypatch: pytest.Monke
         return original_import(name, *args, **kwargs)
 
     monkeypatch.setattr(platforms.current_omni_platform, "is_xpu", lambda: True)
-    monkeypatch.setattr(platforms.current_omni_platform, "is_xe3p", lambda: True)
+    monkeypatch.setattr("vllm_omni.platforms.xpu.utils.is_xe3p", lambda: True)
     monkeypatch.setattr(vllm_logger, "init_logger", lambda _: logger)
     monkeypatch.delitem(sys.modules, "deepklox.sageattn_interface", raising=False)
     monkeypatch.delitem(sys.modules, "deepklox", raising=False)
@@ -118,7 +118,7 @@ def load_xpu_pure_module(monkeypatch: pytest.MonkeyPatch, pure_kernel, *, short_
     interface_module.sageattn_v3 = pure_kernel
     interface_module.sageattn_v3_prequant_accumulate = accumulate_short_kv if short_kv else accumulate
     monkeypatch.setattr(platforms.current_omni_platform, "is_xpu", lambda: True)
-    monkeypatch.setattr(platforms.current_omni_platform, "is_xe3p", lambda: True)
+    monkeypatch.setattr("vllm_omni.platforms.xpu.utils.is_xe3p", lambda: True)
     monkeypatch.setenv("SAGE_ATTN3_XPU_KERNEL", "pure")
     monkeypatch.setitem(sys.modules, "deepklox", deepklox_module)
     monkeypatch.setitem(sys.modules, "deepklox.sageattn_interface", interface_module)
@@ -227,7 +227,7 @@ def load_xpu_fallback_module(monkeypatch, fallback="mxfp8", blocks="0,33,34,38",
     import vllm_omni.platforms as platforms
 
     monkeypatch.setattr(platforms.current_omni_platform, "is_xpu", lambda: True)
-    monkeypatch.setattr(platforms.current_omni_platform, "is_xe3p", lambda: True)
+    monkeypatch.setattr("vllm_omni.platforms.xpu.utils.is_xe3p", lambda: True)
     monkeypatch.setenv("SAGE_ATTN3_XPU_KERNEL", "hybrid")
     if fallback is None:
         monkeypatch.delenv("SAGE_ATTN_FALLBACK", raising=False)
@@ -967,7 +967,7 @@ def load_xpu_hybrid_module(
     interface_module: Any = types.ModuleType("deepklox.sageattn_interface")
     interface_module.sageattn_v3_hybrid = hybrid_kernel
     monkeypatch.setattr(platforms.current_omni_platform, "is_xpu", lambda: True)
-    monkeypatch.setattr(platforms.current_omni_platform, "is_xe3p", lambda: True)
+    monkeypatch.setattr("vllm_omni.platforms.xpu.utils.is_xe3p", lambda: True)
     monkeypatch.setattr(fa, "HAS_FLASH_ATTN", flash_installed)
     monkeypatch.delenv("SAGE_ATTN3_XPU_KERNEL", raising=False)
     if fallback is None:

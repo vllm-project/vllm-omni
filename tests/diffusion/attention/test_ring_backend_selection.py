@@ -240,7 +240,7 @@ def test_xpu_explicit_non_ring_backend_is_rejected(monkeypatch, backend_pref):
 
 
 def test_xpu_explicit_sage_attn3_uses_xpu_ring(monkeypatch):
-    monkeypatch.setattr(ring.current_omni_platform, "is_xe3p", lambda: True)
+    monkeypatch.setattr("vllm_omni.platforms.xpu.utils.is_xe3p", lambda: True)
     expected = object()
     selected = {}
 
@@ -297,7 +297,7 @@ def test_xpu_auto_float32_ring_uses_sdpa_before_xpu_kernel(monkeypatch):
 
 @pytest.mark.parametrize("backend_pref", ["FLASH_ATTN", "SAGE_ATTN_3"])
 def test_xpu_explicit_float32_ring_rejects_before_xpu_kernel(monkeypatch, backend_pref):
-    monkeypatch.setattr(ring.current_omni_platform, "is_xe3p", lambda: True)
+    monkeypatch.setattr("vllm_omni.platforms.xpu.utils.is_xe3p", lambda: True)
     monkeypatch.setattr(
         ring,
         "select_xpu_ring_attn_kwargs",

@@ -24,6 +24,7 @@ from vllm_omni.diffusion.attention.capabilities import (
 )
 from vllm_omni.diffusion.attention.contracts import MethodCapabilities
 from vllm_omni.platforms import current_omni_platform
+from vllm_omni.platforms.xpu import utils as xpu_utils
 
 logger = init_logger(__name__)
 
@@ -232,7 +233,7 @@ class SageAttentionImpl(AttentionImpl):
         self.softmax_scale = softmax_scale
         self.dropout = extra_impl_args.get("dropout_p", 0.0)
         # deepklox's SageAttention kernels target Intel Xe3P; Xe2 and older keep auto-round-lib.
-        self._use_deepklox = _xpu_deepklox_sageattn is not None and current_omni_platform.is_xe3p()
+        self._use_deepklox = _xpu_deepklox_sageattn is not None and xpu_utils.is_xe3p()
         if self._use_deepklox:
             logger.info_once("XPU SageAttention: using the deepklox kernel (precision=%s).", _SAGE_ATTN_PRECISION)
         if backend_kwargs:

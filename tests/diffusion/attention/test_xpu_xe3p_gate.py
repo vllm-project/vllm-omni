@@ -16,13 +16,14 @@ from vllm_omni.diffusion.attention.backends.ring import ring_attn_utils
 from vllm_omni.diffusion.attention.parallel import ring
 from vllm_omni.diffusion.distributed.ring_pull_comm import RING_COMM_TRANSPORT_ENV
 from vllm_omni.platforms import current_omni_platform
+from vllm_omni.platforms.xpu import utils as xpu_utils
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu, pytest.mark.diffusion]
 
 
 @pytest.fixture
 def xe2(monkeypatch):
-    monkeypatch.setattr(current_omni_platform, "is_xe3p", lambda: False)
+    monkeypatch.setattr("vllm_omni.platforms.xpu.utils.is_xe3p", lambda: False)
     monkeypatch.delenv(RING_COMM_TRANSPORT_ENV, raising=False)
     monkeypatch.delenv("VLLM_OMNI_RING_ATTN_TYPE", raising=False)
     yield
@@ -57,7 +58,7 @@ def test_xe2_generic_ring_type_still_falls_through(xe2, monkeypatch):
 
 
 def test_xe3p_keeps_the_deepsymm_default(monkeypatch):
-    monkeypatch.setattr(current_omni_platform, "is_xe3p", lambda: True)
+    monkeypatch.setattr("vllm_omni.platforms.xpu.utils.is_xe3p", lambda: True)
     monkeypatch.setattr(ring_attn_utils, "HAS_DEEPSYMM_RING_ATTN", True)
     monkeypatch.delenv("VLLM_OMNI_RING_ATTN_TYPE", raising=False)
 
@@ -99,31 +100,50 @@ def test_xe2_auto_sage_ring_uses_sdpa(xe2, monkeypatch):
 @pytest.mark.parametrize(
     ("version", "expected"), [("20.2.0", False), ("12.60.7", False), ("35.0.0", True), (None, False)]
 )
-def test_xpu_platform_detects_xe3p_from_ip_version(monkeypatch, version, expected):
-    platform_mod = pytest.importorskip("vllm_omni.platforms.xpu.platform")
-    platform_mod._is_xe3p_device.cache_clear()
+def test_xe3p_falls_back_to_the_ip_version(monkeypatch, version, expected):
+    xpu_utils._is_xe3p_device.cache_clear()
+    monkeypatch.setattr(torch.ops, "_xpu_C", SimpleNamespace(), raising=False)  # no is_xe3p_arch op
     monkeypatch.setattr(torch.xpu, "get_device_capability", lambda _index=None: {"version": version})
     try:
-        assert platform_mod._is_xe3p_device(0) is expected
+        assert xpu_utils._is_xe3p_device(0) is expected
     finally:
-        platform_mod._is_xe3p_device.cache_clear()
+        xpu_utils._is_xe3p_device.cache_clear()
 
 
-def test_xpu_platform_without_device_is_not_xe3p(monkeypatch):
-    platform_mod = pytest.importorskip("vllm_omni.platforms.xpu.platform")
-    platform_mod._is_xe3p_device.cache_clear()
+@pytest.mark.parametrize("arch", [True, False])
+def test_xe3p_prefers_the_vllm_xpu_kernels_probe(monkeypatch, arch):
+    xpu_utils._is_xe3p_device.cache_clear()
+
+    def capability(_index=None):
+        raise AssertionError("the is_xe3p_arch op is authoritative")
+
+    monkeypatch.setattr(torch.ops, "_xpu_C", SimpleNamespace(is_xe3p_arch=lambda: arch), raising=False)
+    monkeypatch.setattr(torch.xpu, "get_device_capability", capability)
+    try:
+        assert xpu_utils._is_xe3p_device(0) is arch
+    finally:
+        xpu_utils._is_xe3p_device.cache_clear()
+
+
+def test_xe3p_without_device_is_false(monkeypatch):
+    xpu_utils._is_xe3p_device.cache_clear()
 
     def no_device(_index=None):
         raise RuntimeError("no XPU device")
 
+    monkeypatch.setattr(torch.ops, "_xpu_C", SimpleNamespace(), raising=False)
     monkeypatch.setattr(torch.xpu, "get_device_capability", no_device)
     try:
-        assert platform_mod._is_xe3p_device(0) is False
+        assert xpu_utils._is_xe3p_device(0) is False
     finally:
-        platform_mod._is_xe3p_device.cache_clear()
+        xpu_utils._is_xe3p_device.cache_clear()
 
 
-def test_non_xpu_platforms_are_never_xe3p():
-    from vllm_omni.platforms.interface import OmniPlatform
+def test_non_xpu_platform_is_never_xe3p(monkeypatch):
+    def probe(_index):
+        raise AssertionError("must not probe off XPU")
 
-    assert OmniPlatform.is_xe3p(SimpleNamespace()) is False
+    monkeypatch.setattr(current_omni_platform, "is_xpu", lambda: False)
+    monkeypatch.setattr(xpu_utils, "_is_xe3p_device", probe)
+
+    assert xpu_utils.is_xe3p() is False
