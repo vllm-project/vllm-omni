@@ -378,6 +378,25 @@ steps:
           timeout --signal=TERM --kill-after=1m 5m pytest -sv tests/diffusion/utils/test_chunked_transfer.py
           -m 'core_model and rocm and MI325 and cards_1' --run-level core_model
 
+    - label: "ROCm FP8 - AITER QK rotation"
+      agent_pool: mi300_1
+      depends_on: amd-build
+      mirror_hardwares: [amdproduction]
+      grade: NonBlocking
+      timeout_in_minutes: 45
+      source_file_dependencies: [ci_rocm, rocm_diffusion_nightly_runner, diffusion_distributed_attention]
+      env:
+        ROCM_DIFFUSION_RUN_LEVEL: core_model
+        VLLM_ROCM_USE_AITER: "1"
+      artifact_paths:
+        - artifacts/rocm-fp8-v4-rotation/**/*
+      commands:
+        - >-
+          bash .buildkite/amd/scripts/run-rocm-diffusion-nightly.sh
+          1 3 30m rocm-fp8-v4-rotation
+          tests/diffusion/rocm_fp8/test_aiter_mha_v4_fp8_rotation.py
+          -m 'core_model and diffusion and rocm and MI325 and cards_1'
+
     - label: "Diffusion · Batch Test"
       agent_pool: mi300_1
       # Same soft-fail dependency as Custom Pipeline. The same-build restore
