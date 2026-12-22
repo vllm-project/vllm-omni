@@ -371,6 +371,8 @@ class MiniCPMO45Stage0DuplexRuntime:
         if colocated_npu_duplex or early_cpu_preprocessing:
             total_workers = _vision_cpu_budget()
             self._vision_prefetch_workers = total_workers // 2 if total_workers >= 4 else 0
+            # Keep the scheduled pool bounded by the visible CPU quota even when
+            # early prefetch falls back below the 4-core threshold.
             self._vision_cpu_workers = total_workers - self._vision_prefetch_workers
             if early_cpu_preprocessing and self._vision_prefetch_workers == 0:
                 logger.warning_once(

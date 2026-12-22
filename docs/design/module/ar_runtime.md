@@ -143,12 +143,15 @@ monitoring. These startup passes leave EPLB load recording disabled.
 
 ## MiniCPM-o native duplex phase rotation
 
-The opt-in boolean `minicpmo_duplex_split_prefill_decode` schedules ready
+The opt-in boolean `minicpmo_duplex_split_prefill_decode` (implemented in
+`vllm_omni/core/sched/pd_rotation.py` via `LocalPDRotator`) schedules ready
 MiniCPM-o 4.5 duplex Thinker prefill and decode requests in separate local
-steps. It defaults to false and does not apply to turn mode or other stages.
+steps. It defaults to false; enabling it on turn mode, Talker, or other
+models logs a warning once and leaves normal scheduling active.
 Because admission is shared, an ordinary chat request in the running list
 or any of the three waiting queues bypasses rotation for the entire step.
-The next native-only step retains the previous phase preference.
+Seeded isolation (`solo`, `drain`, or deferred admission steps) also bypasses
+rotation. The next native-only step retains the previous phase preference.
 Admission and preemption replay count as prefill, including a one-token
 append. A preempted request with undrained deliverable stale output cannot
 claim a prefill turn until its in-flight output drains. A decode step closes
@@ -160,14 +163,15 @@ can record the error while decode continues. Single-phase steps update the
 next-phase preference so newly arriving work is not delayed by a redundant
 same-phase turn. Pause state, upstream prefill throttling, context space for
 the sampled token and the output limit across all in-flight steps still
-constrain scheduling. Before holding a ready decode, the scheduler checks
+constrain scheduling. Before holding a ready decode, the rotator checks
 local KV capacity including the watermark for the first prefill chunk (plus
 speculative padding/lookahead) and, when full-input reservation is enabled,
 the full input. AR generation coalescing runs ahead of rotation on combined
 prefill/decode readiness. Deferred requests retain queue and KV ownership.
-The scheduler restores their eligibility and admission limits in `finally`.
+The rotator restores their eligibility and admission limits in `finally` and
+commits the next phase preference only when scheduling succeeds.
 See [the duplex design](../fullduplex.md#local-pd-phase-rotation) and the
-regressions in `tests/core/sched/test_ar_generation_coalescing.py`.
+regressions in `tests/core/sched/test_pd_phase_rotation.py`.
 
 ## Full-payload input scheduling
 
