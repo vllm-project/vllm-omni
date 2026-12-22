@@ -7,11 +7,12 @@ import math
 import random
 import threading
 from abc import ABC, abstractmethod
-from collections import defaultdict
 from enum import Enum
 from typing import Any, TypedDict
 
 from .messages import ReplicaInfo
+
+_DEFAULT_DIFFUSION_STEPS = 10.0
 
 
 class Task(TypedDict, total=False):
@@ -138,9 +139,14 @@ def estimate_task_cost(task: Task) -> float:
             return 1.0
         params = params[0]
 
+    is_diffusion = hasattr(params, "num_inference_steps") or any(
+        hasattr(params, attr) for attr in ("height", "width", "resolution", "num_frames", "num_outputs_per_prompt")
+    )
     steps = getattr(params, "num_inference_steps", None)
     if steps is None:
         steps = getattr(params, "steps", None)
+    if steps is None and is_diffusion:
+        steps = _DEFAULT_DIFFUSION_STEPS
     height = getattr(params, "height", None)
     width = getattr(params, "width", None)
     resolution = getattr(params, "resolution", None)
@@ -168,8 +174,8 @@ class LeastWorkBalancer(LoadBalancer):
     """Route to the replica with the smallest estimated outstanding work."""
 
     def __init__(self) -> None:
-        self._pending_cost: defaultdict[str, float] = defaultdict(float)
-        self._pending_count: defaultdict[str, int] = defaultdict(int)
+        self._pending_cost: dict[str, float] = {}
+        self._pending_count: dict[str, int] = {}
         self._requests: dict[str, tuple[str, float]] = {}
         self._lock = threading.Lock()
 
@@ -178,11 +184,14 @@ class LeastWorkBalancer(LoadBalancer):
         if entry is None:
             return
         address, cost = entry
-        self._pending_cost[address] -= cost
-        self._pending_count[address] -= 1
-        if self._pending_count[address] <= 0:
+        pending_count = self._pending_count.get(address, 0) - 1
+        pending_cost = self._pending_cost.get(address, 0.0) - cost
+        if pending_count <= 0:
             self._pending_cost.pop(address, None)
             self._pending_count.pop(address, None)
+        else:
+            self._pending_count[address] = pending_count
+            self._pending_cost[address] = max(0.0, pending_cost)
 
     def select(self, task: Task, replicas: list[ReplicaInfo]) -> int:
         if not replicas:
@@ -194,15 +203,19 @@ class LeastWorkBalancer(LoadBalancer):
         cost = estimate_task_cost(task)
         with self._lock:
             if request_id is not None and request_id in self._requests:
-                address, _ = self._requests[request_id]
+                address, previous_cost = self._requests[request_id]
                 for index, replica in enumerate(replicas):
                     if replica.input_addr == address:
+                        if not math.isclose(previous_cost, cost):
+                            pending_cost = self._pending_cost.get(address, 0.0) + cost - previous_cost
+                            self._pending_cost[address] = max(0.0, pending_cost)
+                            self._requests[request_id] = (address, cost)
                         return index
                 self._release_locked(request_id)
 
             scores = [
-                self._pending_cost[replica.input_addr]
-                + max(0, replica.queue_length - self._pending_count[replica.input_addr])
+                self._pending_cost.get(replica.input_addr, 0.0)
+                + max(0, replica.queue_length - self._pending_count.get(replica.input_addr, 0))
                 for replica in replicas
             ]
             minimum = min(scores)
@@ -211,8 +224,8 @@ class LeastWorkBalancer(LoadBalancer):
             replica = replicas[selected]
             if request_id is not None:
                 self._requests[request_id] = (replica.input_addr, cost)
-                self._pending_cost[replica.input_addr] += cost
-                self._pending_count[replica.input_addr] += 1
+                self._pending_cost[replica.input_addr] = self._pending_cost.get(replica.input_addr, 0.0) + cost
+                self._pending_count[replica.input_addr] = self._pending_count.get(replica.input_addr, 0) + 1
             return selected
 
     def release(self, request_id: str) -> None:

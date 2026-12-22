@@ -289,6 +289,48 @@ def test_estimate_task_cost_from_diffusion_and_text_params():
     assert estimate_task_cost({}) == 1.0
 
 
+def test_estimate_task_cost_keeps_default_step_dimensions():
+    image = OmniDiffusionSamplingParams(height=1024, width=1024)
+    video = OmniDiffusionSamplingParams(height=512, width=512, num_frames=4)
+
+    assert image.num_inference_steps is None
+    assert estimate_task_cost({"sampling_params": image}) == pytest.approx(4.0)
+    assert estimate_task_cost({"sampling_params": video}) == pytest.approx(4.0)
+
+
+def test_least_work_reconciles_existing_cost_and_clears_released_state(monkeypatch):
+    now = time()
+    replicas = [
+        ReplicaInfo(
+            input_addr=f"tcp://host:1000{index}-in",
+            output_addr=f"tcp://host:1000{index}-out",
+            stage_id=0,
+            status=ReplicaStatus.UP,
+            queue_length=0,
+            last_heartbeat=now,
+            registered_at=now,
+        )
+        for index in (1, 2)
+    ]
+    light = OmniDiffusionSamplingParams(num_inference_steps=10, height=512, width=512)
+    heavy = OmniDiffusionSamplingParams(num_inference_steps=30, height=1024, width=1024)
+    monkeypatch.setattr(
+        "vllm_omni.distributed.omni_coordinator.load_balancer.random.choice",
+        lambda candidates: candidates[0],
+    )
+
+    balancer = LeastWorkBalancer()
+    assert balancer.select({"request_id": "req", "sampling_params": light}, replicas) == 0
+    assert balancer.select({"request_id": "req", "sampling_params": heavy}, replicas) == 0
+    assert balancer.select({"request_id": "next", "sampling_params": heavy}, replicas) == 1
+
+    balancer.release("req")
+    balancer.release("next")
+    assert balancer._requests == {}
+    assert balancer._pending_cost == {}
+    assert balancer._pending_count == {}
+
+
 def test_least_work_rejects_invalid_replicas():
     now = time()
     replica = ReplicaInfo(

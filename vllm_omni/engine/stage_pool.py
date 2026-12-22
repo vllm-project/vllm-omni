@@ -353,6 +353,7 @@ class StagePool:
         self._talker_route_cursor = 0
         self._code2wav_route_cursor = 0
         self._request_bindings: dict[str, int] = {}
+        self._local_binding_counts: dict[int, int] = {}
         # Session -> replica. Round-robin would scatter a session's follow-up
         # requests across replicas that do not hold its state. This pool is the
         # single owner of the binding: the ordered map carries the live holder
@@ -899,8 +900,33 @@ class StagePool:
             assert input_addr is not None
             self._affinity[request_id] = input_addr
         else:
-            self._request_bindings[request_id] = replica_id
+            self._set_request_binding(request_id, replica_id)
         return replica_id
+
+    def _set_request_binding(self, request_id: str, replica_id: int) -> None:
+        """Set a local request binding and update per-replica counts incrementally."""
+        previous = self._request_bindings.get(request_id)
+        if previous == replica_id:
+            return
+        if previous is not None:
+            remaining = self._local_binding_counts.get(previous, 1) - 1
+            if remaining:
+                self._local_binding_counts[previous] = remaining
+            else:
+                self._local_binding_counts.pop(previous, None)
+        self._request_bindings[request_id] = replica_id
+        self._local_binding_counts[replica_id] = self._local_binding_counts.get(replica_id, 0) + 1
+
+    def _pop_request_binding(self, request_id: str) -> None:
+        """Drop a local request binding and update its replica count."""
+        previous = self._request_bindings.pop(request_id, None)
+        if previous is None:
+            return
+        remaining = self._local_binding_counts.get(previous, 1) - 1
+        if remaining:
+            self._local_binding_counts[previous] = remaining
+        else:
+            self._local_binding_counts.pop(previous, None)
 
     def get_bound_replica_id(self, request_id: str) -> int | None:
         """Return the currently bound replica id for *request_id* if present.
@@ -958,7 +984,7 @@ class StagePool:
             )
         else:
             # Legacy local dispatch (select_replica_id): request_id -> replica_id.
-            inflight = sum(1 for bound_replica_id in self._request_bindings.values() if bound_replica_id == replica_id)
+            inflight = self._local_binding_counts.get(replica_id, 0)
         return (outputs_qsize, inflight)
 
     def bind_worker_request_id(self, request_id: str, worker_id: str) -> None:
@@ -986,7 +1012,7 @@ class StagePool:
         if self._lb is not None:
             self._lb.release(request_id)
         self.retire_worker_request_id(request_id)
-        self._request_bindings.pop(request_id, None)
+        self._pop_request_binding(request_id)
         self._affinity.pop(request_id, None)
         self._requested_replica_ids.pop(request_id, None)
         self._request_watermarking.pop(request_id, None)
@@ -1129,7 +1155,7 @@ class StagePool:
         hit that recorded neither would leave abort with no binding and let an
         interaction or retry load-balance onto another replica.
         """
-        self._request_bindings[request_id] = replica_id
+        self._set_request_binding(request_id, replica_id)
         input_addr = self._input_addr_for_replica(replica_id)
         if input_addr is not None:
             self._affinity[request_id] = input_addr
@@ -1291,14 +1317,13 @@ class StagePool:
                     chosen = live[start]
                     self._next_replica_id = (self._next_replica_id + 1) % len(live)
 
-        self._request_bindings[request_id] = chosen
+        self._set_request_binding(request_id, chosen)
         if session_id is not None:
             self._bind_session(session_id, chosen)
         return chosen
 
     def _local_replica_infos(self, replica_ids: Sequence[int]) -> list[ReplicaInfo]:
         """Build replica snapshots for single-runtime load balancing."""
-        load = self._replica_load()
         now = _time.time()
         infos: list[ReplicaInfo] = []
         for replica_id in replica_ids:
@@ -1309,7 +1334,7 @@ class StagePool:
                     output_addr=address,
                     stage_id=self.stage_id,
                     status=ReplicaStatus.UP,
-                    queue_length=load.get(replica_id, 0),
+                    queue_length=self._local_binding_counts.get(replica_id, 0),
                     last_heartbeat=now,
                     registered_at=now,
                 )

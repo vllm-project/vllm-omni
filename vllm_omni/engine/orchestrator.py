@@ -56,6 +56,7 @@ from vllm_omni.data_entry_keys import (
 from vllm_omni.diffusion.data import is_diffusion_request_started_output
 from vllm_omni.distributed.omni_connectors.utils.config import stage_receives_chunks
 from vllm_omni.distributed.omni_connectors.utils.kv_utils import PER_SAMPLE_KV_COUNT_KEY
+from vllm_omni.distributed.omni_coordinator.load_balancer import Task
 from vllm_omni.distributed.weight_sharing.runtime import SharingRuntime
 from vllm_omni.engine import (
     AdditionalInformationEntry,
@@ -3082,7 +3083,14 @@ class OrchestratorBase:
                     if cancelled is not None and not failed:
                         raise cancelled
 
-    def _preselect_stage_mm_cache_replica(self, req_id: str, stage_id: int, prompt: Any) -> int | None:
+    def _preselect_stage_mm_cache_replica(
+        self,
+        req_id: str,
+        stage_id: int,
+        prompt: Any,
+        *,
+        task: Task | None = None,
+    ) -> int | None:
         """Bind the receiving replica when the prompt's multimodal cache keys must name it: it
         carries media, and the stage has a sender cache and more than one live replica."""
         prompts = prompt if isinstance(prompt, list) else [prompt]
@@ -3093,7 +3101,7 @@ class OrchestratorBase:
         cache_gb = getattr(getattr(model_config, "multimodal_config", None), "mm_processor_cache_gb", 0)
         if pool.live_num_replicas <= 1 or not cache_gb:
             return None
-        replica_id = pool.preselect_replica_id(req_id)
+        replica_id = pool.preselect_replica_id(req_id, task=task)
         if replica_id is None:
             # No serviceable replica yet (distributed mode): unscoped keys could let the
             # sender omit media for the replica that ends up receiving the request.
@@ -3777,7 +3785,12 @@ class OrchestratorBase:
                     scoped_replica_id = (
                         None
                         if yielding or self._next_stage_input_is_tokens(next_input)
-                        else self._preselect_stage_mm_cache_replica(req_id, next_logical, next_input)
+                        else self._preselect_stage_mm_cache_replica(
+                            req_id,
+                            next_logical,
+                            next_input,
+                            task=Task(request_id=req_id, sampling_params=params),
+                        )
                     )
                     request = await self._build_next_stage_request(
                         req_id,
@@ -4709,7 +4722,15 @@ class Orchestrator(OrchestratorBase):
                 _t_preprocess = _time.perf_counter()
                 preprocessing_started = False
                 try:
-                    expected_replica_id = self._preselect_stage_mm_cache_replica(request_id, stage_id, prompt)
+                    expected_replica_id = self._preselect_stage_mm_cache_replica(
+                        request_id,
+                        stage_id,
+                        prompt,
+                        task=Task(
+                            request_id=request_id,
+                            sampling_params=req_state.sampling_params_list[stage_id],
+                        ),
+                    )
                     preprocessing_started = True
                     prompt = await self._build_entry_stage_request(
                         request_id,

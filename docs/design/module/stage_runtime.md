@@ -104,12 +104,15 @@ In the [two-stage request trace](engine_orchestration.md#two-stage-request-lifec
 logical stage with its replica clients and, for LLM stages, its output
 processor. The orchestrator chooses when to submit to each pool.
 [`StagePool.submit_initial`](https://github.com/vllm-project/vllm-omni/blob/main/vllm_omni/engine/stage_pool.py) binds an unpinned local request
-through `select_replica_id`, which round-robins across
-available replicas for new requests. The pool registers the LLM output
+through `select_replica_id`. New requests round-robin by default; when
+`least-queue-length` or `least-work` is configured for single-runtime serving,
+the runtime attaches a per-pool load balancer and `select_replica_id` delegates
+new-request placement to it. The pool registers the LLM output
 processor before the selected client's
 [`add_request_async`](https://github.com/vllm-project/vllm-omni/blob/main/vllm_omni/engine/stage_engine_core_client.py) sends the request to EngineCore. In distributed mode, `StagePool.pick` reuses
 serviceable affinity or asks the load balancer to select from attached,
-serviceable replicas.
+serviceable replicas. Both paths pass sampling parameters to the balancer, and
+request cleanup releases the balancer's per-request accounting.
 
 The binding belongs to the pool. [`StagePool.abort_requests`](https://github.com/vllm-project/vllm-omni/blob/main/vllm_omni/engine/stage_pool.py)
 groups aborts by existing affinity and sends them to the corresponding

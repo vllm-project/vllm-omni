@@ -30,6 +30,7 @@ from vllm.v1.engine.exceptions import EngineDeadError
 from vllm_omni.config.stage_config import DuplexSessionRuntimeConfig
 from vllm_omni.core.sched.duplex_stage_work import stage_work_rows
 from vllm_omni.core.sched.window_policy import duplex_window_replay_enabled
+from vllm_omni.distributed.omni_coordinator.load_balancer import Task
 from vllm_omni.engine import OmniEngineCoreOutput, OmniEngineCoreRequest
 from vllm_omni.engine.duplex.contracts import (
     DuplexFence,
@@ -876,7 +877,13 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
                         raise StageUnavailableError(f"duplex window owner for {context.session_id} is unavailable")
                 else:
                     if pinned_replica_id is None:
-                        pinned_replica_id = await pool.pick(context.request_id)
+                        pinned_replica_id = await pool.pick(
+                            context.request_id,
+                            task=Task(
+                                request_id=context.request_id,
+                                sampling_params=context.stage_sampling_params,
+                            ),
+                        )
                     client = pool.clients[pinned_replica_id]
                     # Independently managed workers may outlive a detached client.
                     # Only a process this deployment owns can hold a durable lease.

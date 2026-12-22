@@ -22,6 +22,7 @@ from vllm.v1.kv_hints import KvHintsEnvelope
 
 from vllm_omni.config.stage_config import STREAMING_UPDATE_TRANSFORM_ATTR, get_unsupported_mrv2_sampling_params
 from vllm_omni.data_entry_keys import REQUEST_ARTIFACT_DIRS_KEY, TRANSFORM_OWNED_META_KEYS
+from vllm_omni.distributed.omni_coordinator.load_balancer import Task
 from vllm_omni.engine import OmniEngineCoreRequest
 from vllm_omni.engine.async_engine_utils import (
     apply_omni_final_stage_metadata,
@@ -208,6 +209,7 @@ class AsyncOmniEngine(OmniEngineBase):
         prompt: Any,
         *,
         requested_replica_id: int | None = None,
+        task: Task | None = None,
     ) -> tuple[int | None, Any]:
         """Return the stage-0 replica used to scope the prompt before processing.
 
@@ -248,7 +250,7 @@ class AsyncOmniEngine(OmniEngineBase):
                     request_id,
                 )
                 return None, prompt
-            replica_id = preselect_replica_id(request_id)
+            replica_id = preselect_replica_id(request_id, task=task)
             if replica_id is None:
                 logger.debug(
                     "[AsyncOmniEngine] Skipping stage-0 multimodal cache scoping for distributed routing "
@@ -257,7 +259,7 @@ class AsyncOmniEngine(OmniEngineBase):
                 )
                 return None, prompt
         else:
-            replica_id = stage0_pool.select_replica_id(request_id)
+            replica_id = stage0_pool.select_replica_id(request_id, task=task)
 
         scoped = [self._ensure_stage_replica_mm_uuids(p, stage_id=0, replica_id=replica_id) for p in prompts]
 
@@ -267,6 +269,14 @@ class AsyncOmniEngine(OmniEngineBase):
             request_id,
         )
         return replica_id, (scoped if isinstance(prompt, list) else scoped[0])
+
+    def _release_preselected_stage0_replica(self, request_id: str, requested_replica_id: int | None) -> None:
+        """Release an automatic stage-0 route when a request never reaches admission."""
+        if requested_replica_id is not None:
+            return
+        stage_pools = getattr(self, "stage_pools", None)
+        if stage_pools:
+            stage_pools[0].release_binding(request_id)
 
     def _build_add_request_message(
         self,
@@ -386,6 +396,7 @@ class AsyncOmniEngine(OmniEngineBase):
                 request_id,
                 prompt,
                 requested_replica_id=requested_replica_id,
+                task=Task(request_id=request_id, sampling_params=params),
             )
 
             # Full input processing (tokenization, multimodal, etc.)
@@ -396,8 +407,8 @@ class AsyncOmniEngine(OmniEngineBase):
                 preselection and drop artifacts the transform already wrote.
                 Explicit routing creates no frontend binding. Reads only
                 server-tracked state — never the client prompt."""
-                if preselected_stage0_replica is not None and requested_replica_id is None and self.stage_pools:
-                    self.stage_pools[0].release_binding(request_id)
+                if preselected_stage0_replica is not None:
+                    self._release_preselected_stage0_replica(request_id, requested_replica_id)
                 for artifact_dir in request_artifact_dirs:
                     shutil.rmtree(artifact_dir, ignore_errors=True)
 
@@ -635,6 +646,7 @@ class AsyncOmniEngine(OmniEngineBase):
         try:
             self.request_queue.sync_q.put(msg)
         except BaseException:
+            self._release_preselected_stage0_replica(request_id, requested_replica_id)
             for artifact_dir in msg.request_artifact_dirs or ():
                 shutil.rmtree(artifact_dir, ignore_errors=True)
             raise
@@ -735,6 +747,7 @@ class AsyncOmniEngine(OmniEngineBase):
             if msg is not None:
                 for artifact_dir in msg.request_artifact_dirs or ():
                     shutil.rmtree(artifact_dir, ignore_errors=True)
+            self._release_preselected_stage0_replica(request_id, requested_replica_id)
             raise
         assert msg is not None
         return msg, companions
@@ -985,6 +998,7 @@ class AsyncOmniEngine(OmniEngineBase):
             # process-global cache here would race the Orchestrator processing
             # the ADD and force unrelated media re-sends.
             if not outcome["parent_enqueued"]:
+                self._release_preselected_stage0_replica(request_id, requested_replica_id)
                 await self._reset_frontend_mm_cache()
             raise
         finally:

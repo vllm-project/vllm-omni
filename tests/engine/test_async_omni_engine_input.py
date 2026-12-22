@@ -23,7 +23,7 @@ from tests.model_executor.models.chatterbox.helpers import DEPLOY, random_voice,
 from vllm_omni.config.pipeline_registry import OMNI_PIPELINES, resolve_pipeline_config
 from vllm_omni.config.stage_config import STREAMING_UPDATE_TRANSFORM_ATTR, on_streaming_updates
 from vllm_omni.data_entry_keys import returns_stage_payload
-from vllm_omni.distributed.omni_coordinator import ReplicaInfo, ReplicaStatus
+from vllm_omni.distributed.omni_coordinator import LeastWorkBalancer, ReplicaInfo, ReplicaStatus
 from vllm_omni.engine import OmniEngineCoreRequest
 from vllm_omni.engine.async_engine_utils import scope_stage_replica_mm_uuids
 from vllm_omni.engine.async_omni_engine import AsyncOmniEngine, StageRuntimeInfo
@@ -575,8 +575,10 @@ class _FakeHub:
 class _RoundRobinLB:
     def __init__(self):
         self._next = 0
+        self.tasks = []
 
-    def select(self, task, replicas):  # noqa: ARG002
+    def select(self, task, replicas):
+        self.tasks.append(task)
         idx = self._next % len(replicas)
         self._next += 1
         return idx
@@ -872,7 +874,8 @@ async def test_build_add_request_message_scopes_mm_uuids_to_distributed_stage0_r
     addr1 = "tcp://host-b:1000/input"
     stage_pool = StagePool(0, [_FakeStageClient(addr0), _FakeStageClient(addr1)])
     stage_pool.attach_hub(_FakeHub([_replica(addr0), _replica(addr1)]))
-    stage_pool.attach_load_balancer(_RoundRobinLB())
+    balancer = _RoundRobinLB()
+    stage_pool.attach_load_balancer(balancer)
     engine.stage_pools = [stage_pool]
 
     seen_uuids: list[str] = []
@@ -899,6 +902,7 @@ async def test_build_add_request_message_scopes_mm_uuids_to_distributed_stage0_r
 
     assert seen_uuids[0].startswith("stage0:rep0:")
     assert seen_uuids[1].startswith("stage0:rep1:")
+    assert [task["sampling_params"] for task in balancer.tasks] == [params, params]
     assert stage_pool.get_bound_replica_id("req-1") == 0
     assert stage_pool.get_bound_replica_id("req-2") == 1
     assert await stage_pool.pick("req-1") == 0
@@ -996,6 +1000,38 @@ def test_build_add_request_message_releases_preselected_replica_on_preprocess_er
         )
 
     assert stage_pool.get_bound_replica_id("req-error") is None
+
+
+def test_prepare_add_request_releases_preselected_replica_on_cfg_error(mocker: MockerFixture):
+    engine = object.__new__(AsyncOmniEngine)
+    params = SamplingParams(max_tokens=8)
+    engine.model = "test-model"
+    engine.default_sampling_params_list = [params]
+    engine.stage_metadata = [StageRuntimeInfo(final_output=False, final_output_type=None, stage_type="llm")]
+    engine.supported_tasks = ("generate",)
+    stage_pool = StagePool(0, [_FakeStageClient(), _FakeStageClient()])
+    balancer = LeastWorkBalancer()
+    stage_pool.attach_load_balancer(balancer)
+    engine.stage_pools = [stage_pool]
+
+    input_processor = mocker.Mock()
+    input_processor.process_inputs.return_value = _make_engine_core_request("req-cfg-error")
+    engine.input_processor = input_processor
+    engine.prompt_expand_func = mocker.Mock(side_effect=ValueError("companion boom"))
+
+    with pytest.raises(ValueError, match="companion boom"):
+        engine._prepare_add_request(
+            request_id="req-cfg-error",
+            prompt={
+                "prompt": "describe",
+                "multi_modal_data": {"image": "same-image"},
+            },
+            sampling_params_list=[params],
+            final_stage_id=1,
+        )
+
+    assert stage_pool.get_bound_replica_id("req-cfg-error") is None
+    assert balancer._requests == {}
 
 
 def test_cfg_companion_build_failure_admits_nothing(mocker: MockerFixture):

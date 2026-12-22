@@ -196,8 +196,11 @@ Because `omni_lb_policy` is read once at `AsyncOmniEngine` construction — not 
 steps, resolution, output count, and frame count, then keeps per-replica
 outstanding work updated as requests are submitted and released. It is intended
 for heterogeneous request mixes where request count alone is a poor proxy for
-replica load. Set it directly with `--omni-lb-policy least-work`; strategy
-`routing:` values remain `random`, `round_robin`, and `least_queue`.
+replica load. When diffusion sampling parameters omit `num_inference_steps`,
+the estimator uses a fixed relative step baseline so resolution, output count,
+and frame count still affect placement. Set it directly with
+`--omni-lb-policy least-work`; strategy `routing:` values remain `random`,
+`round_robin`, and `least_queue`.
 
 In single-runtime serving, `least-queue-length` and `least-work` also attach a
 balancer to each `StagePool`. The default `random` and `round-robin` policies
