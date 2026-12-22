@@ -86,3 +86,29 @@ def test_thinker_ngram_limits_drafts_before_accounting(
     assert output.num_scheduled_tokens == {"chat": 1 + len(expected), "duplex": 1}
     assert output.total_num_scheduled_tokens == 2 + len(expected)
     assert booked_tokens == output.num_scheduled_tokens
+
+
+@pytest.mark.parametrize(
+    "stage,arch,method,expected",
+    [
+        ("llm", "MiniCPMO45OmniForConditionalGeneration", "dspark", "dspark"),
+        ("thinker", "Qwen3OmniMoeForConditionalGeneration", "dflash", "dflash"),
+        ("llm", "MiniCPMO45OmniForConditionalGeneration", "dflash", None),
+        ("thinker", "Other", "dflash", None),
+        ("tts", "MiniCPMO45OmniForConditionalGeneration", "dspark", None),
+    ],
+)
+def test_native_duplex_draft_policy_is_scoped(stage, arch, method, expected):
+    scheduler = object.__new__(OmniARScheduler)
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(session_mode="duplex", model_stage=stage, architectures=[arch]),
+        scheduler_config=SimpleNamespace(async_scheduling=False),
+        speculative_config=SimpleNamespace(method=method),
+    )
+    scheduler.vllm_config = config
+    assert scheduler._duplex_draft_verifier() == expected
+    config.scheduler_config.async_scheduling = True
+    assert scheduler._duplex_draft_verifier() is None
+    config.scheduler_config.async_scheduling = False
+    config.model_config.session_mode = "turn"
+    assert scheduler._duplex_draft_verifier() is None

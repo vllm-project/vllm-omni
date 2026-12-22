@@ -1939,7 +1939,7 @@ def test_stream_history_allocates_only_for_scheduled_requests():
     [
         pytest.param("dflash", True, True, True, False, "turn", True, id="dflash"),
         pytest.param("dflash", True, True, True, True, "turn", True, id="dflash-native-turn"),
-        pytest.param("dflash", True, True, True, True, "duplex", False, id="dflash-native-duplex"),
+        pytest.param("dflash", True, True, True, True, "duplex", True, id="dflash-native-duplex"),
         pytest.param("dflash", False, True, True, False, "turn", False, id="dflash-without-shared-aux"),
         pytest.param("ngram_gpu", False, True, True, False, "turn", True, id="ngram_gpu"),
         pytest.param("ngram_gpu", False, True, True, True, "turn", True, id="ngram_gpu-native-turn"),

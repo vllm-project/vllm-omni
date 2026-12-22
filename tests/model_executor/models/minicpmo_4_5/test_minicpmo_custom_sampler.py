@@ -61,7 +61,7 @@ def test_thinker_selects_verifier_for_underlying_sampler(monkeypatch, device_typ
     from vllm_omni.model_executor.models.minicpmo_4_5.duplex.sampling import MiniCPMO45DuplexSampler
     from vllm_omni.platforms.npu.models import minicpmo_dspark_sampler
 
-    spec = SimpleNamespace(method=spec_method) if spec_method else None
+    spec = SimpleNamespace(method=spec_method, num_speculative_tokens=7) if spec_method else None
     model = SimpleNamespace(
         model_stage="llm",
         vllm_config=SimpleNamespace(
@@ -89,6 +89,12 @@ def test_thinker_selects_verifier_for_underlying_sampler(monkeypatch, device_typ
     sampler, verifier = omni_mod.MiniCPMO45OmniForConditionalGeneration.mrv2_custom_sampler(model, base_sampler)
 
     assert isinstance(sampler, MiniCPMO45DuplexSampler)
+    if spec_method == "dspark":
+        from vllm_omni.model_executor.models.minicpmo_4_5.duplex.sampling import DuplexDSparkVerifier
+
+        assert isinstance(verifier, DuplexDSparkVerifier)
+        assert verifier.policy is sampler and verifier.width == 7
+        verifier = verifier.ordinary
     assert verifier == ((expected, base_sampler, spec, device) if expected is not None else None)
     assert rejection_sampler.gather_draft_sampled is original_gather
 
@@ -129,3 +135,58 @@ def test_native_dspark_verifier_masks_only_prefill_placeholders(monkeypatch):
     monkeypatch.setattr(minicpmo_dspark_sampler, "get_num_sampled_and_rejected", count_sampled)
     result = verifier(torch.empty(5, 16), batch)
     torch.testing.assert_close(result.sampled_token_ids, torch.tensor([-1, 10, 15, 13, 11], dtype=torch.int32))
+
+
+def test_duplex_dspark_commits_only_matching_prefix_and_target_draw(monkeypatch):
+    from dataclasses import dataclass
+
+    import numpy as np
+
+    from vllm_omni.model_executor.models.minicpmo_4_5.duplex import sampling
+
+    # Four rows: accepted prefix plus bonus, first-token mismatch, stop
+    # inside an accepted prefix, and a request without drafts.
+    NS = SimpleNamespace
+    monkeypatch.setattr(sampling, "_sampling_context", lambda *_: None)
+    monkeypatch.setattr(sampling, "get_num_sampled_and_rejected", lambda n, lens, cu, *_: (n, cu.diff() - n))
+
+    @dataclass
+    class Row:
+        row_idx: int
+        request_id: str
+
+    rows = [Row(i, str(i)) for i in range(4)]
+    model = NS(
+        _mrv2_sampling_infos={
+            r.request_id: dict(sampling_params=NS(temperature=0.5, top_k=3, top_p=0.9)) for r in rows
+        },
+        _minicpmo45_chunk_terminator_token_ids=lambda x: {99},
+        _minicpmo45_native_duplex_token_ids=lambda: None,
+        prepare_duplex_sampling=lambda *args: None,
+        sample=lambda logits, metadata: NS(sampled_token_ids=logits),
+    )
+    p = NS(
+        model=model,
+        _helper=NS(refresh_active_request=lambda *a: None, rows=lambda r: rows),
+        generators={},
+        _metadata=lambda b, a, i, d: NS(output_token_ids=[[] for r in a]),
+        _histories={r.request_id: (None, []) for r in rows},
+        req_states=NS(prefill_len=NS(gpu=None)),
+    )
+
+    b = NS(
+        req_ids=list(p._histories),
+        num_reqs=4,
+        cu_num_logits_np=np.array([0, 3, 6, 9, 10]),
+        num_scheduled_tokens=np.array([3, 3, 3, 1]),
+        is_prefilling_np=[False] * 4,
+        input_ids=torch.tensor([0, 3, 5, 0, 6, 7, 0, 99, 8, 0]),
+        logits_indices=torch.arange(10),
+        seq_lens=torch.ones(4, dtype=torch.int32),
+        cu_num_logits=torch.tensor([0, 3, 6, 9, 10]),
+        idx_mapping=None,
+    )
+    v = sampling.DuplexDSparkVerifier(p, None, 7)
+    o = v(torch.tensor([3, 5, 4, 2, 7, 3, 99, 8, 1, 12]), b)
+    assert o.num_sampled.tolist() == [3, 1, 1, 1] and o.num_rejected.tolist() == [0, 2, 2, 0]
+    assert [h for _, h in p._histories.values()] == [[3, 5, 4], [2], [99], [12]]

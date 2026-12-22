@@ -741,7 +741,17 @@ class OmniARModelRunner(OmniGPUModelRunner):
         return (
             (self._shares_drafter_aux_output() and spec is not None and spec.method == "dflash")
             or self._uses_draft_free_speculative_payload()
-        ) and (self._omni_data_plane is None or uses_native_resumable_speech(self.model_config))
+        ) and (
+            self._omni_data_plane is None
+            or uses_native_resumable_speech(self.model_config)
+            # A duplex VAD commit starts a fresh Thinker request. Pack every
+            # accepted embedding without enabling resumable segment replay.
+            or (
+                spec.method == "dflash"
+                and getattr(self.model_config, "session_mode", "turn") == "duplex"
+                and getattr(self.model_config, "supports_resumable_speech", False)
+            )
+        )
 
     def _uses_draft_free_speculative_payload(self) -> bool:
         # The span is built from rejection-sampler output, so ngram_gpu needs

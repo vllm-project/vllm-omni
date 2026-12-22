@@ -330,10 +330,14 @@ class Qwen3OmniMoeForConditionalGeneration(
                             "use session_mode=turn or disable speculation"
                         )
                 if spec_config.method == "dflash":
-                    if getattr(vllm_config.model_config, "session_mode", "turn") == "duplex":
+                    if getattr(vllm_config.model_config, "session_mode", "turn") == "duplex" and not (
+                        self.is_staged_run
+                        and getattr(vllm_config.model_config, "use_v2_model_runner", False)
+                        and getattr(vllm_config.model_config, "async_chunk", False)
+                        and not vllm_config.scheduler_config.async_scheduling
+                    ):
                         raise ValueError(
-                            "Qwen3-Omni DFlash does not support session_mode=duplex; "
-                            "use session_mode=turn or disable DFlash"
+                            "Qwen3-Omni DFlash duplex requires staged MRv2 with synchronous async-chunk scheduling"
                         )
                     if vllm_config.parallel_config.pipeline_parallel_size > 1:
                         raise ValueError(

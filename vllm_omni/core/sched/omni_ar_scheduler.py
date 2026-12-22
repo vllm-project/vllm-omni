@@ -951,7 +951,7 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
                 native_duplex = info.get("native_duplex") or (
                     isinstance(duplex, dict) and duplex.get("data_plane") is True
                 )
-                filtered.append([] if native_duplex else tokens)
+                filtered.append([] if native_duplex and self._duplex_draft_verifier() != "dspark" else tokens)
             draft_token_ids = DraftTokenIds(draft_token_ids.req_ids, filtered)
         if getattr(self, "_scheduler_ngram", None) is not None:
             draft_token_ids = DraftTokenIds(
@@ -1111,6 +1111,29 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
             if req.spec_token_ids:
                 req.spec_token_ids = []
 
+    def _duplex_draft_verifier(self):
+        cfg = getattr(self, "vllm_config", None)
+        mc = getattr(cfg, "model_config", None)
+        spec = getattr(cfg, "speculative_config", None)
+        if getattr(mc, "session_mode", None) != "duplex" or spec is None:
+            return None
+        if getattr(getattr(cfg, "scheduler_config", None), "async_scheduling", True):
+            return None
+        stage = getattr(mc, "model_stage", None)
+        if (
+            stage == "llm"
+            and spec.method == "dspark"
+            and any("MiniCPMO45" in arch for arch in (getattr(mc, "architectures", None) or ()))
+        ):
+            return "dspark"
+        if (
+            stage == "thinker"
+            and spec.method == "dflash"
+            and any("Qwen3Omni" in arch for arch in (getattr(mc, "architectures", None) or ()))
+        ):
+            return "dflash"
+        return None
+
     def _limit_thinker_drafts(self, scheduler_output: SchedulerOutput) -> None:
         spec_tokens = scheduler_output.scheduled_spec_decode_tokens
         if not spec_tokens:
@@ -1125,7 +1148,7 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
             # Native duplex needs one logit row per request. On the MRv2
             # scheduler Ngram path, also keep non-greedy requests on the
             # ordinary sampler when they share a step with greedy requests.
-            if self._uses_native_duplex_sampler(request) or (
+            if (self._uses_native_duplex_sampler(request) and not self._duplex_draft_verifier()) or (
                 scheduler_ngram and params is not None and params.sampling_type != SamplingType.GREEDY
             ):
                 draft_limit = 0

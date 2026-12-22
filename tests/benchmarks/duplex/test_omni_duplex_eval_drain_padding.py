@@ -285,3 +285,18 @@ async def test_stalled_input_is_bounded_and_the_sample_still_lands(monkeypatch, 
     assert result.metadata["response_done"] is True
     assert result.metadata["input_timeout"] in result.error
     assert result.output.exists()  # the sample still lands its artifacts
+
+
+async def test_receipts_bound_silence_while_source_audio_is_queued():
+    client = _RecordingClient()
+    stop = asyncio.Event()
+    task = asyncio.create_task(runner._pad_silence_until_stopped(client, 20, stop, clip_units=3))
+    try:
+        await asyncio.sleep(0.15)
+        assert len(client.calls) == 2
+        client.events.events.append({"type": "input_audio_buffer.processed", "unit_end_ms": 80})
+        await asyncio.sleep(0.15)
+        assert len(client.calls) == 3
+    finally:
+        stop.set()
+        await asyncio.wait_for(task, timeout=1)

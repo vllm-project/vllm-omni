@@ -273,3 +273,23 @@ async def test_curated_stats_survive_result_json_without_changing_metrics(monkey
 def test_stats_diagnostics_ignore_optional_or_malformed_values(stats) -> None:
     encoded = json.dumps(runner._session_stats_diagnostics(stats), allow_nan=False)
     assert "private" not in encoded
+
+
+@pytest.mark.parametrize("finish", [True, False])
+async def test_turn_stats_keep_last_snapshot_when_work_is_pending(finish):
+    pending = {"turns": [{"response_ids": ["r1"], "status": "done", "final": False}]}
+    final = {"turns": [{"response_ids": ["r1"], "status": "done", "final": True}]}
+    client = SimpleNamespace(get_session_stats=AsyncMock(side_effect=[pending, final if finish else TimeoutError()]))
+    request_ids = set()
+    actual = await runner._collect_turn_stats(client, request_ids, wait_for_work=True)
+    assert actual == (final if finish else pending)
+    assert len(request_ids) == 2
+
+
+async def test_no_extra_stats_query_for_unrecoverable_or_unrequested_work():
+    turn = {"response_ids": ["r1"], "status": "done", "final": False}
+    for wait, truncated in ((False, False), (True, True)):
+        turn["chunks"] = [{"truncated": truncated}]
+        client = SimpleNamespace(get_session_stats=AsyncMock(return_value={"turns": [turn]}))
+        await runner._collect_turn_stats(client, set(), wait_for_work=wait)
+        client.get_session_stats.assert_awaited_once()

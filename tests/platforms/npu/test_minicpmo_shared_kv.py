@@ -198,3 +198,11 @@ def test_rejects_specialized_allocators(config, specs, monkeypatch, setting):
             is_layer_compact=False, is_block_compact=True
         )
     assert not can_share_minicpmo_kv(config, specs)
+
+
+def test_ascend_full_attention_compat_layout(config, specs):
+    from vllm_ascend.core.kv_cache_compat import FullAttentionSpec
+
+    full = FullAttentionSpec(block_size=128, num_kv_heads=2, head_size=64, dtype=torch.bfloat16)
+    assert can_share_minicpmo_kv(config, (full, specs[1]))
+    assert not can_share_minicpmo_kv(config, (*specs, full))

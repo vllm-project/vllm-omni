@@ -236,7 +236,13 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
         is_duplex = getattr(vllm_config.model_config, "session_mode", "turn") == "duplex"
         self._colocated_npu_duplex = False
         if self.model_stage == "llm" and is_duplex and current_omni_platform.is_npu():
-            if has_colocated_npu_duplex_placement(additional_config):
+            # The isolated Thinker can use the same audio batching and
+            # frame preparation. Keep its own graph profile and leave the
+            # placement checks for automatic single-card setup intact.
+            dedicated = additional_config.get("duplex_dedicated_preparation") is True
+            if has_colocated_npu_duplex_placement(additional_config) or (
+                dedicated and getattr(vllm_config.model_config, "use_v2_model_runner", False)
+            ):
                 self._colocated_npu_duplex = supports_colocated_npu_duplex_preparation()
             else:
                 logger.info("MiniCPM-o Thinker duplex preparation disabled by the resolved deployment")
@@ -1261,7 +1267,12 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
                 verifier_cls = MiniCPMONPUDSparkRejectionSampler
                 logger.info("MiniCPM-o MRv2 DSpark uses the native NPU draft gather")
 
-            return duplex_sampler, verifier_cls(sampler, spec, sampler.req_states.draft_tokens.device)
+            verifier = verifier_cls(sampler, spec, sampler.req_states.draft_tokens.device)
+            if spec.method == "dspark":
+                from .duplex.sampling import DuplexDSparkVerifier
+
+                verifier = DuplexDSparkVerifier(duplex_sampler, verifier, spec.num_speculative_tokens)
+            return duplex_sampler, verifier
         # Keep the runner's defaults, including the rejection sampler that
         # verifies draft tokens.
         return None

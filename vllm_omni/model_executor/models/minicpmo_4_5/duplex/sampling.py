@@ -161,7 +161,7 @@ class MiniCPMO45DuplexSampler(OmniSampler):
             helper.refresh_active_request(runner, request_id)
         rows = helper.rows(runner)
         if rows and input_batch.num_draft_tokens:
-            raise NotImplementedError("MiniCPM-o MRv2 duplex sampling does not support speculative decoding")
+            raise RuntimeError("Draft batches must enter DuplexDSparkVerifier")
         # Partial prefills are discarded by the runner and must not mutate the
         # policy latches or advance their generators.
         rows = tuple(
@@ -206,6 +206,98 @@ class MiniCPMO45DuplexSampler(OmniSampler):
         return SamplerOutput(
             sampled_token_ids=policy_output.sampled_token_ids.long(),
             logprobs_tensors=policy_output.logprobs_tensors,
+            num_nans=None,
+            num_sampled=counts,
+            num_rejected=rejected,
+        )
+
+
+class DuplexDSparkVerifier:
+    """Verify deterministic drafts with target draws under the native duplex policy.
+
+    Advance the session and its RNG only for committed positions. Never sample
+    the rejected suffix. Each draft batch includes a final bonus logit.
+    """
+
+    def __init__(self, policy, ordinary, width):
+        self.policy = policy
+        self.ordinary = ordinary
+        self.width = width
+
+    def __getattr__(self, name):
+        return getattr(self.ordinary, name)
+
+    def __call__(self, logits, input_batch, draft_logits=None):
+        from copy import copy
+
+        b = input_batch
+        policy = self.policy
+        model = policy.model
+        infos = getattr(model, "_mrv2_sampling_infos", {})
+        runner = _sampling_context(b, infos)
+        for rid in b.req_ids:
+            policy._helper.refresh_active_request(runner, rid)
+        rows = tuple(policy._helper.rows(runner))
+        if not rows:
+            return self.ordinary(logits, b, draft_logits)
+        if len(rows) != b.num_reqs:
+            raise RuntimeError("Use a dedicated duplex endpoint for DSpark")
+        offsets = b.cu_num_logits_np
+        widths = offsets[1:] - offsets[:-1] - 1
+        # _metadata reads the committed prefix, not the proposed suffix.
+        base = copy(b)
+        base.num_scheduled_tokens = b.num_scheduled_tokens - widths
+        active = [
+            r
+            for r in rows
+            if not b.is_prefilling_np[r.row_idx]
+            or b.num_computed_prefill_tokens_np[r.row_idx] + base.num_scheduled_tokens[r.row_idx]
+            >= b.prefill_len_np[r.row_idx]
+        ]
+        if len(active) != len(rows) and any(widths[r.row_idx] for r in rows if r not in active):
+            raise RuntimeError("Partial prefills cannot carry draft tokens")
+        meta = policy._metadata(base, active, infos, logits.device)
+        history = {r.row_idx: h for r, h in zip(active, meta.output_token_ids)}
+        proposed = b.input_ids[b.logits_indices].tolist()
+        stops = model._minicpmo45_chunk_terminator_token_ids(model._minicpmo45_native_duplex_token_ids())
+        result = [[-1] * (self.width + 1) for _ in rows]
+        counts = [1] * len(rows)
+        for depth in range(self.width + 1):
+            if not active:
+                break
+            indices = [int(offsets[r.row_idx]) + depth for r in active]
+            step = logits.index_select(0, index_to_device(indices, logits.device))
+            m = SimpleNamespace(
+                output_token_ids=[history[r.row_idx] for r in active],
+                generators={
+                    j: policy.generators[r.request_id]
+                    for j, r in enumerate(active)
+                    if r.request_id in policy.generators
+                },
+                **{
+                    attr: torch.tensor([getattr(infos[r.request_id]["sampling_params"], attr) for r in active])
+                    for attr in ("temperature", "top_k", "top_p")
+                },
+            )
+            m.all_greedy = bool((m.temperature <= 0).all())
+            model.prepare_duplex_sampling(step, m, tuple(replace(r, row_idx=j) for j, r in enumerate(active)))
+            sampled = model.sample(step, m).sampled_token_ids.flatten().tolist()
+            onward = []
+            for r, token, pos in zip(active, sampled, indices, strict=True):
+                i = r.row_idx
+                result[i][depth] = token
+                counts[i] = depth + 1
+                history[i].append(token)
+                policy._histories[r.request_id][1].append(token)
+                if token not in stops and depth < widths[i] and proposed[pos + 1] == token:
+                    onward.append(r)
+            active = onward
+        counts, rejected = get_num_sampled_and_rejected(
+            b.seq_lens.new_tensor(counts), b.seq_lens, b.cu_num_logits, b.idx_mapping, policy.req_states.prefill_len.gpu
+        )
+        return SamplerOutput(
+            sampled_token_ids=torch.tensor(result, device=logits.device, dtype=torch.long),
+            logprobs_tensors=None,
             num_nans=None,
             num_sampled=counts,
             num_rejected=rejected,
