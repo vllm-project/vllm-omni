@@ -1057,6 +1057,25 @@ async def test_keep_pause_acks_after_running_batch_and_freezes_queue():
 
 
 @pytest.mark.asyncio
+async def test_cache_reload_waits_for_the_running_batch_and_precedes_queued_requests():
+    engine = _make_engine_with_loop(asyncio.get_running_loop())
+    gate = engine.executor.gates["A"] = threading.Event()
+    try:
+        a = _submit(engine, "A")
+        await _wait_until(lambda: _executed(engine) == [("A", "v1")])
+        b = _submit(engine, "B")
+        reload = asyncio.create_task(engine.async_collective_rpc("reload_cache", args=("tea_cache", None)))
+        await _wait_until(lambda: not engine._rpc_queue.empty() and engine.scheduler.num_waiting_requests() == 1)
+
+        gate.set()
+        await asyncio.wait_for(asyncio.gather(a, reload, b), 3.0)
+        assert _methods(engine) == ["execute_model", "reload_cache", "execute_model"]
+        assert [tag for tag, _ in _executed(engine)] == ["A", "B"]
+    finally:
+        _stop_engine(engine)
+
+
+@pytest.mark.asyncio
 async def test_keep_pause_ack_does_not_release_later_rpcs_before_the_batch_is_emitted():
     """A pause ACK must not open the queue to RPCs that touch device memory
     (sleep) before the batch that just ran has been delivered.

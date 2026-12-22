@@ -19,6 +19,7 @@ Main cache backend implementations:
 All backends implement the same interface:
 - enable(pipeline): Enable cache on the pipeline
 - refresh(pipeline, num_inference_steps, verbose): Refresh cache state
+- disable(pipeline): Remove the cache (only backends that can be switched while loaded)
 - is_enabled(): Check if cache is enabled
 """
 
@@ -90,6 +91,10 @@ class CacheBackend(ABC):
             verbose: Whether to log refresh operations (default: True)
         """
         raise NotImplementedError("Subclasses must implement refresh()")
+
+    def disable(self, pipeline: Any) -> None:
+        """Remove the cache from the pipeline so later requests run natively."""
+        raise NotImplementedError(f"{type(self).__name__} cannot be disabled on a loaded pipeline")
 
     def is_enabled(self) -> bool:
         """

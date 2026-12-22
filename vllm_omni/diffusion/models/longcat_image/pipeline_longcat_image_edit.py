@@ -227,6 +227,8 @@ class LongCatImageEditPipeline(
     _dit_modules: ClassVar[list[str]] = ["transformer"]
     _encoder_modules: ClassVar[list[str]] = ["text_encoder"]
     _vae_modules: ClassVar[list[str]] = ["vae"]
+    supports_cache_reload: ClassVar[bool] = True
+    default_num_inference_steps: ClassVar[int] = 50
 
     def __init__(
         self,
@@ -566,7 +568,7 @@ class LongCatImageEditPipeline(
 
         sigmas = req.sampling_params.sigmas
         guidance_scale = req.sampling_params.guidance_scale
-        num_inference_steps = req.sampling_params.num_inference_steps or 50
+        num_inference_steps = req.sampling_params.num_inference_steps or self.default_num_inference_steps
         num_images_per_prompt = (
             req.sampling_params.num_outputs_per_prompt if req.sampling_params.num_outputs_per_prompt > 0 else 1
         )

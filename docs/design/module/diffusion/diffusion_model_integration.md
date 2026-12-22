@@ -202,6 +202,19 @@ upstream WTE can track layer completion and preserve live storage. See the
 [weight-transfer contract](../../feature/weight_transfer.md#diffusion-loading-contract)
 for support limits and validation requirements.
 
+## Cache reloading
+
+Pipelines whose cache can be switched without a restart opt in with
+`supports_cache_reload`. Before setting it, compare live switches between
+`none`, `tea_cache` and `cache_dit` with fresh starts, using `enforce_eager=True`:
+images and transformer outputs must be identical, also for requests that follow each
+other. Declare `default_num_inference_steps` and use it in `forward()`, so that a
+request without a step count also prepares Cache-DiT for its own length. Do not opt in
+a pipeline that reads `cache_backend` or `cache_config` while it is being built,
+that switches Cache-DiT per request, or whose TeaCache is not a hook on
+`pipeline.transformer`, because a switch removes it only there. See
+[Switching Caches Without a Restart](../../../user_guide/diffusion/cache_acceleration/cache_reload.md).
+
 ## Exact conditioning projection reuse
 
 Models with repeated conditioning projections can use `ExactProjectionCache`

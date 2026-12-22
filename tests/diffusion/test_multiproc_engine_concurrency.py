@@ -1113,6 +1113,35 @@ class TestWorkerProcRpcRankStatus:
         assert status["bool_result"] is None
         assert "local boom" in status["traceback"]
 
+    @pytest.mark.parametrize("refusing_rank", [0, 1])
+    def test_execute_rpc_reports_a_refusal_on_any_rank_as_a_failure(self, monkeypatch, refusing_rank):
+        request = {
+            "method": "reload_cache",
+            "args": (),
+            "kwargs": {},
+            "output_rank": 0,
+            "exec_all_ranks": True,
+            "collect_rank_status": True,
+        }
+        statuses = []
+
+        def gather(_, status):
+            statuses.append(status)
+            return statuses
+
+        monkeypatch.setattr(WorkerProc, "_gather_rpc_rank_statuses", gather)
+
+        for rank in (1, 0):
+            proc = self._make_worker_proc()
+            proc.gpu_id = rank
+            answer = {"supported": False, "error": "not on this rank"} if rank == refusing_rank else {"supported": True}
+            proc.worker.execute_method = Mock(return_value=answer)
+            result, should_reply = proc._execute_rpc(dict(request))
+            assert should_reply is (rank == 0)
+
+        with pytest.raises(RuntimeError, match=f"reload_cache.*rank {refusing_rank}.*not on this rank"):
+            MultiprocDiffusionExecutor._handle_rpc_response(result)
+
     def test_execute_rpc_collect_exception_releases_traceback_and_device_cache(self, monkeypatch):
         proc = self._make_worker_proc()
         original = RuntimeError("local boom")

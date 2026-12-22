@@ -49,10 +49,16 @@ from vllm_omni.diffusion.cache.prompt_embed_cache import (
     resolve_prompt_embed_cache_config,
     track_prompt_embed_cache_stats,
 )
+from vllm_omni.diffusion.cache.reload import load_first_blocks, validate_cache_reload
 from vllm_omni.diffusion.cache.selector import get_cache_backend
 from vllm_omni.diffusion.cancellation import check_request_cancellation, request_cancellation_scope
 from vllm_omni.diffusion.compile import regionally_compile
-from vllm_omni.diffusion.data import DiffusionOutput, DiffusionRequestAbortedError, OmniDiffusionConfig
+from vllm_omni.diffusion.data import (
+    DiffusionCacheConfig,
+    DiffusionOutput,
+    DiffusionRequestAbortedError,
+    OmniDiffusionConfig,
+)
 from vllm_omni.diffusion.diffusion_kv.config import DiffusionKVCacheMode
 from vllm_omni.diffusion.diffusion_kv.metadata import DiffusionKVMetadata
 from vllm_omni.diffusion.diffusion_kv.model_runner_backend import DiffusionKVModelRunnerBackend
@@ -476,6 +482,35 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
             self.pipeline._interaction_coordinator = self._interaction_coordinator
 
         self._validate_service_attention_schedule()
+
+    def reload_cache(self, cache_backend: str, cache_config: dict[str, Any] | None = None) -> None:
+        """Replace the cache of the loaded pipeline. If the new cache is refused or fails, the current one stays.
+
+        The engine runs this between batches: a running request finishes with the cache it
+        started with, and every request that starts later uses the new one.
+        """
+        validate_cache_reload(self.pipeline, self.od_config, cache_backend)
+        config = DiffusionCacheConfig.from_dict(cache_config or {})
+        current, replacement = self.cache_backend, get_cache_backend(cache_backend, config)
+
+        load_first_blocks(self.offload_backend)
+        if current is not None:
+            current.disable(self.pipeline)
+        if replacement is not None:
+            try:
+                replacement.enable(self.pipeline)
+            except Exception:
+                if current is not None:
+                    current.enable(self.pipeline)
+                raise
+
+        self.cache_backend = replacement
+        self.od_config.cache_backend = cache_backend
+        self.od_config.cache_config = config
+        runtime = getattr(self, "_execution_runtime", None)
+        if runtime is not None:
+            runtime.update(cache_backend=cache_backend, cache_config=None if replacement is None else config)
+        logger.info("Diffusion cache switched to %s", cache_backend)
 
     def _load_model_unified(
         self,
@@ -1460,7 +1495,8 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
 
         Builds a ``DiffusionRequestBatch`` from scheduled new requests, runs
         per-request setup, and calls ``pipeline.forward(batch)``. The pipeline
-        must declare ``supports_request_batch = True``.
+        must declare ``supports_request_batch = True``. ``od_config`` is the engine's
+        startup copy; the worker's own config is used, since a cache reload updates only that.
         """
         for new_req in scheduler_output.scheduled_new_reqs:
             validate_new_request_data_identity(new_req)
@@ -1477,7 +1513,7 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
                     installed_request_ids.append(new_req.request_id)
             return self._execute_request_list(
                 reqs,
-                od_config=od_config,
+                od_config=self.od_config,
                 allow_single_output=False,
                 require_request_batch_support=True,
                 record_name="pipeline_forward_batch",
