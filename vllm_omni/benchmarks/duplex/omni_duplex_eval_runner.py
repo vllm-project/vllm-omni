@@ -851,7 +851,9 @@ async def _collect_turn_stats(client, request_ids: set[str], *, wait_for_work: b
         event_id = f"evt_{uuid4().hex}"
         request_ids.add(event_id)
         try:
-            result = await client.get_session_stats(timeout_s=remaining, event_id=event_id)
+            result = await client.get_session_stats(
+                timeout_s=remaining, send_timeout_s=_SESSION_STATS_TIMEOUT_S, event_id=event_id
+            )
         except (TimeoutError, ConnectionError) as exc:
             logger.warning("Omni-DuplexEval session stats unavailable: %s", exc)
             break

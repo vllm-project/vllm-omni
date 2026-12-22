@@ -82,7 +82,9 @@ class _CompletedSessionClient:
 
 
 class _StatsErrorClient(_CompletedSessionClient):
-    async def get_session_stats(self, *, timeout_s: float = 10.0, event_id: str | None = None) -> dict[str, object]:
+    async def get_session_stats(
+        self, *, timeout_s: float = 10.0, event_id: str | None = None, send_timeout_s: float | None = None
+    ) -> dict[str, object]:
         del timeout_s
         request_id = event_id or "evt_stats"
         self.events.add(
@@ -100,8 +102,12 @@ class _StalledStatsSendClient(_CompletedSessionClient):
         if event.get("type") == "session.stats.get":
             await asyncio.Event().wait()
 
-    async def get_session_stats(self, *, timeout_s: float = 10.0, event_id: str | None = None) -> dict[str, object]:
-        return await RealtimeDuplexClient.get_session_stats(self, timeout_s=timeout_s, event_id=event_id)
+    async def get_session_stats(
+        self, *, timeout_s: float = 10.0, event_id: str | None = None, send_timeout_s: float | None = None
+    ) -> dict[str, object]:
+        return await RealtimeDuplexClient.get_session_stats(
+            self, timeout_s=timeout_s, event_id=event_id, send_timeout_s=send_timeout_s
+        )
 
 
 def _sample() -> DuplexSample:
