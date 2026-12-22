@@ -3,6 +3,8 @@
 """OmniModelState: mixed-batch reorder, state isolation/slot reuse, MTP
 graph/eager paths with per-request seed independence, async snapshot ownership."""
 
+import gc
+import weakref
 from collections import namedtuple
 from contextlib import nullcontext
 from dataclasses import replace
@@ -522,6 +524,26 @@ def _make_encoder_state(monkeypatch, model, encoder_dim=4, mm_inputs=True):
     monkeypatch.setattr(DefaultModelState, "__init__", default_init)
     config = SimpleNamespace(model_config=SimpleNamespace(), scheduler_config=SimpleNamespace(max_num_seqs=2))
     return OmniModelState(config, model, object() if mm_inputs else None, torch.device("cpu"))
+
+
+def test_dropped_model_state_frees_model_graphs_without_gc(monkeypatch):
+    class FakeGraph:
+        pass
+
+    model = torch.nn.Module()
+    model.graph = FakeGraph()
+    state = _make_encoder_state(monkeypatch, model, mm_inputs=False)
+    dropped, graph = weakref.ref(state), weakref.ref(model.graph)
+
+    was_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        del state, model
+        assert dropped() is None
+        assert graph() is None
+    finally:
+        if was_enabled:
+            gc.enable()
 
 
 @pytest.mark.parametrize(

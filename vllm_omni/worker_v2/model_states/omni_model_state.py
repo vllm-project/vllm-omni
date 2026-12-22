@@ -16,6 +16,7 @@ from __future__ import annotations
 import inspect
 import threading
 import types
+import weakref
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any, cast
@@ -238,7 +239,7 @@ class OmniModelState(DefaultModelState):
                 device=device,
             )
 
-        self._mtp_state = MTPState(self)
+        self._mtp_state = MTPState(cast(OmniModelState, weakref.proxy(self)))
         # Capability flag, not an eager/deferred timing choice. Built-in MTP
         # completes frames in post_sample; preprocess consumes cached inputs.
         self._has_mtp = self._mtp_state._mtp_input_ids is not None and bool(getattr(model, "has_talker_mtp", False))
