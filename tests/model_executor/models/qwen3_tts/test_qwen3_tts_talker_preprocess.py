@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
+import gc
+import weakref
 from collections import OrderedDict, UserDict
 from contextlib import nullcontext
 from types import SimpleNamespace
@@ -27,16 +29,11 @@ from vllm_omni.worker_v2.model_states.intermediate_buffer import OmniIntermediat
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 
-@pytest.mark.parametrize("capture_sizes,expected", [(None, [1, 8]), ([2, 4, 16], [1, 2, 4, 8])])
-def test_talker_initializes_predictor_buckets_without_cuda_graphs(mocker, capture_sizes, expected):
+def _patch_talker_init(mocker, capture_sizes=None):
+    """Stub what the talker constructor loads; return the predictor and a config."""
     from vllm_omni.model_executor.models.qwen3_tts import qwen3_tts_talker as module
 
-    # Stop at the predictor boundary, before the constructor loads tokenizers.
-    class BucketsConfiguredError(Exception):
-        pass
-
     predictor = mocker.Mock()
-    predictor.configure_mtp_execution_buckets.side_effect = BucketsConfiguredError
     predictor_cls = mocker.patch.object(
         module, "Qwen3TTSTalkerCodePredictorForConditionalGenerationVLLM", return_value=predictor
     )
@@ -64,9 +61,52 @@ def test_talker_initializes_predictor_buckets_without_cuda_graphs(mocker, captur
         scheduler_config=SimpleNamespace(max_num_seqs=8),
         parallel_config=SimpleNamespace(),
     )
+    return predictor, config
+
+
+@pytest.mark.parametrize("capture_sizes,expected", [(None, [1, 8]), ([2, 4, 16], [1, 2, 4, 8])])
+def test_talker_initializes_predictor_buckets_without_cuda_graphs(mocker, capture_sizes, expected):
+    # Stop at the predictor boundary, before the constructor loads tokenizers.
+    class BucketsConfiguredError(Exception):
+        pass
+
+    predictor, config = _patch_talker_init(mocker, capture_sizes)
+    predictor.configure_mtp_execution_buckets.side_effect = BucketsConfiguredError
     with pytest.raises(BucketsConfiguredError):
-        module.Qwen3TTSTalkerForConditionalGeneration(vllm_config=config)
+        Qwen3TTSTalkerForConditionalGeneration(vllm_config=config)
     predictor.configure_mtp_execution_buckets.assert_called_once_with(expected)
+
+
+def test_dropped_talker_is_freed_without_gc(mocker):
+    from vllm_omni.model_executor.models.qwen3_tts import qwen3_tts_talker as module
+
+    predictor, config = _patch_talker_init(mocker)
+    for name in ("Qwen3TTSTokenizerV2Config", "Qwen3TTSTokenizerV2Encoder", "AutoFeatureExtractor"):
+        mocker.patch.object(module, name)
+    module.Qwen3TTSTokenizerV2Config.from_pretrained.return_value = SimpleNamespace(
+        encoder_config=None, encoder_valid_num_quantizers=16, encode_downsample_rate=1920
+    )
+    mocker.patch.object(Qwen3TTSTalkerForConditionalGeneration, "_load_custom_voice_profiles")
+    encode = mocker.patch.object(Qwen3TTSTalkerForConditionalGeneration, "_encode_ref_audio_batch")
+
+    talker = Qwen3TTSTalkerForConditionalGeneration(vllm_config=config)
+
+    # The builder still reaches the live talker through each callback.
+    builder = talker._prompt_builder
+    ids = torch.tensor([1])
+    assert builder._codec_embed(ids) is talker.model.embed_input_ids(ids)
+    assert builder._residual_code_embeddings() is predictor.get_input_embeddings.return_value
+    assert builder._encode_ref_audio_batch_fn(["wav"], 24000, device="cpu") is encode.return_value
+    encode.assert_called_once_with(["wav"], 24000, device="cpu")
+
+    ref = weakref.ref(talker)
+    gc.collect()
+    gc.disable()
+    try:
+        del talker, builder
+        assert ref() is None
+    finally:
+        gc.enable()
 
 
 def _make_minimal_talker(

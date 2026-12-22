@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import copy
+import weakref
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from typing import Any
@@ -427,18 +428,20 @@ class Qwen3TTSTalkerForConditionalGeneration(nn.Module, WeightReloadValidator):
         # per-ref-audio / resampler caches, so they don't leak onto the
         # talker class. Other talker variants can construct their own builder
         # with the same set of dependencies and reuse ``build_prompt_embeds``
-        # verbatim.
+        # verbatim. The talker owns the builder, so the callbacks reach back
+        # through a weak proxy; bound methods would keep a dropped talker alive.
+        talker = weakref.proxy(self)
         self._prompt_builder = Qwen3TTSPromptEmbedsBuilder(
             config=self.config,
             talker_config=self.talker_config,
             model_path=model_path,
             text_embedding=self.text_embedding,
             text_projection=self.text_projection,
-            codec_embed=self.embed_input_ids,
-            residual_code_embeddings=lambda: self.code_predictor.get_input_embeddings(),
+            codec_embed=lambda input_ids: talker.embed_input_ids(input_ids),
+            residual_code_embeddings=lambda: talker.code_predictor.get_input_embeddings(),
             speaker_encoder=self.speaker_encoder,
             tts_pad_embed=self._tts_pad_embed,
-            encode_ref_audio_batch=self._encode_ref_audio_batch,
+            encode_ref_audio_batch=lambda wavs, sr, *, device: talker._encode_ref_audio_batch(wavs, sr, device=device),
             speaker_cache=self._speaker_cache,
             ref_audio_artifact_cache_max_entries=_ref_audio_artifact_cache_capacity(vllm_config),
         )
