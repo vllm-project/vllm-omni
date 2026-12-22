@@ -2355,7 +2355,7 @@ class StagePool:
                 try:
                     if self._release_diffusion_stage_payloads:
                         await cast(StagePoolDiffusionClient, client).collective_rpc_async(
-                            "release_stage_payloads", args=(ids,)
+                            "release_stage_payloads", timeout=self.RELEASE_RPC_TIMEOUT_S, args=(ids,)
                         )
                     else:
                         call = getattr(client, "call_utility_async", None)

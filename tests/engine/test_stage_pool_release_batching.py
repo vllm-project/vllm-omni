@@ -65,7 +65,9 @@ async def test_full_payload_producers_release_unread_segments():
     await asyncio.gather(_settle(encoder), _settle(denoise))
 
     ar_release.assert_awaited_once_with("omni_release_request_resources", ["aborted"])
-    diffusion_release.assert_awaited_once_with("release_stage_payloads", args=(["aborted"],))
+    diffusion_release.assert_awaited_once_with(
+        "release_stage_payloads", timeout=StagePool.RELEASE_RPC_TIMEOUT_S, args=(["aborted"],)
+    )
 
 
 @pytest.mark.asyncio
