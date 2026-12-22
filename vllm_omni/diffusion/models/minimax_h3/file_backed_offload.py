@@ -8,14 +8,17 @@ import hashlib
 import math
 import time
 from collections.abc import Generator
-from concurrent.futures import Future, ThreadPoolExecutor, wait
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
 from io import FileIO
+from itertools import cycle, islice
 from pathlib import Path
 from traceback import clear_frames
 
 import torch
 from torch import nn
+
+from vllm_omni.diffusion.offloader.block_cache import BlockCache
 
 _CHECKPOINT_DTYPES = {"BF16": torch.bfloat16, "F32": torch.float32}
 
@@ -85,10 +88,11 @@ class FileBackedBlockOffloader:
         self.copy_stream: torch.Stream | None = None
         self._reusable_copy_stream: torch.Stream | None = None
         self.executor: ThreadPoolExecutor | None = None
-        self.futures: dict[int, Future[torch.Event]] = {}
+        self.futures: dict[int, Future[tuple[int, torch.Tensor, torch.Event]]] = {}
         self.h2d_done: list[torch.Event | None] = [None] * self.num_slots
         self.compute_done: list[torch.Event | None] = [None] * self.num_slots
-        self.stats = {"bytes_read": 0, "blocks_read": 0, "read_seconds": 0.0}
+        self.cache: BlockCache | None = None
+        self.stats = {"bytes_read": 0, "blocks_read": 0, "read_seconds": 0.0, "h2d_bytes": 0}
 
     def _read_into(self, source: dict, target: memoryview, offset: int = 0) -> None:
         # Release every view on failure too: a traceback must not keep a whole
@@ -189,83 +193,120 @@ class FileBackedBlockOffloader:
             self.deactivate()
             raise
 
-    @torch.inference_mode()
-    def _prefetch(self, index: int, compute_done: torch.Event | None) -> torch.Event:
+    def begin_step(self, step: int, remaining: int, *, workspace: int | None = None) -> None:
+        """Only the repeated DiT calls participate in weight caching."""
         assert self.copy_stream is not None
-        slot = index % self.num_slots
-        h2d_done = self.h2d_done[slot]
-        if h2d_done is not None:
-            h2d_done.synchronize()
-        block = self.blocks[index]
-        with memoryview(self.cpu_slots[slot].view(torch.uint8).numpy()) as staging:
-            for entry in block["parameters"]:
+        if self.cache is None:
+            self.cache = BlockCache([block["bytes"] for block in self.blocks], self.device, workspace=workspace)
+        self.copy_stream.wait_stream(torch.accelerator.current_stream(self.device))
+        with self.copy_stream:
+            self.cache.begin_step(step, remaining)
+
+    def _read_block(self, index: int, buffer: torch.Tensor) -> None:
+        with memoryview(buffer.view(torch.uint8).numpy()) as staging:
+            for entry in self.blocks[index]["parameters"]:
                 row_bytes = math.prod(entry["shape"][1:]) * 2
                 for source in entry["sources"]:
                     start = entry["buffer_offset"] + source["concat_offset"] * row_bytes
                     self._read_into(source, staging[start : start + source["bytes"]])
+        self.stats["blocks_read"] += 1
+
+    @torch.inference_mode()
+    def _prefetch(
+        self, index: int, slot: int, compute_done: torch.Event | None
+    ) -> tuple[int, torch.Tensor, torch.Event]:
+        assert self.copy_stream is not None
+        block = self.blocks[index]
+        size = block["bytes"] // 2
+        staging = self.cpu_slots[slot][:size]
+        source, missing = self.cache.host_buffer(index, staging) if self.cache else (staging, True)
+        if source is not staging and missing:
+            self._read_block(index, source)
+        h2d_done = self.h2d_done[slot]
+        if h2d_done is not None:
+            h2d_done.synchronize()
+        if source is staging:
+            self._read_block(index, staging)
+        else:
+            staging.copy_(source)
+        weights = self.gpu_slots[slot]
+        if self.cache:
+            weights = self.cache.gpu.get(index, weights)
         ready = torch.Event(device=self.device)
         with self.copy_stream:
-            if compute_done is not None:
+            if weights is self.gpu_slots[slot] and compute_done is not None:
                 self.copy_stream.wait_event(compute_done)
-            size = block["bytes"] // 2
-            self.gpu_slots[slot][:size].copy_(self.cpu_slots[slot][:size], non_blocking=True)
+            weights[:size].copy_(staging, non_blocking=True)
             for entry in block["parameters"]:
-                self._convert_weight_layout(entry, self._block_tensor(entry, slot))
+                self._convert_weight_layout(entry, self._block_tensor(entry, weights))
             ready.record(self.copy_stream)
         self.h2d_done[slot] = ready
-        self.stats["blocks_read"] += 1
-        return ready
+        self.stats["h2d_bytes"] += block["bytes"]
+        return slot, weights, ready
 
-    def _submit(self, index: int) -> None:
+    def _submit(self, index: int, slot: int) -> None:
         assert self.executor is not None
-        self.futures[index] = self.executor.submit(self._prefetch, index, self.compute_done[index % self.num_slots])
+        self.futures[index] = self.executor.submit(self._prefetch, index, slot, self.compute_done[slot])
 
     def _drain_prefetch(self) -> None:
-        pending = list(self.futures.values())
-        for future in pending:
-            future.cancel()
-        wait(pending)
+        for future in self.futures.values():
+            if not future.cancel():
+                future.result()
         self.futures.clear()
 
     @contextmanager
     def run(self) -> Generator[None, None, None]:
         self.activate()
         try:
-            for index in range(min(self.num_slots, len(self.blocks))):
-                self._submit(index)
+            self._promotions = self.cache.promotions_for_space() if self.cache else set()
+            slots = cycle(range(self.num_slots))
+            for index in self._promotions:
+                self._submit(index, next(slots))
+            hits = self.cache.ready | self._promotions if self.cache else ()
+            self._pending = (i for i in range(len(self.blocks)) if i not in hits)
+            for index in islice(self._pending, self.num_slots):
+                self._submit(index, next(slots))
             with torch.inference_mode():
                 yield
+            self._drain_prefetch()
         except BaseException as error:
             # Attention traceback locals can own views of an entire GPU slot.
             clear_frames(error.__traceback__)
             self.deactivate()
             raise
-        else:
-            self._drain_prefetch()
 
-    def _block_tensor(self, entry: dict, slot: int) -> torch.Tensor:
-        """View a runtime tensor within a BF16 device slot."""
+    @staticmethod
+    def _block_tensor(entry: dict, weights: torch.Tensor) -> torch.Tensor:
+        """View a runtime tensor within a BF16 block."""
         start = entry["buffer_offset"] // 2
-        return self.gpu_slots[slot][start : start + entry["bytes"] // 2].view(entry["shape"])
+        return weights[start : start + entry["bytes"] // 2].view(entry["shape"])
 
     @contextmanager
     def layer(self, index: int) -> Generator[nn.Module, None, None]:
-        ready = self.futures.pop(index).result()
-        stream = torch.accelerator.current_stream(self.device)
-        stream.wait_event(ready)
-        slot = index % self.num_slots
+        if self.cache and index in self.cache.ready:
+            slot = None
+            weights = self.cache.gpu[index]
+        else:
+            slot, weights, ready = self.futures.pop(index).result()
+            stream = torch.accelerator.current_stream(self.device)
+            stream.wait_event(ready)
+            if self.cache and index in self.cache.gpu:
+                self.cache.ready.add(index)
+                if index in self._promotions:
+                    slot = None
         entries = self.blocks[index]["parameters"]
         for entry in entries:
-            self._bind_tensor(entry, self._block_tensor(entry, slot))
+            self._bind_tensor(entry, self._block_tensor(entry, weights))
         try:
             yield self.layers[index]
         finally:
-            done = torch.Event(device=self.device)
-            done.record(stream)
-            self.compute_done[slot] = done
+            if slot is not None:
+                done = torch.Event(device=self.device)
+                done.record(stream)
+                self.compute_done[slot] = done
             self._restore_offloaded_tensors(entries)
-        if index + self.num_slots < len(self.blocks):
-            self._submit(index + self.num_slots)
+        if slot is not None and (following := next(self._pending, None)) is not None:
+            self._submit(following, slot)
 
     def deactivate(self) -> None:
         if self.executor is not None:
@@ -277,6 +318,10 @@ class FileBackedBlockOffloader:
                 torch.accelerator.synchronize(self.device)
         finally:
             self._restore_offloaded_tensors(self.entries)
+            if self.cache is not None:
+                self.cache.ram.clear()
+                self.cache.gpu.clear()
+                self.cache = None
             self.cpu_slots.clear()
             self.gpu_slots.clear()
             self.h2d_done = [None] * self.num_slots

@@ -390,6 +390,7 @@ class OmniEngineArgs(EngineArgs):
     use_v2_model_runner: bool = True
     supports_native_mrv2_data_plane: bool = False
     supports_duplex_mrv2: bool = False
+    supports_resumable_speech: bool = False
     supports_live_sessions: bool = False
     # WS-A: Stage-1 active stream slots. 0 = legacy preempt-everything.
     # Must be declared here so engine_args dict propagation does not silently
@@ -440,6 +441,7 @@ class OmniEngineArgs(EngineArgs):
     lora_backend: str | None = None
     lora_application: str | None = None
     lora_scale: float | None = None
+    enable_moe_lora: bool | None = None
     diffusers_load_kwargs: str | None = None
     diffusers_call_kwargs: str | None = None
     diffusion_quantization_config: str | None = None
@@ -727,6 +729,7 @@ class OmniEngineArgs(EngineArgs):
             use_v2_model_runner=self.use_v2_model_runner,
             supports_native_mrv2_data_plane=self.supports_native_mrv2_data_plane,
             supports_duplex_mrv2=self.supports_duplex_mrv2,
+            supports_resumable_speech=self.supports_resumable_speech,
             supports_live_sessions=self.supports_live_sessions,
             active_stream_window=self.active_stream_window,
             duplex_max_sessions=self.duplex_max_sessions,
@@ -872,6 +875,7 @@ class OrchestratorArgs:
     lora_backend: str | None = None
     lora_application: str | None = None
     lora_scale: float | None = None
+    enable_moe_lora: bool | None = None
     diffusers_load_kwargs: str = "{}"
     diffusers_call_kwargs: str = "{}"
     ulysses_degree: int | None = None
@@ -982,6 +986,7 @@ SHARED_FIELDS: frozenset[str] = frozenset(
         "lora_backend",
         "lora_application",
         "lora_scale",
+        "enable_moe_lora",
         "diffusers_load_kwargs",
         "diffusers_call_kwargs",
         "diffusion_quantization_config",
