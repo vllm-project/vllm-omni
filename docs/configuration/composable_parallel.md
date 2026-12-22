@@ -12,7 +12,7 @@ Strategies are intentionally narrow: each one only writes the axes it declares, 
 A strategy file has a single top-level mapping, `strategies`, keyed by the `model_stage` name of each stage you want to overlay. Each value is a list of axis declarations (see [StrategySpec fields](#strategyspec-fields) below).
 
 | Field | Type | Required | Default | Description |
-|-------|------|----------|---------|-------------|
+| ------- | ------ | ---------- | --------- | ------------- |
 | `strategies` | `dict[str, list]` | required | — | Maps `model_stage` name (e.g. `thinker`, `talker`, `code2wav`, `dit`) to a list of axis declarations. The key MUST be the stage name, not the integer `stage_id`. See `vllm_omni/config/composable_parallel/strategy_loader.py`. |
 
 ### StrategySpec fields
@@ -20,8 +20,8 @@ A strategy file has a single top-level mapping, `strategies`, keyed by the `mode
 Each entry in a stage's list becomes one `StrategySpec` (see `vllm_omni/config/composable_parallel/spec.py`). The loader fills in `routing` and `aggregation` from per-kind defaults, so the file stays compact.
 
 | Field | Type | Required | Default | Description |
-|-------|------|----------|---------|-------------|
-| `axis` | str | required | — | Mesh-axis kind. One of `tp`, `dp`, `pp`, `ep`, `stage_replica` (wired today) or `sp_ulysses`, `sp_ring`, `cfg`, `vae_pp`, `hsdp`, `stage_pp`, `cp` (reserved; declaring one raises `AxisTranslationError` at translate time). See `MeshAxisKind` in `vllm_omni/config/composable_parallel/spec.py`. |
+| ------- | ------ | ---------- | --------- | ------------- |
+| `axis` | str | required | — | Mesh-axis kind. The translator accepts `tp`, `dp`, `pp`, `ep`, and `stage_replica`. Colocated LLM stages require `dp` size 1. Reserved kinds (`sp_ulysses`, `sp_ring`, `cfg`, `vae_pp`, `hsdp`, `stage_pp`, `cp`) raise `AxisTranslationError` at translate time. See `MeshAxisKind` in `vllm_omni/config/composable_parallel/spec.py`. |
 | `size` | int | required | — | Axis degree. Must be `> 0`. |
 | `routing` | str | optional | per-kind default | Stateless routing policy. Accepted only for `dp` / `stage_replica`; other kinds reject it. Values: `random`, `round_robin`, `least_queue`. (`hash` is recognised but currently raises `NotImplementedError`.) See `RouteByStage` in `vllm_omni/config/composable_parallel/routing.py`. |
 | `l1_owner` | str | optional | per-kind default | Overrides which layer owns request routing for this axis. `engine` for `tp`/`dp`/`pp`/`ep`, `delegated` for `stage_replica`. Recorded into `shard_extension`. |
@@ -32,7 +32,7 @@ Two additional `StrategySpec` slots — `layer_hook_specs` and `kernel_specs` �
 ### CLI flags
 
 | Flag | Description |
-|------|-------------|
+| ------ | ------------- |
 | `--strategy-config PATH` | Path to a `strategy.yaml`. Only takes effect on registry-based deploy paths (`--deploy-config` or the bundled default deploy YAML). Its derived sizing is overlaid onto the merged stages *before* CLI overrides. |
 | `--omni-lb-policy POLICY` | Orchestrator-wide load-balancer policy. Strategy-derived from any `stage_replica` axis; an explicit CLI value wins and must match the derived one or `AsyncOmniEngine` raises `Conflicting load-balancer policy` at construction. |
 
@@ -76,7 +76,7 @@ routing: least_queue    # send to the replica with the smallest backlog
 Aggregation is filled in automatically by the loader (`_default_aggregation` in `vllm_omni/config/composable_parallel/strategy_loader.py`) from the axis kind, so users do not author it:
 
 | Axis kind | Aggregation pattern |
-|-----------|---------------------|
+| ----------- | --------------------- |
 | `tp`, `ep` | `TakeRank` (all ranks agree; pick one) |
 | `dp`, ep (in some flows) | `Union` (disjoint replica results) |
 | `pp` | `StitchPipeline` |
@@ -168,7 +168,13 @@ Human-readable label that appears in `AxisTranslationError` and `StrategyApplyEr
 
 Default: no default — both fields are required.
 
-`axis` chooses the parallelism dimension; `size` is its degree. Five kinds are wired end-to-end today (`tp`, `dp`, `pp`, `ep`, `stage_replica`); the remaining kinds in `MeshAxisKind` are reserved and raise `AxisTranslationError` at translate time so a typo cannot silently become a no-op (see `_SUPPORTED_KINDS` in `vllm_omni/config/composable_parallel/translator.py`). For `ep`, the size MUST equal `tensor_parallel_size * data_parallel_size`.
+`axis` chooses the parallelism dimension and `size` is its degree. The translator accepts `tp`, `dp`, `pp`, `ep`, and `stage_replica` (see `_SUPPORTED_KINDS` in `vllm_omni/config/composable_parallel/translator.py`). For `ep`, the size MUST equal `tensor_parallel_size * data_parallel_size`.
+
+!!! warning "Data parallelism in colocated LLM stages"
+    When one `vllm serve --omni` frontend launches all stages locally, it starts one EngineCore per LLM replica.
+    A stage override with `data_parallel_size > 1` or a strategy with `axis: dp` and `size > 1` fails before any stage starts.
+    To distribute requests across independent replicas, keep `data_parallel_size=1` and set `num_replicas` on the stage.
+    In a strategy file, replace the `dp` axis with `stage_replica` and set `size` to the replica count.
 
 ### `routing`
 

@@ -1042,6 +1042,38 @@ def test_launch_diffusion_stage_replica_preserves_step_execution_max_num_seqs(mo
     assert od_config.max_num_seqs == 8
 
 
+def test_colocated_llm_rejects_intra_replica_dp_before_any_stage_starts(mocker):
+    runtime = _make_stage_runtime()
+    plans = [
+        _make_llm_plan(0, stage_id=0, vllm_config=_FakeVllmConfig(), num_replicas=2),
+        _make_llm_plan(1, stage_id=1, vllm_config=_FakeVllmConfig(_FakeParallelConfig(data_parallel_size=2))),
+    ]
+    mocker.patch.object(runtime, "_prepare_stage_plans", return_value=plans)
+    mocker.patch.object(runtime, "_initialize_stage_replicas", side_effect=AssertionError("started stages"))
+
+    with pytest.raises(ValueError, match=r"LLM stage 1.*data_parallel_size=2.*num_replicas"):
+        runtime.initialize()
+
+
+def test_colocated_llm_skips_dp_check_for_inactive_stage(mocker):
+    runtime = _make_stage_runtime()
+    active = _make_llm_plan(0, stage_id=0, vllm_config=_FakeVllmConfig(), num_replicas=2)
+    inactive = LogicalStageInitPlan(
+        stage_idx=1,
+        stage_id=1,
+        replicas=[],
+        metadata=_make_llm_metadata(1),
+        stage_vllm_config=_FakeVllmConfig(_FakeParallelConfig(data_parallel_size=2)),
+    )
+    mocker.patch.object(runtime, "_prepare_stage_plans", return_value=[active, inactive])
+    initialize = mocker.patch.object(runtime, "_initialize_stage_replicas", return_value={})
+    mocker.patch.object(runtime, "_finalize_initialized_stages")
+
+    runtime.initialize()
+
+    initialize.assert_called_once_with([active, inactive], runtime._stage_init_timeout)
+
+
 def test_stage_runtime_initializes_stage_pools(monkeypatch):
     import vllm_omni.engine.stage_runtime as runtime_mod
 
